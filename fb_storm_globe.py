@@ -2148,23 +2148,53 @@ def _tie_words_to_shapes(gt):
     that number means no tkey: the page says the words did not come with
     the shapes rather than borrowing another basin's paragraph 1.
 
-    `atcf` is the basin code a right-click asks the outlook of: AL for the
-    Atlantic, and for the Pacific CP west of 140W (CPHC's water) and EP
-    east of it.
+    `office` is who wrote those words, and `atcf` the basin code a
+    right-click asks the whole outlook of -- both read off the PRODUCT the
+    words came in. Since 2025 the zip's Pacific text is NHC's MIATWOEP,
+    scoped "east of 180 longitude" and numbered across the eastern and
+    central Pacific, so an area west of 140W quoting it is NHC's paragraph
+    and its whole outlook is MIATWOEP; crediting CPHC (and fetching
+    HFOTWOCP, whose paragraphs carry no numbers) put the wrong office over
+    NHC's words. Only a Pacific shape whose words did not come falls back
+    on the water: CP west of 140W, EP east of it.
+
+    That longitude is taken once per basin and area -- the X's where there
+    is one, else the polygon's mean -- so an area and its own X can never
+    name two offices.
     """
-    lut = {k.lower(): k for k in gt.get("text", {})}
-    for shape in list(gt.get("areas", [])) + list(gt.get("points", [])):
+    texts = gt.get("text", {})
+    lut = {k.lower(): k for k in texts}
+    shapes = list(gt.get("areas", [])) + list(gt.get("points", []))
+
+    def _id(shape):
+        return (str(shape.get("basin") or "").lower(),
+                str(shape.get("area") or ""))
+
+    where = {}
+    for shape in gt.get("points", []):
+        if shape.get("lon") is not None:
+            where.setdefault(_id(shape), shape["lon"])
+    for shape in gt.get("areas", []):
+        xs = [p[0] for p in shape.get("pts") or []]
+        if xs:
+            where.setdefault(_id(shape), sum(xs) / len(xs))
+    for shape in shapes:
         key = lut.get(str(shape.get("basin") or "").lower())
         shape["tkey"] = (key if key and str(shape.get("area") or "")
-                         in gt["text"][key]["areas"] else "")
-        if "lon" in shape:
-            lon = shape["lon"]
-        else:
-            xs = [p[0] for p in shape.get("pts") or []]
-            lon = sum(xs) / len(xs) if xs else 0.0
+                         in texts[key]["areas"] else "")
+        product = texts[key].get("product", "") if shape["tkey"] else ""
         b = str(shape.get("basin") or "").lower()
-        shape["atcf"] = ("AL" if "atlantic" in b else
-                         "CP" if ("central" in b or lon < -140.0) else "EP")
+        if "atlantic" in b or product == "MIATWOAT":
+            atcf = "AL"
+        elif product == "MIATWOEP":
+            atcf = "EP"
+        elif product == "HFOTWOCP" or "central" in b:
+            atcf = "CP"
+        else:
+            atcf = "CP" if where.get(_id(shape), 0.0) < -140.0 else "EP"
+        shape["atcf"] = atcf
+        shape["office"] = ("CPHC" if product == "HFOTWOCP"
+                           or (not product and atcf == "CP") else "NHC")
 
 
 # JTWC's ring. The bulletin gives a POINT and a 24 h rating and never a

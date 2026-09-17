@@ -1163,6 +1163,61 @@ def test_genesis_areas_carry_their_words(gtwo):
     assert {p["tkey"] for p in got["points"]} == {"Atlantic", "Pacific"}
 
 
+def _pacific_west_of_140(text_product):
+    """A Central Pacific area whose polygon averages EAST of 140W and whose
+    X sits WEST of it, and the Pacific text the zip carried with it."""
+    texts = {}
+    if text_product:
+        texts["Pacific"] = {"product": text_product, "basin": "Pacific",
+                            "areas": {"2": {"title": "Central Pacific",
+                                            "body": "words"}}}
+    return {"areas": [{"basin": "Pacific", "area": "2",
+                       "pts": [[-145.0, 10.0], [-128.0, 10.0],
+                               [-128.0, 14.0], [-145.0, 14.0]]}],
+            "points": [{"basin": "Pacific", "area": "2", "lon": -142.0,
+                        "lat": 12.0}],
+            "text": texts}
+
+
+def test_nhcs_pacific_words_are_credited_to_nhc_west_of_140w_too():
+    """Since 2025 the zip's one Pacific text is MIATWOEP, "east of 180
+    longitude", numbered across the eastern and central Pacific. A card
+    west of 140W quoting it said CPHC over NHC Miami's words and fetched
+    HFOTWOCP -- unnumbered, another office -- on a right-click."""
+    gt = _pacific_west_of_140("MIATWOEP")
+    G._tie_words_to_shapes(gt)
+    for shape in gt["areas"] + gt["points"]:
+        assert shape["tkey"] == "Pacific"
+        assert (shape["office"], shape["atcf"]) == ("NHC", "EP"), shape
+
+
+def test_an_area_and_its_x_name_the_same_office():
+    """With no words to go on the water decides -- and it is the X's water
+    for both, not the X's for one and the polygon's mean for the other."""
+    gt = _pacific_west_of_140(None)
+    G._tie_words_to_shapes(gt)
+    got = {(sh["office"], sh["atcf"]) for sh in gt["areas"] + gt["points"]}
+    assert got == {("CPHC", "CP")}
+    gt = _pacific_west_of_140("HFOTWOCP")
+    gt["text"]["Pacific"]["basin"] = "Central Pacific"
+    G._tie_words_to_shapes(gt)
+    assert {(sh["office"], sh["atcf"]) for sh in gt["areas"]} == {
+        ("CPHC", "CP")}
+
+
+def test_the_outlook_card_names_the_office_the_builder_stamped(page):
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.gtwo.areas[0].atcf = "CP"; d.gtwo.points[0].atcf = "CP";
+      d.gtwo.areas[0].office = "NHC"; d.gtwo.points[0].office = "NHC";
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify((r.window.FB_GENESIS_CARD() || {}).html));
+    """ % _AIM_NHC)
+    assert '<span class="ga">NHC</span>' in got
+
+
 def test_an_area_never_borrows_another_basins_paragraph(gtwo):
     """NHC numbers per basin: "1" is a Gulf low and a Mexican one on the
     same day. With only the Atlantic text in the zip, the Pacific's area 1

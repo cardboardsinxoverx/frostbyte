@@ -5691,9 +5691,14 @@
     return hits[0];
   }
 
-  /* The office that wrote about an NHC area: CPHC's own outlook covers the
-     water west of 140W (the builder's `atcf`), NHC's the rest. */
-  function gOffice(a) { return gAtcf(a) === "CP" ? "CPHC" : "NHC"; }
+  /* The office that wrote about an NHC area. The builder stamps it off the
+     product the words came in (`office`): NHC's MIATWOEP covers the central
+     Pacific too, so the water alone cannot say. An area off an older
+     payload falls back on the water: CPHC west of 140W (`atcf`). */
+  function gOffice(a) {
+    if (a.office) return a.office;
+    return gAtcf(a) === "CP" ? "CPHC" : "NHC";
+  }
   /* ...and the basin code the whole-outlook ask carries. The builder
      stamps it; an area off an older payload has none, and falling through
      to the area's id would send an Atlantic area to JTWC. */
