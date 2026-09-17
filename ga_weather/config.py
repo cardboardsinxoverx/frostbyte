@@ -14,8 +14,10 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- API KEYS ---
-# You can set this in your environment variables or keep it here
-SYNOPTIC_API_KEY = os.getenv("SYNOPTIC_API_KEY", "037f0678acd746408bfc146064df2f91")
+# Environment only. A key written here ships to everyone who installs
+# FrostByte (the installers are built from `git archive`), so there is no
+# default: unset means no key.
+SYNOPTIC_API_KEY = os.getenv("SYNOPTIC_API_KEY")
 
 # --- MAP CONFIGURATION ---
 MAP_EXTENT = [-86.8, -80.7, 30.2, 35.8] # [lon_min, lon_max, lat_min, lat_max]

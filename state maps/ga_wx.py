@@ -112,9 +112,6 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 
-# --- NEW: API Key for Synoptic Data ---
-SYNOPTIC_API_KEY = "037f0678acd746408bfc146064df2f91"
-
 # --- CACHING CONFIGURATION ---
 CACHE_DURATION_SECONDS = 3600  # 60 minutes
 try:
