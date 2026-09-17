@@ -6887,6 +6887,13 @@ class _MapImageryMixin:
             self._img_token += 1
             token = self._img_token
             self._last_preview_at = time.monotonic()
+            # This build reads _num_frames when its worker runs, so it IS the
+            # deeper loop set_loop_shape banked while the panel was hidden.
+            # Left set, the banked ask outlived the build that answered it:
+            # warm() started the loop at the saved depth during boot, and the
+            # first show started the same loop again beside it -- two 48-frame
+            # builds on every launch with a saved depth other than 12.
+            self._loop_dirty = False
             self._set_caption(base=loading)
             sig = self._img_sig
 
