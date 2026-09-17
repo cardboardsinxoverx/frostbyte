@@ -8399,6 +8399,14 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+
+            def _wanted():
+                """Still the newest build of an open panel? The same question
+                _mrms_loop and the satellite map ask (see _start_imagery),
+                handed down to every RainViewer frame and tile."""
+                return (getattr(self, "_alive", True)
+                        and token == getattr(self, "_img_token", None))
+
             # NOAA MRMS wherever the frame sits inside one of its mosaics --
             # the real 1 km composite on its own ~2-minute cadence. Everywhere
             # else (and on any failure) the worldwide RainViewer composite
@@ -8408,10 +8416,16 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             if mrms:
                 self._fill_insets(token)
                 return mrms
+            # An MRMS loop that was abandoned also comes back empty, and that
+            # is not a reason to go and fetch the whole world's instead.
+            if not _wanted():
+                return None
             rv_ident = "RainViewer Composite"
             have = {ts for ident, ts in prior if ident == rv_ident}
             mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames,
-                                                 have=have)
+                                                 have=have, keep_going=_wanted)
+            if not _wanted():
+                return None
             if not mosaics:
                 return ([], "RainViewer returned no recent frames.")
             self._fill_insets(token)
@@ -8422,6 +8436,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                      f"rate ceiling at this width; drill in for the full loop)")
             frames_loop = []
             for lon_c, lat_c, rgba, ts in mosaics:
+                if not _wanted():
+                    return None     # no resample or QImage for a dead build
                 if rgba is None:
                     # Already on screen (see `have`); the caption is rebuilt
                     # so the short-loop note matches this fetch.
@@ -8551,7 +8567,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         return frames_loop
 
     @staticmethod
-    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6, have=()):
+    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6, have=(),
+                              keep_going=None):
         """Worker-thread helper: fetch recent `num_frames` RainViewer mosaics covering `extent` at `zoom`.
         Returns list of (lon_centres, lat_centres, rgba, ts_str) or [].
 
@@ -8563,10 +8580,20 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         A frame whose timestamp is in `have` is already on screen: it comes
         back as (None, None, None, ts) without a stitch.
+
+        `keep_going()` is asked before every frame and handed to every tile,
+        including the wait on radar_world's pacer. Once it says no, no tile is
+        requested and the loop comes back [] -- a loop cut short is not a
+        loop. Without it a superseded loop, sized to fill the minute's whole
+        budget by itself, went on spending that budget while the region the
+        reader clicked through to sat on "Loading" behind it for up to a
+        minute.
         """
         import datetime as _dt
         import numpy as _np
         import radar_world as _rw
+        if _cancelled(keep_going):
+            return []
         zoom, num_frames = _rw.loop_budget(extent, zoom, num_frames)
         man = _rw.fetch_manifest()
         host = man.get("host", "")
@@ -8576,18 +8603,21 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         recent = frames[-num_frames:]
         out = []
         for fr in recent:
+            if _cancelled(keep_going):
+                return []
             ts = _dt.datetime.fromtimestamp(
                 fr.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             if ts in have:
                 out.append((None, None, None, ts))
                 continue
             try:
-                lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent, zoom)
+                lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent,
+                                                       zoom, keep_going=keep_going)
                 out.append((_np.asarray(lon_c, dtype=float),
                             _np.asarray(lat_c, dtype=float), rgba, ts))
             except Exception:
                 pass
-        return out
+        return [] if _cancelled(keep_going) else out
 
     def _fill_insets(self, token):
         """Drape the OCONUS insets (Alaska / Hawaii / PR / Guam), each from its
