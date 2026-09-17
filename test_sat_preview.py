@@ -1611,6 +1611,56 @@ def test_eumetview_loop_survives_a_dead_service(monkeypatch):
         "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
 
 
+def test_composite_loop_frames_land_already_blended(monkeypatch):
+    """Every frame the progress callback sees on East+West is already a blend.
+
+    Regression: GOES-18 was fetched as a whole loop of its own AFTER GOES-19's
+    finished (127 s cold on a 48-frame Sandwich), so every partial drape until
+    then was GOES-East alone -- limb smear over the Northwest that Evan could
+    see. It also counted 48 full-disk slots back from its own newest, reaching
+    eight hours against the primary's four."""
+    ext, w, h = [-127, -55, 22, 58], 64, 32
+    stamps = [f"2026-09-16 2{i}:00 UTC" for i in range(4)]
+    asked = []
+
+    def _slider_map(sat_id, extent, ow, oh, product=None, ts_override=None,
+                    cache_only=False, **_k):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., 3] = 255
+        a[..., :3] = 40
+        i = int(str(ts_override)[-1])
+        return a, stamps[i]
+
+    def _fill(sat_id, extent, ow, oh, product=None, near_ts=None,
+              cache_only=False):
+        assert sat_id == "goes-18"
+        asked.append(near_ts)
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., 3] = 255
+        a[..., :3] = 200
+        return a, "x", "GeoColor", None
+
+    monkeypatch.setattr(sector_map, "_slider_pick_sector",
+                        lambda *a, **k: ("conus", 1.0))
+    monkeypatch.setattr(sector_map, "_slider_slots",
+                        lambda *a, **k: [3, 2, 1, 0, 9, 8])
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _slider_map)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery", _fill)
+    seen = []
+
+    def _progress(n, total, landed):
+        seen.extend(f[0][0, 0, 0] for f in landed)
+
+    loop = sector_map.fetch_map_imagery_loop_multi(
+        ["goes-19", "goes-18"], ext, w, h, "geocolor", num_frames=4,
+        progress=_progress)
+    assert len(loop) == 4
+    # The NW corner is GOES-18's side: nothing that landed is East's 40 there.
+    assert seen and all(v > 40 for v in seen), seen
+    # One fill fetch per frame, each aimed at that frame's own scan minute.
+    assert sorted(asked) == sorted(sector_map._slot_of(s) for s in stamps)
+
+
 def hashlib_md5(a):
     import hashlib
     return hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()

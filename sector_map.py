@@ -4563,9 +4563,14 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                            num_frames=6, cache_only=False, progress=None,
-                           reuse=()):
+                           reuse=(), finish=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    `finish(frame)` runs on every freshly fetched frame before it is counted
+    or handed to `progress` -- how a composite blends its second bird into
+    each frame as it lands (see fetch_map_imagery_loop_multi). Held `reuse`
+    frames skip it; they were finished when they were made.
 
     `reuse` is frames the caller already holds (this function's own tuples,
     typically the cache_only pass). A slot one of them already answers is
@@ -4602,6 +4607,15 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
         to GeoColor, which is what the caption then says it is."""
         if str(ts)[:12] in held:
             return held[str(ts)[:12]]
+        fr = _fetch(ts)
+        if fr is not None and finish is not None:
+            try:
+                finish(fr)
+            except Exception:                                # noqa: BLE001
+                pass            # an unblended frame still beats no frame
+        return fr
+
+    def _fetch(ts):
         got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
                                ts_override=ts, cache_only=cache_only)
         if got is not None:
@@ -4959,21 +4973,71 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
     blend birds behind it are a minority of the wait and counting them
     would make the number run backwards when a second bird joins.
 
-    `reuse` only applies to a single bird: a held composite frame is already
-    blended, and the pass below blends base frames IN PLACE a second time."""
-    base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
-                                  num_frames=num_frames, cache_only=cache_only,
-                                  progress=progress,
-                                  reuse=reuse if len(ids) == 1 else ())
-    if not base or len(ids) < 2:
-        return base
-    h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
-    best = _view_radius(ids[0], extent, w, h)
+    `reuse` only applies to a single bird: a held composite frame may have
+    been blended out of the cache alone, with its mate missing.
+
+    A SLIDER fill bird is blended INTO EACH FRAME AS IT LANDS. It used to be
+    fetched as a loop of its own after the primary's had finished, and that
+    was two faults at once. Every partial drape until then was the primary
+    alone -- North America on GOES-East, limb smear from the Yukon down --
+    and on a 48-frame Sandwich that lasted over two minutes (GOES-19's CONUS
+    loop 18 s, GOES-18's full-disk loop 127 s behind it, measured
+    2026-09-17). And the fill loop counted its OWN slots back from its own
+    newest: 48 ten-minute full-disk scans reach back eight hours against the
+    primary's four, so half of what it downloaded was paired with nothing.
+    Asked per frame with `near_ts`, the fill bird fetches exactly the scans
+    the loop plays.
+
+    EUMETView takes no time hint (see fetch_map_imagery), so a Meteosat fill
+    bird still comes as its own loop and is paired on the clock afterwards."""
     probe = _view_radius(ids[0], extent, *_VIEW_PROBE)
+    per_frame, after = [], []
     for sat_id in ids[1:]:
         coarse = _view_radius(sat_id, extent, *_VIEW_PROBE)
         if not _view_helps(probe, coarse):
-            continue
+            continue                     # nothing to add here -- don't fetch it
+        (after if sat_id in _EUMETVIEW_LAYERS else per_frame).append(sat_id)
+        probe = _merge_rad(probe, coarse)
+
+    # View geometry per raster shape: pure numpy on a fixed grid, the same for
+    # every frame, so it is built once and shared by the loop's worker threads.
+    geo, geo_lock = {}, threading.Lock()
+
+    def _rad(sat_id, shape):
+        key = (sat_id, shape)
+        with geo_lock:
+            if key not in geo:
+                geo[key] = _view_radius(sat_id, extent, shape[1], shape[0])
+            return geo[key]
+
+    def _finish(fr):
+        best = None
+        for i, sat_id in enumerate([ids[0]] + per_frame):
+            shape = fr[0].shape[:2]
+            rad = _rad(sat_id, shape)
+            if i == 0:
+                best = rad
+                continue
+            mate = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
+                                     near_ts=_slot_of(fr[1]),
+                                     cache_only=cache_only)
+            if mate is None:
+                continue
+            _blend_view_pair(fr[0], best, mate[0], rad)
+            best = _merge_rad(best, rad)
+
+    base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
+                                  num_frames=num_frames, cache_only=cache_only,
+                                  progress=progress,
+                                  reuse=reuse if len(ids) == 1 else (),
+                                  finish=_finish if per_frame else None)
+    if not base or not after:
+        return base
+    h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
+    best = _view_radius(ids[0], extent, w, h)
+    for sat_id in per_frame:
+        best = _merge_rad(best, _rad(sat_id, (h, w)))
+    for sat_id in after:
         other = fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product,
                                        num_frames=num_frames,
                                        cache_only=cache_only)
@@ -4990,7 +5054,7 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
             mate = _nearest_frame(other, fr[1])
             if mate is not None:
                 _blend_view_pair(fr[0], best, mate[0], rad)
-        best, probe = _merge_rad(best, rad), _merge_rad(probe, coarse)
+        best = _merge_rad(best, rad)
     return base
 
 
@@ -7478,13 +7542,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # single-bird loop finishes as a dict lookup instead of 48 more
             # QImage copies.
             #
-            # Not with a second bird, though, and this is a trap worth
-            # naming: fetch_map_imagery_loop_multi blends the fill bird into
-            # the base frames' arrays IN PLACE (_blend_view_pair), while
-            # _qimage_from_array COPIES. So a frame built during the partial
-            # pass is a snapshot from before the blend, and reusing it would
-            # quietly ship the primary bird's unblended limb after the panel
-            # had already been given the merged version to look at.
+            # Not with a second bird, though. A SLIDER fill bird is blended
+            # before its frame reaches _tick, but `built` is also seeded from
+            # the cache-only pass, whose frames were blended out of whatever
+            # mates happened to be on disk -- and a Meteosat fill bird is only
+            # blended IN PLACE after the whole loop lands, while
+            # _qimage_from_array COPIES. Either way a partial-pass frame can be
+            # missing its second bird, and reusing it would ship the primary's
+            # unblended limb.
             reusable = (len(ids) == 1 and not radar_on and not glm_on
                         and len(built) >= len(raw_loop))
             if reusable:
