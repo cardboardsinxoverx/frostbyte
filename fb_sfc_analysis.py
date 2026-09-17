@@ -562,6 +562,111 @@ def _domain(text, fallback=(0.0, 31.0)):
     return (min(lo, hi), max(lo, hi))
 
 
+# WHERE A WAVE'S OPEN END IS WRITTEN AS A PLACE. TAFB often ends an axis
+# sentence with land rather than a latitude -- "from 06N northward to
+# southern Mexico", "north of 03N through Guatemala", "south of 21N and
+# extends southward into central Colombia". Without this the open end ran
+# to the domain edge: an East Pacific wave drawn solid over Mexico to 28N,
+# an 84W wave through Honduras, Cuba and the Gulf. The latitude is the
+# rough middle of the named place, which is what "to" or "into" it means
+# at the scale of a wave axis. It is only ever used to SHORTEN an end the
+# desk left open, never to draw through a place, so it cannot put a wave
+# anywhere the desk did not. Longest names are tried first, so "southern
+# Mexico" wins over "Mexico" and "Gulf of Honduras" over "Honduras".
+WAVE_PLACES = {
+    # Mexico and Central America: the East Pacific's north-open waves
+    "gulf of tehuantepec": 15.5, "isthmus of tehuantepec": 17.0,
+    "tehuantepec": 16.0, "oaxaca": 17.0, "chiapas": 16.5,
+    "guerrero": 17.5, "michoacan": 19.0, "colima": 19.2, "jalisco": 20.5,
+    "southern mexico": 17.0, "s mexico": 17.0, "se mexico": 17.0,
+    "southeastern mexico": 17.0, "southeast mexico": 17.0,
+    "southwestern mexico": 18.5, "sw mexico": 18.5,
+    "central mexico": 20.5, "mexico": 19.0,
+    "yucatan peninsula": 19.5, "yucatan": 19.5, "bay of campeche": 20.0,
+    "guatemala": 15.5, "belize": 17.0, "el salvador": 13.8,
+    "gulf of honduras": 16.2, "gulf of fonseca": 13.2,
+    "eastern honduras": 15.0, "e honduras": 15.0, "honduras": 14.8,
+    "nicaragua": 12.9, "costa rica": 9.9, "gulf of panama": 8.0,
+    "panama": 8.5, "central america": 13.0,
+    # northern South America: the Caribbean's south-open waves
+    "venezuela-colombia border": 7.0, "colombia-venezuela border": 7.0,
+    "northern colombia": 9.0, "n colombia": 9.0,
+    "central colombia": 5.0, "colombia": 4.5,
+    "western venezuela": 8.0, "eastern venezuela": 8.0, "venezuela": 7.0,
+    "guyana": 5.0, "suriname": 4.0, "french guiana": 4.0,
+    "the guianas": 4.5, "northern brazil": 2.0, "ecuador": -1.5,
+    # the islands
+    "trinidad": 10.5, "hispaniola": 19.0, "haiti": 19.0,
+    "dominican republic": 19.0, "puerto rico": 18.2, "jamaica": 18.1,
+    "cuba": 21.5, "windward islands": 13.0, "leeward islands": 17.0,
+    "lesser antilles": 15.0, "bahamas": 24.5,
+}
+_WAVE_PLACE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in
+                      sorted(WAVE_PLACES, key=len, reverse=True)) + r")\b",
+    re.I)
+# The words that hand an open end to a place. Read only up to the motion
+# clause: "moving westward toward Central America" is where the wave is
+# GOING, not how far its axis reaches.
+_WAVE_DEST = re.compile(r"\b(?:through|into|to|across|over|along)\b", re.I)
+_WAVE_MOTION = re.compile(r"\b(?:moving|moves|move)\b", re.I)
+
+
+def _wave_cap(tail, northward):
+    """The latitude an open end runs to when the axis sentence names a
+    place for it, or None. `northward` picks the far end of several named
+    places: "through Costa Rica, Nicaragua and E Honduras" ends at
+    Honduras going north, and "into Venezuela and Colombia" at the southern
+    of the two going south."""
+    reach = _WAVE_MOTION.split(tail)[0]
+    dest = _WAVE_DEST.search(reach)
+    if not dest:
+        return None
+    lats = [WAVE_PLACES[m.group(1).lower()]
+            for m in _WAVE_PLACE_RE.finditer(reach[dest.start():])]
+    if not lats:
+        return None
+    return max(lats) if northward else min(lats)
+
+
+def _merge_twin_waves(waves, sep_deg=2.0):
+    """One wave per axis across the two discussions.
+
+    AXNT20 and AXPZ20 both describe a wave that crosses Central America,
+    each over its own side of the isthmus, and concatenated they drew the
+    same axis twice. Two waves from DIFFERENT basins within `sep_deg` of
+    longitude whose bands overlap are one wave: it is drawn once, over the
+    union of the two bands, and each end keeps whatever the discussion that
+    supplied it said about that end (open, or run to the domain edge)."""
+    out = []
+    for w in waves:
+        twin = None
+        for k in out:
+            if (k["basin"] != w["basin"]
+                    and abs(k["lon"] - w["lon"]) <= sep_deg
+                    and min(k["lat1"], w["lat1"]) > max(k["lat0"], w["lat0"])):
+                twin = k
+                break
+        if twin is None:
+            out.append(dict(w))
+            continue
+        lo = twin if twin["lat0"] <= w["lat0"] else w
+        hi = twin if twin["lat1"] >= w["lat1"] else w
+        opened = (("s" if "s" in lo.get("open", "") else "")
+                  + ("n" if "n" in hi.get("open", "") else ""))
+        edge = (("s" if "s" in lo.get("edge", "") else "")
+                + ("n" if "n" in hi.get("edge", "") else ""))
+        merged = {"lon": twin["lon"], "lat0": lo["lat0"], "lat1": hi["lat1"],
+                  "basin": twin["basin"], "text": twin["text"]}
+        if opened:
+            merged["open"] = opened
+        if edge:
+            merged["edge"] = edge
+        twin.clear()
+        twin.update(merged)
+    return out
+
+
 def parse_waves(text, basin=""):
     """The tropical-wave axes in one TWD.
 
@@ -588,9 +693,13 @@ def parse_waves(text, basin=""):
     stub sitting inside its own thunderstorms, which is what the first cut
     drew for three of the four Atlantic waves.
 
-    An end the desk did not state is drawn to the edge of the domain it
-    analyzed and marked OPEN, so the viewer can fade that run rather than
-    claim a terminus TAFB never wrote. `open` is "n", "s" or "ns".
+    An end the desk did not state is marked OPEN, so the viewer can fade
+    that run rather than claim a terminus TAFB never wrote. `open` is "n",
+    "s" or "ns". Where the sentence hands that end to a place ("northward
+    to southern Mexico", "through Guatemala") it stops at the place (see
+    WAVE_PLACES); where it names nothing it runs to the edge of the domain
+    the desk analyzed, and `edge` says which ends did, because the viewer
+    fades the whole of such a stretch and not just its last two degrees.
     """
     sec = ""
     for key, body in _sections(text).items():
@@ -622,10 +731,15 @@ def parse_waves(text, basin=""):
                 lo, hi = min(a, b), max(a, b)
                 open_end = ""
         else:
-            nof = re.search(r"\bnorth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
-                            tail, re.I)
-            sof = re.search(r"\bsouth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
-                            tail, re.I)
+            # "S of 20N" is how the desk abbreviates it on a busy day, and
+            # read as nothing it drew the wave across the whole domain.
+            # The one-letter forms are matched in capitals only, so the
+            # "s of" at the end of a word like "axis of" never counts.
+            _lt = r"(\d{1,2}(?:\.\d)?\s*[NS])"
+            nof = re.search(r"(?:\b(?i:north(?:ward)?)|\bN)\s+(?i:of)\s+" + _lt,
+                            tail)
+            sof = re.search(r"(?:\b(?i:south(?:ward)?)|\bS)\s+(?i:of)\s+" + _lt,
+                            tail)
             frm = re.search(r"\bfrom\s+(\d{1,2}(?:\.\d)?\s*[NS])\s+"
                             r"(north|south)ward", tail, re.I)
             if frm and _lat(frm.group(1)) is not None:
@@ -637,11 +751,19 @@ def parse_waves(text, basin=""):
                 lo, open_end = _lat(nof.group(1)), "n"
             elif sof and (_lat(sof.group(1)) is not None):
                 hi, open_end = _lat(sof.group(1)), "s"
+        edge = open_end
+        if open_end in ("n", "s"):
+            cap = _wave_cap(tail, northward=open_end == "n")
+            if cap is not None and open_end == "n" and lo + 0.5 <= cap < hi:
+                hi, edge = cap, ""
+            elif cap is not None and open_end == "s" and lo < cap <= hi - 0.5:
+                lo, edge = cap, ""
         if hi - lo < 0.5:
             continue                      # a band that thin is a misparse
         out.append({"lon": round(lon, 2), "lat0": round(min(lo, hi), 2),
                     "lat1": round(max(lo, hi), 2), "basin": basin,
                     **({"open": open_end} if open_end else {}),
+                    **({"edge": edge} if edge else {}),
                     "text": flat[:400]})
     return out
 
@@ -740,7 +862,7 @@ def tafb(timeout=20):
         at = twd_valid(text, issued)
         if at and (newest is None or at > newest):
             newest = at
-    return waves, belts, newest, got
+    return _merge_twin_waves(waves), belts, newest, got
 
 
 # ---------------------------------------------------------------------------

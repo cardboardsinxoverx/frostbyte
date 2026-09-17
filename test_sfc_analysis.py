@@ -428,9 +428,101 @@ def test_an_unstated_end_runs_to_the_analyzed_domain_and_says_it_is_open():
     atl = {w["lon"]: w for w in SA.parse_waves(TWD_ATL, "atlantic")}
     assert atl[-20.0]["open"] == "n" and atl[-20.0]["lat1"] == 31.0
     assert atl[-64.0]["open"] == "s" and atl[-64.0]["lat0"] == 0.0
-    epac = {w["lon"]: w for w in SA.parse_waves(TWD_EPAC, "epac")}
+    # ...and both say they ran to the edge, which is what the viewer fades
+    assert atl[-20.0]["edge"] == "n" and atl[-64.0]["edge"] == "s"
+    assert "edge" not in {w["lon"]: w for w in
+                          SA.parse_waves(TWD_ATL, "atlantic")}[-53.0]
     # ...and the East Pacific desk's own domain is 03.4S to 30N, not 31N
+    bare = TWD_EPAC.replace(" through Costa Rica,\nNicaragua and E Honduras", "")
+    assert bare != TWD_EPAC
+    epac = {w["lon"]: w for w in SA.parse_waves(bare, "epac")}
     assert epac[-84.0]["open"] == "n" and epac[-84.0]["lat1"] == 30.0
+
+
+def _twd_wave(sentence, wmo="AXPZ20"):
+    """One TAFB discussion carrying one wave paragraph, the shape of the
+    fixtures above, so a wording can be pinned without a whole product."""
+    head = TWD_EPAC if wmo == "AXPZ20" else TWD_ATL
+    pre = head.split("...TROPICAL WAVES...")[0]
+    return pre + "...TROPICAL WAVES...\n\n" + sentence + "\n"
+
+
+def test_an_open_end_the_desk_hands_to_a_place_stops_at_the_place():
+    """"north of 03N through Costa Rica, Nicaragua and E Honduras" is a wave
+    that ends in Honduras, not one that crosses Cuba and the Gulf to 30N.
+    The end stays OPEN -- the place is written, its latitude is not -- but
+    it no longer runs to the edge, so the viewer fades only its last
+    stretch rather than the whole of it."""
+    epac = {w["lon"]: w for w in SA.parse_waves(TWD_EPAC, "epac")}
+    w = epac[-84.0]
+    assert (w["lat0"], w["lat1"]) == (3.0, SA.WAVE_PLACES["e honduras"])
+    assert w["open"] == "n" and "edge" not in w
+
+    # the live 17 Sep AXPZ20 wording the audit caught drawn solid to 28N
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave has its axis near 99W/100W, from 06N northward to\n"
+        "southern Mexico, moving westward at 10 to 15 kt."), "epac")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(6.0, SA.WAVE_PLACES["southern mexico"], "n")]
+
+    # ...and the Caribbean's south-open shape, going the other way
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 75W, south of 21N and extends southward\n"
+        "into central Colombia, moving westward at 15-20 kt.", "AXNT20"),
+        "atlantic")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(SA.WAVE_PLACES["central colombia"], 21.0, "s")]
+
+
+def test_where_a_wave_is_heading_is_not_how_far_its_axis_reaches():
+    """"moving westward toward Central America" is the motion clause. The
+    axis still runs to the domain edge, and says so."""
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 80W, south of 20N, moving westward at\n"
+        "15 kt toward Central America.", "AXNT20"), "atlantic")
+    assert [(g["lat0"], g["lat1"], g.get("edge")) for g in got] == \
+        [(0.0, 20.0, "s")]
+
+
+def test_the_abbreviated_S_of_is_read_as_south_of():
+    """TAFB writes "S of 20N" on a busy day. Read as nothing, the wave was
+    drawn across the whole domain with both ends open."""
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 54W, S of 20N, moving west at 10 to 15\n"
+        "kt.", "AXNT20"), "atlantic")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(0.0, 20.0, "s")]
+
+
+def test_a_wave_both_discussions_list_is_drawn_once(monkeypatch):
+    """A wave crossing Central America is in AXNT20 over the Caribbean side
+    and in AXPZ20 over the Pacific side. Concatenated, it was two axes on
+    one meridian; it is one wave over both bands, and an end one desk
+    stated stays stated."""
+    atl = _twd_wave("A tropical wave is along 84W from 18N southward into\n"
+                    "Panama, moving westward at 10 to 15 kt.", "AXNT20")
+
+    def fake(wmo, timeout=20):
+        return {"AXNT20": (atl, _issued(TWD_ATL)),
+                "AXPZ20": (TWD_EPAC, _issued(TWD_EPAC))}[wmo]
+
+    monkeypatch.setattr(SA, "latest_product", fake)
+    waves, _belts, _at, got = SA.tafb()
+    assert got == ["AXNT20", "AXPZ20"]
+    at84 = [w for w in waves if abs(w["lon"] + 84.0) <= 2.0]
+    assert len(at84) == 1, at84
+    w = at84[0]
+    assert (w["lat0"], w["lat1"]) == (3.0, 18.0)
+    assert "open" not in w and "edge" not in w, w
+    # waves a basin apart are not twins
+    assert SA._merge_twin_waves([
+        {"lon": -84.0, "lat0": 3.0, "lat1": 15.0, "basin": "epac", "text": ""},
+        {"lon": -80.0, "lat0": 8.0, "lat1": 18.0, "basin": "atlantic",
+         "text": ""}]) != []
+    assert len(SA._merge_twin_waves([
+        {"lon": -84.0, "lat0": 3.0, "lat1": 15.0, "basin": "epac", "text": ""},
+        {"lon": -80.0, "lat0": 8.0, "lat1": 18.0, "basin": "atlantic",
+         "text": ""}])) == 2
 
 
 def test_the_belt_splits_where_the_desk_splits_it():
@@ -1370,6 +1462,43 @@ def test_a_wave_with_an_unstated_end_is_drawn_faded_over_that_run(page):
     assert got["faded"], "an open-ended wave drew solid to a latitude nobody set"
     assert got["solid"], "the stated run of an open wave never drew"
     assert got["labels"] >= 3
+
+
+def test_an_end_that_runs_to_the_domain_edge_fades_over_all_of_it(page):
+    """"north of 03N" names no top, so the desk's domain edge is only where
+    the drawing has to stop. Solid to two degrees short of it claimed 26
+    degrees of axis nobody wrote. The whole stretch fades now, from full
+    strength at the stated end; an end the desk handed to a place keeps the
+    short fade, and nothing about a closed wave changes."""
+    got = _run(page, """
+      function wave(w) {
+        var S = JSON.parse(JSON.stringify(SFC));
+        S.waves = [w];
+        r.window.FB_OVERLAY({sfc: S});
+        on(['waves']);
+        reset(); r.window.FB_BENCH(1);
+        var yel = ops().filter(o => o.op === 'stroke' &&
+          (o.stroke === '#FFE300' || /255,\\s*227,\\s*0/.test(String(o.stroke))));
+        var alphas = {};
+        yel.forEach(o => {
+          var m = /,\\s*([0-9.]+)\\)$/.exec(String(o.stroke));
+          alphas[m ? (+m[1]).toFixed(3) : 'solid'] = 1;
+        });
+        return Object.keys(alphas).sort();
+      }
+      console.log(JSON.stringify({
+        edge: wave({lon: -30, lat0: 3, lat1: 31, open: 'n', edge: 'n',
+                    basin: 'atlantic', text: ''}),
+        place: wave({lon: -30, lat0: 3, lat1: 15, open: 'n',
+                     basin: 'atlantic', text: ''}),
+        closed: wave({lon: -30, lat0: 3, lat1: 15, basin: 'atlantic',
+                      text: ''})}));
+    """)
+    assert "solid" not in got["edge"], \
+        "an axis whose top nobody wrote still drew a solid run: %r" % got
+    assert len([a for a in got["edge"] if a != "0.450"]) >= 6, got
+    assert got["place"] == ["0.450", "solid"], got
+    assert got["closed"] == ["solid"], got
 
 
 def test_the_belt_wears_the_wmo_dash_and_says_which_half_it_is(page):

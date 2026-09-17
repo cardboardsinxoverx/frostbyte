@@ -4483,6 +4483,9 @@
     out.push([w.lon, w.lat1]);
     return out;
   }
+  /* How many pieces the fade of an open wave end is drawn in. Eight is
+     smooth at every zoom the page has and still only eight strokes. */
+  var WAVE_RAMP_STEPS = 8;
 
   /* The TC symbol PNGs, decoded once each. Same contract as OVIMG: a
      redraw never waits on a decode, and the map repaints when the picture
@@ -4684,12 +4687,23 @@
     if (LY.waves) {
       var wc = C.wave || "#FFE300";
       for (i = 0; i < (S.waves || []).length; i++) {
-        var Wv = S.waves[i], open = Wv.open || "";
+        var Wv = S.waves[i], open = Wv.open || "", edge = Wv.edge || "";
         var full = inFrame(waveLine(Wv));
-        /* the stated run: the whole axis, minus whichever ends are open */
+        /* An open end that stops at a place the desk named ("northward to
+           southern Mexico") fades over its last two degrees: the place is
+           written, only its exact latitude is not. An open end that runs
+           to the EDGE of the desk's domain (`edge`) names nothing at all,
+           so the WHOLE of that stretch fades, from full strength where
+           the stated part stops to the faint base line at the domain
+           edge -- solid to 28N over land was a claim nobody wrote. A
+           bundle from before `edge` existed draws the way it always did. */
+        var rampS = edge.indexOf("s") >= 0, rampN = edge.indexOf("n") >= 0;
+        var mid = (Wv.lat0 + Wv.lat1) / 2;
         var solid = {lon: Wv.lon,
-                     lat0: open.indexOf("s") >= 0 ? Wv.lat0 + 2.0 : Wv.lat0,
-                     lat1: open.indexOf("n") >= 0 ? Wv.lat1 - 2.0 : Wv.lat1};
+                     lat0: rampS ? (rampN ? mid : Wv.lat1)
+                           : open.indexOf("s") >= 0 ? Wv.lat0 + 2.0 : Wv.lat0,
+                     lat1: rampN ? (rampS ? mid : Wv.lat0)
+                           : open.indexOf("n") >= 0 ? Wv.lat1 - 2.0 : Wv.lat1};
         ctx.beginPath(); strokePts(full);
         ctx.lineWidth = lw + 3.0;
         ctx.strokeStyle = "rgba(0,0,0,.8)";
@@ -4703,14 +4717,38 @@
           ctx.strokeStyle = wc;
           ctx.stroke();
         }
+        /* the ramp: WAVE_RAMP_STEPS pieces, each a little fainter, laid
+           over the 45% base so the far end meets it rather than vanishing */
+        var ramps = [];
+        if (rampN) ramps.push([rampS ? mid : Wv.lat0, Wv.lat1]);
+        if (rampS) ramps.push([rampN ? mid : Wv.lat1, Wv.lat0]);
+        for (var rp = 0; rp < ramps.length; rp++) {
+          var ra = ramps[rp][0], rb = ramps[rp][1];
+          for (var rs = 0; rs < WAVE_RAMP_STEPS; rs++) {
+            var ya = ra + (rb - ra) * rs / WAVE_RAMP_STEPS;
+            var yb = ra + (rb - ra) * (rs + 1) / WAVE_RAMP_STEPS;
+            ctx.beginPath();
+            strokePts(inFrame(waveLine({lon: Wv.lon, lat0: Math.min(ya, yb),
+                                        lat1: Math.max(ya, yb)})));
+            ctx.lineWidth = lw + 1.2;
+            ctx.strokeStyle = hexA(wc, 1.0 - (rs + 0.5) / WAVE_RAMP_STEPS);
+            ctx.stroke();
+          }
+        }
         /* At the TOP of the STATED run, where TAFB sets "TROPCL WAVE" on
            the printed chart -- and not at the axis midpoint, which is a
            horizontal label laid across the busiest part of a vertical
            line. On an open-north wave that is the top of the solid run,
            so the name still lands on the piece the desk actually
-           analyzed rather than out in the faded extension. */
-        var wq = PT(frameLon(Wv.lon), solid.lat1 > solid.lat0
-                                      ? solid.lat1 : Wv.lat1);
+           analyzed rather than out in the faded extension. A wave whose
+           top is a fade to the domain edge has no stated top, so its
+           name goes a quarter of the way up that fade, where the line is
+           still plainly drawn. */
+        var wy = solid.lat1 > solid.lat0 ? solid.lat1
+               : rampN ? (rampS ? mid : Wv.lat0)
+                         + (Wv.lat1 - (rampS ? mid : Wv.lat0)) * 0.25
+               : Wv.lat1;
+        var wq = PT(frameLon(Wv.lon), wy);
         if (wq[2]) sfcLabel(wq[0], wq[1] - 9, "TROPICAL WAVE", wc, 9, true);
       }
     }
