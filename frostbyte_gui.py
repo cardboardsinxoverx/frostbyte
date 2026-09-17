@@ -16161,10 +16161,17 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run=""):
+                      asked=None, run="", frames=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
-        hours already filed, so nothing was), or None (nothing to file).
+        hours already filed, so nothing was), or None (nothing of THIS piece
+        could be filed — the hours already in the index are left as they
+        were, and no hour is recorded as one the model will not post).
+
+        `frames` is {hour: path} for the frames the engine announced as it
+        placed them (ANIM_FRAME, heard by _fan_read). Those are paired by the
+        engine itself, so they are taken as they are; the frame names in the
+        folder are paired with `hours` only for what was not announced.
 
         MERGED, not replaced, and that is the change that lets a long fan be
         built in pieces: run F000-F033 and then F036-F069 and the index holds
@@ -16192,6 +16199,24 @@ class WeatherLauncherApp(QMainWindow):
             real = [int(t[1:]) for t in anim_frame_labels(command or [],
                                                           len(names))
                     if t.startswith("F")]
+        # WHICH HOUR EACH FRAME IS. The announced frames first: the regional
+        # adapters tag no hour on F000's file name, so the narration above
+        # never names it, and a single frame that failed to render left the
+        # count one short — the ladder could not be paired at all and a
+        # whole piece filed nothing, every lap. The folder's names fill in
+        # only the hours and files the engine did not announce.
+        pairs = {}
+        for h, pth in (frames or {}).items():
+            try:
+                if os.path.isfile(str(pth)):
+                    pairs[int(h)] = str(pth)
+            except (TypeError, ValueError):
+                continue
+        announced = set(pairs.values())
+        for h, name in zip(real, names):
+            pth = os.path.join(frames_dir, name)
+            if int(h) not in pairs and pth not in announced:
+                pairs[int(h)] = pth
         idx = self._fan_index()
         now_ = time.time()
         stale_s = self._fan_refresh_s()
@@ -16202,13 +16227,17 @@ class WeatherLauncherApp(QMainWindow):
                          "hours already filed — not filed", key,
                          run or "unnamed")
             return "behind"
+        if not pairs:
+            # Rendered, but no frame of it can be put on an hour. Filing the
+            # record anyway would write every asked-for hour into the skip
+            # list below — hours the model DID post, marked as ones it will
+            # not — and tell the caller a piece landed that did not.
+            return None
         got = dict(rec.get("hours") or {})
         stamps = dict(rec.get("stamps") or {})
-        for h, name in zip(real, names):
-            got[str(int(h))] = os.path.join(frames_dir, name)
-            stamps[str(int(h))] = now_
-        if not got:
-            return None
+        for h, pth in pairs.items():
+            got[str(h)] = pth
+            stamps[str(h)] = now_
         # WHAT THE MODEL WILL NOT POST, remembered. Asking GFS for F243 gets
         # F252 instead, for ever — so an hour that was asked for and did not
         # come back is recorded, and the rota stops asking. Without this the
@@ -16640,6 +16669,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         lines = list(getattr(self, "_fan_out", []))
         made = sorted(getattr(self, "_fan_hours", []))
+        # {hour: path} the engine announced as it placed each frame
+        announced = dict(getattr(self, "_fan_live", None) or {})
         run = getattr(self, "_fan_run", "") or next(
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
@@ -16688,7 +16719,21 @@ class WeatherLauncherApp(QMainWindow):
             return
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
-                                   asked=spec.get("hours"), run=run)
+                                   asked=spec.get("hours"), run=run,
+                                   frames=announced)
+        if filed is None:
+            # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
+            # on an hour. Announcing "Pre-built" and going straight back for
+            # the next piece handed back this same piece, because none of its
+            # hours were filed — the same render, every lap, forever. It is a
+            # failure as far as the rota is concerned, and cools down like one.
+            n = cool.get(spec["key"], (0, 0.0))[0] + 1
+            cool[spec["key"]] = (n, time.time() + FAN_FAIL_COOLDOWN_S * n)
+            logging.warning("fan rota: %s rendered, but none of its frames "
+                            "could be matched to an hour — cooling down %d "
+                            "min (failure #%d)", spec["label"],
+                            FAN_FAIL_COOLDOWN_S * n // 60, n)
+            return
         if filed == "behind":
             # The piece drew an OLDER cycle than the hours already filed —
             # 'Latest' resolved per piece, and this one's feed had not posted

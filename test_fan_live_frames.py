@@ -124,3 +124,49 @@ def test_live_numbering_matches_the_end_of_run_move(tmp_path, names):
             == str(frames_dir / f"frame_{idx:03d}.png")
     assert sorted(os.listdir(frames_dir)) == \
         ["frame_000.png", "frame_000.web.jpg", "frame_002.png", "frame_002.web.jpg"]
+
+
+def _regional_adapters():
+    import frostbyte_gui as G
+    W = G.WeatherLauncherApp
+    return sorted({G.SCRIPT_FILES[n] for n in W._FCST_REGION_SCRIPT.values()
+                   if n != "fcst_maps"})
+
+
+def test_every_regional_fan_engine_announces_its_frames_and_can_skip_the_mp4():
+    """The fan rota's lane sets FB_FRAMES_LIVE and FB_NO_MP4 for every engine
+    it runs. The regional adapters (ATL…MIDEAST, the polar sectors and
+    GLOBAL) honored neither: they encoded a per-piece MP4 nobody plays, and
+    said nothing about which hour each frame was, so a first piece, whose
+    F000 still carries no _fNNN tag, could not be paired with its hours and
+    was rendered again every lap."""
+    paths = _regional_adapters()
+    assert len(paths) >= 10, paths
+    for path in paths:
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        name = os.path.basename(path)
+        assert 'os.environ.get("FB_FRAMES_LIVE")' in src, \
+            f"{name} ignores FB_FRAMES_LIVE"
+        assert 'print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}"' in src, \
+            f"{name} never announces a frame"
+        assert 'os.environ.get("FB_NO_MP4")' in src, f"{name} ignores FB_NO_MP4"
+
+
+def test_a_regional_adapter_skips_the_mp4_when_asked(tmp_path, monkeypatch,
+                                                     capsys):
+    import atl_weather_maps as atl
+    frames = []
+    for i in range(2):
+        p = tmp_path / f"frame_{i:03d}.png"
+        _png(p)
+        frames.append(str(p))
+    monkeypatch.setattr(atl, "_find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+
+    def _no_encode(*_a, **_k):
+        raise AssertionError("encoded an MP4 the lane asked it to skip")
+    monkeypatch.setattr(atl.subprocess, "run", _no_encode)
+    monkeypatch.setenv("FB_NO_MP4", "1")
+    atl._finish_animation(str(tmp_path), frames, 8)
+    out = capsys.readouterr().out
+    assert "ANIM_MP4 NONE" in out and "skipped (FB_NO_MP4)" in out

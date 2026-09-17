@@ -191,3 +191,70 @@ def test_a_piece_that_did_not_land_still_refreshes_the_page(card, ending):
         f"a {ending} piece never told the page the lane was free"
     if ending == "failed":
         assert card._fan_fail.get(spec["key"]), "the failure was not booked"
+
+
+# ---------------------------------------------------------------------------
+# 9d3003b4 — a regional piece that cannot be paired is not "Pre-built"
+# ---------------------------------------------------------------------------
+def _lane_ending(card, spec, lines, announced=None, hours=None):
+    proc = _Proc()
+    card._fan_proc, card._fan_spec = proc, spec
+    card._fan_out = list(lines)
+    card._fan_hours = list(hours or [])
+    card._fan_live = dict(announced or {})
+    card._fan_run = "2026091700"
+    card._fan_seen = (spec["key"], 0.0)
+    return proc
+
+
+def test_an_announced_regional_piece_files_every_hour_it_placed(card,
+                                                                tmp_path):
+    """ATL's first piece: F000's still has no _fNNN tag, so the narration
+    names only the later hours, and one frame (F018) did not render. The
+    count could not be paired, nothing was filed, and the rota flashed
+    "Pre-built" and rendered the same piece again, every lap. The adapter now
+    announces each frame it placed (ANIM_FRAME), and those are filed as they
+    are."""
+    card.fcst_region.setCurrentText("ATL")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "atl_weather_maps.py" in spec["key"]
+    hours = spec["hours"]                          # 0, 6, 12, 18, 24
+    d = _frames(tmp_path, "anim_atl_vort500_20260917", 4)
+    placed = [0, 6, 12, 24]                        # F018 failed
+    announced = {h: str(d / f"frame_{i:03d}.png")
+                 for i, h in enumerate(placed)}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], announced,
+                        hours=[6, 12, 24])         # all the tags could say
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert warm, "an announced piece filed nothing"
+    assert warm["hours"] == {h: announced[h] for h in placed}
+    assert warm["skip"] == {18}, \
+        "only the hour that did not come back is skipped"
+    assert card.flashes and "Pre-built" in card.flashes[-1]
+    assert not card._fan_fail.get(spec["key"])
+    assert card._fan_next_piece(spec) is None or \
+        card._fan_next_piece(spec)["hours"][0] != hours[0], \
+        "the rota went back for the piece it had just filed"
+
+
+def test_a_piece_nothing_of_which_can_be_paired_cools_down_quietly(card,
+                                                                  tmp_path):
+    """No announcements and a count that does not match the ladder: nothing
+    can be put on an hour. That is a failure as far as the rota goes — no
+    "Pre-built" flash, no straight-back-for-the-next-piece, and a cooldown
+    so the same piece is not rendered again next minute."""
+    card.fcst_region.setCurrentText("ATL")
+    spec, _why = card._fcst_anim_spec()
+    d = _frames(tmp_path, "anim_atl_vort500_short", 4)   # 5 asked, 4 made
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"],
+                        hours=[6, 12, 24])
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"]) is None
+    assert not [f for f in card.flashes if "Pre-built" in f], \
+        "a piece that filed nothing was announced as pre-built"
+    cool = card._fan_fail.get(spec["key"])
+    assert cool and cool[1] > time.time(), "no cooldown was booked"
+    assert spec["key"] not in card._fan_index(), \
+        "hours the model posted went into the skip list"
