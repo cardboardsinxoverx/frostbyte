@@ -218,7 +218,7 @@ def _footprint_extent(lons, lats, depth, target_aspect=1.55, pad_frac=0.25,
 async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
                              lat=None, lon=None, vmax=None,
                              official_forecast=None, obs_lons=None, obs_lats=None,
-                             output_dir=fb_paths.output_dir(), draw_base_features=None,
+                             output_dir=None, draw_base_features=None,
                              session=None):
     """Render NHC's Peak Storm Surge inundation as its own coastal-framed map.
 
@@ -479,6 +479,9 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
 
     # --- SAVE (timestamped, house '✅ Generated' line for the GUI scrape) ---
     try:
+        # Resolved HERE, not as the default argument: a default is evaluated
+        # at import, and made an empty dated folder for whatever imported this.
+        output_dir = output_dir or fb_paths.output_dir()
         os.makedirs(output_dir, exist_ok=True)
     except Exception:
         pass

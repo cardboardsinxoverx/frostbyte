@@ -89,7 +89,10 @@ ARCHIVE = "https://www.nhc.noaa.gov/archive/recon/{year}/{prod}/"
 TCPOD_IEM_URL = ("https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py"
                  "?pil=REPRPD&limit=1&fmt=text")
 UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 CACHE_DIR = os.path.join("data", "recon_cache")
 
 # Basin -> archive product ids + display label. The archive files inside carry

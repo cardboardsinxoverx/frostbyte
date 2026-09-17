@@ -77,7 +77,10 @@ import urllib3
 import fb_softfail            # records a layer this file draws but loses
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 
 # ---- FrostByte chrome: reuse sat.py's helpers when importable --------------------------
 try:

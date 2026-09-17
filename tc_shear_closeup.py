@@ -209,7 +209,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
                                      lat, lon, vmax,
                                      official_forecast=None, consensus_forecast=None,
                                      obs_lons=None, obs_lats=None,
-                                     output_dir=fb_paths.output_dir(), draw_base_features=None,
+                                     output_dir=None, draw_base_features=None,
                                      session=None):
     """Render a storm-centered deep-layer shear favorability close-up.
 
@@ -563,6 +563,9 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
 
     # --- SAVE (timestamped, house '✅ Generated' line for the GUI scrape) ---
     try:
+        # Resolved HERE, not as the default argument: a default is evaluated
+        # at import, and made an empty dated folder for whatever imported this.
+        output_dir = output_dir or fb_paths.output_dir()
         os.makedirs(output_dir, exist_ok=True)
     except Exception:
         pass

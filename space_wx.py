@@ -86,7 +86,10 @@ CACHE_DIR = fb_paths.CACHE_DIR          # cwd is the read-only app dir when inst
 OVATION_CACHE = os.path.join(CACHE_DIR, 'ovation_latest.json')
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached grid at most this long
 
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 
 # Equatorward edge of the disc (magnitude, both hemispheres). 40° shows the
 # whole auroral oval plus the mid-latitude "is it visible from here" belt.

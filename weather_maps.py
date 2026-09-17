@@ -243,7 +243,13 @@ def barb_style(b, color='black', rim=BARB_RIM):
         pass
     return b
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed at import, CREATED at save time. Every lane that imports this
+# module (the globe rota, the storm globe, the overlays, the GUI itself) used
+# to leave an empty <lane name>/<today>/ folder in the user's output tree each
+# day, named after a script that never writes there. Every writer in this
+# module creates the folder first (save_map_buf, the explicit makedirs before
+# each direct savefig, render_hours' per-frame dirs), and so do the adapters.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 
 # Raster resolution of every saved map PNG. The figure stays 18x11 INCHES, so
 # this scales pixels only: identical framing, identical relative text/line
