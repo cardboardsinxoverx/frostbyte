@@ -469,6 +469,10 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         if decoded['kind'] == 'radial':
             max_km = float(decoded['rng'][-1])
         view_km = min(max_km, 300.0)
+    else:
+        # The rings still need a reach. Past the window they are clipped by
+        # the axes anyway, so the window is the ring range too.
+        max_km = float(view_km)
     extent_deg = _degree_extent(lat, lon, view_km)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)

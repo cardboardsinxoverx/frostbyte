@@ -196,3 +196,14 @@ def test_simple_is_the_default_style():
         assert inspect.signature(fn).parameters['style'].default == "simple"
     with pytest.raises(SystemExit):
         rn.main(["KLOT", "N0B", "--style", "fancy"])
+
+
+def test_a_dictated_window_still_draws_its_range_rings(monkeypatch, tmp_path):
+    """The panel always hands render_ppi a shared `view_km`, and that path
+    once skipped setting the ring reach -- every frame of every product then
+    died on the rings and the pane said "nothing came back"."""
+    monkeypatch.setattr(rn, "read_level3", lambda p: {"kind": "empty"})
+    out = tmp_path / "frame.png"
+    rn.render_ppi("unused.nids", "KVWX", "N0B", str(out), wwa=False,
+                  counties=False, view_km=230.0)
+    assert out.exists() and out.stat().st_size > 0
