@@ -2262,6 +2262,36 @@ def _tcfa_box(line, half_nm, n=12):
 TCFA_REISSUE_H = 36.0
 TCFA_LAPSE_GRACE_H = 3.0
 TCFA_MATCH_NM = 450.0
+# An alert whose SUBJ names another invest is still this one's when its
+# circulation center sits on the bulletin's position: the file came from
+# this invest's own address, and JTWC has typed "(INVEST 95W)" over remarks
+# about 96W.
+TCFA_SAME_CENTER_NM = 60.0
+
+
+def _item_readings(item):
+    """Where the bulletin's paragraph could have meant the disturbance to
+    be, best first: the position read, then -- for a position JTWC may have
+    mistyped -- the hemisphere slips that stay in the area, and the
+    previous position. Each is ((lat, lon), placed, typed)."""
+    at = (item["lat"], item["lon"])
+    # the current position as typed: only a paragraph that HAS one can
+    # have mistyped it (a ring already on the previous position for want
+    # of a current one has nothing to slip)
+    typed = item.get("typed") or (
+        [item["lat"], item["lon"]] if item.get("placed") == "current"
+        else None)
+    out = [(at, item.get("placed") or "current", item.get("typed"))]
+    if typed is None:
+        return out
+    areas = fb_jtwc_stwa.home_areas(item.get("area") or "", item["invest"])
+    for q in fb_jtwc_stwa.hemisphere_slips(tuple(typed)):
+        if q != at and fb_jtwc_stwa.in_area(areas, q):
+            out.append((q, "corrected", list(typed)))
+    prev = tuple(item["prev"]) if item.get("prev") else None
+    if prev and prev != at and fb_jtwc_stwa.in_area(areas, prev):
+        out.append((prev, "previous", list(typed)))
+    return out
 
 
 def _fetch_jtwc_tcfa(url, timeout=20):
@@ -2276,7 +2306,12 @@ def _tcfa_for(area, item, bulletin, text, url, now):
     a = fb_jtwc_stwa.parse_tcfa(text, ref=ref) if text else None
     if a is None or a["cancelled"] or a["shape"] not in ("line", "radius"):
         return None
-    if a["invest"] and item["invest"] and a["invest"] != item["invest"]:
+    at = a["center"] or (a["point"] if a["shape"] == "radius"
+                         else a["line"][0])
+    if (a["invest"] and item["invest"]
+            and item["invest"] not in (a.get("invests") or [a["invest"]])
+            and _haversine_nm(at[0], at[1], item["lat"], item["lon"])
+            > TCFA_SAME_CENTER_NM):
         return None
     issued = a["issued"]
     if issued is None:
@@ -2290,10 +2325,22 @@ def _tcfa_for(area, item, bulletin, text, url, now):
         return None
     if a["expires"] and a["expires"] < now - timedelta(hours=TCFA_LAPSE_GRACE_H):
         return None
-    at = a["center"] or (a["point"] if a["shape"] == "radius"
-                         else a["line"][0])
-    if _haversine_nm(at[0], at[1], item["lat"], item["lon"]) > TCFA_MATCH_NM:
+    # The alert is about THIS disturbance when its center is near where the
+    # paragraph puts it. A paragraph with a hemisphere mistyped the reader
+    # could not settle on its own ("14.9S 149.W" beside a previous position
+    # of 14.8S 149.3E) is settled here: the alert is JTWC's second word on
+    # where the system is, and the ring moves to the reading it confirms.
+    near = [r for r in _item_readings(item)
+            if _haversine_nm(at[0], at[1], r[0][0], r[0][1]) <= TCFA_MATCH_NM]
+    if not near:
         return None
+    (lat, lon), placed, typed = near[0]
+    if (lat, lon) != (item["lat"], item["lon"]):
+        logger.info("storm globe: %s ringed at %s, where its Formation Alert "
+                    "puts it (the bulletin reads %s)", item["invest"],
+                    (lat, lon), (item["lat"], item["lon"]))
+        area.update(lat=lat, lon=lon, placed=placed, typed=typed or [],
+                    pts=_nm_ring(lon, lat, JTWC_RING_NM))
     if a["shape"] == "line":
         ring, axis = _tcfa_box(a["line"], a["width_nm"])
     else:
@@ -2361,6 +2408,7 @@ def jtwc_areas(timeout=20, now=None):
                 "invest": it["invest"] or "", "kind": it["kind"],
                 "lon": it["lon"], "lat": it["lat"],
                 "placed": it["placed"] or "",
+                "typed": it.get("typed") or [],
                 "potential": it["potential"] or "",
                 "trend": it["trend"] or "",
                 "tcfa": it["tcfa"]["wmo"] if it["tcfa"] else "",

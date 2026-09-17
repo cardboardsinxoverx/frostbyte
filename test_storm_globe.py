@@ -1237,6 +1237,75 @@ def test_an_earlier_invests_alert_under_the_same_number_is_not_drawn(
         "an alert for a disturbance 1,200 nm away was drawn")
 
 
+def test_an_alert_whose_subject_names_another_invest_is_still_drawn(
+        monkeypatch):
+    """JTWC has typed "(INVEST 95W)" over an alert about 96W, fetched from
+    96W's own address, its center on 96W's position."""
+    import test_jtwc_stwa as T
+    typo = T.TCFA_99W_2020.replace("ALERT (INVEST 99W)", "ALERT (INVEST 98W)")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, typo)
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+    # ...but not when the SUBJ is the only invest and the center is not this
+    # disturbance's (the 450 nm test alone would have let this one through)
+    moved = (typo.replace("2. REMARKS: THE AREA OF CONVECTION (INVEST 99W)",
+                          "2. REMARKS: THE AREA OF CONVECTION")
+                 .replace("NEAR 15.8N 141.4E. THE SYSTEM",
+                          "NEAR 17.8N 139.4E. THE SYSTEM"))
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, moved)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == []
+
+
+def test_the_alert_settles_a_hemisphere_the_bulletin_mistyped(monkeypatch):
+    """93P, 2025-02-22: "IS NOW LOCATED NEAR 14.9S 149.W", 261 nm east-
+    northeast of Cairns. 149W is in the South Pacific too, so the bulletin
+    alone cannot say which letter is wrong -- and the ring went to Tahiti
+    and the alert box, 3,500 nm from it, was thrown away. The alert's own
+    center says which: the ring moves to it and the box is drawn."""
+    import test_jtwc_stwa as T
+    stwa = (T.SOUTH_PACIFIC_2021
+            .replace("NOW LOCATED NEAR 16.9S 148.5E",
+                     "NOW LOCATED NEAR 16.9S 148.5W")
+            .replace("UPGRADED TO MEDIUM", "UPGRADED TO HIGH"))
+    monkeypatch.setattr(G, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: stwa if "abpw" in url else "")
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa",
+                        lambda url, timeout=20: T.TCFA_RADIUS_2021)
+    got = G.jtwc_areas(now=_utc(2021, 2, 28, 14))
+    area = got["areas"][0]
+    assert area["invest"] == "99P"
+    assert (area["lat"], area["lon"]) == (-16.9, 148.5)
+    assert area["placed"] == "corrected" and area["typed"] == [-16.9, -148.5]
+    ring_lon = sum(p[0] for p in area["pts"]) / len(area["pts"])
+    assert abs(ring_lon - 148.5) < 1.0, "the ring stayed where the typo put it"
+    assert len(got["alerts"]) == 1 and area["alert"] == got["alerts"][0]["key"]
+
+
+def test_the_jtwc_card_says_where_the_ring_is_and_why(page):
+    """A ring that is not on the paragraph's own figures says so under the
+    verbatim text, with the figures, so a reader comparing the two is not
+    left wondering which is wrong."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.jtwc.areas[0].placed = "corrected";
+      d.jtwc.areas[0].typed = [15.0, -135.0];
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      const one = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      r.fire('keydown', {key: 'Escape'});
+      d.jtwc.areas[0].placed = "previous";
+      d.jtwc.areas[0].typed = [15.0, 35.0];
+      r.window.FB_LOAD(d);
+      at('click', 640, 400);
+      const two = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      console.log(JSON.stringify({one: one, two: two}));
+    """ % _AIM_JTWC)
+    assert ("ringed at 15.0N 135.0E: the paragraph\u2019s 15.0N 135.0W has a "
+            "hemisphere letter mistyped") in got["one"]
+    assert ("this bulletin\u2019s current one, 15.0N 35.0E, is outside the "
+            "Western North Pacific") in got["two"]
+
+
 def test_a_cancelled_alert_is_not_drawn(monkeypatch):
     import test_jtwc_stwa as T
     cancel = T.TCFA_CANCEL_2021.replace("93S", "99W")

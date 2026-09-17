@@ -5882,7 +5882,19 @@
                 (bl.corrected ? " \u00b7 corrected" : "") +
                 (gAgo(bl.issued) ? " \u00b7 " + gAgo(bl.issued) : ""),
                 "paragraph " + hEsc(a.para)];
-    if (a.placed === "previous")
+    /* the paragraph's own position, where the ring is not on it: JTWC
+       types these by hand, and "14.9S 149.W" is a real bulletin's */
+    var typed = (a.typed && a.typed.length === 2)
+      ? fmtLat(a.typed[0]) + " " + fmtLon(a.typed[1]) : "";
+    if (a.placed === "corrected")
+      foot.push("ringed at " + fmtLat(a.lat) + " " + fmtLon(a.lon) +
+                ": the paragraph\u2019s " + typed +
+                " has a hemisphere letter mistyped");
+    else if (a.placed === "previous" && typed)
+      foot.push("ringed at JTWC\u2019s previous position: this bulletin\u2019s " +
+                "current one, " + typed + ", is outside the " +
+                hEsc(a.region));
+    else if (a.placed === "previous")
       foot.push("ringed at JTWC\u2019s previous position: this bulletin\u2019s " +
                 "current one did not come through");
     else if (/^from /.test(a.placed || ""))

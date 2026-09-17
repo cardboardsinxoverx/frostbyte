@@ -317,6 +317,59 @@ def _by_invest(text):
     return {it["invest"]: it for it in J.parse(text)["items"]}
 
 
+def _98w(text):
+    return _by_invest(text)["98W"]
+
+
+def test_a_mistyped_hemisphere_is_read_back_into_the_area():
+    """"14.9S 149.W" for a disturbance 261 nm off Cairns, "19.9N 137.7W"
+    for one 364 nm from Iwo To: a West Pacific invest typed into the
+    eastern hemisphere's mirror image is put back beside where it was, and
+    the paragraph's own figures ride along so the card can say so."""
+    it = _98w(REISSUE_2024.replace("NOW LOCATED NEAR 8.1N 151.2E",
+                                   "NOW LOCATED NEAR 8.1N 151.2W"))
+    assert (it["lat"], it["lon"], it["placed"]) == (8.1, 151.2, "corrected")
+    assert it["typed"] == [8.1, -151.2]
+    assert it["text"].count("8.1N 151.2W") == 1, "the words are not verbatim"
+
+
+def test_a_position_in_another_ocean_falls_back_to_the_previous_one():
+    """"19.8N 20.4E" for a Bay of Bengal invest is no slip of a letter:
+    where JTWC last put it beats a ring over Africa."""
+    it = _98w(REISSUE_2024.replace("NOW LOCATED NEAR 8.1N 151.2E",
+                                   "NOW LOCATED NEAR 8.1N 51.2E"))
+    assert (it["lat"], it["lon"], it["placed"]) == (9.2, 150.5, "previous")
+    assert it["typed"] == [8.1, 51.2]
+
+
+def test_a_position_in_another_ocean_with_nothing_to_fall_back_on_is_not_drawn():
+    text = REISSUE_2024.replace(
+        "PREVIOUSLY LOCATED NEAR\n9.2N 150.5E IS NOW LOCATED NEAR 8.1N 151.2E",
+        "HAS PERSISTED NEAR\n8.1N 11.2E")
+    assert "11.2E" in text
+    got = J.parse(text)
+    assert [a["invest"] for a in J.suspect_areas(got)] == []
+
+
+def test_a_position_that_agrees_with_itself_is_believed_anywhere():
+    """What JTWC files under an area is not always in it: 95P at 13.2S
+    138.4E under the West Pacific, 91S at 9.0S 78.5E under the North Indian
+    Ocean, a pair of positions a day apart east of the date line. None of
+    those is a typo, and none may move."""
+    for area, invest, cur, prev in (
+            ("WESTERN NORTH PACIFIC", "95P", (-13.2, 138.4), None),
+            ("NORTH INDIAN OCEAN", "91S", (-9.0, 78.5), None),
+            ("SOUTH PACIFIC", "96S", (-14.9, -171.1), None),
+            ("SOUTH INDIAN OCEAN", "94S", (-20.9, 160.7), (-20.6, 158.4)),
+            ("WESTERN NORTH PACIFIC", "95W", (4.8, -167.9), (5.4, -168.1))):
+        assert J._sane_position(J.home_areas(area, invest), cur, prev) == (
+            cur, "current"), (area, invest)
+    # inside the area, far from the previous position, is a relocation the
+    # text alone cannot tell from a typo -- the reader leaves it be
+    assert J._sane_position(("SOUTH PACIFIC",), (-14.9, -149.0),
+                            (-14.8, 149.3)) == ((-14.9, -149.0), "current")
+
+
 def test_an_upgraded_rating_is_not_a_promotion():
     """THE BUG. "IS UPGRADED TO MEDIUM" is how JTWC changes a rating, and
     the old reader took any "UPGRADED TO" for a system promoted to warning
@@ -748,6 +801,25 @@ def test_the_alert_statement_survives_how_it_was_typed():
     assert (b["shape"], b["width_nm"]) == ("line", 100)
     assert b["line"] == ((21.5, 127.1), (25.3, 127.3))
     assert b["center"] == (21.6, 127.1)
+
+
+def test_a_line_run_into_its_next_word_is_still_a_box():
+    """"...TO 9.2N 125.6EWITHIN THE NEXT 12 TO 24 HOURS" (2021-10-02, 92W):
+    the second point is still a point."""
+    a = J.parse_tcfa(TCFA_99W_2020.replace("16.1N 137.8E\nWITHIN",
+                                           "16.1N 137.8EWITHIN\n"),
+                     ref=_OCT27_2020)
+    assert a["shape"] == "line"
+    assert a["line"] == ((15.7, 141.7), (16.1, 137.8))
+
+
+def test_every_invest_the_alert_names_is_kept():
+    """"(INVEST 93W)" on the SUBJ line over remarks about 93S (2022-01-21):
+    the SUBJ is typed by hand like everything else."""
+    a = J.parse_tcfa(TCFA_99W_2020.replace("ALERT (INVEST 99W)",
+                                           "ALERT (INVEST 98W)"),
+                     ref=_OCT27_2020)
+    assert a["invest"] == "98W" and a["invests"] == ["98W", "99W"]
 
 
 def test_a_bulletin_is_not_an_alert():
