@@ -1188,13 +1188,23 @@ class ModelBrowser(QWidget):
 
     def _pick_window(self, lo, hi):
         """The hour window is the card's range slider; the page's settings
-        hand it two numbers and the slider's own setter clamps and re-hints."""
+        hand it two numbers and the slider's own setter clamps and re-hints
+        — snapping to the step the card is on (the page sends its step
+        first), not to the 6 the slider was built with."""
         rng = getattr(self._owner, "fcst_rng", None)
         setter = getattr(rng, "set_handles", None)
         if not callable(setter):
             return
+        step_cb = getattr(self._owner, "fcst_step", None)
         try:
-            setter(int(lo), int(hi))
+            step = int(step_cb.currentText()) if step_cb is not None else None
+        except (TypeError, ValueError):
+            step = None
+        try:
+            if step:
+                setter(int(lo), int(hi), step=step)
+            else:
+                setter(int(lo), int(hi))
         except (TypeError, ValueError):
             return
         self._aim()

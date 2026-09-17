@@ -673,6 +673,24 @@ def test_a_page_made_under_the_splash_polls_and_proxies_only_once_shown(
     assert not mb._poll.isActive()
 
 
+def test_a_typed_window_snaps_to_the_step_it_is_for(host):
+    """The card's slider was built with a 6-hour step and never told another,
+    so the page's 'From 1 To 17, every 1 h' (skipping the analysis hour)
+    silently became 0-18, and 'From 3 To 45, every 3 h' became 0-48 — the
+    grid, the rota and Generate all used the wrong window."""
+    owner, mb = host
+    mb.apply_event({"kind": "step", "value": "1"})
+    mb.apply_event({"kind": "window", "lo": 1, "hi": 17})
+    assert owner.fcst_rng.get() == (1, 17)
+    assert mb.payload()["hours"] == list(range(1, 18))
+    mb.apply_event({"kind": "step", "value": "3"})
+    mb.apply_event({"kind": "window", "lo": 3, "hi": 45})
+    assert owner.fcst_rng.get() == (3, 45)
+    mb.apply_event({"kind": "step", "value": "6"})
+    mb.apply_event({"kind": "window", "lo": 1, "hi": 17})
+    assert owner.fcst_rng.get() == (0, 18), "at every 6 h the window still lands on the 6-hour ladder"
+
+
 def test_generate_says_what_it_makes(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]

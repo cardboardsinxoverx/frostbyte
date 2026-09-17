@@ -2961,12 +2961,19 @@ class RangeSlider(QWidget):
         self._b = max(self._a, min(snap(self._b), hi))
         self.update()
 
-    def set_handles(self, a, b):
+    def set_handles(self, a, b, step=None):
         """Put the two handles on `a` and `b`, the way a drag would — snapped
         to the step, clamped to the range, and the `changed` callback fired,
         so a window typed on the model page re-hints the card exactly as a
         drag on the card does. The only public way in: the model page used
-        to have none, and a test that wanted a window wrote _a/_b by hand."""
+        to have none, and a test that wanted a window wrote _a/_b by hand.
+
+        `step` is the hour step the window is FOR, and it becomes the step
+        the handles snap to from then on. The card built this slider at 6
+        and nothing ever told it otherwise, so a window typed at every 1 h
+        (From 1 To 17, to skip the analysis hour) silently became 0-18."""
+        if step:
+            self._step = max(1, int(step))
         snap = lambda v: int(round(v / self._step)) * self._step
         lo, hi = self._lo, self._hi
         a = max(lo, min(snap(int(a)), hi))
