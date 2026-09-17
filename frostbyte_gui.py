@@ -23991,22 +23991,62 @@ class WeatherLauncherApp(QMainWindow):
                        "HRRR": "hrrr", "ECMWF": "ecmwf"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
-    _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX, _HRRR_LATENCY_H = 18, 48, 2
+    _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
+    # The HRRR products forecast_maps reads off NCEP's own files rather than
+    # the THREDDS feed, which stops at F18 on EVERY cycle. Only these reach
+    # F48, and only on a 00/06/12/18Z run: forecast_maps._hrrr_off_thredds
+    # (_HRRR_NOMADS_CMDS, _PROFILE_CMDS and the two shallow shear layers),
+    # mirrored here because the launcher does not import the engine.
+    # test_fan_rota pins the two copies together.
+    _HRRR_OFF_THREDDS = frozenset({
+        "simsat", "simwv", "smoke", "smokecol", "refc", "slpprecip",
+        "ptotal", "p6", "p12", "p24", "vis", "ceil",
+        "ncape", "dcape", "cape3", "tropo", "eshear", "shear6", "shear8",
+        "muli", "scp", "scplm", "sigtor", "sigtorf", "mueshear", "mleshear",
+        "sbshear", "shear1", "shear3"})
 
-    def _fcst_blend_base(self, lead):
+    def _fcst_blend_base(self, lead, subcommand=None):
         """Which real model the blend resolves to at `lead` hours out.
 
         For an ANIMATION the lead handed in is the window's FAR end, not its
         near one: every frame in the range has to exist, and a range that
         reaches past HRRR's horizon is a GFS range even where its first frames
-        could have been HRRR."""
+        could have been HRRR.
+
+        PAST F018 ONLY WHERE THE ENGINE CAN SERVE IT. This used to send
+        leads 19-48 to HRRR whenever the wall clock put the newest HRRR cycle
+        on a synoptic hour: one hour in six, for every product. forecast_maps
+        cuts HRRR at F018 for anything on the THREDDS feed, so an F036
+        vorticity chart failed ("Pick a forecast hour of 18 or less") at 02Z
+        and worked at 03Z as GFS, and a fan's recipe key flipped between
+        --model gfs and --model hrrr on the same clock, orphaning the built
+        fan. 'Latest' is no better past F018 even for the products that can
+        go further: the engine resolves it to the newest HRRR cycle, which is
+        usually an hourly one that stops at F018. So HRRR past F018 is the
+        answer only when the product is one of _HRRR_OFF_THREDDS AND a
+        00/06/12/18Z run is pinned. None of that reads the clock, so one
+        recipe is one model for as long as its pickers hold still.
+
+        `subcommand` is the product; None reads it off the card."""
         lead = 0 if lead is None else int(lead)
         if lead <= self._HRRR_HOURLY_MAX:
             return self._FCST_BLEND_NEAR
-        from datetime import datetime, timedelta, timezone
-        cycle = (datetime.now(timezone.utc)
-                 - timedelta(hours=self._HRRR_LATENCY_H)).hour
-        if cycle % 6 == 0 and lead <= self._HRRR_SYNOPTIC_MAX:
+        if lead > self._HRRR_SYNOPTIC_MAX:
+            return self._FCST_BLEND_FAR
+        if subcommand is None:
+            try:
+                region = (self.fcst_region.currentText()
+                          if hasattr(self, "fcst_region") else "CONUS")
+                subcommand = self._fcst_script_cmd(region)[1]
+            except Exception:                                 # noqa: BLE001
+                subcommand = None
+        stamp = (self._fcst_run_stamps.get(self.fcst_run.currentText())
+                 if hasattr(self, "fcst_run") else None)
+        try:
+            synoptic = bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
+        except ValueError:
+            synoptic = False
+        if synoptic and subcommand in self._HRRR_OFF_THREDDS:
             return self._FCST_BLEND_NEAR
         return self._FCST_BLEND_FAR
 
@@ -24426,8 +24466,9 @@ class WeatherLauncherApp(QMainWindow):
     # Horizon reminders shown next to the Output row (HRRR's is built
     # dynamically — its reach depends on WHICH cycle is pinned).
     _FCST_MODEL_NOTES = {
-        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 off 00/06/12/18Z), "
-                            "GFS beyond — 0–384 h"),
+        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 for its precip, "
+                            "simulated imagery and severe products on a "
+                            "pinned 00/06/12/18Z run), GFS beyond — 0–384 h"),
         "GFS": "GFS: 0–384 h (3-hrly to F240, 12-hrly after)",
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",

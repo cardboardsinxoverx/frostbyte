@@ -43,8 +43,9 @@ class Card(QWidget):
     for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_FCST_MODEL_ARG",
                "_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
-               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_LATENCY_H",
-               "_CONUS_SECTORS", "_fcst_is_polar", "_fcst_script_cmd",
+               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
+               "_HRRR_LATENCY_H", "_CONUS_SECTORS", "_fcst_is_polar",
+               "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
                "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
@@ -312,3 +313,80 @@ def test_a_pinned_cycle_stays_built_past_the_models_cadence(card, tmp_path):
                        hours=hours, asked=hours, run="2026091612")
     _age_hours(card, latest["key"], 2 * card._fan_refresh_s())
     assert card._fan_lookup(latest["key"]) is None
+
+
+# ---------------------------------------------------------------------------
+# 6bc7ab45 — the Blend sends a lead past F018 to HRRR only where HRRR has it
+# ---------------------------------------------------------------------------
+def _model(argv):
+    return argv[argv.index("--model") + 1]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Set the wall clock's UTC hour (datetime.datetime.now), for code that
+    reads it."""
+    import datetime as _dt
+
+    class _At(_dt.datetime):
+        hour_now = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.datetime(2026, 9, 17, cls.hour_now, 5, tzinfo=tz)
+    monkeypatch.setattr(_dt, "datetime", _At)
+    return _At
+
+
+def test_the_blend_does_not_follow_the_clock_past_hrrrs_thredds_horizon(
+        card, clock):
+    """At 02/08/14/20Z the blend sent leads 19-48 to HRRR for EVERY product.
+    forecast_maps drops HRRR past F018 for anything on the THREDDS feed, so a
+    500 mb vorticity F036 failed at 02Z and worked at 03Z, and a 0-36 fan's
+    recipe key flipped between --model gfs and --model hrrr with the clock,
+    orphaning the fan that was built."""
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    card.fcst_rng.set_handles(0, 36)
+    keys = set()
+    for hour in range(24):
+        clock.hour_now = hour
+        assert card._fcst_blend_base(36) == "gfs", \
+            f"vort500 F036 went to HRRR at {hour:02d}Z"
+        spec, _why = card._fcst_anim_spec()
+        keys.add(spec["key"])
+        card.fcst_fhr.setText("36")
+        card.fcst_still.setChecked(True)
+        card.on_run_fcst()
+        assert _model(card.spawned[-1][0]) == "gfs"
+    assert len(keys) == 1, f"one recipe, {len(keys)} keys over a day: {keys}"
+    assert card._fcst_blend_base(18) == "hrrr"
+    assert card._fcst_blend_base(49) == "gfs"
+
+
+def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
+    """HRRR serves F019-F048 for the NCEP-file products, and only off a
+    pinned 00/06/12/18Z run. 'Latest' resolves to the newest HRRR cycle,
+    usually an hourly one that stops at F018."""
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    assert card._fcst_blend_base(36, "simsat") == "gfs", "Latest is not a synoptic run"
+    card._fcst_run_stamps = {"17 Sep 12Z": "2026091712",
+                             "17 Sep 13Z": "2026091713"}
+    card.fcst_run.addItems(list(card._fcst_run_stamps))
+    card.fcst_run.setCurrentText("17 Sep 12Z")
+    assert card._fcst_blend_base(36, "simsat") == "hrrr"
+    assert card._fcst_blend_base(36, "vort500") == "gfs"
+    card.fcst_run.setCurrentText("17 Sep 13Z")
+    assert card._fcst_blend_base(36, "simsat") == "gfs"
+    # read off the card when the caller does not name the product
+    card.fcst_run.setCurrentText("17 Sep 12Z")
+    card.fcst_map_type.addItem("Simulated IR Satellite (HRRR/NAM3k)")
+    card.fcst_map_type.setCurrentText("Simulated IR Satellite (HRRR/NAM3k)")
+    assert card._fcst_blend_base(36) == "hrrr"
+
+
+def test_the_blends_off_thredds_list_is_the_engines():
+    import forecast_maps as fm
+    engine = {c for c in fm.COMMANDS if fm._hrrr_off_thredds(c)}
+    assert engine <= W._HRRR_OFF_THREDDS, engine - W._HRRR_OFF_THREDDS
+    assert all(fm._hrrr_off_thredds(c) for c in W._HRRR_OFF_THREDDS)
