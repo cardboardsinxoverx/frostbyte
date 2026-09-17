@@ -616,6 +616,42 @@ def test_a_png_on_screen_shrinks_the_window_to_four(page, tmp_path):
     assert got["n"] <= 2 * 4 + 2, "PNG frames were decoded ten deep"
 
 
+def test_a_part_proxied_fan_decodes_its_pngs_four_deep_wherever_they_sit(page, tmp_path):
+    """The proxy lane makes proxies oldest first, sixteen at a time. Once
+    F000's had landed the window was decided by the proxy on screen, jumped
+    to thirty, and the page decoded the thirty 33 MB PNGs around it — 0.95 GB,
+    2.3 GB with the window at sixty. Each frame is judged by its own kind: the
+    proxies get the window, the PNGs four hours of it, at any window."""
+    mixed = _state(hours=list(range(0, 385, 3)),
+                   built={str(h): (f"file:///fan/frame_{h:03d}.web.jpg" if h < 48
+                                   else f"file:///fan/frame_{h:03d}.png")
+                          for h in range(0, 385, 3)},
+                   skip=[])
+    got = _run(page, """
+      const pngAsked = () => pending.filter(i => /\\.png$/.test(i.src)).length;
+      W.FB_SET(NEXT);
+      const asked0 = pngAsked();
+      flush();
+      const s0 = S();
+      E('win-60').dispatch('click', {});
+      const asked60 = pngAsked();
+      flush();
+      const s60 = S();
+      for (let i = 0; i < 15; i++) E('stepNext').dispatch('click', {});   // F045, the last proxy
+      flush();
+      const s45 = S();
+      console.log(JSON.stringify({asked0, asked60, png0: s0.decodedPng, n0: s0.decoded.length,
+                                  png60: s60.decodedPng, n60: s60.decoded.length, eff: s0.effectiveWin,
+                                  hour45: s45.hour, png45: s45.decodedPng, held45: s45.askedPng}));
+    """, tmp_path, next_state=mixed)
+    assert got["eff"] == 30, "the proxy on screen keeps its window"
+    assert got["asked0"] <= 7 and got["png0"] <= 7, got
+    assert got["n0"] >= 16, "the proxies around the hour were not decoded"
+    assert got["asked60"] <= 7 and got["png60"] <= 7, got
+    assert got["n60"] >= 16
+    assert got["hour45"] == 45 and got["png45"] <= 7 and got["held45"] <= 7, got
+
+
 def test_frames_are_owned_as_bitmaps_and_closed_when_they_leave_the_window(page, tmp_path):
     """Where the browser offers createImageBitmap the page decodes each frame
     ONCE into a bitmap it owns, lets the Image's encoded bytes go, and closes

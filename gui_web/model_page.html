@@ -333,17 +333,18 @@ __FB_CORE_JS__
  * WINDOW of decoded frames around the hour on screen, biased in the
  * direction of play, owns their pixels as ImageBitmaps, and lets the rest
  * go. Qt hands over a lighter proxy of each frame where one has been made
- * (frame_NNN.web.jpg beside the PNG) and the full PNG otherwise — and
- * while the frame on screen IS a PNG the window shrinks to four, so a
- * fresh fan can never queue a gigabyte of decodes.
+ * (frame_NNN.web.jpg beside the PNG) and the full PNG otherwise — and a
+ * PNG only ever gets the window of four, WHEREVER it sits in the window,
+ * so a fresh fan can never queue a gigabyte of decodes.
  * ===================================================================== */
 var RATES = [1000, 500, 250, 100, 50];
 var DWELL_MS = 1000;
 /* The decode window. COD preloads a whole run because its frames are
    800x600; a proxy of ours is 1600 px and 6.5 MB decoded, so thirty either
    side is a 400 MB renderer and a slider that never hitches over a
-   3-hourly run — and while the frame on screen is still the 7 MB PNG (no
-   proxy made yet) the window is four, or a fresh fan queues a gigabyte. */
+   3-hourly run — and a frame that is still the 7 MB PNG (no proxy made
+   yet) is decoded only within four hours of the one on screen, or a fresh
+   fan queues a gigabyte. */
 var DECODE_WIN_DEFAULT = 30;
 var DECODE_WIN_CHOICES = [10, 30, 60];
 var DECODE_WIN_PNG = 4;
@@ -449,24 +450,37 @@ function dropAllFrames() {
    first, and let the ones far away go. A frame already decoded appears
    with no hitch, which is the whole feel of COD's slider — and a window
    is what makes that affordable at seven megabytes a frame. */
-function effectiveWin() {
-  var cf = cur != null ? frameOf(cur) : null;
-  if (cf && /\.png$/i.test(cf.url)) return Math.min(decodeWin, DECODE_WIN_PNG);
-  return decodeWin;
-}
+function isPng(f) { return !!(f && /\.png$/i.test(f.url)); }
+/* How far from the hour on screen THIS frame may be decoded: the whole
+   window for a proxy, four for a PNG. Asked of every frame, not of the one
+   on screen. It used to be decided by the frame on screen alone, and the
+   proxy lane makes proxies oldest first, sixteen at a time — so the moment
+   F000's proxy landed the window jumped from four to thirty (or sixty) while
+   nearly every frame in it was still a 33 MB PNG: 30 PNG decodes, 0.95 GB,
+   75 and 2.3 GB at sixty, in a renderer fb_memwatch cannot see. */
+function winFor(f) { return isPng(f) ? Math.min(decodeWin, DECODE_WIN_PNG) : decodeWin; }
+function effectiveWin() { return winFor(cur != null ? frameOf(cur) : null); }
 function warm() {
   var bh = builtHours();
   if (!bh.length) return;
   var i = bh.indexOf(cur);
   if (i < 0) i = 0;
-  var win = effectiveWin();
+  var win = decodeWin;
   var want = {};
   var order = [];
+  /* Ahead up to a frame's window, behind up to half of it: the old window's
+     shape, applied frame by frame, so an all-PNG fan decodes exactly what it
+     did and a mixed one decodes its proxies thirty deep and its PNGs four. */
+  function take(h, d, ahead) {
+    if (want[h]) return;
+    var w = winFor(frameOf(h));
+    if (d > (ahead ? w : Math.floor(w / 2))) return;
+    want[h] = 1;
+    order.push(h);
+  }
   for (var d = 0; d <= win; d++) {
-    var a = bh[(i + d * dir + bh.length * 4) % bh.length];
-    var b = bh[(i - d * dir + bh.length * 4) % bh.length];
-    if (!want[a]) { want[a] = 1; order.push(a); }
-    if (d <= Math.floor(win / 2) && !want[b]) { want[b] = 1; order.push(b); }
+    take(bh[(i + d * dir + bh.length * 4) % bh.length], d, true);
+    take(bh[(i - d * dir + bh.length * 4) % bh.length], d, false);
   }
   for (var k in frames) {
     if (!want[k] && frames[k] && (frames[k].img || frames[k].bmp)) release(frames[k]);
@@ -1144,13 +1158,17 @@ window.FB_TAKE_EVENTS = function () {
 };
 window.FB_STATE = function () {
   var decoded = [];
-  for (var k in frames) if (ready(frames[k])) decoded.push(Number(k));
+  var decodedPng = 0, askedPng = 0;
+  for (var k in frames) {
+    if (ready(frames[k])) { decoded.push(Number(k)); if (isPng(frames[k])) decodedPng++; }
+    if (isPng(frames[k]) && (frames[k].img || frames[k].bmp)) askedPng++;
+  }
   return {key: S.key || "", mode: S.mode || "", product: S.product || "", model: S.model || "",
           hour: cur, playing: playing, dwelling: dwellTimer != null, resume: resumeWhenReady,
           rate: RATES[rateIdx], dwell: dwellOn,
           hours: hours(), built: builtHours(), skip: (S.skip || []).map(Number),
           decoded: decoded.sort(function (a, b) { return a - b; }), decodeWin: decodeWin,
-          effectiveWin: effectiveWin(),
+          effectiveWin: effectiveWin(), decodedPng: decodedPng, askedPng: askedPng,
           incomplete: $("timerBar").classList.contains("incomplete"),
           openGroup: openGroup, scale: scale, dir: dir, natW: natW,
           pending: EVQ.length};
