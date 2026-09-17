@@ -569,12 +569,93 @@ def test_a_blitted_frame_is_the_same_picture(model):
     # back in afterwards. Match it here — what is being compared is the
     # LAYERING, not how far the sky is zoomed.
     L._match_dome_axes(ax2, frame['view'])
+    # For the same reason, the two "high" chips go where the overlay put them.
+    # They are placed by measuring them against the axes' scale at the moment
+    # they are drawn: the overlay measures in the live crop, the panel on its
+    # dome image's [-1, 1] box, before it sets a view of its own. On the days
+    # the pair would collide -- at KATL, the week around 1 Oct 2026 and again
+    # late that month -- the two pictures push the Moon's chip different
+    # distances, which is zoom, not layering.
+    def _high_chips(a):
+        return [t for t in a.texts
+                if t.get_text().startswith(("Sun high", "Moon high"))]
+    ours, live = _high_chips(ax2), _high_chips(ax_fg)
+    assert len(ours) == len(live) == 4          # a chip and its two-tone words, twice
+    for t, placed in zip(ours, live):
+        t.set_position(placed.get_position())
     ax2.patch.set_visible(True)
     canvas2.draw()
     one_pass = np.asarray(canvas2.buffer_rgba()).copy()
 
     delta = np.abs(two_layer.astype(int) - one_pass.astype(int)).max()
     assert delta == 0, f"two-layer render differs by up to {delta} levels"
+
+
+def test_measuring_text_leaves_the_canvas_buffer_alone():
+    """The chip measuring in draw_sky_bodies runs between the blit and the
+    buffer read. It used to ask the canvas for a renderer at the poster's save
+    dpi, and FigureCanvasAgg keys its one renderer on size and dpi -- so it
+    built a blank one, then another at the panel's dpi, and the restored
+    background went out with the first. Every frame was bodies over nothing."""
+    from matplotlib.backends.backend_agg import RendererAgg
+    px_w, px_h, dpi = L.render_size(900, 640)
+    fig, canvas, ax_bg, _ = _figure(px_w, px_h, dpi, overlay=False)
+    ax_bg.set_facecolor("#1B2A4A")
+    chip = ax_bg.text(0.0, 0.0, "Sun high 13:28", fontsize=7, weight="bold")
+    canvas.draw()
+    painted = np.asarray(canvas.buffer_rgba()).copy()
+    renderer = canvas.get_renderer()
+
+    with astro._measuring(fig) as rend:
+        assert fig.get_dpi() == astro.POSTER_DPI       # still pinned to the save dpi
+        measured = chip.get_window_extent(renderer=rend)
+        # A measuring renderer carries no pixels, and needs none: the extent is
+        # the one a full buffer at the same dpi gives.
+        w, h = fig.bbox.size
+        full = chip.get_window_extent(renderer=RendererAgg(w, h, astro.POSTER_DPI))
+        assert measured.bounds == full.bounds
+
+    assert fig.get_dpi() == dpi
+    assert canvas.get_renderer() is renderer, "measuring swapped the canvas's buffer"
+    delta = np.abs(np.asarray(canvas.buffer_rgba()).astype(int)
+                   - painted.astype(int)).max()
+    assert delta == 0, f"measuring changed the painted frame by up to {delta} levels"
+
+
+def test_the_high_chips_clear_each_other_on_a_blitted_frame(model):
+    """What the measuring is for, on the day it was written for: at KATL on
+    30 Sep 2026 the Sun culminates at 53 degrees and the Moon at 81 on nearly
+    the same bearing, and the Moon's chip, hung below its marker, lands on the
+    Sun's. The measured push has to clear them on the live panel too -- and it
+    has to do it without costing the frame its background, which is what it
+    did: 97% of the blitted buffer came back fully transparent."""
+    when = datetime(2026, 10, 1, 1, 30, tzinfo=pytz.utc)   # 21:30 EDT, 30 Sep
+    frame = model.frame(when)
+    px_w, px_h, dpi = L.render_size(900, 640)
+    fig, canvas, ax_bg, ax_fg = _figure(px_w, px_h, dpi)
+    fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
+    L.draw_background(ax_bg, model, frame, "full")
+    canvas.draw()
+    canvas.restore_region(canvas.copy_from_bbox(fig.bbox))
+    L.draw_foreground(ax_fg, frame)
+    fig.draw_artist(ax_fg)
+
+    rend = canvas.get_renderer()
+    chips = {t.get_text().split()[0]: t for t in ax_fg.texts
+             if t.get_bbox_patch() is not None and " high " in t.get_text()}
+    assert set(chips) == {"Sun", "Moon"}
+    sun_box, moon_box = (chips[k].get_bbox_patch().get_window_extent(rend)
+                         for k in ("Sun", "Moon"))
+    assert not sun_box.overlaps(moon_box), "the two high chips sit on each other"
+    # Cleared by the push, not by luck: the Moon's chip is further out than
+    # the fixed stagger would have hung it.
+    m_az, m_alt = next((az, alt) for az, alt, txt, _c in frame['highs']
+                       if txt.startswith("Moon"))
+    assert chips["Moon"].get_position()[1] < astro._dome_xy(m_az, m_alt)[1] - 0.065
+
+    clear = float((np.asarray(canvas.buffer_rgba())[..., 3] == 0).mean())
+    assert clear == 0.0, \
+        f"the blitted frame lost its background ({clear:.1%} transparent)"
 
 
 def test_the_overlay_sits_in_the_domes_own_frame(model):

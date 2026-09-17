@@ -429,18 +429,25 @@ def _measuring(fig, dpi=POSTER_DPI):
     save dpi while measuring, because hinted glyph advances are rounded in
     pixels -- widths taken at 100 dpi drift a few pixels along a line rendered
     at 150. Take any transform you need INSIDE the block: inverted() freezes
-    the matrix at the dpi it was called at."""
+    the matrix at the dpi it was called at.
+
+    The renderer is the block's own, never the canvas's. FigureCanvasAgg keeps
+    one renderer, keyed on pixel size and dpi, and that renderer IS the pixel
+    buffer the canvas paints into: asking the canvas for one at the save dpi
+    swapped a blank buffer in, and the next draw at the figure's own dpi swapped
+    in another. Live Sky blits -- it restores its cached background, draws the
+    bodies over it and reads the buffer back -- and draw_sky_bodies measures in
+    between, so every frame came out as chips and glyphs over nothing: no dome,
+    no stars, no grid. Text metrics come from the font and the dpi, not from
+    the size of a buffer, so a 1x1 renderer measures exactly what a full one
+    does and leaves the canvas alone."""
+    from matplotlib.backends.backend_agg import RendererAgg
     old = fig.get_dpi()
     changed = abs(old - dpi) > 1e-6
     if changed:
         fig.set_dpi(dpi)
     try:
-        try:
-            rend = fig.canvas.get_renderer()
-        except Exception:
-            fig.draw_without_rendering()
-            rend = fig.canvas.get_renderer()
-        yield rend
+        yield RendererAgg(1, 1, dpi)
     finally:
         if changed:
             fig.set_dpi(old)
@@ -456,8 +463,8 @@ def _two_tone_text(ax, x, y, line, fontsize, accent=GLASS_ACCENT,
     segment, laid end to end at their measured widths. Nothing is drawn twice.
     If the line is all words or all figures it is a single artist, and if the
     renderer can't be reached the line falls back to `value_color`. Pass `rend`
-    from an open _measuring() block when drawing many lines -- a renderer for a
-    poster this size is a big allocation, and one serves the whole block."""
+    from an open _measuring() block when drawing many lines, so they all measure
+    with one renderer at the one pinned dpi."""
     transform = ax.transAxes if transform is None else transform
     segs = _color_segments(line, accent, value_color)
     kw = dict(fontsize=fontsize, weight=weight, va=va, transform=transform,
