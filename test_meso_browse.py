@@ -473,6 +473,13 @@ def _top_hour():
                                               microsecond=0)
 
 
+def _names(panel, hour):
+    """Does the rail's readout name `hour` as the hour ON SCREEN? (The
+    "(-N h)" tail rounds on the minute, so it is not what is compared.)"""
+    return panel._globe_time_lab.text().startswith(
+        f"🕐 {hour:%a %d %b %HZ} (")
+
+
 @pytest.fixture()
 def rail(tmp_path):
     live = _page_file(tmp_path, "global_300mb.html")
@@ -502,12 +509,11 @@ def test_a_building_hour_is_labeled_building_until_its_frame_lands(
     assert p._globe_when == target
     assert p._globe_time_lab.text().startswith("🕐 building "), \
         p._globe_time_lab.text()
-    assert "(-2 h)" not in p._globe_time_lab.text()
+    assert not _names(p, target)
     frame = _page_file(tmp_path, "global_300mb_v.html")
     owner.land(frame)
     assert p._globe_path == frame
-    assert p._globe_time_lab.text().endswith("(-2 h)"), \
-        p._globe_time_lab.text()
+    assert _names(p, target), p._globe_time_lab.text()
 
 
 def test_a_failed_build_puts_the_rail_back(rail):
@@ -532,7 +538,7 @@ def test_a_step_refused_behind_your_own_build_keeps_that_build(rail,
     assert p._globe_when == first
     assert p._globe_path.endswith("f1.html"), \
         "the build still running was forgotten by the refused step"
-    assert p._globe_time_lab.text().endswith("(-1 h)")
+    assert _names(p, first), p._globe_time_lab.text()
 
 
 def test_a_product_click_the_rail_refuses_keeps_the_highlight(rail,
@@ -549,7 +555,7 @@ def test_a_product_click_the_rail_refuses_keeps_the_highlight(rail,
     assert p._checked().subcommand == "wind300", \
         "the highlight moved to a product the rail refused"
     assert p._globe_when == t
-    assert p._globe_time_lab.text().endswith("(-6 h)")
+    assert _names(p, t), p._globe_time_lab.text()
 
 
 # --- the pane's keep button on the shipped sample ---------------------------
@@ -573,6 +579,35 @@ def test_the_shipped_sample_does_not_read_saved(tmp_path):
     assert "Save to output folder" in btn.text() and btn.isEnabled()
     assert p.show_globe(kept)             # a page reopened from the tree
     assert btn.text() == "✓ Saved" and not btn.isEnabled()
+
+
+# --- where a save says it went ---------------------------------------------
+def test_a_save_names_the_preview_tab_it_lands_on():
+    """Captures dock on the Preview tab (_route_preview_batch), and the
+    button is 🗺 Chart in Products; no line may send the reader looking
+    for a product window or a '🗺 Chart' button."""
+    import base64
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QColor, QPixmap
+    owner = _Owner()
+    owner._keep_globe_capture = lambda pm, label, where: "/dev/null"
+    p = _panel(owner)
+    p._globe_web = owner.web
+    pm = QPixmap(8, 6)
+    pm.fill(QColor("#123456"))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pm.save(buf, "PNG")
+    png = ("data:image/png;base64,"
+           + base64.b64encode(bytes(buf.data())).decode("ascii"))
+    p._globe_captured(png, "300 mb Jet")    # the page's own exporter answered
+    said = p.status.text()
+    assert said == "\U0001f4be Sent to the Preview tab — 300 mb Jet", said
+    for tip in (p.save_btn.toolTip(), p.saved_look.toolTip()):
+        assert "product window" not in tip and "Preview tab" in tip
+    p.saved_look.setCurrentIndex(p.saved_look.findData("minimal"))
+    p._save_current()                      # nothing on screen at all
+    assert "Chart in Products" in p.status.text(), p.status.text()
 
 
 # --- the Options card in the app -------------------------------------------

@@ -2239,7 +2239,7 @@ def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
     w._save_current()
     assert got, "the globe never reached the product window"
     assert got[0][:2] == (8, 6), "what was kept is not the page's own pixels"
-    assert "Sent to the product window" in w.status.text()
+    assert "Sent to the Preview tab" in w.status.text()
     assert not host.kept, "a globe must not go down the chart's figure path"
 
 
