@@ -250,8 +250,8 @@ def _cache_dir(icao, code):
 
 def _day_files(code, icao, day, timeout=30):
     """[(filename, url)] for one UTC day, oldest -> newest. Missing day (no
-    catalog, product idle) is just an empty list — OHA goes quiet between
-    and OHA goes quiet with the rain, neither is an error."""
+    catalog, product idle) is just an empty list — OHA goes quiet with the
+    rain and DTA resets between events; neither is an error."""
     s3 = site3(icao)
     base = f"{THREDDS}/catalog/nexrad/level3/{code}/{s3}/{day}"
     try:
