@@ -6,8 +6,7 @@
 Same product suite and FROSTBYTE glass styling as weather_maps.py, but
 driven by *forecast* fields from any of five freely available models:
 
-  gfs    GFS 0.25°           UCAR THREDDS NCSS      F000–F384 (3-hourly;
-                                                    12-hourly past F240)
+  gfs    GFS 0.25°           UCAR THREDDS NCSS      F000–F384 (3-hourly)
   nam    NAM 12 km           UCAR THREDDS NCSS      F000–F084
   nam3k  NAM 3 km CONUS nest NOMADS grib filter     F000–F060 (hourly)
          (NOMADS retired OPeNDAP per SCN 25-81; the grib-filter CGI is the
@@ -95,8 +94,7 @@ MODELS = {
         kind='thredds', label='GFS 0.25\u00b0', max_fhr=384, stride=1, range_cache=True,
         profile=True,     # full-troposphere isobaric T/RH stack for parcel products
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml',
-        step_note='every 3 hours out to hour 240, then every 12 hours '
-                  'out to hour 384'),
+        step_note='every 3 hours out to hour 384'),
     'nam': dict(
         kind='thredds', label='NAM 12 km', max_fhr=84, stride=1, range_cache=True,
         profile=True,     # T/Z/u/v to 100 hPa; RH on its own set to 300 hPa
@@ -1144,15 +1142,40 @@ def _ecmwf_fetch_grib(run, fhr, selectors):
     return tf.name
 
 
+def _no_grib_messages(path):
+    """The error for a GRIB reply that decodes to nothing, naming the file."""
+    try:
+        size = f"{os.path.getsize(path):,} bytes"
+    except OSError:
+        size = "unreadable"
+    return (f"no GRIB messages in {os.path.basename(path)} ({size}) -- the "
+            f"download was empty or cut short")
+
+
+def _pygrib_or_raise():
+    """pygrib, for a machine with no eccodes; otherwise say that neither
+    GRIB reader is installed rather than naming only the fallback."""
+    try:
+        import pygrib
+    except ImportError:
+        raise RuntimeError("cannot read GRIB: neither eccodes nor pygrib is "
+                           "installed") from None
+    return pygrib
+
+
 def _read_grib_messages(path):
     """Decode every message in a small GRIB file -> {shortName: (vals2d, lats,
     lons)}. Lat/lon come from eccodes' 'latitudes'/'longitudes' arrays, so this
     works for ANY grid — the ECMWF regular 0.25° lat/lon AND the NAM nest's
     Lambert conformal projection — with no regular-grid assumption. eccodes
-    first (already a FrostByte dep via meso_wpac.py), pygrib fallback."""
+    (already a FrostByte dep via meso_wpac.py), or pygrib where eccodes is
+    not installed at all."""
     out = {}
     try:
         import eccodes as ec
+    except ImportError:
+        ec = None
+    if ec is not None:
         with open(path, 'rb') as f:
             while True:
                 gid = ec.codes_grib_new_from_file(f)
@@ -1181,11 +1204,15 @@ def _read_grib_messages(path):
                     out[sn] = (vals, lats, lons)
                 finally:
                     ec.codes_release(gid)
-        if out:
-            return out
-    except ImportError:
-        pass
-    import pygrib
+        if not out:
+            # eccodes READ the file and found no messages in it: an empty or
+            # cut-off download. pygrib cannot find messages eccodes did not,
+            # and the shipped env does not carry it, so falling through to it
+            # reported a bad download as "No module named 'pygrib'" -- which
+            # reads as a broken install.
+            raise RuntimeError(_no_grib_messages(path))
+        return out
+    pygrib = _pygrib_or_raise()
     with pygrib.open(path) as g:
         for msg in g:
             lats, lons = msg.latlons()
@@ -2336,8 +2363,10 @@ def _overlay_synth_fronts(ax, extent, mslp_display, cover=None):
 # accumulation engine. What each feed actually carries (probed 2026-07-15):
 #
 #   gfs    TDS posts BOTH a run-total (0,F) record AND the native 6-h-reset
-#          bucket at every 3-h step (12-h steps past F240), for APCP and
-#          ACPCP alike -> accumulations are pure record differencing.
+#          bucket at every 3-h step all the way to F384, for APCP and ACPCP
+#          alike -> accumulations are pure record differencing. (Past F240
+#          the feed was once 12-hourly; re-probed 2026-09-17 on the 16 Sep 18Z
+#          run: (0,243), (240,243), (0,246) ... (0,384), (378,384).)
 #          TCDC comes as a Mixed_intervals_Average (the true "avg cloud").
 #   nam    Uniform 3-h buckets (0-3, 3-6, ...) for APCP/ACPCP -> windows
 #          tile exactly. TCDC instantaneous. (NOAAPort NAM has REFC too,
@@ -2839,7 +2868,7 @@ def _ecmwf_sfc_field(param, fhr_snapped):
 def _accum_cadence():
     """The model's precip-accumulation cadence (hours) at the current FHR."""
     if MODEL == 'gfs':
-        return 12 if FHR > 240 else 3
+        return 3            # to F384; see the feed notes above the QPF family
     if MODEL == 'nam':
         return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
     if MODEL in ('hrrr', 'nam3k'):
@@ -2916,7 +2945,7 @@ def _hrrr_apcp_nomads(h0, h1):
                         finally:
                             ec.codes_release(gid)
             except ImportError:
-                import pygrib
+                pygrib = _pygrib_or_raise()
                 with pygrib.open(path) as g:
                     for msg in g:
                         if int(getattr(msg, 'startStep', -1)) == 0 and \
@@ -3432,7 +3461,7 @@ def run_slpprecip():
     """MSLP, 1000-500 hPa thickness lines & latest-step precip — the classic
     COD-style surface QPF panel at the forecast valid time. The fill is the
     model's NATIVE accumulation step (1 h for hrrr/nam3k, 3 h gfs/nam/ecmwf,
-    stretching to 12/6 h on the far GFS/ECMWF fences), drawn on the native
+    stretching to 6 h on ECMWF's far fence), drawn on the native
     mesh so HRRR/nest convective cells keep their texture."""
     F = _snap_to_cadence()
     step = _accum_cadence()
@@ -5029,6 +5058,7 @@ def _live_frame_move(frames_dir, idx, hour, out_dir, names):
     except OSError as e:
         logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
         return None
+    fb_softfail.follow(src, dst)          # a lost layer stays marked on the frame
     try:
         import fb_model_web
         fb_model_web.make_proxies([dst])
@@ -5236,7 +5266,11 @@ def _hrrr_off_thredds(command):
 def _feed_step(h):
     """The model's POSTING cadence (hours between records) at hour h."""
     if MODEL == 'gfs':
-        return 3 if h <= 240 else 12
+        # 3-hourly to F384. UCAR's 0.25 deg collection once went 12-hourly
+        # past F240, and snapping to that ladder now throws away three
+        # hours in four that the feed carries: time1 on the 2026-09-16 18Z
+        # run is 129 points, 0-384 h at 3 h.
+        return 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
     return 1                              # hrrr / nam3k: hourly
@@ -5285,15 +5319,6 @@ def _preflight_hours(hours, command):
                             + ", ".join(f"hour {h}" for h in dropped)
                             + f": {why}")
             hours = [h for h in hours if h <= horizon]
-
-    if MODEL == 'gfs' and command == 'p6':
-        dropped = [h for h in hours if h > 240]
-        if dropped:
-            logging.warning("Past hour 240 the GFS only reports rainfall "
-                            "every 12 hours, so a 6-hour total can't be built "
-                            "that far out; skipping "
-                            + ", ".join(f"hour {h}" for h in dropped) + ".")
-            hours = [h for h in hours if h <= 240]
     return hours
 
 
@@ -5304,8 +5329,6 @@ def _reachable_max(command):
     if MODEL == 'hrrr':
         return (_cycle_max_fhr() if _hrrr_off_thredds(command)
                 else int(_md().get('thredds_max_fhr', _md()['max_fhr'])))
-    if MODEL == 'gfs' and command == 'p6':
-        return 240
     return _cycle_max_fhr()
 
 
@@ -5747,9 +5770,11 @@ def main(argv=None):
                     name = f"frame_{len(frames):03d}.png"
                 dst = os.path.join(frames_dir, name)
                 shutil.move(os.path.join(sdir, fn), dst)
+                # its lost-layer ledger goes with it, renamed to match
+                fb_softfail.follow(os.path.join(sdir, fn), dst)
                 frames.append(dst)
-            # Sidecars (e.g. .geo.json click-inspect georefs) go where they
-            # always landed: the real output dir.
+            # Other sidecars (e.g. .geo.json click-inspect georefs) go where
+            # they always landed: the real output dir.
             try:
                 for fn in os.listdir(sdir):
                     s = os.path.join(sdir, fn)

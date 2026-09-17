@@ -16520,9 +16520,9 @@ class WeatherLauncherApp(QMainWindow):
         HOURS it actually rendered as they go by.
 
         WHY THE HOURS HAVE TO BE READ AND NOT ASSUMED. A range is a request,
-        not a promise. Ask GFS for 216-249 at three hours and it returns ten
-        frames, not twelve — 216…240 on the 3-hourly ladder and then 252,
-        because past F240 the model posts every twelve. The frames are named
+        not a promise. Ask NAM for 30-41 hourly and it returns nine frames,
+        not twelve — 30…36 on the hourly ladder and then 39 and 42, because
+        past F36 the model posts every three. The frames are named
         frame_000.png upward with nothing in them about time, so pairing them
         with the hours that were ASKED for puts the wrong time on the wrong
         chart, and refusing to pair them at all (which is what happened) files
@@ -24342,7 +24342,7 @@ class WeatherLauncherApp(QMainWindow):
     _FCST_MODEL_NOTES = {
         "FrostByte Blend": ("Blend: HRRR out to F018 (F048 off 00/06/12/18Z), "
                             "GFS beyond — 0–384 h"),
-        "GFS": "GFS: 0–384 h (3-hrly to F240, 12-hrly after)",
+        "GFS": "GFS: 0–384 h (3-hrly)",
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
         "ECMWF": "ECMWF: 0–360 h (3-hrly to F144, 6-hrly after; 00/12Z runs)",

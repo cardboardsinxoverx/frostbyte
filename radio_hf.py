@@ -82,7 +82,10 @@ _UA = {'User-Agent': 'FrostByte weather graphics (usmclane92@gmail.com)'}
 KC2G_URL = 'https://prop.kc2g.com/renders/current/{stem}-normal-now.geojson'
 DRAP_URL = 'https://services.swpc.noaa.gov/text/drap_global_frequencies.txt'
 
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 CACHE_DIR = fb_paths.CACHE_DIR          # cwd is the read-only app dir when installed
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached feed at most this long
 

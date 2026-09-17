@@ -243,7 +243,13 @@ def barb_style(b, color='black', rim=BARB_RIM):
         pass
     return b
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed at import, CREATED at save time. Every lane that imports this
+# module (the globe rota, the storm globe, the overlays, the GUI itself) used
+# to leave an empty <lane name>/<today>/ folder in the user's output tree each
+# day, named after a script that never writes there. Every writer in this
+# module creates the folder first (save_map_buf, the explicit makedirs before
+# each direct savefig, render_hours' per-frame dirs), and so do the adapters.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 
 # Raster resolution of every saved map PNG. The figure stays 18x11 INCHES, so
 # this scales pixels only: identical framing, identical relative text/line
@@ -413,6 +419,40 @@ def latest_dataset(catalog_url):
     ds = TDSCatalog(catalog_url).datasets[0]
     _note_model(catalog_url, ds_name=str(ds))
     return ds
+
+
+def ncss_reply_times(data):
+    """([valid times], [reference times]) read back out of an NCSS netCDF
+    reply, as UTC datetimes; empty lists where the reply doesn't say.
+
+    NCSS never refuses a time it doesn't have -- it answers with the NEAREST
+    one. Asked for F001 of a GFS run (3-hourly) it returns F000's fields, and
+    nothing in the reply's shape says so except these coordinates. A fetcher
+    that titles a chart with the hour it ASKED for has to read them back."""
+    valid, ref = [], []
+    try:
+        import netCDF4
+        for name, var in data.variables.items():
+            if name.endswith('_bounds'):
+                continue
+            if name.startswith('time'):
+                bucket = valid
+            elif name.startswith('reftime'):
+                bucket = ref
+            else:
+                continue
+            units = getattr(var, 'units', None)
+            if not units or ' since ' not in str(units).lower():
+                continue
+            vals = np.ma.filled(np.ma.asarray(var[:], dtype='float64'), np.nan)
+            for x in np.ravel(vals):
+                if np.isfinite(x):
+                    d = netCDF4.num2date(float(x), units)
+                    bucket.append(datetime(d.year, d.month, d.day, d.hour,
+                                           d.minute, tzinfo=timezone.utc))
+    except Exception as e:
+        logging.debug(f"NCSS reply times unreadable: {e}")
+    return valid, ref
 
 
 def _apply_analysis_time(query):
@@ -639,22 +679,42 @@ _FRAME_SET_HOUR = None      # callback: install the caller's per-frame state
 _FRAME_DISPATCH = None      # callback: render the current product
 
 
+# What one forked frame worker costs on top of what it shares with its parent,
+# and what is kept back for everything else on the machine before any worker
+# is counted. Measured in the 2026-09-16 soak: six forecast_maps workers at
+# 719-872 MB RSS each added 2.4-3.8 GB in one burst -- the session's peak --
+# from a lane the cross-lane budget counts as ONE render. Sized at the high
+# end, so a busy machine gets fewer workers rather than an OOM kill.
+FRAME_WORKER_MB = 900
+FRAME_RESERVE_MB = 1500
+
+
+def _available_mb():
+    """Memory the OS could hand out now (MB), or None when it can't say."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2 ** 20
+    except Exception:
+        return None
+
+
 def frame_workers(n_jobs):
     """How many frames to render at once.
 
     fork ONLY. A spawned child would re-import the world and lose the resolved
     cycle, the patched fetchers and every warmed cache, so Windows and
-    macOS-spawn keep the sequential path they have always had. Capped well
-    under the core count — each worker holds its own figure and fields — and
-    overridable with FROSTBYTE_FRAME_WORKERS."""
+    macOS-spawn keep the sequential path they have always had -- and that
+    holds for FROSTBYTE_FRAME_WORKERS too, which used to be returned before
+    the fork check and would have sent render_hours to a start method that
+    does not exist there.
+
+    Capped well under the core count (each worker holds its own figure and
+    fields), at FROSTBYTE_FRAME_WORKERS when set, and ALWAYS by the memory
+    actually available: FRAME_WORKER_MB per worker after FRAME_RESERVE_MB is
+    left for the GUI and the other lanes. A machine that can't afford a second
+    worker renders sequentially in this process."""
     if n_jobs < 2:
         return 1
-    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
-    if env:
-        try:
-            return max(1, min(int(env), n_jobs))
-        except ValueError:
-            pass
     try:
         import multiprocessing as mp
         if 'fork' not in mp.get_all_start_methods():
@@ -662,7 +722,63 @@ def frame_workers(n_jobs):
         cores = mp.cpu_count() or 1
     except Exception:
         return 1
-    return max(1, min(n_jobs, cores // 2, 6))
+    want = max(1, min(n_jobs, cores // 2, 6))
+    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
+    if env:
+        try:
+            want = max(1, min(int(env), n_jobs))
+        except ValueError:
+            pass
+    avail = _available_mb()
+    if avail is not None and want > 1:
+        afford = max(1, int((avail - FRAME_RESERVE_MB) // FRAME_WORKER_MB))
+        if afford < want:
+            logging.info(f"Rendering {afford} frame(s) at a time, not {want}: "
+                         f"{avail / 1024:.1f} GB of memory is free, and each "
+                         f"extra frame worker needs about "
+                         f"{FRAME_WORKER_MB} MB.")
+            want = afford
+    return want
+
+
+def _frame_worker_dies_with(parent_pid):
+    """Pool initializer: a frame worker never outlives the engine that forked it.
+
+    A lane is killed with SIGKILL (the model page re-aiming the fan rota, the
+    three-hour watchdog, closing the app), which reaches the engine and nothing
+    under it. Its forked workers -- each a copy of a process holding fields,
+    basemap geometry and a 3600-px figure -- were reparented to init and kept
+    rendering frames nobody would collect, outside every lane budget, while the
+    rota started the next piece beside them.
+
+    Two ways, because neither covers every case alone. On Linux the kernel
+    delivers SIGKILL the moment the parent dies (PR_SET_PDEATHSIG), even to a
+    worker deep in a C call that never returns to Python. Everywhere fork
+    exists, a daemon thread also checks once a second that the parent is still
+    the one that forked it, and exits if not; that is the whole mechanism on
+    macOS, and the backstop for the moment between fork and the prctl. (There
+    is no pool on Windows at all -- frame_workers keeps it sequential.)"""
+    if sys.platform.startswith('linux'):
+        try:
+            import ctypes
+            import signal
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)     # 1 = PR_SET_PDEATHSIG
+        except Exception:
+            pass
+    if os.getppid() != parent_pid:
+        os._exit(1)                     # the parent died before we got here
+
+    def _watch():
+        import time as _time
+        while True:
+            _time.sleep(1.0)
+            if os.getppid() != parent_pid:
+                os._exit(1)
+
+    import threading
+    threading.Thread(target=_watch, name='frame-worker-parent-watch',
+                     daemon=True).start()
 
 
 def _render_frame_job(job):
@@ -787,7 +903,9 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
             logging.info(f"Rendering the remaining {len(rest)} frames {n_w} "
                          f"at a time (they don't depend on each other).")
             import multiprocessing as mp
-            with mp.get_context('fork').Pool(n_w) as pool:
+            with mp.get_context('fork').Pool(
+                    n_w, initializer=_frame_worker_dies_with,
+                    initargs=(os.getpid(),)) as pool:
                 for res in pool.imap_unordered(
                         _render_frame_job, [j + (True,) for j in rest]):
                     _emit(res)
@@ -8822,7 +8940,8 @@ def fetch_gfs_sfc(extent, buffer=8.0):
         return None
 
 
-def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
+def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0, catalog=None,
+                   reply_check=None):
     """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it asks
     for the hour the chart is drawing (analysis_stamp) — the same tier, the
     same fringe and the same correction as fetch_gfs_sfc, which is written up
@@ -8830,7 +8949,13 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
     f000 was arriving hours stale under a plate stamped now. Passing a
     ``valid_dt`` requests that FORECAST valid time instead (NCSS snaps to the
     nearest available step), which is how the overseas adapters serve their
-    PWAT product at --fhr."""
+    PWAT product at --fhr.
+
+    ``catalog`` opens a pinned run's own catalog instead of latest.xml, and
+    ``reply_check(data)`` is handed the raw NCSS reply before anything is read
+    from it; raising there refuses the reply (logged, None returned). The
+    polar disc engines use both, so a forecast frame is drawn from the run
+    it is titled with and at the hour it is titled with."""
     if valid_dt is None and ANALYSIS_DT is not None:
         valid_dt = ANALYSIS_DT   # --past archive hour, served by the Best series
     logging.info("Fetching GFS 0.25 PWAT"
@@ -8839,7 +8964,7 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
                  + "...")
     try:
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
-        gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+        gfs_cat = catalog or 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
         if ANALYSIS_DT is not None:
             ncss = _tds_subset(gfs_cat)
             ds_name = ''
@@ -8857,6 +8982,8 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
         want = want.replace(minute=0, second=0, microsecond=0)
         query.time(want.replace(tzinfo=None) if want.tzinfo else want)
         data = ncss.get_data(query)
+        if reply_check is not None:
+            reply_check(data)
         _got = _ncss_valid_time(data)
         if _got is not None:
             logging.info("GFS PWAT: asked %s, served %s%s",
@@ -13516,10 +13643,13 @@ def _hrrr_smoke_grib(var_params, run_dt, fhr=0):
 
 def _read_grib_msgs_small(path):
     """{shortName: (vals2d, lats, lons)} for every message in a small GRIB
-    (eccodes first, pygrib fallback; coded-missing -> NaN)."""
+    (eccodes, or pygrib where eccodes is not installed; coded-missing -> NaN)."""
     out = {}
     try:
         import eccodes as ec
+    except ImportError:
+        ec = None
+    if ec is not None:
         with open(path, 'rb') as fh:
             while True:
                 gid = ec.codes_grib_new_from_file(fh)
@@ -13541,11 +13671,22 @@ def _read_grib_msgs_small(path):
                     out[sn] = (vals, lats, lons)
                 finally:
                     ec.codes_release(gid)
-        if out:
-            return out
+        if not out:
+            # eccodes read the file and found nothing: an empty or cut-off
+            # download. Falling through to pygrib (absent from the shipped
+            # env) reported that as "No module named 'pygrib'".
+            try:
+                size = f"{os.path.getsize(path):,} bytes"
+            except OSError:
+                size = "unreadable"
+            raise RuntimeError(f"no GRIB messages in {os.path.basename(path)} "
+                               f"({size}) -- the download was empty or cut short")
+        return out
+    try:
+        import pygrib
     except ImportError:
-        pass
-    import pygrib
+        raise RuntimeError("cannot read GRIB: neither eccodes nor pygrib is "
+                           "installed") from None
     with pygrib.open(path) as g:
         for msg in g:
             lats, lons = msg.latlons()

@@ -33,7 +33,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_DIRS = [REPO, os.path.join(REPO, "state maps")]  # where products live
 OPTIONAL = {
     "pytest",   # dev/test tooling, never imported by a shipped product
-    "pygrib",   # weather_maps.py GRIB fallback engine; cfgrib (shipped) is primary
+    # GRIB reader of last resort: forecast_maps/weather_maps use it ONLY on a
+    # machine with no eccodes at all (eccodes + cfgrib ship). A file eccodes
+    # decodes to nothing is reported as a bad download, never handed to it.
+    "pygrib",
 }
 
 

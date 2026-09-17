@@ -208,12 +208,18 @@ def refresh_output_dir():
     return OUTPUT_DIR
 
 
-def output_dir(product=None, when=None):
+def output_dir(product=None, when=None, create=True):
     """Dated per-product output folder: ``<OUTPUT_DIR>/<product>/<YYYYMMDD>/``.
 
     This is where products should write ALL their rendered files, so everything
     lands under one root, one folder per tool, split by the day it was made.
     Created on demand.
+
+    * ``create=False`` only computes the path. For a module constant resolved
+      at IMPORT time: a library that merely gets imported -- weather_maps
+      under the globe, storm and overlay lanes -- must not leave an empty
+      ``<lane name>/<today>/`` in the user's output folder every day. Whoever
+      writes there creates it at save time.
 
     * ``product`` defaults to the name of the running script (e.g. ``sat``,
       ``weather_maps``), so a bare ``fb_paths.output_dir()`` groups a tool's
@@ -233,6 +239,8 @@ def output_dir(product=None, when=None):
     else:
         day = str(when)
     d = os.path.join(OUTPUT_DIR, str(product), day)
+    if not create:
+        return d
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:

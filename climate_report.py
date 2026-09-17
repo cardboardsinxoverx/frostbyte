@@ -969,7 +969,9 @@ def render_station(props, day):
             lax.imshow(logo)
             lax.axis('off')
         except Exception:
-            fb_softfail.note_current('image layer (station)')
+            # The house logo is polish, not data (windrose records its
+            # emblem the same way): a report without it is not degraded.
+            fb_softfail.note_cosmetic_current('image layer (logo)')
         fig.text(0.098, 0.962, title.upper(), fontsize=19, fontweight='bold',
                  color='white', va='center', path_effects=_OUTLINE_THIN)
         fig.text(0.098, 0.922, f"For {day.strftime('%A, %B %d %Y')}  ·  {sub}",

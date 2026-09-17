@@ -412,8 +412,8 @@ class ModelBrowser(QWidget):
         # a wanted-hour list only works while they are the same length.
         self._frames = {h: p for h, p in (warm or {}).get("hours", {}).items()
                         if h in hset}
-        # HOURS THIS MODEL DOES NOT POST. Ask GFS for F243 and it answers with
-        # F252: past F240 the ladder is twelve-hourly, not three. Those squares
+        # HOURS THIS MODEL DOES NOT POST. Ask NAM for F37 and it answers with
+        # F36: past F36 the ladder is three-hourly, not hourly. Those squares
         # can never light, so they say so instead of sitting dim next to the
         # ones that are merely still rendering — and they come out of the
         # denominator, or the count could never reach its own total.
