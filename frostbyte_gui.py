@@ -5707,7 +5707,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             # the builder's own last words, so the panel can say WHY -- and
             # a killed builder has none, so say that it was killed
             tail = [l for l in self._out.splitlines() if l.strip()]
-            why = ("the builder was killed (out of its memory lane?)" if crashed
+            why = ("the builder was stopped before it finished (it may "
+                   "have run out of memory)" if crashed
                    else tail[-1][:120] if tail else f"exit {code}")
             self.status.setText(f"{spec['label']} failed — {why}")
             logging.warning("space view: %s build exited %s%s", kind, code,
@@ -18971,10 +18972,11 @@ class WeatherLauncherApp(QMainWindow):
             "box for what that region carries, click one to put the model "
             "page on that region and bring the page back.")
         self._mb_page_btn.setToolTip(
-            "NEXLAB's model page over this suite's own engines: the models "
+            "The forecast model page, laid out after College of DuPage's "
+            "NEXLAB page and drawn by this app's own engines: the models "
             "across the top, the parameters by level down the side, and the "
-            "forecast hours as a grid. A lit hour is one the fan rota has "
-            "already rendered — clicking it is instant.")
+            "forecast hours as a grid. A lit hour is already built in the "
+            "background — clicking it is instant.")
         row.addWidget(self._mb_map_btn)
         row.addWidget(self._mb_page_btn)
         row.addStretch(1)
@@ -19024,7 +19026,7 @@ class WeatherLauncherApp(QMainWindow):
                 tab, "Make files, on the model page: Analysis or Forecast, "
                      "the region, Select Model and Select Run, a parameter, "
                      "and the forecast hours as a grid (a lit hour is one "
-                     "the background rota already built). Generate this hour "
+                     "already built in the background). Generate this hour "
                      "or Generate the loop + MP4, styled per the Saved-look "
                      "dropdown; every chart a run makes lands on the Preview "
                      "tab. 🗺 Region map swaps the world picker into this "
@@ -20169,7 +20171,7 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_anim.setToolTip(
             "Render the whole range at once and land it on the Preview tab as "
             "a stack you SCRUB — College of DuPage's sliding bar, over this "
-            "suite's own charts. The slider is labelled by forecast hour, and "
+            "suite's own charts. The slider is labeled by forecast hour, and "
             "💾 This frame keeps just the hour you stopped on; 💾 Save keeps "
             "the whole loop, and an MP4 is encoded alongside it.\n\n"
             "With Saved look on Minimal, a loop the background pre-build "
@@ -20216,8 +20218,7 @@ class WeatherLauncherApp(QMainWindow):
             "One fan at a time, at background priority, and never while a run "
             "of yours is going. It follows these pickers: leave the card on "
             "the product you watch and it keeps that one current, once per "
-            "model cycle. It only runs while this card is set to Browse "
-            "hours, and ranges over "
+            "model cycle. Ranges over "
             f"{FAN_MAX_FRAMES} frames are left for you to ask for.")
         self.fan_prebuild.toggled.connect(self._save_fan_prebuild_pref)
         # fan_prebuild_enabled is this switch's memory, written the moment it
@@ -20809,8 +20810,8 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 boot.wait(model_page.page_ready, timeout=8.0,
                           text="Opening the model page…", upto=0.995,
-                          detail="College of DuPage's forecast page over "
-                                 "the fan rota's frames")
+                          detail="the forecast hours already built in the "
+                                 "background")
             except Exception as e:                            # noqa: BLE001
                 logging.warning(f"Model page landing wait skipped: {e}")
 
