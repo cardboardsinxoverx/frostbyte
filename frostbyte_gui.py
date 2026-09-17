@@ -15528,6 +15528,9 @@ class WeatherLauncherApp(QMainWindow):
             "their own charts (the SPC/WPC outlooks) fall back to a normal run.")
         sw.setChecked(self._interactive_pref)
         sw.toggled.connect(self._set_interactive)
+        # Its own settings key (interactive_mode) is its memory, not the
+        # picker snapshot: see _ui_state_owned_elsewhere.
+        sw.setProperty(self._UI_STATE_SKIP, True)
         self._interactive_switches.append(sw)
         return sw
 
@@ -15573,6 +15576,7 @@ class WeatherLauncherApp(QMainWindow):
             "already on screen and never re-run an engine.")
         cb.currentIndexChanged.connect(
             lambda _i, w=cb: self.set_saved_look(w.currentData()))
+        cb.setProperty(self._UI_STATE_SKIP, True)   # saved_look is its memory
         self._saved_look_combos.append(cb)
         return cb
 
@@ -15685,6 +15689,7 @@ class WeatherLauncherApp(QMainWindow):
             # The strip's Saved-look combo joins the shared registry so it and
             # the Products page's twin can never disagree (see set_saved_look).
             self._saved_look_combos.append(self._meso.saved_look)
+            self._meso.saved_look.setProperty(self._UI_STATE_SKIP, True)
 
         # -- Products: the launcher, scroll-wrapped like a normal tab page --
         # (Its content can run past a short window; the Browse map cannot be
@@ -20215,6 +20220,9 @@ class WeatherLauncherApp(QMainWindow):
             "hours, and ranges over "
             f"{FAN_MAX_FRAMES} frames are left for you to ask for.")
         self.fan_prebuild.toggled.connect(self._save_fan_prebuild_pref)
+        # fan_prebuild_enabled is this switch's memory, written the moment it
+        # is flipped; the picker snapshot is not (_ui_state_owned_elsewhere).
+        self.fan_prebuild.setProperty(self._UI_STATE_SKIP, True)
         bot.addWidget(self.fan_prebuild)
         # -- live hint: what Generate will actually do --
         self.fcst_hint = QLabel(""); self.fcst_hint.setObjectName("Muted")
@@ -24938,6 +24946,30 @@ class WeatherLauncherApp(QMainWindow):
     _UI_STATE_TABS = ("State Maps", "Regional Maps",
                       "Satellite & Radar", "Specialty Plots", "Utilities")
 
+    # A control that keeps its OWN settings key, written the moment it moves,
+    # carries this property and the picker snapshot leaves it alone.
+    _UI_STATE_SKIP = "fb_state_skip"
+
+    def _ui_state_owned_elsewhere(self, w):
+        """True for a control whose value lives in its own settings key.
+
+        TWO MEMORIES OF ONE SWITCH DISAGREE. 🔁 Pre-build writes
+        fan_prebuild_enabled when it is flipped, but the snapshot is written
+        only at a clean close — so after a crash, an OOM kill or the
+        watchdog's exit, the stale snapshot switched it back ON at the next
+        launch, and its toggle wrote that over the user's OFF. Loading a
+        ★ preset flipped it too (and started the rota, under a comment
+        promising nothing is launched). The Interactive switches and the
+        Saved-look combos have the same two-place shape. Their own keys are
+        the truth, so the snapshot neither captures nor applies them.
+
+        Still counted by _ui_state_widgets, so an old positional snapshot
+        lines up exactly as it did when it was written."""
+        try:
+            return bool(w.property(self._UI_STATE_SKIP))
+        except (RuntimeError, AttributeError):
+            return False
+
     def _ui_state_widgets(self, tab):
         page = self._tab_pages.get(tab)
         if page is None:
@@ -25067,6 +25099,8 @@ class WeatherLauncherApp(QMainWindow):
         for tab in self._UI_STATE_TABS:
             entries = {}
             for w, key in self._ui_state_slots(tab):
+                if self._ui_state_owned_elsewhere(w):
+                    continue
                 kind = self._ui_state_kind(w)
                 if kind == "combo":
                     entries[key] = [kind, w.currentText()]
@@ -25214,6 +25248,8 @@ class WeatherLauncherApp(QMainWindow):
             # still restores. What the key can't rule out is a slot that now
             # holds a different class of widget, hence the kind check.
             for w, key in slots:
+                if self._ui_state_owned_elsewhere(w):
+                    continue
                 ent = entries.get(key)
                 if not isinstance(ent, (list, tuple)) or len(ent) < 2:
                     continue

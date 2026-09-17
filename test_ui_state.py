@@ -343,3 +343,37 @@ def test_the_forecast_model_is_saved_and_restored():
                                "@fcst_model": ["combo", "NAM"]}})
     assert win.fcst_model.currentText() == "NAM"
     win.fcst_model.setCurrentText("GFS")
+
+
+def test_a_control_with_its_own_setting_is_left_out_of_the_snapshot(
+        monkeypatch):
+    """🔁 Pre-build writes fan_prebuild_enabled when flipped, and the
+    snapshot is written only at a clean close. After a crash the stale
+    snapshot switched a user's OFF back ON, and loading a preset did the same
+    and started the rota. The Interactive switches and the Saved-look combos
+    are the same two-place shape."""
+    win = window()
+    writes = []
+    monkeypatch.setattr(win, "_update_config",
+                        lambda **kw: writes.append(kw), raising=False)
+    own = [win.fan_prebuild] + list(win._interactive_switches) \
+        + list(win._saved_look_combos)
+    snap = win._capture_ui_state()
+    for tab in win._UI_STATE_TABS:
+        keys = dict(win._ui_state_slots(tab))
+        for w in own:
+            if w in keys:
+                assert keys[w] not in snap[tab], \
+                    f"{keys[w]} is saved in the picker snapshot too"
+    assert "@fan_prebuild" not in snap["Regional Maps"]
+
+    win.fan_prebuild.blockSignals(True)
+    win.fan_prebuild.setChecked(False)
+    win.fan_prebuild.blockSignals(False)
+    win.fan_prebuild_enabled = False
+    stale = {"Regional Maps": {"@fan_prebuild": ["check", True]}}
+    win._apply_ui_state(stale)                # a stale close, or a preset
+    _settle(50)
+    assert not win.fan_prebuild.isChecked(), "a stale snapshot turned it back on"
+    assert not win.fan_prebuild_enabled
+    assert not [w for w in writes if "fan_prebuild_enabled" in w]
