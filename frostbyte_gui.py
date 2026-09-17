@@ -17492,14 +17492,21 @@ class WeatherLauncherApp(QMainWindow):
                 proc.deleteLater()
             except RuntimeError:
                 pass          # the C++ half died first (app-teardown race)
-        ok = (code == 0)
+        # "Nothing to make" (recon on a storm no aircraft has flown) is a
+        # finished run, held for the row's own window -- not a failure that
+        # re-lists the HDOB archive every 45 minutes and says "failed".
+        result = fb_trop_auto.outcome(key, code)
+        ok = result != "failed"
         try:
             self._trop_auto_ledger().record(key, ok=ok)
         except Exception:                            # noqa: BLE001
             pass
         label = job.label if job is not None else key
-        if ok:
+        if result == "built":
             self._trop_auto_log(f"✔ {label}")
+        elif result == "nothing":
+            said = fb_trop_auto.NOTHING_SAID.get(key.split(":", 1)[0], "")
+            self._trop_auto_log(f"– {label}: nothing to make ({said})")
         else:
             self._trop_auto_log(f"✘ {label} failed (exit {code})", warn=True)
         # The visible payoff: "Open N made" counts what this just added, for
@@ -17515,7 +17522,8 @@ class WeatherLauncherApp(QMainWindow):
                 self._refresh_storm_products_btn(sid, name)
             except Exception:                        # noqa: BLE001
                 pass
-        self._trop_auto_say(("built " if ok else "failed ") + label)
+        self._trop_auto_say({"built": "built ", "nothing": "nothing to make · ",
+                             "failed": "failed "}[result] + label)
         # Straight on to the next one rather than waiting out the heartbeat:
         # the queue is long on the first launch of a busy season.
         QTimer.singleShot(2_000, self._trop_auto_tick)

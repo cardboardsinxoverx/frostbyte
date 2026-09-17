@@ -611,6 +611,78 @@ def test_a_failed_build_stays_a_failure(win):
     assert not T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]["ok"]
 
 
+def _recon_job(sid="AL982026"):
+    return T.Job(f"recon:{sid}", f"Aircraft recon · INVEST ({sid})", "recon",
+                 ["python3", "tc_recon.py", "plot", "--basin", "atl",
+                  "--product", "both", "--storm", sid], [], T.REFRESH_DIAG_S, 5)
+
+
+def test_a_storm_no_aircraft_has_flown_is_not_a_failure(win):
+    """tc_recon says "no missions found" with its own exit code. Booked as a
+    failure (it used to exit 1), every unflown storm -- most East Pacific
+    storms and every NHC invest -- re-listed the HDOB archive every 45
+    minutes and put "failed Aircraft recon" on the tab each time."""
+    import tc_recon
+    assert tc_recon.EXIT_NO_FLIGHTS == T.EXIT_NOTHING, (
+        "the planner and the script must agree on what 'nothing' is")
+    win._trop_auto_plan = lambda **k: [_recon_job()]
+    win._trop_auto_tick()
+    win._trop_auto_done("recon:AL982026", tc_recon.EXIT_NO_FLIGHTS)
+    led = T.Ledger(win._trop_auto_led.path)
+    assert led.entries["recon:AL982026"]["ok"] is True
+    t = led.entries["recon:AL982026"]["t"]
+    assert led.held_until(_recon_job(), t) == t + T.REFRESH_DIAG_S, (
+        "held for the row's own window, not the fail leash")
+    assert "failed" not in win.trop_auto_status.text
+    assert "nothing to make" in win.trop_auto_status.text
+    assert not any("✘" in m or "failed" in m for m in win.said), win.said
+
+
+def test_nothing_to_make_is_only_spoken_by_the_rows_that_say_it():
+    """tc_discussion exits 3, 4 and 5 for real failures; no other row may
+    borrow the recon row's 'nothing flew'."""
+    assert T.outcome("recon:AL982026", 0) == "built"
+    assert T.outcome("recon:AL982026", T.EXIT_NOTHING) == "nothing"
+    assert T.outcome("recon:AL982026", 1) == "failed"
+    for key in ("discussion:AL052026", "track:AL052026", "diag:AL052026",
+                "outlook:AL"):
+        assert T.outcome(key, T.EXIT_NOTHING) == "failed", key
+
+
+@pytest.fixture
+def recon(monkeypatch, tmp_path):
+    """tc_recon with the archive answered offline."""
+    import tc_recon
+    monkeypatch.setattr(tc_recon, "CACHE_DIR", str(tmp_path / "recon_cache"))
+    monkeypatch.setattr(tc_recon, "_UNREAD", {"listings": set(), "files": 0})
+    return tc_recon
+
+
+def test_recon_exits_nothing_when_the_scan_read_everything(recon, monkeypatch):
+    class _Listing:
+        status_code = 200
+        text = ""                     # an archive with no HDOBs in it
+
+        def raise_for_status(self):
+            pass
+    monkeypatch.setattr(recon.requests, "get", lambda *a, **k: _Listing())
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == recon.EXIT_NO_FLIGHTS
+
+
+def test_recon_still_fails_when_the_archive_could_not_be_read(recon,
+                                                              monkeypatch):
+    """"Nothing flew" and "could not look" are different answers, and only
+    the first may hold a storm for six hours."""
+    def _down(*a, **k):
+        raise recon.requests.ConnectionError("no route to host")
+    monkeypatch.setattr(recon.requests, "get", _down)
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == 1
+
+
 def test_only_one_build_runs_at_a_time(win):
     """Twenty-odd tropical renders fired at once would take the machine down;
     the whole schedule is serial on purpose."""

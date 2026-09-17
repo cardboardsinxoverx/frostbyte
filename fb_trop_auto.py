@@ -23,8 +23,9 @@ first, because that is the truth and it survives a restart for free: a cone
 rendered twenty minutes ago is a cone, whoever made it — the watch scripts,
 a hand click, or the last run of this. But an mtime alone cannot answer for
 a product that legitimately renders NOTHING. Aircraft Recon on a storm no
-plane has flown writes no file and exits 0; so does a tracker for a storm
-with nothing posted yet. On an mtime-only rule those retry on every launch
+plane has flown writes no file (and exits EXIT_NOTHING, a finished run -- see
+outcome); a tracker for a storm with nothing posted yet writes none and exits
+0. On an mtime-only rule those retry on every launch
 forever — which, in a dev tree that gets relaunched twenty times an hour, is
 a permanent background load and (for the discussion row) a permanent bill.
 So every ATTEMPT is recorded too, and a key that was tried recently is not
@@ -117,6 +118,26 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 # deliberately absent — see the module docstring.
 STORM_ROWS = ("track", "diag", "discussion", "recon")
 BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace")
+
+# The exit code a product uses for "the run worked and there is nothing to
+# make" (tc_recon.EXIT_NO_FLIGHTS: no aircraft has flown the storm). Only the
+# rows listed here speak it -- elsewhere a non-zero exit is a failure, and
+# tc_discussion's 3-5 are real ones -- with what the tab says instead of
+# "failed".
+EXIT_NOTHING = 10
+NOTHING_SAID = {"recon": "no aircraft has flown it"}
+
+
+def outcome(key, code):
+    """'built', 'nothing' (a finished run with nothing to make) or 'failed'
+    for a run of `key` that exited `code`. Both of the first two are a
+    success to the ledger: a storm no plane has flown is held for the row's
+    own refresh window, not the fail leash."""
+    if code == 0:
+        return "built"
+    if code == EXIT_NOTHING and str(key).split(":", 1)[0] in NOTHING_SAID:
+        return "nothing"
+    return "failed"
 
 
 class Job:

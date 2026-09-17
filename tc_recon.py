@@ -224,6 +224,20 @@ def _index_cache_path(prod, year):
     return os.path.join(CACHE_DIR, f"index_{prod}_{year}.json")
 
 
+# What this process could not read from the archive, so a scan that found no
+# missions can tell "nothing flew" from "could not look". Listings as
+# (prod, year); files as a count.
+_UNREAD = {"listings": set(), "files": 0}
+
+# `plot` found no mission to render, and the scan behind that answer read
+# everything it asked for: nothing flew, which is not a failure. The tropical
+# auto-build (fb_trop_auto.EXIT_NOTHING) books this as a finished run on the
+# normal refresh, where exit 1 put an unflown storm -- most East Pacific
+# storms, and every invest -- on the 45-minute retry leash with a "failed"
+# line each time. Not 3-5: tc_discussion already uses those for real failures.
+EXIT_NO_FLIGHTS = 10
+
+
 def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
     """Filenames in the archive directory for `prod`/`year`, sorted by the
     embedded transmission stamp. The listing is cached briefly (immutable past
@@ -252,6 +266,7 @@ def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
             _dbg(f"{prod}/{year} listing fetch failed ({e}); using cached index")
             return cached["files"]
         _dbg(f"{prod}/{year} listing unavailable: {e}")
+        _UNREAD["listings"].add((prod, str(year)))
         return []
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -289,6 +304,7 @@ def fetch_archive_text(prod, year, fname, timeout=20):
         txt = r.text
     except Exception as e:
         _dbg(f"fetch failed {fname}: {e}")
+        _UNREAD["files"] += 1
         return None
     try:
         os.makedirs(fdir, exist_ok=True)
@@ -3102,12 +3118,18 @@ def cmd_plot(args):
                   f"Run 'tc_recon.py list' to see what's there.")
             return 1
     if not missions:
-        print(f"SCRIPT FAILED: no recon missions found ({', '.join(basins)}, "
-              f"{t0:%Y-%m-%d} → {t1:%Y-%m-%d}"
-              + (f", storm '{args.storm}'" if args.storm else "")
-              + "). No aircraft may be flying in that window — try --days 7, "
-                "--date YYYYMMDD for an archived flight, or 'list' mode.")
-        return 1
+        window = (f"{', '.join(basins)}, {t0:%Y-%m-%d} → {t1:%Y-%m-%d}"
+                  + (f", storm '{args.storm}'" if args.storm else ""))
+        if _UNREAD["listings"] or _UNREAD["files"]:
+            # Could not look, which is not the same as nothing there.
+            print(f"SCRIPT FAILED: the NHC recon archive could not be read "
+                  f"({window}; {len(_UNREAD['listings'])} listing(s) and "
+                  f"{_UNREAD['files']} file(s) unavailable).")
+            return 1
+        print(f"No recon missions found ({window}). No aircraft has flown in "
+              f"that window, so there is nothing to plot — try --days 7, "
+              f"--date YYYYMMDD for an archived flight, or 'list' mode.")
+        return EXIT_NO_FLIGHTS
 
     # 'all', or a named id whose legs got split at a >6 h gap (training ids like
     # WXWXE come back flight after flight), gives several targets; bare default
