@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import frostbyte_gui as G                                      # noqa: E402
-from PyQt6.QtWidgets import QApplication, QPushButton          # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -77,8 +77,17 @@ def test_the_grid_stacks_into_one_column(win):
     assert win._meso_grid_cols == 1
 
 
-def test_hiding_the_map_restores_the_two_up_grid(win):
+def _without_the_model_page(win, monkeypatch):
+    """The Products view as a host with no fb_codmodels builds it: the region
+    map has the right half alone, and Hide map folds that half away for the
+    two-up grid. With the model page built the same button swaps the page
+    back instead (see test_hide_map_never_blanks_the_model_page_half)."""
+    monkeypatch.setattr(win, "model_browser", None, raising=False)
+
+
+def test_hiding_the_map_restores_the_two_up_grid(win, monkeypatch):
     """The whole tab back, laid out the way it was written for."""
+    _without_the_model_page(win, monkeypatch)
     page = _products(win)
     tog = _toggle(page)
     assert not win._meso_map_host.isHidden()
@@ -96,7 +105,8 @@ def test_hiding_the_map_restores_the_two_up_grid(win):
     assert tog.text() == "Hide map"
 
 
-def test_the_toggle_survives_repetition(win):
+def test_the_toggle_survives_repetition(win, monkeypatch):
+    _without_the_model_page(win, monkeypatch)
     page = _products(win)
     tog = _toggle(page)
     for _ in range(4):
@@ -106,6 +116,73 @@ def test_the_toggle_survives_repetition(win):
         tog.click()
         QApplication.processEvents()
         assert win._meso_grid_cols == 1
+
+
+def _on_screen(w, page):
+    """Would `w` be seen with the Products page up? isVisibleTo, not
+    isVisible: the offscreen window is never shown, so isVisible is False for
+    everything, and what matters is that nothing between the widget and the
+    page is hidden."""
+    return w.isVisibleTo(page)
+
+
+def test_hide_map_never_blanks_the_model_page_half(win):
+    """The dead end this closes: 🗺 Region map puts the picker in front, and
+    its Hide map folded away the whole right half — the model page, the
+    🗺/📈/⚙ swap row and the button itself — beside a rows column the model
+    page keeps hidden. The view went blank with nothing on screen to bring it
+    back. The old test pressed the hidden Show map from code, so it passed.
+
+    Hide map means the page comes back now, and after it every control that
+    trades this half is still somewhere a person can press it."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    page = _products(win)
+    mb = win.model_browser
+    try:
+        win._mb_map_btn.click()                    # 🗺 Region map
+        QApplication.processEvents()
+        tog = _toggle(page)
+        assert _on_screen(tog, page), "Hide map is not on the region card"
+        assert not _on_screen(mb, page)
+
+        tog.click()
+        QApplication.processEvents()
+        assert not win._meso_map_host.isHidden(), \
+            "Hide map blanked the whole right half"
+        assert _on_screen(mb, page), "the model page did not come back"
+        assert win._mb_page_btn.isChecked() and not win._mb_map_btn.isChecked()
+        assert win._meso_grid_cols == 1, "the rows restacked behind the page"
+        pressable = [b for b in page.findChildren(QPushButton)
+                     if _on_screen(b, page)]
+        for b in (win._mb_map_btn, win._mb_page_btn, win._mb_rows_btn):
+            assert b in pressable, f"{b.text()!r} went off screen"
+
+        # ...and the map is one press away again, Hide map and all.
+        win._mb_map_btn.click()
+        QApplication.processEvents()
+        assert _on_screen(win._region_map_card, page)
+        assert _on_screen(_toggle(page), page)
+    finally:
+        win._show_model_browser(True)
+        QApplication.processEvents()
+
+
+def test_the_region_picker_describes_the_model_page_it_serves(win):
+    """With the page built, a region click lands on the page and the rows are
+    hidden, so "jump to the matching product row below" and "the region map
+    stays where it is" described a layout that is not on screen."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    sub = win.meso_subtabs
+    hint = win._region_map_card.findChild(QLabel, "SectionHint")
+    words = [hint.text(), win._mb_map_btn.toolTip(),
+             sub.tabToolTip(sub.indexOf(win._meso_products_page))]
+    for text in words:
+        assert "product row" not in text, text
+        assert "stays where it is" not in text, text
+    assert "model page" in words[0] and "model page" in words[1]
+    assert "model page" in words[2] and "⚙ Rows" in words[2]
 
 
 def test_every_region_row_survives_the_restack(win):

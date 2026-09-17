@@ -18795,8 +18795,9 @@ class WeatherLauncherApp(QMainWindow):
             _b.setObjectName("Param")
             _b.setCheckable(True)
         self._mb_map_btn.setToolTip(
-            "Back to the world region picker — hover a box for what that "
-            "region carries, click to jump to its product row.")
+            "The world region picker, in place of the model page — hover a "
+            "box for what that region carries, click one to put the model "
+            "page on that region and bring the page back.")
         self._mb_page_btn.setToolTip(
             "NEXLAB's model page over this suite's own engines: the models "
             "across the top, the parameters by level down the side, and the "
@@ -18831,6 +18832,34 @@ class WeatherLauncherApp(QMainWindow):
             "the polar discs and the render overlays. Picking a product is "
             "this page's job either way.")
         row.addWidget(self._mb_rows_btn)
+        # The picker's hint and the Products tab's tooltip were written for the
+        # view before this page: a region click jumps "to the matching product
+        # row below", and "the region map stays where it is". With the page
+        # built the rows are hidden, a click lands on the page, and the map
+        # takes turns with it, so they say that instead.
+        hint = getattr(self, "_region_map_hint", None)
+        if hint is not None:
+            hint.setText(
+                "Hover a box to see what that region carries — click it to "
+                "put the model page on that region. Scroll to zoom, drag to "
+                "pan, double-click to reset.")
+        sub = getattr(self, "meso_subtabs", None)
+        products = getattr(self, "_meso_products_page", None)
+        tab = sub.indexOf(products) \
+            if sub is not None and products is not None else -1
+        if tab >= 0:
+            sub.setTabToolTip(
+                tab, "Make files, on the model page: Analysis or Forecast, "
+                     "the region, Select Model and Select Run, a parameter, "
+                     "and the forecast hours as a grid (a lit hour is one "
+                     "the background rota already built). Generate this hour "
+                     "or Generate the loop + MP4, styled per the Saved-look "
+                     "dropdown; every chart a run makes lands on the Preview "
+                     "tab. 🗺 Region map swaps the world picker into this "
+                     "half, and ⚙ Rows brings back the launcher rows for what "
+                     "the page does not carry: the CONUS archive scroll, the "
+                     "polar discs and the render overlays. Browse keeps the "
+                     "globe.")
 
         # What keeps the page honest: every picker it mirrors, plus the rota
         # landing a fan. Wired here rather than inside the panel because these
@@ -18928,11 +18957,15 @@ class WeatherLauncherApp(QMainWindow):
         v = QVBoxLayout(card)
         v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         head = QHBoxLayout()
-        head.addWidget(_section_header(
+        hdr = _section_header(
             "World Region Picker",
             "Hover a box to see what that region carries — click it to jump "
             "to the matching product row below. Scroll to zoom, drag to pan, "
-            "double-click to reset."), 1)
+            "double-click to reset.")
+        # Kept so _build_model_browser can reword it: with the model page in
+        # front, a click lands on the page and there is no row below to jump to.
+        self._region_map_hint = hdr.findChild(QLabel, "SectionHint")
+        head.addWidget(hdr, 1)
         # _toggle is defined below the panel; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
@@ -18961,6 +18994,16 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(panel)
 
         def _toggle():
+            # WITH THE MODEL PAGE BUILT this card is one of the two things that
+            # take turns in the right half (see _build_model_browser), and the
+            # host it would fold away also holds the model page, the 🗺/📈/⚙
+            # swap row and this button. The rows column is hidden there too,
+            # so hiding the host left an empty half and nothing on screen that
+            # could bring it back short of a restart. There, "Hide map" does
+            # what 📈 Model page does: the map goes and the page comes back.
+            if getattr(self, "model_browser", None) is not None:
+                self._show_model_browser(True)
+                return
             show = panel.isHidden()
             panel.setVisible(show)
             # isHidden, not isVisible: the latter is False for everything on
