@@ -1142,15 +1142,40 @@ def _ecmwf_fetch_grib(run, fhr, selectors):
     return tf.name
 
 
+def _no_grib_messages(path):
+    """The error for a GRIB reply that decodes to nothing, naming the file."""
+    try:
+        size = f"{os.path.getsize(path):,} bytes"
+    except OSError:
+        size = "unreadable"
+    return (f"no GRIB messages in {os.path.basename(path)} ({size}) -- the "
+            f"download was empty or cut short")
+
+
+def _pygrib_or_raise():
+    """pygrib, for a machine with no eccodes; otherwise say that neither
+    GRIB reader is installed rather than naming only the fallback."""
+    try:
+        import pygrib
+    except ImportError:
+        raise RuntimeError("cannot read GRIB: neither eccodes nor pygrib is "
+                           "installed") from None
+    return pygrib
+
+
 def _read_grib_messages(path):
     """Decode every message in a small GRIB file -> {shortName: (vals2d, lats,
     lons)}. Lat/lon come from eccodes' 'latitudes'/'longitudes' arrays, so this
     works for ANY grid — the ECMWF regular 0.25° lat/lon AND the NAM nest's
     Lambert conformal projection — with no regular-grid assumption. eccodes
-    first (already a FrostByte dep via meso_wpac.py), pygrib fallback."""
+    (already a FrostByte dep via meso_wpac.py), or pygrib where eccodes is
+    not installed at all."""
     out = {}
     try:
         import eccodes as ec
+    except ImportError:
+        ec = None
+    if ec is not None:
         with open(path, 'rb') as f:
             while True:
                 gid = ec.codes_grib_new_from_file(f)
@@ -1179,11 +1204,15 @@ def _read_grib_messages(path):
                     out[sn] = (vals, lats, lons)
                 finally:
                     ec.codes_release(gid)
-        if out:
-            return out
-    except ImportError:
-        pass
-    import pygrib
+        if not out:
+            # eccodes READ the file and found no messages in it: an empty or
+            # cut-off download. pygrib cannot find messages eccodes did not,
+            # and the shipped env does not carry it, so falling through to it
+            # reported a bad download as "No module named 'pygrib'" -- which
+            # reads as a broken install.
+            raise RuntimeError(_no_grib_messages(path))
+        return out
+    pygrib = _pygrib_or_raise()
     with pygrib.open(path) as g:
         for msg in g:
             lats, lons = msg.latlons()
@@ -2914,7 +2943,7 @@ def _hrrr_apcp_nomads(h0, h1):
                         finally:
                             ec.codes_release(gid)
             except ImportError:
-                import pygrib
+                pygrib = _pygrib_or_raise()
                 with pygrib.open(path) as g:
                     for msg in g:
                         if int(getattr(msg, 'startStep', -1)) == 0 and \

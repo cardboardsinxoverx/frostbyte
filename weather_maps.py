@@ -13500,10 +13500,13 @@ def _hrrr_smoke_grib(var_params, run_dt, fhr=0):
 
 def _read_grib_msgs_small(path):
     """{shortName: (vals2d, lats, lons)} for every message in a small GRIB
-    (eccodes first, pygrib fallback; coded-missing -> NaN)."""
+    (eccodes, or pygrib where eccodes is not installed; coded-missing -> NaN)."""
     out = {}
     try:
         import eccodes as ec
+    except ImportError:
+        ec = None
+    if ec is not None:
         with open(path, 'rb') as fh:
             while True:
                 gid = ec.codes_grib_new_from_file(fh)
@@ -13525,11 +13528,22 @@ def _read_grib_msgs_small(path):
                     out[sn] = (vals, lats, lons)
                 finally:
                     ec.codes_release(gid)
-        if out:
-            return out
+        if not out:
+            # eccodes read the file and found nothing: an empty or cut-off
+            # download. Falling through to pygrib (absent from the shipped
+            # env) reported that as "No module named 'pygrib'".
+            try:
+                size = f"{os.path.getsize(path):,} bytes"
+            except OSError:
+                size = "unreadable"
+            raise RuntimeError(f"no GRIB messages in {os.path.basename(path)} "
+                               f"({size}) -- the download was empty or cut short")
+        return out
+    try:
+        import pygrib
     except ImportError:
-        pass
-    import pygrib
+        raise RuntimeError("cannot read GRIB: neither eccodes nor pygrib is "
+                           "installed") from None
     with pygrib.open(path) as g:
         for msg in g:
             lats, lons = msg.latlons()
