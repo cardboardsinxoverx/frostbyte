@@ -16221,7 +16221,7 @@ class WeatherLauncherApp(QMainWindow):
         now_ = time.time()
         stale_s = self._fan_refresh_s()
         rec = self._fan_on_run(
-            self._fan_current(idx.get(key), now_, stale_s), run)
+            self._fan_current(idx.get(key), now_, self._fan_keep_s(key)), run)
         if rec is None:
             logging.info("fan index: %s drawn off the %s run, older than the "
                          "hours already filed — not filed", key,
@@ -16284,6 +16284,26 @@ class WeatherLauncherApp(QMainWindow):
                  if hasattr(self, "fcst_model") else "GFS")
         return FAN_REFRESH_S.get(model, FAN_DEFAULT_REFRESH_S)
 
+    def _fan_keep_s(self, key):
+        """How long a filed HOUR of `key` stays worth serving.
+
+        The model's cadence, for a 'Latest' fan: a newer cycle is due by
+        then. Forever, for a fan pinned to one cycle (--run in the recipe):
+        that run never changes, so there is nothing newer for its hours to
+        be replaced by. Aged on the cadence like a Latest fan, a pinned NAM
+        3km 12Z fan went dark from F000 an hour after each hour was built and
+        the rota rendered the same finished run again, once an hour, for as
+        long as it stayed pinned. The files still have to be on disk — the
+        preview sweep is what retires a pinned fan.
+
+        The skip list keeps the cadence either way (see _fan_register): an
+        hour a pinned run did not return is still asked for again once a
+        cycle, since a soft-caught miss looks the same as a hole in the
+        model's ladder."""
+        if "--run" in str(key or "").split():
+            return float("inf")
+        return self._fan_refresh_s()
+
     def _fan_lookup(self, key, max_age=None):
         """{hour: frame path} for `key`, or None when nothing usable is filed.
 
@@ -16295,7 +16315,7 @@ class WeatherLauncherApp(QMainWindow):
         rec = self._fan_index().get(key or "")
         if not isinstance(rec, dict):
             return None
-        limit = self._fan_refresh_s() if max_age is None else max_age
+        limit = self._fan_keep_s(key) if max_age is None else max_age
         now_ = time.time()
         built = float(rec.get("built", 0) or 0)
         stamps = rec.get("stamps") or {}
@@ -16623,7 +16643,7 @@ class WeatherLauncherApp(QMainWindow):
         idx = self._fan_index()
         now_ = time.time()
         rec = self._fan_on_run(
-            self._fan_current(idx.get(key), now_, self._fan_refresh_s()), run)
+            self._fan_current(idx.get(key), now_, self._fan_keep_s(key)), run)
         if rec is None:
             return False
         hours = dict(rec.get("hours") or {})

@@ -48,7 +48,7 @@ class Card(QWidget):
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
                "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
-               "_fan_current", "_fan_skips", "_fan_register",
+               "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
                "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
                "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
@@ -258,3 +258,57 @@ def test_a_piece_nothing_of_which_can_be_paired_cools_down_quietly(card,
     assert cool and cool[1] > time.time(), "no cooldown was booked"
     assert spec["key"] not in card._fan_index(), \
         "hours the model posted went into the skip list"
+
+
+# ---------------------------------------------------------------------------
+# 214aadd1 — a fan pinned to one cycle does not expire on the model's clock
+# ---------------------------------------------------------------------------
+def _age_hours(card, key, seconds):
+    """Put every hour (and skip) of `key` `seconds` into the past."""
+    idx = card._fan_index()
+    rec = idx[key]
+    then = time.time() - seconds
+    rec["stamps"] = {h: then for h in rec["stamps"]}
+    rec["built"] = then
+    with open(card._fan_index_path(), "w", encoding="utf-8") as f:
+        json.dump(idx, f)
+
+
+def test_a_pinned_cycle_stays_built_past_the_models_cadence(card, tmp_path):
+    """Pin NAM 3km 12Z: an hour after each hour was built it stopped being
+    served, the page's grid went dark from F000, and the rota rendered the
+    same finished run again, once an hour, for as long as it stayed pinned.
+    A cycle that is pinned never changes."""
+    card.fcst_model.setCurrentText("NAM 3km")
+    card.fcst_run.addItem("16 Sep 12Z")
+    card._fcst_run_stamps = {"16 Sep 12Z": "2026091612"}
+    card.fcst_run.setCurrentText("16 Sep 12Z")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "--run" in spec["key"].split()
+    hours = spec["hours"]
+    d = _frames(tmp_path, "anim_fcst_nam3k_pinned", len(hours))
+    assert card._fan_register(spec["key"], str(d), 8,
+                              command=spec["command"], hours=hours,
+                              asked=hours, run="2026091612") == "filed"
+    _age_hours(card, spec["key"], 5 * card._fan_refresh_s())
+    warm = card._fan_lookup(spec["key"])
+    assert warm and sorted(warm["hours"]) == hours, \
+        "a pinned run's hours aged out on the model's hourly cadence"
+    assert card._fan_next_piece(spec) is None, \
+        "the rota was about to render a finished pinned run again"
+    # another piece of the same pinned fan keeps the old hours beside it
+    e = _frames(tmp_path, "anim_fcst_nam3k_pinned_b", 1)
+    card._fan_register_live(spec["key"], 30, str(e / "frame_000.png"),
+                            run="2026091612")
+    assert sorted(card._fan_lookup(spec["key"])["hours"]) == hours + [30]
+
+    # 'Latest' still ages on the cadence: a newer cycle is due by then.
+    card.fcst_run.setCurrentText("Latest")
+    latest, _why = card._fcst_anim_spec()
+    assert "--run" not in latest["key"].split()
+    f = _frames(tmp_path, "anim_fcst_nam3k_latest", len(hours))
+    card._fan_register(latest["key"], str(f), 8, command=latest["command"],
+                       hours=hours, asked=hours, run="2026091612")
+    _age_hours(card, latest["key"], 2 * card._fan_refresh_s())
+    assert card._fan_lookup(latest["key"]) is None
