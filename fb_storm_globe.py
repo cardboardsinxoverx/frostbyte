@@ -273,7 +273,8 @@ def is_advised(system):
     drawing it as the former is the map claiming something nobody said.
 
     An invest is never "advised" in this sense and is not judged here: it is
-    a genesis candidate with its own layer and its own toggle.
+    a genesis candidate with its own layer and its own toggle. Whether an
+    agency is still WATCHING it is drop_unnamed_invests's question.
 
     For AL/EP/CP the test is authoritative — NHC's CurrentStorms IS the list
     of systems being advised, so a system that reached us only through the
@@ -349,6 +350,12 @@ def active_systems(timeout=25, advised_only=True):
                 continue
             seen.add(sid)
             num = int(m.group(2))
+            # An invest's NRL id carries the hour it was opened
+            # ("al9820262026091612"): what drop_unnamed_invests needs to
+            # tell an invest too new for the last outlook from a dead one.
+            bm = re.match(r"^[a-z]{2}\d{6}(\d{4})(\d{2})(\d{2})(\d{2})$",
+                          str(s.get("id") or "").lower())
+            born = ("%s-%s-%sT%s:00Z" % bm.groups()) if bm else ""
             out.append({
                 "id": sid, "name": (s.get("name") or "").upper(),
                 "agency": warning_agency(sid[:2]) or "JTWC",
@@ -358,7 +365,7 @@ def active_systems(timeout=25, advised_only=True):
                 "vmax": _f(s.get("vmax"), 0), "mslp": None,
                 "mdir": None, "mkt": None, "adv": "", "fix_t": "",
                 "adv_url": "", "disc_url": "",
-                "invest": num >= 90,
+                "invest": num >= 90, "born": born,
             })
     except Exception as e:                                     # noqa: BLE001
         logger.warning("storm globe: NRL tcweb feed failed (%s: %s)",
@@ -375,6 +382,93 @@ def active_systems(timeout=25, advised_only=True):
                         s.get("id"), s.get("name"), s.get("feed"),
                         s.get("cls"))
     return kept
+
+
+# The letter JTWC writes an invest with, per ATCF basin, and NHC's.
+_INVEST_LETTERS = {"WP": "W", "IO": "AB", "SH": "SP", "AL": "L", "EP": "E",
+                   "CP": "C"}
+# An invest opened within this long before an outlook may simply not be in
+# it yet, however the outlook reads.
+INVEST_OUTLOOK_SLACK_H = 1.0
+
+
+def _iso_utc(v):
+    try:
+        return datetime.strptime(str(v)[:16], "%Y-%m-%dT%H:%M").replace(
+            tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def drop_unnamed_invests(systems, gtwo=None, jtwc=None, timeout=20):
+    """`systems` without the invests no agency is watching any more.
+
+    NRL's catalog lists an invest until someone takes it down, and that can
+    be days after the agency stopped writing about it: IO942026 (94A) was
+    still there after JTWC's ABIO10 said "TROPICAL DISTURBANCE SUMMARY:
+    NONE", so the auto-build kept giving it a tracker that spent minutes
+    fetching and plotted nothing and a shear trend that failed every 45
+    minutes, and the storm globe kept drawing it. is_advised passes every
+    invest -- an invest is nobody's warning -- so this asks the outlooks
+    instead: NHC's text outlook names its invests ("Central Subtropical
+    Atlantic (AL98)"), and JTWC's bulletins list theirs.
+
+    An invest is dropped only when the outlook that covers it came back,
+    does not name it, and was issued after the invest was opened (NRL's id
+    carries that hour). An outlook that did not come back, or one older than
+    the invest, cannot say, and the invest stays.
+
+    `gtwo` and `jtwc` are genesis_areas() and jtwc_areas() results; either
+    is fetched here only when an invest needs it and it was not passed.
+    """
+    systems = list(systems or [])
+    invests = [st for st in systems if st.get("invest")]
+    if not invests:
+        return systems
+    nhc = [st for st in invests if st.get("basin") in ("AL", "EP", "CP")]
+    if nhc and gtwo is None:
+        gtwo = genesis_areas(timeout=timeout)
+    if len(nhc) < len(invests) and jtwc is None:
+        jtwc = jtwc_areas(timeout=timeout, alerts=False)
+    texts = (gtwo or {}).get("text") or {}
+    bulletins = (jtwc or {}).get("bulletins") or {}
+    jtwc_named = {str(a.get("invest") or "").upper()
+                  for a in (jtwc or {}).get("areas") or []}
+    keep = []
+    for st in systems:
+        sid = str(st.get("id") or "").upper()
+        basin, num = sid[:2], sid[2:4]
+        if not st.get("invest") or basin not in _INVEST_LETTERS:
+            keep.append(st)
+            continue
+        letters = _INVEST_LETTERS[basin]
+        if basin in ("AL", "EP", "CP"):
+            office = "NHC"
+            tx = (texts.get("Atlantic") if basin == "AL" else
+                  texts.get("Pacific") or texts.get("Central Pacific"))
+            issued = _iso_utc((tx or {}).get("issued"))
+            words = " ".join(a.get("title", "") + " " + a.get("body", "")
+                             for a in ((tx or {}).get("areas") or {}).values())
+            named = bool(re.search(r"\b(?:%s%s|%s%s)\b"
+                                   % (basin, num, num, letters), words))
+            heard = tx is not None
+        else:
+            office = "JTWC"
+            which = ("ABIO10" if jtwc_outlook_url(basin, st.get("lon"))
+                     == _ABIO_URL else "ABPW10")
+            bl = bulletins.get(which)
+            issued = _iso_utc((bl or {}).get("issued"))
+            named = any(num + ch in jtwc_named for ch in letters)
+            heard = bl is not None
+        born = _iso_utc(st.get("born"))
+        too_new = (born is not None and issued is not None
+                   and born > issued - timedelta(hours=INVEST_OUTLOOK_SLACK_H))
+        if heard and not named and not too_new:
+            logger.info("storm globe: %s is no longer in %s's outlook -- "
+                        "not drawn or built as a live invest", sid, office)
+            continue
+        keep.append(st)
+    return keep
 
 
 # ---------------------------------------------------------------------------
@@ -1829,6 +1923,9 @@ def _rtf_plain(text):
     return re.sub(r"[{}]", "", t)
 
 
+_SEVEN_DAY_RE = re.compile(r"Formation chance through 7 days", re.I)
+
+
 def outlook_paragraphs(text):
     """What a Tropical Weather Outlook SAYS about each numbered area.
 
@@ -1883,21 +1980,46 @@ def outlook_paragraphs(text):
         if not hm:
             i += 1
             continue
+        num = hm.group(1)
         body = [hm.group(3).strip()] if hm.group(3).strip() else []
         i += 1
+        # An area runs to the next area's number, not to the first blank
+        # line. On a landfall day NHC writes an area in two paragraphs --
+        # the watch/warning and recon words after a blank line, the second
+        # one opening with the SAME number again ("1. Interests along the
+        # southwest Louisiana and Upper Texas coasts should monitor...",
+        # "1. * Formation chance through 48 hours") -- and stopping at the
+        # blank line lost that paragraph and both odds lines from a card
+        # that calls its text verbatim: 10 of 335 archived issuances.
         while i < len(lines):
             nxt = lines[i]
-            if heading.match(nxt) or re.match(r"^\s*(\$\$|&&|Forecasters?\b)", nxt):
+            if re.match(r"^\s*(\$\$|&&|Forecasters?\b)", nxt):
+                break
+            again = re.match(r"^\s*(\d{1,2})\.\s+", nxt)
+            if again and again.group(1) != num and heading.match(nxt):
                 break
             if not nxt.strip():
-                if body:
-                    break
+                if body and body[-1]:
+                    body.append("")
                 i += 1
                 continue
+            if again and again.group(1) == num:
+                nxt = nxt[again.end():]
             body.append(nxt.strip())
             i += 1
-        out["areas"][hm.group(1)] = {"title": hm.group(2).strip(),
-                                     "body": "\n".join(body)}
+        # ...and a paragraph after the area's last odds line belongs to no
+        # area: the High Seas note under the last one. An area with no odds
+        # line at all keeps only its first paragraph, as it always did.
+        last = max((k for k, b in enumerate(body)
+                    if _SEVEN_DAY_RE.search(b)), default=None)
+        if last is not None:
+            body = body[:last + 1]
+        elif "" in body:
+            body = body[:body.index("")]
+        while body and not body[-1]:
+            body.pop()
+        out["areas"][num] = {"title": hm.group(2).strip(),
+                             "body": "\n".join(body)}
     return out
 
 
@@ -2120,23 +2242,53 @@ def _tie_words_to_shapes(gt):
     that number means no tkey: the page says the words did not come with
     the shapes rather than borrowing another basin's paragraph 1.
 
-    `atcf` is the basin code a right-click asks the outlook of: AL for the
-    Atlantic, and for the Pacific CP west of 140W (CPHC's water) and EP
-    east of it.
+    `office` is who wrote those words, and `atcf` the basin code a
+    right-click asks the whole outlook of -- both read off the PRODUCT the
+    words came in. Since 2025 the zip's Pacific text is NHC's MIATWOEP,
+    scoped "east of 180 longitude" and numbered across the eastern and
+    central Pacific, so an area west of 140W quoting it is NHC's paragraph
+    and its whole outlook is MIATWOEP; crediting CPHC (and fetching
+    HFOTWOCP, whose paragraphs carry no numbers) put the wrong office over
+    NHC's words. Only a Pacific shape whose words did not come falls back
+    on the water: CP west of 140W, EP east of it.
+
+    That longitude is taken once per basin and area -- the X's where there
+    is one, else the polygon's mean -- so an area and its own X can never
+    name two offices.
     """
-    lut = {k.lower(): k for k in gt.get("text", {})}
-    for shape in list(gt.get("areas", [])) + list(gt.get("points", [])):
+    texts = gt.get("text", {})
+    lut = {k.lower(): k for k in texts}
+    shapes = list(gt.get("areas", [])) + list(gt.get("points", []))
+
+    def _id(shape):
+        return (str(shape.get("basin") or "").lower(),
+                str(shape.get("area") or ""))
+
+    where = {}
+    for shape in gt.get("points", []):
+        if shape.get("lon") is not None:
+            where.setdefault(_id(shape), shape["lon"])
+    for shape in gt.get("areas", []):
+        xs = [p[0] for p in shape.get("pts") or []]
+        if xs:
+            where.setdefault(_id(shape), sum(xs) / len(xs))
+    for shape in shapes:
         key = lut.get(str(shape.get("basin") or "").lower())
         shape["tkey"] = (key if key and str(shape.get("area") or "")
-                         in gt["text"][key]["areas"] else "")
-        if "lon" in shape:
-            lon = shape["lon"]
-        else:
-            xs = [p[0] for p in shape.get("pts") or []]
-            lon = sum(xs) / len(xs) if xs else 0.0
+                         in texts[key]["areas"] else "")
+        product = texts[key].get("product", "") if shape["tkey"] else ""
         b = str(shape.get("basin") or "").lower()
-        shape["atcf"] = ("AL" if "atlantic" in b else
-                         "CP" if ("central" in b or lon < -140.0) else "EP")
+        if "atlantic" in b or product == "MIATWOAT":
+            atcf = "AL"
+        elif product == "MIATWOEP":
+            atcf = "EP"
+        elif product == "HFOTWOCP" or "central" in b:
+            atcf = "CP"
+        else:
+            atcf = "CP" if where.get(_id(shape), 0.0) < -140.0 else "EP"
+        shape["atcf"] = atcf
+        shape["office"] = ("CPHC" if product == "HFOTWOCP"
+                           or (not product and atcf == "CP") else "NHC")
 
 
 # JTWC's ring. The bulletin gives a POINT and a 24 h rating and never a
@@ -2262,6 +2414,36 @@ def _tcfa_box(line, half_nm, n=12):
 TCFA_REISSUE_H = 36.0
 TCFA_LAPSE_GRACE_H = 3.0
 TCFA_MATCH_NM = 450.0
+# An alert whose SUBJ names another invest is still this one's when its
+# circulation center sits on the bulletin's position: the file came from
+# this invest's own address, and JTWC has typed "(INVEST 95W)" over remarks
+# about 96W.
+TCFA_SAME_CENTER_NM = 60.0
+
+
+def _item_readings(item):
+    """Where the bulletin's paragraph could have meant the disturbance to
+    be, best first: the position read, then -- for a position JTWC may have
+    mistyped -- the hemisphere slips that stay in the area, and the
+    previous position. Each is ((lat, lon), placed, typed)."""
+    at = (item["lat"], item["lon"])
+    # the current position as typed: only a paragraph that HAS one can
+    # have mistyped it (a ring already on the previous position for want
+    # of a current one has nothing to slip)
+    typed = item.get("typed") or (
+        [item["lat"], item["lon"]] if item.get("placed") == "current"
+        else None)
+    out = [(at, item.get("placed") or "current", item.get("typed"))]
+    if typed is None:
+        return out
+    areas = fb_jtwc_stwa.home_areas(item.get("area") or "", item["invest"])
+    for q in fb_jtwc_stwa.hemisphere_slips(tuple(typed)):
+        if q != at and fb_jtwc_stwa.in_area(areas, q):
+            out.append((q, "corrected", list(typed)))
+    prev = tuple(item["prev"]) if item.get("prev") else None
+    if prev and prev != at and fb_jtwc_stwa.in_area(areas, prev):
+        out.append((prev, "previous", list(typed)))
+    return out
 
 
 def _fetch_jtwc_tcfa(url, timeout=20):
@@ -2269,14 +2451,26 @@ def _fetch_jtwc_tcfa(url, timeout=20):
     return fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT", timeout=timeout)
 
 
-def _tcfa_for(area, item, bulletin, text, url, now):
+def _tcfa_for(area, item, bulletin, text, url, now, modified=None):
     """The alert payload for one suspect area, or None if `text` is not an
-    alert this map should draw for it (see the rules above)."""
+    alert this map should draw for it (see the rules above).
+
+    `modified` is the file's Last-Modified, when the server gave one. It
+    dates the alert outright: the DDHHMM is read as the one nearest the day
+    the file was posted, not the bulletin's, so an earlier invest's alert
+    under a recycled number cannot pass for this one's by landing within
+    the hour before the citation."""
     ref = bulletin["issued"] or now
-    a = fb_jtwc_stwa.parse_tcfa(text, ref=ref) if text else None
+    a = (fb_jtwc_stwa.parse_tcfa(text, ref=modified or ref) if text
+         else None)
     if a is None or a["cancelled"] or a["shape"] not in ("line", "radius"):
         return None
-    if a["invest"] and item["invest"] and a["invest"] != item["invest"]:
+    at = a["center"] or (a["point"] if a["shape"] == "radius"
+                         else a["line"][0])
+    if (a["invest"] and item["invest"]
+            and item["invest"] not in (a.get("invests") or [a["invest"]])
+            and _haversine_nm(at[0], at[1], item["lat"], item["lon"])
+            > TCFA_SAME_CENTER_NM):
         return None
     issued = a["issued"]
     if issued is None:
@@ -2288,12 +2482,26 @@ def _tcfa_for(area, item, bulletin, text, url, now):
     if not (floor - timedelta(hours=1) <= issued
             <= max(floor, ref) + timedelta(hours=TCFA_REISSUE_H)):
         return None
+    if modified is not None and modified < floor - timedelta(hours=1):
+        return None                   # the file predates the alert cited
     if a["expires"] and a["expires"] < now - timedelta(hours=TCFA_LAPSE_GRACE_H):
         return None
-    at = a["center"] or (a["point"] if a["shape"] == "radius"
-                         else a["line"][0])
-    if _haversine_nm(at[0], at[1], item["lat"], item["lon"]) > TCFA_MATCH_NM:
+    # The alert is about THIS disturbance when its center is near where the
+    # paragraph puts it. A paragraph with a hemisphere mistyped the reader
+    # could not settle on its own ("14.9S 149.W" beside a previous position
+    # of 14.8S 149.3E) is settled here: the alert is JTWC's second word on
+    # where the system is, and the ring moves to the reading it confirms.
+    near = [r for r in _item_readings(item)
+            if _haversine_nm(at[0], at[1], r[0][0], r[0][1]) <= TCFA_MATCH_NM]
+    if not near:
         return None
+    (lat, lon), placed, typed = near[0]
+    if (lat, lon) != (item["lat"], item["lon"]):
+        logger.info("storm globe: %s ringed at %s, where its Formation Alert "
+                    "puts it (the bulletin reads %s)", item["invest"],
+                    (lat, lon), (item["lat"], item["lon"]))
+        area.update(lat=lat, lon=lon, placed=placed, typed=typed or [],
+                    pts=_nm_ring(lon, lat, JTWC_RING_NM))
     if a["shape"] == "line":
         ring, axis = _tcfa_box(a["line"], a["width_nm"])
     else:
@@ -2316,7 +2524,7 @@ def _tcfa_for(area, item, bulletin, text, url, now):
     }
 
 
-def jtwc_areas(timeout=20, now=None):
+def jtwc_areas(timeout=20, now=None, alerts=True):
     """JTWC's suspect areas, both bulletins, as rings with their words.
 
     The JTWC basins' answer to genesis_areas: every disturbance ABPW10 and
@@ -2330,6 +2538,9 @@ def jtwc_areas(timeout=20, now=None):
     circle) the alert says formation is possible within -- with its
     verbatim statement and the time it runs to. Only an alert the bulletin
     vouches for is kept: see _tcfa_for.
+
+    `alerts` False reads the bulletins only, for a caller that wants to
+    know which invests JTWC is watching and not what their alerts say.
 
     Returns {"areas": [...], "alerts": [...], "bulletins": {"ABPW10":
     {header, issued, valid, reissued, corrected}}}. A bulletin that did not
@@ -2361,6 +2572,7 @@ def jtwc_areas(timeout=20, now=None):
                 "invest": it["invest"] or "", "kind": it["kind"],
                 "lon": it["lon"], "lat": it["lat"],
                 "placed": it["placed"] or "",
+                "typed": it.get("typed") or [],
                 "potential": it["potential"] or "",
                 "trend": it["trend"] or "",
                 "tcfa": it["tcfa"]["wmo"] if it["tcfa"] else "",
@@ -2369,7 +2581,8 @@ def jtwc_areas(timeout=20, now=None):
                 "alert": "",
             }
             out["areas"].append(area)
-            if it["invest"] and (it["tcfa"] or it["potential"] == "HIGH"):
+            if alerts and it["invest"] and (it["tcfa"]
+                                            or it["potential"] == "HIGH"):
                 url = fb_jtwc_stwa.tcfa_url(it["invest"], b["issued"] or now)
                 if url:
                     wanted.append((area, it, b, url))
@@ -2380,7 +2593,8 @@ def jtwc_areas(timeout=20, now=None):
             texts = dict(zip(urls, pool.map(
                 lambda u: _fetch_jtwc_tcfa(u, timeout), urls)))
         for area, it, b, url in wanted:
-            al = _tcfa_for(area, it, b, texts.get(url, ""), url, now)
+            al = _tcfa_for(area, it, b, texts.get(url, ""), url, now,
+                           modified=fb_jtwc_stwa.last_modified(url))
             if al is None:
                 logger.info("storm globe: no current Formation Alert drawn "
                             "for %s (%s)", it["invest"], url)
@@ -3077,6 +3291,16 @@ def build_payload(env=True, decks=True, progress=None):
 
     say("asking who is alive")
     systems = active_systems()
+
+    say("fetching the genesis outlooks")
+    # NHC's and JTWC's are two hosts and two small fetches; neither waits
+    # for the other. Read before the tracks, because they are also what says
+    # which invests anyone is still watching.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_gtwo = pool.submit(genesis_areas)
+        f_jtwc = pool.submit(jtwc_areas)
+        gtwo, jtwc = f_gtwo.result(), f_jtwc.result()
+    systems = drop_unnamed_invests(systems, gtwo=gtwo, jtwc=jtwc)
     say(f"{len(systems)} live system(s)")
 
     if decks and systems:
@@ -3086,14 +3310,6 @@ def build_payload(env=True, decks=True, progress=None):
         # latency-bound and the wall clock is one storm's worth, not ten.
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(storm_layers, systems))
-
-    say("fetching the genesis outlooks")
-    # NHC's and JTWC's are two hosts and two small fetches; neither waits
-    # for the other.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_gtwo = pool.submit(genesis_areas)
-        f_jtwc = pool.submit(jtwc_areas)
-        gtwo, jtwc = f_gtwo.result(), f_jtwc.result()
 
     tiles = env_tiles(progress=progress, fixes=_fix_hours(systems)) \
         if env else []

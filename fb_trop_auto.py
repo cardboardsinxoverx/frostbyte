@@ -23,8 +23,9 @@ first, because that is the truth and it survives a restart for free: a cone
 rendered twenty minutes ago is a cone, whoever made it — the watch scripts,
 a hand click, or the last run of this. But an mtime alone cannot answer for
 a product that legitimately renders NOTHING. Aircraft Recon on a storm no
-plane has flown writes no file and exits 0; so does a tracker for a storm
-with nothing posted yet. On an mtime-only rule those retry on every launch
+plane has flown writes no file (and exits EXIT_NOTHING, a finished run -- see
+outcome); a tracker for a storm with nothing posted yet writes none and exits
+0. On an mtime-only rule those retry on every launch
 forever — which, in a dev tree that gets relaunched twenty times an hour, is
 a permanent background load and (for the discussion row) a permanent bill.
 So every ATTEMPT is recorded too, and a key that was tried recently is not
@@ -117,6 +118,26 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 # deliberately absent — see the module docstring.
 STORM_ROWS = ("track", "diag", "discussion", "recon")
 BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace")
+
+# The exit code a product uses for "the run worked and there is nothing to
+# make" (tc_recon.EXIT_NO_FLIGHTS: no aircraft has flown the storm). Only the
+# rows listed here speak it -- elsewhere a non-zero exit is a failure, and
+# tc_discussion's 3-5 are real ones -- with what the tab says instead of
+# "failed".
+EXIT_NOTHING = 10
+NOTHING_SAID = {"recon": "no aircraft has flown it"}
+
+
+def outcome(key, code):
+    """'built', 'nothing' (a finished run with nothing to make) or 'failed'
+    for a run of `key` that exited `code`. Both of the first two are a
+    success to the ledger: a storm no plane has flown is held for the row's
+    own refresh window, not the fail leash."""
+    if code == 0:
+        return "built"
+    if code == EXIT_NOTHING and str(key).split(":", 1)[0] in NOTHING_SAID:
+        return "nothing"
+    return "failed"
 
 
 class Job:
@@ -244,6 +265,19 @@ class Ledger:
             hold = min(hold, RETRY_FAIL_S)
         return when + hold
 
+    def failed_since(self, key, when):
+        """Is the newest attempt at `key` a failure booked at or after
+        `when` (an mtime)? A run is booked failed at launch and again when
+        it fails or is killed, so a file with an mtime at or before that
+        booking came from the attempt that failed."""
+        ent = self.entries.get(key)
+        if not isinstance(ent, dict) or ent.get("ok"):
+            return False
+        try:
+            return float(ent.get("t") or 0.0) >= float(when)
+        except (TypeError, ValueError):
+            return False
+
     def forget(self, keys=None):
         """Drop entries — all of them, or one collection. This is what the
         'build everything now' path uses instead of reaching into the file."""
@@ -331,8 +365,12 @@ def stamp_globs(subdir, sid):
     return under(subdir, f"{sid}{ADVISORY_STAMP_SUFFIX}")
 
 
-def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None):
+def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None,
+                         consensus=False):
     """Record the advisory a product was built from, beside the product.
+
+    `consensus` says the cone is FrostByte's consensus stand-in: the advisory was out but
+    its official forecast track was not to be had. superseded() treats that as stale.
 
     Returns the path written, or None. NEVER raises: the picture is saved and announced
     before this runs, and a rota that finds no stamp simply falls back to the mtime rule
@@ -350,6 +388,7 @@ def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=Non
                        "office": office or "",
                        "advisory_time": (adv_time.isoformat()
                                          if adv_time is not None else ""),
+                       "consensus": bool(consensus),
                        "built": datetime.now(timezone.utc).isoformat()},
                       fh, indent=1, sort_keys=True)
         return path
@@ -399,10 +438,16 @@ def built_advisory(job, root=None):
     row, or a JTWC storm -- and every caller treats that as "cannot tell", falling back to
     the mtime rule rather than guessing the product is stale.
     """
+    stamp = built_stamp(job, root)
+    return stamp[0] if stamp else None
+
+
+def built_stamp(job, root=None):
+    """(advisory number, consensus) off this job's newest stamp, or None."""
     if not job.stamp_globs:
         return None
     root = root or output_root()
-    best_t, best_nr = 0.0, None
+    best_t, best = 0.0, None
     for pat in job.stamp_globs:
         for path in glob.iglob(os.path.join(root, pat)):
             try:
@@ -410,12 +455,14 @@ def built_advisory(job, root=None):
                 if mt <= best_t:
                     continue
                 with open(path, "r", encoding="utf-8") as fh:
-                    nr = adv_major((json.load(fh) or {}).get("advisory"))
+                    data = json.load(fh) or {}
+                nr = adv_major(data.get("advisory"))
+                consensus = bool(data.get("consensus"))
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             if nr is not None:
-                best_t, best_nr = mt, nr
-    return best_nr
+                best_t, best = mt, (nr, consensus)
+    return best
 
 
 def superseded(job, advisories, root=None):
@@ -431,14 +478,23 @@ def superseded(job, advisories, root=None):
     Conservative in both directions. No stamp, no storm, or no advisory in the feed and the
     answer is False -- the old rule stands rather than a guess sending everything round
     again on first launch.
+
+    A stamp marked `consensus` is stale whatever its number: that cone is FrostByte's
+    stand-in, drawn because the advisory's official forecast was not to be had yet, and
+    stamped with the same advisory number the official cone will carry -- so the number
+    alone held the stand-in up for the full refresh window after the official cone posted.
+    It rides the fail leash instead until an official cone is drawn.
     """
     if not (job.sid and job.stamp_globs and advisories):
         return False
     current = advisories.get(job.sid)
     if current is None:
         return False
-    built = built_advisory(job, root)
-    return built is not None and built < current
+    stamp = built_stamp(job, root)
+    if stamp is None:
+        return False
+    built, consensus = stamp
+    return consensus or built < current
 
 
 def newest_match(globs, root=None):
@@ -472,9 +528,22 @@ def due(job, now, ledger=None, root=None, advisories=None):
     brake is not released, only shortened to the fail leash — so a product that
     genuinely cannot reach the new advisory retries on the 45-minute cadence a
     failure gets, instead of spinning.
+
+    Nor does a file the last attempt left behind when that attempt FAILED. A
+    tracker suite saves its model-track PNG ten minutes into a fourteen-minute
+    run and its cone, intensity and landfall charts last; killed in between
+    (the app closed, the switch turned off) or dying there, it leaves a fresh
+    track_guidance PNG that matched the globs and held the job for the full
+    three hours with no cone on the tab. So when the ledger's newest entry
+    for the key is a failure booked at or after the newest matching file, the
+    file proves nothing and the fail leash decides. A file newer than the
+    failure -- the watch script's, a hand run's -- still holds it.
     """
     stale_adv = superseded(job, advisories, root)
-    if not stale_adv and newest_match(job.globs, root) > now - job.refresh_s:
+    newest = newest_match(job.globs, root)
+    if (not stale_adv and newest > now - job.refresh_s
+            and not (ledger is not None
+                     and ledger.failed_since(job.key, newest))):
         return False
     if ledger is not None and ledger.held_until(job, now, superseded=stale_adv) > now:
         return False

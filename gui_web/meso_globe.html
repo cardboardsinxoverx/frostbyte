@@ -5758,9 +5758,14 @@
     return hits[0];
   }
 
-  /* The office that wrote about an NHC area: CPHC's own outlook covers the
-     water west of 140W (the builder's `atcf`), NHC's the rest. */
-  function gOffice(a) { return gAtcf(a) === "CP" ? "CPHC" : "NHC"; }
+  /* The office that wrote about an NHC area. The builder stamps it off the
+     product the words came in (`office`): NHC's MIATWOEP covers the central
+     Pacific too, so the water alone cannot say. An area off an older
+     payload falls back on the water: CPHC west of 140W (`atcf`). */
+  function gOffice(a) {
+    if (a.office) return a.office;
+    return gAtcf(a) === "CP" ? "CPHC" : "NHC";
+  }
   /* ...and the basin code the whole-outlook ask carries. The builder
      stamps it; an area off an older payload has none, and falling through
      to the area's id would send an Atlantic area to JTWC. */
@@ -5949,7 +5954,19 @@
                 (bl.corrected ? " \u00b7 corrected" : "") +
                 (gAgo(bl.issued) ? " \u00b7 " + gAgo(bl.issued) : ""),
                 "paragraph " + hEsc(a.para)];
-    if (a.placed === "previous")
+    /* the paragraph's own position, where the ring is not on it: JTWC
+       types these by hand, and "14.9S 149.W" is a real bulletin's */
+    var typed = (a.typed && a.typed.length === 2)
+      ? fmtLat(a.typed[0]) + " " + fmtLon(a.typed[1]) : "";
+    if (a.placed === "corrected")
+      foot.push("ringed at " + fmtLat(a.lat) + " " + fmtLon(a.lon) +
+                ": the paragraph\u2019s " + typed +
+                " has a hemisphere letter mistyped");
+    else if (a.placed === "previous" && typed)
+      foot.push("ringed at JTWC\u2019s previous position: this bulletin\u2019s " +
+                "current one, " + typed + ", is outside the " +
+                hEsc(a.region));
+    else if (a.placed === "previous")
       foot.push("ringed at JTWC\u2019s previous position: this bulletin\u2019s " +
                 "current one did not come through");
     else if (/^from /.test(a.placed || ""))

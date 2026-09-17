@@ -393,6 +393,38 @@ def test_a_fresh_file_beats_an_absent_ledger_entry(empty_tree, led):
     assert "track:AL052026" not in keys(plan(storms, empty_tree, led))
 
 
+def test_half_a_suite_left_by_a_failed_build_does_not_hold_it(empty_tree, led):
+    """The tracker saves its model-track PNG ten minutes in and its cone
+    last. Killed or dead in between, that first PNG matched the globs and
+    held the job for three hours, so the tab showed a suite with no cone.
+    A file the failed attempt left is no proof; the fail leash decides."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    led.record("track:WP242026", ok=False, now=NOW - 300)   # killed after it
+    assert "track:WP242026" not in keys(plan(storms, empty_tree, led)), (
+        "still inside the fail leash")
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" in keys(late), (
+        "the leftover PNG held the job past the fail leash")
+
+
+def test_a_file_newer_than_the_failure_still_holds_the_job(empty_tree, led):
+    """A suite the watch script (or a hand run) finished after the auto-build
+    failed is a real product."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    led.record("track:WP242026", ok=False, now=NOW - 900)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_jtwc_cone.png",
+          age_s=600)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" not in keys(late)
+    led.record("track:WP242026", ok=True, now=NOW - 300)
+    assert "track:WP242026" not in keys(
+        plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S))
+
+
 # --------------------------------------------------------------------------
 # odds and ends
 # --------------------------------------------------------------------------
@@ -543,7 +575,8 @@ def win(tmp_path, monkeypatch):
 
     for name in ("_trop_auto_tick", "_trop_auto_done", "_trop_auto_toggled",
                  "_trop_auto_say", "_trop_auto_ledger", "_trop_auto_output",
-                 "_trop_auto_credit", "_trop_auto_credit_command"):
+                 "_trop_auto_credit", "_trop_auto_credit_command",
+                 "_trop_auto_book_killed"):
         setattr(_Win, name, getattr(G.WeatherLauncherApp, name))
     # Rebound as a staticmethod, which is what it is on the real class —
     # plain setattr would hand it `self` as the storm id.
@@ -611,6 +644,78 @@ def test_a_failed_build_stays_a_failure(win):
     assert not T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]["ok"]
 
 
+def _recon_job(sid="AL982026"):
+    return T.Job(f"recon:{sid}", f"Aircraft recon · INVEST ({sid})", "recon",
+                 ["python3", "tc_recon.py", "plot", "--basin", "atl",
+                  "--product", "both", "--storm", sid], [], T.REFRESH_DIAG_S, 5)
+
+
+def test_a_storm_no_aircraft_has_flown_is_not_a_failure(win):
+    """tc_recon says "no missions found" with its own exit code. Booked as a
+    failure (it used to exit 1), every unflown storm -- most East Pacific
+    storms and every NHC invest -- re-listed the HDOB archive every 45
+    minutes and put "failed Aircraft recon" on the tab each time."""
+    import tc_recon
+    assert tc_recon.EXIT_NO_FLIGHTS == T.EXIT_NOTHING, (
+        "the planner and the script must agree on what 'nothing' is")
+    win._trop_auto_plan = lambda **k: [_recon_job()]
+    win._trop_auto_tick()
+    win._trop_auto_done("recon:AL982026", tc_recon.EXIT_NO_FLIGHTS)
+    led = T.Ledger(win._trop_auto_led.path)
+    assert led.entries["recon:AL982026"]["ok"] is True
+    t = led.entries["recon:AL982026"]["t"]
+    assert led.held_until(_recon_job(), t) == t + T.REFRESH_DIAG_S, (
+        "held for the row's own window, not the fail leash")
+    assert "failed" not in win.trop_auto_status.text
+    assert "nothing to make" in win.trop_auto_status.text
+    assert not any("✘" in m or "failed" in m for m in win.said), win.said
+
+
+def test_nothing_to_make_is_only_spoken_by_the_rows_that_say_it():
+    """tc_discussion exits 3, 4 and 5 for real failures; no other row may
+    borrow the recon row's 'nothing flew'."""
+    assert T.outcome("recon:AL982026", 0) == "built"
+    assert T.outcome("recon:AL982026", T.EXIT_NOTHING) == "nothing"
+    assert T.outcome("recon:AL982026", 1) == "failed"
+    for key in ("discussion:AL052026", "track:AL052026", "diag:AL052026",
+                "outlook:AL"):
+        assert T.outcome(key, T.EXIT_NOTHING) == "failed", key
+
+
+@pytest.fixture
+def recon(monkeypatch, tmp_path):
+    """tc_recon with the archive answered offline."""
+    import tc_recon
+    monkeypatch.setattr(tc_recon, "CACHE_DIR", str(tmp_path / "recon_cache"))
+    monkeypatch.setattr(tc_recon, "_UNREAD", {"listings": set(), "files": 0})
+    return tc_recon
+
+
+def test_recon_exits_nothing_when_the_scan_read_everything(recon, monkeypatch):
+    class _Listing:
+        status_code = 200
+        text = ""                     # an archive with no HDOBs in it
+
+        def raise_for_status(self):
+            pass
+    monkeypatch.setattr(recon.requests, "get", lambda *a, **k: _Listing())
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == recon.EXIT_NO_FLIGHTS
+
+
+def test_recon_still_fails_when_the_archive_could_not_be_read(recon,
+                                                              monkeypatch):
+    """"Nothing flew" and "could not look" are different answers, and only
+    the first may hold a storm for six hours."""
+    def _down(*a, **k):
+        raise recon.requests.ConnectionError("no route to host")
+    monkeypatch.setattr(recon.requests, "get", _down)
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == 1
+
+
 def test_only_one_build_runs_at_a_time(win):
     """Twenty-odd tropical renders fired at once would take the machine down;
     the whole schedule is serial on purpose."""
@@ -639,6 +744,19 @@ def test_turning_it_off_kills_the_build_in_flight(win):
     assert proc.killed
     assert proc.disconnected, "disconnect first, or the kill re-enters done()"
     assert win._trop_auto_proc is None
+
+
+def test_a_build_killed_half_way_is_booked_failed_at_the_kill(win):
+    """Booked only at launch, whatever it saved before the kill is newer
+    than the failure -- and a file newer than the last failure holds the
+    job for its whole refresh window."""
+    win._trop_auto_plan = lambda **k: [_job()]
+    win._trop_auto_tick()
+    win._trop_auto_led.record("track:AL052026", ok=False, now=NOW)  # launch
+    before = time.time()
+    win._trop_auto_toggled(False)
+    ent = T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]
+    assert ent["ok"] is False and ent["t"] >= before
 
 
 def test_an_empty_plan_says_so_and_starts_nothing(win):
@@ -724,6 +842,28 @@ def test_a_storm_that_forms_mid_session_joins_the_schedule(fetching):
     w._trop_auto_storms_ready([{"id": "AL052026", "name": "FIVE", "vmax_kt": 30},
                                {"id": "AL062026", "name": "GERT", "vmax_kt": 65}])
     assert [s[0] for s in w._trop_auto_storms] == ["AL062026", "AL052026"]
+
+
+def test_an_invest_jtwc_has_dropped_gets_no_builds(fetching, monkeypatch):
+    """NRL kept IO942026 listed after JTWC's ABIO10 said NONE, and the
+    schedule kept building it: a tracker that fetched for minutes and made
+    nothing, a shear trend that failed every 45 minutes."""
+    import fb_storm_globe as SG
+    import test_jtwc_stwa as J
+    w = fetching
+    monkeypatch.setattr(SG, "active_systems", lambda **k: [
+        {"id": "WP242026", "name": "DUJUAN", "basin": "WP", "invest": False,
+         "vmax": 50},
+        {"id": "IO942026", "name": "INVEST", "basin": "IO", "invest": True,
+         "lon": 65.0, "vmax": 25, "born": "2026-09-15T00:00Z"}])
+    monkeypatch.setattr(SG, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: (J.QUIET_2026 if "abio" in url
+                                                 else J.REISSUE_2024))
+    monkeypatch.setattr(SG, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    w._trop_auto_fetch_storms()
+    work, done = w.asked[-1]
+    done(work())
+    assert [s[0] for s in w._trop_auto_storms] == ["WP242026"]
 
 
 def test_a_fresh_storm_list_is_not_refetched_every_tick(fetching):
@@ -1180,6 +1320,28 @@ def stamp(root, relpath, advisory, age_s=0.0):
 
 
 LOWELL = [{"id": "EP122026", "name": "LOWELL", "vmax": 120, "adv": "029"}]
+
+
+def test_a_consensus_stand_in_does_not_hold_off_the_official_cone(empty_tree, led):
+    """The TCP for advisory 29 parsed but NHC's cone was not up, so the tracker drew
+    FrostByte's consensus stand-in and stamped it 29. The official cone for 29 posted
+    minutes later -- and 29 == 29 kept the file brake on for three hours. A stand-in
+    stamp is stale whatever its number, on the fail leash like any other."""
+    rel = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1500.png"
+    touch(empty_tree, rel, age_s=600)
+    path = T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                                  "EP122026", "29", office="CPHC", consensus=True)
+    os.utime(path, (NOW - 600, NOW - 600))
+    job = next(j for j in plan(LOWELL, empty_tree, include_fresh=True)
+               if j.key == "track:EP122026")
+    assert T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree, led))
+    # an official cone stamped with the same number holds, as before
+    T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                           "EP122026", "29", office="CPHC")
+    assert not T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree, led))
+
 CONE = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1725.png"
 STAMP = "tropical_epac/20260903/EP122026_built_advisory.json"
 

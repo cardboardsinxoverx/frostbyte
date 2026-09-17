@@ -1044,6 +1044,101 @@ def test_an_area_paragraph_stops_where_the_area_does():
     assert got["forecaster"] == "Beven"
 
 
+# 2026-08-31 00Z (the archived zip's two_atl_text_202608302354.rtf, area 2
+# trimmed): AL97 written in two paragraphs, the second opening with its
+# number again and carrying the watch/warning and recon words and the odds.
+_TWO_ATL_SPLIT = """ZCZC MIATWOAT ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+800 PM EDT Sun Aug 30 2026
+
+For the North Atlantic...Caribbean Sea and the Gulf of America:
+
+1. Northern Gulf of America (AL97):
+An area of low pressure located over the northern Gulf of America,
+about 125 miles south of the coast of southeastern Louisiana,
+continues to become better defined, and the associated shower and
+thunderstorm activity is gradually increasing. Continued gradual
+development is expected as the low moves slowly west-northwestward,
+and a short-lived tropical depression or tropical storm is likely to
+form before the system reaches the Upper Texas or southwestern
+Louisiana coasts on Tuesday or Tuesday night.
+
+1. Interests along the southwest Louisiana and Upper Texas coasts
+should monitor the progress of this system, as tropical storm
+watches or warnings could be required for portions of the area later
+tonight or Monday morning. Regardless of development, this system is
+expected to bring locally heavy rainfall to portions of the Upper
+Texas and southwestern Louisiana coasts during the next several
+days. An Air Force Reserve reconnaissance aircraft is scheduled to
+investigate the low-pressure area on Monday morning.
+* Formation chance through 48 hours...high...70 percent.
+* Formation chance through 7 days...high...70 percent.
+
+2. Near Puerto Rico and the Virgin Islands (Remnants of Dolly):
+A strong tropical wave, the remnants of Tropical Storm Dolly, is
+producing an area of showers and thunderstorms from Puerto Rico
+eastward across the Virgin Islands and the northern Leeward Islands.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Kelly
+"""
+
+# 2025-07-23 00Z (two_pac_text_202507222345.rtf): the odds split off after a
+# blank line under a repeated "1.".
+_TWO_PAC_SPLIT = """ZCZC MIATWOEP ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+500 PM PDT Tue Jul 22 2025
+
+For the eastern and central North Pacific east of 180 longitude:
+
+1. Well Southeast of the Hawaiian Islands:
+An area of low pressure is expected to form well southeast of the
+Hawaiian Islands this weekend.  Thereafter, some gradual development
+is possible as the system moves generally westward at 10 to 15 mph.
+
+1. * Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Papin/Gibbs
+"""
+
+
+def test_an_area_written_in_two_paragraphs_keeps_both_and_its_odds():
+    """On a landfall day NHC writes an area in two paragraphs, the second
+    repeating the number. The card calls its text verbatim, so the watch
+    and recon words and both odds lines have to be in it -- they were cut
+    off at the blank line."""
+    got = G.outlook_paragraphs(_TWO_ATL_SPLIT)
+    assert sorted(got["areas"]) == ["1", "2"]
+    one = got["areas"]["1"]
+    assert one["title"] == "Northern Gulf of America (AL97)"
+    lines = one["body"].splitlines()
+    assert lines[0].startswith("An area of low pressure located over")
+    assert "" in lines, "the paragraph break is gone"
+    assert lines[lines.index("") + 1] == (
+        "Interests along the southwest Louisiana and Upper Texas coasts"), (
+        "the repeated '1.' was left on the second paragraph")
+    assert "An Air Force Reserve reconnaissance aircraft" in one["body"]
+    assert lines[-2:] == [
+        "* Formation chance through 48 hours...high...70 percent.",
+        "* Formation chance through 7 days...high...70 percent."]
+    assert got["areas"]["2"]["body"].startswith("A strong tropical wave")
+
+    pac = G.outlook_paragraphs(_TWO_PAC_SPLIT)["areas"]["1"]["body"]
+    assert pac.splitlines()[-2:] == [
+        "* Formation chance through 48 hours...low...near 0 percent.",
+        "* Formation chance through 7 days...low...20 percent."]
+
+
 def test_an_rtf_outlook_is_read_as_its_words():
     """The zip names these files .rtf and ships plain text. Should a real
     RTF ever arrive under that name, it is stripped to its words."""
@@ -1066,6 +1161,61 @@ def test_genesis_areas_carry_their_words(gtwo):
     assert by[("Pacific", "1")]["tkey"] == "Pacific"
     assert by[("Pacific", "1")]["atcf"] == "EP"
     assert {p["tkey"] for p in got["points"]} == {"Atlantic", "Pacific"}
+
+
+def _pacific_west_of_140(text_product):
+    """A Central Pacific area whose polygon averages EAST of 140W and whose
+    X sits WEST of it, and the Pacific text the zip carried with it."""
+    texts = {}
+    if text_product:
+        texts["Pacific"] = {"product": text_product, "basin": "Pacific",
+                            "areas": {"2": {"title": "Central Pacific",
+                                            "body": "words"}}}
+    return {"areas": [{"basin": "Pacific", "area": "2",
+                       "pts": [[-145.0, 10.0], [-128.0, 10.0],
+                               [-128.0, 14.0], [-145.0, 14.0]]}],
+            "points": [{"basin": "Pacific", "area": "2", "lon": -142.0,
+                        "lat": 12.0}],
+            "text": texts}
+
+
+def test_nhcs_pacific_words_are_credited_to_nhc_west_of_140w_too():
+    """Since 2025 the zip's one Pacific text is MIATWOEP, "east of 180
+    longitude", numbered across the eastern and central Pacific. A card
+    west of 140W quoting it said CPHC over NHC Miami's words and fetched
+    HFOTWOCP -- unnumbered, another office -- on a right-click."""
+    gt = _pacific_west_of_140("MIATWOEP")
+    G._tie_words_to_shapes(gt)
+    for shape in gt["areas"] + gt["points"]:
+        assert shape["tkey"] == "Pacific"
+        assert (shape["office"], shape["atcf"]) == ("NHC", "EP"), shape
+
+
+def test_an_area_and_its_x_name_the_same_office():
+    """With no words to go on the water decides -- and it is the X's water
+    for both, not the X's for one and the polygon's mean for the other."""
+    gt = _pacific_west_of_140(None)
+    G._tie_words_to_shapes(gt)
+    got = {(sh["office"], sh["atcf"]) for sh in gt["areas"] + gt["points"]}
+    assert got == {("CPHC", "CP")}
+    gt = _pacific_west_of_140("HFOTWOCP")
+    gt["text"]["Pacific"]["basin"] = "Central Pacific"
+    G._tie_words_to_shapes(gt)
+    assert {(sh["office"], sh["atcf"]) for sh in gt["areas"]} == {
+        ("CPHC", "CP")}
+
+
+def test_the_outlook_card_names_the_office_the_builder_stamped(page):
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.gtwo.areas[0].atcf = "CP"; d.gtwo.points[0].atcf = "CP";
+      d.gtwo.areas[0].office = "NHC"; d.gtwo.points[0].office = "NHC";
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify((r.window.FB_GENESIS_CARD() || {}).html));
+    """ % _AIM_NHC)
+    assert '<span class="ga">NHC</span>' in got
 
 
 def test_an_area_never_borrows_another_basins_paragraph(gtwo):
@@ -1237,6 +1387,117 @@ def test_an_earlier_invests_alert_under_the_same_number_is_not_drawn(
         "an alert for a disturbance 1,200 nm away was drawn")
 
 
+def test_an_alert_whose_subject_names_another_invest_is_still_drawn(
+        monkeypatch):
+    """JTWC has typed "(INVEST 95W)" over an alert about 96W, fetched from
+    96W's own address, its center on 96W's position."""
+    import test_jtwc_stwa as T
+    typo = T.TCFA_99W_2020.replace("ALERT (INVEST 99W)", "ALERT (INVEST 98W)")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, typo)
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+    # ...but not when the SUBJ is the only invest and the center is not this
+    # disturbance's (the 450 nm test alone would have let this one through)
+    moved = (typo.replace("2. REMARKS: THE AREA OF CONVECTION (INVEST 99W)",
+                          "2. REMARKS: THE AREA OF CONVECTION")
+                 .replace("NEAR 15.8N 141.4E. THE SYSTEM",
+                          "NEAR 17.8N 139.4E. THE SYSTEM"))
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, moved)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == []
+
+
+def test_the_alert_settles_a_hemisphere_the_bulletin_mistyped(monkeypatch):
+    """93P, 2025-02-22: "IS NOW LOCATED NEAR 14.9S 149.W", 261 nm east-
+    northeast of Cairns. 149W is in the South Pacific too, so the bulletin
+    alone cannot say which letter is wrong -- and the ring went to Tahiti
+    and the alert box, 3,500 nm from it, was thrown away. The alert's own
+    center says which: the ring moves to it and the box is drawn."""
+    import test_jtwc_stwa as T
+    stwa = (T.SOUTH_PACIFIC_2021
+            .replace("NOW LOCATED NEAR 16.9S 148.5E",
+                     "NOW LOCATED NEAR 16.9S 148.5W")
+            .replace("UPGRADED TO MEDIUM", "UPGRADED TO HIGH"))
+    monkeypatch.setattr(G, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: stwa if "abpw" in url else "")
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa",
+                        lambda url, timeout=20: T.TCFA_RADIUS_2021)
+    got = G.jtwc_areas(now=_utc(2021, 2, 28, 14))
+    area = got["areas"][0]
+    assert area["invest"] == "99P"
+    assert (area["lat"], area["lon"]) == (-16.9, 148.5)
+    assert area["placed"] == "corrected" and area["typed"] == [-16.9, -148.5]
+    ring_lon = sum(p[0] for p in area["pts"]) / len(area["pts"])
+    assert abs(ring_lon - 148.5) < 1.0, "the ring stayed where the typo put it"
+    assert len(got["alerts"]) == 1 and area["alert"] == got["alerts"][0]["key"]
+
+
+def test_the_jtwc_card_says_where_the_ring_is_and_why(page):
+    """A ring that is not on the paragraph's own figures says so under the
+    verbatim text, with the figures, so a reader comparing the two is not
+    left wondering which is wrong."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.jtwc.areas[0].placed = "corrected";
+      d.jtwc.areas[0].typed = [15.0, -135.0];
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      const one = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      r.fire('keydown', {key: 'Escape'});
+      d.jtwc.areas[0].placed = "previous";
+      d.jtwc.areas[0].typed = [15.0, 35.0];
+      r.window.FB_LOAD(d);
+      at('click', 640, 400);
+      const two = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      console.log(JSON.stringify({one: one, two: two}));
+    """ % _AIM_JTWC)
+    assert ("ringed at 15.0N 135.0E: the paragraph\u2019s 15.0N 135.0W has a "
+            "hemisphere letter mistyped") in got["one"]
+    assert ("this bulletin\u2019s current one, 15.0N 35.0E, is outside the "
+            "Western North Pacific") in got["two"]
+
+
+def test_an_alert_file_the_server_dates_before_the_citation_is_not_drawn(
+        monkeypatch):
+    """The DDHHMM window alone lets through an earlier invest's alert whose
+    stamp lands within the hour before the one the bulletin cites -- 98W's
+    June and August 2022 alerts were 186 nm apart. The file's Last-Modified
+    dates it outright."""
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"
+    recycled = T.TCFA_99W_2020.replace("WTPN21 PGTW 271100",
+                                       "WTPN21 PGTW 271030")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, recycled)
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1, (
+        "with no Last-Modified the window rule alone decides, as before")
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url, _utc(2020, 8, 27, 10, 35))
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "a file posted two months before the bulletin was drawn")
+    # the alert the bulletin cites, posted when it was issued, still is
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url,
+                        _utc(2020, 10, 27, 10, 58))
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+
+
+def test_fetch_url_keeps_the_products_last_modified(monkeypatch):
+    import types
+    import requests
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9926web.txt"
+    headers = {"Last-Modified": "Wed, 26 Aug 2026 08:15:09 GMT"}
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: types.SimpleNamespace(
+        status_code=200, text=T.TCFA_99W_2020, headers=headers))
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) == _utc(2026, 8, 26, 8, 15, 9)
+    headers.clear()
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) is None, "a stale date was kept"
+
+
 def test_a_cancelled_alert_is_not_drawn(monkeypatch):
     import test_jtwc_stwa as T
     cancel = T.TCFA_CANCEL_2021.replace("93S", "99W")
@@ -1269,6 +1530,80 @@ def test_the_box_right_click_brings_the_alert_ahead_of_the_bulletin(
            "tcfa_url": "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"}
     assert [p["title"] for p in G.official_text(ask)] == [
         "Formation Alert", "Significant Tropical Weather Advisory"]
+
+
+def _invest(sid, lon=None, born="2026-09-15T00:00Z"):
+    st = _sys(sid, sid[:2], invest=True)
+    st.update(lon=lon, born=born, name="INVEST")
+    return st
+
+
+def test_an_invest_no_agency_still_names_is_not_live():
+    """IO942026: NRL still listed 94A after JTWC's ABIO10 said NONE, so the
+    auto-build gave it a tracker that fetched for minutes and made nothing
+    and a shear trend that failed every 45 minutes, and the globe drew it."""
+    jtwc = {"areas": [{"invest": "97W"}],
+            "bulletins": {"ABIO10": {"issued": "2026-09-16T18:00Z"},
+                          "ABPW10": {"issued": "2026-09-16T06:00Z"}}}
+    gtwo = {"text": {"Atlantic": {
+        "issued": "2026-09-17T06:00Z",
+        "areas": {"1": {"title": "Central Subtropical Atlantic (AL98)",
+                        "body": "..."}}}}}
+    systems = [_sys("AL052026"),
+               _invest("IO942026", lon=65.0),             # JTWC: NONE
+               _invest("WP972026", lon=140.0),            # JTWC names 97W
+               _invest("AL982026"),                       # NHC names AL98
+               _invest("AL972026"),                       # NHC does not
+               # opened after the outlook was written: it cannot be in it
+               _invest("AL992026", born="2026-09-17T06:30Z"),
+               # no Pacific text came back: nothing can be said about it
+               _invest("EP902026"),
+               # the South Indian Ocean answers to ABIO10 west of 135E
+               _invest("SH912026", lon=80.0)]
+    got = [st["id"] for st in G.drop_unnamed_invests(systems, gtwo=gtwo,
+                                                     jtwc=jtwc)]
+    assert got == ["AL052026", "WP972026", "AL982026", "AL992026",
+                   "EP902026"]
+
+
+def test_an_outlook_that_did_not_come_back_drops_nothing():
+    systems = [_invest("IO942026", lon=65.0), _invest("AL972026")]
+    got = G.drop_unnamed_invests(systems, gtwo={"text": {}},
+                                 jtwc={"areas": [], "bulletins": {}})
+    assert [st["id"] for st in got] == ["IO942026", "AL972026"]
+
+
+def test_nrl_invest_ids_carry_the_hour_they_were_opened(monkeypatch):
+    import tc_discussion as td
+    import sat_tcweb
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=20: [])
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [
+        {"id": "al9820262026091612", "name": "INVEST", "lat": 32.8,
+         "lon": -58.2, "vmax": 25, "type": "DB"},
+        {"id": "wp242026", "name": "DUJUAN", "lat": 21.9, "lon": 150.4,
+         "vmax": 50, "type": "TS"}])
+    got = {st["id"]: st for st in G.active_systems()}
+    assert got["AL982026"]["born"] == "2026-09-16T12:00Z"
+    assert got["WP242026"]["born"] == ""
+
+
+def test_the_globe_does_not_draw_an_invest_jtwc_has_dropped(stubbed,
+                                                            monkeypatch):
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(G, "active_systems", lambda timeout=25: [
+        _sys("AL052026", "AL"), _invest("IO942026", lon=65.0)])
+    monkeypatch.setattr(G, "genesis_areas",
+                        lambda timeout=25: {"areas": [], "points": [],
+                                            "lines": [], "text": {}})
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: (T.QUIET_2026 if "abio" in url
+                                 else T.ALERT_AND_CANCEL_2024))
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    monkeypatch.setattr(G, "env_tiles", lambda **k: [])
+    pay = G.build_payload(env=False, decks=True)
+    assert [st["id"] for st in pay["storms"]] == ["AL052026"]
+    assert pay["meta"]["counts"]["invests"] == 0
 
 
 # ---------------------------------------------------------------------------

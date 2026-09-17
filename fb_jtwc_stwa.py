@@ -81,6 +81,7 @@ paragraph text rides verbatim so the map can show what JTWC actually wrote.
 
 import calendar
 import logging
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -133,6 +134,107 @@ def _latlon(lat, lat_h, lon, lon_h):
             round(lo * (-1.0 if lon_h == "W" else 1.0), 2))
 
 
+def _nm(a, b):
+    """Great-circle nautical miles between two (lat, lon)."""
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = (math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2)
+         * math.sin((lo2 - lo1) / 2) ** 2)
+    return 3440.065 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+
+# Where each area's systems can be: lat, and lon east of Greenwich (0-360),
+# with room for what JTWC really files there -- a West Pacific invest east of
+# the date line, a disturbance a few degrees into the other hemisphere. A
+# position well outside is JTWC's typing, not the storm: "11.6S 11.6E" for a
+# disturbance 290 nm from Diego Garcia, "19.8N 20.4E" in the Bay of Bengal,
+# "10.5N 86.5E" for a South Indian Ocean invest.
+_AREA_BOX = {
+    "WESTERN NORTH PACIFIC": (-5.0, 60.0, 90.0, 200.0),
+    "NORTH INDIAN OCEAN": (-5.0, 35.0, 30.0, 110.0),
+    "SOUTH INDIAN OCEAN": (-60.0, 5.0, 20.0, 140.0),
+    "SOUTH PACIFIC": (-60.0, 5.0, 125.0, 295.0),
+}
+# An invest's letter says which area numbered it, and a position there is
+# as good as one in the area the paragraph is filed under: the archive has
+# 95P at 13.2S 138.4E and 91S at 9.0S 78.5E written up under the NORTHERN
+# areas, and both are right where they say they are.
+_LETTER_AREA = {"W": "WESTERN NORTH PACIFIC", "A": "NORTH INDIAN OCEAN",
+                "B": "NORTH INDIAN OCEAN", "S": "SOUTH INDIAN OCEAN",
+                "P": "SOUTH PACIFIC"}
+# How far a disturbance can be from where the same paragraph says it was
+# and still count as agreeing with it. JTWC does relocate an invest by
+# several hundred miles, so this never rejects a move -- it only recognizes
+# a pair of positions that back each other up.
+AGREE_NM = 600.0
+
+
+def home_areas(area, invest=None):
+    """The areas a system's position may be in: the paragraph's, and the
+    one its invest letter names."""
+    m = re.match(r"^\d{2}([A-Z])$", invest or "")
+    other = _LETTER_AREA.get(m.group(1)) if m else None
+    return (area,) if other in (None, area) else (area, other)
+
+
+def in_area(areas, ll):
+    """Is (lat, lon) somewhere a system in any of `areas` (REGIONS keys)
+    can be? True when none of them has a box."""
+    boxes = [_AREA_BOX[a] for a in areas if a in _AREA_BOX]
+    if not boxes or ll is None:
+        return True
+    return any(b[0] <= ll[0] <= b[1] and b[2] <= ll[1] % 360.0 <= b[3]
+               for b in boxes)
+
+
+def hemisphere_slips(ll):
+    """The positions `ll` would be with a hemisphere letter mistyped: one
+    letter, then both. "14.9S 149.W" for 14.9S 149.8E is the archive's own."""
+    if ll is None:
+        return []
+    la, lo = ll
+    return [q for q in ((-la, lo), (la, -lo), (-la, -lo)) if q != ll]
+
+
+def _sane_position(areas, cur, prev):
+    """(position, placed) for a paragraph's current position, with a
+    hemisphere JTWC mistyped put right or the previous position used.
+
+    Only a current position OUTSIDE the area is doubted. Inside it, a
+    position far from the previous one is as often a real relocation, or a
+    typo in the previous position, as a typo in this one -- the text alone
+    cannot tell those apart (fb_storm_globe asks the Formation Alert where
+    there is one). Outside it, the position stands when the previous one
+    agrees with it: the system is filed under another area, not mistyped.
+    Otherwise the one reading with a single hemisphere letter changed (then
+    both) that lands in the area -- and near the previous position, when
+    there is one -- is taken as "corrected"; failing that the previous
+    position, when it is in the area; failing that nothing is drawn, which
+    beats a ring over Africa."""
+    if cur is None:
+        return None, None
+    if in_area(areas, cur):
+        return cur, "current"
+    if prev is not None and _nm(cur, prev) <= AGREE_NM:
+        return cur, "current"
+    slips = hemisphere_slips(cur)
+    for group in (slips[:2], slips[2:]):
+        fits = [q for q in group if in_area(areas, q)
+                and (prev is None or _nm(q, prev) <= AGREE_NM)]
+        if len(fits) == 1:
+            logger.info("JTWC: %s read as %s (a hemisphere mistyped)",
+                        cur, fits[0])
+            return fits[0], "corrected"
+        if fits:
+            break
+    where = " / ".join(a.title() for a in areas)
+    if prev is not None and in_area(areas, prev):
+        logger.info("JTWC: %s is outside the %s; ringed at the previous "
+                    "position %s", cur, where, prev)
+        return prev, "previous"
+    logger.info("JTWC: %s is outside the %s; not drawn", cur, where)
+    return None, None
+
+
 def _region(title, number=None, bulletin=None):
     """The area a numbered paragraph is about. By its TITLE, and by its
     number when the title is blank -- the template has shipped "1. :" and
@@ -158,23 +260,45 @@ def _when(dtg, month, year):
         return None
 
 
+# The SUBJ line's validity window, in every shape it has gone out in:
+# "292130Z-300600ZJUL2019" (month and year once, on the end),
+# "311800ZAUG2026-010600ZSEP2026" (the start carries its own),
+# "310400ZMAR2022-311800ZAPR2022" (so does the start, and the end's month is
+# a typo: there is no 31 April) and "130030-130600ZOCT2021" (the start's Z
+# forgotten). Only the first shape used to read, so a month-end bulletin --
+# 57 of 1,684 in the archive -- lost its issue time, and with it the card's
+# age and the key the storm globe closes a renumbered card by.
+_WINDOW_RE = re.compile(
+    r"(?<!\d)(\d{6})Z?\s*(?:([A-Z]{3})\s*(\d{4}))?\s*-\s*"
+    r"(\d{6})Z\s*([A-Z]{3})\s*(\d{4})")
+
+
 def _valid_window(subject):
-    """(start, end) of the bulletin's validity, off the SUBJ line's
-    '292130Z-300600ZJUL2019'. The month and year are written once, on the
-    END; a window that starts on the 31st and ends on the 1st started in
-    the month before."""
-    m = re.search(r"(\d{6})Z\s*-\s*(\d{6})Z\s*([A-Z]{3})\s*(\d{4})", subject)
+    """(start, end) of the bulletin's validity, off the SUBJ line's window
+    (see _WINDOW_RE). A start that writes its own month and year is read in
+    them. One that does not is read in the END's, except that a window
+    starting on the 31st and ending on the 1st started in the month before.
+    An end its own month does not have is read as the one nearest the
+    start."""
+    m = _WINDOW_RE.search(subject or "")
     if not m:
         return None, None
-    mon = _MONTHS.get(m.group(3))
+    mon = _MONTHS.get(m.group(5))
     if not mon:
         return None, None
-    year = int(m.group(4))
-    end = _when(m.group(2), mon, year)
-    smon, syear = mon, year
-    if int(m.group(1)[:2]) > int(m.group(2)[:2]):
-        smon, syear = (12, year - 1) if mon == 1 else (mon - 1, year)
-    return _when(m.group(1), smon, syear), end
+    year = int(m.group(6))
+    end = _when(m.group(4), mon, year)
+    if m.group(2):
+        smon = _MONTHS.get(m.group(2))
+        start = _when(m.group(1), smon, int(m.group(3))) if smon else None
+    else:
+        smon, syear = mon, year
+        if int(m.group(1)[:2]) > int(m.group(4)[:2]):
+            smon, syear = (12, year - 1) if mon == 1 else (mon - 1, year)
+        start = _when(m.group(1), smon, syear)
+    if end is None and start is not None:
+        end = _dtg_near(m.group(4), start)
+    return start, end
 
 
 def _refs(head):
@@ -299,7 +423,9 @@ def _item(text, part, n, sec, head_refs, bulletin):
     if xref and (xref.group(1) != sec[3] or xref.group(2) != part):
         moved_to = "%s.%s.(%s)" % (xref.group(1), xref.group(2),
                                    xref.group(3) or "1")
-    placed = "current" if cur is not None else None
+    typed = cur
+    home = home_areas(sec[0], (inv.group(1) + inv.group(2)) if inv else None)
+    cur, placed = _sane_position(home, cur, prev)
     if _SUMMARY_RE.search(flat) or _WARNED_RE.search(flat):
         status = "warning"
     elif moved_to and xref.group(2) == "A":
@@ -312,7 +438,7 @@ def _item(text, part, n, sec, head_refs, bulletin):
         status = "dissipated"
     elif cur is not None:
         status = "active"
-    elif prev is not None:
+    elif prev is not None and in_area(home, prev):
         # Still watched, and the current position is the one that did not
         # come through ("NEAR N E, APPROXIMATELY NM NORTH OF ." is a real
         # issue). Where JTWC last put it beats no ring at all -- and says
@@ -333,6 +459,10 @@ def _item(text, part, n, sec, head_refs, bulletin):
         "invest": (inv.group(1) + inv.group(2)) if inv else None,
         "lat": cur[0] if cur else None, "lon": cur[1] if cur else None,
         "prev": list(prev) if prev else None, "placed": placed,
+        # the current position as the paragraph typed it, where the ring is
+        # somewhere else because of it (see _sane_position)
+        "typed": (list(typed) if typed and placed in ("corrected", "previous")
+                  else None),
         "moved_to": moved_to,
         "potential": rating, "trend": trend, "tcfa": alert,
         "status": status,
@@ -386,7 +516,9 @@ def parse(text):
     start, end = _valid_window(subject)
     dtg = hm.group(3)
     issued = None
-    if end is not None:
+    if end is None and start is not None:
+        issued = _dtg_near(dtg, start)
+    elif end is not None:
         issued = _when(dtg, end.month, end.year)
         if issued is None or issued > end + timedelta(hours=1):
             # stamped in the month before the window's end (a 31st that the
@@ -404,7 +536,7 @@ def parse(text):
             "CORRECTED" in subject or hm.group(4) == "COR"),
         "subject": _squash(re.sub(
             r"\b(?:REISSUED|CORRECTED)\b|/", " ",
-            re.sub(r"\s*/?\s*\d{6}Z\s*-.*$", "", subject))),
+            _WINDOW_RE.sub("", subject).rstrip(" /"))),
         "refs": refs, "items": [], "text": raw.strip(),
     }
 
@@ -493,17 +625,41 @@ def fetch(which="ABPW10", timeout=20):
     return fetch_url(URLS[which], "SIGNIFICANT TROPICAL", timeout=timeout)
 
 
+# When the server says each product fetch_url last brought back was posted
+# (its Last-Modified), by URL. JTWC reuses invest numbers all season and an
+# alert's own stamps carry no month, so a file left over from an earlier
+# invest can otherwise only be dated by its DDHHMM landing near the
+# bulletin's -- a thin margin. The server's date is not thin.
+_MODIFIED = {}
+
+
+def last_modified(url):
+    """The aware UTC Last-Modified of what fetch_url last returned for
+    `url`, or None (never fetched, the fetch failed, or no header)."""
+    return _MODIFIED.get(url)
+
+
 def fetch_url(url, marker, timeout=20):
     """A JTWC text product, or "" on any failure -- including a 200 that is
-    not the product (`marker` is a phrase every real one carries).
+    not the product (`marker` is a phrase every real one carries). The
+    product's Last-Modified is kept for last_modified.
 
     verify=False for the reason every JTWC fetch in the suite uses it: the
     metoc.navy.mil chain does not validate against the certifi bundle."""
     import requests
+    from email.utils import parsedate_to_datetime
+    _MODIFIED.pop(url, None)
     try:
         r = requests.get(url, headers={"User-Agent": "FrostByte/1.0"},
                          verify=False, timeout=timeout)
         if r.status_code == 200 and marker in r.text.upper():
+            try:
+                when = parsedate_to_datetime(r.headers.get("Last-Modified"))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                _MODIFIED[url] = when.astimezone(timezone.utc)
+            except (TypeError, ValueError, IndexError):
+                pass
             return r.text
     except Exception as e:                                     # noqa: BLE001
         logger.info("JTWC: %s unavailable (%s)", url.rsplit("/", 1)[-1], e)
@@ -554,7 +710,8 @@ def parse_tcfa(text, ref=None):
     """A Tropical Cyclone Formation Alert -> dict, or None when not one.
 
         {"header": "WTPN21 PGTW 271100", "dtg", "issued", "expires",
-         "invest": "99W" | None, "cancelled", "reissued", "corrected",
+         "invest": "99W" | None, "invests": every invest the text names,
+         "cancelled", "reissued", "corrected",
          "shape": "line" | "radius" | None,
          "width_nm": the half-width either side of the line, or the radius,
          "line": ((lat, lon), (lat, lon)) | None, "point": (lat, lon) | None,
@@ -589,11 +746,21 @@ def parse_tcfa(text, ref=None):
         b = body_at + tops[i + 1].start() if i + 1 < len(tops) else len(up)
         paras.setdefault(t.group(1), _verbatim(re.sub(r"\s*//\s*$", "",
                                                       raw[a:b].rstrip())))
-    one = _squash(paras.get("1", "")).upper()
+    # "...TO 9.2N 125.6EWITHIN THE NEXT 12 TO 24 HOURS" has gone out, and
+    # without the space the line's second point is not a position.
+    one = re.sub(r"(\d[NSEW])(?=WITHIN\b)", r"\1 ",
+                 _squash(paras.get("1", "")).upper())
     whole = _squash(up)
 
     inv = (re.search(r"\bINVEST\s+(\d{2})\s*([A-Z])\b", subject)
            or re.search(r"\bINVEST\s+(\d{2})\s*([A-Z])\b", whole))
+    # Every invest the alert names. The SUBJ line is typed by hand too:
+    # "(INVEST 93W)" over remarks about 93S, "(INVEST 95W)" over 96W's.
+    invests = []
+    for m in re.finditer(r"\bINVEST\s+(\d{2})\s*([A-Z])\b",
+                         subject + " " + whole):
+        if m.group(1) + m.group(2) not in invests:
+            invests.append(m.group(1) + m.group(2))
     cancelled = "CANCEL" in subject or bool(re.search(r"THIS CANCELS REF", whole))
 
     shape = width = line = point = None
@@ -629,6 +796,7 @@ def parse_tcfa(text, ref=None):
         "header": " ".join(g for g in hm.group(1, 2, 3, 4) if g) if hm else "",
         "dtg": dtg, "issued": issued, "expires": expires,
         "invest": (inv.group(1) + inv.group(2)) if inv else None,
+        "invests": invests,
         "cancelled": cancelled, "reissued": "REISSUED" in subject,
         "corrected": ("CORRECTED" in subject
                       or bool(hm and hm.group(4) == "COR")),
