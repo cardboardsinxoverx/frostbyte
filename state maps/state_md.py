@@ -272,8 +272,10 @@ def generate_state_md(state):
     # a plate parked on the state. The title follows suit, because "Mesoscale
     # Discussions" over a lone Urban Area swatch would be naming the wrong thing.
     key_handles = list(handles.values())
-    key_handles.append(mpatches.Patch(facecolor="#111111", edgecolor="#555555",
-                                      lw=0.6, alpha=0.55, label="Urban Area"))
+    # The swatch only when the base map drew an urban footprint to name.
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        key_handles.append(_urban)
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(key_handles,
                             title="Mesoscale Discussions" if handles else "Map Key",

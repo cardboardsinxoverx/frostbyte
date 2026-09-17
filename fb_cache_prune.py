@@ -50,8 +50,12 @@ MIN_QUIET_SECS = 3600.0          # never touch anything written in the last hour
 
 # Permanent static assets: expensive to fetch, never change upstream, so the
 # sweep leaves them alone regardless of age. The state-map suite's high-res
-# Natural Earth terrain (state_maps/NE1_HR_LC_SR_W_DR.tif, ~160 MB download)
-# lives here so it's fetched once and kept forever.
+# Natural Earth terrain (state_maps/NE1_HR_LC_SR_W_DR.tif, 700 MB unpacked from
+# a 324 MB download) lives here so it's fetched once and kept forever. The zip
+# is kept from the sweep too, but not forever: fb_relief_raster deletes it as
+# soon as it has checked the tif against it. That check is how a tif truncated
+# by an older build's canceled unpack gets noticed and unpacked again, so the
+# zip must not vanish on a boot sweep before a state map has had the chance.
 KEEP_NAMES = {
     'NE1_HR_LC_SR_W_DR.tif',
     'NE1_HR_LC_SR_W_DR.zip',

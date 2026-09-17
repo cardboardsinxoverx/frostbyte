@@ -1799,49 +1799,56 @@ def is_daytime(lat, lon):
 
 def load_nws_zone_lookup(state="MS"):
     """
-    Fetches and caches NWS Zones (UGC) using the official api.weather.gov endpoints.
-    """
-    cache_file = f"nws_zones_{state}_nwsapi.pkl"
-    cached_data = load_pickle_cache(cache_file, 86400 * 30) # Cache for 30 days
-    
-    if cached_data:
-        logging.info(f"Using cached NWS zones ({len(cached_data)} loaded).")
-        return cached_data
-    
-    logging.info("Fetching bulk NWS Zones from api.weather.gov...")
-    zone_lookup = {}
-    url = f"https://api.weather.gov/zones?area={state}&type=public,county,fire"
-    
-    try:
-        r = requests.get(url, headers={"User-Agent": "WeatherMapBot/1.0"}, timeout=15)
-        if r.status_code == 200:
-            data = r.json()
-            count = 0
-            for feature in data.get('features', []):
-                try:
-                    # NWS API stores the zone ID as 'id' in properties
-                    props = feature.get('properties', {})
-                    code = props.get('id') 
-                    geo = feature.get('geometry')
-                    
-                    if code and geo:
-                        if geo['type'] == 'Polygon':
-                            poly = Polygon(geo['coordinates'][0])
-                            zone_lookup[code] = poly
-                            count += 1
-                        elif geo['type'] == 'MultiPolygon':
-                            polys = [Polygon(p[0]) for p in geo['coordinates']]
-                            zone_lookup[code] = MultiPolygon(polys)
-                            count += 1
-                except: continue
-            
-            logging.info(f"Loaded {count} zones from NWS API.")
-            save_pickle_cache(cache_file, zone_lookup)
-            return zone_lookup
-    except Exception as e:
-        logging.error(f"Failed to fetch NWS API zones: {e}")
+    The UGC zone -> shape lookup get_nws_alerts fills in as alerts need zones.
 
+    This used to bulk-fetch api.weather.gov/zones?area=<state>, but that list
+    endpoint carries no geometry (with or without include_geometry), so it
+    loaded 0 zones every run, and every zone-based alert then fetched its zones
+    one GET at a time and threw them away at exit. Shapes now come from
+    wwa_overlay's shared on-disk zone cache instead (see _resolve_zone_shapes);
+    `state` stays for the callers.
+    """
     return {}
+
+
+def _resolve_zone_shapes(codes, nws_zone_lookup):
+    """Fill `nws_zone_lookup` with shapes for the UGC `codes` it lacks, from
+    wwa_overlay's zone cache: the misses are fetched in parallel under the app's
+    User-Agent and kept on disk, shared with every other FrostByte map, so a
+    zone costs one request per install. A Missouri advisory day used to be ~214
+    sequential requests (~40 s) on every run.
+
+    Never raises. A zone that cannot be resolved leaves its area undrawn, so it
+    is said out loud; a failure of the whole lookup is a lost layer."""
+    missing = sorted({c for c in codes if c not in nws_zone_lookup})
+    if not missing:
+        return
+    try:
+        import wwa_overlay as _wwa
+        got = _wwa.zone_shapes(missing)
+    except Exception as e:
+        logging.warning(f"NWS zone shapes unavailable ({e}); zone-based alerts will not draw.")
+        fb_softfail.note('NWS alert zones', e)
+        return
+    nws_zone_lookup.update(got)
+    if len(got) < len(missing):
+        lost = [c for c in missing if c not in got]
+        logging.warning(f"{len(lost)} of {len(missing)} NWS alert zones did not resolve "
+                        f"and will not draw: {', '.join(lost[:8])}"
+                        f"{' ...' if len(lost) > 8 else ''}")
+
+
+def _nws_headers():
+    """api.weather.gov asks every client for an identifying User-Agent; one that
+    names nobody (or a placeholder contact) is the first thing throttled."""
+    try:
+        import wwa_overlay as _wwa
+        ua = _wwa.NWS_USER_AGENT
+    except Exception:
+        ua = "FrostByte-WX/1.0 (state weather maps)"
+    return {"User-Agent": ua, "Accept": "application/geo+json"}
+
+
 def _alert_identity(props):
     """Identity + hazard fields for one raw NWS alert, via the shared
     wwa_overlay parser. Returns {} if that module isn't importable, so a state
@@ -1860,51 +1867,24 @@ def _alert_identity(props):
 
 def get_nws_alerts(state, nws_zone_lookup):
     """
-    Fetches active NWS alerts. 
-    INCLUDES 'LAZY LOADING': If a Zone ID (GAZxxx) is in an alert but missing 
-    from our lookup, we fetch it individually on the fly.
+    Fetches active NWS alerts. A zone-based alert's UGC zones are resolved to
+    shapes through wwa_overlay's shared zone cache (_resolve_zone_shapes).
     """
     url = 'https://api.weather.gov/alerts/active?area=' + state
-    
-    # --- Helper to fetch missing zones on demand (With Retries) ---
-    def fetch_single_zone(zone_id):
-        # UGC 3rd char picks the endpoint: C -> county zone, Z -> forecast
-        # (public) zone. Asking /zones/forecast/ for a county id 404s, and the
-        # county-based products are exactly the ones that matter most here --
-        # Severe Thunderstorm and Tornado WATCHES are issued by county, so
-        # hardcoding 'forecast' silently dropped every watch from these maps.
-        z_type = "county" if len(zone_id) >= 3 and zone_id[2] == "C" else "forecast"
-        z_url = f"https://api.weather.gov/zones/{z_type}/{zone_id}"
-        # Retry up to 3 times
-        for attempt in range(1, 4):
-            try:
-                # Increased timeout to 15 seconds
-                r = requests.get(z_url, headers={"User-Agent": "(my_weather_map, contact@email.com)"}, timeout=15)
-                if r.status_code == 200:
-                    geo = r.json().get('geometry')
-                    if geo:
-                        if geo['type'] == 'Polygon':
-                            return Polygon(geo['coordinates'][0])
-                        elif geo['type'] == 'MultiPolygon':
-                            return MultiPolygon([Polygon(p[0]) for p in geo['coordinates']])
-                    return None # Success but empty geometry
-                elif r.status_code == 429:
-                    # Rate limit hit, wait a bit
-                    time.sleep(1)
-            except Exception as e:
-                # Log warning only on last attempt
-                if attempt == 3:
-                    logging.warning(f"Could not fetch zone {zone_id} after 3 attempts: {e}")
-                time.sleep(0.5) # Short pause before retry
-        return None
-    # -----------------------------------------------
 
     try:
         logging.info(f"Fetching active alerts from {url}...")
-        response = requests.get(url, timeout=20)
+        response = requests.get(url, headers=_nws_headers(), timeout=20)
         data = response.json()
         features = data.get('features', [])
         alerts = []
+
+        # Zone-based alerts (watches, advisories, zone statements) carry no
+        # polygon, only UGC codes: resolve every code this batch needs at once,
+        # up front, rather than one request per zone inside the loop below.
+        _resolve_zone_shapes({code for f in features if f.get('geometry') is None
+                              for code in ((f.get('properties') or {}).get('geocode') or {}).get('UGC', [])},
+                             nws_zone_lookup)
         
         dir_map = {'north': 0, 'northeast': 45, 'east': 90, 'southeast': 135, 'south': 180, 'southwest': 225, 'west': 270, 'northwest': 315}
         regex_strict = re.compile(r'From (\d+) degrees? .+? at (\d+) KTS? .+? (\d+ \d+)')
@@ -1937,14 +1917,7 @@ def get_nws_alerts(state, nws_zone_lookup):
                     zone_geometries = []
                     
                     for code in zone_codes:
-                        # --- LAZY LOAD MISSING ZONES ---
-                        if code not in nws_zone_lookup:
-                            logging.info(f"Zone {code} missing from cache. Fetching on-demand...")
-                            poly = fetch_single_zone(code)
-                            if poly:
-                                nws_zone_lookup[code] = poly # Update the dict in memory
-                        # -------------------------------
-                        
+                        # resolved up front for the whole batch (see above)
                         if code in nws_zone_lookup:
                             zone_geometries.append(nws_zone_lookup[code])
                     
@@ -3262,41 +3235,19 @@ def fetch_and_plot_topography(ax, extent):
     """
     logging.info("Adding Topography/Terrain overlay with Hillshading...")
 
-    # --- 1. CONFIG: Correct 10m URL ---
-    SR_URL = "https://naturalearth.s3.amazonaws.com/10m_raster/NE1_HR_LC_SR_W_DR.zip"
-    SR_FILENAME = "NE1_HR_LC_SR_W_DR.tif"
-    
-    if CACHE_DIR:
-        zip_path = os.path.join(CACHE_DIR, "NE1_HR_LC_SR_W_DR.zip")
-        tif_path = os.path.join(CACHE_DIR, SR_FILENAME)
-    else:
-        return 
+    if not CACHE_DIR:
+        return
 
-    # --- 2. DOWNLOAD (If needed) ---
-    if not os.path.exists(tif_path):
-        logging.info("Downloading High-Res Terrain (160MB)... This may take 1-2 mins...")
-        try:
-            headers = {"User-Agent": "Mozilla/5.0"}
-            r = requests.get(SR_URL, headers=headers, stream=True, timeout=120)
-            if r.status_code == 200:
-                with open(zip_path, 'wb') as f:
-                    r.raw.decode_content = True
-                    shutil.copyfileobj(r.raw, f)
-                
-                logging.info("Extracting High-Res data...")
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    for file in zip_ref.namelist():
-                        if file.endswith(".tif"):
-                            with open(tif_path, 'wb') as target, zip_ref.open(file) as source:
-                                shutil.copyfileobj(source, target)
-                            break
-                logging.info("Topography ready.")
-            else:
-                logging.error(f"Download failed: {r.status_code}")
-                return
-        except Exception as e:
-            logging.error(f"Error fetching topography: {e}")
-            return
+    # --- 1-2. THE RASTER (fetched once per install) ---
+    # fb_relief_raster downloads the 324 MB zip and unpacks the 700 MB tif whole
+    # (a canceled or concurrent run can no longer leave a truncated tif that
+    # blocks every later attempt), makes a second map wait for the first one's
+    # download, and prints PROGRESS lines so the job card shows it arriving.
+    import fb_relief_raster
+    tif_path = fb_relief_raster.relief_tif(CACHE_DIR)
+    if not tif_path:
+        fb_softfail.note('terrain relief (not downloaded)')
+        return
 
     # --- 3. PLOTTING WITH HILLSHADE ---
     try:
@@ -3699,7 +3650,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
                     facecolor=face_color, 
                     edgecolor='none', 
                     alpha=alpha_val,
-                    zorder=z_order  
+                    zorder=z_order, gid=fb_statekey.URBAN_GID  
                 )
                 ax.add_patch(poly_patch)
                 count += 1
@@ -3904,8 +3855,9 @@ def add_urban_area_legend(ax, loc='lower right', bbox_to_anchor=(0.995, 0.02)):
     """
     try:
         from matplotlib.legend import Legend as _MplLegend
-        handle = mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6,
-                                alpha=0.55, label='Urban Area')
+        handle = fb_statekey.urban_area_handle(ax)
+        if handle is None:          # no footprint on this map: nothing to name
+            return None
         # Built directly rather than via ax.legend(): that setter would re-point
         # ax.legend_ (evicting whatever the caller made) AND, once add_artist'd,
         # draw the plate twice -- compositing framealpha/alpha over itself, so a
@@ -4908,12 +4860,10 @@ def generate_mississippi_weather_map():
         mlines.Line2D([], [], color='black', marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)',
                       path_effects=[pe.withStroke(linewidth=3.4, foreground='#00BFFF'), pe.Normal()]),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
-        # Base-geography swatch for the GDOT/Census urban-area footprint that
-        # tints the terrain under the cities (zorder 0.6). Drawn here a touch
-        # denser than on the map (0.55 vs 0.35) so it still reads as a dark
-        # footprint against the white legend plate instead of washing out.
-        mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55,
-                       label='Urban Area'),
+        # Base-geography swatch for the urban-area footprint that tints the
+        # terrain under the cities (zorder 0.6) -- None on a map that drew no
+        # footprint (every state but Georgia today), and dropped below.
+        fb_statekey.urban_area_handle(ax),
         
         # size/spacing tuned for the slimmed key's short (1.5) handles — at
         # size=6/spacing=1.0 no front symbol fits and they render as plain lines.
@@ -4921,6 +4871,7 @@ def generate_mississippi_weather_map():
         mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=5, spacing=0.5)]),
         mlines.Line2D([], [], color='purple', lw=2.5, label='Occluded Front', path_effects=[OccludedFront(size=5, spacing=0.5)]),
     ]
+    legend_handles = [h for h in legend_handles if h is not None]
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
@@ -5021,7 +4972,12 @@ if __name__ == "__main__":
         generate_mississippi_weather_map()
     except KeyboardInterrupt:
         logging.info("Map generation canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}", exc_info=True)
         print(f"--- A CRITICAL UNEXPECTED ERROR OCCURRED ---")
         print(f"{e}")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

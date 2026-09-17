@@ -29,6 +29,7 @@ cfg_p, meta_p, ab = sys.argv[1:4]
 cfg = json.load(open(cfg_p)); meta = json.load(open(meta_p))[ab]
 cfg["rivers"] = meta["rivers"]
 cfg["data_states"] = meta["data_states"]
+cfg["tz"] = meta["tz"]
 json.dump(cfg, open(cfg_p, "w"), indent=2)
 EOF
 

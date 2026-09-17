@@ -60,6 +60,27 @@ WWA_ROWS = (2,)          # ...but an active regime runs a dozen hazard names
 MD_ROWS = (1,)           # an MCD, an MPD, and the base-layer swatch. Never more.
 ERO_ROWS = (1,)          # WPC ships four risk categories; five entries with the swatch
 
+# The urban-area tint is base geography, and a key may name it only on a map
+# that drew it. Georgia DOT's layer is the only source today; the other 23 states
+# skip it, and their keys used to carry an 'Urban Area' swatch anyway, sending
+# readers looking for shaded cities that were not there. The layer tags each
+# footprint patch with this gid, and urban_area_handle() looks for one.
+URBAN_GID = "fb-urban-area"
+
+
+def urban_area_handle(ax):
+    """The 'Urban Area' key entry when `ax` carries an urban footprint (a patch
+    tagged URBAN_GID), else None. The swatch is denser than the tint on the map
+    (alpha 0.55 vs 0.35) so it still reads as a dark footprint on a white key."""
+    try:
+        if not any(p.get_gid() == URBAN_GID for p in ax.patches):
+            return None
+        import matplotlib.patches as mpatches
+        return mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6,
+                              alpha=0.55, label='Urban Area')
+    except Exception:
+        return None
+
 
 class KeySpec(object):
     """One band: its handles, its title, and the rows it was allotted.

@@ -90,8 +90,10 @@ def generate_tn_spc_map(day=1):
     # use): once the key is a strip under the map, a second plate on the map is
     # the very thing the strip exists to get rid of. Last entry, after the risk
     # categories, so it reads as base geography and not as another risk tier.
-    handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
-                                  lw=0.6, alpha=0.55, label='Urban Area'))
+    # ...and only when the base map drew an urban footprint to name.
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        handles.append(_urban)
 
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(handles, title=f"SPC Risk Categories · Day {day}",
@@ -114,6 +116,11 @@ if __name__ == "__main__":
         generate_tn_spc_map(_day_from_argv(sys.argv[1:]))
     except KeyboardInterrupt:
         logging.info("SPC map canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"SPC map failed: {e}", exc_info=True)
         print(f"--- SPC MAP ERROR: {e} ---")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

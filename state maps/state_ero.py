@@ -211,8 +211,10 @@ def generate_state_ero(state, day=1):
     # one here, and a plate parked on the state for it is what the band exists
     # to get rid of. The title names what is actually in the band.
     key_handles = list(handles)
-    key_handles.append(mpatches.Patch(facecolor="#111111", edgecolor="#555555",
-                                      lw=0.6, alpha=0.55, label="Urban Area"))
+    # The swatch only when the base map drew an urban footprint to name.
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        key_handles.append(_urban)
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(key_handles,
                             title=(f"WPC Excessive Rain · Day {day}" if handles

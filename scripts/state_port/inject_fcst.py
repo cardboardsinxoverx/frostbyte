@@ -4,7 +4,7 @@
 The forecast module carries its own copies of MAP_EXTENT, CITIES,
 INTERSTATE_LOCS and the canvas -- it does NOT read them from the surface map
 module, so they have to be injected here too or the forecast map frames the
-template's state.
+template's state. It also carries STATE_TZ, the zone its valid times read in.
 
 Note CITIES has a different shape here than in the surface module: it is
 {'pos': (lon, lat), 'ha': ...} keyed by city, where 'pos' is the STATION
@@ -65,6 +65,22 @@ def main():
     text = (text[:m.start()]
             + f"        target_rivers = [\n            {lit}\n        ]"
             + text[end:])
+
+    # The forecast map's clock (STATE_TZ). No default: the template's zone is
+    # South Carolina's, and Eastern times on a Mountain state's map is exactly
+    # the bug a per-state zone replaced.
+    tz = cfg.get("tz")
+    if not tz:
+        raise SystemExit("config is missing 'tz' (the state's IANA zone; "
+                         "state_meta.json carries it)")
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+    except Exception as e:
+        raise SystemExit(f"tz {tz!r} is not a zone this Python knows: {e}")
+    text, n = re.subn(r'^STATE_TZ = ".*"$', f'STATE_TZ = "{tz}"', text, flags=re.M)
+    if n != 1:
+        raise SystemExit(f"STATE_TZ: expected 1 site, found {n}")
 
     glow = ", ".join(f'"{c}"' for c in cfg["glow_cities"])
     text, n = re.subn(r"^    GLOW_CITIES = \[.*$", f"    GLOW_CITIES = [{glow}]",
