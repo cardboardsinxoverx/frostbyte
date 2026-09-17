@@ -590,6 +590,42 @@ def test_the_readout_scales_the_sidecar_onto_the_proxy(page, tmp_path):
     assert re.match(r"^\d+px$", got["left"]), "the readout must follow the cursor"
 
 
+def test_a_resize_keeps_the_readers_zoom_and_refits_an_untouched_view(page, tmp_path):
+    """⚙ Rows, a splitter drag and a maximize all resize the pane, and each
+    one threw a zoom into Oklahoma back out to the whole of CONUS. A view the
+    reader zoomed keeps the point in its middle and its zoom relative to the
+    fit; a double-click hands it back to the fit, which then follows the
+    pane again."""
+    got = _run(page, """
+      flush(); r.settle();
+      const st = r.el('stage');
+      const mid = s => ({x: (st.box.width / 2 - s.tx) / s.scale, y: (st.box.height / 2 - s.ty) / s.scale});
+      const fitOf = (w, h) => Math.min(w / S().natW, h / (S().natW * 1024 / 1600));
+      for (let i = 0; i < 4; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
+      const a = S(), midA = mid(a), ratioA = a.scale / fitOf(1200, 800);
+      st.box = {x: 0, y: 0, width: 900, height: 560};
+      r.fire('resize'); r.settle();
+      const b = S(), midB = mid(b), ratioB = b.scale / fitOf(900, 560);
+      W.FB_FIT(); r.settle();                          // Qt's nudge after a maximize
+      const c = S();
+      st.dispatch('dblclick', {}); r.settle();
+      st.box = {x: 0, y: 0, width: 1200, height: 800};
+      r.fire('resize'); r.settle();
+      const d = S();
+      console.log(JSON.stringify({midA, midB, ratioA, ratioB, zoomedA: a.userView,
+                                  sameC: c.scale === b.scale && c.tx === b.tx,
+                                  scaleD: d.scale, fitD: fitOf(1200, 800), zoomedD: d.userView}));
+    """, tmp_path)
+    assert abs(got["ratioA"] - 1.15 ** 4) < 1e-6
+    assert abs(got["ratioB"] - got["ratioA"]) < 1e-6, "a resize threw the reader's zoom away"
+    assert got["zoomedA"] is True
+    assert abs(got["midB"]["x"] - got["midA"]["x"]) < 1e-6 and \
+        abs(got["midB"]["y"] - got["midA"]["y"]) < 1e-6, "the middle of the view moved"
+    assert got["sameC"], "Qt's refit nudge reset a zoom the pane had not changed"
+    assert got["zoomedD"] is False and abs(got["scaleD"] - got["fitD"]) < 1e-9, \
+        "an untouched view did not follow the pane"
+
+
 def test_keys_open_panels_and_escape_closes_them(page, tmp_path):
     got = _run(page, """
       W.FB_KEY('o'); const a = r.el('settings').classList.contains('show');

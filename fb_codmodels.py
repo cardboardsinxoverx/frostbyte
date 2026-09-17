@@ -1403,10 +1403,12 @@ class ModelBrowser(QWidget):
         self._poll.stop()
 
     def resizeEvent(self, ev):
-        """Refit the picture when the pane changes size. The page listens for
-        its own resize; a MAXIMIZE arrives as one jump the page's observer
-        can miss, so the widget says so too. Debounced: a window drag is a
-        hundred resize events and each one would be a round trip."""
+        """Refit the picture when the pane changes size — or, when the reader
+        has zoomed or panned, keep that view centered at the new size (the
+        page's refit). The page listens for its own resize; a MAXIMIZE
+        arrives as one jump the page's observer can miss, so the widget says
+        so too. Debounced: a window drag is a hundred resize events and each
+        one would be a round trip."""
         super().resizeEvent(ev)
         if self.web is None:
             return

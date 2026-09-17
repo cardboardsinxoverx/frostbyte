@@ -363,6 +363,8 @@ var hideIcons = false;
 var frames = {};            // hour -> {url, img, bmp, ok, err, w, h}
 var dir = 1;                // last direction of travel, for the decode bias
 var scale = 1, tx = 0, ty = 0, fitted = false;
+var userView = false;        // the reader zoomed or panned since the last fit
+var viewW = 0, viewH = 0;    // the stage size the transform was made for
 var natW = 0, natH = 0;
 var dragging = false, lx = 0, ly = 0, moved = 0;
 var sliding = false, wasLooping = false;
@@ -558,6 +560,26 @@ function fit() {
   tx = (s.W - natW * scale) / 2;
   ty = (s.H - natH * scale) / 2;
   fitted = true;
+  userView = false;
+  viewW = s.W; viewH = s.H;
+  draw();
+}
+/* The pane changed size. A view nobody has touched is fit again; a view the
+   reader zoomed or panned KEEPS its place: the point in the middle stays in
+   the middle and the zoom keeps its ratio to the fit. ⚙ Rows, a splitter
+   drag and a maximize all resize the pane, and each used to throw a zoom
+   into Oklahoma back out to the whole of CONUS. */
+function refit() {
+  if (!natW || !natH || !fitted) { draw(); return; }
+  if (!userView) { fit(); return; }
+  var s = cvSize();
+  if (!viewW || !viewH || (s.W === viewW && s.H === viewH)) { draw(); return; }
+  var k = Math.min(s.W / natW, s.H / natH) / Math.min(viewW / natW, viewH / natH);
+  var cx = (viewW / 2 - tx) / scale, cy = (viewH / 2 - ty) / scale;
+  scale = Math.max(0.05, Math.min(12, scale * k));
+  tx = s.W / 2 - cx * scale;
+  ty = s.H / 2 - cy * scale;
+  viewW = s.W; viewH = s.H;
   draw();
 }
 /* One raster per animation frame, however many wheel ticks, drag moves or
@@ -662,6 +684,7 @@ function zoomAt(cx, cy, factor) {
   tx = cx - (cx - tx) * (s2 / scale);
   ty = cy - (cy - ty) * (s2 / scale);
   scale = s2;
+  userView = true;
   draw();
 }
 /* Latitude and longitude under the cursor, off the engine's sidecar: the
@@ -1190,7 +1213,7 @@ window.FB_SET = function (state) {
     stopLoop();
     dropAllFrames();
     openGroup = null;
-    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; }
+    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; userView = false; }
     resumeWhenReady = wasPlaying && S.mode === "Forecast" && builtHours().length >= 2;
   }
   /* Qt's view hint: after a reload (a re-baked template, a crash) the
@@ -1235,12 +1258,14 @@ window.FB_STATE = function () {
           decoded: decoded.sort(function (a, b) { return a - b; }), decodeWin: decodeWin,
           effectiveWin: effectiveWin(), decodedPng: decodedPng, askedPng: askedPng,
           incomplete: $("timerBar").classList.contains("incomplete"),
-          openGroup: openGroup, scale: scale, dir: dir, natW: natW,
+          openGroup: openGroup, scale: scale, tx: tx, ty: ty, userView: userView, dir: dir, natW: natW,
           pending: EVQ.length};
 };
 window.FB_EL = function (id) { return EL[id] || document.getElementById(id) || null; };
 window.FB_SHOW = function (h) { stopLoop(); return show(Number(h), "qt"); };
-window.FB_FIT = function () { fit(); };
+/* Qt's resize nudge (a maximize can arrive as one jump the observer misses):
+   the same refit, so it keeps a zoom the reader made. */
+window.FB_FIT = function () { refit(); };
 window.FB_PLAY = function (on) { if (on) play(); else stopLoop(); };
 window.FB_STEP = step;
 window.FB_TICK = tick;
@@ -1348,6 +1373,7 @@ function wire() {
     slideMove(e);
     if (dragging) {
       tx += e.clientX - lx; ty += e.clientY - ly; moved += Math.abs(e.clientX - lx) + Math.abs(e.clientY - ly);
+      if (moved) userView = true;
       lx = e.clientX; ly = e.clientY; draw();
     }
   });
@@ -1370,8 +1396,8 @@ function wire() {
   st.addEventListener("mouseleave", function () { $("readout").textContent = ""; });
   st.addEventListener("dblclick", function () { fit(); });
   window.addEventListener("keydown", onKey);
-  window.addEventListener("resize", function () { if (fitted) fit(); else draw(); placeSlider(); });
-  if (FB && FB.observe) FB.observe(st, function () { if (fitted) fit(); else draw(); placeSlider(); });
+  window.addEventListener("resize", function () { refit(); placeSlider(); });
+  if (FB && FB.observe) FB.observe(st, function () { refit(); placeSlider(); });
   applyIcons();
   buildSettings();
 }
