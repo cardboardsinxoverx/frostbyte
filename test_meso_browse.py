@@ -436,3 +436,31 @@ def test_a_sector_change_turns_the_globe_to_the_engines_own_box(tmp_path):
     n = len(_aims(owner))
     p.region.setCurrentText("Global")
     assert len(_aims(owner)) == n, "Global has no box; the camera stays"
+
+
+# --- the Options card in the app -------------------------------------------
+class _ProductsHost(QLabel):
+    """A widget owner with a Products page behind it, the way the launcher
+    is: MesoPanel parents itself to its owner, so the owner is a widget."""
+
+    def _mapwin_in_products(self, *a, **k):
+        return True, "armed"
+
+
+def test_prefetch_is_hidden_where_no_click_can_reach_the_chart_queue():
+    host = _ProductsHost()
+    _kept.append(host)
+    p = fb_mapwin.MesoPanel(host, lambda key: None, lambda *a, **k: None)
+    _kept.append(p)
+    assert p.prefetch.isHidden(), \
+        "Prefetch looks live in a host where no click reaches the chart queue"
+    assert not p.globe_auto.isHidden() and not p.temp_stamps.isHidden()
+    bare = _panel()
+    assert not bare.prefetch.isHidden(), \
+        "a host that still draws charts lost its Prefetch switch"
+
+
+def test_temps_says_what_it_changes_in_a_globe_panel():
+    tip = _panel().temp_stamps.toolTip()
+    assert "Broadcast" in tip and "globe" in tip.lower(), tip
+    assert "re-renders the chart from the model" not in tip

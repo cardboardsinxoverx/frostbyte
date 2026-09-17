@@ -1208,11 +1208,18 @@ class MesoPanel(QWidget):
         """The set-once switches, BELOW the parameter wall — see
         _build_strip's docstring for the redo this belongs to.
 
-        These four change what a render or the background produce; none of
-        them is part of picking the next chart to look at. Above the wall
-        they cost the daily workflow two lines of column; down here they are
+        These change what a render or the background produce; none of them
+        is part of picking the next chart to look at. Above the wall they
+        cost the daily workflow two lines of column; down here they are
         still one glance away, and the wall — the actual navigation — starts
         a screen earlier.
+
+        PREFETCH IS SHOWN ONLY WHERE IT CAN DO ANYTHING. It sweeps the chart
+        queue, and with a Products page behind the panel (the app) no
+        browsing gesture reaches that queue: a click lands on the globe and
+        a chart is made on Products, so _user_clicked never arms and the
+        switch sat in the card looking live while doing nothing. A host
+        with no Products page still draws charts here, and keeps it.
         """
         strip = QWidget()
         col = QVBoxLayout(strip)
@@ -1257,19 +1264,26 @@ class MesoPanel(QWidget):
         # there and nobody pays that wait to get them. (The ENGINE default
         # stays off: a saved PNG asks for them with --temp-stamps. This is a
         # panel decision, not a suite one.)
+        #
+        # The GLOBE draws no temperature stamps, so in the app \u2014 where every
+        # click lands on the globe and no chart is drawn in this pane \u2014 what
+        # this switch styles is the chart a Broadcast (TV) \ud83d\udcbe Save renders
+        # (build_command). The tooltip says that rather than promising a
+        # re-render of a chart the reader is not looking at.
         self.temp_stamps = QCheckBox("Temps")
         self.temp_stamps.setChecked(True)
         self.temp_stamps.setToolTip(
             "Temperature products only (Surface Analysis, 850/700/500 mb "
-            "Temperature): print the value over the fill, so a color can be "
-            "read as a number without hunting for the nearest isotherm. On "
-            "the surface chart those are METAR observations at their stations "
-            "(each on a dot) with a lat/lon lattice filling the gaps between "
-            "them; upstairs it is the lattice alone, in \u00b0C. Numbers that "
-            "would land on a city, an H/L or a jet star are dropped rather "
-            "than moved. ON by default \u2014 turning it OFF re-renders the "
-            "chart from the model, which is a wait. Other parameters ignore "
-            "it, and their cached charts are untouched either way.")
+            "Temperature): print the value over the fill of a rendered "
+            "CHART, so a color can be read as a number without hunting for "
+            "the nearest isotherm. On the surface chart those are METAR "
+            "observations at their stations (each on a dot) with a lat/lon "
+            "lattice filling the gaps between them; upstairs it is the "
+            "lattice alone, in \u00b0C. Numbers that would land on a city, "
+            "an H/L or a jet star are dropped rather than moved.\n\n"
+            "The globe does not draw these: here the switch styles the chart "
+            "a Broadcast (TV) \U0001f4be Save renders. ON by default. Other "
+            "parameters ignore it.")
         self.temp_stamps.toggled.connect(self._on_render_switch)
 
         # Auto is ON by default per the design: the globes are CONSTANTLY
@@ -1293,8 +1307,10 @@ class MesoPanel(QWidget):
         v.addLayout(og)
         og.addWidget(self.temp_stamps, 0, 0)
         og.addWidget(self.roads, 0, 1)
-        og.addWidget(self.prefetch, 1, 0)
-        og.addWidget(self.globe_auto, 1, 1)
+        og.addWidget(self.globe_auto, 1, 0)
+        og.addWidget(self.prefetch, 1, 1)
+        self.prefetch.setHidden(
+            callable(getattr(self._owner, "_mapwin_in_products", None)))
         return strip
 
     def _build_categories(self):
