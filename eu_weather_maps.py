@@ -1507,6 +1507,12 @@ def main(argv=None):
         v = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
         return f"valid {v:%a %d %b %HZ}" if v else None
 
+    # THE CYCLE, said before the first frame. The GUI's fan rota builds a
+    # long fan a piece at a time and files every hour under the run it came
+    # out of, so a piece off a newer cycle is never shown beside an older one.
+    if animate and RUN_DT is not None:
+        print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
+
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
 
     if animate:

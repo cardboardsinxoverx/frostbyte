@@ -5712,6 +5712,13 @@ def main(argv=None):
         if dst:
             live_moved[idx] = dst
 
+    # THE CYCLE, said before the first frame (and so before the first
+    # ANIM_FRAME line). The fan rota builds a 'Latest' fan a piece at a time,
+    # and each piece resolves 'Latest' for itself; this is how it files every
+    # hour under the run it came out of, and never shows two runs as one fan.
+    if animate and RUN_DT is not None:
+        print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
+
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
                            on_frame=_live_frame if live else None)
 

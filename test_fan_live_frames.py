@@ -82,6 +82,31 @@ def test_the_fan_lane_asks_for_live_frames():
     assert "ANIM_FRAME" in src and "_fan_register_live" in src
 
 
+def test_every_fan_engine_names_its_cycle_before_its_first_frame():
+    """A 'Latest' fan is built a piece at a time and every piece resolves
+    'Latest' for itself, so the rota has to know which model run each piece
+    drew — or the hours that aged out first are rebuilt off the new cycle
+    and served beside the old cycle's, one fan whose valid time steps
+    backwards at a piece boundary. Every engine the forecast card can run as a
+    fan says so on an ANIM_RUN line, before the first frame is announced."""
+    import frostbyte_gui as G
+    W = G.WeatherLauncherApp
+    names = sorted(set(W._FCST_REGION_SCRIPT.values())
+                   | set(W._FCST_POLAR_SCRIPT.values()))
+    assert len(names) >= 13, names
+    for name in names:
+        path = G.SCRIPT_FILES[name]
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        said = src.find('print(f"ANIM_RUN {')
+        assert said >= 0, f"{os.path.basename(path)} never names its run"
+        first = src.find("made = wm.render_hours(")
+        if first < 0:                        # the disc engines' own loop
+            first = src.find('print(f"ANIM_FRAME {')
+        assert 0 <= said < first, \
+            f"{os.path.basename(path)} names its run after it starts drawing"
+
+
 @pytest.mark.parametrize("names", [["only.png"]])
 def test_live_numbering_matches_the_end_of_run_move(tmp_path, names):
     """When every hour yields one file the live path and the end-of-run move

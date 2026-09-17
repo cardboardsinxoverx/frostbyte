@@ -1486,3 +1486,236 @@ def test_a_landing_frame_lights_its_square_before_the_piece_is_done(fan, tmp_pat
         win._fan_proc = None
         win._fan_spec = None
         win._fan_live = {}
+
+
+# ---------------------------------------------------------------------------
+# One model run per fan
+#
+# A 'Latest' fan is built a piece at a time, and every piece resolves 'Latest'
+# for itself. The engines say which cycle they drew (ANIM_RUN) and the index
+# holds ONE run per fan, so the hours that age out first are never rebuilt
+# off the new cycle and served beside the old cycle's.
+# ---------------------------------------------------------------------------
+def _piece(tmp_path, name, n):
+    """`n` frames on disk, the way one piece of a rota build lands them."""
+    from PyQt6.QtGui import QImage
+    d = tmp_path / "preview" / "forecast_maps" / "20260917" / name
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        img = QImage(8, 6, QImage.Format.Format_RGB32)
+        img.fill(0x101010 * (i + 1))
+        assert img.save(str(d / f"frame_{i:03d}.png"))
+    return d
+
+
+class _LaneProc:
+    """What _fan_read and _fan_done ask of the lane's process."""
+    def __init__(self, data=b""):
+        self.data = data
+
+    def readAllStandardOutput(self):
+        data, self.data = self.data, b""
+        return data
+
+    def deleteLater(self):
+        pass
+
+
+def test_a_latest_fan_is_never_two_model_runs(fan, tmp_path):
+    """The replay that found it: a 129-frame fan whose pieces landed minutes
+    apart. A cycle later F000-F033 aged out first and were rebuilt off 00Z
+    while F036 onward were still served off 18Z — one fan whose valid time
+    ran three hours BACKWARDS from F033 to F036, labeled only by F-hour."""
+    import json as _json
+    import time
+    win, _built = fan
+    spec, _why = win._fcst_anim_spec()
+    key, hours = spec["key"], spec["hours"]               # F000-F024 at 6 h
+    assert "--run" not in spec["command"], "this is about 'Latest'"
+    old_run, new_run = "2026091618", "2026091700"
+    a = _piece(tmp_path, "anim_18z_a", 2)
+    b = _piece(tmp_path, "anim_18z_b", 3)
+    assert win._fan_register(key, str(a), 8, command=spec["command"],
+                             hours=hours[:2], asked=hours[:2],
+                             run=old_run) == "filed"
+    assert win._fan_register(key, str(b), 8, command=spec["command"],
+                             hours=hours[2:], asked=hours[2:],
+                             run=old_run) == "filed"
+    warm = win._fan_lookup(key)
+    assert sorted(warm["hours"]) == hours and warm["run"] == old_run
+
+    # A cycle on: the first piece has aged past the cadence, the second —
+    # built later — has not.
+    idx = win._fan_index()
+    old = time.time() - win._fan_refresh_s() - 60
+    for h in hours[:2]:
+        idx[key]["stamps"][str(h)] = old
+    with open(win._fan_index_path(), "w", encoding="utf-8") as f:
+        _json.dump(idx, f)
+    nxt = win._fan_next_piece(spec)
+    assert nxt["hours"][:2] == hours[:2]
+
+    # The rota rebuilds it, and 'Latest' has moved on to the new cycle.
+    c = _piece(tmp_path, "anim_00z_a", 2)
+    assert win._fan_register(key, str(c), 8, command=nxt["command"],
+                             hours=hours[:2], asked=hours[:2],
+                             run=new_run) == "filed"
+    warm = win._fan_lookup(key)
+    assert sorted(warm["hours"]) == hours[:2], \
+        "the old run's hours were served beside the new run's — two cycles, one fan"
+    assert warm["run"] == new_run
+    assert win._fan_next_piece(spec)["hours"][0] == hours[2], \
+        "the rest of the fan must be built again, off the new run"
+    mb = getattr(win, "model_browser", None)
+    if mb is not None:
+        mb._mode = "Forecast"
+        assert mb.payload()["run_stamp"] == new_run, \
+            "the page must name the run the index holds"
+
+    # A piece that comes back on the OLD run is not filed beside the new one,
+    # and neither is one of its frames as it lands.
+    late = _piece(tmp_path, "anim_18z_late", 3)
+    assert win._fan_register(key, str(late), 8, command=spec["command"],
+                             hours=hours[2:], asked=hours[2:],
+                             run=old_run) == "behind"
+    assert not win._fan_register_live(key, hours[2],
+                                      str(late / "frame_000.png"), run=old_run)
+    assert sorted(win._fan_lookup(key)["hours"]) == hours[:2]
+
+    # The engine's own line names the run of every frame after it.
+    d = _piece(tmp_path, "anim_00z_b", 1)
+    win._fan_spec, win._fan_proc = spec, object()
+    win._fan_out, win._fan_hours, win._fan_live, win._fan_run = [], [], {}, ""
+    try:
+        win._fan_read(_LaneProc(
+            f"ANIM_RUN {new_run}\n"
+            f"ANIM_FRAME 0 {hours[2]} {d / 'frame_000.png'}\n".encode()))
+        assert win._fan_run == new_run
+        warm = win._fan_lookup(key)
+        assert sorted(warm["hours"]) == hours[:3] and warm["run"] == new_run
+    finally:
+        win._fan_proc = None
+        win._fan_spec = None
+        win._fan_live = {}
+        win._fan_run = ""
+
+
+def test_a_piece_off_an_older_run_waits_instead_of_rendering_again(fan,
+                                                                  tmp_path):
+    """HRRR's newest cycle answers for F011 well before F018, so the piece
+    after it can resolve 'Latest' to the cycle before. Filing it would splice
+    two runs; asking again straight away would render the same hours on the
+    same old run until the new one had posted. So it waits, and it is not a
+    failure."""
+    import time
+    win, built = fan
+    spec, _why = win._fcst_anim_spec()
+    key, hours = spec["key"], spec["hours"]
+    a = _piece(tmp_path, "anim_new", 2)
+    win._fan_register(key, str(a), 8, command=spec["command"],
+                      hours=hours[:2], asked=hours[:2], run="2026091700")
+    piece = win._fan_next_piece(spec)
+    late = _piece(tmp_path, "anim_late", len(piece["hours"]))
+    win._fan_proc, win._fan_spec = _LaneProc(), piece
+    win._fan_out = [f"ANIM_FRAMES_DIR {late}"]
+    win._fan_hours, win._fan_live = list(piece["hours"]), {}
+    win._fan_run = "2026091618"
+    try:
+        win._fan_done(piece, 0)
+        assert win._fan_proc is None
+        cool = win._fan_fail.get(key)
+        assert cool and cool[2] == "behind" and cool[1] > time.time()
+        assert cool[0] == 0, "an older run was booked as a failure"
+        assert sorted(win._fan_lookup(key)["hours"]) == hours[:2]
+        _settle(win)
+        win._fan_tick()
+        assert not built, "the rota went straight back for the same hours"
+        mb = getattr(win, "model_browser", None)
+        if mb is not None:
+            mb._mode = "Forecast"
+            st = mb.payload()
+            assert st["rota"] == "cooldown" and "older model run" in st["rota_hint"]
+    finally:
+        win._fan_fail = {}
+        win._fan_proc = None
+        win._fan_run = ""
+
+
+def test_an_hour_the_model_skipped_is_asked_for_again_a_cycle_later(fan,
+                                                                   tmp_path):
+    """The skip list remembers hours a model will not post (GFS F243), and it
+    used to remember them for good — so one hour an engine dropped on a
+    soft-caught 503 stayed a dark square for as long as the fan was kept
+    fresh. A skip ages with the model's cadence now, and a new run starts
+    with none."""
+    import json as _json
+    import time
+    win, _built = fan
+    spec, _why = win._fcst_anim_spec()
+    key, hours = spec["key"], spec["hours"]
+    d = _piece(tmp_path, "anim_gap", 2)
+    win._fan_register(key, str(d), 8, command=spec["command"],
+                      hours=hours[:2], asked=hours[:4], run="2026091700")
+    assert win._fan_lookup(key)["skip"] == set(hours[2:4])
+    assert win._fan_next_piece(spec)["hours"][0] == hours[4]
+
+    idx = win._fan_index()
+    old = time.time() - win._fan_refresh_s() - 60
+    idx[key]["skip"] = {str(h): old for h in hours[2:4]}
+    with open(win._fan_index_path(), "w", encoding="utf-8") as f:
+        _json.dump(idx, f)
+    assert win._fan_lookup(key)["skip"] == set(), "a cycle-old miss is still skipped"
+    assert win._fan_next_piece(spec)["hours"][0] == hours[2]
+
+    win._fan_register(key, str(d), 8, command=spec["command"],
+                      hours=hours[:2], asked=hours[:4], run="2026091700")
+    assert win._fan_lookup(key)["skip"] == set(hours[2:4])
+    e = _piece(tmp_path, "anim_next_run", 2)
+    win._fan_register(key, str(e), 8, command=spec["command"],
+                      hours=hours[:2], asked=hours[:2], run="2026091706")
+    assert win._fan_lookup(key)["skip"] == set(), \
+        "a new run inherited the last run's skipped hours"
+
+
+def test_a_hand_run_loop_files_under_the_run_it_drew(win, tmp_path,
+                                                     monkeypatch):
+    """A person's own --animate files its fan too (see _on_anim_result), so
+    the job runner has to carry the engine's ANIM_RUN line across — or a
+    hand-built fan would be a fan of no run, and the rota's next piece would
+    throw it away."""
+    import sys
+    import frostbyte_gui as GG
+    frames = tmp_path / "anim_hand"
+    frames.mkdir()
+    for i in range(2):
+        (frames / f"frame_{i:03d}.png").write_bytes(b"\x89PNG")
+    eng = tmp_path / "fake_engine.py"
+    eng.write_text(
+        "print('ANIM_RUN 2026091700', flush=True)\n"
+        f"print('ANIM_FRAMES_DIR {frames}')\n"
+        "print('ANIM_FRAME_COUNT 2')\n"
+        "print('ANIM_FPS 8')\n"
+        "print('ANIM_MP4 NONE', flush=True)\n", encoding="utf-8")
+    got = []
+    monkeypatch.setattr(win, "_on_anim_result",
+                        lambda *a, **k: got.append((a, k)), raising=False)
+    # the job runs here, on this thread, so its signals land before the
+    # assertions do
+    monkeypatch.setattr(GG.ScriptRunner, "start", lambda self: self._execute())
+
+    class _Card:
+        runner = None
+
+        def append_log(self, *_a):
+            pass
+        clear_log = set_status = set_progress = mark_done = append_log
+
+        def add_interactive(self, *_a):
+            pass
+
+    win._attach_runner(_Card(), [sys.executable, str(eng)], None, True)
+    assert got, "the loop never reached the product window"
+    args, kw = got[-1]
+    assert args[0] == str(frames)
+    assert kw.get("run") == "2026091700", \
+        "the engine's run did not reach the fan index"

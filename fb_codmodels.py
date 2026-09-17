@@ -371,8 +371,14 @@ class ModelBrowser(QWidget):
             return "user_run", "Your own run is in flight; the rota waits for it."
         cool = (getattr(owner, "_fan_fail", None) or {}).get((spec or {}).get("key"))
         if cool and cool[1] > time.time():
+            mins = int((cool[1] - time.time()) // 60) + 1
+            if len(cool) > 2 and cool[2] == "behind":
+                return "cooldown", ("The last piece came back on an older model run "
+                                    "than the hours already built, so it was not "
+                                    f"kept; the rota asks again in {mins} min. "
+                                    "↻ Build tries now.")
             return "cooldown", (f"The last piece of this fan failed; the rota tries "
-                                f"again in {int((cool[1] - time.time()) // 60) + 1} min. "
+                                f"again in {mins} min. "
                                 "↻ Build tries now.")
         try:
             import fb_limits
@@ -412,7 +418,11 @@ class ModelBrowser(QWidget):
         if self._frames:
             first = self._frames[min(self._frames)]
             geo_ = fb_model_web.geo(first)
-            run_stamp = fb_model_web.run_stamp(first)
+            # The cycle the rota filed these hours under, which the engine
+            # named — and only then the sidecar guess, which reads whichever
+            # of the product's sidecars sorts first, from any run.
+            run_stamp = (str((warm or {}).get("run") or "")
+                         or fb_model_web.run_stamp(first))
 
         _g, type_cb, _run = self._row()
         product = type_cb.currentText() if type_cb is not None else ""

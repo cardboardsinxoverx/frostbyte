@@ -2075,6 +2075,12 @@ FAN_DEFAULT_REFRESH_S = 6 * 3600
 # and the Output row's hint says so rather than going quiet.
 FAN_BUILD_DEADLINE_S = 3 * 3600
 FAN_FAIL_COOLDOWN_S = 30 * 60
+# A piece that comes back on an OLDER model run than the hours already filed
+# is not a failure: its feed has not posted the newer run that far yet (HRRR's
+# newest cycle answers for F011 well before F018). It is not filed, and the
+# recipe waits this long before asking again — a few rungs of a posting
+# ladder, rather than the same hours re-rendered on the same old run.
+FAN_BEHIND_WAIT_S = 10 * 60
 # ONE RUN'S WORTH. A fan is built in pieces of this many hours, oldest first,
 # and each piece files its hours the moment it lands — so the grid fills in
 # instead of staying dark for the hour and a half a 129-chart run takes and
@@ -2262,7 +2268,7 @@ class ScriptRunner(QObject):
     sig_preview_image = pyqtSignal(str)
     sig_preview_batch = pyqtSignal(list)   # every product path this run saved
     sig_preview_text = pyqtSignal(str)
-    sig_anim = pyqtSignal(str, int, int, str, str)   # dir, count, fps, mp4, note
+    sig_anim = pyqtSignal(str, int, int, str, str, str)  # dir, count, fps, mp4, note, run
     sig_error_box = pyqtSignal(str)
     sig_interactive = pyqtSignal(list)     # emitted HTML viewers this run wrote
     sig_done = pyqtSignal(bool)
@@ -2458,10 +2464,13 @@ class ScriptRunner(QObject):
                     afps = _grab("ANIM_FPS")
                     mp4 = _grab("ANIM_MP4")
                     note = _grab("ANIM_MP4_NOTE") or ""
+                    # the model cycle it drew, for the fan index
+                    run = _grab("ANIM_RUN") or ""
                     if fdir and cnt and cnt.isdigit() and int(cnt) >= 2:
                         mp4 = "" if (not mp4 or mp4 == "NONE") else mp4
                         afps_i = int(afps) if (afps and afps.isdigit()) else 10
-                        self.sig_anim.emit(fdir, int(cnt), afps_i, mp4, note)
+                        self.sig_anim.emit(fdir, int(cnt), afps_i, mp4, note,
+                                           run)
                     else:
                         self.sig_log.emit("\nAnimation manifest missing/short; nothing to play.\n")
                     return
@@ -11926,7 +11935,8 @@ class WeatherLauncherApp(QMainWindow):
         self._update_deck_nav()
 
     def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
-                        tag=None, labels=(), key="", command=(), paths=()):
+                        tag=None, labels=(), key="", command=(), paths=(),
+                        run=""):
         """An --animate run's loop. It goes to the product window with the
         stills from the same run, rather than to a player wired into the
         Preview tab -- see AnimPlayer for why that player came out.
@@ -11937,7 +11947,7 @@ class WeatherLauncherApp(QMainWindow):
         because a cache only one half of the app can see is a cache that
         rebuilds what the other half just made."""
         if key:
-            self._fan_register(key, frames_dir, fps, command=command)
+            self._fan_register(key, frames_dir, fps, command=command, run=run)
         self._last_product_batch = (title, [frames_dir])
         win = self._product_window()
         win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title,
@@ -15345,10 +15355,10 @@ class WeatherLauncherApp(QMainWindow):
         # The frame labels are read off the argv HERE, where the command that
         # made them is still in hand — see anim_frame_labels.
         runner.sig_anim.connect(
-            lambda d, c, f, m, n, t=title, g=tag, cmd=list(command):
+            lambda d, c, f, m, n, r, t=title, g=tag, cmd=list(command):
             self._on_anim_result(d, c, f, m, n, t, g,
                                  anim_frame_labels(cmd, c), fan_key(cmd),
-                                 cmd))
+                                 cmd, run=r))
         runner.sig_error_box.connect(self._job_error)
         runner.sig_interactive.connect(
             lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
@@ -15987,26 +15997,105 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:                                    # noqa: BLE001
             return {}
 
+    @staticmethod
+    def _fan_on_run(rec, run):
+        """The record a piece off model cycle `run` may file into: `rec`
+        itself when it holds that same cycle, a fresh one when `run` is NEWER
+        (the older cycle's hours and its skip list go with it), or None when
+        `run` is OLDER than what is filed — a piece that came back behind the
+        fan it belongs to, which must not be filed at all.
+
+        WHY A RECORD HOLDS ONE RUN. A 'Latest' fan is built a piece at a time
+        and every piece resolves 'Latest' for itself, so without the cycle in
+        the index the hours that aged out first were rebuilt off the new run
+        while the rest were still served off the old one — one fan whose
+        valid time stepped BACKWARDS at a piece boundary, labeled only by
+        F-hour. The engines say which cycle they drew (ANIM_RUN); '' is a run
+        nobody named (an older index, an engine that does not say), and sorts
+        before every named one."""
+        have = str(rec.get("run") or "")
+        run = str(run or "")
+        if run == have:
+            return rec
+        if run > have:
+            return {"run": run}
+        return None
+
+    @staticmethod
+    def _fan_current(rec, now_, stale_s):
+        """`rec` with only the hours still worth serving: on disk, and no
+        older than the model's cadence — or {} when none are left, since a
+        record with nothing current in it has no run left to be consistent
+        with.
+
+        FRESHNESS IS PER HOUR. The record used to carry one `built` stamp and
+        re-stamp itself on every merged piece — so once a 'Latest' fan aged
+        past its cycle, the whole thing was served as one fresh run until the
+        three-day sweep. Each hour keeps its own stamp (an older record has
+        only the shared one), and hours older than the cadence leave before a
+        new piece comes in. Which RUN they are is _fan_on_run's question."""
+        if not isinstance(rec, dict):
+            return {}
+        old_built = float(rec.get("built", 0) or 0)
+        stamps = {}
+        for k, v in (rec.get("stamps") or {}).items():
+            try:
+                stamps[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        hours = {}
+        for h, pth in (rec.get("hours") or {}).items():
+            if (now_ - stamps.get(str(h), old_built) <= stale_s
+                    and os.path.exists(str(pth))):
+                hours[str(h)] = str(pth)
+        if not hours:
+            return {}
+        return {**rec, "hours": hours,
+                "stamps": {h: stamps.get(h, old_built) for h in hours}}
+
+    @staticmethod
+    def _fan_skips(rec, now_, stale_s):
+        """{hour: when it was declined} for the hours a record says the model
+        did not post, without the ones older than the model's cadence. An
+        older record kept a bare list, judged by its shared `built` stamp."""
+        raw = rec.get("skip") or {}
+        old_built = float(rec.get("built", 0) or 0)
+        if isinstance(raw, dict):
+            items = raw.items()
+        else:
+            items = ((h, old_built) for h in raw)
+        out = {}
+        for h, at in items:
+            try:
+                if now_ - float(at or 0) <= stale_s:
+                    out[str(int(h))] = float(at or 0)
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None):
+                      asked=None, run=""):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
+        Returns "filed", "behind" (the piece is off an older cycle than the
+        hours already filed, so nothing was), or None (nothing to file).
 
         MERGED, not replaced, and that is the change that lets a long fan be
         built in pieces: run F000-F033 and then F036-F069 and the index holds
         both, so the grid fills in rather than flipping from empty to whole an
-        hour and a half later.
+        hour and a half later — as long as both came out of the same model
+        cycle (see _fan_on_run).
 
         Called for EVERY --animate run — the rota's and the user's alike — so
         a fan the user built by hand is one the next ask finds warm, which is
         also what stops the rota rebuilding what was just made."""
         if not (key and frames_dir) or not os.path.isdir(frames_dir):
-            return
+            return None
         try:
             names = sorted(n for n in os.listdir(frames_dir)
                            if n.lower().endswith(".png")
                            and not n.startswith("_"))
         except OSError:
-            return
+            return None
         # The engine's own account of what it rendered, when the lane heard
         # it; the requested ladder otherwise (a user's --animate run, where
         # the two agree or the labels are declined and nothing is filed —
@@ -16017,40 +16106,42 @@ class WeatherLauncherApp(QMainWindow):
                                                           len(names))
                     if t.startswith("F")]
         idx = self._fan_index()
-        rec = idx.get(key) if isinstance(idx.get(key), dict) else {}
-        got = dict(rec.get("hours") or {})
-        # FRESHNESS IS PER HOUR. The record used to carry one `built` stamp
-        # and re-stamp itself on every merged piece — so once a 'Latest' fan
-        # aged past its cycle, the rota rebuilt F000-F033, the merge kept
-        # the OLD cycle's F036-F384 beside them, and the whole thing was
-        # served as one fresh run until the three-day sweep. Each hour keeps
-        # its own stamp; hours older than the cadence leave before the new
-        # piece comes in, and the lookup below judges each hour by its own.
         now_ = time.time()
         stale_s = self._fan_refresh_s()
-        stamps = {str(k): float(v) for k, v in
-                  (rec.get("stamps") or {}).items()}
-        old_built = float(rec.get("built", 0) or 0)
-        for h in list(got):
-            if now_ - stamps.get(h, old_built) > stale_s:
-                got.pop(h, None)
-                stamps.pop(h, None)
+        rec = self._fan_on_run(
+            self._fan_current(idx.get(key), now_, stale_s), run)
+        if rec is None:
+            logging.info("fan index: %s drawn off the %s run, older than the "
+                         "hours already filed — not filed", key,
+                         run or "unnamed")
+            return "behind"
+        got = dict(rec.get("hours") or {})
+        stamps = dict(rec.get("stamps") or {})
         for h, name in zip(real, names):
             got[str(int(h))] = os.path.join(frames_dir, name)
             stamps[str(int(h))] = now_
         if not got:
-            return
+            return None
         # WHAT THE MODEL WILL NOT POST, remembered. Asking GFS for F243 gets
         # F252 instead, for ever — so an hour that was asked for and did not
         # come back is recorded, and the rota stops asking. Without this the
         # fan stalls at the first hour past the model's fine-step ladder and
         # rebuilds the same chunk until someone notices.
-        skip = set(int(x) for x in (rec.get("skip") or []))
-        if asked:
-            skip |= {int(h) for h in asked if int(h) not in
-                     {int(x) for x in got}}
-        idx[key] = {"hours": got, "skip": sorted(skip), "stamps": stamps,
-                    "built": now_, "fps": int(fps or 8)}
+        #
+        # ...but only FOR A WHILE. The same gap is what a one-off miss leaves
+        # (a 503 the engine caught softly, an hour a new cycle had not posted
+        # yet), and a skip that never expired kept that square dark for good.
+        # So a declined hour is stamped and asked for again once it is older
+        # than the model's cadence, the same clock the hours themselves keep;
+        # and a new cycle starts with no skips at all (_fan_on_run).
+        have = {int(x) for x in got}
+        skip = {h: at for h, at in self._fan_skips(rec, now_, stale_s).items()
+                if int(h) not in have}
+        for h in (asked or []):
+            if int(h) not in have:
+                skip.setdefault(str(int(h)), now_)
+        idx[key] = {"run": str(run or ""), "hours": got, "skip": skip,
+                    "stamps": stamps, "built": now_, "fps": int(fps or 8)}
         # Drop frames the three-day preview sweep has already taken, and any
         # product left with none — the index cannot grow forever on the
         # strength of files that are gone.
@@ -16068,6 +16159,7 @@ class WeatherLauncherApp(QMainWindow):
                 json.dump(clean, f)
         except OSError as e:                                 # noqa: BLE001
             logging.warning("fan index: could not write (%s)", e)
+        return "filed"
 
     def _fan_refresh_s(self):
         """How long a fan of the CURRENT model stays current: its cycle
@@ -16106,8 +16198,12 @@ class WeatherLauncherApp(QMainWindow):
         if not hours:
             return None
         return {"hours": hours, "fps": int(rec.get("fps", 8) or 8),
-                "skip": set(int(x) for x in (rec.get("skip") or [])),
-                "age": min(ages.values()), "ages": ages}
+                "skip": set(int(h) for h in
+                            self._fan_skips(rec, now_, self._fan_refresh_s())),
+                "age": min(ages.values()), "ages": ages,
+                # the one model cycle every hour here came out of ('' when
+                # the engine did not say) — see _fan_on_run
+                "run": str(rec.get("run") or "")}
 
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
@@ -16289,6 +16385,7 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_spec = spec
         self._fan_out = []
         self._fan_hours = []             # what the engine says it rendered
+        self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._fan_read(p))
         proc.finished.connect(
@@ -16369,41 +16466,52 @@ class WeatherLauncherApp(QMainWindow):
         live = getattr(self, "_fan_live", None)
         if live is None:
             live = self._fan_live = {}
+        # The model cycle this piece is drawing, which the engine says before
+        # its first frame (ANIM_RUN) — every hour it lands is filed under it.
+        m = re.search(r"^ANIM_RUN (\d{10})\s*$", chunk, re.M)
+        if m:
+            self._fan_run = m.group(1)
+        run = getattr(self, "_fan_run", "")
         landed = False
         for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
             hour, path = int(m.group(2)), m.group(3).strip()
             if not spec or live.get(hour) == path or not os.path.isfile(path):
                 continue
             live[hour] = path
-            self._fan_register_live(spec["key"], hour, path,
-                                    spec.get("fps", 8))
-            landed = True
+            if self._fan_register_live(spec["key"], hour, path,
+                                       spec.get("fps", 8), run=run):
+                landed = True
         if landed:
             page = getattr(self, "model_browser", None)
             if page is not None:
                 page.refresh()
 
-    def _fan_register_live(self, key, hour, path, fps=8):
+    def _fan_register_live(self, key, hour, path, fps=8, run=""):
         """File ONE landed hour of a fan under its key, stamped now — the
         per-frame half of _fan_register, for a piece still rendering. The
         skip list is not touched: which hours the model declined is only
-        known when the piece is done."""
+        known when the piece is done. False when the hour was not filed,
+        because the piece is off an older cycle than the fan (_fan_on_run)."""
         idx = self._fan_index()
-        rec = idx.get(key) if isinstance(idx.get(key), dict) else {}
-        hours = dict(rec.get("hours") or {})
-        stamps = {str(k): float(v) for k, v in
-                  (rec.get("stamps") or {}).items()}
         now_ = time.time()
+        rec = self._fan_on_run(
+            self._fan_current(idx.get(key), now_, self._fan_refresh_s()), run)
+        if rec is None:
+            return False
+        hours = dict(rec.get("hours") or {})
+        stamps = dict(rec.get("stamps") or {})
         hours[str(int(hour))] = str(path)
         stamps[str(int(hour))] = now_
-        idx[key] = {**rec, "hours": hours, "stamps": stamps, "built": now_,
-                    "fps": int(fps or 8), "skip": list(rec.get("skip") or [])}
+        idx[key] = {**rec, "run": str(run or ""), "hours": hours,
+                    "stamps": stamps, "built": now_, "fps": int(fps or 8),
+                    "skip": rec.get("skip") or {}}
         try:
             os.makedirs(PREVIEW_ROOT, exist_ok=True)
             with open(self._fan_index_path(), "w", encoding="utf-8") as f:
                 json.dump(idx, f)
         except OSError as e:                                 # noqa: BLE001
             logging.warning("fan rota: could not file F%03d (%s)", hour, e)
+        return True
 
     def _fan_watchdog(self, proc, spec):
         """Kill a fan lane that has hung. The kill's own finished signal books
@@ -16433,10 +16541,14 @@ class WeatherLauncherApp(QMainWindow):
             return
         lines = list(getattr(self, "_fan_out", []))
         made = sorted(getattr(self, "_fan_hours", []))
+        run = getattr(self, "_fan_run", "") or next(
+            (ln.split()[1] for ln in lines
+             if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
         self._fan_proc = None
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
+        self._fan_run = ""
         self._fan_live = {}
         if proc is not None:
             try:
@@ -16464,13 +16576,28 @@ class WeatherLauncherApp(QMainWindow):
                             "%d min (failure #%d)", spec["label"], code,
                             FAN_FAIL_COOLDOWN_S * n // 60, n)
             return
-        cool.pop(spec["key"], None)
-        self._fan_register(spec["key"], fdir, spec["fps"],
-                           command=spec["command"], hours=made,
-                           asked=spec.get("hours"))
-        logging.info("fan rota: %s ready (%s)", spec["label"], fdir)
+        filed = self._fan_register(spec["key"], fdir, spec["fps"],
+                                   command=spec["command"], hours=made,
+                                   asked=spec.get("hours"), run=run)
         # The hour grid is the rota's own readout: light the squares.
         page = getattr(self, "model_browser", None)
+        if filed == "behind":
+            # The piece drew an OLDER cycle than the hours already filed —
+            # 'Latest' resolved per piece, and this one's feed had not posted
+            # the newer run that far yet. Filing it would splice two runs;
+            # asking again at once would render the same hours on the same
+            # run until it had. So the recipe waits, and nothing failed.
+            n = cool.get(spec["key"], (0, 0.0))[0]
+            cool[spec["key"]] = (n, time.time() + FAN_BEHIND_WAIT_S, "behind")
+            logging.warning("fan rota: %s came back on an older run (%s) "
+                            "than the hours already built — asking again in "
+                            "%d min", spec["label"], run or "unnamed",
+                            FAN_BEHIND_WAIT_S // 60)
+            if page is not None:
+                page.refresh()
+            return
+        cool.pop(spec["key"], None)
+        logging.info("fan rota: %s ready (%s)", spec["label"], fdir)
         if page is not None:
             page.refresh()
         # A quiet line, not a dialog and not a card: nothing was asked for, so

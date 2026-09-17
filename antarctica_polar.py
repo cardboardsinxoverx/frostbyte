@@ -1470,6 +1470,11 @@ def main():
         wm.OUTPUT_DIR, f"anim_antpolar_{args.product}_"
         f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
     os.makedirs(frames_dir, exist_ok=True)
+    # THE CYCLE, said before the first ANIM_FRAME: the GUI's fan rota files
+    # every hour under the run it came out of, so a piece off a newer cycle is
+    # never shown beside an older one.
+    if ant.RUN_DT is not None:
+        print(f"ANIM_RUN {ant.RUN_DT:%Y%m%d%H}", flush=True)
     frames = []
     for i, h in enumerate(hours):
         _FHR = h
