@@ -1,5 +1,6 @@
 # FrostByte runtime environment (conda-forge).
-# Reproduces the working .venv-1 (Python 3.12.3) for `constructor`.
+# Reproduces the working .venv-1 (Python 3.12.3). Both installers conda-pack
+# the env built from this file (.github/workflows/build-{linux,windows}.yml).
 # Compiled / C-backed packages come from conda-forge; a small pure-Python
 # tail + PyQt6 + the vendored packages come from pip.
 #
