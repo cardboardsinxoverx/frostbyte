@@ -273,6 +273,66 @@ def test_build_goes_through_the_rotas_chunker_and_gates(host, tmp_path, monkeypa
     assert not owner.built and "Every hour" in mb.payload()["status"]
 
 
+class RotaOwner(Owner):
+    """The stub card with the rota's REAL lane on it — aim, tick, build and
+    finish — so what one press of ↻ Build starts is counted at the lane
+    rather than at a stub that only records being asked."""
+    W = G.WeatherLauncherApp
+    _fan_aim = W._fan_aim
+    _fan_tick = W._fan_tick
+    _fan_build = W._fan_build
+    _fan_done = W._fan_done
+    _fan_watchdog = W._fan_watchdog
+    _job_out_root = W._job_out_root
+
+
+def test_one_build_press_starts_one_render_and_a_stale_finish_is_ignored(
+        app, tmp_path, monkeypatch):
+    """With Pre-build on and the lane idle, ↻ Build aimed the rota — whose
+    tick started the piece — and then started the same piece again. Two
+    identical renders, and the first to finish deleted the other's live
+    process, because _fan_done read _fan_proc rather than the process that
+    had finished."""
+    import fb_limits
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    lanes = []
+    monkeypatch.setattr(G, "_start_lane",
+                        lambda proc, prog, args=None, env=None, **k:
+                        lanes.append((proc, list(args or []))))
+    monkeypatch.setattr(G, "_may_start_lane", lambda *a, **k: True)
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    owner = RotaOwner()
+    mb = fb_codmodels.ModelBrowser(owner)
+    assert owner.fan_prebuild_enabled and owner._fan_proc is None
+
+    mb.apply_event({"kind": "build"})
+    assert len(lanes) == 1, f"one press started {len(lanes)} renders"
+    running = owner._fan_proc
+    assert running is lanes[0][0], "the lane's process is not the one started"
+    assert "building" in mb.payload()["status"]
+
+    # Whoever asks second is told no, at the lane itself.
+    owner._fan_build(owner.pieces[-1])
+    assert len(lanes) == 1 and owner._fan_proc is running
+
+    # A finish from a process that is no longer the lane's leaves the
+    # rendering piece alone.
+    from PyQt6.QtCore import QProcess
+    stale = QProcess(owner)
+    owner._fan_done(owner.pieces[-1], 0, stale)
+    assert owner._fan_proc is running, "a stale finish cleared the live piece"
+    assert owner._fan_spec is not None
+
+    # With Pre-build off the aim declines, and the press still builds once.
+    owner._fan_proc = None
+    owner._fan_spec = None
+    owner.fan_prebuild_enabled = False
+    lanes.clear()
+    mb.apply_event({"kind": "build"})
+    assert len(lanes) == 1, "with the rota off, ↻ Build must still build"
+    owner._fan_proc = None
+
+
 def test_the_load_handler_probes_before_it_pushes_and_carries_the_hour(host, tmp_path):
     """FB_SET does not exist before the page has loaded — and a page that
     loaded but is not this page (an old file, a blank document after a

@@ -16272,6 +16272,15 @@ class WeatherLauncherApp(QMainWindow):
         disk and a line in the index, which is what the next Browse hours press
         reads. Same lane contract every other rota rides (BLAS pinned, nice 10,
         counted against the cross-lane budget) and the same watchdog shape."""
+        # ONE LANE, ENFORCED HERE and not only by the callers' gates. The
+        # page's ↻ Build once aimed the rota (which started this piece) and
+        # then asked for the same piece again: two identical renders, and the
+        # second overwrote _fan_proc, so the first one's finish deleted a
+        # process that was still rendering. Whoever asks second is told no.
+        if getattr(self, "_fan_proc", None) is not None:
+            logging.info("fan rota: %s asked for while a piece is already "
+                         "rendering — not starting a second", spec["label"])
+            return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._fan_proc = proc
@@ -16281,7 +16290,7 @@ class WeatherLauncherApp(QMainWindow):
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._fan_read(p))
         proc.finished.connect(
-            lambda code, _st, sp=spec: self._fan_done(sp, code))
+            lambda code, _st, sp=spec, p=proc: self._fan_done(sp, code, p))
         cmd = list(spec["command"])
         # INTO THE SCRATCH, like every other run the GUI starts. fb_paths reads
         # FROSTBYTE_OUTPUT, and ScriptRunner sets it for a job; a raw lane has
@@ -16409,8 +16418,17 @@ class WeatherLauncherApp(QMainWindow):
                     pass
         QTimer.singleShot(FAN_BUILD_DEADLINE_S * 1000, _reap)
 
-    def _fan_done(self, spec, code):
+    def _fan_done(self, spec, code, finished=None):
         proc = getattr(self, "_fan_proc", None)
+        if finished is not None and finished is not proc:
+            # A process that is no longer the lane's. Its finish must not
+            # clear — let alone delete — the piece that IS rendering now, nor
+            # file that piece's narration under its own name.
+            try:
+                finished.deleteLater()
+            except (RuntimeError, AttributeError):
+                pass
+            return
         lines = list(getattr(self, "_fan_out", []))
         made = sorted(getattr(self, "_fan_hours", []))
         self._fan_proc = None

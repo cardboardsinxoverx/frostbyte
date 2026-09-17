@@ -1107,8 +1107,14 @@ class ModelBrowser(QWidget):
             self._status = "Every hour of this fan is built."
             self.refresh()
             return
+        # The aim comes first — it spends the settle — and with Pre-build on
+        # it STARTS this piece itself, through the rota's own tick. Asking
+        # for it again after that was a second identical render beside the
+        # first; only a rota that declined (Pre-build off, a cooldown) needs
+        # the explicit build.
         self._aim()
-        build(piece)
+        if getattr(owner, "_fan_proc", None) is None:
+            build(piece)
         self._status = (f"building {piece.get('frames', '?')} hours in the "
                         f"background — the rest follow piece by piece…")
         self.refresh()
