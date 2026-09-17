@@ -2115,6 +2115,35 @@ def test_the_jtwc_rings_draw_and_switch(page):
     assert "JTWC outlook" in got["rack"] and "NHC outlook" in got["rack"]
 
 
+def test_the_rack_counts_nhc_areas_not_their_pieces(page):
+    """The rack counted every polygon ring plus every X, so an area drawn
+    with its X read 2 and a night with three areas out read 5 against
+    NHC's own graphic. One area, however many pieces it is drawn in."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      function count() {
+        const m = r.el('lay').innerHTML.match(
+          /data-k="gtwo"[^>]*>(?:(?!<\\/label>)[\\s\\S])*?<span class="cnt">(\\d+)<\\/span>/);
+        return m ? +m[1] : 1;
+      }
+      const fixture = count();
+      // area 1 again as a second ring, and a second area drawn with its X
+      const a1 = p.gtwo.areas[0];
+      p.gtwo.areas.push(Object.assign({}, a1, {pts: a1.pts.map(
+        q => [q[0] + 12, q[1]])}));
+      p.gtwo.areas.push(Object.assign({}, a1, {area: '2', pts: a1.pts.map(
+        q => [q[0] + 30, q[1] + 3])}));
+      p.gtwo.points.push(Object.assign({}, p.gtwo.points[0], {area: '2'}));
+      r.window.FB_LOAD(p);
+      console.log(JSON.stringify({fixture: fixture, busy: count(),
+        pieces: p.gtwo.areas.length + p.gtwo.points.length}));
+    """ % json.dumps(str(page)))
+    assert got["fixture"] == 1, got      # one area and its X
+    assert got["pieces"] == 5 and got["busy"] == 2, got
+
+
 def test_hovering_an_nhc_area_names_it_without_losing_the_readout(page):
     """The areas are large, so the SST under the pointer is still the
     reading: the area rides on the END of the line, with its odds and the

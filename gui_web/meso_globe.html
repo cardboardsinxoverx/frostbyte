@@ -6449,7 +6449,20 @@
     rows.push(["check", "cons", null, "Consensus", nCons]);
     rows.push(["check", "det", null, "Models", nDet]);
     rows.push(["check", "ens", null, "Ensemble", nEns]);
-    var nGt = GT ? GT.areas.length + GT.points.length : 0;
+    /* AREAS, the way NHC counts them: an area's X and its polygon are one
+       area, and so is every ring of a multipart polygon. Adding the two
+       lists read "NHC outlook 5" on a night NHC had three out. Counted by
+       gKeyNHC, the same identity the hover and the outlook card use. */
+    var nGt = 0;
+    if (GT) {
+      var gSeen = {};
+      [GT.areas || [], GT.points || []].forEach(function (list) {
+        for (var gi = 0; gi < list.length; gi++) {
+          var gk = gKeyNHC(list[gi]);
+          if (!gSeen[gk]) { gSeen[gk] = 1; nGt++; }
+        }
+      });
+    }
     var nJt = (JT && JT.areas) ? JT.areas.length : 0;
     var nAl = (JT && JT.alerts) ? JT.alerts.length : 0;
     if (nGt || nJt || nAl) {
