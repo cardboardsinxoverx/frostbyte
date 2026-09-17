@@ -2966,12 +2966,19 @@ class RangeSlider(QWidget):
         self._b = max(self._a, min(snap(self._b), hi))
         self.update()
 
-    def set_handles(self, a, b):
+    def set_handles(self, a, b, step=None):
         """Put the two handles on `a` and `b`, the way a drag would — snapped
         to the step, clamped to the range, and the `changed` callback fired,
         so a window typed on the model page re-hints the card exactly as a
         drag on the card does. The only public way in: the model page used
-        to have none, and a test that wanted a window wrote _a/_b by hand."""
+        to have none, and a test that wanted a window wrote _a/_b by hand.
+
+        `step` is the hour step the window is FOR, and it becomes the step
+        the handles snap to from then on. The card built this slider at 6
+        and nothing ever told it otherwise, so a window typed at every 1 h
+        (From 1 To 17, to skip the analysis hour) silently became 0-18."""
+        if step:
+            self._step = max(1, int(step))
         snap = lambda v: int(round(v / self._step)) * self._step
         lo, hi = self._lo, self._hi
         a = max(lo, min(snap(int(a)), hi))
@@ -7896,9 +7903,6 @@ class ElidedLabel(QLabel):
         self.setToolTip(self._full)
         self._repaint_elided()
 
-    def fullText(self):                                        # noqa: N802
-        return self._full
-
     def resizeEvent(self, ev):                                 # noqa: N802
         super().resizeEvent(ev)
         self._repaint_elided()
@@ -12285,23 +12289,6 @@ class WeatherLauncherApp(QMainWindow):
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
 
-    def _preview_avail(self):
-        """Usable (w, h) inside the preview frame; falls back to the window size
-        minus fixed chrome when the frame isn't laid out yet."""
-        try:
-            w, h = self.preview_area.width(), self.preview_area.height()
-            if w > 80 and h > 80:
-                return max(w - 20, 300), max(h - 20, 300)
-        except Exception:
-            pass
-        try:
-            tw, th = self.width(), self.height()
-            if tw > 400 and th > 400:
-                return max(tw - 60, 300), max(th - 360, 300)
-        except Exception:
-            pass
-        return 1200, 650
-
     def _preview_reset(self):
         # A new job STARTING must not wipe results already in the deck — that
         # was the old single-pane clobber. Only show the placeholder when the
@@ -14099,6 +14086,22 @@ class WeatherLauncherApp(QMainWindow):
                 ("double-click", "Refit to the window", None),
                 ("N / S", "Snap to the north or south polar disc", None),
                 ("D", "Draw on it freehand", None),
+                ("A / T / M / E", "Arrow, text, measure, erase", None),
+                ("Esc", "Put the pencil down", None),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo a drawing", None),
+            ]),
+            # The Products model page's own keys, from its ? panel. D is
+            # NOT the globe's pencil here: it files the hour on screen.
+            ("On the model page", [
+                ("Space", "Play / stop the loop", None),
+                ("\u2190 / \u2192", "Step one hour (stops the loop)", None),
+                ("Home / End", "First / last built hour", None),
+                ("+ / \u2212", "Loop faster / slower", None),
+                ("[ / ]", "Zoom out / in", None),
+                ("M", "The region map", None),
+                ("O", "Feature settings", None),
+                ("D", "Save the hour on screen to the output folder", None),
+                ("?", "The page's key sheet", None),
             ]),
             ("In a dialog", [
                 ("Esc", "Close it", None),
@@ -15484,6 +15487,12 @@ class WeatherLauncherApp(QMainWindow):
             # A slide whose file just went away loses its 💾 Save button rather
             # than offering a copy that would fail.
             self._update_deck_nav()
+            # The model page draws fan frames that live in the scratch; told
+            # now, its grid goes dark for the hours that are gone instead of
+            # waiting on a refresh that, with the rota off, may never come.
+            page = getattr(self, "model_browser", None)
+            if page is not None:
+                page.refresh()
             self._refresh_scratch_status()
             if failed:
                 self._error(f"{failed:,} item{'' if failed == 1 else 's'} could "
@@ -16088,20 +16097,6 @@ class WeatherLauncherApp(QMainWindow):
                "tab, which comes up as it finishes. The region map stays "
                "where it is; Browse keeps the globe.")
         self._tab_pages["Regional Maps"] = content
-
-    def on_open_map_window(self):
-        """Bring the browser up wherever it currently is -- in its tab, or in
-        the window it was popped out into."""
-        panel = getattr(self, "_meso", None)
-        if panel is None:
-            self._goto_meso_browse()
-            return
-        if panel.popped_out:
-            panel.show()
-            panel.raise_()
-            panel.activateWindow()
-        else:
-            self._goto_meso_browse()
 
     def _goto_meso_browse(self):
         """The Mesoanalysis tab with its Browse view frontmost — what every
@@ -18411,9 +18406,6 @@ class WeatherLauncherApp(QMainWindow):
         # forecast sites are FAA codes like 2I0, 8V7 or K13K — but require at
         # least one letter so a bare number never reads as a station.
         return bool(re.match(r'^(?=.*[A-Z])[A-Z0-9]{3,4}$', icao.upper()))
-
-    def validate_lat_lon(self, loc_str):
-        return bool(re.match(r'^-?\d+(\.\d+)?, *-?\d+(\.\d+)?$', loc_str.strip()))
 
     def validate_cross_section_loc(self, loc_str):
         loc_str = loc_str.strip()
@@ -24407,6 +24399,11 @@ class WeatherLauncherApp(QMainWindow):
         """Empty the run picker back to 'Latest' (stale cycles from another
         model would silently pin the wrong run)."""
         if hasattr(self, "fcst_run"):
+            # A listing still in flight is for the model or region just left;
+            # its answer must not land in this one's list (see on_refresh_runs).
+            self._fcst_runs_resets = getattr(self, "_fcst_runs_resets", 0) + 1
+            self._fcst_runs_loading = False
+            self._fcst_runs_error = ""
             self._fcst_run_stamps = {}
             self.fcst_run.blockSignals(True)
             self.fcst_run.clear()
@@ -24414,7 +24411,7 @@ class WeatherLauncherApp(QMainWindow):
             self.fcst_run.setCurrentText("Latest")
             self.fcst_run.blockSignals(False)
 
-    def on_refresh_runs(self, select_newest=True):
+    def on_refresh_runs(self, select_newest=True, quiet=False):
         """⟳: list the selected model's posted cycles off the UI thread
         (forecast_maps.py `runs --model X` prints 'RUN <stamp> <label>'
         lines) and fill the run picker.
@@ -24422,20 +24419,46 @@ class WeatherLauncherApp(QMainWindow):
         `select_newest` is the card's ⟳ meaning — "load the latest run" once
         you have pressed it. The model page opening its Select Run list is
         NOT that: it is asking to see the cycles, and pinning one on the way
-        would change the recipe under the fan it is showing."""
+        would change the recipe under the fan it is showing — and so is
+        UNPINNING one. Listed again with a cycle pinned, the pin and the list
+        stay where they are while the new list is fetched ("Loading…" in its
+        place is no cycle at all, so the recipe dropped --run for as long as
+        NOMADS took), and the pin is put back by its stamp when the new list
+        lands. It used to come back as 'Latest', silently: the fan reset, and
+        the slider kept the pinned synoptic run's 0-48 over a Latest that
+        reaches F018, so the rota asked for hours no hourly cycle posts.
+
+        `quiet` is the page's as well: opening Select Run is a glance, not a
+        command, and a failed listing (offline, NOMADS past the timeout) is
+        kept for the run panel to say (_fcst_runs_error) instead of a modal
+        critical dialog arriving some minutes later over whatever the reader
+        is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "ECMWF": "ecmwf"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
+        page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
         if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
+            if quiet:
+                self._fcst_runs_error = f"Script not found: {script_name}"
+                if page is not None:
+                    page.refresh()
+            else:
+                self._error(f"Script not found: {script_name}")
             return
+        keep = (None if select_newest else
+                self._fcst_run_stamps.get(self.fcst_run.currentText()))
+        self._fcst_runs_gen = gen = getattr(self, "_fcst_runs_gen", 0) + 1
+        resets = getattr(self, "_fcst_runs_resets", 0)
+        self._fcst_runs_error = ""
         self.fcst_run_btn.setEnabled(False)
-        self.fcst_run.blockSignals(True)
-        self.fcst_run.clear()
-        self.fcst_run.addItem("Loading…")
-        self.fcst_run.blockSignals(False)
-        page = getattr(self, "model_browser", None)
+        if keep:
+            self._fcst_runs_loading = True
+        else:
+            self.fcst_run.blockSignals(True)
+            self.fcst_run.clear()
+            self.fcst_run.addItem("Loading…")
+            self.fcst_run.blockSignals(False)
         if page is not None:
             page.refresh()               # the list says "Loading…" meanwhile
 
@@ -24457,24 +24480,53 @@ class WeatherLauncherApp(QMainWindow):
                 err = str(e)
 
             def _apply():
-                self.fcst_run_btn.setEnabled(True)
-                self._fcst_run_stamps = {}
-                self.fcst_run.blockSignals(True)
-                self.fcst_run.clear()
-                self.fcst_run.addItem("Latest")
-                for stamp, label in rows:
-                    self._fcst_run_stamps[label] = stamp
-                    self.fcst_run.addItem(label)
-                self.fcst_run.blockSignals(False)
-                if rows and select_newest:
-                    # newest posted cycle preselected — that's what "load the
-                    # latest run" means once you've hit refresh
-                    self.fcst_run.setCurrentIndex(1)
-                elif err and not rows:
-                    self._error(f"Couldn't list {model} cycles: {err}")
+                pg = getattr(self, "model_browser", None)
+                if getattr(self, "_fcst_runs_gen", 0) != gen:
+                    return               # a newer listing answers for the list
+                self.fcst_run_btn.setEnabled(self.fcst_run.isEnabled())
+                self._fcst_runs_loading = False
+                if getattr(self, "_fcst_runs_resets", 0) != resets:
+                    # The model or region moved while this was fetched, and
+                    # the list was emptied for it: these cycles are not its.
+                    if pg is not None:
+                        pg.refresh()
+                    return
+                if keep and not rows:
+                    # Nothing came back: the pinned cycle and its list stay.
+                    pass
+                else:
+                    self._fcst_run_stamps = {}
+                    self.fcst_run.blockSignals(True)
+                    self.fcst_run.clear()
+                    self.fcst_run.addItem("Latest")
+                    for stamp, label in rows:
+                        self._fcst_run_stamps[label] = stamp
+                        self.fcst_run.addItem(label)
+                    self.fcst_run.blockSignals(False)
+                    want = 0
+                    if rows and select_newest:
+                        # newest posted cycle preselected — that's what "load
+                        # the latest run" means once you've hit refresh
+                        want = 1
+                    elif keep:
+                        want = next((i + 1 for i, (stamp, _l) in enumerate(rows)
+                                     if stamp == keep), 0)
+                    if want:
+                        # Not under blockSignals: the caps, the hint and the
+                        # page all follow the pick, as they do a click.
+                        self.fcst_run.setCurrentIndex(want)
+                    elif keep:
+                        # The pinned cycle is no longer posted, so this is
+                        # Latest now — and Latest's reach, not the pin's.
+                        self._refresh_fcst_caps()
+                if err and not rows:
+                    say = f"Couldn't list {model} cycles: {err}"
+                    if quiet:
+                        self._fcst_runs_error = say
+                    else:
+                        self._error(say)
                 # Landed (or failed) under blockSignals: nothing else tells
                 # the page the list changed.
-                pg = getattr(self, "model_browser", None)
                 if pg is not None:
                     pg.refresh()
             self.sig_invoke.emit(_apply)

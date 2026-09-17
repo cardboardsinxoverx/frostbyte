@@ -20,8 +20,8 @@ The rules, most of them COD's own (ani-desk.js / behavior-desk.js):
   * every pick is an event for Qt, never a change of the page's own mind —
     and a loop does not narrate every tick, only where it stopped;
   * frames are decoded in a WINDOW around the hour on screen, never all at
-    once — ours are 3600x2304, not COD's 800x600 — and while the frame on
-    screen is a PNG (no proxy yet) the window is four.
+    once — ours are 3600x2304, not COD's 800x600 — and a frame that is still
+    a PNG (no proxy yet) is decoded only four deep, wherever it sits.
 
 Driven under node with gui_web/fb_headless.js plus an Image stub whose loads
 are deferred, so a test can stand between "asked for" and "decoded". Draws
@@ -67,7 +67,7 @@ def _state(**over):
         "max_hour": 384,
         "geo": {"axes_px": [100, 50, 3500, 2250], "extent": [-130.0, -60.0, 20.0, 55.0],
                 "native": [3600, 2304]},
-        "run_stamp": "", "run_label": "", "label": "x", "building": "",
+        "run_stamp": "", "building": "",
         "rota": "idle", "rota_hint": "", "why": "",
         "fan_enabled": True, "fronts": {"on": False, "enabled": True},
         "output": {"mode": "fan", "fhr": "0"},
@@ -89,6 +89,11 @@ class Image {
   get src() { return this._src; }
 }
 global.Image = Image;
+// The stub's document drops its listeners; this page puts visibilitychange
+// there, so they are kept for r.doc._on[type] to fire.
+H.Doc.prototype.addEventListener = function (type, fn) {
+  (this._on = this._on || {})[type] = (this._on[type] || []).concat([fn]);
+};
 function flush() { const p = pending.splice(0); p.forEach(i => i.onload && i.onload()); return p.length; }
 const hop = () => new Promise(res => setImmediate(res));
 // The slider's bar and handle get their real proportions: with every element
@@ -163,7 +168,7 @@ def test_the_grid_header_names_the_cycle_cods_way(page, tmp_path):
     """COD's header cell reads 'MM/DD/YYYY HHZ MODEL'. The stamp comes from
     the card when a cycle is pinned and from the engine's sidecars otherwise,
     so 'Latest' still says which run it turned out to be."""
-    st = _state(run_stamp="2026091606", run_label="16 Sep 06Z")
+    st = _state(run_stamp="2026091606")
     got = _run(page, """
       W.FB_SET(NEXT);
       console.log(JSON.stringify({head: E('hourhead').textContent}));
@@ -264,6 +269,38 @@ def test_a_running_loop_does_not_narrate_every_tick(page, tmp_path):
     assert got["hour"] == 12
 
 
+def test_a_hidden_page_stops_ticking_and_carries_on_when_seen(page, tmp_path):
+    """Switched away from Products with a loop running, the interval kept
+    ticking (Chromium throttles it to about a second): the decode window moved
+    and another frame was decoded, every tick, for a pane nobody could see.
+    Hidden, the loop's timers stop; it is still playing, and it carries on
+    from the same hour when the page is seen again."""
+    got = _run(page, """
+      flush();
+      const vis = hidden => { r.doc.hidden = hidden;
+                              ((r.doc._on || {}).visibilitychange || []).forEach(f => f({})); };
+      W.FB_PLAY(true);
+      vis(true);
+      const h0 = S().hour;
+      r.settle(); r.settle();                  // an armed interval would fire here
+      const hidden = S();
+      W.FB_KEY('+');                           // a rate change re-arms: not while hidden
+      r.settle();
+      const still = S().hour;
+      vis(false);
+      r.settle();
+      const seen = S();
+      console.log(JSON.stringify({h0, hiddenHour: hidden.hour, hiddenPlaying: hidden.playing,
+                                  still, seenHour: seen.hour, seenPlaying: seen.playing,
+                                  btn: E('loopToggle').value}));
+    """, tmp_path)
+    assert got["hiddenHour"] == got["h0"] and got["still"] == got["h0"], \
+        "the loop went on ticking on a hidden page"
+    assert got["hiddenPlaying"] is True and got["btn"] == "started"
+    assert got["seenPlaying"] is True and got["seenHour"] != got["h0"], \
+        "the loop did not carry on when the page was seen again"
+
+
 def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_path):
     """COD's ladder runs 1000..10 ms; ours stops at 50. Every tick rasters a
     1600-px bitmap through a software canvas, and 25 and 10 ms were CPU
@@ -283,6 +320,33 @@ def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_pa
     assert got["on"], "the settings panel does not show the rate in force"
 
 
+def test_generate_with_no_hour_on_screen_names_the_hour_it_makes(page, tmp_path):
+    """With nothing of the fan built there is no hour on screen, and 'Generate
+    this hour' made whatever the Products card's hidden F-hr box held — F024
+    by default, or a list typed there weeks ago — with nothing on the page
+    saying so. The button names it, and offers nothing when the box is empty."""
+    none = dict(built={}, output={"mode": "fan", "fhr": "24"})
+    got = _run(page, """
+      const g = () => ({text: r.el('genhour').textContent, off: !!r.el('genhour').disabled});
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none)); events();
+      const one = g();
+      r.el('genhour').dispatch('click', {});
+      const ev = events();
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: '0, 24,48'}}));
+      const many = g();
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: ''}}));
+      const empty = g();
+      W.FB_SET(Object.assign({}, NEXT, {output: {mode: 'fan', fhr: ''}}));
+      const built = g();
+      console.log(JSON.stringify({one, ev, many, empty, built, hour: S().hour}));
+    """, tmp_path, next_state=dict(_state(), none=none))
+    assert got["one"] == {"text": "Generate F024 as a file", "off": False}
+    assert got["ev"] == [{"kind": "generate", "what": "still", "hour": None}]
+    assert got["many"] == {"text": "Generate 3 hours as files", "off": False}
+    assert got["empty"]["off"] is True, "offered to make an hour it cannot name"
+    assert got["built"] == {"text": "Generate F000 as a file", "off": False} and got["hour"] == 0
+
+
 def test_play_with_fewer_than_two_built_hours_refuses(page, tmp_path):
     thin = _state(built={"0": "file:///fan/frame_000.web.jpg"})
     got = _run(page, """
@@ -294,6 +358,47 @@ def test_play_with_fewer_than_two_built_hours_refuses(page, tmp_path):
     assert got["playing"] is False
     assert "build" in got["status"].lower()
     assert got["loadRequired"] is True, "COD's orange play button: hours have to be made first"
+
+
+def test_a_lit_hour_that_will_not_load_says_so_instead_of_wearing_the_last_chart(page, tmp_path):
+    """The page learns a frame is gone (the preview scratch cleared under it)
+    only when the load fails. It used to keep the previous hour's chart up
+    under the new hour's label, with 'Loading: 100%' over it for good, and
+    never tried that URL again. It says which hour could not be read, marks
+    the cell, and the next push tries again."""
+    got = _run(page, """
+      const fail = re => { const i = pending.findIndex(im => re.test(im.src));
+                           const im = pending.splice(i, 1)[0]; im.onerror && im.onerror(); };
+      fail(/frame_018/);
+      flush(); r.settle();
+      E('fh12').dispatch('click', {}); r.settle();
+      const before = r.ops('cv').filter(o => o.op === 'drawImage').length;
+      const pg0 = r.ops('progress').length;
+      E('fh18').dispatch('click', {}); r.settle();
+      const cv = r.ops('cv').slice();
+      const lastDraw = cv.map(o => o.op).lastIndexOf('drawImage');
+      const lastClear = cv.map(o => o.op).lastIndexOf('clearRect');
+      const loading = r.ops('progress').slice(pg0).filter(o => o.op === 'fillText'
+                         && String(o.args[0]).indexOf('Loading') >= 0).length;
+      const said = r.el('emptyMsg').textContent, shown = r.el('emptyMsg').classList.contains('show');
+      const cell = E('fh18').classList.contains('err');
+      const retries0 = pending.filter(im => /frame_018/.test(im.src)).length;
+      W.FB_SET(NEXT);                               // the next push tries again...
+      const retries1 = pending.filter(im => /frame_018/.test(im.src)).length;
+      flush(); r.settle();                          // ...and this time it loads
+      console.log(JSON.stringify({hour: S().hour, before, drawnAfter: cv.filter(o => o.op === 'drawImage').length,
+                                  clearedLast: lastClear > lastDraw, loading, said, shown, cell,
+                                  retries0, retries1, gone: r.el('emptyMsg').classList.contains('show'),
+                                  decoded: S().decoded}));
+    """, tmp_path, next_state=_state())
+    assert got["hour"] == 18
+    assert got["clearedLast"], "the previous hour's chart stayed up under F018's label"
+    assert got["drawnAfter"] == got["before"], "something was drawn for an hour that has no picture"
+    assert got["loading"] == 0, "'Loading: 100%' over a frame that failed"
+    assert got["shown"] and got["said"].startswith("F018 could not be read")
+    assert got["cell"], "the grid still shows F018 as an ordinary lit hour"
+    assert got["retries0"] == 0 and got["retries1"] == 1, "a push did not try the frame again"
+    assert got["gone"] is False and 18 in got["decoded"]
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +506,27 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
     assert got["playing3"] is False
 
 
+def test_the_same_answer_said_twice_is_flashed_twice(page, tmp_path):
+    """The page flashed a status only when its TEXT changed, so a second
+    Save of the same hour ('Saving F024…', then the identical 'Saved F024')
+    never confirmed. It flashes each thing said, by its number, and a push
+    that only carries the same numbered sentence again is not news."""
+    got = _run(page, """
+      const st = () => { const t = r.el('status').textContent; r.el('status').textContent = ''; return t; };
+      st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 1}));
+      const a = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 1}));
+      const b = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 2}));
+      const c = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: '', status_seq: 2}));
+      const d = st();
+      console.log(JSON.stringify({a, b, c, d}));
+    """, tmp_path, next_state=_state())
+    assert got == {"a": "Saved F006", "b": "", "c": "Saved F006", "d": ""}
+
+
 def test_qts_view_hint_is_taken_once_and_never_from_the_baked_payload(page, tmp_path):
     """After a reload (a re-baked template, a crash) the load handler's push
     says which hour the page had. The baked payload never carries one, the
@@ -444,6 +570,32 @@ def test_analysis_mode_has_no_hours_and_says_where_products_are_made(page, tmp_p
 # ---------------------------------------------------------------------------
 # Every pick is an event for Qt
 # ---------------------------------------------------------------------------
+def test_the_analysis_side_offers_only_what_works_there(page, tmp_path):
+    """On the Analysis side the settings, key sheet and save icons stood over
+    the 'made, not browsed' message with their shortcuts advertised, and every
+    one of those keys did nothing there. They are the Forecast side's; the
+    region map works on both sides, by icon and by M."""
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+    got = _run(page, """
+      const shown = () => ['mapToggle', 'settingsToggle', 'helpToggle', 'saveToggle']
+          .filter(id => r.el(id).style.display !== 'none');
+      const fc = shown();
+      W.FB_KEY('o');
+      W.FB_SET(NEXT);
+      const an = shown(), panel = r.el('settings').classList.contains('show');
+      events();
+      W.FB_KEY('m'); W.FB_KEY('d'); W.FB_KEY('o');
+      const ev = events();
+      console.log(JSON.stringify({fc, an, panel, ev, settings: r.el('settings').classList.contains('show')}));
+    """, tmp_path, next_state=ana)
+    assert got["fc"] == ["mapToggle", "settingsToggle", "helpToggle", "saveToggle"]
+    assert got["an"] == ["mapToggle"], got["an"]
+    assert got["panel"] is False, "the Forecast settings stayed open over the Analysis side"
+    assert got["ev"] == [{"kind": "map"}], "M must open the region map on either side"
+    assert got["settings"] is False
+
+
 def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
     got = _run(page, """
       events();
@@ -511,6 +663,28 @@ def test_models_and_runs_go_quiet_where_the_card_says_so(page, tmp_path):
     assert got["off"] and got["qmOff"] and got["frontsOff"]
 
 
+def test_a_failed_cycle_listing_is_said_in_the_run_panel(page, tmp_path):
+    """Offline, opening Select Run ended in a modal dialog minutes later. The
+    host keeps the failure for the panel, which says it where it was asked
+    and offers another try."""
+    st = _state(runs={"items": [{"label": "Latest", "stamp": ""}], "current": "Latest",
+                      "enabled": True, "tip": "t", "loading": False,
+                      "error": "Couldn't list hrrr cycles: URLError: timed out"})
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      events();
+      E('runReload').dispatch('click', {});
+      const said = E('runError') ? E('runError').textContent : '';
+      const again = E('runReload').textContent;
+      const ev = events();
+      W.FB_SET(Object.assign({}, NEXT, {runs: Object.assign({}, NEXT.runs, {error: ''})}));
+      console.log(JSON.stringify({said, again, ev, after: E('runReload').textContent}));
+    """, tmp_path, next_state=st)
+    assert "timed out" in got["said"]
+    assert got["again"] == "↻ try again" and got["after"] == "↻ list the cycles again"
+    assert got["ev"] == [{"kind": "runs_open", "force": True}]
+
+
 def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
     """One header row per date, the cycles as cells newest-RIGHTMOST, the
     pinned one selected and the newest marked; 'Latest' stands alone above."""
@@ -567,6 +741,42 @@ def test_the_readout_scales_the_sidecar_onto_the_proxy(page, tmp_path):
     assert re.match(r"^\d+px$", got["left"]), "the readout must follow the cursor"
 
 
+def test_a_resize_keeps_the_readers_zoom_and_refits_an_untouched_view(page, tmp_path):
+    """⚙ Rows, a splitter drag and a maximize all resize the pane, and each
+    one threw a zoom into Oklahoma back out to the whole of CONUS. A view the
+    reader zoomed keeps the point in its middle and its zoom relative to the
+    fit; a double-click hands it back to the fit, which then follows the
+    pane again."""
+    got = _run(page, """
+      flush(); r.settle();
+      const st = r.el('stage');
+      const mid = s => ({x: (st.box.width / 2 - s.tx) / s.scale, y: (st.box.height / 2 - s.ty) / s.scale});
+      const fitOf = (w, h) => Math.min(w / S().natW, h / (S().natW * 1024 / 1600));
+      for (let i = 0; i < 4; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
+      const a = S(), midA = mid(a), ratioA = a.scale / fitOf(1200, 800);
+      st.box = {x: 0, y: 0, width: 900, height: 560};
+      r.fire('resize'); r.settle();
+      const b = S(), midB = mid(b), ratioB = b.scale / fitOf(900, 560);
+      W.FB_FIT(); r.settle();                          // Qt's nudge after a maximize
+      const c = S();
+      st.dispatch('dblclick', {}); r.settle();
+      st.box = {x: 0, y: 0, width: 1200, height: 800};
+      r.fire('resize'); r.settle();
+      const d = S();
+      console.log(JSON.stringify({midA, midB, ratioA, ratioB, zoomedA: a.userView,
+                                  sameC: c.scale === b.scale && c.tx === b.tx,
+                                  scaleD: d.scale, fitD: fitOf(1200, 800), zoomedD: d.userView}));
+    """, tmp_path)
+    assert abs(got["ratioA"] - 1.15 ** 4) < 1e-6
+    assert abs(got["ratioB"] - got["ratioA"]) < 1e-6, "a resize threw the reader's zoom away"
+    assert got["zoomedA"] is True
+    assert abs(got["midB"]["x"] - got["midA"]["x"]) < 1e-6 and \
+        abs(got["midB"]["y"] - got["midA"]["y"]) < 1e-6, "the middle of the view moved"
+    assert got["sameC"], "Qt's refit nudge reset a zoom the pane had not changed"
+    assert got["zoomedD"] is False and abs(got["scaleD"] - got["fitD"]) < 1e-9, \
+        "an untouched view did not follow the pane"
+
+
 def test_keys_open_panels_and_escape_closes_them(page, tmp_path):
     got = _run(page, """
       W.FB_KEY('o'); const a = r.el('settings').classList.contains('show');
@@ -588,6 +798,57 @@ def test_the_settings_window_apply_sends_step_and_window_together(page, tmp_path
       console.log(JSON.stringify({ev: events()}));
     """, tmp_path)
     assert got["ev"] == [{"kind": "step", "value": "3"}, {"kind": "window", "lo": 6, "hi": 96}]
+
+
+def test_a_state_push_never_overwrites_a_window_being_typed(page, tmp_path):
+    """While a fan fills a push lands every few seconds, and each one
+    rewrote the hour-window boxes from Qt's window: 'From 12 to 240, every
+    3' went back to 0/48/6 before Apply, and Apply sent the old window. What
+    is typed stays until it is applied or the panel is closed; a box with
+    focus is left alone; an untouched box still follows Qt."""
+    more = _state(built={str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in (0, 6, 12, 18, 24)})
+    moved = _state(window=[6, 96])
+    got = _run(page, """
+      const v = id => String(r.el(id).value);
+      events();
+      W.FB_KEY('o');
+      r.el('setlo').value = '12'; r.el('setlo').dispatch('input', {});
+      r.el('sethi').value = '240'; r.el('sethi').dispatch('input', {});
+      r.el('setstep').value = '3'; r.el('setstep').dispatch('change', {});
+      W.FB_SET(NEXT.more);                     // a landed hour
+      const kept = [v('setlo'), v('sethi'), v('setstep')];
+      r.el('setwin').dispatch('click', {});
+      const applied = events();
+      // the sidebar box: typed, pushed over, then committed
+      r.el('winhi').value = '120'; r.el('winhi').dispatch('input', {});
+      W.FB_SET(NEXT.more);
+      const hiKept = v('winhi');
+      r.el('winhi').dispatch('change', {});
+      const hiSent = events();
+      r.el('winhi').dispatch('blur', {});
+      W.FB_SET(NEXT.moved);
+      const hiFollows = v('winhi');
+      // typed and never applied: the closed panel discards it
+      W.FB_KEY('o');
+      r.el('setlo').value = '30'; r.el('setlo').dispatch('input', {});
+      W.FB_KEY('Escape');
+      W.FB_SET(NEXT.more);
+      const discarded = v('setlo');
+      // a box with focus is the reader's, typed or not; its neighbor follows Qt
+      W.FB_KEY('o');
+      r.doc.activeElement = r.el('sethi');
+      r.el('sethi').value = '9';
+      W.FB_SET(NEXT.moved);
+      const focused = [v('setlo'), v('sethi')];
+      console.log(JSON.stringify({kept, applied, hiKept, hiSent, hiFollows, discarded, focused}));
+    """, tmp_path, next_state={"more": more, "moved": moved})
+    assert got["kept"] == ["12", "240", "3"], "a push overwrote what was being typed"
+    assert got["applied"] == [{"kind": "step", "value": "3"}, {"kind": "window", "lo": 12, "hi": 240}]
+    assert got["hiKept"] == "120"
+    assert got["hiSent"] == [{"kind": "window", "lo": 0, "hi": 120}]
+    assert got["hiFollows"] == "96", "once committed the box follows Qt again"
+    assert got["discarded"] == "0", "a window typed and never applied outlived its panel"
+    assert got["focused"] == ["6", "9"]
 
 
 def test_only_a_window_of_frames_stays_decoded(page, tmp_path):
@@ -632,6 +893,42 @@ def test_a_png_on_screen_shrinks_the_window_to_four(page, tmp_path):
     """, tmp_path, next_state=raw)
     assert got["win"] == 30 and got["eff"] == 4
     assert got["n"] <= 2 * 4 + 2, "PNG frames were decoded ten deep"
+
+
+def test_a_part_proxied_fan_decodes_its_pngs_four_deep_wherever_they_sit(page, tmp_path):
+    """The proxy lane makes proxies oldest first, sixteen at a time. Once
+    F000's had landed the window was decided by the proxy on screen, jumped
+    to thirty, and the page decoded the thirty 33 MB PNGs around it — 0.95 GB,
+    2.3 GB with the window at sixty. Each frame is judged by its own kind: the
+    proxies get the window, the PNGs four hours of it, at any window."""
+    mixed = _state(hours=list(range(0, 385, 3)),
+                   built={str(h): (f"file:///fan/frame_{h:03d}.web.jpg" if h < 48
+                                   else f"file:///fan/frame_{h:03d}.png")
+                          for h in range(0, 385, 3)},
+                   skip=[])
+    got = _run(page, """
+      const pngAsked = () => pending.filter(i => /\\.png$/.test(i.src)).length;
+      W.FB_SET(NEXT);
+      const asked0 = pngAsked();
+      flush();
+      const s0 = S();
+      E('win-60').dispatch('click', {});
+      const asked60 = pngAsked();
+      flush();
+      const s60 = S();
+      for (let i = 0; i < 15; i++) E('stepNext').dispatch('click', {});   // F045, the last proxy
+      flush();
+      const s45 = S();
+      console.log(JSON.stringify({asked0, asked60, png0: s0.decodedPng, n0: s0.decoded.length,
+                                  png60: s60.decodedPng, n60: s60.decoded.length, eff: s0.effectiveWin,
+                                  hour45: s45.hour, png45: s45.decodedPng, held45: s45.askedPng}));
+    """, tmp_path, next_state=mixed)
+    assert got["eff"] == 30, "the proxy on screen keeps its window"
+    assert got["asked0"] <= 7 and got["png0"] <= 7, got
+    assert got["n0"] >= 16, "the proxies around the hour were not decoded"
+    assert got["asked60"] <= 7 and got["png60"] <= 7, got
+    assert got["n60"] >= 16
+    assert got["hour45"] == 45 and got["png45"] <= 7 and got["held45"] <= 7, got
 
 
 def test_frames_are_owned_as_bitmaps_and_closed_when_they_leave_the_window(page, tmp_path):
@@ -709,6 +1006,28 @@ def test_proxies_are_light_and_a_stale_one_does_not_count(tmp_path):
     assert fb_model_web.png_size(str(png)) == (3600, 2304)
 
 
+def test_a_frame_url_survives_a_hash_a_question_mark_and_a_space(tmp_path):
+    """The page draws file:// URLs, and a URL is not a path: glued together
+    as "file://" + path, a cache under ~/Documents/C#/ turned everything
+    after the '#' into a fragment and every frame of every fan failed to
+    load. The URL is percent-encoded and still names the same file."""
+    from urllib.parse import unquote, urlsplit
+    from PIL import Image
+    d = tmp_path / "My #1 Charts?" / "100% sure"
+    d.mkdir(parents=True)
+    png = d / "frame_000.png"
+    Image.new("RGB", (40, 30), (1, 2, 3)).save(png)
+    def check(want):
+        url = fb_model_web.frame_url(str(png))
+        parts = urlsplit(url)
+        assert parts.scheme == "file" and not parts.fragment and not parts.query, url
+        assert unquote(parts.path) == os.path.abspath(want) or \
+            unquote(parts.path).lstrip("/") == os.path.abspath(want).replace("\\", "/"), url
+        assert " " not in url and "#" not in url and "?" not in url
+    check(str(png))                                 # the PNG, before its proxy
+    check(fb_model_web.make_proxies([str(png)])[0])  # ...and the proxy after
+
+
 def test_the_proxy_lane_is_a_command(tmp_path, capsys):
     from PIL import Image
     pngs = []
@@ -721,6 +1040,24 @@ def test_the_proxy_lane_is_a_command(tmp_path, capsys):
     assert sum(1 for ln in out if ln.startswith("PROXY ")) == 2
     assert out[-1] == "PROXY_DONE 2"
     assert fb_model_web.main([]) == 2
+
+
+def test_a_proxy_lane_that_could_not_make_every_proxy_says_so(tmp_path, capsys):
+    """The host retries a batch only when the lane exits nonzero, and the lane
+    exited 0 whenever its arguments parsed — so a frame it could not read
+    that moment was never asked for again and stayed a full PNG. The good
+    frames beside it still get theirs."""
+    from PIL import Image
+    good = tmp_path / "frame_000.png"
+    Image.new("RGB", (200, 120), (10, 0, 0)).save(good)
+    bad = tmp_path / "frame_001.png"
+    bad.write_bytes(good.read_bytes()[:60])                 # truncated
+    assert fb_model_web.main(["--proxy", str(bad), str(good)]) == 1
+    assert fb_model_web.has_proxy(str(good)) and not fb_model_web.has_proxy(str(bad))
+    assert capsys.readouterr().out.splitlines()[-1] == "PROXY_DONE 1"
+    # ...and a batch whose frames all have proxies already is a done job
+    bad.write_bytes(good.read_bytes())
+    assert fb_model_web.main(["--proxy", str(bad), str(good)]) == 0
 
 
 def test_geo_reads_the_native_size_beside_the_box(tmp_path):
@@ -736,16 +1073,85 @@ def test_geo_reads_the_native_size_beside_the_box(tmp_path):
     assert re.match(r"^:root\{--fb-bg:#[0-9A-Fa-f]{6};", fb_model_web.theme_css())
 
 
-def test_the_run_stamp_is_read_off_the_engines_own_sidecar(tmp_path):
-    """'Latest' is a request, not a cycle. The frames say nothing about time
-    (frame_000.png upward), but the engine's sidecar beside them names the
-    valid time and the hour, and valid minus hour is the run."""
+CONUS_BOX = [-125.0, -66.5, 20.0, 50.0]
+NW_BOX = [-129.0, -100.75, 36.75, 52.0]
+
+
+def _chart(folder, name, extent, size=(36, 23)):
+    """A chart and its sidecar the way the engine leaves them in a stage dir."""
     from PIL import Image
-    d = tmp_path / "forecast_maps" / "20260916"
-    anim = d / "anim_fcst_gfs_mslp_20260916120000"
-    anim.mkdir(parents=True)
-    Image.new("RGB", (36, 23), (0, 0, 0)).save(anim / "frame_000.png")
-    (d / "fcst_gfs_mslp_f036_20260918_0000.png.geo.json").write_text(
-        json.dumps({"axes_px": [1, 1, 30, 20], "extent": [-130, -60, 20, 55]}))
-    assert fb_model_web.run_stamp(str(anim / "frame_000.png")) == "2026091612"
+    folder.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, (0, 0, 0)).save(folder / name)
+    (folder / (name + ".geo.json")).write_text(json.dumps(
+        {"image_w": size[0], "image_h": size[1], "axes_px": [1, 1, 30, 20],
+         "extent": extent, "proj": "platecarree"}))
+    return folder / name
+
+
+def test_a_fan_frame_carries_its_own_sidecar_and_run(tmp_path):
+    """Pinned to the engine's REAL names. The card's default product is 500 mb
+    vorticity: its anim folder is named for the command (vort500) and its
+    charts for the tag and level (fcst_gfs_vorticity_f006_500mb_...Z), so a
+    prefix match one directory out found nothing — no readout, no cycle. The
+    frame's own copy of its sidecar answers both, stamped with the run."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    anim = day / "anim_fcst_gfs_vort500_20260916193000"
+    src = _chart(anim / ".stage-000", "fcst_gfs_vorticity_f006_500mb_20260916_1800Z.png",
+                 CONUS_BOX)
+    anim.mkdir(exist_ok=True)
+    frame = anim / "frame_000.png"
+    os.replace(src, frame)
+    assert fb_model_web.geo(str(frame)) is None, "precondition: nothing ties the still's name to it"
+    side = fb_model_web.adopt_sidecar(str(src), str(frame), "2026091612")
+    assert side == str(frame) + ".geo.json"
+    assert os.path.exists(str(src) + ".geo.json"), "the still's sidecar must stay where it landed"
+    g = fb_model_web.geo(str(frame))
+    assert g["extent"] == CONUS_BOX and g["native"] == [36, 23]
+    assert fb_model_web.run_stamp(str(frame)) == "2026091612"
+    # a chart that wrote no sidecar gives the frame none, and a bad run is not stamped
+    assert fb_model_web.adopt_sidecar(str(tmp_path / "nomap.png"), str(frame)) is None
+    fb_model_web.adopt_sidecar(str(src), str(frame), "latest")
+    assert fb_model_web.run_stamp(str(frame)) == ""
+
+
+def test_a_sector_fan_never_borrows_the_full_conus_sidecar(tmp_path):
+    """The anim folder carries no sector; a sector's sidecars are named
+    nw_fcst_.... With the CONUS lap of the same product in the day folder, an
+    NW frame without a sidecar of its own was answered with the CONUS box, and
+    the readout at the middle of the NW chart said 31.70N 96.61W. It gets its
+    own box when it has one, and no answer rather than the wrong one."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    _chart(day, "fcst_gfs_mslp_temp_f000_20260916_1200.png", CONUS_BOX)
+    _chart(day, "nw_fcst_gfs_mslp_temp_f000_20260916_1200.png", NW_BOX)
+    anim = day / "anim_fcst_gfs_mslp_20260916131500"
+    frame = _chart(anim, "frame_000.png", NW_BOX)
+    os.remove(str(frame) + ".geo.json")
+    assert fb_model_web.geo(str(frame)) is None, \
+        "a sector fan was answered with another region's projection"
+    nw_src = day / "nw_fcst_gfs_mslp_temp_f000_20260916_1200.png"
+    fb_model_web.adopt_sidecar(str(nw_src), str(frame), "2026091612")
+    assert fb_model_web.geo(str(frame))["extent"] == NW_BOX
+    # A day folder holding one region's laps only still answers an old frame.
+    solo = tmp_path / "solo" / "20260916"
+    _chart(solo, "fcst_gfs_mslp_temp_f003_20260916_1500.png", CONUS_BOX)
+    old = _chart(solo / "anim_fcst_gfs_mslp_20260916120000", "frame_000.png", CONUS_BOX)
+    os.remove(str(old) + ".geo.json")
+    assert fb_model_web.geo(str(old))["extent"] == CONUS_BOX
+
+
+def test_the_run_stamp_never_names_another_laps_cycle(tmp_path):
+    """Every lap files its sidecars into the same local-day folder, and the
+    first name that sorts is the lowest hour of the day's OLDEST cycle: the
+    header read '09/16/2026 00Z GFS' over 12Z frames. A frame says its own
+    run or nothing."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    for valid in ("20260916_0000", "20260916_0600", "20260916_1200"):
+        _chart(day, f"fcst_gfs_mslp_temp_f000_{valid}.png", CONUS_BOX)
+    anim = day / "anim_fcst_gfs_mslp_20260916131500"
+    frame = _chart(anim, "frame_000.png", CONUS_BOX)
+    os.remove(str(frame) + ".geo.json")
+    assert fb_model_web.run_stamp(str(frame)) == "", "a lap's cycle was guessed off a neighbor"
+    fb_model_web.adopt_sidecar(str(day / "fcst_gfs_mslp_temp_f000_20260916_1200.png"),
+                               str(frame), "2026091612")
+    assert fb_model_web.run_stamp(str(frame)) == "2026091612"
     assert fb_model_web.run_stamp(str(tmp_path / "nowhere" / "frame_000.png")) == ""

@@ -86,6 +86,8 @@ button{font-family:inherit}
 #runPanel td.empty{cursor:default}
 #runPanel td.empty:hover{background:transparent;color:var(--fb-text)}
 #runPanel .item.reload{color:var(--fb-muted);font-size:11px;text-align:center}
+#runPanel .item.error{color:var(--fb-warn);font-size:11px;white-space:normal;cursor:default}
+#runPanel .item.error:hover{background:transparent;color:var(--fb-warn)}
 #nav .row{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:12px;color:var(--fb-muted)}
 #nav .row label{flex:0 0 46px}
 #nav .row select{flex:1 1 auto;min-width:0;height:24px;background:var(--fb-inset);color:var(--fb-text);
@@ -104,6 +106,7 @@ button{font-family:inherit}
 #fcsthrs td.unavailable{color:var(--fb-faint);cursor:not-allowed}
 #fcsthrs td.omit{color:var(--fb-faint);cursor:not-allowed;
   background:repeating-linear-gradient(135deg,transparent 0 3px,var(--fb-surface) 3px 4px)}
+#fcsthrs td.err{color:var(--fb-danger);text-decoration:line-through}
 #fcsthrs td.selected{background:var(--fb-accent);color:var(--fb-text);font-weight:700;border-color:var(--fb-cyan-bright)}
 #hourfoot{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:11px;color:var(--fb-muted)}
 #hourfoot span{flex:1 1 auto}
@@ -333,17 +336,18 @@ __FB_CORE_JS__
  * WINDOW of decoded frames around the hour on screen, biased in the
  * direction of play, owns their pixels as ImageBitmaps, and lets the rest
  * go. Qt hands over a lighter proxy of each frame where one has been made
- * (frame_NNN.web.jpg beside the PNG) and the full PNG otherwise — and
- * while the frame on screen IS a PNG the window shrinks to four, so a
- * fresh fan can never queue a gigabyte of decodes.
+ * (frame_NNN.web.jpg beside the PNG) and the full PNG otherwise — and a
+ * PNG only ever gets the window of four, WHEREVER it sits in the window,
+ * so a fresh fan can never queue a gigabyte of decodes.
  * ===================================================================== */
 var RATES = [1000, 500, 250, 100, 50];
 var DWELL_MS = 1000;
 /* The decode window. COD preloads a whole run because its frames are
    800x600; a proxy of ours is 1600 px and 6.5 MB decoded, so thirty either
    side is a 400 MB renderer and a slider that never hitches over a
-   3-hourly run — and while the frame on screen is still the 7 MB PNG (no
-   proxy made yet) the window is four, or a fresh fan queues a gigabyte. */
+   3-hourly run — and a frame that is still the 7 MB PNG (no proxy made
+   yet) is decoded only within four hours of the one on screen, or a fresh
+   fan queues a gigabyte. */
 var DECODE_WIN_DEFAULT = 30;
 var DECODE_WIN_CHOICES = [10, 30, 60];
 var DECODE_WIN_PNG = 4;
@@ -361,6 +365,8 @@ var hideIcons = false;
 var frames = {};            // hour -> {url, img, bmp, ok, err, w, h}
 var dir = 1;                // last direction of travel, for the decode bias
 var scale = 1, tx = 0, ty = 0, fitted = false;
+var userView = false;        // the reader zoomed or panned since the last fit
+var viewW = 0, viewH = 0;    // the stage size the transform was made for
 var natW = 0, natH = 0;
 var dragging = false, lx = 0, ly = 0, moved = 0;
 var sliding = false, wasLooping = false;
@@ -449,24 +455,37 @@ function dropAllFrames() {
    first, and let the ones far away go. A frame already decoded appears
    with no hitch, which is the whole feel of COD's slider — and a window
    is what makes that affordable at seven megabytes a frame. */
-function effectiveWin() {
-  var cf = cur != null ? frameOf(cur) : null;
-  if (cf && /\.png$/i.test(cf.url)) return Math.min(decodeWin, DECODE_WIN_PNG);
-  return decodeWin;
-}
+function isPng(f) { return !!(f && /\.png$/i.test(f.url)); }
+/* How far from the hour on screen THIS frame may be decoded: the whole
+   window for a proxy, four for a PNG. Asked of every frame, not of the one
+   on screen. It used to be decided by the frame on screen alone, and the
+   proxy lane makes proxies oldest first, sixteen at a time — so the moment
+   F000's proxy landed the window jumped from four to thirty (or sixty) while
+   nearly every frame in it was still a 33 MB PNG: 30 PNG decodes, 0.95 GB,
+   75 and 2.3 GB at sixty, in a renderer fb_memwatch cannot see. */
+function winFor(f) { return isPng(f) ? Math.min(decodeWin, DECODE_WIN_PNG) : decodeWin; }
+function effectiveWin() { return winFor(cur != null ? frameOf(cur) : null); }
 function warm() {
   var bh = builtHours();
   if (!bh.length) return;
   var i = bh.indexOf(cur);
   if (i < 0) i = 0;
-  var win = effectiveWin();
+  var win = decodeWin;
   var want = {};
   var order = [];
+  /* Ahead up to a frame's window, behind up to half of it: the old window's
+     shape, applied frame by frame, so an all-PNG fan decodes exactly what it
+     did and a mixed one decodes its proxies thirty deep and its PNGs four. */
+  function take(h, d, ahead) {
+    if (want[h]) return;
+    var w = winFor(frameOf(h));
+    if (d > (ahead ? w : Math.floor(w / 2))) return;
+    want[h] = 1;
+    order.push(h);
+  }
   for (var d = 0; d <= win; d++) {
-    var a = bh[(i + d * dir + bh.length * 4) % bh.length];
-    var b = bh[(i - d * dir + bh.length * 4) % bh.length];
-    if (!want[a]) { want[a] = 1; order.push(a); }
-    if (d <= Math.floor(win / 2) && !want[b]) { want[b] = 1; order.push(b); }
+    take(bh[(i + d * dir + bh.length * 4) % bh.length], d, true);
+    take(bh[(i - d * dir + bh.length * 4) % bh.length], d, false);
   }
   for (var k in frames) {
     if (!want[k] && frames[k] && (frames[k].img || frames[k].bmp)) release(frames[k]);
@@ -510,7 +529,15 @@ function ensure(h) {
       landed();
     }
   };
-  im.onerror = function () { if (f.img === im) { f.err = true; f.img = null; paintProgress(); } };
+  im.onerror = function () {
+    if (f.img !== im) return;
+    f.err = true;
+    f.img = null;
+    var td = (EL.__hourcells || {})[h];
+    if (td) { td.classList.add("err"); td.title = "F" + pad3(h) + " — could not be read"; }
+    if (cur === h) draw();                 // say so, instead of the last picture
+    paintProgress();
+  };
   im.src = f.url;
   return f;
 }
@@ -535,6 +562,26 @@ function fit() {
   tx = (s.W - natW * scale) / 2;
   ty = (s.H - natH * scale) / 2;
   fitted = true;
+  userView = false;
+  viewW = s.W; viewH = s.H;
+  draw();
+}
+/* The pane changed size. A view nobody has touched is fit again; a view the
+   reader zoomed or panned KEEPS its place: the point in the middle stays in
+   the middle and the zoom keeps its ratio to the fit. ⚙ Rows, a splitter
+   drag and a maximize all resize the pane, and each used to throw a zoom
+   into Oklahoma back out to the whole of CONUS. */
+function refit() {
+  if (!natW || !natH || !fitted) { draw(); return; }
+  if (!userView) { fit(); return; }
+  var s = cvSize();
+  if (!viewW || !viewH || (s.W === viewW && s.H === viewH)) { draw(); return; }
+  var k = Math.min(s.W / natW, s.H / natH) / Math.min(viewW / natW, viewH / natH);
+  var cx = (viewW / 2 - tx) / scale, cy = (viewH / 2 - ty) / scale;
+  scale = Math.max(0.05, Math.min(12, scale * k));
+  tx = s.W / 2 - cx * scale;
+  ty = s.H / 2 - cy * scale;
+  viewW = s.W; viewH = s.H;
   draw();
 }
 /* One raster per animation frame, however many wheel ticks, drag moves or
@@ -544,11 +591,38 @@ function draw() {
   drawQueued = true;
   requestAnimationFrame(function () { drawQueued = false; drawNow(); });
 }
+/* A LIT HOUR WHOSE FILE WILL NOT LOAD. The page learns that a frame is gone
+   (Settings › Clear preview scratch, a sweep) only when its load fails, and
+   the next push is where Qt drops it from the grid. Until then the canvas
+   used to keep the LAST hour's chart up under this hour's label, with
+   "Loading: 100%" over it for good. It says which hour could not be read. */
+var unreadable = null;
+function sayUnreadable(h) {
+  var em = $("emptyMsg");
+  unreadable = h;
+  em.textContent = "F" + pad3(h) + " could not be read.\n\nIts file is missing or unreadable " +
+      "(the preview scratch may have been cleared); the grid catches up on the next refresh.";
+  em.classList.add("show");
+}
+function unsayUnreadable() {
+  if (unreadable == null) return;
+  unreadable = null;
+  var em = $("emptyMsg");
+  em.textContent = "";
+  em.classList.remove("show");
+}
 function drawNow() {
   var s = cvSize();
   var cv = $("cv");
   var ctx = cv.getContext("2d");
   var f = cur != null ? frames[cur] : null;
+  if (f && f.err) {
+    ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
+    ctx.clearRect(0, 0, s.W, s.H);
+    sayUnreadable(cur);
+    paintProgress();
+    return;
+  }
   if (!ready(f)) {
     /* The LAST picture stays up until the next one has decoded — what a
        browser does when an <img> changes src, and what COD's page looks
@@ -559,6 +633,7 @@ function drawNow() {
     paintProgress();
     return;
   }
+  unsayUnreadable();
   ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
   ctx.clearRect(0, 0, s.W, s.H);
   if (!natW) { natW = f.w; natH = f.h; }
@@ -585,7 +660,7 @@ function paintProgress() {
     if (frames[k] && (frames[k].img || frames[k].bmp)) { want++; if (frames[k].ok) have++; }
   }
   var f = cur != null ? frames[cur] : null;
-  if (want === 0 || (have >= want && ready(f))) return;
+  if (want === 0 || (have >= want && ready(f)) || (f && f.err)) return;
   var per = want ? have / want : 0;
   var bw = Math.max(120, s.W / 4), bh = 6;
   var bx = (s.W - bw) / 2, by = s.H - 35;
@@ -611,6 +686,7 @@ function zoomAt(cx, cy, factor) {
   tx = cx - (cx - tx) * (s2 / scale);
   ty = cy - (cy - ty) * (s2 / scale);
   scale = s2;
+  userView = true;
   draw();
 }
 /* Latitude and longitude under the cursor, off the engine's sidecar: the
@@ -670,7 +746,30 @@ function syncHourUI() {
   tb.classList.toggle("empty", bh.length === 0);
   tb.classList.toggle("incomplete", bh.length > 0 && bh.length < hours().length - (S.skip || []).length);
   var gh = $("genhour");
-  if (gh && S.mode === "Forecast") gh.textContent = cur == null ? "Generate this hour" : "Generate F" + lab + " as a file";
+  if (gh && S.mode === "Forecast") genHourLabel(gh, lab);
+}
+/* Generate names the hour it makes. With an hour on screen that is the
+   hour. With none (nothing of this fan built yet) the host makes whatever
+   the Products card's hidden F-hr box holds — F024 by default, or a list
+   typed there weeks ago — so the button says THAT, and with nothing usable
+   there it does not offer to make anything. */
+function genHourLabel(gh, lab) {
+  var tip = "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
+  gh.disabled = false;
+  if (cur != null) { gh.textContent = "Generate F" + lab + " as a file"; gh.title = tip; return; }
+  var hrs = String((S.output || {}).fhr || "").split(",").map(function (t) { return t.trim(); })
+      .filter(function (t) { return /^\d+$/.test(t); });
+  if (hrs.length === 1) {
+    gh.textContent = "Generate F" + pad3(hrs[0]) + " as a file";
+    gh.title = tip;
+  } else if (hrs.length > 1) {
+    gh.textContent = "Generate " + hrs.length + " hours as files";
+    gh.title = hrs.map(function (h) { return "F" + pad3(h); }).join(", ") + " — each lands on the Preview tab.";
+  } else {
+    gh.textContent = "Generate this hour";
+    gh.title = "No hour is on screen — pick a built hour in the grid first.";
+    gh.disabled = true;
+  }
 }
 /* The incomplete warning is COD's ten-second pulse. Re-armed by removing
    the class for a frame and putting it back, so every landed piece says
@@ -732,7 +831,23 @@ function tick() {
 }
 function startInterval() {
   if (loopTimer) clearInterval(loopTimer);
+  loopTimer = null;
+  if (document.hidden) return;            // resumed when the page is seen again
   loopTimer = setInterval(tick, RATES[rateIdx]);
+}
+/* A PAGE NOBODY CAN SEE DOES NOT LOOP. Switched away from Products with a
+   loop running, Chromium throttles the interval to about once a second but
+   keeps it: every tick moved the decode window and decoded another frame
+   for a pane nobody was looking at. The loop's timers stop while the page
+   is hidden; it is still PLAYING (the button says so), and it carries on
+   from the hour it was on when the page is seen again. */
+function onVisibility() {
+  if (document.hidden) {
+    if (loopTimer) { clearInterval(loopTimer); loopTimer = null; }
+    if (dwellTimer) { clearTimeout(dwellTimer); dwellTimer = null; }
+  } else if (playing && loopTimer == null && dwellTimer == null) {
+    startInterval();
+  }
 }
 function play() {
   if (builtHours().length < 2) { flashStatus("Nothing to loop yet — the hours build in the background."); return; }
@@ -883,7 +998,10 @@ function buildRuns() {
     });
     p.appendChild(table);
   }
-  var again = mk("div", "runReload", "item reload", "↻ list the cycles again");
+  /* a listing that failed says so HERE, where it was asked for — never in a
+     dialog over whatever the reader went on to do meanwhile */
+  if (r.error) p.appendChild(mk("div", "runError", "item error", r.error));
+  var again = mk("div", "runReload", "item reload", r.error ? "↻ try again" : "↻ list the cycles again");
   again.addEventListener("click", function () { emit({kind: "runs_open", force: true}); });
   p.appendChild(again);
   var pill = $("currun");
@@ -905,6 +1023,30 @@ function fillSelect(sel, items, current) {
   });
   sel.value = current;
 }
+/* THE HOUR-WINDOW BOXES ARE THE READER'S WHILE THEY TYPE. Every push
+   rewrote them from Qt's window, and while a fan fills a push lands every
+   few seconds — so "From 12 to 240, every 3" went back to 0/48/6 before
+   Apply was pressed, and Apply sent the old window. A box keeps what was
+   typed while it has focus, and the settings panel's keep it after that
+   until they are applied (Apply) or discarded (the panel closed). */
+var typed = {};
+function isMine(id) {
+  var el = $(id);
+  return !!typed[id] || (!!el && document.activeElement === el);
+}
+function fillWindowBoxes() {
+  var win = S.window || [0, 0];
+  if (!isMine("winhi")) $("winhi").value = win[1];
+  $("winhi").max = S.max_hour || 384;
+  if (!isMine("setlo")) $("setlo").value = win[0];
+  if (!isMine("sethi")) $("sethi").value = win[1];
+  $("sethi").max = S.max_hour || 384;
+  if (!isMine("setstep")) fillSelect($("setstep"), (S.steps || ["1", "3", "6", "12", "24"]).map(function (v) { return {value: String(v), label: String(v)}; }), String(S.step || "6"));
+}
+function forgetTyped(ids) {
+  ids.forEach(function (id) { typed[id] = false; });
+  fillWindowBoxes();
+}
 function buildRows() {
   fillSelect($("region"), (S.regions || []).map(function (r) { return {value: r.label, label: r.label}; }), S.region || "");
   var secs = S.sectors || [];
@@ -913,11 +1055,7 @@ function buildRows() {
   fillSelect($("sector"), secs.map(function (s) { return {value: s.label, label: s.label}; }), S.sector || "");
   $("stepRow").classList.toggle("hidden", S.mode !== "Forecast");
   fillSelect($("step"), (S.steps || ["1", "3", "6", "12", "24"]).map(function (v) { return {value: String(v), label: String(v)}; }), String(S.step || "6"));
-  var win = S.window || [0, 0];
-  $("winhi").value = win[1];
-  $("winhi").max = S.max_hour || 384;
-  $("setlo").value = win[0]; $("sethi").value = win[1]; $("sethi").max = S.max_hour || 384;
-  fillSelect($("setstep"), (S.steps || ["1", "3", "6", "12", "24"]).map(function (v) { return {value: String(v), label: String(v)}; }), String(S.step || "6"));
+  fillWindowBoxes();
   $("capHint").textContent = S.max_hour ? "This model and run reach F" + pad3(S.max_hour) + "." : "";
 }
 function buildProducts() {
@@ -969,6 +1107,7 @@ function buildGrid() {
   if (S.mode !== "Forecast") {
     host.style.display = "none"; fc.style.display = "none"; gl.style.display = "none";
     $("genhour").textContent = "Generate";
+    $("genhour").disabled = false;
     $("why").textContent = "";
     return;
   }
@@ -1069,6 +1208,15 @@ function buildModes() {
   $("runSelect").style.display = fc ? "" : "none";
   $("runPanel").style.display = fc ? "" : "none";
   $("controls").style.display = fc ? "" : "none";
+  /* The feature icons are the Forecast side's: settings for a loop, the
+     key sheet for a loop, a save of the hour on screen. On the Analysis
+     side there is no loop and no hour, their keys do nothing, and the
+     icons stood over the "made, not browsed" message offering them anyway.
+     The region map applies to both sides and stays. */
+  ["settingsToggle", "helpToggle", "saveToggle"].forEach(function (id) {
+    $(id).style.display = fc ? "" : "none";
+  });
+  if (!fc) popup(null);
   var em = $("emptyMsg");
   if (!fc) {
     em.textContent = (S.product || "") + "\n\nAnalysis products are made, not browsed — press Generate and it lands on the Preview tab. The hour grid belongs to the Forecast side.";
@@ -1084,8 +1232,12 @@ function buildModes() {
 function popup(id, on) {
   ["settings", "help"].forEach(function (p) {
     var el = $(p);
-    var show = (p === id) ? (on == null ? !el.classList.contains("show") : !!on) : false;
+    var was = el.classList.contains("show");
+    var show = (p === id) ? (on == null ? !was : !!on) : false;
     el.classList.toggle("show", show);
+    /* opened or closed, the settings' window boxes start from Qt's window
+       again: what was typed and never applied is discarded with the panel */
+    if (p === "settings" && was !== show) forgetTyped(["setlo", "sethi", "setstep"]);
   });
 }
 
@@ -1104,6 +1256,10 @@ function sameGeo(a, b) {
 window.FB_SET = function (state) {
   var prev = S || {};
   S = state || {};
+  /* A push is where a frame that failed to load is tried again: the file
+     may be back (re-rendered), and one that is still gone fails fast. */
+  for (var e in frames) if (frames[e] && frames[e].err) delete frames[e];
+  unsayUnreadable();
   var same = prev.key && S.key === prev.key && prev.mode === S.mode;
   var prevBuilt = prev.built ? Object.keys(prev.built).length : 0;
   if (!same) {
@@ -1111,7 +1267,7 @@ window.FB_SET = function (state) {
     stopLoop();
     dropAllFrames();
     openGroup = null;
-    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; }
+    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; userView = false; }
     resumeWhenReady = wasPlaying && S.mode === "Forecast" && builtHours().length >= 2;
   }
   /* Qt's view hint: after a reload (a re-baked template, a crash) the
@@ -1135,7 +1291,10 @@ window.FB_SET = function (state) {
   syncHourUI();
   if (same && builtHours().length > prevBuilt) pulseIncomplete();
   draw();
-  if (S.status && S.status !== prev.status) flashStatus(S.status);
+  /* Flashed per thing SAID, by its number: the same sentence twice (a second
+     Save of the same hour) is two answers, and a push that only carries the
+     same numbered sentence again is not news. */
+  if (S.status && S.status_seq !== prev.status_seq) flashStatus(S.status);
 };
 window.FB_TAKE_EVENTS = function () {
   if (!EVQ.length) return null;
@@ -1144,20 +1303,26 @@ window.FB_TAKE_EVENTS = function () {
 };
 window.FB_STATE = function () {
   var decoded = [];
-  for (var k in frames) if (ready(frames[k])) decoded.push(Number(k));
+  var decodedPng = 0, askedPng = 0;
+  for (var k in frames) {
+    if (ready(frames[k])) { decoded.push(Number(k)); if (isPng(frames[k])) decodedPng++; }
+    if (isPng(frames[k]) && (frames[k].img || frames[k].bmp)) askedPng++;
+  }
   return {key: S.key || "", mode: S.mode || "", product: S.product || "", model: S.model || "",
           hour: cur, playing: playing, dwelling: dwellTimer != null, resume: resumeWhenReady,
           rate: RATES[rateIdx], dwell: dwellOn,
           hours: hours(), built: builtHours(), skip: (S.skip || []).map(Number),
           decoded: decoded.sort(function (a, b) { return a - b; }), decodeWin: decodeWin,
-          effectiveWin: effectiveWin(),
+          effectiveWin: effectiveWin(), decodedPng: decodedPng, askedPng: askedPng,
           incomplete: $("timerBar").classList.contains("incomplete"),
-          openGroup: openGroup, scale: scale, dir: dir, natW: natW,
+          openGroup: openGroup, scale: scale, tx: tx, ty: ty, userView: userView, dir: dir, natW: natW,
           pending: EVQ.length};
 };
 window.FB_EL = function (id) { return EL[id] || document.getElementById(id) || null; };
 window.FB_SHOW = function (h) { stopLoop(); return show(Number(h), "qt"); };
-window.FB_FIT = function () { fit(); };
+/* Qt's resize nudge (a maximize can arrive as one jump the observer misses):
+   the same refit, so it keeps a zoom the reader made. */
+window.FB_FIT = function () { refit(); };
 window.FB_PLAY = function (on) { if (on) play(); else stopLoop(); };
 window.FB_STEP = step;
 window.FB_TICK = tick;
@@ -1171,6 +1336,7 @@ function onKey(ev) {
   if ((tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") && ev.key !== "Escape") return;
   var k = ev.key;
   if (k === "Escape") { popup(null); return; }
+  if (k === "m" || k === "M") { emit({kind: "map"}); return; }   // both sides
   if (S.mode !== "Forecast") return;
   if (k === " " || k === "Spacebar") { ev.preventDefault(); toggleLoop(); }
   else if (k === "ArrowLeft") { ev.preventDefault(); step(-1); }
@@ -1181,7 +1347,6 @@ function onKey(ev) {
   else if ((k === "-" || k === "_") && !ev.ctrlKey) { changeRate(-1); }
   else if (k === "[") { var s1 = cvSize(); zoomAt(s1.W / 2, s1.H / 2, 1 / 1.3); }
   else if (k === "]") { var s2 = cvSize(); zoomAt(s2.W / 2, s2.H / 2, 1.3); }
-  else if (k === "m" || k === "M") { emit({kind: "map"}); }
   else if (k === "o" || k === "O") { popup("settings"); }
   else if (k === "?") { popup("help"); }
   else if (k === "d" || k === "D") { saveHour(); }
@@ -1200,10 +1365,17 @@ function wire() {
   $("region").addEventListener("change", function () { emit({kind: "region", value: $("region").value}); });
   $("sector").addEventListener("change", function () { emit({kind: "sector", value: $("sector").value}); });
   $("step").addEventListener("change", function () { emit({kind: "step", value: $("step").value}); });
+  $("winhi").addEventListener("input", function () { typed.winhi = true; });
   $("winhi").addEventListener("change", function () {
     var win = S.window || [0, 0];
     emit({kind: "window", lo: Number(win[0]) || 0, hi: Number($("winhi").value) || 0});
+    typed.winhi = false;
   });
+  $("winhi").addEventListener("blur", function () { typed.winhi = false; });
+  ["setlo", "sethi"].forEach(function (id) {
+    $(id).addEventListener("input", function () { typed[id] = true; });
+  });
+  $("setstep").addEventListener("change", function () { typed.setstep = true; });
   $("setwin").addEventListener("click", function () {
     emit({kind: "step", value: $("setstep").value});
     emit({kind: "window", lo: Number($("setlo").value) || 0, hi: Number($("sethi").value) || 0});
@@ -1258,6 +1430,7 @@ function wire() {
     slideMove(e);
     if (dragging) {
       tx += e.clientX - lx; ty += e.clientY - ly; moved += Math.abs(e.clientX - lx) + Math.abs(e.clientY - ly);
+      if (moved) userView = true;
       lx = e.clientX; ly = e.clientY; draw();
     }
   });
@@ -1280,8 +1453,9 @@ function wire() {
   st.addEventListener("mouseleave", function () { $("readout").textContent = ""; });
   st.addEventListener("dblclick", function () { fit(); });
   window.addEventListener("keydown", onKey);
-  window.addEventListener("resize", function () { if (fitted) fit(); else draw(); placeSlider(); });
-  if (FB && FB.observe) FB.observe(st, function () { if (fitted) fit(); else draw(); placeSlider(); });
+  document.addEventListener("visibilitychange", onVisibility);
+  window.addEventListener("resize", function () { refit(); placeSlider(); });
+  if (FB && FB.observe) FB.observe(st, function () { refit(); placeSlider(); });
   applyIcons();
   buildSettings();
 }

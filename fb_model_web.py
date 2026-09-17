@@ -56,6 +56,7 @@ import hashlib
 import json
 import logging
 import os
+import pathlib
 import re
 import struct
 import sys
@@ -165,18 +166,22 @@ def geo(png_path):
     the image and the lon/lat extent that box spans, which is exactly enough
     for a cursor readout and no more.
 
-    A FAN FRAME HAS NO SIDECAR OF ITS OWN, and that is by design upstream: an
-    --animate run moves its frames into anim_<run>/frame_NNN.png and leaves the
-    sidecars in the real output dir under the names the stills would have had
-    (see forecast_maps, "Sidecars go where they always landed"). So the fan's
-    is looked up one directory out, by the product prefix the anim folder is
-    named for — anim_fcst_gfs_mslp_<stamp> matches fcst_gfs_mslp_*.geo.json.
+    A FAN FRAME CARRIES ITS OWN: forecast_maps copies each hour's sidecar to
+    frame_NNN.png.geo.json as the frame moves into its anim folder (see
+    adopt_sidecar), and that is the only answer that is exact. The sidecar
+    under the still's name, one directory out, cannot be tied back to this
+    fan: the anim folder is named for the COMMAND (anim_fcst_gfs_vort500_...)
+    while the engine files by product tag and level
+    (fcst_gfs_vorticity_f006_500mb_...Z), and it carries no sector, while a
+    sector's sidecars are named nw_fcst_... — so a prefix match found no
+    sidecar for the default product and, for an NW fan, the full-CONUS one
+    beside it, which put the readout 11-19 degrees off.
 
-    That is exact rather than approximate: every hour of one fan is the same
-    product over the same region, so they share an axes box and an extent, and
-    any of that product's sidecars answers for all of them. Matching on the
-    prefix is what keeps it from answering with a DIFFERENT product's
-    projection, which would put the readout quietly in the wrong place.
+    The neighbor search is kept only for frames made before that (and by an
+    engine that does not copy its sidecar yet), and only where it cannot
+    be wrong that way: a product whose sidecars sit in the day folder under
+    a sector key as well as without one is two regions, and nothing in the
+    folder name says which this fan is, so there is no answer.
 
     The box is in the FULL frame's pixels; `native` carries that frame's
     size so the page can scale the box onto a proxy.
@@ -184,22 +189,7 @@ def geo(png_path):
     path = str(png_path)
     g = _read_geo(path + ".geo.json")
     if not g:
-        folder = os.path.dirname(path)
-        stem = os.path.basename(folder.rstrip(os.sep))
-        if not stem.startswith("anim_"):
-            return None
-        # anim_fcst_gfs_mslp_20260916064035 -> fcst_gfs_mslp
-        prefix = stem[len("anim_"):].rsplit("_", 1)[0]
-        parent = os.path.dirname(folder)
-        try:
-            names = sorted(n for n in os.listdir(parent)
-                           if n.startswith(prefix) and n.endswith(".geo.json"))
-        except OSError:
-            return None
-        for n in names:
-            g = _read_geo(os.path.join(parent, n))
-            if g:
-                break
+        g = _neighbor_geo(path)
         if not g:
             return None
     size = png_size(path)
@@ -208,41 +198,77 @@ def geo(png_path):
     return g
 
 
-_SIDECAR_RE = re.compile(r"_f(\d{2,3})_(\d{8})_(\d{4})\.png\.geo\.json$")
+def _neighbor_geo(path):
+    """The fallback for a frame without a sidecar of its own; see geo()."""
+    folder = os.path.dirname(path)
+    stem = os.path.basename(folder.rstrip(os.sep))
+    if not stem.startswith("anim_"):
+        return None
+    # anim_fcst_gfs_mslp_20260916064035 -> fcst_gfs_mslp
+    prefix = stem[len("anim_"):].rsplit("_", 1)[0] + "_"
+    parent = os.path.dirname(folder)
+    try:
+        names = sorted(n for n in os.listdir(parent) if n.endswith(".geo.json"))
+    except OSError:
+        return None
+    mine = [n for n in names if n.startswith(prefix)]
+    if any(not n.startswith(prefix) and n.split("_", 1)[-1].startswith(prefix)
+           for n in names):
+        return None                  # the same product under a sector key too
+    for n in mine:
+        g = _read_geo(os.path.join(parent, n))
+        if g:
+            return g
+    return None
+
+
+def adopt_sidecar(src_png, frame_png, run=None):
+    """Copy the chart `src_png`'s sidecar to `frame_png`'s, stamped with the
+    model `run` (YYYYMMDDHH) when the engine knows it — what an --animate
+    run does as each hour moves into the anim folder, so the frame answers
+    geo() and run_stamp() for itself. A COPY: the still's sidecar still
+    lands where it always did. Returns the new sidecar's path, or None when
+    the chart wrote none (a product with no map) or it could not be copied."""
+    side = str(src_png) + ".geo.json"
+    try:
+        with open(side, "r", encoding="utf-8") as f:
+            g = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(g, dict):
+        return None
+    if run and re.fullmatch(r"\d{10}", str(run)):
+        g["run"] = str(run)
+    out = str(frame_png) + ".geo.json"
+    tmp = out + ".part"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(g, f)
+        os.replace(tmp, out)
+    except OSError as e:
+        logger.warning("model page: no sidecar for %s (%s)", frame_png, e)
+        return None
+    return out
 
 
 def run_stamp(png_path):
-    """The YYYYMMDDHH cycle a fan frame came out of, read off the sidecar
-    names beside its folder — or '' when they say nothing.
+    """The YYYYMMDDHH cycle a fan frame came out of, off the frame's OWN
+    sidecar (adopt_sidecar stamps it) — or '' when it does not say.
 
-    The card knows the run only when one is PINNED; 'Latest' is whatever the
-    engine found, and the engine says which in every sidecar it writes:
-    fcst_gfs_mslp_temp_f003_20260916_1500.png.geo.json is F003 valid 15Z, so
-    the run is 12Z. Any one sidecar of the product answers, and the page's
-    hour-grid header can read '09/16/2026 12Z GFS' the way COD's does."""
-    folder = os.path.dirname(str(png_path))
-    stem = os.path.basename(folder.rstrip(os.sep))
-    if not stem.startswith("anim_"):
-        return ""
-    prefix = stem[len("anim_"):].rsplit("_", 1)[0]
-    parent = os.path.dirname(folder)
+    The card knows the run only when one is PINNED, and the fan index names
+    the run the engine announced (ANIM_RUN), which the host asks first. This
+    is the frame's word for itself, for a record that has none. It used to
+    parse the valid time out of whichever sidecar of the product sorted
+    first in the day folder, which is the lowest hour of the day's OLDEST
+    lap — '09/16/2026 00Z GFS' over 12Z frames — and a wrong cycle on a
+    forecast header is worse than none."""
     try:
-        names = sorted(n for n in os.listdir(parent)
-                       if n.startswith(prefix) and n.endswith(".geo.json"))
-    except OSError:
+        with open(str(png_path) + ".geo.json", "r", encoding="utf-8") as f:
+            run = json.load(f).get("run")
+    except (OSError, ValueError, AttributeError):
         return ""
-    from datetime import datetime, timedelta
-    for n in names:
-        m = _SIDECAR_RE.search(n)
-        if not m:
-            continue
-        try:
-            valid = datetime.strptime(m.group(2) + m.group(3), "%Y%m%d%H%M")
-            run = valid - timedelta(hours=int(m.group(1)))
-            return run.strftime("%Y%m%d%H")
-        except ValueError:
-            continue
-    return ""
+    run = str(run or "")
+    return run if re.fullmatch(r"\d{10}", run) else ""
 
 
 def png_size(path):
@@ -280,9 +306,16 @@ def has_proxy(png_path):
 def frame_url(png_path):
     """The file:// URL the page should draw for this frame — the proxy when
     it is ready, the full PNG until then (heavy, but a chart; the page's
-    decode window keeps that affordable)."""
+    decode window keeps that affordable).
+
+    A REAL URL, percent-encoded. Glued together as "file://" + path, a '#'
+    anywhere in the cache path (~/Documents/C#/...) started a fragment and a
+    '?' a query, so every frame of every fan failed to load while the page
+    itself — loaded through QUrl.fromLocalFile — came up fine and hid why.
+    On Windows the glued form was file://C:\\..., which only Chromium's
+    Windows-specific parsing forgave; as_uri() writes file:///C:/..."""
     p = proxy_path(png_path) if has_proxy(png_path) else str(png_path)
-    return "file://" + os.path.abspath(p)
+    return pathlib.Path(os.path.abspath(p)).as_uri()
 
 
 def make_proxy(png_path, width=PROXY_WIDTH, quality=PROXY_QUALITY):
@@ -349,14 +382,26 @@ def state_json(state):
 def main(argv=None):
     """`python fb_model_web.py --proxy <png> [...]` — the proxy lane. Prints
     one `PROXY <path>` line per proxy written and `PROXY_DONE n` at the end,
-    which is what the host scrapes."""
+    for a person reading the log; the host reads nothing but the EXIT CODE.
+
+    So the exit code says whether the job was done: 0 when every frame that
+    lacked a proxy has one now, 1 when any is still without. It used to be 0
+    whenever the arguments parsed, and the host retries a batch only on a
+    nonzero exit, so a frame that could not be read that moment (a disk full
+    while writing the .part) was never asked for again and stayed a full PNG
+    for the session."""
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] != "--proxy":
         print("usage: fb_model_web.py --proxy <frame.png> [...]", file=sys.stderr)
         return 2
-    made = make_proxies(argv[1:], say=lambda p: print(f"PROXY {p}", flush=True))
+    frames = argv[1:]
+    wanted = [p for p in frames if not has_proxy(p)]
+    made = make_proxies(frames, say=lambda p: print(f"PROXY {p}", flush=True))
     print(f"PROXY_DONE {len(made)}", flush=True)
-    return 0
+    # Judged by what is on disk rather than by len(made): a proxy another
+    # process wrote meanwhile (the engine's live move makes them too) is a
+    # frame that has one.
+    return 1 if any(not has_proxy(p) for p in wanted) else 0
 
 
 if __name__ == "__main__":

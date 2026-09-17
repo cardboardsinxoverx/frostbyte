@@ -33,8 +33,8 @@ the page, and carries the page's picks back to the card:
                    landed on the card through the same call a click on the
                    old Qt control made, then _fan_aim() and refresh()
 
-The page's picks come back by POLLING window.FB_TAKE_EVENTS() every 150 ms
-while the page is on screen — the house idiom (the meso globe's
+The page's picks come back by POLLING window.FB_TAKE_EVENTS() every 60 ms
+(POLL_MS) while the page is on screen — the house idiom (the meso globe's
 FB_TAKE_DETAIL, the storm globe's FB_TAKE_PICK): a page-ready race can only
 ever lose a click, and a queue on the page loses nothing.
 
@@ -139,8 +139,9 @@ class ModelBrowser(QWidget):
         self._skip = set()           # hours this model does not post
         self._frames = {}            # hour -> frame path, for the built fan
         self._runs_for = None        # which model's cycles were last listed
-        self._status = ""            # the last thing the host said (the page
-                                     # flashes it when it changes)
+        self._status = ""            # the last thing the host said, until the
+                                     # page has been handed it (see _say)
+        self._status_seq = 0         # one per thing said, so a repeat flashes
         # the page
         self.web = None
         self._page_path = None
@@ -287,7 +288,6 @@ class ModelBrowser(QWidget):
                 if isinstance(note, (tuple, list)):
                     note = " ".join(str(x) for x in note)
                 out.append({"group": group, "name": name,
-                            "max": int(known.get(name, 384) or 384),
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
                             "tip": str(note)})
@@ -307,7 +307,11 @@ class ModelBrowser(QWidget):
         items = [{"label": t, "stamp": str(stamps.get(t) or "")} for t in labels]
         on = bool(cb.isEnabled())
         return {"items": items, "current": cb.currentText(), "enabled": on,
-                "loading": labels == ["Loading…"],
+                # "Loading…" in the combo, or a pinned list being fetched
+                # again behind the pin (see the launcher's on_refresh_runs)
+                "loading": (labels == ["Loading…"]
+                            or bool(getattr(owner, "_fcst_runs_loading", False))),
+                "error": str(getattr(owner, "_fcst_runs_error", "") or ""),
                 "tip": (
                     "Which posted cycle to read. Open it and the model's "
                     "cycles are listed — Latest lets each product pick the "
@@ -338,19 +342,6 @@ class ModelBrowser(QWidget):
         return ([{"label": lab, "key": lab} for lab in items],
                 cb.currentText(), caption)
 
-    @staticmethod
-    def _run_label(stamp):
-        """'16 Sep 12Z' off a YYYYMMDDHH cycle stamp, or ''."""
-        s = str(stamp or "")
-        if len(s) < 10 or not s[:10].isdigit():
-            return ""
-        from datetime import datetime
-        try:
-            d = datetime.strptime(s[:10], "%Y%m%d%H")
-        except ValueError:
-            return ""
-        return f"{d:%d %b %HZ}"
-
     def _rota(self, spec, hours, building):
         """What the rota is doing about this fan, in one word and one
         sentence — the same gates _fan_tick keeps, read off the same
@@ -372,9 +363,10 @@ class ModelBrowser(QWidget):
             return "whole", "Every hour of this fan is built."
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if spec and int(spec.get("frames") or 0) > cap:
+            # No "or press ↻ Build": Build refuses a window over the cap too.
             return "over_cap", (f"This window is {spec.get('frames')} charts; the "
-                                f"rota builds up to {cap} unasked. Narrow the window "
-                                "in ⚙, or press ↻ Build for the next piece.")
+                                f"rota builds up to {cap}. Narrow the window "
+                                "in ⚙ to build it.")
         if getattr(owner, "_runners", None):
             return "user_run", "Your own run is in flight; the rota waits for it."
         cool = (getattr(owner, "_fan_fail", None) or {}).get((spec or {}).get("key"))
@@ -427,8 +419,8 @@ class ModelBrowser(QWidget):
             first = self._frames[min(self._frames)]
             geo_ = fb_model_web.geo(first)
             # The cycle the rota filed these hours under, which the engine
-            # named — and only then the sidecar guess, which reads whichever
-            # of the product's sidecars sorts first, from any run.
+            # named — and only then the first frame's own sidecar, which the
+            # engine stamps with the same run (fb_model_web.run_stamp).
             run_stamp = (str((warm or {}).get("run") or "")
                          or fb_model_web.run_stamp(first))
 
@@ -478,20 +470,21 @@ class ModelBrowser(QWidget):
             "step": (step_cb.currentText() if step_cb is not None else "6"),
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
             "geo": geo_,
-            "run_stamp": run_stamp, "run_label": self._run_label(run_stamp),
-            "label": (spec or {}).get("label", "") if spec else product,
+            "run_stamp": run_stamp,
             "why": why if (self._mode == "Forecast" and spec is None) else "",
             "building": building, "rota": rota, "rota_hint": rota_hint,
             "fan_enabled": bool(getattr(owner, "fan_prebuild_enabled", False)),
             "fronts": {"on": bool(fronts_cb.isChecked()) if fronts_cb is not None else False,
                        "enabled": bool(fronts_cb is not None and fcst_code == "CONUS"
                                        and "MSLP" in product)},
+            # what Generate makes when no hour is on screen: the card's F-hr
+            # box, which the page names on the button rather than hiding
             "output": {"mode": ("still" if still is None or still.isChecked() else "fan"),
                        "fhr": (fhr.text() if fhr is not None else "")},
             "empty": ("No hour of this fan is built yet — ↻ Build renders "
                       "the missing hours in the background, and the squares "
                       "light up as they land."),
-            "status": self._status,
+            "status": self._status, "status_seq": self._status_seq,
         }
         return state
 
@@ -640,7 +633,12 @@ class ModelBrowser(QWidget):
         self.web = web
         self._say_on_stage("Loading the model page…")
         self._arm_watchdog()
-        self._poll.start()
+        # The poll runs while the page is ON SCREEN (showEvent starts it,
+        # hideEvent stops it). Made under the splash, the page is not, and a
+        # 60 ms timer started here ran all session on the GUI thread for an
+        # app that opens on Browse and may never visit Products.
+        if self.isVisible():
+            self._poll.start()
         return web
 
     LOAD_WATCHDOG_S = 20
@@ -703,7 +701,10 @@ class ModelBrowser(QWidget):
             if self._page_failed == sig:
                 return
             out = os.path.join(self._scratch(), "model_page.html")
-            path = fb_model_web.emit(out, state)
+            # Baked WITHOUT the status: this file is loaded again after a
+            # crash, and a status in it would be flashed as news each time.
+            # The load handler's first push carries one not yet said.
+            path = fb_model_web.emit(out, dict(state, status="", status_seq=0))
             if not path:
                 self._page_failed = sig
                 self._say_on_stage(
@@ -749,7 +750,21 @@ class ModelBrowser(QWidget):
         if blob == self._last_push:
             return
         self._last_push = blob
-        self._run_js("window.FB_SET && window.FB_SET(" + blob + ");")
+        pushed = self._run_js("window.FB_SET && window.FB_SET(" + blob + ");")
+        if pushed and state.get("status") and state.get("status_seq") == self._status_seq:
+            # Said. A status is an EVENT, not state: kept, a page loaded
+            # again after a crash or a re-bake was handed the hours-old
+            # "Saved F006" as news and flashed it.
+            self._status = ""
+
+    def _say(self, text):
+        """Put one sentence on the page's status line. Numbered, because the
+        push is deduplicated and the page flashed only a CHANGED string: a
+        second D on the same hour, or a second identical refusal, was the
+        same text, so it was never shown and the reader saw "Saving F024…"
+        and then nothing."""
+        self._status = str(text or "")
+        self._status_seq += 1
 
     def _web_loaded(self, ok=True):
         """A load finished. If it FAILED, the page is not there to push into:
@@ -1062,7 +1077,7 @@ class ModelBrowser(QWidget):
             return False
         self._mode = "Analysis"
         if status:
-            self._status = status
+            self._say(status)
         self.refresh()
         return True
 
@@ -1118,10 +1133,18 @@ class ModelBrowser(QWidget):
         fn = getattr(owner, "on_refresh_runs", None)
         if not callable(fn):
             return
+        # QUIET: a failed listing is said in the run panel, not in a modal
+        # dialog over whatever the reader is doing (an older launcher's
+        # on_refresh_runs takes no such word, and is asked without it).
+        import inspect
         try:
-            fn(select_newest=False)
-        except TypeError:
-            fn()
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kw = {"select_newest": False}
+        if "quiet" in params:
+            kw["quiet"] = True
+        fn(**kw)
 
     def _pick_run(self, text):
         """A cycle picked here is a cycle pinned on the card — and a different
@@ -1172,13 +1195,23 @@ class ModelBrowser(QWidget):
 
     def _pick_window(self, lo, hi):
         """The hour window is the card's range slider; the page's settings
-        hand it two numbers and the slider's own setter clamps and re-hints."""
+        hand it two numbers and the slider's own setter clamps and re-hints
+        — snapping to the step the card is on (the page sends its step
+        first), not to the 6 the slider was built with."""
         rng = getattr(self._owner, "fcst_rng", None)
         setter = getattr(rng, "set_handles", None)
         if not callable(setter):
             return
+        step_cb = getattr(self._owner, "fcst_step", None)
         try:
-            setter(int(lo), int(hi))
+            step = int(step_cb.currentText()) if step_cb is not None else None
+        except (TypeError, ValueError):
+            step = None
+        try:
+            if step:
+                setter(int(lo), int(hi), step=step)
+            else:
+                setter(int(lo), int(hi))
         except (TypeError, ValueError):
             return
         self._aim()
@@ -1194,22 +1227,15 @@ class ModelBrowser(QWidget):
         path = self._frames.get(h)
         keep = getattr(self._owner, "_keep_anim_frame", None)
         if not path or not callable(keep):
-            self._status = "⚠ Nothing on screen to save."
+            self._say("⚠ Nothing on screen to save.")
             self.refresh()
             return
         try:
             dest = keep(path, f"F{h:03d}")
-            self._status = f"💾 Saved F{h:03d} · {os.path.dirname(dest)}"
+            self._say(f"💾 Saved F{h:03d} · {os.path.dirname(dest)}")
         except Exception as e:                                # noqa: BLE001
-            self._status = f"⚠ Could not save F{h:03d} — {e}"
+            self._say(f"⚠ Could not save F{h:03d} — {e}")
         self.refresh()
-
-    def show_hour(self, h):
-        """Put the page on an hour from the Qt side (the launcher, a test).
-        The page ignores an hour that is not built, as it always did."""
-        if h in self._frames:
-            self._hour = h
-            self._run_js(f"window.FB_SHOW && FB_SHOW({int(h)});")
 
     def _build_fan(self):
         """Ask the rota for the NEXT PIECE of this fan now, through the
@@ -1221,37 +1247,46 @@ class ModelBrowser(QWidget):
         owner = self._owner
         spec, why = self._spec()
         if spec is None:
-            self._status = f"⚠ {why}" if why else "⚠ Nothing to build."
+            self._say(f"⚠ {why}" if why else "⚠ Nothing to build.")
             self.refresh()
             return
         busy = getattr(owner, "_fan_spec", None)
         if getattr(owner, "_fan_proc", None) is not None:
             if busy and busy.get("key") == spec["key"]:
-                self._status = ("already building — the squares light up "
-                                "as the hours land")
+                self._say("already building — the squares light up "
+                          "as the hours land")
                 self.refresh()
                 return
             # A piece of some OTHER product is rendering. Pressing this is
             # asking for THIS one, so it takes the lane rather than being
-            # told no about a chart that is not on screen.
-            self._aim()
-            self._status = "starting on this product…"
+            # told no about a chart that is not on screen — through the aim,
+            # which kills that piece and starts this one. With Auto-update
+            # off the aim does nothing at all, so saying "starting" was a
+            # promise nothing kept.
+            if getattr(owner, "fan_prebuild_enabled", False):
+                self._aim()
+                self._say("starting on this product…")
+            else:
+                other = (busy or {}).get("label") or "Another fan"
+                self._say(f"⚠ {other} is still rendering, and with Auto-update "
+                          "off it is not stopped for this one — press ↻ Build "
+                          "again when it finishes.")
             self.refresh()
             return
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if int(spec.get("frames") or 0) > cap:
-            self._status = (f"⚠ {spec.get('frames')} charts is over the {cap} the "
-                            f"rota will take — narrow the window in ⚙.")
+            self._say(f"⚠ {spec.get('frames')} charts is over the {cap} the "
+                      f"rota will take — narrow the window in ⚙.")
             self.refresh()
             return
         if getattr(owner, "_runners", None):
-            self._status = "⚠ Your own run is in flight; the rota waits for it."
+            self._say("⚠ Your own run is in flight; the rota waits for it.")
             self.refresh()
             return
         try:
             import fb_limits
             if not fb_limits.may_start_lane():
-                self._status = "⚠ Every background lane is busy — try again shortly."
+                self._say("⚠ Every background lane is busy — try again shortly.")
                 self.refresh()
                 return
         except Exception:                                     # noqa: BLE001
@@ -1262,7 +1297,7 @@ class ModelBrowser(QWidget):
             return
         piece = chunk(spec) if callable(chunk) else spec
         if piece is None:
-            self._status = "Every hour of this fan is built."
+            self._say("Every hour of this fan is built.")
             self.refresh()
             return
         # The aim comes first — it spends the settle — and with Pre-build on
@@ -1273,21 +1308,34 @@ class ModelBrowser(QWidget):
         self._aim()
         if getattr(owner, "_fan_proc", None) is None:
             build(piece)
-        self._status = (f"building {piece.get('frames', '?')} hours in the "
-                        f"background — the rest follow piece by piece…")
+        if getattr(owner, "fan_prebuild_enabled", False):
+            self._say(f"building {piece.get('frames', '?')} hours in the "
+                      f"background — the rest follow piece by piece…")
+        else:
+            # Auto-update off: the rota's tick declines the next piece just as
+            # its aim declined this one, so nothing follows on its own.
+            hrs = sorted(int(h) for h in (piece.get("hours") or []))
+            span = (f"F{hrs[0]:03d}–F{hrs[-1]:03d}" if hrs
+                    else f"{piece.get('frames', '?')} hours")
+            self._say(f"building {span} — Auto-update is off, so press "
+                      "↻ Build again for the next piece.")
         self.refresh()
 
     # -- the proxies --------------------------------------------------------
     def _ensure_proxies(self):
         """Make the light frames the page draws, one lane at a time, for the
         built hours that lack one — oldest first, since that is where a run
-        is read from. Only once the page is on screen (no lane for a page
-        nobody is looking at, and none at boot), inside the cross-lane
-        budget, never in a test process, and a batch that failed is tried
-        once more after a pause and then left to draw as PNGs."""
+        is read from. Only while the page is on screen (no lane for a page
+        nobody is looking at, and none at boot: the page made and answering
+        under the splash is not on screen, and showEvent asks again), inside
+        the cross-lane budget, never in a test process, and a batch that
+        failed is tried once more after a pause and then left to draw as
+        PNGs."""
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return
         if self.web is None or self._proxy_proc is not None:
+            return
+        if not self.isVisible():
             return
         if time.time() < self._proxy_hold_until:
             return
@@ -1310,12 +1358,28 @@ class ModelBrowser(QWidget):
         self._proxy_proc = proc
         self._proxy_batch = list(want)
         self._proxy_asked.update(want)
-        proc.finished.connect(lambda code, _st: self._proxies_done(code))
+        proc.finished.connect(lambda code, _st, p=proc: self._proxies_done(code, p))
+        # A lane that cannot START (a missing interpreter, a refused fork)
+        # emits errorOccurred and never `finished`, and _proxy_proc stayed set
+        # on it — so no proxy lane ever ran again that session.
+        proc.errorOccurred.connect(lambda err, p=proc: self._proxy_error(err, p))
         fb_limits.start_lane(proc, sys.executable,
                              [os.path.abspath(fb_model_web.__file__), "--proxy"]
                              + want)
 
-    def _proxies_done(self, code):
+    def _proxy_error(self, err, proc=None):
+        """Only FailedToStart is this handler's: every other error (a crash,
+        a kill) is followed by `finished`, which books it."""
+        from PyQt6.QtCore import QProcess
+        if err == QProcess.ProcessError.FailedToStart:
+            self._proxies_done(-1, proc)
+
+    def _proxies_done(self, code, finished=None):
+        """A proxy lane ended. `finished` is the process that did; a finish
+        from a lane that is no longer this host's (booked already) is
+        ignored rather than clearing the one after it."""
+        if finished is not None and finished is not self._proxy_proc:
+            return
         proc, self._proxy_proc = self._proxy_proc, None
         batch, self._proxy_batch = list(self._proxy_batch), []
         if proc is not None:
@@ -1326,6 +1390,9 @@ class ModelBrowser(QWidget):
         if code != 0:
             import fb_model_web
             # Once more, after a pause; a path that fails twice stays a PNG.
+            # The lane exits nonzero when ANY frame is still without a proxy
+            # (fb_model_web.main), and the ones that did get one are skipped
+            # here, so a partly failed batch retries exactly its failures.
             for p in batch:
                 if fb_model_web.has_proxy(p):
                     continue
@@ -1383,6 +1450,7 @@ class ModelBrowser(QWidget):
                 # is that.
                 self.retry()
             self._poll.start()
+            self._ensure_proxies()
             QTimer.singleShot(0, self._focus_page)
 
     def hideEvent(self, ev):
@@ -1390,10 +1458,12 @@ class ModelBrowser(QWidget):
         self._poll.stop()
 
     def resizeEvent(self, ev):
-        """Refit the picture when the pane changes size. The page listens for
-        its own resize; a MAXIMIZE arrives as one jump the page's observer
-        can miss, so the widget says so too. Debounced: a window drag is a
-        hundred resize events and each one would be a round trip."""
+        """Refit the picture when the pane changes size — or, when the reader
+        has zoomed or panned, keep that view centered at the new size (the
+        page's refit). The page listens for its own resize; a MAXIMIZE
+        arrives as one jump the page's observer can miss, so the widget says
+        so too. Debounced: a window drag is a hundred resize events and each
+        one would be a round trip."""
         super().resizeEvent(ev)
         if self.web is None:
             return

@@ -125,8 +125,9 @@ class Owner(QWidget):
     def on_run_fcst(self):
         self.generated += 1
 
-    def on_refresh_runs(self, select_newest=True):
+    def on_refresh_runs(self, select_newest=True, quiet=False):
         self.runs_listed.append(select_newest)
+        self.quiet_asks = getattr(self, "quiet_asks", []) + [quiet]
 
     def _show_model_browser(self, on):
         self.swapped = on
@@ -284,6 +285,38 @@ class RotaOwner(Owner):
     _fan_done = W._fan_done
     _fan_watchdog = W._fan_watchdog
     _job_out_root = W._job_out_root
+
+
+def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
+    """With Auto-update off the rota's aim and tick both return at their
+    gate, so '↻ Build' on a product while another fan renders said
+    'starting on this product…' and started nothing, and a built piece said
+    'the rest follow piece by piece' when none would. And the over-cap hint
+    offered '↻ Build for the next piece', which Build refuses."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    owner.fan_prebuild_enabled = False
+    owner._fan_proc = object()
+    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    mb.apply_event({"kind": "build"})
+    st = mb.payload()["status"]
+    assert "starting" not in st and "500 mb Vorticity" in st and "again" in st, st
+    owner._fan_proc = owner._fan_spec = None
+    mb.apply_event({"kind": "build"})
+    st = mb.payload()["status"]
+    assert st.startswith("building F000–F048") and "follow" not in st and "again" in st, st
+    owner.fan_prebuild_enabled = True
+    mb.apply_event({"kind": "build"})
+    assert "follow piece by piece" in mb.payload()["status"]
+    owner._fan_proc = object()
+    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    mb.apply_event({"kind": "build"})
+    assert mb.payload()["status"] == "starting on this product…"
+    owner._fan_proc = owner._fan_spec = None
+    owner.frames_cap = 385
+    st = mb.payload()
+    assert st["rota"] == "over_cap" and "Build" not in st["rota_hint"], st["rota_hint"]
 
 
 def test_one_build_press_starts_one_render_and_a_stale_finish_is_ignored(
@@ -503,6 +536,9 @@ def test_the_proxy_lane_waits_for_the_page_and_the_budget_and_retries_once(
     mb._ensure_proxies()
     assert not lanes, "a proxy lane started for a page nobody is looking at"
     mb.web = FakeView()
+    mb._ensure_proxies()
+    assert not lanes, "a proxy lane started for a page made but not on screen"
+    monkeypatch.setattr(mb, "isVisible", lambda: True)
     monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
     mb._ensure_proxies()
     assert not lanes and mb._proxy_hold_until > time.time(), "the cross-lane budget was ignored"
@@ -523,6 +559,168 @@ def test_the_proxy_lane_waits_for_the_page_and_the_budget_and_retries_once(
     mb._proxy_hold_until = 0
     mb._ensure_proxies()
     assert len(lanes) == 2
+
+
+def test_a_proxy_lane_that_cannot_start_does_not_block_every_later_one(
+        host, tmp_path, monkeypatch, app):
+    """A lane that fails to START emits errorOccurred and never `finished`.
+    Only `finished` was heard, so _proxy_proc stayed set on the dead process
+    and no proxy lane ran again that session. And a finish from a lane that
+    has already been booked leaves the lane after it alone."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    started = []
+
+    def start(proc, prog, args, **k):
+        started.append(proc)
+        proc.start(str(tmp_path / "no-such-interpreter"), list(args))
+    monkeypatch.setattr(fb_limits, "start_lane", start)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:2]), "skip": set(), "fps": 8, "age": 1}
+    mb.payload()
+    mb.web = FakeView()
+    monkeypatch.setattr(mb, "isVisible", lambda: True)
+    mb._ensure_proxies()
+    assert len(started) == 1 and mb._proxy_proc is started[0]
+    deadline = time.time() + 5
+    while mb._proxy_proc is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert mb._proxy_proc is None, "a lane that never started still holds the slot"
+    assert not mb._proxy_asked, "its frames were never handed back for a retry"
+    mb._proxy_hold_until = 0
+    monkeypatch.setattr(fb_limits, "start_lane",
+                        lambda proc, prog, args, **k: started.append(proc))
+    mb._ensure_proxies()
+    assert len(started) == 2 and mb._proxy_proc is started[1], \
+        "no proxy lane ran again after one failed to start"
+    live = mb._proxy_proc
+    mb._proxies_done(0, started[0])                 # a stale finish
+    assert mb._proxy_proc is live, "a stale finish cleared the running lane"
+
+
+def test_clearing_the_preview_scratch_tells_the_model_page(app, tmp_path, monkeypatch):
+    """The fan frames the page draws live in the preview scratch. Cleared
+    from Settings, the page kept its lit squares — every one a file that
+    was gone — until a refresh that, with the rota off, might never come."""
+    W = G.WeatherLauncherApp
+    root = tmp_path / "preview"
+    (root / "forecast_maps").mkdir(parents=True)
+    (root / "forecast_maps" / "frame_000.png").write_bytes(b"x" * 10)
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(root))
+    monkeypatch.setattr(G.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: G.QMessageBox.StandardButton.Yes))
+
+    class Now:
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+    monkeypatch.setattr(G.threading, "Thread", Now)
+    refreshed = []
+
+    class Card(QWidget):
+        _is_preview_path = staticmethod(W._is_preview_path)
+        _fmt_bytes = staticmethod(W._fmt_bytes)
+        _scan_tree = classmethod(W._scan_tree.__func__)
+        _MIGRATE_SCAN_SECONDS = W._MIGRATE_SCAN_SECONDS
+        _empty_scratch = staticmethod(W._empty_scratch)
+        _clear_preview_scratch = W._clear_preview_scratch
+
+        def __init__(self):
+            super().__init__()
+            self._job_cards, self._results = [], []
+            self._scratch_clear_btn = QCheckBox(self)
+            self.scratch_status_label = QLineEdit(self)
+            self.sig_invoke = type("Sig", (), {"emit": staticmethod(lambda fn: fn())})()
+            self.model_browser = type("MB", (), {"refresh": lambda _s: refreshed.append(1)})()
+
+        def _update_deck_nav(self):
+            pass
+
+        def _refresh_scratch_status(self):
+            pass
+
+        def _flash_status(self, *_a):
+            pass
+
+        def _error(self, *_a, **_k):
+            pass
+    Card()._clear_preview_scratch()
+    assert not (root / "forecast_maps").exists(), "precondition: the scratch was cleared"
+    assert refreshed, "the model page was not told the frames it draws are gone"
+
+
+class ViewWidget(QWidget):
+    """A real widget standing in for the QWebEngineView _ensure_web makes:
+    it can be laid out and shown, and its page() is a recording FakeView."""
+    def __init__(self):
+        super().__init__()
+        self._fake = FakeView()
+        self.urls = self._fake.urls
+
+    def page(self):
+        return self._fake
+
+    def setUrl(self, url):
+        self._fake.setUrl(url)
+
+
+def test_a_page_made_under_the_splash_polls_and_proxies_only_once_shown(
+        host, tmp_path, monkeypatch, app):
+    """The app opens on Browse; the model page is made and loaded under the
+    splash and may not be looked at all session. Its 60 ms poll was started
+    as the view was made and ran on the GUI thread from boot, and the load
+    handler started a proxy lane for it at boot. Both wait for the page to be
+    on screen, and both stop with it."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    lanes = []
+    monkeypatch.setattr(fb_limits, "start_lane",
+                        lambda proc, prog, args, **k: lanes.append(list(args)))
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    view = ViewWidget()
+    monkeypatch.setattr(mb, "_make_view", lambda: view)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.prewarm()                                    # under the splash
+    assert mb.web is view and len(view.urls) == 1
+    mb._web_loaded(True)                            # the page answers
+    assert mb._web_ready
+    assert not mb._poll.isActive(), "the poll runs for a page nobody has looked at"
+    assert not lanes, "a proxy lane started at boot"
+    mb.resize(640, 480)
+    mb.show()                                       # Products, at last
+    app.processEvents()
+    try:
+        assert mb._poll.isActive(), "the poll did not start with the page on screen"
+        assert len(lanes) == 1, "the page on screen did not ask for its proxies"
+    finally:
+        mb.hide()
+        app.processEvents()
+    assert not mb._poll.isActive()
+
+
+def test_a_typed_window_snaps_to_the_step_it_is_for(host):
+    """The card's slider was built with a 6-hour step and never told another,
+    so the page's 'From 1 To 17, every 1 h' (skipping the analysis hour)
+    silently became 0-18, and 'From 3 To 45, every 3 h' became 0-48 — the
+    grid, the rota and Generate all used the wrong window."""
+    owner, mb = host
+    mb.apply_event({"kind": "step", "value": "1"})
+    mb.apply_event({"kind": "window", "lo": 1, "hi": 17})
+    assert owner.fcst_rng.get() == (1, 17)
+    assert mb.payload()["hours"] == list(range(1, 18))
+    mb.apply_event({"kind": "step", "value": "3"})
+    mb.apply_event({"kind": "window", "lo": 3, "hi": 45})
+    assert owner.fcst_rng.get() == (3, 45)
+    mb.apply_event({"kind": "step", "value": "6"})
+    mb.apply_event({"kind": "window", "lo": 1, "hi": 17})
+    assert owner.fcst_rng.get() == (0, 18), "at every 6 h the window still lands on the 6-hour ladder"
 
 
 def test_generate_says_what_it_makes(host, tmp_path):
@@ -564,18 +762,149 @@ def test_runs_are_listed_without_pinning_the_newest(host):
     assert owner.runs_listed == [False, False, False]
 
 
+class RunsCard(Owner):
+    """The stub card with the launcher's REAL run listing and caps on it; the
+    NOMADS listing itself is faked at subprocess.run."""
+    W = G.WeatherLauncherApp
+    on_refresh_runs = W.on_refresh_runs
+    _reset_fcst_runs = W._reset_fcst_runs
+    _refresh_fcst_caps = W._refresh_fcst_caps
+    _fcst_effective_max = W._fcst_effective_max
+
+    def __init__(self):
+        super().__init__()
+        from PyQt6.QtWidgets import QPushButton
+        self.fcst_run_btn = QPushButton(self)
+        self.errors = []
+        self.sig_invoke = type("Sig", (), {"emit": staticmethod(lambda fn: fn())})()
+        self.fcst_run.currentTextChanged.connect(lambda _t: self._refresh_fcst_caps())
+
+    def _update_fcst_hint(self):
+        pass
+
+    def _error(self, msg, title="Error"):
+        self.errors.append(msg)
+
+
+def _listing(monkeypatch, lines, err=""):
+    """Fake the `forecast_maps.py runs` subprocess, and hold the worker
+    thread so a test can look at the card WHILE the list is being fetched."""
+    import subprocess
+    import types
+    held = []
+    monkeypatch.setattr(G.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout="".join(f"RUN {s} {lab}\n" for s, lab in lines), stderr=err, returncode=0))
+
+    class Held:
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            held.append(self.target)
+    monkeypatch.setattr(G.threading, "Thread", Held)
+    assert subprocess.run is G.subprocess.run
+    return held
+
+
+def test_listing_the_cycles_again_keeps_the_pinned_run(app, tmp_path, monkeypatch):
+    """'↻ list the cycles again' on the page cleared the list to 'Loading…'
+    and refilled it with 'Latest' at the top, all under blockSignals: the
+    pinned cycle was dropped from the recipe, silently, and the slider kept
+    the pinned 12Z run's F048 over a Latest HRRR that reaches F018 — hours the
+    rota then asked for and skip-listed. The pin stays through the fetch and
+    after it, and a cycle that is no longer posted gives Latest's reach."""
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    monkeypatch.setitem(G.SCRIPT_FILES, "fcst_maps", G.__file__)
+    card = RunsCard()
+    card.fcst_model.addItems(["HRRR"])
+    card.fcst_model.setCurrentText("HRRR")
+    card._fcst_run_stamps = {"12Z Wed 16 Sep": "2026091612", "11Z Wed 16 Sep": "2026091611"}
+    card.fcst_run.addItems(["12Z Wed 16 Sep", "11Z Wed 16 Sep"])
+    card.fcst_run.setCurrentText("12Z Wed 16 Sep")
+    card.fcst_rng.set_range(0, 48)
+    card.fcst_rng.set_handles(0, 48)
+    mb = fb_codmodels.ModelBrowser(card)
+    pinned = card._fcst_anim_spec()[0]["key"]
+    posted = [("2026091613", "13Z Wed 16 Sep"), ("2026091612", "12Z Wed 16 Sep")]
+    held = _listing(monkeypatch, posted)
+
+    mb.apply_event({"kind": "runs_open", "force": True})
+    assert len(held) == 1
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep" and \
+        card._fcst_anim_spec()[0]["key"] == pinned, "the pin was dropped while the list was fetched"
+    assert mb.payload()["runs"]["loading"], "the page was not told the list is being fetched"
+    held.pop()()                                     # the list lands
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep", "listing the cycles unpinned the run"
+    assert card._fcst_anim_spec()[0]["key"] == pinned
+    assert [card.fcst_run.itemText(i) for i in range(card.fcst_run.count())] == \
+        ["Latest", "13Z Wed 16 Sep", "12Z Wed 16 Sep"]
+    assert card.fcst_rng.get() == (0, 48) and not mb.payload()["runs"]["loading"]
+
+    # The pinned cycle has aged off NOMADS: Latest, with Latest's reach.
+    held = _listing(monkeypatch, [("2026091614", "14Z Wed 16 Sep")])
+    mb.apply_event({"kind": "runs_open", "force": True})
+    held.pop()()
+    assert card.fcst_run.currentText() == "Latest"
+    assert card.fcst_rng.get() == (0, 18), "the slider kept a pinned synoptic run's F048 over Latest"
+    assert not card.errors
+
+
+def test_a_failed_cycle_listing_is_said_in_the_run_panel_not_a_dialog(app, tmp_path, monkeypatch):
+    """Opening Select Run offline, or with NOMADS past its timeout, ended in a
+    modal critical dialog some minutes later over whatever the reader was
+    doing. The page's listing is quiet: the panel says it and offers another
+    try, a pinned run and its list stay, and the card's own ⟳ still says it
+    out loud."""
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    monkeypatch.setitem(G.SCRIPT_FILES, "fcst_maps", G.__file__)
+    card = RunsCard()
+    mb = fb_codmodels.ModelBrowser(card)
+    held = _listing(monkeypatch, [], err="Traceback...\nURLError: timed out")
+    mb.apply_event({"kind": "runs_open"})
+    held.pop()()
+    assert not card.errors, "a glance at Select Run popped a modal dialog"
+    runs = mb.payload()["runs"]
+    assert "timed out" in runs["error"] and runs["items"] == [{"label": "Latest", "stamp": ""}]
+    # a pinned run survives a failed listing, list and all
+    card._fcst_run_stamps = {"12Z Wed 16 Sep": "2026091612"}
+    card.fcst_run.addItems(["12Z Wed 16 Sep"])
+    card.fcst_run.setCurrentText("12Z Wed 16 Sep")
+    held = _listing(monkeypatch, [], err="URLError: timed out")
+    mb.apply_event({"kind": "runs_open", "force": True})
+    assert mb.payload()["runs"]["error"] == "", "an old error outlived a new try"
+    held.pop()()
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep" and card.fcst_run.count() == 2
+    assert card.fcst_run_btn.isEnabled()
+    # the card's own ⟳ is a command, and says so
+    held = _listing(monkeypatch, [], err="URLError: timed out")
+    card.on_refresh_runs()
+    held.pop()()
+    assert card.errors and "timed out" in card.errors[-1]
+    # a listing that lands after the model moved does not fill the new model's list
+    held = _listing(monkeypatch, [("2026091612", "12Z Wed 16 Sep")])
+    mb.apply_event({"kind": "runs_open", "force": True})
+    card._reset_fcst_runs()                          # the model changed meanwhile
+    held.pop()()
+    assert [card.fcst_run.itemText(i) for i in range(card.fcst_run.count())] == ["Latest"]
+    assert card.fcst_run_btn.isEnabled()
+
+
 def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]
     frames = _frames(tmp_path, hours[:2])
-    d = tmp_path / "preview" / "forecast_maps" / "20260916"
-    (d / "fcst_gfs_mslp_f000_20260916_1200.png.geo.json").write_text(
-        json.dumps({"axes_px": [1, 1, 7, 5], "extent": [-130, -60, 20, 55]}))
+    # the frame's own sidecar, as the engine copies it beside the frame
+    with open(frames[0] + ".geo.json", "w", encoding="utf-8") as f:
+        json.dump({"axes_px": [1, 1, 7, 5], "extent": [-130, -60, 20, 55],
+                   "run": "2026091612"}, f)
     owner.warm = {"hours": frames, "skip": set(), "fps": 8, "age": 1}
     st = mb.payload()
-    assert st["run_stamp"] == "2026091612" and st["run_label"] == "16 Sep 12Z", \
+    assert st["run_stamp"] == "2026091612", \
         "'Latest' must still say which cycle it turned out to be"
     assert st["geo"]["native"] == [8, 6]
+    # the run the index holds (the engine's ANIM_RUN) outranks the sidecar
+    owner.warm = dict(owner.warm, run="2026091618")
+    assert mb.payload()["run_stamp"] == "2026091618"
     owner.fcst_run.addItems(["06Z Wed 16 Sep"])
     owner._fcst_run_stamps = {"06Z Wed 16 Sep": "2026091606"}
     mb.apply_event({"kind": "run", "value": "06Z Wed 16 Sep"})
@@ -627,6 +956,43 @@ def test_saving_keeps_the_frame_and_the_map_swap_is_the_owners(host, tmp_path):
     mb.apply_event({"kind": "no such kind"})              # an older page's word: ignored
 
 
+def test_a_repeated_answer_is_said_again_and_an_old_one_never(host, tmp_path, app):
+    """The push is deduplicated and the page flashed only a changed string,
+    so pressing D twice on the same hour showed 'Saving F006…' and then
+    nothing. And the status was never cleared: a page baked with it, or
+    loaded again after a crash, flashed the hours-old 'Saved F006' as news."""
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "save", "hour": 6})      # said before the page is up
+    view = FakeView()
+    mb.web = view
+    mb._sync_web(mb.payload())
+    with open(mb._page_path, encoding="utf-8") as fh:
+        assert "Saved F006" not in fh.read(), "a status was baked into the page on disk"
+    mb._web_loaded(True)
+
+    def last():
+        return json.loads(view.pushes()[-1].split("FB_SET(", 1)[1][:-2])
+    assert last()["status"].startswith("💾 Saved F006"), "a status said while loading was lost"
+    n = len(view.pushes())
+    mb.apply_event({"kind": "save", "hour": 6})
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "save", "hour": 6})
+    mb.refresh(now=True)
+    said = [json.loads(j.split("FB_SET(", 1)[1][:-2]) for j in view.pushes()[n:]]
+    saves = [st for st in said if st["status"].startswith("💾 Saved F006")]
+    assert len(saves) == 2, "the same answer twice reached the page once"
+    assert saves[0].get("status_seq") != saves[1].get("status_seq")
+    # the renderer dies and the page comes back: nothing old is news
+    mb._page_crashed("Crashed", 9)
+    mb._reload_page()
+    mb._web_loaded(True)
+    assert last()["status"] == "", "a page loaded again was handed an old status"
+    app.processEvents()
+
+
 def test_a_page_that_never_answers_is_said_not_shown_dark(host, monkeypatch):
     """The failure Evan met first: a pane of bare theme background and no
     word why. If the page has not answered within the watchdog, the stage
@@ -662,6 +1028,24 @@ def test_the_splash_bakes_and_loads_the_page_before_anyone_looks(host):
     assert not mb.page_ready(), "ready before the page answered"
     mb._web_loaded(True)
     assert mb.page_ready() and view.visible and mb.stage.isHidden()
+
+
+def test_the_f1_sheet_lists_the_model_page_and_globe_keys():
+    """F1 said D draws on the globe and nothing about the model page, where
+    one D writes a 7 MB PNG into the output folder, and it left out the
+    globe's other pencil keys."""
+    class Win:
+        tabs = type("T", (), {"count": staticmethod(lambda: 5)})()
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    rows = dict(G.WeatherLauncherApp._shortcut_table(Win()))
+    page = dict((k, what) for k, what, _fn in rows["On the model page"])
+    assert "output folder" in page["D"] and "Space" in page and "M" in page
+    globe = [k for k, _what, _fn in rows["On the globe"]]
+    assert "A / T / M / E" in globe and "Ctrl+Z / Ctrl+Y" in globe
+    assert all(fn is None for _k, _w, fn in rows["On the model page"]), \
+        "a page key was bound as a window-wide shortcut"
 
 
 def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeypatch):
