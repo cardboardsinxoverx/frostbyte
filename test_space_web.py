@@ -420,6 +420,83 @@ def test_the_sky_answers_a_click_beyond_the_planets():
     assert "(dx * dx + dy * dy) / (b.r * b.r)" in src
 
 
+def test_a_sky_pinned_away_from_now_carries_no_nowcasts(monkeypatch):
+    """The oval and the L1 stream are about the real now. A sky pinned to
+    another date (the Astro row's Date box, which persists across launches)
+    was handed the oval OVATION published at build time and today's solar
+    wind, and drew both as if they belonged to that night. Neither is
+    fetched for such a page, and the payload says why they are missing."""
+    from datetime import timedelta
+    import fb_space_sky
+    import fb_space_web
+    asked = []
+    monkeypatch.setattr(fb_space_sky, "aurora_oval",
+                        lambda: asked.append("oval") or {"lat": [65], "lon": [0],
+                                                         "p": [50]})
+    monkeypatch.setattr(fb_space_web, "solar_wind_lead",
+                        lambda: asked.append("wind") or {"bz": -6.0})
+    now = datetime.now(timezone.utc)
+    pinned = fb_space_sky.sky_payload(t0=now - timedelta(days=9))
+    assert pinned["aurora"] is None and pinned["wind"] is None, pinned["wind"]
+    assert pinned["nowcast"] is False
+    assert asked == [], "a pinned page still fetched the nowcasts"
+    # inside the page's own fade window the nowcasts still travel
+    live = fb_space_sky.sky_payload(t0=now + timedelta(hours=1))
+    assert live["nowcast"] is True
+    assert live["aurora"] is not None and live["wind"] == {"bz": -6.0}
+
+
+def _synthetic_oval(valid_at):
+    """A bright band round the planet from 58N to 71N, valid at `valid_at`."""
+    lats, lons, ps = [], [], []
+    for la in range(58, 72):
+        for lo in range(-180, 180, 2):
+            lats.append(la)
+            lons.append(lo)
+            ps.append(80)
+    return {"lat": lats, "lon": lons, "p": ps, "base_km": 100.0,
+            "top_km": 250.0, "step": 2, "kp": 5.0, "valid": "synthetic",
+            "valid_at": valid_at, "stale": False}
+
+
+def test_the_oval_is_drawn_only_near_its_own_valid_time(tmp_path, sky_at):
+    """The layer fades out three hours from the oval's time. It measured
+    that from CK.now -- the instant the page is centred on -- which on a
+    pinned page is the pinned instant, so an oval valid days away came out
+    zero hours old and was painted as current. Measured from the oval's own
+    valid time, the same band draws at its hour and not nine days off.
+
+    Nuuk at 0315Z on 12 Sep is local midnight: dark, under the band."""
+    base = sky_at(SKY_SEP12)
+    t = base["clock"]["now"]
+    cam = {"t": t, "lat": 64.18, "lon": -51.72, "az": 0, "alt": 25,
+           "fov": 90, "mode": "horizon"}
+    blits = {}
+    for tag, valid_at in (("at its hour", t), ("nine days off", t + 9 * 86400)):
+        pay = dict(base)
+        pay["aurora"] = _synthetic_oval(valid_at)
+        sub = tmp_path / tag.replace(" ", "_")
+        sub.mkdir()
+        ops = _sky_ops(_emit_sky(sub, pay), cam)
+        # the aurora lands as ONE full-frame blit of its offscreen pass
+        blits[tag] = sum(1 for o in ops if o["op"] == "drawImage"
+                         and o["args"][1:5] == [0, 0, 1280, 760])
+    assert blits == {"at its hour": 1, "nine days off": 0}, blits
+
+
+def test_a_pinned_page_says_why_it_has_no_upstream_panel(tmp_path, sky_at):
+    """A page with no solar wind on it because it is pinned must not say the
+    L1 feed did not answer: nothing was asked."""
+    pay = dict(sky_at(SKY_SEP12))
+    pay["wind"] = None
+    pay["nowcast"] = False
+    page = _emit_sky(tmp_path, pay)
+    got = _drive(page, "console.log(JSON.stringify("
+                       "{w: r.el('wind').innerHTML}));")
+    assert "pinned to 12 Sep 0315Z" in got["w"], got["w"]
+    assert "did not answer" not in got["w"], got["w"]
+
+
 def test_the_page_draws_it_and_can_switch_it_off():
     import fb_web_assets
     src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),

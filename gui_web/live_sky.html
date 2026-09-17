@@ -1466,7 +1466,9 @@ function auroraSlabs(base, top) {
          dh: hs[1] - hs[0],
          grid: grid, nr: NR, nc: NC, step: step,
          slab: slab, h: hs,
-         kp: A.kp, valid: A.valid, stale: A.stale};
+         kp: A.kp, valid: A.valid, stale: A.stale,
+         validAt: (typeof A.valid_at === "number" && isFinite(A.valid_at))
+                    ? A.valid_at : null};
 })();
 
 /* THE PROBABILITY BETWEEN THE GRID NODES.
@@ -1834,8 +1836,15 @@ function drawAurora(t, o) {
      wire, valid at one time — it does not travel with the rail. Rather
      than let the page quietly claim to know where the oval will be at
      three tomorrow morning, the layer fades out as the clock leaves the
-     hour it was built for. */
-  var age = Math.abs(t - CK.now) / 3600;
+     hour it was built for.
+
+     MEASURED FROM THE OVAL'S OWN VALID TIME, not from CK.now. The two are
+     the same on a page built for now, and nowhere near each other on one
+     pinned to another date: there CK.now is the pinned instant, so the age
+     came out zero and tonight's oval was drawn over that night as current.
+     A page from before the valid time was shipped falls back to CK.now. */
+  var ref = AUR.validAt !== null ? AUR.validAt : CK.now;
+  var age = Math.abs(t - ref) / 3600;
   if (age > 3) return;
   var recency = age <= 1 ? 1 : 1 - (age - 1) / 2;
 
@@ -5153,6 +5162,17 @@ function renderUpNext() {
 function renderWind() {
   var el = document.getElementById("wind");
   var w = D.wind;
+  if (!w && D.nowcast === false) {
+    /* NOT ASKED, rather than not answered: the stream at L1 is about the
+       next hour of the real now, and this page is centred on another time
+       (see fb_space_sky.NOWCAST_S). The aurora layer is absent for the
+       same reason. */
+    el.innerHTML = '<h4>Upstream</h4><span class="muted">' +
+                   "this sky is pinned to " + FB.esc(tsUTC(CK.now)) +
+                   "; the solar wind and the aurora are nowcasts for the " +
+                   "real now, so neither is on it</span>";
+    return;
+  }
   if (!w) {
     el.innerHTML = '<h4>Upstream</h4><span class="muted">' +
                    "the L1 feed did not answer</span>";

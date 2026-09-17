@@ -73,6 +73,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -316,6 +317,16 @@ AURORA_MIN_P = 3.0
 # the payload and the draw for no visible difference.
 AURORA_LON_STEP = 2
 
+# HOW FAR FROM THE REAL NOW A PAGE MAY BE CENTRED AND STILL CARRY THE
+# NOWCASTS. The oval and the L1 stream exist for one time, the present, and
+# nothing on the wire can say where the oval was last Tuesday or will be in
+# 2028. A page pinned further off than this (the Astro row's Date box, which
+# persists across launches) gets neither, and says so, rather than painting
+# tonight's aurora over another night. Three hours is the page's own fade
+# window for the oval (drawAurora), so a page close enough to draw it at all
+# still gets it.
+NOWCAST_S = 3 * 3600
+
 
 def aurora_oval():
     """The OVATION oval as a sparse list, or None.
@@ -364,7 +375,19 @@ def aurora_oval():
             "step": AURORA_LON_STEP,
             "kp": (round(float(kp), 2) if kp is not None else None),
             "valid": _stamp(d.get("fcst_dt")),
+            # the same instant as an epoch, which is what the page measures
+            # the oval's age from -- not from the instant the page is
+            # centred on, which is a different thing on a pinned page
+            "valid_at": _epoch(d.get("fcst_dt")),
             "stale": bool(d.get("stale"))}
+
+
+def _epoch(dt):
+    """A feed's valid time as whole UTC seconds, or None."""
+    try:
+        return int(dt.timestamp())
+    except Exception:                                          # noqa: BLE001
+        return None
 
 
 def _stamp(dt):
@@ -742,14 +765,24 @@ def sky_payload(t0=None, progress=None, location=None):
                     "kind": v[2], "mag": float(v[3]), "dist": v[4],
                     "short": v[5]})
 
-    if progress:
-        progress(0.78, "Fetching the auroral oval…")
-    aurora = aurora_oval()
-
     import fb_space_web
-    if progress:
-        progress(0.82, "Reading the solar wind at L1…")
-    wind = fb_space_web.solar_wind_lead()
+    # THE NOWCASTS ONLY TRAVEL WITH A PAGE ABOUT NOW. See NOWCAST_S: a sky
+    # pinned to another date got the oval OVATION published at build time,
+    # and the page (measuring its age from the pinned instant) drew it as
+    # current -- a full aurora over a 2028 night, animated from today's Bz.
+    nowcast = abs(clock["now"] - time.time()) <= NOWCAST_S
+    aurora = wind = None
+    if nowcast:
+        if progress:
+            progress(0.78, "Fetching the auroral oval…")
+        aurora = aurora_oval()
+        if progress:
+            progress(0.82, "Reading the solar wind at L1…")
+        wind = fb_space_web.solar_wind_lead()
+    else:
+        logger.info("live sky: centred %.1f h from now, so no aurora or "
+                    "solar-wind nowcast on it",
+                    (clock["now"] - time.time()) / 3600.0)
 
     if progress:
         progress(0.85, "Computing the terminator…")
@@ -825,6 +858,10 @@ def sky_payload(t0=None, progress=None, location=None):
         # What is still upstream — the half-hour of warning the oval itself
         # cannot give. See fb_space_web.solar_wind_lead.
         "wind": wind,
+        # Whether the two above were even asked for. False on a page centred
+        # too far from now to carry them, so the page can say "not on this
+        # page" instead of "the feed did not answer".
+        "nowcast": nowcast,
         "ecliptic": ecl,
         "dso": dso,
         # The ground as it actually stands at the opening location; None when
