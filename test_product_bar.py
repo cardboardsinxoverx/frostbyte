@@ -636,3 +636,89 @@ def test_the_key_is_read_off_the_command_and_not_kept_beside_it():
     import inspect
     src = inspect.getsource(G.WeatherLauncherApp._fcst_anim_spec)
     assert "fan_key(" in src, "the spec stopped deriving its own key"
+
+
+# ---------------------------------------------------------------------------
+# ⧉ Products / Ctrl+P brings a loop back as a loop
+# ---------------------------------------------------------------------------
+class _DeckRecorder:
+    """The product window, as far as the launcher's doors in reach it."""
+    def __init__(self):
+        self.slides = []
+
+    def add_slides(self, slides, run_title="", product=None):
+        self.slides.extend(slides)
+
+    def set_stack(self, title, paths):
+        self.add_slides([G._Slide(path=p) for p in paths], title)
+
+    def add_anim(self, frames_dir, count, fps, mp4, note, title="", labels=(),
+                 paths=()):
+        self.add_slides([G._Slide(title=title, path=frames_dir, anim={
+            "dir": frames_dir, "count": count, "fps": fps, "mp4": mp4,
+            "note": note, "labels": tuple(labels), "paths": tuple(paths)})])
+
+    def surface(self):
+        pass
+
+
+class _Launcher:
+    W = G.WeatherLauncherApp
+    _on_anim_result = W._on_anim_result
+    _open_product_popup = W._open_product_popup
+    _reopen_last_products = W._reopen_last_products
+
+    def __init__(self):
+        self.deck = _DeckRecorder()
+        self._last_product_batch = None
+
+    def _product_window(self):
+        return self.deck
+
+    def _update_deck_nav(self):
+        pass
+
+    def _fan_register(self, *a, **k):
+        return None
+
+
+def test_reopening_the_last_products_brings_a_loop_back_as_a_loop(tmp_path):
+    """Browse hours lands (or a pre-built fan is served), Clear, then ⧉
+    Products / Ctrl+P: the deck got ONE still slide whose path was the frames
+    folder, and the pager showed "Preview failed" instead of the loop. A fan
+    built in pieces lists its frames across several folders, so only the
+    loop's own descriptor can bring all of it back, hour labels included."""
+    first, second = tmp_path / "anim_a", tmp_path / "anim_b"
+    frames = []
+    for d, n in ((first, 2), (second, 1)):
+        d.mkdir()
+        for i in range(n):
+            f = d / f"frame_{i:03d}.png"
+            f.write_bytes(b"\x89PNG")
+            frames.append(str(f))
+    labels = ("F000", "F006", "F012")
+    app_ = _Launcher()
+    app_._on_anim_result(str(first), 3, 8, "", "pre-built", "fan", None,
+                         labels, "", (), tuple(frames))
+    app_.deck.slides.clear()                        # Clear
+    app_._reopen_last_products()
+    assert len(app_.deck.slides) == 1
+    s = app_.deck.slides[0]
+    assert s.is_anim, "the loop came back as a still slide of a folder"
+    assert s.anim["paths"] == tuple(frames) and s.anim["labels"] == labels
+    assert s.anim["fps"] == 8 and s.anim["note"] == "pre-built"
+
+    # The window's own record of a deck (what 💾 Save leaves for the reopen)
+    # keeps the loop too, beside a still.
+    still = tmp_path / "chart.png"
+    still.write_bytes(b"\x89PNG")
+
+    class _Deck:
+        _slides = [G._Slide(path=str(still)), s]
+    items = G.ProductWindow.batch(_Deck())
+    app_._last_product_batch = ("deck", items)
+    app_.deck.slides.clear()
+    app_._reopen_last_products()
+    kinds = [t.is_anim for t in app_.deck.slides]
+    assert kinds == [False, True]
+    assert app_.deck.slides[1].anim["paths"] == tuple(frames)

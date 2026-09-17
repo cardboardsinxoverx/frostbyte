@@ -9555,7 +9555,7 @@ class ProductWindow(QWidget):
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
                 return
-            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._last_product_batch = (self._run_title, self.batch())
             self.owner._flash_status(f"💾 Saved to {os.path.dirname(s.path)}")
             self._sync()
             return
@@ -9656,7 +9656,7 @@ class ProductWindow(QWidget):
             self._export_all()
             return
         if kept:
-            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._last_product_batch = (self._run_title, self.batch())
             self.owner._flash_status(f"💾 Saved {kept} product(s) to {where}")
         # Not "✓ Saved" and disabled any more: the stack is now IN the output
         # tree, which is exactly when the buttons become an export. Leaving
@@ -9664,10 +9664,26 @@ class ProductWindow(QWidget):
         self._sync()
 
     def paths(self):
-        """The files this window is backed by, for the launcher's "reopen the
-        last batch" handle. Live slides that have not been kept have no file
-        and are simply not in it."""
+        """The files this window is backed by. Live slides that have not been
+        kept have no file and are simply not in it."""
         return [s.path for s in self._slides if s.path]
+
+    def batch(self):
+        """What the launcher's ⧉ Products reopen brings back (its
+        _last_product_batch): a still's path, or a LOOP as {"title", "anim"}.
+
+        A loop's path is a frames folder, so as a bare path it came back as a
+        still slide that failed to load a directory as a PNG ("Preview
+        failed"); and a fan the rota built in pieces lives in one folder per
+        piece, so only the loop's own descriptor (its listed frames and hour
+        labels) can bring the whole thing back."""
+        out = []
+        for s in self._slides:
+            if s.is_anim and s.path:
+                out.append({"title": s.title, "anim": dict(s.anim)})
+            elif s.path:
+                out.append(s.path)
+        return out
 
     # -- clicking the map ----------------------------------------------------
     # Both kinds of slide can hand back a lat/lon, by different routes: a PNG
@@ -11995,7 +12011,13 @@ class WeatherLauncherApp(QMainWindow):
         rebuilds what the other half just made."""
         if key:
             self._fan_register(key, frames_dir, fps, command=command, run=run)
-        self._last_product_batch = (title, [frames_dir])
+        # The LOOP, not its folder: see ProductWindow.batch.
+        self._last_product_batch = (title, [{
+            "title": title or os.path.basename(str(frames_dir).rstrip(os.sep)),
+            "anim": {"dir": frames_dir, "count": count, "fps": fps,
+                     "mp4": mp4_path, "note": mp4_note,
+                     "labels": tuple(labels or ()),
+                     "paths": tuple(paths or ())}}])
         win = self._product_window()
         win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title,
                      labels=labels, paths=paths)
@@ -12796,13 +12818,29 @@ class WeatherLauncherApp(QMainWindow):
         """Show the products of ONE run in the product window, so you can page
         through every map the script made (cone, spaghetti, shear, closeup…)
         with Save + GIS + Folder handy — instead of a single tab slide, and
-        instead of another window on the pile."""
-        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        instead of another window on the pile.
+
+        An entry may also be a loop, as ProductWindow.batch writes it
+        ({"title", "anim"}), and it comes back as the loop it was."""
+        def _there(item):
+            if isinstance(item, dict):
+                anim = item.get("anim") or {}
+                return (os.path.isdir(str(anim.get("dir") or ""))
+                        or any(os.path.exists(str(f))
+                               for f in anim.get("paths") or ()))
+            return bool(item) and os.path.exists(item)
+        paths = [p for p in (paths or []) if _there(p)]
         if not paths:
             return
         self._last_product_batch = (title, list(paths))
         win = self._product_window()
-        win.set_stack(title, paths)
+        if any(isinstance(p, dict) for p in paths):
+            win.add_slides([
+                _Slide(title=p.get("title") or "", path=p["anim"].get("dir"),
+                       anim=p["anim"]) if isinstance(p, dict)
+                else _Slide(path=p) for p in paths], title)
+        else:
+            win.set_stack(title, paths)
         # ON THE PREVIEW TAB, which surface() raises as it docks (in its own
         # window only if that tab is not built yet). A product that lands
         # somewhere you have to go and find was the complaint the three
