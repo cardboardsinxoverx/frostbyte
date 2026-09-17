@@ -104,7 +104,8 @@ _NOTES = {
     "DTA": (
         "Storm Total Precipitation",
         "Radar-estimated accumulation since the start of the current "
-        "precipitation event, in inches (the digital DTA, 0.01 in resolution). "
+        "precipitation event, in inches (the digital DTA, which this feed "
+        "carries in 0.02 in steps). "
         "The event resets after an hour with no rain over the domain, so the "
         "start time differs site to site.\n\n"
         "The same dual-pol QPE as the one-hour product, with the same "

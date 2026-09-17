@@ -186,8 +186,11 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     assert w != nw
     assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
     assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
-    # velocity drawn before the knots fix must never be replayed
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt.png")
+    # velocity drawn before the knots fix must never be replayed, and no
+    # product that folds replays a frame drawn before folds were painted
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf.png")
     # ...and the slots live in the CACHE, never the output tree.
     assert f"{os.sep}cache{os.sep}" in w or "cache" in w.split(os.sep)
 
@@ -422,3 +425,106 @@ def test_a_real_velocity_scan_agrees_with_its_own_header():
     hdr = rn.Level3File(scans[-1]).metadata
     assert abs(float(got["data"].max()) - hdr["max"]) <= 1.5
     assert abs(float(got["data"].min()) - hdr["min"]) <= 1.5
+
+
+# --- range folding: painted, never left blank --------------------------------
+# Threshold blocks copied from real KVWX scans (2026-09-17 00:17Z), so the
+# decode below runs MetPy's own mappers exactly as a file would drive them.
+_THRESHOLDS = {
+    154: [-635, 5, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],       # N0G
+    56: [-32766, 320, 306, 292, 282, 276, 266, 257, 0, 522, 532, 538,
+         548, 562, 576, -32765],                                     # N0S
+    177: [16256, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],     # HHC
+    161: [17302, 0, -15758, 0, 0, 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # N0C
+    172: [16128, 0, 0, 0, 0, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],     # DTA
+    153: [-320, 5, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],      # N0B
+}
+
+
+def _decode_raw(monkeypatch, prod_code, mapper_cls, raw):
+    import types
+    thresholds = _THRESHOLDS[prod_code]
+    mapper = mapper_cls(types.SimpleNamespace(thresholds=thresholds))
+
+    class _Fake:
+        def __init__(self, path):
+            self.metadata = {}
+            self.prod_desc = types.SimpleNamespace(prod_code=prod_code)
+            self.sym_block = [[{"data": raw, "start_az": [0.0, 1.0],
+                                "end_az": [1.0, 2.0]}]]
+            self.max_range = 230.0
+            self.thresholds = thresholds
+            self.map_data = mapper
+
+    monkeypatch.setattr(rn, "Level3File", _Fake)
+    return rn.read_level3("unused.nids")
+
+
+def test_range_folded_gates_are_told_apart_from_no_return(monkeypatch):
+    """MetPy decodes a folded gate and an empty one to the same NaN, so the
+    folded sectors of a velocity scan drew transparent -- clear air, to the
+    eye -- while the product note promised purple and the HHC key carried a
+    "Range folded" swatch nothing could ever paint. The raw level still
+    says which is which, for every product that folds."""
+    import numpy as np
+    from metpy.io import nexrad as mn
+
+    cases = [
+        (154, mn.DigitalVelMapper, [[0, 1, 2, 130], [1, 1, 200, 0]]),
+        (56, mn.LegacyMapper, [[0, 15, 8, 3], [15, 15, 9, 0]]),
+        (177, mn.DigitalHMCMapper, [[0, 150, 60, 70], [150, 150, 80, 0]]),
+        (161, mn.GenericDigitalMapper, [[0, 1, 200, 180], [1, 1, 190, 0]]),
+    ]
+    for code, cls, raw in cases:
+        got = _decode_raw(monkeypatch, code, cls, raw)
+        assert got["rf"] is not None, code
+        assert got["rf"].tolist() == [[False, True, False, False],
+                                      [True, True, False, False]], code
+        # the decoded field itself is unchanged: folded gates stay masked
+        assert bool(np.all(got["data"].mask[got["rf"]])), code
+
+    # Products with no fold level carry none, even on the same raw values.
+    for code, cls in ((172, mn.GenericDigitalMapper),
+                      (153, mn.DigitalRefMapper)):
+        got = _decode_raw(monkeypatch, code, cls, [[0, 1, 2, 3], [1, 1, 4, 0]])
+        assert got["rf"] is None, code
+    # ...and a scan that folds nowhere carries no mask to paint.
+    got = _decode_raw(monkeypatch, 154, mn.DigitalVelMapper,
+                      [[0, 2, 3, 4], [5, 6, 7, 0]])
+    assert got["rf"] is None
+
+
+def test_range_folded_gates_paint_purple(monkeypatch, tmp_path):
+    """The render paints the folded gates in the one range-fold color --
+    the purple the velocity note names and the HHC key shows."""
+    import numpy as np
+    from PIL import Image
+
+    def fake_scan(rf):
+        az = np.arange(0.0, 361.0, 1.0)
+        rng = np.linspace(0.0, 230.0, 47)
+        data = np.ma.masked_all((360, 46))
+        return {"kind": "radial", "az": az, "rng": rng, "data": data,
+                "rf": rf, "valid": None, "el": 0.5, "lat": None, "lon": None}
+
+    folded = np.zeros((360, 46), dtype=bool)
+    folded[20:70, 10:40] = True                # a wedge NE of the site
+
+    def purple(path):
+        px = np.asarray(Image.open(path).convert("RGB")).astype(int)
+        # the HHC key's swatch: the color a folded gate is promised
+        hexc = rn.HHC_CLASSES[15][1]
+        want = np.array([int(hexc[i:i + 2], 16) for i in (1, 3, 5)])
+        return int((np.abs(px - want).sum(axis=-1) < 12).sum())
+
+    counts = {}
+    for name, rf in (("folded", folded), ("clear", None)):
+        monkeypatch.setattr(rn, "read_level3", lambda p, rf=rf: fake_scan(rf))
+        out = tmp_path / f"{name}.png"
+        rn.render_ppi("unused.nids", "KVWX", "N0G", str(out), wwa=False,
+                      counties=False, dpi=40)
+        counts[name] = purple(out)
+    assert counts["clear"] == 0
+    assert counts["folded"] > 500, counts
+    assert rn.HHC_CLASSES[15][0] == "Range folded"
+

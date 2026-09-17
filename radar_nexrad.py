@@ -181,6 +181,14 @@ _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
                '#28c85a', '#78d228', '#c8dc28', '#f0c828', '#f08c28',
                '#e65028', '#d21e78', '#f078f0']
 
+# Range-folded gates, on every product that flags them. MetPy decodes a
+# folded gate to NaN, the same as "no return", so left alone the folded
+# sectors of a velocity scan (and the HHC's class 15) came out transparent and
+# read as clear air -- while the velocity note and the HHC key both promised
+# purple. read_level3 recovers them from the raw levels and render_ppi paints
+# them this one color: AWIPS's range-folded purple, and the HHC key's swatch.
+RANGE_FOLD_COLOR = '#77007d'
+
 # HHC classes: the file's mapped value is class/10 (scale in the threshold
 # block), so 1 = biological ... 15 = range folded.
 HHC_CLASSES = {
@@ -198,7 +206,7 @@ HHC_CLASSES = {
     12: ("Giant hail", '#780a28'),
     13: ("—", '#404040'),
     14: ("Unknown", '#b478f0'),
-    15: ("Range folded", '#502878'),
+    15: ("Range folded", RANGE_FOLD_COLOR),
 }
 
 
@@ -323,6 +331,36 @@ def _parse_valid(fname):
 MS_TO_KT = 1.0 / 0.514444     # exact: 1 kt = 1852 m / 3600 s
 
 
+def _range_fold_level(mapper, thresholds):
+    """The raw data level a product uses for range-folded gates, or None
+    for a product that has none.
+
+    MetPy knows which level it is -- each of these mappers sends it to its
+    RANGE_FOLD, which is NaN, indistinguishable from "no return" once
+    decoded -- so this reads the same facts off the same classes. By class
+    NAME, so a MetPy that moves its mappers between modules costs the purple
+    and never the decode."""
+    name = type(mapper).__name__
+    if name == 'DigitalVelMapper':
+        # N0G/N1G (154), N2U/N3U (99): 0 is below threshold, 1 is folded.
+        return 1
+    if name == 'DigitalHMCMapper':
+        # HHC (177): level 150 is class 15, "range folded".
+        return 150
+    if name == 'GenericDigitalMapper':
+        # The dual-pol tilts (159/161/163): level 1 is folded whenever the
+        # product declares two leading flag levels; DTA declares one.
+        try:
+            return 1 if int(thresholds[6]) > 1 else None
+        except (TypeError, ValueError, IndexError):
+            return None
+    if name == 'LegacyMapper':
+        # SRM (56): the threshold table names its RF level.
+        labels = list(getattr(mapper, 'labels', None) or [])
+        return labels.index('RF') if 'RF' in labels else None
+    return None
+
+
 def read_level3(path):
     """Decode one Level III file.
 
@@ -352,7 +390,12 @@ def read_level3(path):
         out.update(kind='empty')
         return out
 
-    data = np.asarray(f.map_data(pkt['data']), dtype=float)
+    raw = np.asarray(pkt['data'])
+    data = np.asarray(f.map_data(raw), dtype=float)
+    rf = None
+    level = _range_fold_level(f.map_data, getattr(f, 'thresholds', None))
+    if level is not None and raw.shape == data.shape:
+        rf = raw == level
     if getattr(f.map_data, 'units', None) == 'm/s':
         # Digital velocity (N0G/N1G = product 154, N2U/N3U = 99): MetPy's
         # DigitalVelMapper decodes meters per second, and this page draws
@@ -374,7 +417,10 @@ def read_level3(path):
     az = np.array(list(pkt['start_az']) + [pkt['end_az'][-1]], dtype=float)
     rng = np.linspace(0, float(f.max_range), data.shape[-1] + 1)
     data = np.ma.masked_invalid(data)
-    out.update(kind='radial', az=az, rng=rng, data=data)
+    # `rf`: which gates were range folded (a bool array shaped like `data`),
+    # or None for a product that never folds.
+    out.update(kind='radial', az=az, rng=rng, data=data,
+               rf=rf if rf is not None and rf.any() else None)
     return out
 
 
@@ -534,6 +580,15 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         else:
             ax.pcolormesh(x, y, data, cmap=pstyle['cmap'], norm=pstyle['norm'],
                           shading='flat', zorder=1.5)
+        rf = decoded.get('rf')
+        if rf is not None:
+            # Painted, not left blank: a folded sector is a place the radar
+            # could not measure, and transparent it reads as a place with
+            # nothing in it. Its gates are masked in `data`, so the two
+            # meshes never overlap.
+            ax.pcolormesh(x, y, np.ma.masked_where(~rf, np.ones(rf.shape)),
+                          cmap=ListedColormap([RANGE_FOLD_COLOR]),
+                          vmin=0.0, vmax=2.0, shading='flat', zorder=1.5)
     else:
         box = dict(boxstyle='round,pad=0.6', facecolor='#0b1016',
                    edgecolor=GLASS_ACCENT, alpha=0.92)
@@ -754,6 +809,10 @@ def panel_dir(icao, code):
     return d
 
 
+# The style keys whose products carry a range-fold level (_range_fold_level).
+_FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
+
+
 def panel_frame_path(icao, code, valid, wwa):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
@@ -761,10 +820,15 @@ def panel_frame_path(icao, code, valid, wwa):
     wrong one."""
     stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
+    key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
     # Velocity frames cached before read_level3 converted m/s to knots were
     # painted at half speed; a new name means they are never replayed.
-    if PRODUCTS.get(code.upper(), ("", "", ""))[2] == "vel":
+    if key == "vel":
         tag += "_kt"
+    # Nor are frames of a product that folds, drawn before folded gates were
+    # painted: a loop mixing them would blink its purple sectors on and off.
+    if key in _FOLDING_KEYS:
+        tag += "_rf"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
