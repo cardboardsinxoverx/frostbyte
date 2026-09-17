@@ -503,6 +503,9 @@ def test_the_proxy_lane_waits_for_the_page_and_the_budget_and_retries_once(
     mb._ensure_proxies()
     assert not lanes, "a proxy lane started for a page nobody is looking at"
     mb.web = FakeView()
+    mb._ensure_proxies()
+    assert not lanes, "a proxy lane started for a page made but not on screen"
+    monkeypatch.setattr(mb, "isVisible", lambda: True)
     monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
     mb._ensure_proxies()
     assert not lanes and mb._proxy_hold_until > time.time(), "the cross-lane budget was ignored"
@@ -545,6 +548,7 @@ def test_a_proxy_lane_that_cannot_start_does_not_block_every_later_one(
     owner.warm = {"hours": _frames(tmp_path, hours[:2]), "skip": set(), "fps": 8, "age": 1}
     mb.payload()
     mb.web = FakeView()
+    monkeypatch.setattr(mb, "isVisible", lambda: True)
     mb._ensure_proxies()
     assert len(started) == 1 and mb._proxy_proc is started[0]
     deadline = time.time() + 5
@@ -615,6 +619,57 @@ def test_clearing_the_preview_scratch_tells_the_model_page(app, tmp_path, monkey
     Card()._clear_preview_scratch()
     assert not (root / "forecast_maps").exists(), "precondition: the scratch was cleared"
     assert refreshed, "the model page was not told the frames it draws are gone"
+
+
+class ViewWidget(QWidget):
+    """A real widget standing in for the QWebEngineView _ensure_web makes:
+    it can be laid out and shown, and its page() is a recording FakeView."""
+    def __init__(self):
+        super().__init__()
+        self._fake = FakeView()
+        self.urls = self._fake.urls
+
+    def page(self):
+        return self._fake
+
+    def setUrl(self, url):
+        self._fake.setUrl(url)
+
+
+def test_a_page_made_under_the_splash_polls_and_proxies_only_once_shown(
+        host, tmp_path, monkeypatch, app):
+    """The app opens on Browse; the model page is made and loaded under the
+    splash and may not be looked at all session. Its 60 ms poll was started
+    as the view was made and ran on the GUI thread from boot, and the load
+    handler started a proxy lane for it at boot. Both wait for the page to be
+    on screen, and both stop with it."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    lanes = []
+    monkeypatch.setattr(fb_limits, "start_lane",
+                        lambda proc, prog, args, **k: lanes.append(list(args)))
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    view = ViewWidget()
+    monkeypatch.setattr(mb, "_make_view", lambda: view)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.prewarm()                                    # under the splash
+    assert mb.web is view and len(view.urls) == 1
+    mb._web_loaded(True)                            # the page answers
+    assert mb._web_ready
+    assert not mb._poll.isActive(), "the poll runs for a page nobody has looked at"
+    assert not lanes, "a proxy lane started at boot"
+    mb.resize(640, 480)
+    mb.show()                                       # Products, at last
+    app.processEvents()
+    try:
+        assert mb._poll.isActive(), "the poll did not start with the page on screen"
+        assert len(lanes) == 1, "the page on screen did not ask for its proxies"
+    finally:
+        mb.hide()
+        app.processEvents()
+    assert not mb._poll.isActive()
 
 
 def test_generate_says_what_it_makes(host, tmp_path):

@@ -33,8 +33,8 @@ the page, and carries the page's picks back to the card:
                    landed on the card through the same call a click on the
                    old Qt control made, then _fan_aim() and refresh()
 
-The page's picks come back by POLLING window.FB_TAKE_EVENTS() every 150 ms
-while the page is on screen — the house idiom (the meso globe's
+The page's picks come back by POLLING window.FB_TAKE_EVENTS() every 60 ms
+(POLL_MS) while the page is on screen — the house idiom (the meso globe's
 FB_TAKE_DETAIL, the storm globe's FB_TAKE_PICK): a page-ready race can only
 ever lose a click, and a queue on the page loses nothing.
 
@@ -634,7 +634,12 @@ class ModelBrowser(QWidget):
         self.web = web
         self._say_on_stage("Loading the model page…")
         self._arm_watchdog()
-        self._poll.start()
+        # The poll runs while the page is ON SCREEN (showEvent starts it,
+        # hideEvent stops it). Made under the splash, the page is not, and a
+        # 60 ms timer started here ran all session on the GUI thread for an
+        # app that opens on Browse and may never visit Products.
+        if self.isVisible():
+            self._poll.start()
         return web
 
     LOAD_WATCHDOG_S = 20
@@ -1275,13 +1280,17 @@ class ModelBrowser(QWidget):
     def _ensure_proxies(self):
         """Make the light frames the page draws, one lane at a time, for the
         built hours that lack one — oldest first, since that is where a run
-        is read from. Only once the page is on screen (no lane for a page
-        nobody is looking at, and none at boot), inside the cross-lane
-        budget, never in a test process, and a batch that failed is tried
-        once more after a pause and then left to draw as PNGs."""
+        is read from. Only while the page is on screen (no lane for a page
+        nobody is looking at, and none at boot: the page made and answering
+        under the splash is not on screen, and showEvent asks again), inside
+        the cross-lane budget, never in a test process, and a batch that
+        failed is tried once more after a pause and then left to draw as
+        PNGs."""
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return
         if self.web is None or self._proxy_proc is not None:
+            return
+        if not self.isVisible():
             return
         if time.time() < self._proxy_hold_until:
             return
@@ -1396,6 +1405,7 @@ class ModelBrowser(QWidget):
                 # is that.
                 self.retry()
             self._poll.start()
+            self._ensure_proxies()
             QTimer.singleShot(0, self._focus_page)
 
     def hideEvent(self, ev):

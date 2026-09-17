@@ -806,7 +806,23 @@ function tick() {
 }
 function startInterval() {
   if (loopTimer) clearInterval(loopTimer);
+  loopTimer = null;
+  if (document.hidden) return;            // resumed when the page is seen again
   loopTimer = setInterval(tick, RATES[rateIdx]);
+}
+/* A PAGE NOBODY CAN SEE DOES NOT LOOP. Switched away from Products with a
+   loop running, Chromium throttles the interval to about once a second but
+   keeps it: every tick moved the decode window and decoded another frame
+   for a pane nobody was looking at. The loop's timers stop while the page
+   is hidden; it is still PLAYING (the button says so), and it carries on
+   from the hour it was on when the page is seen again. */
+function onVisibility() {
+  if (document.hidden) {
+    if (loopTimer) { clearInterval(loopTimer); loopTimer = null; }
+    if (dwellTimer) { clearTimeout(dwellTimer); dwellTimer = null; }
+  } else if (playing && loopTimer == null && dwellTimer == null) {
+    startInterval();
+  }
 }
 function play() {
   if (builtHours().length < 2) { flashStatus("Nothing to loop yet — the hours build in the background."); return; }
@@ -1396,6 +1412,7 @@ function wire() {
   st.addEventListener("mouseleave", function () { $("readout").textContent = ""; });
   st.addEventListener("dblclick", function () { fit(); });
   window.addEventListener("keydown", onKey);
+  document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("resize", function () { refit(); placeSlider(); });
   if (FB && FB.observe) FB.observe(st, function () { refit(); placeSlider(); });
   applyIcons();

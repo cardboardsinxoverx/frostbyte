@@ -89,6 +89,11 @@ class Image {
   get src() { return this._src; }
 }
 global.Image = Image;
+// The stub's document drops its listeners; this page puts visibilitychange
+// there, so they are kept for r.doc._on[type] to fire.
+H.Doc.prototype.addEventListener = function (type, fn) {
+  (this._on = this._on || {})[type] = (this._on[type] || []).concat([fn]);
+};
 function flush() { const p = pending.splice(0); p.forEach(i => i.onload && i.onload()); return p.length; }
 const hop = () => new Promise(res => setImmediate(res));
 const r = H.run(fs.readFileSync(%(page)s, 'utf8'), {width: 1200, height: 800});
@@ -256,6 +261,38 @@ def test_a_running_loop_does_not_narrate_every_tick(page, tmp_path):
     assert got["during"] == [], "the loop reported its ticks to Qt"
     assert got["after"] == [{"kind": "hour", "value": 12, "why": "stop"}]
     assert got["hour"] == 12
+
+
+def test_a_hidden_page_stops_ticking_and_carries_on_when_seen(page, tmp_path):
+    """Switched away from Products with a loop running, the interval kept
+    ticking (Chromium throttles it to about a second): the decode window moved
+    and another frame was decoded, every tick, for a pane nobody could see.
+    Hidden, the loop's timers stop; it is still playing, and it carries on
+    from the same hour when the page is seen again."""
+    got = _run(page, """
+      flush();
+      const vis = hidden => { r.doc.hidden = hidden;
+                              ((r.doc._on || {}).visibilitychange || []).forEach(f => f({})); };
+      W.FB_PLAY(true);
+      vis(true);
+      const h0 = S().hour;
+      r.settle(); r.settle();                  // an armed interval would fire here
+      const hidden = S();
+      W.FB_KEY('+');                           // a rate change re-arms: not while hidden
+      r.settle();
+      const still = S().hour;
+      vis(false);
+      r.settle();
+      const seen = S();
+      console.log(JSON.stringify({h0, hiddenHour: hidden.hour, hiddenPlaying: hidden.playing,
+                                  still, seenHour: seen.hour, seenPlaying: seen.playing,
+                                  btn: E('loopToggle').value}));
+    """, tmp_path)
+    assert got["hiddenHour"] == got["h0"] and got["still"] == got["h0"], \
+        "the loop went on ticking on a hidden page"
+    assert got["hiddenPlaying"] is True and got["btn"] == "started"
+    assert got["seenPlaying"] is True and got["seenHour"] != got["h0"], \
+        "the loop did not carry on when the page was seen again"
 
 
 def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_path):
