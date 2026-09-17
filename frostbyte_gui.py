@@ -2148,6 +2148,10 @@ METAR_NEW_IDS_SLACK = 0.15
 # job, and the process exits from under them moments later.
 _ORPHANED_WORKERS = []
 
+# Every AiWorker between start and its result, parentless -- see _run_ai. The
+# same job as the list above for the exits that never reach closeEvent.
+_LIVE_AI_WORKERS = set()
+
 # The run stamp a product puts in a filename: the `_2026-08-19_061545` that
 # save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
 # city_discussion stamps a whole run's files with. Anchored on both sides so a
@@ -12113,12 +12117,23 @@ class WeatherLauncherApp(QMainWindow):
         widgets from there is a crash waiting to happen. Bouncing through
         `sig_invoke` (which belongs to this window) forces a queued hop back to
         the GUI thread, the same trick the rest of the app uses for worker
-        callbacks."""
-        worker = AiWorker(fn, self)
+        callbacks.
+
+        The worker has NO PARENT, and a module-level set holds it until it
+        reports. A QThread destroyed while it is still running aborts the
+        process, and a child of this window is destroyed with the window on
+        every way out -- not only through closeEvent, which orphans running
+        workers. Cancelling the boot box exits from inside prewarm_imagery
+        through SystemExit with the window never closed, while the storm-feed
+        fetch __init__ started is still waiting on NHC, and that exit
+        dumped core. A thread no widget owns is never taken down by one."""
+        worker = AiWorker(fn)
         self._ai_workers.add(worker)                  # keep alive until done
+        _LIVE_AI_WORKERS.add(worker)
 
         def _deliver(result):
             self._ai_workers.discard(worker)
+            _LIVE_AI_WORKERS.discard(worker)
             self.sig_invoke.emit(lambda: on_done(result))
 
         worker.done.connect(_deliver)
@@ -14127,11 +14142,14 @@ class WeatherLauncherApp(QMainWindow):
                 pass
         # In-flight AiWorker THREADS, same lesson from the other direction.
         # A QThread destroyed while it is still running aborts the process,
-        # and these are parented to this window, so closing takes them with
-        # it. That was survivable while every one of them was started by a
-        # deliberate click; the Specialty hub now kicks a storm-feed fetch
-        # off by itself the moment the tropical tab is shown, so a close a
-        # second later lands squarely on a running thread.
+        # and a thread parented to this window goes down with it. That was
+        # survivable while every one of them was started by a deliberate
+        # click; the Specialty hub now kicks a storm-feed fetch off by itself
+        # the moment the tropical tab is shown, so a close a second later
+        # lands squarely on a running thread. _run_ai now starts its workers
+        # parentless, which also covers the exits that never get here (see
+        # its docstring); this pass stays as the guard for a worker parented
+        # any other way.
         #
         # Short wait, then ORPHAN rather than block: an AI call can run for
         # a minute and nobody closing a window wants to watch it finish.

@@ -586,6 +586,76 @@ def test_a_running_worker_is_not_destroyed_with_the_window(launcher):
         "window, not merely waited on")
 
 
+_EXIT_WITH_A_RUNNING_WORKER = r"""
+import os, sys, time
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import frostbyte_gui as G
+from PyQt6.QtCore import QCoreApplication, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QWidget
+
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+
+class Host(QWidget):
+    # The launcher's own runner on a bare window: its worker set, and the
+    # signal it bounces results back to the GUI thread through.
+    sig_invoke = pyqtSignal(object)
+    _run_ai = G.WeatherLauncherApp._run_ai
+
+    def __init__(self):
+        super().__init__()
+        self._ai_workers = set()
+        self.sig_invoke.connect(lambda fn: fn())
+
+
+host = Host()
+got = []
+quick = host._run_ai(lambda: 42, got.append)
+deadline = time.monotonic() + 20
+while not got and time.monotonic() < deadline:
+    QCoreApplication.processEvents()
+    time.sleep(0.01)
+print("DELIVERED", got, flush=True)
+
+slow = host._run_ai(lambda: time.sleep(30), got.append)
+while not slow.isRunning():
+    time.sleep(0.01)
+print("RUNNING", flush=True)
+# Out through SystemExit with the window never closed -- what cancelling the
+# boot box does from inside prewarm_imagery.
+sys.exit(0)
+"""
+
+
+def test_exiting_with_a_worker_running_and_the_window_never_closed_is_clean(
+        tmp_path):
+    """closeEvent is not the only way out. Cancelling the boot box exits from
+    inside prewarm_imagery through SystemExit, after __init__ has already
+    started the hub's storm-feed fetch and before the window was ever
+    closed; so does a test module that builds the launcher and simply ends
+    (test_skewt_web died this way). A worker parented to the window was
+    destroyed with it, still running: "QThread: Destroyed while thread ''
+    is still running", SIGABRT, a core file. Run in a child interpreter,
+    because the failure is the process aborting."""
+    import subprocess
+    import sys
+    script = tmp_path / "exit_with_worker.py"
+    script.write_text(_EXIT_WITH_A_RUNNING_WORKER, encoding="utf-8")
+    env = dict(os.environ)
+    here = os.path.dirname(os.path.abspath(__file__))
+    env["PYTHONPATH"] = here + os.pathsep + env.get("PYTHONPATH", "")
+    res = subprocess.run([sys.executable, str(script)], cwd=here, env=env,
+                         capture_output=True, text=True, timeout=300)
+    out = res.stdout + res.stderr
+    assert "DELIVERED [42]" in res.stdout, (
+        "the runner no longer hands a result back: %s" % out[-2000:])
+    assert "RUNNING" in res.stdout, out[-2000:]
+    assert "Destroyed while thread" not in out, out[-2000:]
+    assert res.returncode == 0, (
+        "exit with a worker still running aborted (rc %d): %s"
+        % (res.returncode, out[-2000:]))
+
+
 # ---------------------------------------------------------------------------
 # Products already on disk: don't make the user wait for what exists
 # ---------------------------------------------------------------------------
