@@ -420,6 +420,83 @@ def test_the_sky_answers_a_click_beyond_the_planets():
     assert "(dx * dx + dy * dy) / (b.r * b.r)" in src
 
 
+def test_a_sky_pinned_away_from_now_carries_no_nowcasts(monkeypatch):
+    """The oval and the L1 stream are about the real now. A sky pinned to
+    another date (the Astro row's Date box, which persists across launches)
+    was handed the oval OVATION published at build time and today's solar
+    wind, and drew both as if they belonged to that night. Neither is
+    fetched for such a page, and the payload says why they are missing."""
+    from datetime import timedelta
+    import fb_space_sky
+    import fb_space_web
+    asked = []
+    monkeypatch.setattr(fb_space_sky, "aurora_oval",
+                        lambda: asked.append("oval") or {"lat": [65], "lon": [0],
+                                                         "p": [50]})
+    monkeypatch.setattr(fb_space_web, "solar_wind_lead",
+                        lambda: asked.append("wind") or {"bz": -6.0})
+    now = datetime.now(timezone.utc)
+    pinned = fb_space_sky.sky_payload(t0=now - timedelta(days=9))
+    assert pinned["aurora"] is None and pinned["wind"] is None, pinned["wind"]
+    assert pinned["nowcast"] is False
+    assert asked == [], "a pinned page still fetched the nowcasts"
+    # inside the page's own fade window the nowcasts still travel
+    live = fb_space_sky.sky_payload(t0=now + timedelta(hours=1))
+    assert live["nowcast"] is True
+    assert live["aurora"] is not None and live["wind"] == {"bz": -6.0}
+
+
+def _synthetic_oval(valid_at):
+    """A bright band round the planet from 58N to 71N, valid at `valid_at`."""
+    lats, lons, ps = [], [], []
+    for la in range(58, 72):
+        for lo in range(-180, 180, 2):
+            lats.append(la)
+            lons.append(lo)
+            ps.append(80)
+    return {"lat": lats, "lon": lons, "p": ps, "base_km": 100.0,
+            "top_km": 250.0, "step": 2, "kp": 5.0, "valid": "synthetic",
+            "valid_at": valid_at, "stale": False}
+
+
+def test_the_oval_is_drawn_only_near_its_own_valid_time(tmp_path, sky_at):
+    """The layer fades out three hours from the oval's time. It measured
+    that from CK.now -- the instant the page is centred on -- which on a
+    pinned page is the pinned instant, so an oval valid days away came out
+    zero hours old and was painted as current. Measured from the oval's own
+    valid time, the same band draws at its hour and not nine days off.
+
+    Nuuk at 0315Z on 12 Sep is local midnight: dark, under the band."""
+    base = sky_at(SKY_SEP12)
+    t = base["clock"]["now"]
+    cam = {"t": t, "lat": 64.18, "lon": -51.72, "az": 0, "alt": 25,
+           "fov": 90, "mode": "horizon"}
+    blits = {}
+    for tag, valid_at in (("at its hour", t), ("nine days off", t + 9 * 86400)):
+        pay = dict(base)
+        pay["aurora"] = _synthetic_oval(valid_at)
+        sub = tmp_path / tag.replace(" ", "_")
+        sub.mkdir()
+        ops = _sky_ops(_emit_sky(sub, pay), cam)
+        # the aurora lands as ONE full-frame blit of its offscreen pass
+        blits[tag] = sum(1 for o in ops if o["op"] == "drawImage"
+                         and o["args"][1:5] == [0, 0, 1280, 760])
+    assert blits == {"at its hour": 1, "nine days off": 0}, blits
+
+
+def test_a_pinned_page_says_why_it_has_no_upstream_panel(tmp_path, sky_at):
+    """A page with no solar wind on it because it is pinned must not say the
+    L1 feed did not answer: nothing was asked."""
+    pay = dict(sky_at(SKY_SEP12))
+    pay["wind"] = None
+    pay["nowcast"] = False
+    page = _emit_sky(tmp_path, pay)
+    got = _drive(page, "console.log(JSON.stringify("
+                       "{w: r.el('wind').innerHTML}));")
+    assert "pinned to 12 Sep 0315Z" in got["w"], got["w"]
+    assert "did not answer" not in got["w"], got["w"]
+
+
 def test_the_page_draws_it_and_can_switch_it_off():
     import fb_web_assets
     src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
@@ -3452,9 +3529,98 @@ def test_now_on_a_pinned_page_goes_back_to_its_own_instant(gibbous_page, tmp_pat
     assert got["before"] == GIBBOUS_T + 3600, got
     assert got["after"] == GIBBOUS_T, got          # the instant it was built for
     assert got["paused"] is True, got
-    assert "built" in got["label"], got["label"]
+    # the rail names the instant the page is FOR, and measures from it: from
+    # the wall clock a page forty days out read "(-960h)", and "built" was
+    # wrong for a page pinned to a date it was not built on
+    assert "for 30 Sep 0953Z" in got["label"], got["label"]
+    assert "(±0)" in got["label"], got["label"]
+    assert "built" not in got["label"], got["label"]
     assert "built" in got["title"], got["title"]
     assert got["failed"] == [] and got["drew"], got
+
+
+def _drive(html_path, body, width=1280, height=760):
+    """Load a baked sky under fb_headless.js and run `body` against it.
+
+    `body` is JavaScript with the harness handle `r` in scope; whatever it
+    prints with console.log(JSON.stringify(...)) comes back parsed."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    %s
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           body)
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=300)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def test_the_footer_says_what_the_page_carries(tmp_path, sky_at):
+    """The status line only rewrote itself when the sky's wash-out limit
+    changed, and it started out believing "no wash-out" had already been
+    written -- so under a dark sky the footer said "Ready." for the life of
+    the page, and the D / H / N key hints were never seen."""
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP12))
+    # no horizon on this payload, so no towns and nothing washes out: the
+    # case that never wrote the line
+    got = _drive(page, "console.log(JSON.stringify("
+                       "{s: r.el('status').textContent}));")
+    assert got["s"] != "Ready.", got["s"]
+    assert "stars" in got["s"] and "N now" in got["s"], got["s"]
+
+
+def test_the_n_key_is_the_now_button(tmp_path, sky_at):
+    """N set the instant to the one the page was BUILT at and left the
+    clock alone: two hours after the build it drew the sky of two hours ago
+    under a label reading now, and the next tick put it back. It does what
+    the now button does. The view keys take either case, and leave a
+    shortcut chord to whoever owns it."""
+    src = open(_emit_sky(tmp_path, sky_at(SKY_SEP12)), encoding="utf-8").read()
+    clock = "function nowSec() { return Date.now() / 1000; }"
+    assert src.count(clock) == 1
+    built = int(SKY_SEP12.timestamp())
+    wall = built + 2 * 3600                      # the page has been open 2 h
+    page = tmp_path / "open_two_hours.html"
+    page.write_text(src.replace(clock, "function nowSec() { return %d; }" % wall),
+                    encoding="utf-8")
+    got = _drive(page, """
+    const away = r.window.FB_SKY({t: %d});
+    r.fire('keydown', {key: 'n'});
+    r.settle();
+    const back = r.window.FB_SKY();
+    const label = r.el('rlab').textContent;
+    r.fire('keydown', {key: 'D'});
+    const dome = r.window.FB_SKY().mode;
+    r.fire('keydown', {key: 'h', ctrlKey: true});
+    const chord = r.window.FB_SKY().mode;
+    console.log(JSON.stringify({away: away.t, back: back.t, clock: back.clock,
+                                label: label, dome: dome, chord: chord}));
+    """ % (built - 5 * 3600))
+    assert got["away"] == built - 5 * 3600, got
+    assert got["back"] == wall, got                 # the real now, not the build
+    assert got["clock"]["paused"] is False and got["clock"]["live"], got
+    assert "(now)" in got["label"], got
+    assert got["dome"] == "dome", got
+    assert got["chord"] == "dome", got
+
+
+def test_the_skyline_survives_a_pin_nudged_across_the_dateline(tmp_path,
+                                                               sky_at):
+    """A profile built at 179.95E and a pin at 179.95W are four kilometers
+    apart at 65N. The distance test took the longitude difference the long
+    way round, called them 360 degrees apart, and went flat."""
+    pay = _with_horizon(sky_at(SKY_SEP12), 65.0, 179.95,
+                        [None] * 360, [None] * 360, alt=1.5)
+    page = _emit_sky(tmp_path, pay)
+    for lon in (179.95, -179.95):
+        got = _ask_page(page, {"lat": 65.0, "lon": lon})
+        assert got["ground"]["have"] is True, (lon, got["ground"])
+        assert abs(got["ground"]["at"][0] - 1.5) < 1e-6, (lon, got["ground"])
 
 
 # ---------------------------------------------------------------------------
@@ -3640,9 +3806,18 @@ MEASURE = """(function () {
     var r = document.getElementById(id).getBoundingClientRect();
     return {top: r.top, bottom: r.bottom, height: r.height};
   }
+  /* what a click at the middle of an element actually lands on: a box can
+     be in the right place and still be painted over */
+  function hit(id) {
+    var r = document.getElementById(id).getBoundingClientRect();
+    var e = document.elementFromPoint((r.left + r.right) / 2,
+                                      (r.top + r.bottom) / 2);
+    return e ? (e.id || e.tagName) : null;
+  }
   var pane = document.getElementById("earthpane");
   var cv = document.getElementById("earthcv"), cr = cv.getBoundingClientRect();
   return JSON.stringify({
+    hitNow: hit("r-now"), hitPlay: hit("r-play"),
     pane: box("earthpane"), rail: box("rail"), where: box("where"),
     earth: box("earthwrap"), wind: box("wind"), card: box("card"),
     scroll: pane.scrollHeight - pane.clientHeight,
@@ -3717,6 +3892,23 @@ def test_the_upstream_panel_stays_in_its_column(tmp_path, sky_at):
     assert pin["earth"] == home["earth"], (home, pin)
 
 
+@pytest.mark.parametrize("size", [(1000, 600), (1060, 700), (1546, 520)])
+def test_a_small_window_keeps_the_rail_clickable(tmp_path, sky_at, size):
+    """Under 1080 px the page stacks the column under the sky, and the stack
+    asked `main` for more height than a laptop-sized window has: the pane
+    ran over the rail and a click on now or play landed on the globe and
+    moved the observer. A short docked window is the other way in. Either
+    way the column scrolls inside itself and the rail stays on top."""
+    page = _emit_sky(tmp_path, _upstream(
+        sky_at(SKY_SEP12),
+        {"lat": 34.12, "lon": -84.85, "label": "KVPC (Cartersville Airport)"}))
+    got, = _column(page, [""], size=size)
+    assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
+    assert (got["hitNow"], got["hitPlay"]) == ("r-now", "r-play"), got
+    assert got["card"]["height"] >= 90, got
+    assert got["overflow"] in ("auto", "scroll"), got
+
+
 def test_the_globe_gives_way_to_an_eclipse_note_and_stays_round(tmp_path,
                                                                 sky_at):
     """The eclipse note takes its height from the globe, and it appears in
@@ -3737,3 +3929,110 @@ def test_the_globe_gives_way_to_an_eclipse_note_and_stays_round(tmp_path,
         assert got["canvas"] == got["canvasBox"], got
         assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
         assert got["overflow"] in ("auto", "scroll", "hidden"), got
+
+
+# ---------------------------------------------------------------------------
+# WHAT A REDRAW COSTS. The sky redraws on every pointermove of a pan, up to
+# ten times a second at the play rate, and fourteen times a second while an
+# aurora is animating. Three things were paid for on those frames that could
+# not have changed.
+# ---------------------------------------------------------------------------
+def test_the_sky_page_does_not_bake_the_state_lines(tmp_path, sky_at,
+                                                    monkeypatch):
+    """The small earth draws country lines only. BORDERS1 (4.7 MB of
+    admin-1 polygons) was baked into every hourly build and read by
+    nothing on the page."""
+    import fb_space_sky
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    assert "BORDERS1" not in src, "the page reads the state lines now"
+    pay = sky_at(SKY_SEP12)                 # before sky_payload is patched
+    monkeypatch.setattr(fb_space_sky, "sky_payload", lambda *a, **k: pay)
+    monkeypatch.setattr(fb_web_assets, "coastline_js", lambda: "var COAST=[];")
+    monkeypatch.setattr(fb_web_assets, "sky_textures_js", lambda: "")
+    monkeypatch.setattr(
+        fb_web_assets, "borders_js",
+        lambda: ("var BORDERS0 = [[[1,2],[3,4]]];"
+                 "var BORDERS1 = [[[5,6,7],[8,9,10]]];"))
+    html = open(fb_space_sky.emit(str(tmp_path)), encoding="utf-8").read()
+    assert "var BORDERS0 = [[[1,2],[3,4]]];" in html
+    assert "var BORDERS1 = [];" in html
+    assert "[[5,6,7],[8,9,10]]" not in html
+
+
+def _sky_with_coast(tmp_path, sky):
+    """A sky whose earth has one coastline to stroke, near the observer."""
+    import fb_web_assets
+    coast = [[[float(x) for x in range(-95, -74)], [34.0] * 21]]
+    out = os.path.join(str(tmp_path), "live_sky_coast.html")
+    return fb_web_assets.bake(
+        os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"), out, sky,
+        "__FB_SKY_DATA__",
+        assets={"__FB_COAST_JS__": "var COAST=%s;" % json.dumps(coast),
+                "__FB_BORDERS_JS__": "var BORDERS0=[];var BORDERS1=[];",
+                fb_web_assets.SKY_TEX_TOKEN: ""})
+
+
+def test_turning_to_look_does_not_restroke_the_coast(tmp_path, sky_at):
+    """drawEarth re-projected every coastline vertex (387k at 10 m) on every
+    redraw -- about 35 ms of each pointermove of a pan -- for a globe that is
+    turned to the observer and cannot change while only the camera moves.
+    The lines are stroked once per observer and box and blitted; moving the
+    pin strokes them again."""
+    page = _sky_with_coast(tmp_path, dict(sky_at(SKY_SEP12), observer={
+        "lat": 34.1, "lon": -84.8, "label": "home"}))
+    got = _drive(page, """
+    function lines(ops) { return ops.filter(o => o.op === 'lineTo').length; }
+    function cache() {
+      const b = r.ops('earthcv').filter(o => o.op === 'drawImage' &&
+                                          o.args[0] && o.args[0]._ctx &&
+                                          lines(o.args[0]._ctx.ops) > 0);
+      return b.length ? b[b.length - 1].args[0] : null;
+    }
+    const c = cache();
+    r.reset();
+    r.window.FB_SKY({az: 40});
+    const pan = {earth: lines(r.ops('earthcv')),
+                 cache: c ? lines(c._ctx.ops) : -1,
+                 blits: r.ops('earthcv').filter(o => o.op === 'drawImage')
+                          .length};
+    r.reset();
+    r.window.FB_SKY({lat: 40.0, lon: -100.0});
+    const moved = {earth: lines(r.ops('earthcv')),
+                   cache: c ? lines(c._ctx.ops) : -1};
+    console.log(JSON.stringify({found: !!c, pan: pan, moved: moved}));
+    """)
+    assert got["found"], "the earth never blitted a stroked coast layer: %r" % got
+    assert got["pan"]["earth"] == 0 and got["pan"]["cache"] == 0, got
+    assert got["pan"]["blits"] >= 1, got
+    assert got["moved"]["cache"] > 0, "moving the pin did not restroke: %r" % got
+
+
+def test_an_aurora_frame_is_not_a_full_frame_blur(tmp_path, sky_at):
+    """Every animation tick drew the aurora onto the sky through a canvas
+    blur filter: a full-frame Gaussian fourteen times a second, about half
+    a core in offscreen QtWebEngine at the docked size. The still frame is
+    blurred once, at half resolution, when the view changes, and a tick only
+    masks it and scales it up."""
+    base = sky_at(SKY_SEP12)
+    pay = dict(base, aurora=_synthetic_oval(base["clock"]["now"]))
+    page = _emit_sky(tmp_path, pay)
+    got = _drive(page, """
+    r.window.FB_SKY({t: %d, lat: 64.18, lon: -51.72, az: 0, alt: 25,
+                     fov: 90, mode: 'horizon'});
+    const ctx = r.el('skycv')._ctx, seen = [];
+    let cur = ctx.filter;
+    Object.defineProperty(ctx, 'filter', {
+      get: function () { return cur; },
+      set: function (v) { seen.push(String(v)); cur = v; }});
+    r.reset();
+    r.settle();                            /* the animation's next tick */
+    const blits = r.ops('skycv').filter(o => o.op === 'drawImage' &&
+      o.args[1] === 0 && o.args[2] === 0 && o.args[3] === 1280 &&
+      o.args[4] === 760).length;
+    console.log(JSON.stringify({blits: blits,
+      blurs: seen.filter(v => v.indexOf('blur') >= 0)}));
+    """ % base["clock"]["now"])
+    assert got["blits"] >= 1, "the tick never drew the aurora: %r" % got
+    assert got["blurs"] == [], got

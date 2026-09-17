@@ -15,6 +15,10 @@ provider delays the launch by seconds rather than minutes; anything that misses 
 keeps loading quietly behind the open window. Closing the loading window cancels the
 launch.
 
+The main window opens on \menu{Mesoanalysis} $\rightarrow$ \menu{Browse}, with the
+analysis globe already drawn (Section~\ref{sec:browse}). The tab strip keeps its order,
+with \menu{State Maps} still leftmost; the app simply starts on the globe.
+
 \section{The window at a glance}
 
 The window is a row of tabs with a persistent \menu{Jobs} bar beneath them. The tabs
@@ -116,12 +120,16 @@ part of the world (\textsf{Americas~·~Atlantic}, \textsf{Europe~·~Africa~·~Mi
 model/sector controls, and a \textsf{\textbf{Generate}} button, and the \textsf{Overlays}
 strip along the bottom holds the toggles that apply across rows.}{fig:picker}
 
-If you would rather point at a map than scan rows, the \menu{World Region Picker} at the
-top of the tab draws every region as a box on a world chart---hover a box to see what that
-region carries, click it to jump to the matching product row below.
+On \menu{Mesoanalysis} $\rightarrow$ \menu{Products} that card sits behind \uikey{Rows}:
+the sub-tab opens on the model page, which drives the same rows from one picker of its own
+(Section~\ref{sec:products}). If you would rather point at a map, \uikey{Region map} there
+brings up the \menu{World Region Picker}, which draws every region as a box on a world
+chart---hover a box to see what that region carries, click it to put the model page on that
+region.
 
 \shot[0.9]{worldpicker.png}{The World Region Picker. Each outlined box is a product
-region; clicking one scrolls to its row.}{fig:worldpicker}
+region; clicking one puts the model page on that region. (The hint line in this capture
+predates the model page.)}{fig:worldpicker}
 
 \begin{tipbox}
 \textbf{The picker maps zoom.} On both the world picker and the state picker, the scroll
