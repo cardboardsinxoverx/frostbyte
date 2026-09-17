@@ -3405,9 +3405,14 @@ var HZ = D.horizon || null;
 
 function horizonFor(o) {
   if (!HZ || !HZ.alt || !HZ.alt.length) return null;
-  /* the same great-circle distance the rest of the page uses, in km */
+  /* the same great-circle distance the rest of the page uses, in km.
+     The longitude difference is taken the SHORT way round: a profile built
+     at 179.9E and a pin nudged to 179.9W are a few kilometers apart, and
+     the raw difference called them 360 degrees apart and dropped the
+     terrain for a reader standing on the dateline. */
   var dlat = (o.lat - HZ.lat) * 111.0;
-  var dlon = (o.lon - HZ.lon) * 111.0 * Math.cos(o.lat * DEG);
+  var dlon = ((((o.lon - HZ.lon) + 540) % 360) - 180) * 111.0 *
+             Math.cos(o.lat * DEG);
   return Math.hypot(dlat, dlon) <= HORIZON_VALID_KM ? HZ : null;
 }
 
@@ -5239,13 +5244,18 @@ function railSync() {
      marker's job is to say "off this end", not to disappear. */
   var rn = Math.max(0, Math.min(1, (nowSec() - CK.t0) / span));
   document.getElementById("rnow").style.left = (rn * w) + "px";
-  var dt = Math.round(CLOCK.secondsFromNow() / 60);
-  var off = dt === 0 ? "now" : (dt > 0 ? "+" : "−") +
+  /* THE OFFSET IS FROM THE PAGE'S OWN INSTANT when the real now is not on
+     its rail. Measured from the wall clock, a sky pinned to 2028 read
+     "(+11646h35m)" -- a true number nobody can use -- and the suffix said
+     "built" for an instant the page was built FOR, often years from the
+     day it was built. */
+  var dt = Math.round((LIVE ? CLOCK.secondsFromNow() : T - CK.now) / 60);
+  var off = dt === 0 ? (LIVE ? "now" : "±0") : (dt > 0 ? "+" : "−") +
     Math.floor(Math.abs(dt) / 60) + "h" +
     (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
   document.getElementById("rlab").textContent =
     tsUTC(T) + "   (" + off + ")"
-    + (LIVE ? "" : "   · built " + tsUTC(CK.now));
+    + (LIVE ? "" : "   · for " + tsUTC(CK.now));
   var key = OBS.lat.toFixed(1) + "," + OBS.lon.toFixed(1);
   if (key !== _stripKey) {
     _stripKey = key;
@@ -5599,9 +5609,19 @@ document.getElementById("v-horizon").addEventListener("click", function () {
     });
 })();
 window.addEventListener("keydown", function (ev) {
-  if (ev.key === "d") setMode("dome");
-  else if (ev.key === "h") setMode("horizon");
-  else if (ev.key === "n") { T = CK.now; redraw(); }
+  /* a shortcut chord belongs to the browser or the app around the page */
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  /* either case: caps lock or a held Shift should not make the keys dead */
+  var k = String(ev.key || "").toLowerCase();
+  if (k === "d") setMode("dome");
+  else if (k === "h") setMode("horizon");
+  /* N IS THE now BUTTON, not a second idea of now. It used to set T to
+     CK.now -- the instant the page was built -- without touching the clock,
+     so on a page open for two hours it drew the sky of two hours ago under
+     a rail label still reading "now", and the next clock tick put it back.
+     The button already knows both cases (the real now when it is on the
+     rail, the page's own instant when it is not); the key asks it. */
+  else if (k === "n") document.getElementById("r-now").click();
 });
 
 /* ---- startup --------------------------------------------------------- */
@@ -5622,7 +5642,11 @@ var STATUS_BASE =
   " · " + D.asterisms.length + " asterisms · " +
   D.dso.length + " deep-sky · " + (D.planets.length + 2) + " bodies · " +
   "D dome · H horizon · N now";
-var _statusLim = null;
+/* UNDEFINED, not null, until the first write. setStatus skips a write when
+   the limit has not changed, and "no wash-out" IS null -- so starting at
+   null meant a dark site never wrote the line at all and the footer said
+   "Ready." for the life of the page, key hints and all. */
+var _statusLim;
 
 function setStatus() {
   var lim = LP.loss > 0.05 ? Math.round(limitMag() * 10) / 10 : null;

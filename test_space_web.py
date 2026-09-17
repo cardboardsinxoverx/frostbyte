@@ -3452,9 +3452,98 @@ def test_now_on_a_pinned_page_goes_back_to_its_own_instant(gibbous_page, tmp_pat
     assert got["before"] == GIBBOUS_T + 3600, got
     assert got["after"] == GIBBOUS_T, got          # the instant it was built for
     assert got["paused"] is True, got
-    assert "built" in got["label"], got["label"]
+    # the rail names the instant the page is FOR, and measures from it: from
+    # the wall clock a page forty days out read "(-960h)", and "built" was
+    # wrong for a page pinned to a date it was not built on
+    assert "for 30 Sep 0953Z" in got["label"], got["label"]
+    assert "(±0)" in got["label"], got["label"]
+    assert "built" not in got["label"], got["label"]
     assert "built" in got["title"], got["title"]
     assert got["failed"] == [] and got["drew"], got
+
+
+def _drive(html_path, body, width=1280, height=760):
+    """Load a baked sky under fb_headless.js and run `body` against it.
+
+    `body` is JavaScript with the harness handle `r` in scope; whatever it
+    prints with console.log(JSON.stringify(...)) comes back parsed."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    %s
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           body)
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=300)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def test_the_footer_says_what_the_page_carries(tmp_path, sky_at):
+    """The status line only rewrote itself when the sky's wash-out limit
+    changed, and it started out believing "no wash-out" had already been
+    written -- so under a dark sky the footer said "Ready." for the life of
+    the page, and the D / H / N key hints were never seen."""
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP12))
+    # no horizon on this payload, so no towns and nothing washes out: the
+    # case that never wrote the line
+    got = _drive(page, "console.log(JSON.stringify("
+                       "{s: r.el('status').textContent}));")
+    assert got["s"] != "Ready.", got["s"]
+    assert "stars" in got["s"] and "N now" in got["s"], got["s"]
+
+
+def test_the_n_key_is_the_now_button(tmp_path, sky_at):
+    """N set the instant to the one the page was BUILT at and left the
+    clock alone: two hours after the build it drew the sky of two hours ago
+    under a label reading now, and the next tick put it back. It does what
+    the now button does. The view keys take either case, and leave a
+    shortcut chord to whoever owns it."""
+    src = open(_emit_sky(tmp_path, sky_at(SKY_SEP12)), encoding="utf-8").read()
+    clock = "function nowSec() { return Date.now() / 1000; }"
+    assert src.count(clock) == 1
+    built = int(SKY_SEP12.timestamp())
+    wall = built + 2 * 3600                      # the page has been open 2 h
+    page = tmp_path / "open_two_hours.html"
+    page.write_text(src.replace(clock, "function nowSec() { return %d; }" % wall),
+                    encoding="utf-8")
+    got = _drive(page, """
+    const away = r.window.FB_SKY({t: %d});
+    r.fire('keydown', {key: 'n'});
+    r.settle();
+    const back = r.window.FB_SKY();
+    const label = r.el('rlab').textContent;
+    r.fire('keydown', {key: 'D'});
+    const dome = r.window.FB_SKY().mode;
+    r.fire('keydown', {key: 'h', ctrlKey: true});
+    const chord = r.window.FB_SKY().mode;
+    console.log(JSON.stringify({away: away.t, back: back.t, clock: back.clock,
+                                label: label, dome: dome, chord: chord}));
+    """ % (built - 5 * 3600))
+    assert got["away"] == built - 5 * 3600, got
+    assert got["back"] == wall, got                 # the real now, not the build
+    assert got["clock"]["paused"] is False and got["clock"]["live"], got
+    assert "(now)" in got["label"], got
+    assert got["dome"] == "dome", got
+    assert got["chord"] == "dome", got
+
+
+def test_the_skyline_survives_a_pin_nudged_across_the_dateline(tmp_path,
+                                                               sky_at):
+    """A profile built at 179.95E and a pin at 179.95W are four kilometers
+    apart at 65N. The distance test took the longitude difference the long
+    way round, called them 360 degrees apart, and went flat."""
+    pay = _with_horizon(sky_at(SKY_SEP12), 65.0, 179.95,
+                        [None] * 360, [None] * 360, alt=1.5)
+    page = _emit_sky(tmp_path, pay)
+    for lon in (179.95, -179.95):
+        got = _ask_page(page, {"lat": 65.0, "lon": lon})
+        assert got["ground"]["have"] is True, (lon, got["ground"])
+        assert abs(got["ground"]["at"][0] - 1.5) < 1e-6, (lon, got["ground"])
 
 
 # ---------------------------------------------------------------------------
