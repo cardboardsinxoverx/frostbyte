@@ -572,6 +572,57 @@ def test_the_settings_window_apply_sends_step_and_window_together(page, tmp_path
     assert got["ev"] == [{"kind": "step", "value": "3"}, {"kind": "window", "lo": 6, "hi": 96}]
 
 
+def test_a_state_push_never_overwrites_a_window_being_typed(page, tmp_path):
+    """While a fan fills a push lands every few seconds, and each one
+    rewrote the hour-window boxes from Qt's window: 'From 12 to 240, every
+    3' went back to 0/48/6 before Apply, and Apply sent the old window. What
+    is typed stays until it is applied or the panel is closed; a box with
+    focus is left alone; an untouched box still follows Qt."""
+    more = _state(built={str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in (0, 6, 12, 18, 24)})
+    moved = _state(window=[6, 96])
+    got = _run(page, """
+      const v = id => String(r.el(id).value);
+      events();
+      W.FB_KEY('o');
+      r.el('setlo').value = '12'; r.el('setlo').dispatch('input', {});
+      r.el('sethi').value = '240'; r.el('sethi').dispatch('input', {});
+      r.el('setstep').value = '3'; r.el('setstep').dispatch('change', {});
+      W.FB_SET(NEXT.more);                     // a landed hour
+      const kept = [v('setlo'), v('sethi'), v('setstep')];
+      r.el('setwin').dispatch('click', {});
+      const applied = events();
+      // the sidebar box: typed, pushed over, then committed
+      r.el('winhi').value = '120'; r.el('winhi').dispatch('input', {});
+      W.FB_SET(NEXT.more);
+      const hiKept = v('winhi');
+      r.el('winhi').dispatch('change', {});
+      const hiSent = events();
+      r.el('winhi').dispatch('blur', {});
+      W.FB_SET(NEXT.moved);
+      const hiFollows = v('winhi');
+      // typed and never applied: the closed panel discards it
+      W.FB_KEY('o');
+      r.el('setlo').value = '30'; r.el('setlo').dispatch('input', {});
+      W.FB_KEY('Escape');
+      W.FB_SET(NEXT.more);
+      const discarded = v('setlo');
+      // a box with focus is the reader's, typed or not; its neighbor follows Qt
+      W.FB_KEY('o');
+      r.doc.activeElement = r.el('sethi');
+      r.el('sethi').value = '9';
+      W.FB_SET(NEXT.moved);
+      const focused = [v('setlo'), v('sethi')];
+      console.log(JSON.stringify({kept, applied, hiKept, hiSent, hiFollows, discarded, focused}));
+    """, tmp_path, next_state={"more": more, "moved": moved})
+    assert got["kept"] == ["12", "240", "3"], "a push overwrote what was being typed"
+    assert got["applied"] == [{"kind": "step", "value": "3"}, {"kind": "window", "lo": 12, "hi": 240}]
+    assert got["hiKept"] == "120"
+    assert got["hiSent"] == [{"kind": "window", "lo": 0, "hi": 120}]
+    assert got["hiFollows"] == "96", "once committed the box follows Qt again"
+    assert got["discarded"] == "0", "a window typed and never applied outlived its panel"
+    assert got["focused"] == ["6", "9"]
+
+
 def test_only_a_window_of_frames_stays_decoded(page, tmp_path):
     """Ours are 3600x2304 PNGs, seven megabytes each: a whole GFS fan decoded
     would be gigabytes. The page keeps a window around the hour on screen,
