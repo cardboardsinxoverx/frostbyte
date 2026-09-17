@@ -11623,9 +11623,9 @@ class WeatherLauncherApp(QMainWindow):
         self._product_index = self._build_product_index()
         self._install_product_helper()
         self._apply_tab_icons()
-        # Ctrl+K opens the global product search from anywhere in the window.
-        self._palette_sc = QShortcut(QKeySequence("Ctrl+K"), self)
-        self._palette_sc.activated.connect(self._open_palette)
+        # Every key, Ctrl+K's product search included, comes off the one
+        # table. A second QShortcut on the same sequence is not a spare: Qt
+        # calls two same-context bindings ambiguous and fires NEITHER.
         self._install_shortcuts()
 
         self._refresh_chips()
