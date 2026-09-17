@@ -616,11 +616,17 @@ class ModelBrowser(QWidget):
         # crash is heard, said, and the page is baked and loaded again.
         # (A QWebEnginePage signal, not the view's.)
         try:
-            sig = getattr(web.page(), "renderProcessTerminated", None)
+            page = web.page()
+            sig = getattr(page, "renderProcessTerminated", None)
         except Exception:                                     # noqa: BLE001
-            sig = None
+            page = sig = None
         if hasattr(sig, "connect"):
             sig.connect(self._page_crashed)
+            # ...and ONLY here: the launcher's pages reload themselves after
+            # a crash too, and two reloads of one dead page would each count
+            # the other's load as a failure.
+            if hasattr(page, "fb_reload_on_crash"):
+                page.fb_reload_on_crash = False
         # HIDDEN UNTIL THE PAGE ANSWERS. The view used to go on screen the
         # moment it was made, which is a pane of bare theme background for
         # the seconds a first load takes (the bake, Chromium, a 7 MB first

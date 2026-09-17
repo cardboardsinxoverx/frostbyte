@@ -3665,7 +3665,132 @@ if QWebEnginePage is not None:
         the next "the X doesn't appear at times" has a stack behind it.
         Info and warning levels go to DEBUG, because a page that narrates
         itself would otherwise flood the log every frame.
+
+        AND A RENDERER THAT DIES IS BROUGHT BACK. Chromium's renderers carry
+        oom_score_adj 300, so under memory pressure they are the first thing
+        the kernel kills (the soak saw two go in three minutes). The page
+        then paints nothing, every FB_* push after it goes nowhere, and
+        nothing reloaded it: the landing globe, the Satellite & Radar globe,
+        the storm globe and the sky stayed blank until something happened to
+        rebuild that exact product, hours later with a full rota. Now the
+        page reloads itself on the model page's clock (fb_codmodels
+        ModelBrowser.RELOAD_BACKOFF_S): 2, 10, then 60 seconds, and a fourth
+        death inside five minutes stops the retries until the view is shown
+        again. A page whose view nobody can see waits to be shown, since a
+        renderer respawned for a hidden tab under memory pressure is simply
+        the next one killed.
+
+        An owner that keeps what is on screen apart from the URL it last
+        navigated to (a globe that swaps payloads in place) sets `fb_reload`
+        to its own loader; one that handles the crash itself (the model page)
+        sets `fb_reload_on_crash` False.
         """
+
+        RELOAD_BACKOFF_S = (2, 10, 60)
+        RELOAD_WINDOW_S = 300
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.fb_reload = None            # owner hook: bring this page back
+            self.fb_reload_on_crash = True   # False: the owner handles it
+            self._fb_deaths = []             # monotonic, inside the window
+            self._fb_gave_up = False
+            self._fb_wait_for_show = False
+            self._fb_reload_timer = None
+            self.renderProcessTerminated.connect(self._fb_renderer_ended)
+            self.loadFinished.connect(self._fb_loaded)
+
+        def _fb_view(self):
+            """The widget showing this page (its parent), or None."""
+            parent = self.parent()
+            return parent if isinstance(parent, QWidget) else None
+
+        def _fb_watch_show(self):
+            """Hear the view's next Show. Installed only while a reload is
+            waiting on it, so a healthy globe's every event does not detour
+            through Python."""
+            view = self._fb_view()
+            if view is not None:
+                view.installEventFilter(self)
+
+        def _fb_where(self):
+            src = self.url().toString() if not self.url().isEmpty() else ""
+            return ("page" if not src or src.startswith("data:")
+                    else os.path.basename(src.split("?")[0]) or "page")
+
+        def _fb_renderer_ended(self, status=None, code=None):
+            """The render process died: book it, and reload on the clock."""
+            if not self.fb_reload_on_crash:
+                return
+            now = time.monotonic()
+            self._fb_deaths = [t for t in self._fb_deaths
+                               if now - t < self.RELOAD_WINDOW_S] + [now]
+            n = len(self._fb_deaths)
+            timer = self._fb_reload_timer
+            if n > len(self.RELOAD_BACKOFF_S):
+                if timer is not None:
+                    timer.stop()
+                if not self._fb_gave_up:
+                    logging.warning(
+                        "web page %s: the renderer ended again (%s, exit %s) "
+                        "-- %d times in %d min; not reloading it until it is "
+                        "shown again", self._fb_where(),
+                        getattr(status, "name", status), code, n,
+                        self.RELOAD_WINDOW_S // 60)
+                self._fb_gave_up = True
+                self._fb_watch_show()
+                return
+            delay = self.RELOAD_BACKOFF_S[n - 1]
+            logging.warning("web page %s: the renderer ended (%s, exit %s) "
+                            "-- reloading in %d s", self._fb_where(),
+                            getattr(status, "name", status), code, delay)
+            if timer is None:
+                timer = self._fb_reload_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._fb_reload_now)
+            timer.start(int(delay * 1000))
+
+        def _fb_reload_now(self):
+            """The clock ran out (or the view came back into sight)."""
+            if self._fb_gave_up:
+                return
+            try:
+                view = self._fb_view()
+                if view is not None and not view.isVisible():
+                    self._fb_wait_for_show = True
+                    self._fb_watch_show()
+                    return
+                self._fb_wait_for_show = False
+                if callable(self.fb_reload):
+                    self.fb_reload()
+                elif not self.url().isEmpty():
+                    self.triggerAction(QWebEnginePage.WebAction.Reload)
+            except RuntimeError:
+                pass                     # the view went away under the timer
+
+        def _fb_loaded(self, ok):
+            if not ok:
+                return
+            # A page that loads again -- its owner navigated, or the reload
+            # worked -- needs no reload still pending, and is not given up
+            # on: the next death gets the clock, counted inside the window.
+            self._fb_gave_up = False
+            self._fb_wait_for_show = False
+            timer = self._fb_reload_timer
+            if timer is not None:
+                timer.stop()
+
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Type.Show and obj is self._fb_view():
+                obj.removeEventFilter(self)
+                if self._fb_gave_up or self._fb_wait_for_show:
+                    if self._fb_gave_up:
+                        # Shown again after it stopped trying: a fresh count,
+                        # the model page's rule.
+                        self._fb_deaths = []
+                        self._fb_gave_up = False
+                    QTimer.singleShot(0, self._fb_reload_now)
+            return False
 
         def javaScriptConsoleMessage(self, level, message, line, source):
             try:
@@ -4731,6 +4856,10 @@ class StormGlobeWindow(QWidget, PopsOut):
 
         self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
+        if self._page is not None:
+            # A killed renderer reloads THIS window's page, not the URL the
+            # view last navigated to: a payload swap moves on from that.
+            self._page.fb_reload = self._reload_after_crash
         self._ready = False
         # A load that FINISHED, however it went, and whether one was ever
         # STARTED. Both separate from _ready, which means "a page loaded
@@ -4958,6 +5087,17 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._up = False
         self._navigated = True
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def _reload_after_crash(self):
+        """The page's renderer died (see _FBWebPage): load the globe this
+        window holds now. `_path` follows every payload swap; the view's
+        own URL is still the first file it navigated to."""
+        if not self._path or not os.path.exists(self._path):
+            return
+        self._ready = False
+        self._up = False
+        self._navigated = True
+        self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
 
     _DATA_TAG = '<script type="application/json" id="fb-data">'
 
