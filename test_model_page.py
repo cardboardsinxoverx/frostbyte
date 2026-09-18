@@ -626,6 +626,25 @@ def test_an_analysis_chart_on_screen_can_be_saved_and_says_when_it_is_rendering(
     assert got["ev"] == [{"kind": "save", "hour": 0}]
 
 
+def test_the_sector_picker_is_on_the_analysis_side_too(page, tmp_path):
+    """The Analysis chart is drawn from its row's sector; with the picker
+    hidden there, a Southeast chart stood under "United States"."""
+    ana = _state(mode="Analysis", key="Analysis:United States:NW:x", sector="NW")
+    got = _run(page, """
+      W.FB_SET(NEXT.ana); events();
+      const shown = !r.el('sectorRow').classList.contains('hidden');
+      const value = r.el('sector').value;
+      r.el('sector').value = 'CONUS'; r.el('sector').dispatch('change', {});
+      const ev = events();
+      W.FB_SET(Object.assign({}, NEXT.ana, {sectors: []}));
+      console.log(JSON.stringify({shown, value, ev,
+                                  none: r.el('sectorRow').classList.contains('hidden')}));
+    """, tmp_path, next_state={"ana": ana})
+    assert got["shown"] and got["value"] == "NW"
+    assert got["ev"] == [{"kind": "sector", "value": "CONUS"}]
+    assert got["none"], "a region with nothing to choose shows no picker"
+
+
 def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
     got = _run(page, """
       events();

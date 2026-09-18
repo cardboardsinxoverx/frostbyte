@@ -1060,7 +1060,9 @@ function forgetTyped(ids) {
 function buildRows() {
   fillSelect($("region"), (S.regions || []).map(function (r) { return {value: r.label, label: r.label}; }), S.region || "");
   var secs = S.sectors || [];
-  $("sectorRow").classList.toggle("hidden", !(secs.length && S.mode === "Forecast"));
+  /* Both sides: the Analysis chart is drawn from its row's own sector, so
+     the picker that names it is on screen there too. */
+  $("sectorRow").classList.toggle("hidden", !secs.length);
   $("sectorLabel").textContent = S.sector_label || "Sector";
   fillSelect($("sector"), secs.map(function (s) { return {value: s.label, label: s.label}; }), S.sector || "");
   $("stepRow").classList.toggle("hidden", S.mode !== "Forecast");

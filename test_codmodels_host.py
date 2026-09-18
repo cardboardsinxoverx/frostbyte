@@ -933,6 +933,35 @@ def test_regions_with_domains_offer_them_as_the_second_picker(host):
     assert mb.payload()["sectors"] == []
 
 
+def test_the_analysis_side_shows_the_sector_its_chart_is_drawn_from(host):
+    """The analysis row's sector combo is out of sight and restored from the
+    saved pickers; the page once offered no Sector on this side, so "United
+    States" stood over a Southeast chart with nothing to change it."""
+    owner, mb = host
+    owner.conus_sector = QComboBox(owner)
+    owner.conus_sector.addItems(["CONUS", "NW", "SE"])
+    owner.conus_sector.setCurrentText("SE")         # as the saved pickers left it
+    owner.au_domain = QComboBox(owner)
+    owner.au_domain.addItems(["AU", "SY"])
+    aimed = []
+    owner._ana_aim = lambda force=False: aimed.append(owner.conus_sector.currentText())
+    mb.apply_event({"kind": "mode", "value": "Analysis"})
+    st = mb.payload()
+    assert st["sector_label"] == "Sector" and st["sector"] == "SE"
+    assert [s["label"] for s in st["sectors"]] == ["CONUS", "NW", "SE"]
+    key_se, aims = st["key"], owner.aims
+    mb.apply_event({"kind": "sector", "value": "CONUS"})
+    assert owner.conus_sector.currentText() == "CONUS"
+    assert owner.fcst_sector.currentText() == "CONUS", "the forecast card's is its own"
+    assert aimed[-1] == "CONUS", "the analysis rota renders the sector picked"
+    assert owner.aims == aims, "no fan changed: the fan rota is not re-aimed"
+    assert mb.payload()["key"] != key_se, "another sector is another chart"
+    mb.apply_event({"kind": "region", "value": "Australia"})
+    st = mb.payload()
+    assert st["sector_label"] == "Domain"
+    assert [s["label"] for s in st["sectors"]] == ["AU", "SY"]
+
+
 def test_fronts_and_the_prebuild_switch_are_the_cards(host):
     owner, mb = host
     st = mb.payload()

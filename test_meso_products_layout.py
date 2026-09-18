@@ -1739,6 +1739,37 @@ def test_generate_says_what_it_makes(page, monkeypatch):
     assert mb.payload()["output"]["mode"] == "fan"
 
 
+def test_the_analysis_side_offers_the_sector_its_row_draws(page, monkeypatch):
+    """Evan, 2026-09-18, over a Southeast surface analysis with Region on
+    "United States": the row's sector combo (restored, out of sight) drew
+    the chart and the page had no picker for it on the Analysis side."""
+    win, mb = page
+    built = []
+    monkeypatch.setattr(win, "_ana_build", lambda spec: built.append(spec),
+                        raising=False)
+    # Earlier tests leave a recorder over _spawn_job on this shared window;
+    # the row's command is read through the real one (see _ana_command).
+    monkeypatch.setattr(win, "_spawn_job",
+                        G.WeatherLauncherApp._spawn_job.__get__(win),
+                        raising=False)
+    was = win.conus_sector.currentText()
+    try:
+        win.conus_sector.setCurrentText("SE")
+        mb.apply_event({"kind": "mode", "value": "Analysis"})
+        st = mb.payload()
+        assert st["sector_label"] == "Sector" and st["sector"] == "SE"
+        assert [s["label"] for s in st["sectors"]] == list(win._CONUS_SECTORS)
+        assert "--sector" in win._ana_command("conus")
+        mb.apply_event({"kind": "sector", "value": "CONUS"})
+        assert win.conus_sector.currentText() == "CONUS"
+        assert "--sector" not in win._ana_command("conus"), \
+            "United States, whole, is what the rota is asked for"
+        assert built and "--sector" not in built[-1]["command"]
+    finally:
+        win.conus_sector.setCurrentText(was)
+        mb._mode = "Forecast"
+
+
 def test_fronts_the_prebuild_switch_and_a_domain_region_reach_the_card(page):
     win, mb = page
     win.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")

@@ -109,15 +109,21 @@ PROXY_RETRY_S = 30
 # sector: the card's combo attribute, by the card's own region code.
 _DOMAIN_COMBOS = {"AU": "fcst_au_domain", "ANTARCTICA": "fcst_ant_domain",
                   "ARCTIC": "fcst_arc_domain"}
+# The same picker on the ANALYSIS rows, by the row's key — the launcher's own
+# table (_ANALYSIS_DOMAIN_ROW) where the window has one.
+_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain", "arctic": "arc_domain",
+                           "antarctica": "ant_domain"}
 
 
-def _state_key(spec, mode, region, product):
+def _state_key(spec, mode, region, product, sector=""):
     """What the page treats as ITS OWN identity: the fan key on the Forecast
     side (fan_key: engine + product + model + run + sector, never the hour
     window — a wider window is the same fan with more squares), and the
-    region + product on the Analysis side, which has no fan."""
+    region + sector + product on the Analysis side, which has no fan."""
     if mode == "Forecast" and spec:
         return "fan:" + str(spec.get("key") or "")
+    if sector:
+        return f"{mode}:{region}:{sector}:{product}"
     return f"{mode}:{region}:{product}"
 
 
@@ -329,11 +335,23 @@ class ModelBrowser(QWidget):
     def _sector_combo(self):
         """(combo, caption) for the region's second picker: CONUS's SPC
         sector, or the domain combo of a region that has domains; None
-        where there is nothing to choose."""
+        where there is nothing to choose.
+
+        BOTH SIDES. The Analysis side once offered none, while its chart was
+        still drawn from the analysis row's own sector combo — out of sight
+        in the launcher column, and restored from the saved pickers. So the
+        page said "United States" over a Southeast chart and had no control
+        that could change it (Evan, 2026-09-18). The combo the row's Generate
+        reads is the one the page shows."""
         owner = self._owner
+        key, _code, fcst = self._region_spec()
         if self._mode != "Forecast":
-            return None, ""
-        _key, _code, fcst = self._region_spec()
+            if key == "conus":
+                return getattr(owner, "conus_sector", None), "Sector"
+            table = (getattr(owner, "_ANALYSIS_DOMAIN_ROW", None)
+                     or _ANALYSIS_DOMAIN_COMBOS)
+            name = table.get(key)
+            return (getattr(owner, name, None) if name else None), "Domain"
         if fcst == "CONUS":
             return getattr(owner, "fcst_sector", None), "Sector"
         name = _DOMAIN_COMBOS.get(fcst)
@@ -518,7 +536,8 @@ class ModelBrowser(QWidget):
         still = getattr(owner, "fcst_still", None)
         fhr = getattr(owner, "fcst_fhr", None)
         state = {
-            "key": _state_key(spec, self._mode, self._region_label, product),
+            "key": _state_key(spec, self._mode, self._region_label, product,
+                              sector),
             "mode": self._mode,
             "regions": [{"label": lab, "code": sp[2]} for lab, sp in self._regions()],
             "region": self._region_label,
@@ -1159,9 +1178,12 @@ class ModelBrowser(QWidget):
         if cb is None or value is None:
             return
         cb.setCurrentText(str(value))
-        self._aim()
         if self._mode == "Analysis":
+            # the analysis row's own combo: no fan changed, so the fan rota
+            # is not re-aimed (that kills a piece in flight)
             self._auto_generate_analysis()
+        else:
+            self._aim()
         self.refresh()
 
     def _generate(self, what="", hour=None):
