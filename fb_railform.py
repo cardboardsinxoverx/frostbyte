@@ -61,9 +61,10 @@ ICON_CHARS = 2
 
 # The accent buttons that mean "run this product" — pulled up into the head
 # row so the action is always visible, never below the block's own fold.
-# "Plot" was here for Skew-T, the one rail row that kept an inline run
-# button; it runs from the shared Generate bar now like every other row, so
-# the word is gone from the app.
+# Every registered rail row carries one again (frostbyte_gui's
+# _give_row_a_generate), beside the bar under the product display rather
+# than instead of it. One spelling only: "Plot" was here for Skew-T, the one
+# row that ever said something else, and that word is gone from the app.
 PRIMARY_TEXTS = {"Generate"}
 
 

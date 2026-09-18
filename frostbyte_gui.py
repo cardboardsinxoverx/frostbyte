@@ -29876,40 +29876,50 @@ class WeatherLauncherApp(QMainWindow):
             panel.activateWindow()
 
     # ------------------------------------------------------------------
-    # Generate, moved out from under the rail
+    # Generate: one per product, and one under the display
     # ------------------------------------------------------------------
-    # A Generate in the sidebar is a button whose result appears somewhere
-    # else. Under the product display it is a button beside the thing it
-    # makes, which is what Evan asked for -- and it means ONE button in ONE
-    # place rather than one per row scattered down a column.
+    # This started as ONE button in ONE place -- the bar under the product
+    # display, pointed at whichever row you last clicked. That bar stays,
+    # because a button beside the thing it makes is still worth having.
     #
-    # The rows keep their inputs; what they lose is their button. Clicking
-    # a row makes it the active one, and the bar's Generate says which row
-    # it will run so the pairing is never a guess.
-    # Rows whose Generate has moved under the product display:
-    # tab -> [(row widget, label, handler, gate), ...]. Class attributes so
-    # they exist before the first row registers itself -- the sub-tabs are
-    # built in declaration order and Aviation's rows land before any
-    # __init__-time dict would have been made.
+    # What it could not do is run a product you can SEE without first
+    # clicking its row: the rail scrolls, the bar does not, so a reader
+    # sitting on Trop Outlook read "⟳ Generate Storm tracker" under the
+    # globe and had no button next to the controls they had just set.
+    # Evan, 2026-09-17: "there needs to be a generate button for these
+    # products in the side bar... generate buttons, for each thing."
+    #
+    # So every registered row gets its own Generate back, up in the block's
+    # head row beside the product name (fb_railform hoists it there), and
+    # pressing one also aims the bar at that row so the two never disagree.
+    # Rows that run from a button of their own AND from the bar under the
+    # display: tab -> [(row widget, label, handler, gate), ...]. Class
+    # attributes so they exist before the first row registers itself -- the
+    # sub-tabs are built in declaration order and Aviation's rows land
+    # before any __init__-time dict would have been made.
     _run_rows = None
     _active_run_row = None
+    _row_run_btns = None
 
     def _register_run_row(self, tab, row, label, handler, gate=None):
-        """Say that `row`'s Generate lives under the display now.
+        """Give `row` a Generate of its own and list it under the display.
 
         `gate` is a button whose ENABLED state and tooltip this row's
         Generate should mirror -- for the rows that are not always runnable.
         TC Discussion is the one: _tc_discussion_ready() disables it and
-        writes the reason on it when there is no API key, and that logic has
-        to keep working with the button out of the row. Rather than move the
-        rule, the widget stays where it is (hidden) and the bar reads it.
+        writes the reason on it when there is no API key. That button IS the
+        row's Generate again (see _give_row_a_generate), so the rule now
+        lands on the button you press as well as on the bar that mirrors it.
         """
         if row is None:
             return
         if self._run_rows is None:
             self._run_rows = {}
             self._active_run_row = {}
+            self._row_run_btns = {}
         self._run_rows.setdefault(tab, []).append((row, label, handler, gate))
+        self._give_row_a_generate(tab, len(self._run_rows[tab]) - 1,
+                                  row, handler, gate)
         row.installEventFilter(self)
         for kid in row.findChildren(QWidget):
             # A click on a LABEL inside the row is still a click on the row.
@@ -29917,6 +29927,49 @@ class WeatherLauncherApp(QMainWindow):
             # their presses would break typing in them.
             if isinstance(kid, QLabel):
                 kid.installEventFilter(self)
+
+    def _give_row_a_generate(self, tab, idx, row, handler, gate=None):
+        """Put this product's own Generate back in the rail.
+
+        The button goes on the END of the flow row, which is where every
+        row-builder used to put it and where fb_railform looks: blockify()
+        scans from the back for an accent button whose text is in
+        PRIMARY_TEXTS and lifts it into the block's head row, so what lands
+        on screen is
+
+            Trop Outlook                        [Generate]
+            [Atlantic ▾]
+            Tropical Genesis
+
+        -- the action beside the name, above the block's own fold, never
+        chased down a scrolling column.
+
+        A GATED row keeps the button it already has rather than growing a
+        second one. TC Discussion's was built as a real Generate and then
+        hidden, purely so _tc_discussion_ready() had somewhere to write "no
+        API key" (see _register_run_row); showing it again makes the rule and
+        the button the same widget, which is what it was written as.
+
+        Pressing a row's Generate also AIMS the bar under the display at
+        that row. The bar reads the rail's active row and the rail highlights
+        it, so a press that ran Wind Shear while the bar still said "Generate
+        Storm tracker" would be two controls disagreeing about what you just
+        did.
+        """
+        lay = row.layout()
+        if lay is None:
+            return None
+        if gate is not None and gate.text().strip() == "Generate":
+            btn = gate
+            btn.show()
+        else:
+            btn = _btn("Generate", handler, width=84)
+            btn.setToolTip("Make this product now.")
+            lay.addWidget(btn)
+        btn.clicked.connect(
+            lambda _=False, t=tab, i=idx: self._set_active_run_row(t, i))
+        self._row_run_btns.setdefault(tab, {})[idx] = btn
+        return btn
 
     def _rehome_run_row(self, old, new):
         """Move any Generate-bar registration from `old` onto `new`.

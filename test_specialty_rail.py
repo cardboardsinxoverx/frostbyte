@@ -161,25 +161,58 @@ def test_the_block_still_names_itself_in_its_head_row(win):
                for w in kids), "the product tag left the head row"
 
 
-def test_the_action_is_out_of_the_scroller_entirely(win):
-    """This used to say "Generate rides the head row", because under the old
-    wrap the action sank to wherever the fold left it. It does not ride any
-    row now: it moved under the product display (Evan: "I don't need a
-    confusing Generate button anymore in the sidebar"), which keeps the same
-    promise more strongly — the button is OUTSIDE the scroll area, so no
-    amount of folding or scrolling can put it out of reach, and there is one
-    of them instead of one per block."""
+def test_every_product_has_a_generate_of_its_own(win):
+    """Each block runs itself, from a button in its own head row.
+
+    The rail spent a while with NO Generate in it at all — one button under
+    the product display, aimed at whichever row you last clicked. That bar
+    is still there and still says what it will run, but it cannot be the
+    only way in: the rail scrolls and the bar does not, so a reader sitting
+    on Trop Outlook read "⟳ Generate Storm tracker" under the globe with no
+    button beside the controls they had just set. Evan, 2026-09-17:
+    "generate buttons, for each thing."
+    """
     _goto(win, "Tropical")
     rows = win._run_rows.get("Tropical") or []
     assert rows, "Tropical registered no rows"
+    missing = []
     for row, label, _fn, _gate in rows:
-        strays = [b for b in row.findChildren(QPushButton)
-                  if b.text().strip() == "Generate" and not b.isHidden()]
-        assert not strays, f"{label} still shows a Generate in the rail"
+        if not [b for b in row.findChildren(QPushButton)
+                if b.text().strip() == "Generate" and not b.isHidden()]:
+            missing.append(label)
+    assert not missing, f"no Generate in the rail for: {missing}"
+
+
+def test_the_bar_under_the_display_is_out_of_the_scroller_entirely(win):
+    """The shared bar survives the per-row buttons, and keeps its own
+    promise: it is OUTSIDE the scroll area, so no amount of folding or
+    scrolling can put a Generate out of reach."""
+    _goto(win, "Tropical")
     btn = win._run_btns["Tropical"]
     rail = win._specialty_rail_scrolls["Tropical"]
     assert not rail.isAncestorOf(btn), "the action is inside the scroller"
     assert btn.text().startswith("⟳ Generate ")
+
+
+def test_a_rows_own_generate_runs_it_and_aims_the_bar(win, monkeypatch):
+    """Press the Wind Shear block's button and two things must happen: the
+    shear map is spawned, and the bar under the globe stops saying
+    "⟳ Generate Storm tracker" — two controls disagreeing about what just
+    ran is worse than either of them alone."""
+    _goto(win, "Tropical")
+    rows = win._run_rows["Tropical"]
+    btns = win._row_run_btns["Tropical"]
+    idx = next(i for i, (_r, lab, _f, _g) in enumerate(rows)
+               if lab == "Wind shear")
+    spawned = []
+    monkeypatch.setattr(win, "_spawn_job",
+                        lambda cmd, *a, **kw: spawned.append(cmd))
+    win._set_active_run_row("Tropical", 0)
+    btns[idx].click()
+    assert spawned, "the row's Generate ran nothing"
+    assert any("shear" in str(part) for part in spawned[0]), spawned[0]
+    assert win._active_run_row["Tropical"] == idx
+    assert win._run_btns["Tropical"].text().endswith("Wind shear")
 
 
 def test_a_tag_less_overflow_row_folds_into_its_product(win):

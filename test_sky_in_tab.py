@@ -913,20 +913,21 @@ def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path,
 
 
 # ---------------------------------------------------------------------------
-# Generate, moved out from under the rail
+# Generate: one per product, and one under the display
 # ---------------------------------------------------------------------------
-def test_the_rows_no_longer_carry_their_own_generate(win):
-    """Evan: "I don't need a confusing Generate button anymore in the
-    sidebar." A Generate in the rail is a button whose result appears
-    somewhere else."""
+def test_every_row_carries_its_own_generate(win):
+    """The rows have their buttons back (Evan, 2026-09-17: "generate
+    buttons, for each thing"). The bar under the display stays — it is the
+    one Generate that scrolling can never hide — but a product you can SEE
+    must be runnable from beside its own controls."""
     _goto(win)
     from PyQt6.QtWidgets import QPushButton
     rows = win._run_rows.get(TAB) or []
     assert rows, "no rows were registered"
-    for row, label, _fn, _gate in rows:
-        strays = [b for b in row.findChildren(QPushButton)
-                  if b.text().strip() == "Generate"]
-        assert not strays, f"{label} still has a Generate in the rail"
+    missing = [label for row, label, _fn, _gate in rows
+               if not [b for b in row.findChildren(QPushButton)
+                       if b.text().strip() == "Generate" and not b.isHidden()]]
+    assert not missing, f"no Generate in the rail for: {missing}"
 
 
 def test_one_generate_under_the_display_says_what_it_runs(win):
