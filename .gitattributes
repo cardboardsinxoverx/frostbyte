@@ -50,3 +50,9 @@ watch_wpac.sh export-ignore
 # (The pattern is quoted because the folder name has spaces in it; without
 # the quotes git reads the rest of the line as attribute names.)
 "GUIDES/RGB sat guides/Flutoprazepam.pdf" export-ignore
+
+# The boxology preprint: manuscript, figures, per-run results and the typhoon
+# track (12 MB). It is the paper's release, not something the app opens --
+# nothing under it is read at run time -- so it stays out of both installers.
+docs/boxology export-ignore
+docs/boxology/** export-ignore

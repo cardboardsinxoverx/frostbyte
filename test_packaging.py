@@ -127,7 +127,10 @@ def _dev_only(path):
     return (path in DEV_ONLY_FILES
             or fnmatch.fnmatch(os.path.basename(path), "test_*.py")
             or path.startswith("packaging/wheels/")
-            or path.startswith("GUIDES/.restyled-v2-backup/"))
+            or path.startswith("GUIDES/.restyled-v2-backup/")
+            # The boxology preprint's release: manuscript, figures, per-run
+            # results, the typhoon track. Nothing the app runs opens it.
+            or path.startswith("docs/boxology/"))
 
 
 @functools.lru_cache(maxsize=1)
