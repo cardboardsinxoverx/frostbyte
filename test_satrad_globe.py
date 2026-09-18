@@ -2215,6 +2215,8 @@ def test_the_boot_warm_starts_once_and_the_panel_defers_to_it(gui, started,
     bird's disk; a second call is a no-op, and the panel's own idle warm
     stands down while it runs — two warms at once is twice the connections
     to a public service for the same tiles."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("without QtWebEngine the boot warm stands down on purpose: nothing would read the tiles")
     gui._satrad_boot_warm = None
     try:
         gui._satrad_warm_start()

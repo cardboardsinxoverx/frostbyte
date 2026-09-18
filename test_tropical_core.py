@@ -145,9 +145,23 @@ def offline_chart(monkeypatch, tmp_path):
             kw.update(show_cone_and_forecast=True, consensus_forecast={
                 k: np.asarray(v, dtype=float) for k, v in track.items() if k != "init"})
         before = len(fb_softfail.entries())
-        asyncio.run(mod.create_plot({} if cone else {"GFS": track}, suffix, None, name,
-                                    sid, vmax, 1008, [lat - 1, lat], [lon + 1, lon],
-                                    lat, lon, official, {}, {}, "NW", 10, **kw))
+        try:
+            asyncio.run(mod.create_plot({} if cone else {"GFS": track}, suffix, None, name,
+                                        sid, vmax, 1008, [lat - 1, lat], [lon + 1, lon],
+                                        lat, lon, official, {}, {}, "NW", 10, **kw))
+        except OSError as e:
+            # The chart draws Natural Earth coastlines and borders. A dev box has
+            # them on disk; a fresh CI runner does not, cartopy goes to download
+            # them, and the socket above refuses. That is a machine without map
+            # data, not a broken chart -- but ONLY when the refusal came out of
+            # cartopy's shapefile reader. Any other fetch is the chart's own and
+            # still fails the test.
+            import traceback
+            frames = traceback.extract_tb(e.__traceback__)
+            if any("shapereader" in (f.filename or "") for f in frames):
+                pytest.skip("Natural Earth map data is not on this machine and the "
+                            "suite runs offline")
+            raise
         return plates, texts, fb_softfail.entries()[before:], tmp_path
     return _render
 

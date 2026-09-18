@@ -590,6 +590,8 @@ def test_a_product_surface_gets_the_view_it_needs():
     three, the context-menu suppression in two of those. Each difference is
     invisible until you meet it, and none is a decision anyone would defend
     twice."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("QtWebEngine is not installed here; the launcher builds no web view")
     view, page = G.make_web_view()
     assert page is not None, "no page was made, so nothing holds it"
     # Qt paints a web view WHITE until the document has a background of its
@@ -604,6 +606,8 @@ def test_a_document_with_its_own_styling_keeps_its_own_ground():
     """The Weather School is a light page. Painting the theme's dark ground
     behind it IS the flash rather than the cure, and nobody wrote a
     right-click handler for it either."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("QtWebEngine is not installed here; the launcher builds no web view")
     view, _page = G.make_web_view(background=False, menu=True)
     from PyQt6.QtCore import Qt as _Qt
     assert view.contextMenuPolicy() != _Qt.ContextMenuPolicy.NoContextMenu
@@ -705,6 +709,8 @@ def test_a_hidden_page_waits_to_be_seen_and_showing_it_starts_afresh():
 
 
 def test_a_page_with_no_hook_reloads_its_url_and_an_owner_can_opt_out():
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("QtWebEngine is not installed here; the launcher builds no web view")
     from PyQt6.QtCore import QUrl
     from PyQt6.QtWebEngineCore import QWebEnginePage
     _view, page, _reloads = _page_with_hook()

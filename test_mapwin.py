@@ -2950,6 +2950,8 @@ def test_the_embedded_pane_is_dark_before_its_page_paints():
     copies of that dance were folded into make_web_view the test failed on a
     string having moved while the pane was as dark as it ever was. What it
     is about is the colour, and the colour can simply be read back."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("QtWebEngine is not installed here; the launcher builds no web view")
     view, _page = frostbyte_gui.make_web_view()
     assert view.page().backgroundColor().name().lower() == \
         frostbyte_gui.C("terminal_bg").lower()
