@@ -42,10 +42,25 @@ this view: the time rail over the globe steps back through the archived analyses
 stops at now (Section~\ref{sec:timerail}), and the forecast lives on the \menu{Products}
 model page (Section~\ref{sec:forecast}).
 
-Every parameter rides the globe except the \menu{Wind Shear} ladder and the Middle East's
-\menu{Dust / Shamal} button. Those have no globe form: the shear buttons are grayed out
-anywhere but the RAP sectors of the \menu{United States}, and where one can be clicked the
-status line says so and points you at \uikey{Chart in Products}.
+Every parameter rides the globe except the Middle East's \menu{Dust / Shamal} button,
+which has no globe form; click it and the status line says so and points you at
+\uikey{Chart in Products}, where that chart is made.
+
+The \menu{Thermodynamics} and \menu{Wind Shear} tabs carry SPC's own parameter set.
+Thermodynamics runs the buoyancy ladder---\menu{SB}, \menu{ML} and \menu{MU CAPE},
+\menu{0-3 km CAPE}, \menu{Normalized CAPE}, \menu{Downdraft CAPE}, \menu{MU Lifted
+Index}---and the ingredients you read to decide whether to believe it: \menu{ML CIN},
+\menu{Surface Theta-E}, the \menu{100 mb Mixing Ratio} the mixed parcel was made from,
+its \menu{ML LCL Height}, and the \menu{700-500}, \menu{850-500} and \menu{0-3 km Lapse
+Rate}s. Wind Shear runs the bulk-shear ladder---\menu{Effective}, \menu{Sfc-1},
+\menu{Sfc-3}, \menu{Sfc-6} and \menu{Sfc-8 km}---and the rotation half:
+\menu{Effective SRH}, \menu{0-1 km SRH}, \menu{0-3 km SRH}, the \menu{Bunkers Storm
+Motion} every storm-relative number is measured against, the \menu{Critical Angle}, the
+\menu{0-2}, \menu{4-6} and \menu{9-11 km SR Wind}s, and the \menu{850-300 mb Mean Wind}.
+
+Both tabs are clickable on every region. Their flat charts are drawn by the CONUS engine
+alone, so on a GFS sector the button's tooltip says the chart half is gated while the
+globe still builds the product---which is what a click here does anyway.
 
 \menu{Region} and \menu{Sector} sit at the top of the rail. \menu{Region} opens on
 \menu{Global}; \menu{United States} carries the SPC sectors and the offshore boxes, and
@@ -147,8 +162,7 @@ with a GFS rung under the fronts and the belt for the detected lines.
 Every globe is the whole planet for one parameter, delivered as \textbf{data} rather
 than as a picture. One FrostByte blend---GFS at $0.25\degree$ for the base, ICON at
 13\,km across the frame, ICON-EU over Europe, and the NAM 3\,km nest over CONUS---a few
-minutes end to end. Everything on the Browse tabs rides it but the \menu{Wind Shear}
-ladder and \menu{Dust / Shamal}.
+minutes end to end. Everything on the Browse tabs rides it but \menu{Dust / Shamal}.
 
 You rarely wait for one. A parameter click shows that product's newest build off disk at
 once; with \emph{Auto} on, any globe older than about 45 minutes is rebuilt in the

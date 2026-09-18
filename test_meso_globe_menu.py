@@ -95,6 +95,27 @@ def test_the_menu_catalog_is_the_rows_catalog(win):
             f"{key}: the open group's products are not the row's"
 
 
+def test_every_browse_parameter_can_be_armed_on_the_products_page(win):
+    """🗺 Chart in Products hands the Products page a SUBCOMMAND, and that
+    page finds it by walking the region's own catalog for a label that
+    maps to it (_meso_product_label). A parameter Browse offers but the
+    catalog never names arms nothing and says so -- which is a dead button
+    on the panel, not an error anywhere.
+
+    So: every parameter in Browse's two severe tabs is nameable on the
+    CONUS row. They are CONUS-engine products (only weather_maps.py draws
+    the charts), and CONUS is the row that has to carry them."""
+    groups = win._meso_row_groups["conus"]
+    cmd_map = dict(G.WeatherLauncherApp._ANALYSIS_CMD)
+    cmd_map["Surface Analysis (MSLP)"] = "mslp"
+    named = {cmd_map.get(lab) for items in groups.values() for lab in items}
+    for tab in ("Thermodynamics", "Wind Shear", "Composite Indices"):
+        for label, sub, _engine in dict(fb_mapwin.CATEGORIES)[tab]:
+            assert sub in named, (
+                f"Browse offers {label!r} ({sub}) with no label on the "
+                f"Products page's CONUS catalog to arm it with")
+
+
 def test_menu_spec_over_kansas_offers_the_conus_catalog(win):
     spec = win._meso_menu_spec({"lat": 38.6, "lon": -98.2})
     assert spec["coords"] == "38.6°N 98.2°W"
