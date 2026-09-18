@@ -162,6 +162,65 @@ $T_{500}$ gates & \multicolumn{3}{c}{STJ $>-16\,\degC$, AJ $\le-34\,\degC$}\\
 \end{tabular}
 \end{constbox}
 
+\section{The jet axis}
+
+The axis of a jet is the \emph{line of maximum wind}, and FrostByte traces it as
+exactly that: the crest of the isotach field through the jet maxima. It is
+deliberately \emph{not} a streamline. Air flows \emph{through} a jet streak---it
+enters on one flank and leaves on the other---so the trajectory through a wind
+maximum peels off the core within a few hundred kilometers and spends the rest of
+its length on the jet's shoulder.
+
+The crest is walked on the unit sphere from each maximum, strongest first, both
+upstream and downstream, on the speed field $\tilde V=G_\sigma(V)$ smoothed at
+$\sigma=0.8\degree$. With $\mathbf p_k$ the current point, $\hat{\mathbf w}$ the unit
+wind and $\hat{\mathbf h}$ the line's own heading over its last four steps, each step
+of length $h$ (two grid cells, $0.25$--$0.5\degree$) is a predictor--corrector pair,
+\begin{align}
+  \mathbf q &= \mathbf p_k\cos h+\hat{\mathbf t}\sin h,
+  \qquad \hat{\mathbf t}=\frac{\pm\hat{\mathbf w}+\hat{\mathbf h}}
+                              {\lVert\pm\hat{\mathbf w}+\hat{\mathbf h}\rVert},\\
+  \mathbf p_{k+1} &= \mathbf q\cos s^{*}+\hat{\mathbf n}\sin s^{*},
+  \qquad s^{*}=\arg\max_{\lvert s\rvert\le0.8h}\tilde V\!\left(\mathbf q,s\right),
+  \label{eq:jetcrest}
+\end{align}
+where $\hat{\mathbf n}=\mathbf q\times\hat{\mathbf t}$ is the cross-heading normal and
+the maximum is found by \emph{hill-climbing from} $s=0$ (then refined by a three-point
+parabola), so the crest followed is always the \emph{nearest} one: a stronger jet
+running alongside cannot capture a weaker jet's axis. The wind enters only through
+$\hat{\mathbf t}$---it says which way is downstream.
+
+A walk ends where the air stops being jet-grade ($V<0.85\times$ the gradient-wind
+scaled class floor, or inside the closed-low firewall), at the grid edge, or where
+it meets an axis already traced, which it \emph{joins}: two maxima on one jet trace
+one line. The crest is declared lost when the walk runs more than $60\degree$ off the
+wind, turns more than $40\degree$ in one step, or slides sideways at the corrector's
+limit for six steps; a lost crest backs off its veering tail and joins a traced axis
+lying within $3\degree$ \emph{ahead along the wind} through jet-grade air, as the
+branches of a single jet do. Free-standing crests shorter than $2.5\degree$ are
+discarded.
+
+\subsection{Pinning the axis through its maxima}
+
+Jet maxima are located on the raw wind and the crest is walked on $\tilde V$, so an
+unconstrained line would pass a fraction of a degree off its own maximum. Each line
+is therefore warped through every maximum within $1.5\degree$ of it (or within
+$2\degree$ when the maximum's own cross-flow climb lands on that crest). With
+$\boldsymbol\delta_j$ the offset from the nearest vertex to maximum $j$ and
+$\ell$ arc length along the line,
+\begin{equation}
+  \mathbf p(\ell)\;\leftarrow\;\mathbf p(\ell)+\sum_j\boldsymbol\delta_j\,
+  \cos^{2}\!\Bigl(\frac{\pi}{2}\,\frac{\lvert\ell-\ell_j\rvert}{L_j}\Bigr),
+  \qquad \lvert\ell-\ell_j\rvert<L_j,
+  \label{eq:jetpin}
+\end{equation}
+with half-width $L_j=\max(3\degree,5\lVert\boldsymbol\delta_j\rVert)$, shortened so
+that it never reaches another pin or a junction. Each bump vanishes at every other
+pin, so all maxima are interpolated exactly and simultaneously, and the deflection
+stays under $\arctan(\pi/10)\approx17\degree$ unless a neighboring pin shortens
+$L_j$. A maximum within three vertices of a free end
+becomes the end of the line.
+
 \section{The ITCZ and monsoon trough}
 
 The inter-tropical convergence zone is located not by convergence but by the

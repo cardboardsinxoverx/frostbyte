@@ -1849,7 +1849,8 @@ def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
         return None
 
 
-def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7):
+def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7,
+                       ordered=False):
     """Put one arrowhead at the DOWNSTREAM end of a traced jet axis.
 
     streamplot draws its own direction arrows, but it parks them at the MIDDLE
@@ -1863,6 +1864,12 @@ def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7):
     the order streamplot happened to emit segments in: the tangent at each
     terminus is dotted with the flow there, and the end whose tangent points
     along the flow is the one the air is heading toward.
+
+    `ordered=True` is the crest tracer's case (trace_jet_ridges): its points
+    already run upstream -> downstream, so the last one IS the downstream
+    end and no wind lookup is made -- which also keeps the arrow right on a
+    grid whose axes this function's searchsorted cannot read (a north-first
+    latitude axis, a ring of longitudes).
     """
     try:
         if not segs:
@@ -1877,7 +1884,8 @@ def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7):
             return float(u[i, j]), float(v[i, j])
 
         best = None
-        for tip, prev in ((pts[-1], pts[-2]), (pts[0], pts[1])):
+        for tip, prev in (((pts[-1], pts[-2]),) if ordered else
+                          ((pts[-1], pts[-2]), (pts[0], pts[1]))):
             tan = np.asarray(tip, float) - np.asarray(prev, float)
             n = float(np.hypot(*tan))
             if n < 1e-9:
@@ -2336,6 +2344,12 @@ def compute_vorticity(u, v, lat, lon):
     u_y[1:-1, :] = (u[2:, :] - u[:-2, :]) / (2 * dy)
 
     return (v_x - u_y) * 1e5
+
+
+# The unpatched body, by identity. The SH adapters re-point the module global
+# at a cyclonic-positive wrapper; code that has to know whether it is reading
+# RAW zeta (anticyclonic-positive south of the equator) asks `is` this.
+_RAW_COMPUTE_VORTICITY = compute_vorticity
 
 
 def polar_vorticity(lon2d, lat2d, u, v, proj, ngrid=420):
@@ -3305,34 +3319,141 @@ def overlay_itcz(ax, extent, lon2d, lat2d, u850, v850, label=True):
         return 0
 
 
+# WHICH closed lows get the jet firewall.
+#
+# The closed-low test below (closed height minimum + a strongly cyclonic
+# vorticity core) cannot tell a tropical cyclone from an Aleutian low, and at
+# 300 hPa the second kind outnumbers the first twenty to one: the 18 Sep 2026
+# world frame returned 24 centres, 23 of them ordinary cold-core lows from 29N
+# to 84N and ONE tropical cyclone (Dujuan, 25.5N 141.8E). Every one of them
+# got the same 6-deg no-jet disc. The one at 54.5N 176.2W sat 6 deg north of
+# the strongest jet in the hemisphere, so the 148-kt North Pacific core lost
+# its axis, its streaks and its hatched max for a stretch south of the low.
+#
+# That is backwards. The firewall exists to keep the jet analysis off a
+# TROPICAL CYCLONE'S OWN circulation -- a warm-core wind ring that is not a
+# jet, and an outflow channel that would seed a bogus STJ. A cold-core
+# synoptic low is the opposite case: the jet wraps its equatorward flank
+# BECAUSE the low is there, and that is where the jet is strongest.
+#
+# The two are told apart the way they are defined: by the core. T500 within
+# TC_CORE_DISC_DEG of the centre, against the ring TC_ENV_RING_DEG around it.
+# Measured on that frame and on the 17 Sep 18Z one, at 300 and 200 hPa, both
+# hemispheres (102 closed lows in all):
+#     Dujuan                                       +2.7 K
+#     every low with >= 80 kt air inside 8 deg     -12.0 .. -1.1 K   (29)
+#     the rest: tropical wrinkles, polar lows      -5.8 .. +0.8 K
+# so the bar sits in the empty middle, on the warm side of zero: no low that
+# had a jet to lose came within 1.6 K of it. The handful at +0.5..+0.8 K were
+# all deep-tropical (15-17 deg) with nothing jet-grade in reach. A ring mean
+# cancels the background meridional gradient, which is why this works where
+# the same-LEVEL warm-core test draw_shortwave_axes tried did not: that one
+# was separating highs from domes, this one a hurricane from a cold pool.
+#
+# The disc and the ring stay CENTRED on the height minimum. Searching nearby
+# for a displaced warm core sounds kinder to a sheared storm, but two degrees
+# off the centre of a baroclinic low is its warm sector, and a disc there
+# reads warm against a ring that now holds the cold pool -- the Aleutian low
+# would be a hurricane again.
+#
+# At-level geometry was measured too and does NOT separate them: Dujuan's
+# 300-hPa depression (72 m over 5 deg, vorticity 33) sits squarely inside the
+# polar lows' range (64-178 m, 10-28). Warm core it is.
+#
+# What this does NOT fix: the closure test itself. A tropical cyclone whose
+# circulation has not built a closed HEIGHT MINIMUM at the chart level is
+# never found -- Dujuan at 65 kt on 17 Sep 18Z had its +2.7 K core at 500 hPa
+# and an open wave at 300. The old zone "covered" it only because an
+# unrelated neutral-core cell 4 deg south cast a disc that way.
+TC_WARM_CORE_MIN_K = 0.5
+TC_CORE_DISC_DEG = 1.5
+TC_ENV_RING_DEG = (4.0, 7.0)
+# ...and a latitude band, for two jobs. It is the ONLY test when there is no
+# 500-hPa temperature to read (the legacy no-classification branch), and with
+# one it stops a warm 500-hPa wrinkle in the Arctic from being read as a
+# hurricane. A tropical cyclone that is still warm-core at 300 hPa poleward
+# of 50 deg does not exist: by then it is an extratropical low inside the jet,
+# which is exactly the low this firewall has to leave alone.
+TC_ZONE_LAT_MAX_DEG = 50.0
+
+
 def detect_closed_low_zone(grid_x, grid_y, hgt, u, v,
                            scale_deg=5.0, vort_core_deg=2.0, vort_thresh=8.0,
-                           exclusion_radius_deg=6.0, edge_margin_deg=1.5):
-    """Closed-low / tropical-cyclone detector — the SAME physics test
-    draw_shortwave_axes already trusts: a centre is a CLOSED height minimum
-    over ~scale_deg whose OWN small-radius vorticity core is strongly
-    cyclonic. Returns (bool zone mask dilated to exclusion_radius_deg,
-    list of (lon, lat) centres). Used by the 300-hPa jet logic so a TC's
-    wind ring is never contoured as a jet streak or traced as a jet axis."""
-    from scipy.ndimage import maximum_filter, minimum_filter, distance_transform_edt
+                           exclusion_radius_deg=6.0, edge_margin_deg=1.5,
+                           temp_500=None, census=None):
+    """Tropical-cyclone firewall for the jet analysis.
+
+    Finds closed lows with the SAME physics test draw_shortwave_axes already
+    trusts -- a CLOSED height minimum over ~scale_deg whose OWN small-radius
+    vorticity core is strongly cyclonic -- and then keeps only the ones that
+    are TROPICAL: warm-core at 500 hPa (when `temp_500`, K or C, is given)
+    and inside TC_ZONE_LAT_MAX_DEG. See the block above for why and for the
+    numbers. Returns (bool zone mask, exclusion_radius_deg around each kept
+    centre; list of (lon, lat) kept centres), so a TC's wind ring is never
+    contoured as a jet streak or traced as a jet axis, and a cold-core
+    synoptic low -- the thing a jet wraps around -- casts no zone at all.
+
+    `census`, if a list, receives one dict per closed low FOUND, kept or not:
+    {lon, lat, warm_core_k (None without a temperature), firewalled, why}.
+    It is how the engine log and the tests see the lows that were spared.
+
+    Cyclonic is positive in BOTH hemispheres here: raw zeta is sign-flipped
+    south of the equator, unless an SH adapter has already re-pointed the
+    module-global compute_vorticity at a cyclonic-positive wrapper (the
+    Antarctic disc flips it around this very call). Before that a world frame
+    could not see a Southern Hemisphere cyclone at all."""
+    from scipy.ndimage import maximum_filter, minimum_filter
     lat1, lon1 = grid_y[:, 0], grid_x[0, :]
     d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
                    abs(float(np.nanmean(np.diff(lon1)))))
     hgt_s = gaussian_filter(hgt, sigma=2.0)
-    smooth_vort = gaussian_filter(compute_vorticity(u, v, grid_y, grid_x), sigma=2.0)
+    vort = compute_vorticity(u, v, grid_y, grid_x)
+    if compute_vorticity is _RAW_COMPUTE_VORTICITY:
+        vort = vort * np.where(np.asarray(grid_y) < 0, -1.0, 1.0)
+    smooth_vort = gaussian_filter(vort, sigma=2.0)
     finite_vort = np.where(np.isfinite(smooth_vort), smooth_vort, -1e9)
     closure_win = max(int(round(scale_deg / d_deg)), 3)
     vort_win = max(int(round(vort_core_deg / d_deg)), 3)
     interior = ((grid_x > EXTENT[0] + edge_margin_deg) & (grid_x < EXTENT[1] - edge_margin_deg) &
                 (grid_y > EXTENT[2] + edge_margin_deg) & (grid_y < EXTENT[3] - edge_margin_deg))
-    tc_center = ((hgt_s == minimum_filter(hgt_s, size=closure_win)) &
-                 (maximum_filter(finite_vort, size=vort_win) >= vort_thresh) & interior)
-    centres = [(float(grid_x[cy, cx]), float(grid_y[cy, cx]))
-               for cy, cx in zip(*np.where(tc_center))]
-    if tc_center.any():
-        zone = (distance_transform_edt(~tc_center) * d_deg) <= exclusion_radius_deg
-    else:
-        zone = np.zeros(hgt_s.shape, dtype=bool)
+    closed_low = ((hgt_s == minimum_filter(hgt_s, size=closure_win)) &
+                  (maximum_filter(finite_vort, size=vort_win) >= vort_thresh) & interior)
+
+    t5 = None
+    if temp_500 is not None:
+        t5 = np.asarray(temp_500, dtype='float64')
+        if t5.shape != hgt_s.shape or not np.isfinite(t5).any():
+            t5 = None
+
+    zone = np.zeros(hgt_s.shape, dtype=bool)
+    centres = []
+    for cy, cx in zip(*np.where(closed_low)):
+        clon, clat = float(grid_x[cy, cx]), float(grid_y[cy, cx])
+        # Plain lon/lat degrees, the metric the zone has always used -- but
+        # through the dateline, which the old index-space distance transform
+        # could not cross: a typhoon at 179E lost the half of its zone that
+        # lay in the western hemisphere.
+        dist = np.hypot((grid_x - clon + 180.0) % 360.0 - 180.0, grid_y - clat)
+        warm = None
+        if t5 is not None:
+            core = t5[dist <= TC_CORE_DISC_DEG]
+            ring = t5[(dist >= TC_ENV_RING_DEG[0]) & (dist <= TC_ENV_RING_DEG[1])]
+            if np.isfinite(core).any() and np.isfinite(ring).sum() >= 8:
+                warm = float(np.nanmean(core) - np.nanmean(ring))
+        if abs(clat) > TC_ZONE_LAT_MAX_DEG:
+            keep, why = False, f"poleward of {TC_ZONE_LAT_MAX_DEG:.0f} deg"
+        elif warm is None:
+            keep, why = True, "no 500-hPa temperature: latitude band only"
+        elif warm >= TC_WARM_CORE_MIN_K:
+            keep, why = True, "warm core"
+        else:
+            keep, why = False, "cold core"
+        if census is not None:
+            census.append({"lon": clon, "lat": clat, "warm_core_k": warm,
+                           "firewalled": keep, "why": why})
+        if keep:
+            centres.append((clon, clat))
+            zone |= dist <= exclusion_radius_deg
     return zone, centres
 
 
@@ -3482,6 +3603,19 @@ AJ_ANT_DEMOTE_RADIUS_M = 3000e3
 # jet, meanwhile, goes from 6 deg of drawn axis to 11.2 deg. Nothing about TC
 # rejection is traded away; only the false positives on sharply-curved jets.
 TC_CURV_RADIUS_M = 400e3
+TC_CURV_MIN_KT = 45.0
+
+
+def jet_vortex_cell(tc_zone, cyc_curv, wind_kts):
+    """Where the jet analysis may not go: the tropical-cyclone zone, plus any
+    >= TC_CURV_MIN_KT flow turning CYCLONICALLY tighter than TC_CURV_RADIUS_M
+    (a vortex ring, whatever kind of vortex -- this half is geometry and is
+    meant to be blind to warm core or cold). One body because three callers
+    build it -- jet_core_analysis and both polar discs -- and the streaks, the
+    core gate and the axis tracer all have to be refused the SAME cells."""
+    return tc_zone | ((cyc_curv > 1.0 / TC_CURV_RADIUS_M) &
+                      (wind_kts >= TC_CURV_MIN_KT))
+
 
 # A merged cluster keeps a STAR for any member this far from every seeded
 # core. The merge exists to stop duplicate AXES stacking on one jet, not to
@@ -3490,12 +3624,16 @@ TC_CURV_RADIUS_M = 400e3
 # pattern. 4 deg is wide enough that two stars never crowd each other.
 JET_STAR_MIN_SEP_DEG = 4.0
 
-# How many jet axes a GLOBAL frame will individually trace. Each one is a
-# separate streamline integration across the whole field, so this is a time
-# budget, not an aesthetic: a measured world 300 mb run seeded 56 axes and
-# spent ~17 minutes on them (its data took ~2.5). Cores past the budget are
-# demoted to stars, so every wind maximum is still marked -- see the demotion
-# in the core builder for why nothing is allowed to simply vanish.
+# How many jet maxima a GLOBAL frame HEADLINES (seed=True). It was born as a
+# time budget -- each seeded core used to be a separate streamline
+# integration across the whole field, and a measured world 300 mb run seeded
+# 56 of them and spent ~17 minutes doing it (its data took ~2.5). The axes
+# are crest walks now (trace_jet_ridges: the whole planet in a fraction of a
+# second) and EVERY max gets its axis, budget or no budget. What the budget
+# still decides is which maxima a world frame leads with: the browser globe
+# shows the seeded stars and their ovals at world zoom and brings the rest
+# in as you zoom. Cores past the budget are demoted, never dropped -- see
+# the demotion in the core builder for why nothing is allowed to vanish.
 #
 # 20 is chosen to cover both hemispheres' polar and subtropical jets with
 # room for the split-flow and superposed segments that make a world chart
@@ -3504,21 +3642,21 @@ JET_GLOBAL_MAX_AXES = 20
 
 
 def apply_jet_axis_budget(cores):
-    """Spend the global axis budget across BOTH hemispheres and both jet
+    """Spend the global headline budget across BOTH hemispheres and both jet
     families, instead of handing every slot to whichever hemisphere is in
     winter.
 
-    Each seeded core is an individual streamline integration across a
-    360-degree field -- a measured world 300 mb run seeded 56 and spent
-    seventeen minutes on them, against about two and a half for all of its
-    data -- so the cap is a TIME budget and it still holds exactly. What
-    changed is who spends it.
+    The cap began as a TIME budget (a streamline per seeded core: seventeen
+    minutes for a world frame's 56). The axes are crest walks now and every
+    core gets one regardless -- see JET_GLOBAL_MAX_AXES -- so what is
+    spent here is the world frame's first read: which maxima lead, and
+    which wait for zoom on the browser globe. The cap still holds exactly.
 
     Ranked by knots alone, the planet's twenty strongest cores on 30 Aug
     2026 were ALL southern (171 down to 142 kt, the SH in winter) and the
     strongest northern core -- 124 kt at 63.5N -- ranked thirty-third. So
-    every northern core was demoted and the world chart traced no northern
-    axis at all: the jet "never shows on the northern hemisphere", and in
+    every northern core was demoted and the world chart led with no northern
+    jet at all: the jet "never shows on the northern hemisphere", and in
     February it would be the south that vanished. The budget's own comment
     always said it was sized "to cover both hemispheres' polar and
     subtropical jets"; a global speed ranking cannot deliver that, because
@@ -3528,8 +3666,8 @@ def apply_jet_axis_budget(cores):
     in each group in turn. Both hemispheres and both families reach the
     chart, an empty group yields its turn rather than wasting a slot, and
     within any one group it is still strongest-first. Over budget, cores
-    are DEMOTED to stars (seed=False), never dropped -- the wind maximum
-    stays marked exactly where it is.
+    are DEMOTED (seed=False), never dropped -- the wind maximum stays
+    marked exactly where it is, on its axis.
 
     Regional frames never reach the cap (a CONUS chart seeds a handful), so
     this is global-only in practice as well as in intent. Returns the number
@@ -3562,10 +3700,11 @@ def apply_jet_axis_budget(cores):
             c['seed'] = False
             demoted += 1
     kept = [c for c in seeded if id(c) in keep]
-    print(f"  · Global frame: tracing {len(kept)} jet axes "
+    print(f"  · Global frame: leading with {len(kept)} jet maxima "
           f"({sum(1 for c in kept if float(c['lat']) >= 0)} northern, "
           f"{sum(1 for c in kept if float(c['lat']) < 0)} southern); "
-          f"{demoted} weaker core(s) kept as stars without their own axis.")
+          f"{demoted} weaker core(s) keep their star and their axis, and "
+          f"wait for zoom on the globe.")
     return demoted
 
 
@@ -3655,9 +3794,11 @@ def _class_color_at(segs, grid_x, grid_y, cls_grid, fallback):
         lon0, lat0 = float(grid_x[0, 0]), float(grid_y[0, 0])
         dlon = float(grid_x[0, 1] - grid_x[0, 0])
         dlat = float(grid_y[1, 0] - grid_y[0, 0])
-        j = int(round((float(px) - lon0) / dlon))
-        i = int(round((float(py) - lat0) / dlat))
         ny, nx = np.shape(cls_grid)
+        j = int(round((float(px) - lon0) / dlon))
+        if dlon and nx * abs(dlon) >= 360.0 - 1e-6:    # a ring of longitudes
+            j = min(j % int(round(360.0 / abs(dlon))), nx - 1)
+        i = int(round((float(py) - lat0) / dlat))
         if not (0 <= i < ny and 0 <= j < nx):
             return fallback
         return JET_CLASS_COLORS[int(cls_grid[i, j])]
@@ -3737,6 +3878,550 @@ def clip_jet_axis(ax, strm, grid_x, grid_y, keep):
                                  kept_xy[:, 1] - py))) > 2.0 * abs(dlon):
             p.remove()
     return len(idx)
+
+
+# --- THE JET AXIS IS THE CREST OF THE WIND, NOT A STREAMLINE ---------------
+# An axis used to be a streamline seeded at a jet max. That reads as right
+# and is wrong: air flows THROUGH a jet streak -- it enters on one flank and
+# leaves on the other -- so the trajectory through a maximum peels off the
+# core within a few hundred km and spends the rest of its length on the
+# jet's shoulder. Measured on the 18 Sep 2026 world frame: the axis "of" the
+# 125-kt Atlantic max ran upstream along the SOUTH EDGE of the Canadian jet,
+# 4-6 deg off its 122-kt core, and the 122-kt max's own line stopped dead at
+# its star. Evan: "the jet axis line should always pass through the hatched
+# jet max. it should also be placed along the axis of the strongest winds....
+# not placed randomly like it is here".
+#
+# So the axis is traced as what the manuals define it to be -- the line of
+# maximum wind. trace_jet_ridges walks the CREST of the isotach field: step
+# along the jet, then climb the speed profile across the heading to its
+# maximum. The wind only says which way is downstream.
+JET_AXIS_SMOOTH_DEG = 0.8     # crest field smoothing: the synoptic crest,
+                              # not the 3-km nest's every ripple
+JET_AXIS_PIN_REACH_DEG = 1.5  # a max this close to a traced crest is ON it
+JET_AXIS_ADOPT_REACH_DEG = 2.0   # ...or this close, when its own climb
+                                 # across the flow lands on that crest
+JET_AXIS_BRIDGE_DEG = 3.0     # a lost crest joins an axis this far AHEAD
+JET_AXIS_MIN_LEN_DEG = 2.5    # a free-standing stub shorter than this is
+                              # a bump in the field, not a jet
+JET_AXIS_MAX_CROSS_DEG = 60.0    # an "axis" running this far off the wind
+                                 # is following something that is not a jet
+JET_AXIS_MAX_KINK_DEG = 40.0     # per step; no real crest turns this hard
+
+
+def trace_jet_ridges(grid_x, grid_y, wind_kts, u, v, keep, cores):
+    """Trace the jet axes as CRESTS OF MAXIMUM WIND through the jet maxima.
+
+    Pure geometry, no artists: `grid_x`/`grid_y` a regular lon/lat mesh,
+    `wind_kts` the speed, `u`/`v` the flow (any one unit; only its direction
+    is read), `keep` the boolean jet-grade mask (the speed floor AND the
+    vortex firewall -- a crest that leaves it has ended), `cores` the
+    select_jet_cores list. Returns one dict per traced line:
+
+        {"core": <the core it was traced from>,
+         "pts":  (n, 2) lon/lat, ordered UPSTREAM -> DOWNSTREAM,
+         "arrow": True when the downstream end is the jet's own end
+                  (False when the line runs on as another axis)}
+
+    Every core is walked, strongest first, `seed` or not: `seed` only ever
+    existed because a streamline per core was slow (seventeen minutes for a
+    world frame), and because streamlines from two maxima on one jet stacked
+    duplicate lines. A crest costs milliseconds, and two maxima on one crest
+    trace the SAME line, so neither reason survives.
+
+    The walk, from each core, both ways:
+      predict  one step (2 cells, 0.25-0.5 deg) along the wind blended with
+               the line's own recent heading -- a crest is a curve with
+               momentum, and the wind alone would re-aim it across the
+               isotachs in every entrance and exit region;
+      correct  climb the smoothed speed profile ACROSS that heading to the
+               nearest crest, capped at 0.8 step sideways.
+    It ends where the air stops being jet-grade (`keep`), at the grid edge,
+    where it meets a line already traced (it JOINS it: one jet, one line),
+    or where the crest is lost -- the walk running across the wind, kinking,
+    or sliding sideways for six steps with no crest under it. A lost crest
+    backs off its veering tail and, if a traced axis lies within 3 deg
+    AHEAD ALONG THE WIND through jet-grade air, joins it: that is a branch
+    of one jet feeding the next streak, and an analyst closes that gap too.
+
+    THE PIN. Cores are maxima of the RAW wind; the crest is walked on a
+    smoothed field, so it passes a fraction of a degree off them -- and a
+    secondary max may sit a degree off the crest of its own jet. The chart's
+    promise is that the axis passes THROUGH the jet max, so every line is
+    warped through its maxima exactly: each pinned max pulls its nearest
+    vertex onto itself and the pull dies away as cos^2 over >= 3 deg of
+    line (never reaching another pin or a join, so every pin holds at once).
+    A max beside a line's free END becomes the end -- a line that overshoots
+    its star by a step and hooks back reads as a mistake.
+
+    Stepping is great-circle on the unit sphere, so the polar discs and a
+    dateline-crossing jet need no special case; a grid that spans 360 deg
+    is sampled as a ring."""
+    import math
+    if not cores:
+        return []
+    d2r = math.pi / 180.0
+    x1 = np.asarray(grid_x[0, :], dtype=float)
+    y1 = np.asarray(grid_y[:, 0], dtype=float)
+    if x1.size < 3 or y1.size < 3:
+        return []
+    x0, y0 = float(x1[0]), float(y1[0])
+    dx, dy = float(x1[1] - x1[0]), float(y1[1] - y1[0])
+    if dx == 0.0 or dy == 0.0:
+        return []
+    # A world grid carries its seam columns twice (the blend pads
+    # -180.5..180.25). One turn of the ring is sampled; the rest is the
+    # same air again.
+    ncyc = int(round(360.0 / abs(dx)))
+    cyclic = x1.size >= ncyc and abs(ncyc * abs(dx) - 360.0) < 1e-6
+    nx = ncyc if cyclic else x1.size
+    ny = y1.size
+    d_deg = 0.5 * (abs(dx) + abs(dy))
+
+    def _smooth(a):
+        a = np.asarray(a, dtype='float64')[:, :nx]
+        ok = np.isfinite(a)
+        mode = ['nearest', 'wrap' if cyclic else 'nearest']
+        sig = JET_AXIS_SMOOTH_DEG / max(d_deg, 1e-6)
+        num = gaussian_filter(np.where(ok, a, 0.0), sigma=sig, mode=mode)
+        if ok.all():
+            return num
+        den = gaussian_filter(ok.astype('float64'), sigma=sig, mode=mode)
+        return np.divide(num, den, out=np.full_like(num, np.nan),
+                         where=den > 1e-6)
+
+    S, U, V = _smooth(wind_kts), _smooth(u), _smooth(v)
+    K = np.asarray(keep, dtype=bool)[:, :nx]
+
+    h_deg = float(min(max(2.0 * d_deg, 0.25), 0.5))
+    h = h_deg * d2r
+    ds = h / 5.0
+    kcap = 4                                  # 0.8 step sideways, ~39 deg
+    cos_eps = math.cos(0.6 * h)
+    cos_flow = math.cos(JET_AXIS_MAX_CROSS_DEG * d2r)
+    cos_kink = math.cos(JET_AXIS_MAX_KINK_DEG * d2r)
+    cos_ahead = math.cos(35.0 * d2r)
+    max_steps = int(420.0 / h_deg)
+
+    def _fij(lon, lat):
+        fx = (lon - x0) / dx
+        if cyclic:
+            fx %= ncyc
+        return fx, (lat - y0) / dy
+
+    def _s1(F, lon, lat):
+        fx, fy = _fij(lon, lat)
+        j0, i0 = int(math.floor(fx)), int(math.floor(fy))
+        if i0 < 0 or i0 >= ny - 1:
+            return math.nan
+        if cyclic:
+            j0 %= ncyc
+            j1 = (j0 + 1) % ncyc
+            tx = fx - math.floor(fx)
+        else:
+            if j0 < 0 or j0 >= nx - 1:
+                return math.nan
+            j1, tx = j0 + 1, fx - j0
+        ty = fy - i0
+        return ((F[i0, j0] * (1 - tx) + F[i0, j1] * tx) * (1 - ty) +
+                (F[i0 + 1, j0] * (1 - tx) + F[i0 + 1, j1] * tx) * ty)
+
+    def _kept(p):
+        lon, lat = _ll(p)
+        fx, fy = _fij(lon, lat)
+        j, i = int(round(fx)), int(round(fy))
+        if cyclic:
+            j %= ncyc
+        return 0 <= i < ny and 0 <= j < nx and bool(K[i, j])
+
+    def _vec(lon, lat):
+        lo, la = lon * d2r, lat * d2r
+        c = math.cos(la)
+        return np.array([c * math.cos(lo), c * math.sin(lo), math.sin(la)])
+
+    def _ll(p):
+        return (math.atan2(p[1], p[0]) / d2r,
+                math.asin(max(-1.0, min(1.0, float(p[2])))) / d2r)
+
+    def _unit(w):
+        n = math.sqrt(float(w @ w))
+        return w / n if n > 1e-12 else None
+
+    def _tangent(d, p):
+        return _unit(d - p * float(d @ p))
+
+    def _flow(p):
+        lon, lat = _ll(p)
+        uu, vv = _s1(U, lon, lat), _s1(V, lon, lat)
+        if not (math.isfinite(uu) and math.isfinite(vv)):
+            return None
+        lo, la = lon * d2r, lat * d2r
+        e = np.array([-math.sin(lo), math.cos(lo), 0.0])
+        n = np.array([-math.sin(la) * math.cos(lo),
+                      -math.sin(la) * math.sin(lo), math.cos(la)])
+        return _unit(uu * e + vv * n)
+
+    def _crest(q, t, kmax):
+        """Climb the speed profile across heading `t` at `q` to the nearest
+        crest -> (point, capped). The NEAREST crest, by hill-climbing from
+        the predicted point, never the highest within reach: a stronger jet
+        running alongside must not capture this one's axis."""
+        nrm = np.cross(q, t)
+
+        def at(k):
+            return q * math.cos(k * ds) + nrm * math.sin(k * ds)
+
+        def f(k):
+            val = _s1(S, *_ll(at(k)))
+            return val if math.isfinite(val) else -math.inf
+
+        f0, fl, fr = f(0), f(-1), f(1)
+        if f0 == -math.inf:
+            return None, False
+        if fl <= f0 >= fr:
+            k, fa, fb, fc = 0, fl, f0, fr
+        else:
+            step = 1 if fr > fl else -1
+            k, fa, fb = step, f0, (fr if step == 1 else fl)
+            while True:
+                if abs(k) >= kmax:
+                    return _unit(at(k)), True
+                nxt = f(k + step)
+                if nxt <= fb:
+                    fc = nxt
+                    break
+                fa, fb, k = fb, nxt, k + step
+            if step == -1:
+                fa, fc = fc, fa
+        den = fa - 2.0 * fb + fc
+        off = 0.0
+        if math.isfinite(den) and den < -1e-9:
+            off = max(-0.5, min(0.5, 0.5 * (fa - fc) / den))
+        return _unit(at(k + off)), False
+
+    lines = []
+    ex = {"P": np.empty((0, 3)), "line": np.empty(0, int),
+          "idx": np.empty(0, int)}
+
+    def _arc(P):
+        if len(P) < 2:
+            return np.zeros(len(P))
+        seg = np.arccos(np.clip(np.einsum('ij,ij->i', P[1:], P[:-1]),
+                                -1.0, 1.0))
+        return np.concatenate([[0.0], np.cumsum(seg)])
+
+    def _shape(ln):
+        """The line as drawn: the walked crest, warped through its pins."""
+        base = ln["base"]
+        n = len(base)
+        if n < 2 or not ln["pins"]:
+            return base
+        s = _arc(base)
+        fixed = sorted(set([j for j, _ in ln["pins"]] +
+                           ([0] if ln["up"] else []) +
+                           ([n - 1] if ln["dn"] else [])))
+        out = base.copy()
+        for j, tgt in ln["pins"]:
+            d = tgt - base[j]
+            reach = max(3.0 * d2r, 5.0 * math.sqrt(float(d @ d)))
+            for o in fixed:
+                if o != j:
+                    reach = min(reach, abs(s[o] - s[j]))
+            if reach <= 1e-9:
+                out[j] = tgt
+                continue
+            r = np.minimum(np.abs(s - s[j]) / reach, 1.0)
+            out += (np.cos(0.5 * math.pi * r) ** 2)[:, None] * d[None, :]
+        return out / np.linalg.norm(out, axis=1)[:, None]
+
+    def _reindex():
+        P, L, I = [], [], []
+        for k, ln in enumerate(lines):
+            ln["shape"] = _shape(ln)
+            P.append(ln["shape"])
+            L.append(np.full(len(ln["shape"]), k))
+            I.append(np.arange(len(ln["shape"])))
+        if P:
+            ex["P"], ex["line"], ex["idx"] = (np.vstack(P),
+                                              np.concatenate(L),
+                                              np.concatenate(I))
+
+    def _near(p, cos_lim):
+        if not len(ex["P"]):
+            return None
+        dots = ex["P"] @ p
+        k = int(np.argmax(dots))
+        if dots[k] >= cos_lim:
+            return int(ex["line"][k]), int(ex["idx"][k])
+        return None
+
+    def _bridge(p, along):
+        if not len(ex["P"]) or along is None:
+            return None
+        dots = ex["P"] @ p
+        cand = np.where(dots >= math.cos(JET_AXIS_BRIDGE_DEG * d2r))[0]
+        if not len(cand):
+            return None
+        D = ex["P"][cand] - p
+        D = D - np.outer(D @ p, p)
+        nrm = np.linalg.norm(D, axis=1)
+        ok = nrm > 1e-9
+        ahead = np.zeros(len(cand), bool)
+        ahead[ok] = (D[ok] @ along) / nrm[ok] >= cos_ahead
+        cand = cand[ahead]
+        if not len(cand):
+            return None
+        k = int(cand[np.argmax(dots[cand])])
+        tgt = ex["P"][k]
+        for f in (0.2, 0.4, 0.6, 0.8):
+            m = _unit(p * (1.0 - f) + tgt * f)
+            if m is None or not _kept(m):
+                return None
+        return int(ex["line"][k]), int(ex["idx"][k])
+
+    def _march(start, sign, own):
+        """Walk the crest from `start`: sign +1 downstream, -1 upstream.
+        -> (points after start, the (line, vertex) it joined or None)."""
+        pts, p, last, capped_run = [], start, None, 0
+        # the far side of this line's OTHER half: everything but the eight
+        # vertices that lead away from the shared start
+        other = np.asarray(own[8:]) if len(own) > 8 else None
+        trail = np.empty((max_steps, 3))
+        for _ in range(max_steps):
+            w = _flow(p)
+            if w is None:
+                return pts, None
+            w = w * sign
+            t = w
+            if last is not None:
+                hd = _tangent(p - (pts[-4] if len(pts) >= 4 else start), p)
+                t = _unit(w + (hd if hd is not None else last))
+                if t is None:
+                    t = w
+            q = p * math.cos(h) + t * math.sin(h)
+            tq = _unit(-p * math.sin(h) + t * math.cos(h))
+            c, capped = _crest(q, tq, kcap)
+            if c is None or abs(_ll(c)[1]) > 88.5 or not _kept(c):
+                return pts, None
+            disp = _tangent(c - p, p)
+            if disp is None:
+                return pts, None
+            capped_run = capped_run + 1 if capped else 0
+            if float(disp @ w) < cos_flow or capped_run > 5 or \
+                    (last is not None and float(disp @ last) < cos_kink):
+                # The crest is lost. Back off the tail that was already
+                # veering, then join an axis lying ahead along the wind.
+                while pts:
+                    pw = _flow(pts[-1])
+                    sg = _tangent(pts[-1] - (pts[-2] if len(pts) > 1
+                                             else start), pts[-1])
+                    if pw is None or sg is None or \
+                            float(sg @ (pw * sign)) >= cos_ahead:
+                        break
+                    pts.pop()
+                p = pts[-1] if pts else start
+                pw = _flow(p)
+                return pts, _bridge(p, None if pw is None else pw * sign)
+            hit = _near(c, cos_eps)
+            if hit is not None:
+                return pts, hit
+            # a circumpolar jet comes back round to its own beginning
+            if other is not None and float(np.max(other @ c)) >= cos_eps:
+                return pts, None
+            if len(pts) > 12 and \
+                    float(np.max(trail[:len(pts) - 8] @ c)) >= cos_eps:
+                return pts, None
+            trail[len(pts)] = c
+            pts.append(c)
+            nl = _tangent(disp, c)
+            last = disp if nl is None else nl
+            p = c
+        return pts, None
+
+    def _foot(ln, vec):
+        base = ln["base"]
+        n = len(base)
+        j = int(np.argmax(base @ vec))
+        if j <= 2 and not ln["up"]:
+            j = 0
+        elif j >= n - 3 and not ln["dn"]:
+            j = n - 1
+        if ln["up"] and j == 0:
+            j = 1
+        if ln["dn"] and j == n - 1:
+            j = n - 2
+        if not (0 <= j < n) or any(abs(j - pj) <= 1 for pj, _ in ln["pins"]):
+            return None
+        return j
+
+    order = sorted(range(len(cores)), key=lambda i: -float(cores[i]['kt']))
+    threaded = {}
+    cos_reach = math.cos(JET_AXIS_PIN_REACH_DEG * d2r)
+    for ci in order:
+        if ci in threaded:
+            continue
+        c = cores[ci]
+        cv = _vec(float(c['lon']), float(c['lat']))
+        start = cv
+        w = _flow(cv)
+        if w is not None:
+            cp, capped = _crest(cv, w, int(round(1.5 * d2r / ds)))
+            if cp is not None and not capped and _kept(cp):
+                start = cp
+        hit = _near(start, math.cos(h))
+        if hit is not None:
+            # its climb across the flow lands on a crest already traced:
+            # the same jet, so that line is pinned through this max too
+            k = hit[0]
+            ang = math.acos(max(-1.0, min(1.0, float(
+                np.max(lines[k]["shape"] @ cv)))))
+            j = _foot(lines[k], cv)
+            if ang <= JET_AXIS_ADOPT_REACH_DEG * d2r and j is not None:
+                lines[k]["pins"].append((j, cv))
+                threaded[ci] = k
+                _reindex()
+                continue
+        fwd, dn = _march(start, +1, [])
+        bwd, up = _march(start, -1, [start] + fwd)
+        base = np.array(bwd[::-1] + [start] + fwd)
+        for _ in range(2):                  # [1 2 1]/4, ends held
+            if len(base) >= 3:
+                mid = base[:-2] + 2.0 * base[1:-1] + base[2:]
+                base[1:-1] = mid / np.linalg.norm(mid, axis=1)[:, None]
+        if dn is not None:
+            base = np.vstack([base, lines[dn[0]]["shape"][dn[1]]])
+        if up is not None:
+            base = np.vstack([lines[up[0]]["shape"][up[1]], base])
+        if up is None and dn is None and \
+                _arc(base)[-1] < JET_AXIS_MIN_LEN_DEG * d2r:
+            threaded[ci] = None
+            print(f"  · {JET_CLASS_NAMES.get(c.get('cls'), 'jet')} "
+                  f"{float(c['kt']):.0f} kt at ({float(c['lat']):.1f}, "
+                  f"{float(c['lon']):.1f}): no crest to follow (under "
+                  f"{JET_AXIS_MIN_LEN_DEG:g} deg of it) — star only")
+            continue
+        ln = {"core": ci, "base": base, "pins": [], "up": up, "dn": dn}
+        j0 = _foot(ln, cv)
+        if j0 is not None:
+            ln["pins"].append((j0, cv))
+        threaded[ci] = len(lines)
+        for oi in order:
+            if oi in threaded:
+                continue
+            ov = _vec(float(cores[oi]['lon']), float(cores[oi]['lat']))
+            if float(np.max(base @ ov)) >= cos_reach:
+                j = _foot(ln, ov)
+                if j is not None:
+                    ln["pins"].append((j, ov))
+                    threaded[oi] = len(lines)
+        lines.append(ln)
+        _reindex()
+
+    # A line another line takes up FROM ITS LAST VERTEX has not ended: the
+    # jet runs on as that other axis, which carries the arrow for both.
+    carried_on = {(ln["up"][0]) for ln in lines
+                  if ln["up"] and
+                  ln["up"][1] == len(lines[ln["up"][0]]["base"]) - 1}
+    out = []
+    for k, ln in enumerate(lines):
+        sh = ln["shape"].copy()
+        # a join takes the FINAL position of the vertex it joined -- that
+        # line may have been pinned again after this one met it
+        if ln["up"]:
+            sh[0] = lines[ln["up"][0]]["shape"][ln["up"][1]]
+        if ln["dn"]:
+            sh[-1] = lines[ln["dn"][0]]["shape"][ln["dn"][1]]
+        if len(sh) < 2:
+            continue
+        lon = np.degrees(np.arctan2(sh[:, 1], sh[:, 0]))
+        lat = np.degrees(np.arcsin(np.clip(sh[:, 2], -1.0, 1.0)))
+        if not cyclic:
+            lon = x0 + np.mod(lon - x0, 360.0)
+        out.append({"core": cores[ln["core"]],
+                    "pts": np.column_stack([lon, lat]),
+                    "arrow": ln["dn"] is None and k not in carried_on})
+    n_on = sum(1 for v_ in threaded.values() if v_ is not None)
+    print(f"• Jet axes: {len(out)} crest line(s) of maximum wind, through "
+          f"{n_on} of {len(cores)} jet maxima.")
+    return out
+
+
+def jet_axis_end_color(vals, cmap, norm, fallback):
+    """The colour an axis's end arrow wears: that of the LAST segment as
+    drawn, so the arrowhead can never disagree with the line it caps. A
+    line traced from a superposed core is magenta only where the
+    superposition is -- a thousand km downstream it is plain PFJ, and so
+    is its arrow."""
+    try:
+        if len(vals) and np.isfinite(vals[-1]):
+            return matplotlib.colors.to_hex(cmap(norm(float(vals[-1]))))
+    except Exception:
+        pass
+    return fallback
+
+
+def _split_at_dateline(pts):
+    """A lon/lat polyline cut where it crosses +/-180, each piece ending ON
+    the seam -- so a flat map never strokes a jet's dateline crossing as a
+    line back across the whole chart."""
+    pts = np.asarray(pts, dtype=float)
+    pieces, cur = [], [pts[0]]
+    for a, b in zip(pts[:-1], pts[1:]):
+        if abs(b[0] - a[0]) > 180.0:
+            edge = 180.0 if a[0] > 0 else -180.0
+            b_un = b[0] + (360.0 if a[0] > 0 else -360.0)
+            f = (edge - a[0]) / (b_un - a[0]) if b_un != a[0] else 0.0
+            latc = a[1] + f * (b[1] - a[1])
+            cur.append(np.array([edge, latc]))
+            pieces.append(np.array(cur))
+            cur = [np.array([-edge, latc])]
+        cur.append(b)
+    pieces.append(np.array(cur))
+    return [p for p in pieces if len(p) >= 2]
+
+
+def draw_jet_axis_line(ax, pts, grid_x, grid_y, color_field, lw_field,
+                       cmap, norm, zorder=4.5):
+    """Stroke one traced axis, coloured and weighted PER SEGMENT from the
+    cell each segment sits in -- the class of the air the line is IN (see
+    trace_jet_axes), and a width that swells with the wind. Returns
+    (segs, vals): the two-point lon/lat segments as drawn and the class
+    sentinel under each, aligned 1:1."""
+    from matplotlib.collections import LineCollection
+    lon0, lat0 = float(grid_x[0, 0]), float(grid_y[0, 0])
+    dlon = float(grid_x[0, 1] - grid_x[0, 0])
+    dlat = float(grid_y[1, 0] - grid_y[0, 0])
+    ny, nx = np.shape(color_field)
+    segs = []
+    for piece in _split_at_dateline(pts):
+        segs.extend(np.array([a, b]) for a, b in zip(piece[:-1], piece[1:]))
+    if not segs:
+        return [], np.empty(0)
+    mid = np.array([s.mean(axis=0) for s in segs])
+    jj = np.rint((mid[:, 0] - lon0) / dlon).astype(int)
+    if nx * abs(dlon) >= 360.0 - 1e-6:                 # a ring of longitudes
+        jj = np.mod(jj, int(round(360.0 / abs(dlon))))
+    jj = np.clip(jj, 0, nx - 1)
+    ii = np.clip(np.rint((mid[:, 1] - lat0) / dlat).astype(int), 0, ny - 1)
+    vals = np.asarray(color_field, dtype=float)[ii, jj]
+    lws = np.asarray(lw_field, dtype=float)[ii, jj]
+    proj = getattr(ax, 'projection', None)
+    if proj is not None:
+        flat = np.vstack(segs)
+        xy = proj.transform_points(ccrs.PlateCarree(),
+                                   flat[:, 0], flat[:, 1])[:, :2]
+        drawn = [xy[k:k + 2] for k in range(0, len(xy), 2)]
+        drawn = [d if np.isfinite(d).all() else None for d in drawn]
+    else:
+        drawn = list(segs)
+    ok = [k for k, d in enumerate(drawn) if d is not None]
+    if ok:
+        lc = LineCollection([drawn[k] for k in ok], cmap=cmap, norm=norm,
+                            linewidths=lws[ok], capstyle='round',
+                            zorder=zorder)
+        lc.set_array(vals[ok])
+        ax.add_collection(lc, autolim=False)
+    return segs, vals
 
 
 def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None):
@@ -4067,11 +4752,12 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                           'seed': True})
 
         # Members the merge folded away are still real wind maxima. The merge
-        # exists to stop duplicate AXES stacking along one jet — not to hide
-        # the jet's other streaks. Any folded member far enough from every
-        # seeded core keeps its STAR (seed=False, so it never re-traces an
-        # axis): a long jet genuinely carries an upstream and a downstream
-        # max, and showing one of them under-reports the pattern.
+        # names ONE headline max per jet — it is not there to hide the jet's
+        # other streaks. Any folded member far enough from every seeded core
+        # keeps its STAR (seed=False: a secondary max): a long jet genuinely
+        # carries an upstream and a downstream max, and showing one of them
+        # under-reports the pattern. The jet's axis is pinned through it
+        # like any other max (trace_jet_ridges).
         for m in members:
             if m in accepted:
                 continue
@@ -4082,7 +4768,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                     cm['lat'] - c['lat'])) >= JET_STAR_MIN_SEP_DEG
                    for c in cores):
                 print(f"  ★ Secondary {JET_CLASS_NAMES[cm['cls']]} max kept "
-                      f"(star only, no duplicate axis): {cm['kt']:.0f} kt at "
+                      f"(its own star, on its jet's axis): {cm['kt']:.0f} kt at "
                       f"({cm['lat']:.1f}, {cm['lon']:.1f})")
                 cores.append({'lon': cm['lon'], 'lat': cm['lat'],
                               'kt': cm['kt'], 'cls': cm['cls'],
@@ -4095,9 +4781,9 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     merged = len(raw) - len(cores)
     if cores:
         print(f"• Merged {merged} duplicate core(s) on shared jets -> "
-              f"seeding {seeds} streamline(s) through distinct jet cores"
-              + (f" (+{stars} secondary max{'es' if stars > 1 else ''} "
-                 f"starred without an axis)" if stars else "") + "...")
+              f"{seeds} distinct jet max{'es' if seeds != 1 else ''}"
+              + (f" (+{stars} secondary max{'es' if stars > 1 else ''})"
+                 if stars else "") + "...")
     else:
         print("  --> No significant jet cores found inside map extent.")
     return cores
@@ -4146,15 +4832,28 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     _d_deg = 0.5 * (abs(float(np.nanmean(np.diff(grid_y[:, 0])))) +
                     abs(float(np.nanmean(np.diff(grid_x[0, :])))))
     _sig = 0.1 / max(_d_deg, 1e-6)
-    tc_zone, tc_centres = detect_closed_low_zone(grid_x, grid_y, hgt, u, v)
+    # The firewall is for TROPICAL CYCLONES. The 500-hPa temperature is what
+    # tells one from the cold-core synoptic lows a jet legitimately wraps --
+    # see the TC_WARM_CORE_MIN_K block above detect_closed_low_zone.
+    closed_lows = []
+    tc_zone, tc_centres = detect_closed_low_zone(grid_x, grid_y, hgt, u, v,
+                                                 temp_500=temp_500,
+                                                 census=closed_lows)
     cyc_curv = compute_cyclonic_curvature(u, v, grid_y, grid_x,
                                           smooth_sigma=1.0 * _sig,
                                           kappa_sigma=3.0 * _sig)
-    vortex_cell = tc_zone | ((cyc_curv > 1.0 / TC_CURV_RADIUS_M) &
-                             (wind_kts >= 45))
-    for _clon, _clat in tc_centres:
-        print(f"  🌀 {int(level/100)}-hPa closed low/TC @ ({_clat:.1f}, "
-              f"{_clon:.1f}) — jet streaks & axes suppressed within 6°")
+    vortex_cell = jet_vortex_cell(tc_zone, cyc_curv, wind_kts)
+    for _low in closed_lows:
+        _dt = ("" if _low["warm_core_k"] is None
+               else f", ΔT500 {_low['warm_core_k']:+.1f} K")
+        if _low["firewalled"]:
+            print(f"  🌀 {int(level/100)}-hPa tropical cyclone @ "
+                  f"({_low['lat']:.1f}, {_low['lon']:.1f}) [{_low['why']}"
+                  f"{_dt}] — jet streaks & axes suppressed within 6°")
+        else:
+            print(f"  ○ {int(level/100)}-hPa closed low @ "
+                  f"({_low['lat']:.1f}, {_low['lon']:.1f}) [{_low['why']}"
+                  f"{_dt}] — a synoptic low, the jet beside it is analysed")
     # Sub/super-geostrophic gate scaling: trough bases run subgeostrophic
     # (fixed-kt gates under-detect there), ridge crests run supergeostrophic
     # (over-detect). Scales the DETECTION gates only; drawn isotach labels
@@ -4181,7 +4880,8 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
         streak_base = np.where(vortex_cell | _easterly, np.nan, wind_kts)
 
     out = {"jp": jp, "wind_kts": wind_kts, "tc_zone": tc_zone,
-           "tc_centres": tc_centres, "cyc_curv": cyc_curv,
+           "tc_centres": tc_centres, "closed_lows": closed_lows,
+           "cyc_curv": cyc_curv,
            "vortex_cell": vortex_cell, "gw_factor": gw_factor,
            "t500_c": t500_c, "cls_grid": cls_grid,
            # the grid spacing rides along: the chart clamps axis seeds a
@@ -4255,15 +4955,17 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
 def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
     """The jet-axis TRACING — the same one body, two callers rule the rest
     of the jet block follows. The CHART calls this with its own axes and
-    keeps every artist exactly as it always drew them: per-seed streamplot,
-    per-vertex class coloring, clip_jet_axis trim, one black-cased arrow at
-    the surviving downstream end. fb_meso_global calls it with a throwaway
-    PlateCarree axes that is never rendered, and takes the RETURN instead:
-    the traced trajectories as constant-class runs of [lon, lat] points,
-    ready for the browser to stroke.
+    keeps every artist: the crest lines of maximum wind (trace_jet_ridges),
+    coloured per segment by the class of the air they are in, one
+    black-cased arrow at each jet's own downstream end. fb_meso_global
+    calls it with a throwaway PlateCarree axes that is never rendered, and
+    takes the RETURN instead: the traced lines as constant-class runs of
+    [lon, lat] points, ready for the browser to stroke.
 
     `jca` is jet_core_analysis' dict; nothing is recomputed here that the
-    seam already computed. Returns [] when there is nothing to trace."""
+    seam already computed. `extent` is the callers' frame and is no longer
+    read: the crest walk runs on the data grid, and the map clips the ink.
+    Returns [] when there is nothing to trace."""
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     jp = jca["jp"]
@@ -4275,39 +4977,28 @@ def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
     v_smooth = jca["v_smooth"]
     _sel = jca["sel"]
     mask_thr = jca["mask_thr"]
-    d_deg = jca["d_deg"]
     if cls_grid is None or not jca["cores"]:
         return []
 
-    # --- TC firewall + trace mask ---------------------------------
-    # The ONLY thing NaN-ed out of the integration field is the vortex
-    # firewall: streamplot integrates 'both' directions, so a legit
-    # jet streamline that brushes a TC would otherwise get captured
-    # and loop the closed circulation. That firewall is a real
-    # topological hazard and has to be a hard hole in the field.
+    # --- where an axis may run -------------------------------------
+    # Jet-grade air outside the vortex firewall, and nowhere else. The
+    # floor is the class MEMBERSHIP floor, gradient-wind relieved in
+    # trough bases (never raised over ridges) and eased 15% so a line
+    # does not fray where its jet thins toward the floor. The firewall
+    # keeps an axis off a TC / closed low's own wind ring.
     #
-    # The SPEED floor deliberately is NOT applied here — it is applied
-    # to the drawn polyline afterwards by clip_jet_axis(). Putting it
-    # in the field was the bug behind "the jet axis is cut off": a
-    # streamline follows the wind, the wind is not parallel to its own
-    # isotachs, so the trajectory crosses the membership isotach a few
-    # degrees from the core and dies on the NaN there. Measured on the
-    # 2026-07-29 CONUS chart, that cost 6 deg of drawn axis out of a
-    # 50-deg jet, and it was NOT a resolution artifact — the native
-    # 0.1-deg grid truncated at exactly the same place as cartopy's
-    # 60x60 regrid. Trace on the flow, trim the line: same end points,
-    # no severed middle.
+    # The floor is a test on the LINE, never a hole in the field the line
+    # is traced on: the crest walk reads the whole wind and simply ends
+    # where the air under it stops being jet-grade.
     trace_floor = (mask_thr * np.minimum(gw_factor, 1.0) * 0.85)
     jet_grade = (wind_kts >= trace_floor) & (~vortex_cell)
-    u_jet = np.where(~vortex_cell, u_smooth, np.nan)
-    v_jet = np.where(~vortex_cell, v_smooth, np.nan)
 
     # --- color field from class sentinels --------------------------
     # classify_jet_airmass already applied the thermal boundaries
     # (-16/-34 C), the |lat| gates, the STJ height floor, and BOTH
     # curvature demotions (STJ = anticyclonic-only, AJ = cyclonic-
     # only; each demotes to PFJ). Sentinels per class keep the
-    # streamline coloring crisp: AJ -40, PFJ -20, STJ 0, and a
+    # axis coloring crisp: AJ -40, PFJ -20, STJ 0, and a
     # confirmed STJ/PFJ superposition paints +20 near its core.
     jet_color_field = np.select(_sel, [-40.0, -20.0, 0.0])
 
@@ -4331,153 +5022,56 @@ def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
     bounds = [-80, -34, -16, 5, 40]
     norm_jets = BoundaryNorm(bounds, cmap_jets.N)
 
-    # Integration mesh for the axis traces. On a GLOBAL frame this
-    # is decimated, and only this -- the fill, the contours and the
-    # clip mask below all keep the full grid.
+    # The axis is the CREST of the wind through the jet maxima -- see
+    # trace_jet_ridges for why it is no longer a streamline, and for the
+    # pin that puts every line exactly through its stars.
     #
-    # A jet axis is a large-scale curve: it is traced through a field
-    # already smoothed to u_smooth/v_smooth, and its drawn line moves
-    # by well under a linewidth when the integration step doubles.
-    # What DOES double is the number of RK steps each trajectory
-    # takes to cross a 360-degree domain, once per seeded core -- and
-    # that, with the axis budget above, is the seventeen minutes a
-    # measured world run spent here.
+    # It is coloured PER SEGMENT, from the class of the cell each segment
+    # sits in -- not in one colour off the core it was traced from. The
+    # class is a property of a CELL; a jet that runs out of subtropical
+    # air into polar air is a real thing that happens, and the line says
+    # so by changing colour where the air it is in changes. Painting the
+    # whole line its core's colour asserted a class for ground the line
+    # only passed over. jet_color_field carries one sentinel per class
+    # (AJ -40, PFJ -20, STJ 0, a confirmed superposition +20) and
+    # norm_jets/cmap_jets map those onto the same colours the class rings
+    # and the core stars use. The sentinel is read at the NEAREST cell,
+    # never interpolated, so no segment can carry an in-between value and
+    # quantise into a class that is not on the ground.
     #
-    # Decimating the mesh (not the data) keeps every field's values
-    # exactly as computed; the tracer simply reads them at every
-    # other point. clip_jet_axis still trims against the FULL-
-    # resolution jet_grade, so the ends of the line land where the
-    # jet-grade flow really ends.
-    _tr = 2 if (extent[1] - extent[0]) > 150 else 1
-    if _tr > 1:
-        print(f"  · Global frame: tracing jet axes on every "
-              f"{_tr}nd grid point (the drawn line is unchanged; the "
-              f"integration is {_tr * _tr}x cheaper).")
-    x_1d = grid_x[0, ::_tr]
-    y_1d = grid_y[::_tr, 0]
-    u_jet = u_jet[::_tr, ::_tr]
-    v_jet = v_jet[::_tr, ::_tr]
-    jet_color_field = jet_color_field[::_tr, ::_tr]
-    lw_dynamic = lw_dynamic[::_tr, ::_tr]
-
-    # One streamplot call PER seed: every call gets a fresh density
-    # occupancy grid, so parallel STJ/PFJ axes 3-6° apart BOTH render
-    # (a single call would suppress the second line as too close).
-    # The flip side: integration_direction='both' traces the WHOLE
-    # jet from any seed, so two same-class maxes far apart along ONE
-    # jet would stack duplicate axes. Draw strongest-first and skip a
-    # seed within 2° of an already-traced SAME-class trajectory —
-    # different classes are never suppressed (that's the split-flow
-    # case the per-seed calls exist for). Its jet-max star stays.
-    _traced = []            # (core, segs, color array) per seed
-    drawn_paths = {cid: np.empty((0, 2)) for cid in
-                   (JET_AJ, JET_PFJ, JET_STJ)}
-    for c in sorted(cores, key=lambda k: -k['kt']):
-        # seed=False members are secondary maxima on an already-traced
-        # jet: they keep their star, they never re-trace an axis.
-        if not c.get('seed', True):
+    # No casing on the axis. One stroke width has to serve a line whose
+    # own width varies along its length (lw_dynamic scales it with
+    # speed), so any casing reads thin at the core and heavy on the
+    # flanks -- there is no width that is right everywhere. The line
+    # carries itself: class-coloured, and thicker than anything else on
+    # the chart.
+    _traced = []            # (core, segs, sentinel array, arrow?) per line
+    for ln in trace_jet_ridges(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
+                               jet_grade, cores):
+        c = ln["core"]
+        _segs, _vals = draw_jet_axis_line(ax, ln["pts"], grid_x, grid_y,
+                                          jet_color_field, lw_dynamic,
+                                          cmap_jets, norm_jets)
+        if not _segs:
             continue
-        prev = drawn_paths[c['cls']]
-        if prev.size:
-            _dlon_p = (prev[:, 0] - c['lon']) * np.cos(np.deg2rad(c['lat']))
-            if float(np.min(np.hypot(_dlon_p, prev[:, 1] - c['lat']))) < 2.0:
-                print(f"  ↩ {JET_CLASS_NAMES[c['cls']]} {c['kt']:.0f} kt at "
-                      f"({c['lat']:.1f}, {c['lon']:.1f}): same-class axis already "
-                      f"traced through here — marker kept, duplicate line skipped")
-                continue
-        # Clamp the seed just inside the MAP FRAME: cartopy's
-        # streamplot regrids the vector field to the axes extent, so
-        # a seed in the 0.5° data fringe outside the frame raises
-        # "Starting point outside of data boundaries" — which the
-        # outer try/except would turn into a blank map. A fringe
-        # core's axis still traces from the frame edge along the
-        # whole jet (integration_direction='both').
-        _sx = float(np.clip(c['lon'], extent[0] + d_deg,
-                            extent[1] - d_deg))
-        _sy = float(np.clip(c['lat'], extent[2] + d_deg,
-                            extent[3] - d_deg))
-        # The axis is coloured PER VERTEX, from the class of the cell
-        # each step passes through -- not in one colour off the seed.
-        #
-        # The class is a property of a CELL. The trajectory is not: it
-        # is integrated on the flow with only the vortex firewall
-        # punched out of it (see the trace-mask note above), so nothing
-        # keeps a streamline inside the class it was seeded in, and
-        # nothing should -- a jet that runs out of subtropical air into
-        # polar air is a real thing that happens, and stopping the line
-        # at the boundary would sever an axis that is physically
-        # continuous. What was wrong was PAINTING the whole line the
-        # seed's colour: an STJ seed whose trajectory curved down into
-        # a trough drew a fully subtropical-coloured axis through
-        # polar-front air, and the chart asserted a class for ground
-        # the line only passed over.
-        #
-        # jet_color_field carries one sentinel per class (AJ -40,
-        # PFJ -20, STJ 0, a confirmed superposition +20) and
-        # norm_jets/cmap_jets map those onto the same colours the
-        # class rings and the core stars use, so the axis still reads
-        # as one jet with its streaks -- it just changes colour where
-        # the air it is in changes. Where a line runs one class end to
-        # end, which is the common case, nothing about it changes.
-        #
-        # streamplot with an ARRAY colour emits one two-point segment
-        # per vertex pair with the colour array aligned 1:1, which is
-        # the same property clip_jet_axis relies on to trim per-vertex
-        # (it was written for this case and has been taking the
-        # solid-colour fallback ever since).
-        #
-        # streamplot INTERPOLATES the field along the trajectory, so a
-        # segment straddling a class boundary carries an in-between
-        # value; norm_jets quantises it back into a class bin, so the
-        # drawn colour is always one of the four. The one way that
-        # could invent a class is a boundary whose two sides sit either
-        # side of a THIRD bin -- AJ (-40) directly against STJ (0)
-        # would interpolate through the PFJ bin and paint a PFJ segment
-        # on a boundary that has no PFJ air on it. The classifier's own
-        # latitude gates make that geometry impossible (AJ needs
-        # |lat| >= 50, STJ |lat| <= 40, so the two can never be
-        # adjacent), but it is the assumption to check first if a
-        # one-segment class ever shows up somewhere absurd.
-        _axis_c = (JET_SUP_COLOR if c['superposed']
-                   else JET_CLASS_COLORS[c['cls']])
-        strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
-                             color=jet_color_field,
-                             cmap=cmap_jets, norm=norm_jets,
-                             linewidth=lw_dynamic, arrowsize=3.0,
-                             start_points=[(_sx, _sy)], density=2.0,
-                             integration_direction='both',
-                             zorder=4.5, transform=ccrs.PlateCarree())
-        # No casing on the axis. One stroke width has to serve a
-        # line whose own width varies along its length (lw_dynamic
-        # scales it with speed), so any casing reads thin at the core
-        # and heavy on the flanks -- there is no width that is right
-        # everywhere. The line carries itself: class-coloured, and
-        # thicker than anything else on the chart.
-        # Trim the traced line back to jet-grade flow (see
-        # clip_jet_axis: the speed floor is a POST filter, never a
-        # NaN in the integration field).
-        clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
-        _segs = strm.lines.get_segments()
-        # One arrow at the surviving downstream end. streamplot's own
-        # mid-line arrows are unreliable here -- clip_jet_axis removes
-        # any that sat on a trimmed tail, leaving axes with no
-        # direction at all. See arrow_jet_axis_end.
-        # The arrow takes the class of the ground it is STANDING on,
-        # not the seed's: it marks the downstream end, which is the end
-        # most likely to have left the class it started in, and an
-        # STJ-coloured arrowhead on a PFJ-coloured tail would put the
-        # contradiction at the one place the eye goes first.
-        arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
-                           color=_class_color_at(_segs, grid_x, grid_y,
-                                                 cls_grid, _axis_c)
-                           if not c['superposed'] else _axis_c)
-        if _segs:
-            drawn_paths[c['cls']] = np.vstack([prev] + _segs)
-            _arr = strm.lines.get_array()
-            _traced.append((c, [np.asarray(sg, dtype=float)
-                                for sg in _segs],
-                            None if _arr is None
-                            else np.asarray(_arr, dtype=float)))
+        # One arrow, at the jet's own downstream end -- and none where
+        # the line runs on as another axis, which carries the arrow for
+        # both. It takes the class of the ground it is STANDING on, not
+        # the core's: the downstream end is the end most likely to have
+        # left the class it started in, and a mismatched arrowhead would
+        # put the contradiction at the one place the eye goes first.
+        if ln["arrow"]:
+            _axis_c = (JET_SUP_COLOR if c['superposed']
+                       else JET_CLASS_COLORS[c['cls']])
+            arrow_jet_axis_end(
+                ax, _segs[-3:], grid_x[0, :], grid_y[:, 0],
+                u_smooth, v_smooth, ordered=True,
+                color=jet_axis_end_color(
+                    _vals, cmap_jets, norm_jets,
+                    _class_color_at(_segs, grid_x, grid_y, cls_grid,
+                                    _axis_c)))
+        _traced.append((c, [np.asarray(sg, dtype=float) for sg in _segs],
+                        np.asarray(_vals, dtype=float), bool(ln["arrow"])))
     if cores:
         for patch in ax.patches:
             if type(patch) == matplotlib.patches.FancyArrowPatch:
@@ -4486,14 +5080,15 @@ def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
 
 
     # ---- the geometry, for the caller that draws in a browser ----------
-    # Segments arrive one vertex pair at a time with the color array
-    # aligned 1:1 (the same property clip_jet_axis relies on); stitching
-    # consecutive same-class segments back into runs gives the viewer the
-    # chart's per-vertex class coloring at polyline cost. The LAST run of
-    # each seed carries the arrow, on the class of the ground it stands on
-    # -- the chart's own rule for where the arrowhead's color comes from.
+    # Segments arrive one vertex pair at a time with the class sentinel
+    # aligned 1:1; stitching consecutive same-class segments back into runs
+    # gives the viewer the chart's per-segment class coloring at polyline
+    # cost (a dateline crossing breaks a run the same way a class change
+    # does). The LAST run of a line that ends as its own jet carries the
+    # arrow, on the class of the ground it stands on -- the chart's own
+    # rule for where the arrowhead's color comes from.
     out = []
-    for c, segs, vals in _traced:
+    for c, segs, vals, arrow in _traced:
         seed_cls = ("SUP" if c["superposed"]
                     else JET_CLASS_NAMES.get(c["cls"], "PFJ"))
         runs, cur, cur_cls = [], [], None
@@ -4520,7 +5115,8 @@ def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
         if len(cur) >= 2:
             runs.append({"cls": cur_cls, "pts": cur})
         if runs:
-            runs[-1]["arrow"] = True
+            if arrow:
+                runs[-1]["arrow"] = True
             out.append({"cls": JET_CLASS_NAMES.get(c["cls"], ""),
                         "sup": bool(c["superposed"]), "runs": runs})
     return out
@@ -17664,7 +18260,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         # streak contours (and, below, the axis tracer) are gated by two
         # independent vortex tests before anything is drawn:
         #   (a) closed-low test — closed height minimum + strong cyclonic vort
-        #       core, the same detector draw_shortwave_axes already uses;
+        #       core, the same detector draw_shortwave_axes already uses, KEPT
+        #       ONLY WHERE THE CORE IS WARM at 500 hPa: a cold-core synoptic
+        #       low is what a jet wraps around, and firewalling those cut the
+        #       strongest jet on the map (see TC_WARM_CORE_MIN_K);
         #   (b) turning-radius test — >=45 kt flow curving CYCLONICALLY tighter
         #       than TC_CURV_RADIUS is a vortex ring, not a jet. Direction alone
         #       ("no easterly jets") is NOT sufficient: an NH TC's southern

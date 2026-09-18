@@ -928,7 +928,7 @@ def render_jet300(lat_max, lon0, valid_dt):
     """300 hPa jet with the ENGINE's full classification suite: STJ/PFJ/AJ
     airmass classes (500-hPa thermal + |lat| + height-floor + curvature gates),
     gradient-wind-scaled thresholds, TC firewall, per-class isotach streaks,
-    per-core axis streamlines, and starred jet maxima — ported from
+    crest-of-maximum-wind jet axes, and starred jet maxima — ported from
     generate_upper_air_map onto the polar disc."""
     from matplotlib.colors import BoundaryNorm, ListedColormap
     d = _fetch_isobaric(lat_max, 30000, _fetch_dt(valid_dt))
@@ -971,22 +971,29 @@ def render_jet300(lat_max, lon0, valid_dt):
         # vorticity via the module-global compute_vorticity; SH cyclones have
         # negative raw zeta, so flip ONLY around this call (a process-global
         # patch would double-flip z500's own manual negation).
+        #
+        # The firewall is for TROPICAL cyclones: the detector keeps a closed
+        # low only if its 500-hPa core is warm and it sits equatorward of
+        # wm.TC_ZONE_LAT_MAX_DEG, so the temperature is read FIRST. On this
+        # disc that leaves the zone empty nearly always, which is the point --
+        # it used to blank the jet beside every Southern Ocean low.
+        t500_c, cls = None, None
+        if d5 and d5.get('temp') is not None \
+                and np.asarray(d5['temp']).shape == wind_kts.shape:
+            t500_c = np.asarray(d5['temp'], dtype='float64') - 273.15
         _orig_cv = wm.compute_vorticity
         wm.compute_vorticity = lambda uu, vv, la, lo: -_orig_cv(uu, vv, la, lo)
         try:
-            tc_zone, tc_centres = wm.detect_closed_low_zone(lon, lat, hgt, u, v)
+            tc_zone, tc_centres = wm.detect_closed_low_zone(
+                lon, lat, hgt, u, v, temp_500=t500_c)
         finally:
             wm.compute_vorticity = _orig_cv
         cyc = wm.compute_cyclonic_curvature(u, v, lat, lon,
                                             smooth_sigma=1.0 * _sig,
                                             kappa_sigma=3.0 * _sig)
-        vortex_cell = tc_zone | ((cyc > 1.0 / wm.TC_CURV_RADIUS_M) &
-                                 (wind_kts >= 45))
+        vortex_cell = wm.jet_vortex_cell(tc_zone, cyc, wind_kts)
         gw = wm.gradient_wind_speed_factor(hgt, lon, lat, cyc, wind_kts)
-        t500_c, cls = None, None
-        if d5 and d5.get('temp') is not None \
-                and np.asarray(d5['temp']).shape == wind_kts.shape:
-            t500_c = np.asarray(d5['temp'], dtype='float64') - 273.15
+        if t500_c is not None:
             cls = wm.classify_jet_airmass(t500_c, cyc, lat, hgt, 30000,
                                           wind_kts=wind_kts)
         if cls is not None:
@@ -1031,13 +1038,10 @@ def render_jet300(lat_max, lon0, valid_dt):
             core_eff = core_thr * _gw_gate
             mask_eff = mask_thr * _gw_gate
             jet_mask = wind_kts >= mask_eff
-            # Integrate on the FLOW (vortex firewall only); the speed floor is
-            # applied to the drawn line afterwards by wm.clip_jet_axis. A
-            # speed-NaN'd field kills the whole trajectory the first time the
-            # streamline crosses its own membership isotach — see the helper.
+            # Where an axis may run: jet-grade air outside the vortex
+            # firewall. A test on the LINE -- the crest walk reads the whole
+            # wind and ends where the air under it stops being jet-grade.
             jet_grade = (wind_kts >= mask_eff * 0.85) & (~vortex_cell)
-            u_jet = np.where(~vortex_cell, u_kt_sm, np.nan)
-            v_jet = np.where(~vortex_cell, v_kt_sm, np.nan)
             color_field = np.select(_sel, [-40.0, -20.0, 0.0])
             ext = [-180.0, 180.0, -90.0, float(lat_max)]
             cores = wm.select_jet_cores(lon, lat, wind_kts, u_kt_sm, v_kt_sm, cls,
@@ -1054,44 +1058,33 @@ def render_jet300(lat_max, lon0, valid_dt):
                                         wm.JET_CLASS_COLORS[wm.JET_STJ],
                                         wm.JET_SUP_COLOR])
             norm_jets = BoundaryNorm([-80, -34, -16, 5, 40], cmap_jets.N)
-            # Regrid the vector field to PROJECTED space ONCE (rotating the
-            # vectors into the map frame). streamplot with transform= would
-            # redo this per seed — ~20 seeds × a hemispheric regrid is what
-            # once blew a 500 s render budget.
-            from cartopy.vector_transform import vector_scalar_to_grid
-            # jet_grade rides along as a scalar so the post-trim happens on the
-            # same projected grid the streamlines were integrated on.
-            xs, ys, uP, vP, cP, lwP, gP = vector_scalar_to_grid(
-                ccrs.PlateCarree(), proj, 240, lon, lat, u_jet, v_jet,
-                color_field, lw_dyn, jet_grade.astype(float))
-            keepP = np.isfinite(gP) & (gP >= 0.5)
-            x1p, y1p = xs[0, :], ys[:, 0]
-            drawn_seeds = {cid: [] for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ)}
-            for c in sorted(cores, key=lambda k: -k['kt']):
-                if not c.get('seed', True):
-                    continue          # secondary max: star only, no axis
-                near = [s for s in drawn_seeds[c['cls']]
-                        if np.hypot((s[0] - c['lon']) * np.cos(np.deg2rad(c['lat'])),
-                                    s[1] - c['lat']) < 2.0]
-                if near:
-                    continue
-                px, py = proj.transform_point(
-                    float(np.clip(c['lon'], -180.0 + d_deg, 180.0 - d_deg)),
-                    float(np.clip(c['lat'], -90.0 + d_deg, lat_max - d_deg)),
-                    ccrs.PlateCarree())
-                if not (x1p[0] < px < x1p[-1] and y1p[0] < py < y1p[-1]):
-                    continue
-                try:
-                    _strm = ax.streamplot(x1p, y1p, uP, vP, color=cP,
-                                          cmap=cmap_jets, norm=norm_jets,
-                                          linewidth=lwP, arrowsize=3.0,
-                                          start_points=[(px, py)], density=2.0,
-                                          integration_direction='both',
-                                          zorder=4.5)
-                    wm.clip_jet_axis(ax, _strm, xs, ys, keepP)
-                    drawn_seeds[c['cls']].append((c['lon'], c['lat']))
-                except Exception as _se:
-                    logging.warning(f"jet axis streamline skipped: {_se}")
+            # The axes: the engine's crest tracer, the same body the sector
+            # charts and the browser globe draw from. An axis is the line of
+            # MAXIMUM WIND through its jet maxima -- it used to be a
+            # streamline seeded at each max, and a streamline peels off the
+            # core onto the jet's shoulder (see wm.trace_jet_ridges). The
+            # walk is great-circle on the sphere over a ring of longitudes,
+            # so the disc needs no projected regrid and the pole is not a
+            # special case.
+            try:
+                for _ln in wm.trace_jet_ridges(lon, lat, wind_kts, u_kt_sm,
+                                               v_kt_sm, jet_grade, cores):
+                    _c = _ln["core"]
+                    _segs, _vals = wm.draw_jet_axis_line(
+                        ax, _ln["pts"], lon, lat, color_field, lw_dyn,
+                        cmap_jets, norm_jets)
+                    if _segs and _ln["arrow"]:
+                        # the arrow wears the colour of the line it caps
+                        _ac = wm.jet_axis_end_color(
+                            _vals, cmap_jets, norm_jets,
+                            wm.JET_SUP_COLOR if _c.get('superposed')
+                            else wm.JET_CLASS_COLORS[_c['cls']])
+                        wm.arrow_jet_axis_end(ax, _segs[-3:], lon[0, :],
+                                              lat[:, 0], u_kt_sm, v_kt_sm,
+                                              color=_ac, ordered=True)
+            except Exception as _se:
+                fb_softfail.note("300 mb jet axes", _se)
+                logging.warning(f"jet axes skipped: {_se}")
             # Jet-max stars + tags (engine styling; place_map_label reads
             # wm.EXTENT, which main() points at this disc).
             if hasattr(wm, 'reset_label_anchors'):
