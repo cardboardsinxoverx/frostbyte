@@ -91,6 +91,11 @@ WINDOWS = {
 # upwind edge instead of tracing into it.
 MIN_UPWIND_DEG = 26.0
 
+# How far past the drawn frame the H/L hunt is allowed to look. Enough for
+# the prominence rim of a center sitting just inside the frame to be
+# measured against real ground rather than against the crop's own edge.
+HL_CROP_PAD = 6.0
+
 # The chart's own reading of the two plotted fields, matched to the house
 # thickness chart so the boxes here are the boxes there.
 THK_SIGMA = 1.5          # fb_meso_global.build_thickness_tile's smoothing
@@ -114,9 +119,36 @@ ARROW_TOP = 40           # how many carry an arrowhead
 BOX_SPAN = 2.5
 
 
+def _signed_lon(lon):
+    """A fetched longitude axis in SIGNED degrees, still monotonic.
+
+    fb_gfsbox hands back a monotonic axis, but not one convention: the CONUS
+    window comes home as 190..320 and the west Pacific one as 78..180. Every
+    consumer here that does plain numeric arithmetic on longitude then quietly
+    behaves differently per window -- which is exactly how the H/L stamps came
+    to work over the Pacific and silently stamp nothing at all over CONUS,
+    because fb_pressure_centers compares each candidate against the frame with
+    `extent[0] <= lon <= extent[1]` and every candidate was at 228..300 while
+    the frame was -126..-66. No exception, no warning, just a chart with no
+    pressure centers on it.
+
+    Folding at 180 keeps the axis monotonic for any window that does not cross
+    the antimeridian, and WINDOWS forbids one that does (see above), so a
+    non-monotonic result means someone added a window the rest of this file
+    cannot serve. That raises rather than rendering something plausible.
+    """
+    lon = np.where(np.asarray(lon, dtype='float64') > 180.0,
+                   np.asarray(lon, dtype='float64') - 360.0, lon)
+    if not np.all(np.diff(lon) > 0):
+        raise ValueError("boxology_origin: this window's longitude axis is not "
+                         "monotonic in signed degrees -- it crosses the "
+                         "antimeridian, which fb_gfsbox cannot subset anyway")
+    return lon
+
+
 def _fields(box):
     """(lon2d, lat2d, mslp_hpa, thk_dam) from one fetched GFS box."""
-    lon, lat = np.asarray(box['lon']), np.asarray(box['lat'])
+    lon, lat = _signed_lon(box['lon']), np.asarray(box['lat'])
     lon2d, lat2d = np.meshgrid(lon, lat)
     thk = gaussian_filter((np.asarray(box['z500']) - np.asarray(box['z1000']))
                           / 10.0, sigma=THK_SIGMA)
@@ -129,6 +161,24 @@ def _inside(lon2d, lat2d, draw, pad=0.0):
     lon = np.mod(lon2d - lo0 + pad, 360.0) + lo0 - pad
     return ((lon >= lo0 - pad) & (lon <= lo1 + pad)
             & (lat2d >= la0 - pad) & (lat2d <= la1 + pad))
+
+
+def _crop(lon2d, lat2d, draw, pad=0.0):
+    """Row/column slices covering `draw` plus `pad` degrees, on a regular mesh.
+
+    Cheaper and safer than a boolean mask: the callers that need this hand the
+    result to helpers that want a 2-D grid back, and a boolean index would
+    flatten it.
+    """
+    lo0, lo1, la0, la1 = draw
+    lon = np.mod(np.asarray(lon2d)[0, :] - lo0 + 180.0, 360.0) - 180.0 + lo0
+    lat = np.asarray(lat2d)[:, 0]
+    ci = np.nonzero((lon >= lo0 - pad) & (lon <= lo1 + pad))[0]
+    ri = np.nonzero((lat >= la0 - pad) & (lat <= la1 + pad))[0]
+    if ci.size < 3 or ri.size < 3:          # degenerate: hand back the lot
+        return (slice(None), slice(None))
+    return (slice(int(ri[0]), int(ri[-1]) + 1),
+            slice(int(ci[0]), int(ci[-1]) + 1))
 
 
 def _trail_cmap():
@@ -258,7 +308,44 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         ax.clabel(cs, fmt='%d', inline=True, inline_spacing=2,
                   fontsize=wm.CONTOUR_LABEL_FS)
 
-    # 5. THE TRAILS. Two LineCollections rather than a plot call per parcel:
+    # 5. H/L on the pressure centers. Two reasons beyond the house look.
+    #
+    #    They ANCHOR THE FLOW: this chart's whole claim is that the isobars are
+    #    the streamlines the trails run down, and an unlabelled isobar field
+    #    leaves the reader to work out which way around each closed contour the
+    #    air is going. A stamped L is the one label that makes a curling trail
+    #    self-evident instead of decorative.
+    #
+    #    And they EXPLAIN THE HATCHING, which is the part worth having. The
+    #    curvature taper fades the boxology wherever the flow is too sharply
+    #    curved for the geostrophic premise, so the holes in this chart sit
+    #    around tight centers -- and with nothing stamped in them a hole is a
+    #    mystery. With an L in it, it reads as the statement it is: the
+    #    technique declines around a tight low, on purpose.
+    #
+    #    Stamped from THIS chart's own MSLP rather than from the WPC feed: the
+    #    chart should label the field it actually drew its boxes from, not a
+    #    different analysis of a different field. From the drawn frame's
+    #    extent, not the wide fetch box, or every threshold in there scales
+    #    off a 130-degree span and the hunt ranges over ground nobody can see.
+    #    CROPPED to the frame before it is handed over, not merely framed by
+    #    `extent`. mark_pressure_centers sizes its prominence threshold from
+    #    the RANGE of the field it is given -- and this product's grid is the
+    #    wide fetch box, whose range here is 47 hPa of Pacific and Atlantic
+    #    storms against the drawn frame's own 20. That pinned the threshold at
+    #    its 2 hPa cap and stamped nothing at all on a CONUS chart that plainly
+    #    had centers on it, while the same call over the Pacific found three.
+    hl_at = []
+    try:
+        import fb_pressure_centers as fpc
+        sub = _crop(lon2d, lat2d, draw, pad=HL_CROP_PAD)
+        fpc.mark_pressure_centers(ax, lon2d[sub], lat2d[sub], mslp[sub],
+                                  extent=list(draw), value=True, zorder=16.0,
+                                  on_place=hl_at.extend)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("boxology origin: pressure centers skipped (%s)", e)
+
+    # 6. THE TRAILS. Two LineCollections rather than a plot call per parcel:
     #    the casing underneath, the box-colored line on top.
     tcmap, tnorm = _trail_cmap(), mcolors.Normalize(-BOX_SPAN, BOX_SPAN)
     if trails:
@@ -299,15 +386,25 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         # drawn and still colored.
         span = max(draw[1] - draw[0], draw[3] - draw[2])
         floor = LABEL_MIN_SEP * span
-        placed = []
+        # Seeded with the H/L positions, so a box number dodges a pressure
+        # stamp the same way it dodges another box number. mark_pressure_centers
+        # hands them over through on_place for exactly this -- the regional
+        # engine feeds the same list to its city-name placer.
+        # The H/L seed the KEEP-OUT list but must not spend the label BUDGET:
+        # counting them against LABEL_TOP let nine pressure stamps starve the
+        # chart down to three box numbers, which are the thing the product
+        # exists to show.
+        placed = list(hl_at)
+        drawn = 0
         for t in sorted(trails, key=lambda t: -abs(t['boxes'])):
-            if len(placed) >= LABEL_TOP:
+            if drawn >= LABEL_TOP:
                 break
             x, y = float(t['lon'][-1]), float(t['lat'][-1])
             if any((x - px) ** 2 + (y - py) ** 2 < floor ** 2
                    for px, py in placed):
                 continue
             placed.append((x, y))
+            drawn += 1
             ax.text(t['lon'][-1], t['lat'][-1], f"{t['boxes']:+.1f}",
                     fontsize=8.5, fontweight='bold', color='white',
                     ha='center', va='bottom', zorder=2.8, transform=pc,

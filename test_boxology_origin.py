@@ -133,3 +133,91 @@ def test_the_chart_says_it_is_not_a_forecast():
     assert "draw_key_band" in src
     # And the module has to warn the next reader before they extend it.
     assert "not a forecast" in bo.__doc__.lower()
+
+
+# --------------------------------------------------------------------------
+# The longitude convention, and the stamps that depend on it
+# --------------------------------------------------------------------------
+# THE BUG THIS PINS. fb_gfsbox hands back a monotonic longitude axis but not
+# one convention: the CONUS window arrives as 190..320 and the west Pacific one
+# as 78..180. fb_pressure_centers frames its candidates with a plain
+# `extent[0] <= lon <= extent[1]`, so with a 0..360 grid every candidate fell
+# outside a signed frame and the H/L stamps silently vanished -- over CONUS
+# only. No exception, no warning, and the Pacific chart looked perfect.
+
+def test_signed_lon_normalizes_and_stays_monotonic():
+    out = bo._signed_lon(np.arange(190.0, 320.01, 0.25))
+    assert out.min() == pytest.approx(-170.0)
+    assert out.max() == pytest.approx(-40.0)
+    assert np.all(np.diff(out) > 0)
+    # An axis already signed must come back untouched.
+    already = np.arange(78.0, 180.0, 0.25)
+    assert np.allclose(bo._signed_lon(already), already)
+
+
+def test_signed_lon_refuses_an_axis_it_cannot_serve():
+    """A seam-crossing axis raises instead of rendering something plausible."""
+    with pytest.raises(ValueError, match="antimeridian"):
+        bo._signed_lon(np.arange(170.0, 200.0, 0.25))
+
+
+@pytest.mark.parametrize("name", sorted(bo.WINDOWS))
+def test_fields_hands_back_longitudes_a_plain_comparison_can_frame(name):
+    """Every consumer that compares longitude numerically has to agree.
+
+    This is the H/L bug in its general form: the product mixes helpers that
+    normalize (its own _inside/_crop) with a house helper that does not
+    (fb_pressure_centers), so the grid itself has to be in signed degrees
+    before anything downstream sees it.
+    """
+    draw = bo.WINDOWS[name]['draw']
+    fetch = bo.WINDOWS[name]['fetch']
+    # The axis fb_gfsbox would hand over for this window, in its 0..360 form.
+    raw = np.mod(np.arange(fetch[0], fetch[1] + 0.001, 0.25), 360.0)
+    lat = np.arange(fetch[2], fetch[3] + 0.001, 0.25)
+    lon = bo._signed_lon(raw if np.all(np.diff(raw) > 0)
+                         else np.arange(fetch[0], fetch[1] + 0.001, 0.25))
+    assert (lon >= -180.0).all() and (lon <= 180.0).all()
+    # ...and the drawn frame really is inside it, by plain arithmetic.
+    assert (lon <= draw[0]).any() and (lon >= draw[1]).any(), (
+        f"{name}'s frame is not bracketed by its own axis")
+    assert ((lon >= draw[0]) & (lon <= draw[1])).sum() > 10
+    assert ((lat >= draw[2]) & (lat <= draw[3])).sum() > 10
+
+
+@pytest.mark.parametrize("name", sorted(bo.WINDOWS))
+def test_crop_covers_the_drawn_frame_and_nothing_silly(name):
+    """The H/L hunt is handed the frame, not the whole ocean.
+
+    mark_pressure_centers scales its prominence threshold off the RANGE of the
+    field it is given, so handing it the 130-degree fetch box pinned the
+    threshold at its 2 hPa cap and stamped nothing on a chart that plainly had
+    centers on it.
+    """
+    draw = bo.WINDOWS[name]['draw']
+    fetch = bo.WINDOWS[name]['fetch']
+    lon = bo._signed_lon(np.mod(np.arange(fetch[0], fetch[1] + 0.001, 0.25),
+                                360.0))
+    lat = np.arange(fetch[2], fetch[3] + 0.001, 0.25)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    rs, cs = bo._crop(lon2d, lat2d, draw, pad=bo.HL_CROP_PAD)
+    sub_lon, sub_lat = lon2d[rs, cs], lat2d[rs, cs]
+    assert sub_lon.ndim == 2 and sub_lon.size > 100, "crop must stay 2-D"
+    assert sub_lon.min() <= draw[0] and sub_lon.max() >= draw[1]
+    assert sub_lat.min() <= draw[2] and sub_lat.max() >= draw[3]
+    # It has to be a real crop, not the whole grid handed back.
+    assert sub_lon.size < lon2d.size, f"{name}'s crop saved nothing"
+
+
+def test_pressure_stamps_do_not_spend_the_box_label_budget():
+    """H/L seed the keep-out list; they must not count against LABEL_TOP.
+
+    Counting them let nine pressure stamps starve the chart down to three box
+    numbers -- the one quantity the product exists to show.
+    """
+    import inspect
+    src = inspect.getsource(bo.render)
+    assert "placed = list(hl_at)" in src, "stamps must seed the keep-out list"
+    assert "drawn >= LABEL_TOP" in src, (
+        "the budget must count labels drawn, not entries in the keep-out list")
+    assert "len(placed) >= LABEL_TOP" not in src
