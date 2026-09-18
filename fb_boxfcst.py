@@ -93,6 +93,20 @@ import fb_boxology as bx
 # 0.493 K/dam, so the house 6 dam interval is 2.96 K -- fb_boxology's dt_line.
 K_PER_DAM = bx.G / (bx.R_D * bx.LN2) * 10.0
 
+# THE BOLUS: the quantum's name (Evan, 2026-09-18).
+#
+# A BOX is the geometry -- the quadrilateral two isobars and two thickness
+# lines cut out of the chart. A BOLUS is the fixed amount of airmass change
+# that box carries, and the two are worth separate words because keeping them
+# apart IS the technique's central claim: the box's AREA varies from 40 km to
+# 500 km across, and the bolus inside it does not vary at all.
+#
+# Borrowed from medicine, where a bolus is a discrete dose delivered all at
+# once by a flow -- which is exactly what this is. The wind administers them.
+# One bolus is one isobar interval by one thickness interval; on the house
+# 6 dam ladder that is 2.96 K of layer-mean temperature.
+BOLUS_NAME = 'bolus'
+
 # Trajectory resolution. A semi-Lagrangian back-trajectory has no CFL limit to
 # respect -- it is stable at any step -- so the substep count buys PATH
 # accuracy and nothing else, and the thing it has to resolve is the curve of
@@ -260,6 +274,8 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
         boxes    float64  the change in THICKNESS INTERVALS -- contour
                           crossings along the trajectory, signed warm positive.
                           This is the hand-auditable number.
+        boluses  float64  the same number under the quantum's own name; see
+                          BOLUS_NAME for why the two words are both kept.
         status   int8     STATUS_OK, or why this node carries no forecast
         taper    float64  the minimum premise taper met along the trajectory
         back_lon float64  where each arrival point's air came from
@@ -446,8 +462,13 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
 
     out_thk = np.where(good, departed, np.nan)
     dthk = out_thk - np.where(good, arrive_thk, np.nan)
+    # 'boxes' and 'boluses' are the same number by construction -- one box
+    # carries exactly one bolus -- and both names are kept because callers
+    # mean different things by them: a box is a thing on the chart you can
+    # point at, a bolus is the amount it delivered.
     out = {'thk': out_thk, 'dthk': dthk, 'dtemp': dthk * K_PER_DAM,
-           'boxes': dthk / float(dthk_dam), 'status': status,
+           'boxes': dthk / float(dthk_dam),
+           'boluses': dthk / float(dthk_dam), 'status': status,
            'taper': tmin, 'back_lon': plon, 'back_lat': plat,
            'substeps': substeps, 'hours': float(hours)}
     if path is not None:

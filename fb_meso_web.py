@@ -165,7 +165,8 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
          tlines=None, box=None, box_meta=None, box_time=None,
          pcp=None, pcp_meta=None, topo=None, topo_meta=None,
-         iso=None, iso_unit="", iso_step=None, swax=None):
+         iso=None, iso_unit="", iso_step=None, swax=None,
+         trails=None, amlabels=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -283,6 +284,24 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                     "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
                             for p in t2["pts"]]}
                    for t2 in (tlines or []) if len(t2.get("pts", [])) >= 2],
+        # AIR-MASS ORIGIN's two channels. TRAILS are back-trajectories:
+        # SOLID (tlines is dashed, being contours), each carrying its own
+        # colour and the bolus count it delivered -- a signed decimal, where
+        # tlines' label is a rounded contour value. AMLABELS are TEXT at a
+        # point, which `marks` cannot carry: marks quantizes to a number and
+        # an air-mass code is 'mTw'.
+        "trails": [{"c": str(t3["color"]),
+                    "b": round(float(t3["boluses"]), 2),
+                    "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                            for p in t3["pts"]]}
+                   for t3 in (trails or []) if len(t3.get("pts", [])) >= 2],
+        "amlabels": [{"lon": round(float(a2["lon"]), 2),
+                      "lat": round(float(a2["lat"]), 2),
+                      "txt": str(a2["txt"])[:6],
+                      "mod": bool(a2.get("mod", False)),
+                      "tie": [[round(float(q[0]), 2), round(float(q[1]), 2)]
+                              for q in (a2.get("tie") or [])]}
+                     for a2 in (amlabels or []) if str(a2.get("txt", ""))],
         "box": bq,
         "box_meta": (dict(box_meta) if (bq is not None and box_meta) else None),
         "boxt": btq,
@@ -463,6 +482,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
+         "trails": [], "amlabels": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
          "iso": [], "iso_unit": "", "iso_step": None, "swax": [],
          "axes": [], "cores": [], "hgt": [], "streaks": [],

@@ -17,8 +17,11 @@ chart answers the question the identity can actually answer:
     for the air standing over you now -- where was it N hours ago, and how
     many thickness contours did the flow drag it across to get here?
 
-That count is the chart's unit. One house interval (6 dam) is 2.96 K of
-layer-mean temperature, and because the isobars ARE the geostrophic
+That count is the chart's unit, and it has a name: a BOLUS, the fixed amount of
+airmass change one box delivers (fb_boxfcst.BOLUS_NAME -- the box is the
+geometry, the bolus is the quantum inside it, and keeping them apart is the
+technique's own central claim). One bolus on the house 6 dam ladder is 2.96 K
+of layer-mean temperature, and because the isobars ARE the geostrophic
 streamlines, every number on this map can be checked by hand: follow the drawn
 trajectory upstream along its isobar channel and count the thickness lines it
 crosses. A forecaster can audit any parcel on the chart with a pencil, which is
@@ -788,8 +791,8 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     # census moves into the map's own dead corner below.
     wm.draw_key_band(fig, ax, handles,
                      f"TRANSPORT, NOT A FORECAST \u2014 the ascent this flow "
-                     f"forces cancels about two thirds of it \u00b7 1 box = "
-                     f"{DTHK_DAM:.0f} dam = "
+                     f"forces cancels about two thirds of it \u00b7 "
+                     f"1 bolus = {DTHK_DAM:.0f} dam = "
                      f"{DTHK_DAM * bf.K_PER_DAM:.2f} K",
                      fontsize=9, rows=2)
 
@@ -815,9 +818,9 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     sm.set_array(np.array([-BOX_SPAN, BOX_SPAN]))
     wm.add_clean_colorbar(
         fig, ax, sm,
-        f'Thickness intervals the flow carried this air across in '
-        f'{int(round(abs(hours)))} h  (boxes; 1 box = {DTHK_DAM:.0f} dam = '
-        f'{DTHK_DAM * bf.K_PER_DAM:.2f} K)',
+        f'Boluses of airmass change the flow delivered in '
+        f'{int(round(abs(hours)))} h  (1 bolus = one box = {DTHK_DAM:.0f} dam '
+        f'= {DTHK_DAM * bf.K_PER_DAM:.2f} K of layer-mean temperature)',
         ticks=[-3, -2, -1, 0, 1, 2, 3])
     _ = fill
 
