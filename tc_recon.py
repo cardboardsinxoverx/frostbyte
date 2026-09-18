@@ -240,6 +240,11 @@ _UNREAD = {"listings": set(), "files": 0}
 # line each time. Not 3-5: tc_discussion already uses those for real failures.
 EXIT_NO_FLIGHTS = 10
 
+# Why, in the words the Tropical tab uses for the same outcome
+# (fb_trop_auto.NOTHING_SAID["recon"]), for the NOTHING_TO_MAKE line
+# cmd_plot prints beside that exit code.
+NOTHING_SAID = "no aircraft has flown it"
+
 
 def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
     """Filenames in the archive directory for `prod`/`year`, sorted by the
@@ -3132,6 +3137,12 @@ def cmd_plot(args):
         print(f"No recon missions found ({window}). No aircraft has flown in "
               f"that window, so there is nothing to plot — try --days 7, "
               f"--date YYYYMMDD for an archived flight, or 'list' mode.")
+        # The line that keeps the exit code below from reading as a failure
+        # on a job card or in a scheduled batch log: the GUI's ScriptRunner
+        # and fb_batch both watch for it. The auto-build needs no line -- it
+        # reads the code (fb_trop_auto.outcome) -- so the two paths say the
+        # same thing in the same words.
+        print(f"NOTHING_TO_MAKE {NOTHING_SAID}", flush=True)
         return EXIT_NO_FLIGHTS
 
     # 'all', or a named id whose legs got split at a >6 h gap (training ids like

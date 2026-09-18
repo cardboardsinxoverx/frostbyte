@@ -2472,6 +2472,13 @@ class ScriptRunner(QObject):
         self.process = None            # live Popen handle (its own process group)
         self.cancelled = False
         self._progress_re = re.compile(r'^PROGRESS\s+([0-9.]+)\s+(.*)$')
+        # NOTHING TO MAKE. A run that worked and had nothing to produce is not
+        # a failure, and a product that can be in that position says so on this
+        # line and then exits non-zero for the planners that read exit codes
+        # (tc_recon: no aircraft has flown the storm, fb_trop_auto.EXIT_NOTHING).
+        # Without it the pane said "Failed." and put up "The job failed." over
+        # a log explaining, in plain English, that nothing was wrong.
+        self._nothing_re = re.compile(r'^NOTHING_TO_MAKE\b\s*(.*)$')
 
     def start(self):
         threading.Thread(target=self._execute, daemon=True).start()
@@ -2603,10 +2610,17 @@ class ScriptRunner(QObject):
 
             stdout_lines = []
             seen_marker = False
+            nothing = None              # the reason, when the run had nothing to make
 
             for raw in process.stdout:
                 line = raw.rstrip("\n")
                 if not line:
+                    continue
+                m = self._nothing_re.match(line.strip())
+                if m:
+                    # Not echoed: the script says it in its own words in the
+                    # log above, and this line is for the pane.
+                    nothing = m.group(1).strip() or "there was nothing to make"
                     continue
                 m = self._progress_re.match(line.strip())
                 if m:
@@ -2686,6 +2700,16 @@ class ScriptRunner(QObject):
                 self.sig_status.emit("Canceled.")
                 self.sig_log.emit("\nCanceled by user.\n")
                 finish(False)
+            elif nothing is not None:
+                # A finished run with nothing to produce: no error box, and no
+                # preview harvest either -- "Preview failed: ... not found" is
+                # exactly the noise this branch exists to stop. The Tropical
+                # tab's auto-build already reads it this way (fb_trop_auto
+                # .outcome), and a job card is the other place it shows.
+                self._set_bar(1.0)
+                self.sig_status.emit(f"Nothing to make \u2014 {nothing}.")
+                self.sig_log.emit(f"\nNothing to make: {nothing}.\n")
+                finish(True)
             else:
                 self._set_bar(0.0)
                 self.sig_status.emit("Failed.")

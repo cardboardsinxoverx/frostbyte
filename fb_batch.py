@@ -71,6 +71,14 @@ TAIL_LINES = 25
 # scheduled run says a chart is missing a layer.
 _CENSUS_RE = re.compile(r"^\s*⚠️\s+\S+: .*\blost\b")
 
+# NOTHING TO MAKE. A product that can legitimately produce nothing says so on
+# this line and exits non-zero for the planners that read exit codes (tc_recon:
+# no aircraft has flown the storm). Unread, a nightly recon step on a quiet
+# basin wrote "failed (exit 10)" and a twenty-five line tail into batch.log
+# every morning, and a scheduled batch that ends with failures is the one thing
+# this log exists to make findable.
+_NOTHING_RE = re.compile(r"^\s*NOTHING_TO_MAKE\b\s*(.*)$")
+
 
 def _log_path():
     return os.path.join(fb_recipes.config_dir(), "batch.log")
@@ -166,6 +174,11 @@ def _run_step(step, index, total, dry_run=False):
     lines = (output or "").splitlines()
     for line in lines:
         log.debug("      %s", line)
+    nothing = next((m.group(1).strip() or "there was nothing to make"
+                    for m in (_NOTHING_RE.match(ln) for ln in lines) if m), None)
+    if proc.returncode != 0 and nothing is not None:
+        log.info("      nothing to make — %s", nothing)
+        return True
     if proc.returncode != 0:
         log.error("      failed (exit %d)", proc.returncode)
         for line in lines[-TAIL_LINES:]:
