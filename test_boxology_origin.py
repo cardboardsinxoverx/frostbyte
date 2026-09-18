@@ -221,3 +221,109 @@ def test_pressure_stamps_do_not_spend_the_box_label_budget():
     assert "drawn >= LABEL_TOP" in src, (
         "the budget must count labels drawn, not entries in the keep-out list")
     assert "len(placed) >= LABEL_TOP" not in src
+
+
+# --------------------------------------------------------------------------
+# AIR-MASS ORIGIN on the globe
+# --------------------------------------------------------------------------
+# The globe is data, not pictures: Python computes and the browser draws. So
+# the things worth pinning are the WIRE and the REGISTRATION, because both fail
+# silently. A product missing from supports() greys its own button out with no
+# error; a channel the viewer never reads ships megabytes of JSON that draws
+# nothing.
+
+def test_the_globe_supports_the_product():
+    import fb_meso_global as g
+    assert g.ORIGIN_PRODUCT == 'boxorigin'
+    assert g.supports(g.ORIGIN_PRODUCT), \
+        "the panel's engine gate greys out a product supports() denies"
+    # An offline gate must not refuse it at an ordinary hour.
+    assert g.hour_served(g.ORIGIN_PRODUCT, None) == ''
+    assert callable(g.build_origin_tile)
+
+
+def test_emit_for_routes_the_product_to_its_own_page():
+    """It needs its own filename, or it overwrites the thickness globe."""
+    import inspect
+
+    import fb_meso_global as g
+    src = inspect.getsource(g.emit_for)
+    assert 'ORIGIN_PRODUCT' in src
+    assert 'global_boxorigin' in src
+    assert 'global_boxorigin' not in inspect.getsource(g.build_thickness_tile)
+
+
+def test_the_gui_offers_it_in_the_surface_group_and_maps_it_to_the_globe():
+    """THE drift guard. The label, the subcommand and the globe's own
+    supports() have to agree, and they live in three different files -- so a
+    rename in any one of them greys the button out with no error anywhere.
+    """
+    import inspect
+
+    import fb_meso_global as g
+    import frostbyte_gui as G
+
+    label = "Air-Mass Origin (Boxology Trails)"
+    src = inspect.getsource(G.WeatherLauncherApp.__init__) \
+        if hasattr(G.WeatherLauncherApp, '__init__') else ''
+    # The label must be in the shared surface list...
+    assert label in src or label in inspect.getsource(G), \
+        "the product is not offered anywhere in the GUI"
+    # ...and map to a subcommand the globe actually builds.
+    cmd = G.WeatherLauncherApp._ANALYSIS_CMD.get(label)
+    assert cmd == g.ORIGIN_PRODUCT, f"{label!r} maps to {cmd!r}"
+    assert g.supports(cmd)
+
+
+def test_the_wire_carries_trails_and_air_mass_labels():
+    """Both channels, quantized, with the junk dropped rather than shipped."""
+    import numpy as np
+
+    import fb_meso_web as w
+    gx, gy = np.meshgrid(np.linspace(-10.0, 10.0, 9),
+                         np.linspace(30.0, 50.0, 9))
+    t = w.tile(gx, gy, None, None,
+               trails=[{'color': '#FF4536', 'boluses': 1.234,
+                        'pts': [[-5.0, 40.0], [-4.0, 41.0], [-3.0, 42.0]]},
+                       {'color': '#2E7DFF', 'boluses': -2.0,
+                        'pts': [[0.0, 35.0]]}],          # too short to draw
+               amlabels=[{'lon': -5.0, 'lat': 40.0, 'txt': 'cPk',
+                          'mod': True, 'tie': [[-2.0, 38.0]]},
+                         {'lon': 1.0, 'lat': 41.0, 'txt': ''}])  # no code
+    assert len(t['trails']) == 1, "a 1-point trail is not drawable"
+    tr = t['trails'][0]
+    assert tr['c'] == '#FF4536' and tr['b'] == 1.23
+    assert tr['pts'] == [[-5.0, 40.0], [-4.0, 41.0], [-3.0, 42.0]]
+    assert len(t['amlabels']) == 1, "an empty code must not be shipped"
+    al = t['amlabels'][0]
+    assert al['txt'] == 'cPk' and al['mod'] is True
+    assert al['tie'] == [[-2.0, 38.0]]
+    # And a tile that ships neither still carries the keys, so the viewer's
+    # `t.trails || []` has something to find.
+    plain = w.tile(gx, gy, None, None)
+    assert plain['trails'] == [] and plain['amlabels'] == []
+
+
+def test_the_viewer_reads_both_channels_and_draws_them():
+    """A channel the viewer never reads is megabytes of JSON drawing nothing.
+
+    Asserted against the TEMPLATE, which is what emit bakes into every page --
+    and a baked page inlines the viewer, so 'fixed in the template' only
+    reaches the screen after a rebuild.
+    """
+    import os
+    html = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             'gui_web', 'meso_globe.html')).read()
+    assert 'trl: t.trails' in html, "the trails channel is never unpacked"
+    assert 'aml: t.amlabels' in html, "the labels channel is never unpacked"
+    # ...and each is actually drawn, not merely carried.
+    assert '.trl || []' in html and '.aml || []' in html
+    # The trails are SOLID: the dashed families are the thickness contours,
+    # and a trajectory drawn dashed reads as a contour.
+    i = html.index("AIR-MASS ORIGIN's trails")
+    j = html.index('jet streak rings', i)
+    block = html[i:j]
+    assert 'setLineDash' not in block.split('Bergeron codes')[0], \
+        "the trails must not be dashed"
+    assert 'closePath' in block, "the arrowhead is what shows the direction"
+    assert '#FFE9A8' in block, "the modifying tie keeps the chart's gold"

@@ -680,6 +680,12 @@ def test_trajectories_are_drawable_and_ordered():
         assert t['dtemp'] == pytest.approx(t['boxes'] * bx.DEF_DTHK_DAM
                                            * bf.K_PER_DAM, rel=1e-9)
     assert tr == sorted(tr, key=lambda t: -t['boxes'])
+    # THE QUANTUM'S NAME, on every parcel. advance() grew 'boluses' and this
+    # did not, so the globe builder asked for it, got a KeyError, and its own
+    # soft-fail swallowed the lot into one line of log saying "trails
+    # skipped" -- a page that built clean with no trajectories on it.
+    for t in tr:
+        assert t['boluses'] == pytest.approx(t['boxes'], rel=1e-12)
     # The path reads upstream-to-here, so the LAST vertex is the arrival.
     t = tr[0]
     assert abs(t['lon'][-1] - t['lon'][0]) > 0.5

@@ -500,6 +500,7 @@ def trajectories(lon2d, lat2d, mslp_hpa, thk_dam, hours, *, stride=14,
     Returns a list of dicts, warmest-advection first:
         lon, lat   float64 (N,)  the path, departure point FIRST
         boxes      float        thickness intervals crossed, warm positive
+        boluses    float        the same, under the quantum's own name
         dtemp      float        the same, as kelvin of layer-mean temperature
         taper      float        the worst premise taper met on the way
     """
@@ -520,6 +521,11 @@ def trajectories(lon2d, lat2d, mslp_hpa, thk_dam, hours, *, stride=14,
         # last vertex points the way the air is actually going.
         out.append({'lon': plon[sel][::-1], 'lat': plat[sel][::-1],
                     'boxes': float(fc['boxes'][idx]),
+                    # The same number under the quantum's name, carried here
+                    # too: advance() grew 'boluses' and this did not, so the
+                    # globe builder's trails came back as a KeyError that its
+                    # own soft-fail swallowed into "trails skipped".
+                    'boluses': float(fc['boxes'][idx]),
                     'dtemp': float(fc['dtemp'][idx]),
                     'taper': float(fc['taper'][idx])})
     out.sort(key=lambda t: -t['boxes'])
