@@ -7,7 +7,9 @@ the official forecast cone to aircraft-reconnaissance decodes and FrostByte's ow
 intensity model.
 
 \begin{findbox}
-\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab.
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab. It
+has two pages: \menu{Storms}, the storm globe and every product row in this chapter, and
+\menu{Tropical Models}, the hurricane models (Section~\ref{sec:tropmodels}).
 \end{findbox}
 
 \section{The storm globe: the tab's map}
@@ -104,8 +106,9 @@ lands.
 
 \noindent
 Named systems are worked before invests, strongest first, and every row of one storm is
-queued ahead of the next storm's. \menu{Meso Model} is deliberately left out: a model GRIB
-download per storm per cycle is too heavy to run unasked.
+queued ahead of the next storm's. The hurricane models are not on this list: they are the
+\menu{Tropical Models} page's, which builds them on a switch of its own
+(Section~\ref{sec:tropmodels}).
 
 \subsection{What holds a product back}
 
@@ -224,7 +227,7 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 \menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
-\menu{Meso Model}     & High-resolution hurricane-model (HAFS) fields for a chosen storm.\\
+\menu{Tropical Models} & High-resolution hurricane-model (HAFS) fields for a chosen storm---a page of its own, next section.\\
 \end{tabularx}
 \end{optbox}
 
@@ -241,6 +244,37 @@ the other water-depth products on \menu{Specialty Plots} $\rightarrow$ \menu{Hyd
 box for you---this is the right map to pick an ocean point on, and the Hydrology hub is a
 CONUS river frame.
 \end{tipbox}
+
+\section{Tropical Models}
+\label{sec:tropmodels}
+
+The \menu{Tropical Models} page is the hurricane models, browsed rather than ordered. It
+is the \menu{Charts} page of Section~\ref{sec:products} with its furniture renamed: the
+region is a \emph{storm}, the sector is the model's \emph{domain}---the storm-following
+nest or the parent grid---and the models are \menu{HAFS-A} and \menu{HAFS-B}, with the
+legacy \menu{HWRF} and \menu{HMON} where they still post. Hours run from F000 to F126, and
+the hour grid, the timer bar and the keys all work as they do there.
+
+\begin{optbox}[The ten products]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Surface} & MSLP with 10\,m wind; MSLP with precipitable water; simulated radar with MSLP; surface CAPE with MSLP.\\
+\menu{Aloft} & 700--300\,mb mean RH with 500\,mb heights; 850 and 700\,mb heights with 850\,mb wind; 850\,mb vorticity with 850 and 500\,mb heights and wind; 850\,mb $\theta_e$ with MSLP.\\
+\menu{Imagery and section} & Simulated infrared; a west--east cross section through the storm.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A rota of its own renders the storm on the page in the background: the product on screen
+first, then the rest of that storm and model's catalog, a few hours at a time so the grid
+lights in pieces. What is built is remembered on disk across relaunches, and a complete
+set asks every half hour whether a newer run has posted. Unlike the forecast rota, this
+one downloads model GRIB, so it has its own switch in the page's \menu{Feature settings}; it is on by
+default. The pre-built frames wear the minimal in-app look.
+
+On demand is still there, and small: the two \uikey{Generate} buttons at the foot of the
+sidebar render the hour on screen, or the whole window as a loop with an MP4, in the
+broadcast plate, and those land on the \menu{Preview} tab. \uikey{Pick active storm} on
+the \menu{Storms} page aims this page's storm too.
 
 \section{Cumulative ACE}
 

@@ -266,7 +266,7 @@ column.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Analysis} \; \uikey{Forecast} & Which side of the page you are on. \menu{Analysis} makes the current analysis of the product you pick, with a single \uikey{Generate}: no model, run or hours. \menu{Forecast} adds the model, the run, the hour window and the hour grid.\\
+\uikey{Analysis} \; \uikey{Forecast} & Which side of the page you are on. \menu{Analysis} shows the current analysis of the product you pick, already made and on the page: no model, run or hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the hour window and the hour grid.\\
 \menu{Select Model} & Six models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}), and \menu{FrostByte Blend}. Each names its last forecast hour, and the same six ride as buttons across the top of the chart. The choice is CONUS-only; every other region's forecast is GFS.\\
 \menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. CONUS-only, like the model.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
@@ -279,7 +279,35 @@ Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at
 \end{optbox}
 
 \noindent
-Whatever \uikey{Generate} makes lands on the \menu{Preview} tab when the job finishes.
+Whatever a \uikey{Generate} button makes lands on the \menu{Preview} tab when the job
+finishes. The \menu{Analysis} side has none: its charts land on the page itself.
+
+\subsection{The Analysis side is already made}
+\label{sec:anarota}
+
+Pick a product on the \menu{Analysis} side and, as a rule, the chart is simply there. A
+background lane renders the chart on screen first and then walks the rest of the
+catalog for that region---charts that have never been built before the stalest ones---so
+the next product you open is usually waiting too. It renders each one with the very
+command that product's launcher row would run, so the chart on the page is the chart a
+click would have made.
+
+A chart answers for its product for an hour on CONUS, whose analysis reads the hourly
+RAP and the surface observations, and for three hours everywhere else, where the
+analysis moves with the GFS cycle. What has been built is remembered on disk, so
+relaunching the app does not start the walk over. The lane runs one chart at a time, at
+low priority, and never while a run of your own is going. The \menu{Severe 14-Day} group
+is the exception to the walk: each of its products is an ensemble run, so those are built
+only when one of them is on screen.
+
+While there is nothing to show yet, the sentence under the button says why: the chart is
+rendering, another chart is rendering first and yours is next, your own run is in flight,
+or the last render failed and the lane will try again in so many minutes.
+\uikey{Render again} renders the chart on screen now, whatever its age, and the new one
+replaces it on the page. \uikey{Save this chart} (\uikey{D}) files the chart on screen in
+your output folder. The lane follows the same \menu{Auto-update} switch in
+\menu{Feature settings} as the forecast hours; with it off, only the chart you ask for is
+rendered.
 
 \begin{optbox}[Reading the hours]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -332,7 +360,7 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. On CONUS the thickness analysis also carries \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high, and hatching where the technique declines to say. It is transport, not a forecast, and a forecast hour never draws it. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
 \menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\

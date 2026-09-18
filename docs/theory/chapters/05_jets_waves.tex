@@ -191,7 +191,7 @@ running alongside cannot capture a weaker jet's axis. The wind enters only throu
 $\hat{\mathbf t}$---it says which way is downstream.
 
 A walk ends where the air stops being jet-grade ($V<0.85\times$ the gradient-wind
-scaled class floor, or inside the closed-low firewall), at the grid edge, or where
+scaled class floor, or inside the tropical-cyclone firewall below), at the grid edge, or where
 it meets an axis already traced, which it \emph{joins}: two maxima on one jet trace
 one line. The crest is declared lost when the walk runs more than $60\degree$ off the
 wind, turns more than $40\degree$ in one step, or slides sideways at the corrector's
@@ -220,6 +220,44 @@ pin, so all maxima are interpolated exactly and simultaneously, and the deflecti
 stays under $\arctan(\pi/10)\approx17\degree$ unless a neighboring pin shortens
 $L_j$. A maximum within three vertices of a free end
 becomes the end of the line.
+
+\subsection{The tropical-cyclone firewall}
+
+A hurricane's wind ring is jet-grade air that is not a jet, so the streaks, the
+core gate and the axis walk are all refused the same cells. Those cells are the
+union of two tests. The first is a zone of radius $6\degree$ about every closed low
+that is \emph{tropical}. A closed low is a minimum of the smoothed height over
+$5\degree$ whose own $2\degree$ vorticity core reaches
+$8\times10^{-5}\,\si{\per\second}$, cyclonic counted positive in both hemispheres.
+It is tropical when its $500\,\si{\hecto\pascal}$ core is warm against its
+surroundings,
+\begin{equation}
+  \Delta T_{500}\;=\;\overline{T_{500}}\,\big|_{r\le1.5\degree}
+  \;-\;\overline{T_{500}}\,\big|_{4\degree\le r\le7\degree}\;\ge\;0.5\,\si{\kelvin},
+  \label{eq:tcwarmcore}
+\end{equation}
+and it lies within $50\degree$ of the equator. The disc and the ring stay centered
+on the height minimum: the ring mean cancels the background meridional gradient,
+and a disc allowed to wander two degrees off a baroclinic low would sit in its warm
+sector and read warm against a ring that now holds the cold pool. The second test
+is geometric and blind to the core: flow of at least $45$\,kt turning cyclonically
+on a radius tighter than $400\,\si{\kilo\meter}$.
+
+\begin{implnote}
+\textbf{Why the core and not the closure.} The zone once fell around \emph{every}
+closed low, and it blanked the jet on the equatorward flank of each Aleutian and
+Icelandic low---which is where that jet is strongest, and is there because the low
+is. Over $102$ closed lows at $300$ and $200\,\si{\hecto\pascal}$ in both
+hemispheres, the one typhoon measured $\Delta T_{500}=+2.7\,\si{\kelvin}$; every
+low with $80$\,kt air within $8\degree$ lay between $-12.0$ and
+$-1.1\,\si{\kelvin}$; and the remainder, tropical wrinkles and polar lows with
+nothing jet-grade in reach, between $-5.8$ and $+0.8\,\si{\kelvin}$. The bar sits in
+that empty middle. At-level geometry does not separate them: the typhoon's
+$300\,\si{\hecto\pascal}$ depression fell squarely inside the polar lows' range.
+The latitude band is the only test where no $500\,\si{\hecto\pascal}$ temperature is
+available. One gap is left open: a cyclone that has not yet built a closed height
+minimum at the chart level is never found, whatever its core.
+\end{implnote}
 
 \section{The ITCZ and monsoon trough}
 
