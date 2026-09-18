@@ -51,6 +51,7 @@ USAGE
     ./.venv-1/bin/python3 fbyt_replay.py list  AL022026            # banked init cycles
 """
 import os
+import re
 import sys
 import glob
 import time
@@ -83,6 +84,10 @@ VARIANTS = {
     'XRAW': {'INTENSITY_CAL': False},
     # The track as it shipped from 2026-07-27 to 2026-09-18: the classic full beta drift.
     'XB43': {'BETA_DRIFT_KT': 4.3},
+    # --- the 2026-09-18 vortex round (all three ship OFF; see the notes in fbyt.py) ---
+    'XVRM': {'VORTEX_REMOVAL': True},                       # steer on de-vortexed winds
+    'XVFL': {'VORTEX_FOLLOW': True},                        # ride the host vortex; ODE on the legacy track
+    'XVFF': {'VORTEX_FOLLOW': True, 'VORTEX_FOLLOW_INTENSITY': 'follow'},   # ...ODE on the new track
     # Pre-2026-07-24 physics (what shipped before the Bertha hindcast tuning) -- keep as
     # the regression baseline so future experiments can still A/B against the old model.
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
@@ -558,6 +563,11 @@ def load_env(path):
     for extra in ('rh700', 'rh500', 'rh300'):
         if extra in z.files:
             setattr(env, extra, z[extra].astype(float))
+    # The cycle is in the file name (gfs_<dtg>.npz). fbyt.VORTEX_FOLLOW needs it to read the
+    # host vortex at the right valid time; env_lag_h stays 0 unless a caller asks for 'auto'.
+    m = re.search(r'_(\d{10})\.npz$', os.path.basename(path))
+    if m:
+        env.cycle = datetime.strptime(m.group(1), '%Y%m%d%H').replace(tzinfo=timezone.utc)
     return env
 
 
