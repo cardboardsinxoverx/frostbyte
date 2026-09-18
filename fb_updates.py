@@ -21,12 +21,11 @@ setting FROSTBYTE_NO_UPDATE_CHECK=1.
 THE REPO HAS TO BE PUBLICLY READABLE FOR THIS TO SAY ANYTHING. GitHub answers
 404 — not 403 — for a private repo hit without credentials, which is
 indistinguishable from "no release published yet" and is treated the same way:
-silence. So while the source repo is private, this check is a no-op on every
-user's machine no matter how it is configured. Making it useful means
-publishing the installers somewhere readable without a login, and pointing
-FROSTBYTE_UPDATE_REPO ("owner/name") at that. Shipping a personal access token
-to do it instead is not an option — a token in an installer is a published
-token.
+silence. The source repo is private, so through 0.4.1 this check was a no-op
+on every user's machine. Since 0.5.0 the installers are published from a
+public repo that holds releases and nothing else (REPO below), and that is
+what is read. Shipping a personal access token to read the private one instead
+was never an option — a token in an installer is a published token.
 
 WHAT COUNTS AS A RELEASE HERE. A published, non-draft, non-prerelease release
 whose tag parses as MAJOR.MINOR.PATCH ("v0.3.7" or "0.3.7"). Anything else is
@@ -56,11 +55,10 @@ import fb_version
 
 log = logging.getLogger("fb_updates")
 
-# Where releases are read from. Overridable without a rebuild so the installers
-# can be published from a public mirror while the source repo stays private —
-# see the note above about why that indirection is needed at all.
+# Where releases are read from: the public installers repo, not the private
+# source repo (see the note above). Still overridable without a rebuild.
 REPO = os.environ.get("FROSTBYTE_UPDATE_REPO", "").strip() \
-    or "cardboardsinxoverx/frostbyte"
+    or "cardboardsinxoverx/frostbyte-releases"
 
 # The RELEASE LIST, not /releases/latest. Both are one request, but "latest" is
 # whatever GitHub last flagged as such, and that is a race the installer

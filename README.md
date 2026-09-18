@@ -30,7 +30,7 @@ bundled helper tools — ships **inside the installer**. Nothing else to install
 ## Install
 
 Prebuilt installers bundle the whole runtime. Grab the newest one from the
-[**Releases page**](../../releases/latest) — that link always points at the
+[**Releases page**](https://github.com/cardboardsinxoverx/frostbyte-releases/releases/latest) — that link always points at the
 current build, so nothing here goes stale between releases. The
 **[User Guide](docs/userguide/frostbyte_userguide.pdf)** has the illustrated,
 step-by-step version in its *Installing* section.
