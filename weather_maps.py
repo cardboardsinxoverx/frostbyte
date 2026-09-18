@@ -14161,6 +14161,11 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
       dcape          : downdraft CAPE, min-theta-e source in the 700-500
                        hPa layer brought down pseudo-moist-adiabatically
                        (MetPy convention: plain T, Rd * integral d ln p)
+      mixr_ml        : the ML parcel's own mixing ratio -- SPC's 100-hPa
+                       mean mixing ratio (g/kg)
+      mllcl_agl      : that parcel's LCL height above its own ground (m)
+      thetae_sfc     : theta-e of the lowest above-ground level (K), the
+                       parcel 'sbcape' lifts -- the boundary-finding field
     Below-ground levels are masked via psfc."""
     nlev = len(p_lev)
     ny, nx = psfc.shape
@@ -14211,6 +14216,15 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
     cape, cin, _n, _l, _e2 = _parcel_areas(Zm, Tv_env, tvp_ml, zlcl_ml)
     out['mlcape'] = cape.reshape(ny, nx)
     out['mlcin'] = cin.reshape(ny, nx)
+    # The two ingredients the mixed parcel had to know anyway, handed back
+    # so they can be LOOKED AT rather than only believed: SPC's 100-mb mean
+    # mixing ratio is r_ml, and its ML LCL height is this parcel's own
+    # condensation level above the ground it started from.
+    out['mixr_ml'] = (r_ml * 1000.0).reshape(ny, nx)
+    out['mllcl_agl'] = np.maximum(zlcl_ml - z_low, 0.0).reshape(ny, nx)
+    # ...and the surface parcel's theta-e, which is the boundary-finding
+    # field: the lowest above-ground level, the same parcel 'sbcape' lifts.
+    out['thetae_sfc'] = th_e[k_low, cols].reshape(ny, nx)
     # 0-3 km AGL CAPE ("3CAPE"): the SAME ML parcel, positive area capped at
     # 3 km above the lowest level — a low-level buoyancy / stretching proxy.
     out['cape3'] = _cape_below(Zm, Tv_env, tvp_ml, zlcl_ml,
@@ -15485,6 +15499,548 @@ def generate_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
     return render_shear_chart(prof['lon'], prof['lat'], mag, kind, valid,
                               title, file_tag, du * MS_TO_KT, dv * MS_TO_KT,
                               src_line=src)
+
+
+# --- THE REST OF SPC'S TWO PAGES ------------------------------------
+# The bulk-shear ladder above and the CAPE family are the loud half of
+# SPC's Wind Shear and Thermodynamics pages. This section is the other
+# half: storm-relative helicity, Bunkers motion, the critical angle, the
+# storm-relative winds, the mean wind, the lapse rates, LCL height, the
+# mixed-layer mixing ratio and inhibition.
+#
+# EVERY ONE OF THEM ALREADY EXISTED IN THIS FILE as an ingredient of
+# something else. compute_composites has to know the helicity, the storm
+# motion and the LCL to compute SCP and STP at all; compute_parcel_fields
+# mixes the lowest 100 hPa before it lifts the mixed-layer parcel. What
+# was missing was a way to LOOK at them, which is exactly backwards: the
+# forecaster reads the ingredients to decide whether to believe the
+# composite. So the functions below compute them straight, on the same
+# primitives (_srh_layer, _layer_mean_wind, _interp_uv_at_z, the sorted
+# stack) the composites use -- one body, so a helicity chart and the
+# composite that eats helicity can never disagree about the helicity.
+#
+# HEMISPHERE. SPC's page is a CONUS page and never has to think about it.
+# These run on the globe as well, so the Bunkers deviation flips south of
+# the equator and the helicity is reported CYCLONIC-POSITIVE (hemi * SRH)
+# the same way compute_composites' `scp` reads the dynamically dominant
+# mover in both hemispheres. A southern-hemisphere supercell's inflow is
+# not "negative helicity"; it is the mirror of the same storm.
+
+
+def get_srh_cmap():
+    """Helicity rides the kinematics ramp the bulk-shear charts use: the
+    two are read together (shear for the updraft, helicity for the
+    rotation), and a second palette for the same family would only make
+    the pair harder to compare."""
+    return get_shear_cmap()
+
+
+def get_lapse_cmap():
+    """Lapse rates: moist-neutral gray-blue through green to the dry
+    adiabatic end in red. Steep is hot, which is the way the eye already
+    reads a lapse-rate chart."""
+    anchors = [
+        (0.00, '#cfd8e3'), (0.20, '#8fb8d8'), (0.40, '#63b76a'),
+        (0.60, '#e3d24a'), (0.80, '#ef7b2a'), (1.00, '#c0143c'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_lapse', anchors, N=256)
+
+
+def get_moisture_cmap():
+    """Mixing ratio: parched tan into deep green. Distinct from the CAPE
+    ramp on purpose -- moisture is an INGREDIENT, and reading it in the
+    buoyancy palette invites reading it as buoyancy."""
+    anchors = [
+        (0.00, '#e8dcc0'), (0.18, '#cfd9a0'), (0.38, '#9ccb84'),
+        (0.58, '#5cb271'), (0.78, '#2a8f66'), (1.00, '#125c4f'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_moist', anchors, N=256)
+
+
+def get_cin_cmap():
+    """Inhibition, drawn as the cap it is: pale blue at the -25 J/kg rim
+    deepening to violet under a lid nothing is getting through. The
+    ladder runs the negative axis, so the DEEPEST cap is the top of the
+    ramp (see PARAM_KINDS' 'sense')."""
+    anchors = [
+        (0.00, '#dbe9f6'), (0.25, '#9ec5e8'), (0.50, '#5b8fd0'),
+        (0.75, '#3f4fae'), (1.00, '#2b1b6b'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_cin', anchors, N=256)
+
+
+def get_thetae_cmap():
+    """Surface theta-e wears the SAME ramp the 850/700 mb theta-e charts
+    do (run_upper_air_pipeline passes 'turbo'): the three are read as a
+    stack -- where the moist tongue is at the ground and how far up it
+    goes -- and a surface chart in a different palette breaks that read."""
+    return matplotlib.colormaps['turbo']
+
+
+def get_lcl_cmap():
+    """LCL height, favorable end first: a cloud base under 1000 m is the
+    tornado-relevant one, so the ramp is DEEP at the bottom of the ladder
+    and fades as the base climbs -- the opposite sense of every other
+    ramp here, and the reason it is its own function rather than a
+    reversed CAPE map."""
+    anchors = [
+        (0.00, '#2a1b5e'), (0.22, '#5b3fae'), (0.45, '#3f8fd0'),
+        (0.68, '#7fc4a8'), (0.85, '#cfe0c0'), (1.00, '#efeadc'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_lcl', anchors, N=256)
+
+
+# The spec table for everything in this section. Same shape as
+# CAPE_KINDS / SHEAR_KINDS (levels, label, mask, fmt) plus:
+#
+#   cmap    the getter's NAME, resolved at call time, so fb_meso_global
+#           can sample the identical ramp for the globe without
+#           importing a colormap object across the web boundary.
+#   family  which compute path builds it: 'kine' off the wind stack,
+#           'kine_eff' off the wind stack WITH the effective-layer scan
+#           (thermo needed), 'parcel' off compute_parcel_fields,
+#           'lapse' off compute_lapse_rates.
+#   sense   'above' fills at or over the mask (everything buoyant or
+#           sheared); 'below' fills at or UNDER it, which is what an
+#           inhibition ladder means -- CIN of -300 is MORE cap, not less.
+#   key     the field's key in the compute function's output dict.
+#   barbs   the vector that belongs ON this chart, where one does.
+PARAM_KINDS = {
+    # --- Wind Shear page ---------------------------------------------
+    'esrh':    dict(levels=[50, 100, 150, 200, 250, 300, 400, 500, 700],
+                    label='Effective SRH (m²/s²)', mask=50.0,
+                    fmt='%.0f', cmap='get_srh_cmap', family='kine_eff',
+                    key='esrh', sense='above'),
+    'srh1':    dict(levels=[50, 100, 150, 200, 250, 300, 400, 500, 700],
+                    label='0-1 km Storm-Relative Helicity (m²/s²)',
+                    mask=50.0, fmt='%.0f', cmap='get_srh_cmap',
+                    family='kine', key='srh1', sense='above'),
+    'srh3':    dict(levels=[100, 150, 200, 250, 300, 400, 500, 600, 800],
+                    label='0-3 km Storm-Relative Helicity (m²/s²)',
+                    mask=100.0, fmt='%.0f', cmap='get_srh_cmap',
+                    family='kine', key='srh3', sense='above'),
+    'bunkers': dict(levels=[10, 15, 20, 25, 30, 35, 40, 45, 50, 60],
+                    label='Bunkers Right-Mover Storm Motion (kt)',
+                    mask=10.0, fmt='%.0f', cmap='get_shear_cmap',
+                    family='kine', key='rm_spd', sense='above',
+                    barbs=('rm_u', 'rm_v'),
+                    barb_note='Bunkers right-mover motion'),
+    'critang': dict(levels=[30, 45, 60, 70, 80, 90, 100, 110, 130, 150],
+                    label='Critical Angle (°)', mask=30.0, fmt='%.0f',
+                    cmap='get_srh_cmap', family='kine', key='critang',
+                    sense='above'),
+    'srw02':   dict(levels=[10, 15, 20, 25, 30, 35, 40, 45, 50],
+                    label='0-2 km Storm-Relative Wind (kt)', mask=10.0,
+                    fmt='%.0f', cmap='get_shear_cmap', family='kine',
+                    key='srw02', sense='above'),
+    'srw46':   dict(levels=[10, 15, 20, 25, 30, 35, 40, 50, 60],
+                    label='4-6 km Storm-Relative Wind (kt)', mask=10.0,
+                    fmt='%.0f', cmap='get_shear_cmap', family='kine',
+                    key='srw46', sense='above'),
+    'srw911':  dict(levels=[20, 30, 40, 50, 60, 70, 80, 90, 100],
+                    label='9-11 km Storm-Relative (Anvil) Wind (kt)',
+                    mask=20.0, fmt='%.0f', cmap='get_shear_cmap',
+                    family='kine', key='srw911', sense='above'),
+    'mnwind':  dict(levels=[20, 30, 40, 50, 60, 70, 80, 90, 100, 120],
+                    label='850-300 mb Mean Wind (kt)', mask=20.0,
+                    fmt='%.0f', cmap='get_shear_cmap', family='kine',
+                    key='mnwind', sense='above',
+                    barbs=('mnw_u', 'mnw_v'), barb_note='850-300 mb mean wind'),
+    # --- Thermodynamics page -----------------------------------------
+    'lr75':    dict(levels=[5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5],
+                    label='700-500 mb Lapse Rate (°C/km)', mask=5.5,
+                    fmt='%.1f', cmap='get_lapse_cmap', family='lapse',
+                    key='lr75', sense='above'),
+    'lr85':    dict(levels=[5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0],
+                    label='850-500 mb Lapse Rate (°C/km)', mask=5.0,
+                    fmt='%.1f', cmap='get_lapse_cmap', family='lapse',
+                    key='lr85', sense='above'),
+    'lr3':     dict(levels=[6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0],
+                    label='0-3 km AGL Lapse Rate (°C/km)', mask=6.0,
+                    fmt='%.1f', cmap='get_lapse_cmap', family='lapse',
+                    key='lr3', sense='above'),
+    'mixr':    dict(levels=[4, 6, 8, 10, 12, 14, 16, 18, 20],
+                    label='100 mb Mean Mixing Ratio (g/kg)', mask=4.0,
+                    fmt='%.1f', cmap='get_moisture_cmap', family='parcel',
+                    key='mixr_ml', sense='above'),
+    'mllcl':   dict(levels=[250, 500, 750, 1000, 1250, 1500, 2000, 2500, 3000],
+                    label='ML LCL Height (m AGL)', mask=3000.0, fmt='%.0f',
+                    cmap='get_lcl_cmap', family='parcel', key='mllcl_agl',
+                    sense='below'),
+    'mlcin':   dict(levels=[-400, -300, -200, -150, -100, -75, -50, -25],
+                    label='ML CIN (J/kg)', mask=-25.0, fmt='%.0f',
+                    cmap='get_cin_cmap', family='parcel', key='mlcin',
+                    sense='below'),
+    'thetaesfc': dict(levels=[280, 290, 300, 310, 320, 325, 330, 335,
+                              340, 345, 350, 355, 360],
+                      label='Surface Theta-E (K)', mask=280.0, fmt='%.0f',
+                      cmap='get_thetae_cmap', family='parcel',
+                      key='thetae_sfc', sense='above'),
+}
+
+
+def param_spec(kind):
+    """One product's spec with its colormap already resolved. The globe
+    reads this too (fb_meso_global), so the ladder, the mask and the ramp
+    a web page paints with come from THIS table and nowhere else."""
+    spec = dict(PARAM_KINDS[kind])
+    spec['cmap_fn'] = globals()[spec['cmap']]
+    return spec
+
+
+def param_mask(field, spec):
+    """The chart's own sub-threshold mask, either way up. 'above' keeps
+    what reaches the ladder's first rung; 'below' keeps what falls under
+    it, which is what an inhibition or an LCL-height ladder means."""
+    f = np.asarray(field, dtype='float64')
+    m = spec.get('mask')
+    if m is None:
+        return f
+    return (np.where(f >= float(m), f, np.nan)
+            if spec.get('sense', 'above') == 'above'
+            else np.where(f <= float(m), f, np.nan))
+
+
+def compute_kinematics(p_lev, U_in, V_in, Z_in, psfc, lat=None,
+                       T_in=None, RH_in=None):
+    """SPC's kinematic parameters off the isobaric wind stack.
+
+    p_lev (nlev,) Pa; U/V/Z (nlev, ny, nx) in m/s and m; psfc (ny, nx) Pa.
+    `lat` makes the Bunkers deviation and the helicity sign hemisphere-
+    aware (see this section's header). T_in/RH_in are optional and buy
+    one extra field: effective-layer SRH needs the effective inflow
+    layer, which needs a parcel scan.
+
+    Returns a dict of (ny, nx) grids:
+      rm_u/rm_v, lm_u/lm_v  Bunkers right/left-mover motion (m/s)
+      rm_spd                right-mover speed (kt)
+      srh1, srh3            0-1 / 0-3 km SRH, cyclonic-positive (m2/s2)
+      esrh                  effective-layer SRH (only with T_in/RH_in)
+      critang               angle between the 0-500 m shear vector and
+                            the surface storm-relative wind (degrees);
+                            90 is the streamwise-ideal SPC flags
+      srw02, srw46, srw911  layer-mean storm-relative wind (kt)
+      mnw_u/mnw_v, mnwind   850-300 mb mass-weighted mean wind (m/s, kt)
+    """
+    ny, nx = np.asarray(psfc).shape
+    p, ps, (U, V, Zm) = _sorted_stack(p_lev, psfc, U_in, V_in, Z_in)
+    N = ps.size
+    cols = np.arange(N)
+    k_low = np.argmax(np.isfinite(Zm), axis=0)
+    z_sfc = Zm[k_low, cols]
+    u_sfc, v_sfc = U[k_low, cols], V[k_low, cols]
+    hemi = (np.where(np.asarray(lat, dtype='float64').reshape(-1) >= 0,
+                     1.0, -1.0) if lat is not None else np.ones(N))
+
+    # --- Bunkers ID motion: the SAME construction compute_composites uses
+    u6, v6 = _interp_uv_at_z(z_sfc + 6000.0, Zm, U, V)
+    um, vm = _layer_mean_wind(Zm, U, V, z_sfc, z_sfc + 6000.0)
+    su, sv = u6 - u_sfc, v6 - v_sfc
+    smag = np.maximum(np.hypot(su, sv), 1e-6)
+    du, dv = 7.5 * hemi * sv / smag, -7.5 * hemi * su / smag
+    rm_u, rm_v = um + du, vm + dv
+    lm_u, lm_v = um - du, vm - dv
+
+    out = {'rm_u': rm_u, 'rm_v': rm_v, 'lm_u': lm_u, 'lm_v': lm_v,
+           'rm_spd': np.hypot(rm_u, rm_v) * MS_TO_KT}
+
+    # --- Helicity, cyclonic-positive in both hemispheres
+    out['srh1'] = hemi * _srh_layer(Zm, U, V, z_sfc, z_sfc + 1000.0,
+                                    rm_u, rm_v)
+    out['srh3'] = hemi * _srh_layer(Zm, U, V, z_sfc, z_sfc + 3000.0,
+                                    rm_u, rm_v)
+    if T_in is not None and RH_in is not None:
+        s = _eff_layer_scan(p_lev, T_in, RH_in, Z_in, psfc)
+        out['esrh'] = hemi * _srh_layer(Zm, U, V, s['eff_base_z'],
+                                        s['eff_top_z'], rm_u, rm_v)
+
+    # --- Critical angle (Esterheld & Giuliano 2008): the angle between the
+    # 0-500 m shear vector and the storm-relative wind at the surface. A
+    # right angle is purely streamwise inflow; far from it, the low-level
+    # inflow carries crosswise vorticity the updraft cannot tilt as well.
+    #
+    # THE SECOND VECTOR IS (motion - surface wind), NOT the storm-relative
+    # wind's own sign. That is the hodograph angle E&G draw and the one
+    # SHARPpy computes (sharptab.winds.critical_angle: vec2 = st - sfc),
+    # which is to say the number SPC's page shows; taking the physical SR
+    # wind instead gives its supplement, so a 90 stays 90 and everything
+    # else reads mirrored. Validated against MetPy in test_spc_params.py.
+    u5, v5 = _interp_uv_at_z(z_sfc + 500.0, Zm, U, V)
+    shr_u, shr_v = u5 - u_sfc, v5 - v_sfc
+    sr_u, sr_v = rm_u - u_sfc, rm_v - v_sfc
+    denom = np.hypot(shr_u, shr_v) * np.hypot(sr_u, sr_v)
+    cosang = np.where(denom > 1e-6,
+                      (shr_u * sr_u + shr_v * sr_v) / np.maximum(denom, 1e-6),
+                      np.nan)
+    out['critang'] = np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0)))
+
+    # --- Storm-relative winds: the layer-mean wind minus the storm motion.
+    # 0-2 km is the inflow, 4-6 km the mid-level flow that ventilates the
+    # updraft, 9-11 km the anvil-level wind that decides where the debris
+    # (and the hail swath) goes.
+    for name, z0, z1 in (('srw02', 0.0, 2000.0), ('srw46', 4000.0, 6000.0),
+                         ('srw911', 9000.0, 11000.0)):
+        lu, lv = _layer_mean_wind(Zm, U, V, z_sfc + z0, z_sfc + z1)
+        out[name] = np.hypot(lu - rm_u, lv - rm_v) * MS_TO_KT
+
+    # --- 850-300 mb mean wind, PRESSURE-WEIGHTED the way SPC's own code
+    # does it: SHARPpy's winds.mean_wind averages the layer's winds with
+    # the pressure itself as the weight (sum u*p / sum p on a uniform dp
+    # ladder), so the low levels carry the mass they actually have. A
+    # plain mass-weighted mean (sum u*dp / sum dp) is a different number
+    # -- several knots on deep shear -- and this chart exists to be read
+    # beside SPC's. Over ground higher than 850 mb the below-ground
+    # levels are already NaN, so the average starts at the first level
+    # that exists, which is what the chart's terrain mask would do.
+    sel = np.where((p <= 85000.0 + 1.0) & (p >= 30000.0 - 1.0))[0]
+    su_p = np.zeros(N); sv_p = np.zeros(N); sw_p = np.zeros(N)
+    for a, b in zip(sel[:-1], sel[1:]):
+        dp = abs(float(p[a] - p[b]))
+        good = (np.isfinite(U[a]) & np.isfinite(U[b])
+                & np.isfinite(V[a]) & np.isfinite(V[b]))
+        wa, wb = float(p[a]) * dp, float(p[b]) * dp
+        su_p += np.where(good, 0.5 * (U[a] * wa + U[b] * wb), 0.0)
+        sv_p += np.where(good, 0.5 * (V[a] * wa + V[b] * wb), 0.0)
+        sw_p += np.where(good, 0.5 * (wa + wb), 0.0)
+    mnw_u = np.where(sw_p > 0, su_p / np.maximum(sw_p, 1e-6), np.nan)
+    mnw_v = np.where(sw_p > 0, sv_p / np.maximum(sw_p, 1e-6), np.nan)
+    out['mnw_u'], out['mnw_v'] = mnw_u, mnw_v
+    out['mnwind'] = np.hypot(mnw_u, mnw_v) * MS_TO_KT
+    return {k: np.asarray(v, dtype='float64').reshape(ny, nx)
+            for k, v in out.items()}
+
+
+def compute_lapse_rates(p_lev, T_in, Z_in, psfc):
+    """Environmental lapse rates (°C/km) for SPC's three layers.
+
+    700-500 and 850-500 come off the isobaric levels themselves,
+    interpolated in ln(p) where the stack does not carry the exact level.
+    0-3 km is AGL: temperature at the lowest above-ground level against
+    temperature 3 km above it, interpolated in height.
+
+    A pressure layer whose BOTTOM is underground is NaN rather than
+    extrapolated -- an 850-500 lapse rate over the Front Range is a
+    number about a place that does not exist, and the chart leaves that
+    ground bare the way SPC's does."""
+    ny, nx = np.asarray(psfc).shape
+    p, ps, (T, Zm) = _sorted_stack(p_lev, psfc, T_in, Z_in)
+    N = ps.size
+    lnp = np.log(p)
+
+    def _at_p(target_pa):
+        """T and Z on a pressure surface, per column; NaN below ground."""
+        t_out = np.full(N, np.nan)
+        z_out = np.full(N, np.nan)
+        lt = np.log(float(target_pa))
+        for k in range(len(p) - 1):
+            if not (min(lnp[k], lnp[k + 1]) - 1e-9 <= lt
+                    <= max(lnp[k], lnp[k + 1]) + 1e-9):
+                continue
+            w = ((lt - lnp[k]) / (lnp[k + 1] - lnp[k])
+                 if abs(lnp[k + 1] - lnp[k]) > 1e-12 else 0.0)
+            good = (np.isfinite(T[k]) & np.isfinite(T[k + 1])
+                    & np.isfinite(Zm[k]) & np.isfinite(Zm[k + 1]))
+            t_out = np.where(good, T[k] + w * (T[k + 1] - T[k]), t_out)
+            z_out = np.where(good, Zm[k] + w * (Zm[k + 1] - Zm[k]), z_out)
+            break
+        return t_out, z_out
+
+    def _rate(t0, z0, t1, z1):
+        dz = z1 - z0
+        return np.where(np.isfinite(dz) & (dz > 100.0),
+                        -(t1 - t0) / np.maximum(dz, 1.0) * 1000.0, np.nan)
+
+    t5, z5 = _at_p(50000.0)
+    t7, z7 = _at_p(70000.0)
+    t8, z8 = _at_p(85000.0)
+    # a layer whose base is under the terrain is not a layer
+    t7 = np.where(ps >= 70000.0, t7, np.nan)
+    t8 = np.where(ps >= 85000.0, t8, np.nan)
+
+    cols = np.arange(N)
+    k_low = np.argmax(np.isfinite(Zm), axis=0)
+    z_sfc = Zm[k_low, cols]
+    t_sfc = T[k_low, cols]
+    t3 = np.full(N, np.nan)
+    z_t3 = z_sfc + 3000.0
+    for k in range(len(p) - 1):
+        z0, z1 = Zm[k], Zm[k + 1]
+        hit = (np.isfinite(z0) & np.isfinite(z1) & (z1 > z0)
+               & (z_t3 >= z0) & (z_t3 <= z1) & np.isnan(t3))
+        if not hit.any():
+            continue
+        w = (z_t3 - z0) / np.maximum(z1 - z0, 1.0)
+        t3[hit] = T[k][hit] + w[hit] * (T[k + 1][hit] - T[k][hit])
+
+    out = {'lr75': _rate(t7, z7, t5, z5),
+           'lr85': _rate(t8, z8, t5, z5),
+           'lr3': _rate(t_sfc, z_sfc, t3, z_sfc + 3000.0)}
+    return {k: v.reshape(ny, nx) for k, v in out.items()}
+
+
+def generate_param_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
+                       file_tag=None, model_label='RAP Analysis'):
+    """One entry point for every product in PARAM_KINDS, the same shape
+    generate_shear_map has for the bulk-shear ladder: fetch the stack
+    once, run the family's compute, render the masked fill.
+
+    The families and what each one needs off the stack:
+      kine       winds + heights
+      kine_eff   the above plus T/RH (the effective inflow layer)
+      lapse      T + heights
+      parcel     T/RH/heights -- compute_parcel_fields, which is where
+                 the mixed-layer parcel's own mixing ratio, LCL and CIN
+                 come from, and the lowest above-ground level's theta-e.
+    """
+    spec = param_spec(kind)
+    fam = spec['family']
+    valid = valid_dt or analysis_stamp()
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride,
+                               want_thermo=(fam != 'kine'),
+                               want_winds=fam.startswith('kine'))
+    if not prof:
+        return None
+    # the effective layer and the parcel scan both hunt an EL, and an EL
+    # search that stops at 500 mb finds one that isn't there
+    if fam in ('kine_eff', 'parcel') and not _profile_reaches(prof, 30000.0,
+                                                              kind):
+        return None
+    fld, du, dv, src = _param_fields(kind, spec, prof, model_label)
+    if fld is None:
+        return None
+    return render_param_chart(prof['lon'], prof['lat'], fld, kind, valid,
+                              title, file_tag, du_kt=du, dv_kt=dv,
+                              src_line=src)
+
+
+def _param_fields(kind, spec, prof, model_label='RAP Analysis'):
+    """The field (and the vector that belongs on it, in knots) for one
+    PARAM_KINDS product, plus the source line naming how it was made.
+    Shared by the chart above and by the globe (fb_meso_global), so the
+    two surfaces cannot compute the same product two ways."""
+    fam, key = spec['family'], spec['key']
+    model = model_label.split(' ')[0]
+    if fam in ('kine', 'kine_eff'):
+        out = compute_kinematics(
+            prof['p'], prof['U'], prof['V'], prof['Z'], prof['psfc'],
+            lat=prof['lat'],
+            T_in=(prof['T'] if fam == 'kine_eff' else None),
+            RH_in=(prof['RH'] if fam == 'kine_eff' else None))
+        src = ('Computed: Bunkers ID motion off the 0-6 km shear, '
+               f'helicity cyclonic-positive ({model} isobaric winds)'
+               if fam == 'kine' else
+               'Computed: effective inflow layer (CAPE≥100, CIN≥-250) '
+               f'→ SRH about the Bunkers right-mover ({model} profiles)')
+    elif fam == 'lapse':
+        out = compute_lapse_rates(prof['p'], prof['T'], prof['Z'],
+                                  prof['psfc'])
+        src = f'Computed: {model} isobaric temperatures and heights'
+    else:
+        out = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                    prof['Z'], prof['psfc'])
+        src = (f'Computed: 100-hPa mixed-layer parcel ({model} profiles)'
+               if key != 'thetae_sfc' else
+               f'Computed: lowest above-ground level ({model} profiles)')
+    if key not in out:
+        logging.error(f"{kind}: the engine returned no '{key}' field.")
+        return None, None, None, None
+    fld = np.asarray(out[key], dtype='float64')
+    du = dv = None
+    if spec.get('barbs'):
+        bu, bv = spec['barbs']
+        if bu in out and bv in out:
+            du = np.asarray(out[bu], dtype='float64') * MS_TO_KT
+            dv = np.asarray(out[bv], dtype='float64') * MS_TO_KT
+    return fld, du, dv, src
+
+
+def render_param_chart(grid_x, grid_y, field, kind, valid_date, title,
+                       file_tag, du_kt=None, dv_kt=None, src_line=None,
+                       smooth_sigma=1.0):
+    """Shared renderer for the PARAM_KINDS family: masked fill on its own
+    ladder, the chart's black every-other-rung contours, the product's
+    own vector where it has one, max-value stamp, glass header and
+    colorbar. The twin of render_shear_chart, parameterized by the spec
+    instead of by SHEAR_KINDS."""
+    if field is None:
+        logging.error(f"{kind} chart aborted: no field.")
+        return None
+    spec = param_spec(kind)
+    fld = np.ma.filled(np.asarray(field, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        fld = _nan_gaussian(fld, smooth_sigma)
+    show = param_mask(fld, spec)
+    below = spec.get('sense', 'above') == 'below'
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    draw_geo_cyan(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf = ax.contourf(grid_x, grid_y, show, levels=spec['levels'],
+                     cmap=spec['cmap_fn'](), transform=ccrs.PlateCarree(),
+                     extend=('min' if below else 'max'), alpha=0.85,
+                     zorder=1.5)
+    ax.contour(grid_x, grid_y, show, levels=spec['levels'][::2],
+               colors='black', linewidths=0.6, alpha=0.5,
+               transform=ccrs.PlateCarree(), zorder=2.0)
+
+    if du_kt is not None and dv_kt is not None:
+        dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
+        skip = max(1, int(round((EXTENT[1] - EXTENT[0]) / 20.0
+                                / max(dx, 1e-6))))
+        barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                            np.ma.masked_invalid(du_kt[::skip, ::skip]),
+                            np.ma.masked_invalid(dv_kt[::skip, ::skip]),
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color='white', linewidth=BARB_LW, zorder=2.5),
+                   'white')
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+               (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+    vals = np.where(inframe, fld, np.nan)
+    if np.isfinite(vals).any():
+        # the interesting end of the ladder is the low one on an
+        # inhibition or LCL chart, so the stamp follows the sense
+        vext = float(np.nanmin(vals) if below else np.nanmax(vals))
+        unit = spec['label'].split('(')[-1].rstrip(')')
+        note = f"{'Min' if below else 'Max'}: {spec['fmt'] % vext} {unit}"
+        if spec.get('barb_note'):
+            note += f"   |   Barbs: {spec['barb_note']}"
+        if src_line:
+            note = f"{src_line}   |   {note}"
+        ax.text(0.008, 0.012, note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left',
+                zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                              pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, spec['label'],
+                       ticks=[float(v) for v in spec['levels']])
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag or kind}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
 
 
 # --- MOST-UNSTABLE LIFTED INDEX chart -------------------------------
@@ -18032,6 +18588,53 @@ def run_shear8():
     generate_shear_map('shear8', title='RAP Analysis: Sfc-8 km Bulk Shear',
                        file_tag='shear8')
 
+# --- The rest of SPC's Wind Shear and Thermodynamics pages -----------
+# One wrapper each, all through generate_param_map; the titles read the
+# way the panel's buttons do, so a saved PNG names the same product the
+# button did. `_PARAM_TITLES` keeps the two lists from drifting.
+_PARAM_TITLES = {
+    'esrh': 'Effective-Layer Storm-Relative Helicity',
+    'srh1': '0-1 km Storm-Relative Helicity',
+    'srh3': '0-3 km Storm-Relative Helicity',
+    'bunkers': 'Bunkers Storm Motion (Right-Mover)',
+    'critang': 'Critical Angle',
+    'srw02': '0-2 km Storm-Relative Wind',
+    'srw46': '4-6 km Storm-Relative Wind',
+    'srw911': '9-11 km Storm-Relative (Anvil) Wind',
+    'mnwind': '850-300 mb Mean Wind',
+    'lr75': '700-500 mb Lapse Rate',
+    'lr85': '850-500 mb Lapse Rate',
+    'lr3': '0-3 km AGL Lapse Rate',
+    'mixr': '100 mb Mean Mixing Ratio',
+    'mllcl': 'Mixed-Layer LCL Height',
+    'mlcin': 'Mixed-Layer CIN',
+    'thetaesfc': 'Surface Theta-E',
+}
+
+
+def _run_param(kind):
+    generate_param_map(kind, title=f'RAP Analysis: {_PARAM_TITLES[kind]}',
+                       file_tag=kind)
+
+
+def run_esrh(): _run_param('esrh')
+def run_srh1(): _run_param('srh1')
+def run_srh3(): _run_param('srh3')
+def run_bunkers(): _run_param('bunkers')
+def run_critang(): _run_param('critang')
+def run_srw02(): _run_param('srw02')
+def run_srw46(): _run_param('srw46')
+def run_srw911(): _run_param('srw911')
+def run_mnwind(): _run_param('mnwind')
+def run_lr75(): _run_param('lr75')
+def run_lr85(): _run_param('lr85')
+def run_lr3(): _run_param('lr3')
+def run_mixr(): _run_param('mixr')
+def run_mllcl(): _run_param('mllcl')
+def run_mlcin(): _run_param('mlcin')
+def run_thetaesfc(): _run_param('thetaesfc')
+
+
 def run_muli():
     generate_muli_map(title='RAP Analysis: Most-Unstable Lifted Index & 850/500 mb Winds',
                       file_tag='muli')
@@ -19263,6 +19866,22 @@ def main(argv=None):
     subparsers.add_parser('shear3', parents=[sector_parent], help='Sfc-3 km bulk wind shear')
     subparsers.add_parser('shear6', parents=[sector_parent], help='Sfc-6 km bulk wind shear')
     subparsers.add_parser('shear8', parents=[sector_parent], help='Sfc-8 km bulk wind shear')
+    subparsers.add_parser('esrh', parents=[sector_parent], help='Effective-layer storm-relative helicity')
+    subparsers.add_parser('srh1', parents=[sector_parent], help='0-1 km storm-relative helicity')
+    subparsers.add_parser('srh3', parents=[sector_parent], help='0-3 km storm-relative helicity')
+    subparsers.add_parser('bunkers', parents=[sector_parent], help='Bunkers right-mover storm motion (speed fill + motion barbs)')
+    subparsers.add_parser('critang', parents=[sector_parent], help='Critical angle (0-500 m shear vs surface storm-relative wind)')
+    subparsers.add_parser('srw02', parents=[sector_parent], help='0-2 km storm-relative wind')
+    subparsers.add_parser('srw46', parents=[sector_parent], help='4-6 km storm-relative wind')
+    subparsers.add_parser('srw911', parents=[sector_parent], help='9-11 km storm-relative (anvil) wind')
+    subparsers.add_parser('mnwind', parents=[sector_parent], help='850-300 mb mean wind (speed fill + mean-wind barbs)')
+    subparsers.add_parser('lr75', parents=[sector_parent], help='700-500 mb lapse rate')
+    subparsers.add_parser('lr85', parents=[sector_parent], help='850-500 mb lapse rate')
+    subparsers.add_parser('lr3', parents=[sector_parent], help='0-3 km AGL lapse rate')
+    subparsers.add_parser('mixr', parents=[sector_parent], help='100 mb mean mixing ratio')
+    subparsers.add_parser('mllcl', parents=[sector_parent], help='Mixed-layer LCL height (AGL)')
+    subparsers.add_parser('mlcin', parents=[sector_parent], help='Mixed-layer CIN')
+    subparsers.add_parser('thetaesfc', parents=[sector_parent], help='Surface theta-e (lowest above-ground level)')
     subparsers.add_parser('muli', parents=[sector_parent], help='Most-unstable Lifted Index with 850/500 hPa wind barbs')
     subparsers.add_parser('scp', parents=[sector_parent], help='Supercell Composite, Bunkers right-mover (effective layer)')
     subparsers.add_parser('scplm', parents=[sector_parent], help='Supercell Composite, Bunkers left-mover (effective layer)')
@@ -19376,6 +19995,13 @@ def main(argv=None):
         'tropo': run_tropo,
         'eshear': run_eshear, 'shear1': run_shear1, 'shear3': run_shear3,
         'shear6': run_shear6, 'shear8': run_shear8,
+        'esrh': run_esrh, 'srh1': run_srh1, 'srh3': run_srh3,
+        'bunkers': run_bunkers, 'critang': run_critang,
+        'srw02': run_srw02, 'srw46': run_srw46, 'srw911': run_srw911,
+        'mnwind': run_mnwind,
+        'lr75': run_lr75, 'lr85': run_lr85, 'lr3': run_lr3,
+        'mixr': run_mixr, 'mllcl': run_mllcl, 'mlcin': run_mlcin,
+        'thetaesfc': run_thetaesfc,
         'muli': run_muli,
         'scp': run_scp, 'scplm': run_scplm,
         'sigtor': run_sigtor, 'sigtorf': run_sigtorf,

@@ -2685,11 +2685,17 @@
     if (!LY.fill) return groundRGBA(lon, lat);
     /* smallest tile first — the same precedence paint order gives, so the
        colour and the hover's number always come from the same product */
+    /* ...and whether any tile COVERED this pixel while having no value
+       there. A masked node is not an unbuilt region: see the tail. */
+    var held = false;
     for (var si = T.length - 1; si >= 0; si--) {
       var tt = T[si];
       if (!tt.nx || !tt.ny) continue;
       var v = tileVal(tt, lon, lat);
-      if (!(v === v)) continue;
+      if (!(v === v)) {
+        if (tileHas(tt.fex, lon, lat)) held = true;
+        continue;
+      }
       var ed = tt._fe || (tt._fe = featherEdges(si));
       var w = 1, e = tt.ex;
       if (ed.w) w = Math.min(w, (lon - e[0]) / ed.f);
@@ -2783,6 +2789,25 @@
        its own (meta.bare_relief) and gets the relief at chart weight with
        the sea left dark. */
     if (BARE_RELIEF) return groundRGBA(lon, lat);
+    /* A MASKED NODE INSIDE A TILE IS NOT AN UNBUILT REGION.
+       The chart draws sub-threshold ground as ground: contourf starts its
+       ladder at the mask (CAPE at 100 J/kg, effective shear at 20 kt) and
+       everything under it keeps the terrain fb_topo laid down. The world
+       SHEET already does that here -- paintField leaves a masked node
+       transparent and the blit puts the tile's own alpha over a rect of
+       bg+relief (see the stack below) -- so the sheet showed terrain under
+       a capped Southeast while this, the settled zoomed frame, returned
+       null and painted a black hole in the same place. One product, two
+       pictures, and which one you got depended on how far you had
+       scrolled. The ground goes down at the SHEET's weight (the relief
+       picture as it is, which is what `ground` blits) rather than
+       groundRGBA's dimmed bare-page mix, so the two frames agree pixel
+       for pixel where the fill is absent as well as where it is not. */
+    if (held) {
+      var gh = reliefAt(lon, lat);
+      if (gh < 0) return null;      /* the ground has not decoded yet */
+      return [gh, gh, gh, 255];
+    }
     return null;
   }
 
