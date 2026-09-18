@@ -892,6 +892,26 @@ class _UiPolish(QObject):
         app._fb_ui_polish = cls(app)
         app.installEventFilter(app._fb_ui_polish)
 
+        # AND TAKEN OFF AGAIN before the interpreter goes. Qt keeps sending
+        # events while the QApplication is torn down at exit, and a Python
+        # eventFilter called into a half-finalized interpreter is a segfault
+        # — measured: a bare offscreen script exited 139 with this filter
+        # installed and 0 without it. aboutToQuit covers a real quit; atexit
+        # covers a process that never quits its app (every test run).
+        def _remove():
+            flt = getattr(app, "_fb_ui_polish", None)
+            if flt is None:
+                return
+            app._fb_ui_polish = None
+            try:
+                app.removeEventFilter(flt)
+            except RuntimeError:       # the C++ app is already gone
+                pass
+
+        import atexit
+        app.aboutToQuit.connect(_remove)
+        atexit.register(_remove)
+
 
 def _btn_grid(buttons, cols):
     """A block of same-shaped buttons on a grid, `cols` across, every cell the
