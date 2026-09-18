@@ -2084,6 +2084,31 @@ SCRIPT_FILES = {
     "adeck_watch": "adeck_watch.py",
 }
 
+# The subcommands that actually DRAW the boxology boxes, so _maybe_boxology
+# gates the flag to them instead of passing it blind to all thirty argvs.
+# `thickness` is every region's (weather_maps.run_thickness_pipeline shades it,
+# and the CONUS forecast row's `thickness` calls straight into that pipeline);
+# `slpprecip` is CONUS-forecast-only and grew the shading 2026-09-18, since it
+# draws the same two contour families.
+#
+# MODULE SCOPE, NOT A CLASS ATTRIBUTE, and that is not a style choice: two test
+# suites (test_codmodels_host, test_fan_rota) BORROW _maybe_boxology onto a
+# lightweight stand-in host to exercise the polar/fan command builders, and a
+# `self._BOXOLOGY_CMDS` resolves on WeatherLauncherApp but raises
+# AttributeError on the stand-in. fb_mapwin.TEMP_STAMP_PARAMS is module-level
+# for the same reason. A borrowed method can always reach its module globals.
+#
+# SAFE FOR THE DISC ENGINES, the thing to check before adding a member here:
+# arctic/antarctica_forecast_maps.py both have a `slpprecip` and NEITHER
+# accepts --boxology, so a blind append would abort them on an unrecognized
+# argument rather than drop an overlay. They cannot be reached with it -- the
+# polar forecast row picks its subcommand from _FCST_POLAR_CMD, which carries
+# none of these names; those two scripts stay CLI-only (see
+# _FCST_REGION_SCRIPT); and both forecast call sites sit behind `if not
+# polar`. A new member has to clear the same three checks, and
+# test_no_boxology_product_can_reach_a_disc_engine pins the first of them.
+BOXOLOGY_CMDS = ("thickness", "slpprecip")
+
 # The basin environment charts' command shapes, kept next to the script table
 # because they ARE part of it: fb_trop_auto holds the identical stems for the
 # rota, and the file name is the contract between the two — a chart the GUI
@@ -20517,13 +20542,15 @@ class WeatherLauncherApp(QMainWindow):
         # --boxology. See fb_boxology.py for the derivation.
         self.regional_boxology = _switch("Boxology (thermal advection)")
         self.regional_boxology.setToolTip(
-            "1000-500 mb Thickness charts only, every region: fill the boxes "
-            "the isobars and the thickness lines cut the map into — red where "
-            "the crossing means warm advection, blue where it means cold, and "
-            "deeper the tighter the box. This is the classic hand-analysis "
-            "'boxology' technique, computed exactly rather than eyeballed — "
-            "see the Theory guide for the derivation. Ignored by every other "
-            "product.")
+            "1000-500 mb Thickness charts in every region, and the CONUS "
+            "forecast MSLP/Thickness/Precip chart: fill the boxes the isobars "
+            "and the thickness lines cut the map into — red where the crossing "
+            "means warm advection, blue where it means cold, and deeper the "
+            "tighter the box. This is the classic hand-analysis 'boxology' "
+            "technique, computed exactly rather than eyeballed — see the "
+            "Theory guide for the derivation. On a forecast hour it reads the "
+            "MODEL's own advection, not an independent forecast. Ignored by "
+            "every other product.")
         overlayrow.addWidget(self.regional_boxology)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
@@ -24262,11 +24289,11 @@ class WeatherLauncherApp(QMainWindow):
             cmd.append("--no-roads")
 
     def _maybe_boxology(self, cmd, subcommand):
-        """Append --boxology to a Thickness command when the shared Boxology
-        toggle is on. No-op for any non-thickness product -- the flag is
-        harmless there too (see weather_maps.DRAW_BOXOLOGY), but there is
-        nothing for it to draw."""
-        if (subcommand == "thickness"
+        """Append --boxology to a command that draws the boxes, when the
+        shared Boxology toggle is on. No-op for every other product -- the
+        flag is harmless there too (see weather_maps.DRAW_BOXOLOGY), but there
+        is nothing for it to draw."""
+        if (subcommand in BOXOLOGY_CMDS
                 and getattr(self, "regional_boxology", None) is not None
                 and self.regional_boxology.isChecked()):
             cmd.append("--boxology")

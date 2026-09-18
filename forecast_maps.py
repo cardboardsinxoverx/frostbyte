@@ -1588,6 +1588,14 @@ def run_mslp():
                     norm=getattr(cf_temp, 'norm', None))
         if FHR <= 0:
             wm.stamp_metar_temperatures(ax, extent=extent, **_ink)
+        else:
+            # Said out loud, the way the WPC fronts and pressure centers say
+            # it: half of this overlay is deliberately inert on a forecast
+            # frame, and the chart still comes back covered in numbers, so
+            # nothing on it would tell you the measured half was dropped.
+            logging.info(f"METAR temperature stamps skipped at F{FHR:03d}: an "
+                         f"ob is valid at analysis time. The model lattice is "
+                         f"stamped instead.")
         wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
 
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
@@ -3346,10 +3354,42 @@ def _draw_wind_vectors(ax, wind_got):
     return True
 
 
+# Set by _overlay_thickness_lines: whether the boxology shading actually
+# drew, so the source line can say so. A module global for the same reason
+# weather_maps keeps DRAW_BOXOLOGY as one -- the product functions take no
+# arguments, and a chart that silently shades without saying it did is how a
+# reader ends up mistaking a diagnosis of the model for a forecast.
+_BOXOLOGY_DREW = False
+
+
 def _overlay_thickness_lines(ax):
     """Dashed 1000-500 hPa thickness contours (classic blue < 540 dam <= red,
-    bold 540) via the engine's model-patched blender. Best-effort: a failed
-    fetch drops the lines, never the chart. Returns True when drawn."""
+    bold 540) via the engine's model-patched blender, and -- under --boxology --
+    the advection boxes the two contour families cut the chart into.
+
+    Best-effort: a failed fetch drops the lines, never the chart. Returns True
+    when the lines drew; _BOXOLOGY_DREW says whether the shading did.
+
+    WHY THE BOXOLOGY BELONGS ON A FORECAST CHART. --boxology has been accepted
+    here since the flag was added and did nothing, because this product is a
+    PORT of run_thickness_pipeline's block rather than a call into it, and only
+    the analysis chart ever grew the shading. The identity behind it
+    (fb_boxology's module doc) is a statement about a pair of plotted fields,
+    not about when they are valid, so it reads exactly as well on an F048
+    thickness chart as on an analysis -- the two contour families are the two
+    contour families.
+
+    WHAT IT MEANS HERE, which is NOT what it means on the analysis. On a
+    forecast chart this diagnoses the MODEL's future state: it says where the
+    model has put its warm advection, in a quantity a forecaster can audit by
+    counting box crossings, so the model's own low-level thermal structure can
+    be checked against its hodographs and its precip instead of taken on
+    faith. It is not an independent forecast, and it must not be read as one --
+    there is no new information in it that the model did not already carry.
+    fb_boxfcst's header has the measurements that make that distinction matter.
+    """
+    global _BOXOLOGY_DREW
+    _BOXOLOGY_DREW = False
     if not _level_ok(50000, 100000):
         return False
     try:
@@ -3358,6 +3398,21 @@ def _overlay_thickness_lines(ax):
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
+        # Opt-in, under the dashed lines and over the precip fill -- the same
+        # place and the same call the analysis chart makes, including the same
+        # MSLP reduction (1000 + Z1000/8) so the boxes are cut from the field
+        # this chart's own isobars are drawn from, and the same ETOPO terrain
+        # taper. A failure drops the shading, never the chart.
+        if getattr(wm, 'DRAW_BOXOLOGY', False):
+            try:
+                import fb_boxology
+                mslp_box = 1000.0 + np.asarray(h1000) / 8.0
+                if fb_boxology.shade_boxes(
+                        ax, gx, gy, mslp_box, thk,
+                        elev_m=fb_boxology.sample_dem(gx, gy)) is not None:
+                    _BOXOLOGY_DREW = True
+            except Exception as _e:
+                logging.warning(f"Thickness: boxology shading skipped ({_e}).")
         _accent = {528, 540, 570, 600}
         blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
         red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
@@ -3633,6 +3688,10 @@ def run_slpprecip():
     _draw_mslp_overlay(ax, mslp)
     src = (f"{_md()['label']} · fill: F{max(F - step, 0):03d}→F{F:03d} "
            f"precip · dashed: 1000-500 thickness (dam) · white: MSLP")
+    if _BOXOLOGY_DREW:
+        # Said out loud, and said as a diagnosis of THIS MODEL's forecast --
+        # the shading carries no information the model did not already have.
+        src += " · shaded: boxology advection (model's own)"
            
     if True:
         # Draw 4 side-by-side colorbars for the winter types ALWAYS, even at F=0
@@ -5522,6 +5581,46 @@ def _explain_no_hours(command):
                   f"or less and run it again.")
 
 
+# Every overlay flag that has to survive the 'all' fan-out, in one place.
+#
+# WHY THIS IS A FUNCTION AND NOT FOUR LINES INSIDE child_cmd. 'all' has two
+# code paths: --jobs 1 renders in-process, where the module globals these
+# flags set are simply still there, and the default fans out one SUBPROCESS
+# per product, where a child starts from a fresh import with every DRAW_*
+# back at its default. So an overlay flag that child_cmd forgets to forward
+# works with --jobs 1 and silently does nothing with the default -- accepted,
+# nothing drawn, nothing warned, exit 0. That is exactly what happened to
+# --boxology and --temp-stamps: both were honored by the products they name
+# (--boxology by `thickness`, which calls wm.run_thickness_pipeline; and
+# --temp-stamps by `mslp` and by every temperature level through
+# wm.run_upper_air_pipeline) and both vanished out of `all`.
+#
+# The list is deliberately ALL overlay flags rather than the ones each child
+# happens to use. A product that ignores a flag ignores it for free, and the
+# alternative -- a per-product table of which flags matter -- is the thing
+# that rots the next time a flag grows a second product, which is how this
+# bug got here.
+#
+# NOT here on purpose: --animate/--fps (main() refuses --animate with 'all'
+# out loud, which is the right pattern), --jobs (the parent owns the pool),
+# and --no-fronts/--no-roads (explicit spellings of the default; see
+# weather_maps' note on keeping them as no-ops).
+def _child_overlay_flags(args):
+    """The --sector/overlay flags to hand each 'all' child subprocess."""
+    out = []
+    if getattr(args, 'sector', None):
+        out += ['--sector', args.sector]
+    if DRAW_FRONTS:
+        out += ['--fronts']
+    if wm.SHOW_ROADS:
+        out += ['--roads']
+    if getattr(wm, 'DRAW_BOXOLOGY', False):
+        out += ['--boxology']
+    if getattr(wm, 'DRAW_TEMP_STAMPS', False):
+        out += ['--temp-stamps']
+    return out
+
+
 def main(argv=None):
     global MODEL, FHR, VALID_DT
     # Undo any regional adapter that re-pointed the shared engine earlier in
@@ -5588,10 +5687,12 @@ def main(argv=None):
                         help='skip the road overlay (US Interstates and the '
                              'international major-highway net)')
     common.add_argument('--boxology', action='store_true',
-                        help='thickness chart only: shade the boxes the '
-                             'isobars and thickness lines cut the map into '
+                        help='thickness and slpprecip charts: shade the boxes '
+                             'the isobars and thickness lines cut the map into '
                              '-- red warm, blue cold, deeper as a box '
-                             'tightens (OFF by default; ignored elsewhere)')
+                             'tightens (OFF by default; ignored elsewhere). On '
+                             'a forecast hour this diagnoses the MODEL\'s own '
+                             'advection, not an independent forecast.')
     common.add_argument('--temp-stamps', action='store_true',
                         help='temperature products only (surface analysis, '
                              '850/700/500 hPa temperature): print the value on '
@@ -5803,15 +5904,9 @@ def main(argv=None):
         run_pin = RUN_DT.strftime('%Y%m%d%H') if RUN_DT else 'latest'
 
         def child_cmd(name):
-            cmd = [sys.executable, os.path.abspath(__file__), name,
-                   '--model', MODEL, '--fhr', str(FHR), '--run', run_pin]
-            if getattr(args, 'sector', None):
-                cmd += ['--sector', args.sector]
-            if DRAW_FRONTS:
-                cmd += ['--fronts']
-            if wm.SHOW_ROADS:
-                cmd += ['--roads']
-            return cmd
+            return ([sys.executable, os.path.abspath(__file__), name,
+                     '--model', MODEL, '--fhr', str(FHR), '--run', run_pin]
+                    + _child_overlay_flags(args))
 
         names = [n for n in COMMANDS if n not in skip]
         logging.info(f"'all': {len(names)} products, {jobs} parallel workers "

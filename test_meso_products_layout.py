@@ -2055,3 +2055,52 @@ def test_a_hand_run_loop_files_under_the_run_it_drew(win, tmp_path,
     assert args[0] == str(frames)
     assert kw.get("run") == "2026091700", \
         "the engine's run did not reach the fan index"
+
+
+def test_boxology_reaches_the_forecast_slpprecip_chart(win):
+    """The switch has to cover every product that draws the boxes.
+
+    slpprecip (CONUS forecast MSLP/Thickness/Precip) grew the shading
+    2026-09-18 -- it draws the same two contour families -- but the gate still
+    named only `thickness`, so the checkbox was on, the CLI could do it, and
+    the GUI quietly rendered a plain chart. The inverse half matters just as
+    much: a product that cannot draw the boxes must not be handed a flag it
+    would only ignore.
+    """
+    sw = win.regional_boxology
+    was = sw.isChecked()
+    try:
+        sw.setChecked(True)
+        for sub in G.BOXOLOGY_CMDS:
+            cmd = []
+            win._maybe_boxology(cmd, sub)
+            assert cmd == ["--boxology"], f"{sub} would not draw the boxes"
+        assert "slpprecip" in G.BOXOLOGY_CMDS
+        for sub in ("wind300", "sbcape", "mslp", "pwat"):
+            cmd = []
+            win._maybe_boxology(cmd, sub)
+            assert cmd == [], f"{sub} was handed a flag it cannot use"
+        sw.setChecked(False)
+        cmd = []
+        win._maybe_boxology(cmd, "slpprecip")
+        assert cmd == [], "OFF must mean no flag at all"
+    finally:
+        sw.setChecked(was)
+
+
+def test_no_boxology_product_can_reach_a_disc_engine(win):
+    """THE safety check before adding a member to BOXOLOGY_CMDS.
+
+    arctic_forecast_maps.py and antarctica_forecast_maps.py both have a
+    `slpprecip` subcommand and NEITHER accepts --boxology, so a blind append
+    would abort them on an unrecognized argument rather than drop an overlay.
+    They stay unreachable with it because the polar forecast row picks its
+    subcommand from _FCST_POLAR_CMD, which carries none of these names. If a
+    future member of BOXOLOGY_CMDS ever appears in that map, this fails
+    instead of the chart.
+    """
+    polar = set(type(win)._FCST_POLAR_CMD.values())
+    clash = sorted(set(G.BOXOLOGY_CMDS) & polar)
+    assert not clash, (
+        f"{clash} is both a boxology product and a POLAR subcommand; the disc "
+        "engines do not accept --boxology and would abort on it")

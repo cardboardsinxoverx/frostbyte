@@ -337,20 +337,27 @@ def _sweep(cache_tag):
 
 
 def fetch(extent, fields, cache_tag, fhr=0, timeout=90, cycles_back=5,
-          pad=PAD_DEG, source=None):
+          pad=PAD_DEG, source=None, cycle=None):
     """{'lon', 'lat', 'cycle', **fields} from the newest usable GFS run, or
     None.
 
     `cache_tag` must be unique per (basin window, field set): the cache keys on
     it and the cycle, NOT on the extent, so two callers sharing a tag would
     hand each other the wrong ocean — the same rule fetch_gfs_shear keeps.
+
+    `cycle` pins the run instead of starting from the newest one, and is what a
+    VERIFICATION needs: scoring a forecast means holding an old cycle's f012
+    against a later cycle's f000, and a fetcher that can only reach the newest
+    run can only ever compare a model with itself. The walk-back still applies
+    from there, so a pinned cycle NOMADS has already rotated off falls through
+    to the one before it rather than failing.
     """
     lon0, lon1, lat0, lat1 = (float(v) for v in extent)
     box = (max(-180.0, lon0 - pad), min(180.0, lon1 + pad),
            max(-85.0, lat0 - pad), min(85.0, lat1 + pad))
     source = source or GFS
     names = [f.name for f in fields]
-    newest = source.newest_cycle()
+    newest = cycle or source.newest_cycle()
     throttle_retry_left, net_ok, k = 1, True, 0
 
     while k < cycles_back:
