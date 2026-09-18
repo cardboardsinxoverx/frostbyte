@@ -676,6 +676,7 @@ def _sky_stub(bundle_path):
     return SimpleNamespace(
         _proc=None, _owner=None, _stamp=None, _blob="", _sky_failed=False,
         _bundle_path=lambda: bundle_path, _frames_have=1, _loop_pass=0,
+        _built_have=None,            # the progressive loop's depth ledger
         _loop_key=nothing, loop_expect=nothing, _push_bundle=nothing,
         _push_layers=nothing, _push_more_frames=nothing,
         sw_loop=QCheckBox(), status=QLabel())

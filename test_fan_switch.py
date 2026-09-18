@@ -48,6 +48,12 @@ class _Owner:
         self.model_browser = None
         self.built = []
         self.saved = []
+        self.ana_ticks = []
+
+    def _ana_tick(self, asked=False):
+        # The switch drives the analysis lane too (the Charts page's other
+        # side); this stand-in has no analysis side, so it only records.
+        self.ana_ticks.append(asked)
 
     def _update_config(self, **kv):
         self.saved.append(kv)

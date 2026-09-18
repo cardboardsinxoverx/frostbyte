@@ -114,8 +114,12 @@ jobs:
           python -m pip install 'ruff>=0.16,<0.17'
           ruff check .
 
+      # ONE MODULE PER PROCESS, not a bare `pytest`: two launcher-building
+      # modules in one interpreter abort it (PR #20 died a third of the way
+      # through with the failure summary lost). The script has the story, and
+      # retries a failing module once alone before calling it a failure.
       - name: Run the test suite
-        run: pytest
+        run: scripts/run_tests_per_module.sh -j 2
 
       # Mirrors the checks the installer builds run, so a dependency that went
       # missing is caught here rather than at pack time.
