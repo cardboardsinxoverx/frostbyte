@@ -2239,7 +2239,34 @@ FRAME_FOCUS_PX = 1400.0
 # ask on a cold cache is hours of mosaics; eight per pass keeps every fetch
 # bounded at a couple of minutes while the loop deepens refresh over
 # refresh -- the rota answer, not the hold-the-line one.
-FRAME_BUILD_BUDGET = 8
+FRAME_BUILD_BUDGET = 12
+# How many loop buckets build AT ONCE. A bucket is twenty seconds and
+# nearly all of it is waiting on somebody else's server -- five birds
+# fetched one after another, each a handful of small tiles -- and no two
+# buckets share a byte, because a bucket is a different minute of sky. Run
+# in a line, forty-seven of them are a quarter of an hour; three abreast
+# they are five minutes, at the same width the view's own tile fetches
+# already go out at. Plain joined threads, for _focus_pyramid's reason.
+FRAME_WORKERS = 3
+
+# WHO IS LISTENING FOR FRAMES. main() points this at stdout when the panel
+# asked for a staged build, and each loop bucket is then announced the
+# moment its cache file is written ("FRAME sat 202609180910") instead of
+# the page hearing about all of them together when the whole pass ends --
+# which, at a dozen buckets a pass, was four minutes of a counter that did
+# not move. The panel reads the bucket off the cache and hands it to the
+# page while the next one is still building. None: nobody is, say nothing.
+_frame_announce = None
+
+
+def _announce_frame(kind, bucket):
+    fn = _frame_announce
+    if fn is None:
+        return
+    try:
+        fn(kind, bucket)
+    except Exception:                                          # noqa: BLE001
+        pass
 # How many back frames ride IN the bundle. A frame is 5-8 MB of encoded
 # sheets and the whole bundle crosses the wire as ONE runJavaScript call;
 # eight keeps that call at the size the six-frame loop already proved out,
@@ -2350,71 +2377,121 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     stride = max(1, int(stride or 1))
     targets = [anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
                for i in range(n_back, 0, -1)]        # oldest first
-    frames, built = {}, 0
+    want_fine = focus is not None and bool(focus_ppd)
+
+    # THE PLAN FIRST, in one thread: which buckets are already whole, and
+    # which the budget is spent on -- NEWEST first, world sheets before fine
+    # halves, because a loop with every frame soft plays and a loop with
+    # four sharp frames and nothing behind them does not. Deciding here
+    # rather than in the workers is what keeps the budget a number instead
+    # of a race.
+    frames, jobs, built = {}, [], 0
     for target in reversed(targets):                 # newest first
         bucket = target.strftime("%Y%m%d%H%M")
-        name = "sat_%s_%s" % (tag, bucket)
-        frame = _frame_cache_read(cache_dir, name, extent, ppd)
-        fresh = False                # this bucket spent build budget
-        if frame is None:
-            if built >= FRAME_BUILD_BUDGET:
-                continue             # this bucket's turn comes next refresh
+        frame = _frame_cache_read(cache_dir, "sat_%s_%s" % (tag, bucket),
+                                  extent, ppd)
+        if frame is not None:
+            frames[bucket] = {"world": frame, "fine": None}
+        elif built < FRAME_BUILD_BUDGET:
             built += 1
-            fresh = True
+            jobs.append((target, bucket, True, want_fine))
+    if want_fine:
+        for target in reversed(targets):
+            bucket = target.strftime("%Y%m%d%H%M")
+            rec = frames.get(bucket)
+            if rec is None:
+                continue
+            rec["fine"] = _frame_cache_read(
+                cache_dir, "satf_%s_%s" % (tag, bucket), focus, focus_ppd)
+            if rec["fine"] is None and built < FRAME_BUILD_BUDGET:
+                # an already-cached world may spend budget on its missing
+                # fine half; past the budget the frame plays world-only
+                built += 1
+                jobs.append((target, bucket, False, True))
+
+    def _job(target, bucket, need_world, need_fine):
+        rec = frames.get(bucket) or {"world": None, "fine": None}
+        if need_world:
+            name = "sat_%s_%s" % (tag, bucket)
             try:
                 sheet, got, stamps, _f, _cov = _imagery_mosaic(
                     extent, ppd, max_tiles=max_tiles, birds=birds,
                     product=product, at=target, fits=fits)
             except Exception as e:                             # noqa: BLE001
                 log.warning("imagery frames: %s failed (%s)", name, e)
-                continue
+                return
             if not got:
-                continue
+                return
             sh = _sheet(sheet, extent, max(stamps) if stamps else "",
                         _imagery_source(got), photo=True)
             if sh is None:
-                continue
-            frame = {"valid": sh["valid"], "sheets": [sh]}
-            _frame_cache_write(cache_dir, name, extent, ppd, frame)
+                return
+            rec["world"] = {"valid": sh["valid"], "sheets": [sh]}
+            _frame_cache_write(cache_dir, name, extent, ppd, rec["world"])
+            frames[bucket] = rec
+            # said BEFORE the fine half is attempted: the world sheet is a
+            # playable frame by itself, and the fine half is another
+            # network build the page has no reason to wait behind
+            _announce_frame("sat", bucket)
+        if need_fine and rec["world"] is not None:
+            ffr = _focus_frame(focus, focus_ppd, target, birds,
+                               focus_tiles, product, cov, extent, fits=fits)
+            if ffr is not None:
+                _frame_cache_write(cache_dir, "satf_%s_%s" % (tag, bucket),
+                                   focus, focus_ppd, ffr)
+                rec["fine"] = ffr
+                _announce_frame("sat", bucket)
+
+    if jobs:
+        import threading
+        queue = list(jobs)                           # newest first
+        lock = threading.Lock()
+
+        def _worker():
+            while True:
+                with lock:
+                    if not queue:
+                        return
+                    job = queue.pop(0)
+                try:
+                    _job(*job)
+                except Exception as e:                         # noqa: BLE001
+                    log.warning("imagery frames: bucket %s failed (%s)",
+                                job[1], e)
+
+        threads = [threading.Thread(target=_worker, daemon=True)
+                   for _ in range(max(1, min(FRAME_WORKERS, len(jobs))))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    for bucket, rec in list(frames.items()):
+        world, fine = rec.get("world"), rec.get("fine")
+        if world is None:
+            del frames[bucket]
+            continue
         # A FRAME IS ITS BUCKET, not its valid stamp. The stamp is whatever
         # the birds published and on a quiet feed two frames wear the same
         # one -- two live world sheets already do -- and the viewer merges,
         # dedupes and re-sorts frames across refreshes and streamed chunks
         # by that identity: keyed on the stamp, one of a matching pair
-        # silently vanished from the loop. Stamped from the loop variable
-        # rather than read back off the record, because a bucket cached
-        # before any of this exists has nothing in it to read.
-        frame["bucket"] = bucket
-        if focus is not None and focus_ppd:
-            fname = "satf_%s_%s" % (tag, bucket)
-            ffr = _frame_cache_read(cache_dir, fname, focus, focus_ppd)
-            if ffr is None and (fresh or built < FRAME_BUILD_BUDGET):
-                # A bucket whose world just built finishes its fine half
-                # too -- one coherent frame beats two half-built ones --
-                # and an already-cached world may spend budget on its
-                # missing fine sheet. Past the budget the frame ships
-                # world-only rather than not at all.
-                if not fresh:
-                    built += 1
-                ffr = _focus_frame(focus, focus_ppd, target, birds,
-                                   focus_tiles, product, cov, extent,
-                                   fits=fits)
-                if ffr is not None:
-                    _frame_cache_write(cache_dir, fname, focus, focus_ppd,
-                                       ffr)
-            if ffr is not None:
-                # ...and WHICH BOX the fine half was built over. A frame
-                # carrying only the world sheet matches no view in
-                # particular and says nothing; one that rode a fine sheet
-                # is sharp for exactly this box and blocky anywhere else,
-                # which is what lets the page tell a loop that is ready for
-                # the view in front of the reader from one built for where
-                # they used to be looking.
-                frame = {"valid": max(frame.get("valid", ""),
-                                      ffr.get("valid", "")),
-                         "bucket": bucket,
-                         "focus": [round(float(v), 3) for v in focus],
-                         "sheets": list(frame["sheets"]) + ffr["sheets"]}
+        # silently vanished from the loop. Stamped from the plan rather
+        # than read back off the record, because a bucket cached before
+        # any of this exists has nothing in it to read.
+        frame = dict(world, bucket=bucket)
+        if fine is not None:
+            # ...and WHICH BOX the fine half was built over. A frame
+            # carrying only the world sheet matches no view in particular
+            # and says nothing; one that rode a fine sheet is sharp for
+            # exactly this box and soft anywhere else, which is what lets
+            # the page tell a loop that is sharp for the view in front of
+            # the reader from one built for where they used to be looking.
+            frame = {"valid": max(world.get("valid", ""),
+                                  fine.get("valid", "")),
+                     "bucket": bucket,
+                     "focus": [round(float(v), 3) for v in focus],
+                     "sheets": list(world["sheets"]) + fine["sheets"]}
         frames[bucket] = frame
     out = [frames[t.strftime("%Y%m%d%H%M")] for t in targets
            if t.strftime("%Y%m%d%H%M") in frames]
@@ -2422,7 +2499,40 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
         log.info("imagery frames: %d of %d buckets ready; the rest build "
                  "across the coming refreshes", len(out), len(targets))
     _frame_cache_prune(cache_dir)
-    return out, {"want": len(targets), "have": len(out), "built": built}
+    # `sharp`: how many of them carry a fine half for the box asked for --
+    # None when no box was, so "nothing to sharpen" and "nothing sharpened
+    # yet" cannot be mistaken for each other. The loop fills with world
+    # sheets first, so `have` reaching `want` is no longer the end of the
+    # work, and the panel chains sharpening passes off this number.
+    sharp = (sum(1 for f in out if f.get("focus")) if want_fine else None)
+    return out, {"want": len(targets), "have": len(out), "built": built,
+                 "sharp": sharp}
+
+
+def frame_focus_ppd(box, ppd=SAT_PPD):
+    """The resolution a loop frame's FINE half is built at over `box`, or
+    None when the view is wide enough that the world frame already is the
+    picture and no fine half is built at all.
+
+    ONE answer, asked from two places. The builder asks it to decide what
+    to build; the panel asks it to decide what to tell the page to expect.
+    When only the builder knew, a wide view was promised sharpened frames
+    that nothing was ever going to make, and the page counted "Sharpening
+    the loop for this view... 1/48" at a finished loop for as long as the
+    tab stayed open.
+
+    The bar is twice the world sheet, where it used to be half as much
+    again: a fine half is a second network build per bucket, and under 2x
+    the reader cannot tell the two apart in a picture that is moving."""
+    if not box:
+        return None
+    try:
+        span = max(float(box[1]) - float(box[0]),
+                   float(box[3]) - float(box[2]), 1e-6)
+    except (TypeError, ValueError, IndexError):
+        return None
+    fppd = min(IMAGERY_NATIVE_PPD, FRAME_FOCUS_PX / span)
+    return fppd if fppd >= 2.0 * float(ppd) else None
 
 
 def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
@@ -2923,12 +3033,7 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             # The loop follows the zoom: each back bucket gets a fine sheet
             # over the focus box too, at the frame budget's own resolution,
             # skipped when the view barely outzooms the world frame anyway.
-            fppd = None
-            if fx is not None:
-                span = max(fx[1] - fx[0], fx[3] - fx[2], 1e-6)
-                fppd = min(IMAGERY_NATIVE_PPD, FRAME_FOCUS_PX / span)
-                if fppd < 1.5 * ppd:
-                    fppd = None
+            fppd = frame_focus_ppd(fx, ppd)
             back, report = _imagery_frames(
                 ext, ppd, int(frames) - 1, birds=birds,
                 max_tiles=max_tiles, product=product,
@@ -2959,6 +3064,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                 "want": int(frames),
                 "have": report["have"] + 1,
                 "built": report["built"],
+                "sharp": (report["sharp"] + 1
+                          if report.get("sharp") is not None else None),
                 "anchor": _loop_anchor().strftime("%Y%m%d%H%M"),
                 "stride": max(1, int(frame_stride or 1)),
                 "focus": ([round(float(v), 3) for v in fx]
@@ -3234,7 +3341,7 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
             frames[bucket] = frame       # cached buckets always ride
         elif len(todo) < FRAME_BUILD_BUDGET:
             todo.append(target)          # ...and these are this pass's few
-    for target in sorted(todo):                      # oldest first again
+    def _one(target):
         bucket = target.strftime("%Y%m%d%H%M")
         name = "radar_" + bucket
         sheets, stamps = [], []
@@ -3265,10 +3372,40 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
                     if ts:
                         stamps.append(str(ts))
         if not sheets:
-            continue
+            return
         frame = {"valid": max(stamps) if stamps else "", "sheets": sheets}
         _frame_cache_write(cache_dir, name, extent, ppd, frame)
         frames[bucket] = frame
+        _announce_frame("radar", bucket)
+
+    # FRAME_WORKERS abreast, the imagery frames' way and for their reason:
+    # a bucket is four or five seconds of waiting on a tile host, and a
+    # dozen of them in a line was the last minute of every pass. The queue
+    # still goes out OLDEST FIRST, so the timeline is still walked forwards
+    # -- three readers a few frames apart rather than one.
+    queue = sorted(todo)
+    if queue:
+        import threading
+        lock = threading.Lock()
+
+        def _worker():
+            while True:
+                with lock:
+                    if not queue:
+                        return
+                    target = queue.pop(0)
+                try:
+                    _one(target)
+                except Exception as e:                         # noqa: BLE001
+                    log.warning("radar frames: bucket %s failed (%s)",
+                                target.strftime("%H%M"), e)
+
+        threads = [threading.Thread(target=_worker, daemon=True)
+                   for _ in range(max(1, min(FRAME_WORKERS, len(queue))))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
     out = []
     for t in targets:
         bucket = t.strftime("%Y%m%d%H%M")
@@ -3792,6 +3929,12 @@ def main(argv=None):
                          "<path>); with --frames, the live sky alone before "
                          "the back frames (STAGE live <path>); then the "
                          "full bundle (STAGE fine <path>)")
+    ap.add_argument("--skip-live", action="store_true",
+                    help="with --stage and --frames: go straight to the "
+                         "back frames. For a CHAINED loop pass, whose live "
+                         "sky went up a pass ago -- paying the whole live "
+                         "stage again before every dozen buckets was a "
+                         "minute of nothing per pass")
     ap.add_argument("--frame-cache", default=None,
                     help="directory the per-bucket loop frames are memoized "
                          "in, so a refresh only builds the newest bucket")
@@ -3882,7 +4025,17 @@ def main(argv=None):
                 log.info("the coarse stage has nothing cached to show")
         except Exception as e:                                 # noqa: BLE001
             log.warning("the coarse stage failed (%s)", e)
-    if a.stage and a.frames > 1:
+    if a.stage:
+        # Each loop bucket is said aloud as it lands (see _frame_announce).
+        global _frame_announce
+        import threading
+        _say = threading.Lock()
+
+        def _say_frame(kind, bucket):
+            with _say:
+                print("FRAME %s %s" % (kind, bucket), flush=True)
+        _frame_announce = _say_frame
+    if a.stage and a.frames > 1 and not a.skip_live:
         # THE LIVE FRAME OUTRANKS THE LOOP. A loop ask used to hold the
         # sharp live view hostage to every back bucket -- minutes of
         # fetches the reader never asked to wait on ("a frame can't loop

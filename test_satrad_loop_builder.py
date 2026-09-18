@@ -108,7 +108,13 @@ def sm(monkeypatch):
 @pytest.fixture
 def anchored(monkeypatch):
     """The loop measured from a PINNED noon, test_satrad_globe's fixture:
-    bucket arithmetic must not depend on when the test happens to run."""
+    bucket arithmetic must not depend on when the test happens to run.
+
+    ...nor on how generous the per-pass budget currently is. These tests
+    ask for a twelve-frame dial and need a pass that CANNOT fill it; the
+    budget went to twelve when the buckets started building three abreast,
+    so it is pinned here at the eight they were written against."""
+    monkeypatch.setattr(GO, "FRAME_BUILD_BUDGET", 8)
     monkeypatch.setattr(GO, "_loop_anchor",
                         lambda: datetime(2026, 9, 6, 12, 0))
 
@@ -302,7 +308,11 @@ def test_the_bundle_reports_how_far_along_the_loop_is(sm, anchored, mos,
                         frame_cache=cache)
     assert full["loop"] == {"want": 4, "have": 4, "built": 0,
                             "anchor": "202609061200", "stride": 1,
-                            "focus": None}
+                            "focus": None,
+                            # no box was asked for, so there is nothing to
+                            # sharpen -- None, never a nought that would
+                            # read as "nothing sharpened yet"
+                            "sharp": None}
 
 
 def test_the_cli_narrates_the_frame_count(sm, anchored, mos, tmp_path,
@@ -374,3 +384,63 @@ def test_the_radar_loop_is_budgeted_and_capped_like_the_satellites(
     # ...and a SHORT loop still ships its own count and not the ceiling:
     # a six-frame dial is five back frames, however many are cached.
     assert len(GO.radar(frames=6, frame_cache=cache)["frames"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# The buckets are said aloud as they land, world sheets before fine halves
+# ---------------------------------------------------------------------------
+def test_every_bucket_is_announced_the_moment_it_is_cached(sm, anchored, mos,
+                                                           tmp_path,
+                                                           monkeypatch):
+    """The page used to hear about a pass's frames all together when the
+    pass ended -- minutes of a counter that did not move. Each bucket is
+    announced as its cache file is written, and the file is THERE when the
+    announcement is made, because the listener's next act is to read it.
+    Buckets that were already cached are not announced: the panel streams
+    those itself before the builder has even started."""
+    cache = str(tmp_path)
+    heard = []
+
+    def _hear(kind, bucket):
+        name = "sat_%s_%s.json" % ("img", bucket)
+        heard.append((kind, bucket, os.path.exists(os.path.join(cache, name))))
+
+    monkeypatch.setattr(GO, "_frame_announce", _hear)
+    frames, report = GO._imagery_frames(WORLD, 6.0, 5, cache_dir=cache,
+                                        tag="img")
+    assert report == {"want": 5, "have": 5, "built": 5, "sharp": None}
+    assert sorted(b for _k, b, _there in heard) == \
+        sorted(f["bucket"] for f in frames)
+    assert all(there for _k, _b, there in heard), \
+        "a bucket was announced before its file existed: %r" % heard
+    assert [f["bucket"] for f in frames] == sorted(f["bucket"]
+                                                   for f in frames)
+    del heard[:]
+    GO._imagery_frames(WORLD, 6.0, 5, cache_dir=cache, tag="img")
+    assert heard == [], "cached buckets were announced again: %r" % heard
+
+
+def test_the_world_sheets_fill_before_any_fine_half_is_bought(
+        sm, anchored, mos, tmp_path):
+    """A loop with every frame soft PLAYS; a loop with eight sharp frames
+    and nothing behind them is a counter. So the budget goes on missing
+    world sheets first, newest first, and only what is left of it on fine
+    halves for buckets that were already cached -- and `sharp` says how
+    many frames carry one, which is what the panel chains its sharpening
+    passes on."""
+    cache = str(tmp_path)
+    box = [-100.0, -80.0, 25.0, 45.0]
+    GO._imagery_frames(WORLD, 6.0, 8, cache_dir=cache, tag="img")   # soft
+    del mos.calls[:]
+    frames, report = GO._imagery_frames(WORLD, 6.0, 12, cache_dir=cache,
+                                        tag="img", focus=box, focus_ppd=70.0)
+    worlds = [c for c in mos.calls if c[0] == WORLD]
+    fines = [c for c in mos.calls if c[0] != WORLD]
+    assert len(worlds) == 4, "the four missing buckets were not built"
+    # four new buckets ride their fine half on the same turn; the other
+    # four turns of the budget sharpen the NEWEST cached ones
+    assert len(fines) == 8
+    assert report["have"] == 12 and report["sharp"] == 8
+    sharp = sorted(f["bucket"] for f in frames if f.get("focus"))
+    soft = sorted(f["bucket"] for f in frames if not f.get("focus"))
+    assert len(soft) == 4

@@ -867,3 +867,126 @@ def test_a_page_with_no_loop_leaves_the_status_line_alone(panel, quiet):
     assert _say(panel) == "🔎 Sharpening the view…"
     assert _say(panel, want=1, have=1, rendered=1, playing=False, fps=10) \
         == "🔎 Sharpening the view…"
+
+
+# ---------------------------------------------------------------------------
+# 7. frames reach the page AS THEY ARE BUILT, and the loop sharpens after
+#    it plays rather than instead of playing
+# ---------------------------------------------------------------------------
+def _cache_frame(tmp_path, name, frame, extent=(-180, 180, -85, 85)):
+    (tmp_path / (name + ".json")).write_text(json.dumps(
+        {"ppd": 6.0, "extent": list(extent), "frame": frame}))
+
+
+def test_an_announced_bucket_goes_to_the_page_at_once(panel, sent, tmp_path,
+                                                      monkeypatch, quiet):
+    """The builder used to be heard from when a whole pass ended, so the
+    page's counter stood still for minutes at a time. Each bucket is said
+    aloud on stdout now ("FRAME sat <bucket>") the moment its cache file
+    exists, and the panel reads THAT FILE and hands it over -- the name
+    crosses the pipe, never the megabyte. Radar's buckets the same way."""
+    _looping(panel, 48)
+    monkeypatch.setattr(panel, "_frame_cache_dir", lambda: str(tmp_path))
+    tag = GO._imagery_resolve(panel.product_wanted())[3]
+    _cache_frame(tmp_path, "sat_%s_202609061150" % tag,
+                 {"valid": "11:50 UTC", "sheets": [dict(WORLD, img="S1150")]})
+    _cache_frame(tmp_path, "radar_202609061150",
+                 {"valid": "11:50", "sheets": [dict(WORLD, img="R1150")]})
+
+    class _Proc:
+        def __init__(self, text):
+            self._t = text.encode()
+
+        def readAllStandardOutput(self):
+            t, self._t = self._t, b""
+            return t
+
+    panel._out_buf = ""
+    panel._fetch_output(_Proc("FRAME sat 202609061150\nFRAME radar "
+                              "202609061150\nFRAME sat 202609069999\n"),
+                        panel.wanted(), None, 48)
+    pushes = [js for js in sent if "FB_FRAMES_MORE" in js]
+    assert len(pushes) == 2, \
+        "a bucket with no file behind it reached the page: %r" % pushes
+    assert "FB_FRAMES_MORE('sat'" in pushes[0] and "S1150" in pushes[0]
+    assert '"bucket": "202609061150"' in pushes[0] \
+        or '"bucket":"202609061150"' in pushes[0]
+    assert "FB_FRAMES_MORE('radar'" in pushes[1] and "R1150" in pushes[1]
+
+
+def test_a_chained_pass_does_not_pay_for_the_live_sky_again(
+        panel, sent, started, tmp_path, monkeypatch, quiet):
+    """The first pass of a loop puts the sharp live sky up before any back
+    frame is built. Every CHAINED pass used to do the same -- radar and
+    all -- in front of its dozen buckets: most of a minute of nothing, six
+    times over on a forty-eight frame dial."""
+    _looping(panel, 48)
+    monkeypatch.setattr(panel, "_frame_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(frostbyte_gui, "_start_lane",
+                        lambda proc, exe, argv: started.append(tuple(argv)))
+    panel._stamp, panel._blob = None, ""
+    panel._loop_pass = 0
+    panel._start_fetch(panel.wanted(), str(tmp_path / "b.json"), None, True)
+    assert "--skip-live" not in started[-1], "the first pass skipped the sky"
+    panel._proc = None
+    panel._stamp, panel._loop_pass = 12345, 1
+    panel._start_fetch(panel.wanted(), str(tmp_path / "b.json"), None, True)
+    assert "--skip-live" in started[-1]
+    assert "--stage" in started[-1] and "--frames" in started[-1]
+
+
+def test_the_page_is_not_promised_a_sharpening_nobody_will_build(
+        panel, quiet):
+    """At a wide view the world frame already is the picture and the
+    builder makes no fine halves (fb_globe_overlays.frame_focus_ppd). The
+    panel used to sign the loop with the box anyway, and the page sat at
+    "Sharpening the loop for this view… 1/48" over a finished loop for as
+    long as the tab stayed open. One rule, asked from both sides."""
+    _looping(panel, 48)
+    wide = [60.0, 200.0, -35.0, 35.0]            # the whole disc in view
+    tight = [120.0, 140.0, 10.0, 30.0]
+    assert GO.frame_focus_ppd(wide) is None
+    assert GO.frame_focus_ppd(tight) is not None
+    assert panel.loop_sig(wide)["focus"] is None
+    assert panel.loop_sig(tight)["focus"] == tight
+
+
+def test_a_whole_loop_chains_sharpening_passes_until_one_gains_nothing(
+        panel, sent, tmp_path, monkeypatch, quiet):
+    """The loop fills with world sheets FIRST -- all of it playing soft
+    beats four sharp frames and a counter -- so for a zoomed view `have`
+    reaching the dial is no longer the end of the work. The fine halves are
+    passes of their own, chained exactly as the filling passes are and
+    ended the same way: by a pass that sharpened nothing more."""
+    _looping(panel, 12)
+    box = [120.0, 140.0, 10.0, 30.0]
+    fired = _shots(monkeypatch)
+    panel._built_have = None
+    _bundle(tmp_path, panel, monkeypatch,
+            loop={"want": 12, "have": 12, "built": 12, "sharp": 7})
+    panel._fetch_done(panel.wanted(), 0, box, 12, "sandwich", 1)
+    assert [ms for ms, _cb in fired] == [1000], "no sharpening pass chained"
+    assert panel._sharpen_due is True
+    assert panel.status.text() == \
+        "▶ Sharpening the loop for this view… 7/12"
+
+    del fired[:]
+    _bundle(tmp_path, panel, monkeypatch,
+            loop={"want": 12, "have": 12, "built": 5, "sharp": 12},
+            name="sharp.json")
+    panel._sharpen_due = False
+    panel._fetch_done(panel.wanted(), 0, box, 12, "sandwich", 1)
+    assert not fired and panel._sharpen_due is False, \
+        "a loop already sharp chained another pass"
+
+    # ...and a pass that gained nothing (a bird missing over the box: those
+    # frames play coarse on purpose) is the end of it, not a spin.
+    del fired[:]
+    panel._built_have = None
+    for name in ("a.json", "b.json"):
+        _bundle(tmp_path, panel, monkeypatch,
+                loop={"want": 12, "have": 12, "built": 3, "sharp": 9},
+                name=name)
+        panel._fetch_done(panel.wanted(), 0, box, 12, "sandwich", 1)
+    assert len(fired) == 1, \
+        "a sharpening pass that gained nothing was chained again: %r" % fired

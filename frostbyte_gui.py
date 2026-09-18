@@ -6769,6 +6769,9 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._loop_cap = None        # an ask the feed already said it can't fill
         self._loop_page = None       # the page's own FB_LOOP_STATE, last read
         self._loop_pass = 0          # chained build passes since the ask moved
+        self._sharp_have = None      # frames carrying a fine half for _focus
+        self._built_have = None      # (which loop, have, sharp) last reported
+        self._sharpen_due = False    # a chained sharpening pass is owed
         self._sector_blob = None     # the box set the page was last handed
         self._more_sig = None        # ...and which tail it was streamed
         self._product_have = ""      # which imagery that bundle wears
@@ -7248,6 +7251,18 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 focus = [round(float(v) * 2.0) / 2.0 for v in box[:4]]
             except (TypeError, ValueError):
                 focus = None
+        if focus is not None:
+            # ...AND ONLY WHEN THE BUILDER WILL ACTUALLY SHARPEN FOR IT. At
+            # a wide view the world frame already is the picture and the
+            # builder makes no fine halves at all; promising the page a box
+            # anyway left it counting "sharpening… 1/48" at a finished loop
+            # forever. The builder's own rule, asked here.
+            try:
+                import fb_globe_overlays as GO
+                if GO.frame_focus_ppd(box) is None:
+                    focus = None
+            except Exception:                                # noqa: BLE001
+                pass
         return {"product": self.product_wanted(),
                 "stride": self.stride_wanted(),
                 "focus": focus}
@@ -7426,7 +7441,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
             or (self.frames_wanted() > self._frames_have
                 and self._loop_cap != self._loop_key()) \
             or (self.stride_wanted() != getattr(self, "_stride_have", 1)) \
-            or (self.product_wanted() != self._product_have)
+            or (self.product_wanted() != self._product_have) \
+            or (self._sharpen_due and self.frames_wanted() > 1)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
             lambda box, w=want, p=path, st=stale:
@@ -7548,6 +7564,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             self._maybe_prewarm()
             return                               # fresh, and still aimed
         self._stop_prewarm()
+        self._sharpen_due = False
         # THE ZOOM IS THE LAST THING THE LOADING ANSWERS TO.
         #
         # A picture the page does not have yet is fetched WHOLE — the
@@ -7564,6 +7581,14 @@ class SatRadGlobePanel(QWidget, PopsOut):
         # needs are cached per scan bucket by the pass in front of it.
         if box and not self._whole_image_up():
             box = None
+        elif box and self._focus and not self._drifted(box):
+            # THE SAME VIEW IS THE SAME BOX, to the digit. The camera read
+            # jitters in the third decimal while the reader does nothing,
+            # and the loop's fine halves are cached against the exact box
+            # they were built over -- so a refresh, or the next chained
+            # sharpening pass, aimed at a box a thousandth of a degree off
+            # found none of them and built the same dozen again, forever.
+            box = list(self._focus)
         # ...and the BOOT warm too: a reader is waiting on this fetch, and
         # the level-4 planet sweep pulling the same public tile hosts is
         # exactly the bandwidth the fetch needs. The sweep's tiles are on
@@ -7588,6 +7613,11 @@ class SatRadGlobePanel(QWidget, PopsOut):
             argv += ["--frames", str(frames)]
             if self.stride_wanted() > 1:
                 argv += ["--frame-stride", str(self.stride_wanted())]
+        if frames > 1 and self._loop_pass > 0 and self._stamp is not None:
+            # A CHAINED pass: the live sky went up a pass ago and is still
+            # on the page. Building it again in front of every dozen
+            # buckets was most of a minute of nothing, six times over.
+            argv += ["--skip-live"]
         if box or frames > 1:
             # Staged — and every stage is a WHOLE picture, never a
             # half-drawn one. With a box, the coarse stage lays the fine
@@ -7616,6 +7646,11 @@ class SatRadGlobePanel(QWidget, PopsOut):
             # a flicker for the length of the build. Told first, it holds
             # on the live sky and counts them in.
             self.loop_expect(box)
+            # ...and everything already on disk goes over NOW rather than
+            # when the builder is done: yesterday's buckets, the last
+            # pass's, a loop built before a relaunch. A warm cache plays
+            # in seconds; the builder only has to bring what is missing.
+            self._push_more_frames(everything=True)
         _start_lane(proc, sys.executable, argv)
         # Say WHICH pass this is. A focused refetch is the one the reader
         # is waiting on after a zoom, and "fetching the live sky" for the
@@ -7696,6 +7731,15 @@ class SatRadGlobePanel(QWidget, PopsOut):
                                      frames, kind="live"):
                     self.status.setText(
                         "🌍 Live view up — building the loop behind it…")
+            elif line.startswith("FRAME "):
+                # ONE BUCKET, the moment it exists. The builder used to be
+                # heard from when a whole pass ended, so the page's counter
+                # sat still for minutes and the loop could not start until
+                # a dozen frames had all been built; now each goes over as
+                # it lands and the page starts playing once it has enough.
+                bits = line.split()
+                if len(bits) == 3:
+                    self._push_one_frame(bits[1], bits[2])
 
     # How deep the background warm fills the globe in. Level 3 is the whole
     # planet at 68 px/deg — SLIDER's own deepest — and level 4 (136) exists
@@ -7936,7 +7980,22 @@ class SatRadGlobePanel(QWidget, PopsOut):
         loop = (data.get("sat") or {}).get("loop")
         if not isinstance(loop, dict):
             loop = None
-        prev_have = self._frames_have or 1     # what the last pass left here
+        # WHAT THE LAST PASS OF THIS SAME LOOP REPORTED -- the builder's
+        # number against the builder's number. It used to be read off
+        # `_frames_have`, which the page's own count overwrites: frames now
+        # stream onto the page while the pass is still running, so by the
+        # time it ended the page could already hold everything it built and
+        # the pass would look like it had gained nothing. Keyed on which
+        # loop it was, so a product or dial change starts from nought
+        # instead of reading the old loop's depth as a feed that ran dry.
+        lkey = (max(1, int(frames)), max(1, int(stride)), product or "",
+                tuple(round(float(v) * 2.0) / 2.0 for v in box[:4])
+                if box else None)
+        was = self._built_have if (self._built_have
+                                   and self._built_have[0] == lkey[:3]) \
+            else None
+        prev_have = was[1] if was else 1
+        prev_sharp = (was[2] if was and was[3] == lkey[3] else 0) or 0
         try:
             self._frames_have = max(1, int(loop["have"])) if loop else None
         except (KeyError, TypeError, ValueError):
@@ -7992,6 +8051,28 @@ class SatRadGlobePanel(QWidget, PopsOut):
                         % (self._frames_have, want_n))
         else:
             self._loop_pass = 0
+        # THE LOOP IS ALL THERE; IS IT SHARP? It fills with world sheets
+        # first now -- the whole loop playing soft beats four sharp frames
+        # and a counter -- so the fine halves for a zoomed view are passes
+        # of their own, chained the same way and ended the same way: by a
+        # pass that sharpened nothing more.
+        sharp = None
+        try:
+            sharp = (int(loop["sharp"]) if loop
+                     and loop.get("sharp") is not None else None)
+        except (TypeError, ValueError):
+            sharp = None
+        self._sharp_have = sharp
+        if (want_n > 1 and not chained and box and sharp is not None
+                and self._frames_have >= want_n and sharp < want_n
+                and sharp > prev_sharp):
+            self._loop_pass += 1
+            self._sharpen_due = True
+            chained = True
+            QTimer.singleShot(1000, self.wake)
+            note = ("▶ Sharpening the loop for this view… %d/%d"
+                    % (sharp, want_n))
+        self._built_have = (lkey[:3], self._frames_have, sharp, lkey[3])
         self._push_bundle()
         self._push_layers()
         self._push_more_frames()
@@ -8162,8 +8243,21 @@ class SatRadGlobePanel(QWidget, PopsOut):
             self.status.setText("▶ %d of %d frames — the feed has no more"
                                 % (have, dial))
         elif st.get("playing"):
-            self.status.setText("▶ Looping · %d frames · %d fps"
-                                % (have, fps))
+            # A loop that starts shallow and deepens says both halves of
+            # that: what is playing, and how much of the ask is still on
+            # its way.
+            try:
+                # a page too old to count them has nothing to sharpen
+                sharp = int(st["sharp"]) if st.get("sharp") is not None \
+                    else have
+            except (TypeError, ValueError):
+                sharp = have
+            line = "▶ Looping · %d frames · %d fps" % (have, fps)
+            if have < want:
+                line += " · loading older frames %d/%d" % (have, want)
+            elif sharp < have:
+                line += " · sharpening %d/%d" % (sharp, have)
+            self.status.setText(line)
         elif have < want:
             # The pass number is the panel's own and worth keeping beside
             # the page's count: it is the difference between a loop that
@@ -8216,7 +8310,49 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._sync_keep()
         return True
 
-    def _push_more_frames(self):
+    def _push_one_frame(self, kind, bucket):
+        """Hand the page ONE loop bucket the builder just announced.
+
+        Read off the frame cache, which is where the builder had just put
+        it -- so what crosses the builder's stdout is a name, never the
+        megabyte. The page dedupes by bucket and takes a sharper copy of a
+        bucket it already holds, so an announcement for the fine half of a
+        frame that went over a second ago is an upgrade in place."""
+        if not self._ready or kind not in ("sat", "radar"):
+            return False
+        if not bucket.isdigit() or self.frames_wanted() <= 1:
+            return False
+        if kind == "sat":
+            try:
+                import fb_globe_overlays as GO
+                tag = GO._imagery_resolve(self.product_wanted())[3]
+            except Exception:                                # noqa: BLE001
+                return False
+            fr = self._read_cached_frame(tag, bucket)
+        else:
+            fr = self._read_cached_radar(bucket)
+        if fr is None:
+            return False
+        return self._run_js(
+            "window.FB_FRAMES_MORE && window.FB_FRAMES_MORE('%s', " % kind
+            + json.dumps([fr]).replace("</", "<\\/") + ");")
+
+    def _read_cached_radar(self, bucket):
+        """One radar loop bucket off the frame cache, stamped with its
+        bucket the way the builder stamps the ones it embeds."""
+        try:
+            with open(os.path.join(self._frame_cache_dir(),
+                                   "radar_%s.json" % bucket),
+                      "r", encoding="utf-8") as fh:
+                fr = json.load(fh).get("frame")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not fr or not fr.get("sheets"):
+            return None
+        return {"valid": fr.get("valid", ""), "bucket": bucket,
+                "sheets": list(fr["sheets"])}
+
+    def _push_more_frames(self, everything=False):
         """Stream a LONG loop's tail onto the page.
 
         The bundle carries only the newest FRAME_EMBED_MAX back frames --
@@ -8233,7 +8369,9 @@ class SatRadGlobePanel(QWidget, PopsOut):
         import fb_globe_overlays as GO
         from datetime import timedelta
         want = self.frames_wanted()
-        if want <= 1 + GO.FRAME_EMBED_MAX or not self._ready:
+        if want <= 1 or not self._ready:
+            return
+        if not everything and want <= 1 + GO.FRAME_EMBED_MAX:
             return
         try:
             tag = GO._imagery_resolve(self.product_wanted())[3]
@@ -8241,14 +8379,23 @@ class SatRadGlobePanel(QWidget, PopsOut):
             return
         anchor = GO._loop_anchor()
         stride = self.stride_wanted()
-        sig = (self._stamp, tag, anchor, stride, want)
+        # `everything` is the fetch-start stream: the whole cached loop,
+        # the newest few included, because no bundle has embedded them yet.
+        # Its own signature slot, so it neither suppresses nor is
+        # suppressed by the after-the-bundle tail.
+        sig = (self._stamp, tag, anchor, stride, want, bool(everything))
         if getattr(self, "_more_sig", None) == sig:
             return
         self._more_sig = sig
+        newest = 0 if everything else GO.FRAME_EMBED_MAX
+        # NEWEST FIRST when it is everything: the page starts the clock on
+        # the first handful, and those should be the last hour.
+        order = (range(newest + 1, want) if everything
+                 else range(want - 1, newest, -1))
         buckets = [
             (anchor - timedelta(minutes=GO.LOOP_STEP_MIN * stride * i)
              ).strftime("%Y%m%d%H%M")
-            for i in range(want - 1, GO.FRAME_EMBED_MAX, -1)]
+            for i in order]
 
         CH = 4
 
@@ -8265,17 +8412,30 @@ class SatRadGlobePanel(QWidget, PopsOut):
                     "JSON.stringify(window.FB_LOOP_STATE ? "
                     "window.FB_LOOP_STATE() : null)", self._loop_state_read)
                 return
-            chunk = []
+            chunk, echo = [], []
+            radar_on = self.sw_radar.isChecked()
             while idx < len(buckets) and len(chunk) < CH:
                 fr = self._read_cached_frame(tag, buckets[idx])
                 if fr is not None:
                     chunk.append(fr)
+                    # ...and the SAME minute's echoes beside it. The page
+                    # pairs the layers by bucket now, so an old sky frame
+                    # without its radar frame plays with no echo at all
+                    # rather than borrowing the wrong one.
+                    rf = (self._read_cached_radar(buckets[idx])
+                          if radar_on else None)
+                    if rf is not None:
+                        echo.append(rf)
                 idx += 1
             if not chunk:
                 _next(idx, sent)
                 return
             js = ("window.FB_FRAMES_MORE && window.FB_FRAMES_MORE('sat', "
                   + json.dumps(chunk).replace("</", "<\\/") + ");")
+            if echo:
+                js = ("window.FB_FRAMES_MORE && window.FB_FRAMES_MORE("
+                      "'radar', " + json.dumps(echo).replace("</", "<\\/")
+                      + ");" + js)
             if not self._run_js(js, lambda _r, i=idx, n=sent + len(chunk):
                                 _next(i, n)):
                 return
@@ -8414,6 +8574,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
             self._run_js("window.FB_LOOP_EXPECT && window.FB_LOOP_EXPECT(1);")
             self._loop_pass = 0
             self._loop_cap = None
+            self._built_have = None
+            self._sharpen_due = False
 
     def teardown(self):
         """Reap this panel's subprocesses on app close — the launcher's own

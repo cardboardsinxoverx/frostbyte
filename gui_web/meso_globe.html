@@ -1158,7 +1158,20 @@
      frames in rather than playing an hour of blur. Written as a constant
      because the other answer (keep playing the coarse frames, sharpen them
      underneath) is defensible and someone will want to try it. */
-  var LOOP_HOLD_ON_DRIFT = true;
+  var LOOP_HOLD_ON_DRIFT = false;
+
+  /* HOW MANY FRAMES MAKE A LOOP WORTH STARTING. The gate used to wait for
+     every frame the dial asked for, sharp for the view in front of the
+     reader -- and at forty-eight frames and twenty seconds a bucket that is
+     a quarter of an hour of a counter before anything moves, then the same
+     again after the first zoom. Evan never once saw it play. The rule it
+     was written for is still kept: a two-frame flicker is not a loop. Six
+     frames is the last hour of sky and the shortest lap that reads as
+     motion, so the clock starts there and the loop DEEPENS as the older
+     buckets land (newest first, so what plays first is what is read
+     hardest) -- the same thing a dial turned up has always done. Nought
+     puts the old all-or-nothing gate back. */
+  var LOOP_PLAY_MIN = 6;
 
   /* The clock, in milliseconds, from wherever this page is running. Under
      the node harness `globalThis` is the stubbed window and has no
@@ -1231,6 +1244,31 @@
 
   function loopIdxAt(fr, i, n) {
     var idx = fr.length - (n - i);
+    /* A FOLLOWING LAYER IS MATCHED BY BUCKET, not by counting back from the
+       end. Counting is only right while both lists are complete, and they
+       never are for long: the radar's sources reach back three hours and a
+       forty-eight frame sky reaches back eight, so every frame older than
+       the radar's oldest used to wear that oldest echo -- a three-hour-old
+       line of storms under an eight-hour-old sky -- and one bucket the feed
+       skipped slid every echo behind it ten minutes off its cloud. No match
+       is -1: the callers read that as "no sheets", and a frame with no
+       echo on it is honest where a frame with the wrong one is not. Frames
+       without buckets (the meso pane, every bundle baked before buckets)
+       keep the old count. */
+    var lk = loopLayer(), lead = lk ? ovFrames(lk) : null;
+    if (lead && lead.length === n && fr.length && fr[0] !== lead[0]) {
+      if (i >= n - 1) return fr.length - 1;       /* live pairs with live */
+      var b = lead[i] && lead[i].bucket;
+      if (b) {
+        var any = false;
+        for (var q = 0; q < fr.length - 1; q++) {
+          if (!fr[q] || !fr[q].bucket) continue;
+          any = true;
+          if (fr[q].bucket === b) return q;
+        }
+        if (any) return -1;
+      }
+    }
     return idx < 0 ? 0 : idx;
   }
   function loopIdx(fr) { return loopIdxAt(fr, LOOP.i, LOOP.n); }
@@ -1310,6 +1348,12 @@
      the layers that are on, not just the one that sets the count: a step
      draws the sky AND the echoes over it, and half a step is a frame with
      a hole in it. */
+  /* Does this frame carry a fine half for the box in view? False at world
+     scale, where there is no box and nothing to be sharper than. */
+  function frameSharp(f) {
+    return !!(LOOP.focus && f && f.focus && frameInFocus(f, false));
+  }
+
   function frameDecoded(i) {
     /* ...and with no back frames at all the live sheets are frame zero of
        a one-frame loop, which is exactly what loopTally asks about while
@@ -1412,11 +1456,11 @@
      of loopTick), so an ungated loop's first lap pays for its second and
      the two answers converge on their own. */
   function framePresent(i) {
-    var k = loopLayer();
-    if (k) {
-      var fr = ovFrames(k);
-      if (!frameInFocus(fr[i], i === fr.length - 1)) return false;
-    }
+    /* ...and NOT "built for this box" any more. A frame whose fine half
+       belongs to another zoom still has its world sheet, and a loop that
+       plays soft for the minute the sharp halves take is a loop; one that
+       stands still for that minute is what Evan kept closing the tab on.
+       frameInFocus still counts the sharp ones, for the bar. */
     return frameDecoded(i);
   }
 
@@ -1435,7 +1479,7 @@
      new one has one frame, and saying twelve would be a lie the reader
      could see. */
   function loopTally() {
-    var out = {have: 0, decoded: 0, rendered: 0, n: 0};
+    var out = {have: 0, decoded: 0, rendered: 0, n: 0, sharp: 0, ready: 0};
     var k = loopLayer();
     if (!k) {
       /* No back frames yet -- but the live sky IS the newest frame of the
@@ -1445,9 +1489,10 @@
          looking at. */
       for (var q = 0; q < OV_KEYS.length; q++) {
         if (!LY[OV_KEYS[q]] || !ovSheets0(OV_KEYS[q]).length) continue;
-        out.n = out.have = 1;
+        out.n = out.have = out.sharp = 1;
         if (frameDecoded(0)) out.decoded = 1;
         if (frameRendered(0)) out.rendered = 1;
+        if (out.decoded && out.rendered) out.ready = 1;
         break;
       }
       return out;
@@ -1455,10 +1500,16 @@
     var fr = ovFrames(k);
     out.n = fr.length;
     for (var i = 0; i < fr.length; i++) {
-      if (!frameInFocus(fr[i], i === fr.length - 1)) continue;
+      /* `have` is every frame the lap would play; `sharp` is how many of
+         them carry a fine half built for the box in view (all of them, at
+         world scale). The gate reads the first and the bar reports the
+         second. */
       out.have++;
-      if (frameDecoded(i)) out.decoded++;
-      if (frameRendered(i)) out.rendered++;
+      if (frameInFocus(fr[i], i === fr.length - 1)) out.sharp++;
+      var d = frameDecoded(i), rr = frameRendered(i);
+      if (d) out.decoded++;
+      if (rr) out.rendered++;
+      if (d && rr) out.ready++;
     }
     return out;
   }
@@ -1480,12 +1531,22 @@
      A capped loop plays what exists. When the feed has told the panel it
      has no more sky for this bucket, holding out for frames that will
      never be built is not patience, it is a dead bar. */
+  function loopNeed() {
+    var w = LOOP.want;
+    return LOOP_PLAY_MIN > 1 ? Math.min(w, LOOP_PLAY_MIN) : w;
+  }
   function loopFull(t) {
     if (LOOP.want <= 1) return true;
     t = t || loopTally();
     if (LOOP.cap > 1 && t.have >= LOOP.cap) return true;
-    return t.have >= LOOP.want && t.decoded >= LOOP.want
-           && t.rendered >= LOOP.want;
+    return t.ready >= loopNeed();
+  }
+  /* Is there still BUILDING to do behind a loop that is allowed to play?
+     What the running clock asks before it spends tasks drawing ahead. */
+  function loopOwed(t) {
+    if (LOOP.want <= 1) return false;
+    t = t || loopTally();
+    return t.rendered < t.have;
   }
   /* Is the clock being HELD right now -- as against merely stopped? What
      ▶ consults before deciding it has nothing to do. */
@@ -1602,7 +1663,7 @@
          the lap should not be what pays for drawing them. The build runs
          behind the running clock; the frames it gets to first are blits by
          the time the playhead reaches them. */
-      if (LOOP.want > 1 && !loopFull()) loopPrepare();
+      if (loopOwed()) loopPrepare();
       return;
     }
     if (LOOP.want > 1 && !loopFull()) {
@@ -2027,13 +2088,15 @@
          a loop the sky cannot fill plays what exists */
       hint = t.have + " of " + LOOP.want + " frames — the feed has no more";
     else if (gated)
-      hint = LOOP.drift
-        ? "Sharpening the loop for this view… " + t.have + "/" + LOOP.want
-        : (t.have < LOOP.want
-             ? "Building the loop… " + t.have + "/" + LOOP.want
-             : "Rendering the loop… "
-               + Math.min(t.decoded, framesRendered())
-               + "/" + LOOP.want);
+      hint = t.have < loopNeed()
+        ? "Building the loop… " + t.have + "/" + LOOP.want
+        : "Rendering the loop… " + t.ready + "/" + loopNeed();
+    else if (told && n >= 2 && t.have < LOOP.want)
+      /* playing, and still deepening: the count says how far along the
+         dial's ask is, because the thumb only knows the frames in hand */
+      hint = "Loading older frames… " + t.have + "/" + LOOP.want;
+    else if (told && n >= 2 && t.sharp < t.have)
+      hint = "Sharpening the loop for this view… " + t.sharp + "/" + t.have;
     else if (n < 2)
       hint = LY.loop ? "Building the loop…"
                      : "Click ▶ to build and play the loop";
@@ -2055,7 +2118,7 @@
     var pb = abEl("animplay");
     pb.disabled = gated;
     pb.title = gated
-      ? "The loop starts by itself as soon as every frame is in"
+      ? "The loop starts by itself as soon as the first frames are in"
       : "play / pause";
     var th = abEl("animthumb"), tr = abEl("animtrack");
     if (n >= 2) {
@@ -2141,14 +2204,35 @@
     (L.frames || []).forEach(function (f) {
       if (f) have[frameKey(f)] = 1;
     });
-    var add = [];
+    var add = [], swapped = 0;
     for (i = 0; i < older.length; i++) {
       var f = older[i];
       if (!f || !f.sheets) continue;
       var key = frameKey(f);
-      if (have[key]) continue;
+      if (have[key]) {
+        /* THE SAME BUCKET, SHARPER. The loop plays its world sheets while
+           the fine halves build, so the fine half has to be able to take a
+           frame's place when it lands -- in place, the playhead untouched.
+           Only ever an upgrade: a frame already sharp for this box is never
+           traded for one that is not. */
+        if (frameSharp(f)) {
+          for (var h = 0; h < L.frames.length; h++) {
+            if (frameKey(L.frames[h]) !== key) continue;
+            if (!frameSharp(L.frames[h])) { L.frames[h] = f; swapped++; }
+            break;
+          }
+        }
+        continue;
+      }
       have[key] = 1;
       add.push(f);
+    }
+    if (!add.length && swapped) {
+      ovDecode(OV);
+      ovPrune();
+      loopArm();
+      AB_SIG = "";
+      animBarSync();
     }
     if (add.length) {
       /* where the playhead is standing, BY BUCKET, before the list moves
@@ -2363,6 +2447,11 @@
   /* THE SWAP. One repaint, everything on it built from the same bundle. */
   function ovCommit() {
     if (OV_STAGE_T) { clearTimeout(OV_STAGE_T); OV_STAGE_T = null; }
+    /* Frames now stream in one at a time WHILE the builder runs, so some
+       land in the committed bundle after the next one was merged and
+       before it commits. Merged again here (it is idempotent) so the swap
+       cannot drop them. */
+    if (OV && OV_NEXT) ovMergeFrames(OV_NEXT);
     OV = OV_NEXT;
     OV_NEXT = null;
     OVPX = null; OVSIG = "";
@@ -2432,8 +2521,15 @@
         var f = all[j];
         if (!f || !f.sheets) continue;
         var key = frameKey(f);
-        if (seen[key]) continue;
-        seen[key] = 1;
+        if (seen[key]) {
+          /* ...unless the held one is SHARP for this box and the incoming
+             one is not: an un-aimed refresh must not take the fine halves
+             back off a zoomed loop */
+          var at = seen[key] - 1;
+          if (frameSharp(f) && !frameSharp(out[at])) out[at] = f;
+          continue;
+        }
+        seen[key] = out.length + 1;
         out.push(f);
       }
       out.sort(frameCmp);
@@ -3549,7 +3645,11 @@
      stretch near the limb, where a degree of ground is worth rather more
      pixels than it is at the centre. */
   function lcScale() {
-    var n = Math.max(1, loopFrameCount());
+    /* sized for the depth the dial PROMISED, not the frames in hand: the
+       loop now starts shallow and deepens, and a cache scaled for six
+       frames would be thrown away and redrawn every time it outgrew
+       itself on the way to forty-eight */
+    var n = Math.max(1, loopFrameCount(), LOOP.want || 0);
     var s = Math.min(1, Math.sqrt(LC_BUDGET_BYTES
                                   / Math.max(1, n * Math.max(1, W)
                                                 * Math.max(1, H) * 4)));
@@ -10619,6 +10719,9 @@
     var t = loopTally();
     return {want: LOOP.want, have: t.have, decoded: t.decoded,
             rendered: t.rendered, playing: !!LOOP.timer,
+            /* the gate's own arithmetic: how many frames start the clock,
+               how many are ready to, how many are sharp for this box */
+            need: loopNeed(), ready: t.ready, sharp: t.sharp,
             idx: LOOP.i, gate: !!loopGated(), sig: LOOP.sig,
             drift: !!LOOP.drift, cap: LOOP.cap,
             fps: LOOP.fps, fpsEff: loopFpsEff(), drawMs: LOOP.drawMs,

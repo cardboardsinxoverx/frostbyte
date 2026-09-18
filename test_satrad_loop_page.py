@@ -935,16 +935,19 @@ def test_a_deeper_dial_keeps_playing_and_a_shallower_one_trims(satpage):
         % got["walk"]
 
 
-def test_a_new_focus_holds_the_loop(satpage):
-    """Evan's second rule -- "a frame can't loop until it's clear" -- at the
-    place it bites. A real zoom means every frame on the page was built for
-    the box he has just left, so the loop HOLDS on the sharp live sky and
-    counts the sharpened frames in rather than playing an hour of blur.
+def test_a_zoom_keeps_playing_and_sharpens_underneath(satpage):
+    """A real zoom used to STOP the loop and count the sharpened frames in
+    from one -- which at a forty-eight frame dial was a quarter of an hour
+    of a still map after every zoom, and the reason Evan had never once
+    seen the loop play. The world sheets are still a loop: it goes on
+    playing them, the bar counts how many frames are sharp for the box in
+    view, and a fine half that lands takes its frame's place IN PLACE --
+    same bucket, same place in the lap, the playhead untouched.
 
-    The match is on the box the frame's fine half was built for, to a
-    little over the half degree the panel rounds to: a frame a fifth of a
-    degree off is the same view and counts, one a degree off is not and
-    does not."""
+    The match is still on the box the frame's fine half was built for, to a
+    little over the half degree the panel rounds to: a fifth of a degree
+    off is the same view and counts as sharp, a whole degree off does
+    not."""
     got = _run(satpage, """
       r.window.FB_LAYER('sat', true);
       r.window.FB_LAYER('loop', true);
@@ -954,48 +957,140 @@ def test_a_new_focus_holds_the_loop(satpage):
       const wide = {playing: r.window.FB_LOOP_STATE().playing,
                     north: north()};
       // the reader zooms: same product, same stride, a box
-      const held = {state: r.window.FB_LOOP_EXPECT(4, %s),
-                    hint: r.el('animhint').textContent,
-                    dim: !!r.el('animplay').disabled, north: north()};
-      // two frames for the new box, and one built a whole degree off it
-      r.window.FB_FRAMES_MORE('sat', %s);
-      const part = {state: r.window.FB_LOOP_STATE(),
-                    hint: r.el('animhint').textContent, north: north()};
+      const zoomed = {state: r.window.FB_LOOP_EXPECT(4, %s),
+                      hint: r.el('animhint').textContent,
+                      dim: !!r.el('animplay').disabled};
+      // the fine halves land: one a whole degree off the box, two on it
       r.window.FB_FRAMES_MORE('sat', %s);
       build();
-      const sharp = {state: r.window.FB_LOOP_STATE(), north: north()};
+      const part = {state: r.window.FB_LOOP_STATE(),
+                    hint: r.el('animhint').textContent};
+      r.window.FB_FRAMES_MORE('sat', %s);
+      build();
+      const sharp = {state: r.window.FB_LOOP_STATE(),
+                     hint: r.el('animhint').textContent};
       const walk = [step(), step(), step(), step()];
-      console.log(JSON.stringify({wide: wide, held: held, part: part,
+      console.log(JSON.stringify({wide: wide, zoomed: zoomed, part: part,
                                   sharp: sharp, walk: walk}));
     """ % (json.dumps(_gate_bundle(frames=(("202609061140", 74),
                                            ("202609061150", 75),
                                            ("202609061200", 76)))),
            json.dumps({"product": "geocolor", "stride": 1,
                        "focus": [30, 60, 10, 40]}),
-           json.dumps([_fine("202609061050", 59, [31.2, 60, 10, 40]),
-                       _fine("202609061100", 60, [30.4, 59.6, 10.2, 40.5]),
-                       _fine("202609061110", 61, [30, 60, 10, 40])]),
-           json.dumps([_fine("202609061120", 62, [30, 60, 10, 40])])))
+           json.dumps([_fine("202609061140", 64, [31.2, 60, 10, 40]),
+                       _fine("202609061150", 65, [30.4, 59.6, 10.2, 40.5])]),
+           json.dumps([_fine("202609061200", 66, [30, 60, 10, 40])])))
     assert got["wide"] == {"playing": True, "north": 74}
-    assert got["held"]["state"]["playing"] is False, \
-        "the loop played the old zoom's frames after a new one was asked for"
-    assert got["held"]["north"] == 85, \
-        "the map did not fall back to the sharp live sky: %r" % got["held"]
-    assert got["held"]["state"]["have"] == 1, \
-        "frames built for the old box still count for the new one: %r" % got
-    assert got["held"]["hint"] == "Sharpening the loop for this view… 1/4", \
-        "a zoom reads as a fresh build rather than a sharpening: %r" % got
-    assert got["held"]["dim"] is True
-    assert got["part"]["state"]["have"] == 3, \
+    assert got["zoomed"]["state"]["playing"] is True, \
+        "a zoom stopped a loop that was playing fine: %r" % got["zoomed"]
+    assert got["zoomed"]["dim"] is False
+    assert (got["zoomed"]["state"]["have"],
+            got["zoomed"]["state"]["sharp"]) == (4, 1), \
+        "only the live sky is sharp for a box nobody has built for: %r" % got
+    assert got["zoomed"]["hint"] == \
+        "Sharpening the loop for this view… 1/4", got["zoomed"]
+    # the frame a degree off is NOT an upgrade and is not taken; the one a
+    # fifth of a degree off is
+    assert got["part"]["state"]["playing"] is True
+    assert (got["part"]["state"]["have"],
+            got["part"]["state"]["sharp"]) == (4, 2), \
         "a frame a degree off the box was counted as this view: %r" % got
-    assert got["part"]["state"]["playing"] is False
-    assert got["part"]["north"] == 85, "a half-sharpened loop reached the map"
-    assert got["sharp"]["state"]["playing"] is True, \
-        "the sharpened loop did not start itself: %r" % got["sharp"]
-    assert got["sharp"]["north"] == 60, \
-        "the loop did not open on the oldest frame OF THIS VIEW: %r" % got
-    assert got["walk"] == [61, 62, 85, 60], \
-        "the lap is not the frames built for this box: %r" % got["walk"]
+    assert got["sharp"]["state"]["sharp"] == 3
+    assert got["sharp"]["state"]["have"] == 4, \
+        "an upgrade grew the loop instead of replacing the frame: %r" % got
+    assert got["sharp"]["state"]["playing"] is True
+    assert sorted(got["walk"]) == [65, 66, 74, 85], \
+        "the lap is not [soft 11:40, sharp 11:50, sharp 12:00, live]: %r" \
+        % got["walk"]
+
+
+def test_a_deep_loop_starts_on_the_last_hour_and_deepens(satpage):
+    """The dial says forty-eight and a bucket is twenty seconds of somebody
+    else's server. Held until every one of them was in, the loop was a
+    counter for a quarter of an hour; the reader closed the tab first,
+    every time. Six frames is the last hour of sky and reads as motion, so
+    that is where the clock starts -- never on the two-frame flicker the
+    gate was built to stop -- and the older buckets join the running lap
+    as they land, the bar saying how far along the ask is."""
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_LAYER('loop', true);
+      r.window.FB_LOOP_EXPECT(48, SIG);
+      r.window.FB_OVERLAY(%s);                // live alone
+      r.window.FB_FRAMES_MORE('sat', %s);     // + 3 = four frames
+      build();
+      const four = {state: r.window.FB_LOOP_STATE(),
+                    hint: r.el('animhint').textContent, north: north()};
+      r.window.FB_FRAMES_MORE('sat', %s);     // + 2 = six
+      build();
+      const six = {state: r.window.FB_LOOP_STATE(),
+                   hint: r.el('animhint').textContent,
+                   dim: !!r.el('animplay').disabled};
+      r.window.FB_FRAMES_MORE('sat', %s);     // an older one joins the lap
+      build();
+      const seven = {state: r.window.FB_LOOP_STATE(),
+                     hint: r.el('animhint').textContent};
+      console.log(JSON.stringify({four: four, six: six, seven: seven}));
+    """ % (json.dumps(_gate_bundle(frames=(("202609061200", 76),))),
+           json.dumps([_frame("202609061150", 75), _frame("202609061140", 74)]),
+           json.dumps([_frame("202609061130", 73), _frame("202609061120", 72)]),
+           json.dumps([_frame("202609061110", 71)])))
+    assert got["four"]["state"]["playing"] is False, \
+        "four frames of forty-eight started the clock: %r" % got["four"]
+    assert got["four"]["north"] == 85, "a held loop left the live sky"
+    assert got["four"]["hint"] == "Building the loop… 4/48"
+    assert got["six"]["state"]["playing"] is True, \
+        "the last hour of sky was in and drawn and nothing played: %r" \
+        % got["six"]
+    assert got["six"]["dim"] is False
+    assert got["six"]["hint"] == "Loading older frames… 6/48"
+    assert got["seven"]["state"]["playing"] is True
+    assert (got["seven"]["state"]["have"],
+            got["seven"]["state"]["rendered"]) == (7, 7), \
+        "the frame that joined a running loop was never drawn ahead: %r" \
+        % got["seven"]
+    assert got["seven"]["hint"] == "Loading older frames… 7/48"
+
+
+def test_the_echoes_are_matched_to_the_sky_by_bucket(satpage):
+    """The radar's sources reach back three hours and a deep sky loop
+    reaches back eight, and one layer used to be laid against the other by
+    counting back from the end -- so every sky frame older than the oldest
+    echo wore that oldest echo, and one bucket the radar feed skipped slid
+    everything behind it ten minutes off its cloud. Matched by bucket
+    instead: a sky frame plays with ITS minute's echoes, or with none."""
+    bundle = _gate_bundle(frames=(("202609061130", 73),
+                                  ("202609061140", 74),
+                                  ("202609061150", 75),
+                                  ("202609061200", 76)))
+    rf = lambda bk, n: {"bucket": bk, "valid": bk[8:10] + ":" + bk[10:12],
+                        "sheets": [{"img": "R" + bk, "bucket": bk,
+                                    "extent": [-180, 180, -n, n],
+                                    "valid": bk, "source": "rv"}]}
+    bundle["radar"] = {"label": "Base reflectivity", "valid": "12:12 UTC",
+                       "source": "RainViewer",
+                       "sheets": [{"img": "Rlive", "valid": "12:12 UTC",
+                                   "extent": [-180, 180, -50, 50],
+                                   "source": "rv"}],
+                       # 11:40 is MISSING, and nothing reaches 11:30
+                       "frames": [rf("202609061150", 45),
+                                  rf("202609061200", 46)]}
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_LAYER('radar', true);
+      r.window.FB_LAYER('loop', true);
+      r.window.FB_LOOP_EXPECT(5, SIG);
+      r.window.FB_OVERLAY(%s);
+      build();
+      const first = [north(), north('radar')];
+      const walk = [first];
+      for (var q = 0; q < 4; q++) { step(); walk.push([north(), north('radar')]); }
+      console.log(JSON.stringify({playing: r.window.FB_LOOP_STATE().playing,
+                                  walk: walk}));
+    """ % json.dumps(bundle))
+    pairs = {sat: rad for sat, rad in got["walk"]}
+    assert pairs == {73: None, 74: None, 75: 45, 76: 46, 85: 50}, \
+        "a sky frame wore another minute's echoes: %r" % got["walk"]
 
 
 def test_an_undecoded_frame_is_skipped(satpage):
