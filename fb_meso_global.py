@@ -3125,6 +3125,12 @@ def build_origin_tile():
               "ticks": [float(t) for t in range(474, 601, 6)]}
 
         # THE TRAILS, at the lead the bolus count is verified over.
+        #
+        # SAY WHAT IS HAPPENING. This product runs two trajectory passes on
+        # top of the blend every other globe product stops after, so the log
+        # sat on "blending the global field" for minutes and looked hung
+        # (Evan, 2026-09-18, watching it from the rail).
+        logging.info("global origin: tracing 12 h trails on %s...", thk.shape)
         trails = []
         try:
             tr = bf.trajectories(grid_x, grid_y, mslp, thk, 12.0,
@@ -3153,22 +3159,15 @@ def build_origin_tile():
             if elev is None:
                 raise RuntimeError("no DEM, so no land/sea mask")
             water = np.asarray(elev) <= 0.0
-            cl = bf.advance(grid_x, grid_y, mslp, thk, 48.0, mslp_sigma=3.0,
-                            thk_sigma=0.0, elev_m=elev,
-                            along=water.astype('float64'))
-            wfrac = np.where(cl['along_frac'] >= 0.6, cl['along_mean'], np.nan)
-            # The SAME synoptic length the flat chart classifies on, in
-            # cells for this grid. Hardcoding 8 was right for 0.25 degrees
-            # and a trap the moment the globe's mesh changes.
-            csig = bo.sigma_cells(grid_y, bo.CLASS_SIGMA_DEG)
-            thk_s = gaussian_filter(thk, sigma=csig)
-            w_s = np.where(np.isfinite(wfrac),
-                           gaussian_filter(np.nan_to_num(wfrac, nan=0.5),
-                                           sigma=csig), np.nan)
-            codes = am.classify_history(thk_s, w_s, lat=grid_y)
+            # THE SAME classifier the flat chart uses, coarsened grid and all
+            # -- a second copy of the m/c derivation is the last thing this
+            # product needs, given how many attempts it took to get right.
+            codes, csig = bo.classify_grid(grid_x, grid_y, mslp, thk, water,
+                                           log_to=logging.info)
             fc12 = bf.advance(grid_x, grid_y, mslp, thk, 12.0, mslp_sigma=3.0,
                               thk_sigma=0.0, elev_m=elev)
             ok = fc12['status'] == bf.STATUS_OK
+            logging.info("global origin: segmenting air masses...")
             pats = am.basin_airmasses(codes, mslp, water=water, within=ok,
                                       sigma=csig)
             by_basin = {}

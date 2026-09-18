@@ -454,15 +454,24 @@ def test_mslp_smoothing_stays_in_cells_on_purpose():
         "the reason MSLP_SIGMA stays in cells has to be written down"
 
 
-def test_the_globe_shares_the_flat_charts_synoptic_length():
-    """Hardcoding 8 was right for 0.25 degrees and a trap the moment the
-    globe's mesh changes."""
+def test_the_globe_does_not_name_its_own_synoptic_scale():
+    """Hardcoding 8 cells was right for 0.25 degrees and a trap the moment the
+    globe's mesh changed.
+
+    It no longer names a scale at ALL, which is stronger than naming the right
+    one: classify_grid owns the sigma and hands it back, so there is one place
+    the number lives.
+    """
     import inspect
 
     import fb_meso_global as g
     src = inspect.getsource(g.build_origin_tile)
-    assert 'CLASS_SIGMA_DEG' in src, "the globe invented its own scale"
     assert 'sigma=8.0' not in src
+    assert 'CLASS_SIGMA_DEG' not in src, \
+        "the globe is computing a scale it should be handed"
+    assert 'bo.classify_grid(' in src
+    # ...and it uses the sigma it was handed for the segmentation.
+    assert 'sigma=csig' in src
 
 
 def test_browse_offers_it_too_under_the_same_name():
@@ -501,3 +510,65 @@ def test_every_browse_surface_product_can_ride_the_globe():
     for label, sub, _eng in dict(fb_mapwin.CATEGORIES)["Surface"]:
         assert g.supports(sub), f"Browse offers {label!r} ({sub}) but the " \
                                 "globe cannot build it"
+
+
+# --------------------------------------------------------------------------
+# Cost: which pass may be coarsened, and which may not
+# --------------------------------------------------------------------------
+# The product runs TWO trajectory passes on top of a blend every other globe
+# product stops after, and on a global 0.25-degree mesh the 48-hour one was
+# 44.5 s of the ~54. Clicked from the Browse rail that is minutes of a log
+# that says only "blending the global field" (Evan, 2026-09-18).
+
+def test_the_classification_pass_runs_on_a_coarsened_grid():
+    """Free, because the answer is smoothed to 2 degrees afterwards anyway.
+
+    0.5 degrees still leaves four cells per sigma. 1.0 would be faster again
+    and is NOT used: two cells per sigma cannot resolve the smoothing the
+    whole classification then depends on.
+    """
+    import inspect
+    assert bo.CLASS_GRID_DEG == 0.5
+    assert bo.CLASS_GRID_DEG / bo.CLASS_SIGMA_DEG <= 0.25, \
+        "fewer than four cells per smoothing sigma"
+    src = inspect.getsource(bo.classify_grid)
+    assert 'CLASS_GRID_DEG' in src and 'slice(None, None, k)' in src
+
+
+def test_the_drawn_trails_keep_the_full_grid():
+    """Their bolus counts are the numbers printed on the chart. A coarsened
+    trajectory would coarsen them, which is not a free saving."""
+    import inspect
+    src = inspect.getsource(bo.render)
+    i = src.index('bf.trajectories(')
+    call = src[i:i + 400]
+    assert 'CLASS_GRID_DEG' not in call
+    for bad in ('[::', 'slice(None, None'):
+        assert bad not in call, "the drawn trails are being subsampled"
+
+
+def test_both_surfaces_share_one_classifier():
+    """A second copy of the m/c derivation is the last thing this product
+    needs, given how many attempts it took to get right."""
+    import inspect
+
+    import fb_meso_global as g
+    globe = inspect.getsource(g.build_origin_tile)
+    assert 'bo.classify_grid(' in globe
+    for owned in ('classify_history', 'along=', 'CLASS_MIN_TRACED'):
+        assert owned not in globe, \
+            f"the globe builder still derives {owned} itself"
+
+
+def test_the_expensive_stages_say_what_they_are_doing():
+    """A product four times slower than its neighbours with a silent log looks
+    hung. Every other globe product logs once and finishes."""
+    import inspect
+
+    import fb_meso_global as g
+    globe = inspect.getsource(g.build_origin_tile)
+    assert 'tracing 12 h trails' in globe
+    assert 'segmenting air masses' in globe
+    # ...and the classifier narrates its own look-back and grid.
+    assert 'air-mass prefix' in inspect.getsource(bo.classify_grid)
+    assert 'log_to' in inspect.signature(bo.classify_grid).parameters

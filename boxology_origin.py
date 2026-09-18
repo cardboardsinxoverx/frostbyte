@@ -138,6 +138,22 @@ CLASS_MIN_TRACED = 0.6
 # contract is to shade what is drawn.
 CLASS_SIGMA_DEG = 2.0
 
+# The classification trajectory runs on a COARSENED grid, at about this
+# spacing in degrees. It costs nothing and it is most of the product's
+# runtime: on a global 0.25-degree mesh the 48-hour pass takes 44.5 s at full
+# resolution and 5.2 s at 0.5 -- 8.5x, because the grid quarters AND the
+# substep count halves with it.
+#
+# Free because the answer is smoothed to CLASS_SIGMA_DEG afterwards anyway, so
+# every detail finer than 2 degrees is discarded regardless; 0.5 still leaves
+# four cells per sigma. 1.0 degree would be faster again (0.6 s) and is NOT
+# used -- two cells per sigma is too few to resolve the smoothing that the
+# whole classification then depends on.
+#
+# The DRAWN trails keep the full grid. Their bolus counts are the numbers on
+# the chart and a coarsened trajectory would coarsen them.
+CLASS_GRID_DEG = 0.5
+
 # Minimum spacing between two air-mass codes, as a fraction of the frame, and
 # how far inside the frame one has to sit. Belt and braces over the smoothing:
 # the same rule fb_pressure_centers keeps for its own stamps (sep_deg,
@@ -325,6 +341,64 @@ def _fetch_fields(fetch, window):
     return lon2d, lat2d, mslp, thk, box['cycle'], box
 
 
+def classify_grid(lon2d, lat2d, mslp_hpa, thk_dam, water, *,
+                  hours=None, mslp_sigma=None, log_to=None):
+    """Bergeron codes on this mesh, m/c from a long back-trajectory.
+
+    Shared by the flat chart and the globe tile builder, which otherwise each
+    kept their own copy of the same four steps -- and a second copy of the m/c
+    derivation is the last thing this product needs, given how many attempts
+    it took to get right (see fb_airmass's docstring).
+
+    Returns (codes, class_sigma_cells). ``water`` is the land/sea mask.
+    """
+    import fb_airmass as am
+    import fb_boxfcst as bf
+    from scipy.ndimage import map_coordinates
+
+    hours = CLASS_HOURS if hours is None else hours
+    mslp_sigma = MSLP_SIGMA if mslp_sigma is None else mslp_sigma
+    lat2d = np.asarray(lat2d, dtype='float64')
+    step = abs(float(np.mean(np.diff(lat2d[:, 0])))) if lat2d.shape[0] > 1 else 0.25
+    k = max(1, int(round(CLASS_GRID_DEG / max(step, 1e-6))))
+    sl = (slice(None, None, k), slice(None, None, k))
+    if log_to:
+        log_to("air-mass prefix: %.0f h look-back on a %.2f-deg grid "
+               "(%d of %d nodes)", hours, step * k,
+               int(np.asarray(thk_dam)[sl].size), int(np.asarray(thk_dam).size))
+
+    cl = bf.advance(lon2d[sl], lat2d[sl], np.asarray(mslp_hpa)[sl],
+                    np.asarray(thk_dam)[sl], hours, mslp_sigma=mslp_sigma,
+                    thk_sigma=0.0, elev_m=None,
+                    along=np.asarray(water, dtype='float64')[sl])
+    coarse = np.where(cl['along_frac'] >= CLASS_MIN_TRACED,
+                      cl['along_mean'], np.nan)
+    if k > 1:
+        # Back onto the full mesh. Linear is plenty against a 2-degree smooth,
+        # and the NaNs (parcels that could not be traced far enough) are put
+        # back by their own nearest-neighbour pass so an untraceable region
+        # does not acquire a prefix by interpolation.
+        rows = np.arange(lat2d.shape[0]) / k
+        cols = np.arange(lat2d.shape[1]) / k
+        rr, cc = np.meshgrid(rows, cols, indexing='ij')
+        filled = map_coordinates(np.nan_to_num(coarse, nan=0.5),
+                                 np.stack([rr, cc]), order=1, mode='nearest')
+        good = map_coordinates(np.isfinite(coarse).astype('float64'),
+                               np.stack([rr, cc]), order=0, mode='nearest')
+        wfrac = np.where(good > 0.5, filled, np.nan)
+    else:
+        wfrac = coarse
+
+    sig = sigma_cells(lat2d, CLASS_SIGMA_DEG)
+    thk_s = gaussian_filter(np.asarray(thk_dam, dtype='float64'), sigma=sig)
+    w_s = np.where(np.isfinite(wfrac),
+                   gaussian_filter(np.nan_to_num(wfrac, nan=0.5), sigma=sig),
+                   np.nan)
+    codes = am.classify_history(thk_s, w_s, lat=lat2d,
+                                maritime_frac=MARITIME_FRAC)
+    return codes, sig
+
+
 def _crop(lon2d, lat2d, draw, pad=0.0):
     """Row/column slices covering `draw` plus `pad` degrees, on a regular mesh.
 
@@ -473,26 +547,8 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         # The thermal letter stays on thickness, which needs no history: the
         # 1000-500 thickness IS the layer-mean temperature, so A/P/T is a
         # measurement rather than a proxy for one.
-        cl = bf.advance(lon2d, lat2d, mslp, thk, CLASS_HOURS,
-                        mslp_sigma=MSLP_SIGMA, thk_sigma=0.0, elev_m=elev_m,
-                        along=water.astype('float64'))
-        wfrac = np.where(cl['along_frac'] >= CLASS_MIN_TRACED,
-                         cl['along_mean'], np.nan)
-        # Classified on synoptic-scale fields: an air mass is a synoptic
-        # object and a 0.25-degree class edge is not a boundary between two of
-        # them, it is noise that chops one into several.
-        class_sigma = sigma_cells(lat2d, CLASS_SIGMA_DEG)
-        thk_s = gaussian_filter(thk, sigma=class_sigma)
-        w_s = gaussian_filter(np.nan_to_num(wfrac, nan=0.5),
-                              sigma=class_sigma)
-        w_s = np.where(np.isfinite(wfrac), w_s, np.nan)
-        codes = am.classify_history(thk_s, w_s, lat=lat2d,
-                                    maritime_frac=MARITIME_FRAC)
-        # THE k/w SUFFIX, and unlike the prefix it is a local measurement:
-        # the air mass against the ground beneath it, right here. In POTENTIAL
-        # temperature, or the 1.5 km between the two levels would swamp it and
-        # call everything 'w'. This is the mechanism behind modification -- cP
-        # becomes mP by crossing water as cPk, heated from below.
+        codes, class_sigma = classify_grid(lon2d, lat2d, mslp, thk, water,
+                                           log_to=log.info)
         dtheta = _dtheta(box, class_sigma)
         tally = am.tally(np.where(in_frame, codes, ''),
                          bf.cos_weights(lat2d) * in_frame)
