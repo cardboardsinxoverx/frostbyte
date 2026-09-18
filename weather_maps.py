@@ -10569,6 +10569,7 @@ def fetch_ocean_currents(extent):
     cache_dir = fb_paths.CACHE_DIR
     os.makedirs(cache_dir, exist_ok=True)
     temp_file = os.path.join(cache_dir, "rtofs_today.nc")
+    part_file = f"{temp_file}.{os.getpid()}.part"
     download_needed = True
 
     if os.path.exists(temp_file):
@@ -10620,7 +10621,15 @@ def fetch_ocean_currents(extent):
                         done = 0
                         next_mark = 16 * 1024 * 1024
                         t0 = time.time()
-                        with open(temp_file, 'wb') as f:
+                        # Into a private .part, moved into place only once
+                        # whole -- the rule tropical_core.fetch_ocean_currents
+                        # keeps for the same file. Every tracker and SST
+                        # product shares rtofs_today.nc and trusts any copy
+                        # over 10 MB and under 12 h old, so a download
+                        # streamed straight into it handed a concurrent reader
+                        # a half-written file, and a truncated one stuck for
+                        # 12 hours.
+                        with open(part_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
                                 if not chunk: continue
                                 f.write(chunk)
@@ -10630,6 +10639,9 @@ def fetch_ocean_currents(extent):
                                     rate = done / max(time.time() - t0, 1e-6) / 1024
                                     pct = f" ({100*done/total:.0f}%)" if total else ""
                                     print(f"• RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
+                        if total and done != total:
+                            raise IOError(f"short download: {done} of {total} bytes")
+                        os.replace(part_file, temp_file)
                         success = True
                         print(f"• RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
@@ -10639,9 +10651,11 @@ def fetch_ocean_currents(extent):
 
                 except Exception as e:
                     print(f"• Error ({e}).", flush=True)
-                    if os.path.exists(temp_file):
-                        try: os.remove(temp_file)
-                        except: pass
+                    # The .part only: the shared cache may hold a whole file
+                    # another product is reading right now.
+                    if os.path.exists(part_file):
+                        try: os.remove(part_file)
+                        except OSError: pass
                     continue
 
         if not success:
@@ -10651,7 +10665,16 @@ def fetch_ocean_currents(extent):
     print("Extracting...", end=" ", flush=True)
     try:
         ds = nc.Dataset(temp_file, 'r')
-
+    except Exception as e:
+        # A cached file that will not open is a truncated or corrupt one, and
+        # left in place it would be trusted -- and fail -- for every product
+        # sharing this cache for the next 12 hours.
+        print(f"Error opening the RTOFS file ({e}); removing it so the next "
+              f"run refetches.")
+        try: os.remove(temp_file)
+        except OSError: pass
+        return None, None, None, None, None, None
+    try:
         lat_var = next((v for v in ['lat', 'Latitude', 'latitude'] if v in ds.variables), None)
         lon_var = next((v for v in ['lon', 'Longitude', 'longitude'] if v in ds.variables), None)
 

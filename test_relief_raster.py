@@ -154,6 +154,42 @@ def test_a_lock_left_by_a_dead_run_is_taken_over(tmp_path):
     assert _files(tmp_path) == [R.TIF_NAME]
 
 
+def test_a_lock_that_cannot_be_read_gives_up_on_the_same_deadline(tmp_path,
+                                                                   monkeypatch):
+    """A lock file that is there and cannot be stat'ed sent _acquire round its
+    loop with no deadline check and no wait -- a hot spin, for as long as
+    whatever broke the stat lasted. Now that trip is bounded like any other
+    wait, so the map draws without terrain instead of pinning a core.
+
+    The clock is a counter here, because the wait itself is mocked out (see
+    `_quick`); the real loop's sleep is what keeps it cheap on a real one.
+    """
+    lock = tmp_path / (R.TIF_NAME + ".lock")
+    lock.write_text("12345")
+    real_mtime, tries = os.path.getmtime, {"n": 0}
+
+    def _unstattable(path):
+        if str(path) != str(lock):
+            return real_mtime(path)
+        tries["n"] += 1
+        if tries["n"] > 200:
+            raise MemoryError("the lock loop is spinning")
+        raise OSError("stat failed")
+
+    clock = {"t": 0.0}
+
+    def _monotonic():
+        clock["t"] += 0.05
+        return clock["t"]
+
+    monkeypatch.setattr(R.os.path, "getmtime", _unstattable)
+    monkeypatch.setattr(R.time, "monotonic", _monotonic)
+    server = _Server()
+    assert R.relief_tif(str(tmp_path), get=server) is None
+    assert tries["n"] <= 200, "the lock loop never consulted its deadline"
+    assert server.calls == 0                         # never ours to download
+
+
 def test_an_http_error_is_a_clean_none(tmp_path):
     assert R.relief_tif(str(tmp_path), get=_Server(status=503)) is None
     assert _files(tmp_path) == []

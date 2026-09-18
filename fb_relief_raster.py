@@ -112,7 +112,16 @@ def _acquire(lock):
         try:
             age = time.time() - os.path.getmtime(lock)
         except OSError:
-            continue                                  # released just now: try again
+            # Released between the open and the stat, most likely -- try for it
+            # again. The deadline is checked here too: a lock that exists and
+            # cannot be stat'ed at all would otherwise spin this loop hot,
+            # since the wait below is never reached.
+            if time.monotonic() > deadline:
+                logging.warning("Terrain relief: gave up waiting for a download "
+                                "lock that cannot be read.")
+                return False
+            time.sleep(0.2)
+            continue
         if age > LOCK_STALE_S:
             logging.warning(f"Terrain relief: taking over a download lock nobody has "
                             f"touched for {age:.0f} s (a run that was stopped).")
