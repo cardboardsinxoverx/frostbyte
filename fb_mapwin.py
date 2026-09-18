@@ -134,6 +134,13 @@ CATEGORIES = [
         ("2 m Dewpoint",                   "surfdew",   "any"),
         ("Precipitable Water",             "pwat",      "any"),
         ("1000-500 mb Thickness",          "thickness", "any"),
+        # AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's
+        # back-trajectories and fb_airmass's Bergeron codes on it -- where
+        # this air came from, in boluses. 'any' like thickness: it needs the
+        # 500 and 1000 mb heights and nothing else, which every region's
+        # adapter carries. Browse keeps its OWN parameter table, so wiring
+        # the Products page's catalog alone left this rail without it.
+        ("Air-Mass Origin",               "boxorigin", "any"),
     ]),
     ("Upper Air", [
         ("925 mb RH",                      "rh925",     "any"),

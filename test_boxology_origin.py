@@ -269,7 +269,7 @@ def test_the_gui_offers_it_in_the_surface_group_and_maps_it_to_the_globe():
     import fb_meso_global as g
     import frostbyte_gui as G
 
-    label = "Air-Mass Origin (Boxology Trails)"
+    label = "Air-Mass Origin"
     src = inspect.getsource(G.WeatherLauncherApp.__init__) \
         if hasattr(G.WeatherLauncherApp, '__init__') else ''
     # The label must be in the shared surface list...
@@ -463,3 +463,41 @@ def test_the_globe_shares_the_flat_charts_synoptic_length():
     src = inspect.getsource(g.build_origin_tile)
     assert 'CLASS_SIGMA_DEG' in src, "the globe invented its own scale"
     assert 'sigma=8.0' not in src
+
+
+def test_browse_offers_it_too_under_the_same_name():
+    """THE gap. A globe product has to be registered in THREE places.
+
+    Browse (Mesoanalysis > Browse) keeps its own parameter table in
+    fb_mapwin.CATEGORIES, entirely separate from the Products page's catalog
+    in frostbyte_gui. Wiring the Products page and fb_meso_global.supports()
+    left the Browse rail without the product and nothing said so -- the rail
+    simply had one fewer button, which looks exactly like a product that was
+    never added.
+
+    And ONE NAME on both surfaces, which is CATEGORIES' own stated rule:
+    "two surfaces naming the same chart two different things is how a product
+    menu rots."
+    """
+    import fb_mapwin
+    import fb_meso_global as g
+    import frostbyte_gui as G
+
+    surface = dict(fb_mapwin.CATEGORIES)["Surface"]
+    subs = {sub for _lab, sub, _eng in surface}
+    assert g.ORIGIN_PRODUCT in subs, \
+        "Browse's Surface rail does not offer the product"
+    label = next(lab for lab, sub, _e in surface if sub == g.ORIGIN_PRODUCT)
+    assert G.WeatherLauncherApp._ANALYSIS_CMD.get(label) == g.ORIGIN_PRODUCT, \
+        (f"Browse calls it {label!r}; the Products catalog does not map that "
+         f"name to {g.ORIGIN_PRODUCT}")
+
+
+def test_every_browse_surface_product_can_ride_the_globe():
+    """The rail greys out what supports() denies, so a Surface entry the globe
+    cannot build is a dead button rather than an error."""
+    import fb_mapwin
+    import fb_meso_global as g
+    for label, sub, _eng in dict(fb_mapwin.CATEGORIES)["Surface"]:
+        assert g.supports(sub), f"Browse offers {label!r} ({sub}) but the " \
+                                "globe cannot build it"

@@ -19852,7 +19852,7 @@ class WeatherLauncherApp(QMainWindow):
                      # codes on it -- where this air came from, in boluses.
                      # Globe-only for now (fb_meso_global.ORIGIN_PRODUCT); no
                      # drawn-chart engine carries the subcommand.
-                     "Air-Mass Origin (Boxology Trails)",
+                     "Air-Mass Origin",
                      "Precipitable Water (PWAT)", "Surface 2 m Relative Humidity",
                      "Surface 2 m Dewpoint"]
         # RH ladder (925→300) is available in every region — analysis (RAP),
@@ -24073,7 +24073,7 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     _ANALYSIS_CMD = {
         "Surface Analysis (MSLP)": None, "1000-500 mb Thickness": "thickness",
-        "Air-Mass Origin (Boxology Trails)": "boxorigin",
+        "Air-Mass Origin": "boxorigin",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",

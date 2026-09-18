@@ -137,7 +137,7 @@ All three are weaker than they sound:
 |---|---|
 | Standalone PNG | `boxology_origin.py --window conus\|europe\|wpac\|atlantic [--hours N]` |
 | Regional engine chart | `weather_maps.py boxorigin` — every adapter, `--sector`, `--past` |
-| Mesoanalysis globe | Surface group → "Air-Mass Origin (Boxology Trails)" (`boxorigin`) |
+| Mesoanalysis globe | Surface group → "Air-Mass Origin" (`boxorigin`) |
 
 The CONUS regional run comes out on **RAP + NAM 3 km**, not GFS — that is the
 point of a regional chart. Verified: blended `[-155, -36.5, -10, 80]` to draw
@@ -286,6 +286,7 @@ theme.
 | H/L prominence threshold pinned at its cap | Sized off the *range* of the field it was handed, which was the wide fetch box (47 hPa) not the drawn frame (20 hPa) | A helper that auto-scales off its input needs the input it was meant to see. |
 | wpac window silently truncated at 180° | `fb_gfsbox` clamps its subset to ±180; the chart would have drawn a frame to 208° with no data behind half of it, every parcel there "off the chart" | Assert that the box asked for is the box received. |
 | Globe trails silently absent | `advance()` grew a `boluses` key, `trajectories()` did not; the builder's own soft-fail turned the `KeyError` into one log line | A soft-fail that swallows a `KeyError` hides a wiring bug as a data problem. |
+| Product missing from the Browse rail | A globe product needs registering in **three** places — `fb_mapwin.CATEGORIES` (Browse's own table), `frostbyte_gui._ANALYSIS_CMD` (the Products catalog) and `fb_meso_global.supports()`. Wiring two of three left the rail with one fewer button, which looks exactly like a product nobody added. | Count the surfaces before claiming a feature is wired. |
 | Classification smoothing a quarter of intended on the regional grid | Fixed at 8 **cells** = 2.0° on the globe's 0.25° mesh but 0.79° on the RAP/NAM ~0.1° blend | "Synoptic" is a distance. Express scale lengths in degrees when a renderer serves more than one grid. |
 | Label budget starved by pressure stamps | Seeding the collision keep-out with H/L positions also spent `LABEL_TOP`, so nine stamps left three bolus numbers | A keep-out list and a budget counter are different things. |
 
