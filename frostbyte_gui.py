@@ -32077,7 +32077,15 @@ class WeatherLauncherApp(QMainWindow):
         if _meso_on_rail:
             _meso_host = trop
         else:
-            self._meso_holder = QWidget(self)
+            # Parented to the Specialty Plots PAGE, not the window: the picker
+            # snapshot walks each tab's page for named inputs, so a holder
+            # hung off the window took meso_storm / meso_model / meso_product
+            # / meso_fps / meso_anim out of save-and-restore altogether -- a
+            # 0.4.0 settings file's picks were dropped, and so were 0.5.0's
+            # own at the next launch. Never laid out and never shown.
+            self._meso_holder = QWidget(
+                (getattr(self, "_tab_pages", None) or {}).get("Specialty Plots")
+                or self)
             self._meso_holder.hide()
             _meso_host = QVBoxLayout(self._meso_holder)
         r = _hrow(_meso_host, flow=True)
