@@ -483,7 +483,9 @@ class TropicalModelBrowser(ModelBrowser):
             return
         mod = _gui(owner)
         may = getattr(mod, "_may_start_lane", None)
-        if callable(may) and not (may() if asked else may(who="tropmodels")):
+        # A pick is never put to the budget (frostbyte_gui._fan_tick has the
+        # story); the background walk asks by name and takes its turn.
+        if not asked and callable(may) and not may(who="tropmodels"):
             return
         self._build(job)
 

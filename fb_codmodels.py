@@ -1378,14 +1378,10 @@ class ModelBrowser(QWidget):
             self._say("⚠ Your own run is in flight; the rota waits for it.")
             self.refresh()
             return
-        try:
-            import fb_limits
-            if not fb_limits.may_start_lane():
-                self._say("⚠ Every background lane is busy — try again shortly.")
-                self.refresh()
-                return
-        except Exception:                                     # noqa: BLE001
-            pass
+        # NOT put to the lane budget: ↻ Build is a person's press, and the
+        # budget is for rotas that will ask again (fb_limits). This used to
+        # answer "every background lane is busy — try again shortly", which
+        # on a three-slot machine is true for minutes after every launch.
         build = getattr(owner, "_fan_build", None)
         chunk = getattr(owner, "_fan_next_piece", None)
         if not callable(build):

@@ -186,6 +186,21 @@ def test_the_rota_takes_no_for_an_answer(host, monkeypatch):
     assert len(jobs) == 1
 
 
+def test_a_pick_is_built_when_every_background_slot_is_taken(host, monkeypatch):
+    """The Charts page's bug, on this page too: a pick put to a full budget
+    is refused, and no tick is coming that asks again as a pick."""
+    jobs = _arm(host, monkeypatch)
+    names = []
+    monkeypatch.setattr(G, "_may_start_lane",
+                        lambda *a, **k: names.append(k.get("who")) and False)
+    host.tick()                                   # notes the recipe
+    host._seen = (host._seen[0], 1.0)             # settled long ago
+    host.tick()
+    assert jobs == [] and names == ["tropmodels"], "the walk must wait its turn, by name"
+    host.tick(asked=True)
+    assert len(jobs) == 1, "a pick was refused by the background budget"
+
+
 def test_the_childs_lines_are_filed_as_they_arrive(host, tmp_path):
     spec, _ = host._spec()
     host._job = dict(spec, run_token="latest", hours=[0, 6], got=set(), run_said="")

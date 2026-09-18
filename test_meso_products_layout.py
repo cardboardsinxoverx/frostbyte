@@ -1687,8 +1687,10 @@ def test_build_asks_for_the_next_piece_never_the_whole_window(page, tmp_path,
 
 
 def test_build_keeps_the_rotas_gates(page, monkeypatch):
-    """Over the cap, your own run in flight, every lane busy: the same
-    refusals _fan_tick keeps, said on the page instead of in silence."""
+    """Over the cap and your own run in flight: the refusals _fan_tick keeps
+    for a click, said on the page instead of in silence. A full lane budget
+    is NOT one of them -- a press is a person, and 'every lane is busy, try
+    again shortly' is true for minutes after every launch."""
     import fb_limits
     win, mb = page
     started = []
@@ -1712,11 +1714,10 @@ def test_build_keeps_the_rotas_gates(page, monkeypatch):
         assert not started and "own run" in mb.payload()["status"]
         win._runners = set()
         monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
+        monkeypatch.setattr(_G, "_may_start_lane", lambda *a, **k: False)
         mb.apply_event({"kind": "build"})
-        assert not started and "busy" in mb.payload()["status"]
-        monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
-        mb.apply_event({"kind": "build"})
-        assert started, "with every gate open the piece must start"
+        assert started, "↻ Build was refused by the background budget"
+        assert "busy" not in mb.payload()["status"]
     finally:
         win.fcst_step.setCurrentText("6")
         _window(win, 0, 48)

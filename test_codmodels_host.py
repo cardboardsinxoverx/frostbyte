@@ -265,9 +265,13 @@ def test_build_goes_through_the_rotas_chunker_and_gates(host, tmp_path, monkeypa
     mb.apply_event({"kind": "build"})
     assert not owner.built and "own run" in mb.payload()["status"]
     owner._runners = set()
+    # ...but NOT the lane budget: a press is a person, and "every lane is
+    # busy, try again shortly" is true for minutes after every launch.
     monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
     mb.apply_event({"kind": "build"})
-    assert not owner.built and "busy" in mb.payload()["status"]
+    assert owner.built and "busy" not in mb.payload()["status"], \
+        "↻ Build was refused by the background budget"
+    owner.built.clear()
     monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
     owner.warm = {"hours": _frames(tmp_path, hours), "skip": set(), "fps": 8, "age": 1}
     mb.apply_event({"kind": "build"})
