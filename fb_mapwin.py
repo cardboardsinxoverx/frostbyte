@@ -134,13 +134,12 @@ CATEGORIES = [
         ("Surface 2 m Dewpoint",           "surfdew",   "any"),
         ("Precipitable Water (PWAT)",      "pwat",      "any"),
         ("1000-500 mb Thickness",          "thickness", "any"),
-        # AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's
-        # back-trajectories and fb_airmass's Bergeron codes on it -- where
-        # this air came from, in boluses. 'any' like thickness: it needs the
-        # 500 and 1000 mb heights and nothing else, which every region's
-        # adapter carries. Browse keeps its OWN parameter table, so wiring
-        # the Products page's catalog alone left this rail without it.
-        ("Air-Mass Origin",               "boxorigin", "any"),
+        # NO AIR-MASS ORIGIN ROW. It is not a globe product any more -- it is
+        # two switchable layers on the thickness page (fb_meso_global
+        # ._origin_layers), so a row here would grey out the moment
+        # fb_meso_global.supports() was asked, and a dead button is what this
+        # table exists not to have. The flat chart keeps its own subcommand
+        # for the Products page, where a separate PNG is exactly right.
     ]),
     ("Upper Air", [
         ("925 mb Relative Humidity",       "rh925",     "any"),

@@ -86,8 +86,14 @@ def page(tmp_path_factory):
                                   "valid": "18 Sep 2026 00Z"})
 
 
-def _census(page, w, e, s, n, width=1560, height=760):
-    """Aim the globe at one box and count what got drawn in that frame."""
+def _census(page, w, e, s, n, width=1560, height=760, layers=True):
+    """Aim the globe at one box and count what got drawn in that frame.
+
+    ``layers`` switches the two AIR-MASS ORIGIN overlays ON through the page's
+    own FB_LAYER road -- the same one the Qt panel drives -- because they are
+    layers on the thickness page now and default OFF. Pass False to census a
+    frame with them off, which is what a page nobody asked should look like.
+    """
     node = _node()
     if node is None:
         pytest.skip("node not installed")
@@ -104,6 +110,8 @@ def _census(page, w, e, s, n, width=1560, height=760):
     };
     const r = H.run(fs.readFileSync(%s, 'utf8'),
                     {width: %d, height: %d});
+    r.window.FB_LAYER && r.window.FB_LAYER('trails', %s);
+    r.window.FB_LAYER && r.window.FB_LAYER('aml', %s);
     r.window.FB_AIM(%f, %f, %f, %f);
     /* Clear before the censused frame: the recorder accumulates every op
        since load, and the load frame would be counted twice. */
@@ -127,6 +135,7 @@ def _census(page, w, e, s, n, width=1560, height=760):
       dashes: ops.filter(o => o.op === 'setLineDash').length
     }));
     """ % (json.dumps(HEADLESS), json.dumps(page), width, height,
+           'true' if layers else 'false', 'true' if layers else 'false',
            w, e, s, n,
            json.dumps(bx.WARM_COLOR.upper()), json.dumps(bx.COLD_COLOR.upper()),
            json.dumps(CASE.upper()), json.dumps(TIE_GOLD.upper()),
@@ -200,3 +209,29 @@ def test_the_trails_are_solid_and_the_ties_are_not(page):
     # ...and the bolus label sets its own font rather than inheriting one that
     # shrinks with the view.
     assert re.search(r'ctx\.font\s*=\s*"bold 11px', trail_block)
+
+
+def test_the_overlays_default_off_and_draw_nothing_until_switched(page):
+    """They are LAYERS on the thickness page now, not a product.
+
+    So an untouched page has to come back with the field and none of this on
+    it -- the thickness globe as it always was. The rack switch is what asks.
+    """
+    off = _census(page, -140.0, -40.0, 25.0, 65.0, layers=False)
+    assert off["warm"] == 0 and off["cold"] == 0, "trails drew unasked"
+    assert off["codes"] == 0, "air-mass codes drew unasked"
+    assert off["gold"] == 0, "modification ties drew unasked"
+    on = _census(page, -140.0, -40.0, 25.0, 65.0, layers=True)
+    assert on["warm"] >= N_WARM and on["codes"] >= len(CODES) - 1, \
+        "the switch does not reach the draw"
+
+
+def test_the_rack_shows_a_switch_only_where_the_payload_carries_one(page):
+    """CATEGORIES' rule, on the viewer's side: a page nobody handed trails
+    gets no switch, not a dead one."""
+    html = open(os.path.join(HERE, "gui_web", "meso_globe.html")).read()
+    i = html.index("AIR-MASS ORIGIN, on the pages that carry it")
+    blk = html[i:html.index("only where an instrument has actually pushed", i)]
+    assert "if (nTrl)" in blk and "if (nAml)" in blk
+    # the bolus count is the trails' own setting, not a third layer
+    assert "if (nTrl && LY.trails)" in blk

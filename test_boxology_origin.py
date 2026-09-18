@@ -238,31 +238,45 @@ def test_pressure_stamps_do_not_spend_the_box_label_budget():
 # error; a channel the viewer never reads ships megabytes of JSON that draws
 # nothing.
 
-def test_the_globe_supports_the_product():
+def test_it_is_layers_on_the_thickness_globe_not_a_product():
+    """MERGED, and the reversal is the point.
+
+    It was its own globe product for one afternoon, which bought two nearly
+    identical 26 MB pages -- each paying its own multi-minute blend -- to show
+    one field with and without an overlay (Evan, 2026-09-18: "the air mass
+    flow and thickness charts can be merged in the globe"). The thickness
+    page carries both readings now and the viewer switches them.
+    """
     import fb_meso_global as g
-    assert g.ORIGIN_PRODUCT == 'boxorigin'
-    assert g.supports(g.ORIGIN_PRODUCT), \
-        "the panel's engine gate greys out a product supports() denies"
-    # An offline gate must not refuse it at an ordinary hour.
-    assert g.hour_served(g.ORIGIN_PRODUCT, None) == ''
-    assert callable(g.build_origin_tile)
+    assert not hasattr(g, 'ORIGIN_PRODUCT'), \
+        "the separate globe product is supposed to be gone"
+    assert not hasattr(g, 'build_origin_tile')
+    assert not g.supports('boxorigin'), \
+        "a globe product it no longer is; the rail would grey the button out"
+    assert callable(g._origin_layers)
+    # The thickness tile is where they ride.
+    import inspect
+    src = inspect.getsource(g.build_thickness_tile)
+    assert '_origin_layers(' in src
+    assert 'trails=trails, amlabels=amlabels' in src
 
 
-def test_emit_for_routes_the_product_to_its_own_page():
-    """It needs its own filename, or it overwrites the thickness globe."""
+def test_no_second_page_is_emitted_for_it():
+    """One page, not two. A separate emit branch is what merging removed."""
     import inspect
 
     import fb_meso_global as g
     src = inspect.getsource(g.emit_for)
-    assert 'ORIGIN_PRODUCT' in src
-    assert 'global_boxorigin' in src
-    assert 'global_boxorigin' not in inspect.getsource(g.build_thickness_tile)
+    assert 'global_boxorigin' not in src
+    assert 'ORIGIN_PRODUCT' not in src
 
 
-def test_the_gui_offers_it_in_the_surface_group_and_maps_it_to_the_globe():
-    """THE drift guard. The label, the subcommand and the globe's own
-    supports() have to agree, and they live in three different files -- so a
-    rename in any one of them greys the button out with no error anywhere.
+def test_the_gui_still_offers_the_DRAWN_chart():
+    """The flat PNG keeps its own subcommand, where a separate chart is right.
+
+    Only the GLOBE merged. weather_maps.py boxorigin still draws a chart of
+    its own, so the Products catalog still names it -- and Browse, which is
+    globe-first, must NOT (see below).
     """
     import inspect
 
@@ -277,8 +291,9 @@ def test_the_gui_offers_it_in_the_surface_group_and_maps_it_to_the_globe():
         "the product is not offered anywhere in the GUI"
     # ...and map to a subcommand the globe actually builds.
     cmd = G.WeatherLauncherApp._ANALYSIS_CMD.get(label)
-    assert cmd == g.ORIGIN_PRODUCT, f"{label!r} maps to {cmd!r}"
-    assert g.supports(cmd)
+    assert cmd == 'boxorigin', f"{label!r} maps to {cmd!r}"
+    import weather_maps as wm
+    assert callable(wm.run_boxology_origin), "the drawn chart must still exist"
 
 
 def test_the_wire_carries_trails_and_air_mass_labels():
@@ -465,7 +480,7 @@ def test_the_globe_does_not_name_its_own_synoptic_scale():
     import inspect
 
     import fb_meso_global as g
-    src = inspect.getsource(g.build_origin_tile)
+    src = inspect.getsource(g._origin_layers)
     assert 'sigma=8.0' not in src
     assert 'CLASS_SIGMA_DEG' not in src, \
         "the globe is computing a scale it should be handed"
@@ -474,32 +489,24 @@ def test_the_globe_does_not_name_its_own_synoptic_scale():
     assert 'sigma=csig' in src
 
 
-def test_browse_offers_it_too_under_the_same_name():
-    """THE gap. A globe product has to be registered in THREE places.
+def test_browse_does_not_offer_it_as_a_globe_product():
+    """INVERTED by the merge, and the inversion is the correct end state.
 
-    Browse (Mesoanalysis > Browse) keeps its own parameter table in
-    fb_mapwin.CATEGORIES, entirely separate from the Products page's catalog
-    in frostbyte_gui. Wiring the Products page and fb_meso_global.supports()
-    left the Browse rail without the product and nothing said so -- the rail
-    simply had one fewer button, which looks exactly like a product that was
-    never added.
+    Browse is globe-first, and it is no longer a globe product -- so a row
+    here would grey out the instant fb_meso_global.supports() was asked, and a
+    dead button is what CATEGORIES exists not to have. Its two readings reach
+    Browse as switchable layers on the thickness page instead.
 
-    And ONE NAME on both surfaces, which is CATEGORIES' own stated rule:
-    "two surfaces naming the same chart two different things is how a product
-    menu rots."
+    Kept as a test rather than deleted because the row WAS there for a
+    commit, and re-adding it would be a natural-looking mistake.
     """
     import fb_mapwin
     import fb_meso_global as g
-    import frostbyte_gui as G
-
-    surface = dict(fb_mapwin.CATEGORIES)["Surface"]
-    subs = {sub for _lab, sub, _eng in surface}
-    assert g.ORIGIN_PRODUCT in subs, \
-        "Browse's Surface rail does not offer the product"
-    label = next(lab for lab, sub, _e in surface if sub == g.ORIGIN_PRODUCT)
-    assert G.WeatherLauncherApp._ANALYSIS_CMD.get(label) == g.ORIGIN_PRODUCT, \
-        (f"Browse calls it {label!r}; the Products catalog does not map that "
-         f"name to {g.ORIGIN_PRODUCT}")
+    subs = {sub for _c, items in fb_mapwin.CATEGORIES
+            for _l, sub, _e in items}
+    assert 'boxorigin' not in subs, \
+        "Browse offers a product the globe cannot build"
+    assert not g.supports('boxorigin')
 
 
 def test_every_browse_surface_product_can_ride_the_globe():
@@ -553,7 +560,7 @@ def test_both_surfaces_share_one_classifier():
     import inspect
 
     import fb_meso_global as g
-    globe = inspect.getsource(g.build_origin_tile)
+    globe = inspect.getsource(g._origin_layers)
     assert 'bo.classify_grid(' in globe
     for owned in ('classify_history', 'along=', 'CLASS_MIN_TRACED'):
         assert owned not in globe, \
@@ -566,9 +573,44 @@ def test_the_expensive_stages_say_what_they_are_doing():
     import inspect
 
     import fb_meso_global as g
-    globe = inspect.getsource(g.build_origin_tile)
+    globe = inspect.getsource(g._origin_layers)
     assert 'tracing 12 h trails' in globe
     assert 'segmenting air masses' in globe
     # ...and the classifier narrates its own look-back and grid.
     assert 'air-mass prefix' in inspect.getsource(bo.classify_grid)
     assert 'log_to' in inspect.signature(bo.classify_grid).parameters
+
+
+def test_the_globe_isobars_are_cut_at_the_interval_the_boxes_are():
+    """fb_boxology's premise is to shade what is DRAWN.
+
+    A page contouring 2 mb while shading a 4 mb box grid shades boxes that are
+    not on it. The rate survives the swap -- the quantum halves and the box
+    area halves with it -- so the same airmass is cut into more, smaller boxes
+    at the same K/day; what must not survive is a mismatch.
+    """
+    import inspect
+
+    import fb_meso_global as g
+    assert g.DP_HPA_GLOBE == 2.0
+    src = inspect.getsource(g.build_thickness_tile)
+    assert 'range(940, 1081, int(DP_HPA_GLOBE))' in src
+    assert 'dp_hpa=DP_HPA_GLOBE' in src
+    assert 'range(940, 1081, 4)' not in src, "a hardcoded interval survived"
+
+
+def test_the_viewer_thins_isobars_by_zoom_rather_than_the_builder():
+    """Which is why 4 mb shipped LOOKED like 8.
+
+    `rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1` is the viewer's own
+    ladder, shared with every product's height lines -- so the builder ships
+    the finest interval worth having and the page decides how much of it to
+    draw. Pinned because someone reading a crowded globe would otherwise be
+    tempted to coarsen the BUILDER, which would take the detail away at the
+    zoom where it is legible.
+    """
+    import os
+    html = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             'gui_web', 'meso_globe.html')).read()
+    assert 'var rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1;' in html
+    assert 'if (rank[HL[hi].dam] % rstride) continue;' in html

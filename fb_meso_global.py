@@ -137,8 +137,7 @@ def supports(subcommand):
             or subcommand in SFC_EXTRA_PRODUCTS
             or subcommand in MISC_PRODUCTS
             or subcommand in SHEAR_PRODUCTS
-            or subcommand in PARAM_PRODUCTS
-            or subcommand == ORIGIN_PRODUCT)
+            or subcommand in PARAM_PRODUCTS)
 
 
 # ---------------------------------------------------------------------------
@@ -2092,15 +2091,6 @@ def emit_for(out_dir, subcommand):
                   # alone and no obs, and the page must not claim otherwise
                   "source": _t.get("source", ""),
                   "valid": _meta_valid()}))
-    if subcommand == ORIGIN_PRODUCT:
-        _t = build_origin_tile()
-        return fb_meso_web.emit(
-            out_dir, "global_boxorigin" + _frame_suffix(),
-            [_t] + (_t.pop("_insets", None) or []),
-            meta=_relief_meta({"title": "Global Air-Mass Origin",
-                  "source": f"{_t.get('source', '')} \u00b7 trails 12 h, "
-                            "air-mass prefix from a 48 h look-back",
-                  "valid": _meta_valid()}))
     if subcommand == WV_PRODUCT:
         _t = build_wv_tile()
         return fb_meso_web.emit(
@@ -2175,11 +2165,12 @@ COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
                       "mueshear", "mleshear", "sbshear")
 SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh")
 MISC_PRODUCTS = ("pwat", "thickness")
-# AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's back-trajectories
-# and fb_airmass's Bergeron labels on it. Its own product rather than a
-# layer on `thickness`, because it answers a different question -- where
-# this air came from, not what the field looks like now.
-ORIGIN_PRODUCT = "boxorigin"
+# AIR-MASS ORIGIN IS NOT ITS OWN GLOBE PRODUCT any more -- it is two layers on
+# the thickness page, switched in the viewer's own rack (_origin_layers). It
+# was a separate product for one afternoon, which bought two nearly identical
+# 26 MB pages each paying its own multi-minute blend to show one field with
+# and without an overlay. The flat chart keeps its own subcommand
+# (weather_maps.py boxorigin), where a separate PNG is exactly right.
 # The bulk-shear ladder. It was RAP-only on the panel for a reason that
 # was never about the physics: the OCONUS adapters simply never wired it,
 # so a GFS sector had no chart to offer and the button greyed out —
@@ -3062,204 +3053,111 @@ def _band_on_grid(grid_x, grid_y, plon, plat, prate, levels):
 # a page that already runs 18-20 MB. 24 cells is 6 degrees, which puts a trail
 # about every 600 km -- dense enough to read the flow, sparse enough to see
 # through.
+# The isobar interval the thickness globe contours, mb. See the note at its
+# own contour call for why 2 and not 4, and why it must reach the boxology.
+DP_HPA_GLOBE = 2.0
+
 ORIGIN_STRIDE = 24
 ORIGIN_MIN_BOLUSES = 0.5
 ORIGIN_MAX_TRAILS = 900
 
 
-def build_origin_tile():
-    """AIR-MASS ORIGIN on the globe: where the air came from, in boluses.
+def fb_boxology_sample_dem(grid_x, grid_y):
+    """The terrain taper's DEM, or None. Named plainly because the thickness
+    builder imports fb_boxology late and inside its own try."""
+    import fb_boxology as bx
+    return bx.sample_dem(grid_x, grid_y)
 
-    The same three readings boxology_origin.py draws flat, shipped as data for
-    the browser to draw (this suite computes, the viewer renders):
 
-      * the boxology's own box shading and its hours-per-box, off the SAME
-        fb_boxology call the thickness globe makes, so the boxes here are the
-        boxes there;
-      * back-trajectories down the isobar channels, each carrying the BOLUS
-        count it delivered -- one bolus is one box's worth of airmass change,
-        2.96 K on the house ladder (fb_boxfcst.BOLUS_NAME);
-      * one Bergeron air-mass code per homogeneous patch, with the patches of
-        one anticyclone tied together where their codes differ, which is that
-        air mass modifying.
+def _origin_layers(grid_x, grid_y, mslp, thk, elev):
+    """AIR-MASS ORIGIN's two overlays for the thickness tile: (trails, codes).
 
-    TWO TRAJECTORY RUNS, at two different leads, each used for what it is good
-    for. The drawn trails are 12 hours, where fb_boxfcst's bolus counts are
-    verified. The m/c prefix needs a multi-day look-back -- it says where air
-    FORMED -- so it rides its own 48-hour run that is never drawn. On a global
-    0.25-degree mesh that pair costs about 50 seconds, which is why this is a
-    background build and not something the rail spawns on a click.
+    MERGED ONTO THE THICKNESS PAGE rather than shipped as a product of its own
+    (Evan, 2026-09-18: "the air mass flow and thickness charts can be merged
+    in the globe"). The thickness globe already carries the box shading and the
+    hours-per-box, so all a separate AIR-MASS ORIGIN page ever added was these
+    two channels -- at the price of two nearly identical 26 MB pages, each
+    paying its own multi-minute blend, to show one field with and without an
+    overlay. The viewer switches them in its own rack instead.
+
+    What this costs every thickness build is the two trajectory passes, about
+    15 s against a blend that is minutes. Optional exactly like the precip
+    layer: a failure here drops the overlay, never the page.
     """
-    import boxology_origin as bo
     import fb_airmass as am
     import fb_boxfcst as bf
     import fb_boxology as bx
-    import weather_maps as wm
-    import us_weather_maps as us
-    from scipy.ndimage import gaussian_filter
-    _release_engine(wm)
+    import boxology_origin as bo
+    logging.info("global origin: tracing 12 h trails on %s...", thk.shape)
+    trails = []
     try:
-        _point_global(wm, us)
-        when = _apply_time(wm, us)
-        grid_x, grid_y, hgt500, _u, _v, _t, _r = _blend_upper(50000)
-        _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = _blend_upper(100000)
-        if grid_x is None or hgt500 is None or hgt1000 is None:
-            raise RuntimeError("the thickness blends produced no field "
-                               "(upstream models unavailable)")
-        thk = gaussian_filter(
-            (np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)
-        mslp = 1000.0 + np.asarray(hgt1000) / 8.0
-        elev = bx.sample_dem(grid_x, grid_y)
+        tr = bf.trajectories(grid_x, grid_y, mslp, thk, 12.0,
+                             stride=ORIGIN_STRIDE,
+                             min_boxes=ORIGIN_MIN_BOLUSES,
+                             mslp_sigma=3.0, thk_sigma=0.0, elev_m=elev)
+        tr.sort(key=lambda t: -abs(t['boluses']))
+        span = 2.5          # boxology_origin.BOX_SPAN, so the two
+        for t in tr[:ORIGIN_MAX_TRAILS]:
+            f = max(-1.0, min(1.0, float(t['boluses']) / span))
+            # fb_boxology's own red and blue through white, so the globe
+            # speaks the chart's colour language.
+            c = (bx.WARM_COLOR if f > 0.15 else
+                 bx.COLD_COLOR if f < -0.15 else "#FFFFFF")
+            trails.append({"color": c, "boluses": t['boluses'],
+                           "pts": np.column_stack([t['lon'],
+                                                   t['lat']]).tolist()})
+        logging.info("global origin: %d trails (stride %d)",
+                     len(trails), ORIGIN_STRIDE)
+    except Exception as e:                                 # noqa: BLE001
+        logging.warning("global origin: trails skipped (%s)", e)
 
-        # The fill: the thickness field on the chart's own asymmetric ramp,
-        # exactly as build_thickness_tile bakes it, so the two globes are the
-        # same picture underneath.
-        from matplotlib import colormaps
-        import matplotlib.colors as mcolors
-        cm = colormaps["RdYlBu_r"]
-        norm = mcolors.TwoSlopeNorm(vmin=474, vcenter=540, vmax=600)
-        fm = {"label": "1000-500 mb Thickness (dam)", "lo": 474.0,
-              "hi": 600.0,
-              "ramp": [[int(round(c * 255)) for c in cm(norm(v))[:3]]
-                       for v in np.linspace(474.0, 600.0, 48)],
-              "ticks": [float(t) for t in range(474, 601, 6)]}
-
-        # THE TRAILS, at the lead the bolus count is verified over.
-        #
-        # SAY WHAT IS HAPPENING. This product runs two trajectory passes on
-        # top of the blend every other globe product stops after, so the log
-        # sat on "blending the global field" for minutes and looked hung
-        # (Evan, 2026-09-18, watching it from the rail).
-        logging.info("global origin: tracing 12 h trails on %s...", thk.shape)
-        trails = []
-        try:
-            tr = bf.trajectories(grid_x, grid_y, mslp, thk, 12.0,
-                                 stride=ORIGIN_STRIDE,
-                                 min_boxes=ORIGIN_MIN_BOLUSES,
-                                 mslp_sigma=3.0, thk_sigma=0.0, elev_m=elev)
-            tr.sort(key=lambda t: -abs(t['boluses']))
-            span = 2.5          # boxology_origin.BOX_SPAN, so the two
-            for t in tr[:ORIGIN_MAX_TRAILS]:
-                f = max(-1.0, min(1.0, float(t['boluses']) / span))
-                # fb_boxology's own red and blue through white, so the globe
-                # speaks the chart's colour language.
-                c = (bx.WARM_COLOR if f > 0.15 else
-                     bx.COLD_COLOR if f < -0.15 else "#FFFFFF")
-                trails.append({"color": c, "boluses": t['boluses'],
-                               "pts": np.column_stack([t['lon'],
-                                                       t['lat']]).tolist()})
-            logging.info("global origin: %d trails (stride %d)",
-                         len(trails), ORIGIN_STRIDE)
-        except Exception as e:                                 # noqa: BLE001
-            logging.warning("global origin: trails skipped (%s)", e)
-
-        # THE AIR-MASS LABELS, off their own long look-back.
-        amlabels = []
-        try:
-            if elev is None:
-                raise RuntimeError("no DEM, so no land/sea mask")
-            water = np.asarray(elev) <= 0.0
-            # THE SAME classifier the flat chart uses, coarsened grid and all
-            # -- a second copy of the m/c derivation is the last thing this
-            # product needs, given how many attempts it took to get right.
-            codes, csig = bo.classify_grid(grid_x, grid_y, mslp, thk, water,
-                                           log_to=logging.info)
-            fc12 = bf.advance(grid_x, grid_y, mslp, thk, 12.0, mslp_sigma=3.0,
-                              thk_sigma=0.0, elev_m=elev)
-            ok = fc12['status'] == bf.STATUS_OK
-            logging.info("global origin: segmenting air masses...")
-            pats = am.basin_airmasses(codes, mslp, water=water, within=ok,
-                                      sigma=csig)
-            by_basin = {}
-            for r in pats:
-                by_basin.setdefault(r['basin'], []).append(r)
-            for r in pats:
-                j, i = r['lat_i'], r['lon_i']
-                # Ties to the near partners in the same anticyclone whose code
-                # differs: one air mass, modifying. Capped in length for the
-                # reason boxology_origin caps it -- a steepest-ascent basin can
-                # span a hemisphere and a tie asserts identity.
-                tie = []
-                for o in by_basin.get(r['basin'], []):
-                    if o is r or o['code'] == r['code']:
-                        continue
-                    oj, oi = o['lat_i'], o['lon_i']
-                    dx = ((float(grid_x[oj, oi]) - float(grid_x[j, i]) + 180.0)
-                          % 360.0) - 180.0
-                    if abs(dx) > 25.0 or abs(float(grid_y[oj, oi])
-                                             - float(grid_y[j, i])) > 25.0:
-                        continue
-                    tie.append([float(grid_x[oj, oi]), float(grid_y[oj, oi])])
-                amlabels.append({"lon": float(grid_x[j, i]),
-                                 "lat": float(grid_y[j, i]),
-                                 "txt": r['code'],
-                                 "mod": bool(r['modifying']), "tie": tie})
-            logging.info("global origin: %d air-mass codes, %d modifying",
-                         len(amlabels),
-                         sum(1 for a in amlabels if a["mod"]))
-        except Exception as e:                                 # noqa: BLE001
-            logging.warning("global origin: air-mass labels skipped (%s)", e)
-
-        # The boxology's own shading and clock, the SAME call the thickness
-        # globe makes so the boxes agree between the two pages.
-        box = box_meta = box_time = None
-        try:
-            bfields = bx.box_fields(grid_x, grid_y, mslp, thk, elev_m=elev)
-            box = bfields["band"]
-            box_time = bx.box_time_bytes(bfields["hours"], bfields["why"])
-            box_meta = {"warm": bx.WARM_COLOR, "cold": bx.COLD_COLOR,
-                        "alpha": [float(a) for a in bx.FILL_ALPHA],
-                        "time": bx.box_time_meta()}
-        except Exception as e:                                 # noqa: BLE001
-            logging.warning("global origin: boxology skipped (%s)", e)
-
-        import contourpy
-        sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
-
-        def _clines(cgen, lvl):
-            out = []
-            for seg in cgen.lines(float(lvl)):
-                seg = np.asarray(seg)
-                if seg.shape[0] < 4:
+    # THE AIR-MASS LABELS, off their own long look-back.
+    amlabels = []
+    try:
+        if elev is None:
+            raise RuntimeError("no DEM, so no land/sea mask")
+        water = np.asarray(elev) <= 0.0
+        # THE SAME classifier the flat chart uses, coarsened grid and all
+        # -- a second copy of the m/c derivation is the last thing this
+        # product needs, given how many attempts it took to get right.
+        codes, csig = bo.classify_grid(grid_x, grid_y, mslp, thk, water,
+                                       log_to=logging.info)
+        fc12 = bf.advance(grid_x, grid_y, mslp, thk, 12.0, mslp_sigma=3.0,
+                          thk_sigma=0.0, elev_m=elev)
+        ok = fc12['status'] == bf.STATUS_OK
+        logging.info("global origin: segmenting air masses...")
+        pats = am.basin_airmasses(codes, mslp, water=water, within=ok,
+                                  sigma=csig)
+        by_basin = {}
+        for r in pats:
+            by_basin.setdefault(r['basin'], []).append(r)
+        for r in pats:
+            j, i = r['lat_i'], r['lon_i']
+            # Ties to the near partners in the same anticyclone whose code
+            # differs: one air mass, modifying. Capped in length for the
+            # reason boxology_origin caps it -- a steepest-ascent basin can
+            # span a hemisphere and a tie asserts identity.
+            tie = []
+            for o in by_basin.get(r['basin'], []):
+                if o is r or o['code'] == r['code']:
                     continue
-                pts = seg[::2]
-                if not np.array_equal(pts[-1], seg[-1]):
-                    pts = np.vstack([pts, seg[-1]])
-                out.append(pts.tolist())
-            return out
-
-        cg_p = contourpy.contour_generator(
-            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
-            np.ma.masked_invalid(np.asarray(mslp)[::sy, ::sx]))
-        lines = [{"dam": float(lvl), "pts": pts}
-                 for lvl in range(940, 1081, 4)
-                 for pts in _clines(cg_p, lvl)]
-        cg_t = contourpy.contour_generator(
-            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
-            np.ma.masked_invalid(np.asarray(thk)[::sy, ::sx]))
-        _accent = {528, 540, 570, 600}
-        line_specs = [
-            ([v for v in range(438, 540, 6) if v not in _accent],
-             "#2E7DFF", 0.9),
-            ([v for v in range(546, 649, 6) if v not in _accent],
-             "#FF4536", 0.9),
-            ([528], "#B84DFF", 1.8), ([540], "#2E7DFF", 2.0),
-            ([570], "#FF8C1A", 1.8), ([600], "#D62728", 2.0),
-        ]
-        tl = [{"dam": float(lvl), "color": color, "lw": lw, "pts": pts}
-              for lvls, color, lw in line_specs
-              for lvl in lvls
-              for pts in _clines(cg_t, lvl)]
-        logging.info("global origin: field ready")
-        return _tile(grid_x, grid_y, None, None, name=GLOBAL_TILE_NAME,
-                     source=_ua_source(when),
-                     hgt_lines=lines, hgt_unit="mb",
-                     field=thk, fmeta=dict(fm, alpha=0.45),
-                     tlines=tl, box=box, box_meta=box_meta,
-                     box_time=box_time, trails=trails, amlabels=amlabels,
-                     step_deg=0.25)
-    finally:
-        _release_engine(wm)
+                oj, oi = o['lat_i'], o['lon_i']
+                dx = ((float(grid_x[oj, oi]) - float(grid_x[j, i]) + 180.0)
+                      % 360.0) - 180.0
+                if abs(dx) > 25.0 or abs(float(grid_y[oj, oi])
+                                         - float(grid_y[j, i])) > 25.0:
+                    continue
+                tie.append([float(grid_x[oj, oi]), float(grid_y[oj, oi])])
+            amlabels.append({"lon": float(grid_x[j, i]),
+                             "lat": float(grid_y[j, i]),
+                             "txt": r['code'],
+                             "mod": bool(r['modifying']), "tie": tie})
+        logging.info("global origin: %d air-mass codes, %d modifying",
+                     len(amlabels),
+                     sum(1 for a in amlabels if a["mod"]))
+    except Exception as e:                                 # noqa: BLE001
+        logging.warning("global origin: air-mass labels skipped (%s)", e)
+    return trails, amlabels
 
 
 def build_thickness_tile():
@@ -3324,8 +3222,26 @@ def build_thickness_tile():
         cg_p = contourpy.contour_generator(
             np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
             np.ma.masked_invalid(np.asarray(mslp)[::sy, ::sx]))
+        # ISOBARS AT 2 mb, and the viewer thins them by zoom rather than this
+        # picking one number for every view (Evan, 2026-09-18: "make the
+        # isobar interval every 2 mb. if that happens to be seriously crowded
+        # then do every 4 mb").
+        #
+        # WHY IT LOOKED LIKE 8. The viewer already has the ladder --
+        # `rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1` -- so 4 mb shipped
+        # drew as 12 mb on the whole planet and 8 at the zoom a continent is
+        # read at, which is what he was seeing and correctly. Shipping 2 turns
+        # that ladder into 6 / 4 / 2: coarse where a planet would be mush,
+        # 2 mb the moment you are close enough to read one.
+        #
+        # THE BOX SHADING IS CUT AGAINST THIS, so DP_HPA_GLOBE goes to
+        # box_fields below too. fb_boxology's premise is to shade what is
+        # drawn; a page contouring 2 mb while shading a 4 mb box grid shades
+        # boxes that are not on it. The rate is unchanged by the swap -- the
+        # quantum halves and the box area halves with it -- so the same
+        # airmass is simply cut into more, smaller boxes at the same K/day.
         lines = [{"dam": float(lvl), "pts": pts}
-                 for lvl in range(940, 1081, 4)
+                 for lvl in range(940, 1081, int(DP_HPA_GLOBE))
                  for pts in _clines(cg_p, lvl)]
         # ...and the thickness FAMILIES get their own channel wearing the
         # chart's colors and weights: blue cold of 540, red warm, and the
@@ -3383,12 +3299,28 @@ def build_thickness_tile():
         # withdraws: 1,171 top-rung knots on 09-16, most a pixel or two,
         # 593 of them on Antarctica. A None (offline, NCEI down) skips the
         # taper, never the page — the same contract the chart keeps.
+        # AIR-MASS ORIGIN's overlays, on this page rather than a second one.
+        # Optional exactly like the precip layer above: a failure drops the
+        # overlay, never the page, and the viewer's rack shows no switch for
+        # a payload that came back without them.
+        # ONE DEM read for the whole tile. The overlays and the box shading
+        # both want the terrain taper, and asking fb_boxology twice does the
+        # mesh index work twice -- test_meso_global counts the calls for
+        # exactly this reason.
+        elev = fb_boxology_sample_dem(grid_x, grid_y)
+        trails = amlabels = None
+        try:
+            trails, amlabels = _origin_layers(grid_x, grid_y, mslp, thk, elev)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global thickness: air-mass overlays skipped "
+                            "(%s)", e)
+
         box = box_meta = box_time = None
         try:
             import fb_boxology
             bf = fb_boxology.box_fields(
                 grid_x, grid_y, mslp, thk,
-                elev_m=fb_boxology.sample_dem(grid_x, grid_y))
+                dp_hpa=DP_HPA_GLOBE, elev_m=elev)
             box = bf["band"]
             box_time = fb_boxology.box_time_bytes(bf["hours"], bf["why"])
             box_meta = {"warm": fb_boxology.WARM_COLOR,
@@ -3405,6 +3337,7 @@ def build_thickness_tile():
                                 field=thk, fmeta=dict(fm, alpha=0.60),
                                 tlines=tl, box=box, box_meta=box_meta,
                                 box_time=box_time,
+                                trails=trails, amlabels=amlabels,
                                 pcp=pcp, pcp_meta=pcp_meta,
                                 step_deg=0.25)
     finally:

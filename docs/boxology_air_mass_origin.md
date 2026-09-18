@@ -137,7 +137,16 @@ All three are weaker than they sound:
 |---|---|
 | Standalone PNG | `boxology_origin.py --window conus\|europe\|wpac\|atlantic [--hours N]` |
 | Regional engine chart | `weather_maps.py boxorigin` — every adapter, `--sector`, `--past` |
-| Mesoanalysis globe | Surface group → "Air-Mass Origin" (`boxorigin`) |
+| Mesoanalysis globe | **layers on the 1000-500 mb Thickness page** — tick "Air-mass trails (boluses)" and "Air-mass codes" in the viewer's own rack |
+
+**The globe merged; the flat chart did not.** AIR-MASS ORIGIN was its own globe
+product for one afternoon, which bought two nearly identical 26 MB pages — each
+paying its own multi-minute blend — to show one field with and without an
+overlay. The thickness page carries both readings now and the viewer switches
+them, which is also why there is no Browse rail row: it is not a globe product,
+so a row would grey out the moment `supports()` was asked, and a dead button is
+what `CATEGORIES` exists not to have. `weather_maps.py boxorigin` keeps its own
+subcommand, where a separate PNG is exactly right.
 
 The CONUS regional run comes out on **RAP + NAM 3 km**, not GFS — that is the
 point of a regional chart. Verified: blended `[-155, -36.5, -10, 80]` to draw
@@ -326,10 +335,15 @@ Three things worth noting about method:
 
 ## 6. Open items
 
-- **Speed.** A regional `boxorigin` blends a 30°-wider box than any other
-  chart in the engine (~50 s) plus ~80 s of trajectory work. Fine for a
-  background rota lane, slow for a click. For the Products Generate button,
-  cut the look-back to 24 h and narrow the pad to match.
+- **Speed.** Two rounds of this. The classification pass was 44.5 s of the
+  ~54 on a global mesh and is now 5.5 s, because it runs on a 0.5° coarsening
+  whose detail its own 2° smoothing was discarding anyway; the drawn trails
+  keep the full grid, since their bolus counts are printed numbers. What
+  remains is the GRIB blend, shared with every globe product. A regional
+  `boxorigin` additionally blends a 30°-wider box than anything else in the
+  engine (~50 s) plus trajectory work — fine for a background rota lane, slow
+  for a click. Levers left: cache the blend per cycle, or cut the look-back
+  to 24 h.
 - **Three API keys still need rotating** — unrelated, carried over from the
   pre-release audit.
 - **Paper figures.** §1a is the result to lead with, and Fig 2/3 renders are

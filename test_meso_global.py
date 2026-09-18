@@ -728,9 +728,14 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
     # box_shading — box_fields' band, which the globe ships directly
     assert "fb_boxology.box_fields" in gsrc
     assert "fb_boxology.shade_boxes" in esrc
-    # ...and one terrain taper: both fade over the ground sample_dem reads
-    probe = "elev_m=fb_boxology.sample_dem(grid_x, grid_y)"
-    assert probe in gsrc and probe in esrc
+    # ...and one terrain taper: both fade over the ground sample_dem reads.
+    # The CHART still calls it inline; the globe reads it ONCE into `elev` and
+    # hands the same array to the box shading and to the air-mass overlays,
+    # which is why this checks the taper reaches the call rather than pinning
+    # one expression -- the sibling test below counts the reads.
+    assert "elev_m=fb_boxology.sample_dem(grid_x, grid_y)" in esrc
+    assert "return bx.sample_dem(grid_x, grid_y)" in gsrc
+    assert "elev_m=elev)" in gsrc
     # the precip layer's ladder and its color table, both copies
     for probe in ("[0.2, 0.5, 1, 2, 4, 8, 16, 32]", "'#9BE29B'", "'#C21F1F'",
                   "'#7A0F0F'"):
