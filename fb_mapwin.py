@@ -1019,7 +1019,7 @@ class MesoPanel(QWidget):
         self.save_btn.clicked.connect(self._save_current)
 
         # The 🧵 Stitch button lived here until 2026-08-29: 29 serial engine
-        # runs captured as picture tiles, half an hour a build. 🌐 Global
+        # runs captured as picture tiles, half an hour a build. 🌐 Refresh
         # replaced the OPTION — one blend of the whole planet as data,
         # minutes, wearing the same jet analysis — and the globe became this
         # panel's main view (see show_globe). The stitch MACHINERY survives
@@ -1044,28 +1044,34 @@ class MesoPanel(QWidget):
         self.globe_last_btn.clicked.connect(self._reopen_globe)
         self.globe_last_btn.setObjectName("Outline")
 
-        # 🌐 Global is the fast sibling of 🧵 Stitch: ONE blend of the whole
+        # 🌐 Refresh is the fast sibling of 🧵 Stitch: ONE blend of the whole
         # planet on the engine's own global tier ladder (GFS + ICON 13 km +
-        # ICON-EU + the NAM 3 km nest), handed to the browser as data. No
-        # regional engine runs and no rasterizing, so it lands in minutes —
-        # the price is that the jet classification stays on the stitch for
-        # now, because that analysis lives inside the chart pipeline.
-        self.globe_world_btn = QPushButton("\U0001f310 Global")
+        # ICON-EU + the NAM 3 km nest, and RAP/HRRR over CONUS on the severe
+        # families), handed to the browser as data. No regional engine runs
+        # and no rasterizing, so it lands in minutes — the price is that the
+        # jet classification stays on the stitch for now, because that
+        # analysis lives inside the chart pipeline.
+        #
+        # It was called 🌐 Global until 2026-09-17, from when this panel had
+        # regional CHARTS to distinguish a global build from. Browse has
+        # been the globe alone since 2026-09-15, so every view is global and
+        # the word said nothing; what the button actually does is rebuild
+        # the checked parameter from the live models NOW, ahead of the
+        # background rota. Evan: "which really should say refresh instead".
+        self.globe_world_btn = QPushButton("\U0001f310 Refresh")
         self.globe_world_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.globe_world_btn.setToolTip(
-            "Blend the whole planet for the CHECKED parameter and open it "
-            "as data — orbit it, snap the polar discs with N/S, zoom into a "
-            "flat sector, read the value under the cursor anywhere.\n\n"
+            "Rebuild the CHECKED parameter from the live models now, rather "
+            "than waiting for the background refresh. What lands is the "
+            "same globe a click already opens — orbit it, snap the polar "
+            "discs with N/S, read the value under the cursor anywhere.\n\n"
             "One global FrostByte blend (GFS 0.25° base, ICON 13 km across "
             "the frame, ICON-EU over Europe, the NAM 3 km nest over CONUS), "
-            "a few minutes end to end. Every Upper Air product rides — "
-            "vorticity, temperature, RH, dewpoint, advections, divergence, "
-            "frontogenesis at their levels — each through its own chart "
-            "colormap. The 300/200 mb jets carry the full analysis: streak "
-            "rings, traced axes, jet-max stars.\n\n"
-            "The bulk-shear products and the Middle East's dust product "
-            "have no globe form yet — they are charts, made on the Products "
-            "page.")
+            "a few minutes end to end. The thermodynamic, shear and "
+            "kinematic products add the CONUS models on top of it — RAP at "
+            "13 km, and HRRR at 3 km where HRRR posts the field itself.\n\n"
+            "Every product on these tabs rides the globe but the Middle "
+            "East's dust chart, which is made on the Products page.")
         self.globe_world_btn.clicked.connect(self._build_global)
 
         # The PlateCarree charts became a CREATED thing when the globe became
@@ -1785,7 +1791,7 @@ class MesoPanel(QWidget):
         # says so and the highlight stays on the globe that is still up.
         # Moving it anyway is how a capture of the 300 mb jet was filed as
         # "Sfc-6 km Shear" and a Broadcast save rendered a shear chart
-        # nobody had seen: Save, Capture, the rail and 🌐 Global all read
+        # nobody had seen: Save, Capture, the rail and 🌐 Refresh all read
         # the checked button as "what is on screen".
         if not self._has_globe_form(btn):
             self._check_only(prev)
@@ -2618,7 +2624,7 @@ class MesoPanel(QWidget):
             self.globe_world_btn.setEnabled(True)
             self._bar_stop()
             if err:
-                self.status.setText(f"⚠ Global: {err}")
+                self.status.setText(f"⚠ Refresh: {err}")
                 self._log_write(f"global build failed: {err}")
             else:
                 self.status.setText(
@@ -3570,7 +3576,7 @@ class MesoPanel(QWidget):
         if not newest:
             self.status.setText(
                 "⚠ No global or stitched map on disk yet — \U0001f310 "
-                "Global builds one.")
+                "Refresh builds one.")
             return
         if not self.show_globe(newest):
             opener = getattr(self._owner, "_open_globe_window", None)

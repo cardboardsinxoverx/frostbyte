@@ -1592,17 +1592,18 @@ def test_last_reopens_the_newest_build_without_building(win, tmp_path,
 
 
 def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
-    """No modal, no build: the status line names 🌐 Global as the way to
+    """No modal, no build: the status line names 🌐 Refresh as the way to
     get one, the same register every other soft miss in this panel uses."""
     monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: None,
                         raising=False)
     win._reopen_globe()
-    assert "Global" in win.status.text()
+    assert "Refresh" in win.status.text()
     assert not win.calls
 
 
 def test_the_stitch_option_is_gone_but_its_machinery_is_not():
-    """🌐 Global replaced the 🧵 Stitch OPTION (2026-08-29): one button
+    """🌐 Refresh (🌐 Global until 2026-09-17) replaced the 🧵 Stitch
+    OPTION (2026-08-29): one button
     builds the globe. The stitch machinery deliberately survives
     un-buttoned — stitch_jobs, the launcher's _mapwin_globe, and 🧵 Last
     opening old stitched builds — so a future deep-analysis entry point
@@ -2038,7 +2039,7 @@ def test_every_tropical_section_reaches_the_equator():
 
 
 def test_the_global_view_shares_the_stitchs_engine_guards(win):
-    """🌐 Global holds the same one engine the stitch and the chart queue
+    """🌐 Refresh holds the same one engine the stitch and the chart queue
     hold, so it refuses under exactly the same conditions — busy globe,
     chart in flight, or a parameter that names no level."""
     calls = []

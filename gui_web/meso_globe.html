@@ -3324,10 +3324,27 @@
      inverse projection per pixel. */
   var COMP = null, COMPn = -1, COMPfill = null;
   /* The world sheet's width in pixels, i.e. COMP_PX/360 pixels per degree.
-     Named because drawOrthoField compares it against the SCREEN's own
-     pixels per degree to decide whether sampling the field by value buys
-     anything -- see there. */
-  var COMP_PX = 2880;
+     11.4 px/deg, raised from 8 on 2026-09-17: the severe products grew a
+     CONUS inset at 0.05 deg (20 px/deg, HRRR's own structure), and an
+     8 px/deg sheet averaged its storm-scale cores back down to a pale
+     mean -- the world view and the zoomed view of the same page read as
+     two different forecasts, which is exactly the complaint this whole
+     day started from. Evan, 2026-09-17: "it shows two different things
+     depending on the zoom".
+
+     The cost is real and bounded: the sheet is COMP_PX x COMP_PX/2 RGBA
+     twice over (the canvas and the ImageData the sphere samples), so 8.4
+     million pixels instead of 4.1 -- about 34 MB more, once per page,
+     and only on a page whose sphere is actually drawn. */
+  var COMP_PX = 4096;
+  /* The screen resolution, in pixels per degree, at which a SETTLED frame
+     stops sampling the sheet and starts sampling the field. Four is a
+     full-pane world globe (1600x900 puts R near 400, so 2R/180 = 4.4), so
+     in practice every settled frame on a readable disc takes the value
+     path; a pane folded down to a strip still gets the cheap one. See
+     drawOrthoField for why this is a floor rather than a comparison
+     against COMP_PX. */
+  var FINE_PPD = 4.0;
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
@@ -3335,8 +3352,10 @@
     if (COMP && n === COMPn && COMPfill === fillSig) return COMP;
     COMPfill = fillSig;
     var c = document.createElement("canvas");
-    /* 0.125°/px: fine enough that the 0.1° regional insets survive onto
-       the sphere instead of being averaged back down to the base */
+    /* 0.088°/px: fine enough that the regional insets survive onto the
+       sphere instead of being averaged back down to the base -- 0.1° for
+       the upper-air and surface families, 0.05° where HRRR fuels the
+       severe ones (fb_meso_global.SEVERE_INSET_STEP). */
     c.width = COMP_PX; c.height = COMP_PX / 2;
     var g = c.getContext("2d");
     g.imageSmoothingEnabled = true;
@@ -3604,18 +3623,31 @@
     /* WHEN IS THE EXPENSIVE PATH WORTH IT.
        Sampling the FIELD by value costs a walk down the tile stack, two
        bilinear interpolations and a relief lookup per pixel; sampling the
-       pre-blended world SHEET costs one array read. The value path exists
-       so a zoomed disc stays as crisp as the flat map -- but the sheet is
-       COMP_PX/360 = 8 pixels a degree, and a world-scale disc is under
-       four, so up there it was paying for detail finer than the screen
-       could show. Measured on a real page: it was most of a 129 ms frame.
+       pre-blended world SHEET costs one array read. The rule used to be
+       "the value path runs when the SCREEN out-resolves the sheet": at
+       8 px/deg of sheet against a world-scale disc's four, the sphere was
+       said to be paying for detail finer than it could show.
 
-       So the crossover is stated rather than assumed. The value path runs
-       when the SCREEN out-resolves the sheet, and not before. */
+       THAT WAS THE WRONG QUESTION, and the severe products' CONUS inset
+       is what showed it. The two paths do not differ only in resolution:
+       the sheet is built by DOWNSAMPLING each tile with smoothing, which
+       averages, while the value path POINT-SAMPLES the array. Average a
+       cellular field -- HRRR's CAPE, with 3000 J/kg cores a few cells
+       across -- down to four pixels a degree and the cores are gone; hand
+       the same four pixels a point sample and they survive. So at world
+       scale the sheet was not merely coarser than the screen, it was
+       telling a reader there was nothing there.
+
+       The crossover is therefore an absolute floor now, not a comparison
+       against the sheet: any SETTLED frame on a disc big enough to read
+       samples the field, and the sheet keeps what it is good at -- every
+       drag and spin frame (step > 1), where smoothness is the whole
+       point and one array read per pixel is why it is smooth. Measured
+       at 1600x900: about 150 ms for a settled world-scale frame, which is
+       one frame per gesture, not per frame of a gesture. */
     var screenPPD = (2 * O.R) / 180;
-    var sheetPPD = COMP_PX / 360;
     var fine = !anyPic && (T.length > 0 || BARE_RELIEF || !LY.fill)
-               && step === 1 && screenPPD > sheetPPD;
+               && step === 1 && screenPPD > FINE_PPD;
     var comp = fine ? null : composite();
     var ovOn = !!ovSheet();     /* one build per frame; see drawFlatField */
     /* The overlay's own quality gate, and NOT the same test as `fine`

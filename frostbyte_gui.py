@@ -506,7 +506,7 @@ from nexrad_sites import SITES as NEXRAD_SITES, site_label as nexrad_site_label
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
-                        GaugeMapDialog, bird_preview_is_slow,
+                        GaugeMapDialog, HydroMapPanel, bird_preview_is_slow,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
@@ -1362,6 +1362,11 @@ PLAIN_ENGLISH = {
     "Tropical Outlook (7-Day)": "Where new tropical storms or hurricanes may form over the next 7 days.",
     "Tropical Wind Shear": "Wind shear across a hurricane basin — high shear tears storms apart.",
     "Ocean Temps & Currents (SST)": "Sea-surface temperatures and currents — the warm water that fuels hurricanes.",
+    "SST Anomaly": "How much warmer or cooler the ocean is than normal for the date — and how that departure is changing.",
+    "Ocean Heat Potential": "How DEEP the warm water goes — the fuel a hurricane can actually mix up, not just the surface temperature.",
+    "Mid-Level Dry Air": "Dry air aloft that chokes off developing storms — the other half of the environment beside wind shear.",
+    "Saharan Air Layer (Dust)": "Dust and dry air blowing off Africa across the hurricane belt.",
+    "Deep-Layer Steering": "The flow that carries a hurricane along, and the ridge doing the steering.",
     "Hurricane Diagnostics": "Intensity and shear trend charts for an active tropical cyclone.",
     "Cumulative ACE (Season)": "How active the hurricane season has been — accumulated cyclone energy, storm by storm.",
     "Hurricane Hunter Recon": "Aircraft reconnaissance data and dropsondes from inside a storm.",
@@ -1454,6 +1459,17 @@ PRODUCT_SYNONYMS = {
     "Storm Tracker / Hurricanes": ["hurricane", "typhoon", "cyclone", "tropical storm", "cone", "spaghetti", "track"],
     "Tropical Outlook (7-Day)": ["hurricane", "formation", "development", "tropical wave", "invest"],
     "Ocean Temps & Currents (SST)": ["ocean temperature", "warm water", "sea surface", "gulf stream"],
+    "SST Anomaly": ["sst anomaly", "ssta", "departure from normal", "warmer than normal",
+                    "relative sst", "marine heatwave", "cold wake"],
+    "Ocean Heat Potential": ["ocean heat content", "ohc", "tchp", "heat potential",
+                            "26c isotherm", "d26", "loop current", "warm eddy",
+                            "rapid intensification"],
+    "Mid-Level Dry Air": ["dry air", "mid level moisture", "relative humidity",
+                          "entrainment", "dry slot", "precipitable water"],
+    "Saharan Air Layer (Dust)": ["saharan air layer", "sal", "dust", "aerosol",
+                                 "african dust", "haze"],
+    "Deep-Layer Steering": ["steering", "deep layer mean", "where will it go",
+                            "subtropical ridge", "recurve", "588"],
     "Skew-T Sounding": ["sounding", "balloon", "profile", "cap", "inversion"],
     "Ensemble Plume (GEFS)": ["spaghetti", "ensemble", "confidence", "spread"],
     "AIRMET / SIGMET (Aviation)": ["aviation", "pilot", "turbulence", "icing", "flying"],
@@ -2019,6 +2035,13 @@ SCRIPT_FILES = {
     "atl_sst_currents": "atl_sst_currents.py",
     "epac_sst_currents": "epac_sst_currents.py",
     "wpac_sst_currents": "wpac_sst_currents.py",
+    # The basin environment set added 2026-09: the SST anomaly family, the
+    # GFS/GEFS moisture-dust-steering charts, and ocean heat potential. One
+    # script each, --basin for the window, so a fourth basin is an entry in
+    # fb_tropchart.BASINS and not another three files.
+    "sst_anomaly": "sst_anomaly.py",
+    "tropical_env": "tropical_env.py",
+    "ocean_heat": "ocean_heat.py",
     "gfswave_maps": "gfswave_maps.py",
     "bathymetry": "bathymetry_maps.py",
     "skewt": "skewt.py",
@@ -8018,6 +8041,111 @@ class WebPageBridge(QObject):
         self.acted.emit(payload)
 
 
+class BathyMapPane(QWidget, PopsOut):
+    """The interactive bathymetry map, IN the Hydrology tab's map slot.
+
+    It was a ServedPageWindow -- its own window over the app -- which put
+    the one map you click beside the rail that renders what you clicked in
+    a different window from it. Evan: "they will no longer open in a
+    separate window." So it takes the slot the river map holds, the way the
+    sky takes Space & Astro's, with ← River map as the way back and ⧉
+    Enlarge for a second screen.
+
+    Same page, same local server (bathy_web/app.py on a port the OS hands
+    us), same bridge: the page's "Render this in FrostByte" still lands in
+    the Bathymetry row. The pane owns the server for its lifetime; the
+    launcher stops it on close (see closeEvent), because a child widget is
+    not guaranteed one of its own when the main window goes down."""
+
+    _popsize = (1360, 900)
+
+    def __init__(self, owner, on_back, on_action=None):
+        super().__init__(owner)
+        self._owner = owner
+        self._proc = None
+        self._url = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, PAD_XS)
+        head.setSpacing(PAD_S)
+        back = QPushButton("← River map")
+        back.setObjectName("Outline")
+        back.setCursor(Qt.CursorShape.PointingHandCursor)
+        back.setToolTip("Put the river flood / streamflow map back in "
+                        "this slot. The bathymetry map keeps its server "
+                        "and its place, so 🗺 Map brings it straight back.")
+        back.clicked.connect(lambda _c=False: on_back())
+        head.addWidget(back)
+        title = QLabel("Bathymetry — interactive  ·  click a point for a "
+                       "spot depth, a route for a profile, shift-drag a box "
+                       "for area statistics")
+        title.setObjectName("Muted")
+        title.setMinimumWidth(1)
+        head.addWidget(title, 1)
+        self._bar = ProductBar(
+            head, on_enlarge=self.toggle_popout, stretch=False,
+            enlarge_tip="The map is wider than the tab; a window has both "
+                        "axes and a second screen.")
+        lay.addLayout(head)
+        self._view = QWebEngineView()
+        if _FBWebPage is not None:
+            self._view.setPage(_FBWebPage(self._view))
+        lay.addWidget(self._view, 1)
+        # Channel BEFORE the page loads: the page's QWebChannel constructor
+        # runs on its own load and finds nothing if we register afterwards.
+        self._bridge = None
+        if on_action is not None and QWebChannel is not None:
+            self._bridge = WebPageBridge()
+            self._bridge.acted.connect(on_action)
+            self._channel = QWebChannel(self._view.page())
+            self._channel.registerObject("frostbyte", self._bridge)
+            self._view.page().setWebChannel(self._channel)
+
+    def serve(self, proc, url):
+        """Point the page at a server we own (a fresh one replaces a dead
+        one; the old process, if any, is stopped first)."""
+        if self._proc is not None and self._proc is not proc:
+            self.stop_server()
+        self._proc, self._url = proc, url
+        self._view.setUrl(QUrl(url))
+
+    def server_alive(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def stop_server(self):
+        p, self._proc = self._proc, None
+        if p is None or p.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(p.pid, signal.SIGTERM)   # pgid == pid: start_new_session
+            else:
+                p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    os.killpg(p.pid, signal.SIGKILL)
+                else:
+                    p.kill()
+        except (OSError, ProcessLookupError):
+            pass
+
+    def _pop_title(self):
+        return "The bathymetry map"
+
+    def closeEvent(self, ev):
+        # The X on the enlarged window puts the map back; it never stops
+        # the server -- the slot it returns to is about to show it again.
+        if self.popped_out:
+            self.put_back()
+            ev.ignore()
+            return
+        super().closeEvent(ev)
+
+
 # small helpers to keep the tab builders readable ----------------------------
 def _hrow(parent_layout, spacing=PAD_S, flow=False):
     """One row of a card. `flow=True` lets it wrap — see FlowLayout; used by
@@ -13510,6 +13638,11 @@ class WeatherLauncherApp(QMainWindow):
             ("Tropical Outlook (7-Day)", "Specialty Plots", "trop_outlook_basin", "on_run_7day_outlook"),
             ("Tropical Wind Shear", "Specialty Plots", "shear_basin", "on_run_atl_shear"),
             ("Ocean Temps & Currents (SST)", "Specialty Plots", "sst_basin", "on_run_sst_currents"),
+            ("SST Anomaly", "Specialty Plots", "ssta_mode", "on_run_sst_anomaly"),
+            ("Ocean Heat Potential", "Specialty Plots", "ohc_basin", "on_run_ocean_heat"),
+            ("Mid-Level Dry Air", "Specialty Plots", "dryair_basin", "on_run_dryair"),
+            ("Saharan Air Layer (Dust)", "Specialty Plots", "dust_basin", "on_run_dust"),
+            ("Deep-Layer Steering", "Specialty Plots", "steering_basin", "on_run_steering"),
             ("Hurricane Diagnostics", "Specialty Plots", "tcdiag_product", "on_run_tc_diag"),
             ("Cumulative ACE (Season)", "Specialty Plots", "tcace_product", "on_run_tc_ace"),
             ("Hurricane Hunter Recon", "Specialty Plots", "recon_product", "on_run_recon"),
@@ -13691,6 +13824,11 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_7day_outlook":  "Tropical Outlook (7-Day)",
         "on_run_atl_shear":     "Tropical Wind Shear",
         "on_run_sst_currents":  "Ocean Temps & Currents (SST)",
+        "on_run_sst_anomaly":   "SST Anomaly",
+        "on_run_ocean_heat":    "Ocean Heat Potential",
+        "on_run_dryair":        "Mid-Level Dry Air",
+        "on_run_dust":          "Saharan Air Layer (Dust)",
+        "on_run_steering":      "Deep-Layer Steering",
         "on_run_tc_diag":       "Hurricane Diagnostics",
         "on_run_tc_ace":        "Cumulative ACE (Season)",
         "on_run_recon":         "Hurricane Hunter Recon",
@@ -14383,10 +14521,15 @@ class WeatherLauncherApp(QMainWindow):
         # first -- it is a child of this window and goes down with it from
         # there. Same reasoning as the bathymetry server below: a child window
         # is not guaranteed a closeEvent when the main window goes down.
-        for attr in ("sat_map_panel", "radar_map_panel"):
+        for attr in ("sat_map_panel", "radar_map_panel", "hydro_map_panel"):
             panel = getattr(self, attr, None)
             if panel is not None and getattr(panel, "popped_out", False):
                 panel.set_popped_out(False)
+        pane = getattr(self, "_bathy_pane", None)
+        if pane is not None:
+            if pane.popped_out:
+                pane.put_back()
+            pane.stop_server()
         # The bathymetry map server is not a job, so _kill_all_jobs never sees
         # it. Its window would normally stop it, but a child dialog is not
         # guaranteed a closeEvent when the main window goes down — and a
@@ -17951,7 +18094,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _mapwin_globe_product_path(self, subcommand):
         """The newest built globe page for ONE product, or None. What a
-        parameter click shows instantly; 🌐 Global is the rebuild."""
+        parameter click shows instantly; 🌐 Refresh is the rebuild."""
         import glob
         try:
             import fb_meso_global as g
@@ -29059,6 +29202,11 @@ class WeatherLauncherApp(QMainWindow):
             for combo in (getattr(self, "trop_outlook_basin", None),
                           getattr(self, "shear_basin", None),
                           getattr(self, "sst_basin", None),
+                          getattr(self, "ssta_basin", None),
+                          getattr(self, "ohc_basin", None),
+                          getattr(self, "dryair_basin", None),
+                          getattr(self, "dust_basin", None),
+                          getattr(self, "steering_basin", None),
                           getattr(self, "wave_region", None),
                           getattr(self, "recon_basin", None)):
                 if combo is not None and combo.findText(basin) >= 0:
@@ -29155,6 +29303,11 @@ class WeatherLauncherApp(QMainWindow):
         if getattr(self, "_globe_tab_ready", False):
             return
         self._globe_tab_ready = True
+        # The Hydrology tab's river map is a QGraphics widget, not a web
+        # view, so it is not gated for Chromium's sake -- but for the same
+        # test-suite reason: a launcher stood up and never shown must not
+        # build one more map or read 12k gauges (see _hydro_map_host).
+        self._hydro_map_ready = True
         try:
             # MADE, HOSTED, LAID OUT, and only then handed its page — in
             # that order, because Chromium will not finish a load for a view
@@ -29544,6 +29697,151 @@ class WeatherLauncherApp(QMainWindow):
         panel.aim()
         return True
 
+    # --- the Hydrology tab's map: the river product, live ------------------
+    # Codes hydro_maps.py takes, by the Product combo's text. One table for
+    # Generate and for the live map, so the two cannot disagree.
+    _HYDRO_PRODUCT_CODES = {"Flood status (observed)": "floodstatus",
+                            "Flood outlook (forecast)": "floodoutlook",
+                            "Streamflow": "streamflow"}
+
+    def _hydro_map_hosted(self):
+        """Can the Hydrology tab's map slot hold its own maps yet?"""
+        return (bool(getattr(self, "_hydro_map_ready", False))
+                and self._specialty_rail_hosts.get("Hydrology") is not None)
+
+    def _hydro_map(self):
+        """The river flood / streamflow map widget, built once, on first use.
+
+        The rail's Product and Region combos drive it and a pick on it
+        drives them back (_on_hydro_panel_pick), so whichever you touched
+        the other says the same thing, and Generate under the map files the
+        frame you are looking at."""
+        panel = getattr(self, "hydro_map_panel", None)
+        if panel is not None:
+            return panel
+        try:
+            panel = HydroMapPanel(
+                self, on_picked=self._on_hydro_panel_pick,
+                product=self._HYDRO_PRODUCT_CODES.get(
+                    self.hydro_product.currentText(), "floodstatus"))
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("river map not built: %s", e)
+            return None
+        panel.enable_popout("River flood / streamflow map")
+        self.hydro_product.currentTextChanged.connect(
+            lambda t: panel.set_product(
+                self._HYDRO_PRODUCT_CODES.get(t, "floodstatus")))
+        self.hydro_region.currentTextChanged.connect(panel.set_region)
+        panel.set_region(self.hydro_region.currentText())
+        self.hydro_map_panel = panel
+        return panel
+
+    def _hydro_map_host(self, name):
+        """Put the river map in the Hydrology tab, built on first arrival.
+
+        The third sub-tab whose map wants to BE something (after Tropical's
+        storm globe and Space & Astro's sky). The picker's region boxes
+        answered "where"; the river map answers it with the gauges
+        themselves, colored the way the product will draw them, and its
+        region boxes drill in the way the flat satellite picker's sectors
+        do. Evan: "the river flood/streamflow section should be the default
+        display."
+
+        Returns True when the tab's own maps own the slot, so the caller
+        keeps the shared picker out of it."""
+        if name != "Hydrology" or not self._hydro_map_hosted():
+            return False
+        host = self._specialty_rail_hosts.get("Hydrology")
+        panel = self._hydro_map()
+        if panel is None:
+            return False
+        if not panel.popped_out and panel.parentWidget() is not host:
+            host.layout().addWidget(panel, 1)
+        self._apply_hydro_view()
+        return True
+
+    def _on_hydro_panel_pick(self, info):
+        """A click on the river map: a region aims the Region combo (the
+        panel frames it itself), a gauge fills the Single River Gauge box.
+        Aiming is all it does; Generate is the press under the map."""
+        kind = info.get("kind")
+        if kind == "region":
+            combo = self.hydro_region
+            label = info.get("label") or ""
+            if combo.findText(label) >= 0:
+                combo.setCurrentText(label)
+            row = self._specialty_named_rows.get("hydro")
+        elif kind == "gauge":
+            self.hydro_gauge_loc.setText(str(info.get("key") or ""))
+            row = self._specialty_named_rows.get("hydro_gauge")
+        else:
+            return
+        if row is not None:
+            self._flash_row(row)
+
+    def _specialty_show_map(self, name):
+        """Put a tab's map pane back on screen if Hide map took it away --
+        for a control whose whole effect is in that pane."""
+        pane = self._specialty_rail_panes.get(name)
+        if pane is None or not pane.isHidden():
+            return
+        self._specialty_set_wide(name, wide=False)
+        tog = getattr(self, "_specialty_map_toggles", {}).get(name)
+        if tog is not None:
+            tog.setText("Hide map")
+
+    def _set_hydro_view(self, mode):
+        """Choose what the Hydrology tab's map slot shows: "flood" (the
+        river map), "gauge" (the same map picking a gauge -- the Single
+        River Gauge row's 🗺 Map) or "bathy" (the interactive bathymetry
+        page -- the Bathymetry row's 🗺 Map). The rows' Map buttons used to
+        open windows; now they swap this slot, and ← brings the river map
+        back."""
+        self._hydro_view = mode if mode in ("flood", "gauge", "bathy") else "flood"
+        self._specialty_goto("Hydrology")
+        self._specialty_show_map("Hydrology")
+        if not self._hydro_map_host("Hydrology"):
+            self._apply_hydro_view()
+
+    def _apply_hydro_view(self):
+        """Show the slot's occupant for _hydro_view; the others hide. The
+        bathymetry pane is built (and its server started) the first time it
+        is asked for, and a start that fails falls back to the river map
+        with the error already shown."""
+        mode = getattr(self, "_hydro_view", "flood")
+        pane = getattr(self, "_bathy_pane", None)
+        if mode == "bathy":
+            pane = self._bathy_pane_widget()
+            if pane is None:
+                mode = self._hydro_view = "flood"
+        panel = getattr(self, "hydro_map_panel", None)
+        if panel is not None:
+            panel.set_pick_mode("gauge" if mode == "gauge" else "flood")
+            if not panel.popped_out:
+                panel.setVisible(mode != "bathy")
+        if pane is not None and not pane.popped_out:
+            pane.setVisible(mode == "bathy")
+
+    def _bathy_pane_widget(self):
+        """The embedded bathymetry map, built on first use with its server
+        up. None (and an error shown) when it cannot be."""
+        host = self._specialty_rail_hosts.get("Hydrology")
+        if host is None or not HAVE_WEBENGINE:
+            return None
+        pane = getattr(self, "_bathy_pane", None)
+        if pane is not None and pane.server_alive():
+            return pane
+        started = self._start_bathy_server()
+        if started is None:
+            return None
+        if pane is None:
+            pane = BathyMapPane(self, on_back=lambda: self._set_hydro_view("flood"),
+                                on_action=self._on_bathy_map_action)
+            host.layout().addWidget(pane, 1)
+            self._bathy_pane = pane
+        pane.serve(*started)
+        return pane
+
     def _space_view(self, kind):
         """Push one of the tab's own pages into its map slot.
 
@@ -29765,7 +30063,8 @@ class WeatherLauncherApp(QMainWindow):
         if panel is None or card is None:
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
-        globe = self._tropical_globe_host(name) or self._space_sky_host(name)
+        globe = (self._tropical_globe_host(name) or self._space_sky_host(name)
+                 or self._hydro_map_host(name))
         # the VIEW: the picker is parented beside the map, never over the
         # Generate bar under it
         host = self._specialty_rail_hosts.get(name)
@@ -29901,6 +30200,7 @@ class WeatherLauncherApp(QMainWindow):
         _held["b"] = tog
         tog.setToolTip("Hide the map and give the whole tab to the controls")
         left.addWidget(tog, 0)
+        self._specialty_map_toggles[name] = tog
         # SPACE & ASTRO'S MAP IS THE SKY, and this is the way back to the
         # picker. A page-level control, so it sits beside Hide map rather
         # than inside either view: the picker is shared by eight sub-tabs
@@ -30211,6 +30511,13 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_rail_cards = {}
         self._specialty_rail_scrolls = {}
         self._specialty_rail_outers = {}
+        # Each tab's Hide map / Show map button, so a control that needs
+        # the map on screen (the Hydrology row's 🗺 Map) can put it back.
+        self._specialty_map_toggles = {}
+        # What the Hydrology tab's map slot shows: the river flood /
+        # streamflow map ("flood"), the same map picking a gauge ("gauge"),
+        # or the interactive bathymetry page ("bathy"). See _set_hydro_view.
+        self._hydro_view = "flood"
         for name in ("Tropical", "Aviation", "Meteograms",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
@@ -30761,6 +31068,50 @@ class WeatherLauncherApp(QMainWindow):
                                self.on_run_atl_shear)
         self._specialty_basin_rows.append(r.parentWidget())
 
+        # Mid-level dry air — the other half of the environment beside the
+        # shear map. A wave under 10 kt of shear that entrains 35% air at
+        # 600 hPa still dies, and the shear map cannot say so.
+        r = _hrow(trop, flow=True)
+        r.addWidget(_bold("Dry Air"))
+        self.dryair_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
+                                   "Atlantic", width=130)
+        r.addWidget(self.dryair_basin)
+        gl = QLabel("GFS 700–500 hPa mean RH + precipitable water")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Tropical", r.parentWidget(), "Dry air",
+                               self.on_run_dryair)
+        self._specialty_basin_rows.append(r.parentWidget())
+
+        # The Saharan Air Layer: dust from GEFS-Aerosols with the dry air it
+        # travels with. Drawn for any basin — it is the Atlantic's signature
+        # July–August problem, and the Arabian Sea's in its own season.
+        r = _hrow(trop, flow=True)
+        r.addWidget(_bold("Saharan Dust"))
+        self.dust_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
+                                 "Atlantic", width=130)
+        r.addWidget(self.dust_basin)
+        gl = QLabel("GEFS-Aerosols dust optical depth + GFS 700 hPa RH")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Tropical", r.parentWidget(), "Saharan dust",
+                               self.on_run_dust)
+        self._specialty_basin_rows.append(r.parentWidget())
+
+        # Where a system would be TAKEN: the deep-layer mean flow, with the
+        # 500 hPa ridge that does the steering drawn over it.
+        r = _hrow(trop, flow=True)
+        r.addWidget(_bold("Steering"))
+        self.steering_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
+                                     "Atlantic", width=130)
+        r.addWidget(self.steering_basin)
+        gl = QLabel("GFS 850–200 hPa mean wind + 500 hPa heights")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Tropical", r.parentWidget(), "Steering flow",
+                               self.on_run_steering)
+        self._specialty_basin_rows.append(r.parentWidget())
+
         trop.addWidget(_section_header(
             "Ocean & Marine",
             "The sea itself — surface temperature and currents, waves "
@@ -30776,6 +31127,48 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Ocean / SST",
                                self.on_run_sst_currents)
+        self._specialty_basin_rows.append(r.parentWidget())
+
+        # The same ocean as a DEPARTURE. Three charts off one analysis:
+        # anomaly against the 1991-2020 normal, how that departure moved in
+        # the last seven days (cold wakes, upwelling), and the anomaly minus
+        # the global-ocean mean anomaly — the "relative SST" that basin
+        # activity actually answers to in a decade of record global warmth.
+        r = _hrow(trop, flow=True)
+        r.addWidget(_bold("SST Anomaly"))
+        self.ssta_mode = _combo(list(_SSTA_MODES), "Anomaly", width=150)
+        self.ssta_mode.setToolTip(
+            "Anomaly — departure from the 1991–2020 daily normal.\n"
+            "7-day change — how that departure moved this week; blue is water "
+            "cooling faster than the calendar says it should, which is a cold "
+            "wake or upwelling.\n"
+            "vs. global mean — the departure minus the global ocean's own "
+            "departure. Zero means 'as warm as the world is', not 'normal'.")
+        r.addWidget(self.ssta_mode)
+        self.ssta_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
+                                 "Atlantic", width=130)
+        r.addWidget(self.ssta_basin)
+        gl = QLabel("OISST v2.1 vs. 1991–2020 normals")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Tropical", r.parentWidget(), "SST anomaly",
+                               self.on_run_sst_anomaly)
+        self._specialty_basin_rows.append(r.parentWidget())
+
+        # How deep the warm water goes. SST is the lid on the fuel tank;
+        # this is how much is in it, and it is what separates a storm that
+        # mixes up its own cold wake from one that intensifies over the Loop
+        # Current or a warm eddy.
+        r = _hrow(trop, flow=True)
+        r.addWidget(_bold("Ocean Heat"))
+        self.ohc_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
+                                "Atlantic", width=130)
+        r.addWidget(self.ohc_basin)
+        gl = QLabel("ESPC ocean heat potential + 26 °C isotherm depth")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Tropical", r.parentWidget(), "Ocean heat",
+                               self.on_run_ocean_heat)
         self._specialty_basin_rows.append(r.parentWidget())
 
         # Ocean waves & swell — NOAA GFS-Wave (public WAVEWATCH III). One global
@@ -31139,7 +31532,12 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
+        gauge_b = _btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline")
+        gauge_b.setToolTip(
+            "Pick the gauge on the map beside the rail: every NWPS gauge, "
+            "the nearest to the cursor lit, a click puts its id in the box. "
+            "← River map on the map brings the flood/streamflow view back.")
+        r.addWidget(gauge_b)
         self._register_run_row("Hydrology", r.parentWidget(), "River gauge",
                                self.on_run_hydro_gauge)
         self._specialty_named_rows["hydro_gauge"] = r.parentWidget()
@@ -31186,13 +31584,15 @@ class WeatherLauncherApp(QMainWindow):
         bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
         r.addStretch(1)
         # The other half of the product: a live map you click, rather than a
-        # rendered image. Own window, own local server (see on_open_bathy_map).
+        # rendered image. It takes the map slot beside the rail, on its own
+        # local server (see on_open_bathy_map / BathyMapPane).
         map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
         map_b.setToolTip(
-            "Open the interactive bathymetry map — click any point for a spot "
-            "depth, click a route for a profile, shift-drag a box for area\n"
-            "statistics, and hover anywhere for a live readout. Use this to "
-            "explore; use Generate for a briefing image of what you found.")
+            "Put the interactive bathymetry map beside the rail — click any "
+            "point for a spot depth, click a route for a profile, shift-drag "
+            "a box for area\nstatistics, and hover anywhere for a live "
+            "readout. Use this to explore; use Generate for a briefing image "
+            "of what you found. ← River map brings the flood map back.")
         r.addWidget(map_b)
         self._register_run_row("Hydrology", r.parentWidget(), "Bathymetry",
                                self.on_run_bathy)
@@ -32839,26 +33239,20 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         pairs = [c for c in t.replace(';', ' ').split() if c.count(',') == 1]
         return len(pairs) >= 2
 
-    def on_open_bathy_map(self):
-        """Open the interactive bathymetry map — the click-and-explore half of
-        the product, in its own in-app window.
+    def _start_bathy_server(self):
+        """Start bathy_web's loopback server on a port the OS hands us and
+        wait for it to accept. -> (proc, url), or None with the error shown.
 
-        It needs a live backend (every click is a depth query), so this starts
-        the bundled loopback server on a port the OS hands us and points the
-        window at it. A fixed port would collide with a second FrostByte, or
-        with whatever else on the machine claimed 8765 first."""
+        A fixed port would collide with a second FrostByte, or with whatever
+        else on the machine claimed 8765 first. Loading the page before the
+        socket is listening shows a Chromium connection error that never
+        retries, hence the wait."""
         import socket
 
         app_py = os.path.join(fb_paths.BASE_DIR, "bathy_web", "app.py")
         if not os.path.exists(app_py):
             self._error(f"Interactive map not found:\n{app_py}")
-            return
-
-        win = getattr(self, "_bathy_map_win", None)
-        if win is not None and win.isVisible():
-            win.raise_(); win.activateWindow()
-            return
-
+            return None
         with socket.socket() as s:                # port 0 = let the OS choose
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -32871,29 +33265,45 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 start_new_session=(os.name == "posix"))
         except OSError as e:
             self._error(f"Could not start the bathymetry map server:\n{e}")
-            return
-
-        # Wait for it to actually accept. Loading the page before the socket is
-        # listening shows a Chromium connection error that never retries.
+            return None
         for _ in range(80):                       # ~8 s
             if proc.poll() is not None:
                 out = (proc.stdout.read() or "").strip() if proc.stdout else ""
                 self._error("The bathymetry map server exited immediately.\n\n"
                             + (out[-800:] or "No output."))
-                return
+                return None
             try:
                 socket.create_connection(("127.0.0.1", port), 0.2).close()
-                break
+                return proc, url
             except OSError:
                 time.sleep(0.1)
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
-            except OSError:
-                pass
-            self._error("The bathymetry map server did not come up in time.")
-            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
+        except OSError:
+            pass
+        self._error("The bathymetry map server did not come up in time.")
+        return None
 
+    def on_open_bathy_map(self):
+        """🗺 Map on the Bathymetry row: the click-and-explore half of the
+        product, in the Hydrology tab's map slot (see _set_hydro_view).
+
+        It needs a live backend (every click is a depth query), so the pane
+        runs the bundled loopback server. Without an in-app web view the
+        page goes to the system browser instead; and until the window is up
+        (a Map pressed from a session-restore hook) it takes the window it
+        used to have."""
+        if HAVE_WEBENGINE and self._hydro_map_hosted():
+            self._set_hydro_view("bathy")
+            return
+        win = getattr(self, "_bathy_map_win", None)
+        if win is not None and win.isVisible():
+            win.raise_(); win.activateWindow()
+            return
+        started = self._start_bathy_server()
+        if started is None:
+            return
+        proc, url = started
         if not HAVE_WEBENGINE:                    # no in-app pane: use the browser
             self._bathy_map_proc = proc
             webbrowser.open(url)
@@ -33113,9 +33523,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_hydro(self):
-        prod = {"Flood status (observed)": "floodstatus",
-                "Flood outlook (forecast)": "floodoutlook",
-                "Streamflow": "streamflow"}[self.hydro_product.currentText()]
+        prod = self._HYDRO_PRODUCT_CODES[self.hydro_product.currentText()]
         region = {"CONUS": "conus", "Northeast": "northeast",
                   "Southeast": "southeast", "Midwest / Ohio Valley": "midwest",
                   "Southern Plains": "splains", "West": "west"}[
@@ -33143,9 +33551,14 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_hydro_gauge_map(self):
-        """Clickable river-gauge map (sector_map.py): every NWPS gauge as a
-        category-colored dot; the nearest to the cursor lights up, a click fills
-        the box with its NWS id and, if the dialog's checkbox is on, plots it."""
+        """🗺 Map on the Single River Gauge row: the tab's river map in gauge
+        mode -- no region boxes, every click picks the gauge nearest the
+        cursor into the box (_set_hydro_view). Before the window is up it
+        falls back to the modal picker the row used to open, whose checkbox
+        can also plot the pick."""
+        if self._hydro_map_hosted():
+            self._set_hydro_view("gauge")
+            return
         dlg = GaugeMapDialog(self)
         if not dlg.exec() or not dlg.picked_key:
             return
