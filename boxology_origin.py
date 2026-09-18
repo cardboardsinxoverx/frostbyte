@@ -193,7 +193,14 @@ ORIGIN_MS = 4.2          # the dot on the upstream end: "the air started here"
 LABEL_TOP = 12           # how many parcels carry their number
 LABEL_MIN_SEP = 0.055    # ...and how far apart, as a fraction of the
                          # frame, before one is dropped as a collision
-ARROW_TOP = 40           # how many carry an arrowhead
+# ARROWHEADS ON EVERY TRAIL, and big enough to read without leaning in
+# (Evan, 2026-09-18). They were on the strongest 40 at mutation_scale 13,
+# which meant half the trails had no direction on them at all and the ones
+# that did were the size of the line they sat on -- so the chart's single most
+# important fact, which way the air is going, took squinting. A couple of
+# hundred annotations is nothing next to the LineCollections underneath them.
+ARROW_TOP = 400
+ARROW_SCALE = 19.0
 
 # The trail color scale, in BOXES. Symmetric, and deliberately fb_boxology's
 # own red and blue so the chart speaks one color language -- but run through
@@ -696,9 +703,10 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
             ax.annotate('', xy=(t['lon'][-1], t['lat'][-1]),
                         xytext=(t['lon'][-3], t['lat'][-3]),
                         xycoords=_mpl_tr, textcoords=_mpl_tr, zorder=2.7,
-                        arrowprops=dict(arrowstyle='-|>', mutation_scale=13,
+                        arrowprops=dict(arrowstyle='-|>',
+                                        mutation_scale=ARROW_SCALE,
                                         color=tcmap(tnorm(t['boxes'])),
-                                        lw=0.9, ec=CASE_COLOR))
+                                        lw=1.1, ec=CASE_COLOR))
         # THE NUMBER, on the strongest few: the hand-auditable payoff. Count
         # the thickness lines the drawn trail crosses and you get this back.
         #
