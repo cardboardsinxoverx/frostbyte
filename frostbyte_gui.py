@@ -17571,8 +17571,15 @@ class WeatherLauncherApp(QMainWindow):
         The budget is asked LAST, once there is a piece to build, and by name
         so the rota takes its turn with the others (fb_limits, TAKING TURNS):
         a turn granted to a tick that then starts nothing is a turn lost.
-        `asked` is a person's click (_fan_aim), which is answered on the
-        count alone rather than queued behind the background.
+        `asked` is a person's click (_fan_aim), and a click is not asked
+        of the budget at all. It was answered "on the count alone", and on a
+        three-slot machine the count is full for minutes after launch (the
+        tropical tracker and two globe builders): the click was refused, no
+        tick was coming that would ask again as a click, and the reader sat
+        in front of an empty page. fb_limits says it of every one-shot -- a
+        refusal with nobody to ask again is indistinguishable from broken.
+        This lane still runs one child at a time, so a click costs at most
+        one render over the budget.
         """
         if not getattr(self, "fan_prebuild_enabled", False) and not asked:
             return
@@ -17612,7 +17619,7 @@ class WeatherLauncherApp(QMainWindow):
         piece = self._fan_next_piece(spec)
         if piece is None:
             return                       # every hour of it is already built
-        if not (_may_start_lane() if asked else _may_start_lane(who="fan")):
+        if not asked and not _may_start_lane(who="fan"):
             return
         self._fan_build(piece)
 
@@ -18175,7 +18182,9 @@ class WeatherLauncherApp(QMainWindow):
             spec = hit[1] if hit else None
         if spec is None:
             return                       # the whole group is current
-        if not (_may_start_lane() if asked else _may_start_lane(who="analysis")):
+        # A click is never asked of the budget (see _fan_tick): the reader is
+        # looking at the empty slot this chart goes in.
+        if not asked and not _may_start_lane(who="analysis"):
             return
         self._ana_forced = None
         self._ana_build(spec)

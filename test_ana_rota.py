@@ -221,6 +221,27 @@ def test_generate_renders_a_current_chart_again(owner, tmp_path):
     assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"] * 2
 
 
+def test_a_pick_is_built_even_when_every_background_slot_is_taken(owner, monkeypatch):
+    """0.5.0, first launch of the installed app: the tropical tracker and two
+    globe builders held all three slots, the pick was refused on the count,
+    nothing asked again as a click, and the page sat empty saying the chart
+    'renders in the background'. The walk still waits its turn."""
+    asked_as = []
+
+    def full(*_a, **kw):
+        asked_as.append(kw.get("who"))
+        return False
+    monkeypatch.setattr(G, "_may_start_lane", full)
+    owner._ana_tick()
+    owner._ana_seen = (owner._ana_seen[0], 0.0)          # settled
+    owner._ana_tick()
+    assert owner.built == [], "the background walk ignored a full budget"
+    assert asked_as == ["analysis"], "the walk must ask by name, to take its turn"
+    owner._ana_aim()
+    assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"]
+    assert owner._ana_state()[0] == "building"
+
+
 def test_the_users_own_run_and_a_busy_lane_are_not_raced(owner):
     owner._runners = {object()}
     owner._ana_aim()

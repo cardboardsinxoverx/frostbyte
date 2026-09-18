@@ -509,7 +509,9 @@ def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
                                                                   monkeypatch):
     """Rotas take turns for a free slot (fb_limits.may_start_lane(who=)), so
     a tick that asks and then builds nothing wastes a turn another rota was
-    waiting for; and a person's click is answered on the count alone."""
+    waiting for; and a person's click is not asked of the budget at all --
+    answered on the count alone, it was refused on a full machine with no
+    tick coming that would ask again as a click (0.5.0, the empty page)."""
     asked, built = [], []
     monkeypatch.setattr(G, "_may_start_lane",
                         lambda *a, **k: asked.append(k.get("who")) or True)
@@ -519,7 +521,8 @@ def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
     W._fan_tick(card)
     assert asked == ["fan"] and len(built) == 1
     W._fan_tick(card, asked=True)
-    assert asked == ["fan", None], "a click was queued behind the background"
+    assert asked == ["fan"] and len(built) == 2, \
+        "a click was put to the budget: a full machine refuses it for good"
     asked.clear()
     built.clear()
     _whole_fan(card, tmp_path)
