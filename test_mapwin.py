@@ -204,7 +204,7 @@ def test_every_parameter_is_its_own_button(win):
 def test_it_opens_on_the_300mb_jet(win):
     """Where a synoptic look starts."""
     assert win.tabs.tabText(win.tabs.currentIndex()) == "Upper Air"
-    assert win._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
+    assert win._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Wind Speed"
 
 
 def test_it_lives_in_the_tab_bar(win):
@@ -258,24 +258,24 @@ def test_opening_the_window_renders_nothing(win):
 def test_prefetch_starts_only_after_a_click(win):
     win._queue_prefetch()
     assert not win._queue, "prefetch ran before any click"
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._queue, "prefetch did not start after a click"
 
 
 def test_prefetch_can_be_turned_off(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win._queue) > 5
     win.prefetch.setChecked(False)
     assert not win._queue
     # A click still queues ITSELF — that is the user asking, not prefetch.
     # What must not come back is the rest of the category behind it.
-    click(win, "500 mb Wind")
+    click(win, "500 mb Wind Speed")
     assert [k[2] for k in win._queue] == ["wind500"], \
         "prefetch re-armed itself while switched off"
 
 
 def test_prefetch_only_covers_the_open_category(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     queued = {k[2] for k in win._queue} | {win._active[2]}
     upper = {s for lab, s, e in dict(fb_mapwin.CATEGORIES)["Upper Air"]}
     assert queued <= upper, "prefetch reached outside the open tab"
@@ -286,9 +286,9 @@ def test_prefetch_only_covers_the_open_category(win):
 # ---------------------------------------------------------------------------
 def test_only_one_render_is_ever_in_flight(win):
     """Rule 3. This is a correctness rule, not a politeness one."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win.calls) == 1
-    click(win, "300 mb Jet")            # while the first is still running
+    click(win, "300 mb Wind Speed")            # while the first is still running
     click(win, "850 mb Temperature")
     assert len(win.calls) == 1, "a second render started before the first ended"
     finish(win)
@@ -297,9 +297,9 @@ def test_only_one_render_is_ever_in_flight(win):
 
 def test_a_click_jumps_the_prefetch_queue(win):
     """Rule 4."""
-    click(win, "500 mb Vorticity")      # running; 22 prefetch jobs behind it
+    click(win, "500 mb Relative Vorticity")      # running; 22 prefetch jobs behind it
     assert len(win._queue) > 5
-    want = click(win, "200 mb Jet")     # clicked while prefetch is stacked up
+    want = click(win, "200 mb Wind Speed")     # clicked while prefetch is stacked up
     assert win._queue[0][2] == want.subcommand, \
         "the clicked parameter is not next in line"
     finish(win)
@@ -307,7 +307,7 @@ def test_a_click_jumps_the_prefetch_queue(win):
 
 
 def test_the_queue_drains_in_order(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     first = win._active[2]
     nxt = win._queue[0][2]
     finish(win)
@@ -330,7 +330,7 @@ def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
     you are about to make. What must not survive is work aimed at where you
     just were. The render already RUNNING is left alone: it cannot be
     cancelled mid-flight and its result is still worth caching."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     before = set(win._queue)
     assert len(before) > 5
     running = win._active
@@ -343,10 +343,10 @@ def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
 # Rule 5 -- the cache
 # ---------------------------------------------------------------------------
 def test_a_drawn_chart_comes_back_instantly(win):
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     n = len(win.calls)
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win.calls) == n, "a cached chart was re-rendered"
     assert "cached" in win.status.text()
 
@@ -383,8 +383,8 @@ def test_the_visible_chart_is_never_closed_underneath_you(win):
     """Eviction must skip whatever is on screen, or a long browse would close
     the canvas the user is currently looking at."""
     win._paint = fb_mapwin.MesoPanel._paint.__get__(win)   # real paint
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     on_screen = win._page_widget._fb_page
     for i in range(fb_mapwin.CACHE_MAX + 4):
         win._store(("filler", i), Page(plt.figure(), title=str(i)))
@@ -499,7 +499,7 @@ def test_the_rail_fits_the_column(win):
 def test_a_click_queues_its_own_chart_once(win):
     """There is one analysis per parameter: prefetch queues the REST of the
     category, never a second copy of the chart on screen."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert [k for k in win._queue if k[2] == "vort500"] == []
 
 
@@ -538,7 +538,7 @@ def test_every_region_resolves_to_a_script_that_exists(region, win):
 
 
 def test_a_parameter_with_no_live_figure_says_so(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     win.calls[-1][1]([])                 # the hook drew nothing
     assert "doesn't draw its own figure" in win.status.text()
 
@@ -583,10 +583,10 @@ def _drawn(panel):
     panel.prefetch.setChecked(True)
     for btns in panel.buttons.values():
         for b in btns:
-            if b.text() == "500 mb Vorticity":
+            if b.text() == "500 mb Relative Vorticity":
                 panel._on_param(b)
     assert calls, "nothing rendered — the panel served a cached chart"
-    calls[-1][1]([Page(plt.figure(), title="500 mb Vorticity")])
+    calls[-1][1]([Page(plt.figure(), title="500 mb Relative Vorticity")])
     return (len(panel._cache), len(panel._queue), panel._checked().text())
 
 
@@ -765,21 +765,21 @@ def test_warm_start_does_not_arm_prefetch(win):
     assert win._user_clicked is False
     # ...and the first real click still does arm it.
     win._active = None
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._user_clicked is True and len(win._queue) > 5
 
 
 def test_warm_start_is_idempotent(win):
     """Called twice, the second finds the chart cached and touches nothing."""
     win.warm_start()
-    finish(win, "300 mb Jet")
+    finish(win, "300 mb Wind Speed")
     n = len(win.calls)
     win.warm_start()
     assert len(win.calls) == n, "a cached opening chart was re-rendered"
 
 
 def test_warm_start_never_interrupts_a_render_in_flight(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     n = len(win.calls)
     win.warm_start()
     assert len(win.calls) == n
@@ -800,7 +800,7 @@ def test_the_opening_chart_is_not_landed_until_it_lands(win):
     assert win.warm_landed() is False
     win.warm_start()
     assert win.warm_landed() is False, "landed before it had drawn anything"
-    finish(win, "300 mb Jet")
+    finish(win, "300 mb Wind Speed")
     assert win.warm_landed() is True
 
 
@@ -901,7 +901,7 @@ def test_it_opens_in_a_known_state_every_time():
     p = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     assert p.region.currentText() == "Global"
     assert p.sector.currentText() == "(whole region)"
-    assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
+    assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Wind Speed"
     assert p.roads.isChecked() is False
     assert p.prefetch.isChecked() is False   # the world-render rule
     # ...and one region pick away, the regional chart contract is intact
@@ -952,14 +952,14 @@ def test_the_bar_appears_on_dispatch_not_on_the_first_progress_line(win):
     happens before there is anything to report -- and an empty pane for those
     twenty seconds is the frozen look the bar exists to remove."""
     assert win.bar.isHidden()
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert not win.bar.isHidden()
     assert win.bar.maximum() == 0, "a determinate bar parked at 0 reads as hung"
     assert "Drawing" in win.status.text()
 
 
 def test_progress_lines_drive_the_bar(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     log = win.calls[-1][2]
     log("PROGRESS 0.250 Fetching RAP 300 mb\n")
     assert win.bar.value() == 250
@@ -970,7 +970,7 @@ def test_progress_lines_drive_the_bar(win):
 
 
 def test_the_bar_ignores_everything_that_is_not_progress(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     log = win.calls[-1][2]
     log("PROGRESS 0.500 halfway\n")
     log("some ordinary line the engine printed\n")
@@ -984,7 +984,7 @@ def test_the_bar_ignores_everything_that_is_not_progress(win):
     lambda w: w.calls[-1][3]("boom"),                            # failed
 ])
 def test_every_ending_puts_the_bar_away(finish_it, win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert not win.bar.isHidden()
     finish_it(win)
     assert win.bar.isHidden(), "the bar outlived the render"
@@ -992,7 +992,7 @@ def test_every_ending_puts_the_bar_away(finish_it, win):
 
 def test_the_bar_sweeps_until_the_engine_has_something_to_say(win):
     """Busy, then real. Qt reads range (0, 0) as the indeterminate sweep."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.bar.maximum() == 0
     win.calls[-1][2]("PROGRESS 0.400 Fetching RAP\n")
     assert win.bar.maximum() == 1000 and win.bar.value() == 400
@@ -1003,32 +1003,32 @@ def test_waiting_behind_another_render_keeps_the_bar_alive(win):
     waits. The bar used to wait at a dead 0 -- progress lines belong to the
     OTHER chart and are dropped -- for the length of a chart you are not even
     looking at."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")          # a prefetch job is now running
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")          # a prefetch job is now running
     running = win._active
-    click(win, "500 mb Wind")                # jumps the queue, but must wait
+    click(win, "500 mb Wind Speed")                # jumps the queue, but must wait
     assert win._active is running, "the running render was not left alone"
     assert not win.bar.isHidden(), "the bar went away while we were waiting"
     assert win.bar.maximum() == 0, "a dead trough for the whole other render"
     assert "Waiting" in win.status.text()
-    assert "500 mb Wind" in win.detail.text()
+    assert "500 mb Wind Speed" in win.detail.text()
 
 
 def test_progress_for_a_chart_you_did_not_ask_for_does_not_move_the_bar(win):
     """60% of a prefetch is not 60% of your wait."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
-    click(win, "500 mb Wind")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
+    click(win, "500 mb Wind Speed")
     win.calls[-1][2]("PROGRESS 0.600 Fetching something else\n")
     assert win.bar.maximum() == 0, "someone else's progress took over the bar"
 
 
 def test_a_cached_chart_shows_no_bar_at_all(win):
     """Instant is instant; a bar that flashes is worse than none."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     win._active = None
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.bar.isHidden()
     assert "cached" in win.status.text()
 
@@ -1037,9 +1037,9 @@ def test_the_status_line_survives_the_engine_talking(win):
     """Two lines, the way the boot window does it. Putting both on one label
     meant the first PROGRESS line erased the answer to "what am I even waiting
     for" -- ninety seconds of engine commentary with no subject."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     subject = win.status.text()
-    assert "500 mb Vorticity" in subject
+    assert "500 mb Relative Vorticity" in subject
     win.calls[-1][2]("PROGRESS 0.250 Fetching RAP 300 mb\n")
     assert win.status.text() == subject, "the engine overwrote the subject"
     assert "25%" in win.detail.text() and "Fetching RAP" in win.detail.text()
@@ -1049,14 +1049,14 @@ def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
     """A long wait should say WHICH model and which box it is waiting on, not
     just spin -- the boot window's detail line, for one chart."""
     win.sector.setCurrentText("SPC: Southeast")
-    click(win, "300 mb RH")
+    click(win, "300 mb Relative Humidity")
     d = win.detail.text()
     assert "weather_maps.py" in d and "rh300" in d
     assert "sector se" in d
 
 
 def test_roads_shows_in_the_sources_line_only_when_on(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert "roads" not in win.detail.text()
     win.roads.setChecked(True)
     # Free the worker AFTER the toggle: flipping roads redraws what is on
@@ -1064,12 +1064,12 @@ def test_roads_shows_in_the_sources_line_only_when_on(win):
     # WAITING rather than dispatched -- and the detail line of a wait names
     # what you are waiting for, not an argv.
     win._active = None
-    click(win, "500 mb Wind")
+    click(win, "500 mb Wind Speed")
     assert "roads" in win.detail.text()
 
 
 def test_the_detail_line_clears_with_the_bar(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.detail.text()
     finish(win, "x")
     assert win.detail.text() == ""
@@ -1402,7 +1402,7 @@ def test_prefetch_is_forced_off_on_the_global_frame(win):
     renders on the global frame, each measured in minutes. That is hours of
     fetching for charts nobody asked for, sitting on a queue a user click then
     has to jump."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win._queue) > 5, "test is vacuous — nothing was queued"
     win.region.setCurrentText(fb_mapwin.GLOBAL_REGION)
     assert not win.prefetch.isChecked()
@@ -1425,8 +1425,8 @@ def test_prefetch_comes_back_when_you_leave_the_global_frame(win):
 def test_the_stitch_reads_its_level_off_the_parameter(win):
     """Every upper-air parameter already ends in its level, so the subcommand
     IS the mapping -- a second table could be added to without it."""
-    for label, want in (("300 mb Jet", 30000), ("200 mb Jet", 20000),
-                        ("850 mb Temperature", 85000), ("925 mb RH", 92500)):
+    for label, want in (("300 mb Wind Speed", 30000), ("200 mb Wind Speed", 20000),
+                        ("850 mb Temperature", 85000), ("925 mb Relative Humidity", 92500)):
         click(win, label)
         assert win._globe_level_pa() == want, label
 
@@ -1456,7 +1456,7 @@ def test_a_shear_parameter_no_longer_refuses_the_globe(win):
     useless: a bulk-shear product has no isobaric LEVEL, which is not the
     same thing as having no globe form. It builds."""
     win._check_only(next(b for b in all_buttons(win)
-                         if b.text() == "Sfc-6 km Shear"))
+                         if b.text() == "Sfc-6 km Bulk Shear"))
     assert win._globe_level_pa() is None, "shear is not a level product"
     win._active = None
     win._globe_busy = False
@@ -1469,7 +1469,7 @@ def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
     """Rule 3. The adapters re-point weather_maps by mutating its module
     globals, so a blend running beside a chart render would stomp EXTENT and
     the fetchers and both would come out wrong, silently."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._active is not None, "test is vacuous"
     win._build_global()
     assert not getattr(win, "_globe_busy", False), "the build jumped the engine"
@@ -1479,8 +1479,8 @@ def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
 def test_the_queue_is_HELD_while_the_globe_runs_not_dropped(win):
     """The other direction of the same rule. Held, because dropping would make
     a stitch build silently cancel the browsing you had queued up."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     win._active = None
     queued, started = len(win._queue), len(win.calls)
     assert queued, "test is vacuous — nothing queued"
@@ -1505,7 +1505,7 @@ def test_two_globe_builds_cannot_overlap(win):
     started = []
     win._owner._mapwin_global = lambda *a, **k: started.append(a)
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._globe_busy = True
         win._build_global()
@@ -1676,7 +1676,7 @@ def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
     assert win.stack.currentWidget() is win._globe_pane, \
         "a background paint stole the main view"
 
-    click(win, "300 mb Jet")            # a fresh deliberate ask
+    click(win, "300 mb Wind Speed")            # a fresh deliberate ask
     real_paint(win, Page(plt.figure(), title="clicked"))
     assert win.stack.currentWidget() is win._page_widget, \
         "a person's click no longer swaps the chart in"
@@ -1707,7 +1707,7 @@ def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
 
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() == "500 mb Vorticity":
+            if b.text() == "500 mb Relative Vorticity":
                 w._on_param(b)
     assert not w.calls, "an analysis click still rendered a chart"
     assert w.stack.currentWidget() is w._globe_pane, \
@@ -1760,7 +1760,7 @@ def test_chart_in_products_never_draws_over_the_globe():
     w._paint = lambda page: None
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() == "925 mb RH":
+            if b.text() == "925 mb Relative Humidity":
                 w._check_only(b)
     armed = []
     setattr(owner(), "_mapwin_in_products",
@@ -1853,7 +1853,7 @@ def test_a_globe_capable_product_stays_clickable_on_gfs_sectors():
     seen = 0
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() in ("925 mb Wind", "Sfc-6 km Shear", "0-1 km SRH"):
+            if b.text() in ("925 mb Wind Speed", "Sfc-6 km Bulk Shear", "0-1 km Storm-Relative Helicity"):
                 seen += 1
                 assert b.isEnabled(), f"{b.text()} is globe-capable but grey"
                 assert "GLOBE" in b.toolTip()
@@ -1918,7 +1918,7 @@ def test_the_globe_build_narrates_into_the_engine_log(win, monkeypatch):
 
     win._owner._mapwin_global = fake_build
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._build_global()
     finally:
@@ -2065,7 +2065,7 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         win._build_global()
         assert not calls, "a product with no globe form built anyway"
 
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._build_global()
         assert calls == ["wind300"]
@@ -2081,7 +2081,7 @@ def test_the_global_build_releases_the_queue_when_it_lands(win):
     win._owner._mapwin_global = lambda lvl, done, progress=None, log=None: \
         done_cb.update(done=done)
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._queue.clear()      # or done()'s _pump repaints the status line
         win._build_global()

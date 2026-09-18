@@ -58,7 +58,7 @@ class Owner(QWidget):
         self.fcst_model = combo(["FrostByte Blend", "GFS", "NAM", "HRRR"], "GFS")
         self.fcst_run = combo(["Latest"])
         self.fcst_map_group = combo(["Surface", "Upper Air"])
-        self.fcst_map_type = combo(["Surface Forecast (MSLP)", "500 mb Vorticity"])
+        self.fcst_map_type = combo(["Surface Forecast (MSLP)", "500 mb Relative Vorticity"])
         self.fcst_step = combo(["1", "3", "6", "12", "24"], "6")
         self.fcst_rng = G.RangeSlider(0, 384, 6)
         self.fcst_rng.set_handles(0, 48)
@@ -83,7 +83,7 @@ class Owner(QWidget):
         self.frames_cap = None           # override the recipe's frame count
 
     def _fcst_groups(self, code):
-        return {"Surface": ["Surface Forecast (MSLP)"], "Upper Air": ["500 mb Vorticity"]}
+        return {"Surface": ["Surface Forecast (MSLP)"], "Upper Air": ["500 mb Relative Vorticity"]}
 
     def _fcst_effective_max(self):
         return 384
@@ -298,7 +298,7 @@ def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
     monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
     owner.fan_prebuild_enabled = False
     owner._fan_proc = object()
-    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    owner._fan_spec = {"key": "other", "label": "500 mb Relative Vorticity"}
     mb.apply_event({"kind": "build"})
     st = mb.payload()["status"]
     assert st == "starting on this product…"
@@ -310,7 +310,7 @@ def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
     mb.apply_event({"kind": "build"})
     assert "follow piece by piece" in mb.payload()["status"]
     owner._fan_proc = object()
-    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    owner._fan_spec = {"key": "other", "label": "500 mb Relative Vorticity"}
     mb.apply_event({"kind": "build"})
     assert mb.payload()["status"] == "starting on this product…"
     owner._fan_proc = owner._fan_spec = None
@@ -516,7 +516,7 @@ def test_a_good_bake_loads_once_and_then_pushes(host, tmp_path):
     mb._sync_web(mb.payload())
     assert len(view.urls) == 1, "the page was reloaded for a push"
     assert len(view.pushes()) == n, "an unchanged state was pushed again"
-    owner.fcst_map_type.setCurrentText("500 mb Vorticity")
+    owner.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
     mb._sync_web(mb.payload())
     assert len(view.pushes()) == n + 1
 
@@ -935,7 +935,7 @@ def test_fronts_and_the_prebuild_switch_are_the_cards(host):
     assert st["fronts"] == {"on": False, "enabled": True}
     mb.apply_event({"kind": "fronts", "value": True})
     assert owner.fcst_fronts.isChecked() and mb.payload()["fronts"]["on"]
-    owner.fcst_map_type.setCurrentText("500 mb Vorticity")
+    owner.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
     assert not mb.payload()["fronts"]["enabled"], "fronts ride the surface chart only"
     assert mb.payload()["fan_enabled"]
     mb.apply_event({"kind": "fan", "value": False})

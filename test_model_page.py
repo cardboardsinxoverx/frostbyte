@@ -58,7 +58,7 @@ def _state(**over):
         "runs": {"items": ["Latest", "12Z Wed 16 Sep"], "current": "Latest",
                  "enabled": True, "tip": "posted cycle", "loading": False},
         "catalog": [{"group": "Surface", "items": ["Surface Forecast (MSLP)", "2 m Temperature"]},
-                    {"group": "Upper Air", "items": ["500 mb Vorticity"]}],
+                    {"group": "Upper Air", "items": ["500 mb Relative Vorticity"]}],
         "group": "Surface", "product": "Surface Forecast (MSLP)",
         "hours": list(range(0, 49, 6)),
         "built": {str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in (0, 6, 12, 18)},
@@ -467,7 +467,7 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
     reader comparing two parameters at F012 stays at F012; a loop that was
     running picks up again once the new frame is decoded; and where the new
     fan lacks the hour, the nearest built one is shown."""
-    other = _state(key="fan:forecast_maps.py vort500 --model gfs", product="500 mb Vorticity",
+    other = _state(key="fan:forecast_maps.py vort500 --model gfs", product="500 mb Relative Vorticity",
                    group="Upper Air",
                    built={str(h): f"file:///fan2/frame_{h:03d}.web.jpg" for h in (6, 12)})
     far = _state(key="fan:forecast_maps.py temp2m --model gfs", product="2 m Temperature",
@@ -483,7 +483,7 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
       const clears = r.ops('cv').slice(ops0).filter(o => o.op === 'clearRect').length;
       const s = S();
       const gen = r.el('genhour').textContent;
-      const sel = E('prod-500_mb_Vorticity').classList.contains('selected');
+      const sel = E('prod-500_mb_Relative_Vorticity').classList.contains('selected');
       flush();                              // the new fan's frames decode...
       const s2 = S();                       // ...and the loop picks up again
       W.FB_SET(NEXT.far);
@@ -601,7 +601,7 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
       events();
       E('model-HRRR').dispatch('click', {});
       E('qm-HRRR').dispatch('click', {});
-      E('prod-500_mb_Vorticity').dispatch('click', {});
+      E('prod-500_mb_Relative_Vorticity').dispatch('click', {});
       r.el('mode-analysis').dispatch('click', {});
       r.el('region').value = 'Europe'; r.el('region').dispatch('change', {});
       r.el('sector').value = 'NW'; r.el('sector').dispatch('change', {});
@@ -626,7 +626,7 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
                      "runs_open", "run", "runs_open", "build", "generate", "generate",
                      "fan", "fronts", "map", "save"], kinds
     assert got["ev"][0]["value"] == "HRRR"
-    assert got["ev"][2] == {"kind": "param", "group": "Upper Air", "label": "500 mb Vorticity"}
+    assert got["ev"][2] == {"kind": "param", "group": "Upper Air", "label": "500 mb Relative Vorticity"}
     assert got["ev"][4]["value"] == "Europe" and got["ev"][5]["value"] == "NW"
     assert got["ev"][6]["value"] == "3" and got["ev"][7] == {"kind": "window", "lo": 0, "hi": 120}
     assert got["ev"][8] == {"kind": "runs_open"}

@@ -436,7 +436,7 @@ def browse(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 def test_browse_opens_on_global_with_the_jet_highlighted(browse):
     """The state every test below starts from, and the app's first screen:
-    Global, 300 mb Jet, nothing on screen yet and nothing started."""
+    Global, 300 mb Wind Speed, nothing on screen yet and nothing started."""
     p = browse.panel
     assert p._region() == "Global"
     assert p._checked().text() == fb_mapwin.DEFAULT_PARAM
@@ -455,14 +455,14 @@ def test_a_globe_product_click_shows_its_newest_build_and_draws_no_chart(
     browse.bake("vort500", kept=True, day="20260915", age_s=7200)
     newest = browse.bake("vort500", age_s=60)
     browse.bake("mslp")                      # newer, but another product
-    btn = browse.click("500 mb Vorticity")
+    btn = browse.click("500 mb Relative Vorticity")
     p = browse.panel
     assert browse.web.urls == [newest], \
         "the click did not load the product's newest build"
     assert p._showing_globe() and p._globe_path == newest and p._globe_hold
     assert p._checked() is btn
     assert browse.owner.watch_asks == ["vort500"]
-    assert "500 mb Vorticity" in p.status.text()
+    assert "500 mb Relative Vorticity" in p.status.text()
     browse.assert_no_chart()
 
 
@@ -476,7 +476,7 @@ def test_a_product_switch_on_a_loaded_page_swaps_the_payload_in_place(browse):
     vort = browse.bake("vort500")
     browse.land()
     assert browse.web.urls == [jet], "the landing ignored the checked product"
-    browse.click("500 mb Vorticity")
+    browse.click("500 mb Relative Vorticity")
     assert browse.web.urls == [jet] and browse.web.reloads == 0, \
         "a product switch navigated instead of swapping"
     loads = browse.js("window.FB_LOAD(")
@@ -502,10 +502,10 @@ def test_a_click_with_nothing_built_asks_the_global_builder_not_the_chart_queue(
                         lambda sub, done, progress=None, log=None:
                         asked.append((sub, done)))
     p = browse.panel
-    browse.click("500 mb Vorticity")
+    browse.click("500 mb Relative Vorticity")
     assert [sub for sub, _done in asked] == ["vort500"]
     assert p._globe_busy and not p.globe_world_btn.isEnabled()
-    browse.click("300 mb Jet")
+    browse.click("300 mb Wind Speed")
     assert len(asked) == 1, "a second blend started beside the first"
     browse.assert_no_chart()
     asked[0][1]("", "upstream gone")
@@ -581,7 +581,7 @@ def test_boxology_and_roads_reach_the_globe_and_draw_no_chart(browse):
 
 def test_a_parked_rail_keeps_its_hour_across_a_product_click_and_now_goes_home(
         browse, monkeypatch):
-    """Stepped an hour back on the 300 mb Jet, a click on 500 mb Vorticity
+    """Stepped an hour back on the 300 mb chart, a click on 500 mb Relative Vorticity
     shows vorticity at THAT hour, not now. The frame comes off disk through
     the owner's archive lookup, and a frame on disk starts no build. The
     live watch lane is not asked about a past hour. ⦿ Now goes back to the
@@ -602,7 +602,7 @@ def test_a_parked_rail_keeps_its_hour_across_a_product_click_and_now_goes_home(
     browse.check()
     assert p._globe_when == target and p._globe_path == jet_frame
 
-    browse.click("500 mb Vorticity")
+    browse.click("500 mb Relative Vorticity")
     assert p._globe_when == target, "a product click snapped the rail to now"
     assert p._globe_path == vort_frame, \
         "the click showed another hour than the one the rail is parked on"
@@ -643,7 +643,7 @@ def test_chart_in_products_arms_the_row_and_fronts_the_model_page(
     browse.bake("wind300")
     vort = browse.bake("vort500")
     browse.land()
-    browse.click("500 mb Vorticity")
+    browse.click("500 mb Relative Vorticity")
     p.globe_time_play.click()
     browse.check()
     assert p._globe_playing
@@ -713,7 +713,7 @@ def test_save_and_capture_print_the_globe_under_the_product_on_it(browse):
     browse.bake("wind300")
     vort = browse.bake("vort500")
     browse.land()
-    browse.click("500 mb Vorticity")
+    browse.click("500 mb Relative Vorticity")
     assert p._showing_globe() and p._globe_path == vort, \
         "the label below would name a product that is not on screen"
     browse.page.answer("window.FB_PRINT",
@@ -724,7 +724,7 @@ def test_save_and_capture_print_the_globe_under_the_product_on_it(browse):
     assert p.capture_view()
     browse.check()
     assert [label for _b, label, _w in o.printed] == \
-        ["500 mb Vorticity", "500 mb Vorticity — globe view"]
+        ["500 mb Relative Vorticity", "500 mb Relative Vorticity — globe view"]
     assert all(b["png"].startswith("data:image/png") for b, _l, _w in o.printed)
     assert o.captured == [], "the raw fallback ran though the print answered"
     browse.assert_no_chart()

@@ -130,9 +130,9 @@ TEMP_STAMP_PARAMS = ("mslp", "temp850", "temp700", "temp500")
 CATEGORIES = [
     ("Surface", [
         ("Surface Analysis (MSLP)",        "mslp",      "any"),
-        ("2 m Relative Humidity",          "surfrh",    "any"),
-        ("2 m Dewpoint",                   "surfdew",   "any"),
-        ("Precipitable Water",             "pwat",      "any"),
+        ("Surface 2 m Relative Humidity",  "surfrh",    "any"),
+        ("Surface 2 m Dewpoint",           "surfdew",   "any"),
+        ("Precipitable Water (PWAT)",      "pwat",      "any"),
         ("1000-500 mb Thickness",          "thickness", "any"),
         # AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's
         # back-trajectories and fb_airmass's Bergeron codes on it -- where
@@ -143,31 +143,31 @@ CATEGORIES = [
         ("Air-Mass Origin",               "boxorigin", "any"),
     ]),
     ("Upper Air", [
-        ("925 mb RH",                      "rh925",     "any"),
-        ("925 mb Wind",                    "wind925",   "rap"),
+        ("925 mb Relative Humidity",       "rh925",     "any"),
+        ("925 mb Wind Speed",              "wind925",   "rap"),
         ("925 mb Dewpoint",                "dew925",    "rap"),
-        ("925 mb Temp Adv",                "tAdv925",   "rap"),
-        ("925 mb Moisture Adv",            "mAdv925",   "rap"),
+        ("925 mb Temp Advection",          "tAdv925",   "rap"),
+        ("925 mb Moisture Advection",      "mAdv925",   "rap"),
         ("850 mb Temperature",             "temp850",   "any"),
         ("850 mb Theta-E",                 "thetae850", "rap"),
         ("850 mb Dewpoint",                "dew850",    "any"),
-        ("850 mb Wind",                    "wind850",   "any"),
-        ("850 mb RH",                      "rh850",     "any"),
-        ("850 mb Moisture Adv",            "mAdv850",   "any"),
-        ("850 mb Temp Adv",                "tAdv850",   "any"),
+        ("850 mb Wind Speed",              "wind850",   "any"),
+        ("850 mb Relative Humidity",       "rh850",     "any"),
+        ("850 mb Moisture Advection",      "mAdv850",   "any"),
+        ("850 mb Temp Advection",          "tAdv850",   "any"),
         ("700 mb Temperature",             "temp700",   "any"),
         ("700 mb Theta-E",                 "thetae700", "rap"),
-        ("700 mb RH",                      "rh700",     "any"),
+        ("700 mb Relative Humidity",       "rh700",     "any"),
         ("700 mb Frontogenesis",           "fronto700", "any"),
         ("500 mb Temperature",             "temp500",   "any"),
-        ("500 mb Wind",                    "wind500",   "any"),
-        ("500 mb Vorticity",               "vort500",   "any"),
-        ("500 mb Vort / WV",               "500wv",     "any"),
-        ("500 mb RH",                      "rh500",     "any"),
-        ("300 mb Jet",                     "wind300",   "any"),
-        ("300 mb Divergence",              "divcon300", "any"),
-        ("300 mb RH",                      "rh300",     "any"),
-        ("200 mb Jet",                     "wind200",   "any"),
+        ("500 mb Wind Speed",              "wind500",   "any"),
+        ("500 mb Relative Vorticity",      "vort500",   "any"),
+        ("500 mb Water Vapor & Vorticity", "500wv",     "any"),
+        ("500 mb Relative Humidity",       "rh500",     "any"),
+        ("300 mb Wind Speed",              "wind300",   "any"),
+        ("300 mb Divergence/Convergence",  "divcon300", "any"),
+        ("300 mb Relative Humidity",       "rh300",     "any"),
+        ("200 mb Wind Speed",              "wind200",   "any"),
     ]),
     # Both severe tabs carry SPC's own parameter set now (2026-09-17).
     # The buoyancy ladder first, then the ingredients a forecaster reads to
@@ -175,49 +175,49 @@ CATEGORIES = [
     # was mixed from, the cloud base it condenses at, and the lapse rates
     # that decide how much of it there is.
     ("Thermodynamics", [
-        ("SB CAPE",                        "sbcape",    "any"),
-        ("ML CAPE",                        "mlcape",    "any"),
-        ("MU CAPE",                        "mucape",    "any"),
-        ("0-3 km CAPE",                    "cape3",     "any"),
+        ("SB CAPE (Surface-Based)",        "sbcape",    "any"),
+        ("ML CAPE (Mixed-Layer)",          "mlcape",    "any"),
+        ("MU CAPE (Most-Unstable)",        "mucape",    "any"),
+        ("0-3 km CAPE (3CAPE)",            "cape3",     "any"),
         ("Normalized CAPE",                "ncape",     "any"),
-        ("Downdraft CAPE",                 "dcape",     "any"),
+        ("Downdraft CAPE (DCAPE)",         "dcape",     "any"),
         ("ML CIN",                         "mlcin",     "rap"),
-        ("MU Lifted Index",                "muli",      "any"),
+        ("MU Lifted Index + Winds",        "muli",      "any"),
         ("Surface Theta-E",                "thetaesfc", "rap"),
-        ("100 mb Mixing Ratio",            "mixr",      "rap"),
+        ("100 mb Mean Mixing Ratio",       "mixr",      "rap"),
         ("ML LCL Height",                  "mllcl",     "rap"),
         ("700-500 mb Lapse Rate",          "lr75",      "rap"),
         ("850-500 mb Lapse Rate",          "lr85",      "rap"),
         ("0-3 km Lapse Rate",              "lr3",       "rap"),
-        ("Tropo Ducting",                  "tropo",     "any"),
+        ("Tropo Ducting (VHF/UHF)",        "tropo",     "any"),
     ]),
     # The shear ladder, then the rotation half of the page: helicity, the
     # storm motion every storm-relative number is measured against, the
     # critical angle and the storm-relative winds.
     ("Wind Shear", [
         ("Effective Bulk Shear",           "eshear",    "rap"),
-        ("Sfc-1 km Shear",                 "shear1",    "rap"),
-        ("Sfc-3 km Shear",                 "shear3",    "rap"),
-        ("Sfc-6 km Shear",                 "shear6",    "rap"),
-        ("Sfc-8 km Shear",                 "shear8",    "rap"),
+        ("Sfc-1 km Bulk Shear",            "shear1",    "rap"),
+        ("Sfc-3 km Bulk Shear",            "shear3",    "rap"),
+        ("Sfc-6 km Bulk Shear",            "shear6",    "rap"),
+        ("Sfc-8 km Bulk Shear",            "shear8",    "rap"),
         ("Effective SRH",                  "esrh",      "rap"),
-        ("0-1 km SRH",                     "srh1",      "rap"),
-        ("0-3 km SRH",                     "srh3",      "rap"),
+        ("0-1 km Storm-Relative Helicity", "srh1",      "rap"),
+        ("0-3 km Storm-Relative Helicity", "srh3",      "rap"),
         ("Bunkers Storm Motion",           "bunkers",   "rap"),
         ("Critical Angle",                 "critang",   "rap"),
-        ("0-2 km SR Wind",                 "srw02",     "rap"),
-        ("4-6 km SR Wind",                 "srw46",     "rap"),
-        ("9-11 km SR Wind",                "srw911",    "rap"),
+        ("0-2 km Storm-Relative Wind",     "srw02",     "rap"),
+        ("4-6 km Storm-Relative Wind",     "srw46",     "rap"),
+        ("9-11 km Storm-Relative Wind",    "srw911",    "rap"),
         ("850-300 mb Mean Wind",           "mnwind",    "rap"),
     ]),
     ("Composite Indices", [
         ("Supercell Composite (RM)",       "scp",       "any"),
         ("Supercell Composite (LM)",       "scplm",     "any"),
-        ("Sig Tornado (Eff)",              "sigtor",    "any"),
-        ("Sig Tornado (Fixed)",            "sigtorf",   "any"),
+        ("Sig Tornado (Eff Layer)",        "sigtor",    "any"),
+        ("Sig Tornado (Fixed Layer)",      "sigtorf",   "any"),
         ("MU CAPE / Eff Shear",            "mueshear",  "any"),
         ("ML CAPE / Eff Shear",            "mleshear",  "any"),
-        ("SB CAPE / 0-6 km Shear",         "sbshear",   "any"),
+        ("SB CAPE / 0-6km Shear",          "sbshear",   "any"),
     ]),
 ]
 
@@ -240,7 +240,9 @@ CATEGORIES = [
 # Where the window opens. 300 mb is where a synoptic look starts: the jet tells
 # you where the weather is going to be before any surface field does.
 DEFAULT_CATEGORY = "Upper Air"
-DEFAULT_PARAM = "300 mb Jet"
+# Matched to frostbyte_gui._ANALYSIS_CMD's label for wind300, which is
+# what the CATEGORIES comment means by not naming one chart two things.
+DEFAULT_PARAM = "300 mb Wind Speed"
 
 # The SPC/WPC/CPC outlooks and the WWA hazard charts are deliberately absent.
 # They are not drawn by these engines; they are fetched as finished PNGs and

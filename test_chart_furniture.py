@@ -293,7 +293,7 @@ def test_the_title_never_runs_under_the_stamp(figwidth):
 def test_a_short_title_is_left_alone(axes):
     """The fit is a rescue, not a policy: a title that already fits keeps the
     size every other chart uses."""
-    (_t0, _t1, title), _stamp = header(18, title="500 mb Wind")
+    (_t0, _t1, title), _stamp = header(18, title="500 mb Wind Speed")
     assert title.get_fontsize() == pytest.approx(min(13.0, 0.72 * 18))
     assert "…" not in title.get_text()
 

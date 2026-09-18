@@ -153,7 +153,7 @@ def test_boxology_is_a_live_layer_above_the_wall(panel):
 
 
 def test_the_parameter_wall_is_one_button_per_row():
-    """At six across in a rail they were 45px wide, with '925 mb Moisture Adv'
+    """At six across in a rail they were 45px wide, with '925 mb Moisture Advection'
     elided down to nothing."""
     assert fb_mapwin.PARAM_COLUMNS == 1
 

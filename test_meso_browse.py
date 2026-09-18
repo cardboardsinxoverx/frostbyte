@@ -181,7 +181,7 @@ def test_save_and_capture_name_the_globe_that_is_on_screen(conus,
     conus.saved_look.setCurrentIndex(conus.saved_look.findData("minimal"))
     conus._save_current()
     assert conus.capture_view()
-    assert kept == ["300 mb Jet", "300 mb Jet — globe view"], kept
+    assert kept == ["300 mb Wind Speed", "300 mb Wind Speed — globe view"], kept
     conus.saved_look.setCurrentIndex(conus.saved_look.findData("tv"))
     conus._save_current()
     assert conus._owner.spawned, "the broadcast save did not run"
@@ -756,9 +756,9 @@ def test_a_save_names_the_preview_tab_it_lands_on():
     pm.save(buf, "PNG")
     png = ("data:image/png;base64,"
            + base64.b64encode(bytes(buf.data())).decode("ascii"))
-    p._globe_captured(png, "300 mb Jet")    # the page's own exporter answered
+    p._globe_captured(png, "300 mb Wind Speed")    # the page's own exporter answered
     said = p.status.text()
-    assert said == "\U0001f4be Sent to the Preview tab — 300 mb Jet", said
+    assert said == "\U0001f4be Sent to the Preview tab — 300 mb Wind Speed", said
     for tip in (p.save_btn.toolTip(), p.saved_look.toolTip()):
         assert "product window" not in tip and "Preview tab" in tip
     p.saved_look.setCurrentIndex(p.saved_look.findData("minimal"))
