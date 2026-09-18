@@ -317,7 +317,7 @@ def test_a_picture_tile_still_carries_the_geometry():
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
     keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks",
-            "fld", "fmeta", "marks", "hgt_unit", "centers", "obs",
+            "jmax", "fld", "fmeta", "marks", "hgt_unit", "centers", "obs",
             "tlines", "box", "box_meta"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
@@ -367,6 +367,24 @@ def test_axes_keep_their_arrow_and_streaks_their_gray():
     s = t["streaks"][0]
     assert (s["kt"], s["cls"], s["g"]) == (90, "PFJ", 0.25)
     assert s["pts"][0] == [-105.56, 41.0]
+
+
+
+def test_a_jet_max_oval_rides_the_tile():
+    """The green oval ships as a ring with its bounding rung, its star's
+    zoom gate, and whether it closed (an arc is stroked, never hatched)."""
+    ring = [[-100.0, 44.0], [-95.0, 46.0], [-90.004, 44.0], [-95.0, 42.0],
+            [-100.0, 44.0]]
+    t = _tile([-125, -66, 24, 50], name="CONUS",
+              jmax=[{"kt": 120.0, "peak": 126.4, "seed": False,
+                     "closed": True, "pts": ring},
+                    {"kt": 90.0, "pts": ring[:2]}])
+    assert len(t["jmax"]) == 1, "a two-point stub is not an oval"
+    o = t["jmax"][0]
+    assert (o["kt"], o["peak"], o["seed"], o["closed"]) == \
+        (120, 126.4, False, True)
+    assert o["pts"][2] == [-90.0, 44.0]
+    assert _tile([-125, -66, 24, 50], name="CONUS")["jmax"] == []
 
 
 def test_a_tiles_edges_feather_into_the_tile_beneath():

@@ -580,7 +580,7 @@
               marks: t.marks || [], hgtu: t.hgt_unit || "dam",
               centers: t.centers || [], obs: t.obs || [],
               axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
-              streaks: t.streaks || [],
+              streaks: t.streaks || [], jmax: t.jmax || [],
               /* the thickness chart's own line families, boxology bands
                  and precip-rate wash */
               tln: t.tlines || [],
@@ -3069,6 +3069,13 @@
   function p2lat(py) { return view.lat1 - py / H * (view.lat1 - view.lat0); }
 
   var JETC = {AJ: "#66e0ff", PFJ: "#ffd166", STJ: "#ff7b7b", SUP: "#ff5ce1"};
+  /* the green-oval key chip only when THIS payload hatched a jet max */
+  function hasJetMax() {
+    var tl = (typeof D !== "undefined" && D && D.tiles) || [];
+    for (var i = 0; i < tl.length; i++)
+      if ((tl[i].jmax || []).length) return true;
+    return false;
+  }
 
   /* ---- projection ------------------------------------------------------
      Two ways to stand: ORTHO — the planet as a sphere, Google-Earth style,
@@ -8070,6 +8077,79 @@
       }
     }
 
+    /* jet max ovals — the charts' green hatched ring, one per STAR (the
+       builder runs weather_maps.jet_max_oval, the same compute half
+       hatch_jet_max draws from). SOLID, where every other ring here is
+       dashed: solid means "this is the max" without a legend entry. The
+       doctrine green, thinly cased in black to lift it off the magenta
+       the fastest fill paints under it; the hatch is clipped to the ring
+       and laid in PIXELS, so it keeps the chart's weave at any zoom. A
+       ring that leaves the limb (or the grid) is stroked, never hatched:
+       an arc has no inside. Demoted stars' ovals wait for the same zoom
+       their stars do. The bounding isotach is labeled in the max's
+       green — the number on the oval IS the statement. */
+    var JMAXC = "#00C853", jmlbl = [];
+    for (var jmi = 0; jmi < T.length; jmi++) {
+      var JM = T[jmi].jmax || [];
+      for (var jo = 0; jo < JM.length; jo++) {
+        var ov = JM[jo], op = ov.pts;
+        if (ov.seed === false && vspan >= 120) continue;
+        if (op.length < 4) continue;
+        var whole = ov.closed !== false, oq = [], ox0 = 1e9, oy0 = 1e9,
+            ox1 = -1e9, oy1 = -1e9;
+        for (var ok2 = 0; ok2 < op.length; ok2++) {
+          var oqp = PT(op[ok2][0], op[ok2][1]);
+          if (!oqp[2] || (mode === "flat" && ok2 &&
+              Math.abs(op[ok2][0] - op[ok2 - 1][0]) > 180)) {
+            whole = false; break;
+          }
+          oq.push(oqp);
+          if (oqp[0] < ox0) ox0 = oqp[0];
+          if (oqp[0] > ox1) ox1 = oqp[0];
+          if (oqp[1] < oy0) oy0 = oqp[1];
+          if (oqp[1] > oy1) oy1 = oqp[1];
+        }
+        if (whole && ox1 - ox0 >= 6 && oy1 - oy0 >= 6) {
+          ctx.save();
+          ctx.beginPath();
+          for (var oh = 0; oh < oq.length; oh++) {
+            if (oh) ctx.lineTo(oq[oh][0], oq[oh][1]);
+            else ctx.moveTo(oq[oh][0], oq[oh][1]);
+          }
+          ctx.closePath();
+          ctx.clip();
+          ctx.beginPath();
+          var HS = 7, hh = oy1 - oy0;
+          for (var hx = ox0 - hh; hx < ox1; hx += HS) {
+            ctx.moveTo(hx, oy1); ctx.lineTo(hx + hh, oy0);
+          }
+          ctx.lineWidth = 1.1; ctx.strokeStyle = JMAXC;
+          ctx.stroke();
+          ctx.restore();
+        }
+        for (var opass = 0; opass < 2; opass++) {
+          ctx.strokeStyle = opass ? JMAXC : "rgba(0,0,0,.9)";
+          ctx.lineWidth = opass ? 2.2 : 3.6;
+          ctx.beginPath();
+          strokePts(op);
+          ctx.stroke();
+        }
+        if (vspan < 160) {
+          var om = PT(op[0][0], op[0][1]);
+          if (om[2]) jmlbl.push([om[0], om[1], ov.kt + " kt"]);
+        }
+      }
+    }
+    if (jmlbl.length) {
+      ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+      for (var jl = 0; jl < jmlbl.length; jl++) {
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.9)";
+        ctx.strokeText(jmlbl[jl][2], jmlbl[jl][0] + 3, jmlbl[jl][1] - 3);
+        ctx.fillStyle = JMAXC;
+        ctx.fillText(jmlbl[jl][2], jmlbl[jl][0] + 3, jmlbl[jl][1] - 3);
+      }
+    }
+
     /* wind barbs — from the SAME arrays the hover answers from; feathers
        flip south of the equator (the charts' flip_barb=(lat<0)), and on
        the sphere each station gets its own local compass. */
@@ -8157,12 +8237,23 @@
       var cpt = PT(co.lon, co.lat);
       if (!cpt[2]) continue;
       var px = cpt[0], py = cpt[1];
+      /* the chart's marker: a 17-pt class-colored star, edged black. At
+         5.5 px a pink STJ star on a magenta 120-kt fill was not on the
+         map at all; seeded maxima get the chart's size and a white halo
+         under the black edge, demoted ones stay a step smaller. */
+      var sR = co.seed === false ? 6.5 : 9.5;
+      starPath(px, py, sR);
+      ctx.lineJoin = "miter";
+      ctx.lineWidth = 4.2; ctx.strokeStyle = "rgba(255,255,255,.95)";
+      ctx.stroke();
+      ctx.lineWidth = 2.2; ctx.strokeStyle = "#000";
+      ctx.stroke();
       ctx.fillStyle = co.sup ? JETC.SUP : (JETC[co.cls] || "#fff");
-      starPath(px, py, 5.5);
-      ctx.lineWidth = 1.4; ctx.strokeStyle = "rgba(0,0,0,.85)";
-      ctx.stroke(); ctx.fill();
+      ctx.fill();
+      ctx.lineJoin = "round";
       if (vspan < 220) {
-        ctx.font = "10px 'DejaVu Sans Mono',monospace";
+        px += sR - 4;
+        ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
         if (TH) {
           ctx.lineWidth = 3; ctx.strokeStyle = hexA(TH.text, 0.7);
           ctx.strokeText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
@@ -10072,7 +10163,9 @@
           '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
           '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
           '<span class="sw" style="background:' + JETC.SUP +
-          '"></span>superposed'].join("&nbsp; ") +
+          '"></span>superposed'].concat(hasJetMax()
+            ? ['<span class="sw" style="background:#00C853"></span>jet max']
+            : []).join("&nbsp; ") +
          (waves
           ? "&nbsp; " +
             ['<span class="sw" style="background:#4B0082"></span>trough',
@@ -10230,6 +10323,7 @@
       } else {
         keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
                 ["superposed", JETC.SUP]];
+        if (hasJetMax()) keys.push(["jet max", "#00C853"]);
         swW = 22 * s; swH = Math.max(1, 3 * s);
       }
       x.font = f2;
@@ -10294,6 +10388,7 @@
       } else {
         keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
                 ["superposed", JETC.SUP]];
+        if (hasJetMax()) keys.push(["jet max", "#00C853"]);
         kind = "line";
       }
       return JSON.stringify({

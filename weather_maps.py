@@ -1658,10 +1658,97 @@ def streak_line_grays(levels):
     return out
 
 
+def jet_max_oval(gx, gy, field, lon, lat, levels, rung_out=None):
+    """hatch_jet_max's COMPUTE half: which isotach bounds the jet max whose
+    star sits at (lon, lat), and the region inside it.
+
+    A seam with two callers and one body, like jet_core_analysis: the chart
+    (hatch_jet_max hatches the answer) and fb_meso_global (which ships the
+    same ring to the browser-side world view as geometry). The closes/alone
+    rules documented on hatch_jet_max live HERE and nowhere else.
+
+    Returns None when the core earns no oval, else (bound_kt, mine, sub):
+    the bounding level, the boolean region inside it, and the field masked
+    to that region dilated 2 cells -- the array to contour at `bound_kt`.
+    Marks `rung_out` on success. Raises on bad input; the callers own the
+    soft-fail."""
+    if not np.isfinite(field).any():
+        return None
+    x1, y1 = gx[0, :], gy[:, 0]
+    j = int(np.argmin(np.abs(x1 - float(lon))))
+    i = int(np.argmin(np.abs(y1 - float(lat))))
+    # A small box, not the exact cell: the star sits at the RAW-grid max,
+    # and the easterly/vortex-masked field can peak a cell or two away
+    # (or be NaN right under the star at a mask-boundary pixel).
+    i0, j0 = max(i - 3, 0), max(j - 3, 0)
+    box = field[i0:i + 4, j0:j + 4]
+    if not np.isfinite(box).any():
+        # Also a bare star, also worth answering from the log.
+        logging.info(f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
+                     f"field is masked (NaN) across the core box")
+        return None
+    if rung_out is not None and np.isfinite(rung_out[i0:i + 4, j0:j + 4]).any():
+        return None                    # already inside (or on) an oval
+    bi, bj = np.unravel_index(int(np.nanargmax(box)), box.shape)
+    ci, cj = i0 + int(bi), j0 + int(bj)
+    peak = float(box[bi, bj])
+    # levels arrives as the fill's ndarray in production and as a plain
+    # list from the tests -- `levels or []` blows up on the ndarray.
+    _ls = [] if levels is None else np.asarray(levels).ravel().tolist()
+    # <= peak - 2, not < peak: a max that GRAZES its isotach (100.1 kt
+    # over a 100 rung) closes a two-cell sliver there -- a green speck
+    # that reads as a bare star at chart scale. Grazing cases bound one
+    # rung down instead, where the oval has body.
+    lv = sorted({float(x) for x in _ls if float(x) <= peak - 2.0})
+    b = lv[-1] if lv else peak - 6.0
+    b0 = b
+    finite = np.isfinite(field)
+    hatched = np.isfinite(rung_out) if rung_out is not None else None
+    while True:
+        lab = ndimage.label(finite & (field >= b))[0]
+        rid = lab[ci, cj]
+        if rid == 0:
+            return None                # climbed past the core itself
+        mine = lab == rid
+        # An "oval" covering a quarter of the chart is not a jet max,
+        # it is a flat field exceeding a low bound everywhere (an
+        # off-ladder bound over open ocean does exactly that, and its
+        # whole-grid region has an EMPTY ring, which would pass the
+        # closure test below). Climb instead.
+        ok = mine.sum() <= 0.25 * finite.sum()
+        if ok:
+            # Cut by a masked zone: an arc, not a ring. The ring never
+            # reaches past the array, so the grid edge is not a cut
+            # (see hatch_jet_max) -- only interior NaN is.
+            ring = ndimage.binary_dilation(mine) & ~mine
+            ok = bool(np.isfinite(field[ring]).all())
+        if ok and (hatched is None or not (mine & hatched).any()):
+            break
+        b += 2.0
+        if b >= peak - 1.0:
+            # The one decline worth a log line: a STAR is on the chart
+            # with no oval, and "why" should be answerable from the
+            # engine log rather than from a debugger.
+            logging.info(
+                f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
+                f"no bound in {b0:.0f}..{peak - 1:.0f} kt closes a ring "
+                f"of its own (peak {peak:.0f} kt)")
+            return None                # nothing below the peak closes
+    # A copy masked to the region, dilated 2 cells: a contour breaks at
+    # NaN corners, and an un-dilated mask ends exactly ON the crossing it
+    # is supposed to trace.
+    band = ndimage.binary_dilation(mine, iterations=2)
+    sub = np.where(band, field, np.nan)
+    if rung_out is not None:
+        rung_out[mine] = b
+    return b, mine, sub
+
+
 def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
                   zorder=4.15):
     """Hatch ONE jet max: the closed area at the heart of the streak whose
-    star sits at (lon, lat).
+    star sits at (lon, lat). The rules below are computed by jet_max_oval;
+    this is the half that draws.
 
     Called per SEEDED core, and only per seeded core. The seeder is the one
     authority on what a jet max IS -- it stars every real wind maximum,
@@ -1717,73 +1804,10 @@ def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
     on some cores this legitimately draws nothing at all.
     """
     try:
-        if not np.isfinite(field).any():
+        oval = jet_max_oval(gx, gy, field, lon, lat, levels, rung_out)
+        if oval is None:
             return None
-        x1, y1 = gx[0, :], gy[:, 0]
-        j = int(np.argmin(np.abs(x1 - float(lon))))
-        i = int(np.argmin(np.abs(y1 - float(lat))))
-        # A small box, not the exact cell: the star sits at the RAW-grid max,
-        # and the easterly/vortex-masked field can peak a cell or two away
-        # (or be NaN right under the star at a mask-boundary pixel).
-        i0, j0 = max(i - 3, 0), max(j - 3, 0)
-        box = field[i0:i + 4, j0:j + 4]
-        if not np.isfinite(box).any():
-            # Also a bare star, also worth answering from the log.
-            logging.info(f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
-                         f"field is masked (NaN) across the core box")
-            return None
-        if rung_out is not None and np.isfinite(rung_out[i0:i + 4, j0:j + 4]).any():
-            return None                    # already inside (or on) an oval
-        bi, bj = np.unravel_index(int(np.nanargmax(box)), box.shape)
-        ci, cj = i0 + int(bi), j0 + int(bj)
-        peak = float(box[bi, bj])
-        # levels arrives as the fill's ndarray in production and as a plain
-        # list from the tests -- `levels or []` blows up on the ndarray.
-        _ls = [] if levels is None else np.asarray(levels).ravel().tolist()
-        # <= peak - 2, not < peak: a max that GRAZES its isotach (100.1 kt
-        # over a 100 rung) closes a two-cell sliver there -- a green speck
-        # that reads as a bare star at chart scale. Grazing cases bound one
-        # rung down instead, where the oval has body.
-        lv = sorted({float(x) for x in _ls if float(x) <= peak - 2.0})
-        b = lv[-1] if lv else peak - 6.0
-        b0 = b
-        finite = np.isfinite(field)
-        hatched = np.isfinite(rung_out) if rung_out is not None else None
-        while True:
-            lab = ndimage.label(finite & (field >= b))[0]
-            rid = lab[ci, cj]
-            if rid == 0:
-                return None                # climbed past the core itself
-            mine = lab == rid
-            # An "oval" covering a quarter of the chart is not a jet max,
-            # it is a flat field exceeding a low bound everywhere (an
-            # off-ladder bound over open ocean does exactly that, and its
-            # whole-grid region has an EMPTY ring, which would pass the
-            # closure test below). Climb instead.
-            ok = mine.sum() <= 0.25 * finite.sum()
-            if ok:
-                # Cut by a masked zone: an arc, not a ring. The ring never
-                # reaches past the array, so the grid edge is not a cut
-                # (see the docstring) -- only interior NaN is.
-                ring = ndimage.binary_dilation(mine) & ~mine
-                ok = bool(np.isfinite(field[ring]).all())
-            if ok and (hatched is None or not (mine & hatched).any()):
-                break
-            b += 2.0
-            if b >= peak - 1.0:
-                # The one decline worth a log line: a STAR is on the chart
-                # with no oval, and "why" should be answerable from the
-                # engine log rather than from a debugger.
-                logging.info(
-                    f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
-                    f"no bound in {b0:.0f}..{peak - 1:.0f} kt closes a ring "
-                    f"of its own (peak {peak:.0f} kt)")
-                return None                # nothing below the peak closes
-        # Contour a copy masked to the region, dilated 2 cells: matplotlib
-        # breaks a contour at NaN corners, and an un-dilated mask ends
-        # exactly ON the crossing it is supposed to trace.
-        band = ndimage.binary_dilation(mine, iterations=2)
-        sub = np.where(band, field, np.nan)
+        b, _mine, sub = oval
         cs = ax.contourf(gx, gy, sub, levels=[b, 1e4],
                          colors='none', hatches=['///'], zorder=zorder)
         # A SOLID outline on the oval. Every other ring on the chart is
@@ -1803,8 +1827,6 @@ def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
             for coll in cs.collections:
                 coll.set_edgecolor(color)
                 coll.set_linewidth(0.0)
-        if rung_out is not None:
-            rung_out[mine] = b
         return cs
     except Exception as e:
         fb_softfail.note("jet max hatching", e, lon=lon, lat=lat)

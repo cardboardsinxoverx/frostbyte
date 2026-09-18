@@ -1316,6 +1316,72 @@ def _streak_lines(grid_x, grid_y, jca, level_pa):
     return out
 
 
+def _jet_max_ovals(grid_x, grid_y, jca, level_pa):
+    """The chart's green jet-max ovals, as geometry: one closed isotach per
+    STAR, bounded by weather_maps.jet_max_oval — the same compute half
+    hatch_jet_max draws from, so the star set and the oval set stay the
+    same set on the globe as on the chart. Same inputs the chart hands
+    it: the class-BLIND streak_base (class edges slice real jets into
+    arcs) and the fill ladder on the level's design ceiling, walked in
+    the chart's core order with one rung ledger between calls.
+
+    Traced at full grid resolution, not the wire grid: an oval is a few
+    degrees across, and it is the one ring on the page whose shape IS
+    the statement. `seed` rides along so a demoted star's oval waits for
+    the same zoom its star does."""
+    import contourpy
+    import weather_maps as wm
+    base = jca.get("streak_base")
+    if jca["cls_grid"] is None or base is None or not jca["cores"]:
+        return []
+    levels = wm.jet_fill_levels(jca["wind_kts"],
+                                230 if level_pa == 20000 else 200)
+    rung = np.full(np.shape(base), np.nan)
+    gx, gy = np.asarray(grid_x), np.asarray(grid_y)
+    out = []
+    for c in jca["cores"]:
+        try:
+            oval = wm.jet_max_oval(gx, gy, base, c["lon"], c["lat"],
+                                   levels, rung_out=rung)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global jet max oval skipped at (%.1f, %.1f): "
+                            "%s", c["lat"], c["lon"], e)
+            continue
+        if oval is None:
+            continue
+        b, mine, sub = oval
+        # The ring belongs to every star inside it, not to whichever core
+        # reached the ledger first: a demoted secondary max that claims
+        # the region ahead of its seeded neighbor must not zoom-gate the
+        # oval off the primary max on a world frame.
+        seeded = bool(c.get("seed", True))
+        if not seeded:
+            for o in jca["cores"]:
+                if not o.get("seed", True):
+                    continue
+                oj = int(np.argmin(np.abs(gx[0, :] - float(o["lon"]))))
+                oi = int(np.argmin(np.abs(gy[:, 0] - float(o["lat"]))))
+                if mine[max(oi - 3, 0):oi + 4, max(oj - 3, 0):oj + 4].any():
+                    seeded = True
+                    break
+        # Contour the region's own window, not the planet, per oval.
+        ii, jj = np.where(np.isfinite(sub))
+        i0, i1 = max(ii.min() - 1, 0), ii.max() + 2
+        j0, j1 = max(jj.min() - 1, 0), jj.max() + 2
+        cg = contourpy.contour_generator(
+            gx[i0:i1, j0:j1], gy[i0:i1, j0:j1],
+            np.ma.masked_invalid(sub[i0:i1, j0:j1]))
+        for seg in cg.lines(float(b)):
+            seg = np.asarray(seg)
+            if seg.shape[0] < 4:
+                continue
+            out.append({"kt": float(b), "peak": float(c["kt"]),
+                        "seed": seeded,
+                        "closed": bool(np.allclose(seg[0], seg[-1])),
+                        "pts": seg.tolist()})
+    return out
+
+
 def build_tile(level_pa):
     """The blended global field at `level_pa`, as one fb_meso_web data tile.
 
@@ -1346,7 +1412,7 @@ def build_tile(level_pa):
         # failure degrades to a field without stars rather than no field:
         # partial truth drawn plainly beats an error for the half that
         # worked (the stitch's skipped-region rule, applied to a fetch).
-        cores, axes, streaks = [], [], []
+        cores, axes, streaks, jmax = [], [], [], []
         if level_pa in (30000, 20000):
             temp_500 = None
             try:
@@ -1367,6 +1433,7 @@ def build_tile(level_pa):
                          for c in jca["cores"]]
                 axes = _trace_axes(grid_x, grid_y, jca)
                 streaks = _streak_lines(grid_x, grid_y, jca, level_pa)
+                jmax = _jet_max_ovals(grid_x, grid_y, jca, level_pa)
 
         # NOT _UA_SOURCE_TAG: the engine's tag names the LAST tier blended
         # over the base ("NAM 3 km/GFS"), which is the truth over the nest
@@ -1374,9 +1441,10 @@ def build_tile(level_pa):
         # whole planet, so it names what actually filled it — the full
         # ladder, one picked model, or the forecast consensus (_ua_source).
         src = _ua_source(when)
-        logging.info("global field: %s at %d mb ready, %d jet core(s) "
-                     "(last tier tag: %s)", src, level_pa // 100,
-                     len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
+        logging.info("global field: %s at %d mb ready, %d jet core(s), "
+                     "%d jet max oval(s) (last tier tag: %s)", src,
+                     level_pa // 100, len(cores), len(jmax),
+                     getattr(wm, "_UA_SOURCE_TAG", ""))
         # The wind view's isotachs — except at the jet levels, whose
         # per-class streak ladders ARE the isotach family; a second full
         # set there would double-ink every jet on Earth. The ink samples
@@ -1394,6 +1462,7 @@ def build_tile(level_pa):
         t = _tile(grid_x, grid_y, u, v,
                              name=GLOBAL_TILE_NAME, source=src,
                              axes=axes, cores=cores, streaks=streaks,
+                             jmax=jmax,
                              hgt_lines=_height_lines(grid_x, grid_y,
                                                      hgt, level_pa),
                              step_deg=0.25,

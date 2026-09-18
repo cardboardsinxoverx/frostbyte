@@ -244,6 +244,64 @@ def test_the_streak_ladders_come_off_the_charts_masked_field():
         assert 0.0 <= ln["g"] <= 0.5
 
 
+
+def _oval_jca(cores):
+    """A hand-built jet analysis for the oval builder: one 126-kt max over
+    a 40-kt background, class-blind field = wind (nothing masked)."""
+    lon = np.arange(-130.0, -59.75, 0.25)
+    lat = np.arange(25.0, 60.25, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    spd = 40.0 + 86.0 * np.exp(-(((gx - -95.0) / 9.0) ** 2
+                                 + ((gy - 45.0) / 3.0) ** 2))
+    return gx, gy, {"cls_grid": np.full(gx.shape, wm.JET_PFJ),
+                    "streak_base": spd, "wind_kts": spd, "cores": cores}
+
+
+def test_a_jet_max_wears_the_charts_green_oval():
+    """One star, one oval: the builder runs the chart's own jet_max_oval,
+    so a 126-kt max is bounded by the fill ladder's 120-kt rung, the ring
+    closes, and it encloses its star."""
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([{"lon": -95.0, "lat": 45.0, "kt": 126.0,
+                              "cls": wm.JET_PFJ, "seed": True}])
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1, "a clean 126-kt max drew no oval"
+    o = ovals[0]
+    assert o["kt"] == 120.0 and o["closed"] and o["seed"]
+    pts = np.asarray(o["pts"])
+    assert pts[:, 0].min() < -95.0 < pts[:, 0].max()
+    assert pts[:, 1].min() < 45.0 < pts[:, 1].max()
+
+
+def test_no_star_no_oval_and_a_flat_field_earns_none():
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([])
+    assert g._jet_max_ovals(gx, gy, jca, 30000) == []
+    gx, gy, jca = _oval_jca([{"lon": -95.0, "lat": 45.0, "kt": 60.0,
+                              "cls": wm.JET_PFJ, "seed": True}])
+    jca["streak_base"] = np.full(gx.shape, 60.0)
+    assert g._jet_max_ovals(gx, gy, jca, 30000) == []
+
+
+def test_a_demoted_max_cannot_zoom_gate_a_seeded_stars_oval():
+    """The ledger is walked in core order, so a demoted secondary max can
+    claim the region first (found on the first real build: the Ontario
+    121-kt max opened a world frame bare). The oval is seeded if ANY
+    seeded star sits inside it."""
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([
+        {"lon": -93.0, "lat": 45.0, "kt": 123.0, "cls": wm.JET_PFJ,
+         "seed": False},
+        {"lon": -95.0, "lat": 45.0, "kt": 126.0, "cls": wm.JET_PFJ,
+         "seed": True}])
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1 and ovals[0]["seed"] is True
+    # ...and a lone demoted max keeps its gate
+    jca["cores"] = jca["cores"][:1]
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1 and ovals[0]["seed"] is False
+
+
 def test_every_product_triple_matches_the_engines_own_chart():
     """UA_PRODUCTS deliberately COPIES each chart's (level, variable, cmap)
     triple instead of refactoring the engine's wrappers — this tripwire is
