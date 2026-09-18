@@ -70,7 +70,8 @@ def _scaled(span, frac, lo, hi):
 def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
                           neigh_deg=None, prom_hpa=None, prom_deg=None,
                           sep_deg=None, edge_deg=None, fontsize=None,
-                          zorder=16.0, value=True, on_place=None):
+                          zorder=16.0, value=True, on_place=None,
+                          on_centers=None):
     """Stamp H/L at the highs and lows of a pressure field. Returns the count.
 
     `extent` is [W, E, S, N] and is what every threshold scales off; pass it
@@ -81,6 +82,9 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
     stamps, so a caller with a label-collision registry can feed it (the
     regional engine registers them exactly like the jet-max stars, which is how
     city names learn to dodge them).
+
+    `on_centers` is handed the same stamps as full dicts -- kind ('H'/'L'),
+    lon, lat, val, prom -- for a caller that has to tell a high from a low.
 
     Never raises. It runs inside the draw path of every surface product, and a
     chart with no H/L on it is a far better outcome than no chart.
@@ -168,6 +172,19 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
         if kept and callable(on_place):
             try:
                 on_place([(c['lon'], c['lat']) for c in kept])
+            except Exception:
+                pass
+        if kept and callable(on_centers):
+            # The same stamps with their KIND and central value, for a caller
+            # that has to treat highs and lows differently. boxology_origin
+            # needs exactly that: a high IS an air mass (the Bermuda high is
+            # mT incarnate) and can be labelled, while a low is where air
+            # masses converge and has no single one to name -- so it keeps an
+            # air-mass label out rather than attracting one. on_place cannot
+            # serve that, and widening its tuples would break every existing
+            # caller, so this is a second callback rather than a changed one.
+            try:
+                on_centers([dict(c) for c in kept])
             except Exception:
                 pass
         if kept:

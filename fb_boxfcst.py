@@ -242,7 +242,7 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
             substeps=None, dthk_dam=bx.DEF_DTHK_DAM,
             mslp_sigma=3.0, thk_sigma=0.0,
             curvature_taper=True, elev_m=None,
-            seeds=None, keep_path=False):
+            seeds=None, keep_path=False, along=None):
     """Run the boxology forward ``hours`` and report the thickness it carries.
 
     Semi-Lagrangian: every arrival point is traced BACK along the frozen
@@ -279,6 +279,18 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     ended, which is what it takes to DRAW one. Off by default because on a
     full mesh it is one array per substep: a 0.25-degree hemisphere at 61
     substeps is about 120 MB of path nobody asked for.
+
+    ``along`` is a field on the mesh to AVERAGE ALONG each trajectory, and it
+    is what a question about the air's history needs. It returns
+    ``along_mean`` (the time-mean of that field over the path) and
+    ``along_frac`` (what fraction of the substeps actually contributed, so a
+    caller can tell a full answer from a trajectory that left the grid
+    halfway). Handing the land/sea mask to it gives the fraction of its
+    recent life each parcel has spent over water — the Bergeron maritime /
+    continental prefix, which is a statement about where air came FROM and
+    cannot be read off any local field. It accumulates a running sum rather
+    than storing the path, so it costs one array instead of `substeps` of
+    them and works on a full mesh where ``keep_path`` would not.
     """
     lon1d, lat1d, wrap = _axes(lon2d, lat2d)
     lat = np.asarray(lat2d, dtype='float64')
@@ -303,6 +315,8 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     u_s, v_s = _seam_pad(uf, wrap), _seam_pad(vf, wrap)
     t_s, b_s = _seam_pad(tf, wrap), _seam_pad(beltf, wrap)
     thk_s = _seam_pad(thk, wrap)
+    a_s = None if along is None else _seam_pad(
+        np.nan_to_num(np.asarray(along, dtype='float64')), wrap)
 
     dlon = float(np.mean(np.diff(lon1d)))
     dlat = float(np.mean(np.diff(lat1d)))
@@ -362,6 +376,13 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
         off = ~((_r >= 0.0) & (_r <= nrow - 1.0)
                 & (_c >= 0.0) & (_c <= ncol_s - 1.0))
     path = [(plon.copy(), plat.copy())] if keep_path else None
+    if a_s is None:
+        a_sum = a_n = None
+    else:
+        _r0, _c0 = to_index(plon, plat)
+        a_sum = _sample(a_s, np.clip(_r0, 0.0, nrow - 1.0),
+                        np.clip(_c0, 0.0, ncol_s - 1.0))
+        a_n = np.ones(plon.shape)
 
     deg = 180.0 / np.pi
     for _ in range(substeps):
@@ -404,6 +425,13 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
         cc = np.clip(c, 0.0, ncol_s - 1.0)
         tmin = np.where(ok, np.minimum(tmin, _sample(t_s, rc, cc)), tmin)
         hit_belt |= ok & (_sample(b_s, rc, cc) > 0.5)
+        if a_s is not None:
+            # Only while the parcel is still being traced: a trajectory that
+            # left the grid must not go on averaging the edge cell it stopped
+            # against, or every starved parcel comes back reading whatever
+            # surface the frame happens to end on.
+            a_sum = np.where(ok, a_sum + _sample(a_s, rc, cc), a_sum)
+            a_n = np.where(ok, a_n + 1.0, a_n)
 
     r, c = to_index(plon, plat)
     departed = _sample(thk_s, np.clip(r, 0.0, nrow - 1.0),
@@ -425,6 +453,10 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     if path is not None:
         out['path_lon'] = np.array([p[0] for p in path])
         out['path_lat'] = np.array([p[1] for p in path])
+    if a_sum is not None:
+        with np.errstate(invalid='ignore', divide='ignore'):
+            out['along_mean'] = a_sum / a_n
+        out['along_frac'] = a_n / float(substeps + 1)
     return out
 
 

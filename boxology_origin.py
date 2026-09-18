@@ -96,10 +96,78 @@ MIN_UPWIND_DEG = 26.0
 # measured against real ground rather than against the crop's own edge.
 HL_CROP_PAD = 6.0
 
+# How far an air-mass code must stay from a stamped LOW, as a fraction of the
+# frame. A low is where air masses converge, so there is no single one to name
+# there; see the keep-out in render() for the whole argument. Highs are NOT
+# excluded -- a high is an air mass.
+LOW_KEEPOUT_FRAC = 0.10
+
+# THE CLASSIFICATION'S OWN LOOK-BACK, hours. The m/c prefix is a statement
+# about where the air FORMED, so it needs a multi-day trajectory -- 12 hours
+# reaches nowhere near a source region. 48 is the compromise: long enough to
+# have left the continent (or not), short enough that a 48-hour reach-back
+# still lands inside the fetch box from the middle of the drawn frame. It
+# leans on the frozen-pattern assumption well past the 12 hours the box
+# counts are verified over, and that is acceptable HERE and nowhere else on
+# this chart, because the question is the coarse binary "ocean or continent"
+# and a few hundred kilometres of path error rarely flips it.
+CLASS_HOURS = 48.0
+
+# Fraction of the look-back spent over water to earn the maritime prefix.
+MARITIME_FRAC = 0.5
+
+# ...and the fraction of the look-back that has to have actually been traced
+# before the prefix is claimed at all. A parcel whose trajectory left the grid
+# after six hours has not told us where its air formed.
+CLASS_MIN_TRACED = 0.6
+
+# An air mass is a SYNOPTIC object, so it is classified on a synoptic-scale
+# field. Without this the open ocean -- one air mass -- came apart into three
+# separately labelled bodies wherever the underlying field wobbled across a
+# class edge (Evan, 2026-09-18: "those can't be separate air masses").
+# 8 cells on a 0.25-degree grid is about 220 km.
+CLASS_SIGMA = 8.0
+
+# Minimum spacing between two air-mass codes, as a fraction of the frame, and
+# how far inside the frame one has to sit. Belt and braces over the smoothing:
+# the same rule fb_pressure_centers keeps for its own stamps (sep_deg,
+# edge_deg), and for the same reason -- two labels touching read as one
+# unreadable smear.
+AM_SEP_FRAC = 0.16
+AM_EDGE_FRAC = 0.035
+
 # The chart's own reading of the two plotted fields, matched to the house
 # thickness chart so the boxes here are the boxes there.
 THK_SIGMA = 1.5          # fb_meso_global.build_thickness_tile's smoothing
 MSLP_SIGMA = 3.0         # what draw_isobars smooths before it draws
+
+# ISOBAR INTERVAL, mb. Tighter than the house 4 mb (Evan, 2026-09-18): this
+# chart is about the channels the air runs down, and halving the interval
+# halves the channel width, which is the resolution the trails are read at.
+#
+# IT MUST BE PASSED TO THE BOX SHADING TOO. fb_boxology cuts its boxes against
+# an isobar interval -- its whole premise is "shade what is drawn" -- so a
+# chart drawing 2 mb while shading a 4 mb box grid would be shading boxes that
+# are not on it. The rate itself is unchanged by the swap, which is the
+# reciprocity the technique rests on: the quantum halves and the box area
+# halves with it, so a given airmass gets cut into more, smaller boxes at the
+# same K/day.
+DP_HPA = 2.0
+
+# THICKNESS CONTOUR INTERVAL, dam. The chart drew only the canonical trio
+# (528 / 540 / 570) and nothing else, so on a September frame sitting at
+# 555-590 dam exactly one line appeared (Evan, 2026-09-18: "I only see the 570
+# line"). It now draws the whole family at this interval with the trio
+# accented, the way the house thickness chart does.
+#
+# CHANGING IT CHANGES THE UNIT OF THE WHOLE CHART, which is why it is one
+# constant and not three literals. A box IS one isobar interval by one
+# thickness interval, so halving this halves the kelvin a box is worth
+# (6 dam = 2.96 K; 3 dam = 1.48 K) and doubles every box count on the map.
+# Everything downstream reads it from here -- the shading, the trajectories'
+# box counts, the colour scale and the key's own sentence -- so a change stays
+# consistent instead of leaving the legend describing a different chart.
+DTHK_DAM = 6.0
 
 # Trail styling. The casing is what lets a trail cross a dark fill, a bright
 # box and a white isobar and stay one line.
@@ -163,6 +231,27 @@ def _inside(lon2d, lat2d, draw, pad=0.0):
             & (lat2d >= la0 - pad) & (lat2d <= la1 + pad))
 
 
+def _dtheta(box):
+    """Potential temperature at 2 m minus at 850 mb, K, or None.
+
+    Positive means the surface is buoyantly warmer than the air above it: the
+    layer is being heated from below, which is the whole content of the k
+    suffix. Optional like every other layer -- a fetch without these fields
+    drops the suffix, never the chart.
+    """
+    try:
+        import fb_airmass as _am
+        t2m = np.asarray(box['t2m'], dtype='float64')
+        t850 = np.asarray(box['t850'], dtype='float64')
+        sp = np.asarray(box['sp'], dtype='float64') / 100.0      # Pa -> hPa
+    except (KeyError, TypeError):
+        return None
+    if not (np.isfinite(t2m).any() and np.isfinite(t850).any()):
+        return None
+    return gaussian_filter(_am.theta(t2m, sp) - _am.theta(t850, 850.0),
+                           sigma=CLASS_SIGMA)
+
+
 def _crop(lon2d, lat2d, draw, pad=0.0):
     """Row/column slices covering `draw` plus `pad` degrees, on a regular mesh.
 
@@ -179,6 +268,20 @@ def _crop(lon2d, lat2d, draw, pad=0.0):
         return (slice(None), slice(None))
     return (slice(int(ri[0]), int(ri[-1]) + 1),
             slice(int(ci[0]), int(ci[-1]) + 1))
+
+
+def _code_at(codes, lon2d, lat2d, lon, lat):
+    """The air-mass code at one (lon, lat), nearest node.
+
+    NEAREST, not interpolated: a class is a label, and the average of cP and
+    mT is not an air mass.
+    """
+    lo = np.asarray(lon2d)[0, :]
+    la = np.asarray(lat2d)[:, 0]
+    x = ((float(lon) - lo[0] + 180.0) % 360.0) - 180.0 + lo[0]
+    i = int(np.clip(np.argmin(np.abs(lo - x)), 0, lo.size - 1))
+    j = int(np.clip(np.argmin(np.abs(la - float(lat))), 0, la.size - 1))
+    return str(codes[j, i])
 
 
 def _trail_cmap():
@@ -202,6 +305,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
 
+    import fb_airmass as am
     import fb_boxfcst as bf
     import fb_boxology as bx
     import fb_gfsbox as gb
@@ -211,7 +315,15 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     win = WINDOWS[window]
     fetch, draw = win['fetch'], win['draw']
     fields = [gb.isobaric('z500', 'HGT', 'gh', 500),
-              gb.isobaric('z1000', 'HGT', 'gh', 1000)]
+              gb.isobaric('z1000', 'HGT', 'gh', 1000),
+              # the k/w suffix: the air mass's own temperature against the
+              # surface it is standing on, in potential temperature. 't2m'
+              # and 'sp' carry GRIB short names of their own, so requesting
+              # TMP at two levels cannot collide the way a bare surface 't'
+              # would with the 850 one.
+              gb.isobaric('t850', 'TMP', 't', 850),
+              gb.Field('t2m', 'TMP', '2_m_above_ground', 't2m'),
+              gb.Field('sp', 'PRES', 'surface', 'sp')]
     box = gb.fetch(fetch, fields, f'boxorigin_{window}', fhr=0, pad=0.0)
     if box is None:
         raise SystemExit("boxology_origin: GFS analysis unavailable; "
@@ -237,7 +349,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         stride = int(np.clip(round(inside_cols / 26.0), 4, 40))
     trails = bf.trajectories(lon2d, lat2d, mslp, thk, hours, stride=stride,
                              min_boxes=min_boxes, mslp_sigma=MSLP_SIGMA,
-                             thk_sigma=0.0, elev_m=elev_m)
+                             thk_sigma=0.0, elev_m=elev_m, dthk_dam=DTHK_DAM)
     # Only the parcels that ARRIVE inside the frame; one seeded out in the
     # fetch margin is a trail with no arrival anybody can see.
     lo0, lo1, la0, la1 = draw
@@ -245,6 +357,65 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         x = ((t['lon'][-1] - lo0 + 180.0) % 360.0) - 180.0 + lo0
         return lo0 <= x <= lo1 and la0 <= t['lat'][-1] <= la1
     trails = [t for t in trails if _in(t)]
+
+    # THE AIR-MASS LABEL. Thermal off thickness (which IS the layer-mean
+    # temperature) and moisture off lower-layer RH -- never off PWAT, which
+    # would re-derive the thermal axis and call it moisture; fb_airmass's
+    # docstring has the argument.
+    #
+    # ONE CODE PER AIR MASS, in the middle of it, the way a surface analysis
+    # writes it (Evan, 2026-09-18). Labelling every trajectory scattered a
+    # dozen copies of the same fact across one airstream.
+    #
+    # Classified from the air's OWN properties rather than from the geography
+    # its trail starts in, because 12 hours does not reach a source region --
+    # air masses take days to form.
+    water = None if elev_m is None else (np.asarray(elev_m) <= 0.0)
+    in_frame = _inside(lon2d, lat2d, draw)
+    codes = tally = None
+    if water is None:
+        log.warning("boxology origin: no DEM, so no land/sea mask; "
+                    "air-mass labels off")
+    else:
+        # THE m/c PREFIX, from a LONG back-trajectory's residence over water.
+        #
+        # This is the correction that mattered. The prefix was first read off
+        # local relative humidity, which produced "mP" over the Dakotas and
+        # "cT" over the Gulf -- geographically absurd, because m/c says where
+        # the air FORMED and no local field can answer that (Evan,
+        # 2026-09-18). Humidity at a point is what the air is like now; the
+        # prefix is what it is, and only its history knows.
+        #
+        # The thermal letter stays on thickness, which needs no history: the
+        # 1000-500 thickness IS the layer-mean temperature, so A/P/T is a
+        # measurement rather than a proxy for one.
+        cl = bf.advance(lon2d, lat2d, mslp, thk, CLASS_HOURS,
+                        mslp_sigma=MSLP_SIGMA, thk_sigma=0.0, elev_m=elev_m,
+                        along=water.astype('float64'))
+        wfrac = np.where(cl['along_frac'] >= CLASS_MIN_TRACED,
+                         cl['along_mean'], np.nan)
+        # Classified on synoptic-scale fields: an air mass is a synoptic
+        # object and a 0.25-degree class edge is not a boundary between two of
+        # them, it is noise that chops one into several.
+        thk_s = gaussian_filter(thk, sigma=CLASS_SIGMA)
+        w_s = gaussian_filter(np.nan_to_num(wfrac, nan=0.5),
+                              sigma=CLASS_SIGMA)
+        w_s = np.where(np.isfinite(wfrac), w_s, np.nan)
+        codes = am.classify_history(thk_s, w_s, lat=lat2d,
+                                    maritime_frac=MARITIME_FRAC)
+        # THE k/w SUFFIX, and unlike the prefix it is a local measurement:
+        # the air mass against the ground beneath it, right here. In POTENTIAL
+        # temperature, or the 1.5 km between the two levels would swamp it and
+        # call everything 'w'. This is the mechanism behind modification -- cP
+        # becomes mP by crossing water as cPk, heated from below.
+        dtheta = _dtheta(box)
+        tally = am.tally(np.where(in_frame, codes, ''),
+                         bf.cos_weights(lat2d) * in_frame)
+        log.info("boxology origin: air masses in frame %s  "
+                 "(m/c from a %.0f h look-back)",
+                 ", ".join(f"{k} {100.0 * v:.0f}%" for k, v in
+                           sorted(tally.items(), key=lambda kv: -kv[1])),
+                 CLASS_HOURS)
     log.info("boxology origin: %d trails at stride %d (>= %.2f boxes)",
              len(trails), stride, min_boxes)
 
@@ -277,6 +448,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     #    Same call the thickness chart makes, so these are the same boxes.
     try:
         bx.shade_boxes(ax, lon2d, lat2d, mslp, thk, elev_m=elev_m,
+                       dp_hpa=DP_HPA, dthk_dam=DTHK_DAM,
                        transform=pc, alpha_scale=0.85)
     except Exception as e:                                     # noqa: BLE001
         log.warning("boxology origin: box shading skipped (%s)", e)
@@ -298,10 +470,21 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
 
     # 4. The two contour families the boxes are cut from -- the isobars the
     #    trails run down, and the thickness lines they cross.
-    wm.draw_isobars(ax, lon2d, lat2d, mslp, np.arange(940, 1081, 4),
-                    fmt='%d mb')
-    for lv, color, lw in (([528], '#B84DFF', 1.8), ([540], '#2E7DFF', 2.2),
-                          ([570], '#FF8C1A', 1.8)):
+    wm.draw_isobars(ax, lon2d, lat2d, mslp,
+                    np.arange(940, 1081, int(DP_HPA)), fmt='%d mb')
+    _accent = {528, 540, 570, 600}
+    _step = int(DTHK_DAM)
+    for lv, color, lw in (
+            # A shade heavier than the house chart's 0.9: there the thickness
+            # fill is full strength and these sit on it, while here the fill is
+            # muted to 0.30 so the trails can win -- and at 0.9 the family
+            # muted with it and read as almost nothing.
+            ([v for v in range(438, 540, _step) if v not in _accent],
+             '#2E7DFF', 1.2),
+            ([v for v in range(546, 649, _step) if v not in _accent],
+             '#FF4536', 1.2),
+            ([528], '#B84DFF', 1.8), ([540], '#2E7DFF', 2.2),
+            ([570], '#FF8C1A', 1.8), ([600], '#D62728', 1.8)):
         cs = ax.contour(lon2d, lat2d, thk, levels=lv, colors=color,
                         linewidths=lw, linestyles='dashed', zorder=2.2,
                         transform=pc)
@@ -335,17 +518,124 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     #    storms against the drawn frame's own 20. That pinned the threshold at
     #    its 2 hPa cap and stamped nothing at all on a CONUS chart that plainly
     #    had centers on it, while the same call over the Pacific found three.
-    hl_at = []
+    hl_at, centers = [], []
     try:
         import fb_pressure_centers as fpc
         sub = _crop(lon2d, lat2d, draw, pad=HL_CROP_PAD)
         fpc.mark_pressure_centers(ax, lon2d[sub], lat2d[sub], mslp[sub],
                                   extent=list(draw), value=True, zorder=16.0,
-                                  on_place=hl_at.extend)
+                                  on_place=hl_at.extend,
+                                  on_centers=centers.extend)
     except Exception as e:                                     # noqa: BLE001
         log.warning("boxology origin: pressure centers skipped (%s)", e)
 
-    # 6. THE TRAILS. Two LineCollections rather than a plot call per parcel:
+    # 6. ONE AIR-MASS CODE PER AIR MASS, in the middle of it.
+    #
+    #    NEVER BESIDE A LOW (Evan, 2026-09-18). A low is where air masses
+    #    CONVERGE -- the occlusion is the one place on the map where cP, mP and
+    #    mT all meet -- so there is no single air mass there to name, and a
+    #    hand analyst writes the code out in the body of the air instead. A
+    #    HIGH is the opposite and is not excluded: a high IS an air mass, the
+    #    Bermuda high being mT made visible, so a code beside one is exactly
+    #    right.
+    #
+    #    The keep-out has two parts, and the first is free. The label point has
+    #    to stand on ground where the chart is still SPEAKING -- outside the
+    #    hatching -- which already excludes tight lows, because fb_boxology's
+    #    curvature taper fades them out for its own reasons. A confident label
+    #    inside its own hatching would contradict the chart. The second part
+    #    catches what the taper does not: a broad weak low never trips a
+    #    Rossby-number threshold but is still no air mass, so every stamped L
+    #    gets a radius of its own.
+    if codes is not None:
+        fspan = max(draw[1] - draw[0], draw[3] - draw[2])
+        keep = LOW_KEEPOUT_FRAC * fspan
+        # Inset from the frame, or a code lands half off the edge -- the same
+        # reason fb_pressure_centers keeps its own edge_deg keep-out.
+        ok = (_inside(lon2d, lat2d, draw, pad=-AM_EDGE_FRAC * fspan)
+              & (fc['status'] == bf.STATUS_OK))
+        for c in centers:
+            if str(c.get('kind')) != 'L':
+                continue
+            dx = (np.mod(lon2d - float(c['lon']) + 180.0, 360.0) - 180.0) \
+                * np.cos(np.radians(lat2d))
+            ok &= (dx ** 2 + (lat2d - float(c['lat'])) ** 2) > keep ** 2
+        masses = []
+        # SEGMENTED BY CIRCULATION, not by code. One high is one air mass, and
+        # its code is free to vary inside it -- which is what modification IS
+        # (Evan, 2026-09-18: the cT over Texas and the mT over the Atlantic
+        # "its the same high pressure"). Segmenting by code split the
+        # subtropical ridge in two and labelled the halves as strangers.
+        for reg in am.basin_airmasses(codes, mslp, water=water, within=ok,
+                                      sigma=CLASS_SIGMA):
+            # WHICH WAY the air is crossing the coast, from the trails that
+            # land in this region. A straddling region alone does not say
+            # whether the air is arriving over water or leaving it, and the
+            # arrow is meaningless without that -- so it comes from the
+            # trajectories, and a region with no trails in it gets no arrow.
+            # No orientation to compute: each flank is labelled with the code
+            # that dominates its OWN ground, so a maritime code cannot land
+            # over land. The two flanks of one basin are tied together below.
+            reg['label'] = reg['code']
+            # One suffix per body, from the mean over the part of it the
+            # reader can see: the suffix is local, but the LABEL is the air
+            # mass's, so a single cell's stability must not name the whole
+            # air mass.
+            reg['kw'] = ''
+            if dtheta is not None:
+                sel = reg['mask'] & in_frame & np.isfinite(dtheta)
+                if sel.any():
+                    reg['kw'] = str(am.stability_suffix(
+                        np.array([float(np.mean(dtheta[sel]))]),
+                        np.array([0.0]))[0])
+            masses.append(reg)
+        log.info("boxology origin: %d air-mass flanks, %d modifying across "
+                 "a coast", len(masses),
+                 sum(1 for r in masses if r.get('modifying')))
+        # Belt and braces over the synoptic smoothing: two codes closer than
+        # this read as one smear, and the bigger body wins because `masses` is
+        # already sorted largest-first.
+        # A modifying basin's two flanks joined by a thin line: they are ONE
+        # air mass, part of it still over the continent and part already out
+        # over the water, and the line is what says so. Deliberately without
+        # an arrowhead -- a basin has no single direction of modification (see
+        # fb_airmass.basin_airmasses), and a line that merely CONNECTS cannot
+        # be read backwards the way an ordered pair of codes could.
+        _by_basin = {}
+        for reg in masses:
+            _by_basin.setdefault(reg['basin'], []).append(reg)
+        am_at = []
+        for reg in masses:
+            j, i = reg['lat_i'], reg['lon_i']
+            x, y = float(lon2d[j, i]), float(lat2d[j, i])
+            if any((x - px) ** 2 + (y - py) ** 2 < (AM_SEP_FRAC * fspan) ** 2
+                   for px, py in am_at):
+                continue
+            am_at.append((x, y))
+            # cPk: prefix from history, letter from thickness, suffix from the
+            # ground underneath. The arrow appears when the basin holds a real
+            # share of both prefixes -- the same air mass, part still over the
+            # continent and part already out over the water.
+            txt = reg['label'] + reg.get('kw', '')
+            ax.text(x, y, txt,
+                    fontsize=15.5, fontweight='bold',
+                    color=('#FFE9A8' if reg.get('modifying') else 'white'),
+                    ha='center', va='center', zorder=17.0, transform=pc,
+                    path_effects=[pe.withStroke(linewidth=3.4,
+                                                foreground=CASE_COLOR)])
+        for pair in _by_basin.values():
+            if len(pair) == 2 and pair[0].get('modifying'):
+                ax.plot([float(lon2d[p['lat_i'], p['lon_i']]) for p in pair],
+                        [float(lat2d[p['lat_i'], p['lon_i']]) for p in pair],
+                        color='#FFE9A8', lw=1.3, ls=(0, (5, 3)), alpha=0.85,
+                        zorder=16.5, transform=pc,
+                        path_effects=[pe.Stroke(linewidth=2.9,
+                                                foreground=CASE_COLOR),
+                                      pe.Normal()])
+        # The box numbers dodge the air-mass codes too, not just each other.
+        hl_at.extend(am_at)
+
+    # 7. THE TRAILS. Two LineCollections rather than a plot call per parcel:
     #    the casing underneath, the box-colored line on top.
     tcmap, tnorm = _trail_cmap(), mcolors.Normalize(-BOX_SPAN, BOX_SPAN)
     if trails:
@@ -408,6 +698,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
             ax.text(t['lon'][-1], t['lat'][-1], f"{t['boxes']:+.1f}",
                     fontsize=8.5, fontweight='bold', color='white',
                     ha='center', va='bottom', zorder=2.8, transform=pc,
+                    linespacing=1.05,
                     path_effects=[pe.withStroke(linewidth=2.6,
                                                 foreground=CASE_COLOR)])
 
@@ -422,29 +713,56 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
 
     handles = [
         mlines.Line2D([], [], color='white', lw=2.4,
-                      label='MSLP (mb) — the streamline the air runs down',
+                      label=f'MSLP, every {int(DP_HPA)} mb — the streamline',
                       path_effects=[pe.Stroke(linewidth=4.2, foreground='black'),
                                     pe.Normal()]),
         mlines.Line2D([], [], color=bx.WARM_COLOR, lw=2.8,
-                      label='trail: warmer air arriving (boxes +)'),
+                      label='trail: warmer air arriving'),
         mlines.Line2D([], [], color=bx.COLD_COLOR, lw=2.8,
-                      label='trail: colder air arriving (boxes −)'),
+                      label='trail: colder air arriving'),
         mlines.Line2D([], [], color='#8794A6', lw=1.2, ls='-',
-                      label='hatched: premise failed on this air’s path'),
+                      label='hatched: premise failed upstream'),
         mpatches.Patch(facecolor='#C98A62', edgecolor='none', alpha=0.6,
-                       label='fill: 1000-500 hPa thickness — the airmass itself'),
+                       label='fill: 1000-500 thickness'),
+        mlines.Line2D([], [], color='#FFE9A8', lw=0, marker='s', ms=8,
+                      markeredgecolor=CASE_COLOR,
+                      label='gold + tie: one air mass, modifying across a coast'),
     ]
-    try:
-        handles += bx.key_handles(n=2)
-    except Exception as e:                                     # noqa: BLE001
-        log.warning("boxology origin: box key skipped (%s)", e)
+    # Two chips of our own rather than bx.key_handles: its labels carry the
+    # box SIZE in km, computed at fb_boxology's default 4 mb interval, and
+    # this chart draws 2 -- so every one of those numbers would be wrong by a
+    # factor of root two. They were also the longest labels in the band, and
+    # long enough to push the last column's text into the key's own cyan rim.
+    handles += [
+        mpatches.Patch(facecolor=bx.WARM_COLOR, alpha=0.62, edgecolor='none',
+                       label='box: warm advection (deeper = tighter)'),
+        mpatches.Patch(facecolor=bx.COLD_COLOR, alpha=0.62, edgecolor='none',
+                       label='box: cold advection (deeper = tighter)'),
+    ]
+    # THE KEY'S TITLE, kept SHORT. At ~200 characters the old one ran into the
+    # band's own cyan rim at both ends -- the caveat and the census were
+    # sharing one line that had room for neither. The caveat stays here,
+    # because it is the one thing on this chart that must not be missable; the
+    # census moves into the map's own dead corner below.
     wm.draw_key_band(fig, ax, handles,
-                     f"TRANSPORT, NOT A FORECAST \u2014 1 box = "
-                     f"{bx.DEF_DTHK_DAM:.0f} dam = "
-                     f"{bx.DEF_DTHK_DAM * bf.K_PER_DAM:.2f} K of layer-mean "
-                     f"temperature, and the flow also forces the ascent that "
-                     f"cancels about two thirds of it",
+                     f"TRANSPORT, NOT A FORECAST \u2014 the ascent this flow "
+                     f"forces cancels about two thirds of it \u00b7 1 box = "
+                     f"{DTHK_DAM:.0f} dam = "
+                     f"{DTHK_DAM * bf.K_PER_DAM:.2f} K",
                      fontsize=9, rows=2)
+
+    if tally:
+        # The census, in the frame's emptiest corner with its own backing, so
+        # it neither lengthens the key's title nor sits on the weather.
+        ax.text(0.012, 0.022,
+                "air masses: " + "   ".join(
+                    f"{k} {100.0 * v:.0f}%" for k, v in
+                    sorted(tally.items(), key=lambda kv: -kv[1])[:5]),
+                transform=ax.transAxes, ha='left', va='bottom',
+                fontsize=8.5, fontweight='bold', color='white', zorder=17.5,
+                bbox=dict(facecolor=CASE_COLOR, edgecolor='#2AA6D6',
+                          linewidth=0.8, boxstyle='round,pad=0.35',
+                          alpha=0.82))
 
     # The colorbar carries the BOX COUNT, not the fill. The fill is background
     # -- named in the key band -- and the boxes are what the chart is for; a
@@ -456,8 +774,8 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     wm.add_clean_colorbar(
         fig, ax, sm,
         f'Thickness intervals the flow carried this air across in '
-        f'{int(round(abs(hours)))} h  (boxes; 1 box = '
-        f'{bx.DEF_DTHK_DAM * bf.K_PER_DAM:.2f} K)',
+        f'{int(round(abs(hours)))} h  (boxes; 1 box = {DTHK_DAM:.0f} dam = '
+        f'{DTHK_DAM * bf.K_PER_DAM:.2f} K)',
         ticks=[-3, -2, -1, 0, 1, 2, 3])
     _ = fill
 
