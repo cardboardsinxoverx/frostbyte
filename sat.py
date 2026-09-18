@@ -7352,6 +7352,74 @@ def fetch_wpac_systems():
     return fetch_active_systems('wpac')
 
 
+# ATCF prefix -> the GUI's basin key. EP splits on the CPHC band the same way
+# fetch_active_systems('cpac') does, so a pick lands in the basin whose list
+# would have offered it.
+_ATCF_TO_BASIN_KEY = {'WP': 'wpac', 'AL': 'atlantic', 'EP': 'epac', 'CP': 'cpac',
+                      'IO': 'nio', 'SH': 'shem'}
+
+
+def storm_basin_key(storm):
+    """The --basin key ('wpac', 'atlantic', ...) a system's own list lives under."""
+    key = _ATCF_TO_BASIN_KEY.get(str(storm.get('id', ''))[:2].upper(), 'all')
+    if key == 'epac':
+        lo, hi = _CPAC_LON_BAND
+        if lo <= float(storm.get('lon', 0.0)) % 360.0 <= hi:
+            key = 'cpac'
+    return key
+
+
+def live_storm_sectors(box_deg=FLOATER_HALF_DEG, drop_dead_invests=True):
+    """Where every storm floater would point RIGHT NOW, worldwide.
+
+    The storm-floater twin of live_meso_sectors: the sector map draws one
+    footprint per system from this, so a floater is aimed by pointing at the
+    storm rather than by working a basin list. Each item is a system dict from
+    fetch_active_systems('all') -- the same list, dead reckoned the same way,
+    that _resolve_floater_storm centers the render on, so the box on the map
+    IS the frame Generate makes -- plus:
+
+        'lon180'  center longitude in -180..180
+        'box'     [W, E, S, N], center +/- box_deg (signed, may pass +/-180)
+        'desig'   JTWC designation ('24W')
+        'basin'   the GUI's basin key (storm_basin_key)
+        'valid'   'HH:MMZ' of the best-track fix, '' when the source had none
+        'dr_h'    hours the fix was dead reckoned forward (0 when it was not)
+
+    NRL keeps an invest on its list until someone takes it down, so invests
+    nobody is watching are dropped through fb_storm_globe when it is there to
+    ask. If that check fails the raw list stands: a dead invest drawn is a
+    smaller fault than a live storm missing.
+    """
+    systems = [dr_advance(s) for s in fetch_active_systems('all')]
+    if drop_dead_invests and any(s['kind'] == 'invest' for s in systems):
+        try:
+            import fb_storm_globe
+            keep = {str(x.get('id') or '').upper()
+                    for x in (fb_storm_globe.live_systems() or [])}
+            if keep:
+                systems = [s for s in systems if s['kind'] != 'invest'
+                           or str(s['id']).upper() in keep]
+        except Exception as e:                                 # noqa: BLE001
+            logging.debug(f"storm sectors: invest filter skipped ({e})")
+    out = []
+    for s in systems:
+        lon = _norm_lon180(s['lon'])
+        lat = float(s['lat'])
+        ft = s.get('fix_time')
+        item = dict(s)
+        item.update({
+            'lon180': lon,
+            'box': [lon - box_deg, lon + box_deg, lat - box_deg, lat + box_deg],
+            'desig': _jtwc_designation(s['id']),
+            'basin': storm_basin_key(s),
+            'valid': ft.strftime('%H:%MZ') if ft is not None else '',
+            'dr_h': round(float(s.get('dr_hours') or 0.0), 1),
+        })
+        out.append(item)
+    return out
+
+
 # --- Storm-designation parsing -------------------------------------------------
 # Lets a user type the short JTWC designation they already know ("09W", "96W",
 # "WP092026", "wp9", or even a name) and have it resolve to the right active

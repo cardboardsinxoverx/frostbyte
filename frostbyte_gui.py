@@ -22041,6 +22041,9 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_map_panel = SatSectorMapPanel(
             self, self.SATELLITES, current_bird=self.sat_bird.currentText(),
             on_picked=self._on_sat_panel_pick)
+        # Storm floaters are aimed on this map; if its locator cannot reach
+        # the b-decks the rail's manual storm picker comes back out.
+        self.sat_map_panel.storms_located_cb = self._on_sat_storms_located
         sv.addWidget(self.sat_map_panel, 1)
         self.radar_map_panel = RadarMapPanel(
             self, on_picked=self._on_radar_panel_pick)
@@ -22782,7 +22785,8 @@ class WeatherLauncherApp(QMainWindow):
                product=self._current_product_code(),
                key=self._current_region(), label=self.sat_sector.currentText(),
                glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
-               radar=self.radar_switch.isChecked())
+               radar=self.radar_switch.isChecked(),
+               storm=self._selected_storm_arg())
         # The globe's boxes are this bird's boxes, so they follow the combo
         # the same way the flat map does.
         self._push_satrad_sectors()
@@ -22973,6 +22977,8 @@ class WeatherLauncherApp(QMainWindow):
             self.sat_bird.setCurrentText(info["bird"])
         if info.get("label"):
             self.sat_sector.setCurrentText(info["label"])
+        if info.get("storm"):
+            self._aim_sat_storm(info["storm"])
         self._aim_satrad_globe(info.get("extent"))
 
     def _on_radar_panel_pick(self, info):
@@ -23440,6 +23446,16 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm_btn = _btn("⟳ Storms", self.refresh_storms, width=90)
         self.sat_storm_btn.setEnabled(False)
         f2.addWidget(self.sat_storm_btn)
+        # A geostationary floater is aimed ON THE MAP now (the sector map
+        # draws a box on every active storm), so the basin/storm pickers above
+        # only come out for the microwave floater, whose bird has no map, and
+        # when the storm locator could not be reached. This line is what the
+        # rail shows instead: which storm the floater is pointed at.
+        self.sat_storm_lbl = QLabel("")
+        self.sat_storm_lbl.setWordWrap(True)
+        self.sat_storm_lbl.setVisible(False)
+        f2.addWidget(self.sat_storm_lbl)
+        self._sat_storm_locator_failed = False
         self.sat_overpass_btn = _btn("⧗ Next passes", self.on_next_passes, width=110)
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
@@ -23581,6 +23597,9 @@ class WeatherLauncherApp(QMainWindow):
         self._mw_probe_timer.timeout.connect(self._refresh_mw_availability)
         self.sat_storm.currentTextChanged.connect(
             lambda _t: self._mw_probe_timer.start(600))
+        # ...and a different box lit on the sector map, and a different name
+        # on the rail's "Aimed at" line.
+        self.sat_storm.currentTextChanged.connect(self._on_sat_storm_text)
         # Freshness decays while the window just sits there, so re-paint the age
         # tags once a minute and re-probe once the cache passes its TTL. Without
         # this a menu gated at 11.8h stays green and selectable hours later.
@@ -24412,6 +24431,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm_btn.setEnabled(is_floater)
         self.sat_overpass_btn.setEnabled(is_floater)
         self.sat_source.setEnabled(is_geo_floater)   # RAMMB/SLIDER source; unused by tcweb
+        self._sync_storm_picker_visibility(selected_region)
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
         self.sat_mw_row.setVisible(selected_region == "tcweb_floater")
@@ -25035,6 +25055,90 @@ class WeatherLauncherApp(QMainWindow):
         """The Style dropdown as sat.py's --style value ("tv" | "simple")."""
         return self._SAT_STYLE_LABELS.get(self.sat_style.currentText(), "tv")
 
+    def _sync_storm_picker_visibility(self, region=None):
+        """Basin / storm / ⟳ Storms are on the rail only when the map cannot
+        do the aiming: the microwave floater (its bird has no map to point at)
+        and a geostationary floater whose storm locator failed. Hidden, not
+        removed -- the Tropical tab, saved settings and Generate all still read
+        the storm out of these widgets."""
+        region = region if region is not None else self._current_region()
+        geo = (region in self.storm_floater_regions
+               and region != "tcweb_floater")
+        manual = (region == "tcweb_floater"
+                  or (geo and self._sat_storm_locator_failed))
+        for w in (self.sat_basin, self.sat_storm, self.sat_storm_btn):
+            w.setVisible(manual)
+        self.sat_storm_lbl.setVisible(geo and not manual)
+        self._refresh_storm_label()
+
+    def _refresh_storm_label(self):
+        raw = self.sat_storm.currentText().strip()
+        if not raw or raw in self._STORM_PLACEHOLDERS:
+            self.sat_storm_lbl.setText(
+                "No storm aimed — click a storm's box on the map.")
+        else:
+            self.sat_storm_lbl.setText(f"Aimed at  {raw}")
+
+    def _on_sat_storm_text(self, _t=""):
+        self._refresh_storm_label()
+        p = getattr(self, "sat_map_panel", None)
+        if p is not None:
+            p.set_storm(self._selected_storm_arg())
+
+    def _on_sat_storms_located(self, ok):
+        """The map's storm locator came back (or did not): the manual picker
+        is the fallback for exactly the case where it did not."""
+        if bool(ok) == (not self._sat_storm_locator_failed):
+            return
+        self._sat_storm_locator_failed = not ok
+        self._sync_storm_picker_visibility()
+
+    @staticmethod
+    def _storm_combo_label(name, kind, vmax, desig=""):
+        """'DUJUAN (24W) [TC 65kt]' -- the one spelling of a storm row, shared
+        by ⟳ Storms and a pick off the map."""
+        tag = "INVEST" if kind == "invest" else "TC"
+        wind = f" {vmax}kt" if vmax else ""
+        head = (name if (not desig or str(name).upper() == str(desig).upper())
+                else f"{name} ({desig})")
+        return f"{head} [{tag}{wind}]"
+
+    def _aim_sat_storm(self, storm):
+        """A storm box was clicked on the sector map: point the floater at it.
+
+        The basin goes first (changing it empties the storm list), then the
+        list is filled from what the map already located -- the same b-deck
+        read ⟳ Storms would spend a subprocess on -- and the clicked storm is
+        selected with signals live, so the microwave probe and the map's own
+        highlight follow it like any other storm change."""
+        key_to_label = {v: k for k, v in self._BASIN_LABELS.items()}
+        basin = key_to_label.get(storm.get("basin"))
+        if basin and self.sat_basin.findText(basin) >= 0 \
+                and self.sat_basin.currentText() != basin:
+            self.sat_basin.setCurrentText(basin)
+        panel = getattr(self, "sat_map_panel", None)
+        located = list(getattr(panel, "_storm_data", None) or []) or [storm]
+        want_basin = self._selected_basin()
+
+        def _label(st):
+            v = st.get("vmax")
+            return self._storm_combo_label(
+                st.get("name") or st["id"], st.get("kind"),
+                "" if v is None else f"{int(round(v))}", st.get("desig", ""))
+
+        rows = [st for st in located
+                if want_basin == "all" or st.get("basin") == want_basin]
+        if not any(st["id"] == storm["id"] for st in rows):
+            rows.append(storm)       # a neighbor basin's storm on this disk
+        self._storm_map = {_label(st): st["id"] for st in rows}
+        self.sat_storm.blockSignals(True)
+        self.sat_storm.clear()
+        self.sat_storm.addItems(list(self._storm_map))
+        self.sat_storm.setCurrentIndex(-1)
+        self.sat_storm.setEditText("")
+        self.sat_storm.blockSignals(False)
+        self.sat_storm.setCurrentText(_label(storm))
+
     def _sync_floater_basins(self, region):
         """Repopulate the basin picker with only the basins the floater's satellite
         can image (full list for global floaters), keeping the current pick if it's
@@ -25105,10 +25209,7 @@ class WeatherLauncherApp(QMainWindow):
                 continue
             sid, name, kind, lat, lon, vmax = parts[:6]
             desig = parts[6] if len(parts) > 6 else ""
-            tag = "INVEST" if kind == "invest" else "TC"
-            wind = f" {vmax}kt" if vmax else ""
-            head = name if (not desig or name.upper() == desig.upper()) else f"{name} ({desig})"
-            label = f"{head} [{tag}{wind}]"
+            label = self._storm_combo_label(name, kind, vmax, desig)
             self._storm_map[label] = sid
             labels.append(label)
         self.sat_storm.blockSignals(True)

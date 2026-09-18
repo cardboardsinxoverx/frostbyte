@@ -510,3 +510,80 @@ def test_geocolor_does_not_become_red_visible_on_the_way_out_of_a_floater():
     win.sat_sector.setCurrentText("CONUS")
     _settle(50)
     assert _sat_code(win) == "14", "GeoColor came out as the red visible band"
+
+
+# --- a storm floater is aimed on the map, not on the rail ------------------
+_DUJUAN = {"id": "WP242026", "name": "DUJUAN", "desig": "24W",
+           "kind": "cyclone", "lat": 26.4, "lon": 140.2, "lon180": 140.2,
+           "vmax": 65.0, "basin": "wpac", "valid": "18:00Z", "dr_h": 2.4,
+           "box": [132.7, 147.7, 18.9, 33.9]}
+_KROSA = dict(_DUJUAN, id="WP252026", name="KROSA", desig="25W", vmax=35.0)
+_INVEST = dict(_DUJUAN, id="IO902026", name="90B", desig="90B",
+               kind="invest", basin="nio", vmax=20.0)
+_HIM_FLOATER = "Storm Floater (raw-band Vis/IR/WV)"
+
+
+def _on_floater(win):
+    win.sat_bird.setCurrentText("Himawari-9")
+    win.sat_sector.setCurrentText(_HIM_FLOATER)
+    _settle(50)
+
+
+def test_a_geostationary_floater_has_no_storm_pickers_on_the_rail():
+    """The map draws a box on every storm, so basin / storm / ⟳ Storms are off
+    the rail; a line naming the aimed storm stands in for them."""
+    win = window()
+    win._sat_storm_locator_failed = False
+    _on_floater(win)
+    for w in (win.sat_basin, win.sat_storm, win.sat_storm_btn):
+        assert w.isHidden(), w
+    assert not win.sat_storm_lbl.isHidden()
+    # ...and a fixed sector shows neither.
+    win.sat_sector.setCurrentText("W. Pacific")
+    _settle(50)
+    assert win.sat_storm_lbl.isHidden() and win.sat_storm.isHidden()
+
+
+def test_the_pickers_come_back_when_the_map_cannot_aim():
+    win = window()
+    _on_floater(win)
+    win._on_sat_storms_located(False)           # b-decks unreachable
+    assert not win.sat_storm.isHidden() and win.sat_storm_lbl.isHidden()
+    win._on_sat_storms_located(True)
+    assert win.sat_storm.isHidden()
+    # The microwave floater's bird has no map to point at.
+    for i in range(win.sat_bird.count()):
+        bird = win.sat_bird.itemText(i)
+        if "tcweb_floater" in win.SATELLITES[bird]["sectors"].values():
+            win.sat_bird.setCurrentText(bird)
+            break
+    _settle(50)
+    assert win._current_region() == "tcweb_floater"
+    assert not win.sat_storm.isHidden() and not win.sat_basin.isHidden()
+
+
+def test_a_storm_pick_off_the_map_aims_the_whole_card():
+    win = window()
+    win._sat_storm_locator_failed = False
+    win.sat_bird.setCurrentText("Himawari-9")
+    win.sat_sector.setCurrentText("W. Pacific")
+    win.sat_map_panel._storm_data = [_DUJUAN, _KROSA, _INVEST]
+    win._on_sat_panel_pick({"key": "himawari_raw_floater",
+                            "label": _HIM_FLOATER, "extent": None,
+                            "bird": "Himawari-9", "storm": dict(_DUJUAN)})
+    assert win._current_region() == "himawari_raw_floater"
+    assert win.sat_basin.currentText() == "W. Pacific"
+    assert win._selected_storm_arg() == "WP242026"
+    assert win.sat_storm.currentText() == "DUJUAN (24W) [TC 65kt]"
+    # Its basin-mates ride along; the N. Indian invest does not.
+    rows = [win.sat_storm.itemText(i) for i in range(win.sat_storm.count())]
+    assert rows == ["DUJUAN (24W) [TC 65kt]", "KROSA (25W) [TC 35kt]"]
+    assert "DUJUAN" in win.sat_storm_lbl.text()
+    assert win.sat_map_panel._storm_sel == "WP242026"
+    # A storm in a basin this floater does not list still aims (the engine
+    # widens the search once): the id goes through as typed.
+    win._on_sat_panel_pick({"key": "himawari_raw_floater",
+                            "label": _HIM_FLOATER, "extent": None,
+                            "bird": "Himawari-9",
+                            "storm": dict(_INVEST, basin="cpac")})
+    assert win._selected_storm_arg() == "IO902026"
