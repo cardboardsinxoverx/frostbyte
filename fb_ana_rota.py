@@ -1,0 +1,176 @@
+"""The analysis rota's bookkeeping: which analysis chart is built, where it
+is, and whether it is still current.
+
+The Charts page (fb_codmodels / gui_web/model_page.html) has two sides. The
+Forecast side is fed by the fan rota, which files every hour it renders in
+PREVIEW_ROOT/_fans.json. This is the same thing for the Analysis side: the
+launcher's analysis lane (frostbyte_gui._ana_*) renders the chart on screen —
+and then the rest of the group it sits in — into the preview scratch, and
+files each one HERE, so the page shows a chart by looking it up rather than
+by starting a run that lands on the Preview tab.
+
+Three rules carried over from the fan rota, because each was learned there:
+
+  the key is DERIVED from the command   a hand-kept tuple beside it forgets a
+                                        flag one day and serves a different
+                                        chart under the right label
+  freshness lives on DISK               relaunching the app does not restart
+                                        the queue
+  the child says what it made           the ✅ lines, never a guess at a name
+
+No Qt in here, so the tests need no display.
+"""
+import json
+import os
+import re
+import time
+
+INDEX_NAME = "_analysis.json"
+
+# How long a built chart answers for its product. The CONUS row reads the
+# hourly RAP and the surface obs; every other row reads GFS, whose analysis
+# moves with the 6-hourly cycle — asked at half that so a new cycle is on the
+# page within three hours of posting, not six.
+REFRESH_S = {"conus": 3600}
+DEFAULT_REFRESH_S = 3 * 3600
+
+# A chart that failed sits out rather than winning every slot forever.
+FAIL_COOLDOWN_S = 20 * 60
+FAIL_COOLDOWN_MAX_S = 3 * 3600
+
+# Groups the rota builds only when one of their products is ON SCREEN: the
+# 14-day severe suite is a GEFS ensemble run per product, which is an
+# afternoon of CPU to walk ahead through unasked.
+NO_WALK_GROUPS = ("Severe 14-Day",)
+
+_SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
+
+
+def refresh_s(region_key):
+    return REFRESH_S.get(region_key, DEFAULT_REFRESH_S)
+
+
+def key(command):
+    """The chart a command describes: the script and every argument, without
+    the interpreter in front (the dev tree and the installed app run the same
+    chart with different pythons)."""
+    argv = [str(a) for a in (command or [])]
+    if len(argv) < 2:
+        return ""
+    return " ".join([os.path.basename(argv[1])] + argv[2:])
+
+
+def reported(log_text):
+    """Every product the child said it saved, in save order, once each."""
+    out, seen = [], set()
+    for ln in str(log_text or "").splitlines():
+        for pat in _SAVED:
+            m = re.search(pat, ln, re.IGNORECASE)
+            if m:
+                hit = m.group(1).strip()
+                if hit not in seen:
+                    seen.add(hit)
+                    out.append(hit)
+                break
+    return out
+
+
+def index_path(root):
+    return os.path.join(root, INDEX_NAME)
+
+
+def load(root):
+    try:
+        with open(index_path(root), "r", encoding="utf-8") as f:
+            idx = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return idx if isinstance(idx, dict) else {}
+
+
+def save(root, idx):
+    """Written whole and renamed into place: the page reads this file on
+    every refresh, and half a file is an empty page."""
+    path = index_path(root)
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(root, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(idx, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
+def register(root, k, paths, label="", now=None):
+    """File what a build made under its key. Only paths that exist are kept;
+    a build that made nothing files nothing and returns None (the caller
+    books that as a failure — exit 0 is not a chart)."""
+    keep = [os.path.abspath(p) for p in (paths or []) if p and os.path.exists(p)]
+    if not k or not keep:
+        return None
+    idx = load(root)
+    rec = {"paths": keep, "at": float(now if now is not None else time.time()),
+           "label": str(label or "")}
+    idx[k] = rec
+    # Records whose charts are gone (the scratch is swept by age) go with them.
+    for other in [o for o, r in idx.items()
+                  if not any(os.path.exists(p) for p in (r or {}).get("paths", []))]:
+        idx.pop(other, None)
+    save(root, idx)
+    return rec
+
+
+def lookup(root, k, max_age=None, now=None, idx=None):
+    """The built chart for this key, or None. With `max_age`, only one still
+    current — without it, whatever is there: a chart an hour old is a better
+    thing to look at while the next one renders than a black pane."""
+    rec = (idx if idx is not None else load(root)).get(k)
+    if not isinstance(rec, dict):
+        return None
+    paths = [p for p in rec.get("paths") or [] if os.path.exists(p)]
+    if not paths:
+        return None
+    at = float(rec.get("at") or 0.0)
+    if max_age is not None:
+        if (now if now is not None else time.time()) - at > max_age:
+            return None
+    return {"paths": paths, "at": at, "label": rec.get("label", "")}
+
+
+def cooldown(fails, k, now=None):
+    """Book one more failure for `k` in the ledger `fails`
+    ({key: (count, not_before)}); returns the wait in seconds."""
+    n = fails.get(k, (0, 0.0))[0] + 1
+    wait = min(FAIL_COOLDOWN_S * n, FAIL_COOLDOWN_MAX_S)
+    fails[k] = (n, (now if now is not None else time.time()) + wait)
+    return wait
+
+
+def pick(candidates, root, max_age, fails=None, now=None):
+    """The next chart to build from `candidates` ([(key, ...)], the one on
+    screen first), skipping anything cooling down:
+
+      1. the chart ON SCREEN, if it is not current;
+      2. the first chart that has NEVER been built -- a black pane is worse
+         than an old chart, and the walk is the row's whole catalog now, so
+         "first stale in order" would re-render the head of the list every
+         hour and never reach its tail;
+      3. the STALEST of the rest.
+    """
+    now = now if now is not None else time.time()
+    fails = fails or {}
+    idx = load(root)
+    stale = []
+    for n, cand in enumerate(candidates):
+        k = cand[0]
+        if not k or now < fails.get(k, (0, 0.0))[1]:
+            continue
+        if lookup(root, k, max_age=max_age, now=now, idx=idx) is not None:
+            continue
+        old = lookup(root, k, idx=idx)
+        if n == 0 or old is None:
+            return cand
+        stale.append((old["at"], n, cand))
+    return min(stale)[2] if stale else None

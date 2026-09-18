@@ -83,6 +83,13 @@ try:
     import fb_trop_auto
 except Exception:
     fb_trop_auto = None
+# The analysis rota's bookkeeping (the Charts page's Analysis side): which
+# chart is built, where, and whether it is still current. Guarded the same
+# way: without it the page's Analysis side simply has nothing pre-made.
+try:
+    import fb_ana_rota
+except Exception:
+    fb_ana_rota = None
 # --- end FrostByte paths ---
 import re
 import sys
@@ -2725,6 +2732,10 @@ FAN_MAX_FRAMES = 200
 # would start a fan for a combination that existed for 40 ms. The rota waits
 # for the recipe to hold still.
 FAN_SETTLE_S = 45
+# The analysis lane (the Charts page's Analysis side, _ana_tick): one chart
+# is a minute or so, the 14-day severe suite several — a lane still going
+# after this long is hung, and is killed like a hung fan piece.
+ANA_BUILD_DEADLINE_S = 30 * 60
 
 # After a failed build the product COOLS DOWN instead of retrying next
 # tick. Without this a product that always fails is always the stalest,
@@ -15254,8 +15265,8 @@ class WeatherLauncherApp(QMainWindow):
         # one loop over names rather than four copies of the dance.
         for _attr in ("_globe_auto_proc", "_globe_watch_proc",
                       "_globe_overlay_proc",
-                      "_globe_frame_proc", "_fan_proc", "_satrad_boot_warm",
-                      "_nexrad_proc"):
+                      "_globe_frame_proc", "_fan_proc", "_ana_proc",
+                      "_satrad_boot_warm", "_nexrad_proc"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -16391,6 +16402,13 @@ class WeatherLauncherApp(QMainWindow):
         (e.g. the CONUS/mesoanalysis Save + Find buttons) can find its own
         latest product in the product window without guessing from the
         title."""
+        if getattr(self, "_cmd_capture", None) is not None:
+            # The analysis rota asking a row what its Generate WOULD run (see
+            # _ana_command): the argv is the answer, and nothing starts. Not
+            # a use of the product either, so Recents hears nothing.
+            self._cmd_capture.append([str(a) for a in command])
+            self._recent_pending = None
+            return None
         card = self._make_job_card(self._job_title(command), closable=True)
         self._dispatch_to_card(card, command, output_image_name, want_anim,
                                interactive, tag)
@@ -17917,6 +17935,362 @@ class WeatherLauncherApp(QMainWindow):
         # minute of the tick between every twelve hours.
         QTimer.singleShot(1500, self._fan_tick)
 
+    # ------------------------------------------------------------------
+    # THE ANALYSIS ROTA — the Charts page's Analysis side, already made.
+    #
+    # Evan, 2026-09-18, looking at "Loading 300 mb Wind Speed analysis data…
+    # — Preview tab." on a black pane: "i want the products produced from the
+    # analysis charts tab to be shown in the same tab here. also, I'd like if
+    # it were something that was automatically made like the globe analysis
+    # and forecast charts". A pick on that side used to press the row's own
+    # Generate: a job card, a render into wherever Generate files, and the
+    # Preview tab raised over the page that asked.
+    #
+    # Now it is the fan rota's shape. The chart ON SCREEN first, then the rest
+    # of the group it sits in (the list you are about to click down), each in
+    # a background lane into the preview scratch, filed in
+    # PREVIEW_ROOT/_analysis.json (fb_ana_rota) under a key derived from the
+    # command. The page looks the chart up; nothing lands on the Preview tab.
+    #
+    # THE COMMAND IS THE ROW'S OWN. Thirteen on_run_* handlers each read their
+    # row's sector, domain, hatch, radar, METAR, Boxology and roads switches;
+    # a second copy of that here would drift the first time a row grew a
+    # switch. So the rota asks the handler, with _spawn_job answering into
+    # _cmd_capture instead of starting anything.
+    # ------------------------------------------------------------------
+    def _ana_command(self, key, label=None):
+        """What `key`'s row would run for `label` (None: what it is set to)
+        — the argv, or None. Nothing is started and the row is left as found:
+        the product combo moves with its signals blocked and is put back, so
+        neither the saved pickers nor the page hear about it."""
+        spec = self._MESO_MENU_ROWS.get(key)
+        if not spec:
+            return None
+        tcb = getattr(self, spec[1], None)
+        run = getattr(self, spec[2], None)
+        if tcb is None or not callable(run):
+            return None
+        was = tcb.currentIndex()
+        blocked = tcb.blockSignals(True)
+        self._cmd_capture = []
+        lent = None
+        try:
+            if label is not None:
+                i = tcb.findText(label)
+                if i < 0:
+                    # A product of ANOTHER group: the combo only ever holds
+                    # the open group's items, and the handlers read nothing
+                    # but its text. Lent the label for the asking and taken
+                    # back below, signals blocked throughout.
+                    tcb.addItem(label)
+                    lent = i = tcb.count() - 1
+                tcb.setCurrentIndex(i)
+            run()
+            got = list(self._cmd_capture)
+        except Exception:                                 # noqa: BLE001
+            logging.exception("analysis rota: %s would not give its command", key)
+            got = []
+        finally:
+            self._cmd_capture = None
+            if lent is not None:
+                tcb.removeItem(lent)
+            tcb.setCurrentIndex(was)
+            tcb.blockSignals(blocked)
+        return got[0] if got else None
+
+    def _ana_row(self):
+        """(region key, group, product combo) the Charts page stands on."""
+        page = getattr(self, "model_browser", None)
+        if page is None:
+            return None, "", None
+        try:
+            key = page._region_spec()[0]
+        except Exception:                                 # noqa: BLE001
+            return None, "", None
+        spec = self._MESO_MENU_ROWS.get(key)
+        if not spec:
+            return None, "", None
+        gcb = getattr(self, spec[0], None) if spec[0] else None
+        return (key, gcb.currentText() if gcb is not None else "",
+                getattr(self, spec[1], None))
+
+    def _ana_spec(self, label=None):
+        """The chart on screen (or `label` on the same row) as a build spec:
+        {key, label, region, command}; None where the row has none."""
+        if fb_ana_rota is None:
+            return None
+        region, _group, tcb = self._ana_row()
+        if region is None or tcb is None:
+            return None
+        name = label if label is not None else tcb.currentText()
+        if not name:
+            return None
+        cmd = self._ana_command(region, label)
+        if not cmd:
+            return None
+        return {"key": fb_ana_rota.key(cmd), "label": name, "region": region,
+                "command": cmd}
+
+    def _ana_candidates(self, walk=True):
+        """What the rota would build, in order: the chart on screen, the rest
+        of the open group (the list a reader clicks down next), then EVERY
+        OTHER GROUP of the row's catalog, in the order the list shows them.
+
+        The whole catalog, because that is what was asked for (Evan,
+        2026-09-18: "i asked for the analysis to load as the app starts, i
+        meant ALL of the analysis here. not just the first product that
+        happens to be there when analysis is selected"). NO_WALK_GROUPS still
+        sit out unless one of theirs is on screen. fb_ana_rota.pick is what
+        keeps a walk this long honest: never-built charts go before stale
+        ones, so the far end of the list is reached at all."""
+        first = self._ana_spec()
+        if first is None:
+            return []
+        out = [first]
+        region, group, tcb = self._ana_row()
+        if not walk:
+            return out
+        names = []
+        if group not in fb_ana_rota.NO_WALK_GROUPS:
+            names += [tcb.itemText(i) for i in range(tcb.count())]
+        for g, items in (getattr(self, "_meso_row_groups", {})
+                         .get(region) or {}).items():
+            if g != group and g not in fb_ana_rota.NO_WALK_GROUPS:
+                names += list(items)
+        seen = {first["label"]}
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            spec = self._ana_spec(name)
+            if spec is not None:
+                out.append(spec)
+        return out
+
+    def _ana_lookup(self, fresh=False):
+        """The built chart for what is on screen: {paths, at, label} or None.
+        Any age unless `fresh` — an hour-old chart is a better thing to read
+        while the next one renders than a black pane."""
+        spec = self._ana_spec()
+        if spec is None:
+            return None
+        return fb_ana_rota.lookup(
+            PREVIEW_ROOT, spec["key"],
+            max_age=(fb_ana_rota.refresh_s(spec["region"]) if fresh else None))
+
+    def _ana_state(self):
+        """For the page: (word, sentence) on what the lane is doing about the
+        chart on screen — building / queued / cooldown / fresh / idle."""
+        spec = self._ana_spec()
+        if spec is None:
+            return "", ""
+        busy = getattr(self, "_ana_spec_now", None)
+        if getattr(self, "_ana_proc", None) is not None and busy:
+            if busy["key"] == spec["key"]:
+                return "building", f"Rendering {spec['label']}…"
+            return "queued", (f"Rendering {busy['label']} first; "
+                              f"{spec['label']} is next.")
+        cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])
+        if cool and cool[1] > time.time():
+            mins = int((cool[1] - time.time()) // 60) + 1
+            return "cooldown", (f"The last render of {spec['label']} failed; "
+                                f"the rota tries again in {mins} min. "
+                                "Generate tries now.")
+        if self._ana_lookup(fresh=True) is not None:
+            return "fresh", ""
+        if getattr(self, "_runners", None):
+            return "user_run", ("Your own run is in flight; this chart "
+                                "renders when it finishes.")
+        return "idle", f"{spec['label']} renders in the background and appears here."
+
+    def _ana_aim(self, force=False):
+        """A pick on the page's Analysis side: build what is on screen NOW if
+        it is not current, ahead of whatever the walk was on. `force` is the
+        page's Generate — render it again whatever its age."""
+        spec = self._ana_spec()
+        if spec is None:
+            return
+        if force:
+            self._ana_forced = spec["key"]
+            (getattr(self, "_ana_fail", None) or {}).pop(spec["key"], None)
+        elif self._ana_lookup(fresh=True) is not None:
+            return
+        busy = getattr(self, "_ana_spec_now", None)
+        proc = getattr(self, "_ana_proc", None)
+        if proc is not None and busy and busy["key"] != spec["key"]:
+            logging.info("analysis rota: re-aiming at %s — dropping %s",
+                         spec["label"], busy["label"])
+            self._ana_aimed_off = proc
+            try:
+                proc.kill()              # _ana_done re-ticks onto the new aim
+            except (RuntimeError, AttributeError):
+                self._ana_proc = None
+                self._ana_tick(asked=True)
+            return
+        self._ana_tick(asked=True)
+
+    def _ana_tick(self, asked=False):
+        """One step of the analysis rota. The fan rota's gates, for the same
+        reasons (see _fan_tick): the switch, one lane, the user's own run, a
+        settled row, the cooldown, and the budget asked last and by name.
+        `asked` is a click: it builds the chart on screen even with the
+        switch off, and only that chart — the walk down the group is the
+        background's, and the switch is what allows it."""
+        if fb_ana_rota is None:
+            return
+        on = bool(getattr(self, "fan_prebuild_enabled", False))
+        if not on and not asked:
+            return
+        if getattr(self, "_ana_proc", None) is not None:
+            return
+        if getattr(self, "_runners", None):
+            return                       # the user is running something
+        try:
+            cands = self._ana_candidates(walk=on)
+        except RuntimeError:
+            return              # the window went away under a late signal
+        if not cands:
+            return
+        first = cands[0]
+        now = time.time()
+        if not asked:
+            seen_key, seen_at = getattr(self, "_ana_seen", (None, 0.0))
+            if seen_key != first["key"]:
+                self._ana_seen = (first["key"], now)
+                return
+            if now - seen_at < FAN_SETTLE_S:
+                return
+        else:
+            self._ana_seen = (first["key"], 0.0)
+        fails = getattr(self, "_ana_fail", None)
+        if fails is None:
+            fails = self._ana_fail = {}
+        forced = getattr(self, "_ana_forced", None)
+        if forced and forced == first["key"]:
+            spec = first
+        else:
+            hit = fb_ana_rota.pick(
+                [(c["key"], c) for c in cands], PREVIEW_ROOT,
+                fb_ana_rota.refresh_s(first["region"]), fails=fails, now=now)
+            spec = hit[1] if hit else None
+        if spec is None:
+            return                       # the whole group is current
+        if not (_may_start_lane() if asked else _may_start_lane(who="analysis")):
+            return
+        self._ana_forced = None
+        self._ana_build(spec)
+
+    def _ana_build(self, spec):
+        """Render one analysis chart in a background lane: into the preview
+        scratch, minimal look, no job card and nothing on the Preview tab —
+        the fan lane's contract (_fan_build), one chart at a time."""
+        if getattr(self, "_ana_proc", None) is not None:
+            return
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+        except OSError as e:
+            logging.warning("analysis rota: no preview scratch (%s) — not "
+                            "building %s", e, spec["label"])
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._ana_proc = proc
+        self._ana_spec_now = spec
+        self._ana_out = []
+        proc.readyReadStandardOutput.connect(lambda p=proc: self._ana_read(p))
+        proc.finished.connect(
+            lambda code, _st, sp=spec, p=proc: self._ana_done(sp, code, p))
+        cmd = list(spec["command"])
+        # The scratch, always, and the slim header: this chart is read on the
+        # page, and 💾 there is what files one (see _fan_build on both).
+        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT, "FB_LITE": "1"}
+        _start_lane(proc, cmd[0], cmd[1:], env=env)
+
+        def _reap(p=proc, sp=spec):
+            if getattr(self, "_ana_proc", None) is p:
+                logging.warning("analysis rota watchdog: %s exceeded %d min — "
+                                "killing the hung build", sp["label"],
+                                ANA_BUILD_DEADLINE_S // 60)
+                try:
+                    p.kill()
+                except RuntimeError:
+                    pass
+        QTimer.singleShot(ANA_BUILD_DEADLINE_S * 1000, _reap)
+        logging.info("analysis rota: building %s", spec["label"])
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()
+
+    def _ana_read(self, proc):
+        """Keep the child's narration — its ✅ lines are the only honest
+        account of what it saved and where."""
+        if proc is not getattr(self, "_ana_proc", None):
+            return
+        try:
+            text = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except (RuntimeError, AttributeError):
+            return          # the C++ half died first, or a stand-in process
+        self._ana_out.append(text)
+
+    def _ana_done(self, spec, code, finished=None):
+        proc = getattr(self, "_ana_proc", None)
+        if finished is not None and finished is not proc:
+            try:
+                finished.deleteLater()
+            except (RuntimeError, AttributeError):
+                pass
+            return
+        if proc is not None:
+            self._ana_read(proc)         # whatever was still in the pipe
+        text = "".join(getattr(self, "_ana_out", []))
+        self._ana_proc = None
+        self._ana_spec_now = None
+        self._ana_out = []
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except (RuntimeError, AttributeError):
+                pass        # died first, or a stand-in process object
+        page = getattr(self, "model_browser", None)
+        killed_on_purpose = (proc is not None and proc in (
+            getattr(self, "_ana_aimed_off", None),
+            getattr(self, "_ana_switched_off", None)))
+        aimed = proc is not None and proc is getattr(self, "_ana_aimed_off", None)
+        if killed_on_purpose:
+            # The reader moved on, or the switch went off: not a failure of
+            # the chart that was rendering (see _fan_done on the same).
+            self._ana_aimed_off = None
+            self._ana_switched_off = None
+            if page is not None:
+                page.refresh()
+            self._ana_tick(asked=aimed)
+            return
+        fails = getattr(self, "_ana_fail", None)
+        if fails is None:
+            fails = self._ana_fail = {}
+        rec = None
+        if code == 0:
+            rec = fb_ana_rota.register(PREVIEW_ROOT, spec["key"],
+                                       fb_ana_rota.reported(text),
+                                       label=spec["label"])
+        if rec is None:
+            # Exit 0 with no ✅ chart on disk is a failure too: filing nothing
+            # and asking again at once is the same render every lap, forever.
+            wait = fb_ana_rota.cooldown(fails, spec["key"])
+            logging.warning("analysis rota: %s failed (exit %s, %s) — cooling "
+                            "down %d min", spec["label"], code,
+                            "no chart reported" if code == 0 else "see log",
+                            wait // 60)
+        else:
+            fails.pop(spec["key"], None)
+            logging.info("analysis rota: %s ready (%s)", spec["label"],
+                         rec["paths"][0])
+        if page is not None:
+            page.refresh()
+        # ...and on to the next chart of the group, rather than waiting out
+        # the minute between every one.
+        QTimer.singleShot(1500, self._ana_tick)
+
     def _globe_auto_tick(self):
         """One step of the CONSTANT globe refresh: find the stalest product
         (the checked one jumps the rota when stale), rebuild it in a
@@ -19180,7 +19554,13 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand == "thickness" and boxology is not None and sw is not None:
             sw.setChecked(bool(boxology))
             box = ", Boxology on" if boxology else ", Boxology off"
-        msg = f"{label} — {code} analysis{where}{box}. Press Generate."
+        # "Press Generate" is for a window without the Charts page, where the
+        # row is what is on screen. With the page, the analysis rota renders
+        # what the page is put on and the chart lands there (see _ana_aim).
+        said = f"{label} — {code} analysis{where}{box}."
+        msg = f"{said} Press Generate."
+        auto = (f"{said} Rendering in the background; it appears on the "
+                "Charts page.")
         # THE ROW ABOVE IS OUT OF SIGHT when the model page is built: the page
         # hides the launcher column, and _ensure_visible only scrolls a
         # scroller, it never shows one. So the flash lands on nothing, and the
@@ -19193,8 +19573,9 @@ class WeatherLauncherApp(QMainWindow):
         if callable(show):
             region = next((lab for lab, spec in self._MAPWIN_REGION_ROW.items()
                            if spec[0] == key), None)
-            if region is not None and show(region, status=msg):
+            if region is not None and show(region, status=auto):
                 self._show_model_browser(True)
+                msg = auto
         return True, msg
 
     @staticmethod
@@ -19308,6 +19689,11 @@ class WeatherLauncherApp(QMainWindow):
         # As far as Recents are concerned, a run that ends in this dialog never
         # happened: a bad ICAO or a missing script is not a product you used.
         self._recent_pending = None
+        if getattr(self, "_cmd_capture", None) is not None:
+            # A row asked for its command by the analysis rota (_ana_command)
+            # and had none to give. Nobody pressed anything, so no dialog.
+            logging.info("analysis rota: a row has no command — %s", msg)
+            return
         QMessageBox.critical(self, title, str(msg))
 
     def _info(self, title, msg):
@@ -22056,6 +22442,15 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_timer.timeout.connect(self._fan_tick)
         self._fan_timer.start(60_000)
         QTimer.singleShot(120_000, self._fan_tick)
+        # The analysis rota rides the same minute (see _ana_tick) but opens
+        # AT LAUNCH, not minutes after it: "load as the app starts" was the
+        # ask, and its catalog is a long walk that wants the head start. Two
+        # looks, because the first only notes what is on screen and the
+        # settle gate (FAN_SETTLE_S) lets the second one build. The lane is
+        # nice 10 and budgeted (_may_start_lane), so the launch stays yours.
+        self._fan_timer.timeout.connect(self._ana_tick)
+        QTimer.singleShot(15_000, self._ana_tick)
+        QTimer.singleShot(15_000 + (FAN_SETTLE_S + 2) * 1000, self._ana_tick)
         # The Tropical Models page's rota rides it too (fb_tropmodels owns it):
         # the storm the tab is aimed at, already rendered when it is opened.
         # Its first look waits for the tab's own boot aim to pick a storm.
@@ -27835,7 +28230,15 @@ class WeatherLauncherApp(QMainWindow):
             # already settled. (The first look used to only RECORD the recipe,
             # so ON did nothing until the tick after it -- up to two minutes.)
             self._fan_aim()
+            self._ana_tick(asked=True)
             return
+        ana = getattr(self, "_ana_proc", None)
+        if ana is not None:
+            self._ana_switched_off = ana     # the analysis lane, the same way
+            try:
+                ana.kill()
+            except RuntimeError:
+                pass
         proc = getattr(self, "_fan_proc", None)
         if proc is not None:
             # Remembered, so _fan_done files this kill as the switch's and not

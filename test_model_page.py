@@ -542,9 +542,13 @@ def test_qts_view_hint_is_taken_once_and_never_from_the_baked_payload(page, tmp_
     assert got == {"h0": 0, "h1": 18, "h2": 18}
 
 
-def test_analysis_mode_has_no_hours_and_says_where_products_are_made(page, tmp_path):
+def test_analysis_mode_has_no_hours_and_says_its_chart_lands_here(page, tmp_path):
+    """The analysis rota makes the chart and it lands ON THIS PAGE (Evan,
+    2026-09-18: "shown in the same tab here") — the empty pane says what the
+    rota said, never "Preview tab", and the one button renders it again."""
     ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
-                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[],
+                 empty="Surface Analysis (MSLP) renders in the background and appears here.")
     got = _run(page, """
       W.FB_SET(NEXT);
       W.FB_KEY(' ');
@@ -559,9 +563,9 @@ def test_analysis_mode_has_no_hours_and_says_where_products_are_made(page, tmp_p
                                   modeSel: r.el('mode-analysis').classList.contains('selected')}));
     """, tmp_path, next_state=ana)
     assert got["playing"] is False
-    assert "Preview" in got["msg"]
+    assert "Preview" not in got["msg"] and "appears here" in got["msg"]
     assert got["controls"] == "none" and got["grid"] == "none"
-    assert got["gen"] == "Generate" and got["loopBtn"] == "none", \
+    assert got["gen"] == "↻ Render again" and got["loopBtn"] == "none", \
         "Analysis has one thing to make; the loop button belongs to Forecast"
     assert got["ev"] == [{"kind": "generate", "what": "analysis"}]
     assert got["modeSel"]
@@ -594,6 +598,32 @@ def test_the_analysis_side_offers_only_what_works_there(page, tmp_path):
     assert got["panel"] is False, "the Forecast settings stayed open over the Analysis side"
     assert got["ev"] == [{"kind": "map"}], "M must open the region map on either side"
     assert got["settings"] is False
+
+
+def test_an_analysis_chart_on_screen_can_be_saved_and_says_when_it_is_rendering(page, tmp_path):
+    """With a chart up on the Analysis side, 💾 (and D) keep it; and while
+    the rota renders its replacement the button is busy and says so."""
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], skip=[],
+                 built={"0": "file:///x/mslp.png?v=1"},
+                 building="Rendering Surface Analysis (MSLP)…",
+                 rota="building", rota_hint="Rendering Surface Analysis (MSLP)…")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      events();
+      W.FB_KEY('d');
+      console.log(JSON.stringify({save: r.el('saveToggle').style.display,
+                                  label: r.el('saveLabel').textContent,
+                                  gen: r.el('genhour').textContent,
+                                  off: r.el('genhour').disabled,
+                                  why: r.el('why').textContent,
+                                  msg: r.el('emptyMsg').textContent,
+                                  ev: events()}));
+    """, tmp_path, next_state=ana)
+    assert got["save"] != "none" and got["label"] == "Save this chart"
+    assert got["gen"] == "↻ Rendering…" and got["off"] is True
+    assert "Rendering" in got["why"] and got["msg"] == ""
+    assert got["ev"] == [{"kind": "save", "hour": 0}]
 
 
 def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):

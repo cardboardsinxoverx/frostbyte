@@ -394,40 +394,46 @@ class ModelBrowser(QWidget):
         return "idle", "The rota builds the missing hours in the background; ↻ Build starts the next piece now."
 
     def _find_analysis_frames(self):
-        """Find the newest built analysis image or frame for the CURRENT product & region."""
-        import glob
-        import os
-        owner = self._owner
-        _g, type_cb, _run = self._row()
-        product = type_cb.currentText() if type_cb is not None else ""
-        if not product:
+        """The chart the analysis rota built for the product and region on
+        screen, as {0: path} — looked up in the rota's own index under the
+        key of the row's own command (the launcher's _ana_lookup), never
+        globbed for by name: a name match served whichever file happened to
+        contain the word, from any region and any sector. Any age: an
+        hour-old analysis stays up while the next one renders."""
+        fn = getattr(self._owner, "_ana_lookup", None)
+        if not callable(fn):
             return {}
-
-        cmd_map = getattr(owner, "_ANALYSIS_CMD", {}) or {}
-        subcommand = dict(cmd_map).get(product, product)
-        if subcommand == "Surface Analysis (MSLP)":
-            subcommand = "mslp"
-
         try:
-            from fb_paths import CACHE_DIR, OUTPUT_DIR
-            preview_root = os.path.join(CACHE_DIR, "preview")
-            stem = str(subcommand).lower().replace(" ", "_").replace("(", "").replace(")", "")
-            pats = [
-                os.path.join(preview_root, "mesoanalysis", "*", f"*{stem}*.png"),
-                os.path.join(preview_root, "*", "*", f"*{stem}*.png"),
-                os.path.join(OUTPUT_DIR, "*", f"*{stem}*.png"),
-            ]
-            cands = [p for pat in pats for p in glob.glob(pat) if os.path.exists(p)]
-            if cands:
-                best = max(cands, key=os.path.getmtime)
-                return {0: best}
-        except Exception:
-            pass
-        return {}
+            rec = fn()
+        except Exception:                                     # noqa: BLE001
+            logger.exception("model page: the analysis lookup failed")
+            return {}
+        paths = (rec or {}).get("paths") or []
+        return {0: paths[0]} if paths else {}
 
-    def _auto_generate_analysis(self):
-        if self._mode == "Analysis" and not self._frames:
-            self._generate(what="analysis")
+    def _auto_generate_analysis(self, force=False):
+        """Tell the analysis rota what is on screen. It renders the chart in
+        a background lane and this page shows it when it lands — the row's
+        own Generate is NOT pressed, which is a job card and the Preview tab
+        raised over the page that asked."""
+        if self._mode != "Analysis":
+            return
+        fn = getattr(self._owner, "_ana_aim", None)
+        if callable(fn):
+            try:
+                fn(force=force)
+            except Exception:                                 # noqa: BLE001
+                logger.exception("model page: could not aim the analysis rota")
+
+    def _analysis_status(self):
+        """(word, sentence) from the rota on the chart on screen."""
+        fn = getattr(self._owner, "_ana_state", None)
+        if not callable(fn):
+            return "", ""
+        try:
+            return fn()
+        except Exception:                                     # noqa: BLE001
+            return "", ""
 
     def payload(self):
         """The page's whole state, as one dict. Cheap enough to build on any
@@ -454,6 +460,16 @@ class ModelBrowser(QWidget):
             warm = None
         built = {str(h): fb_model_web.frame_url(p)
                  for h, p in sorted(self._frames.items())}
+        if self._mode != "Forecast":
+            # An analysis is re-rendered under the SAME name when its valid
+            # time has not moved, and the page keys a decoded frame by URL —
+            # so the URL carries the file's time, or a fresh chart would sit
+            # behind the old pixels.
+            for h, p in self._frames.items():
+                try:
+                    built[str(h)] += f"?v={int(os.path.getmtime(p))}"
+                except OSError:
+                    pass
         geo_, run_stamp = None, ""
         if self._frames:
             first = self._frames[min(self._frames)]
@@ -492,7 +508,11 @@ class ModelBrowser(QWidget):
                 and busy.get("key") == spec.get("key")):
             n = len(busy.get("hours") or [])
             building = f"building {n} hours…" if n else "building…"
-        rota, rota_hint = self._rota(spec, hours, building) if self._mode == "Forecast" else ("", "")
+        if self._mode == "Forecast":
+            rota, rota_hint = self._rota(spec, hours, building)
+        else:
+            rota, rota_hint = self._analysis_status()
+            building = rota_hint if rota in ("building", "queued") else ""
         fronts_cb = getattr(owner, "fcst_fronts", None)
         _k, _c, fcst_code = self._region_spec()
         still = getattr(owner, "fcst_still", None)
@@ -524,7 +544,8 @@ class ModelBrowser(QWidget):
             "empty": ("No hour of this fan is built yet — ↻ Build renders "
                       "the missing hours in the background, and the squares "
                       "light up as they land." if self._mode == "Forecast"
-                      else f"Loading {product} analysis data..."),
+                      else (rota_hint or f"{product} renders in the "
+                            "background and appears here.")),
             "status": self._status, "status_seq": self._status_seq,
         }
         return state
@@ -1127,6 +1148,9 @@ class ModelBrowser(QWidget):
         self._mode = "Analysis"
         if status:
             self._say(status)
+        # The ANALYSIS rota is aimed, though: the chart that was handed over
+        # is the one to render, and it appears here without a Generate.
+        self._auto_generate_analysis()
         self.refresh()
         return True
 
@@ -1146,6 +1170,13 @@ class ModelBrowser(QWidget):
         decide still-or-loop behind the page's back; the page's two buttons
         set it: this hour as a chart, or the window as a loop with an MP4."""
         owner = self._owner
+        if self._mode != "Forecast" and callable(getattr(owner, "_ana_aim", None)):
+            # The Analysis side's Generate renders the chart again NOW and it
+            # lands HERE — the page is where analysis charts are read; 💾 is
+            # what files one in the output tree.
+            self._auto_generate_analysis(force=True)
+            self.refresh()
+            return
         _g, _t, run = self._row()
         if not callable(run):
             return
@@ -1278,6 +1309,22 @@ class ModelBrowser(QWidget):
         except (TypeError, ValueError):
             h = self._hour
         path = self._frames.get(h)
+        if self._mode != "Forecast":
+            # An analysis chart is a file of its own in the scratch, not a
+            # frame of a loop: it is kept at its matching place in the output
+            # tree under its own name, with whatever the run wrote beside it.
+            keep = getattr(self._owner, "_keep_preview", None)
+            if not path or not callable(keep):
+                self._say("⚠ Nothing on screen to save.")
+                self.refresh()
+                return
+            try:
+                dest = keep(path)
+                self._say(f"💾 Saved · {os.path.dirname(dest)}")
+            except Exception as e:                            # noqa: BLE001
+                self._say(f"⚠ Could not save the chart — {e}")
+            self.refresh()
+            return
         keep = getattr(self._owner, "_keep_anim_frame", None)
         if not path or not callable(keep):
             self._say("⚠ Nothing on screen to save.")

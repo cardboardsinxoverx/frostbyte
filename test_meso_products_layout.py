@@ -23,6 +23,15 @@ def app():
 @pytest.fixture(scope="module")
 def win(app):
     w = G.WeatherLauncherApp()
+    # THE ANALYSIS LANE IS STUBBED for the whole module. Every handoff and
+    # every pick on the page's Analysis side aims the analysis rota (see
+    # _ana_aim), and a real _ana_build spawns a weather_maps render that
+    # outlives pytest. It also leaves its QProcess in _ana_proc on this shared
+    # window: nothing here pumps events between tests, so _ana_done never
+    # runs, and the NEXT handoff only kills the piece in flight and waits for
+    # a finished signal instead of building. A test that wants to see the
+    # builds monkeypatches its own recorder over this one.
+    w._ana_build = lambda spec: None
     yield w
     w.close()
 
@@ -571,7 +580,8 @@ def test_browse_carries_boxology_onto_a_thickness_chart(win):
 
 
 def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
-                                                                 monkeypatch):
+                                                                 monkeypatch,
+                                                                 tmp_path):
     """300 mb wind over Europe on Browse, 🗺 Chart in Products. The EU row was
     armed and flashed inside the launcher column the model page hides, and
     the status line said "Press Generate" while the only Generate on screen
@@ -588,6 +598,19 @@ def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
     aimed = []
     monkeypatch.setattr(win, "_fan_aim", lambda: aimed.append(1),
                         raising=False)
+    # The ANALYSIS rota is what the handoff aims now (2026-09-18: the chart
+    # renders in the background and lands on the page, no Generate needed).
+    built = []
+    monkeypatch.setattr(win, "_ana_build", lambda spec: built.append(spec),
+                        raising=False)
+    monkeypatch.setattr(win, "_runners", [], raising=False)
+    # An idle lane with no cooldowns: a piece in flight turns the handoff into
+    # a kill-and-wait (see _ana_aim), which this test never pumps events for.
+    monkeypatch.setattr(win, "_ana_proc", None, raising=False)
+    monkeypatch.setattr(win, "_ana_fail", {}, raising=False)
+    import frostbyte_gui as _g
+    monkeypatch.setattr(_g, "PREVIEW_ROOT", str(tmp_path))
+    monkeypatch.setattr(_g, "_may_start_lane", lambda *a, **k: True)
     page = _products(win)
     win.fcst_region.setCurrentText("CONUS")
     mb._mode = "Forecast"
@@ -596,21 +619,23 @@ def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
         ok, why = win._mapwin_in_products("wind300", "Europe", None)
         assert ok, why
         assert win.eu_map_type.currentText() == "300 mb Wind Speed"
+        assert [b["label"] for b in built] == ["300 mb Wind Speed"], \
+            "the handoff did not start the armed chart in the analysis lane"
+        assert "wind300" in built[0]["command"]
 
-        # "Press Generate": the one on screen, sending what the page's button
-        # sends on the side the page is on (gui_web/model_page.html, genhour).
+        # The page's own button renders it AGAIN, in the same lane — never
+        # the row's Generate, which is a job card and the Preview tab raised.
         runs = []
-        monkeypatch.setattr(win, "on_run_eu", lambda: runs.append("eu"),
-                            raising=False)
         monkeypatch.setattr(win, "on_run_fcst", lambda: runs.append("fcst"),
                             raising=False)
+        jobs = []
+        monkeypatch.setattr(win, "_make_job_card",
+                            lambda *a, **k: jobs.append(a), raising=False)
         st = mb.payload()
-        if st["mode"] == "Forecast":
-            mb.apply_event({"kind": "generate", "what": "still", "hour": 0})
-        else:
-            mb.apply_event({"kind": "generate", "what": "analysis"})
-        assert runs == ["eu"], \
-            f"the page's Generate ran {runs}, not the EU analysis row armed"
+        mb.apply_event({"kind": "generate", "what": "analysis"})
+        assert [b["label"] for b in built] == ["300 mb Wind Speed"] * 2
+        assert not runs and not jobs, \
+            "the page's Generate started a job instead of the analysis lane"
         assert (st["mode"], st["region"]) == ("Analysis", "Europe")
         assert st["product"] == "300 mb Wind Speed"
 

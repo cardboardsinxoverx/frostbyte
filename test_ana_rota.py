@@ -1,0 +1,335 @@
+"""The analysis rota: the Charts page's Analysis side, already made.
+
+Evan, 2026-09-18: "i want the products produced from the analysis charts tab
+to be shown in the same tab here. also, I'd like if it were something that
+was automatically made like the globe analysis and forecast charts".
+
+Two tiers, both cheap. fb_ana_rota is plain bookkeeping and is tested as
+such. The lane (frostbyte_gui._ana_*) is tested on a stand-in owner that
+BORROWS the launcher's methods — no launcher, no subprocess: _ana_build is
+the seam, and every test here is about what reaches it, or does not.
+"""
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication, QComboBox, QWidget       # noqa: E402
+
+import frostbyte_gui as G                                          # noqa: E402
+import fb_ana_rota as R                                            # noqa: E402
+import fb_codmodels                                                # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# the bookkeeping
+# ---------------------------------------------------------------------------
+def test_the_key_is_the_command_without_the_interpreter():
+    a = R.key(["/venv/bin/python3", "/x/weather_maps.py", "wind300", "--sector", "NW"])
+    b = R.key(["/usr/bin/python", "/y/weather_maps.py", "wind300", "--sector", "NW"])
+    assert a == b == "weather_maps.py wind300 --sector NW"
+    assert R.key(["py", "weather_maps.py", "wind300"]) != a, "the sector fell out of the key"
+    assert R.key([]) == ""
+
+
+def test_what_was_made_is_read_from_the_childs_own_lines():
+    log = ("fetching RAP…\n✅ Map Saved: /p/a.png\nnoise .png\n"
+           "✅ Generated /p/b.png\n✅ Map Saved: /p/a.png\n")
+    assert R.reported(log) == ["/p/a.png", "/p/b.png"]
+
+
+def test_a_chart_is_filed_found_and_goes_stale(tmp_path):
+    root = str(tmp_path)
+    png = tmp_path / "wind300.png"
+    png.write_bytes(b"x")
+    assert R.register(root, "k", [str(png)], label="300 mb Wind Speed", now=1000.0)
+    assert R.lookup(root, "k")["paths"] == [str(png)]
+    assert R.lookup(root, "k", max_age=3600, now=2000.0) is not None
+    assert R.lookup(root, "k", max_age=3600, now=1000.0 + 3601) is None, "never goes stale"
+    assert R.lookup(root, "k") is not None, "a stale chart is still a chart to look at"
+    png.unlink()
+    assert R.lookup(root, "k") is None, "a record outlived its file"
+
+
+def test_a_build_that_made_nothing_files_nothing(tmp_path):
+    assert R.register(str(tmp_path), "k", ["/nowhere/a.png"]) is None
+    assert R.register(str(tmp_path), "k", []) is None
+    assert R.load(str(tmp_path)) == {}
+
+
+def test_the_next_chart_is_the_first_stale_one_not_cooling(tmp_path):
+    root = str(tmp_path)
+    png = tmp_path / "a.png"
+    png.write_bytes(b"x")
+    R.register(root, "fresh", [str(png)], now=1000.0)
+    cands = [("fresh", 1), ("cooling", 2), ("stale", 3)]
+    fails = {"cooling": (1, 5000.0)}
+    assert R.pick(cands, root, 3600, fails=fails, now=1100.0) == ("stale", 3)
+    assert R.pick(cands, root, 3600, fails=fails, now=6000.0) == ("fresh", 1)
+    assert R.pick([("fresh", 1)], root, 3600, now=1100.0) is None
+
+
+def test_a_never_built_chart_goes_before_a_stale_one_and_stalest_first(tmp_path):
+    """The walk is the row's whole catalog, longer than a refresh: "first
+    stale in order" would re-render the head hourly and never reach the tail."""
+    root = str(tmp_path)
+    png = tmp_path / "a.png"
+    png.write_bytes(b"x")
+    R.register(root, "screen", [str(png)], now=9000.0)
+    R.register(root, "old", [str(png)], now=2000.0)
+    R.register(root, "older", [str(png)], now=1000.0)
+    cands = [("screen", 0), ("old", 1), ("older", 2), ("never", 3)]
+    assert R.pick(cands, root, 3600, now=9100.0) == ("never", 3)
+    assert R.pick(cands[:3], root, 3600, now=9100.0) == ("older", 2)
+    # ...but the chart ON SCREEN outranks both.
+    assert R.pick(cands, root, 3600, now=99000.0) == ("screen", 0)
+
+
+# ---------------------------------------------------------------------------
+# the lane
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+class Page:
+    def __init__(self):
+        self._mode = "Analysis"
+        self.refreshed = 0
+
+    def _region_spec(self):
+        return ("eu", "EU", "EU")
+
+    def refresh(self):
+        self.refreshed += 1
+
+
+class Owner(QWidget):
+    """One analysis row and the launcher's own lane methods."""
+    _MESO_MENU_ROWS = {"eu": ("eu_map_group", "eu_map_type", "on_run_eu")}
+    for _n in ("_spawn_job", "_error", "_ana_command", "_ana_row", "_ana_spec",
+               "_ana_candidates", "_ana_lookup", "_ana_state", "_ana_aim",
+               "_ana_tick", "_ana_done", "_ana_read"):
+        locals()[_n] = getattr(G.WeatherLauncherApp, _n)
+    del _n
+
+    def __init__(self):
+        super().__init__()
+        self.eu_map_group = QComboBox(self)
+        self.eu_map_group.addItems(["Upper Air"])
+        self.eu_map_type = QComboBox(self)
+        self.eu_map_type.addItems(["300 mb Wind Speed", "500 mb Wind Speed",
+                                   "No Such Chart"])
+        self.moves = []
+        self.eu_map_type.currentTextChanged.connect(self.moves.append)
+        self.model_browser = Page()
+        self.fan_prebuild_enabled = True
+        self._runners = set()
+        self._recent_pending = None
+        self.built = []
+        self.cards = []
+
+    def _make_job_card(self, *a, **k):          # a real run would make one
+        self.cards.append(a)
+        raise AssertionError("the rota started a JOB")
+
+    def on_run_eu(self):
+        sub = {"300 mb Wind Speed": "wind300",
+               "500 mb Wind Speed": "wind500"}.get(self.eu_map_type.currentText())
+        if sub is None:
+            self._error("Script not found: nothing")
+            return
+        self._spawn_job(["py", "eu_weather_maps.py", sub],
+                        output_image_name="DYNAMIC_CONUS")
+
+    def _ana_build(self, spec):
+        self.built.append(spec)
+        self._ana_proc = object()
+        self._ana_spec_now = spec
+        self._ana_out = []
+
+
+@pytest.fixture
+def owner(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    monkeypatch.setattr(G, "_may_start_lane", lambda *a, **k: True)
+    monkeypatch.setattr(G.QMessageBox, "critical",
+                        lambda *a, **k: pytest.fail("the rota raised a dialog"))
+    return Owner()
+
+
+def _land(owner, tmp_path, name="eu_wind300.png", code=0):
+    """The lane in flight finishes, having saved `name`."""
+    spec = owner._ana_spec_now
+    png = tmp_path / name
+    png.write_bytes(b"x")
+    owner._ana_out = [f"✅ Map Saved: {png}\n"]
+    owner._ana_done(spec, code, owner._ana_proc)
+    return png
+
+
+def test_asking_a_row_for_its_command_runs_nothing_and_moves_nothing(owner):
+    assert owner._ana_command("eu") == ["py", "eu_weather_maps.py", "wind300"]
+    assert owner._ana_command("eu", "500 mb Wind Speed") == \
+        ["py", "eu_weather_maps.py", "wind500"]
+    assert owner._ana_command("eu", "No Such Chart") is None, "and no dialog"
+    assert owner.eu_map_type.currentText() == "300 mb Wind Speed"
+    assert owner.moves == [] and owner.cards == []
+    assert owner._cmd_capture is None, "capture left on: the next Generate would run nothing"
+
+
+def test_a_pick_builds_the_chart_on_screen_at_once(owner):
+    owner._ana_aim()
+    assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"]
+    assert owner.built[0]["key"] == "eu_weather_maps.py wind300"
+    assert owner._ana_state()[0] == "building"
+
+
+def test_a_click_builds_with_the_switch_off_but_the_walk_does_not(owner, tmp_path):
+    owner.fan_prebuild_enabled = False
+    owner._ana_tick()
+    assert owner.built == [], "off means off"
+    owner._ana_aim()
+    assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"]
+    _land(owner, tmp_path)
+    owner._ana_tick(asked=True)
+    assert len(owner.built) == 1, "with the switch off the rota walked the group anyway"
+
+
+def test_a_landed_chart_is_what_the_page_shows_and_the_walk_goes_on(owner, tmp_path):
+    owner._ana_aim()
+    png = _land(owner, tmp_path)
+    assert owner._ana_lookup()["paths"] == [str(png)]
+    assert owner.model_browser.refreshed >= 1, "the page never heard it landed"
+    assert owner._ana_state()[0] == "fresh"
+    owner._ana_aim()
+    assert len(owner.built) == 1, "a current chart was rendered again on a click"
+    # the background tick: the row has to be settled first, then the NEXT of
+    # the group is built — the list the reader clicks down
+    owner._ana_seen = (owner._ana_spec()["key"], time.time() - G.FAN_SETTLE_S - 1)
+    owner._ana_tick()
+    assert [b["label"] for b in owner.built] == ["300 mb Wind Speed", "500 mb Wind Speed"]
+
+
+def test_generate_renders_a_current_chart_again(owner, tmp_path):
+    owner._ana_aim()
+    _land(owner, tmp_path)
+    owner._ana_aim(force=True)
+    assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"] * 2
+
+
+def test_the_users_own_run_and_a_busy_lane_are_not_raced(owner):
+    owner._runners = {object()}
+    owner._ana_aim()
+    assert owner.built == []
+    assert owner._ana_state()[0] == "user_run"
+    owner._runners = set()
+    owner._ana_aim()
+    owner._ana_tick(asked=True)
+    assert len(owner.built) == 1, "a second lane was started beside the first"
+
+
+def test_exit_zero_with_no_chart_cools_down_instead_of_looping(owner):
+    owner._ana_aim()
+    spec, proc = owner._ana_spec_now, owner._ana_proc
+    owner._ana_out = ["rendered fine, honest\n"]
+    owner._ana_done(spec, 0, proc)
+    assert owner._ana_lookup() is None
+    assert owner._ana_state()[0] == "cooldown"
+    owner._ana_tick(asked=True)
+    assert [b["label"] for b in owner.built][1:] == ["500 mb Wind Speed"], \
+        "the same empty render was started again instead of the next chart"
+
+
+# ---------------------------------------------------------------------------
+# the page's host
+# ---------------------------------------------------------------------------
+class HostOwner(QWidget):
+    _MAPWIN_REGION_ROW = G.WeatherLauncherApp._MAPWIN_REGION_ROW
+    _MESO_MENU_ROWS = {"eu": ("eu_map_group", "eu_map_type", "on_run_eu")}
+
+    def __init__(self, png):
+        super().__init__()
+        self.eu_map_group = QComboBox(self)
+        self.eu_map_group.addItems(["Upper Air"])
+        self.eu_map_type = QComboBox(self)
+        self.eu_map_type.addItems(["300 mb Wind Speed"])
+        self.fcst_region = QComboBox(self)
+        self.fcst_region.addItems(["CONUS", "EU"])
+        self.fcst_region.setCurrentText("EU")
+        self._meso_row_groups = {"eu": {"Upper Air": ["300 mb Wind Speed"]}}
+        self.png = png
+        self.aimed = []
+        self.ran = 0
+        self.kept = []
+
+    def on_run_eu(self):
+        self.ran += 1
+
+    def _ana_lookup(self, fresh=False):
+        return {"paths": [self.png], "at": 0.0, "label": ""} if self.png else None
+
+    def _ana_aim(self, force=False):
+        self.aimed.append(force)
+
+    def _ana_state(self):
+        return ("building", "Rendering 300 mb Wind Speed…") if not self.png else ("fresh", "")
+
+    def _keep_preview(self, path):
+        self.kept.append(path)
+        return "/out/eu/" + os.path.basename(path)
+
+
+def test_the_page_shows_the_rotas_chart_and_never_presses_the_rows_generate(app, tmp_path):
+    png = tmp_path / "eu_wind300.png"
+    png.write_bytes(b"x")
+    o = HostOwner(None)
+    mb = fb_codmodels.ModelBrowser(o)
+    mb._pick_mode("Analysis")
+    assert o.aimed == [False] and o.ran == 0, "a pick pressed the row's Generate"
+    st = mb.payload()
+    assert st["built"] == {} and st["building"].startswith("Rendering")
+    assert "Preview" not in st["empty"] and "Rendering" in st["empty"]
+
+    o.png = str(png)
+    st = mb.payload()
+    assert list(st["built"]) == ["0"]
+    assert st["built"]["0"].startswith("file://") and "?v=" in st["built"]["0"], \
+        "a chart re-rendered under the same name would sit behind the old pixels"
+    assert st["building"] == ""
+
+    mb.apply_event({"kind": "generate", "what": "analysis"})
+    assert o.aimed == [False, True] and o.ran == 0, \
+        "the Analysis side's Generate ran a job instead of the lane"
+    mb.apply_event({"kind": "save", "hour": 0})
+    assert o.kept == [str(png)], "💾 on the Analysis side kept nothing"
+
+
+def test_the_walk_is_the_whole_catalog_not_just_the_open_group(owner):
+    """Evan, 2026-09-18: "i meant ALL of the analysis here. not just the
+    first product that happens to be there"."""
+    owner._meso_row_groups = {"eu": {
+        "Upper Air": ["300 mb Wind Speed", "500 mb Wind Speed"],
+        "Surface": ["Far Chart"],
+        "Severe 14-Day": ["Never Walked"]}}
+    sub = {"Far Chart": "far", "Never Walked": "never"}
+    inner = owner.on_run_eu
+
+    def on_run_eu():
+        name = owner.eu_map_type.currentText()
+        if name in sub:
+            owner._spawn_job(["py", "eu_weather_maps.py", sub[name]],
+                             output_image_name="DYNAMIC_CONUS")
+        else:
+            inner()
+    owner.on_run_eu = on_run_eu
+    labels = [c["label"] for c in owner._ana_candidates()]
+    assert labels == ["300 mb Wind Speed", "500 mb Wind Speed", "Far Chart"]
+    # The lent label went back, and nobody heard the combo move.
+    items = [owner.eu_map_type.itemText(i)
+             for i in range(owner.eu_map_type.count())]
+    assert "Far Chart" not in items and owner.moves == []
+    assert owner.eu_map_type.currentText() == "300 mb Wind Speed"

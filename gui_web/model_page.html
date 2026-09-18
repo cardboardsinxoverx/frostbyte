@@ -261,7 +261,7 @@ button{font-family:inherit}
         <div class="featureToggles" id="mapToggle" title="Key Shortcut (M)"><b>🗺</b>Region map</div>
         <div class="featureToggles" id="settingsToggle" title="Key Shortcut (O)"><b>⚙</b>Feature settings</div>
         <div class="featureToggles" id="helpToggle" title="Key Shortcut (?)"><b>?</b>Keyboard shortcuts</div>
-        <div class="featureToggles" id="saveToggle" title="Key Shortcut (D)"><b>💾</b>Save this hour</div>
+        <div class="featureToggles" id="saveToggle" title="Key Shortcut (D)"><b>💾</b><span id="saveLabel">Save this hour</span></div>
       </div>
       <div id="controls">
         <div id="timerBar" title="Key Shortcut (← →)"><div id="slider">---</div></div>
@@ -465,7 +465,7 @@ function dropAllFrames() {
    first, and let the ones far away go. A frame already decoded appears
    with no hitch, which is the whole feel of COD's slider — and a window
    is what makes that affordable at seven megabytes a frame. */
-function isPng(f) { return !!(f && /\.png$/i.test(f.url)); }
+function isPng(f) { return !!(f && /\.png(\?|$)/i.test(f.url)); }
 /* How far from the hour on screen THIS frame may be decoded: the whole
    window for a proxy, four for a PNG. Asked of every frame, not of the one
    on screen. It used to be decided by the frame on screen alone, and the
@@ -1116,9 +1116,13 @@ function buildGrid() {
   var gl = $("genloop");
   if (S.mode !== "Forecast") {
     host.style.display = "none"; fc.style.display = "none"; gl.style.display = "none";
-    $("genhour").textContent = "Generate";
-    $("genhour").disabled = false;
-    $("why").textContent = "";
+    /* The analysis rota makes this chart on its own and it lands HERE; the
+       button renders it again now. While a chart is up and its replacement
+       is rendering, the sentence under the button says so. */
+    $("genhour").textContent = S.building ? "↻ Rendering…" : "↻ Render again";
+    $("genhour").title = "Render this analysis again now — it lands here, on this page. 💾 files the chart on screen in the output folder.";
+    $("genhour").disabled = !!S.building;
+    $("why").textContent = builtHours().length ? (S.rota_hint || "") : "";
     return;
   }
   host.style.display = ""; fc.style.display = ""; gl.style.display = "";
@@ -1241,14 +1245,18 @@ function buildModes() {
      side there is no loop and no hour, their keys do nothing, and the
      icons stood over the "made, not browsed" message offering them anyway.
      The region map applies to both sides and stays. */
-  ["settingsToggle", "helpToggle", "saveToggle"].forEach(function (id) {
+  ["settingsToggle", "helpToggle"].forEach(function (id) {
     $(id).style.display = fc ? "" : "none";
   });
+  /* ...and Save stays too, once there is a chart: the analysis rota's charts
+     land on this page, so this is where one is kept from. */
+  $("saveToggle").style.display = (fc || builtHours().length) ? "" : "none";
+  $("saveLabel").textContent = fc ? "Save this hour" : "Save this chart";
   if (!fc) popup(null);
   var em = $("emptyMsg");
   if (!fc) {
     if (!builtHours().length) {
-      var msg = S.empty ? (S.empty + " — Preview tab.") : ((S.product || "Analysis") + " — Preview tab. Loading analysis product...");
+      var msg = S.empty || ((S.product || "This analysis") + " renders in the background and appears here.");
       em.textContent = (S.why ? S.why + "\n\n" : "") + msg;
       em.classList.add("show");
     } else {
@@ -1371,7 +1379,10 @@ function onKey(ev) {
   var k = ev.key;
   if (k === "Escape") { popup(null); return; }
   if (k === "m" || k === "M") { emit({kind: "map"}); return; }   // both sides
-  if (S.mode !== "Forecast") return;
+  if (S.mode !== "Forecast") {
+    if (k === "d" || k === "D") saveHour();      // the chart on screen
+    return;
+  }
   if (k === " " || k === "Spacebar") { ev.preventDefault(); toggleLoop(); }
   else if (k === "ArrowLeft") { ev.preventDefault(); step(-1); }
   else if (k === "ArrowRight") { ev.preventDefault(); step(1); }
@@ -1388,7 +1399,8 @@ function onKey(ev) {
 function saveHour() {
   if (cur == null) { flashStatus("Nothing on screen to save."); return; }
   emit({kind: "save", hour: cur});
-  flashStatus("Saving F" + pad3(cur) + " to the output folder…");
+  flashStatus(S.mode === "Forecast" ? "Saving F" + pad3(cur) + " to the output folder…"
+                                    : "Saving this chart to the output folder…");
 }
 function wire() {
   var sl = $("slider"), tb = $("timerBar"), st = $("stage");
