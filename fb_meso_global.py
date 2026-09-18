@@ -124,15 +124,20 @@ WV_TEMP_POINTS = [0, -15.5, -30, -47, -75, -100, -109]
 
 
 def supports(subcommand):
-    """Can this product ride the globe? The upper-air family, the simulated
-    500wv, and the surface analysis can; the remaining surface fields and
-    the thermodynamic/composite families have no data path yet."""
+    """Can this product ride the globe? All of the panel does now: the
+    upper-air family, the simulated 500wv, the surface fields, the
+    thermodynamic and composite families, the bulk-shear ladder and the
+    rest of SPC's two pages (PARAM_PRODUCTS). The panel's engine gate
+    asks this before greying a button, so a product landing here is a
+    product that stops being grey."""
     return (subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
             or subcommand in (WV_PRODUCT, SFC_PRODUCT)
             or subcommand in THERMO_PRODUCTS
             or subcommand in COMPOSITE_PRODUCTS
             or subcommand in SFC_EXTRA_PRODUCTS
-            or subcommand in MISC_PRODUCTS)
+            or subcommand in MISC_PRODUCTS
+            or subcommand in SHEAR_PRODUCTS
+            or subcommand in PARAM_PRODUCTS)
 
 
 # ---------------------------------------------------------------------------
@@ -283,21 +288,31 @@ def hour_served(subcommand, when, model="blend"):
     the hour's file is actually posted is the build's own business,
     checked with the network where the network belongs."""
     if model == "ecmwf":
-        if (subcommand in THERMO_PRODUCTS
-                or subcommand in COMPOSITE_PRODUCTS):
+        if _stack_product(subcommand):
             return ("ECMWF open data carries no isobaric stack — the "
-                    "parcel and composite products ride the GFS")
+                    "parcel, composite, shear and kinematic products "
+                    "ride the GFS")
         if _off_grid(when):
             return ("ECMWF open data posts every 3 hours — step to a "
                     "00/03/06…Z hour")
         return ""
     if not _off_grid(when):
         return ""
-    if subcommand in THERMO_PRODUCTS or subcommand in COMPOSITE_PRODUCTS:
-        return ("the parcel and composite products ride the 3-hourly "
-                "isobaric stack — step to a 00/03/06…Z hour for "
-                f"{subcommand}")
+    if _stack_product(subcommand):
+        return ("the parcel, composite, shear and kinematic products "
+                "ride the 3-hourly isobaric stack — step to a "
+                f"00/03/06…Z hour for {subcommand}")
     return ""
+
+
+def _stack_product(subcommand):
+    """Does this product come off the full isobaric PROFILE stack (every
+    level's T/RH/Z/u/v) rather than off one level's blend? Those are the
+    ones the 3-hourly rung and the ECMWF gate above apply to — the whole
+    severe/kinematic half of the panel, which is one stack fetch and then
+    arithmetic."""
+    return (subcommand in THERMO_PRODUCTS or subcommand in COMPOSITE_PRODUCTS
+            or subcommand in SHEAR_PRODUCTS or subcommand in PARAM_PRODUCTS)
 
 
 def _resolve_gfs_hourly(target):
@@ -2086,9 +2101,12 @@ def emit_for(out_dir, subcommand):
                             "water vapor",
                   "valid": _meta_valid()}))
     if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
-                      + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS):
+                      + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS
+                      + SHEAR_PRODUCTS + PARAM_PRODUCTS):
         build = (build_thermo_tile if subcommand in THERMO_PRODUCTS else
                  build_composite_tile if subcommand in COMPOSITE_PRODUCTS
+                 else build_shear_tile if subcommand in SHEAR_PRODUCTS
+                 else build_param_tile if subcommand in PARAM_PRODUCTS
                  else build_sfc_extra_tile if subcommand in
                  SFC_EXTRA_PRODUCTS else
                  (lambda _s: build_pwat_tile()) if subcommand == "pwat"
@@ -2105,6 +2123,13 @@ def emit_for(out_dir, subcommand):
             # print (FB_PRINT -> _keep_globe_print) says so the way the
             # chart says it. Fill-only siblings ship no u/v and no note.
             meta["barbs"] = "850 mb wind (kt)"
+        if _t.get("u") is not None and subcommand in PARAM_PRODUCTS:
+            # ...and the two SPC products whose barbs are not wind at all:
+            # the print has to say WHICH vector, or a Bunkers-motion globe
+            # prints as a wind chart that disagrees with every other one.
+            import weather_maps as wm
+            meta["barbs"] = wm.PARAM_KINDS[subcommand].get(
+                "barb_note", subcommand) + " (kt)"
         return fb_meso_web.emit(
             out_dir, f"global_{subcommand}" + _frame_suffix(),
             [_t] + (_t.pop("_insets", None) or []),
@@ -2140,6 +2165,26 @@ COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
                       "mueshear", "mleshear", "sbshear")
 SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh")
 MISC_PRODUCTS = ("pwat", "thickness")
+# The bulk-shear ladder. It was RAP-only on the panel for a reason that
+# was never about the physics: the OCONUS adapters simply never wired it,
+# so a GFS sector had no chart to offer and the button greyed out —
+# INCLUDING on the global frame, where every other severe product builds.
+# compute_bulk_shear / compute_effective_shear want an isobaric wind stack
+# and nothing else, and the GFS carries one, so the globe builds all five.
+SHEAR_PRODUCTS = ("eshear", "shear1", "shear3", "shear6", "shear8")
+# ...and the rest of SPC's two pages, the products weather_maps keeps in
+# PARAM_KINDS: helicity, storm motion, the critical angle, the
+# storm-relative and mean winds, the lapse rates, LCL height, mixing
+# ratio, inhibition and surface theta-e. Named here rather than read off
+# the engine because this module must stay importable without cartopy and
+# the whole map stack (every weather_maps import below is inside a
+# function, deliberately); test_meso_global pins the two lists together,
+# so a product added to the engine and forgotten here fails the suite
+# instead of silently having no globe.
+PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
+                  "srw02", "srw46", "srw911", "mnwind",
+                  "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
+                  "thetaesfc")
 
 
 def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
@@ -2240,6 +2285,121 @@ def build_thermo_tile(sub):
                                 name=GLOBAL_TILE_NAME,
                                 source="GFS 0.25° isobaric stack" + when,
                                 field=fld, fmeta=fm, step_deg=0.25)
+    finally:
+        _release_engine(wm)
+
+
+def _param_fmeta(sub):
+    """fmeta off weather_maps' OWN spec for one PARAM_KINDS product — the
+    ladder, the label and the ramp all sampled from the chart's colormap
+    at runtime, the same rule _spec_fmeta follows for the CAPE family.
+    Nothing about how this product looks is written down twice."""
+    import weather_maps as wm
+    spec = wm.param_spec(sub)
+    lv = [float(v) for v in spec["levels"]]
+    cm = spec["cmap_fn"]()
+    ramp = [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 48)]
+    return spec, {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
+                  "ramp": ramp, "ticks": lv}
+
+
+def build_shear_tile(sub):
+    """One bulk-shear product on the globe: the chart's own compute half
+    (compute_effective_shear for the effective layer, compute_bulk_shear
+    for the fixed ones) over the global GFS stack, the chart's ladder and
+    colormap as the ramp.
+
+    FILL-ONLY, like the CAPE+shear composites: the shear VECTOR is what
+    the chart's barbs draw, and the viewer's barb layer means wind — a
+    tile that shipped the shear vector as u/v would put a plausible wind
+    on the readout that no model ever forecast. The source line says
+    where the barbs live, the way build_composite_tile's does."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    _release_engine(wm)
+    try:
+        _point_global(wm, us)
+        when = _apply_time(wm, us)
+        ext = list(wm.EXTENT)
+        spec = wm.SHEAR_KINDS[sub]
+        prof = wm.fetch_profile_stack(
+            ext, catalog=us.GFS_CATALOG,
+            stride=2 if (ext[1] - ext[0]) > 40 else 1,
+            want_thermo=(sub == "eshear"), want_winds=True)
+        if not prof:
+            raise RuntimeError("the profile stack came back empty "
+                               "(upstream models unavailable)")
+        if sub == "eshear":
+            du, dv, _eff = wm.compute_effective_shear(
+                prof["p"], prof["T"], prof["RH"], prof["Z"], prof["psfc"],
+                prof["U"], prof["V"])
+        else:
+            d = spec["depth"]
+            du, dv = wm.compute_bulk_shear(prof["p"], prof["U"], prof["V"],
+                                           prof["Z"], prof["psfc"], [d])[d]
+        fld = np.hypot(du, dv) * wm.MS_TO_KT
+        lv = [float(v) for v in spec["levels"]]
+        cm = wm.get_shear_cmap()
+        fm = {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
+              "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                       for t in np.linspace(0.0, 1.0, 48)],
+              "ticks": lv}
+        fld = _masked(fld, spec)
+        gx = np.asarray(prof["lon"], dtype="float64")
+        gy = np.asarray(prof["lat"], dtype="float64")
+        logging.info("global %s: field ready", sub)
+        return _tile(gx, gy, None, None, name=GLOBAL_TILE_NAME,
+                     source="GFS 0.25° isobaric stack" + when
+                            + " · shear barbs ride the chart (🗺 Chart)",
+                     field=fld, fmeta=fm, step_deg=0.25)
+    finally:
+        _release_engine(wm)
+
+
+def build_param_tile(sub):
+    """The rest of SPC's two pages on the globe — helicity, storm motion,
+    the critical angle, the storm-relative and mean winds, the lapse
+    rates, the mixed-layer ingredients and surface theta-e.
+
+    ONE compute, shared with the chart: weather_maps._param_fields is the
+    same call generate_param_map makes, so the globe cannot compute a
+    parameter a different way than the PNG of it does. The products whose
+    chart carries a vector (Bunkers motion, the mean wind) ship it as the
+    tile's u/v, because there the vector IS the product and the readout's
+    'kt' is the right word for it; everything else is fill-only."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    _release_engine(wm)
+    try:
+        _point_global(wm, us)
+        when = _apply_time(wm, us)
+        ext = list(wm.EXTENT)
+        spec, fm = _param_fmeta(sub)
+        fam = spec["family"]
+        prof = wm.fetch_profile_stack(
+            ext, catalog=us.GFS_CATALOG,
+            stride=2 if (ext[1] - ext[0]) > 40 else 1,
+            want_thermo=(fam != "kine"), want_winds=fam.startswith("kine"))
+        if not prof:
+            raise RuntimeError("the profile stack came back empty "
+                               "(upstream models unavailable)")
+        fld, du, dv, src = wm._param_fields(sub, spec, prof, "GFS")
+        if fld is None:
+            raise RuntimeError(f"the engine returned no {sub} field")
+        fld = wm.param_mask(fld, spec)
+        gx = np.asarray(prof["lon"], dtype="float64")
+        gy = np.asarray(prof["lat"], dtype="float64")
+        u = v = None
+        if du is not None and dv is not None:
+            # the tile wants m/s; _param_fields hands back the chart's knots
+            u, v = du / wm.MS_TO_KT, dv / wm.MS_TO_KT
+        src2 = "GFS 0.25° isobaric stack" + when
+        if u is not None and spec.get("barb_note"):
+            src2 += " · barbs: " + spec["barb_note"]
+        logging.info("global %s: field ready", sub)
+        return _tile(gx, gy, u, v, name=GLOBAL_TILE_NAME, source=src2,
+                     field=fld, fmeta=fm, step_deg=0.25)
     finally:
         _release_engine(wm)
 

@@ -162,6 +162,11 @@ CATEGORIES = [
         ("300 mb RH",                      "rh300",     "any"),
         ("200 mb Jet",                     "wind200",   "any"),
     ]),
+    # Both severe tabs carry SPC's own parameter set now (2026-09-17).
+    # The buoyancy ladder first, then the ingredients a forecaster reads to
+    # decide whether to believe it -- inhibition, the moisture the parcel
+    # was mixed from, the cloud base it condenses at, and the lapse rates
+    # that decide how much of it there is.
     ("Thermodynamics", [
         ("SB CAPE",                        "sbcape",    "any"),
         ("ML CAPE",                        "mlcape",    "any"),
@@ -169,15 +174,34 @@ CATEGORIES = [
         ("0-3 km CAPE",                    "cape3",     "any"),
         ("Normalized CAPE",                "ncape",     "any"),
         ("Downdraft CAPE",                 "dcape",     "any"),
+        ("ML CIN",                         "mlcin",     "rap"),
         ("MU Lifted Index",                "muli",      "any"),
+        ("Surface Theta-E",                "thetaesfc", "rap"),
+        ("100 mb Mixing Ratio",            "mixr",      "rap"),
+        ("ML LCL Height",                  "mllcl",     "rap"),
+        ("700-500 mb Lapse Rate",          "lr75",      "rap"),
+        ("850-500 mb Lapse Rate",          "lr85",      "rap"),
+        ("0-3 km Lapse Rate",              "lr3",       "rap"),
         ("Tropo Ducting",                  "tropo",     "any"),
     ]),
+    # The shear ladder, then the rotation half of the page: helicity, the
+    # storm motion every storm-relative number is measured against, the
+    # critical angle and the storm-relative winds.
     ("Wind Shear", [
         ("Effective Bulk Shear",           "eshear",    "rap"),
         ("Sfc-1 km Shear",                 "shear1",    "rap"),
         ("Sfc-3 km Shear",                 "shear3",    "rap"),
         ("Sfc-6 km Shear",                 "shear6",    "rap"),
         ("Sfc-8 km Shear",                 "shear8",    "rap"),
+        ("Effective SRH",                  "esrh",      "rap"),
+        ("0-1 km SRH",                     "srh1",      "rap"),
+        ("0-3 km SRH",                     "srh3",      "rap"),
+        ("Bunkers Storm Motion",           "bunkers",   "rap"),
+        ("Critical Angle",                 "critang",   "rap"),
+        ("0-2 km SR Wind",                 "srw02",     "rap"),
+        ("4-6 km SR Wind",                 "srw46",     "rap"),
+        ("9-11 km SR Wind",                "srw911",    "rap"),
+        ("850-300 mb Mean Wind",           "mnwind",    "rap"),
     ]),
     ("Composite Indices", [
         ("Supercell Composite (RM)",       "scp",       "any"),
@@ -190,12 +214,21 @@ CATEGORIES = [
     ]),
 ]
 
-# The third field above is which engine can draw it: "any" runs everywhere,
-# "rap" is CONUS-only. weather_maps computes the shear ladder off RAP's native
-# levels and the 925 mb suite off a level GFS carries too coarsely to plot at
-# this scale, so on a GFS sector those buttons are disabled rather than hidden
-# -- a button that vanishes reads as a bug, one that greys out reads as a fact
-# about the data, and the tooltip says which.
+# The third field above is which engine can draw it AS A CHART: "any" runs
+# everywhere, "rap" is the CONUS engine only -- either because the product
+# rides a level GFS carries too coarsely to plot at this scale (the 925 mb
+# suite) or because only weather_maps.py has the product wired and the
+# OCONUS GFS adapters do not (the shear ladder and the rest of SPC's two
+# pages).
+#
+# THAT IS A CHART GATE, NOT A DATA GATE, and the difference is the whole
+# reason the Wind Shear tab used to be dead. Browse's click lands on the
+# GLOBE, the globe builds every one of these off the GFS isobaric stack
+# (fb_meso_global.supports), and _sync_buttons greys a button only when
+# NEITHER half can serve it -- so these stay clickable everywhere and the
+# tooltip says which half is gated. A button that vanishes reads as a bug,
+# one that greys out reads as a fact about the data, and one that greys
+# out over data we have reads as neither.
 
 # Where the window opens. 300 mb is where a synoptic look starts: the jet tells
 # you where the weather is going to be before any surface field does.

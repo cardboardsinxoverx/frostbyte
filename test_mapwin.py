@@ -369,9 +369,10 @@ def test_the_us_tab_carries_both_engines():
 @pytest.mark.parametrize("sector", GFS_SECTORS)
 def test_rap_only_parameters_grey_out_offshore(sector, win):
     """Rule 6. RAP has no grid over any of these, so the RAP-only CHARTS
-    cannot be computed — but a product the GLOBE can build (the 925 suite)
-    stays clickable with the dual tooltip, and only chart-and-globe
-    incapable products grey out. Greyed, never hidden."""
+    cannot be computed — but a product the GLOBE can build (the 925 suite,
+    and since 2026-09-17 the whole severe half of the panel) stays
+    clickable with the dual tooltip, and only chart-and-globe incapable
+    products grey out. Greyed, never hidden."""
     win.sector.setCurrentText("CONUS")
     assert all(b.isEnabled() for b in all_buttons(win) if b.engine == "rap")
     win.sector.setCurrentText(sector)
@@ -1280,10 +1281,9 @@ def test_global_routes_to_the_gfs_adapters_global_sector(win):
 
 def test_the_rap_only_parameters_grey_out_on_global(win):
     """Global is GFS, so the RAP-only CHARTS cannot be computed there — but
-    a RAP-tagged product whose GLOBE form exists stays clickable (the 925
-    suite), with the tooltip naming which half is gated. Only a product
-    neither engine nor globe can serve greys out (the shear ladder) — and
-    it greys, never hides (Rule 6)."""
+    a RAP-tagged product whose GLOBE form exists stays clickable, with the
+    tooltip naming which half is gated. Only a product neither engine nor
+    globe can serve greys out — and it greys, never hides (Rule 6)."""
     win.region.setCurrentText("Global")
     rap = [b for b in all_buttons(win) if b.engine == "rap"]
     assert rap, "test is vacuous"
@@ -1295,6 +1295,31 @@ def test_the_rap_only_parameters_grey_out_on_global(win):
         else:
             assert not b.isEnabled(), f"{b.text()} has no path but is live"
     assert not any(b.isHidden() for b in rap), "greyed out, not hidden"
+
+
+@pytest.mark.parametrize("tab", ["Wind Shear", "Thermodynamics"])
+@pytest.mark.parametrize("region", ["Global", "Atlantic"])
+def test_the_severe_tabs_are_live_everywhere(tab, region, win):
+    """THE BUG THIS PINS (2026-09-17). Every parameter on both severe tabs
+    was greyed out on every GFS sector -- the whole Wind Shear tab, dead,
+    on the region the app opens in. Nothing about the data said so: the
+    gate is a CHART gate (only weather_maps.py wires the shear ladder, so
+    a GFS sector has no PNG to make), and Browse's click lands on the
+    globe, which builds all of it off the GFS isobaric stack.
+
+    So: on a GFS region, every button on these two tabs is clickable, and
+    each one's tooltip says which half is gated rather than leaving the
+    reader to guess the data is missing."""
+    win.region.setCurrentText(region)
+    rows = dict(fb_mapwin.CATEGORIES)[tab]
+    subs = {s for _lab, s, _e in rows}
+    assert len(subs) >= 14, f"{tab} lost its SPC parameters"
+    live = [b for b in all_buttons(win) if b.subcommand in subs]
+    assert len(live) == len(subs), "a parameter has no button"
+    for b in live:
+        assert b.isEnabled(), f"{b.text()} is greyed on {region}"
+        if b.engine == "rap":
+            assert "GLOBE" in b.toolTip(), b.text()
 
 
 def test_global_is_a_badge_on_the_landing_map_not_a_box():

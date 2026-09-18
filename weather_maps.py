@@ -15559,12 +15559,16 @@ def get_moisture_cmap():
 
 def get_cin_cmap():
     """Inhibition, drawn as the cap it is: pale blue at the -25 J/kg rim
-    deepening to violet under a lid nothing is getting through. The
-    ladder runs the negative axis, so the DEEPEST cap is the top of the
-    ramp (see PARAM_KINDS' 'sense')."""
+    deepening to violet under a lid nothing is getting through.
+
+    THE ANCHORS RUN BACKWARDS ON PURPOSE. This ladder climbs the NEGATIVE
+    axis -- its first rung is -400 J/kg and its last is -25 -- and
+    contourf normalizes over (first, last) whichever way they run. Left
+    the usual way up, the deepest cap on the map would be the palest
+    color on it."""
     anchors = [
-        (0.00, '#dbe9f6'), (0.25, '#9ec5e8'), (0.50, '#5b8fd0'),
-        (0.75, '#3f4fae'), (1.00, '#2b1b6b'),
+        (0.00, '#2b1b6b'), (0.25, '#3f4fae'), (0.50, '#5b8fd0'),
+        (0.75, '#9ec5e8'), (1.00, '#dbe9f6'),
     ]
     return LinearSegmentedColormap.from_list('frostbyte_cin', anchors, N=256)
 

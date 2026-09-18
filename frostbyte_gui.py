@@ -17069,7 +17069,13 @@ class WeatherLauncherApp(QMainWindow):
         rota = (list(g.JET_PRODUCTS) + [g.SFC_PRODUCT, g.WV_PRODUCT]
                 + list(g.UA_PRODUCTS) + list(g.THERMO_PRODUCTS)
                 + list(g.COMPOSITE_PRODUCTS) + list(g.SFC_EXTRA_PRODUCTS)
-                + list(g.MISC_PRODUCTS))
+                + list(g.MISC_PRODUCTS)
+                # ...and SPC's two pages in full (2026-09-17): the shear
+                # ladder and the helicity/lapse-rate/parcel-ingredient
+                # family. They join the same stalest-first order rather
+                # than getting a lane of their own -- a longer lap, not a
+                # busier machine, and the budget gate below is unchanged.
+                + list(g.SHEAR_PRODUCTS) + list(g.PARAM_PRODUCTS))
         now = time.time()
 
         def age(sub):
@@ -19654,6 +19660,22 @@ class WeatherLauncherApp(QMainWindow):
         SHEAR_ITEMS = ["Effective Bulk Shear", "Sfc-1 km Bulk Shear",
                        "Sfc-3 km Bulk Shear", "Sfc-6 km Bulk Shear",
                        "Sfc-8 km Bulk Shear"]
+        # The rest of SPC's Wind Shear page (weather_maps' PARAM_KINDS) and
+        # the rest of its Thermodynamics page. Same CONUS-engine caveat as
+        # SHEAR_ITEMS: the charts are weather_maps.py's, while Browse's
+        # globe builds all of them for any region.
+        KINE_ITEMS = ["Effective SRH", "0-1 km Storm-Relative Helicity",
+                      "0-3 km Storm-Relative Helicity",
+                      "Bunkers Storm Motion", "Critical Angle",
+                      "0-2 km Storm-Relative Wind",
+                      "4-6 km Storm-Relative Wind",
+                      "9-11 km Storm-Relative Wind",
+                      "850-300 mb Mean Wind"]
+        THERMO_EXTRA_ITEMS = ["ML CIN", "Surface Theta-E",
+                              "100 mb Mean Mixing Ratio", "ML LCL Height",
+                              "700-500 mb Lapse Rate",
+                              "850-500 mb Lapse Rate",
+                              "0-3 km Lapse Rate"]
         # Supercell/sig-tornado composites + CAPE/eff-shear combos — run
         # everywhere (CONUS RAP / OCONUS GFS, hemisphere-aware kinematics).
         COMP_ITEMS = ["Supercell Composite (RM)", "Supercell Composite (LM)",
@@ -19725,7 +19747,7 @@ class WeatherLauncherApp(QMainWindow):
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
                 upper += THETAE_ITEMS + UPPER_925_ITEMS
-                severe += SHEAR_ITEMS
+                severe += SHEAR_ITEMS + KINE_ITEMS + THERMO_EXTRA_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
@@ -23862,6 +23884,28 @@ class WeatherLauncherApp(QMainWindow):
         "Sfc-3 km Bulk Shear": "shear3",
         "Sfc-6 km Bulk Shear": "shear6",
         "Sfc-8 km Bulk Shear": "shear8",
+        # The rest of SPC's Wind Shear page — helicity, the storm motion
+        # everything storm-relative is measured against, the critical angle
+        # and the storm-relative/mean winds (CONUS-only, weather_maps.py;
+        # Browse serves them worldwide off the globe).
+        "Effective SRH": "esrh",
+        "0-1 km Storm-Relative Helicity": "srh1",
+        "0-3 km Storm-Relative Helicity": "srh3",
+        "Bunkers Storm Motion": "bunkers",
+        "Critical Angle": "critang",
+        "0-2 km Storm-Relative Wind": "srw02",
+        "4-6 km Storm-Relative Wind": "srw46",
+        "9-11 km Storm-Relative Wind": "srw911",
+        "850-300 mb Mean Wind": "mnwind",
+        # ...and the rest of its Thermodynamics page: the ingredients the
+        # CAPE ladder is made of.
+        "ML CIN": "mlcin",
+        "Surface Theta-E": "thetaesfc",
+        "100 mb Mean Mixing Ratio": "mixr",
+        "ML LCL Height": "mllcl",
+        "700-500 mb Lapse Rate": "lr75",
+        "850-500 mb Lapse Rate": "lr85",
+        "0-3 km Lapse Rate": "lr3",
         # MU Lifted Index + 850/500 mb winds (CONUS RAP / OCONUS GFS).
         "MU Lifted Index + Winds": "muli",
         # Supercell/sig-tornado composites (CONUS RAP / OCONUS GFS).

@@ -268,10 +268,43 @@ def test_supports_knows_its_families():
     for sub in ("wind300", "vort500", "rh700", "500wv", "mslp",
                 "sbcape", "mucape", "cape3", "muli", "tropo",
                 "scp", "sigtorf", "sbshear",
-                "surfdew", "surfrh", "pwat", "thickness"):
+                "surfdew", "surfrh", "pwat", "thickness",
+                # the bulk-shear ladder (2026-09-17: it was never the
+                # physics that kept these off the globe, only that no GFS
+                # adapter had the CHART wired -- see SHEAR_PRODUCTS)
+                "eshear", "shear1", "shear3", "shear6", "shear8",
+                # ...and the rest of SPC's two pages
+                "esrh", "srh1", "srh3", "bunkers", "critang",
+                "srw02", "srw46", "srw911", "mnwind",
+                "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
+                "thetaesfc"):
         assert fb_meso_global.supports(sub), sub
-    assert not fb_meso_global.supports("eshear")   # RAP-native shear ladder
+    assert not fb_meso_global.supports("wwa")      # a fetched PNG, not a field
     assert not fb_meso_global.supports("")
+
+
+def test_the_globe_lists_every_parameter_the_engine_defines():
+    """PARAM_PRODUCTS is written out rather than read off weather_maps, so
+    that this module stays importable without cartopy. This is the price:
+    a product added to the engine and forgotten here would quietly have no
+    globe, and the panel would grey its button on every GFS sector."""
+    assert tuple(sorted(fb_meso_global.PARAM_PRODUCTS)) == \
+        tuple(sorted(wm.PARAM_KINDS)), \
+        "fb_meso_global.PARAM_PRODUCTS has drifted from wm.PARAM_KINDS"
+    for sub in fb_meso_global.SHEAR_PRODUCTS:
+        assert sub in wm.SHEAR_KINDS, sub
+
+
+def test_the_panels_parameters_all_have_an_engine():
+    """Every button in Browse names a subcommand the engine can actually
+    build -- as a chart, a globe, or both. A typo in the table is a button
+    that greys out forever with no way to tell that from a data gate."""
+    import fb_mapwin
+    for _cat, rows in fb_mapwin.CATEGORIES:
+        for _label, sub, _engine in rows:
+            assert (sub in wm.CAPE_KINDS or sub in wm.SHEAR_KINDS
+                    or sub in wm.PARAM_KINDS
+                    or fb_meso_global.supports(sub)), sub
 
 
 
@@ -317,6 +350,111 @@ def test_thermo_fields_come_off_the_engines_own_specs(monkeypatch):
             "sbcin": np.zeros(gx.shape), "layers": {}})
     t2 = fb_meso_global.build_thermo_tile("sbcape")
     assert t2["fld"] is None, "a field entirely under the mask still shipped"
+
+
+def _stack_stub(monkeypatch, gx, gy, **fields):
+    """A profile-stack fetch that returns a synthetic stack on the world
+    grid. Shared by the shear and SPC-parameter builders below, which both
+    go through wm.fetch_profile_stack and nothing else."""
+    flat = gx.size
+    base = {"p": np.array([100000.0, 85000.0, 50000.0, 30000.0]),
+            "T": np.zeros((4, flat)), "RH": np.zeros((4, flat)),
+            "Z": np.zeros((4, flat)), "U": np.zeros((4, flat)),
+            "V": np.zeros((4, flat)),
+            "psfc": np.full(flat, 101300.0), "lon": gx, "lat": gy}
+    base.update(fields)
+    monkeypatch.setattr(
+        wm, "fetch_profile_stack",
+        lambda ext, catalog=None, valid_dt=None, stride=1,
+        want_thermo=False, want_winds=False: base)
+    return base
+
+
+def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):
+    """The five bulk-shear products build on the globe off the SAME
+    functions generate_shear_map calls, wear wm.SHEAR_KINDS' own ladder,
+    and stay FILL-ONLY -- the shear vector is not a wind, and shipping it
+    as u/v would put a forecast nobody made on the readout."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    monkeypatch.setattr(
+        wm, "compute_bulk_shear",
+        lambda p, U, V, Z, ps, depths: {
+            d: (np.full(gx.shape, 20.0), np.zeros(gx.shape)) for d in depths})
+    t = fb_meso_global.build_shear_tile("shear6")
+    spec = wm.SHEAR_KINDS["shear6"]
+    assert t["fmeta"]["label"] == spec["label"]
+    assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
+    assert t["fld"] is not None
+    assert t["u"] is None and t["speed"] is None
+    assert "Chart" in t["source"], \
+        "the missing shear barbs are not named honestly"
+
+    # ...and the effective layer runs the effective-shear body, not this one
+    seen = {}
+    monkeypatch.setattr(
+        wm, "compute_effective_shear",
+        lambda *a, **k: (seen.setdefault("ran", True),
+                         np.full(gx.shape, 30.0), np.zeros(gx.shape),
+                         None)[1:])
+    t2 = fb_meso_global.build_shear_tile("eshear")
+    assert seen.get("ran") and t2["fld"] is not None
+
+
+def test_the_spc_parameters_ride_the_engines_own_field_body(monkeypatch):
+    """Every PARAM_KINDS product goes through wm._param_fields -- the same
+    call generate_param_map makes -- so the globe and the PNG of it cannot
+    compute the same parameter two different ways. The ladder, label and
+    ramp come off wm.param_spec at runtime."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    calls = []
+    real_fields = wm._param_fields
+
+    def _spy(kind, spec, prof, model_label='RAP Analysis'):
+        calls.append((kind, model_label))
+        return real_fields(kind, spec, prof, model_label)
+
+    monkeypatch.setattr(wm, "_param_fields", _spy)
+    monkeypatch.setattr(
+        wm, "compute_kinematics",
+        lambda *a, **k: {"srh1": np.full(gx.shape, 250.0),
+                         "rm_u": np.full(gx.shape, 10.0),
+                         "rm_v": np.zeros(gx.shape),
+                         "rm_spd": np.full(gx.shape, 20.0)})
+    t = fb_meso_global.build_param_tile("srh1")
+    assert calls and calls[0][0] == "srh1"
+    spec = wm.PARAM_KINDS["srh1"]
+    assert t["fmeta"]["label"] == spec["label"]
+    assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
+    assert t["u"] is None, "a helicity tile has no vector to draw"
+
+    # the storm-motion product DOES carry its vector, and says which one
+    t2 = fb_meso_global.build_param_tile("bunkers")
+    assert t2["u"] is not None and t2["speed"] is not None
+    assert "Bunkers" in t2["source"]
+
+
+def test_an_inhibition_ladder_masks_the_other_way(monkeypatch):
+    """ML CIN and the LCL height fill BELOW their mask, not above it: a
+    -300 J/kg cap is more inhibition, not less, and wm.param_mask is the
+    one body that knows which way each ladder runs."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"mlcin": np.full(gx.shape, -150.0)})
+    t = fb_meso_global.build_param_tile("mlcin")
+    assert t["fld"] is not None, "a -150 J/kg cap should fill"
+
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"mlcin": np.full(gx.shape, -5.0)})
+    t2 = fb_meso_global.build_param_tile("mlcin")
+    assert t2["fld"] is None, "a -5 J/kg world is uncapped and fills nothing"
 
 
 def test_composites_ride_compute_composites(monkeypatch):
@@ -586,8 +724,13 @@ def test_emit_for_routes_the_jets_to_their_own_path(monkeypatch, tmp_path):
     out = fb_meso_global.emit_for(str(tmp_path), "wind300")
     assert out.endswith("global_300mb.html")
     with pytest.raises(ValueError, match="no globe form"):
-        # eshear: the one family with no path at all (RAP-native levels)
-        fb_meso_global.emit_for(str(tmp_path), "eshear")
+        # The outlook and hazard charts are the products with no path at
+        # all, and never will have one: they are fetched PNGs re-framed,
+        # so there is no field to put on the wire (see fb_mapwin's note on
+        # why they are absent from the panel too). Everything the panel
+        # DOES list builds -- the bulk-shear ladder and the rest of SPC's
+        # two pages joined on 2026-09-17.
+        fb_meso_global.emit_for(str(tmp_path), "wwa")
 
 
 def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
