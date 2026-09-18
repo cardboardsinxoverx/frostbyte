@@ -123,6 +123,20 @@ jobs:
 
       # Mirrors the checks the installer builds run, so a dependency that went
       # missing is caught here rather than at pack time.
+      # The QtWebEngine bindings, as both build workflows install them
+      # (pin + why: packaging/webengine-requirements.txt). check_env_imports
+      # below has required PyQt6.QtWebEngineWidgets since the app grew in-app
+      # web views, and this job never installed it. PR #20 was the first run
+      # since then to get past the test step and reach the check.
+      #
+      # AFTER the tests, on purpose. With the bindings present HAVE_WEBENGINE
+      # turns true and some seventy web-view tests stop skipping and start
+      # driving offscreen Chromium on this runner, which has never been tried
+      # here. That is worth doing -- together with Natural Earth data for the
+      # chart tests -- as its own change, not as a side effect of this one.
+      - name: Add the QtWebEngine bindings
+        run: python -s -m pip install --no-deps -r packaging/webengine-requirements.txt
+
       - name: Import smoke tests
         run: |
           python -c "import cartopy, metpy, netCDF4, cfgrib, sharppy, mplcursors, eumdac, tropycal; print('core libs import OK')"
