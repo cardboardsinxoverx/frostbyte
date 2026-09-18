@@ -130,7 +130,7 @@ check("second call is the cached object", env.devortexed(*VTX0) is dv)
 print("-- VORTEX_FOLLOW: the reported centre moves with the host vortex --")
 INIT = {'lat': VTX0[0] + 0.4, 'lon': VTX0[1] + 0.3, 'vmax': 45.0, 'dtg': '2026080100'}
 env.cycle = datetime(2026, 8, 1, 0, tzinfo=timezone.utc)   # same cycle as init: lag 0
-base = _run(env, INIT)
+base = _run(env, INIT, VORTEX_FOLLOW=False)
 fol = _run(env, INIT, VORTEX_FOLLOW=True)
 k48 = fol['fhr'].index(48)
 want = (INIT['lat'] + VTX_STEP[0] * 4, INIT['lon'] + VTX_STEP[1] * 4)
@@ -149,7 +149,7 @@ check("'steer': intensity is the legacy trace, bit for bit",
 cold = make_env()
 cold.cycle = env.cycle
 cold.sst_c = np.where(np.arange(len(LAT))[:, None] * 0.5 > 17.0, 23.0, 28.5) * np.ones((len(LAT), len(LON)))
-b2 = _run(cold, INIT)
+b2 = _run(cold, INIT, VORTEX_FOLLOW=False)
 f2s = _run(cold, INIT, VORTEX_FOLLOW=True)
 f2f = _run(cold, INIT, VORTEX_FOLLOW=True, VORTEX_FOLLOW_INTENSITY='follow')
 check("'steer' ignores the cold water only the NEW track reaches", f2s['vmax_raw'] == b2['vmax_raw'])
@@ -163,7 +163,7 @@ shore.cycle = env.cycle
 land = np.zeros((len(LAT), len(LON)), bool)
 land[LAT > 17.5, :] = True                                  # a coast only the NW track reaches
 shore.land = land
-bs = _run(shore, INIT)
+bs = _run(shore, INIT, VORTEX_FOLLOW=False)
 fs = _run(shore, INIT, VORTEX_FOLLOW=True)
 check("the steering track stays at sea and keeps its wind", bs['vmax_raw'][-1] > 40)
 check("the followed track goes ashore and decays", fs['vmax_raw'][-1] < bs['vmax_raw'][-1] - 10,
@@ -206,10 +206,49 @@ check("the 14-deg hop ends the table at the frame before it", tab is not None an
       f"{None if tab is None else len(tab[0])} frames kept")
 check("fewer than two frames -> None", fbyt._follow_table(calm, *VTX0) is None)
 
+print("-- who follows: the GFS-driven aids do, FBYT-e and the ensemble do not --")
+# Evan's call, 2026-09-18: the follower is validated on GFS fields only, so FBYT / FBYT-dry
+# ride the host vortex by default and the ECMWF- and GEFS-driven aids opt out explicitly.
+check("the module default is ON", fbyt.VORTEX_FOLLOW is True)
+dflt = run_model(env, INIT, verbose=False)
+check("run_model with no argument follows", dflt['follow_h'] >= 119.0 and dflt['lat'] == fol['lat'])
+optout = run_model(env, INIT, verbose=False, follow=False)
+check("follow=False is the steering track, whatever the module says",
+      optout['follow_h'] == 0.0 and optout['lat'] == base['lat'] and optout['lon'] == base['lon'])
+saved_sw = fbyt.VORTEX_FOLLOW
+fbyt.VORTEX_FOLLOW = False
+try:
+    optin = run_model(env, INIT, verbose=False, follow=True)
+finally:
+    fbyt.VORTEX_FOLLOW = saved_sw
+check("follow=True follows, whatever the module says", optin['lat'] == fol['lat'])
+
+import fbyt_e
+_saved_loader = fbyt_e._load_env
+fbyt_e._load_env = lambda la, lo, t0, budget: env          # no network: hand it the vortex env
+try:
+    txt = fbyt_e.fetch_fbyt_e_atcf('EP992026', dict(INIT))
+finally:
+    fbyt_e._load_env = _saved_loader
+row48 = [r for r in txt.splitlines() if r.split(',')[5].strip() == '48'][0].split(',')
+lat48 = float(row48[6].strip()[:-1]) / 10.0
+check("FBYT-e end to end: its f048 is the STEERING position, not the vortex's",
+      abs(lat48 - base['lat'][k48]) < 0.06 and abs(lat48 - fol['lat'][k48]) > 0.5,
+      f"{lat48:.1f}N vs steer {base['lat'][k48]:.1f} / follow {fol['lat'][k48]:.1f}")
+
+import ast
+import os
+_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fbyt_ensemble.py')).read()
+_calls = [n for n in ast.walk(ast.parse(_src))
+          if isinstance(n, ast.Call) and getattr(n.func, 'id', '') == 'run_model']
+check("every ensemble run_model call passes follow=False",
+      bool(_calls) and all(any(k.arg == 'follow' and isinstance(k.value, ast.Constant) and k.value.value is False
+                               for k in c.keywords) for c in _calls), f"{len(_calls)} call(s)")
+
 print("-- the off switches are byte-identical --")
 off = _run(env, INIT, VORTEX_REMOVAL=False, VORTEX_FOLLOW=False)
 check("both off == the model without them", off['lat'] == base['lat'] and off['vmax'] == base['vmax'])
-rem = _run(env, INIT, VORTEX_REMOVAL=True)
+rem = _run(env, INIT, VORTEX_REMOVAL=True, VORTEX_FOLLOW=False)
 check("VORTEX_REMOVAL changes the track only", rem['lat'] != base['lat'] or rem['lon'] != base['lon'])
 
 print(f"\n{'ALL PASS' if FAIL == 0 else f'{FAIL} FAILURE(S)'}")

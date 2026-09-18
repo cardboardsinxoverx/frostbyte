@@ -372,8 +372,10 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
             try:
                 env = build_member_env([frames[m][fh] for fh in fhrs], fhrs, static)
                 env.cycle = chosen   # enables opt-in env-lag alignment (env_lag_h='auto')
+                # follow=False: fbyt.VORTEX_FOLLOW was validated on 0.25-deg GFS fields only,
+                # never on GEFS members -- the ensemble stays pure steering for now.
                 rec = run_model(env, init, verbose=False,
-                                mpi_coeffs=mpi_coeffs_for_basin(storm_id))
+                                mpi_coeffs=mpi_coeffs_for_basin(storm_id), follow=False)
                 recs.append(rec)
                 techs.append(_tech_for(m))
             except Exception as e:

@@ -70,8 +70,8 @@ import fbyt_verify as fv
 # a disagreement is expected, not a bug. Bump this whenever run_model or any constant it
 # reads changes behavior (a no-op refactor does not count). Kept as a literal rather than
 # read from git so it still holds in an installed tree with no repo.
-PHYSICS_EPOCH = '2026091812'      # verified intensity calibration (fbyt.INTENSITY_CAL)
-                                  # and BETA_DRIFT_KT 4.3 -> 3.0, same day.
+PHYSICS_EPOCH = '2026091818'      # fbyt.VORTEX_FOLLOW on (track). The 12Z cycle the same
+                                  # day brought INTENSITY_CAL and BETA_DRIFT_KT 4.3 -> 3.0.
 
 
 # ============================== experiment grid =================================
@@ -83,15 +83,16 @@ VARIANTS = {
     # emitted from 2026-07-27 until that date. Same track as FBXC by construction.
     'XRAW': {'INTENSITY_CAL': False},
     # The track as it shipped from 2026-07-27 to 2026-09-18: the classic full beta drift.
-    'XB43': {'BETA_DRIFT_KT': 4.3},
-    # --- the 2026-09-18 vortex round (all three ship OFF; see the notes in fbyt.py) ---
-    'XVRM': {'VORTEX_REMOVAL': True},                       # steer on de-vortexed winds
-    'XVFL': {'VORTEX_FOLLOW': True},                        # ride the host vortex; ODE on the legacy track
-    'XVFF': {'VORTEX_FOLLOW': True, 'VORTEX_FOLLOW_INTENSITY': 'follow'},   # ...ODE on the new track
+    'XB43': {'BETA_DRIFT_KT': 4.3, 'VORTEX_FOLLOW': False},
+    # --- the 2026-09-18 vortex round (FBXC now FOLLOWS; see the notes in fbyt.py) ---
+    'XVRM': {'VORTEX_REMOVAL': True, 'VORTEX_FOLLOW': False},   # steer on de-vortexed winds
+    'XVNF': {'VORTEX_FOLLOW': False},                       # pure steering: FBYT before 2026-09-18 18Z
+    'XVFF': {'VORTEX_FOLLOW_INTENSITY': 'follow'},          # follow, with the ODE on the new track too
     # Pre-2026-07-24 physics (what shipped before the Bertha hindcast tuning) -- keep as
     # the regression baseline so future experiments can still A/B against the old model.
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
              'BETA_DRIFT_KT': 4.3, 'INTENSITY_CAL': False,   # both changed 2026-09-18
+             'VORTEX_FOLLOW': False,                          # ...as did this
              'ANNULUS_NM_BY_CLASS': None,   # pre-2026-07-26 fixed annulus
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
              'STEER_WEIGHTS': {
@@ -105,6 +106,7 @@ VARIANTS = {
     # gap is a PHYSICS-VINTAGE artifact rather than an environment one.
     'XPRE': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
              'BETA_DRIFT_KT': 4.3, 'INTENSITY_CAL': False,   # both changed 2026-09-18
+             'VORTEX_FOLLOW': False,                          # ...as did this
              'ANNULUS_NM_BY_CLASS': None, 'VORTEX_GUARD': False,
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
              'SHEAR_KNEE_KT': 4.0, 'SHEAR_SCALE_KT': 20.0, 'SHEAR_FACTOR_FLOOR': 0.12,

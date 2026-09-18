@@ -102,7 +102,7 @@ R_EARTH_NM = 3440.065
 
 # FrostByte house aids. These never appear in the public deck — they exist only in
 # the cron-banked fbyt.dat and in the render-time fb_adeck_archive snapshots.
-HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN'}
+HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN', 'FBYX'}
 
 # BEST states that count as "a tropical (or subtropical) cyclone" for the NHC-style
 # --tc-only gate. TY/ST cover JTWC WPac decks. DB/LO/EX/WV/MD stay out.
@@ -558,8 +558,10 @@ def collect_storm(sid, stamp, do_fbyt=True, include_fby2=True, fbyt_budget=90.0)
                     from fbyt import fetch_fbyt_atcf
                     print(f"  [{sid}] FBYT    -> running model (init {init['dtg']} "
                           f"{init['lat']:.1f},{init['lon']:.1f} {init['vmax']:.0f}kt)…")
+                    # include_follow_raw: bank FBYX, the raw ODE along the vortex-following
+                    # track -- the only data INTENSITY_CAL can ever be refitted on for it.
                     txt = fetch_fbyt_atcf(sid, init, budget_s=fbyt_budget,
-                                          include_fby2=include_fby2)
+                                          include_fby2=include_fby2, include_follow_raw=True)
                     if txt.strip():
                         n = _append_dedup_fbyt(fbyt_path, txt)
                         summ['fbyt_lines'] = n
@@ -1226,7 +1228,7 @@ def _cal_cases(tech, storms=None):
                 vf, vo = taus[tau][2], truth[2]
                 if not (np.isfinite(vf) and vf > 0 and np.isfinite(vo) and vo > 0):
                     continue
-                g = _cal_gain_at(dtg, tau)
+                g = 1.0 if tech == 'FBYX' else _cal_gain_at(dtg, tau)   # FBYX is banked raw
                 if g < 1.0 and vf <= fbyt.V_FLOOR_KT:
                     continue
                 cases.append((sid, tau, float(v0), (float(vf) - float(v0)) / g,
@@ -1244,7 +1246,7 @@ def cmd_calibrate(args):
     """Refit fbyt.INTENSITY_CAL from the bank and say, on held-out storms, what it buys."""
     import fbyt
     storms = [s.upper() for s in args.storms] or None
-    cases = _cal_cases('FBYT', storms)
+    cases = _cal_cases(args.tech, storms)
     nst = len({c[0] for c in cases})
     if nst < 8 or len(cases) < 500:
         print(f"[fbyt_verify] calibrate: only {len(cases)} cases / {nst} storms from the "
@@ -1267,7 +1269,7 @@ def cmd_calibrate(args):
             ("no change (persistence)", -y),
             (f"live  {cur0:.3f} + {cur1:.3f}*t/120", _err(np.clip(cur0 + cur1 * tau / 120.0, 0, 1))),
             (f"refit {a0:.3f} + {a1:.3f}*t/120  [held-out]", held)]
-    print(f"\n[fbyt_verify] FBYT intensity calibration: {len(cases)} forecasts, {nst} storms, "
+    print(f"\n[fbyt_verify] {args.tech} intensity calibration: {len(cases)} forecasts, {nst} storms, "
           f"init >= {fbyt.INTENSITY_ODE_EPOCH}")
     print("Mean |intensity error| (kt):")
     print(f"  {'':40s}" + "".join(f"{'f%03d' % t:>7s}" for t in CAL_SHOW) + f"{'all':>8s}")
@@ -1342,6 +1344,9 @@ def main():
 
     k = sub.add_parser('calibrate', help="refit fbyt.INTENSITY_CAL from the bank (no writes)")
     k.add_argument('storms', nargs='*', help="storm ids (default: everything in the bank)")
+    k.add_argument('--tech', default='FBYT',
+                   help="aid to fit (default FBYT). FBYX = the raw ODE along the vortex-following "
+                        "track; fit it before moving VORTEX_FOLLOW_INTENSITY to 'follow'.")
     k.set_defaults(func=cmd_calibrate)
 
     args = ap.parse_args()

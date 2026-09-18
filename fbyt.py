@@ -223,10 +223,12 @@ VORTEX_SEED_DEG   = 3.0        # first-frame search radius about the observed fi
 # to follow for >= 48 h in 89-100% of cycles, systems under 30 kt included; 77-88% ride it
 # the full 120 h. Intensity is unchanged by construction (VORTEX_FOLLOW_INTENSITY below).
 # What it costs: FBYT's track stops being an independent opinion and becomes the GFS's own
-# (FBYT-e: the ECMWF's; the ensemble: the GEFS members'), carried from the observed fix --
-# NOT validated on ECMWF or GEFS fields, there being none cached to replay. OFF until
-# Evan decides that is what FBYT should be.
-VORTEX_FOLLOW        = False   # master switch
+# carried from the observed fix.
+# ON since the 2026-09-18 18Z cycle -- Evan's call -- for the GFS-DRIVEN aids only (FBYT,
+# FBYT-dry). The follower has never been run on ECMWF or GEFS fields, there being none
+# cached to replay, so fbyt_e and fbyt_ensemble pass run_model(follow=False) and stay
+# pure steering until the bank can say otherwise. run_model(follow=...) overrides this.
+VORTEX_FOLLOW        = True    # default for callers that do not say
 VORTEX_FOLLOW_MAX_KT = 40.0    # a 12-h hop faster than this is the follower changing
                                # vortices, not a storm moving: stop following there
 # Which track the INTENSITY equation reads its ocean and shear along, under VORTEX_FOLLOW:
@@ -1298,7 +1300,7 @@ def _follow_table(env, la0, lo0):
 
 
 def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
-              env_lag_h=0.0, steer_v=None):
+              env_lag_h=0.0, steer_v=None, follow=None, follow_intensity=None):
     """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp','dtg').
     Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
     dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
@@ -1346,7 +1348,11 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     TRACK terms -- the steering-depth class and the beta-drift V scaling -- instead of this
     run's own vmax. The returned dict carries its own trace under '_vsteer', so passing a
     baseline run's trace into a variant run (see FBY2_STEER_ON_BASELINE_V) holds the track
-    physics fixed and isolates the intensity change. None = self-consistent (legacy)."""
+    physics fixed and isolates the intensity change. None = self-consistent (legacy).
+
+    follow / follow_intensity: per-call overrides of VORTEX_FOLLOW (True / False) and
+    VORTEX_FOLLOW_INTENSITY ('steer' / 'follow'); None takes the module value. An aid
+    whose environment the follower was never validated on passes follow=False."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
     # Observed pre-init 24-h trend (kt/24h) for the round-9 gates; absent/garbage -> the
@@ -1393,9 +1399,11 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         except Exception as e:
             print(f"[DEBUG] FBYT: vortex removal failed ({type(e).__name__}: {e}); "
                   f"steering on the raw winds.")
-    follow, follow_lag, n_follow = None, 0.0, 0
+    follow_lag, n_follow = 0.0, 0
     la_s, lo_s = la, lo    # legacy steering track (VORTEX_FOLLOW_INTENSITY == 'steer')
-    if VORTEX_FOLLOW:
+    want_follow = VORTEX_FOLLOW if follow is None else bool(follow)
+    follow = None
+    if want_follow:
         try:
             follow = _follow_table(env, la, lo)
             follow_lag = _cycle_lag_h(env, init)
@@ -1403,7 +1411,8 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
             print(f"[DEBUG] FBYT: vortex follower failed ({type(e).__name__}: {e}); "
                   f"steering the whole track.")
             follow = None
-    split_env = follow is not None and VORTEX_FOLLOW_INTENSITY == 'steer'
+    split_env = follow is not None and (
+        VORTEX_FOLLOW_INTENSITY if follow_intensity is None else follow_intensity) == 'steer'
     was_land = env.is_land(la, lo)
     V0 = V                 # the calibration shrinks the forecast CHANGE from this
     out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))],
@@ -1578,7 +1587,7 @@ def to_atcf(storm_id, dtg, rec, tech=TECH_ID):
     return "\n".join(lines)
 
 
-def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
+def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, include_follow_raw=False):
     """Splice-ready entry point. init={'dtg','lat','lon','vmax',['mslp']}. '' on ANY failure.
     Emits the baseline FBYT and, when include_fby2, the dry-air-aware FBY2 -- both from ONE
     GFS environment load (they read identical fields, so the second run is nearly free)."""
@@ -1713,6 +1722,17 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
             print(f"[DEBUG] FBYT: FBYT end {rec['vmax'][-1]}kt, "
                   f"FBY2 end {rec2['vmax'][-1]}kt "
                   f"(peak {max(rec['vmax'])} vs {max(rec2['vmax'])}kt).")
+        if include_follow_raw and rec.get('follow_h', 0.0) > 0.0:
+            # FBYX, for the verification bank ONLY (the collector asks; no chart does): the
+            # RAW intensity ODE run along the reported, vortex-following track. It is what
+            # INTENSITY_CAL will have to be refitted on before VORTEX_FOLLOW_INTENSITY can
+            # move to 'follow', and like FBYT itself it is gone forever if not banked live.
+            recx = run_model(env, init, verbose=False, mpi_coeffs=_mpi, follow_intensity='follow')
+            recx = dict(recx, vmax=list(recx['vmax_raw']),
+                        mslp=[int(round(_ah_mslp(v))) for v in recx['vmax_raw']])
+            parts.append(to_atcf(storm_id, dtg, recx, tech='FBYX'))
+        print(f"[DEBUG] FBYT: rode the host vortex for {rec.get('follow_h', 0.0):.0f} of "
+              f"{FCST_HOURS} h (steering + beta for the rest).")
         txt = "\n".join(p for p in parts if p)
         print(f"[DEBUG] FBYT: emitted {len(txt.splitlines())} ATCF lines "
               f"(cycle {getattr(env, 'cycle', None)}, {time.monotonic() - t0:.1f}s).")
