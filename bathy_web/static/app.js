@@ -32,20 +32,36 @@ const map = L.map("map", { worldCopyJump: true }).setView([33.5, -118.5], 8);
 
 /* A dark basemap, to match the theme and so the depth overlay is the brightest
    thing on screen rather than competing with road fill. Light mode gets the
-   plain OSM raster instead. */
-const darkMode = !matchMedia("(prefers-color-scheme: light)").matches;
-L.tileLayer(
-  darkMode
-    ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-    : "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-  {
-    maxZoom: 19,
-    subdomains: darkMode ? "abcd" : "abc",
-    attribution: darkMode
-      ? '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-      : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-  },
-).addTo(map);
+   plain OSM raster instead.
+
+   Which mode: the RESOLVED theme, not the OS preference -- index.html pins
+   data-theme for FrostByte (see its head), and the stylesheet's light block
+   yields to that pin the same way.
+
+   Esri's Dark Gray Canvas, base plus its label layer: served without a key,
+   which CARTO's dark tiles no longer are -- they came back stamped "API KEY
+   REQUIRED" across every tile. The canvas stops at zoom 16 and is stretched
+   past that (maxNativeZoom), which for a seabed map is fine: the detail is
+   in the overlay, not the streets. */
+const pinnedTheme = document.documentElement.dataset.theme;
+const darkMode = pinnedTheme === "dark"
+  || (pinnedTheme !== "light" && !matchMedia("(prefers-color-scheme: light)").matches);
+const ESRI_ATTR = '&copy; <a href="https://www.esri.com/">Esri</a>, HERE, Garmin, '
+  + '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+if (darkMode) {
+  const canvas = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
+  L.tileLayer(canvas + "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+    maxNativeZoom: 16, maxZoom: 19, attribution: ESRI_ATTR,
+  }).addTo(map);
+  L.tileLayer(canvas + "World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", {
+    maxNativeZoom: 16, maxZoom: 19, pane: "overlayPane",
+  }).addTo(map);
+} else {
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19, subdomains: "abc",
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+  }).addTo(map);
+}
 
 function clearLayers() {
   state.layers.forEach((l) => map.removeLayer(l));

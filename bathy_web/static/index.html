@@ -4,6 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bathymetry</title>
+<!-- Pin the theme BEFORE the stylesheets land, so the first paint is the
+     right one. FrostByte is a dark app; inside it (the Qt bridge is
+     present, and the app also says ?theme=dark) the page must not defer to
+     whatever color scheme Chromium infers from the desktop -- that is how
+     it came up white in a dark launcher. Standalone in a browser with no
+     ?theme= the OS preference still decides, as before. -->
+<script>
+  (function () {
+    var want = new URLSearchParams(location.search).get("theme");
+    if (want !== "dark" && want !== "light") {
+      want = (window.qt && window.qt.webChannelTransport) ? "dark" : null;
+    }
+    if (want) document.documentElement.dataset.theme = want;
+  })();
+</script>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>

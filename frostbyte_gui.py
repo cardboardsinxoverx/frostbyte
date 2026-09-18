@@ -29770,14 +29770,27 @@ class WeatherLauncherApp(QMainWindow):
             label = info.get("label") or ""
             if combo.findText(label) >= 0:
                 combo.setCurrentText(label)
-            row = self._specialty_named_rows.get("hydro")
+            name = "hydro"
         elif kind == "gauge":
             self.hydro_gauge_loc.setText(str(info.get("key") or ""))
-            row = self._specialty_named_rows.get("hydro_gauge")
+            name = "hydro_gauge"
         else:
             return
+        row = self._specialty_named_rows.get(name)
         if row is not None:
             self._flash_row(row)
+        self._arm_named_run_row("Hydrology", name)
+
+    def _arm_named_run_row(self, tab, name):
+        """Point the tab's Generate bar at a named row (see
+        _specialty_named_rows) -- what a click on the row does, for the
+        controls that stand in for one: a map pick, a row's 🗺 Map."""
+        row = getattr(self, "_specialty_named_rows", {}).get(name)
+        rows = (getattr(self, "_run_rows", None) or {}).get(tab) or []
+        for i, (r, _lab, _fn, _gate) in enumerate(rows):
+            if r is row and row is not None:
+                self._set_active_run_row(tab, i)
+                return
 
     def _specialty_show_map(self, name):
         """Put a tab's map pane back on screen if Hide map took it away --
@@ -29802,6 +29815,10 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_show_map("Hydrology")
         if not self._hydro_map_host("Hydrology"):
             self._apply_hydro_view()
+        # ...and Generate under the map names the row the view serves.
+        self._arm_named_run_row("Hydrology", {"gauge": "hydro_gauge",
+                                              "bathy": "bathy"}.get(
+                                                  self._hydro_view, "hydro"))
 
     def _apply_hydro_view(self):
         """Show the slot's occupant for _hydro_view; the others hide. The
@@ -33309,7 +33326,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         with socket.socket() as s:                # port 0 = let the OS choose
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        url = f"http://127.0.0.1:{port}/"
+        # ?theme=dark: the page is dark-first but yields to the color scheme
+        # Chromium infers from the desktop, which is how it came up white in
+        # a dark launcher. Saying so in the URL settles it before first paint.
+        url = f"http://127.0.0.1:{port}/?theme=dark"
         try:
             proc = subprocess.Popen(
                 [sys.executable, app_py, "--port", str(port), "--no-browser"],

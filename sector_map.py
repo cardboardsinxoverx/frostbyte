@@ -10975,49 +10975,127 @@ def load_hydro_gauges():
     return cached if cached else hydro_maps.fetch_gauges()
 
 
+def hydro_cache_stamp():
+    """mtime of the newest NWPS gauge cache, or 0.0 when there is none.
+
+    What the river map compares against before it redraws: a Generate run,
+    the rota, or this map's own refresh writes a new file, and the map wants
+    to know it has something new to show without reading 12k gauges to find
+    out."""
+    import glob
+    import hydro_maps
+    best = 0.0
+    for p in glob.glob(os.path.join(hydro_maps.CACHE_DIR, "nwps_*.json")):
+        try:
+            best = max(best, os.path.getmtime(p))
+        except OSError:
+            continue
+    return best
+
+
 class _GaugeSignals(QObject):
     """Carries the off-thread gauge-load result back to the GUI thread."""
     ready = pyqtSignal(object)
     failed = pyqtSignal(str)
+    done = pyqtSignal()
 
 
-class GaugeMapDialog(_BaseMapDialog):
-    """Pick an NWPS river gauge on a map: every gauge is a dot colored by its
-    observed flood category (matching the flood-status maps); the nearest gauge
-    to the cursor lights up live, click selects it. picked_key = the gauge's NWS
-    id (lid), which the GUI's River-gauge box takes verbatim (hydro_maps.py gauge
-    --loc <lid>). A Region combo switches the framed area (hydro_maps.REGIONS)."""
+class HydroMapDialog(_BaseMapDialog):
+    """Every NWPS river gauge on a CONUS map, colored the way the Hydrology
+    row's product would draw it -- observed flood category, forecast
+    category, or observed streamflow -- with hydro_maps' regions as boxes to
+    drill into, the way the flat satellite picker drills into a sector.
 
-    def __init__(self, parent=None):
-        super().__init__(parent, "Select river gauge on map")
+    This IS the river flood / streamflow product, live, rather than a picture
+    of where it would be drawn: the same gauges, the same categories and
+    colors as hydro_maps.py, so what the map shows and what Generate files
+    cannot disagree.
+
+    Two things a click can mean, and which one is settled by where it lands:
+
+      * on a region box (the CONUS frame only) -- frame that region; the
+        owner is told (kind "region") so the rail's Region combo follows.
+      * anywhere else -- pick the gauge nearest the cursor (kind "gauge"):
+        its NWS id is what the Single River Gauge row takes verbatim.
+
+    `boxes=False` is the gauge PICKER: no region boxes, every click a gauge,
+    which is what the modal GaugeMapDialog and the panel's gauge mode are.
+
+    The nearest gauge tracks the cursor whether or not a box is under it.
+    Hover events stop at the topmost item that takes them, so the full-panel
+    catcher never sees a move that lands on a box; the tracking rides the
+    view's own move channel (_hover_boxes_update) instead, which fires for
+    every move on the map regardless of what is under the pointer.
+    """
+
+    hover_boxes = False           # the markers ARE the content; never hide them
+    FLOOD = ("major", "moderate", "minor", "action")
+    # product code -> the gauge field it colors by (None = streamflow ramp)
+    PRODUCTS = {"floodstatus": "obs_cat", "floodoutlook": "fcst_cat",
+                "streamflow": None}
+    PRODUCT_LABELS = {"floodstatus": "Observed flood status",
+                      "floodoutlook": "Forecast flood outlook",
+                      "streamflow": "Observed streamflow"}
+    CONUS = "CONUS"
+    _HINT_FLOOD = ("Click a region to frame it · the nearest gauge follows the "
+                   "cursor, click off a box to pick it · scroll to zoom, drag "
+                   "to pan")
+    _HINT_GAUGE = ("Move the cursor — the nearest river gauge lights up · "
+                   "click to select it · scroll to zoom, drag to pan")
+    # A cache older than this is refreshed when the map asks for a fresh set
+    # (hydro_maps' own hourly window).
+    _FRESH_S = 3600.0
+
+    def __init__(self, parent=None, title="River flood / streamflow",
+                 product="floodstatus", boxes=True):
+        super().__init__(parent, title)
         import numpy as np
-        self._np = np
-        self._hint = ("Move the cursor — the nearest river gauge lights up · "
-                      "click to select it · scroll to zoom, drag to pan")
-        self.readout.setText("Loading river gauges…")
-        self.generate_chk.setText("Plot immediately on pick")
-        self.side_scroll.setVisible(False)
-
         import hydro_maps
+        self._np = np
+        self._hm = hydro_maps
         self.regions = {v.get("name", k): list(v["extent"])
                         for k, v in hydro_maps.REGIONS.items()}
+        self._region_key = {v.get("name", k): k
+                            for k, v in hydro_maps.REGIONS.items()}
         try:
             self._catcol = dict(hydro_maps.CAT_COLOR)
+            self._cats = list(hydro_maps.CATS)
         except Exception:                        # noqa: BLE001
-            self._catcol = {}
-        self._flood = ("major", "moderate", "minor", "action")
+            self._catcol, self._cats = {}, []
+        self._product = product if product in self.PRODUCTS else "floodstatus"
+        self._boxes_on = bool(boxes)
+        self._pick_mode = "flood" if boxes else "gauge"
+        self.picked_kind = None
+        self._hint = self._HINT_FLOOD if boxes else self._HINT_GAUGE
+        self.readout.setText("Loading river gauges…")
+        self.side_scroll.setVisible(False)
+        self.back_btn.setText("← CONUS")
+        self.back_btn.setToolTip("Back out to the whole CONUS frame")
 
         self.top_row.addWidget(QLabel("Region"))
         self.region_combo = QComboBox()
         self.region_combo.addItems(list(self.regions.keys()))
-        self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.region_combo.currentTextChanged.connect(self._on_region_combo)
         self.top_row.addWidget(self.region_combo)
         self.count_lbl = QLabel("")
         self.count_lbl.setStyleSheet(f"color:{PAL['muted']};")
         self.top_row.addWidget(self.count_lbl)
         self.top_row.addStretch(1)
 
+        # The legend, under the readout: the product's categories with their
+        # NATIONAL counts (what the rendered product's legend says too), or
+        # the streamflow ramp.
+        self.legend = QLabel("")
+        self.legend.setTextFormat(Qt.TextFormat.RichText)
+        self.legend.setStyleSheet(f"color:{PAL['muted']}; font-size:12px;")
+        self.legend.setMinimumWidth(1)
+        outer = self.layout()
+        outer.insertWidget(outer.indexOf(self.readout) + 1, self.legend)
+
         self._gauges = None          # full national set once the loader returns
+        self._stamp = 0.0            # cache mtime the set came from
+        self._loading = False
+        self._syncing = False        # region combo being set from code
         self._panel = None
         self._sub = []               # gauges currently in the framed region
         self._lats = np.zeros(0)
@@ -11025,28 +11103,151 @@ class GaugeMapDialog(_BaseMapDialog):
         self._near = None            # currently-highlighted gauge dict
         self._near_marker = None
         self._near_tag = None
+        self._hover_box = None       # the SectorBoxItem under the cursor
+        self._counts = {}
 
-        # Load off-thread: a warm cache is an instant JSON read, but a cold start
-        # hits the tiled NWPS fetch, which must not freeze the dialog on open.
         self._sig = _GaugeSignals()
         self._sig.ready.connect(self._on_loaded)
         self._sig.failed.connect(self._on_load_failed)
-        threading.Thread(target=self._load_worker, daemon=True).start()
+        self._sig.done.connect(self._on_load_done)
 
-    def _load_worker(self):
+    # -- data ---------------------------------------------------------------
+    def load(self, fresh=False):
+        """Read the gauges off-thread. A warm cache is an instant JSON read;
+        a cold start hits the tiled NWPS fetch (~40 s), which must not freeze
+        the GUI. `fresh` also refetches when the newest cache has aged past
+        hydro_maps' hourly window, after showing what the cache has."""
+        if self._loading:
+            return
+        self._loading = True
+        if self._gauges is None:
+            self.readout.setText("Loading river gauges…")
+        threading.Thread(target=self._load_worker, args=(bool(fresh),),
+                         daemon=True).start()
+
+    def _emit(self, which, *args):
+        """Signal the GUI thread unless the dialog is already gone -- the
+        thread outlives a closed picker, and a deleted QObject raises."""
         try:
-            self._sig.ready.emit(load_hydro_gauges())
+            getattr(self._sig, which).emit(*args)
+        except RuntimeError:
+            pass
+
+    def _load_worker(self, fresh):
+        try:
+            stamp = hydro_cache_stamp()
+            if self._gauges is None or stamp != self._stamp:
+                self._emit("ready", (load_hydro_gauges(), stamp))
+            if fresh and time.time() - stamp > self._FRESH_S:
+                gauges = self._hm.fetch_gauges()
+                stamp2 = hydro_cache_stamp()
+                if stamp2 != stamp:
+                    self._emit("ready", (gauges, stamp2))
         except Exception as e:                   # noqa: BLE001
-            self._sig.failed.emit(str(e))
+            self._emit("failed", str(e))
+        finally:
+            self._emit("done")
+
+    def _on_load_done(self):
+        self._loading = False
 
     def _on_load_failed(self, msg):
-        self.readout.setText(f"Could not load gauges: {msg}")
+        if self._gauges is None:
+            self.readout.setText(f"Could not load gauges: {msg}")
 
-    def _on_loaded(self, gauges):
+    def _on_loaded(self, payload):
+        gauges, stamp = payload
         self._gauges = gauges or []
+        self._stamp = float(stamp or 0.0)
+        self._last_preview_at = time.monotonic()
         self.readout.setText(self._hint)
         self._rebuild()
 
+    # -- state the owner drives -------------------------------------------
+    def frame_extent(self):
+        """The lon/lat box on screen: the drilled-in region, else CONUS."""
+        if self._zoom is not None:
+            return list(self._zoom[2])
+        return list(self.regions[self.CONUS])
+
+    def frame_name(self):
+        return self._zoom[1] if self._zoom is not None else self.CONUS
+
+    def set_product(self, product):
+        """Recolor for another product code (floodstatus / floodoutlook /
+        streamflow). Returns whether it changed."""
+        if product not in self.PRODUCTS or product == self._product:
+            return False
+        self._product = product
+        self._rebuild()
+        return True
+
+    def set_pick_mode(self, mode):
+        """'flood' (region boxes on the CONUS frame) or 'gauge' (no boxes,
+        every click picks the nearest gauge)."""
+        mode = "gauge" if mode == "gauge" else "flood"
+        if mode == self._pick_mode:
+            return False
+        self._pick_mode = mode
+        self._hint = self._HINT_GAUGE if mode == "gauge" else self._HINT_FLOOD
+        if self._gauges is not None:
+            self._rebuild()
+        if self._hover_box is None and self._near is None:
+            self.readout.setText(self._hint)
+        return True
+
+    def set_region(self, name):
+        """Frame a region by its display name (CONUS steps back out)."""
+        if getattr(self, "_picking", False):
+            return                  # the pick in flight frames the map itself
+        if name == self.CONUS or name not in self.regions:
+            self.exit_zoom()
+            return
+        self.enter_zoom(self._region_key[name], name)
+
+    def _on_region_combo(self, text):
+        if not self._syncing:
+            self.set_region(text)
+
+    def _sync_region_combo(self, name):
+        if self.region_combo.currentText() == name:
+            return
+        self._syncing = True
+        try:
+            self.region_combo.setCurrentText(name)
+        finally:
+            self._syncing = False
+
+    def enter_zoom(self, key, label=None, extent=None):
+        """Frame ONE region. `extent` is ignored: the frame is the catalog's
+        box for that region, never a drawn one."""
+        name = next((n for n, k in self._region_key.items() if k == key), None)
+        if name is None or name == self.CONUS:
+            return False
+        if self._zoom is not None and self._zoom[0] == key:
+            return True                    # already framed on it
+        self._zoom = (key, name, list(self.regions[name]))
+        self._sync_region_combo(name)
+        if self._gauges is not None:
+            self._rebuild()
+        self._frame_changed()
+        return True
+
+    def exit_zoom(self):
+        if self._zoom is None:
+            return
+        self._zoom = None
+        self._sync_region_combo(self.CONUS)
+        if self._gauges is not None:
+            self._rebuild()
+        self._frame_changed()
+
+    def _frame_changed(self):
+        """The frame moved, by whatever road (a click, ← CONUS, a hover
+        drill, the combo). The panel says so; the owner keeps its own
+        Region control in step."""
+
+    # -- the scene ----------------------------------------------------------
     def _rebuild(self):
         if self._gauges is None:                 # still loading; combo changed
             return
@@ -11057,36 +11258,35 @@ class GaugeMapDialog(_BaseMapDialog):
             p._cancelled = True
         self.scene.clear()
         self._near = None
-        ext = self.regions[self.region_combo.currentText()]
+        self._near_marker = self._near_tag = None
+        self._hover_box = None
+        self._refresh_readout()          # a gauge the old scene lit is gone
+        ext = self.frame_extent()
         sub = [g for g in self._gauges
                if ext[0] <= g["lon"] <= ext[1] and ext[2] <= g["lat"] <= ext[3]]
         self._sub = sub
-        nflood = sum(1 for g in sub if g.get("obs_cat") in self._flood)
-        self.count_lbl.setText(f"· {len(sub)} gauges ({nflood} at/above flood)")
+        cat_key = self.PRODUCTS[self._product]
 
-        panel = MapPanel(self.scene, self, ext, {}, 1500.0 / (ext[1] - ext[0]))
+        # The region boxes belong to the CONUS frame in flood mode only: a
+        # framed region has nothing under it to drill into, and the picker
+        # wants every click to be a gauge.
+        boxes = {}
+        if self._boxes_on and self._zoom is None and self._pick_mode == "flood":
+            for name, box in self.regions.items():
+                if name != self.CONUS:
+                    boxes[self._region_key[name]] = (name, list(box))
+        panel = MapPanel(self.scene, self, ext, boxes, 1500.0 / (ext[1] - ext[0]))
         self._panel = panel
-        # Dots colored by observed flood category, all BELOW the hover catcher
-        # (zValue < -1e5) so the catcher receives every click; flooding gauges
-        # sit above the quiet ones and are drawn larger.
-        for g in sub:
-            cat = g.get("obs_cat")
-            is_flood = cat in self._flood
-            r = 3.0 if is_flood else 1.5
-            d = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r)
-            d.setPos(panel.pos_for(g["lon"], g["lat"]))
-            d.setPen(QPen(Qt.PenStyle.NoPen))
-            c = QColor(self._catcol.get(cat, "#26a69a"))
-            if not is_flood:
-                c.setAlpha(150)
-            d.setBrush(QBrush(c))
-            d.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            d.setZValue(-5e5 if is_flood else -1e6)
-            self.scene.addItem(d)
 
+        if cat_key:
+            self._draw_category_dots(panel, sub, cat_key)
+        else:
+            self._draw_flow_dots(panel, sub)
         self._lats = np.array([g["lat"] for g in sub]) if sub else np.zeros(0)
         self._lons = np.array([g["lon"] for g in sub]) if sub else np.zeros(0)
 
+        # Every gauge sits BELOW the hover catcher (zValue < -1e5) so the
+        # catcher receives every click that misses a box.
         catcher = _HoverCatcher(QRectF(panel.x0, panel.y0,
                                        panel.width, panel.height), self)
         self.scene.addItem(catcher)
@@ -11101,8 +11301,139 @@ class GaugeMapDialog(_BaseMapDialog):
         m.setVisible(False)
         self.scene.addItem(m)
         self._near_marker, self._near_tag = m, tag
+
+        self._update_counts(sub, cat_key)
+        self._update_legend(cat_key)
+        self._update_crumb()
+        try:
+            valid = time.strftime("%Y-%m-%d %H:%M UTC",
+                                  time.gmtime(self._stamp)) if self._stamp else ""
+            panel.set_databar(
+                f"NOAA NWPS · {self.PRODUCT_LABELS[self._product]} · "
+                f"{len(sub)} gauges", valid)
+        except Exception:                        # noqa: BLE001
+            pass
         self.view.fit_all()
 
+    def _dot(self, panel, g, r, color, z):
+        d = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r)
+        d.setPos(panel.pos_for(g["lon"], g["lat"]))
+        d.setPen(QPen(Qt.PenStyle.NoPen))
+        d.setBrush(QBrush(color))
+        d.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        d.setZValue(z)
+        self.scene.addItem(d)
+
+    def _draw_category_dots(self, panel, sub, cat_key):
+        """Dots by flood category: flooding gauges larger and on top, the
+        quiet ones faint underneath, inactive ones a gray context dot -- the
+        same layering hydro_maps._render_category draws."""
+        for g in sub:
+            cat = g.get(cat_key)
+            if cat in self.FLOOD:
+                c = QColor(self._catcol.get(cat, "#ff9800"))
+                self._dot(panel, g, 3.0, c, -5e5)
+            elif cat == "no_flooding":
+                c = QColor(self._catcol.get(cat, "#26a69a")); c.setAlpha(150)
+                self._dot(panel, g, 1.5, c, -1e6)
+            else:
+                c = QColor("#4b5563"); c.setAlpha(120)
+                self._dot(panel, g, 1.2, c, -1.5e6)
+
+    def _flow_scale(self, flows):
+        """(lo, hi) kcfs bounds of the streamflow ramp -- the 2nd/98th
+        percentiles hydro_maps.render_streamflow uses, floored the same."""
+        np = self._np
+        lo, hi = np.nanpercentile(flows, 2), np.nanpercentile(flows, 98)
+        return max(float(lo), 0.01), max(float(hi), 1.0)
+
+    def _flow_t(self, flow, lo, hi):
+        np = self._np
+        return float(np.clip((np.log10(flow + 0.1) - np.log10(lo))
+                             / (np.log10(hi) - np.log10(lo) + 1e-6), 0, 1))
+
+    def _draw_flow_dots(self, panel, sub):
+        """Observed flow on hydro_maps' turbo log ramp; gauges without a flow
+        reading are the gray context dots."""
+        np = self._np
+        have = [g for g in sub if isinstance(g.get("flow"), (int, float))
+                and g["flow"] > 0]
+        for g in sub:
+            if g not in have:
+                c = QColor("#4b5563"); c.setAlpha(120)
+                self._dot(panel, g, 1.2, c, -1.5e6)
+        if not have:
+            self._flow_bounds = None
+            return
+        flows = np.array([g["flow"] for g in have])
+        lo, hi = self._flow_scale(flows)
+        self._flow_bounds = (lo, hi)
+        cmap = self._turbo()
+        for g in have:
+            t = self._flow_t(g["flow"], lo, hi)
+            r, gg, b, _a = cmap(t)
+            self._dot(panel, g, 1.5 + 3.0 * t, QColor.fromRgbF(r, gg, b),
+                      -1e6 + 5e5 * t)
+
+    @staticmethod
+    def _turbo():
+        try:
+            from matplotlib import colormaps
+            return colormaps["turbo"]
+        except Exception:                        # noqa: BLE001
+            import matplotlib.pyplot as plt
+            return plt.cm.turbo
+
+    def _update_counts(self, sub, cat_key):
+        key = cat_key or "obs_cat"
+        self._counts = {}
+        for g in self._gauges:
+            self._counts[g.get(key)] = self._counts.get(g.get(key), 0) + 1
+        nflood = sum(1 for g in sub if g.get(key) in self.FLOOD)
+        what = ("forecast to flood" if key == "fcst_cat"
+                else "at/above flood")
+        self.count_lbl.setText(f"· {len(sub)} gauges ({nflood} {what})")
+
+    def _update_legend(self, cat_key):
+        if cat_key:
+            bits = []
+            for cat, col, label, _s, _z in self._cats:
+                bits.append(f'<span style="color:{col}; font-size:14px;">●</span> '
+                            f'{label} ({self._counts.get(cat, 0)})')
+            bits.append('<span style="color:#6b7280; font-size:14px;">●</span> '
+                        'inactive / not defined')
+            head = ("Observed" if cat_key == "obs_cat" else "Forecast") \
+                + " flood category (national gauge count)"
+        else:
+            bounds = getattr(self, "_flow_bounds", None)
+            bits = []
+            if bounds:
+                lo, hi = bounds
+                cmap = self._turbo()
+                np = self._np
+                for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    flow = 10 ** (np.log10(lo) + t * (np.log10(hi) - np.log10(lo)))
+                    r, g, b, _a = cmap(t)
+                    col = QColor.fromRgbF(r, g, b).name()
+                    bits.append(f'<span style="color:{col}; font-size:14px;">●'
+                                f'</span> {flow:.3g}')
+            bits.append('<span style="color:#6b7280; font-size:14px;">●</span> '
+                        'no flow reading')
+            head = "Observed streamflow, kcfs (log scale)"
+        self.legend.setText(f"{head}:&nbsp;&nbsp; " + "&nbsp;&nbsp;&nbsp;".join(bits))
+
+    def _update_crumb(self):
+        if self._zoom is not None:
+            self.back_btn.show()
+            self.crumb.setText(f"{self._zoom[1]}  ·  gauges framed on the "
+                               "region — ← CONUS steps back out")
+        else:
+            self.back_btn.hide()
+            self.crumb.setText("CONUS  ·  click a region box to frame it"
+                               if self._pick_mode == "flood" and self._boxes_on
+                               else "CONUS  ·  click the gauge nearest the cursor")
+
+    # -- the cursor -----------------------------------------------------------
     def _lonlat_at(self, sp):
         p = self._panel
         return (p.extent[0] + (sp.x() - p.x0) / p.ppd,
@@ -11116,33 +11447,183 @@ class GaugeMapDialog(_BaseMapDialog):
         d2 = (self._lats - lat) ** 2 + ((self._lons - lon) * cl) ** 2
         return self._sub[int(np.argmin(d2))]
 
+    def _gauge_line(self, g):
+        la, lo = g["lat"], g["lon"]
+        if self._product == "streamflow":
+            flow = g.get("flow")
+            what = (f"{flow:.1f} kcfs" if isinstance(flow, (int, float))
+                    else "no flow reading")
+        else:
+            key = self.PRODUCTS[self._product]
+            cat = (g.get(key) or "n/a").replace("_", " ")
+            flow = g.get("flow")
+            what = cat + (f"  ·  {flow:.1f} kcfs"
+                          if isinstance(flow, (int, float)) else "")
+        return (f"{g.get('lid')} — {g.get('name') or ''}   ·   {what}   ·   "
+                f"{abs(la):.2f}°{'S' if la < 0 else 'N'} "
+                f"{abs(lo):.2f}°{'W' if lo < 0 else 'E'}")
+
+    def _refresh_readout(self):
+        parts = []
+        box = self._hover_box
+        if box is not None:
+            try:
+                parts.append(f"{box.label} — click to frame the region")
+            except RuntimeError:
+                self._hover_box = None
+        if self._near is not None:
+            parts.append(self._gauge_line(self._near))
+        self.readout.setText("   |   ".join(parts) if parts else self._hint)
+
+    def _track_gauge(self, sp):
+        """Light the gauge nearest scene point `sp` (None = off the map)."""
+        if self._panel is None or self._near_marker is None:
+            return
+        g = None
+        if sp is not None and self._panel.scene_rect().contains(sp):
+            g = self._nearest(*self._lonlat_at(sp))
+        try:
+            if g is None:
+                self._near = None
+                self._near_marker.setVisible(False)
+            else:
+                self._near = g
+                self._near_marker.setPos(self._panel.pos_for(g["lon"], g["lat"]))
+                self._near_marker.setVisible(True)
+                self._near_tag.setText(g.get("lid") or "")
+        except RuntimeError:
+            self._near_marker = self._near_tag = None
+            return
+        self._refresh_readout()
+
+    def _hover_boxes_update(self, scene_pos):
+        # The view's move channel: fires for every move on the map, with a
+        # box under the cursor or not (see the class docstring).
+        self._track_gauge(scene_pos)
+        super()._hover_boxes_update(scene_pos)
+
+    def on_hover(self, item):
+        self._hover_box = item if isinstance(item, SectorBoxItem) else None
+        self._refresh_readout()
+
     # -- _HoverCatcher callbacks ----------------------------------------
     def _on_catcher_move(self, sp):
-        g = self._nearest(*self._lonlat_at(sp))
-        if not g or self._near_marker is None:
-            return
-        self._near = g
-        self._near_marker.setPos(self._panel.pos_for(g["lon"], g["lat"]))
-        self._near_marker.setVisible(True)
-        self._near_tag.setText(g.get("lid") or "")
-        la, lo = g["lat"], g["lon"]
-        cat = (g.get("obs_cat") or "n/a").replace("_", " ")
-        flow = g.get("flow")
-        fl = f"  ·  {flow:.1f} kcfs" if isinstance(flow, (int, float)) else ""
-        self.readout.setText(
-            f"{g.get('lid')} — {g.get('name') or ''}   ·   {cat}{fl}   ·   "
-            f"{abs(la):.2f}°{'S' if la < 0 else 'N'} "
-            f"{abs(lo):.2f}°{'W' if lo < 0 else 'E'}")
+        self._track_gauge(sp)
 
     def _on_catcher_leave(self):
-        if self._near_marker is not None:
-            self._near_marker.setVisible(False)
-        self.readout.setText(self._hint)
+        self._track_gauge(None)
 
     def _on_catcher_click(self, sp):
+        if sp is not None:
+            self._track_gauge(sp)
         if self._near:
+            self.picked_kind = "gauge"
             self.on_pick(self._near.get("lid"),
                          self._near.get("name") or self._near.get("lid"))
+
+    def on_pick(self, key, label):
+        if key in self._region_key.values():
+            self.picked_kind = "region"
+        elif self.picked_kind != "gauge":
+            self.picked_kind = "gauge"
+        super().on_pick(key, label)
+
+
+class GaugeMapDialog(HydroMapDialog):
+    """Pick an NWPS river gauge on a map, modally: every gauge a dot colored by
+    its observed flood category, the nearest to the cursor lit, a click picks
+    it and closes. picked_key = the gauge's NWS id (lid), which the GUI's
+    River-gauge box takes verbatim (hydro_maps.py gauge --loc <lid>).
+
+    The fallback for the Single River Gauge row's 🗺 Map when the Hydrology
+    tab's own river map is not up (no window yet); the tab's panel is the
+    same map in gauge mode."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select river gauge on map",
+                         product="floodstatus", boxes=False)
+        self.generate_chk.setText("Plot immediately on pick")
+        self.load()
+
+
+class HydroMapPanel(_EmbeddedMixin, HydroMapDialog):
+    """HydroMapDialog as the Hydrology tab's always-on map.
+
+    What the panel adds is the GUI wiring, the way SatSectorMapPanel does for
+    the Satellite page: the rail's Product and Region combos drive it
+    (set_product / set_region), picks fire a callback instead of closing --
+    {"kind": "region"|"gauge", "key", "label"} -- and the gauge load waits
+    for first show, so a launch that never opens the tab never reads 12k
+    gauges, let alone fetches them.
+
+    Hover-drill is OFF by default here, unlike the satellite panel. There
+    the dwell fetches sharper imagery; here the cursor's job while it rests
+    is reading the gauge under it, and a map that jumps into a region every
+    time the hand stops would make that impossible on the CONUS frame."""
+
+    def __init__(self, parent=None, on_picked=None, product="floodstatus"):
+        super().__init__(parent, product=product, boxes=True)
+        self._embed_init(on_picked)
+        self.hover_chk.setChecked(False)
+        self.hover_chk.setText("Frame region on hover")
+        self.hover_chk.setToolTip(
+            "On: rest the cursor on a region box and the map frames it "
+            "(← CONUS steps back out).\nOff: hovering lights the box up "
+            "and reads the nearest gauge; a click frames the region.")
+        # The rail's Region combo is the one that counts; hide the panel's.
+        for i in range(self.top_row.count()):
+            w = self.top_row.itemAt(i).widget()
+            if w is not None and w is not self.count_lbl:
+                w.setVisible(False)
+        self._gate("gauges", lambda: self.load(fresh=True))
+
+    def accept(self):
+        """A pick aims the rail (the callback) and, for a region, frames it.
+        Never a render order: Generate is on the bar under the map.
+
+        A region pick goes through enter_zoom, whose _frame_changed is what
+        tells the owner -- the same road a hover drill and ← CONUS take, so
+        the rail's Region combo says what the map shows whichever way the
+        map got there. Only a click on the region already framed has to
+        speak for itself."""
+        info = {"kind": self.picked_kind, "key": self.picked_key,
+                "label": self.picked_label}
+        self.picked_key = self.picked_label = self.picked_kind = None
+        if not info["key"]:
+            return
+        if info["kind"] == "region":
+            before = self._frame_seq
+            self.enter_zoom(info["key"], info["label"])
+            if self._frame_seq != before:
+                return                     # _frame_changed told the owner
+        self._tell_owner(info)
+
+    _frame_seq = 0
+
+    def _tell_owner(self, info):
+        cb = getattr(self, "_on_picked_cb", None)
+        if cb is None:
+            return
+        # The callback drives the rail's combos, which sync straight back
+        # into this panel (set_region). While a pick is in flight that walk
+        # is skipped: the frame it would set is the one already on screen.
+        self._picking = True
+        try:
+            cb(info)
+        finally:
+            self._picking = False
+
+    def _frame_changed(self):
+        self._frame_seq += 1
+        name = self.frame_name()
+        self._tell_owner({"kind": "region",
+                          "key": self._region_key.get(name, "conus"),
+                          "label": name})
+
+    def _show_selected(self):
+        """Shown again after a while away: pick up a newer cache (a Generate
+        run or the rota may have written one) and refetch past the hour."""
+        self.load(fresh=True)
 
 
 # ---------------------------------------------------------------------------

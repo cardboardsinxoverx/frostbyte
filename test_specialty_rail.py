@@ -536,3 +536,162 @@ def test_every_registered_row_clicks_without_raising(win):
             assert btn.text() == "⟳ Generate " + label
             checked += 1
     assert checked >= 28, f"only {checked} rows registered — did a tab lose its bar?"
+
+
+# --------------------------------------------------------------------------
+# Hydrology: the map slot shows the river product, and the rows' Map
+# buttons swap it rather than opening windows
+# --------------------------------------------------------------------------
+def _fake_gauges(n=600):
+    import random
+    rnd = random.Random(7)
+    cats = ["major", "moderate", "minor", "action"] + ["no_flooding"] * 20
+    return [{"lid": f"G{i:04d}", "name": f"Gauge {i}",
+             "lat": rnd.uniform(25, 49), "lon": rnd.uniform(-124, -67),
+             "obs_cat": rnd.choice(cats), "fcst_cat": rnd.choice(cats),
+             "flow": rnd.lognormvariate(0, 2)} for i in range(n)]
+
+
+@pytest.fixture
+def hydro(win, monkeypatch):
+    """The Hydrology tab with its river map hosted and fed a fixed gauge set
+    (no cache read, no NWPS fetch), put back the way it was afterwards so
+    the tests above that count on the shared picker keep their premise."""
+    import time
+    import sector_map
+    import hydro_maps
+    gauges = _fake_gauges()
+    monkeypatch.setattr(sector_map, "load_hydro_gauges", lambda: gauges)
+    monkeypatch.setattr(hydro_maps, "fetch_gauges", lambda *a, **k: gauges)
+    monkeypatch.setattr(sector_map, "hydro_cache_stamp", lambda: time.time())
+    # Whatever the saved settings restored into the rail: the tests below
+    # start from the whole CONUS, observed.
+    win.hydro_region.setCurrentText("CONUS")
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    win._hydro_map_ready = True
+    _goto(win, "Hydrology")
+    panel = win.hydro_map_panel
+    # The launcher under test is never shown, so the panel's first-show
+    # load never fires on its own; warm() is the boot splash's way in.
+    panel.warm()
+    for _ in range(300):
+        QApplication.processEvents()
+        if panel._gauges is not None:
+            break
+        time.sleep(0.02)
+    assert panel._gauges is not None, "the gauge load never landed"
+    yield win, panel
+    win._hydro_view = "flood"
+    win._hydro_map_ready = False
+    panel.set_pick_mode("flood")
+    win.hydro_region.setCurrentText("CONUS")
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    # Off the host and hidden, the way a widget leaves a layout for good;
+    # the next test's _hydro_map_host puts the same panel back and shows it.
+    panel.setParent(None)
+    panel.hide()
+    win._rehome_specialty_map()
+    QApplication.processEvents()
+
+
+def _boxes(panel):
+    import sector_map
+    return [it for it in panel.scene.items()
+            if isinstance(it, sector_map.SectorBoxItem)]
+
+
+def test_hydrology_opens_on_the_river_map(hydro):
+    """Evan: "the river flood/streamflow section should be the default
+    display." The slot holds the live product -- the gauges themselves,
+    with hydro_maps' regions as boxes -- and the shared picker stays out."""
+    win, panel = hydro
+    host = win._specialty_rail_hosts["Hydrology"]
+    assert panel.parentWidget() is host
+    assert win._specialty_panel.parentWidget() is not host
+    assert sorted(b.label for b in _boxes(panel)) == sorted(
+        n for n in panel.regions if n != "CONUS")
+
+
+def test_a_region_box_frames_it_and_aims_the_combo(hydro):
+    """...then you're able to click on smaller sectors like you can on the
+    flat sat products. A click drills the map into the region and the
+    rail's Region combo follows, so Generate files what is on screen."""
+    win, panel = hydro
+    win.hydro_region.setCurrentText("CONUS")
+    QApplication.processEvents()
+    box = next(b for b in _boxes(panel) if b.label == "Northeast")
+    box.activate(box.sceneBoundingRect().center())
+    QApplication.processEvents()
+    assert panel.frame_name() == "Northeast"
+    assert win.hydro_region.currentText() == "Northeast"
+    assert _boxes(panel) == [], "a framed region has nothing to drill into"
+    assert not panel.back_btn.isHidden()
+    panel.go_back()
+    QApplication.processEvents()
+    assert panel.frame_name() == "CONUS"
+    assert win.hydro_region.currentText() == "CONUS", \
+        "← CONUS moved the map and left the combo on the region"
+
+
+def test_the_rail_combos_drive_the_map(hydro):
+    win, panel = hydro
+    win.hydro_region.setCurrentText("West")
+    QApplication.processEvents()
+    assert panel.frame_name() == "West"
+    win.hydro_product.setCurrentText("Streamflow")
+    QApplication.processEvents()
+    assert panel._product == "streamflow"
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    win.hydro_region.setCurrentText("CONUS")
+    QApplication.processEvents()
+    assert panel.frame_name() == "CONUS"
+
+
+def test_the_gauge_map_button_swaps_the_slot_not_a_window(hydro):
+    """The Single River Gauge row's 🗺 Map used to open a modal picker. It
+    puts the same map into gauge mode in place: no region boxes, a click
+    picks the nearest gauge into the box, ← River map comes back."""
+    win, panel = hydro
+    win.on_hydro_gauge_map()
+    QApplication.processEvents()
+    assert win._hydro_view == "gauge"
+    assert panel._pick_mode == "gauge"
+    assert _boxes(panel) == []
+    assert not panel.isHidden()
+    # Generate under the map now names the row the view serves.
+    rows = win._run_rows["Hydrology"]
+    assert rows[win._active_run_row["Hydrology"]][1] == "River gauge"
+    sp = panel._panel.pos_for(-95.0, 38.0)
+    panel._hover_boxes_update(sp)
+    panel._on_catcher_click(sp)
+    QApplication.processEvents()
+    assert win.hydro_gauge_loc.text().startswith("G")
+    win._set_hydro_view("flood")
+    QApplication.processEvents()
+    assert panel._pick_mode == "flood"
+    assert _boxes(panel)
+    assert rows[win._active_run_row["Hydrology"]][1] == "River flood"
+
+
+def test_map_brings_a_hidden_map_pane_back(hydro):
+    """A control whose whole effect is in the map pane must not act on a
+    pane Hide map has put away."""
+    win, panel = hydro
+    tog = win._specialty_map_toggles["Hydrology"]
+    tog.click()
+    QApplication.processEvents()
+    assert win._specialty_rail_panes["Hydrology"].isHidden()
+    win.on_hydro_gauge_map()
+    QApplication.processEvents()
+    assert not win._specialty_rail_panes["Hydrology"].isHidden()
+    assert tog.text() == "Hide map"
+    win._set_hydro_view("flood")
+
+
+def test_the_picker_still_serves_the_other_tabs(hydro):
+    win, panel = hydro
+    _goto(win, "Snow")
+    assert win._specialty_panel.parentWidget() is \
+        win._specialty_rail_hosts["Snow"]
+    _goto(win, "Hydrology")
+    assert panel.parentWidget() is win._specialty_rail_hosts["Hydrology"]
