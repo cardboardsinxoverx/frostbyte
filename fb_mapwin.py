@@ -1089,12 +1089,21 @@ class MesoPanel(QWidget):
         # 4px overrun here is what puts the scrollbar on top of everything.
         actions.addWidget(fb_railform.flow_run(
             [self.globe_world_btn, self.chart_btn, self.globe_last_btn]))
+        # The FILE line is the combo and the button it governs, and only
+        # those. ⧉ Enlarge rode here too and did not fit: caption 62 +
+        # combo 92 + two 80px buttons is 332px of rigid QHBoxLayout in a
+        # 300px rail, so the rail's inner widget stretched to 348 and the
+        # last button was drawn off the right edge -- "⧉ Enlarg", clipped
+        # mid-word, on every screenshot of this panel. It belongs with the
+        # pane controls anyway (this docstring has said so all along:
+        # "the pane itself (Fit / Hide controls / Pop out)"), and down
+        # there it is in a wrapping run rather than a rigid row, which is
+        # what keeps a wider font from doing this again.
         r = _line(actions, "Saved look")
         r.addWidget(self.saved_look, 1)
         r.addWidget(self.save_btn)
-        r.addWidget(self.popout_btn)
         actions.addWidget(fb_railform.flow_run(
-            [self.fit_btn, self.collapse_btn]))
+            [self.fit_btn, self.collapse_btn, self.popout_btn]))
 
         # --- the live layers themselves ------------------------------------
         # Isotherms rides the same window.FB_LAYER road as the four

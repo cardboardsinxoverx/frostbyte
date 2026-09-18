@@ -36,6 +36,7 @@ THE RULES THESE PIN.
 """
 import base64
 import os
+import re
 import sys
 import time
 
@@ -47,8 +48,8 @@ import matplotlib                                        # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
-from PyQt6.QtCore import (Qt, QBuffer,                   # noqa: E402
-                          QIODevice, pyqtSignal)
+from PyQt6.QtCore import (Qt, QBuffer, QEvent,           # noqa: E402
+                          QIODevice, QProcess, pyqtSignal)
 from PyQt6.QtGui import QColor, QPixmap                  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
                              QLabel, QPushButton, QTabBar, QWidget)
@@ -68,6 +69,43 @@ def owner():
     if _owner is None:
         _owner = frostbyte_gui.WeatherLauncherApp()
     return _owner
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _put_the_owner_down():
+    """Take the launcher apart at the END of the session, in an order Qt
+    can survive.
+
+    Left to the interpreter's own teardown this module reported every test
+    passing and then dumped core, which is a broken CI signal whatever the
+    results line says. Two reasons, both about order:
+
+      * A QWebEngineProfile must outlive the pages on it. Python's exit
+        dropped the last reference to the window while its web views were
+        still alive -- "Release of profile requested but WebEnginePage
+        still not deleted. Expect troubles!", and then the trouble.
+      * A QProcess destroyed while its child runs prints exactly that and
+        leaves the child running. This suite flips live Auto switches, so
+        real chart and globe builds get spawned; they used to outlive
+        pytest entirely.
+
+    So: kill the children, close the window, and flush DeferredDelete by
+    hand (a deleteLater with no event loop left to run it is a no-op --
+    see the same rule in the app's own teardown) while the QApplication is
+    still standing."""
+    yield
+    global _owner
+    w, _owner = _owner, None
+    if w is None:
+        return
+    for proc in w.findChildren(QProcess):
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+            proc.waitForFinished(2000)
+    w.close()
+    w.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 @pytest.fixture
@@ -2373,7 +2411,15 @@ def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
                                          "Global · analysis")
     assert path and os.path.exists(path)
     norm = path.replace(os.sep, "/")
-    assert "/cache/preview/mesoanalysis/" in norm, norm
+    # Under the preview scratch, in the <product>/<YYYYMMDD>/ layout the
+    # deck and the scratch sweep understand. Against PREVIEW_ROOT rather
+    # than the literal "/cache/preview/...": the cache is wherever
+    # FROSTBYTE_CACHE says, which is a throwaway directory for the whole
+    # suite (conftest), and pinning the default layout's spelling made
+    # this test fail over a path that was exactly right.
+    root = frostbyte_gui.PREVIEW_ROOT.replace(os.sep, "/").rstrip("/")
+    assert norm.startswith(root + "/"), f"{norm} is outside {root}"
+    assert re.search(r"/mesoanalysis/\d{8}/[^/]+$", norm), norm
     assert path.endswith(".png")
     win = app_._product_win
     assert win is not None and win.paths() == [path]
