@@ -2187,17 +2187,26 @@ PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
                   "thetaesfc")
 
 
+def _ladder_fmeta(spec, cm):
+    """One spec row + its colormap -> the tile's fmeta. Every masked-fill
+    family on the globe (CAPE, tropo, the shear ladder, SPC's parameter
+    set) wears its ladder the same way: the chart's own levels as the
+    ticks, its first and last rung as the span, and 48 stops off the
+    chart's own colormap — dense enough that the viewer's interpolation
+    between stops cannot drift visibly from the drawn fill."""
+    lv = [float(v) for v in spec["levels"]]
+    return {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
+            "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                     for t in np.linspace(0.0, 1.0, 48)],
+            "ticks": lv}
+
+
 def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
     """fmeta straight off the engine's own spec tables — levels, label and
     mask are wm.CAPE_KINDS / wm.TROPO_SPEC at RUNTIME, one body."""
     import weather_maps as wm
     spec = wm.TROPO_SPEC if kind == "tropo" else wm.CAPE_KINDS[kind]
-    lv = [float(v) for v in spec["levels"]]
-    cm = getattr(wm, cmap_fn_name)()
-    ramp = [[int(round(c * 255)) for c in cm(t)[:3]]
-            for t in np.linspace(0.0, 1.0, 48)]
-    return spec, {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
-                  "ramp": ramp, "ticks": lv}
+    return spec, _ladder_fmeta(spec, getattr(wm, cmap_fn_name)())
 
 
 def _masked(field, spec):
@@ -2296,12 +2305,7 @@ def _param_fmeta(sub):
     Nothing about how this product looks is written down twice."""
     import weather_maps as wm
     spec = wm.param_spec(sub)
-    lv = [float(v) for v in spec["levels"]]
-    cm = spec["cmap_fn"]()
-    ramp = [[int(round(c * 255)) for c in cm(t)[:3]]
-            for t in np.linspace(0.0, 1.0, 48)]
-    return spec, {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
-                  "ramp": ramp, "ticks": lv}
+    return spec, _ladder_fmeta(spec, spec["cmap_fn"]())
 
 
 def build_shear_tile(sub):
@@ -2339,12 +2343,7 @@ def build_shear_tile(sub):
             du, dv = wm.compute_bulk_shear(prof["p"], prof["U"], prof["V"],
                                            prof["Z"], prof["psfc"], [d])[d]
         fld = np.hypot(du, dv) * wm.MS_TO_KT
-        lv = [float(v) for v in spec["levels"]]
-        cm = wm.get_shear_cmap()
-        fm = {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
-              "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
-                       for t in np.linspace(0.0, 1.0, 48)],
-              "ticks": lv}
+        fm = _ladder_fmeta(spec, wm.get_shear_cmap())
         fld = _masked(fld, spec)
         gx = np.asarray(prof["lon"], dtype="float64")
         gy = np.asarray(prof["lat"], dtype="float64")
