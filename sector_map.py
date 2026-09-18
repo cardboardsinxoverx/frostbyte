@@ -10345,6 +10345,14 @@ class NexradSiteMapDialog(_BaseMapDialog):
     # cannot reach it: _region_of falls back to CONUS and the dot is never
     # drawn. Alaska runs east to -129 for the panhandle (PACG Sitka is at
     # -135.5), and the two USFK radars on the Level III feed need Korea.
+    # Every site in nexrad_sites.SITES has to fall in exactly one of these, or
+    # the dialog opens on CONUS with nothing lit and no entry in the combo can
+    # draw that dot. The world radars (Australia's BOM network, Europe, Japan,
+    # the rest) arrived with the site list and needed boxes of their own; the
+    # edges below are cut against the real coordinates, which is why several
+    # stop just short of a neighbour (Canada starts above CONUS's 50.5, Japan
+    # starts east of Camp Humphreys so Korea keeps it). test_nexrad_site_map
+    # holds both halves: no site homeless, no site claimed twice.
     REGIONS = {
         "CONUS": (-126.0, -65.0, 23.0, 50.5),
         "Alaska": (-170.0, -129.0, 53.0, 67.5),
@@ -10352,6 +10360,18 @@ class NexradSiteMapDialog(_BaseMapDialog):
         "Puerto Rico": (-69.0, -63.5, 16.5, 20.0),
         "Guam": (142.5, 147.0, 11.5, 15.5),
         "Korea": (124.0, 130.0, 33.0, 39.0),
+        "Japan": (127.4, 149.0, 24.0, 46.0),
+        "Canada": (-128.9, -52.0, 50.51, 72.0),
+        "Atlantic Canada": (-60.0, -52.0, 43.0, 50.5),
+        "Mexico & C. America": (-118.0, -70.0, 7.9, 22.9),
+        "South America": (-82.0, -34.0, -56.0, 7.8),
+        "Europe": (-11.0, 45.0, 34.95, 71.5),
+        "Africa": (-18.0, 33.9, -35.0, 34.9),
+        "Middle East": (34.0, 60.0, 12.0, 34.9),
+        "South Asia": (66.0, 92.0, 5.0, 35.9),
+        "Southeast Asia": (95.0, 126.9, -11.0, 23.0),
+        "Australia": (110.0, 156.0, -45.0, -9.0),
+        "New Zealand": (164.0, 179.9, -48.0, -28.5),
     }
 
     def __init__(self, parent=None, current=None):

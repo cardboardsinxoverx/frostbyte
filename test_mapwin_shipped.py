@@ -161,6 +161,13 @@ class ShippedOwner(QWidget):
     # taken from its _ANALYSIS_CMD rather than retyped.
     _GROUPS = {"Surface": ["Surface Analysis (MSLP)", "1000-500 mb Thickness"],
                "Upper Air": ["300 mb Wind Speed", "500 mb Relative Vorticity"]}
+    # Tables _mapwin_in_products reads off `self`. This stub is not a subclass
+    # of the launcher, so it has to carry them itself or the handoff dies in
+    # its own except and reports "could not arm the Products page".
+    _MAPWIN_REGION_ROW = _W._MAPWIN_REGION_ROW
+    _MESO_MENU_ROWS = _W._MESO_MENU_ROWS
+    _ANALYSIS_CMD = _W._ANALYSIS_CMD
+    _ANALYSIS_DOMAIN_ROW = _W._ANALYSIS_DOMAIN_ROW
 
     def __init__(self, violations):
         super().__init__()
