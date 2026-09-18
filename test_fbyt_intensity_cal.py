@@ -150,25 +150,30 @@ finally:
     fbyt.INTENSITY_CAL_HISTORY = saved
 
 print("-- the refit prefers the banked raw twin (FBYR) to un-doing a rounded FBYT row --")
+# The storm is AL89: ATCF keeps 80-89 for tests, so no live system can ever be
+# it. This was AL99 until NHC opened a real AL99 (17 Sep 2026): _cal_cases
+# also reads the archive snapshots for the id, which are NOT under VERIFY_DIR,
+# so the real invest's forecasts joined the fake best track -- three cases
+# where the check expects one, on any machine with a data bank and never in CI.
 import os
 import tempfile
 with tempfile.TemporaryDirectory() as tmp:
-    os.makedirs(os.path.join(tmp, 'bdeck', 'AL992026')); os.makedirs(os.path.join(tmp, 'fbyt', 'AL992026'))
-    def _b(dtg, v): return f"AL, 99, {dtg},   , BEST,   0, 140N,  600W, {v:4d}, 1005, TD,"
-    with open(os.path.join(tmp, 'bdeck', 'AL992026', 'bal992026.latest.dat'), 'w') as fh:
+    os.makedirs(os.path.join(tmp, 'bdeck', 'AL892026')); os.makedirs(os.path.join(tmp, 'fbyt', 'AL892026'))
+    def _b(dtg, v): return f"AL, 89, {dtg},   , BEST,   0, 140N,  600W, {v:4d}, 1005, TD,"
+    with open(os.path.join(tmp, 'bdeck', 'AL892026', 'bal892026.latest.dat'), 'w') as fh:
         fh.write("\n".join([_b('2026092000', 25), _b('2026092200', 30)]) + "\n")
-    def _f(tech, tau, v): return f"AL, 99, 2026092000, 03, {tech:>4s}, {tau:3d}, 140N,  600W, {v:3d}, 1005, XX"
-    with open(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'), 'w') as fh:
+    def _f(tech, tau, v): return f"AL, 89, 2026092000, 03, {tech:>4s}, {tau:3d}, 140N,  600W, {v:3d}, 1005, XX"
+    with open(os.path.join(tmp, 'fbyt', 'AL892026', 'fbyt.dat'), 'w') as fh:
         fh.write("\n".join([_f('FBYT', 0, 25), _f('FBYT', 48, 30),        # +5 after 0.552 * 0.31 -> raw ~ +29
                             _f('FBYR', 0, 25), _f('FBYR', 48, 57)]) + "\n")   # the raw itself: +32
     saved_dir = fv.VERIFY_DIR
     fv.VERIFY_DIR = tmp
     try:
-        with_raw = fv._cal_cases('FBYT', ['AL992026'])
-        os.remove(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'))
-        with open(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'), 'w') as fh:
+        with_raw = fv._cal_cases('FBYT', ['AL892026'])
+        os.remove(os.path.join(tmp, 'fbyt', 'AL892026', 'fbyt.dat'))
+        with open(os.path.join(tmp, 'fbyt', 'AL892026', 'fbyt.dat'), 'w') as fh:
             fh.write("\n".join([_f('FBYT', 0, 25), _f('FBYT', 48, 30)]) + "\n")
-        without = fv._cal_cases('FBYT', ['AL992026'])
+        without = fv._cal_cases('FBYT', ['AL892026'])
     finally:
         fv.VERIFY_DIR = saved_dir
 check("with FBYR banked, the raw change is exactly FBYR's", len(with_raw) == 1 and with_raw[0][3] == 32.0,

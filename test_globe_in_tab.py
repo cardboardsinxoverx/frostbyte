@@ -521,9 +521,14 @@ def test_the_gfs_cache_is_not_in_tmp():
     selections took a minute to appear."""
     import fb_paths
     import fb_storm_globe as SG
+    import tempfile
     d = SG._gfs_cache_dir()
-    assert d.startswith(fb_paths.CACHE_DIR), d
-    assert not d.startswith("/tmp"), d
+    assert d == os.path.join(fb_paths.CACHE_DIR, "storm_globe"), d
+    # Not `not d.startswith("/tmp")`: conftest points the whole suite's cache
+    # at a throwaway directory, which IS under the temp dir, so that line
+    # failed on every Linux box and in CI. The regression was the cache being
+    # the temp dir itself (still the fallback when CACHE_DIR cannot be made).
+    assert os.path.realpath(d) != os.path.realpath(tempfile.gettempdir())
 
 
 def test_the_gfs_cache_dir_survives_a_broken_cache_root(monkeypatch):
