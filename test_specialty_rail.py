@@ -220,8 +220,32 @@ def test_a_tag_less_overflow_row_folds_into_its_product(win):
     written as second _hrow calls only because one line ran out of tab.
     On the rail each is HALF of a product, so it merges into the block
     above it — one card, one Generate."""
-    assert _block_of(win.meso_fhr) is _block_of(win.meso_storm)
     assert _block_of(win.cross_model) is _block_of(win.cross_start)
+
+
+def test_the_hurricane_models_left_the_rail_for_a_page_of_their_own(win):
+    """Evan, 2026-09-18: the Meso Model block "should be a subtab 'Tropical
+    Models' within the tropical tab ... where the products already exist
+    instead of making them on demand". The widgets stay (they are the state
+    the page and on_run_meso read, and the storm picker aims meso_storm) but
+    in a hidden holder; the rail has no such row and no such Generate."""
+    tabs = win.trop_subtabs
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Storms", "Tropical Models"]
+    assert tabs.widget(1) is win.trop_models
+    labels = [lab for _r, lab, _f, _g in win._run_rows["Tropical"]]
+    assert "Meso model" not in labels and "Storm tracker" in labels
+    card = win._specialty_rail_cards["Tropical"]
+    for w in (win.meso_storm, win.meso_model, win.meso_product, win.meso_fhr):
+        assert not card.isAncestorOf(w)
+        assert win._meso_holder.isAncestorOf(w)
+    assert win._meso_holder.isHidden()
+    # the page follows the picker that aims every storm row
+    win._apply_active_storm("AL052026", "ERIN")
+    # (the bare id: ERIN is not in the tab's live list, which is where the
+    # page takes names from)
+    state = win.trop_models.payload()
+    assert state["region"] == "AL052026"
+    assert state["regions"][0]["code"] == "AL052026"
 
 
 # --------------------------------------------------------------------------

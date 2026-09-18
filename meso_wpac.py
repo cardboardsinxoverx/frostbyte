@@ -31,6 +31,9 @@ USAGE
   python3 meso_wpac.py plot   WP092026 hfsa mslp_wind10 2026070406 48
   python3 meso_wpac.py plot   WP092026 hfsa-parent mslp_wind10 2026070406 6
   python3 meso_wpac.py anim   WP092026 hfsa radar       2026070406 6 8 24-96
+  python3 meso_wpac.py fan    WP092026 hfsa radar       latest 0-126/6
+                              (one PNG per hour, named by hour -- the Tropical
+                               Models page's pre-built stack; see fan())
                               (storm    model product    cycle  step fps [range])
   All four models run to F126 (5.25 days), 3-hourly output. The optional range
   token slices the loop: '0-63' first half, '63-126' second half, '24-96' custom.
@@ -139,6 +142,41 @@ except Exception:
 
 # ---- storm id / fix helpers -------------------------------------------------------------
 _ATCF_LETTER = {'WP': 'w', 'AL': 'l', 'EP': 'e', 'CP': 'c', 'SH': 'p', 'IO': 'a'}
+
+# ---- the in-app look -------------------------------------------------------
+# FB_LITE=1 (fb_banner.LITE) is the look of a chart read INSIDE the app: one
+# row of text and a hairline, no broadcast plate, emblem, byline, data bar or
+# watermark. The Tropical Models page's rota renders every frame this way
+# (Evan, 2026-09-18, of the Charts page's look: "i'd like this theme to be the
+# default within the app for those models, and then people can make the
+# broadcast version separately"); a Generate from the launcher is that
+# broadcast version and takes the plate as before.
+try:
+    import fb_banner as _fb_banner
+except Exception:
+    _fb_banner = None
+
+
+def _lite():
+    try:
+        return bool(_fb_banner is not None and _fb_banner.lite())
+    except Exception:
+        return False
+
+
+def _header(ax, title_top, title_bottom):
+    """The plate, or in the in-app look the slim row: title left, init/valid
+    right, aligned to the map's own edges."""
+    if not _lite():
+        return _frost_title_header(ax, title_top, title_bottom)
+    fig = ax.figure
+    try:
+        fig.canvas.draw()                  # settle cartopy's box first
+    except Exception:
+        pass
+    pos = ax.get_position()
+    return _fb_banner.draw_lite_banner(fig, title_top, title_bottom, pos.x0, pos.x1)
+
 
 def _storm_sid(storm_id):
     m = re.match(r'([A-Za-z]{2})(\d{2})(\d{4})', storm_id or '')
@@ -1230,7 +1268,12 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
                              c_lat, c_lon, half_deg, output_dir, save_to)
 
     fig = plt.figure(figsize=(11.5, 11.5), facecolor='#262626')
-    ax = fig.add_axes([0.055, 0.045, 0.875, 0.855], projection=ccrs.PlateCarree())
+    # The slim header is a third the height of the plate; the map takes the
+    # rest -- but it is SQUARE, so a taller map is a wider one, and past 0.875
+    # it pushes the colorbar's label off the right edge.
+    ax = fig.add_axes([0.045, 0.045, 0.875, 0.875] if _lite()
+                      else [0.055, 0.045, 0.875, 0.855],
+                      projection=ccrs.PlateCarree())
     ax.set_extent([c_lon - half_deg, c_lon + half_deg,
                    c_lat - half_deg, c_lat + half_deg], crs=ccrs.PlateCarree())
     ax.set_facecolor('#0E151D')
@@ -1622,13 +1665,13 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
     _style_map_frame(ax)
     tag = 'analysis' if tau == 0 else f'F{tau:03d}'
     _mdl = md['label'] + ('-Parent' if domain == 'parent' else '')
-    _frost_title_header(ax, f"{_mdl} \u2014 {name} \u00b7 {pd_['label']} ({tag})",
+    _header(ax, f"{_mdl} \u2014 {name} \u00b7 {pd_['label']} ({tag})",
                         f"init {cycle:%Hz %b %d} \u00b7 valid {valid:%H%MZ %b %d %Y}")
     out = save_to or os.path.join(output_dir,
         f"{storm_id}_{model}{'_parent' if domain == 'parent' else ''}"
         f"_{product}_f{tau:03d}_{cycle:%Y%m%d%H}.png")
     os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-    if draw_dynamic_background:
+    if draw_dynamic_background and not _lite():
         draw_dynamic_background(fig, panels=None)
     fig.savefig(out, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -1680,7 +1723,7 @@ def _render_xsect(fields, storm_id, name, md, pd_, cycle, tau, valid,
         TEf = np.apply_along_axis(lambda r: np.convolve(r, _k, mode='same'), 1, TEf)
 
     fig = plt.figure(figsize=(12.5, 9.0), facecolor='#262626')
-    ax = fig.add_axes([0.075, 0.09, 0.85, 0.80])
+    ax = fig.add_axes([0.075, 0.09, 0.85, 0.84 if _lite() else 0.80])
     ax.set_facecolor('#0E151D')
     X, Y = np.meshgrid(xs[keep], p_fine)
     pm = ax.pcolormesh(X, Y, RHf, cmap='BrBG', vmin=0, vmax=100, shading='gouraud')
@@ -1720,13 +1763,13 @@ def _render_xsect(fields, storm_id, name, md, pd_, cycle, tau, valid,
     except Exception:
         pass
     tag = 'analysis' if tau == 0 else f'F{tau:03d}'
-    _frost_title_header(ax, f"{md['label']} \u2014 {name} W-E cross section ({tag})",
+    _header(ax, f"{md['label']} \u2014 {name} W-E cross section ({tag})",
                         f"init {cycle:%Hz %b %d} \u00b7 valid {valid:%H%MZ %b %d %Y} "
                         f"\u00b7 RH fill \u00b7 \u03b8e contours \u00b7 slice at {c_lat:.1f}\u00b0N")
     out = save_to or os.path.join(output_dir,
         f"{storm_id}_{'hfsa' if md['label']=='HAFS-A' else md['label'].lower()}_xsect_f{tau:03d}_{cycle:%Y%m%d%H}.png")
     os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
-    if draw_dynamic_background:
+    if draw_dynamic_background and not _lite():
         draw_dynamic_background(fig, panels=None)
     fig.savefig(out, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -1810,6 +1853,61 @@ def animate(storm_id, model, product, cycle, step=6, fps=8, start=0, end=None,
     return run_dir
 
 
+def parse_hours(tok, max_tau=126):
+    """'0,6,12' or '0-126/6' (or '24-96', every 6) -> a sorted list of taus."""
+    tok = (tok or '').strip()
+    m = re.fullmatch(r'(\d{1,3})-(\d{1,3})(?:/(\d{1,2}))?', tok)
+    if m:
+        a, b, st = int(m.group(1)), int(m.group(2)), int(m.group(3) or 6)
+        hrs = range(a, b + 1, max(1, st))
+    else:
+        hrs = [int(t) for t in tok.split(',') if t.strip().isdigit()]
+    return sorted({h for h in hrs if 0 <= h <= max_tau})
+
+
+def fan(storm_id, model, product, cycle, hours, output_dir=OUTPUT_DIR,
+        domain='storm'):
+    """Render a set of forecast hours as a BROWSABLE stack, for the Tropical
+    Models page: one PNG per hour, named BY the hour (f006.png), in a folder
+    named by the run. Unlike animate() nothing is purged, numbered or encoded --
+    the page flips through whatever hours exist, and a later call fills in more
+    of the same folder. Each hour is announced the moment it is on disk:
+
+        FAN_RUN 2026091806
+        ANIM_FRAME <index> <hour> <path>
+
+    An hour the model has not posted yet simply yields no line; the caller
+    asks again later. Hours already on disk are announced without rendering."""
+    md = MODELS[model]
+    _mtag = f"{model}_parent" if domain == 'parent' else model
+    run_dir = os.path.join(output_dir,
+                           f"tm_{storm_id}_{_mtag}_{product}_{cycle:%Y%m%d%H}")
+    os.makedirs(run_dir, exist_ok=True)
+    print(f"FAN_RUN {cycle:%Y%m%d%H}", flush=True)
+    print(f"FAN_DIR {os.path.abspath(run_dir)}", flush=True)
+    taus = [t for t in hours if t <= md['max_tau'] and t % md['step'] == 0]
+    done = 0
+    for i, tau in enumerate(taus):
+        print(f"PROGRESS {0.02 + 0.95 * i / max(len(taus), 1):.3f} "
+              f"Rendering F{tau:03d}...", flush=True)
+        out = os.path.join(run_dir, f"f{tau:03d}.png")
+        if not (os.path.isfile(out) and os.path.getsize(out) > 4000):
+            tmp = out[:-4] + '.part.png'
+            try:
+                p = render_frame(storm_id, model, product, cycle, tau,
+                                 domain=domain, save_to=tmp)
+            except Exception as e:                         # one bad hour, not the fan
+                print(f"[DEBUG] F{tau:03d} failed: {e}")
+                p = None
+            if not p or not os.path.isfile(tmp):
+                continue
+            os.replace(tmp, out)                # the page never sees half a PNG
+        print(f"ANIM_FRAME {i} {tau} {os.path.abspath(out)}", flush=True)
+        done += 1
+    print(f"FAN_DONE {done} of {len(taus)}", flush=True)
+    return run_dir
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -1830,6 +1928,10 @@ def main():
     if verb == 'plot':
         render_frame(storm_id, model, product, cyc, int(a[5]) if len(a) > 5 else 0,
                      domain=domain)
+    elif verb == 'fan':
+        fan(storm_id, model, product, cyc,
+            parse_hours(a[5] if len(a) > 5 else '0-126/6', MODELS[model]['max_tau']),
+            domain=domain)
     elif verb == 'anim':
         start, end = 0, None
         if len(a) > 7 and re.fullmatch(r'\d{1,3}-\d{1,3}', a[7]):

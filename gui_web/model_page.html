@@ -122,6 +122,13 @@ button{font-family:inherit}
   overflow:hidden;text-overflow:ellipsis}
 #gens button.outline{background:var(--fb-surface);border:1px solid var(--fb-cyan);font-weight:400}
 #gens button:hover,#buildbtn:hover{filter:brightness(1.15)}
+/* a host whose charts are already made keeps on-demand small (labels.quiet) */
+#gens.quiet{margin-top:6px;padding-top:6px;border-top:1px solid var(--fb-border)}
+#gensCap{display:none;font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--fb-muted)}
+#gens.quiet #gensCap{display:block}
+#gens.quiet button{height:22px;font-size:11px;font-weight:400;background:transparent;
+  border:1px solid var(--fb-border);color:var(--fb-muted)}
+#gens.quiet button:hover{color:var(--fb-text);border-color:var(--fb-cyan)}
 
 /* ---------- the display: COD's #display + #animator ---------- */
 #display{flex:1 1 auto;min-width:0;height:100%;display:flex;flex-direction:column;
@@ -219,7 +226,7 @@ button{font-family:inherit}
 <body>
 <div id="page">
   <div id="nav">
-    <div id="brand">FROSTBYTE <span>Forecast</span></div>
+    <div id="brand">FROSTBYTE <span id="brandKind">Forecast</span></div>
     <div id="modes">
       <button id="mode-analysis">Analysis</button>
       <button id="mode-forecast" class="selected">Forecast</button>
@@ -228,7 +235,7 @@ button{font-family:inherit}
     <div class="panel" id="modelPanel"></div>
     <button class="accordion" id="runSelect"><span class="cap">Select Run</span><span class="cur" id="currun"></span></button>
     <div class="panel" id="runPanel"></div>
-    <div class="row"><label>Region</label><select id="region"></select></div>
+    <div class="row"><label id="regionLabel">Region</label><select id="region"></select></div>
     <div class="row" id="sectorRow"><label id="sectorLabel">Sector</label><select id="sector"></select></div>
     <div class="row" id="stepRow"><label>Step</label><select id="step"></select><label style="flex:0 0 auto">h &nbsp;·&nbsp; to</label><input id="winhi" type="number" min="0" step="1"><label style="flex:0 0 auto">h</label></div>
     <div id="products"></div>
@@ -236,6 +243,7 @@ button{font-family:inherit}
     <div id="hourfoot"><span id="hourcount"></span><button id="buildbtn" title="Render the missing hours of this fan in the background; the squares light as they land.">↻ Build</button></div>
     <div id="why"></div>
     <div id="gens">
+      <div id="gensCap"></div>
       <button id="genhour" title="Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.">Generate this hour</button>
       <button id="genloop" class="outline" title="Make the whole hour window as a loop with an MP4 — it lands on the Preview tab.">Generate the loop + MP4</button>
     </div>
@@ -465,7 +473,7 @@ function isPng(f) { return !!(f && /\.png$/i.test(f.url)); }
    F000's proxy landed the window jumped from four to thirty (or sixty) while
    nearly every frame in it was still a 33 MB PNG: 30 PNG decodes, 0.95 GB,
    75 and 2.3 GB at sixty, in a renderer fb_memwatch cannot see. */
-function winFor(f) { return isPng(f) ? Math.min(decodeWin, DECODE_WIN_PNG) : decodeWin; }
+function winFor(f) { return (isPng(f) && !S.light_png) ? Math.min(decodeWin, DECODE_WIN_PNG) : decodeWin; }
 function effectiveWin() { return winFor(cur != null ? frameOf(cur) : null); }
 function warm() {
   var bh = builtHours();
@@ -756,7 +764,7 @@ function syncHourUI() {
    typed there weeks ago — so the button says THAT, and with nothing usable
    there it does not offer to make anything. */
 function genHourLabel(gh, lab) {
-  var tip = "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
+  var tip = (S.labels || {}).genhour || "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
   gh.disabled = false;
   if (cur != null) { gh.textContent = "Generate F" + lab + " as a file"; gh.title = tip; return; }
   var hrs = String((S.output || {}).fhr || "").split(",").map(function (t) { return t.trim(); })
@@ -1201,7 +1209,25 @@ function applyIcons() {
     $(id).classList.toggle("fade", hideIcons);
   });
 }
+/* A HOST MAY RENAME THE FURNITURE. The Tropical Models page is this same
+   page over the hurricane models: its "region" is a storm, it has no
+   Analysis side and no region map to swap to, and its frames are 1600-px
+   PNGs that need no proxy (light_png). All optional — a state without
+   them is the Charts page exactly as it was. */
+function buildLabels() {
+  var L = S.labels || {};
+  $("brandKind").textContent = L.brand || "Forecast";
+  $("regionLabel").textContent = L.region || "Region";
+  $("modes").style.display = (S.modes === false) ? "none" : "";
+  $("mapToggle").style.display = (S.map === false) ? "none" : "";
+  $("gens").classList.toggle("quiet", !!L.quiet);
+  $("gensCap").textContent = L.quiet || "";
+  if (L.genhour) $("genhour").title = L.genhour;
+  if (L.genloop) $("genloop").title = L.genloop;
+  if (L.build) $("buildbtn").title = L.build;
+}
 function buildModes() {
+  buildLabels();
   $("mode-analysis").classList.toggle("selected", S.mode === "Analysis");
   $("mode-forecast").classList.toggle("selected", S.mode !== "Analysis");
   var fc = (S.mode !== "Analysis");

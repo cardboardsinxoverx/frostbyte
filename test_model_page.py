@@ -1155,3 +1155,34 @@ def test_the_run_stamp_never_names_another_laps_cycle(tmp_path):
                                str(frame), "2026091612")
     assert fb_model_web.run_stamp(str(frame)) == "2026091612"
     assert fb_model_web.run_stamp(str(tmp_path / "nowhere" / "frame_000.png")) == ""
+
+
+# ---------------------------------------------------------------------------
+# A second host: the Tropical Models page (fb_tropmodels) is THIS page with
+# its furniture renamed by the state.
+# ---------------------------------------------------------------------------
+def test_a_host_may_rename_the_furniture_and_the_charts_page_is_untouched(page, tmp_path):
+    st = _state(modes=False, map=False, light_png=True,
+                labels={"brand": "Tropical Models", "region": "Storm",
+                        "quiet": "On demand · broadcast version",
+                        "genhour": "On demand: a file on the Preview tab."},
+                built={str(h): f"file:///tm/f{h:03d}.png" for h in (0, 6, 12, 18)})
+    got = _run(page, """
+      const before = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
+                      modes: r.el('modes').style.display, map: r.el('mapToggle').style.display};
+      W.FB_SET(NEXT);
+      flush(); r.settle();
+      const after = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
+                     modes: r.el('modes').style.display, map: r.el('mapToggle').style.display,
+                     tip: r.el('genhour').title, decoded: S().decoded,
+                     cap: r.el('gensCap').textContent,
+                     quiet: r.el('gens').classList.contains('quiet')};
+      console.log(JSON.stringify({before, after}));
+    """, tmp_path, next_state=st)
+    assert got["before"] == {"brand": "Forecast", "region": "Region", "modes": "", "map": ""}
+    a = got["after"]
+    assert a["brand"] == "Tropical Models" and a["region"] == "Storm"
+    assert a["modes"] == "none" and a["map"] == "none"
+    assert a["tip"].startswith("On demand")
+    assert a["quiet"] and a["cap"] == "On demand · broadcast version"
+    assert a["decoded"] == [0, 6, 12, 18], "light PNGs get the whole decode window"

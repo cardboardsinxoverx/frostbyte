@@ -146,6 +146,12 @@ try:
     import fb_codmodels
 except Exception:                                            # noqa: BLE001
     fb_codmodels = None
+# Tropical › Tropical Models: the same page over the hurricane models, with a
+# rota of its own. Guarded the same way; without it the tab is Storms alone.
+try:
+    import fb_tropmodels
+except Exception:                                            # noqa: BLE001
+    fb_tropmodels = None
 
 # matplotlib must resolve its Qt binding to PyQt6 for the embedded skew-T canvas.
 os.environ.setdefault("QT_API", "pyqt6")
@@ -15272,6 +15278,12 @@ class WeatherLauncherApp(QMainWindow):
                 srg.teardown()
             except Exception:                             # noqa: BLE001
                 pass
+        _tm = getattr(self, "trop_models", None)
+        if _tm is not None:
+            try:
+                _tm.shutdown()
+            except Exception:                             # noqa: BLE001
+                pass
         # The tropical auto-build's subprocess, torn down the same way and for
         # the same three reasons. It is booked a failed attempt again at the
         # kill (see _trop_auto_book_killed), so a build killed here is retried
@@ -22044,6 +22056,14 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_timer.timeout.connect(self._fan_tick)
         self._fan_timer.start(60_000)
         QTimer.singleShot(120_000, self._fan_tick)
+        # The Tropical Models page's rota rides it too (fb_tropmodels owns it):
+        # the storm the tab is aimed at, already rendered when it is opened.
+        # Its first look waits for the tab's own boot aim to pick a storm.
+        _tm = getattr(self, "trop_models", None)
+        if _tm is not None:
+            self._fan_timer.timeout.connect(_tm.tick)
+            QTimer.singleShot(40_000, _tm.tick)
+            QTimer.singleShot(40_000 + 25_000, _tm.tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
@@ -26108,6 +26128,10 @@ class WeatherLauncherApp(QMainWindow):
         # time he asks for them.
         self.fan_prebuild_enabled = bool(
             data.get("fan_prebuild_enabled", True))
+        # The Tropical Models page's rota (fb_tropmodels), on its own switch
+        # in that page's ⚙: it downloads, where the fan above only computes.
+        self.trop_models_prebuild = bool(
+            data.get("trop_models_prebuild", True))
         # Where finished maps are filed. "" means "wherever fb_paths would put
         # them" — the in-tree output/ on a dev checkout, Documents/FrostByte on
         # an installed app. fb_paths reads this same key itself, so it is
@@ -31335,7 +31359,29 @@ class WeatherLauncherApp(QMainWindow):
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
             if name in self._specialty_rail_tabs:
-                sub_pages[name] = self._build_specialty_rail(sp, name)
+                if name == "Tropical" and fb_tropmodels is not None:
+                    # TROPICAL IS TWO PAGES. Storms is the rail and the storm
+                    # globe, as it was; Tropical Models is the hurricane
+                    # models as a page of charts that are already made (see
+                    # fb_tropmodels). The rail is built into the FIRST inner
+                    # page, so every registry keyed "Tropical" still means it.
+                    rail_page = QWidget()
+                    sub_pages[name] = self._build_specialty_rail(rail_page, name)
+                    self.trop_subtabs = QTabWidget()
+                    self.trop_subtabs.addTab(rail_page, "Storms")
+                    self.trop_models = fb_tropmodels.TropicalModelBrowser(self)
+                    self.trop_subtabs.addTab(self.trop_models, "Tropical Models")
+                    self.trop_subtabs.setTabToolTip(
+                        1, "HAFS-A / HAFS-B (and HWRF / HMON where NOMADS "
+                           "still has them) for the picked storm — rendered in "
+                           "the background, browsed like 📈 Charts: hour grid, "
+                           "slider, loop. On-demand files and MP4 loops are at "
+                           "the foot of its sidebar.")
+                    _tl = QVBoxLayout(sp)
+                    _tl.setContentsMargins(0, 0, 0, 0)
+                    _tl.addWidget(self.trop_subtabs)
+                else:
+                    sub_pages[name] = self._build_specialty_rail(sp, name)
                 sub.addTab(sp, name.replace("&", "&&"))
                 # The hover readout the hub's chip strip used to carry. The
                 # chips are gone (see _build_specialty_picker_panel); the line
@@ -31576,9 +31622,10 @@ class WeatherLauncherApp(QMainWindow):
             "this, by the watch scripts or by hand — is skipped, and what it "
             "tries is remembered across restarts, so relaunching does not "
             "start the whole set over.\n"
-            "Meso Model is left out: a GRIB download per storm is too heavy "
-            "to run unasked. (Bathymetry is not a tropical product at all "
-            "any more — it is on the Hydrology tab.)")
+            "The hurricane models (HAFS and kin) are the Tropical Models "
+            "sub-tab's, which pre-builds them on a switch of its own. "
+            "(Bathymetry is not a tropical product at all any more — it is "
+            "on the Hydrology tab.)")
         self.trop_auto.toggled.connect(self._trop_auto_toggled)
         r.addWidget(self.trop_auto)
         self.trop_auto_status = QLabel("")
@@ -31604,9 +31651,21 @@ class WeatherLauncherApp(QMainWindow):
                                self.on_run_tropical)
         self._active_storm_rows.append(r.parentWidget())
 
-        # Tropical meso models (HAFS/HWRF/HMON) — per-storm, so it lives with
-        # the tracker rather than at the bottom of the tab.
-        r = _hrow(trop, flow=True)
+        # Tropical meso models (HAFS/HWRF/HMON). NOT ON THE RAIL ANY MORE: the
+        # Tropical Models sub-tab browses these already made (fb_tropmodels),
+        # and its sidebar's two Generate buttons are the on-demand run. The
+        # widgets stay, in a holder nobody sees, because they are still the
+        # state: "Pick active storm" aims meso_storm, the page's picks land
+        # on the combos, and on_run_meso reads all of them. Without the page
+        # module the rows go on the rail as they always did.
+        _meso_on_rail = getattr(self, "trop_models", None) is None
+        if _meso_on_rail:
+            _meso_host = trop
+        else:
+            self._meso_holder = QWidget(self)
+            self._meso_holder.hide()
+            _meso_host = QVBoxLayout(self._meso_holder)
+        r = _hrow(_meso_host, flow=True)
         r.addWidget(_bold("Meso Model"))
         self.meso_storm = _entry("TC (09W, WP092026)", width=130); r.addWidget(self.meso_storm)
         self.meso_model = _combo(["HAFS-A", "HAFS-B", "HWRF", "HMON",
@@ -31626,9 +31685,10 @@ class WeatherLauncherApp(QMainWindow):
         _mn = QLabel("all models: 0–126 h, 3-hourly"); _mn.setObjectName("Muted")
         r.addWidget(_mn)
         r.addStretch(1)
-        self._active_storm_rows.append(r.parentWidget())
+        if _meso_on_rail:
+            self._active_storm_rows.append(r.parentWidget())
 
-        r = _hrow(trop, flow=True)
+        r = _hrow(_meso_host, flow=True)
         ind = QLabel(""); ind.setFixedWidth(44); r.addWidget(ind)
         r.addWidget(QLabel("FHR"))
         self.meso_fhr = _combo([str(h) for h in range(0, 127, 6)], "0", width=68, editable=True)
@@ -31637,8 +31697,14 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(QLabel("FPS"))
         self.meso_fps = _entry(width=52, text="8"); r.addWidget(self.meso_fps)
         self.meso_anim = _switch("Animate"); r.addWidget(self.meso_anim)
-        self._register_run_row("Tropical", r.parentWidget(), "Meso model",
-                               self.on_run_meso)
+        if _meso_on_rail:
+            self._register_run_row("Tropical", r.parentWidget(), "Meso model",
+                                   self.on_run_meso)
+        else:
+            # The page follows the state wherever it is moved from — the
+            # storm picker, the globe, a restored setting.
+            self.meso_storm.textChanged.connect(
+                lambda _t: self.trop_models.refresh())
         r.addStretch(1)
 
         # TC diagnostics: CIMSS-style shear trend + satellite intensity consensus,
