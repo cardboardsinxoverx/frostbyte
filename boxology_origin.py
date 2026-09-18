@@ -129,7 +129,14 @@ CLASS_MIN_TRACED = 0.6
 # separately labelled bodies wherever the underlying field wobbled across a
 # class edge (Evan, 2026-09-18: "those can't be separate air masses").
 # 8 cells on a 0.25-degree grid is about 220 km.
-CLASS_SIGMA = 8.0
+# IN DEGREES, NOT CELLS, because "synoptic" is a distance and this renderer
+# serves two grids now. Eight cells was 2.0 degrees on the globe's 0.25-degree
+# mesh and 0.79 on the regional engine's ~0.1-degree RAP/NAM blend -- a quarter
+# of the intended scale, which fragments air masses exactly the way the
+# unsmoothed field did. MSLP_SIGMA above stays in CELLS on purpose: it is
+# matched to what draw_isobars smooths before it draws, and fb_boxology's
+# contract is to shade what is drawn.
+CLASS_SIGMA_DEG = 2.0
 
 # Minimum spacing between two air-mass codes, as a fraction of the frame, and
 # how far inside the frame one has to sit. Belt and braces over the smoothing:
@@ -256,7 +263,20 @@ def _inside(lon2d, lat2d, draw, pad=0.0):
             & (lat2d >= la0 - pad) & (lat2d <= la1 + pad))
 
 
-def _dtheta(box):
+def sigma_cells(lat2d, degrees):
+    """A smoothing length in DEGREES, as the cell count this grid needs.
+
+    The renderer serves two meshes now -- the globe's 0.25 degrees and the
+    regional engine's ~0.1 -- so a sigma fixed in cells is a different
+    physical scale on each. Read off the latitude axis, which is uniform in
+    degrees on every mesh this file accepts.
+    """
+    la = np.asarray(lat2d, dtype='float64')[:, 0]
+    step = abs(float(np.mean(np.diff(la)))) if la.size > 1 else 0.25
+    return max(1.0, float(degrees) / max(step, 1e-6))
+
+
+def _dtheta(box, sigma_cells):
     """Potential temperature at 2 m minus at 850 mb, K, or None.
 
     Positive means the surface is buoyantly warmer than the air above it: the
@@ -274,7 +294,35 @@ def _dtheta(box):
     if not (np.isfinite(t2m).any() and np.isfinite(t850).any()):
         return None
     return gaussian_filter(_am.theta(t2m, sp) - _am.theta(t850, 850.0),
-                           sigma=CLASS_SIGMA)
+                           sigma=sigma_cells)
+
+
+def _fetch_fields(fetch, window):
+    """The standalone path's own data: one GFS analysis box, as chart fields.
+
+    Split out of render() so the engine caller can hand its own grids in
+    through ``fields=`` and reach the same drawing code -- see render's
+    docstring on why there is one renderer and not two.
+    """
+    import fb_gfsbox as gb
+    flds = [gb.isobaric('z500', 'HGT', 'gh', 500),
+            gb.isobaric('z1000', 'HGT', 'gh', 1000),
+            # the k/w suffix: the air mass's own temperature against the
+            # surface it stands on, in potential temperature. 't2m' and 'sp'
+            # carry GRIB short names of their own, so requesting TMP at two
+            # levels cannot collide the way a bare surface 't' would with
+            # the 850 one.
+            gb.isobaric('t850', 'TMP', 't', 850),
+            gb.Field('t2m', 'TMP', '2_m_above_ground', 't2m'),
+            gb.Field('sp', 'PRES', 'surface', 'sp')]
+    box = gb.fetch(fetch, flds, f'boxorigin_{window}', fhr=0, pad=0.0)
+    if box is None:
+        raise SystemExit("boxology_origin: GFS analysis unavailable; "
+                         "try again shortly.")
+    lon2d, lat2d, mslp, thk = _fields(box)
+    log.info("boxology origin: GFS %s, grid %s",
+             box['cycle'].strftime('%Y-%m-%d %HZ'), thk.shape)
+    return lon2d, lat2d, mslp, thk, box['cycle'], box
 
 
 def _crop(lon2d, lat2d, draw, pad=0.0):
@@ -318,8 +366,24 @@ def _trail_cmap():
 
 
 def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
-           out_dir=None, dpi=200):
-    """Build the chart. Returns the saved path."""
+           out_dir=None, dpi=200, fields=None, draw=None, valid=None,
+           title=None, file_tag=None, label=None):
+    """Build the chart. Returns the saved path.
+
+    ONE RENDERER, TWO DATA PATHS. Called bare it fetches its own GFS analysis
+    through fb_gfsbox on one of the WINDOWS above -- the standalone product.
+    Called with ``fields`` it draws grids somebody else gathered, which is how
+    weather_maps' regional subcommand rides this instead of growing a second
+    copy of 400 lines of drawing that would drift from it by the week after
+    next.
+
+    ``fields`` is (lon2d, lat2d, mslp_hpa, thk_dam) on a REGULAR lon/lat mesh
+    wider than the frame -- see the WINDOWS comment for why the data box has
+    to exceed the drawn one, and note that the engine caller widens its own
+    blend extent for exactly that reason. ``draw`` is the frame to draw,
+    ``valid`` the time to stamp, and ``title`` / ``file_tag`` / ``label``
+    override the naming a standalone run derives from its window.
+    """
     import matplotlib
     matplotlib.use('Agg')
     import cartopy.crs as ccrs
@@ -333,31 +397,26 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     import fb_airmass as am
     import fb_boxfcst as bf
     import fb_boxology as bx
-    import fb_gfsbox as gb
     import fb_paths
     import weather_maps as wm
 
-    win = WINDOWS[window]
-    fetch, draw = win['fetch'], win['draw']
-    fields = [gb.isobaric('z500', 'HGT', 'gh', 500),
-              gb.isobaric('z1000', 'HGT', 'gh', 1000),
-              # the k/w suffix: the air mass's own temperature against the
-              # surface it is standing on, in potential temperature. 't2m'
-              # and 'sp' carry GRIB short names of their own, so requesting
-              # TMP at two levels cannot collide the way a bare surface 't'
-              # would with the 850 one.
-              gb.isobaric('t850', 'TMP', 't', 850),
-              gb.Field('t2m', 'TMP', '2_m_above_ground', 't2m'),
-              gb.Field('sp', 'PRES', 'surface', 'sp')]
-    box = gb.fetch(fetch, fields, f'boxorigin_{window}', fhr=0, pad=0.0)
-    if box is None:
-        raise SystemExit("boxology_origin: GFS analysis unavailable; "
-                         "try again shortly.")
-    lon2d, lat2d, mslp, thk = _fields(box)
-    cycle = box['cycle']
-    log.info("boxology origin: GFS %s, grid %s, %.0f h back",
-             cycle.strftime('%Y-%m-%d %HZ'), thk.shape, hours)
-
+    if fields is None:
+        win = WINDOWS[window]
+        fetch, draw = win['fetch'], win['draw']
+        lon2d, lat2d, mslp, thk, cycle, box = _fetch_fields(fetch, window)
+    else:
+        if draw is None:
+            raise ValueError("boxology_origin: fields= needs draw= too")
+        lon2d, lat2d, mslp, thk = fields
+        lon2d = np.asarray(lon2d, dtype='float64')
+        lat2d = np.asarray(lat2d, dtype='float64')
+        cycle = valid or datetime.now(timezone.utc)
+        # No fetched box, so no t2m/surface pressure: the k/w suffix drops.
+        # _dtheta(None) returns None by its own contract, and the label code
+        # already treats a missing suffix as simply absent.
+        box = None
+    draw = list(draw)
+    log.info("boxology origin: grid %s, %.0f h back", thk.shape, hours)
     # The terrain taper off the same ETOPO cache the house charts use; a None
     # (offline, NCEI down) skips the taper, never the chart.
     elev_m = bx.sample_dem(lon2d, lat2d)
@@ -422,9 +481,10 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         # Classified on synoptic-scale fields: an air mass is a synoptic
         # object and a 0.25-degree class edge is not a boundary between two of
         # them, it is noise that chops one into several.
-        thk_s = gaussian_filter(thk, sigma=CLASS_SIGMA)
+        class_sigma = sigma_cells(lat2d, CLASS_SIGMA_DEG)
+        thk_s = gaussian_filter(thk, sigma=class_sigma)
         w_s = gaussian_filter(np.nan_to_num(wfrac, nan=0.5),
-                              sigma=CLASS_SIGMA)
+                              sigma=class_sigma)
         w_s = np.where(np.isfinite(wfrac), w_s, np.nan)
         codes = am.classify_history(thk_s, w_s, lat=lat2d,
                                     maritime_frac=MARITIME_FRAC)
@@ -433,7 +493,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         # temperature, or the 1.5 km between the two levels would swamp it and
         # call everything 'w'. This is the mechanism behind modification -- cP
         # becomes mP by crossing water as cPk, heated from below.
-        dtheta = _dtheta(box)
+        dtheta = _dtheta(box, class_sigma)
         tally = am.tally(np.where(in_frame, codes, ''),
                          bf.cos_weights(lat2d) * in_frame)
         log.info("boxology origin: air masses in frame %s  "
@@ -592,7 +652,7 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         # "its the same high pressure"). Segmenting by code split the
         # subtropical ridge in two and labelled the halves as strangers.
         for reg in am.basin_airmasses(codes, mslp, water=water, within=ok,
-                                      sigma=CLASS_SIGMA):
+                                      sigma=class_sigma):
             # WHICH WAY the air is crossing the coast, from the trails that
             # land in this region. A straddling region alone does not say
             # whether the air is arriving over water or leaving it, and the
@@ -749,8 +809,9 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
 
     # ---- furniture
     made = datetime.now(timezone.utc)
-    title = (f"AIR-MASS ORIGIN — {int(round(abs(hours)))}-H BOXOLOGY "
-             f"TRAJECTORIES ({window.upper()})")
+    title = title or (f"AIR-MASS ORIGIN — {int(round(abs(hours)))}-H "
+                      f"BOXOLOGY TRAJECTORIES "
+                      f"({(label or window).upper()})")
     wm.draw_glass_map_header(fig, title,
                              "analysis " + cycle.strftime('%d %B %Y %H:%MZ'),
                              x0=0.08, width=0.86, tray=tray,
@@ -827,8 +888,9 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
     out_dir = out_dir or fb_paths.output_dir('boxology_origin')
     os.makedirs(out_dir, exist_ok=True)
     fn = wm.sector_filename(
-        f"boxology_origin_{window}_{int(round(abs(hours))):02d}h_"
-        f"{cycle.strftime('%Y%m%d_%H%MZ')}.png")
+        (file_tag or f"boxology_origin_{window}")
+        + f"_{int(round(abs(hours))):02d}h_"
+        + f"{cycle.strftime('%Y%m%d_%H%MZ')}.png")
     path = os.path.join(out_dir, fn)
     fig.savefig(path, dpi=dpi, facecolor=wm.FIG_BG_COLOR)
     plt.close(fig)

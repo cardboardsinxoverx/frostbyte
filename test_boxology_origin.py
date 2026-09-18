@@ -107,15 +107,21 @@ def test_the_trail_ramp_runs_cold_to_warm_in_the_suites_own_colors():
 
 
 def test_the_product_asks_for_the_two_fields_it_derives_everything_from():
-    """A cheap guard on the fetch spec: 500 and 1000 mb heights, by name."""
+    """A cheap guard on the fetch spec: 500 and 1000 mb heights, by name.
+
+    Read off _fetch_fields, which is where the STANDALONE path's fetch lives
+    now that the engine path reaches the same renderer through fields=.
+    """
     import inspect
-    src = inspect.getsource(bo.render)
+    src = inspect.getsource(bo._fetch_fields)
     assert "isobaric('z500', 'HGT', 'gh', 500)" in src
     assert "isobaric('z1000', 'HGT', 'gh', 1000)" in src
     # The cache tag must carry the window: fb_gfsbox keys on (tag, cycle, fhr)
     # and NOT on the extent, so a shared tag hands one window another's grid.
     assert "f'boxorigin_{window}'" in src
     assert callable(gb.isobaric)
+    # ...and render() must not have kept a second copy of it.
+    assert "isobaric('z500'" not in inspect.getsource(bo.render)
 
 
 def test_the_chart_says_it_is_not_a_forecast():
@@ -327,3 +333,133 @@ def test_the_viewer_reads_both_channels_and_draws_them():
         "the trails must not be dashed"
     assert 'closePath' in block, "the arrowhead is what shows the direction"
     assert '#FFE9A8' in block, "the modifying tie keeps the chart's gold"
+
+
+# --------------------------------------------------------------------------
+# The regional chart subcommand
+# --------------------------------------------------------------------------
+# weather_maps' `boxorigin` and the standalone product are the SAME renderer,
+# reached through render(fields=...). The alternative was a second copy of four
+# hundred lines of drawing, which would have drifted apart by the week after
+# next -- so what these pin is that the two paths stay one, and the one thing
+# the engine path has to do for itself: fetch a box WIDER than it draws.
+
+def test_the_engine_subcommand_is_registered_and_dispatched():
+    """A subcommand parsed but not dispatched exits with a KeyError; one
+    dispatched but not parsed is unreachable. Both halves, or neither."""
+    import inspect
+
+    import weather_maps as wm
+    assert callable(wm.run_boxology_origin)
+    assert callable(wm.run_boxology_origin_pipeline)
+    main_src = inspect.getsource(wm.main) if hasattr(wm, 'main') else ''
+    src = main_src or inspect.getsource(wm)
+    assert "add_parser('boxorigin'" in src, "the subcommand is not parsed"
+    assert "'boxorigin': run_boxology_origin" in src, "it is not dispatched"
+
+
+def test_the_engine_path_fetches_wider_than_it_draws():
+    """THE thing the engine path must do for itself.
+
+    A 12-hour trajectory reaches back ~1,300 km and the prefix's look-back
+    four times that, so a chart blended on its own extent withholds its whole
+    upwind margin as "air came from off the chart" -- true of the data, false
+    of the atmosphere, and invisible on the finished chart because a withheld
+    parcel looks exactly like honest silence.
+    """
+    import inspect
+
+    import weather_maps as wm
+    src = inspect.getsource(wm.run_boxology_origin_pipeline)
+    assert 'PAD' in src and 'wide' in src
+    # Blended on the WIDE box...
+    assert 'blend_upper_air_models(50000, wide)' in src
+    assert 'blend_upper_air_models(100000, wide)' in src
+    # ...and drawn on the region's own, untouched.
+    assert 'draw=list(EXTENT)' in src
+    assert 'EXTENT =' not in src, \
+        "the drawn frame is the region's; widening it would move the chart"
+
+
+def test_both_paths_go_through_one_renderer():
+    """The refactor's whole point: no second copy of the drawing."""
+    import inspect
+
+    import boxology_origin as bo
+    import weather_maps as wm
+    eng = inspect.getsource(wm.run_boxology_origin_pipeline)
+    assert 'bo.render(' in eng, "the engine path must call the shared renderer"
+    # The engine path must not be drawing anything itself.
+    # Matched as CODE, not prose: the pipeline's own docstring explains why
+    # the trajectories need an upwind margin, and a bare substring test on
+    # 'trajectories' fails on the explanation rather than on a reimplementation.
+    for drawn in ('pcolormesh(', 'LineCollection(', 'draw_key_band(',
+                  'shade_boxes(', 'trajectories(', 'basin_airmasses('):
+        assert drawn not in eng, f"the engine path re-implements {drawn}"
+    # render() has to accept the handoff, and refuse a half-given one.
+    sig = inspect.signature(bo.render)
+    for name in ('fields', 'draw', 'valid', 'title', 'file_tag'):
+        assert name in sig.parameters, f"render() lost its {name} parameter"
+
+
+def test_fields_without_a_frame_is_refused():
+    """fields= says what to draw WITH, draw= says where. Guessing an extent
+    from the data box would silently draw the upwind margin the caller
+    widened specifically so it would not be drawn."""
+    import numpy as np
+    import pytest as _pt
+
+    import boxology_origin as bo
+    lon, lat = np.meshgrid(np.linspace(-40.0, 0.0, 40),
+                           np.linspace(30.0, 60.0, 30))
+    with _pt.raises(ValueError, match="draw="):
+        bo.render(fields=(lon, lat, np.full(lon.shape, 1013.0),
+                          np.full(lon.shape, 546.0)))
+
+
+def test_the_classification_smoothing_is_a_distance_not_a_cell_count():
+    """THE bug the regional grid exposed.
+
+    "Synoptic" is a distance, and this renderer serves two meshes: the globe's
+    0.25 degrees and the regional engine's ~0.1-degree RAP/NAM blend. A sigma
+    fixed at 8 CELLS was 2.0 degrees on one and 0.79 on the other -- a quarter
+    of the intended scale, which fragments air masses exactly the way the
+    unsmoothed field did, and does it only on the finer grid.
+    """
+    import numpy as np
+    assert bo.CLASS_SIGMA_DEG == 2.0
+    for step in (0.25, 0.0989, 0.5):
+        lat2d = np.meshgrid(np.arange(-120.0, -60.0, step),
+                            np.arange(25.0, 55.0, step))[1]
+        cells = bo.sigma_cells(lat2d, bo.CLASS_SIGMA_DEG)
+        assert cells * step == pytest.approx(bo.CLASS_SIGMA_DEG, rel=1e-6), \
+            f"{step} deg grid smooths {cells * step:.2f} deg, not 2.0"
+    # A degenerate one-row mesh must not divide by zero.
+    assert bo.sigma_cells(np.zeros((1, 4)), 2.0) >= 1.0
+
+
+def test_mslp_smoothing_stays_in_cells_on_purpose():
+    """The other sigma must NOT be converted, and the reason is in the file.
+
+    fb_boxology's contract is to shade what is DRAWN, and draw_isobars smooths
+    at 3.0 cells before it draws whatever the grid. Converting this one to
+    degrees would shade a differently smoothed field than the isobars on top
+    of it -- which fb_boxology's own docstring calls a broken chart.
+    """
+    import inspect
+    assert bo.MSLP_SIGMA == 3.0
+    src = inspect.getsource(bo)
+    assert 'sigma_cells(lat2d, MSLP_SIGMA' not in src
+    assert 'draw_isobars smooths' in src, \
+        "the reason MSLP_SIGMA stays in cells has to be written down"
+
+
+def test_the_globe_shares_the_flat_charts_synoptic_length():
+    """Hardcoding 8 was right for 0.25 degrees and a trap the moment the
+    globe's mesh changes."""
+    import inspect
+
+    import fb_meso_global as g
+    src = inspect.getsource(g.build_origin_tile)
+    assert 'CLASS_SIGMA_DEG' in src, "the globe invented its own scale"
+    assert 'sigma=8.0' not in src

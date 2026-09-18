@@ -3090,6 +3090,7 @@ def build_origin_tile():
     0.25-degree mesh that pair costs about 50 seconds, which is why this is a
     background build and not something the rail spawns on a click.
     """
+    import boxology_origin as bo
     import fb_airmass as am
     import fb_boxfcst as bf
     import fb_boxology as bx
@@ -3156,16 +3157,20 @@ def build_origin_tile():
                             thk_sigma=0.0, elev_m=elev,
                             along=water.astype('float64'))
             wfrac = np.where(cl['along_frac'] >= 0.6, cl['along_mean'], np.nan)
-            thk_s = gaussian_filter(thk, sigma=8.0)
+            # The SAME synoptic length the flat chart classifies on, in
+            # cells for this grid. Hardcoding 8 was right for 0.25 degrees
+            # and a trap the moment the globe's mesh changes.
+            csig = bo.sigma_cells(grid_y, bo.CLASS_SIGMA_DEG)
+            thk_s = gaussian_filter(thk, sigma=csig)
             w_s = np.where(np.isfinite(wfrac),
                            gaussian_filter(np.nan_to_num(wfrac, nan=0.5),
-                                           sigma=8.0), np.nan)
+                                           sigma=csig), np.nan)
             codes = am.classify_history(thk_s, w_s, lat=grid_y)
             fc12 = bf.advance(grid_x, grid_y, mslp, thk, 12.0, mslp_sigma=3.0,
                               thk_sigma=0.0, elev_m=elev)
             ok = fc12['status'] == bf.STATUS_OK
             pats = am.basin_airmasses(codes, mslp, water=water, within=ok,
-                                      sigma=8.0)
+                                      sigma=csig)
             by_basin = {}
             for r in pats:
                 by_basin.setdefault(r['basin'], []).append(r)

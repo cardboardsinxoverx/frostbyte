@@ -18501,6 +18501,64 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         logging.error(f"Thickness map generation error: {e}", exc_info=True)
 
 
+def run_boxology_origin_pipeline(title=None, file_tag=None, run_date=None):
+    """AIR-MASS ORIGIN as a regional chart: where this air came from, in
+    boluses.
+
+    The drawing is boxology_origin.render's, called with ``fields=`` so this
+    subcommand and the standalone product are the SAME renderer rather than
+    two copies of four hundred lines that would drift apart by the week after
+    next. What belongs here is the engine's own data path -- so every region
+    gets its own model blend, --sector zooms it, and --past walks it back --
+    and the one thing the standalone product handles with its window table:
+
+    THE DATA BOX HAS TO BE WIDER THAN THE FRAME. A 12-hour trajectory at
+    30 m/s reaches back 1,300 km, so a chart fetched on its own extent
+    withholds its entire upwind margin as "air came from off the chart",
+    which is true of the data and false of the atmosphere -- and the 48-hour
+    look-back the maritime/continental prefix rides reaches four times
+    further. blend_upper_air_models takes its extent as an ARGUMENT, so the
+    blend is asked for a widened box while EXTENT, and therefore the drawn
+    frame, is left exactly as the region set it.
+    """
+    import boxology_origin as bo
+
+    # The widening, in degrees. 48 hours of trajectory is the binding case;
+    # 30 is what that reaches at mid-latitude speeds, clipped to the globe.
+    PAD = 30.0
+    w, e, s_, n = (float(v) for v in EXTENT)
+    wide = [max(-180.0, w - PAD), min(180.0, e + PAD),
+            max(-89.0, s_ - PAD), min(89.0, n + PAD)]
+    logging.info(f"Air-mass origin: blending {wide} to draw {list(EXTENT)} "
+                 f"(the trajectories need the upwind margin)...")
+    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, wide)
+    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, wide)
+    if grid_x is None or hgt500 is None or hgt1000 is None:
+        logging.error("Air-mass origin needs both the 500 mb and 1000 mb "
+                      "height fields, and at least one of them didn't "
+                      "download.")
+        return
+
+    thk = gaussian_filter(
+        (np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)   # dam
+    mslp = 1000.0 + np.asarray(hgt1000) / 8.0                           # hPa
+    try:
+        return bo.render(
+            hours=12.0,
+            fields=(grid_x, grid_y, mslp, thk),
+            draw=list(EXTENT),
+            valid=(run_date or ANALYSIS_DT or datetime.now(timezone.utc)),
+            title=title, file_tag=file_tag or "boxology_origin",
+            out_dir=OUTPUT_DIR)
+    except Exception as _e:                                    # noqa: BLE001
+        logging.error(f"Air-mass origin chart failed ({_e}).")
+        return
+
+
+def run_boxology_origin():
+    run_boxology_origin_pipeline()
+
+
 def run_thickness():
     run_thickness_pipeline()
 
@@ -19803,6 +19861,13 @@ def main(argv=None):
     subparsers.add_parser('mAdv925', parents=[sector_parent], help='925 hPa Moisture Advection')
     subparsers.add_parser('divcon300', parents=[sector_parent], help='300 hPa Divergence/Convergence')
     subparsers.add_parser('thickness', parents=[sector_parent], help='MSLP & 1000-500 hPa Thickness')
+    # AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's back-trajectories
+    # and fb_airmass's Bergeron codes on it. Its own subcommand rather than a
+    # --flag on thickness, because it answers a different question and fetches
+    # a WIDER box than it draws to answer it.
+    subparsers.add_parser('boxorigin', parents=[sector_parent],
+                          help='Air-Mass Origin — boxology back-trajectories '
+                               'and Bergeron air-mass codes')
     subparsers.add_parser('pwat', parents=[sector_parent], help='Precipitable Water (HRRR>RAP>GFS blend + GOES-19 TPW correction)')
     # surfrh/surfdew ride the same buoy+METAR-corrected blend as mslp;
     # --no-buoys / --no-metars opt out the same way (buoy station plots stay
@@ -20008,6 +20073,7 @@ def main(argv=None):
         'tempgrad': run_mslp,
         'divcon300': run_divcon300,
         'thickness': run_thickness,
+        'boxorigin': run_boxology_origin,
         'pwat': run_pwat,
         'surfrh': run_surfrh,
         'surfdew': run_surfdew,
