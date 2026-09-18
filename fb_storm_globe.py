@@ -47,6 +47,16 @@ Nothing in this file re-derives science that already exists in the suite:
   * SST                    atl_sst_currents.fetch_oisst, painted through
                            weather_maps' ga_temp colormap on that product's
                            own normalization
+  * SST anomaly            fb_oisst.anomaly — the same OISST analysis minus
+                           the same 1991-2020 normals the Tropical tab's
+                           anomaly chart draws, so the sphere and the chart
+                           cannot disagree about today's departure
+  * ocean heat potential   ocean_heat.fetch — TCHP and the 26 C isotherm
+                           depth from the Navy's ESPC-D-V02 3-D analysis,
+                           45S-45N (outside that it is zero by definition)
+  * dust                   fb_gfsbox.aerosol on GEFS-Aerosols, addressed by
+                           GRIB constituent: the Saharan Air Layer, and
+                           every other dust plume the season has
 
 What the page gets
 ------------------
@@ -3030,6 +3040,147 @@ def sst_tile():
     return t
 
 
+# The ocean layers that are not the sea-surface temperature itself. They ride
+# the same modules the drawn basin charts do (fb_oisst, ocean_heat, fb_gfsbox),
+# so the globe and the chart cannot disagree about what today's anomaly is:
+# same analysis, same normals, same integral, same palette.
+#
+# Each is its own fetch and its own guard. The SST-anomaly slice is the OISST
+# read the SST layer already made plus one normals read; dust is one small
+# grib subset; the heat potential is the expensive one -- a 3-D ocean read --
+# and it is cached for twelve hours per analysis, which is how often the
+# analysis moves.
+_GLOBE_OCEAN_EXTENT = (-175.0, 175.0, -75.0, 75.0)
+_GLOBE_HEAT_EXTENT = (-180.0, 180.0, -50.0, 50.0)
+_GLOBE_DUST_EXTENT = (-180.0, 180.0, -60.0, 60.0)
+
+
+def _ramp_from(cm, n=48):
+    """A colormap as the viewer's ramp: n RGB stops it interpolates between."""
+    return [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, n)]
+
+
+def ssta_tile():
+    """Global SST anomaly — the departure the Tropical tab's chart draws.
+
+    Same arithmetic as sst_anomaly.py: today's OISST analysis minus the
+    1991-2020 daily normal for that calendar day, NOT PSL's published
+    1971-2000 anomaly. On the globe the difference is a few tenths of a
+    degree everywhere at once, which is exactly the sort of offset that would
+    make the sphere and the chart quietly disagree.
+    """
+    import fb_oisst
+    import fb_tropchart
+    anom, _sst, when = fb_oisst.anomaly(_GLOBE_OCEAN_EXTENT, "globe")
+    if anom is None:
+        return None
+    lon = np.asarray(anom.lon.values, dtype="float64")
+    lat = np.asarray(anom.lat.values, dtype="float64")
+    val = np.asarray(anom.values, dtype="float64")
+    gx, gy = _mesh(lon, lat)
+    lo, hi = -4.0, 4.0
+    fm = {"label": "SST Anomaly (°C vs. 1991–2020)", "lo": lo, "hi": hi,
+          "ramp": _ramp_from(fb_tropchart.diverging_cmap()), "alpha": 0.86,
+          "ticks": [float(t) for t in np.arange(-4, 4.1, 1)]}
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="Ocean anomaly",
+        source="OISST v2.1 minus the 1991–2020 daily normal"
+               + (f" · {when}" if when else ""),
+        field=val, fmeta=fm, step_deg=0.25)
+    # Zero is the line that matters on a departure field, so it is the key
+    # one: everything warmer than the date says it should be is on one side
+    # of it.
+    # Traced on a 1-degree grid at 2-degree intervals, not the half-degree
+    # ladder the SST layer uses: an anomaly field is intrinsically wigglier
+    # than the temperature it comes from, and the finer trace tripled this
+    # layer's share of the wire for shape nobody reads off a sphere.
+    t["iso"] = _iso_lines(gx, gy, val, np.arange(-4.0, 4.1, 2.0), key=0.0,
+                          step_deg=1.0)
+    t["iso_unit"] = "°C"
+    t["iso_step"] = 2.0
+    t["iso_label"] = "Anomaly lines"
+    t["layer"] = "ssta"
+    t["layer_label"] = "SST anom"
+    return t
+
+
+def ocean_heat_tile():
+    """Global tropical-belt ocean heat potential and the 26 °C isotherm depth.
+
+    50S-50N rather than pole to pole: TCHP is defined against the 26 °C
+    isotherm, so outside that belt it is zero by construction, and reading a
+    3-D ocean analysis to paint a band of zeros over the Southern Ocean would
+    double the slowest fetch on the globe for nothing. 50 rather than 45
+    because the Atlantic's own chart reaches 50N, and the Gulf Stream's warm
+    eddies do not stop at the tropics.
+    """
+    import ocean_heat
+    box = ocean_heat.fetch(_GLOBE_HEAT_EXTENT, "globe", stride=8)
+    lon = np.asarray(box["lon"], dtype="float64")
+    lat = np.asarray(box["lat"], dtype="float64")
+    val = np.asarray(box["tchp"], dtype="float64")
+    gx, gy = _mesh(lon, lat)
+    lo, hi = 0.0, 160.0
+    fm = {"label": "Ocean Heat Potential (kJ cm⁻²)", "lo": lo, "hi": hi,
+          "ramp": _ramp_from(ocean_heat._tchp_cmap()), "alpha": 0.86,
+          "ticks": [float(t) for t in np.arange(0, 161, 20)]}
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="Ocean heat",
+        source=f"US Navy ESPC-D-V02 · {box['analysis']}Z",
+        field=val, fmeta=fm, step_deg=0.5)
+    # 100 is the key line: above it the ocean is not what limits the storm.
+    t["iso"] = _iso_lines(gx, gy, val, np.arange(20.0, 161.0, 20.0), key=100.0)
+    t["iso_unit"] = "kJ cm⁻²"
+    t["iso_step"] = 20.0
+    t["iso_label"] = "Heat lines"
+    t["layer"] = "ohc"
+    t["layer_label"] = "Ocean heat"
+    return t
+
+
+def dust_tile():
+    """Global dust optical depth — the Saharan Air Layer, and every other
+    dust plume the season has (the Arabian Sea's, Australia's).
+
+    GEFS-Aerosols, addressed by GRIB constituent: every aerosol record in the
+    file decodes as shortName 'unknown', and dust is told from sea salt and
+    sulfate only by constituentType 62001.
+    """
+    import fb_gfsbox as gb
+    import tropical_env
+    box = gb.fetch(_GLOBE_DUST_EXTENT, [gb.aerosol("dust")], "globe_dust",
+                   source=gb.GEFS_CHEM)
+    if box is None:
+        return None
+    lon = np.asarray(box["lon"], dtype="float64")
+    lat = np.asarray(box["lat"], dtype="float64")
+    val = np.asarray(box["dust"], dtype="float64")
+    # Clean air is left UNPAINTED rather than filled with the palette's
+    # palest stop: at lo = 0 the whole planet came out cream, because most of
+    # it has an optical depth of about 0.02. 0.05 is where the drawn chart
+    # starts its fill too.
+    val = np.where(val < 0.05, np.nan, val)
+    gx, gy = _mesh(lon, lat)
+    lo, hi = 0.05, 1.5
+    fm = {"label": "Dust Optical Depth (550 nm)", "lo": lo, "hi": hi,
+          "ramp": _ramp_from(tropical_env._dust_cmap()), "alpha": 0.82,
+          "ticks": [0.05, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]}
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="Dust",
+        source=f"GEFS-Aerosols {box['cycle']:%Y-%m-%d %HZ} analysis",
+        field=val, fmeta=fm, step_deg=0.25)
+    # 0.3 is where the haze becomes a suppressed environment rather than a
+    # dirty sky.
+    t["iso"] = _iso_lines(gx, gy, val, [0.1, 0.3, 0.5, 0.8, 1.1], key=0.3)
+    t["iso_unit"] = ""
+    t["iso_step"] = 0.2
+    t["iso_label"] = "Dust lines"
+    t["layer"] = "dust"
+    t["layer_label"] = "Dust"
+    return t
+
+
 def _cmap_ramp(name, n=32):
     from matplotlib import colormaps
     cm = colormaps[name]
@@ -3054,6 +3205,13 @@ def _shear_ramp():
         ramp.append([int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)])
     return ramp, lo, hi, [float(b) for b in bounds]
 
+
+# The ocean layers that follow SST on the rack, in the order they are read.
+# Their builders are one-offs rather than a table like ENV_SPECS, because
+# each one is a different dataset — a daily analysis, a 3-D ocean model and
+# an aerosol forecast — and there is nothing shared to drive from a table.
+OCEAN_LAYER_LABELS = {"ssta": "SST anomaly", "ohc": "ocean heat potential",
+                      "dust": "dust"}
 
 # What the rack offers, in the order it offers it. Each entry says how to
 # get its field out of one GFS subset and how the charts paint it.
@@ -3240,6 +3398,25 @@ def env_tiles(which=None, progress=None, fixes=()):
         except Exception as e:                                 # noqa: BLE001
             logger.warning("storm globe: SST unavailable (%s: %s)",
                            type(e).__name__, e)
+    # The rest of the ocean: the departure from normal, how deep the warm
+    # water goes, and what is blowing over it. Each on its own guard and its
+    # own rank, in the order a forecaster reads them — how warm, how far from
+    # normal, how deep, what is in the air above.
+    for key, builder in (("ssta", ssta_tile), ("ohc", ocean_heat_tile),
+                         ("dust", dust_tile)):
+        if want is not None and key not in want:
+            continue
+        say(f"building the {OCEAN_LAYER_LABELS[key]} field")
+        try:
+            t = builder()
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("storm globe: %s unavailable (%s: %s)",
+                           key, type(e).__name__, e)
+            continue
+        if t is not None:
+            t["layer_rank"] = 1 + list(OCEAN_LAYER_LABELS).index(key)
+            out.append(t)
+
     specs = [sp for sp in ENV_SPECS if want is None or sp[0] in want]
     if specs:
         say("fetching the GFS environment fields")
@@ -3262,7 +3439,8 @@ def env_tiles(which=None, progress=None, fixes=()):
                                 "subset", key)
                     continue
                 t["layer_label"] = chip
-                t["layer_rank"] = 1 + [sp[0] for sp in ENV_SPECS].index(key)
+                t["layer_rank"] = (1 + len(OCEAN_LAYER_LABELS)
+                                   + [sp[0] for sp in ENV_SPECS].index(key))
                 # What the contour switch is CALLED on this layer: an
                 # isotherm on the ocean, an isobar on the pressure field.
                 t["iso_label"] = ("Isobars" if key == "mslp" else "Contours")

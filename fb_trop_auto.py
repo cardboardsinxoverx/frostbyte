@@ -14,9 +14,11 @@ own interpreter contends with the GUI).
 WHAT IT COVERS. Every live cyclone worldwide — NHC's basins and the JTWC ones
 both — gets its tracker, its shear/intensity diagnostics, its AI discussion
 and, in the NHC basins, its recon plot. Every basin gets its genesis outlook,
-its shear map, its SST and its wave field. That is the whole Tropical tab bar
-two rows: the meso models (a GRIB download per storm per cycle, too heavy to
-run unasked) and bathymetry (there is no default location to render).
+its shear map, its SST and wave field, and (since 2026-09-18) the rest of its
+environment: the three SST-anomaly charts, ocean heat potential, mid-level dry
+air, Saharan dust and the deep-layer steering flow. That is the whole Tropical
+tab bar two rows: the meso models (a GRIB download per storm per cycle, too
+heavy to run unasked) and bathymetry (there is no default location to render).
 
 WHY A LEDGER AND NOT JUST MTIMES. Freshness is read off the output tree
 first, because that is the truth and it survives a restart for free: a cone
@@ -117,7 +119,12 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 # Which storm rows the auto-build covers. Meso Model and Bathymetry are
 # deliberately absent — see the module docstring.
 STORM_ROWS = ("track", "diag", "discussion", "recon")
-BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace")
+BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
+              # The environment set added 2026-09-18. Three of them ride the
+              # daily ocean analyses (SLOW); dry air, dust and steering ride
+              # the model cycle like the shear map does.
+              "sstanom", "sstachg", "sstarel", "ohc",
+              "dryair", "dust", "steering")
 
 # The exit code a product uses for "the run worked and there is nothing to
 # make" (tc_recon.EXIT_NO_FLIGHTS: no aircraft has flown the storm). Only the
@@ -776,6 +783,26 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
                            f"{slug}_sst_currents.png")],
              [os.path.join(f"{slug}_sst_currents", "*", "*.png")],
              REFRESH_SLOW_S, band + 3)
+        # The environment set. All five scripts take --basin and write
+        # <slug>_<stem>.png into their own product folder, which is why one
+        # loop covers seven rows: the file name IS the contract between this
+        # planner, the GUI's handler and the script's own default.
+        for row, script, sub, stem, refresh in (
+                ("sstanom", "sst_anomaly", "anom", "sst_anomaly", REFRESH_SLOW_S),
+                ("sstachg", "sst_anomaly", "change", "ssta_7day_change", REFRESH_SLOW_S),
+                ("sstarel", "sst_anomaly", "relative", "ssta_vs_global", REFRESH_SLOW_S),
+                ("ohc", "ocean_heat", None, "ocean_heat", REFRESH_SLOW_S),
+                ("dryair", "tropical_env", "dryair", "dry_air", REFRESH_BASIN_S),
+                ("dust", "tropical_env", "dust", "saharan_dust", REFRESH_BASIN_S),
+                ("steering", "tropical_env", "steering", "steering_flow",
+                 REFRESH_BASIN_S)):
+            out = os.path.join(_product_out(script, root), f"{slug}_{stem}.png")
+            args = ([sub] if sub else []) + [out, "--basin", slug]
+            _add(f"{row}:{basin}",
+                 f"{_ENV_TITLES[row]} · {pretty}", row, script, args,
+                 [os.path.join(script, "*", f"{slug}_{stem}*.png")],
+                 refresh, band + _ENV_BAND[row])
+
         _add(f"waves:{basin}", f"Wave height · {pretty}", "waves",
              "gfswave_maps",
              ["htsgw", os.path.join(_product_out("gfswave_maps", root),
@@ -840,9 +867,26 @@ ROW_REFRESH = {"track": REFRESH_TRACK_S, "diag": REFRESH_DIAG_S,
                "recon": REFRESH_DIAG_S, "discussion": REFRESH_DISCUSSION_S,
                "outlook": REFRESH_BASIN_S, "shear": REFRESH_BASIN_S,
                "waves": REFRESH_BASIN_S, "sst": REFRESH_SLOW_S,
-               "ace": REFRESH_SLOW_S}
+               "ace": REFRESH_SLOW_S,
+               # OISST is a once-a-day analysis and ESPC's ocean fields move
+               # on the same clock; the three GFS/GEFS charts ride the
+               # six-hourly cycle the shear map does.
+               "sstanom": REFRESH_SLOW_S, "sstachg": REFRESH_SLOW_S,
+               "sstarel": REFRESH_SLOW_S, "ohc": REFRESH_SLOW_S,
+               "dryair": REFRESH_BASIN_S, "dust": REFRESH_BASIN_S,
+               "steering": REFRESH_BASIN_S}
 
 _SLUG_BASIN = {"atl": "AL", "epac": "EP", "wpac": "WP"}
+
+# What the tab calls each environment row, and where it sits in the basin's
+# band. The ocean rows come first: they are the slowest-moving and the ones a
+# person opens the tab expecting to already be there.
+_ENV_TITLES = {"sstanom": "SST anomaly", "sstachg": "SSTA 7-day change",
+               "sstarel": "SSTA vs. global mean", "ohc": "Ocean heat potential",
+               "dryair": "Mid-level dry air", "dust": "Saharan dust",
+               "steering": "Steering flow"}
+_ENV_BAND = {"sstanom": 6, "sstachg": 7, "sstarel": 8, "ohc": 9,
+             "dryair": 3.3, "dust": 3.5, "steering": 3.7}
 _REGION_BASIN = {"atlantic": "AL", "epac": "EP", "wpac": "WP"}
 
 
@@ -909,6 +953,20 @@ def key_for_command(argv):
     if stem.endswith("_sst_currents"):
         basin = _SLUG_BASIN.get(stem[:-len("_sst_currents")])
         return f"sst:{basin}" if basin else None
+    # The environment set: one script per family, the basin on --basin, and
+    # for the two that carry subcommands the product is args[0]. A dry-air
+    # run proves nothing about the steering chart, so the subcommand is part
+    # of the key and not just the script name.
+    if stem in ("sst_anomaly", "tropical_env", "ocean_heat"):
+        basin = _SLUG_BASIN.get((_flag("--basin") or "").lower())
+        if not basin:
+            return None
+        if stem == "ocean_heat":
+            return f"ohc:{basin}"
+        row = {"anom": "sstanom", "change": "sstachg", "relative": "sstarel",
+               "dryair": "dryair", "dust": "dust",
+               "steering": "steering"}.get(args[0] if args else "")
+        return f"{row}:{basin}" if row else None
     if stem == "gfswave_maps":
         # Only significant wave height, and only when the region matches a
         # basin the schedule covers. Swell trains and point forecasts are

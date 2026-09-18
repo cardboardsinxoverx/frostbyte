@@ -2084,6 +2084,15 @@ SCRIPT_FILES = {
     "adeck_watch": "adeck_watch.py",
 }
 
+# The basin environment charts' command shapes, kept next to the script table
+# because they ARE part of it: fb_trop_auto holds the identical stems for the
+# rota, and the file name is the contract between the two — a chart the GUI
+# writes under another name is a chart the rota will rebuild forever.
+_BASIN_SLUGS = {"Atlantic": "atl", "E. Pacific": "epac", "W. Pacific": "wpac"}
+_SSTA_MODES = {"Anomaly": ("anom", "sst_anomaly"),
+               "7-day change": ("change", "ssta_7day_change"),
+               "vs. global mean": ("relative", "ssta_vs_global")}
+
 # The two looks a SAVED regional/mesoanalysis product can have — (label,
 # value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The
 # value is what settings.json stores and what decides the FB_LITE env; the
@@ -30768,9 +30777,11 @@ class WeatherLauncherApp(QMainWindow):
         self.storm_globe_btn.setToolTip(
             "Every live system worldwide on the spinnable globe: position, "
             "best track, official forecast and cone, the guidance plume, "
-            "the 34/50/64 kt wind field, and NHC's genesis areas — over SST "
-            "or deep-layer shear, each layer switchable on the map. Click a "
-            "system to aim every row in this section at it.")
+            "the 34/50/64 kt wind field, and NHC's genesis areas — over any "
+            "of a dozen switchable environment layers: SST and its anomaly, "
+            "ocean heat potential, Saharan dust, deep-layer shear, steering, "
+            "moisture and outflow. Click a system to aim every row in this "
+            "section at it.")
         if fb_storm_globe is None or not HAVE_WEBENGINE:
             self.storm_globe_btn.setEnabled(False)
             self.storm_globe_btn.setToolTip(
@@ -30823,7 +30834,9 @@ class WeatherLauncherApp(QMainWindow):
             "splash screen closes.\n"
             "Covers every live cyclone worldwide (NHC and JTWC both) — "
             "tracker, shear trend, AI discussion, recon — plus each basin's "
-            "genesis outlook, shear map, SST and wave field.\n"
+            "genesis outlook, shear map, dry air, Saharan dust, steering "
+            "flow, SST and its three anomaly charts, ocean heat potential "
+            "and wave field.\n"
             "One at a time, in its own process, so nothing here competes with "
             "a chart you asked for. Anything already rendered recently — by "
             "this, by the watch scripts or by hand — is skipped, and what it "
@@ -31109,8 +31122,9 @@ class WeatherLauncherApp(QMainWindow):
 
         trop.addWidget(_section_header(
             "Basin Environment",
-            "Basin-wide genesis + environment — a hub basin box aims all of "
-            "these at once."))
+            "Basin-wide genesis + environment — where something may form, "
+            "what would tear it apart, what would dry it out, and where it "
+            "would be taken. A hub basin box aims all of these at once."))
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("Trop Outlook"))
         self.trop_outlook_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
@@ -31184,8 +31198,9 @@ class WeatherLauncherApp(QMainWindow):
 
         trop.addWidget(_section_header(
             "Ocean & Marine",
-            "The sea itself — surface temperature and currents, waves "
-            "and swell. (Seabed depth is on the Hydrology tab.)"))
+            "The sea itself — surface temperature and currents, how far it "
+            "is from normal, how deep the warm water goes, waves and swell. "
+            "(Seabed depth is on the Hydrology tab.)"))
 
         # SST + surface currents (split out of the ATL outlook 2026-07;
         # the RTOFS cache file is global, so both basins share one download).
@@ -33262,6 +33277,50 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             return
         output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
+        self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_sst_anomaly(self):
+        mode, stem = _SSTA_MODES[self.ssta_mode.currentText()]
+        self._run_basin_env("sst_anomaly", stem,
+                            self.ssta_basin.currentText(), argv0=mode)
+
+    def on_run_ocean_heat(self):
+        self._run_basin_env("ocean_heat", "ocean_heat",
+                            self.ohc_basin.currentText())
+
+    def on_run_dryair(self):
+        self._run_basin_env("tropical_env", "dry_air",
+                            self.dryair_basin.currentText(), argv0="dryair")
+
+    def on_run_dust(self):
+        self._run_basin_env("tropical_env", "saharan_dust",
+                            self.dust_basin.currentText(), argv0="dust")
+
+    def on_run_steering(self):
+        self._run_basin_env("tropical_env", "steering_flow",
+                            self.steering_basin.currentText(), argv0="steering")
+
+    def _run_basin_env(self, script_key, stem, basin_label, argv0=None):
+        """Shell out to one of the basin environment charts.
+
+        All five take the same shape -- an optional subcommand, an output
+        path, and --basin -- because they all take their window from
+        fb_tropchart rather than from a per-basin copy of themselves. The
+        output name is <slug>_<stem>.png under the script's own product
+        folder, which is the name fb_trop_auto looks for when it decides
+        whether the rota still owes you this chart.
+        """
+        script_name = SCRIPT_FILES.get(script_key)
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        slug = _BASIN_SLUGS.get(basin_label, "atl")
+        out_dir = self._out_dir(os.path.splitext(os.path.basename(script_name))[0])
+        output_name = os.path.join(out_dir, f"{slug}_{stem}.png")
+        command = [sys.executable, script_name]
+        if argv0:
+            command.append(argv0)
+        command += [output_name, "--basin", slug]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
     def on_run_gfswave(self):
