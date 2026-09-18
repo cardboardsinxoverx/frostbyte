@@ -1888,14 +1888,15 @@ def symbols(px=SYMBOL_PX):
 def storms(timeout=25):
     """Every system being advised on right now, as symbol positions.
 
-    fb_storm_globe.active_systems is the app's ONE answer to "what is live" --
+    fb_storm_globe.live_systems is the app's ONE answer to "what is live" --
     NHC's CurrentStorms for AL/EP/CP, the NRL tcweb catalog for the JTWC
-    basins, NHC winning any duplicate. Reused rather than re-fetched so the
-    surface analysis cannot show a storm the storm globe has dropped.
+    basins, NHC winning any duplicate, less the invests no outlook names any
+    more. Reused rather than re-fetched so the surface analysis cannot show a
+    storm the storm globe has dropped (it could: it read active_systems).
     """
     try:
         import fb_storm_globe
-        live = fb_storm_globe.active_systems(timeout=timeout) or []
+        live = fb_storm_globe.live_systems(timeout=timeout) or []
     except Exception as e:                                     # noqa: BLE001
         log.warning("surface analysis: storm list unavailable (%s)", e)
         return []

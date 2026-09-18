@@ -481,6 +481,27 @@ def drop_unnamed_invests(systems, gtwo=None, jtwc=None, timeout=20):
     return keep
 
 
+def live_systems(timeout=25):
+    """active_systems() without the invests nobody is watching: the list to
+    DRAW or BUILD from, for every caller that is not also fetching the
+    outlooks itself.
+
+    The storm globe's page always filtered. The Specialty hub's pickable dots
+    and the surface analysis's storm symbols took active_systems() raw, so
+    when NHC dropped AL98 for AL99 (18 Sep 2026) the page showed AL99 alone
+    and the hub map beside it still offered AL98 -- NRL's catalog keeps an
+    invest until someone takes it down. If the filter itself fails the raw
+    list stands: a dead invest drawn is a smaller fault than a live storm
+    missing."""
+    systems = active_systems(timeout=timeout) or []
+    try:
+        return drop_unnamed_invests(systems, timeout=timeout)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("storm globe: invest filter failed (%s: %s) -- "
+                       "keeping the raw list", type(e).__name__, e)
+        return systems
+
+
 # ---------------------------------------------------------------------------
 # ONE STORM'S GEOMETRY
 # ---------------------------------------------------------------------------

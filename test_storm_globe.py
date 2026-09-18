@@ -1606,6 +1606,42 @@ def test_the_globe_does_not_draw_an_invest_jtwc_has_dropped(stubbed,
     assert pay["meta"]["counts"]["invests"] == 0
 
 
+def test_live_systems_is_the_list_without_the_dead_invests(monkeypatch):
+    """18 Sep 2026: NHC dropped AL98 for AL99. NRL listed both, the 14:30Z
+    outlook named AL99 alone, the storm globe's page drew AL99 alone -- and
+    the Specialty hub's pickable dots and the surface analysis's symbols,
+    which read active_systems() raw, still showed AL98."""
+    monkeypatch.setattr(G, "active_systems", lambda timeout=25: [
+        _sys("WP242026", "WP"),
+        _invest("AL982026", born="2026-09-16T12:00Z"),
+        _invest("AL992026", born="2026-09-17T12:00Z")])
+    monkeypatch.setattr(G, "genesis_areas", lambda timeout=25: {"text": {
+        "Atlantic": {"issued": "2026-09-18T14:30Z", "areas": {"1": {
+            "title": "Eastern Subtropical Atlantic (AL99)",
+            "body": "Showers and thunderstorms are becoming better organized."}}}}})
+    assert [st["id"] for st in G.live_systems()] == ["WP242026", "AL992026"]
+    # the outlook did not come back: it cannot say, and the invest stays
+    monkeypatch.setattr(G, "genesis_areas", lambda timeout=25: {"text": {}})
+    assert "AL982026" in [st["id"] for st in G.live_systems()]
+
+    def boom(*a, **k):
+        raise RuntimeError("feed down")
+    monkeypatch.setattr(G, "drop_unnamed_invests", boom)
+    assert len(G.live_systems()) == 3, "a failed filter must not cost a live storm"
+
+
+def test_every_drawer_of_live_storms_reads_the_filtered_list():
+    """The two that did not, by name: a new caller of active_systems() that
+    draws or builds from it belongs here too."""
+    import inspect
+    import fb_sfc_analysis
+    assert "live_systems(" in inspect.getsource(fb_sfc_analysis.storms)
+    import frostbyte_gui
+    src = inspect.getsource(frostbyte_gui.WeatherLauncherApp._specialty_storms_refresh)
+    assert "live_systems()" in src and "active_systems()" not in src.replace(
+        "not active_systems", "")
+
+
 # ---------------------------------------------------------------------------
 # The payload
 # ---------------------------------------------------------------------------

@@ -29247,7 +29247,10 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_storms_busy = True
 
         def _work():
-            return fb_storm_globe.active_systems()
+            # live_systems, not active_systems: the dots must be the storm
+            # globe's storms, and the page drops an invest its agency has
+            # stopped writing about (AL98 sat here after NHC moved to AL99).
+            return fb_storm_globe.live_systems()
 
         def _done(result):
             self._specialty_storms_busy = False
