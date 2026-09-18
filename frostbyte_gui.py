@@ -19747,7 +19747,12 @@ class WeatherLauncherApp(QMainWindow):
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
                 upper += THETAE_ITEMS + UPPER_925_ITEMS
-                severe += SHEAR_ITEMS + KINE_ITEMS + THERMO_EXTRA_ITEMS
+                # The thermodynamic ingredients join the buoyancy ladder;
+                # the shear and helicity half gets a group of its own
+                # rather than making one 35-deep combo out of the two.
+                # Same split Browse's tabs use, and SPC's two pages.
+                severe += THERMO_EXTRA_ITEMS
+                groups["Wind Shear"] = SHEAR_ITEMS + KINE_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
