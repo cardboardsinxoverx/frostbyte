@@ -197,6 +197,10 @@ VORTEX_SEARCH_N   = 25         # mesh points per side (0.4 deg at a 5 deg half-w
 #     (the first-order bank fit UNDER-states the gain, -8% vs -23% at f048: it cannot see a
 #     displaced storm going on to sample the wrong steering, which is most of the damage).
 # 3.0 sits where the bank's estimate (3.3) and the replay's zero-bias point (~2.75) overlap.
+# Out of sample, storms in neither fit: EP14 (22 cycles) 99 -> 90 nm at f048, 114 -> 96 at
+# f072, and 3.0-3.5 best with 2.5 overshooting; WP24 (10 cycles, an erratic hairpin) 114 ->
+# 121 at f024. All seven replayable storms, 145 cycles: f024 61.2 -> 52.4, f048 103.9 ->
+# 85.2, f072 125.2 -> 101.6; five storms better at f048, AL02 (+4 nm) and WP24 worse.
 # BETA_MIN_FRAC was re-tested at 3.0 (0.35 / 0.6 / 1.0): 0.35 stays.
 BETA_DRIFT_KT = 3.0            # was 4.3 (classic ~2.2 m/s) until 2026-09-18
 BETA_DRIFT_DIR = 315.0         # toward (deg)
@@ -217,6 +221,16 @@ BETA_MIN_FRAC = 0.35
 # MOTION_BLEND_*: relax from the storm's OBSERVED motion at init (init['motion_kt'] =
 #   (u, v) kt, e.g. the last 12 h of b-deck fixes) to the model's own, weight
 #   W0 * exp(-t / EFOLD_H). W0 = 0 (or no 'motion_kt') is the pure model.
+#   TESTED 2026-09-18 AT 0.5 / 12 h, NOT ADOPTED. It looked good everywhere it was fitted:
+#   whole bank first-order -7% / -5% / -3% at f012 / f024 / f048, the five cached storms
+#   -5%, and EP14 (independent) -20% / -11% / -7%. Then WP24 (independent): stationary,
+#   north at 24 kt, hard left to 20 kt west inside two days -- the last 12 h of motion
+#   pointed the wrong way at every cycle and the blend cost +25% at f024 (121 -> 151 nm).
+#   Pooled over the two independent storms it is a wash (f024 85.3 -> 88.4). A few percent
+#   on well-behaved storms is not worth a failure mode on exactly the storms that matter,
+#   so no caller passes 'motion_kt' (motion_from_fixes and fbyt_replay's inits exist for
+#   the next test). A version worth retrying would gate on the motion being STEADY --
+#   compare the last 6 h against the last 12-24 h and blend only when they agree.
 TRACK_V_CALIBRATED = False
 MOTION_BLEND_W0 = 0.0
 MOTION_BLEND_EFOLD_H = 6.0
