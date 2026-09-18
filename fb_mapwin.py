@@ -1089,9 +1089,9 @@ class MesoPanel(QWidget):
         self.chart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.chart_btn.setToolTip(
             "Make the flat PlateCarree chart of this parameter on the "
-            "PRODUCTS page. Browse keeps the globe — this arms the Products "
+            "PRODUCTS page. Global Analysis keeps the globe — this arms the Products "
             "row on exactly what is on screen here (region, sector, "
-            "product) and raises the page, with the model page on that "
+            "product) and raises the page, with the Charts page on that "
             "region's Analysis side. One press of its Generate and the "
             "chart lands on the Preview tab.\n\n"
             "It does not press Generate for you: spending a render is that "
@@ -2215,7 +2215,7 @@ class MesoPanel(QWidget):
         if hours > 0 and self._globe_when is None:
             self.status.setText(
                 "⦿ Already on the live analysis — the rail steps back through "
-                "the archive. The forecast is on the Products view's model "
+                "the archive. The forecast is on the Products view's Charts "
                 "page.")
             return
         base = self._globe_when or self._globe_base_hour()
@@ -2327,7 +2327,7 @@ class MesoPanel(QWidget):
             self.status.setText(
                 f"🕐 {target:%d %b %HZ} has not happened yet — the rail "
                 f"browses the archive; the forecast is on the Products "
-                f"view's model page.")
+                f"view's Charts page.")
             return False
         try:
             import fb_meso_global
@@ -2761,7 +2761,7 @@ class MesoPanel(QWidget):
                 "►", "Step an hour forward, back toward now. A step past the "
                 "newest archived hour lands on the live analysis — the rail "
                 "never goes past the clock; the forecast is on the Products "
-                "view's model page.", GLOBE_TIME_STEP_H)
+                "view's Charts page.", GLOBE_TIME_STEP_H)
             self.globe_time_fwd_day = _tbtn(
                 "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours forward, back toward "
                 "now — or to the live analysis when that is nearer.",

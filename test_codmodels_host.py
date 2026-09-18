@@ -395,7 +395,7 @@ def test_the_load_handler_probes_before_it_pushes_and_carries_the_hour(host, tmp
     mb._page_path = "/nowhere/model_page.html"
     mb._web_loaded(True)
     assert not mb._web_ready and not mb.web.pushes()
-    assert mb._page_path is None and "not the model page" in mb.stage.text()
+    assert mb._page_path is None and "not the Charts page" in mb.stage.text()
     # a failed load forgets the page: the next refresh bakes it again
     mb._web_loaded(False)
     assert mb._page_path is None and not mb.stage.isHidden()
@@ -1040,11 +1040,11 @@ def test_the_f1_sheet_lists_the_model_page_and_globe_keys():
         def __getattr__(self, name):
             return lambda *a, **k: None
     rows = dict(G.WeatherLauncherApp._shortcut_table(Win()))
-    page = dict((k, what) for k, what, _fn in rows["On the model page"])
+    page = dict((k, what) for k, what, _fn in rows["On the Charts page"])
     assert "output folder" in page["D"] and "Space" in page and "M" in page
     globe = [k for k, _what, _fn in rows["On the globe"]]
     assert "A / T / M / E" in globe and "Ctrl+Z / Ctrl+Y" in globe
-    assert all(fn is None for _k, _w, fn in rows["On the model page"]), \
+    assert all(fn is None for _k, _w, fn in rows["On the Charts page"]), \
         "a page key was bound as a window-wide shortcut"
 
 

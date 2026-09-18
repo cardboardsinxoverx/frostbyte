@@ -218,7 +218,7 @@ def test_it_lives_in_the_tab_bar(win):
     # and the sub-tab strip offers exactly the two merged views.
     assert w._tab_pages["Mesoanalysis"].isAncestorOf(w._meso)
     assert [w.meso_subtabs.tabText(i)
-            for i in range(w.meso_subtabs.count())] == ["Browse", "Products"]
+            for i in range(w.meso_subtabs.count())] == ["Global Analysis", "Products"]
     # The launcher page is a sibling view on the same tab, not the panel's
     # host — and no Mesoanalysis buttons leak into it.
     assert w._tab_pages["Mesoanalysis"].isAncestorOf(

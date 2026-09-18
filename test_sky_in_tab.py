@@ -784,7 +784,7 @@ def test_no_tab_keeps_a_slot_of_its_own(win):
     Mesoanalysis Products half took the chart beside the rows that made it.
     None of them takes one now, and the registry says so: one entry."""
     for name, sub_attr, sub_name in (
-            ("Mesoanalysis", "meso_subtabs", "Browse"),
+            ("Mesoanalysis", "meso_subtabs", "Global Analysis"),
             ("Mesoanalysis", "meso_subtabs", "Products"),
             ("Satellite & Radar", "satrad_subtabs", "Satellite"),
             ("Satellite & Radar", "satrad_subtabs", "Radar")):
@@ -825,10 +825,10 @@ def test_a_run_launched_from_browse_leaves_the_globe_alone(win, tmp_path):
         pytest.skip("no Mesoanalysis tab")
     sub = getattr(win, "meso_subtabs", None)
     names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
-    if "Browse" not in names:
+    if "Global Analysis" not in names:
         pytest.skip("no Browse sub-tab")
-    browse = sub.widget(names.index("Browse"))
-    sub.setCurrentIndex(names.index("Browse"))
+    browse = sub.widget(names.index("Global Analysis"))
+    sub.setCurrentIndex(names.index("Global Analysis"))
     QApplication.processEvents()
     win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
     QApplication.processEvents()
@@ -836,7 +836,7 @@ def test_a_run_launched_from_browse_leaves_the_globe_alone(win, tmp_path):
     assert pw.docked and pw.parentWidget() is _slot(win)
     assert win._tab_name(win.tabs.currentIndex()) == "Preview", \
         "the run finished off-screen"
-    assert win._sub_tab_name(sub) == "Browse", "the meso sub-tab was moved"
+    assert win._sub_tab_name(sub) == "Global Analysis", "the meso sub-tab was moved"
     meso = getattr(win, "_meso", None)
     if meso is not None:
         assert meso.parentWidget() is browse, "the deck took the globe's page"

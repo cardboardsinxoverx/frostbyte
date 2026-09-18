@@ -181,8 +181,8 @@ def test_the_region_picker_describes_the_model_page_it_serves(win):
     for text in words:
         assert "product row" not in text, text
         assert "stays where it is" not in text, text
-    assert "model page" in words[0] and "model page" in words[1]
-    assert "model page" in words[2] and "⚙ Rows" in words[2]
+    assert "Charts page" in words[0] and "Charts page" in words[1]
+    assert "Charts page" in words[2] and "⚙ Rows" in words[2]
 
 
 def test_every_region_row_survives_the_restack(win):
@@ -218,7 +218,7 @@ def test_the_browse_view_is_untouched(win):
     never the view this was about."""
     sub = win.meso_subtabs
     names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
-    assert names == ["Browse", "Products"]
+    assert names == ["Global Analysis", "Products"]
     assert getattr(win, "_meso", None) is not None
 
 
@@ -266,7 +266,7 @@ def test_a_product_takes_neither_half_of_this_tab(win, tmp_path):
     still finishes somewhere the reader is looking."""
     sub = win.meso_subtabs
     names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
-    sub.setCurrentIndex(names.index("Browse"))          # launched from Browse
+    sub.setCurrentIndex(names.index("Global Analysis"))          # launched from Browse
     QApplication.processEvents()
     win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
     QApplication.processEvents()
@@ -274,7 +274,7 @@ def test_a_product_takes_neither_half_of_this_tab(win, tmp_path):
     assert pw.docked and pw.parentWidget() is win._preview_view
     assert win._tab_name(win.tabs.currentIndex()) == "Preview", \
         "it finished off-screen"
-    assert win._sub_tab_name(sub) == "Browse", "the meso sub-tab was moved"
+    assert win._sub_tab_name(sub) == "Global Analysis", "the meso sub-tab was moved"
     assert win._meso is not None and not win._meso.isHidden()
     assert not win._meso_map_host.isHidden(), "the picker was hidden"
     pw.clear_all()                                      # tidy: give it back

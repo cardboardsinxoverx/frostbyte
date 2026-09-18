@@ -1949,7 +1949,7 @@ TAB_HINTS = {
                     "an hour a step (the parcel products keep the 3-hour ladder) "
                     "and forward again to now, and its ▶ loops the last day's "
                     "built hours satellite-bar style. The forecast lives on the "
-                    "Products view's model page. "
+                    "Products view's Charts page. "
                     "The view is always the minimal look; 💾 Save (and the Products "
                     "view's Generate buttons) file a copy styled per the Saved-look "
                     "dropdown — Broadcast (TV) or Minimal.",
@@ -14680,7 +14680,7 @@ class WeatherLauncherApp(QMainWindow):
             ]),
             # The Products model page's own keys, from its ? panel. D is
             # NOT the globe's pencil here: it files the hour on screen.
-            ("On the model page", [
+            ("On the Charts page", [
                 ("Space", "Play / stop the loop", None),
                 ("\u2190 / \u2192", "Step one hour (stops the loop)", None),
                 ("Home / End", "First / last built hour", None),
@@ -16424,7 +16424,7 @@ class WeatherLauncherApp(QMainWindow):
             "Minimal — the slim in-app header instead: title, valid time, a "
             "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
             "Applies to the regional engines this tab launches; state maps "
-            "and specialty products keep their own look. The in-app Browse "
+            "and specialty products keep their own look. The in-app Global Analysis "
             "view is always minimal regardless.\n"
             "It governs RE-RENDERS, so it has no say over a capture of the "
             "view itself — the Tropical tab's \U0001f4f8 Screenshot, and "
@@ -16540,13 +16540,13 @@ class WeatherLauncherApp(QMainWindow):
         # and that is what it is again. Neither half of this tab takes a
         # product now; see _view_host.
         blay.setContentsMargins(0, 0, 0, 0)
-        self.meso_subtabs.addTab(browse, "Browse")
+        self.meso_subtabs.addTab(browse, "Global Analysis")
         self.meso_subtabs.setTabToolTip(
             0, "Look at the analysis SPC-style — every parameter one click "
                "away, always the minimal look. THE GLOBE STAYS: a click "
                "lands on the earth, and the time rail over it steps back "
                "through the archived analyses and forward again to now. "
-               "The forecast is on the Products page's model page, and so "
+               "The forecast is on the Products page's Charts page, and so "
                "is the flat chart of the same product — 🗺 Chart in "
                "Products arms it there. "
                "💾 Save files a copy styled per the Saved-look dropdown. "
@@ -16629,7 +16629,7 @@ class WeatherLauncherApp(QMainWindow):
                "Generate writes each product styled per the Saved-look "
                "dropdown — and every chart a run makes lands on the Preview "
                "tab, which comes up as it finishes. The region map stays "
-               "where it is; Browse keeps the globe.")
+               "where it is; Global Analysis keeps the globe.")
         self._tab_pages["Regional Maps"] = content
 
     def _goto_meso_browse(self):
@@ -18756,7 +18756,7 @@ class WeatherLauncherApp(QMainWindow):
         if ahead:
             done("", "that hour has not happened yet — the time rail browses "
                      "the archive; the forecast is on the Products view's "
-                     "model page")
+                     "Charts page")
             return
         key = (subcommand, str(stamp))
         if getattr(self, "_globe_frame_proc", None) is not None:
@@ -19942,17 +19942,17 @@ class WeatherLauncherApp(QMainWindow):
         # that never light up says nothing about where you are.
         self._mb_map_btn = _btn("🗺 Region map", lambda: self._show_model_browser(False),
                                 width=126, kind="outline")
-        self._mb_page_btn = _btn("📈 Model page", lambda: self._show_model_browser(True),
+        self._mb_page_btn = _btn("📈 Charts", lambda: self._show_model_browser(True),
                                  width=120, kind="outline")
         for _b in (self._mb_map_btn, self._mb_page_btn):
             _b.setObjectName("Param")
             _b.setCheckable(True)
         self._mb_map_btn.setToolTip(
-            "The world region picker, in place of the model page — hover a "
-            "box for what that region carries, click one to put the model "
+            "The world region picker, in place of the Charts page — hover a "
+            "box for what that region carries, click one to put the Charts "
             "page on that region and bring the page back.")
         self._mb_page_btn.setToolTip(
-            "The forecast model page, laid out after College of DuPage's "
+            "The Charts page, laid out after College of DuPage's "
             "NEXLAB page and drawn by this app's own engines: the models "
             "across the top, the parameters by level down the side, and the "
             "forecast hours as a grid. A lit hour is already built in the "
@@ -19982,7 +19982,7 @@ class WeatherLauncherApp(QMainWindow):
         self._mb_rows_btn.setCheckable(True)
         self._mb_rows_btn.setToolTip(
             "Show the old per-region launcher rows beside this page. They "
-            "carry what the model page does not: the CONUS archive scroll, "
+            "carry what the Charts page does not: the CONUS archive scroll, "
             "the polar discs and the render overlays. Picking a product is "
             "this page's job either way.")
         row.addWidget(self._mb_rows_btn)
@@ -19995,7 +19995,7 @@ class WeatherLauncherApp(QMainWindow):
         if hint is not None:
             hint.setText(
                 "Hover a box to see what that region carries — click it to "
-                "put the model page on that region. Scroll to zoom, drag to "
+                "put the Charts page on that region. Scroll to zoom, drag to "
                 "pan, double-click to reset.")
         sub = getattr(self, "meso_subtabs", None)
         products = getattr(self, "_meso_products_page", None)
@@ -20003,7 +20003,7 @@ class WeatherLauncherApp(QMainWindow):
             if sub is not None and products is not None else -1
         if tab >= 0:
             sub.setTabToolTip(
-                tab, "Make files, on the model page: Analysis or Forecast, "
+                tab, "Make files, on the Charts page: Analysis or Forecast, "
                      "the region, Select Model and Select Run, a parameter, "
                      "and the forecast hours as a grid (a lit hour is one "
                      "already built in the background). Generate this hour "
@@ -20012,7 +20012,7 @@ class WeatherLauncherApp(QMainWindow):
                      "tab. 🗺 Region map swaps the world picker into this "
                      "half, and ⚙ Rows brings back the launcher rows for what "
                      "the page does not carry: the CONUS archive scroll, the "
-                     "polar discs and the render overlays. Browse keeps the "
+                     "polar discs and the render overlays. Global Analysis keeps the "
                      "globe.")
 
         # What keeps the page honest: every picker it mirrors, plus the rota
@@ -20521,7 +20521,7 @@ class WeatherLauncherApp(QMainWindow):
         _, av = _card("Analysis & Regional Maps",
                       "Current-conditions weather maps for any world region — "
                       "pick a category, then a product, then Generate. To "
-                      "LOOK rather than save, the Browse view beside this one "
+                      "LOOK rather than save, the Global Analysis view beside this one "
                       "walks these same engines.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -21027,7 +21027,7 @@ class WeatherLauncherApp(QMainWindow):
         _, fv = _card("Forecast Models",
                       "Future-hour forecasts, any region including the whole "
                       "planet — pick the model off the MODEL row, set the "
-                      "region and forecast hour, then Generate. Browse keeps "
+                      "region and forecast hour, then Generate. Global Analysis keeps "
                       "the globe; the flat chart is made here.")
         top = _hrow(fv, flow=True); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
@@ -21823,7 +21823,7 @@ class WeatherLauncherApp(QMainWindow):
         if model_page is not None and hasattr(model_page, "page_ready"):
             try:
                 boot.wait(model_page.page_ready, timeout=8.0,
-                          text="Opening the model page…", upto=0.995,
+                          text="Opening the Charts page…", upto=0.995,
                           detail="the forecast hours already built in the "
                                  "background")
             except Exception as e:                            # noqa: BLE001
@@ -21997,7 +21997,7 @@ class WeatherLauncherApp(QMainWindow):
         try:
             for tab_name, sub_attr, sub_name in (
                     ("Specialty Plots", "specialty_subtabs", "Tropical"),
-                    ("Mesoanalysis", "meso_subtabs", "Browse"),
+                    ("Mesoanalysis", "meso_subtabs", "Global Analysis"),
                     ("Satellite & Radar", "satrad_subtabs", "Satellite")):
                 for i in range(tabs.count()):
                     if self._tab_name(i) != tab_name:

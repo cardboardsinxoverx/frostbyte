@@ -669,7 +669,7 @@ class ModelBrowser(QWidget):
         web.setVisible(False)
         self._host.addWidget(web, 1)
         self.web = web
-        self._say_on_stage("Loading the model page…")
+        self._say_on_stage("Loading the Charts page…")
         self._arm_watchdog()
         # The poll runs while the page is ON SCREEN (showEvent starts it,
         # hideEvent stops it). Made under the splash, the page is not, and a
@@ -701,7 +701,7 @@ class ModelBrowser(QWidget):
         logger.warning("model page: no answer from the page after %ss "
                        "(path=%s)", self.LOAD_WATCHDOG_S, self._page_path)
         self._say_on_stage(
-            f"The model page has not answered in {self.LOAD_WATCHDOG_S} s — "
+            f"The Charts page has not answered in {self.LOAD_WATCHDOG_S} s — "
             "see the log. ⚙ Rows brings the launcher rows back; 🗺 and 📈 "
             "swap this half and try again.")
 
@@ -746,7 +746,7 @@ class ModelBrowser(QWidget):
             if not path:
                 self._page_failed = sig
                 self._say_on_stage(
-                    "The model page could not be built — see the log for "
+                    "The Charts page could not be built — see the log for "
                     "the reason. ⚙ Rows brings the launcher rows back.")
                 return
             self._page_failed = None
@@ -760,7 +760,7 @@ class ModelBrowser(QWidget):
         self._web_ready = False
         self._last_push = None
         self._overdue = False
-        self._say_on_stage("Loading the model page…")
+        self._say_on_stage("Loading the Charts page…")
         self._hide_web()
         self._arm_watchdog()
         self.web.setUrl(QUrl.fromLocalFile(os.path.abspath(self._page_path)))
@@ -811,14 +811,14 @@ class ModelBrowser(QWidget):
         a page that loaded but is not this page (an old file, a blank
         document after a crash) takes a push in silence."""
         if not ok:
-            self._page_went_down("The model page failed to load",
+            self._page_went_down("The Charts page failed to load",
                                  "the page failed to load", rebake=True)
             return
         self._run_js("typeof window.FB_SET === 'function'", self._page_answered)
 
     def _page_answered(self, answer):
         if not answer:
-            self._page_went_down("The page that loaded is not the model page",
+            self._page_went_down("The page that loaded is not the Charts page",
                                  "the loaded page has no FB_SET", rebake=True)
             return
         self._web_ready = True
@@ -851,7 +851,7 @@ class ModelBrowser(QWidget):
         retry clock — with the hour the reader was on. The page file on disk
         is still good; only the process drawing it died."""
         self._page_went_down(
-            "The model page crashed",
+            "The Charts page crashed",
             f"the render process ended ({status}, exit {code})")
 
     # A page that will not come up is retried on a CLOCK, never at once. The
@@ -906,7 +906,7 @@ class ModelBrowser(QWidget):
                            "reloading again until the page is shown again",
                            why, n, self.RELOAD_WINDOW_S // 60)
             self._say_on_stage(
-                "The model page keeps failing to come up — see the log. "
+                "The Charts page keeps failing to come up — see the log. "
                 "⚙ Rows brings the launcher rows back; 🗺 and 📈 swap this "
                 "half and try again.")
             return
