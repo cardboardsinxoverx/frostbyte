@@ -198,11 +198,13 @@ ZORDER = 1.75            # over the thickness fill (1.2) and precip (1.6),
 #     time -- and the fastest box that kept a number took 13 minutes.
 FULL_TAPER = 0.99
 MIN_TIMED_CELLS = 16
-WHY_TIMED, WHY_SUBGRID, WHY_LATITUDE, WHY_CURVATURE, WHY_TERRAIN = range(5)
+(WHY_TIMED, WHY_SUBGRID, WHY_LATITUDE, WHY_CURVATURE, WHY_TERRAIN,
+ WHY_PARTIAL) = range(6)
 WHY_TEXT = {WHY_SUBGRID: 'below grid scale',
             WHY_LATITUDE: 'faded (low latitude)',
             WHY_CURVATURE: 'faded (curved flow)',
-            WHY_TERRAIN: 'faded (high ground)'}
+            WHY_TERRAIN: 'faded (high ground)',
+            WHY_PARTIAL: 'not a whole box'}
 
 # ...and on the wire, ONE byte per node beside the band byte:
 #   0                   no box here, or no time (the band byte says which)
@@ -445,6 +447,31 @@ def label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
     return labels, n
 
 
+def _whole_box_mask(labels, n, mslp_hpa, thk_dam, dp_hpa, dthk_dam,
+                    mslp_sigma=3.0, thk_sigma=0.0):
+    """True for each label 1..n that is a WHOLE box: it touches a region one
+    isobar band up AND one down AND one thickness band up AND one down. Read
+    off the labelled mesh's own 4-neighbour edges, so it needs no contour
+    tracing and no span threshold that a small box's few cells would fail."""
+    p = np.asarray(mslp_hpa, dtype='float64')
+    h = np.asarray(thk_dam, dtype='float64')
+    if mslp_sigma:
+        p = gaussian_filter(p, sigma=mslp_sigma)
+    if thk_sigma:
+        h = gaussian_filter(h, sigma=thk_sigma)
+    iz = np.floor(p / float(dp_hpa))
+    ih = np.floor(h / float(dthk_dam))
+    seen = np.zeros((4, n + 1), dtype=bool)      # p up, p down, h up, h down
+    for a, b in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        for src, dst in ((a, b), (b, a)):
+            lab = labels[src]
+            dz = iz[dst] - iz[src]
+            dh = ih[dst] - ih[src]
+            for k, hit in enumerate((dz > 0, dz < 0, dh > 0, dh < 0)):
+                seen[k, lab[hit & (lab > 0)]] = True
+    return seen[:, 1:].all(axis=0)
+
+
 def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
                 dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM,
                 drop_edge=True, **kw):
@@ -487,13 +514,32 @@ def box_fields(lon2d, lat2d, mslp_hpa, thk_dam,
                         the fade that dims it most, or below grid scale
 
     The hours come off the same rate the band is binned from, so a number is
-    never shown for a box the shade does not draw."""
+    never shown for a box the shade does not draw.
+
+    ``whole_boxes`` (ON by default since 2026-09-18, Evan: "make whole_boxes
+    the app default"; False is the first implementation, kept for the
+    before/after). The quantum belongs to a WHOLE box: a region
+    with an isobar on two sides and a thickness line on the other two. The
+    labelling also returns regions that are not that -- the strip between two
+    isobars inside a thickness plateau, the ring between two closed isobars
+    around a low, a tongue one thickness line enters and leaves by the same
+    side -- and those do not integrate to a quantum (a ring integrates to
+    ZERO: Green's theorem, Z0 constant on both of its boundaries). Measured on
+    the 2026-09-07 12Z Southern Hemisphere chart, whole boxes matched the
+    box-mean pointwise field to a median 1.004 (10th-90th percentile
+    0.97-1.06); the partial regions, a fifth of the regions and a quarter of
+    the shaded area, were rated a median 177 times too high. With
+    ``whole_boxes=True`` a partial region is rated at its box-mean pointwise
+    |A| instead -- what a whole box's quantum over area equals anyway -- and
+    carries no hours (the readout says 'not a whole box'), because it is not
+    a channel segment with a transit time."""
     from scipy.ndimage import mean as _lmean, sum as _lsum
 
     # label_boxes cuts geometry from the two contoured fields alone -- the
     # premise tapers are advection-side arguments and must not reach it.
     curv = kw.pop('curvature_taper', True)
     elev_m = kw.pop('elev_m', None)
+    whole_boxes = kw.pop('whole_boxes', True)
     labels, n = label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
                             dp_hpa, dthk_dam, **kw)
     # Per-LABEL tables, read back through `labels` at the end: one pass over
@@ -525,6 +571,13 @@ def box_fields(lon2d, lat2d, mslp_hpa, thk_dam,
     with np.errstate(divide='ignore', invalid='ignore'):
         rate = quantum * tbar / (fbar * area)               # K/day, box mean
 
+    whole = np.ones(n, dtype=bool)
+    if whole_boxes:
+        whole = _whole_box_mask(labels, n, mslp_hpa, thk_dam, dp_hpa, dthk_dam,
+                                kw.get('mslp_sigma', 3.0),
+                                kw.get('thk_sigma', 0.0))
+        rate = np.where(whole, rate, np.abs(signed))
+
     if drop_edge:
         edge = set(np.unique(np.concatenate([
             labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])))
@@ -552,7 +605,9 @@ def box_fields(lon2d, lat2d, mslp_hpa, thk_dam,
             continue
         band = int(np.searchsorted(lo_edges, r, side='right'))   # 1..len(BANDS)
         band_of[lab] = band if signed[i] > 0 else -band
-        if tbar[i] < FULL_TAPER:
+        if not whole[i]:
+            why_of[lab] = WHY_PARTIAL
+        elif tbar[i] < FULL_TAPER:
             why_of[lab] = min(guard_means, key=lambda wm: wm[1][i])[0]
         elif cells[i] < MIN_TIMED_CELLS:
             why_of[lab] = WHY_SUBGRID

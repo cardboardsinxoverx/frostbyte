@@ -1649,6 +1649,9 @@ cities = [
     {'name': 'Mendoza',       'lat': -32.8895, 'lon': -68.8458, 'pop': 1_200_000},
 ]
 
+CITY_LABEL_GID = 'fb-city-label'
+
+
 def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0,
                      color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4):
     """City name labels that stay INSIDE the map. The old fixed offset
@@ -1683,11 +1686,16 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         # glyphs and the name reads as its outline. The city style owns its own
         # thinner stroke -- see weather_maps.place_city_label, which applies the
         # identical treatment to the regional gazetteers.
-        ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
-                transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
-                weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
-                path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
-                              pe.Normal()])
+        t = ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
+                    transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
+                    weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
+                    path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
+                                  pe.Normal()])
+        # Tagged, with its dot, so a layer drawn LATER that outranks a place
+        # name (boxology_origin's air-mass codes) can swing the name to the
+        # dot's other flank instead of printing over it.
+        t.set_gid(CITY_LABEL_GID)
+        t._fb_city_dot = (float(c['lon']), float(c['lat']))
 
 
 # --- Population-aware city selection ----------------------------------------

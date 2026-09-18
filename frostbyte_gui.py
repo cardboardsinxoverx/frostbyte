@@ -20472,13 +20472,15 @@ class WeatherLauncherApp(QMainWindow):
         # --- Grouped product catalogs (drive the two-stage pickers) -------
         # Labels are exactly the strings _ANALYSIS_CMD / the forecast
         # cmd_map translate to subcommands; only the menu layout changed.
+        # NO "Air-Mass Origin" ROW. It was the thickness chart with the
+        # boxology's back-trajectories and the Bergeron air-mass codes on it,
+        # so the list held two charts of one field; the thickness chart
+        # carries those layers itself now (weather_maps.DRAW_ORIGIN -- Evan,
+        # 2026-09-18, "merge the thickness and air mass origin products", the
+        # same merge the globe had that morning). The row was also offered on
+        # every region and on the forecast side, where no engine parsed its
+        # subcommand.
         SFC_ITEMS = ["Surface Analysis (MSLP)", "1000-500 mb Thickness",
-                     # AIR-MASS ORIGIN: the thickness chart with the
-                     # boxology's back-trajectories and the Bergeron air-mass
-                     # codes on it -- where this air came from, in boluses.
-                     # Globe-only for now (fb_meso_global.ORIGIN_PRODUCT); no
-                     # drawn-chart engine carries the subcommand.
-                     "Air-Mass Origin",
                      "Precipitable Water (PWAT)", "Surface 2 m Relative Humidity",
                      "Surface 2 m Dewpoint"]
         # RH ladder (925→300) is available in every region — analysis (RAP),
@@ -24699,7 +24701,6 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     _ANALYSIS_CMD = {
         "Surface Analysis (MSLP)": None, "1000-500 mb Thickness": "thickness",
-        "Air-Mass Origin": "boxorigin",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",

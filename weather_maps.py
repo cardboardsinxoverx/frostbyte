@@ -1033,6 +1033,21 @@ SHOW_ROADS = False
 # other product.
 DRAW_BOXOLOGY = False
 
+# AIR-MASS ORIGIN on the thickness chart: fb_boxfcst's back-trajectories, one
+# Bergeron code per air mass (on its high's hip) and the hatching where the
+# technique declines, drawn by boxology_origin.draw_layers. It was a chart of
+# its own for a day, which bought two nearly identical charts of one field
+# (Evan, 2026-09-18: "merge the thickness and air mass origin products" -- the
+# globe had merged the same way that morning). OFF here, because the module
+# default is what every adapter and forecast_maps inherit and none of them has
+# been proven against a 30-degree-wider fetch; main() turns it ON for the
+# CONUS analysis, and --no-origin turns it back off. Analysis only: a forecast
+# frame (FORECAST_HOUR > 0) never draws it.
+DRAW_ORIGIN = False
+# How far beyond the frame the origin layers need data, in degrees. 48 hours
+# of trajectory (the maritime/continental look-back) is the binding case.
+ORIGIN_PAD_DEG = 30.0
+
 # Master on/off for the gridded temperature stamps -- the value of the fill,
 # printed on a snapped lat/lon lattice (see fb_temp_stamps). Every product
 # whose FILL is a temperature reads this: the surface analysis in every region
@@ -18244,8 +18259,23 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     if title is None:
         title = 'RAP Analysis: MSLP & 1000–500 hPa Thickness'
 
-    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, EXTENT)
-    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, EXTENT)
+    # THE AIR-MASS ORIGIN LAYERS NEED A WIDER BOX THAN THE FRAME: a 12-hour
+    # trajectory reaches back ~1,300 km and the m/c prefix's 48-hour look-back
+    # four times that, so data that stops at the frame withholds the whole
+    # upwind margin as "air came from off the chart". The blend takes its
+    # extent as an argument, so it is asked for the wide box and the chart's
+    # own layers are handed the frame's crop of it -- same grid spacing, so
+    # they draw what they always drew.
+    _origin = bool(DRAW_ORIGIN) and not FORECAST_HOUR
+    _fetch = list(EXTENT)
+    if _origin:
+        _w, _e, _s, _n = (float(v) for v in EXTENT)
+        _fetch = [max(-180.0, _w - ORIGIN_PAD_DEG), min(180.0, _e + ORIGIN_PAD_DEG),
+                  max(-89.0, _s - ORIGIN_PAD_DEG), min(89.0, _n + ORIGIN_PAD_DEG)]
+        logging.info(f"Thickness: blending {_fetch} to draw {list(EXTENT)} "
+                     f"(the air-mass trajectories need the upwind margin)...")
+    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, _fetch)
+    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, _fetch)
     if grid_x is None or hgt500 is None or hgt1000 is None:
         logging.error("Thickness needs both the 500 mb and 1000 mb height "
                       "fields, and at least one of them didn't download.")
@@ -18253,6 +18283,18 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
 
     thk = gaussian_filter((np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)  # dam
     mslp = 1000.0 + np.asarray(hgt1000) / 8.0                                            # hPa
+    _wide = None
+    if _origin:
+        try:
+            import boxology_origin as _bo
+            _wide = (grid_x, grid_y, mslp, thk)
+            # +0.5 is the margin blend_upper_air_models itself adds to an
+            # extent, so the crop is the grid a plain EXTENT blend returns.
+            _sub = _bo._crop(grid_x, grid_y, EXTENT, pad=0.5)
+            grid_x, grid_y, mslp, thk = (a[_sub] for a in _wide)
+        except Exception as _e:
+            logging.warning(f"Thickness: air-mass origin layers off ({_e}).")
+            _origin, _wide = False, None
 
     # 850 mb flow: barbs crossing the thickness isopleths read directly as
     # warm/cold advection (thickness lines are column isotherms). Optional --
@@ -18277,7 +18319,12 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # Boxology adds a second row to that band (see DRAW_BOXOLOGY below) --
         # key_plate has to know the row count before the figure is built, since
         # it is what decides how tall the canvas grows to fit it.
-        _key_rows = 2 if DRAW_BOXOLOGY else 1
+        # The origin layers bring the boxes with them: the trails INTEGRATE
+        # the boxes' rate, and the chart they came from always shaded them
+        # (Evan, 2026-09-18, at the first merged render: "the colored boxes
+        # are gone").
+        _boxes = bool(DRAW_BOXOLOGY) or _origin
+        _key_rows = 1 + _boxes + bool(_origin)
         _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT, rows=_key_rows)
         fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
         ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
@@ -18313,7 +18360,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # already tuned to fall there); a failure here drops the overlay, never
         # the chart.
         _boxology_adv = None
-        if DRAW_BOXOLOGY:
+        if _boxes:
             try:
                 import fb_boxology
                 # shade_boxES, not shade_boxology: the boxes the two contour
@@ -18406,7 +18453,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # figure width, not three, so the middle sample from fb_boxology's
         # standalone key would just crowd it without adding information a
         # forecaster reading it needs.
-        if DRAW_BOXOLOGY and _boxology_adv is not None:
+        if _boxes and _boxology_adv is not None:
             try:
                 _thk_key += fb_boxology.key_handles(n=2)
             except Exception as _e:
@@ -18430,6 +18477,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             nb = int(max(25, min(75, min(ps.shape) // 3)) // 2 * 2 + 1)
             edge = 12
             placed = []
+            _centers = []      # what the air-mass codes hang on / keep clear of
             for flag, color, filt in (('L', '#FF4536', minimum_filter(ps, size=nb)),
                                       ('H', '#2E7DFF', maximum_filter(ps, size=nb))):
                 yy, xx = np.where(ps == filt)
@@ -18439,6 +18487,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                     if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2 for py, px in placed):
                         continue
                     placed.append((y, x))
+                    _centers.append({'kind': flag, 'lon': float(grid_x[y, x]),
+                                     'lat': float(grid_y[y, x])})
                     ax.text(grid_x[y, x], grid_y[y, x], flag, color=color, fontsize=26,
                             fontweight='bold', ha='center', va='center', zorder=6,
                             path_effects=TEXT_OUTLINE, transform=ccrs.PlateCarree(),
@@ -18450,16 +18500,36 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         except Exception as _e:
             logging.warning(f"Thickness: H/L markers skipped ({_e}).")
 
+        # AIR-MASS ORIGIN's layers, on the wide grid (see DRAW_ORIGIN). After
+        # the H/L stamps because each air-mass code rides its high's H and
+        # keeps clear of every L. A failure drops the layers, never the chart.
+        _origin_drawn = False
+        if _origin and _wide is not None:
+            try:
+                import fb_boxology as _bx
+                _cs = list(locals().get('_centers') or [])
+                _bo.draw_layers(
+                    ax, _wide[0], _wide[1], _wide[2], _wide[3], list(EXTENT),
+                    hours=12.0, elev_m=_bx.sample_dem(_wide[0], _wide[1]),
+                    hl_at=[(c['lon'], c['lat']) for c in _cs], centers=_cs,
+                    iso_hpa=4.0)      # draw_isobars' interval, just above
+                _thk_key += _bo.layer_key_handles(True)
+                _origin_drawn = True
+            except Exception as _e:
+                logging.warning(f"Thickness: air-mass origin layers skipped ({_e}).")
+
         # 850 mb barbs; per-barb hemisphere flip so SH domains (and domains
         # straddling the equator, e.g. WPac) follow the local convention.
         if u850 is not None and v850 is not None:
             skip = sector_barb_skip(24)
             uk, vk = np.asarray(u850) * 1.94384, np.asarray(v850) * 1.94384
-            barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+            # On the 850 blend's OWN grid: with the origin layers on, grid_x
+            # is a crop of a wider blend and need not match it cell for cell.
+            barb_style(ax.barbs(_g8x[::skip, ::skip], _g8y[::skip, ::skip],
                                 uk[::skip, ::skip], vk[::skip, ::skip],
                                 transform=ccrs.PlateCarree(), length=BARB_LEN,
                                 color='black', linewidth=BARB_LW, zorder=4,
-                                flip_barb=(grid_y[::skip, ::skip] < 0)), 'black')
+                                flip_barb=(_g8y[::skip, ::skip] < 0)), 'black')
             ax.text(0.988, 0.018, 'barbs: 850 mb wind (kt)', transform=ax.transAxes,
                     ha='right', va='bottom', color='white', fontsize=10,
                     fontweight='bold', path_effects=TEXT_OUTLINE, zorder=10)
@@ -18498,12 +18568,19 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         else:
             add_clean_colorbar(fig, ax, cf, '1000–500 hPa Thickness (dam)')
 
+        if _origin_drawn:
+            title = f"{title} · Air-Mass Origin (12 h)"
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=_map_rect[0], width=_map_rect[2], tray=_tray,
                               badge_text="FROSTBYTE", ax=ax)
         _key_title = ('Thickness Reference Lines + Boxology (Thermal Advection)'
-                     if DRAW_BOXOLOGY and _boxology_adv is not None
+                     if _boxes and _boxology_adv is not None
                      else 'Thickness Reference Lines')
+        if _origin_drawn:
+            # The caveat rides every render: this is the chart somebody would
+            # otherwise read as a forecast (see boxology_origin's module doc).
+            _key_title += (' + Air-Mass Origin — TRANSPORT, NOT A FORECAST '
+                           '· 1 bolus = 6 dam')
         draw_key_band(fig, ax, _thk_key, _key_title, fontsize=9, rows=_key_rows)
 
         os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -19764,6 +19841,7 @@ _ENGINE_HOOKS = (
     'draw_major_cities', 'draw_interstates_from_shapefile',
     'COAST_COLOR', 'BORDER_COLOR', 'STATE_COLOR', 'GEO_HALO',
     'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS', 'DRAW_BOXOLOGY',
+    'DRAW_ORIGIN',
     'DRAW_TEMP_STAMPS',
     'POST_SAVE_HOOK', 'FORECAST_HOUR', '_ICON_BLEND', '_ICON_VALID_DT',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
@@ -19830,6 +19908,12 @@ def main(argv=None):
                                     'into -- red warm, blue cold, deeper as a '
                                     'box tightens (OFF by default; ignored by '
                                     'every other product)')
+    sector_parent.add_argument('--no-origin', action='store_true',
+                               help='thickness chart only: leave off the '
+                                    'Air-Mass Origin layers (12 h boxology '
+                                    'back-trajectories and Bergeron air-mass '
+                                    'codes), which it carries by default; '
+                                    'ignored by every other product')
     sector_parent.add_argument('--temp-stamps', action='store_true',
                                help='temperature products only (surface '
                                     'analysis, 850/700/500 hPa temperature): '
@@ -19883,10 +19967,9 @@ def main(argv=None):
     subparsers.add_parser('mAdv925', parents=[sector_parent], help='925 hPa Moisture Advection')
     subparsers.add_parser('divcon300', parents=[sector_parent], help='300 hPa Divergence/Convergence')
     subparsers.add_parser('thickness', parents=[sector_parent], help='MSLP & 1000-500 hPa Thickness')
-    # AIR-MASS ORIGIN: the thickness chart with fb_boxfcst's back-trajectories
-    # and fb_airmass's Bergeron codes on it. Its own subcommand rather than a
-    # --flag on thickness, because it answers a different question and fetches
-    # a WIDER box than it draws to answer it.
+    # AIR-MASS ORIGIN, the study chart: muted fill, 2 mb isobars, the bolus
+    # colorbar. CLI only since 2026-09-18 -- `thickness` carries the same
+    # layers by default now (DRAW_ORIGIN) and the GUI lists one chart, not two.
     subparsers.add_parser('boxorigin', parents=[sector_parent],
                           help='Air-Mass Origin — boxology back-trajectories '
                                'and Bergeron air-mass codes')
@@ -20042,6 +20125,11 @@ def main(argv=None):
 
     global DRAW_BOXOLOGY
     DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+
+    # The thickness chart carries AIR-MASS ORIGIN's layers on this engine's
+    # analysis by default (see DRAW_ORIGIN); --no-origin is the classic chart.
+    global DRAW_ORIGIN
+    DRAW_ORIGIN = not getattr(args, 'no_origin', False)
 
     global DRAW_TEMP_STAMPS
     DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))

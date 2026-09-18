@@ -136,17 +136,34 @@ All three are weaker than they sound:
 | Surface | How to run it |
 |---|---|
 | Standalone PNG | `boxology_origin.py --window conus\|europe\|wpac\|atlantic [--hours N]` |
-| Regional engine chart | `weather_maps.py boxorigin` — every adapter, `--sector`, `--past` |
+| Charts page (Mesoanalysis › Products) | **on the 1000-500 mb Thickness chart** — `weather_maps.py thickness` carries the trails, codes, hatching and boxes by default on the CONUS analysis; `--no-origin` is the classic chart |
+| Study chart (CLI only) | `weather_maps.py boxorigin` — CONUS engine, `--sector`, `--past`; no GUI row |
 | Mesoanalysis globe | **layers on the 1000-500 mb Thickness page** — tick "Air-mass trails (boluses)" and "Air-mass codes" in the viewer's own rack |
 
-**The globe merged; the flat chart did not.** AIR-MASS ORIGIN was its own globe
+**Both surfaces merged (2026-09-18).** AIR-MASS ORIGIN was its own globe
 product for one afternoon, which bought two nearly identical 26 MB pages — each
 paying its own multi-minute blend — to show one field with and without an
 overlay. The thickness page carries both readings now and the viewer switches
 them, which is also why there is no Browse rail row: it is not a globe product,
 so a row would grey out the moment `supports()` was asked, and a dead button is
-what `CATEGORIES` exists not to have. `weather_maps.py boxorigin` keeps its own
-subcommand, where a separate PNG is exactly right.
+what `CATEGORIES` exists not to have.
+
+The Charts page followed the same day, for the same reason. The "Air-Mass
+Origin" row is gone (it had also been offered on every region and the forecast
+side, where no engine parsed the subcommand); `run_thickness_pipeline` blends
+a box `ORIGIN_PAD_DEG` wider than it draws and hands
+`boxology_origin.draw_layers` the wide grid, so `render()` and the thickness
+chart share one copy of the drawing. The layers bring the boxology boxes with
+them. `weather_maps.DRAW_ORIGIN` is **off** as a module default — that is what
+the adapters and `forecast_maps` inherit, and none has been proven against the
+wide fetch — and `main()` turns it on; a forecast frame never draws it.
+
+**Air-mass codes ride their high's H, at the hip.** The code beside a stamped
+H is the code of the patch that H stands in. No stamp is added for an in-frame
+maximum the finder declined; membership comes from the pressure field (the
+anticyclone basin). When a patch's high is off the chart its pressure is not
+ours to print, so the body of that air gets a bare **H** over an italic *u* —
+once per high (`GHOST_MERGE_DEG`), however many patches it owns.
 
 The CONUS regional run comes out on **RAP + NAM 3 km**, not GFS — that is the
 point of a regional chart. Verified: blended `[-155, -36.5, -10, 80]` to draw

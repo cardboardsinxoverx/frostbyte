@@ -821,3 +821,24 @@ def test_the_ends_of_the_hours_scale_read_as_bounds(tmp_path):
     assert got["inside"] == ("warm box · " + _hours_text(int(code[0, 40]))
                              + " per box"), got
     assert "≥" not in got["inside"], got
+
+
+def test_a_ring_is_not_a_box_and_is_not_given_a_quantum():
+    """Concentric isobars around a warm-core low cut RINGS, which integrate to
+    zero advection (Green's theorem), not boxes. whole_boxes=True must rate
+    them at their pointwise mean -- here nothing -- while a field of crossed
+    straight contours, all whole boxes, is rated exactly as before."""
+    lon, lat = np.meshgrid(np.arange(-20.0, 20.25, 0.25),
+                           np.arange(30.0, 60.25, 0.25))
+    r2 = (lon * np.cos(np.radians(45.0))) ** 2 + (lat - 45.0) ** 2
+    mslp = 1012.0 - 24.0 * np.exp(-r2 / 40.0)
+    thk = 552.0 + 14.0 * np.exp(-r2 / 40.0)          # concentric: J == 0
+    kw = dict(mslp_sigma=0.0, curvature_taper=False)
+    assert np.any(bx.box_shading(lon, lat, mslp, thk, whole_boxes=False, **kw))
+    assert not np.any(bx.box_shading(lon, lat, mslp, thk, **kw))   # the default
+
+    mslp2 = 1000.0 + 0.9 * (lon + 20.0)               # isobars north-south
+    thk2 = 600.0 - 2.0 * (lat - 30.0)                 # thickness lines east-west
+    a = bx.box_shading(lon, lat, mslp2, thk2, whole_boxes=False, **kw)
+    b = bx.box_shading(lon, lat, mslp2, thk2, **kw)
+    assert np.any(a) and np.array_equal(a, b)

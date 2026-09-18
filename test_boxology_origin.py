@@ -222,7 +222,7 @@ def test_pressure_stamps_do_not_spend_the_box_label_budget():
     numbers -- the one quantity the product exists to show.
     """
     import inspect
-    src = inspect.getsource(bo.render)
+    src = inspect.getsource(bo.draw_layers)
     assert "placed = list(hl_at)" in src, "stamps must seed the keep-out list"
     assert "drawn >= LABEL_TOP" in src, (
         "the budget must count labels drawn, not entries in the keep-out list")
@@ -271,29 +271,102 @@ def test_no_second_page_is_emitted_for_it():
     assert 'ORIGIN_PRODUCT' not in src
 
 
-def test_the_gui_still_offers_the_DRAWN_chart():
-    """The flat PNG keeps its own subcommand, where a separate chart is right.
-
-    Only the GLOBE merged. weather_maps.py boxorigin still draws a chart of
-    its own, so the Products catalog still names it -- and Browse, which is
-    globe-first, must NOT (see below).
+def test_the_gui_offers_ONE_chart_and_thickness_carries_the_layers():
+    """MERGED on the Charts page too (Evan, 2026-09-18: "merge the thickness
+    and air mass origin products here"). The row is gone -- it was also being
+    offered on every region and the forecast side, where no engine parsed
+    `boxorigin` -- and the thickness chart draws the layers itself.
     """
     import inspect
 
-    import fb_meso_global as g
     import frostbyte_gui as G
-
-    label = "Air-Mass Origin"
-    src = inspect.getsource(G.WeatherLauncherApp.__init__) \
-        if hasattr(G.WeatherLauncherApp, '__init__') else ''
-    # The label must be in the shared surface list...
-    assert label in src or label in inspect.getsource(G), \
-        "the product is not offered anywhere in the GUI"
-    # ...and map to a subcommand the globe actually builds.
-    cmd = G.WeatherLauncherApp._ANALYSIS_CMD.get(label)
-    assert cmd == 'boxorigin', f"{label!r} maps to {cmd!r}"
     import weather_maps as wm
-    assert callable(wm.run_boxology_origin), "the drawn chart must still exist"
+
+    assert "Air-Mass Origin" not in G.WeatherLauncherApp._ANALYSIS_CMD
+    assert '"Air-Mass Origin",' not in inspect.getsource(G), \
+        "the separate row is back in a catalog list"
+    assert G.WeatherLauncherApp._ANALYSIS_CMD["1000-500 mb Thickness"] \
+        == "thickness"
+    # The CLI study chart keeps its subcommand; only the GUI row merged.
+    assert callable(wm.run_boxology_origin)
+
+
+def test_the_thickness_chart_draws_the_origin_layers_through_one_renderer():
+    """Same rule as the engine path: no second copy of the drawing."""
+    import inspect
+
+    import weather_maps as wm
+    src = inspect.getsource(wm.run_thickness_pipeline)
+    assert '_bo.draw_layers(' in src and '_bo.layer_key_handles(' in src
+    for drawn in ('LineCollection(', 'trajectories(', 'basin_airmasses('):
+        assert drawn not in src, f"the thickness chart re-implements {drawn}"
+    # Wider than it draws, and only then; the frame itself never moves.
+    assert 'blend_upper_air_models(50000, _fetch)' in src
+    assert 'ORIGIN_PAD_DEG' in src
+    assert 'EXTENT =' not in src
+    # The layers bring the boxes with them ("the colored boxes are gone").
+    assert '_boxes = bool(DRAW_BOXOLOGY) or _origin' in src
+    # Analysis only, and the caveat rides every render.
+    assert 'not FORECAST_HOUR' in src
+    assert 'TRANSPORT, NOT A FORECAST' in src
+
+
+def test_origin_is_off_by_default_and_on_for_the_conus_analysis():
+    """The module default is what every adapter and forecast_maps inherit, and
+    none of them has been proven against the wide fetch. main() is CONUS."""
+    import inspect
+
+    import weather_maps as wm
+    assert wm._ENGINE_DEFAULTS['DRAW_ORIGIN'] is False
+    assert 'DRAW_ORIGIN' in wm._ENGINE_HOOKS, \
+        "an adapter run after a CONUS one in-process would inherit it"
+    src = inspect.getsource(wm.main) if hasattr(wm, 'main') else inspect.getsource(wm)
+    assert "DRAW_ORIGIN = not getattr(args, 'no_origin', False)" in src
+    assert "'--no-origin'" in inspect.getsource(wm)
+
+
+def test_render_and_the_thickness_chart_share_the_layer_code():
+    import inspect
+
+    import boxology_origin as bo
+    src = inspect.getsource(bo.render)
+    assert 'draw_layers(' in src and 'layer_key_handles(' in src
+    for drawn in ('LineCollection(', 'bf.trajectories(', 'basin_airmasses('):
+        assert drawn not in src, f"render() grew its own copy of {drawn}"
+    sig = inspect.signature(bo.draw_layers)
+    for name in ('hours', 'elev_m', 'hl_at', 'centers', 'box', 'air_masses'):
+        assert name in sig.parameters
+
+
+def test_a_code_rides_its_highs_hip_and_an_offchart_high_is_H_over_u():
+    """Evan, 2026-09-18: "the airmass labels should be linked to the high
+    pressure stamp at the hip. if the high pressure center is off the chart
+    and the MSLP is unknown, just put a H stamp with a italicized u under
+    it" -- and then: "there may be too many H stamps, just go off of
+    isobars". So: no stamp is ever added for an in-frame high the finder
+    declined, membership comes from the pressure field (the basin), and an
+    off-chart high gets ONE stamp however many patches it owns."""
+    import inspect
+
+    import boxology_origin as bo
+    src = inspect.getsource(bo.draw_layers)
+    assert "HIP_DX_PT" in src and "textcoords='offset points'" in src
+    # EVERY stamped H carries one ("not all highs are marked with an
+    # airmass"): read off the classified grid where the H stands, not handed
+    # out one per patch.
+    assert 'str(codes_a[hj, hi])' in src, \
+        "the code beside an H must be the code AT the H"
+    assert 'id(reg) not in hip and' not in src, "one-H-per-patch is back"
+    assert 'HIP_REACH_DEG' in src
+    assert "np.unravel_index(int(reg['basin'])" in src
+    assert "fontstyle='italic'" in src and "'u'" in src
+    assert 'GHOST_MERGE_DEG' in src and 'ghosts.append(' in src
+    assert bo.HIP_DX_PT > 13, "inside the 26 pt H glyph"
+    # Strongest first, so a patch's tie line runs from its dominant high.
+    assert 'sorted(highs)' in src and '-float(mslp[hj, hi])' in src
+    # A clipped Annotation measures as a unit box before the first draw, and
+    # the city pass then sees nothing to avoid.
+    assert 'annotation_clip=True' not in src
 
 
 def test_the_wire_carries_trails_and_air_mass_labels():
@@ -546,7 +619,7 @@ def test_the_drawn_trails_keep_the_full_grid():
     """Their bolus counts are the numbers printed on the chart. A coarsened
     trajectory would coarsen them, which is not a free saving."""
     import inspect
-    src = inspect.getsource(bo.render)
+    src = inspect.getsource(bo.draw_layers)
     i = src.index('bf.trajectories(')
     call = src[i:i + 400]
     assert 'CLASS_GRID_DEG' not in call
@@ -614,3 +687,77 @@ def test_the_viewer_thins_isobars_by_zoom_rather_than_the_builder():
                              'gui_web', 'meso_globe.html')).read()
     assert 'var rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1;' in html
     assert 'if (rank[HL[hi].dam] % rstride) continue;' in html
+
+
+def test_a_city_name_swings_clear_of_a_code_and_hides_if_it_cannot():
+    """Evan, 2026-09-18, at "cT" printed across "Atlanta": "make the city
+    labels avoid the codes". The names are fixed and so is a hip code, so the
+    name gives way: other flank of its dot first, hidden only if that fails."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    import sat
+    fig, ax = plt.subplots(figsize=(10, 6), dpi=100)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 60)
+
+    def city(x, y, name):
+        t = ax.text(x + 1, y, name, ha='left', va='center', fontsize=10)
+        t.set_gid(sat.CITY_LABEL_GID)
+        t._fb_city_dot = (float(x), float(y))
+        return t
+
+    free = city(10, 50, 'Faraway')
+    flips = city(50, 30, 'Atlanta')
+    stuck = city(50, 10, 'Boxedin')
+    untagged = ax.text(51, 30, 'not a city', ha='left', va='center')
+    keep = [ax.text(55, 30, 'cT', fontsize=15.5, ha='center', va='center'),
+            ax.text(55, 10, 'mT', fontsize=15.5, ha='center', va='center'),
+            ax.text(45, 10, 'cP', fontsize=15.5, ha='center', va='center')]
+    assert bo.clear_city_labels(ax, keep) == (1, 1)
+    assert free.get_position() == (11, 50) and free.get_visible()
+    assert flips.get_ha() == 'right' and flips.get_position() == (49, 30)
+    assert flips.get_visible()
+    assert not stuck.get_visible()
+    assert untagged.get_visible() and untagged.get_position() == (51, 30)
+    # A flip may not LAND on an H/L stamp: that would be this pass making a
+    # collision of its own. The name hides instead.
+    onto = city(80, 40, 'Tampico')
+    k2 = ax.text(84, 40, 'cT', fontsize=15.5, ha='center', va='center')
+    assert bo.clear_city_labels(ax, [k2], stamps=[(76.0, 40.0)]) == (0, 1)
+    assert not onto.get_visible()
+    onto.set_gid(None)
+    # No tagged names (every standalone render): a clean no-op.
+    for t in (free, flips, stuck):
+        t.set_gid(None)
+    assert bo.clear_city_labels(ax, keep) == (0, 0)
+    plt.close(fig)
+
+
+def test_the_house_city_names_carry_the_tag_the_codes_look_for():
+    import inspect
+
+    import sat
+    src = inspect.getsource(sat.draw_city_labels)
+    assert 't.set_gid(CITY_LABEL_GID)' in src and '_fb_city_dot' in src
+    assert 'clear_city_labels(ax, mine, stamps=hl_at)' in inspect.getsource(bo.draw_layers)
+
+
+def test_two_stamps_in_one_high_pressure_bubble_are_one_modifying_high():
+    """Evan, 2026-09-18, at H 1023 cT over Mississippi and H 1021 mT over the
+    Atlantic: "the same high and its cT modifying mT" -- and, on how to tell:
+    "a range of pressure values starting from standard atmospheric pressure
+    ... that way it captures the entire high pressure bubble". A summer
+    bubble is most of a continent, so the pair must also differ in PREFIX
+    only and stand within reach: the first cut tied Oregon's cP to New
+    Mexico's cT to the Atlantic's mT in one web."""
+    import inspect
+
+    src = inspect.getsource(bo.draw_layers)
+    assert bo.HIGH_BUBBLE_HPA[0] == 1013.25 and bo.HIGH_BUBBLE_HPA[1] > 1050
+    assert '(p_s >= lo_p) & (p_s <= hi_p)' in src
+    assert 'ka[1] != kb[1]' in src and 'ka[0] == kb[0]' in src
+    assert 'SAME_HIGH_MAX_FRAC * fspan' in src
+    assert "ha['gold'] = hb['gold'] = True" in src
+    assert 'same_high.append((ha, hb))' in src
