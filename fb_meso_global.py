@@ -2269,9 +2269,15 @@ def _severe_spec(wm, sub):
     return _spec_fmeta(sub)
 
 
-def _severe_field(wm, sub, ext, catalog):
+def _severe_field(wm, sub, ext, catalog, layers_only=False):
     """(grid_x, grid_y, field, spec, fmeta, u, v, note) for one severe
-    product off ONE stack: the world frame's GFS or the inset's RAP.
+    product off ONE stack: the world frame's GFS, or a CONUS tier's.
+
+    `layers_only` refuses the computed fallback: HRRR posts its own CAPE
+    and inhibition and nothing else this section wants, and its isobaric
+    stack tops at 500 mb — so where HRRR has no layer to give, the answer
+    is "this tier has nothing", never a parcel integral run on four
+    levels (see _conus_tiers).
 
     The field is RAW here — masking happens after the regrid, because
     interpolating an already-masked field pulls values across the holes
@@ -2298,6 +2304,8 @@ def _severe_field(wm, sub, ext, catalog):
                 d, pair = wm._closest_layer(layers, 9000.0)
                 if pair is not None and d <= 12000:
                     fld, gx, gy = pair[0], data["lon"], data["lat"]
+        if fld is None and layers_only:
+            raise RuntimeError(f"this feed posts no {sub} layer")
         if fld is None:
             prof = _severe_stack(wm, ext, catalog, stride, thermo=True,
                                  winds=(sub == "muli"))
@@ -2320,6 +2328,9 @@ def _severe_field(wm, sub, ext, catalog):
                 if key not in out and sub == "mucape":
                     key = "mucape"
                 fld = np.asarray(out[key]).reshape(shape)
+
+    elif layers_only:
+        raise RuntimeError(f"{sub} is not a field this feed posts")
 
     elif sub in COMPOSITE_PRODUCTS:
         prof = _severe_stack(wm, ext, catalog, stride, thermo=True,
@@ -2397,54 +2408,6 @@ def _severe_mask(wm, fld, spec):
     return wm.param_mask(fld, spec)
 
 
-def _to_regular(ext, step, gx, gy, *fields):
-    """A curvilinear (Lambert) field on a regular lat/lon mesh.
-
-    RAP's grid is its own projection's, and the tile wire format is a
-    regular mesh — so the inset's finished fields are interpolated onto
-    one here, linearly, from the finite source points only. Points the
-    source never covered come back NaN and read as absent, which is the
-    same promise every other tile makes about ground it was not built
-    for. A field already on a regular mesh (GFS) passes straight
-    through."""
-    from scipy.interpolate import griddata
-    gx = np.asarray(gx, dtype="float64")
-    gy = np.asarray(gy, dtype="float64")
-    # Regular means EVERY row shares one longitude ladder and every column
-    # one latitude ladder -- not just the first and last of each, which a
-    # bowed grid can satisfy by accident where its bow happens to vanish.
-    regular = (np.allclose(gx, gx[0:1, :], atol=1e-6)
-               and np.allclose(gy, gy[:, 0:1], atol=1e-6))
-    if regular:
-        return (gx, gy) + tuple(fields)
-    tx, ty = np.meshgrid(np.arange(ext[0], ext[1] + step, step),
-                         np.arange(ext[2], ext[3] + step, step))
-    src = np.column_stack((gx.ravel(), gy.ravel()))
-    out = []
-    for f in fields:
-        if f is None:
-            out.append(None)
-            continue
-        vals = np.asarray(f, dtype="float64").ravel()
-        m = (np.isfinite(src[:, 0]) & np.isfinite(src[:, 1])
-             & np.isfinite(vals))
-        if m.sum() < 50:
-            raise RuntimeError("the inset field has almost no finite data")
-        out.append(griddata(src[m], vals[m], (tx, ty), method="linear"))
-    return (tx, ty) + tuple(out)
-
-
-# How wide the RAP -> GFS handoff runs, in degrees. The engine's own
-# tiered blends use 1.5 (weather_maps.coverage_weight), and that is right
-# for what they blend: two models' 2 m temperature differ by a degree, so
-# a degree and a half of ramp hides the seam completely. CAPE is not that
-# field. RAP's hourly analysis can hold twice the GFS forecast's buoyancy
-# over the same ground, and 1.5 degrees of ramp between two such fields is
-# a bright rectangle with slightly soft edges -- the "two different things
-# on one map" complaint this whole change started from, in a new place.
-# Four degrees spreads the disagreement over a band the eye reads as a
-# gradient, and costs RAP nothing where it matters: the Plains and the
-# Midwest are nowhere near its edges.
 def _regular_mesh(ext, step):
     """The lat/lon mesh a tile ships on: [w, e] x [s, n] at `step`."""
     return np.meshgrid(np.arange(ext[0], ext[1] + step, step),
@@ -2476,55 +2439,75 @@ def _sample_regular(gx, gy, fld, tx, ty):
 SEVERE_MERGE_FEATHER = 4.0
 
 
-def _merge_over(gx, gy, base, sx, sy, src, feather_deg=SEVERE_MERGE_FEATHER):
-    """`src` merged into `base` where it has real coverage, feathered
-    inward at the edge — the rule weather_maps' own tiered blends use
-    (coverage_weight: a smoothstep measured INWARD from the edge of real
-    data, so the handoff has no slope discontinuity and no fabricated
-    ring outside the model's domain), over SEVERE_MERGE_FEATHER.
+def _source_on(gx, gy, sx, sy, src, targets=None):
+    """`src` sampled onto one or more target meshes, with the coverage mask
+    the engine's own tiered blends use.
 
-    THIS IS WHAT KEEPS THE INSET FROM READING AS A BOX. Alpha-feathering
-    the tile in the viewer is enough where the two models agree — the
-    surface family's 2 m fields differ by a degree — and nowhere near
-    enough for CAPE, where RAP's hourly analysis can hold twice the GFS
-    forecast's buoyancy. A 1.5-degree alpha ramp between two such fields
-    is a bright rectangle with soft edges. So the world tile carries the
-    merged field, exactly as build_sfc_tile's world tile carries the RAP/
-    HRRR/RTMA blend rather than GFS with a patch over it."""
-    from scipy import ndimage
+    TWO THINGS THAT ARE NOT OPTIONAL, both learned in weather_maps'
+    blend_pwat_tiered and repeated here rather than re-learned:
+
+      * a limited-area model's lat/lon footprint is NOT CONVEX. griddata
+        fills the convex hull, so a Lambert domain's curved edges get
+        spanned by long thin triangles and the interpolation draws a
+        straight line of invented data across open water the model never
+        saw (HRRR's hull reaches three degrees into the eastern Pacific).
+        A cell more than two native grid steps from every native point is
+        on such a bridge, whatever the hull says, and is not coverage.
+      * the triangulation is the expensive part — HRRR is three million
+        points — so every target mesh a caller needs is sampled in ONE
+        call and split afterwards.
+
+    Returns [(values, real), ...], one pair per target."""
     from scipy.interpolate import griddata
-    gx = np.asarray(gx, dtype="float64")
-    gy = np.asarray(gy, dtype="float64")
-    base = np.asarray(base, dtype="float64")
+    from scipy.spatial import cKDTree
     sx = np.asarray(sx, dtype="float64")
     sy = np.asarray(sy, dtype="float64")
     vals = np.asarray(src, dtype="float64").ravel()
     pts = np.column_stack((sx.ravel(), sy.ravel()))
     m = np.isfinite(pts[:, 0]) & np.isfinite(pts[:, 1]) & np.isfinite(vals)
     if m.sum() < 50:
+        return None
+    pts, vals = pts[m], vals[m]
+    res = abs(float(np.asarray(gx)[0, 1] - np.asarray(gx)[0, 0])) or 0.25
+    tree = cKDTree(pts)
+    import weather_maps as wm
+    spacing = wm._native_spacing(tree, pts, res)
+    flat = [np.column_stack((np.asarray(tx).ravel(), np.asarray(ty).ravel()))
+            for tx, ty in (targets or [])]
+    if not flat:
+        return None
+    stacked = np.vstack(flat)
+    got = griddata(pts, vals, stacked, method="linear")
+    dist, _i = tree.query(stacked, workers=-1)
+    ok = np.isfinite(got) & (dist <= 2.0 * spacing)
+    out, at = [], 0
+    for (tx, _ty), f in zip(targets, flat):
+        n = f.shape[0]
+        shape = np.asarray(tx).shape
+        out.append((np.where(ok[at:at + n], got[at:at + n],
+                             np.nan).reshape(shape),
+                    ok[at:at + n].reshape(shape)))
+        at += n
+    return out
+
+
+def _merge_in(base, on, real, res, feather_deg=None):
+    """`on` merged into `base` where `real`, feathered inward from the edge
+    of that coverage — the rule weather_maps' own tiered blends use
+    (coverage_weight: a smoothstep measured INWARD from the edge of real
+    data, so the handoff has no slope discontinuity and no fabricated ring
+    outside the model's domain), over SEVERE_MERGE_FEATHER."""
+    from scipy import ndimage
+    if real is None or not real.any():
         return base
-    # Only the window the source can reach: triangulating 120,000 CONUS
-    # points against a million-cell planet is work with no answer in it.
-    win = ((gx >= np.nanmin(sx)) & (gx <= np.nanmax(sx))
-           & (gy >= np.nanmin(sy)) & (gy <= np.nanmax(sy)))
-    if not win.any():
-        return base
-    got = griddata(pts[m], vals[m],
-                   np.column_stack((gx[win], gy[win])), method="linear")
-    real = np.zeros(gx.shape, dtype=bool)
-    real[win] = np.isfinite(got)
-    if not real.any():
-        return base
-    on = np.full(gx.shape, np.nan)
-    on[win] = got
-    res = abs(float(gx[0, 1] - gx[0, 0])) or 0.25
+    feather_deg = feather_deg or SEVERE_MERGE_FEATHER
     # The mesh's OWN boundary counts as an edge. Without the pad the
     # distance transform only sees uncovered cells INSIDE the array, so a
     # source that reaches the last column scored full weight there — and
     # the inset, whose mesh is cut at the box while the fetch runs a
-    # degree wider, came out full-strength RAP at an edge where the world
-    # tile under it was nearly all GFS. That difference is the seam, and
-    # it is one pixel wide because the ramp never ran.
+    # degree wider, came out full-strength over a world tile that was
+    # nearly all GFS. That difference is the seam, and it is one pixel
+    # wide because the ramp never ran.
     inside = ndimage.distance_transform_edt(
         np.pad(real, 1, constant_values=False))[1:-1, 1:-1]
     t = np.clip(inside * res / feather_deg, 0.0, 1.0)
@@ -2534,51 +2517,109 @@ def _merge_over(gx, gy, base, sx, sy, src, feather_deg=SEVERE_MERGE_FEATHER):
     return np.where(both, wt * on + (1.0 - wt) * base, out)
 
 
+# The CONUS tiers, coarsest first: each one is merged over the ones
+# before it, so the finest model wins wherever it actually reaches.
+#
+# HRRR IS HERE BECAUSE IT RESOLVES STORMS. Evan: "the HRRR actually
+# simulates thunderstorms" — at 3 km it is convection-allowing, so its
+# CAPE is a field with outflow boundaries and storm-scale gradients in
+# it rather than a smooth envelope. But it contributes ONLY the fields it
+# posts itself: this feed's isobaric stack carries four levels and tops
+# at 500 mb (fetch_profile_stack says so, and _profile_reaches refuses
+# it), so a parcel integral cannot be run on HRRR at all. Where HRRR
+# posts the answer — surface-based, 100-mb mixed-layer and most-unstable
+# CAPE, each with its inhibition — it is the top tier; everything
+# computed from a profile (normalized and downdraft CAPE, 3CAPE, LI,
+# ducting, the lapse rates, the mixed-layer ingredients and every
+# kinematic product) rides RAP, which carries the whole troposphere.
+HRRR_CATALOG = ('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/'
+                'CONUS_2p5km/latest.xml')
+# The products HRRR posts natively, and so the only ones it may tier on.
+HRRR_LAYER_PRODUCTS = ("sbcape", "mucape", "mlcape")
+
+
+def _conus_tiers(wm, sub):
+    """(label, catalog, layers_only, wire_step) per CONUS tier for `sub`,
+    coarsest first. The wire step is the inset's: RAP's 13 km is read
+    fine enough at 0.1°, and HRRR's 3 km earns 0.05 — half the grid it
+    was computed on, which keeps the outflow boundaries it draws and
+    keeps the page under a megabyte more than it already is."""
+    tiers = [("RAP 13 km", wm.RAP_CATALOG, False, 0.1)]
+    if sub in HRRR_LAYER_PRODUCTS:
+        tiers.append(("HRRR 3 km", HRRR_CATALOG, True, 0.05))
+    return tiers
+
+
 def _severe_conus(wm, sub, when, gx, gy, fld):
-    """The CONUS half of a severe product, off the RAP stack: the world
-    field with RAP merged into it over CONUS, and the fine inset tile
-    that carries RAP's own resolution for a reader who zooms in.
+    """The CONUS half of a severe product: the world field with the CONUS
+    models merged into it, and the fine inset tile that carries them at
+    their own resolution for a reader who zooms in.
 
     Both halves, because that is what the surface globe does — the world
     tile IS the blend (build_sfc_tile), and the inset re-runs it where the
-    finer models have detail to show. Returns (world_field, [inset]).
+    finer models have detail to show. Returns (world_field, [inset], src)
+    where `src` names the tiers that actually landed.
 
     Runs INSIDE the caller's borrow (after _point_global and _apply_time,
     before the final reset), like _inset_tiles: it re-points EXTENT at
     CONUS and restores nothing, because the caller's finally resets the
     engine for everyone.
 
-    NEVER FATAL. A RAP feed that is late, an hour its archive does not
-    carry, a regrid with nothing to interpolate — any of those leaves the
-    GFS world field exactly as it was and logs why. A globe that failed
-    because its inset failed would be a worse trade than the inset."""
-    try:
-        ext = list(SEVERE_INSET_EXT)
-        wm.EXTENT[:] = ext
-        rx, ry, rf, spec, fm, u, v, note = _severe_field(
-            wm, sub, ext, wm.RAP_CATALOG)
-        merged = _merge_over(gx, gy, fld, rx, ry, rf)
-        # The inset is the BLEND at RAP's own resolution, not RAP alone.
-        # Shipping the bare model here put the seam back: the world tile
-        # under it had already faded to GFS at the box edge while the tile
-        # over it was full-strength RAP to its last row, so the viewer's
-        # own 1.5-degree alpha ramp had the whole model difference to hide
-        # and drew a rectangle over the country. build_sfc_tile's CONUS
-        # inset has always been the blend re-run finer, for this reason.
-        tx, ty = _regular_mesh(ext, SEVERE_INSET_STEP)
-        fine = _merge_over(tx, ty, _sample_regular(gx, gy, merged, tx, ty),
-                           rx, ry, rf)
-        _tx, _ty, tu, tv = _to_regular(ext, SEVERE_INSET_STEP,
-                                       rx, ry, u, v)
-        t = _tile(tx, ty, tu, tv, name="CONUS",
-                  source="RAP 13 km isobaric stack" + when + note,
-                  field=_severe_mask(wm, fine, spec), fmeta=fm,
-                  step_deg=SEVERE_INSET_STEP)
-        logging.info("global %s: CONUS inset ready (RAP)", sub)
-        return merged, [t]
-    except Exception as e:                                     # noqa: BLE001
-        logging.warning("global %s: CONUS inset skipped (%s)", sub, e)
-        return fld, []
+    NEVER FATAL, PER TIER. A feed that is late, an hour its archive does
+    not carry, a regrid with nothing in it: that tier is skipped with a
+    log line and the ones that did land still blend. A globe that failed
+    because a tier failed would be a worse trade than the tier."""
+    ext = list(SEVERE_INSET_EXT)
+    merged = fld
+    got = []          # (label, sx, sy, field, spec, fm, u, v, note, step)
+    for label, catalog, layers_only, step in _conus_tiers(wm, sub):
+        try:
+            wm.EXTENT[:] = ext
+            sx, sy, sf, spec, fm, u, v, note = _severe_field(
+                wm, sub, ext, catalog, layers_only=layers_only)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global %s: %s tier skipped (%s)", sub, label, e)
+            continue
+        got.append((label, sx, sy, sf, spec, fm, u, v, note, step))
+    if not got:
+        return fld, [], ""
+
+    # The inset rides the FINEST tier's wire step, and is built from the
+    # same tiers on that mesh rather than from the bare model: the world
+    # tile under it fades to GFS at the box edge, so a tile carrying one
+    # model at full strength to its last row would put the seam back (the
+    # viewer's own 1.5-degree alpha ramp cannot hide a model difference
+    # this size). build_sfc_tile's CONUS inset has always been the blend
+    # re-run finer, for this reason.
+    step = min(t[9] for t in got)
+    tx, ty = _regular_mesh(ext, step)
+    fine = _sample_regular(gx, gy, fld, tx, ty)
+    res_w = abs(float(np.asarray(gx)[0, 1] - np.asarray(gx)[0, 0])) or 0.25
+    last = got[-1]
+    for (label, sx, sy, sf, spec, fm, u, v, note, _st) in got:
+        sampled = _source_on(gx, gy, sx, sy, sf, targets=[(gx, gy),
+                                                          (tx, ty)])
+        if sampled is None:
+            logging.warning("global %s: %s tier had nothing to sample",
+                            sub, label)
+            continue
+        (w_on, w_real), (f_on, f_real) = sampled
+        merged = _merge_in(merged, w_on, w_real, res_w)
+        fine = _merge_in(fine, f_on, f_real, step)
+        logging.info("global %s: %s merged over CONUS", sub, label)
+
+    label, _sx, _sy, _sf, spec, fm, u, v, note, _st = last
+    tu = tv = None
+    if u is not None and v is not None:
+        uv = _source_on(gx, gy, _sx, _sy, u, targets=[(tx, ty)])
+        vv = _source_on(gx, gy, _sx, _sy, v, targets=[(tx, ty)])
+        tu = uv[0][0] if uv else None
+        tv = vv[0][0] if vv else None
+    names = " · ".join(t[0] for t in got)
+    t = _tile(tx, ty, tu, tv, name="CONUS",
+              source=names + when + note,
+              field=_severe_mask(wm, fine, spec), fmeta=fm, step_deg=step)
+    return merged, [t], names
 
 
 def _build_severe(sub):
@@ -2602,9 +2643,9 @@ def _build_severe(sub):
         src = "GFS 0.25° isobaric stack"
         insets = []
         if not _single_model():
-            fld, insets = _severe_conus(wm, sub, when, gx, gy, fld)
-            if insets:
-                src += " · RAP 13 km over CONUS"
+            fld, insets, tiers = _severe_conus(wm, sub, when, gx, gy, fld)
+            if tiers:
+                src += " · " + tiers + " over CONUS"
         t = _tile(gx, gy, u, v, name=GLOBAL_TILE_NAME,
                   source=src + when + note,
                   field=_severe_mask(wm, fld, spec), fmeta=fm,

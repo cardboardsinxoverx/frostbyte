@@ -164,6 +164,15 @@ than as a picture. One FrostByte blend---GFS at $0.25\degree$ for the base, ICON
 13\,km across the frame, ICON-EU over Europe, and the NAM 3\,km nest over CONUS---a few
 minutes end to end. Everything on the Browse tabs rides it but \menu{Dust / Shamal}.
 
+Which model you are reading depends on where you are pointed, and the page says so on
+its own source line. The surface fields blend RAP, HRRR and RTMA over CONUS into the
+GFS world, with real observations folded in. The \menu{Thermodynamics}, \menu{Wind
+Shear} and \menu{Composite Indices} products do the same thing as of September 2026:
+the world is the GFS isobaric stack, CONUS is the RAP 13\,km stack it is drawn from on
+the \menu{Products} page, feathered together across four degrees and carried at
+RAP's own $0.1\degree$ where you zoom in. Hover anywhere and the readout names the
+tile that answered---\menu{CONUS} or \menu{Global}---and the model behind it.
+
 You rarely wait for one. A parameter click shows that product's newest build off disk at
 once; with \emph{Auto} on, any globe older than about 45 minutes is rebuilt in the
 background and the pane redraws itself when the build lands; and \uikey{Global} asks for a

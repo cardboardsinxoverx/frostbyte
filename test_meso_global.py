@@ -383,28 +383,40 @@ def _lambertish(nx=24, ny=14):
     return lon, lat
 
 
+def _conus_cape(gx, gy, rap_grid, asked=None, hrrr_grid=None,
+                gfs=1500.0, rap=2500.0, hrrr=4500.0):
+    """A fetch_cape_layers stub that answers each CONUS tier differently,
+    so a test can tell which model's numbers landed where."""
+    def _cape(ext, catalog=None, valid_dt=None):
+        if asked is not None:
+            asked.append((catalog, tuple(round(v, 1) for v in ext)))
+        if catalog == wm.RAP_CATALOG:
+            lx, ly = rap_grid
+            return {"lon": lx, "lat": ly, "sbcape": np.full(lx.shape, rap),
+                    "sbcin": np.zeros(lx.shape), "layers": {}}
+        if catalog == fb_meso_global.HRRR_CATALOG:
+            if hrrr_grid is None:
+                return None
+            hx, hy = hrrr_grid
+            return {"lon": hx, "lat": hy, "sbcape": np.full(hx.shape, hrrr),
+                    "sbcin": np.zeros(hx.shape), "layers": {}}
+        return {"lon": gx, "lat": gy, "sbcape": np.full(gx.shape, gfs),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+    return _cape
+
+
 def test_the_severe_globe_carries_a_rap_conus_inset(monkeypatch):
     """Evan, 2026-09-17: the thermodynamic and kinematic data should be
     fueled the way the surface charts are. So every severe product ships
-    a CONUS tile off the RAP stack — the model the CONUS charts draw
+    a CONUS tile off the CONUS models — the ones the CONUS charts draw
     from — under the GFS world tile, the way build_sfc_tile has always
     laid RAP/HRRR/RTMA under the global surface blend."""
     _no_pointing(monkeypatch)
     gx, gy, *_ = _world()
     lx, ly = _lambertish()
     asked = []
-
-    def _cape(ext, catalog=None, valid_dt=None):
-        asked.append((catalog, tuple(round(v, 1) for v in ext)))
-        if catalog == wm.RAP_CATALOG:
-            return {"lon": lx, "lat": ly,
-                    "sbcape": np.full(lx.shape, 2500.0),
-                    "sbcin": np.zeros(lx.shape), "layers": {}}
-        return {"lon": gx, "lat": gy,
-                "sbcape": np.full(gx.shape, 1500.0),
-                "sbcin": np.zeros(gx.shape), "layers": {}}
-
-    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    monkeypatch.setattr(wm, "fetch_cape_layers",
+                        _conus_cape(gx, gy, (lx, ly), asked))
     t = fb_meso_global.build_thermo_tile("sbcape")
     rap = [a for a in asked if a[0] == wm.RAP_CATALOG]
     assert rap, "the inset never asked RAP for anything"
@@ -436,20 +448,13 @@ def test_the_world_tile_carries_the_rap_it_is_given(monkeypatch):
     _no_pointing(monkeypatch)
     gx, gy, *_ = _world(nx=361, ny=181)
     lx, ly = _lambertish()
-
-    def _cape(ext, catalog=None, valid_dt=None):
-        if catalog == wm.RAP_CATALOG:
-            return {"lon": lx, "lat": ly,
-                    "sbcape": np.full(lx.shape, 4000.0),
-                    "sbcin": np.zeros(lx.shape), "layers": {}}
-        return {"lon": gx, "lat": gy,
-                "sbcape": np.full(gx.shape, 1000.0),
-                "sbcin": np.zeros(gx.shape), "layers": {}}
-
-    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    hx, hy = _lambertish(nx=40, ny=24)
+    monkeypatch.setattr(wm, "fetch_cape_layers",
+                        _conus_cape(gx, gy, (lx, ly), hrrr_grid=(hx, hy),
+                                    gfs=1000.0, rap=4000.0, hrrr=4000.0))
     t = fb_meso_global.build_thermo_tile("sbcape")
-    assert "RAP" in t["source"], \
-        "the world tile took RAP's values without saying so"
+    assert "RAP" in t["source"] and "HRRR" in t["source"], \
+        "the world tile took the CONUS models' values without saying so"
 
     # read the world tile's own field back off the wire
     q = np.frombuffer(base64.b64decode(t["fld"]["b64"]),
@@ -468,7 +473,7 @@ def test_the_world_tile_carries_the_rap_it_is_given(monkeypatch):
     assert at(-98.0, 38.0) > 3000.0, \
         "the middle of CONUS is still the GFS value"
     assert at(20.0, 10.0) == pytest.approx(1000.0, abs=60.0), \
-        "RAP reached the other side of the planet"
+        "a CONUS model reached the other side of the planet"
     # ...and the handoff is a RAMP, not a cliff: around the source's edge
     # there are cells holding neither model's value but a mix of the two.
     mid = np.isfinite(val) & (val > 1200.0) & (val < 3800.0)
@@ -485,8 +490,8 @@ def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
     gx, gy, *_ = _world()
 
     def _cape(ext, catalog=None, valid_dt=None):
-        if catalog == wm.RAP_CATALOG:
-            raise RuntimeError("RAP is late")
+        if catalog in (wm.RAP_CATALOG, fb_meso_global.HRRR_CATALOG):
+            raise RuntimeError("the CONUS feeds are late")
         return {"lon": gx, "lat": gy,
                 "sbcape": np.full(gx.shape, 1500.0),
                 "sbcin": np.zeros(gx.shape), "layers": {}}
@@ -494,6 +499,39 @@ def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
     monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
     t = fb_meso_global.build_thermo_tile("sbcape")
     assert t["fld"] is not None and t["_insets"] == []
+    assert "over CONUS" not in t["source"], \
+        "the source line claimed a tier that never landed"
+
+
+def test_hrrr_tiers_only_where_it_posts_the_field(monkeypatch):
+    """HRRR is a 3 km convection-allowing model and its CAPE has storms in
+    it, which is why it is the top tier — but its isobaric stack carries
+    four levels and tops at 500 mb, so a parcel integral cannot be run on
+    it at all. It may therefore tier ONLY on the fields it posts itself
+    (SB/ML/MU CAPE). Everything computed from a profile asks RAP and stops
+    there, and never quietly runs the parcel engine on four levels."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    lx, ly = _lambertish()
+    asked = []
+    monkeypatch.setattr(
+        wm, "fetch_profile_stack",
+        lambda ext, catalog=None, valid_dt=None, stride=1,
+        want_thermo=False, want_winds=False: (
+            asked.append(catalog) or {
+                "p": np.array([100000.0, 85000.0, 50000.0, 30000.0]),
+                "T": np.zeros((4, gx.size)), "RH": np.zeros((4, gx.size)),
+                "Z": np.zeros((4, gx.size)), "U": np.zeros((4, gx.size)),
+                "V": np.zeros((4, gx.size)),
+                "psfc": np.full(gx.size, 101300.0),
+                "lon": gx, "lat": gy}))
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"dcape": np.full(gx.shape, 900.0)})
+    fb_meso_global.build_thermo_tile("dcape")
+    assert wm.RAP_CATALOG in asked, "the CONUS tier never ran"
+    assert fb_meso_global.HRRR_CATALOG not in asked, \
+        "a computed product asked HRRR for a profile it does not carry"
 
 
 def test_a_single_model_frame_ships_no_rap_inset(monkeypatch):
