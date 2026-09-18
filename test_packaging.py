@@ -109,6 +109,11 @@ DEV_ONLY_FILES = {
     "conftest.py", "pytest.ini", "ruff.toml", "cmp.json",
     "collect_fbyt_verify.sh", "collect_severe_verify.sh",
     "watch_adeck.sh", "watch_wpac.sh",
+    # Reading material that is not a reading guide: a paper on another subject
+    # that sits in the RGB guides folder. No lookup in the app can reach it
+    # (the viewer only ever asks for <base>_guide.pdf), and it rode into every
+    # installer. Kept in the checkout, left out of the archive.
+    "GUIDES/RGB sat guides/Flutoprazepam.pdf",
 }
 
 # Files the installed app opens by name at runtime that no import can reveal.
@@ -174,6 +179,34 @@ def test_nothing_the_app_runs_is_left_out():
     assert "location_watch.py" in _runtime_files(), (
         "the runtime scan lost track of the GUI's imports; its result above "
         "cannot be trusted")
+
+
+# --- what ships inside the guides folder --------------------------------------
+
+GUIDE_DIR = "GUIDES/RGB sat guides"
+# What a PDF in there is allowed to be: one of FrostByte's own reading guides,
+# which the Guides tab opens as <base>_guide.pdf, or one of the CIRA/NOAA quick
+# guides those were written from and credit -- which ship as the source they
+# name.
+GUIDE_NAMES = ("*_guide.pdf", "*QuickGuide*.pdf", "*_RGB.pdf")
+
+
+def test_the_guides_folder_ships_guides_only():
+    """The folder goes to every install, and the viewer only ever asks for
+    <base>_guide.pdf -- so anything else in it reaches no reader and ships
+    anyway. A quarter of a megabyte of somebody's own reading was in both
+    installers this way."""
+    tracked, ignored = _tracked_and_ignored()
+    shipped = [p for p in tracked
+               if p.startswith(GUIDE_DIR + "/") and p not in ignored]
+    assert len(shipped) > 10, f"the guides barely ship at all: {shipped}"
+    odd = sorted(p for p in shipped
+                 if not any(fnmatch.fnmatch(os.path.basename(p), pat)
+                            for pat in GUIDE_NAMES))
+    assert not odd, (
+        f"{odd} would ship inside {GUIDE_DIR}/ and is not a guide: name it like "
+        f"one, move it out of the tree, or export-ignore it and say so in "
+        f"DEV_ONLY_FILES")
 
 
 # --- nothing the app runs keeps a cache next to its code ----------------------

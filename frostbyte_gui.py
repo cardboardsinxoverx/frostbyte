@@ -4070,6 +4070,31 @@ def make_web_view(background=True, menu=False):
     return view, page
 
 
+def web_page_for(view):
+    """An _FBWebPage for `view`, ON THE APP'S OWN PROFILE. None where this
+    build has no page class to make one from.
+
+    THE PROFILE IS THE PART THAT MUST NEVER DIFFER. Built with no profile a
+    page lands on Chromium's DEFAULT one: a second profile inside the same
+    process, with its own cache and storage under ~/.local rather than the
+    M.2 store _fb_web_profile sets, none of this app's settings, and one
+    _release_web_profile knows nothing about -- while its own docstring counts
+    these pages among the shared profile's, which is how the difference went
+    unnoticed. Two windows did that: the served-page window, which keeps
+    Chromium's context menu, and the bathymetry pane, which paints its own
+    background. Neither can take make_web_view() as it stands, so they take
+    this: the same page class, the same profile, their own chrome.
+
+    The caller keeps the page it is handed. A QWebEnginePage whose only owner
+    is the C++ side gets collected out from under its view (see
+    make_web_view), and that is no less true here.
+    """
+    if _FBWebPage is None:
+        return None
+    prof = _fb_web_profile()
+    return _FBWebPage(prof, view) if prof is not None else _FBWebPage(view)
+
+
 def keep_to_output(owner, path, say=None):
     """Copy one previewed file into the output tree, and say where it went.
 
@@ -8017,10 +8042,12 @@ class ServedPageWindow(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self._view = QWebEngineView()
-        if _FBWebPage is not None:
-            # the same page every product surface gets, so this window's
-            # JavaScript errors reach the log like the others'
-            self._view.setPage(_FBWebPage(self._view))
+        # The same page every product surface gets, on the app's own profile,
+        # so this window's JavaScript errors reach the log like the others'
+        # and it opens no second profile (see web_page_for).
+        self._page = web_page_for(self._view)
+        if self._page is not None:
+            self._view.setPage(self._page)
         lay.addWidget(self._view, 1)
         # Channel BEFORE the page loads: the page's QWebChannel constructor
         # runs on its own load and finds nothing if we register afterwards —
@@ -8123,8 +8150,10 @@ class BathyMapPane(QWidget, PopsOut):
                         "axes and a second screen.")
         lay.addLayout(head)
         self._view = QWebEngineView()
-        if _FBWebPage is not None:
-            self._view.setPage(_FBWebPage(self._view))
+        # On the app's own profile, like every other surface (web_page_for).
+        self._page = web_page_for(self._view)
+        if self._page is not None:
+            self._view.setPage(self._page)
         lay.addWidget(self._view, 1)
         # Channel BEFORE the page loads: the page's QWebChannel constructor
         # runs on its own load and finds nothing if we register afterwards.
