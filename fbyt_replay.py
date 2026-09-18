@@ -69,9 +69,8 @@ import fbyt_verify as fv
 # a disagreement is expected, not a bug. Bump this whenever run_model or any constant it
 # reads changes behavior (a no-op refactor does not count). Kept as a literal rather than
 # read from git so it still holds in an installed tree with no repo.
-PHYSICS_EPOCH = '2026091812'      # verified intensity calibration (fbyt.INTENSITY_CAL).
-                                  # Track physics last changed 2026072700 (686323a, the
-                                  # vortex guard): tracks are unchanged across this bump.
+PHYSICS_EPOCH = '2026091812'      # verified intensity calibration (fbyt.INTENSITY_CAL)
+                                  # and BETA_DRIFT_KT 4.3 -> 3.0, same day.
 
 
 # ============================== experiment grid =================================
@@ -82,9 +81,12 @@ VARIANTS = {
     # The integrator with the 2026-09-18 verified calibration switched off: what FBYT
     # emitted from 2026-07-27 until that date. Same track as FBXC by construction.
     'XRAW': {'INTENSITY_CAL': False},
+    # The track as it shipped from 2026-07-27 to 2026-09-18: the classic full beta drift.
+    'XB43': {'BETA_DRIFT_KT': 4.3},
     # Pre-2026-07-24 physics (what shipped before the Bertha hindcast tuning) -- keep as
     # the regression baseline so future experiments can still A/B against the old model.
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
+             'BETA_DRIFT_KT': 4.3, 'INTENSITY_CAL': False,   # both changed 2026-09-18
              'ANNULUS_NM_BY_CLASS': None,   # pre-2026-07-26 fixed annulus
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
              'STEER_WEIGHTS': {
@@ -97,6 +99,7 @@ VARIANTS = {
     # multiplier) and pins the 07-27 vortex guard off. Used to test whether the AL02 control
     # gap is a PHYSICS-VINTAGE artifact rather than an environment one.
     'XPRE': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
+             'BETA_DRIFT_KT': 4.3, 'INTENSITY_CAL': False,   # both changed 2026-09-18
              'ANNULUS_NM_BY_CLASS': None, 'VORTEX_GUARD': False,
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
              'SHEAR_KNEE_KT': 4.0, 'SHEAR_SCALE_KT': 20.0, 'SHEAR_FACTOR_FLOOR': 0.12,
@@ -361,34 +364,76 @@ VARIANTS = {
 
 
 # ============================== init harvesting =================================
+_LOG_CYCLES = None
+
+
+def _logged_env_cycles():
+    """{(SID, init dtg): env cycle dtg} as the collector itself recorded them.
+
+    collect_fbyt_verify.sh appends every run to fbyt_verify.log: a "running model (init
+    ...)" line from fbyt_verify, then fbyt's own "emitted N ATCF lines (cycle ...)". That
+    pair is the only first-hand record of which GFS run a banked forecast integrated.
+    $FBYT_VERIFY_LOG overrides the path; a missing log just means no entries."""
+    global _LOG_CYCLES
+    if _LOG_CYCLES is not None:
+        return _LOG_CYCLES
+    import re
+    out, cur = {}, None
+    path = os.environ.get('FBYT_VERIFY_LOG') or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'fbyt_verify.log')
+    try:
+        with open(path, 'r', errors='ignore') as fh:
+            for line in fh:
+                m = re.search(r"\[(\w{8})\] FBYT\s+-> running model \(init (\d{10})", line)
+                if m:
+                    cur = (m.group(1).upper(), m.group(2))
+                    continue
+                m = re.search(r"FBYT: emitted \d+ ATCF lines \(cycle (\d{4})-(\d\d)-(\d\d) (\d\d)", line)
+                if m and cur:
+                    out[cur] = "".join(m.groups())
+                    cur = None
+    except OSError:
+        pass
+    _LOG_CYCLES = out
+    return out
+
+
 def _live_env_cycles(sid):
     """{init dtg: (env cycle dtg, provenance)} -- which GFS cycle the LIVE run integrated.
 
-    THIS IS THE CONTROL'S WHOLE POINT and it was missing until 2026-07-31. Environment.
-    from_gfs(cycle=None) picks floor6(wall_clock - 4h), so the env cycle depends on WHEN
-    the run fired, not on the init:
+    THIS IS THE CONTROL'S WHOLE POINT. Environment.from_gfs(cycle=None) picks
+    floor6(wall_clock - 4h), so the env cycle depends on WHEN the run fired, not on the
+    init -- and run_model's default env_lag_h=0 then applies that atmosphere unshifted.
 
-      cron  -- collect_fbyt_verify.sh fires at HH:01 past 01/07/13/19 local, i.e. 05:00/
-               11:01/17:01/23:01Z. now-4h always floors to the init's OWN cycle, so cron
-               rows are deterministically lag 0 and the naive replay reproduces them.
-      render -- fb_adeck_archive snapshots are written whenever the USER ran the app, at
-               arbitrary times, so ~half carry a +6 h lag (init 6 h ahead of the env).
-               run_model's default env_lag_h=0 means those runs applied a 6-h-stale
-               atmosphere as if it were valid at init -- and the replay, pinning the exact
-               init cycle, silently gave them a fresher one.
+    CORRECTED 2026-09-18. The 2026-07-31 version of this function reasoned that cron rows
+    were "deterministically lag 0" and pinned them to the init's own cycle. The collector's
+    log says the opposite: 908 of 947 banked runs integrated the cycle SIX HOURS BEFORE
+    init (EP06 29/30, EP07 36/38, WP11 12/12, WP12 48/50). The first cron fire after a new
+    b-deck fix lands inside the 4 h the GFS needs to post, and the init dedup means that
+    first, lagged run is the one that gets banked. So FBXC was scoring a same-cycle model
+    the live aid almost never runs. It matters enormously for track: replayed on 108
+    cycles, same-cycle sampling carries a +67 nm right-of-track bias at f048 that the live
+    (lagged, unshifted) sampling does not (+14) -- 136 vs 95 nm mean error -- so every
+    steering experiment scored against the old control was tuning against a bias the live
+    model never had. See the env_lag_h note in fbyt.run_model for the mechanism.
 
-    Measured 2026-07-31: AL02 has 7 of 22 inits lagged and its ENTIRE f048+ sample is
-    render rows, which is why it was the only storm whose control disagreed with live
-    (+20.2 kt at f048). EP06/EP07/WP11 are 100% cron -> 0 lagged -> already faithful.
-    Derived from snapshot mtime rather than stored because the snapshots predate any
-    provenance field; cron rows win ties since they are deterministic."""
+      log    -- the cycle the collector recorded for this exact (storm, init). Ground truth.
+      cron   -- banked by cron but absent from the log: assume init - 6 h, what 96% of
+                logged runs did.
+      render -- fb_adeck_archive snapshots, written whenever the USER ran the app: cycle
+                from the snapshot mtime (floor6(mtime - 4h)), as before."""
     sid = sid.upper()
     out = {}
+    logged = _logged_env_cycles()
     fpath = os.path.join(fv.VERIFY_DIR, 'fbyt', sid, 'fbyt.dat')
     if os.path.exists(fpath):
         with open(fpath, 'r', errors='ignore') as fh:
             for _tech, init in fv.parse_forecasts(fh.read(), techs={'FBYT'}):
-                out[f"{init:%Y%m%d%H}"] = (f"{init:%Y%m%d%H}", 'cron')
+                k = f"{init:%Y%m%d%H}"
+                if (sid, k) in logged:
+                    out[k] = (logged[(sid, k)], 'log')
+                else:
+                    out[k] = (f"{init - timedelta(hours=6):%Y%m%d%H}", 'cron')
     for p in fv._archive_snapshot_files(sid):
         try:
             mt = datetime.fromtimestamp(os.path.getmtime(p), tz=timezone.utc)
@@ -401,7 +446,8 @@ def _live_env_cycles(sid):
         for _tech, init in fc:
             k = f"{init:%Y%m%d%H}"
             if k not in out:
-                out[k] = (f"{cyc:%Y%m%d%H}", 'render')
+                # a render row can never have run on a cycle newer than its own init
+                out[k] = (min(f"{cyc:%Y%m%d%H}", k), 'render')
     return out
 
 
@@ -467,7 +513,16 @@ def harvest_inits(sid):
                       'vmax': float(vv) if np.isfinite(vv) and vv > 0 else 25.0,
                       'env_dtg': env_dtg, 'env_src': src,
                       'v_trend24': _obs_pre_init_trend(best, init)}
-    return dict(sorted(inits.items()))
+    inits = dict(sorted(inits.items()))
+    # Observed motion (fbyt.MOTION_BLEND_*), from the banked inits THEMSELVES -- the fixes
+    # the live runs started from -- not from today's revised best track. Inert at W0 = 0.
+    dtgs = list(inits)
+    for n, dtg in enumerate(dtgs):
+        past = [d for d in dtgs[:n + 1]]
+        times = [datetime.strptime(d, '%Y%m%d%H') for d in past]
+        inits[dtg]['motion_kt'] = fbyt.motion_from_fixes(
+            times, [inits[d]['lat'] for d in past], [inits[d]['lon'] for d in past])
+    return inits
 
 
 # ============================== env cache =======================================

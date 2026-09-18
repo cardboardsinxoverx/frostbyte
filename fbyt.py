@@ -179,7 +179,26 @@ VORTEX_SEARCH_DEG = 5.0        # half-width of the 850-mb vorticity search box
 VORTEX_SEARCH_N   = 25         # mesh points per side (0.4 deg at a 5 deg half-width)
 
 # --- beta drift ---
-BETA_DRIFT_KT = 4.3            # classic NW-ward drift, ~2.2 m/s
+# 4.3 -> 3.0 kt, 2026-09-18. The classic BAM figure (~2.2 m/s) was calibrated for steering
+# taken from a T25-smoothed analysis with no vortex in it. FBYT steers on 0.25-deg GFS winds
+# that RESOLVE the storm, and a resolved storm's beta gyres already ventilate the annulus
+# mean -- adding the full classic drift on top counts it twice. Three independent reads:
+#   * whole bank, 56 storms / 876 forecasts: strong storms carry a ~2 kt NW motion bias
+#     (E -1.5, N +1.6 kt over the first 24 h), the bank as a whole +0.95 kt poleward;
+#   * whole bank, first-order (beta displacement rebuilt along each banked track, fitted
+#     leave-one-storm-out): best single factor x0.77 = 3.3 kt, the same within +-0.1 for
+#     the weak / mid / deep steering classes, so it is ONE number, not a class table;
+#   * full replay on the environments the live runs actually used (113 cycles, 5 storms):
+#     beta sets the ALONG-track bias almost alone -- f048 +54 nm at 4.3, +9 at 3.0, -8 at
+#     2.5, -26 at 2.0 -- and mean error bottoms out flat between 2.5 and 3.0:
+#                 f012   f024   f036   f048   f072   f096   f120
+#         4.3     32.2   54.8   76.9   97.2  126.7  155.0  202.1
+#         3.0     27.3   43.8   59.4   75.3  102.3  130.8  180.6
+#     (the first-order bank fit UNDER-states the gain, -8% vs -23% at f048: it cannot see a
+#     displaced storm going on to sample the wrong steering, which is most of the damage).
+# 3.0 sits where the bank's estimate (3.3) and the replay's zero-bias point (~2.75) overlap.
+# BETA_MIN_FRAC was re-tested at 3.0 (0.35 / 0.6 / 1.0): 0.35 stays.
+BETA_DRIFT_KT = 3.0            # was 4.3 (classic ~2.2 m/s) until 2026-09-18
 BETA_DRIFT_DIR = 315.0         # toward (deg)
 # latitude scaling ~ sqrt(cos(lat)/cos(20)) : drift weakens toward the subtropics
 # Intensity scaling (ADOPTED 2026-07-24): the beta gyres scale with the vortex, and the
@@ -191,6 +210,16 @@ BETA_DRIFT_DIR = 315.0         # toward (deg)
 # Set BETA_MIN_FRAC = 1.0 to disable (pre-2026-07-24 behavior).
 BETA_V_REF_KT = 65.0
 BETA_MIN_FRAC = 0.35
+# --- candidate track terms (2026-09-18; see the BETA_DRIFT_KT note for what was adopted) --
+# TRACK_V_CALIBRATED: the steering-depth class and the beta V-scaling read the running
+#   intensity. True feeds them the calibrated value (INTENSITY_CAL) instead of the raw ODE
+#   state, which runs ~2x too fast and so deepens the layer / grows the drift too early.
+# MOTION_BLEND_*: relax from the storm's OBSERVED motion at init (init['motion_kt'] =
+#   (u, v) kt, e.g. the last 12 h of b-deck fixes) to the model's own, weight
+#   W0 * exp(-t / EFOLD_H). W0 = 0 (or no 'motion_kt') is the pure model.
+TRACK_V_CALIBRATED = False
+MOTION_BLEND_W0 = 0.0
+MOTION_BLEND_EFOLD_H = 6.0
 
 # --- intensity ---
 # Empirical MPI of SST, DeMaria & Kaplan (1994) functional form V = A + B*exp(C*(T-30)).
@@ -810,6 +839,39 @@ def _beta_drift_kt(la, v_kt=None):
     return BETA_DRIFT_KT * s * math.sin(th), BETA_DRIFT_KT * s * math.cos(th)   # (u,v) kt
 
 
+def motion_from_fixes(times, lats, lons):
+    """Observed storm motion (u, v) kt for init['motion_kt'], from a run of position fixes
+    (the b-deck as the caller already holds it): newest fix against the one ~12 h before
+    it, else ~6 h. None when there is no usable pair -- a first advisory, a gap, or a
+    relocation jump (> 40 kt) -- and run_model then simply runs unblended."""
+    try:
+        n = len(times)
+        if n < 2:
+            return None
+        t1, la1, lo1 = times[-1], float(lats[-1]), float(lons[-1])
+        best = None
+        for want, tol in ((12.0, 3.0), (6.0, 1.5)):
+            for k in range(n - 2, -1, -1):
+                d = t1 - times[k]
+                age = d.total_seconds() / 3600.0 if hasattr(d, 'total_seconds') \
+                    else float(d / np.timedelta64(1, 'h'))
+                if age > want + tol:
+                    break
+                if abs(age - want) <= tol and (best is None or abs(age - want) < abs(best[0] - want)):
+                    best = (age, float(lats[k]), float(lons[k]))
+            if best is not None:
+                break
+        if best is None or not all(np.isfinite([la1, lo1, best[1], best[2]])):
+            return None
+        age, la0, lo0 = best
+        dlon = (lo1 - lo0 + 180.0) % 360.0 - 180.0
+        u = dlon * 60.0 * math.cos(math.radians(0.5 * (la0 + la1))) / age
+        v = (la1 - la0) * 60.0 / age
+        return (u, v) if math.hypot(u, v) <= 40.0 else None
+    except Exception:
+        return None
+
+
 def _advect(la, lo, u_kt, v_kt, dt_h):
     dla = v_kt * dt_h / 60.0
     dlo = u_kt * dt_h / 60.0 / max(0.2, math.cos(math.radians(la)))
@@ -963,7 +1025,24 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     the WPac-hot default. The UPWARD relaxation rate is always organization-gated
     (SPINUP_*) and hard rate-capped (RI_CAP_*), so a weak invest cannot balloon toward MPI.
 
-    env_lag_h: hours the environment CYCLE lags the forecast INIT time. When the loader
+    env_lag_h -- READ THIS BEFORE "FIXING" THE DEFAULT (2026-09-18). 96% of live runs
+    integrate the GFS cycle six hours BEFORE init (the newer one has not posted yet) and,
+    at the default 0, sample it unshifted: the atmosphere is 6 h stale at every tau. That
+    is wrong on its face and it is also the better model. Replayed on 108 cycles / 5
+    storms, mean track error nm:      f024   f048   f072     f048 cross-track bias
+        stale cycle, unshifted (live)  53.5   94.6  124.3          +14 nm
+        stale cycle, time-aligned      71.6  132.6  178.1          +69 nm
+        init's own cycle               73.2  136.0  185.1          (same family)
+    Correctly-timed fields put the GFS's own vortex under the steering annulus, and the
+    annulus mean then carries a right-of-track (poleward) push that no value of
+    BETA_DRIFT_KT removes (+69 / +67 / +71 nm at beta 4.3 / 2.5 / 0). With the stale
+    fields the GFS vortex trails ~60 nm behind the storm, and its outer circulation
+    pushes LEFT of track, cancelling most of it. The real fix is to take the resolved
+    vortex out of the steering flow; until that exists, aligning the clock alone makes
+    the track 40% worse. (It does help intensity -- see below -- which no longer steers
+    the decision now that INTENSITY_CAL exists.)
+
+    Mechanically: hours the environment CYCLE lags the forecast INIT time. When the loader
     fell back to an older model run (GFS f120 not posted yet, ECMWF 00/12z-only...), the
     fields valid at wall-clock init+t live at frame lag+t, and sampling frame t instead
     phase-shifts the whole environmental evolution by the lag. DEFAULT 0 = legacy
@@ -1006,6 +1085,16 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     if lag > 0:
         print(f"[DEBUG] FBYT: env cycle lags init by {lag:.0f} h -> "
               f"sampling fields at t+{lag:.0f} (time-aligned).")
+    # Observed motion at init for the MOTION_BLEND relaxation; absent/garbage/implausible
+    # (> 40 kt: a relocated invest, not a moving storm) -> the blend is inert.
+    motion0 = None
+    if MOTION_BLEND_W0 > 0.0:
+        try:
+            mu, mv = (float(x) for x in init.get('motion_kt'))
+            if np.isfinite(mu) and np.isfinite(mv) and math.hypot(mu, mv) <= 40.0:
+                motion0 = (mu, mv)
+        except (TypeError, ValueError):
+            motion0 = None
     was_land = env.is_land(la, lo)
     V0 = V                 # the calibration shrinks the forecast CHANGE from this
     out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))],
@@ -1018,7 +1107,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         # Vs is the intensity the TRACK terms see: this run's own V normally, or the
         # supplied baseline trace when a variant is being held to the same track physics.
         if steer_v is None or not len(steer_v):
-            Vs = V
+            Vs = _calibrated_kt(V0, V, t) if TRACK_V_CALIBRATED else V
         else:
             Vs = float(steer_v[min(len(vsteer), len(steer_v) - 1)])
         vsteer.append(V)
@@ -1027,6 +1116,9 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         la_p, lo_p = _advect(la, lo, u1 + bu, v1 + bv, DT_H)
         u2, v2 = _steering_kt(env, t + lag + DT_H, la_p, lo_p, Vs)
         um, vm = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
+        if motion0 is not None:
+            wm = MOTION_BLEND_W0 * math.exp(-(t + 0.5 * DT_H) / MOTION_BLEND_EFOLD_H)
+            um, vm = um + wm * (motion0[0] - um), vm + wm * (motion0[1] - vm)
         la_n, lo_n = _advect(la, lo, um, vm, DT_H)
         trans_kt = math.hypot(um, vm)
 
