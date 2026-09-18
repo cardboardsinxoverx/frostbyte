@@ -48,7 +48,7 @@ check("gain grows with lead", fbyt.intensity_cal_gain(120.0) > fbyt.intensity_ca
 check("gain never amplifies the model", fbyt.intensity_cal_gain(10_000.0) == 1.0)
 check("gain never flips the sign of a change", fbyt.intensity_cal_gain(0.0, a0=-5.0, a1=0.0) == 0.0)
 check("live constants are the newest history entry",
-      (fbyt.INTENSITY_CAL_A0, fbyt.INTENSITY_CAL_A1) == fbyt.INTENSITY_CAL_HISTORY[-1][1:])
+      (fbyt.INTENSITY_CAL_A0, fbyt.INTENSITY_CAL_A1) == fbyt.INTENSITY_CAL_HISTORY[-1][1:3])
 check("history is in time order",
       [h[0] for h in fbyt.INTENSITY_CAL_HISTORY] == sorted(h[0] for h in fbyt.INTENSITY_CAL_HISTORY))
 
@@ -86,6 +86,47 @@ check("calibrated decays more slowly",
       all(c >= r for c, r in zip(dcal['vmax'], dcal['vmax_raw'])) and dcal['vmax'][-1] < 90)
 check("floor holds", min(dcal['vmax']) >= fbyt.V_FLOOR_KT)
 
+print("-- the weak-system factor: NHC basins, weak inits, and nobody else --")
+WK = {'v_lo': 30.0, 'v_hi': 40.0, 'k': {'AL': 0.31, 'EP': 0.31, 'CP': 0.31}}
+f = lambda v, b: fbyt.intensity_cal_weak_factor(v, b, weak=WK)
+check("full strength at and below v_lo", f(20, 'AL') == f(30, 'AL') and abs(f(20, 'AL') - 0.31) < 1e-12)
+check("half way up the ramp", abs(f(35, 'EP') - 0.655) < 1e-9)
+check("gone at v_hi and above", f(40, 'CP') == 1.0 and f(95, 'AL') == 1.0)
+check("monotonic across the ramp: a 30- and a 35-kt analysis are neighbours, not two models",
+      f(30, 'AL') < f(32.5, 'AL') < f(35, 'AL') < f(37.5, 'AL') < f(40, 'AL'))
+check("the WPac is left alone", f(20, 'WP') == 1.0 and f(20, 'IO') == 1.0 and f(20, 'SH') == 1.0)
+check("unknown / missing basin or intensity -> no factor",
+      f(20, None) == 1.0 and f(20, '') == 1.0 and f(None, 'AL') == 1.0)
+check("a full storm id works as the basin", abs(f(25, 'al982026') - 0.31) < 1e-12)
+check("weak=None switches it off", fbyt.intensity_cal_weak_factor(20, 'AL', weak=None) == 1.0)
+check("the live table is the newest history entry's",
+      fbyt.INTENSITY_CAL_WEAK == (fbyt.INTENSITY_CAL_HISTORY[-1][3] if len(fbyt.INTENSITY_CAL_HISTORY[-1]) > 3 else None))
+check("gain without v0/basin is the plain line (old callers unchanged)",
+      fbyt.intensity_cal_gain(48.0) == fbyt.intensity_cal_gain(48.0, v0_kt=90, basin='AL'))
+
+print("-- run_model: the basin reaches the output, and only the output --")
+winit = {'lat': 14.0, 'lon': -60.0, 'vmax': 25.0}
+saved_w = fbyt.INTENSITY_CAL_WEAK
+fbyt.INTENSITY_CAL_WEAK = WK
+try:
+    r_al = run_model(env, winit, verbose=False, basin='AL')
+    r_wp = run_model(env, winit, verbose=False, basin='WP')
+    r_no = run_model(env, winit, verbose=False)
+    r_ts = run_model(env, dict(winit, vmax=45.0), verbose=False, basin='AL')
+    r_ts0 = run_model(env, dict(winit, vmax=45.0), verbose=False)
+finally:
+    fbyt.INTENSITY_CAL_WEAK = saved_w
+k72 = r_al['fhr'].index(72)
+check("same raw integration, same track, whatever the basin",
+      r_al['vmax_raw'] == r_wp['vmax_raw'] == r_no['vmax_raw'] and r_al['lat'] == r_wp['lat'] == r_no['lat'])
+check("WPac and no-basin output are identical", r_wp['vmax'] == r_no['vmax'])
+want = 25 + fbyt.intensity_cal_gain(72.0) * 0.31 * (r_al['vmax_raw'][k72] - 25)
+check("a 25-kt Atlantic init keeps 0.31 of the WPac one's change", abs(r_al['vmax'][k72] - want) <= 1.0,
+      f"AL {r_al['vmax'][k72]} vs WP {r_wp['vmax'][k72]} kt at f072 (raw {r_al['vmax_raw'][k72]})")
+check("...and is lower at every lead past 0", all(a <= w for a, w in zip(r_al['vmax'][1:], r_wp['vmax'][1:]))
+      and r_al['vmax'][k72] < r_wp['vmax'][k72])
+check("a 45-kt Atlantic init is untouched", r_ts['vmax'] == r_ts0['vmax'])
+
 print("-- calibrate un-does the calibration each banked row was emitted under --")
 saved = fbyt.INTENSITY_CAL_HISTORY
 fbyt.INTENSITY_CAL_HISTORY = (('2026091812', 0.35, 0.505), ('2027060100', 0.50, 0.40))
@@ -95,8 +136,46 @@ try:
     check("still the first entry a cycle before the second",
           abs(fv._cal_gain_at('2027053118', 48) - (0.35 + 0.505 * 0.4)) < 1e-9)
     check("second entry in force", abs(fv._cal_gain_at('2027060100', 48) - (0.50 + 0.40 * 0.4)) < 1e-9)
+    fbyt.INTENSITY_CAL_HISTORY = (('2026091812', 0.35, 0.505), ('2026091818', 0.35, 0.505, WK))
+    g = 0.35 + 0.505 * 0.4
+    check("an entry without a weak table un-does no weak factor",
+          abs(fv._cal_gain_at('2026091812', 48, 25, 'AL') - g) < 1e-9)
+    check("an entry with one un-does it for a weak NHC init",
+          abs(fv._cal_gain_at('2026091818', 48, 25, 'AL') - g * 0.31) < 1e-9)
+    check("...but not for the WPac, a strong init, or a row with no v0",
+          abs(fv._cal_gain_at('2026091818', 48, 25, 'WP') - g) < 1e-9
+          and abs(fv._cal_gain_at('2026091818', 48, 60, 'AL') - g) < 1e-9
+          and abs(fv._cal_gain_at('2026091818', 48) - g) < 1e-9)
 finally:
     fbyt.INTENSITY_CAL_HISTORY = saved
+
+print("-- the refit prefers the banked raw twin (FBYR) to un-doing a rounded FBYT row --")
+import os
+import tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    os.makedirs(os.path.join(tmp, 'bdeck', 'AL992026')); os.makedirs(os.path.join(tmp, 'fbyt', 'AL992026'))
+    def _b(dtg, v): return f"AL, 99, {dtg},   , BEST,   0, 140N,  600W, {v:4d}, 1005, TD,"
+    with open(os.path.join(tmp, 'bdeck', 'AL992026', 'bal992026.latest.dat'), 'w') as fh:
+        fh.write("\n".join([_b('2026092000', 25), _b('2026092200', 30)]) + "\n")
+    def _f(tech, tau, v): return f"AL, 99, 2026092000, 03, {tech:>4s}, {tau:3d}, 140N,  600W, {v:3d}, 1005, XX"
+    with open(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'), 'w') as fh:
+        fh.write("\n".join([_f('FBYT', 0, 25), _f('FBYT', 48, 30),        # +5 after 0.552 * 0.31 -> raw ~ +29
+                            _f('FBYR', 0, 25), _f('FBYR', 48, 57)]) + "\n")   # the raw itself: +32
+    saved_dir = fv.VERIFY_DIR
+    fv.VERIFY_DIR = tmp
+    try:
+        with_raw = fv._cal_cases('FBYT', ['AL992026'])
+        os.remove(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'))
+        with open(os.path.join(tmp, 'fbyt', 'AL992026', 'fbyt.dat'), 'w') as fh:
+            fh.write("\n".join([_f('FBYT', 0, 25), _f('FBYT', 48, 30)]) + "\n")
+        without = fv._cal_cases('FBYT', ['AL992026'])
+    finally:
+        fv.VERIFY_DIR = saved_dir
+check("with FBYR banked, the raw change is exactly FBYR's", len(with_raw) == 1 and with_raw[0][3] == 32.0,
+      str(with_raw[0][3]) if with_raw else "no case")
+g48 = fbyt.intensity_cal_gain(48.0, v0_kt=25, basin='AL')
+check("without it, the FBYT row is un-calibrated (weak factor included)",
+      len(without) == 1 and abs(without[0][3] - 5.0 / g48) < 1e-6, f"{without[0][3]:.1f} kt" if without else "no case")
 
 print("-- the fit recovers a known gain --")
 rng = np.random.default_rng(7)

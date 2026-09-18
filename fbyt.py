@@ -507,10 +507,38 @@ INTENSITY_CAL = True
 # refit ignores them. Bump it whenever the RAW intensity changes behavior (the 08-03
 # trend gates ship off, so 07-27 still holds); a new calibration entry is not such a change.
 INTENSITY_ODE_EPOCH = '2026072712'
+# --- the weak-system factor (2026-09-18, second fit on the same bank) -------------------
+# The line above fixed the bank as a whole and left its worst corner: systems that START
+# weak in the NHC basins. Held out, calibrated FBYT still ran +7.5 kt at f048 and +16.9 at
+# f072 on Atlantic / EPac / CPac inits under 35 kt, forecasting twice the intensification
+# that verified (+11.6 vs +6.2 kt at f048) and LOSING TO NO CHANGE at every lead (6.75 vs
+# 4.52 kt all-lead). The ODE has nothing that tells a seedling that will organize from
+# one that will not, so in a warm low-shear column it develops them all; in these basins
+# most do not. (IVCN and Decay-SHIPS over-forecast the same cases, +8.8 and +13.8 at f048.)
+# One more number: for basin in 'k', the gain is multiplied by
+#     1 - w(V0) * (1 - k),   w = 1 at V0 <= v_lo, falling linearly to 0 at V0 >= v_hi
+# Leave-one-storm-out, 26 NHC-basin storms / 1089 weak-init forecasts, MAE(bias) kt:
+#                 f024        f048        f072        f096      all leads
+#     before    5.1(+2.3)   9.5(+7.5)  17.1(+16.9) 15.7(+15.5)    6.75
+#     k = 0.31  4.4(-1.4)   6.4(-0.8)   8.5(+3.3)   7.5(+3.1)     4.59
+# k is 0.31 +- 0.02 across the folds. 35-kt inits (w = 0.5) go 7.70 -> 6.35; 40 kt and up
+# are untouched by construction. A ramp, not a step at 35: a 30-kt and a 35-kt analysis of
+# the same system must not be handed to two different models. FBY2, FBYE and FEMN fit
+# 0.35 / 0.05 / 0.35 on their own and all improve at 0.31 (FBYE 11.1 -> 6.8 kt).
+# NOT the WPac: calibrated FBYT already beats no-change there (7.84 vs 8.12), its best k
+# is 0.73 with folds from 0.27 to 0.91, and every k tried ties or hurts. Monsoon-trough
+# seedlings do develop.
+# WHAT IT COSTS: a class factor damps the real developers too -- 16 storms better, 10 worse,
+# CP01 5.2 -> 15.7 kt. The discriminator exists and is not the ODE: where the a-deck carries
+# the GFS tracker, its own forecast change correlates 0.69 with what happened at f072
+# against the ODE's 0.21. Reading that signal is the next step, not more damping.
 INTENSITY_CAL_HISTORY = (
     ('2026091812', 0.350, 0.505),      # first fit: 56 storms, init 2026-07-27..09-18
+    ('2026091818', 0.350, 0.505,       # + weak-system factor, NHC basins only
+     {'v_lo': 30.0, 'v_hi': 40.0, 'k': {'AL': 0.31, 'EP': 0.31, 'CP': 0.31}}),
 )
-INTENSITY_CAL_A0, INTENSITY_CAL_A1 = INTENSITY_CAL_HISTORY[-1][1:]
+INTENSITY_CAL_A0, INTENSITY_CAL_A1 = INTENSITY_CAL_HISTORY[-1][1:3]
+INTENSITY_CAL_WEAK = INTENSITY_CAL_HISTORY[-1][3] if len(INTENSITY_CAL_HISTORY[-1]) > 3 else None
 
 _ATCF_BASIN_LETTER = {'WP': 'w', 'EP': 'e', 'CP': 'c', 'AL': 'l', 'SH': 's', 'IO': 'b'}
 
@@ -1228,19 +1256,38 @@ def _ri_cap_kt_day(v_kt):
     return float(np.clip(ramp, RI_CAP_BASE_KT_D, RI_CAP_MAX_KT_D))
 
 
-def intensity_cal_gain(t_h, a0=None, a1=None):
+_LIVE = object()        # 'use the module's current value' (None has a meaning of its own)
+
+
+def intensity_cal_weak_factor(v0_kt, basin, weak=_LIVE):
+    """The weak-system multiplier on the calibration gain (see INTENSITY_CAL_WEAK): k for a
+    listed basin at V0 <= v_lo, rising linearly to 1 at V0 >= v_hi; 1 for every other basin,
+    for an unknown one, and when weak is None."""
+    w = INTENSITY_CAL_WEAK if weak is _LIVE else weak
+    if not w or v0_kt is None or not basin:
+        return 1.0
+    k = w['k'].get(str(basin)[:2].upper())
+    if k is None:
+        return 1.0
+    wk = 1.0 - float(np.clip((float(v0_kt) - w['v_lo']) / max(w['v_hi'] - w['v_lo'], 1e-6), 0.0, 1.0))
+    return 1.0 - wk * (1.0 - float(k))
+
+
+def intensity_cal_gain(t_h, a0=None, a1=None, v0_kt=None, basin=None, weak=_LIVE):
     """Fraction of the raw forecast CHANGE that verifies at lead t_h (see INTENSITY_CAL).
-    Linear in lead, held to [0, 1]: the fit never supports amplifying the model."""
+    Linear in lead, held to [0, 1]: the fit never supports amplifying the model. Given the
+    initial intensity and the basin, times the weak-system factor."""
     a0 = INTENSITY_CAL_A0 if a0 is None else a0
     a1 = INTENSITY_CAL_A1 if a1 is None else a1
-    return float(np.clip(a0 + a1 * t_h / 120.0, 0.0, 1.0))
+    return float(np.clip(a0 + a1 * t_h / 120.0, 0.0, 1.0)) * intensity_cal_weak_factor(v0_kt, basin, weak)
 
 
-def _calibrated_kt(v0_kt, v_raw_kt, t_h):
+def _calibrated_kt(v0_kt, v_raw_kt, t_h, basin=None):
     """The emitted intensity for a raw integrator value at lead t_h."""
     if not INTENSITY_CAL:
         return v_raw_kt
-    return max(v0_kt + intensity_cal_gain(t_h) * (v_raw_kt - v0_kt), V_FLOOR_KT)
+    g = intensity_cal_gain(t_h, v0_kt=v0_kt, basin=basin)
+    return max(v0_kt + g * (v_raw_kt - v0_kt), V_FLOOR_KT)
 
 
 def _fmt_lon(lo):
@@ -1300,7 +1347,7 @@ def _follow_table(env, la0, lo0):
 
 
 def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
-              env_lag_h=0.0, steer_v=None, follow=None, follow_intensity=None):
+              env_lag_h=0.0, steer_v=None, follow=None, follow_intensity=None, basin=None):
     """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp','dtg').
     Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
     dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
@@ -1352,7 +1399,10 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
 
     follow / follow_intensity: per-call overrides of VORTEX_FOLLOW (True / False) and
     VORTEX_FOLLOW_INTENSITY ('steer' / 'follow'); None takes the module value. An aid
-    whose environment the follower was never validated on passes follow=False."""
+    whose environment the follower was never validated on passes follow=False.
+
+    basin: the storm id's two letters ('AL', 'EP', 'WP' ...), for the calibration's weak-
+    system factor (INTENSITY_CAL_WEAK). None = no factor, the pre-2026-09-18-18Z output."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
     # Observed pre-init 24-h trend (kt/24h) for the round-9 gates; absent/garbage -> the
@@ -1425,7 +1475,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         # Vs is the intensity the TRACK terms see: this run's own V normally, or the
         # supplied baseline trace when a variant is being held to the same track physics.
         if steer_v is None or not len(steer_v):
-            Vs = _calibrated_kt(V0, V, t) if TRACK_V_CALIBRATED else V
+            Vs = _calibrated_kt(V0, V, t, basin) if TRACK_V_CALIBRATED else V
         else:
             Vs = float(steer_v[min(len(vsteer), len(steer_v) - 1)])
         vsteer.append(V)
@@ -1558,7 +1608,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
             out['lat'].append(la); out['lon'].append(lo)
             # Emit the verified intensity; V itself (the ODE state, and what steers the
             # track) stays raw. MSLP follows the emitted wind so the pair stays consistent.
-            Vc = _calibrated_kt(V0, V, t)
+            Vc = _calibrated_kt(V0, V, t, basin)
             out['vmax'].append(int(round(Vc))); out['mslp'].append(int(round(_ah_mslp(Vc))))
             out['vmax_raw'].append(int(round(V)))
     out['_vsteer'] = vsteer
@@ -1587,7 +1637,7 @@ def to_atcf(storm_id, dtg, rec, tech=TECH_ID):
     return "\n".join(lines)
 
 
-def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, include_follow_raw=False):
+def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, bank_raw=False):
     """Splice-ready entry point. init={'dtg','lat','lon','vmax',['mslp']}. '' on ANY failure.
     Emits the baseline FBYT and, when include_fby2, the dry-air-aware FBY2 -- both from ONE
     GFS environment load (they read identical fields, so the second run is nearly free)."""
@@ -1605,7 +1655,8 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, include_fo
             return ''
         dtg = str(init.get('dtg') or f"{datetime.now(timezone.utc):%Y%m%d%H}")
         _mpi = mpi_coeffs_for_basin(storm_id)   # cooler ceiling for AL/EP/CP; hot for WPac
-        rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi)
+        _basin = (storm_id or '')[:2].upper()
+        rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi, basin=_basin)
         parts = [to_atcf(storm_id, dtg, rec, tech='FBYT')]
         if include_fby2:
             # Run the dry-air-aware variant so the self-check below can compare the two
@@ -1613,7 +1664,7 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, include_fo
             # environment. It reads identical fields, so the second integration is nearly
             # free. Under FBY2_STEER_ON_BASELINE_V the two runs share a track by
             # construction, so any divergence the check reports is purely the dry air.
-            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi,
+            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi, basin=_basin,
                              steer_v=(rec.get('_vsteer') if FBY2_STEER_ON_BASELINE_V else None))
             try:
                 _suv0 = _shear_vec_kt(env, 0.0, float(init['lat']), float(init['lon']))
@@ -1722,11 +1773,20 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, include_fo
             print(f"[DEBUG] FBYT: FBYT end {rec['vmax'][-1]}kt, "
                   f"FBY2 end {rec2['vmax'][-1]}kt "
                   f"(peak {max(rec['vmax'])} vs {max(rec2['vmax'])}kt).")
-        if include_follow_raw and rec.get('follow_h', 0.0) > 0.0:
-            # FBYX, for the verification bank ONLY (the collector asks; no chart does): the
-            # RAW intensity ODE run along the reported, vortex-following track. It is what
-            # INTENSITY_CAL will have to be refitted on before VORTEX_FOLLOW_INTENSITY can
-            # move to 'follow', and like FBYT itself it is gone forever if not banked live.
+        if bank_raw:
+            # FBYR, for the verification bank ONLY (the collector asks; no chart does): the
+            # RAW intensity behind the FBYT row above -- exactly what INTENSITY_CAL is fitted
+            # on. The refit can un-do a banked FBYT row's calibration, but under the weak-
+            # system factor the gain is as small as 0.11 and a row rounded to the knot comes
+            # back +-4 kt; this is the number itself.
+            recr = dict(rec, vmax=list(rec['vmax_raw']),
+                        mslp=[int(round(_ah_mslp(v))) for v in rec['vmax_raw']])
+            parts.append(to_atcf(storm_id, dtg, recr, tech='FBYR'))
+        if bank_raw and rec.get('follow_h', 0.0) > 0.0:
+            # FBYX, bank only as well: the RAW intensity ODE run along the reported, vortex-
+            # following track. It is what INTENSITY_CAL will have to be refitted on before
+            # VORTEX_FOLLOW_INTENSITY can move to 'follow', and like FBYT itself it is gone
+            # forever if not banked live.
             recx = run_model(env, init, verbose=False, mpi_coeffs=_mpi, follow_intensity='follow')
             recx = dict(recx, vmax=list(recx['vmax_raw']),
                         mslp=[int(round(_ah_mslp(v))) for v in recx['vmax_raw']])

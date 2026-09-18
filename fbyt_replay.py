@@ -82,6 +82,8 @@ VARIANTS = {
     # The integrator with the 2026-09-18 verified calibration switched off: what FBYT
     # emitted from 2026-07-27 until that date. Same track as FBXC by construction.
     'XRAW': {'INTENSITY_CAL': False},
+    # The calibration as first fitted, before the weak-system factor (12Z of 2026-09-18 only).
+    'XWK1': {'INTENSITY_CAL_WEAK': None},
     # The track as it shipped from 2026-07-27 to 2026-09-18: the classic full beta drift.
     'XB43': {'BETA_DRIFT_KT': 4.3, 'VORTEX_FOLLOW': False},
     # --- the 2026-09-18 vortex round (FBXC now FOLLOWS; see the notes in fbyt.py) ---
@@ -670,7 +672,7 @@ def cmd_run(args):
             try:
                 for k, v in overrides.items():
                     setattr(fbyt, k, v)
-                rec = run_model(env, init, verbose=False, mpi_coeffs=mpi)
+                rec = run_model(env, init, verbose=False, mpi_coeffs=mpi, basin=sid[:2])
             finally:
                 for k, v in saved.items():
                     setattr(fbyt, k, v)

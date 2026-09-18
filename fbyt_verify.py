@@ -102,7 +102,7 @@ R_EARTH_NM = 3440.065
 
 # FrostByte house aids. These never appear in the public deck — they exist only in
 # the cron-banked fbyt.dat and in the render-time fb_adeck_archive snapshots.
-HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN', 'FBYX'}
+HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN', 'FBYX', 'FBYR'}
 
 # BEST states that count as "a tropical (or subtropical) cyclone" for the NHC-style
 # --tc-only gate. TY/ST cover JTWC WPac decks. DB/LO/EX/WV/MD stay out.
@@ -558,10 +558,10 @@ def collect_storm(sid, stamp, do_fbyt=True, include_fby2=True, fbyt_budget=90.0)
                     from fbyt import fetch_fbyt_atcf
                     print(f"  [{sid}] FBYT    -> running model (init {init['dtg']} "
                           f"{init['lat']:.1f},{init['lon']:.1f} {init['vmax']:.0f}kt)…")
-                    # include_follow_raw: bank FBYX, the raw ODE along the vortex-following
-                    # track -- the only data INTENSITY_CAL can ever be refitted on for it.
+                    # bank_raw: also bank FBYR (the raw intensity behind FBYT) and FBYX (the
+                    # raw ODE along the vortex-following track) -- what `calibrate` fits on.
                     txt = fetch_fbyt_atcf(sid, init, budget_s=fbyt_budget,
-                                          include_fby2=include_fby2, include_follow_raw=True)
+                                          include_fby2=include_fby2, bank_raw=True)
                     if txt.strip():
                         n = _append_dedup_fbyt(fbyt_path, txt)
                         summ['fbyt_lines'] = n
@@ -1181,13 +1181,15 @@ CAL_TAUS = tuple(range(6, 121, 6))
 CAL_SHOW = (12, 24, 36, 48, 72, 96, 120)
 
 
-def _cal_gain_at(dtg, tau):
-    """The calibration gain a banked row with this init was EMITTED under (1.0 = raw)."""
+def _cal_gain_at(dtg, tau, v0=None, basin=None):
+    """The calibration gain a banked row with this init was EMITTED under (1.0 = raw),
+    weak-system factor included when that entry carries one."""
     import fbyt
     a = None
-    for epoch, a0, a1 in fbyt.INTENSITY_CAL_HISTORY:
-        if dtg >= epoch:
-            a = fbyt.intensity_cal_gain(tau, a0, a1)
+    for entry in fbyt.INTENSITY_CAL_HISTORY:
+        if dtg >= entry[0]:
+            a = fbyt.intensity_cal_gain(tau, entry[1], entry[2], v0_kt=v0, basin=basin,
+                                        weak=entry[3] if len(entry) > 3 else None)
     return 1.0 if a is None else a
 
 
@@ -1200,6 +1202,7 @@ def _cal_cases(tech, storms=None):
     bdir = os.path.join(VERIFY_DIR, "bdeck")
     sids = storms or (sorted(os.listdir(bdir)) if os.path.isdir(bdir) else [])
     cases = []
+    exact = {'FBYR'} if tech == 'FBYT' else set()      # FBYT's raw twin, banked since 2026-09-18
     for sid in sids:
         bpath = os.path.join(bdir, sid, f"b{sid.lower()}.latest.dat")
         if not os.path.exists(bpath):
@@ -1211,10 +1214,13 @@ def _cal_cases(tech, storms=None):
         for src in srcs:            # same first-wins order as _score_storm
             try:
                 with open(src, 'r', errors='ignore') as fh:
-                    _merge_forecasts(fc, parse_forecasts(fh.read(), techs={tech}))
+                    _merge_forecasts(fc, parse_forecasts(fh.read(), techs={tech} | exact))
             except OSError:
                 continue
         for (_t, init), taus in fc.items():
+            if _t != tech:
+                continue
+            rawrow = fc.get(('FBYR', init)) if exact else None
             dtg = f"{init:%Y%m%d%H}"
             if dtg < fbyt.INTENSITY_ODE_EPOCH or 0 not in taus:
                 continue
@@ -1228,7 +1234,10 @@ def _cal_cases(tech, storms=None):
                 vf, vo = taus[tau][2], truth[2]
                 if not (np.isfinite(vf) and vf > 0 and np.isfinite(vo) and vo > 0):
                     continue
-                g = 1.0 if tech == 'FBYX' else _cal_gain_at(dtg, tau)   # FBYX is banked raw
+                if rawrow is not None and tau in rawrow and rawrow[tau][2] > 0:
+                    vf, g = rawrow[tau][2], 1.0          # the banked raw value itself
+                else:
+                    g = 1.0 if tech in ('FBYX', 'FBYR') else _cal_gain_at(dtg, tau, v0, sid[:2])
                 if g < 1.0 and vf <= fbyt.V_FLOOR_KT:
                     continue
                 cases.append((sid, tau, float(v0), (float(vf) - float(v0)) / g,
@@ -1269,6 +1278,10 @@ def cmd_calibrate(args):
             ("no change (persistence)", -y),
             (f"live  {cur0:.3f} + {cur1:.3f}*t/120", _err(np.clip(cur0 + cur1 * tau / 120.0, 0, 1))),
             (f"refit {a0:.3f} + {a1:.3f}*t/120  [held-out]", held)]
+    if fbyt.INTENSITY_CAL_WEAK:
+        wf = np.array([fbyt.intensity_cal_weak_factor(v, s_[:2]) for v, s_ in zip(v0, sid)])
+        rows.insert(3, ("live, with the weak-system factor (as run)",
+                        _err(np.clip(cur0 + cur1 * tau / 120.0, 0, 1) * wf)))
     print(f"\n[fbyt_verify] {args.tech} intensity calibration: {len(cases)} forecasts, {nst} storms, "
           f"init >= {fbyt.INTENSITY_ODE_EPOCH}")
     print("Mean |intensity error| (kt):")
@@ -1280,6 +1293,39 @@ def cmd_calibrate(args):
     print(f"  {'':40s}" + "".join(
         f"{(d[tau == t] @ y[tau == t]) / max(d[tau == t] @ d[tau == t], 1e-9):7.2f}"
         for t in CAL_SHOW))
+
+    # --- the weak-system factor: one k per basin group, on top of the LIVE line ---------
+    wk = fbyt.INTENSITY_CAL_WEAK or {'v_lo': 30.0, 'v_hi': 40.0, 'k': {}}
+    w = 1.0 - np.clip((v0 - wk['v_lo']) / max(wk['v_hi'] - wk['v_lo'], 1e-6), 0.0, 1.0)
+    x = np.clip(cur0 + cur1 * tau / 120.0, 0.0, 1.0) * d          # today's line, no factor
+    bas = np.array([s[:2] for s in sid])
+    print(f"\nWeak-system factor (full below {wk['v_lo']:.0f} kt, gone by {wk['v_hi']:.0f}); "
+          f"MAE over the inits it touches, refit scored leave-one-storm-out:")
+    print(f"  {'basins':10s} {'storms':>6s} {'n':>6s} {'live k':>7s} {'refit k':>8s} {'folds':>12s} "
+          f"{'no factor':>10s} {'live k':>8s} {'refit':>7s} {'no change':>10s}")
+    groups = [("AL/EP/CP", np.isin(bas, ['AL', 'EP', 'CP']))] + [
+        (b, bas == b) for b in sorted(set(bas)) if b not in ('AL', 'EP', 'CP')]
+    for name, grp in groups:
+        m = grp & (w > 0)
+        if len(set(sid[m])) < 5 or m.sum() < 200:
+            continue
+        def _k(sel):
+            aa, bb = (x * w)[sel], (y - x * (1 - w))[sel]
+            return float((aa @ bb) / max(aa @ aa, 1e-9))
+        folds, held = [], np.full(len(d), np.nan)
+        for s in sorted(set(sid[m])):
+            kk = _k(m & (sid != s))
+            folds.append(kk)
+            te = m & (sid == s)
+            held[te] = np.maximum(v0[te] + x[te] * (1 - w[te] * (1 - kk)), fbyt.V_FLOOR_KT) - (v0[te] + y[te])
+        livek = [wk['k'].get(b_, 1.0) for b_ in sorted(set(bas[m]))]
+        lk = float(np.mean(livek))
+        e0 = np.abs(np.maximum(v0[m] + x[m], fbyt.V_FLOOR_KT) - (v0[m] + y[m])).mean()
+        e1 = np.abs(np.maximum(v0[m] + x[m] * (1 - w[m] * (1 - lk)), fbyt.V_FLOOR_KT) - (v0[m] + y[m])).mean()
+        print(f"  {name:10s} {len(set(sid[m])):6d} {m.sum():6d} {lk:7.2f} {_k(m):8.2f} "
+              f"{min(folds):5.2f}..{max(folds):4.2f} {e0:10.2f} {e1:8.2f} {np.nanmean(np.abs(held[m])):7.2f} "
+              f"{np.abs(y[m]).mean():10.2f}")
+    print("  (adopt a k only where the folds agree and 'refit' beats both 'no factor' and 'no change')")
 
     for tech in ('FBY2', 'FBYE', 'FEMN'):     # same integrator: does the FBYT line carry?
         oc = _cal_cases(tech, storms)

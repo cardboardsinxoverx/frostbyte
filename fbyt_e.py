@@ -313,7 +313,7 @@ def fetch_fbyt_e_atcf(storm_id, init, budget_s=240.0):
         # follow=False: fbyt.VORTEX_FOLLOW was validated on GFS fields only. FBYT-e stays a
         # pure steering aid until the follower has been scored on ECMWF environments.
         rec = run_model(env, init, verbose=False, mpi_coeffs=mpi_coeffs_for_basin(storm_id),
-                        follow=False)
+                        follow=False, basin=(storm_id or '')[:2])
         _elat, _elon = rec['lat'][-1], rec['lon'][-1]
         print(f"[DEBUG] FBYT-e: integrated to {rec['fhr'][-1]}h; "
               f"end {abs(_elat):.1f}{'N' if _elat >= 0 else 'S'} "
