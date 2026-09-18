@@ -143,21 +143,39 @@ def conus(tmp_path):
 
 
 # --- a product with no globe form ----------------------------------------
+# The Mideast dust gate is what is left of that family: a RAP gust-and-
+# dryness product with no field to put on the wire. The shear ladder stood
+# here until 2026-09-17, when the globe learned to build it (and the rest
+# of SPC's two pages with it) and the whole Wind Shear tab came alive.
 def test_a_product_with_no_globe_form_leaves_the_highlight_on_the_globe(
         conus):
-    shear = _button(conus, "shear6")
-    assert shear.isEnabled(), "shear6 must be clickable on a RAP sector"
-    shear.click()
+    conus.region.setCurrentText("Middle East")
+    dust = conus._mideast_btn
+    assert not dust.isHidden(), "the Mideast extra must be on this region"
+    dust.click()
     assert conus._checked().subcommand == "wind300", \
         "the highlight moved to a product that is not on screen"
-    assert not shear.isChecked()
+    assert not dust.isChecked()
     assert "no globe form" in conus.status.text()
     assert conus._globe_path.endswith("global_300mb.html")
 
 
+def test_the_shear_ladder_now_lands_on_the_globe(conus):
+    """THE BUG (2026-09-17). Every one of these clicks used to bounce with
+    'no globe form' and leave the jet on screen -- the Wind Shear tab did
+    nothing at all, on any region."""
+    shear = _button(conus, "shear6")
+    assert shear.isEnabled()
+    shear.click()
+    assert conus._checked().subcommand == "shear6", \
+        "a shear click still bounced off the globe"
+    assert "no globe form" not in conus.status.text()
+
+
 def test_save_and_capture_name_the_globe_that_is_on_screen(conus,
                                                            monkeypatch):
-    _button(conus, "shear6").click()
+    conus.region.setCurrentText("Middle East")
+    conus._mideast_btn.click()          # refused: no globe form (see above)
     kept = []
     monkeypatch.setattr(conus, "_keep_globe_preview", kept.append)
     conus.saved_look.setCurrentIndex(conus.saved_look.findData("minimal"))

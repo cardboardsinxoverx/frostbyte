@@ -516,15 +516,19 @@ def test_a_click_with_nothing_built_asks_the_global_builder_not_the_chart_queue(
 
 def test_a_product_with_no_globe_form_leaves_the_globe_and_draws_no_chart(
         browse):
-    """The shear ladder has no globe form. Its buttons are live on a RAP
-    sector, and a click there must not draw a flat chart over the earth
-    (the fallback the `win` fixture runs). It must not touch the page on
-    screen either. The status line sends the reader to the Products page."""
+    """A product with no globe form must not draw a flat chart over the
+    earth (the fallback the `win` fixture runs), and must not touch the
+    page on screen. The status line sends the reader to the Products page.
+
+    The Mideast dust gate is the product that fits that description now.
+    The shear ladder did until 2026-09-17 -- and that was the bug: every
+    Wind Shear button bounced exactly like this, on every region, over
+    data the globe could have built the whole time."""
     p = browse.panel
-    p.region.setCurrentText("United States")   # nothing up yet: starts nothing
+    p.region.setCurrentText("Middle East")     # nothing up yet: starts nothing
     jet = browse.bake("wind300")
     browse.land()
-    browse.click("Sfc-6 km Shear")
+    browse.click("Dust / Shamal")
     assert browse.web.urls == [jet] and browse.web.reloads == 0
     assert not browse.js("window.FB_LOAD("), "the page was handed a payload"
     assert p._showing_globe() and p._globe_path == jet

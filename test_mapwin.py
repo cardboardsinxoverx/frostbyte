@@ -388,18 +388,38 @@ def test_rap_only_parameters_grey_out_offshore(sector, win):
     assert "RAP only" in rap[0].toolTip()
 
 
-def test_a_disabled_parameter_cannot_stay_selected(win):
-    """Standing on effective shear and moving to Hawaii would otherwise leave a
-    highlighted parameter that does not match the chart on screen."""
+def test_a_disabled_parameter_cannot_stay_selected(win, monkeypatch):
+    """A highlighted parameter that the sector cannot serve would not match
+    what is on screen, so the panel falls back to the default.
+
+    EVERY product the panel lists is servable on every sector now (the
+    globe builds them all -- 2026-09-17), so there is no live product left
+    to walk this road with. The RULE still has to hold for the next one,
+    so the globe is told it cannot build effective shear and the sector
+    change is what has to notice; a gate that only ran on a product nobody
+    can name any more is a gate nobody would find broken."""
+    import fb_meso_global
+    real = fb_meso_global.supports
+    monkeypatch.setattr(fb_meso_global, "supports",
+                        lambda s: False if s == "eshear" else real(s))
     win.sector.setCurrentText("CONUS")
-    # Highlighted directly: a CLICK on a product with no globe form leaves
-    # the highlight on the globe on screen (MesoPanel._on_param), so it can
-    # no longer be how effective shear becomes the checked product.
     win._check_only(next(b for b in all_buttons(win)
                          if b.text() == "Effective Bulk Shear"))
     win.sector.setCurrentText("Hawaii")
     assert win._checked().text() == fb_mapwin.DEFAULT_PARAM
     assert win._checked().isEnabled()
+
+
+def test_the_severe_parameters_survive_a_sector_change(win):
+    """...and the other half of that rule, which is the one that broke: a
+    product the new sector CAN serve stays selected. Effective shear used
+    to be thrown back to the default on every GFS sector because its
+    button greyed out there."""
+    win.sector.setCurrentText("CONUS")
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Effective Bulk Shear"))
+    win.sector.setCurrentText("Hawaii")
+    assert win._checked().text() == "Effective Bulk Shear"
 
 
 # ---------------------------------------------------------------------------
@@ -1374,21 +1394,37 @@ def test_the_stitch_reads_its_level_off_the_parameter(win):
 
 
 def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
-    """The RAP-native shear ladder is the one family with no globe form,
-    and the panel must say so instead of spawning a worker to fail minutes
-    later. (CAPE, the composites and MSLP all left this list as their
-    globe builds landed.)"""
-    for label in ("Effective Bulk Shear", "Sfc-6 km Shear"):
-        # Highlighted directly: a click on a no-globe product leaves the
-        # highlight where it was (MesoPanel._on_param).
-        win._check_only(next(b for b in all_buttons(win)
-                             if b.text() == label))
-        assert win._globe_level_pa() is None, label
-        win._active = None
-        win._globe_busy = False
-        win._build_global()
-        assert not win._globe_busy, f"{label} started a build"
-        assert "globe form" in win.status.text().lower()
+    """A product with no globe form must SAY so instead of spawning a
+    worker to fail minutes later.
+
+    The list of such products has been shrinking since the globe learned
+    each family in turn -- MSLP, then CAPE, then the composites, and on
+    2026-09-17 the shear ladder and the rest of SPC's two pages. What is
+    left is the Mideast dust chart: a RAP gust-and-dryness gate with no
+    field to put on the wire."""
+    # Highlighted directly: a click on a no-globe product leaves the
+    # highlight where it was (MesoPanel._on_param).
+    win._check_only(win._mideast_btn)
+    assert win._globe_level_pa() is None
+    win._active = None
+    win._globe_busy = False
+    win._build_global()
+    assert not win._globe_busy, "dust started a build"
+    assert "globe form" in win.status.text().lower()
+
+
+def test_a_shear_parameter_no_longer_refuses_the_globe(win):
+    """The other side of it, and the bug that made the Wind Shear tab
+    useless: a bulk-shear product has no isobaric LEVEL, which is not the
+    same thing as having no globe form. It builds."""
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Sfc-6 km Shear"))
+    assert win._globe_level_pa() is None, "shear is not a level product"
+    win._active = None
+    win._globe_busy = False
+    win._build_global()
+    assert win._globe_busy, "the shear ladder still refuses the globe"
+    win._globe_busy = False
 
 
 def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
@@ -1726,18 +1762,16 @@ def test_chart_in_products_hands_over_the_boxology_switch():
 
 
 def test_a_product_with_no_globe_form_says_so_instead_of_going_flat():
-    """The shear ladder has no globe yet. It used to fall through to a chart
-    over the earth; now it names the Products page, which is where a chart is
-    made."""
+    """A product with no globe form used to fall through to a chart over
+    the earth; now it names the Products page, which is where a chart is
+    made. The Mideast dust gate is what is left of that family -- the
+    shear ladder stood here until the globe learned to build it."""
     w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     w.calls = []
     w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
     w._paint = lambda page: None
-    w.region.setCurrentText("United States")
-    for btns in w.buttons.values():
-        for b in btns:
-            if b.text() == "Sfc-6 km Shear":
-                w._on_param(b)
+    w.region.setCurrentText("Middle East")
+    w._on_param(w._mideast_btn)
     assert not w.calls, "a no-globe product still drew a chart in Browse"
     assert "Products" in w.status.text(), \
         f"the status line did not say where it is made: {w.status.text()!r}"
@@ -1770,18 +1804,21 @@ def test_a_where_change_moves_the_globe_that_is_already_on_screen():
 def test_a_globe_capable_product_stays_clickable_on_gfs_sectors():
     """The RAP-only gate is a CHART fact; with the globe able to build the
     product, the button stays enabled and the tooltip says which half is
-    gated (a 925 wind on the Global region, for instance)."""
+    gated (a 925 wind on the Global region, for instance).
+
+    Since 2026-09-17 that covers the bulk-shear ladder as well -- it was
+    the one family the globe could not build, which is why the whole Wind
+    Shear tab greyed out here, and the globe builds it now."""
     w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     assert w._region() == "Global"
+    seen = 0
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() == "925 mb Wind":
-                assert b.isEnabled(), \
-                    "925 wind is globe-capable but greyed out"
+            if b.text() in ("925 mb Wind", "Sfc-6 km Shear", "0-1 km SRH"):
+                seen += 1
+                assert b.isEnabled(), f"{b.text()} is globe-capable but grey"
                 assert "GLOBE" in b.toolTip()
-            if b.text() == "Sfc-6 km Shear":
-                assert not b.isEnabled(), \
-                    "a product with no globe form came ungated"
+    assert seen == 3, "the panel lost one of the products this pins"
 
 
 def test_the_globe_first_boot_skips_the_warm_world_chart(tmp_path,
@@ -1980,11 +2017,14 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         assert not calls, "a global build jumped the engine"
         win._active = None
 
-        win._check_only(next(b for b in all_buttons(win)
-                             if b.text() == "Sfc-6 km Shear"))
+        # A product with NO globe form at all: the Mideast dust chart is a
+        # RAP gust/dryness gate with no field on the wire (the shear ladder
+        # used to stand here, and stopped being an example of this on
+        # 2026-09-17 when the globe learned to build it).
+        win._check_only(win._mideast_btn)
         win._active = None
         win._build_global()
-        assert not calls, "the shear ladder has no globe form but built"
+        assert not calls, "a product with no globe form built anyway"
 
         click(win, "300 mb Jet")
         win._active = None
