@@ -354,6 +354,52 @@ LAND_ALPHA_PER_H = 0.095       # Kaplan-DeMaria (1995) inland decay rate
 LAND_VB_KT = 26.7              # ... background decay floor
 LAND_R_FACTOR = 0.90           # ... instantaneous reduction applied at landfall
 V_FLOOR_KT = 15.0
+# --- verified intensity calibration (2026-09-18: the first fix fitted on the WHOLE bank) --
+# Rounds 1-9 above each tuned a constant against 1-5 replayable storms and each moved the
+# bias somewhere else. By September the verification bank held 56 storms / 8723 scoreable
+# FBYT intensity forecasts from the CURRENT physics (init >= 2026-07-27 12Z), enough to ask
+# the question the replays could not: is the forecast CHANGE the right size? It is not.
+# Regressing observed (V_obs - V0) on forecast (V_fbyt - V0), through the origin:
+#     f024 0.45    f048 0.55    f072 0.65    f120 0.86          (IVCN/LGEM/HFAI: 0.8-1.0)
+# i.e. the integrator moves about twice as fast as real storms do, both up (slope 0.63
+# pooled) and down (0.70), which is why FBYT sat outside an envelope every other aid agreed
+# on. Raw FBYT LOST TO PERSISTENCE ("no change") at every lead through 48 h -- 11.7 vs 10.1
+# kt at f024. The damage concentrates where the gap to MPI is widest: invests +15.8 kt bias
+# at f048, TDs +14.5. FBY2, FBYE and FEMN run this same integrator and fit the same line
+# (0.39+0.41, 0.25+0.53, 0.36+0.39), so this is run_model's property, not the GFS's.
+#
+# The correction is that regression and nothing more:
+#     V_out(t) = V0 + (INTENSITY_CAL_A0 + INTENSITY_CAL_A1 * t/120) * (V_raw(t) - V0)
+# Scored leave-one-STORM-out (every number below is on storms the fit never saw), MAE kt:
+#              f012   f024   f036   f048   f072   f096   f120
+#     raw       6.8   11.7   15.8   18.5   21.7   21.8   22.3
+#     corrected 5.3    8.6   11.4   13.5   17.6   19.3   21.2
+# Invests at f048 16.3 -> 6.7, TDs 18.4 -> 10.2; every basin and every strength class
+# improves at 24-72 h. Two numbers beat twenty: a free coefficient per lead scored the same
+# (12.55 vs 12.54 all-lead), and every richer form tried -- intercept, V0 term, basin term,
+# separate up/down slopes, pre-init persistence -- was WORSE on held-out storms at long
+# lead. Exempting inland decay from the shrink was a wash (528 land cases, no consistent
+# winner), so it is not special-cased.
+#
+# The ODE, and therefore the TRACK (steering depth and beta drift read the running V), still
+# integrate the raw intensity: tracks are byte-identical to the uncalibrated model, and the
+# raw trace rides along in rec['vmax_raw']. Known residuals this does NOT fix -- weak systems
+# still +5..+7 kt at f048-f072, WPac +6..+8, EP/CP -14 at f120 -- are target (MPI/shear)
+# problems; a slope cannot reach them.
+#
+# REFIT with `fbyt_verify.py calibrate`. It un-does whichever entry of INTENSITY_CAL_HISTORY
+# was in force at each banked row's init, so rows banked before and after a change fit
+# together: append a new (dtg, A0, A1) entry when you adopt new numbers, never edit an old
+# one. INTENSITY_CAL = False restores the raw model (replay variant XRAW).
+INTENSITY_CAL = True
+# Banked rows from inits before this came out of a different raw intensity ODE, so the
+# refit ignores them. Bump it whenever the RAW intensity changes behavior (the 08-03
+# trend gates ship off, so 07-27 still holds); a new calibration entry is not such a change.
+INTENSITY_ODE_EPOCH = '2026072712'
+INTENSITY_CAL_HISTORY = (
+    ('2026091812', 0.350, 0.505),      # first fit: 56 storms, init 2026-07-27..09-18
+)
+INTENSITY_CAL_A0, INTENSITY_CAL_A1 = INTENSITY_CAL_HISTORY[-1][1:]
 
 _ATCF_BASIN_LETTER = {'WP': 'w', 'EP': 'e', 'CP': 'c', 'AL': 'l', 'SH': 's', 'IO': 'b'}
 
@@ -879,6 +925,21 @@ def _ri_cap_kt_day(v_kt):
     return float(np.clip(ramp, RI_CAP_BASE_KT_D, RI_CAP_MAX_KT_D))
 
 
+def intensity_cal_gain(t_h, a0=None, a1=None):
+    """Fraction of the raw forecast CHANGE that verifies at lead t_h (see INTENSITY_CAL).
+    Linear in lead, held to [0, 1]: the fit never supports amplifying the model."""
+    a0 = INTENSITY_CAL_A0 if a0 is None else a0
+    a1 = INTENSITY_CAL_A1 if a1 is None else a1
+    return float(np.clip(a0 + a1 * t_h / 120.0, 0.0, 1.0))
+
+
+def _calibrated_kt(v0_kt, v_raw_kt, t_h):
+    """The emitted intensity for a raw integrator value at lead t_h."""
+    if not INTENSITY_CAL:
+        return v_raw_kt
+    return max(v0_kt + intensity_cal_gain(t_h) * (v_raw_kt - v0_kt), V_FLOOR_KT)
+
+
 def _fmt_lon(lo):
     """Hemisphere-aware lon for DEBUG lines ('121.6W', not '-121.6E')."""
     e = lo % 360.0
@@ -946,7 +1007,9 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         print(f"[DEBUG] FBYT: env cycle lags init by {lag:.0f} h -> "
               f"sampling fields at t+{lag:.0f} (time-aligned).")
     was_land = env.is_land(la, lo)
-    out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))]}
+    V0 = V                 # the calibration shrinks the forecast CHANGE from this
+    out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))],
+           'vmax_raw': [round(V)]}
     vsteer = []            # this run's per-step steering intensity (see steer_v)
     t = 0.0
     while t < FCST_HOURS - 1e-6:
@@ -1061,11 +1124,16 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         if abs(t / 6.0 - round(t / 6.0)) < 1e-6:
             out['fhr'].append(int(round(t)))
             out['lat'].append(la); out['lon'].append(lo)
-            out['vmax'].append(int(round(V))); out['mslp'].append(int(round(_ah_mslp(V))))
+            # Emit the verified intensity; V itself (the ODE state, and what steers the
+            # track) stays raw. MSLP follows the emitted wind so the pair stays consistent.
+            Vc = _calibrated_kt(V0, V, t)
+            out['vmax'].append(int(round(Vc))); out['mslp'].append(int(round(_ah_mslp(Vc))))
+            out['vmax_raw'].append(int(round(V)))
     out['_vsteer'] = vsteer
     if verbose:
         print(f"[DEBUG] FBYT: integrated {len(out['fhr'])} taus; "
-              f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt.")
+              f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt"
+              + (f" (raw {out['vmax_raw'][-1]}kt)." if INTENSITY_CAL else "."))
     return out
 
 
@@ -1179,7 +1247,9 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                                                      60.0, 300.0, upshear_uv=_sv)
                         if np.isfinite(_u7) and (not np.isfinite(_uu) or _u7 < _uu):
                             _uu = _u7
-                    _scan.append((int(_th), _uu, int(rec['vmax'][_k])))
+                    # raw V: the brake keys off the integrator's own state, and the
+                    # calibrated output would shrink a real divergence under 1 kt.
+                    _scan.append((int(_th), _uu, int(rec['vmax_raw'][_k])))
                 # Count only taus where the brake is MATERIALLY engaged (upshear below
                 # DRY_VENT_MATERIAL_RH). Just under the onset (DRY_VENT_RH) the ramp is ~0 and
                 # rounds away, so keying this self-check off the onset falsely demanded a
@@ -1199,8 +1269,8 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                     # the end (both >= 0). Endpoints often re-converge at the land/floor value,
                     # so a lower FBY2 PEAK is the signal that the brake actually bit. It is only
                     # a bug if the storm was materially dry WHILE ALIVE yet FBY2 never budged.
-                    _pk_div = max(rec['vmax']) - max(rec2['vmax'])
-                    _end_div = rec['vmax'][-1] - rec2['vmax'][-1]
+                    _pk_div = max(rec['vmax_raw']) - max(rec2['vmax_raw'])
+                    _end_div = rec['vmax_raw'][-1] - rec2['vmax_raw'][-1]
                     _diverged = (_pk_div >= 1) or (_end_div >= 1)
                     if not _live:
                         _verdict = ("brake only bites once storm already <40kt "

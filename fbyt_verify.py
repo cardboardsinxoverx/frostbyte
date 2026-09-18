@@ -45,6 +45,7 @@ USAGE
     python3 fbyt_verify.py report AL092026 --csv errors.csv --plot errors.png
     python3 fbyt_verify.py report AL092026 --tc-only   # NHC-style: TC-state fixes only
     python3 fbyt_verify.py list                    # what's active right now (no writes)
+    python3 fbyt_verify.py calibrate               # refit FBYT's intensity calibration from the bank
 
 Exit code (collect): 0 if at least one storm was collected, 1 if none.
 """
@@ -1173,6 +1174,136 @@ def cmd_list(args):
     return 0 if ids else 1
 
 
+# ============================ calibrate ============================
+CAL_TAUS = tuple(range(6, 121, 6))
+CAL_SHOW = (12, 24, 36, 48, 72, 96, 120)
+
+
+def _cal_gain_at(dtg, tau):
+    """The calibration gain a banked row with this init was EMITTED under (1.0 = raw)."""
+    import fbyt
+    a = None
+    for epoch, a0, a1 in fbyt.INTENSITY_CAL_HISTORY:
+        if dtg >= epoch:
+            a = fbyt.intensity_cal_gain(tau, a0, a1)
+    return 1.0 if a is None else a
+
+
+def _cal_cases(tech, storms=None):
+    """[(sid, tau, v0, raw_change, observed_change)] for one house aid, current intensity
+    ODE only. raw_change un-does whichever calibration the row was emitted under, so rows
+    banked before and after a change of constants pool into one fit. Rows sitting on the
+    intensity floor are censored (the raw value is unrecoverable) and dropped."""
+    import fbyt
+    bdir = os.path.join(VERIFY_DIR, "bdeck")
+    sids = storms or (sorted(os.listdir(bdir)) if os.path.isdir(bdir) else [])
+    cases = []
+    for sid in sids:
+        bpath = os.path.join(bdir, sid, f"b{sid.lower()}.latest.dat")
+        if not os.path.exists(bpath):
+            continue
+        with open(bpath, 'r', errors='ignore') as fh:
+            best = parse_best(fh.read())
+        fc = {}
+        srcs = [os.path.join(VERIFY_DIR, "fbyt", sid, "fbyt.dat")] + _archive_snapshot_files(sid)
+        for src in srcs:            # same first-wins order as _score_storm
+            try:
+                with open(src, 'r', errors='ignore') as fh:
+                    _merge_forecasts(fc, parse_forecasts(fh.read(), techs={tech}))
+            except OSError:
+                continue
+        for (_t, init), taus in fc.items():
+            dtg = f"{init:%Y%m%d%H}"
+            if dtg < fbyt.INTENSITY_ODE_EPOCH or 0 not in taus:
+                continue
+            v0 = taus[0][2]
+            if not (np.isfinite(v0) and v0 > 0):
+                continue
+            for tau in CAL_TAUS:
+                truth = best.get(init + timedelta(hours=tau))
+                if tau not in taus or truth is None:
+                    continue
+                vf, vo = taus[tau][2], truth[2]
+                if not (np.isfinite(vf) and vf > 0 and np.isfinite(vo) and vo > 0):
+                    continue
+                g = _cal_gain_at(dtg, tau)
+                if g < 1.0 and vf <= fbyt.V_FLOOR_KT:
+                    continue
+                cases.append((sid, tau, float(v0), (float(vf) - float(v0)) / g,
+                              float(vo) - float(v0)))
+    return cases
+
+
+def _cal_fit(d, tau, y):
+    """Least squares for y = (a0 + a1*tau/120) * d, through the origin."""
+    X = np.c_[d, d * tau / 120.0]
+    return np.linalg.lstsq(X, y, rcond=None)[0]
+
+
+def cmd_calibrate(args):
+    """Refit fbyt.INTENSITY_CAL from the bank and say, on held-out storms, what it buys."""
+    import fbyt
+    storms = [s.upper() for s in args.storms] or None
+    cases = _cal_cases('FBYT', storms)
+    nst = len({c[0] for c in cases})
+    if nst < 8 or len(cases) < 500:
+        print(f"[fbyt_verify] calibrate: only {len(cases)} cases / {nst} storms from the "
+              f"current intensity ODE (init >= {fbyt.INTENSITY_ODE_EPOCH}) -- too few to fit.")
+        return 1
+    sid = np.array([c[0] for c in cases])
+    tau, v0, d, y = np.array([c[1:] for c in cases], float).T
+    a0, a1 = _cal_fit(d, tau, y)
+    cur0, cur1 = fbyt.INTENSITY_CAL_A0, fbyt.INTENSITY_CAL_A1
+
+    def _err(g):                       # error of V0 + g*raw_change, floored like the model
+        return np.maximum(v0 + g * d, fbyt.V_FLOOR_KT) - (v0 + y)
+
+    held = np.full(len(d), np.nan)     # refit scored leave-one-STORM-out
+    for s in sorted(set(sid)):
+        te = sid == s
+        b0, b1 = _cal_fit(d[~te], tau[~te], y[~te])
+        held[te] = _err(np.clip(b0 + b1 * tau / 120.0, 0.0, 1.0))[te]
+    rows = [("raw model", _err(np.ones_like(d))),
+            ("no change (persistence)", -y),
+            (f"live  {cur0:.3f} + {cur1:.3f}*t/120", _err(np.clip(cur0 + cur1 * tau / 120.0, 0, 1))),
+            (f"refit {a0:.3f} + {a1:.3f}*t/120  [held-out]", held)]
+    print(f"\n[fbyt_verify] FBYT intensity calibration: {len(cases)} forecasts, {nst} storms, "
+          f"init >= {fbyt.INTENSITY_ODE_EPOCH}")
+    print("Mean |intensity error| (kt):")
+    print(f"  {'':40s}" + "".join(f"{'f%03d' % t:>7s}" for t in CAL_SHOW) + f"{'all':>8s}")
+    for name, e in rows:
+        print(f"  {name:40s}" + "".join(f"{np.abs(e[tau == t]).mean():7.1f}" for t in CAL_SHOW)
+              + f"{np.abs(e).mean():8.2f}")
+    print("Share of the raw forecast change that verified (1.0 = the model is the right size):")
+    print(f"  {'':40s}" + "".join(
+        f"{(d[tau == t] @ y[tau == t]) / max(d[tau == t] @ d[tau == t], 1e-9):7.2f}"
+        for t in CAL_SHOW))
+
+    for tech in ('FBY2', 'FBYE', 'FEMN'):     # same integrator: does the FBYT line carry?
+        oc = _cal_cases(tech, storms)
+        if len(oc) < 200:
+            continue
+        ot, ov0, od, oy = np.array([c[1:] for c in oc], float).T
+        raw = np.abs(od - oy).mean()
+        g = np.clip(cur0 + cur1 * ot / 120.0, 0.0, 1.0)
+        cal = np.abs(np.maximum(ov0 + g * od, fbyt.V_FLOOR_KT) - (ov0 + oy)).mean()
+        b0, b1 = _cal_fit(od, ot, oy)
+        print(f"  {tech}: raw {raw:.1f} -> {cal:.1f} kt under the live FBYT constants "
+              f"(own best line {b0:.3f} + {b1:.3f}*t/120, {len({c[0] for c in oc})} storms)")
+
+    drift = max(abs((a0 + a1 * t / 120.0) - (cur0 + cur1 * t / 120.0)) for t in (24, 72, 120))
+    if drift < 0.05:
+        print(f"\nRefit agrees with the live constants to within {drift:.2f} at every lead "
+              f"-- nothing to change.")
+    else:
+        nxt = f"{datetime.now(timezone.utc) + timedelta(hours=6):%Y%m%d}"
+        print(f"\nRefit differs from the live constants by up to {drift:.2f}. To adopt it, "
+              f"APPEND to fbyt.INTENSITY_CAL_HISTORY (never edit an old entry):\n"
+              f"    ('{nxt}HH', {a0:.3f}, {a1:.3f}),      # HH = the first synoptic cycle "
+              f"that will run the new numbers")
+    return 0
+
+
 # ============================ CLI ============================
 def main():
     ap = argparse.ArgumentParser(description="FBYT model-verification collector + scorer.")
@@ -1208,6 +1339,10 @@ def main():
     l = sub.add_parser('list', help="show active storms (no writes)")
     l.add_argument('--basins', nargs='*', help="limit to these basins")
     l.set_defaults(func=cmd_list)
+
+    k = sub.add_parser('calibrate', help="refit fbyt.INTENSITY_CAL from the bank (no writes)")
+    k.add_argument('storms', nargs='*', help="storm ids (default: everything in the bank)")
+    k.set_defaults(func=cmd_calibrate)
 
     args = ap.parse_args()
     if not getattr(args, 'func', None):

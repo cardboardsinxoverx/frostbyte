@@ -69,7 +69,9 @@ import fbyt_verify as fv
 # a disagreement is expected, not a bug. Bump this whenever run_model or any constant it
 # reads changes behavior (a no-op refactor does not count). Kept as a literal rather than
 # read from git so it still holds in an installed tree with no repo.
-PHYSICS_EPOCH = '2026072700'      # 686323a, vortex-separation guard
+PHYSICS_EPOCH = '2026091812'      # verified intensity calibration (fbyt.INTENSITY_CAL).
+                                  # Track physics last changed 2026072700 (686323a, the
+                                  # vortex guard): tracks are unchanged across this bump.
 
 
 # ============================== experiment grid =================================
@@ -77,6 +79,9 @@ PHYSICS_EPOCH = '2026072700'      # 686323a, vortex-separation guard
 # Keep FBXC = {} as the control; every scoring comparison anchors on it.
 VARIANTS = {
     'FBXC': {},                                             # control: current live physics
+    # The integrator with the 2026-09-18 verified calibration switched off: what FBYT
+    # emitted from 2026-07-27 until that date. Same track as FBXC by construction.
+    'XRAW': {'INTENSITY_CAL': False},
     # Pre-2026-07-24 physics (what shipped before the Bertha hindcast tuning) -- keep as
     # the regression baseline so future experiments can still A/B against the old model.
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
