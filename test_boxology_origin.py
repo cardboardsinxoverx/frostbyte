@@ -1,0 +1,135 @@
+"""boxology_origin: the window table, and the fetch box that has to feed it.
+
+WHAT THESE PIN. The chart itself needs a GFS fetch and a cartopy render, so the
+render is not tested here -- what IS tested is the geometry it depends on,
+because every failure mode of that geometry is silent. A window whose data box
+is too small, or clipped by the fetcher, still produces a beautiful chart: the
+parcels in the starved region are simply withheld as "air came from off the
+chart", which is a legitimate status that looks exactly like honest silence and
+is in fact a plumbing bug.
+
+The antimeridian case is not hypothetical -- it was the first version of this
+file. The west Pacific window asked fb_gfsbox for 110..240 E, fb_gfsbox clamps
+its subset to +/-180 (`min(180.0, lon1 + pad)`), and the product would have
+drawn a frame out to 208 with nothing behind its eastern half.
+"""
+import numpy as np
+import pytest
+
+import boxology_origin as bo
+import fb_gfsbox as gb
+
+
+def _clamped(fetch, pad=0.0):
+    """What fb_gfsbox.fetch actually asks NOMADS for, given this box."""
+    lon0, lon1, lat0, lat1 = fetch
+    return (max(-180.0, lon0 - pad), min(180.0, lon1 + pad),
+            max(-85.0, lat0 - pad), min(85.0, lat1 + pad))
+
+
+@pytest.mark.parametrize("name", sorted(bo.WINDOWS))
+def test_no_window_is_clipped_by_the_fetcher(name):
+    """The box the product asks for must be the box it receives."""
+    fetch = bo.WINDOWS[name]['fetch']
+    assert _clamped(fetch) == tuple(float(v) for v in fetch), (
+        f"{name}'s fetch box is clipped by fb_gfsbox; the chart would draw "
+        "ground it has no data for")
+    lon0, lon1, lat0, lat1 = fetch
+    assert -180.0 <= lon0 < lon1 <= 180.0, f"{name} crosses the antimeridian"
+    assert lat0 < lat1
+
+
+@pytest.mark.parametrize("name", sorted(bo.WINDOWS))
+def test_every_window_leaves_room_to_trace_upwind(name):
+    """The drawn frame must sit inside the data box with a real margin.
+
+    This is the whole reason the two boxes are separate -- see the WINDOWS
+    comment -- so it is worth an assertion rather than a convention.
+    """
+    f = bo.WINDOWS[name]['fetch']
+    d = bo.WINDOWS[name]['draw']
+    assert f[0] <= d[0] and d[1] <= f[1], f"{name}'s frame escapes its data"
+    assert f[2] <= d[2] and d[3] <= f[3], f"{name}'s frame escapes its data"
+    # The upwind side is whichever way the westerlies come from, so require the
+    # margin on BOTH flanks rather than guessing the flow.
+    assert (d[0] - f[0]) >= bo.MIN_UPWIND_DEG, (
+        f"{name} leaves only {d[0] - f[0]:.0f} deg of upwind margin; a 24-hour "
+        f"trajectory needs {bo.MIN_UPWIND_DEG:.0f}")
+    assert (f[1] - d[1]) >= 5.0, f"{name} has no downwind margin at all"
+    assert d[1] - d[0] > 20.0 and d[3] - d[2] > 15.0, f"{name}'s frame is a sliver"
+
+
+def test_the_fields_are_the_house_thickness_chart_recipe():
+    """dam and hPa, off the same reduction every other chart here uses.
+
+    A silent unit slip is the other invisible failure: thickness in metres
+    instead of dam still contours, still shades, and reads as a chart of a
+    planet with no weather on it.
+    """
+    lon = np.arange(-130.0, -60.0, 0.25)
+    lat = np.arange(20.0, 55.0, 0.25)
+    z1000 = np.tile(np.linspace(0.0, 160.0, lon.size), (lat.size, 1))
+    z500 = z1000 + np.tile(np.linspace(5300.0, 5800.0, lat.size),
+                           (lon.size, 1)).T
+    box = {'lon': lon, 'lat': lat, 'z500': z500, 'z1000': z1000}
+    lon2d, lat2d, mslp, thk = bo._fields(box)
+    assert lon2d.shape == lat2d.shape == (lat.size, lon.size)
+    assert 520.0 < float(np.mean(thk)) < 590.0, "thickness is not in dam"
+    assert 995.0 < float(np.mean(mslp)) < 1025.0, "MSLP is not in hPa"
+    # The MSLP reduction has to be the suite's own, or the boxes here are cut
+    # from a different field than the isobars drawn on top of them.
+    assert np.allclose(mslp, 1000.0 + z1000 / 8.0)
+
+
+def test_inside_handles_a_window_that_starts_east_of_the_prime_meridian():
+    """_inside does mod-360 arithmetic, so it has to work off a 0..360 grid."""
+    lon = np.arange(60.0, 180.0, 1.0)
+    lat = np.arange(10.0, 70.0, 1.0)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    m = bo._inside(lon2d, lat2d, bo.WINDOWS['wpac']['draw'])
+    assert m.any() and not m.all()
+    # Every selected node really is in the box, read the plain way.
+    d = bo.WINDOWS['wpac']['draw']
+    assert (lon2d[m] >= d[0] - 1e-9).all() and (lon2d[m] <= d[1] + 1e-9).all()
+    assert (lat2d[m] >= d[2] - 1e-9).all() and (lat2d[m] <= d[3] + 1e-9).all()
+
+
+def test_the_trail_ramp_runs_cold_to_warm_in_the_suites_own_colors():
+    """One color language: fb_boxology's red and blue, not a stock diverging map."""
+    import fb_boxology as bx
+    import matplotlib.colors as mcolors
+    cm = bo._trail_cmap()
+    assert mcolors.to_hex(cm(0.0)).lower() == bx.COLD_COLOR.lower()
+    assert mcolors.to_hex(cm(1.0)).lower() == bx.WARM_COLOR.lower()
+    # ...through white, so a trail is never the color of the fill it crosses.
+    assert mcolors.to_hex(cm(0.5)).lower() == '#ffffff'
+    assert bo.BOX_SPAN > 0
+
+
+def test_the_product_asks_for_the_two_fields_it_derives_everything_from():
+    """A cheap guard on the fetch spec: 500 and 1000 mb heights, by name."""
+    import inspect
+    src = inspect.getsource(bo.render)
+    assert "isobaric('z500', 'HGT', 'gh', 500)" in src
+    assert "isobaric('z1000', 'HGT', 'gh', 1000)" in src
+    # The cache tag must carry the window: fb_gfsbox keys on (tag, cycle, fhr)
+    # and NOT on the extent, so a shared tag hands one window another's grid.
+    assert "f'boxorigin_{window}'" in src
+    assert callable(gb.isobaric)
+
+
+def test_the_chart_says_it_is_not_a_forecast():
+    """The caveat is the load-bearing text on this chart.
+
+    boxology_verify measured the kinematic reading of this field as three times
+    too strong, and this is precisely the chart somebody would read that way.
+    It belongs in the key band title, where it cannot be cropped off or hidden
+    behind the legend -- which is where it was on the first render.
+    """
+    import inspect
+    src = inspect.getsource(bo.render)
+    assert "TRANSPORT, NOT A FORECAST" in src
+    assert "two thirds" in src
+    assert "draw_key_band" in src
+    # And the module has to warn the next reader before they extend it.
+    assert "not a forecast" in bo.__doc__.lower()

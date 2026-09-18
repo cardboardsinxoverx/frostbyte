@@ -241,7 +241,8 @@ def _sample(field, row, col, fill=np.nan):
 def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
             substeps=None, dthk_dam=bx.DEF_DTHK_DAM,
             mslp_sigma=3.0, thk_sigma=0.0,
-            curvature_taper=True, elev_m=None):
+            curvature_taper=True, elev_m=None,
+            seeds=None, keep_path=False):
     """Run the boxology forward ``hours`` and report the thickness it carries.
 
     Semi-Lagrangian: every arrival point is traced BACK along the frozen
@@ -266,6 +267,18 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
 
     ``hours`` may be negative, which runs the operator backwards and is how
     the verification builds a hindcast from a single analysis.
+
+    ``seeds`` is an optional (lon, lat) pair of arrays to trace INSTEAD of
+    every grid node, any shape; the returned fields then carry that shape. It
+    costs what the seeds cost rather than what the mesh costs, which is what
+    makes a chart of a few hundred labelled parcels affordable on a grid where
+    tracing all 125,000 of them would not be.
+
+    ``keep_path`` additionally returns ``path_lon`` / ``path_lat``, shaped
+    (substeps + 1, ...) — the whole trajectory rather than only where it
+    ended, which is what it takes to DRAW one. Off by default because on a
+    full mesh it is one array per substep: a 0.25-degree hemisphere at 61
+    substeps is about 120 MB of path nobody asked for.
     """
     lon1d, lat1d, wrap = _axes(lon2d, lat2d)
     lat = np.asarray(lat2d, dtype='float64')
@@ -307,17 +320,6 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     substeps = max(int(substeps), 1)
     dt = -float(hours) * 3600.0 / substeps        # seconds, negative = upstream
 
-    # Trajectory state in degrees, and the flags it collects on the way. The
-    # taper starts at the ARRIVAL node's own value, not at 1: a parcel sitting
-    # still over the Colorado Plateau has not earned a forecast just because it
-    # never went anywhere.
-    plon = np.array(np.asarray(lon2d, dtype='float64'), copy=True)
-    plat = np.array(lat, copy=True)
-    tmin = np.array(tf, copy=True)
-    off = np.zeros(thk.shape, dtype=bool)
-    hit_belt = beltf > 0.5
-    hit_pole = np.abs(lat) >= LAT_CLAMP
-
     def to_index(glon, glat):
         """Fractional (row, col) into the seam-padded arrays.
 
@@ -330,6 +332,36 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
         """
         return ((glat - lat1d[0]) / dlat,
                 np.mod(glon - lon1d[0], 360.0) / dlon)
+
+    # Trajectory state in degrees, and the flags it collects on the way. The
+    # taper starts at the ARRIVAL point's own value, not at 1: a parcel sitting
+    # still over the Colorado Plateau has not earned an answer just because it
+    # never went anywhere.
+    if seeds is None:
+        plon = np.array(np.asarray(lon2d, dtype='float64'), copy=True)
+        plat = np.array(lat, copy=True)
+        tmin = np.array(tf, copy=True)
+        hit_belt = beltf > 0.5
+        hit_pole = np.abs(lat) >= LAT_CLAMP
+        arrive_thk = thk
+        off = np.zeros(thk.shape, dtype=bool)
+    else:
+        # Seeded: every one of those starting values has to be SAMPLED at the
+        # seed instead of read off a node, or a parcel released over the
+        # Rockies would start life with the taper of whatever grid point the
+        # mesh happens to begin at.
+        plon = np.array(np.asarray(seeds[0], dtype='float64'), copy=True)
+        plat = np.array(np.asarray(seeds[1], dtype='float64'), copy=True)
+        _r, _c = to_index(plon, plat)
+        _rc = np.clip(_r, 0.0, nrow - 1.0)
+        _cc = np.clip(_c, 0.0, ncol_s - 1.0)
+        tmin = _sample(t_s, _rc, _cc)
+        hit_belt = _sample(b_s, _rc, _cc) > 0.5
+        hit_pole = np.abs(plat) >= LAT_CLAMP
+        arrive_thk = _sample(thk_s, _rc, _cc)
+        off = ~((_r >= 0.0) & (_r <= nrow - 1.0)
+                & (_c >= 0.0) & (_c <= ncol_s - 1.0))
+    path = [(plon.copy(), plat.copy())] if keep_path else None
 
     deg = 180.0 / np.pi
     for _ in range(substeps):
@@ -359,6 +391,8 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
 
         plon = np.where(live, nlon, plon)
         plat = np.where(live, nlat, plat)
+        if path is not None:
+            path.append((plon.copy(), plat.copy()))
 
         # Where the parcel now is, and what that costs it.
         r, c = to_index(plon, plat)
@@ -375,7 +409,7 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     departed = _sample(thk_s, np.clip(r, 0.0, nrow - 1.0),
                        np.clip(c, 0.0, ncol_s - 1.0))
 
-    status = np.full(thk.shape, STATUS_OK, dtype=np.int8)
+    status = np.full(plon.shape, STATUS_OK, dtype=np.int8)
     status[tmin < bx.FULL_TAPER] = STATUS_FADED
     status[hit_pole] = STATUS_POLE
     status[off] = STATUS_OFFGRID
@@ -383,11 +417,60 @@ def advance(lon2d, lat2d, mslp_hpa, thk_dam, hours, *,
     good = status == STATUS_OK
 
     out_thk = np.where(good, departed, np.nan)
-    dthk = out_thk - np.where(good, thk, np.nan)
-    return {'thk': out_thk, 'dthk': dthk, 'dtemp': dthk * K_PER_DAM,
-            'boxes': dthk / float(dthk_dam), 'status': status,
-            'taper': tmin, 'back_lon': plon, 'back_lat': plat,
-            'substeps': substeps, 'hours': float(hours)}
+    dthk = out_thk - np.where(good, arrive_thk, np.nan)
+    out = {'thk': out_thk, 'dthk': dthk, 'dtemp': dthk * K_PER_DAM,
+           'boxes': dthk / float(dthk_dam), 'status': status,
+           'taper': tmin, 'back_lon': plon, 'back_lat': plat,
+           'substeps': substeps, 'hours': float(hours)}
+    if path is not None:
+        out['path_lon'] = np.array([p[0] for p in path])
+        out['path_lat'] = np.array([p[1] for p in path])
+    return out
+
+
+def trajectories(lon2d, lat2d, mslp_hpa, thk_dam, hours, *, stride=14,
+                 min_boxes=0.0, **kw):
+    """Back-trajectories on a lattice, as drawable paths with their box counts.
+
+    THE thing this module measures well, in the form a chart can use: each
+    parcel's path down its own isobar channel, and how many thickness intervals
+    the flow carried it across on the way. Not a forecast of anything -- see
+    the module header -- a measurement of transport, and one a forecaster can
+    check by counting contour crossings along the drawn line.
+
+    ``stride`` is the lattice spacing in grid cells; ``min_boxes`` drops the
+    parcels that barely moved across the thickness field, which on a real chart
+    is most of them and all of the clutter. Withheld parcels are dropped
+    outright -- a trajectory the premise does not support is exactly the line
+    that should not be drawn on a map somebody is going to believe.
+
+    Returns a list of dicts, warmest-advection first:
+        lon, lat   float64 (N,)  the path, departure point FIRST
+        boxes      float        thickness intervals crossed, warm positive
+        dtemp      float        the same, as kelvin of layer-mean temperature
+        taper      float        the worst premise taper met on the way
+    """
+    lon = np.asarray(lon2d, dtype='float64')
+    lat = np.asarray(lat2d, dtype='float64')
+    st = max(int(stride), 1)
+    # Half a stride in from the frame: a lattice that starts in the corner
+    # puts its first parcel where a trajectory has nowhere to come from.
+    sl = (slice(st // 2, None, st), slice(st // 2, None, st))
+    fc = advance(lon2d, lat2d, mslp_hpa, thk_dam, hours,
+                 seeds=(lon[sl], lat[sl]), keep_path=True, **kw)
+    plon, plat = fc['path_lon'], fc['path_lat']
+    keep = (fc['status'] == STATUS_OK) & (np.abs(fc['boxes']) >= float(min_boxes))
+    out = []
+    for idx in zip(*np.nonzero(keep)):
+        sel = (slice(None),) + idx
+        # Reversed, so the path reads UPSTREAM-to-here and an arrowhead on the
+        # last vertex points the way the air is actually going.
+        out.append({'lon': plon[sel][::-1], 'lat': plat[sel][::-1],
+                    'boxes': float(fc['boxes'][idx]),
+                    'dtemp': float(fc['dtemp'][idx]),
+                    'taper': float(fc['taper'][idx])})
+    out.sort(key=lambda t: -t['boxes'])
+    return out
 
 
 def line_forecast(lon2d, lat2d, mslp_hpa, thk_dam, leads=(6, 12, 24), *,

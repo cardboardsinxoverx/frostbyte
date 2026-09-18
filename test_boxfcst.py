@@ -614,3 +614,75 @@ def test_animate_with_all_is_refused_out_loud():
     import forecast_maps as fm
     src = inspect.getsource(fm.main)
     assert "--animate needs a single product, not 'all'" in src
+
+
+# --------------------------------------------------------------------------
+# Seeded trajectories: the drawable form
+# --------------------------------------------------------------------------
+
+def test_a_seed_on_a_node_matches_the_grid_answer():
+    """Seeding and meshing are the same integrator, so they must agree.
+
+    The seeded path is what the chart draws and the mesh field is what the
+    verification scores; if they could disagree, a drawn trajectory would be
+    illustrating a different calculation from the one that was measured.
+    """
+    lon, lat, mslp = _zonal_patch()
+    thk = 540.0 + bx.DEF_DTHK_DAM * (lon - lon[0, 0]) / 5.0
+    grid = bf.advance(lon, lat, mslp, thk, 12.0, mslp_sigma=0.0, substeps=64)
+    j, i = lat.shape[0] // 2, lat.shape[1] // 2
+    seeded = bf.advance(lon, lat, mslp, thk, 12.0, mslp_sigma=0.0, substeps=64,
+                        seeds=(np.array([lon[j, i]]), np.array([lat[j, i]])),
+                        keep_path=True)
+    assert float(seeded['boxes'][0]) == pytest.approx(float(grid['boxes'][j, i]),
+                                                      rel=1e-9)
+    assert float(seeded['back_lon'][0]) == pytest.approx(
+        float(grid['back_lon'][j, i]), rel=1e-12)
+    # The path has to be the whole trajectory, and end where back_lon says.
+    assert seeded['path_lon'].shape == (65, 1)
+    assert float(seeded['path_lon'][0, 0]) == pytest.approx(float(lon[j, i]))
+    assert float(seeded['path_lon'][-1, 0]) == pytest.approx(
+        float(seeded['back_lon'][0]))
+    # keep_path off must not smuggle the arrays in anyway (they are ~120 MB on
+    # a real mesh, which is the reason it is opt-in).
+    assert 'path_lon' not in grid
+
+
+def test_a_seed_is_judged_where_it_stands():
+    """A seeded parcel's tapers and belt flags come from ITS position.
+
+    Reading them off grid node [0, 0] instead would have every parcel inherit
+    the premise of the mesh's corner -- which on a global mesh is Antarctica.
+    """
+    lon, lat = np.meshgrid(np.linspace(-40.0, 0.0, 81),
+                           np.linspace(-5.0, 40.0, 91))
+    mslp = 1000.0 + 0.5 * (lat + 5.0)
+    thk = 540.0 + 0.0 * lon
+    fc = bf.advance(lon, lat, mslp, thk, 6.0, mslp_sigma=0.0,
+                    seeds=(np.array([-20.0, -20.0]), np.array([2.0, 35.0])))
+    assert fc['status'][0] == bf.STATUS_BELT, "a tropical seed must be withheld"
+    assert fc['status'][1] == bf.STATUS_OK, "a mid-latitude seed must not be"
+    # A seed off the mesh entirely is withheld, not clamped to the edge.
+    off = bf.advance(lon, lat, mslp, thk, 6.0, mslp_sigma=0.0,
+                     seeds=(np.array([-80.0]), np.array([35.0])))
+    assert off['status'][0] == bf.STATUS_OFFGRID
+
+
+def test_trajectories_are_drawable_and_ordered():
+    lon, lat, mslp = _zonal_patch(lon0=-60.0, lon1=0.0, n_lon=241)
+    thk = 540.0 + bx.DEF_DTHK_DAM * (lon - lon[0, 0]) / 5.0
+    tr = bf.trajectories(lon, lat, mslp, thk, 12.0, stride=12, mslp_sigma=0.0)
+    assert tr, "the lattice produced no drawable parcel"
+    for t in tr:
+        assert t['lon'].shape == t['lat'].shape and t['lon'].size > 2
+        assert np.isfinite(t['lon']).all() and np.isfinite(t['lat']).all()
+        assert t['taper'] >= bx.FULL_TAPER, "a withheld parcel must not be drawn"
+        assert t['dtemp'] == pytest.approx(t['boxes'] * bx.DEF_DTHK_DAM
+                                           * bf.K_PER_DAM, rel=1e-9)
+    assert tr == sorted(tr, key=lambda t: -t['boxes'])
+    # The path reads upstream-to-here, so the LAST vertex is the arrival.
+    t = tr[0]
+    assert abs(t['lon'][-1] - t['lon'][0]) > 0.5
+    # min_boxes is a clutter filter, so it can only ever remove parcels.
+    assert len(bf.trajectories(lon, lat, mslp, thk, 12.0, stride=12,
+                               mslp_sigma=0.0, min_boxes=0.5)) <= len(tr)
