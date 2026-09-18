@@ -569,6 +569,8 @@ class MesoPanel(QWidget):
         self._globe_pane = None
         self._globe_web = None
         self._globe_keep_btn = None
+        self._globe_saved = False        # is the globe on screen kept?
+        self._globe_is_sample = False    # ...or the shipped sample?
         self._globe_path = ""
         self._globe_landed = False
         # Fingerprint of the VIEWER the live page was built from (the baked
@@ -3238,6 +3240,16 @@ class MesoPanel(QWidget):
         owner = self._owner
         if not self._globe_path or owner is None:
             return
+        if self._globe_is_sample:
+            self.status.setText(
+                "This is the sample globe that ships with FrostByte — there "
+                "is nothing of yours to save yet. The build that replaces it "
+                "can be saved.")
+            return
+        if self._globe_saved:
+            self.status.setText("🌐 This globe is already in your output "
+                                "folder.")
+            return
         try:
             kept = owner._keep_preview(self._globe_path)
         except OSError as e:
@@ -3480,10 +3492,19 @@ class MesoPanel(QWidget):
         return True
 
     def _set_globe_saved(self, saved, sample=False):
-        """The pane's keep button: Save, ✓ Saved, or -- on the shipped
-        sample -- disabled and saying there is nothing of yours to keep
-        (the seed is not weather worth filing, and it lives outside the
-        output tree a save resolves against)."""
+        """Whether the globe on screen is already in the output tree, and
+        whether it is the shipped sample (not weather worth filing, and it
+        lives outside the tree a save resolves against).
+
+        The state is RECORDED even though this pane no longer builds its own
+        keep button: the tab chrome's Save is the one road now, and it has to
+        know what it is being asked to keep. When a button is here it reads
+        Save, ✓ Saved, or the disabled sample line."""
+        # A sample is never a saved product of yours: the caller works "saved"
+        # out from "not in the preview scratch", which the shipped seed also
+        # is not.
+        self._globe_is_sample = bool(sample)
+        self._globe_saved = bool(saved) and not self._globe_is_sample
         if self._globe_keep_btn is None:
             return
         if sample:

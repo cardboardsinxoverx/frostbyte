@@ -79,6 +79,13 @@ class _Owner:
         self.spawned = []
         self.armed = []
         self.watch = []
+        self.kept = []
+
+    def _keep_preview(self, path):
+        """The launcher's keep, as a recorder: it files the page and answers
+        with where it landed."""
+        self.kept.append(path)
+        return path
 
     def _mapwin_web_view(self):
         return self.web
@@ -625,14 +632,21 @@ def test_the_shipped_sample_does_not_read_saved(tmp_path):
     owner._is_preview_path = lambda path: path == preview
     p = _panel(owner)
     assert p.show_globe(seed)
-    btn = p._globe_keep_btn
-    assert "Saved" not in btn.text(), "a globe nobody saved reads Saved"
-    assert "Sample" in btn.text() and not btn.isEnabled()
+    # The pane's own Save button is gone: the tab chrome's Save is the one
+    # road now, through _keep_globe. What has to hold is the STATE it reads.
     assert "sample" in p.status.text().lower()
+    assert p._globe_saved is False, "a globe nobody saved reads Saved"
     assert p.show_globe(preview)          # the live build replaces it
-    assert "Save to output folder" in btn.text() and btn.isEnabled()
+    assert p._globe_saved is False
     assert p.show_globe(kept)             # a page reopened from the tree
-    assert btn.text() == "✓ Saved" and not btn.isEnabled()
+    assert p._globe_saved is True
+    # ...and the one save road left reads that state rather than filing again
+    p._keep_globe()
+    assert "already in your output folder" in p.status.text()
+    assert p.show_globe(seed)
+    p._keep_globe()
+    assert "nothing of yours to save" in p.status.text()
+    assert not owner.kept, "the shipped sample was filed as a product"
 
 
 # --- an offline first launch -----------------------------------------------
