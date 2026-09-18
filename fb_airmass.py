@@ -472,75 +472,89 @@ def anticyclone_basins(mslp_hpa, sigma=0.0):
 
 def basin_airmasses(codes, mslp_hpa, water=None, min_cells=MIN_REGION_CELLS,
                     within=None, sigma=0.0, straddle_min=STRADDLE_MIN):
-    """Air masses as anticyclonic basins, labelled ONE FLANK AT A TIME.
+    """Air masses as HOMOGENEOUS patches of code, grouped by anticyclone.
 
-    Each basin of ``anticyclone_basins`` is one body of air. But a basin is
-    labelled per SURFACE, not once overall, and that is the fix for the last
-    thing this kept getting wrong.
+    THE ONE INVARIANT THIS HAS TO KEEP: the code written at a point is the
+    code AT that point. Everything else here is in service of that, because
+    every version that broke it produced a chart that looked right and was
+    not.
 
-    A single arrow per basin cannot be right. One anticyclone modifies in
-    OPPOSITE directions on opposite flanks -- continental air runs offshore
-    down its western side while maritime air comes onshore round its south --
-    so whichever direction a single label picked read backwards half the time,
-    and the label landed at the basin's geometric middle, which is how a
-    maritime code came to sit over Texas (Evan, 2026-09-18: "its not maritime
-    over land").
+    Two earlier designs, and why each failed:
 
-    So the land part and the water part of a basin each get their own entry,
-    each carrying the code that dominates THAT ground. A maritime code can
-    then only ever appear over water and a continental one over land, by
-    construction rather than by luck. Both entries carry the same ``basin``
-    id and ``modifying`` is True on both when their codes differ, so a caller
-    can tie them together and show they are one air mass -- which is the whole
-    content of "the cT over Texas is modifying into the mT over the Atlantic,
-    it's the same high".
+      * SEGMENT BY CODE ALONE (``regions``) loses the air mass. It splits one
+        body of air at exactly the m/c boundary, and that boundary is where
+        the air mass is modifying rather than a frontier between two of them:
+        "the cT over texas is modifying into mT over the atlantic, its the
+        same high pressure" (Evan, 2026-09-18).
+      * SEGMENT BY BASIN AND SURFACE labels each flank with the code holding
+        the most of it, and then writes that code at the flank's GEOMETRIC
+        centre. A flank running from 25 to 50 N holds both polar and tropical
+        air; the mode says polar, the centre lands in the tropical part, and
+        the chart says mP over 573 dam. Evan again: "you labeled something mP
+        above 570 dam near cali".
+
+    So the geometry is a connected component of the code field -- within which
+    the code is constant by construction, making a mismatch impossible -- and
+    the anticyclonic BASIN is carried alongside as an id rather than used to
+    cut anything. Patches sharing a basin are one air mass; where their codes
+    differ, that air mass is modifying, and a caller ties them together.
+
+    Note what this deliberately does NOT forbid: a maritime code over land, or
+    a continental one over water. Both are correct Bergeron -- mP comes ashore
+    in Oregon every winter, and cP sitting on Lake Superior as cPk is the
+    lake-effect setup itself. The prefix describes where air FORMED, not where
+    it is now, and an earlier version that forced codes to match the surface
+    beneath them was over-correcting.
 
     Returns a list of dicts, largest first:
-        code       str         the dominant code on this flank
-        surface    str         'land', 'water', or '' with no mask supplied
-        basin      int         which anticyclone this belongs to
-        modifying  bool        this basin's two flanks disagree
-        mask       bool array  this flank
+        code       str         constant over this patch
+        basin      int         which anticyclone holds most of it
+        modifying  bool        another patch in the same basin has another code
+        surface    str         'land' / 'water', whichever holds more of it
+        mask       bool array  the patch
         cells      int
-        lat_i,     lon_i       an interior point to write the label at
+        lat_i,     lon_i       an interior point, inside the patch
     """
-    from scipy.ndimage import distance_transform_edt
+    from scipy.ndimage import distance_transform_edt, label as _label
 
     c = np.asarray(codes)
     lab = anticyclone_basins(mslp_hpa, sigma=sigma)
     w = None if water is None else np.asarray(water, dtype=bool)
     out = []
-    for key in np.unique(lab):
-        m = lab == key
-        cells = int(m.sum())
-        if cells < int(min_cells):
+    for code in sorted(set(c.ravel().tolist())):
+        if not code:
             continue
-        parts = ([('land', m & ~w), ('water', m & w)] if w is not None
-                 else [('', m)])
-        floor = max(int(min_cells) * 0.25, float(straddle_min) * cells)
-        entries = []
-        for surf, pm in parts:
-            n = int(pm.sum())
-            if n < floor:
-                continue                # a sliver of coast is not a flank
-            named = c[pm]
-            named = named[named != '']
-            if named.size < max(8, 0.05 * n):
-                continue                # too little classified to name
-            vals, counts = np.unique(named, return_counts=True)
-            allowed = pm if within is None else (pm & np.asarray(within, bool))
+        comp, n = _label(c == code)
+        for k in range(1, n + 1):
+            m = comp == k
+            cells = int(m.sum())
+            if cells < int(min_cells):
+                continue
+            # The label point is the deepest cell of the patch's ALLOWED part,
+            # so a patch reaching past the frame is still labelled where it
+            # can be seen instead of being dropped.
+            allowed = m if within is None else (m & np.asarray(within, bool))
             if not allowed.any():
                 continue
             d = distance_transform_edt(allowed)
             j, i = np.unravel_index(int(np.argmax(d)), d.shape)
-            entries.append({'code': str(vals[int(np.argmax(counts))]),
-                            'surface': surf, 'basin': int(key),
-                            'modifying': False, 'mask': pm, 'cells': n,
-                            'lat_i': int(j), 'lon_i': int(i)})
-        if len(entries) == 2 and entries[0]['code'] != entries[1]['code']:
-            for e in entries:
-                e['modifying'] = True
-        out.extend(entries)
+            keys, counts = np.unique(lab[m], return_counts=True)
+            surf = ''
+            if w is not None:
+                wf = float(np.count_nonzero(w & m)) / float(cells)
+                surf = 'water' if wf >= 0.5 else 'land'
+            out.append({'code': str(code),
+                        'basin': int(keys[int(np.argmax(counts))]),
+                        'modifying': False, 'surface': surf,
+                        'mask': m, 'cells': cells,
+                        'lat_i': int(j), 'lon_i': int(i)})
+    # One air mass, more than one character: the patches sharing an
+    # anticyclone whose codes disagree are that air mass modifying.
+    seen = {}
+    for e in out:
+        seen.setdefault(e['basin'], set()).add(e['code'])
+    for e in out:
+        e['modifying'] = len(seen[e['basin']]) > 1
     out.sort(key=lambda r: -r['cells'])
     return out
 

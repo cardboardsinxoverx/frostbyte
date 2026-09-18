@@ -133,8 +133,23 @@ CLASS_SIGMA = 8.0
 # the same rule fb_pressure_centers keeps for its own stamps (sep_deg,
 # edge_deg), and for the same reason -- two labels touching read as one
 # unreadable smear.
-AM_SEP_FRAC = 0.16
+# A 3-character code at this size spans well under a degree on a 60-degree
+# frame, so the floor only has to stop two labels touching -- and it was tuned
+# when there was one label per BASIN, where 0.16 was reasonable. Per PATCH it
+# was suppressing genuine neighbours, including the very partner that makes a
+# modification visible: the mP off California and its mT six degrees south are
+# one air mass, and the wide floor deleted the mT and with it the tie.
+AM_SEP_FRAC = 0.07
 AM_EDGE_FRAC = 0.035
+
+# How far apart two patches may be and still be tied as one air mass, as a
+# fraction of the frame. Steepest-ascent basins are mathematically "which high
+# does this air drain to", and on a broad weak pattern one dominant maximum can
+# capture half a hemisphere -- a basin reaching from California to Quebec is
+# correct arithmetic and not one air mass. The tie asserts identity, so it gets
+# a length it cannot credibly exceed; the patches stay separately labelled
+# either way.
+TIE_MAX_FRAC = 0.30
 
 # The chart's own reading of the two plotted fields, matched to the house
 # thickness chart so the boxes here are the boxes there.
@@ -604,14 +619,16 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
         _by_basin = {}
         for reg in masses:
             _by_basin.setdefault(reg['basin'], []).append(reg)
-        am_at = []
+        am_at, am_xy = [], []
         for reg in masses:
             j, i = reg['lat_i'], reg['lon_i']
             x, y = float(lon2d[j, i]), float(lat2d[j, i])
             if any((x - px) ** 2 + (y - py) ** 2 < (AM_SEP_FRAC * fspan) ** 2
                    for px, py in am_at):
+                am_xy.append(None)
                 continue
             am_at.append((x, y))
+            am_xy.append((x, y))
             # cPk: prefix from history, letter from thickness, suffix from the
             # ground underneath. The arrow appears when the basin holds a real
             # share of both prefixes -- the same air mass, part still over the
@@ -623,15 +640,32 @@ def render(window='conus', hours=12.0, stride=None, min_boxes=0.35,
                     ha='center', va='center', zorder=17.0, transform=pc,
                     path_effects=[pe.withStroke(linewidth=3.4,
                                                 foreground=CASE_COLOR)])
-        for pair in _by_basin.values():
-            if len(pair) == 2 and pair[0].get('modifying'):
-                ax.plot([float(lon2d[p['lat_i'], p['lon_i']]) for p in pair],
-                        [float(lat2d[p['lat_i'], p['lon_i']]) for p in pair],
-                        color='#FFE9A8', lw=1.3, ls=(0, (5, 3)), alpha=0.85,
-                        zorder=16.5, transform=pc,
-                        path_effects=[pe.Stroke(linewidth=2.9,
-                                                foreground=CASE_COLOR),
-                                      pe.Normal()])
+        # Ties between EVERY NEAR PAIR sharing a basin, not a star from the
+        # biggest patch. The star hubbed on the basin's largest member, and a
+        # steepest-ascent basin can run from California to Quebec -- so the
+        # Pacific high's own mP and mT, six degrees apart and plainly one air
+        # mass, were both measured against Quebec, both failed the length cap,
+        # and neither got tied to the other.
+        drawn_at = {id(r): xy for r, xy in zip(masses, am_xy) if xy}
+        for group in _by_basin.values():
+            got = [r for r in group if drawn_at.get(id(r))]
+            if len(got) < 2:
+                continue
+            for a in range(len(got)):
+                for b in range(a + 1, len(got)):
+                    if got[a]['code'] == got[b]['code']:
+                        continue          # nothing is modifying between these
+                    x0, y0 = drawn_at[id(got[a])]
+                    x1, y1 = drawn_at[id(got[b])]
+                    if ((x1 - x0) ** 2 + (y1 - y0) ** 2
+                            > (TIE_MAX_FRAC * fspan) ** 2):
+                        continue
+                    ax.plot([x0, x1], [y0, y1], color='#FFE9A8', lw=1.3,
+                            ls=(0, (5, 3)), alpha=0.85, zorder=16.5,
+                            transform=pc,
+                            path_effects=[pe.Stroke(linewidth=2.9,
+                                                    foreground=CASE_COLOR),
+                                          pe.Normal()])
         # The box numbers dodge the air-mass codes too, not just each other.
         hl_at.extend(am_at)
 
