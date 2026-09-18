@@ -399,43 +399,93 @@ def _storm_globe(scratch, owner):
     return win, str(page)
 
 
-def test_the_storm_globe_save_keeps_its_page_and_says_where(scratch, press):
-    """The one surface whose Save shipped broken. Pressed, it hands the page
-    on screen to the launcher's keep, stops offering to save what is already
-    saved, and names the folder on its own status line."""
+class _Capturer(_Owner):
+    """The launcher's half of the storm globe's capture. `_keep_globe_capture`
+    is what the window calls with the pixels; it records the call and reports
+    where the picture would have landed."""
+    _is_preview_path = staticmethod(G.WeatherLauncherApp._is_preview_path)
+
+    def __init__(self, dst=None, boom=None):
+        super().__init__()
+        self.shots = []
+        self.routed = []
+        self._dst = dst
+        self._boom = boom
+
+    def _keep_globe_capture(self, pixmap, label, where, product=None):
+        self.shots.append((pixmap, label, where, product))
+        if self._boom:
+            raise RuntimeError(self._boom)
+        return self._dst
+
+    def _route_preview_batch(self, paths, label=None):
+        self.routed.append((list(paths), label))
+
+
+# A real 1x1 PNG, as a data: URL -- what the page's exporter hands back. It
+# has to DECODE: the window falls through to grabbing the widget when it does
+# not, and an offscreen grab comes back blank. Written out rather than built
+# with QPixmap.save(), which dumps core under the offscreen platform here.
+_PNG_1PX = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAE"
+    "hQGAhKmMIQAAAABJRU5ErkJggg==")
+
+
+def _shoot(win, png=_PNG_1PX, title="Tropical Systems", sub="0900Z"):
+    """Press Save the way a reader does, with the page answering the way a
+    baked globe does. The capture is a round trip through runJavaScript, so
+    the fake page hands the callback its JSON in the same turn."""
+    import json as _json
+    answer = _json.dumps({"png": png, "title": title, "sub": sub})
+    # The real page stays in place -- swapping the view's page() accessor
+    # segfaults Qt. Only the script call is stubbed, and it answers in the
+    # same turn, which is what makes the press testable without an event loop.
+    win._view.page().runJavaScript = lambda _src, cb: cb(answer)
+    win._bar.save.click()
+
+
+def test_the_storm_globe_save_captures_the_page_and_says_where(scratch, press):
+    """The one surface whose Save shipped broken -- an AttributeError on every
+    click. Save here is a SCREENSHOT of the globe on screen (the page has no
+    engine to re-run), so pressed it hands the launcher the pixels, files them
+    beside the page under globe/, and says on its own status line that the
+    picture went to the Preview tab."""
     if not G.HAVE_WEBENGINE:
         pytest.skip("no QtWebEngine in this environment")
-    kept = os.path.join("kept", "globe", "20260910", "storm_globe.html")
-    owner = _Keeper(dst=kept)
-    win, page = _storm_globe(scratch, owner)
+    kept = os.path.join("kept", "globe", "20260910", "storm_globe.png")
+    owner = _Capturer(dst=kept)
+    win, _page = _storm_globe(scratch, owner)
     try:
-        press(win._bar.save)
-        assert owner.asked == [page], "the keep was not handed the page on screen"
-        assert win._kept
-        assert win._bar.save.text() == G.ProductBar.SAVED
-        assert not win._bar.save.isEnabled()
-        assert any(t.startswith("saved · ") and os.path.dirname(kept) in t
-                   for t in _said(win)), _said(win)
+        _shoot(win, title="Tropical Systems", sub="0900Z")
+        assert len(owner.shots) == 1, "Save never reached the launcher's keep"
+        pixmap, label, where, product = owner.shots[0]
+        assert pixmap is not None and not pixmap.isNull(), "no pixels"
+        assert label == "Tropical Systems"
+        assert where == "0900Z", "the advisory time is what dates the picture"
+        assert product == "globe", \
+            "the capture belongs beside the page it is a picture of"
+        assert owner.routed and owner.routed[0][0] == [kept]
+        assert any("Preview tab" in t for t in _said(win)), _said(win)
+        # A screenshot can be taken again -- the button is not a one-shot.
+        assert win._bar.save.isEnabled()
     finally:
         _gone(win)
 
 
-def test_a_storm_globe_save_that_fails_leaves_the_button_live(scratch, press):
-    """A keep that raises is a sentence on the status line, and the page is
-    still unsaved: ✓ Saved there would tell the reader the page was safe
-    while the sweep still had it."""
+def test_a_storm_globe_capture_that_fails_says_so(scratch, press):
+    """A keep that refuses is a sentence on the status line, not a silent
+    click: the reader has to know no picture was filed."""
     if not G.HAVE_WEBENGINE:
         pytest.skip("no QtWebEngine in this environment")
-    owner = _Keeper(boom="the output folder is read-only")
-    win, page = _storm_globe(scratch, owner)
+    owner = _Capturer(dst=None)            # the keep files nothing
+    win, _page = _storm_globe(scratch, owner)
     try:
-        press(win._bar.save)
-        assert owner.asked == [page]
-        assert not win._kept
-        assert win._bar.save.text() == G.ProductBar.SAVE
+        _shoot(win)
+        assert len(owner.shots) == 1
+        assert not owner.routed, "nothing was filed, so nothing to route"
+        assert any("could not save" in t for t in _said(win)), _said(win)
         assert win._bar.save.isEnabled()
-        assert any("could not save" in t and "read-only" in t
-                   for t in _said(win)), _said(win)
     finally:
         _gone(win)
 
@@ -1116,12 +1166,25 @@ class _Launcher:
     def __init__(self):
         self.deck = _DeckRecorder()
         self._last_product_batch = None
+        self.tagged = []
+        self.synced = 0
 
     def _product_window(self):
         return self.deck
 
     def _update_deck_nav(self):
         pass
+
+    def _sync_products_btn(self, *a, **k):
+        # The launcher keeps the ⧉ Products button in step with the deck; the
+        # stub has no button, only the method the deck road calls.
+        self.synced += 1
+
+    def _remember_tagged(self, tag, count):
+        # The real launcher files the slides a tagged run just added, so a
+        # row's Find and Save can come back to them. Nothing here reads them
+        # back; the stub only has to exist, the way the launcher's does.
+        self.tagged.append((tag, count))
 
     def _fan_register(self, *a, **k):
         return None

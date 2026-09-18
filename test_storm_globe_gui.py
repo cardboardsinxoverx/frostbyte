@@ -1601,10 +1601,13 @@ def test_the_tropical_globe_carries_no_saved_look_dropdown(launcher,
     launcher._storm_globe_win = None
     launcher.on_storm_globe()
     win = launcher._storm_globe_win
-    assert hasattr(win, "_shot_btn"), "the tropical globe grew no capture"
-    assert "Screenshot" in win._shot_btn.text()
-    assert win._shot_btn not in (win._bar.now, win._bar.enlarge)
     from PyQt6.QtWidgets import QComboBox
+    bar = getattr(win, "_bar", None)
+    assert bar is not None and bar.save is not None, \
+        "the tropical globe grew no capture"
+    # The capture moved onto the shared ProductBar, so it carries the standard
+    # 💾 Save label and the tooltip is what says a SCREENSHOT is what you get.
+    assert "screenshot" in bar.save.toolTip().lower(), bar.save.toolTip()
     assert not win.findChildren(QComboBox), \
         "a Saved-look dropdown reached a pane with nothing to re-render"
     # And it must not be reachable as a launcher job either.

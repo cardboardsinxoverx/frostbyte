@@ -414,22 +414,31 @@ RETIRED_040 = {
 # retirements: each maps to the item that fixes it, and the test fails once
 # the key restores, so the entry goes when the fix lands.
 PENDING_040 = {
-    # the hidden model combo has no parent, so the walker never sees it
-    "Regional Maps": {"@fcst_model": "ed3ac04a"},
-    "Satellite & Radar": {
-        # hover took Generate-on-pick's old slot and gets its value
-        f"{_SAT_PANEL}/QCheckBox@6.1": "e7f7213d",
-        f"{_RADAR_PANEL}/QCheckBox@6.1": "e7f7213d",
-        # the player's depth and interval moved to the rail's one set of
-        # dials, and nothing carries the old values over
-        f"{_SAT_PANEL}/MapPlayerControls@4/QComboBox@6": "5f19c1d3",
-        f"{_SAT_PANEL}/MapPlayerControls@4/QComboBox@7": "5f19c1d3",
-        f"{_RADAR_PANEL}/MapPlayerControls@4/QComboBox@6": "5f19c1d3",
-        f"{_RADAR_PANEL}/MapPlayerControls@4/QComboBox@7": "5f19c1d3",
-    },
+    # ed3ac04a (the hidden model combo), e7f7213d (hover in Generate-on-pick's
+    # old slot) and 5f19c1d3 (the players' depth and interval) all landed with
+    # the punch-list clusters, and their keys restore now.
     # a typed value restores only through the line edit's path, which moved
     "Specialty Plots": {"@meso_fhr": "303d6863", _MESO_FHR_TWIN: "303d6863"},
     "Utilities": {"@dtg_zone": "303d6863", _DTG_ZONE_TWIN: "303d6863"},
+}
+
+# Widgets that are still here but that the picker snapshot deliberately skips
+# (fb_state_skip): their value lives in a settings key of its own, so letting
+# the snapshot restore it too would let a stale snapshot -- or a preset -- turn
+# a switch back on behind the reader. Held both ways: a key here that starts
+# restoring through the snapshot is a failure, and so is one that quietly
+# stops being honored by its own settings key (the tests below cover that
+# half).
+OWN_KEY_040 = {
+    "Regional Maps": {
+        "QCheckBox@0.0": "3dbf7423 -- the fan Pre-build switch keeps "
+                         "fan_prebuild_enabled",
+        "QComboBox@0.3": "3dbf7423 -- the Saved-look combo keeps its own key",
+    },
+    "Specialty Plots": {
+        "@interactive_mode": "3dbf7423 -- the Interactive switch keeps its "
+                             "own key",
+    },
 }
 
 # Values the restore skips on purpose because the menu does not list them at
@@ -592,7 +601,8 @@ def test_the_0_4_0_lists_name_only_keys_the_file_has():
     ui = data["ui_state"]
     assert set(data) == set(TOP_LEVEL_040) | {"ui_state"}
     seen = set()
-    for table in (RETIRED_040, PENDING_040, UNLISTED_040, CHOICES_040):
+    for table in (RETIRED_040, PENDING_040, UNLISTED_040, OWN_KEY_040,
+                  CHOICES_040):
         for tab, keys in table.items():
             for key in keys:
                 assert key in ui.get(tab, {}), f"{tab} › {key} is not in the file"
@@ -606,10 +616,11 @@ def test_the_0_4_0_lists_name_only_keys_the_file_has():
 def test_a_settings_file_written_by_0_4_0_restores_every_key_it_still_can(
         tmp_path):
     """Load the released build's settings.json the way a launch does, and
-    hold every key to one of four outcomes: its value is back on the widget
+    hold every key to one of five outcomes: its value is back on the widget
     it named; that widget is gone by a commit named on RETIRED_040; an open
-    item on PENDING_040 is why it fails; or the menu does not list the value
-    at launch (UNLISTED_040). A pending key that starts restoring fails too,
+    item on PENDING_040 is why it fails; the widget keeps its own settings key
+    and the snapshot skips it on purpose (OWN_KEY_040); or the menu does not
+    list the value at launch (UNLISTED_040). A pending key that starts restoring fails too,
     so the list cannot outlive the fixes it waits on."""
     win = window()
     with open(SETTINGS_040, encoding="utf-8") as f:
@@ -646,6 +657,11 @@ def test_a_settings_file_written_by_0_4_0_restores_every_key_it_still_can(
             if restored:
                 problems.append(f"{where} restores now; remove it from "
                                 f"PENDING ({PENDING_040[tab][key]})")
+        elif key in OWN_KEY_040.get(tab, {}):
+            if restored:
+                problems.append(f"{where} restores through the snapshot now; "
+                                f"remove it from OWN_KEY_040 "
+                                f"({OWN_KEY_040[tab][key]})")
         elif key in UNLISTED_040.get(tab, {}):
             if restored:
                 problems.append(f"{where} restores now; remove it from "
