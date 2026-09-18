@@ -14,6 +14,7 @@ THE RULES THESE PIN.
 3. No field is an ERROR, not a placeholder. A fabricated calm world looks
    plausible on screen, which is exactly why it must never exist.
 """
+import base64
 import json
 import re
 from unittest import mock
@@ -368,6 +369,147 @@ def _stack_stub(monkeypatch, gx, gy, **fields):
         lambda ext, catalog=None, valid_dt=None, stride=1,
         want_thermo=False, want_winds=False: base)
     return base
+
+
+def _lambertish(nx=24, ny=14):
+    """A curvilinear lon/lat pair shaped the way RAP's Lambert grid is:
+    the rows bow and the columns lean, so neither axis is a straight
+    lat/lon ladder and the tile wire format cannot take it as it stands."""
+    i = np.linspace(0.0, 1.0, nx)
+    j = np.linspace(0.0, 1.0, ny)
+    ii, jj = np.meshgrid(i, j)
+    lon = -124.0 + ii * 56.0 + 2.0 * np.cos(np.pi * jj)
+    lat = 22.0 + jj * 26.0 + 1.5 * np.cos(np.pi * ii)
+    return lon, lat
+
+
+def test_the_severe_globe_carries_a_rap_conus_inset(monkeypatch):
+    """Evan, 2026-09-17: the thermodynamic and kinematic data should be
+    fueled the way the surface charts are. So every severe product ships
+    a CONUS tile off the RAP stack — the model the CONUS charts draw
+    from — under the GFS world tile, the way build_sfc_tile has always
+    laid RAP/HRRR/RTMA under the global surface blend."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    lx, ly = _lambertish()
+    asked = []
+
+    def _cape(ext, catalog=None, valid_dt=None):
+        asked.append((catalog, tuple(round(v, 1) for v in ext)))
+        if catalog == wm.RAP_CATALOG:
+            return {"lon": lx, "lat": ly,
+                    "sbcape": np.full(lx.shape, 2500.0),
+                    "sbcin": np.zeros(lx.shape), "layers": {}}
+        return {"lon": gx, "lat": gy,
+                "sbcape": np.full(gx.shape, 1500.0),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+
+    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    rap = [a for a in asked if a[0] == wm.RAP_CATALOG]
+    assert rap, "the inset never asked RAP for anything"
+    assert rap[0][1] == tuple(fb_meso_global.SEVERE_INSET_EXT), \
+        "the inset asked for the wrong box"
+    ins = t["_insets"]
+    assert len(ins) == 1 and ins[0]["name"] == "CONUS"
+    assert "RAP" in ins[0]["source"], ins[0]["source"]
+    assert ins[0]["fld"] is not None
+    assert ins[0]["area"] < t["area"], \
+        "the inset must be the smaller tile, or the viewer paints it under"
+    # ...and it landed on a REGULAR mesh inside the box, because the wire
+    # format reads an extent off the corners and samples by proportion
+    e = ins[0]["extent"]
+    assert e[0] == pytest.approx(fb_meso_global.SEVERE_INSET_EXT[0]), e
+    assert e[1] <= fb_meso_global.SEVERE_INSET_EXT[1] + 1e-6, e
+    assert ins[0]["fmeta"]["ticks"] == t["fmeta"]["ticks"], \
+        "the inset wears a different ladder and the seam would show it"
+
+
+def test_the_world_tile_carries_the_rap_it_is_given(monkeypatch):
+    """The inset is not a patch laid over the GFS world: the world tile's
+    OWN field takes RAP where RAP covers, feathered inward at the edge,
+    the way build_sfc_tile's world tile is the RAP/HRRR/RTMA blend rather
+    than GFS with a rectangle on it. Alpha-feathering the tile alone is
+    enough for a 2 m temperature and nowhere near enough for CAPE, where
+    the two models can differ by a factor of two and the seam reads as a
+    bright box over the country."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world(nx=361, ny=181)
+    lx, ly = _lambertish()
+
+    def _cape(ext, catalog=None, valid_dt=None):
+        if catalog == wm.RAP_CATALOG:
+            return {"lon": lx, "lat": ly,
+                    "sbcape": np.full(lx.shape, 4000.0),
+                    "sbcin": np.zeros(lx.shape), "layers": {}}
+        return {"lon": gx, "lat": gy,
+                "sbcape": np.full(gx.shape, 1000.0),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+
+    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert "RAP" in t["source"], \
+        "the world tile took RAP's values without saying so"
+
+    # read the world tile's own field back off the wire
+    q = np.frombuffer(base64.b64decode(t["fld"]["b64"]),
+                      dtype="uint8").reshape(t["fld"]["h"], t["fld"]["w"])
+    lo, hi = t["fld"]["lo"], t["fld"]["hi"]
+    val = np.where(q > 0, lo + (q.astype("float64") - 1) / 254.0 * (hi - lo),
+                   np.nan)
+    e = t["extent"]
+    lons = np.linspace(e[0], e[1], t["fld"]["w"])
+    lats = np.linspace(e[2], e[3], t["fld"]["h"])
+
+    def at(lon, lat):
+        return float(val[int(np.argmin(np.abs(lats - lat))),
+                         int(np.argmin(np.abs(lons - lon)))])
+
+    assert at(-98.0, 38.0) > 3000.0, \
+        "the middle of CONUS is still the GFS value"
+    assert at(20.0, 10.0) == pytest.approx(1000.0, abs=60.0), \
+        "RAP reached the other side of the planet"
+    # ...and the handoff is a RAMP, not a cliff: around the source's edge
+    # there are cells holding neither model's value but a mix of the two.
+    mid = np.isfinite(val) & (val > 1200.0) & (val < 3800.0)
+    assert mid.any(), "the seam is a step, not a feather"
+    assert mid.mean() < 0.05, \
+        "the feather smeared RAP across the planet instead of its edge"
+
+
+def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
+    """A late RAP feed, an hour its archive does not carry, a regrid with
+    nothing to interpolate: none of those may take the globe down with
+    them. The world tile is the product; the inset is a sharpening."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+
+    def _cape(ext, catalog=None, valid_dt=None):
+        if catalog == wm.RAP_CATALOG:
+            raise RuntimeError("RAP is late")
+        return {"lon": gx, "lat": gy,
+                "sbcape": np.full(gx.shape, 1500.0),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+
+    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert t["fld"] is not None and t["_insets"] == []
+
+
+def test_a_single_model_frame_ships_no_rap_inset(monkeypatch):
+    """The same rule the upper-air insets and the surface obs follow: a
+    forecast hour or a named-model pick is that model's own solution,
+    whole. RAP has no forecast on this road at all."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(
+        wm, "fetch_cape_layers",
+        lambda ext, catalog=None, valid_dt=None: {
+            "lon": gx, "lat": gy, "sbcape": np.full(gx.shape, 1500.0),
+            "sbcin": np.zeros(gx.shape), "layers": {}})
+    monkeypatch.setattr(fb_meso_global, "_single_model", lambda: True)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert t["_insets"] == []
 
 
 def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):

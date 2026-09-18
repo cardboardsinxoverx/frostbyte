@@ -2209,29 +2209,84 @@ def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
     return spec, _ladder_fmeta(spec, getattr(wm, cmap_fn_name)())
 
 
-def _masked(field, spec):
-    """The chart's own sub-threshold mask: below `mask` nothing fills."""
-    f = np.asarray(field, dtype="float64")
-    return np.where(f >= float(spec["mask"]), f, np.nan)
+# ---------------------------------------------------------------------------
+# THE SEVERE FAMILIES — and the RAP that fuels them over CONUS
+# ---------------------------------------------------------------------------
+# Four families share one body here: the CAPE ladder and its neighbours
+# (THERMO_PRODUCTS), the composites (COMPOSITE_PRODUCTS), the bulk-shear
+# ladder (SHEAR_PRODUCTS) and the rest of SPC's two pages
+# (PARAM_PRODUCTS). Every one of them is the same shape — one isobaric
+# profile stack (or the model's own CAPE layer fields where the feed
+# carries them), one derivation over it, the chart's ladder as the ramp —
+# so they are ONE function taking the extent and the catalog, and the
+# builders below are the two ways to call it.
+#
+# THE TWO WAYS, AND WHY. The world tile is the GFS 0.25° stack, which is
+# the only model that covers the planet. Over CONUS there is a better one,
+# and the surface family has always used it: build_sfc_tile blends RAP,
+# HRRR and RTMA there and feathers the result into the GFS world. Evan,
+# 2026-09-17: "the thermodynamic and kinematic data should be fueled the
+# same way the surface charts are if possible". So every severe product
+# now ships a CONUS INSET built from the RAP 13 km stack — the same model
+# the CONUS charts draw from, hourly and radar-assimilating, at twice the
+# resolution of the GFS underneath it. The viewer feathers its edges into
+# the world tile and answers the hover from it (smallest tile first), so
+# zooming into the Plains reads RAP and the rest of the planet reads GFS,
+# seam blended, exactly as the surface globe already behaved.
+#
+# The inset is REGRIDDED before it goes on the wire. RAP is a Lambert
+# grid: its lon/lat arrays are curvilinear, and the tile wire format is a
+# regular lat/lon mesh (fb_meso_web.tile reads the extent off the corners
+# and the viewer samples by proportion). Computing on the native grid and
+# interpolating the FINISHED field onto a 0.1° mesh keeps the parcel math
+# exactly where the chart does it and puts only the picture on a mesh.
+SEVERE_INSET_EXT = [-125.0, -66.5, 20.0, 50.0]
+SEVERE_INSET_STEP = 0.1
 
 
-def build_thermo_tile(sub):
-    """CAPE family / MU LI / tropo ducting, mirroring generate_cape_map,
-    generate_muli_map and generate_tropo_map's compute halves on the global
-    extent with the GFS catalog (the same swap the offshore adapters make).
-    Layer fields preferred where the feed carries them, computed parcels
-    otherwise — the chart's own preference order."""
-    import weather_maps as wm
-    import us_weather_maps as us
-    _release_engine(wm)
-    try:
-        _point_global(wm, us)
-        when = _apply_time(wm, us)
-        ext = list(wm.EXTENT)
-        cat = us.GFS_CATALOG
-        fld = None
+def _severe_spec(wm, sub):
+    """(spec, fmeta) for any severe product — the ladder, mask and ramp
+    from whichever of the engine's spec tables owns it. CAPE_KINDS for the
+    buoyancy family and the composites, TROPO_SPEC for ducting, the LI
+    chart's own levels for MU LI, SHEAR_KINDS for the bulk-shear ladder,
+    PARAM_KINDS for the rest of SPC's two pages. Read at RUNTIME, so a
+    retuned chart ladder reaches the globe without a code change."""
+    if sub in PARAM_PRODUCTS:
+        spec = wm.param_spec(sub)
+        return spec, _ladder_fmeta(spec, spec["cmap_fn"]())
+    if sub in SHEAR_PRODUCTS:
+        spec = wm.SHEAR_KINDS[sub]
+        return spec, _ladder_fmeta(spec, wm.get_shear_cmap())
+    if sub == "muli":
+        # The MU LI chart's own ladder and colormap (LI_LEVELS +
+        # get_li_cmap, drawn with extend='min' over LI <= 0). This used to
+        # be a hand-written ladder on the CAPE colormap reversed, which is
+        # a different chart wearing the same name.
+        spec = {"levels": [float(v) for v in wm.LI_LEVELS],
+                "label": "MU Lifted Index (°C)", "mask": 0.0,
+                "sense": "below"}
+        return spec, _ladder_fmeta(spec, wm.get_li_cmap())
+    return _spec_fmeta(sub)
+
+
+def _severe_field(wm, sub, ext, catalog):
+    """(grid_x, grid_y, field, spec, fmeta, u, v, note) for one severe
+    product off ONE stack: the world frame's GFS or the inset's RAP.
+
+    The field is RAW here — masking happens after the regrid, because
+    interpolating an already-masked field pulls values across the holes
+    the mask exists to leave open."""
+    stride = 2 if (ext[1] - ext[0]) > 40 else 1
+    spec, fm = _severe_spec(wm, sub)
+    note = ""
+    gx = gy = fld = u = v = None
+
+    if sub in THERMO_PRODUCTS:
         if sub in ("sbcape", "mucape", "mlcape"):
-            data = wm.fetch_cape_layers(ext, catalog=cat)
+            # The model's OWN layer fields where the feed carries them —
+            # the chart's preference order, and the reason a RAP inset is
+            # worth having: RAP posts its own SBCAPE and 255-0 mb MUCAPE.
+            data = wm.fetch_cape_layers(ext, catalog=catalog)
             layers = (data or {}).get("layers") or {}
             if sub == "sbcape" and data:
                 fld, gx, gy = data["sbcape"], data["lon"], data["lat"]
@@ -2244,22 +2299,17 @@ def build_thermo_tile(sub):
                 if pair is not None and d <= 12000:
                     fld, gx, gy = pair[0], data["lon"], data["lat"]
         if fld is None:
-            prof = wm.fetch_profile_stack(
-                ext, catalog=cat,
-                stride=2 if (ext[1] - ext[0]) > 40 else 1,
-                want_thermo=True, want_winds=(sub == "muli"))
-            if not prof:
-                raise RuntimeError("the profile stack came back empty "
-                                   "(upstream models unavailable)")
+            prof = _severe_stack(wm, ext, catalog, stride, thermo=True,
+                                 winds=(sub == "muli"))
             gx, gy = prof["lon"], prof["lat"]
-            ny_nx = np.asarray(gx).shape
+            shape = np.asarray(gx).shape
             if sub == "muli":
                 fld = wm.compute_mu_li(prof["p"], prof["T"], prof["RH"],
-                                       prof["psfc"]).reshape(ny_nx)
+                                       prof["psfc"]).reshape(shape)
             elif sub == "tropo":
                 fld = wm.compute_ducting_index(
                     prof["p"], prof["T"], prof["RH"], prof["Z"],
-                    prof["psfc"]).reshape(ny_nx)
+                    prof["psfc"]).reshape(shape)
             else:
                 out = wm.compute_parcel_fields(prof["p"], prof["T"],
                                                prof["RH"], prof["Z"],
@@ -2269,71 +2319,33 @@ def build_thermo_tile(sub):
                        "dcape": "dcape", "cape3": "cape3"}[sub]
                 if key not in out and sub == "mucape":
                     key = "mucape"
-                fld = np.asarray(out[key]).reshape(ny_nx)
-        spec_kind = "muli" if sub == "muli" else sub
-        if sub == "muli":
-            # LI has no CAPE_KINDS row: negative = unstable, its own ladder
-            spec = {"levels": [-12, -10, -8, -6, -5, -4, -3, -2, -1, 0],
-                    "label": "MU Lifted Index (°C)", "mask": -900.0}
-            cm = wm.get_cape_cmap()
-            fm = {"label": spec["label"], "lo": -12.0, "hi": 0.0,
-                  "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
-                           for t in np.linspace(1.0, 0.0, 48)],
-                  "ticks": [float(v) for v in spec["levels"]]}
-            fld = np.where(np.asarray(fld, dtype="float64") <= 0.0,
-                           fld, np.nan)
+                fld = np.asarray(out[key]).reshape(shape)
+
+    elif sub in COMPOSITE_PRODUCTS:
+        prof = _severe_stack(wm, ext, catalog, stride, thermo=True,
+                             winds=True)
+        gx, gy = prof["lon"], prof["lat"]
+        shape = np.asarray(gx).shape
+        if sub in ("scp", "scplm", "sigtor", "sigtorf"):
+            out = wm.compute_composites(prof["p"], prof["T"], prof["RH"],
+                                        prof["Z"], prof["psfc"],
+                                        prof["U"], prof["V"],
+                                        lat=prof["lat"])
+            fld = np.asarray(out[sub]).reshape(shape)
         else:
-            spec, fm = _spec_fmeta(spec_kind)
-            fld = _masked(fld, spec)
-        gx = np.asarray(gx, dtype="float64")
-        gy = np.asarray(gy, dtype="float64")
-        if gx.ndim == 1:
-            gx, gy = np.meshgrid(gx, gy)
-        logging.info("global %s: field ready", sub)
-        return _tile(gx, gy, None, None,
-                                name=GLOBAL_TILE_NAME,
-                                source="GFS 0.25° isobaric stack" + when,
-                                field=fld, fmeta=fm, step_deg=0.25)
-    finally:
-        _release_engine(wm)
+            out = wm.compute_parcel_fields(prof["p"], prof["T"], prof["RH"],
+                                           prof["Z"], prof["psfc"])
+            key = {"mueshear": "mucape_calc", "mleshear": "mlcape",
+                   "sbshear": "sbcape"}[sub]
+            if key not in out and sub == "mueshear":
+                key = "mucape"
+            fld = np.asarray(out[key]).reshape(shape)
+            note = " · shear barbs ride the chart (🗺 Chart)"
 
-
-def _param_fmeta(sub):
-    """fmeta off weather_maps' OWN spec for one PARAM_KINDS product — the
-    ladder, the label and the ramp all sampled from the chart's colormap
-    at runtime, the same rule _spec_fmeta follows for the CAPE family.
-    Nothing about how this product looks is written down twice."""
-    import weather_maps as wm
-    spec = wm.param_spec(sub)
-    return spec, _ladder_fmeta(spec, spec["cmap_fn"]())
-
-
-def build_shear_tile(sub):
-    """One bulk-shear product on the globe: the chart's own compute half
-    (compute_effective_shear for the effective layer, compute_bulk_shear
-    for the fixed ones) over the global GFS stack, the chart's ladder and
-    colormap as the ramp.
-
-    FILL-ONLY, like the CAPE+shear composites: the shear VECTOR is what
-    the chart's barbs draw, and the viewer's barb layer means wind — a
-    tile that shipped the shear vector as u/v would put a plausible wind
-    on the readout that no model ever forecast. The source line says
-    where the barbs live, the way build_composite_tile's does."""
-    import weather_maps as wm
-    import us_weather_maps as us
-    _release_engine(wm)
-    try:
-        _point_global(wm, us)
-        when = _apply_time(wm, us)
-        ext = list(wm.EXTENT)
-        spec = wm.SHEAR_KINDS[sub]
-        prof = wm.fetch_profile_stack(
-            ext, catalog=us.GFS_CATALOG,
-            stride=2 if (ext[1] - ext[0]) > 40 else 1,
-            want_thermo=(sub == "eshear"), want_winds=True)
-        if not prof:
-            raise RuntimeError("the profile stack came back empty "
-                               "(upstream models unavailable)")
+    elif sub in SHEAR_PRODUCTS:
+        prof = _severe_stack(wm, ext, catalog, stride,
+                             thermo=(sub == "eshear"), winds=True)
+        gx, gy = prof["lon"], prof["lat"]
         if sub == "eshear":
             du, dv, _eff = wm.compute_effective_shear(
                 prof["p"], prof["T"], prof["RH"], prof["Z"], prof["psfc"],
@@ -2343,23 +2355,291 @@ def build_shear_tile(sub):
             du, dv = wm.compute_bulk_shear(prof["p"], prof["U"], prof["V"],
                                            prof["Z"], prof["psfc"], [d])[d]
         fld = np.hypot(du, dv) * wm.MS_TO_KT
-        fm = _ladder_fmeta(spec, wm.get_shear_cmap())
-        fld = _masked(fld, spec)
-        gx = np.asarray(prof["lon"], dtype="float64")
-        gy = np.asarray(prof["lat"], dtype="float64")
+        note = " · shear barbs ride the chart (🗺 Chart)"
+
+    else:                                    # PARAM_PRODUCTS
+        fam = spec["family"]
+        prof = _severe_stack(wm, ext, catalog, stride,
+                             thermo=(fam != "kine"),
+                             winds=fam.startswith("kine"))
+        gx, gy = prof["lon"], prof["lat"]
+        fld, du, dv, _src = wm._param_fields(sub, spec, prof, "GFS")
+        if fld is None:
+            raise RuntimeError(f"the engine returned no {sub} field")
+        if du is not None and dv is not None:
+            # the tile wants m/s; _param_fields hands back the chart's knots
+            u, v = du / wm.MS_TO_KT, dv / wm.MS_TO_KT
+            if spec.get("barb_note"):
+                note = " · barbs: " + spec["barb_note"]
+
+    gx = np.asarray(gx, dtype="float64")
+    gy = np.asarray(gy, dtype="float64")
+    if gx.ndim == 1:
+        gx, gy = np.meshgrid(gx, gy)
+    return gx, gy, np.asarray(fld, dtype="float64"), spec, fm, u, v, note
+
+
+def _severe_stack(wm, ext, catalog, stride, thermo, winds):
+    """fetch_profile_stack with the refusal these builders all share: no
+    stack is an ERROR, never a fabricated calm field."""
+    prof = wm.fetch_profile_stack(ext, catalog=catalog, stride=stride,
+                                  want_thermo=thermo, want_winds=winds)
+    if not prof:
+        raise RuntimeError("the profile stack came back empty "
+                           "(upstream models unavailable)")
+    return prof
+
+
+def _severe_mask(wm, fld, spec):
+    """The chart's own sub-threshold mask, either way up — one body with
+    the charts (weather_maps.param_mask reads the spec's own 'sense', so
+    an inhibition or LCL ladder fills BELOW its first rung)."""
+    return wm.param_mask(fld, spec)
+
+
+def _to_regular(ext, step, gx, gy, *fields):
+    """A curvilinear (Lambert) field on a regular lat/lon mesh.
+
+    RAP's grid is its own projection's, and the tile wire format is a
+    regular mesh — so the inset's finished fields are interpolated onto
+    one here, linearly, from the finite source points only. Points the
+    source never covered come back NaN and read as absent, which is the
+    same promise every other tile makes about ground it was not built
+    for. A field already on a regular mesh (GFS) passes straight
+    through."""
+    from scipy.interpolate import griddata
+    gx = np.asarray(gx, dtype="float64")
+    gy = np.asarray(gy, dtype="float64")
+    # Regular means EVERY row shares one longitude ladder and every column
+    # one latitude ladder -- not just the first and last of each, which a
+    # bowed grid can satisfy by accident where its bow happens to vanish.
+    regular = (np.allclose(gx, gx[0:1, :], atol=1e-6)
+               and np.allclose(gy, gy[:, 0:1], atol=1e-6))
+    if regular:
+        return (gx, gy) + tuple(fields)
+    tx, ty = np.meshgrid(np.arange(ext[0], ext[1] + step, step),
+                         np.arange(ext[2], ext[3] + step, step))
+    src = np.column_stack((gx.ravel(), gy.ravel()))
+    out = []
+    for f in fields:
+        if f is None:
+            out.append(None)
+            continue
+        vals = np.asarray(f, dtype="float64").ravel()
+        m = (np.isfinite(src[:, 0]) & np.isfinite(src[:, 1])
+             & np.isfinite(vals))
+        if m.sum() < 50:
+            raise RuntimeError("the inset field has almost no finite data")
+        out.append(griddata(src[m], vals[m], (tx, ty), method="linear"))
+    return (tx, ty) + tuple(out)
+
+
+# How wide the RAP -> GFS handoff runs, in degrees. The engine's own
+# tiered blends use 1.5 (weather_maps.coverage_weight), and that is right
+# for what they blend: two models' 2 m temperature differ by a degree, so
+# a degree and a half of ramp hides the seam completely. CAPE is not that
+# field. RAP's hourly analysis can hold twice the GFS forecast's buoyancy
+# over the same ground, and 1.5 degrees of ramp between two such fields is
+# a bright rectangle with slightly soft edges -- the "two different things
+# on one map" complaint this whole change started from, in a new place.
+# Four degrees spreads the disagreement over a band the eye reads as a
+# gradient, and costs RAP nothing where it matters: the Plains and the
+# Midwest are nowhere near its edges.
+def _regular_mesh(ext, step):
+    """The lat/lon mesh a tile ships on: [w, e] x [s, n] at `step`."""
+    return np.meshgrid(np.arange(ext[0], ext[1] + step, step),
+                       np.arange(ext[2], ext[3] + step, step))
+
+
+def _sample_regular(gx, gy, fld, tx, ty):
+    """`fld`, which lives on the regular mesh (gx, gy), read at (tx, ty).
+
+    Bilinear, and axis-order-blind: the global grids run north-first
+    (gy[0] = +90) while an interpolator wants ascending axes, so the
+    field is flipped rather than the caller having to know which way up
+    this particular product's grid came off the engine."""
+    from scipy.interpolate import RegularGridInterpolator
+    lon = np.asarray(gx)[0, :]
+    lat = np.asarray(gy)[:, 0]
+    f = np.asarray(fld, dtype="float64")
+    if lat[0] > lat[-1]:
+        lat, f = lat[::-1], f[::-1, :]
+    if lon[0] > lon[-1]:
+        lon, f = lon[::-1], f[:, ::-1]
+    it = RegularGridInterpolator((lat, lon), f, bounds_error=False,
+                                 fill_value=np.nan)
+    return it(np.column_stack((np.asarray(ty).ravel(),
+                               np.asarray(tx).ravel()))).reshape(
+                                   np.asarray(tx).shape)
+
+
+SEVERE_MERGE_FEATHER = 4.0
+
+
+def _merge_over(gx, gy, base, sx, sy, src, feather_deg=SEVERE_MERGE_FEATHER):
+    """`src` merged into `base` where it has real coverage, feathered
+    inward at the edge — the rule weather_maps' own tiered blends use
+    (coverage_weight: a smoothstep measured INWARD from the edge of real
+    data, so the handoff has no slope discontinuity and no fabricated
+    ring outside the model's domain), over SEVERE_MERGE_FEATHER.
+
+    THIS IS WHAT KEEPS THE INSET FROM READING AS A BOX. Alpha-feathering
+    the tile in the viewer is enough where the two models agree — the
+    surface family's 2 m fields differ by a degree — and nowhere near
+    enough for CAPE, where RAP's hourly analysis can hold twice the GFS
+    forecast's buoyancy. A 1.5-degree alpha ramp between two such fields
+    is a bright rectangle with soft edges. So the world tile carries the
+    merged field, exactly as build_sfc_tile's world tile carries the RAP/
+    HRRR/RTMA blend rather than GFS with a patch over it."""
+    from scipy import ndimage
+    from scipy.interpolate import griddata
+    gx = np.asarray(gx, dtype="float64")
+    gy = np.asarray(gy, dtype="float64")
+    base = np.asarray(base, dtype="float64")
+    sx = np.asarray(sx, dtype="float64")
+    sy = np.asarray(sy, dtype="float64")
+    vals = np.asarray(src, dtype="float64").ravel()
+    pts = np.column_stack((sx.ravel(), sy.ravel()))
+    m = np.isfinite(pts[:, 0]) & np.isfinite(pts[:, 1]) & np.isfinite(vals)
+    if m.sum() < 50:
+        return base
+    # Only the window the source can reach: triangulating 120,000 CONUS
+    # points against a million-cell planet is work with no answer in it.
+    win = ((gx >= np.nanmin(sx)) & (gx <= np.nanmax(sx))
+           & (gy >= np.nanmin(sy)) & (gy <= np.nanmax(sy)))
+    if not win.any():
+        return base
+    got = griddata(pts[m], vals[m],
+                   np.column_stack((gx[win], gy[win])), method="linear")
+    real = np.zeros(gx.shape, dtype=bool)
+    real[win] = np.isfinite(got)
+    if not real.any():
+        return base
+    on = np.full(gx.shape, np.nan)
+    on[win] = got
+    res = abs(float(gx[0, 1] - gx[0, 0])) or 0.25
+    # The mesh's OWN boundary counts as an edge. Without the pad the
+    # distance transform only sees uncovered cells INSIDE the array, so a
+    # source that reaches the last column scored full weight there — and
+    # the inset, whose mesh is cut at the box while the fetch runs a
+    # degree wider, came out full-strength RAP at an edge where the world
+    # tile under it was nearly all GFS. That difference is the seam, and
+    # it is one pixel wide because the ramp never ran.
+    inside = ndimage.distance_transform_edt(
+        np.pad(real, 1, constant_values=False))[1:-1, 1:-1]
+    t = np.clip(inside * res / feather_deg, 0.0, 1.0)
+    wt = t * t * (3.0 - 2.0 * t)
+    out = np.where(real & ~np.isfinite(base), on, base)
+    both = real & np.isfinite(base)
+    return np.where(both, wt * on + (1.0 - wt) * base, out)
+
+
+def _severe_conus(wm, sub, when, gx, gy, fld):
+    """The CONUS half of a severe product, off the RAP stack: the world
+    field with RAP merged into it over CONUS, and the fine inset tile
+    that carries RAP's own resolution for a reader who zooms in.
+
+    Both halves, because that is what the surface globe does — the world
+    tile IS the blend (build_sfc_tile), and the inset re-runs it where the
+    finer models have detail to show. Returns (world_field, [inset]).
+
+    Runs INSIDE the caller's borrow (after _point_global and _apply_time,
+    before the final reset), like _inset_tiles: it re-points EXTENT at
+    CONUS and restores nothing, because the caller's finally resets the
+    engine for everyone.
+
+    NEVER FATAL. A RAP feed that is late, an hour its archive does not
+    carry, a regrid with nothing to interpolate — any of those leaves the
+    GFS world field exactly as it was and logs why. A globe that failed
+    because its inset failed would be a worse trade than the inset."""
+    try:
+        ext = list(SEVERE_INSET_EXT)
+        wm.EXTENT[:] = ext
+        rx, ry, rf, spec, fm, u, v, note = _severe_field(
+            wm, sub, ext, wm.RAP_CATALOG)
+        merged = _merge_over(gx, gy, fld, rx, ry, rf)
+        # The inset is the BLEND at RAP's own resolution, not RAP alone.
+        # Shipping the bare model here put the seam back: the world tile
+        # under it had already faded to GFS at the box edge while the tile
+        # over it was full-strength RAP to its last row, so the viewer's
+        # own 1.5-degree alpha ramp had the whole model difference to hide
+        # and drew a rectangle over the country. build_sfc_tile's CONUS
+        # inset has always been the blend re-run finer, for this reason.
+        tx, ty = _regular_mesh(ext, SEVERE_INSET_STEP)
+        fine = _merge_over(tx, ty, _sample_regular(gx, gy, merged, tx, ty),
+                           rx, ry, rf)
+        _tx, _ty, tu, tv = _to_regular(ext, SEVERE_INSET_STEP,
+                                       rx, ry, u, v)
+        t = _tile(tx, ty, tu, tv, name="CONUS",
+                  source="RAP 13 km isobaric stack" + when + note,
+                  field=_severe_mask(wm, fine, spec), fmeta=fm,
+                  step_deg=SEVERE_INSET_STEP)
+        logging.info("global %s: CONUS inset ready (RAP)", sub)
+        return merged, [t]
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("global %s: CONUS inset skipped (%s)", sub, e)
+        return fld, []
+
+
+def _build_severe(sub):
+    """Any product of the four severe families as a global data tile: the
+    GFS world frame, plus the RAP CONUS inset under it.
+
+    Same engine-borrow rules as every other builder — the engine is
+    BORROWED, reset on the way in and on every way out."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    _release_engine(wm)
+    try:
+        _point_global(wm, us)
+        when = _apply_time(wm, us)
+        gx, gy, fld, spec, fm, u, v, note = _severe_field(
+            wm, sub, list(wm.EXTENT), us.GFS_CATALOG)
         logging.info("global %s: field ready", sub)
-        return _tile(gx, gy, None, None, name=GLOBAL_TILE_NAME,
-                     source="GFS 0.25° isobaric stack" + when
-                            + " · shear barbs ride the chart (🗺 Chart)",
-                     field=fld, fmeta=fm, step_deg=0.25)
+        # single-model frames take no CONUS half (see build_tile): a
+        # forecast hour or a named-model pick is that model's own
+        # solution, whole, and RAP has no forecast on this road at all.
+        src = "GFS 0.25° isobaric stack"
+        insets = []
+        if not _single_model():
+            fld, insets = _severe_conus(wm, sub, when, gx, gy, fld)
+            if insets:
+                src += " · RAP 13 km over CONUS"
+        t = _tile(gx, gy, u, v, name=GLOBAL_TILE_NAME,
+                  source=src + when + note,
+                  field=_severe_mask(wm, fld, spec), fmeta=fm,
+                  step_deg=0.25)
+        t["_insets"] = insets
+        return t
     finally:
         _release_engine(wm)
 
 
+def build_thermo_tile(sub):
+    """CAPE family / MU LI / tropo ducting, mirroring generate_cape_map,
+    generate_muli_map and generate_tropo_map's compute halves — the GFS
+    stack worldwide, RAP over CONUS. Layer fields preferred where the feed
+    carries them, computed parcels otherwise: the chart's own order."""
+    return _build_severe(sub)
+
+
+def build_shear_tile(sub):
+    """One bulk-shear product: the chart's own compute half
+    (compute_effective_shear for the effective layer, compute_bulk_shear
+    for the fixed ones).
+
+    FILL-ONLY, like the CAPE+shear composites: the shear VECTOR is what
+    the chart's barbs draw, and the viewer's barb layer means wind — a
+    tile that shipped the shear vector as u/v would put a plausible wind
+    on the readout that no model ever forecast. The source line says
+    where the barbs live."""
+    return _build_severe(sub)
+
+
 def build_param_tile(sub):
-    """The rest of SPC's two pages on the globe — helicity, storm motion,
-    the critical angle, the storm-relative and mean winds, the lapse
-    rates, the mixed-layer ingredients and surface theta-e.
+    """The rest of SPC's two pages — helicity, storm motion, the critical
+    angle, the storm-relative and mean winds, the lapse rates, the
+    mixed-layer ingredients and surface theta-e.
 
     ONE compute, shared with the chart: weather_maps._param_fields is the
     same call generate_param_map makes, so the globe cannot compute a
@@ -2367,87 +2647,14 @@ def build_param_tile(sub):
     chart carries a vector (Bunkers motion, the mean wind) ship it as the
     tile's u/v, because there the vector IS the product and the readout's
     'kt' is the right word for it; everything else is fill-only."""
-    import weather_maps as wm
-    import us_weather_maps as us
-    _release_engine(wm)
-    try:
-        _point_global(wm, us)
-        when = _apply_time(wm, us)
-        ext = list(wm.EXTENT)
-        spec, fm = _param_fmeta(sub)
-        fam = spec["family"]
-        prof = wm.fetch_profile_stack(
-            ext, catalog=us.GFS_CATALOG,
-            stride=2 if (ext[1] - ext[0]) > 40 else 1,
-            want_thermo=(fam != "kine"), want_winds=fam.startswith("kine"))
-        if not prof:
-            raise RuntimeError("the profile stack came back empty "
-                               "(upstream models unavailable)")
-        fld, du, dv, src = wm._param_fields(sub, spec, prof, "GFS")
-        if fld is None:
-            raise RuntimeError(f"the engine returned no {sub} field")
-        fld = wm.param_mask(fld, spec)
-        gx = np.asarray(prof["lon"], dtype="float64")
-        gy = np.asarray(prof["lat"], dtype="float64")
-        u = v = None
-        if du is not None and dv is not None:
-            # the tile wants m/s; _param_fields hands back the chart's knots
-            u, v = du / wm.MS_TO_KT, dv / wm.MS_TO_KT
-        src2 = "GFS 0.25° isobaric stack" + when
-        if u is not None and spec.get("barb_note"):
-            src2 += " · barbs: " + spec["barb_note"]
-        logging.info("global %s: field ready", sub)
-        return _tile(gx, gy, u, v, name=GLOBAL_TILE_NAME, source=src2,
-                     field=fld, fmeta=fm, step_deg=0.25)
-    finally:
-        _release_engine(wm)
+    return _build_severe(sub)
 
 
 def build_composite_tile(sub):
-    """SCP / STP straight from compute_composites, and the CAPE+shear pairs
-    as their CAPE fill (the shear barbs are the chart's own inline layer
-    and stay there — the source line says so)."""
-    import weather_maps as wm
-    import us_weather_maps as us
-    _release_engine(wm)
-    try:
-        _point_global(wm, us)
-        when = _apply_time(wm, us)
-        ext = list(wm.EXTENT)
-        prof = wm.fetch_profile_stack(
-            ext, catalog=us.GFS_CATALOG,
-            stride=2 if (ext[1] - ext[0]) > 40 else 1,
-            want_thermo=True, want_winds=True)
-        if not prof:
-            raise RuntimeError("the profile stack came back empty "
-                               "(upstream models unavailable)")
-        gx = np.asarray(prof["lon"], dtype="float64")
-        gy = np.asarray(prof["lat"], dtype="float64")
-        ny_nx = gx.shape
-        src2 = "GFS 0.25° isobaric stack" + when
-        if sub in ("scp", "scplm", "sigtor", "sigtorf"):
-            out = wm.compute_composites(prof["p"], prof["T"], prof["RH"],
-                                        prof["Z"], prof["psfc"],
-                                        prof["U"], prof["V"],
-                                        lat=prof["lat"])
-            fld = np.asarray(out[sub]).reshape(ny_nx)
-        else:
-            out = wm.compute_parcel_fields(prof["p"], prof["T"], prof["RH"],
-                                           prof["Z"], prof["psfc"])
-            key = {"mueshear": "mucape_calc", "mleshear": "mlcape",
-                   "sbshear": "sbcape"}[sub]
-            if key not in out and sub == "mueshear":
-                key = "mucape"
-            fld = np.asarray(out[key]).reshape(ny_nx)
-            src2 += " · shear barbs ride the chart (🗺 Chart)"
-        spec, fm = _spec_fmeta(sub)
-        fld = _masked(fld, spec)
-        logging.info("global %s: field ready", sub)
-        return _tile(gx, gy, None, None,
-                                name=GLOBAL_TILE_NAME, source=src2,
-                                field=fld, fmeta=fm, step_deg=0.25)
-    finally:
-        _release_engine(wm)
+    """SCP / STP straight from compute_composites, and the CAPE+shear
+    pairs as their CAPE fill (the shear barbs are the chart's own inline
+    layer and stay there — the source line says so)."""
+    return _build_severe(sub)
 
 
 def build_sfc_extra_tile(sub):
