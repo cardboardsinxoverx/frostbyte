@@ -718,6 +718,8 @@ class MesoPanel(QWidget):
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(4)
+        self._topbar = self._build_topbar()
+        right.addWidget(self._topbar)
         right.addWidget(self._build_status())
         right.addWidget(self._build_progress())
         right.addWidget(self._build_map(), 1)
@@ -862,8 +864,11 @@ class MesoPanel(QWidget):
         the full width of a tab, folded wherever the 300px column happened to
         cut it, so "Temps Last Global" shared a line and Region's combo could
         land a line away from its caption. Evan, 2026-09-06: "reorganize and
-        redone completely... it's very sloppy." It is three bordered cards
-        now, the same form language the specialty rails wear (fb_railform):
+        redone completely... it's very sloppy." It became three bordered
+        cards, the same form language the specialty rails wear (fb_railform)
+        — and on 2026-09-18 the second and third LEFT the rail for the bar
+        over the globe (_build_topbar), so only the location card is placed
+        here. Their widgets are still built here, in the old order:
 
           · location — Region and Sector
           · Live layers — Isotherms, the four live globe overlays, and
@@ -939,19 +944,12 @@ class MesoPanel(QWidget):
         fb_railform.let_expand(self.sector)
         r.addWidget(self.sector, 1)
 
-        # --- live layers: what rides on the globe, repainted in place -----
-        # One named grid for the four live overlays, so they read as the
-        # family they are: flipping one never re-renders a chart, it just
-        # redraws the page it is already on.
-        layers = _card("Live layers")
-        lg = QGridLayout()
-        lg.setContentsMargins(0, 0, 0, 0)
-        lg.setHorizontalSpacing(6)
-        lg.setVerticalSpacing(4)
-        layers.addLayout(lg)
-
-        # --- actions: build it, file it, and the pane itself ---------------
-        actions = _card()
+        # --- the live layers and the actions -------------------------------
+        # BUILT here, PLACED by _build_topbar: they were two more cards in
+        # this rail until 2026-09-18, and ride the bar over the globe now —
+        # the same place the Satellite & Radar globe keeps its switches and
+        # its Now / Save / Enlarge, so the controls are in one spot on every
+        # tab. The rail keeps what is navigation: where, and which parameter.
 
         self.fit_btn = QPushButton("\u2922 Fit")
         self.fit_btn.setObjectName("Outline")
@@ -974,7 +972,8 @@ class MesoPanel(QWidget):
         # The tab is where you find it; the window is where you read a chart at
         # full screen. Mirrors sector_map's pop-out on the satellite panel.
         self.popout_btn = QPushButton("\u29c9 Enlarge")
-        self.popout_btn.setObjectName("Outline")
+        # Filled, like ProductBar's: it closes the same Refresh / Save /
+        # Enlarge trio the other globes end their bars with.
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
             "Detach this panel into its own window \u2014 minimize, maximize and "
@@ -1006,7 +1005,8 @@ class MesoPanel(QWidget):
             "and file the full broadcast-banner product. Takes as long as a "
             "fresh render.\n"
             "The Products view's Generate buttons follow this same setting.")
-        fb_railform.let_expand(self.saved_look)
+        # Wide enough for "Broadcast (TV)"; on a bar, not filling a rail line.
+        self.saved_look.setFixedWidth(136)
 
         # This panel writes nothing to the output tree itself in Minimal (see
         # the module docstring) -- Save hands the chart on screen to the
@@ -1097,27 +1097,6 @@ class MesoPanel(QWidget):
             "It does not press Generate for you: spending a render is that "
             "page's decision, not this button's.")
         self.chart_btn.clicked.connect(self._chart_in_products)
-
-        # A wrapping run, not a rigid row: three buttons at their natural
-        # widths sit a hair over the column on some font metrics, and a
-        # 4px overrun here is what puts the scrollbar on top of everything.
-        actions.addWidget(fb_railform.flow_run(
-            [self.globe_world_btn, self.chart_btn, self.globe_last_btn]))
-        # The FILE line is the combo and the button it governs, and only
-        # those. ⧉ Enlarge rode here too and did not fit: caption 62 +
-        # combo 92 + two 80px buttons is 332px of rigid QHBoxLayout in a
-        # 300px rail, so the rail's inner widget stretched to 348 and the
-        # last button was drawn off the right edge -- "⧉ Enlarg", clipped
-        # mid-word, on every screenshot of this panel. It belongs with the
-        # pane controls anyway (this docstring has said so all along:
-        # "the pane itself (Fit / Hide controls / Pop out)"), and down
-        # there it is in a wrapping run rather than a rigid row, which is
-        # what keeps a wider font from doing this again.
-        r = _line(actions, "Saved look")
-        r.addWidget(self.saved_look, 1)
-        r.addWidget(self.save_btn)
-        actions.addWidget(fb_railform.flow_run(
-            [self.fit_btn, self.collapse_btn, self.popout_btn]))
 
         # --- the live layers themselves ------------------------------------
         # Isotherms rides the same window.FB_LAYER road as the four
@@ -1260,13 +1239,82 @@ class MesoPanel(QWidget):
         # payload; the toggle drives them live (no rebuild, no reload).
         self.boxology.toggled.connect(lambda _on: self._push_globe_box())
 
-        lg.addWidget(self.globe_iso, 0, 0)
-        lg.addWidget(self.globe_sat, 0, 1)
-        lg.addWidget(self.globe_radar, 1, 0)
-        lg.addWidget(self.globe_nws, 1, 1)
-        lg.addWidget(self.globe_sfc, 2, 0, 1, 2)
-        lg.addWidget(self.boxology, 3, 0)
         return strip
+
+    def _build_topbar(self):
+        """The control bar over the globe: live layers, then the actions.
+
+        THE SAME PLACE ON EVERY TAB. These were two cards in the left rail,
+        while the Satellite & Radar globe kept its switches and its
+        Now / Save / Enlarge on a bar across the top of the map — so the
+        same kind of control was in a different corner depending on the tab.
+        Evan, 2026-09-18: "that way all the buttons are in the same spot for
+        each tab."
+
+        The same shape as that bar, then: switches from the left, the
+        buttons after them, and at the far right the standard trio in the
+        standard order — refresh it, keep it, enlarge it (ProductBar's
+        Now · Save · Enlarge; here ⟳ is "🌐 Refresh" and Save carries the
+        Saved-look combo that governs it).
+
+        The left run WRAPS (fb_railform.flow_run): on a wide window it is
+        one line, on a narrow one the buttons drop to a second, and either
+        way the bar never sets the window's minimum width — this tab is not
+        scroll-wrapped, so a rigid 1500px row here would be the narrowest
+        the whole app could get."""
+        bar = QWidget()
+        bar.setObjectName("Row")        # transparent — see frostbyte_gui QSS
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(4, 0, 4, 2)
+        h.setSpacing(8)
+        for sw in (self.globe_iso, self.globe_sat, self.globe_radar,
+                   self.globe_nws, self.globe_sfc, self.boxology):
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            # A button's height, so a switch and the button beside it share
+            # a center line. Through the sheet, not setFixedHeight: the app
+            # QSS gives every QCheckBox a min-height of its own, and the
+            # style re-applies that over a minimum set from code.
+            sw.setStyleSheet("QCheckBox { min-height: 30px; }")
+        # The Saved-look picker closes the buttons line rather than sitting
+        # beside the 💾 Save it governs. The trio at the far right is RIGID —
+        # it has to hold that corner — so its width is this panel's minimum
+        # width, and with a caption and a combo in it that came to 935px
+        # against the 583 the panel asked for before there was a bar. As
+        # three buttons it is the Satellite globe's Now / Save / Enlarge,
+        # like for like.
+        look = QWidget()
+        look.setObjectName("Row")
+        lk = QHBoxLayout(look)
+        lk.setContentsMargins(8, 0, 0, 0)
+        lk.setSpacing(6)
+        cap = QLabel("Saved look")
+        cap.setObjectName("Muted")
+        cap.setToolTip(self.saved_look.toolTip())
+        lk.addWidget(cap)
+        lk.addWidget(self.saved_look)
+        # TWO LINES, always the same two: the switches, then the buttons.
+        # Left to wrap where it liked, the run put "Hide controls" alone on
+        # a second line at 1920 and somewhere else at every other width —
+        # and a control that moves with the window is the thing this bar
+        # exists to stop. (Each line still wraps within itself on a narrow
+        # window, so the bar's minimum stays one button wide.)
+        run = fb_railform.flow_run(
+            [self.globe_iso, self.globe_sat, self.globe_radar,
+             self.globe_nws, self.globe_sfc, self.boxology,
+             self.chart_btn, self.globe_last_btn,
+             self.fit_btn, self.collapse_btn, look])
+        run.layout().set_break_before(self.chart_btn)
+        h.addWidget(run, 1)
+        trio = QWidget()
+        trio.setObjectName("Row")
+        t = QHBoxLayout(trio)
+        t.setContentsMargins(0, 0, 0, 0)
+        t.setSpacing(8)
+        t.addWidget(self.globe_world_btn)
+        t.addWidget(self.save_btn)
+        t.addWidget(self.popout_btn)
+        h.addWidget(trio, 0, Qt.AlignmentFlag.AlignTop)
+        return bar
 
     def _build_extras(self):
         """The set-once switches, BELOW the parameter wall — see
@@ -2668,6 +2716,9 @@ class MesoPanel(QWidget):
             # a preview is three days from the sweep until it is saved.
             bar = QHBoxLayout()
             bar.setContentsMargins(8, 4, 8, 4)
+            # Said out loud: a nested layout takes its PARENT's spacing, and
+            # the parent's is 0 -- which left these buttons touching.
+            bar.setSpacing(8)
             # THE TIME RAIL: the same product at another hour. Buttons, not
             # a slider — every position is a globe build (the rota warms the
             # neighbors, so a step is usually instant; a cold one says it is

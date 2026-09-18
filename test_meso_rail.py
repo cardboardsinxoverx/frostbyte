@@ -74,12 +74,72 @@ def test_the_map_is_wider_than_the_rail_by_a_mile(panel):
     assert panel.stack.width() > 3 * panel.RAIL_W
 
 
-def test_the_controls_are_all_in_the_rail(panel):
+def test_the_navigation_is_all_in_the_rail(panel):
+    """WHERE and WHICH PARAMETER are the rail's. (The live layers and the
+    actions were too, until 2026-09-18 — see the bar tests below.)"""
     inner = panel._rail.widget()
-    for name in ("region", "sector", "tabs", "save_btn",
-                 "globe_world_btn", "prefetch"):
+    for name in ("region", "sector", "tabs", "prefetch"):
         w = getattr(panel, name)
         assert inner.isAncestorOf(w), f"{name} is not in the rail"
+
+
+# --- the bar over the globe ------------------------------------------------
+BAR_SWITCHES = ("globe_iso", "globe_sat", "globe_radar", "globe_nws",
+                "globe_sfc", "boxology")
+BAR_BUTTONS = ("chart_btn", "globe_last_btn", "fit_btn", "collapse_btn",
+               "saved_look", "globe_world_btn", "save_btn", "popout_btn")
+
+
+def test_the_layers_and_actions_ride_a_bar_over_the_globe(panel):
+    """The Satellite & Radar globe keeps its switches and its Now / Save /
+    Enlarge on a bar across the top of the map; this panel kept the same
+    kinds of control in two cards of the left rail. Evan, 2026-09-18: move
+    them "in a row (there can be two if needed) above the globe. that way
+    all the buttons are in the same spot for each tab"."""
+    inner = panel._rail.widget()
+    for name in BAR_SWITCHES + BAR_BUTTONS:
+        w = getattr(panel, name)
+        assert panel._topbar.isAncestorOf(w), f"{name} is not on the bar"
+        assert not inner.isAncestorOf(w), f"{name} is still in the rail"
+    app.processEvents()
+    assert panel._topbar.geometry().bottom() < panel.stack.geometry().top(), \
+        "the bar is not above the globe"
+
+
+def test_the_bar_ends_in_the_standard_trio(panel):
+    """Refresh it, keep it, enlarge it — at the far right and in ProductBar's
+    order, which is where and how the Satellite globe has them."""
+    app.processEvents()
+    xs = [getattr(panel, n).mapTo(panel, getattr(panel, n).rect().topLeft()).x()
+          for n in ("globe_world_btn", "save_btn", "popout_btn")]
+    assert xs == sorted(xs)
+    for name in BAR_SWITCHES + BAR_BUTTONS[:5]:
+        w = getattr(panel, name)
+        assert w.mapTo(panel, w.rect().topLeft()).x() < xs[0], \
+            f"{name} is right of the trio"
+
+
+def test_the_bar_is_two_lines_and_level(panel):
+    """Switches on one line, buttons on the next, wherever the window's
+    width would have folded them, with the trio level with the first."""
+    app.processEvents()
+
+    def top(name):
+        w = getattr(panel, name)
+        return w.mapTo(panel, w.rect().topLeft()).y()
+
+    assert len({top(n) for n in BAR_SWITCHES}) == 1
+    assert len({top(n) for n in BAR_BUTTONS[:4]}) == 1
+    assert top("chart_btn") > top("boxology")
+    assert top("globe_world_btn") == top("globe_iso")
+    # (That they also share a HEIGHT is the app stylesheet's doing — one
+    # 30px control height — and this bare panel wears no sheet.)
+
+
+def test_the_bar_does_not_set_the_windows_width(panel):
+    """This tab is not scroll-wrapped, so the panel's minimum IS the app's.
+    The bar's first draft asked for 1234px."""
+    assert panel.minimumSizeHint().width() <= 835
 
 
 def test_the_status_and_progress_stay_with_the_chart(panel):
@@ -99,19 +159,15 @@ def _rail_card_of(w):
     return node
 
 
-def test_the_strip_is_grouped_cards(panel):
+def test_the_strip_is_a_grouped_card(panel):
     """The strip used to be one FlowLayout of eighteen controls folding
     wherever 300px cut it — "Temps Last Global" on one line. Evan,
     2026-09-06: "reorganize and redone completely... it's very sloppy." It
-    is bordered cards now (fb_railform's language): Region and Sector share
-    the location card, the live overlays share the layers card."""
+    became bordered cards (fb_railform's language); Region and Sector still
+    share the location card, and the other two are the bar's now."""
     where = _rail_card_of(panel.region)
     assert where is not None, "Region is not inside a rail card"
     assert where.isAncestorOf(panel.sector), "Region and Sector split up"
-    layers = _rail_card_of(panel.globe_sat)
-    assert layers is not None and layers is not where
-    for w in (panel.globe_iso, panel.globe_radar, panel.globe_nws):
-        assert layers.isAncestorOf(w), "the live overlays scattered"
 
 
 def test_the_set_once_switches_sit_below_the_wall(panel):
@@ -131,22 +187,21 @@ def test_the_set_once_switches_sit_below_the_wall(panel):
     wall = idx_of(panel.tabs)
     assert wall >= 0
     assert idx_of(panel.region) < wall, "the location card sank"
-    assert idx_of(panel.globe_sat) < wall, "the layer switches sank"
     for w in (panel.temp_stamps, panel.roads,
               panel.prefetch, panel.globe_auto):
         assert idx_of(w) > wall, "a set-once switch is back above the wall"
 
 
-def test_boxology_is_a_live_layer_above_the_wall(panel):
+def test_boxology_is_a_live_layer_beside_isotherms(panel):
     """Boxology spent ten days under the wall with the set-once switches, a
     thirty-button scroll below the thickness globe it paints, and read as
     removed. Evan, 2026-09-16: "please put the boxology option back, that is
     unique to this app". On the globe it is Isotherms' kind of switch — the
-    bands ship in the page, FB_BOX draws them live — so it rides the Live
-    layers card, where it can be seen without scrolling."""
-    layers = _rail_card_of(panel.globe_iso)
-    assert layers is not None and layers.isAncestorOf(panel.boxology), \
-        "Boxology left the Live layers card"
+    bands ship in the page, FB_BOX draws them live — so it rides with the
+    live layers, on the bar over the globe, where it cannot be scrolled
+    away at all."""
+    assert panel.boxology.parentWidget() is panel.globe_iso.parentWidget(), \
+        "Boxology left the live layers"
     extras = panel._extras
     assert not extras.isAncestorOf(panel.boxology), \
         "Boxology sank back under the parameter wall"

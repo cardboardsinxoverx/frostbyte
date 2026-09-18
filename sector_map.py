@@ -9298,7 +9298,7 @@ class _EmbeddedMixin:
         self._popped = False
         self._popout_home = None        # (layout, index, stretch) to return to
         self._popout_stub = None
-        self.popout_btn = QPushButton("⧉ Pop out")
+        self.popout_btn = QPushButton("⧉ Enlarge")
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
             "Open the map as its own window — full width as well as full "
@@ -9415,7 +9415,7 @@ class _EmbeddedMixin:
         lay.insertWidget(idx, self, stretch)
         self._popout_home = None
         self._popped = False
-        self.popout_btn.setText("⧉ Pop out")
+        self.popout_btn.setText("⧉ Enlarge")
         self.popout_btn.setToolTip(
             "Open the map as its own window — full width as well as full "
             "height, and it can go on another screen.\nClosing the window "

@@ -736,6 +736,163 @@ class FitRow(QLayout):
                 x += hint.width() + self.spacing()
 
 
+class _FrostBurst(QWidget):
+    """The freeze that runs across a button when it is pressed.
+
+    Ice spreads out from the point of the click — a pale wash behind a front,
+    a six-armed crystal growing from the click itself, smaller crystals
+    seeding wherever the front reaches them — holds for a beat, and melts.
+    About half a second, all of it.
+
+    An OVERLAY, not a restyle: a child of the button that is in no layout,
+    takes no mouse events and deletes itself, so the button underneath never
+    changes size, never relayouts and never misses the click that started
+    this. If the button dies mid-animation (a chip bar rebuilding itself on
+    the click) the overlay goes with it, being its child."""
+
+    MS = 560
+    GROW = 0.50            # the fraction of the run the front spends spreading
+
+    def __init__(self, button, pos):
+        super().__init__(button)
+        import math
+        import random
+        from PyQt6.QtCore import QVariantAnimation, QEasingCurve
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setGeometry(button.rect())
+        self._o = QPointF(pos)
+        w, h = button.width(), button.height()
+        self._reach = max(math.hypot(x - pos.x(), y - pos.y())
+                          for x in (0, w) for y in (0, h)) + 2
+        self._radius = min(7.0, h / 2.0)
+        rnd = random.Random()
+        # Segments as (birth distance, x0, y0, x1, y1), in pixels from the
+        # click: a segment starts drawing when the front reaches its root.
+        self._segs = []
+        self._crystal(pos.x(), pos.y(), min(self._reach, max(h * 1.1, 26)),
+                      rnd.uniform(0, math.pi / 3), 0.0, 3)
+        for _ in range(max(3, min(14, w // 22))):
+            x, y = rnd.uniform(3, w - 3), rnd.uniform(3, h - 3)
+            self._crystal(x, y, rnd.uniform(4.0, 8.5),
+                          rnd.uniform(0, math.pi / 3),
+                          math.hypot(x - pos.x(), y - pos.y()), 1)
+        self._t = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(self.MS)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.Linear)
+        self._anim.valueChanged.connect(self._step)
+        self._anim.finished.connect(self.deleteLater)
+        self.show()
+        self.raise_()
+        self._anim.start()
+
+    def _crystal(self, x, y, size, rot, born, branches):
+        import math
+        for k in range(6):
+            a = rot + k * math.pi / 3
+            ca, sa = math.cos(a), math.sin(a)
+            self._segs.append((born, x, y, x + ca * size, y + sa * size))
+            for j in range(1, branches + 1):
+                f = j / (branches + 1.0)
+                bx, by = x + ca * size * f, y + sa * size * f
+                bl = size * 0.42 * (1.0 - f * 0.6)
+                for side in (-1, 1):
+                    b = a + side * math.pi / 3
+                    self._segs.append((born + size * f, bx, by,
+                                       bx + math.cos(b) * bl,
+                                       by + math.sin(b) * bl))
+
+    def _step(self, v):
+        self._t = float(v)
+        self.update()
+
+    def paintEvent(self, _ev):                                 # noqa: N802
+        from PyQt6.QtGui import QPainterPath, QRadialGradient
+        t = self._t
+        grow = min(1.0, t / self.GROW)
+        front = (1.0 - (1.0 - grow) ** 3) * self._reach       # ease-out
+        fade = 1.0 if t < self.GROW else max(0.0, 1.0 - (t - self.GROW)
+                                             / (1.0 - self.GROW)) ** 1.5
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), self._radius, self._radius)
+        p.setClipPath(clip)
+        # The wash: brightest at the click, gone at the front.
+        g = QRadialGradient(self._o, max(front, 1.0))
+        g.setColorAt(0.0, QColor(232, 250, 255, int(120 * fade)))
+        g.setColorAt(0.65, QColor(130, 222, 255, int(80 * fade)))
+        g.setColorAt(1.0, QColor(130, 222, 255, 0))
+        p.fillPath(clip, QBrush(g))
+        # The crystals, each segment growing out from its root as the front
+        # passes it.
+        pen = QPen(QColor(255, 255, 255, int(235 * fade)))
+        pen.setWidthF(1.15)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        for born, x0, y0, x1, y1 in self._segs:
+            if front <= born:
+                continue
+            length = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5 or 1.0
+            k = min(1.0, (front - born) / length)
+            p.drawLine(QPointF(x0, y0),
+                       QPointF(x0 + (x1 - x0) * k, y0 + (y1 - y0) * k))
+        # The rim ices over last and melts with the rest.
+        rim = QPen(QColor(190, 240, 255, int(220 * fade * grow)))
+        rim.setWidthF(1.4)
+        p.setPen(rim)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.7, 0.7, -0.7, -0.7),
+                          self._radius, self._radius)
+        p.end()
+
+
+class _UiPolish(QObject):
+    """The one app-wide event filter: two jobs that have to reach EVERY
+    control, including the ones built by modules that never import this file
+    (sector_map, fb_mapwin, the NEXRAD tools).
+
+    1. A left press on any enabled QPushButton runs the freeze (_FrostBurst).
+    2. A QComboBox being polished is handed the styled delegate its open
+       list needs before the app QSS can reach its rows (_style_combo_popup).
+
+    It sees every event in the process, so the first thing it does is leave:
+    two integer compares and out, for everything that is not one of those."""
+
+    enabled = True         # Settings › "Freeze effect on buttons"
+    _PRESS = QEvent.Type.MouseButtonPress
+    _POLISH = QEvent.Type.Polish
+
+    def eventFilter(self, obj, ev):                            # noqa: N802
+        kind = ev.type()
+        if kind != self._PRESS and kind != self._POLISH:
+            return False
+        try:
+            if kind == self._POLISH:
+                if isinstance(obj, QComboBox):
+                    _style_combo_popup(obj)
+            elif (self.enabled and isinstance(obj, QPushButton)
+                  and obj.isEnabled()
+                  and ev.button() == Qt.MouseButton.LeftButton
+                  and obj.objectName() != "SearchBar"
+                  and obj.width() >= 20 and obj.height() >= 14):
+                _FrostBurst(obj, ev.position())
+        except Exception:                                      # noqa: BLE001
+            pass           # decoration must never cost a click
+        return False
+
+    @classmethod
+    def install(cls, app):
+        """Once per QApplication, however many launchers a test run builds."""
+        if app is None or getattr(app, "_fb_ui_polish", None) is not None:
+            return
+        app._fb_ui_polish = cls(app)
+        app.installEventFilter(app._fb_ui_polish)
+
+
 def _btn_grid(buttons, cols):
     """A block of same-shaped buttons on a grid, `cols` across, every cell the
     same width. A dozen full-width buttons stacked in a column is a wall; the
@@ -780,20 +937,71 @@ def _chevron_asset():
     solid box), so the indicator has to come from an image. Returns a QSS-safe
     url() path, or "" if the cache is not writable — the caller then leaves the
     drop-down unstyled so the platform arrow comes back rather than nothing."""
-    color = C('text_muted')
-    path = os.path.join(fb_paths.CACHE_DIR, f"chevron_{color.lstrip('#')}.svg")
+    return _chevron_svg(C('text_muted'))
+
+
+def _svg_asset(name, svg):
+    """Write `svg` to the cache once and return a QSS-safe url() path, or ""
+    if the cache is not writable. The file name carries a digest of the
+    markup, so a retheme writes new files instead of serving the old colors."""
+    import hashlib
+    tag = hashlib.md5(svg.encode("utf-8")).hexdigest()[:10]
+    path = os.path.join(fb_paths.CACHE_DIR, f"qss_{name}_{tag}.svg")
     try:
         if not os.path.isfile(path):
             os.makedirs(fb_paths.CACHE_DIR, exist_ok=True)
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(
-                    '<svg xmlns="http://www.w3.org/2000/svg" width="10" '
-                    'height="7" viewBox="0 0 10 7"><path d="M1 1.5 L5 5.5 L9 '
-                    f'1.5" fill="none" stroke="{color}" stroke-width="1.6" '
-                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+                fh.write(svg)
     except Exception:                                        # noqa: BLE001
         return ""
     return path.replace("\\", "/")
+
+
+def _chevron_svg(color, up=False):
+    """A 10x7 chevron in `color` — the combo arrow, the menu-button arrow and
+    the spin box's steppers are all this one mark."""
+    d = "M1 5.5 L5 1.5 L9 5.5" if up else "M1 1.5 L5 5.5 L9 1.5"
+    return _svg_asset(
+        "chevron_up" if up else "chevron",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="7" '
+        f'viewBox="0 0 10 7"><path d="{d}" fill="none" stroke="{color}" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        '</svg>')
+
+
+def _switch_svg(track, edge, knob, on):
+    """The 34x18 toggle a QCheckBox wears: a pill with a KNOB in it. A pill
+    that only changes color says "this is lit"; a knob that has moved says
+    which way the switch is thrown, including to someone who cannot tell the
+    two colors apart."""
+    cx = 25 if on else 9
+    return _svg_asset(
+        "switch_on" if on else "switch_off",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="18" '
+        'viewBox="0 0 34 18"><rect x="0.5" y="0.5" width="33" height="17" '
+        f'rx="8.5" fill="{track}" stroke="{edge}"/>'
+        f'<circle cx="{cx}" cy="9" r="6" fill="{knob}"/></svg>')
+
+
+def _radio_svg(ring, fill, dot=None):
+    """The 16x16 radio mark: a ring, and a dot in it when chosen."""
+    inner = f'<circle cx="8" cy="8" r="3.5" fill="{dot}"/>' if dot else ""
+    return _svg_asset(
+        "radio_on" if dot else "radio_off",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" '
+        f'viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="{fill}" '
+        f'stroke="{ring}" stroke-width="1.4"/>{inner}</svg>')
+
+
+def _mix(a, b, t):
+    """Blend hex color `a` toward `b` by `t` (0..1). The theme file names the
+    brand colors; the half-steps a control needs — a button's top edge, a
+    border one notch brighter on hover — are derived here, so a retheme moves
+    them with it instead of leaving a dozen hand-picked hexes behind."""
+    a, b = a.lstrip("#"), b.lstrip("#")
+    ch = [round(int(a[i:i + 2], 16) * (1 - t) + int(b[i:i + 2], 16) * t)
+          for i in (0, 2, 4)]
+    return "#{:02X}{:02X}{:02X}".format(*ch)
 
 
 def build_stylesheet():
@@ -801,17 +1009,95 @@ def build_stylesheet():
     equivalent of the customtkinter theme: every widget class is styled once here
     so the whole app reads as one dark, cyan-accented system."""
     _chevron = _chevron_asset()
+    _chevron_text = _chevron_svg(C('text'))
+    _chevron_hi = _chevron_svg(C('cyan_bright'))
+    _chevron_up = _chevron_svg(C('text_muted'), up=True)
+    # The line a control wears at rest, one notch above the card border so a
+    # neutral button or a field still has an edge ON a card; and the notch
+    # above that for hover. Derived, so a retheme carries them along.
+    _line_hi = _mix(C('border'), C('text'), 0.16)
+    _line_hover = _mix(C('border'), C('text'), 0.38)
     # Every combo in the app is a picker; without an arrow a closed one reads as
     # a plain text box, and an editable one (the DTG zone) doubly so.
     _drop_down = f"""
     QComboBox::drop-down {{
         subcontrol-origin: padding; subcontrol-position: center right;
-        border: none; width: 20px;
+        border: none; width: 22px;
     }}
     QComboBox::down-arrow {{
-        image: url({_chevron}); width: 10px; height: 7px; margin-right: 6px;
+        image: url({_chevron}); width: 10px; height: 7px; margin-right: 8px;
+    }}
+    QComboBox::down-arrow:hover, QComboBox::down-arrow:on {{
+        image: url({_chevron_hi});
     }}
     """ if _chevron else ""
+    # The toggle and the radio mark are images for the same reason the chevron
+    # is: QSS can round a box and fill it, but it cannot put a knob in one.
+    # No writable cache -> the old plain pill, which is still a working switch.
+    _sw = {k: _switch_svg(*v) for k, v in {
+        "off": (C('slider_track'), _line_hi, C('text_muted'), False),
+        "off_hover": (C('slider_track'), _line_hover, C('text'), False),
+        "on": (C('cyan'), C('cyan'), '#FFFFFF', True),
+        "on_hover": (C('cyan_hover'), C('cyan_bright'), '#FFFFFF', True),
+        "off_dis": (C('border_muted'), C('border'), C('text_faint'), False),
+        "on_dis": (C('border'), C('border'), C('text_faint'), True),
+    }.items()}
+    _switch_qss = f"""
+    QCheckBox::indicator {{
+        width: 34px; height: 18px; image: url({_sw['off']});
+    }}
+    QCheckBox::indicator:hover {{ image: url({_sw['off_hover']}); }}
+    QCheckBox::indicator:checked {{ image: url({_sw['on']}); }}
+    QCheckBox::indicator:checked:hover {{ image: url({_sw['on_hover']}); }}
+    QCheckBox::indicator:disabled {{ image: url({_sw['off_dis']}); }}
+    QCheckBox::indicator:checked:disabled {{ image: url({_sw['on_dis']}); }}
+    """ if all(_sw.values()) else f"""
+    QCheckBox::indicator {{
+        width: 34px; height: 18px; border-radius: 9px;
+        background-color: {C('slider_track')};
+        border: 1px solid {C('border')};
+    }}
+    QCheckBox::indicator:checked {{
+        background-color: {C('cyan')};
+        border: 1px solid {C('cyan')};
+    }}
+    QCheckBox::indicator:disabled,
+    QCheckBox::indicator:checked:disabled {{
+        background-color: {C('border_muted')};
+        border: 1px solid {C('border')};
+    }}
+    """
+    _rd = {
+        "off": _radio_svg(_line_hover, C('surface')),
+        "on": _radio_svg(C('cyan'), C('surface'), C('cyan')),
+        "off_dis": _radio_svg(C('border'), C('inset')),
+        "on_dis": _radio_svg(C('border'), C('inset'), C('text_faint')),
+    }
+    _radio_qss = f"""
+    QRadioButton::indicator {{
+        width: 16px; height: 16px; image: url({_rd['off']});
+    }}
+    QRadioButton::indicator:checked {{ image: url({_rd['on']}); }}
+    QRadioButton::indicator:disabled {{ image: url({_rd['off_dis']}); }}
+    QRadioButton::indicator:checked:disabled {{ image: url({_rd['on_dis']}); }}
+    """ if all(_rd.values()) else ""
+    _spin_arrows = f"""
+    QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{
+        subcontrol-origin: border; width: 18px; border: none;
+        background: transparent;
+    }}
+    QAbstractSpinBox::up-button {{ subcontrol-position: top right; }}
+    QAbstractSpinBox::down-button {{ subcontrol-position: bottom right; }}
+    QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{
+        background: {C('surface_high')};
+    }}
+    QAbstractSpinBox::up-arrow {{
+        image: url({_chevron_up}); width: 8px; height: 6px;
+    }}
+    QAbstractSpinBox::down-arrow {{
+        image: url({_chevron}); width: 8px; height: 6px;
+    }}
+    """ if _chevron and _chevron_up else ""
     return f"""
     QWidget {{
         background-color: {C('bg')};
@@ -821,7 +1107,8 @@ def build_stylesheet():
     QToolTip {{
         background-color: {C('surface_high')};
         color: {C('text')};
-        border: 1px solid {C('cyan')};
+        border: 1px solid {_mix(C('cyan'), C('surface_high'), 0.45)};
+        padding: 5px 8px;
     }}
     QFrame#Card, QFrame#Surface {{
         background-color: {C('surface')};
@@ -837,28 +1124,107 @@ def build_stylesheet():
     QLabel#Muted {{ color: {C('text_muted')}; }}
     QLabel#Faint {{ color: {C('text_faint')}; }}
 
+    /* ONE HEIGHT. min AND max: an emoji in a label ("🗺 Flat map") carries
+       a taller line than plain text, and with only a minimum the button
+       grew to fit it — so three buttons on one bar stood at three heights.
+       16 content + 6+6 padding + 1+1 border = ROW_H, the same 30 a combo
+       and a line edit stand at.
+       The border is always THERE (tinted, or transparent on the flat
+       kinds) so that the focus ring recolors it instead of adding one —
+       a border that appears on focus moves the label by a pixel. */
     QPushButton {{
-        background-color: {C('accent')};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+            stop:0 {_mix(C('accent'), '#FFFFFF', 0.10)}, stop:1 {C('accent')});
         color: {C('text')};
-        border: none;
-        border-radius: 6px;
-        padding: 7px 14px;
+        border: 1px solid {_mix(C('accent'), '#FFFFFF', 0.20)};
+        border-radius: 7px;
+        padding: 6px 13px;
         min-height: 16px;
+        max-height: 16px;
         font-weight: bold;
     }}
-    QPushButton:hover {{ background-color: {C('accent_hover')}; }}
-    QPushButton:pressed {{ background-color: {C('accent_active')}; }}
-    QPushButton[fbIcon="true"] {{ padding: 7px 6px; }}
-    QPushButton:disabled {{ background-color: {C('surface_high')}; color: {C('text_faint')}; }}
+    QPushButton:hover {{
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+            stop:0 {_mix(C('accent_hover'), '#FFFFFF', 0.12)},
+            stop:1 {C('accent_hover')});
+        border: 1px solid {_mix(C('accent_hover'), '#FFFFFF', 0.35)};
+    }}
+    QPushButton:pressed {{
+        background-color: {_mix(C('accent'), '#000000', 0.18)};
+        border: 1px solid {C('cyan')};
+    }}
+    QPushButton:checked {{
+        background-color: {C('accent_active')};
+        border: 1px solid {C('cyan_bright')};
+    }}
+    QPushButton[fbIcon="true"] {{ padding: 6px 5px; }}
+    QPushButton:disabled {{
+        background-color: {C('surface_high')};
+        border: 1px solid {C('border_muted')};
+        color: {C('text_faint')};
+    }}
+    /* A button that drops a menu: our chevron, not the platform's 5px
+       triangle, and sitting where a combo's arrow sits. */
+    QPushButton::menu-indicator {{
+        image: url({_chevron_text}); width: 10px; height: 7px;
+        subcontrol-origin: padding; subcontrol-position: center right;
+        right: 9px;
+    }}
+    QPushButton[fbMenu="true"] {{ padding-right: 26px; }}
+    /* THE SECOND VOICE. This used to be a cyan outline, and a product bar
+       of eight cyan-ringed buttons is eight things asking to be pressed
+       first. Neutral at rest, cyan when you reach for it — so the one
+       filled button on a row is the one that reads as the action. */
     QPushButton#Outline {{
+        background-color: {C('surface_high')};
+        border: 1px solid {_line_hi};
+        color: {C('text')};
+    }}
+    QPushButton#Outline:hover {{
+        background-color: {C('outline_btn_hover')};
+        border: 1px solid {C('cyan')};
+        color: {C('cyan_bright')};
+    }}
+    QPushButton#Outline:pressed {{
+        background-color: {C('inset')};
+        border: 1px solid {C('cyan')};
+    }}
+    QPushButton#Outline:checked {{
+        background-color: {C('outline_btn_hover')};
+        border: 1px solid {C('cyan')};
+        color: {C('cyan_bright')};
+    }}
+    QPushButton#Outline:disabled {{
+        background-color: transparent;
+        border: 1px solid {C('border_muted')};
+        color: {C('text_faint')};
+    }}
+    /* The header keeps its cyan ring: three buttons, all app-level, on a
+       band with nothing filled to compete with. */
+    QWidget#HeaderBar QPushButton#Outline {{
         background-color: {C('outline_btn_bg')};
         border: 1px solid {C('cyan')};
         color: {C('text')};
     }}
-    QPushButton#Outline:hover {{ background-color: {C('outline_btn_hover')}; }}
-    QPushButton#Ghost {{ background-color: transparent; color: {C('text_muted')}; }}
-    QPushButton#Ghost:hover {{ background-color: {C('surface_high')}; }}
-    QPushButton#Danger:hover {{ background-color: {C('danger')}; }}
+    QWidget#HeaderBar QPushButton#Outline:hover {{
+        background-color: {C('outline_btn_hover')};
+    }}
+    QWidget#HeaderBar QPushButton#Outline:disabled {{
+        background-color: transparent;
+        border: 1px solid {C('border')};
+        color: {C('text_faint')};
+    }}
+    QPushButton#Ghost {{
+        background-color: transparent; border: 1px solid transparent;
+        color: {C('text_muted')};
+    }}
+    QPushButton#Ghost:hover {{
+        background-color: {C('surface_high')};
+        border: 1px solid {C('border')}; color: {C('text')};
+    }}
+    QPushButton#Danger:hover {{
+        background-color: {C('danger')}; border: 1px solid {C('danger')};
+    }}
 
     /* The satrad rails wear NEXLAB's stacked-menu look (COD's #navigation),
        in the suite's palette: flat full-width rows split by hairlines,
@@ -936,6 +1302,7 @@ def build_stylesheet():
         font-weight: normal;
         padding: 5px 8px;
         min-height: 14px;
+        max-height: 14px;
     }}
     QPushButton#Param:hover {{
         background-color: {C('outline_btn_hover')};
@@ -954,16 +1321,23 @@ def build_stylesheet():
         border: 1px solid {C('surface_high')};
     }}
 
-    QLineEdit {{
-        background-color: {C('surface')};
+    /* FIELDS sit a shade BELOW the card (inset), buttons a shade above it:
+       a thing you type or pick in reads as a well, a thing you press reads
+       as raised, and the two stop looking like the same rounded box. */
+    QLineEdit, QAbstractSpinBox {{
+        background-color: {C('inset')};
         color: {C('text')};
-        border: 1px solid {C('border')};
-        border-radius: 6px;
+        border: 1px solid {_line_hi};
+        border-radius: 7px;
         padding: 6px 10px;
         min-height: 16px;
         selection-background-color: {C('accent')};
     }}
-    QLineEdit:focus {{ border: 1px solid {C('cyan')}; }}
+    QLineEdit:hover, QAbstractSpinBox:hover {{ border: 1px solid {_line_hover}; }}
+    QLineEdit:focus, QAbstractSpinBox:focus {{ border: 1px solid {C('cyan')}; }}
+    QAbstractSpinBox {{ padding-right: 20px; max-height: 16px; }}
+    QAbstractSpinBox:disabled {{ color: {C('text_faint')}; border: 1px solid {C('border_muted')}; }}
+    {_spin_arrows}
     QLineEdit:disabled {{ color: {C('text_faint')}; background-color: {C('inset')}; }}
     /* Live entry validation (see _set_valid): the fbValid dynamic property
        tints the border as the user types — danger for input that can't work,
@@ -975,62 +1349,78 @@ def build_stylesheet():
     QLineEdit[fbValid="good"]:focus {{ border: 1px solid {C('success')}; }}
 
     QComboBox {{
-        background-color: {C('surface')};
+        background-color: {C('inset')};
         color: {C('text')};
-        border: 1px solid {C('border')};
-        border-radius: 6px;
+        border: 1px solid {_line_hi};
+        border-radius: 7px;
         padding: 6px 10px;
         min-height: 16px;
+        /* A LIST under the box, not the platform's menu-style popup: that
+           one pads itself top and bottom with strips the sheet cannot
+           reach, and they paint in the platform's light palette. */
+        combobox-popup: 0;
     }}
-    QComboBox:disabled {{ color: {C('text_faint')}; background-color: {C('inset')}; }}
+    QComboBox:disabled {{
+        color: {C('text_faint')}; border: 1px solid {C('border_muted')};
+    }}
     {_drop_down}
+    /* The open list. Rows with room to land a click on, a rounded highlight
+       like the menus', and the container's own frame named — left alone it
+       is drawn by the platform style, in the platform's LIGHT palette, as a
+       pale edge round a dark list. (The ::item rules only take on a view
+       with a QStyledItemDelegate; _combo() installs one.) */
     QComboBox QAbstractItemView {{
         background-color: {C('inset')};
         color: {C('text')};
         selection-background-color: {C('accent')};
         selection-color: {C('text')};
-        border: 1px solid {C('border')};
+        border: 1px solid {_line_hi};
+        padding: 4px;
         outline: none;
+    }}
+    QComboBox QAbstractItemView::item {{
+        min-height: 24px; padding: 1px 8px; border-radius: 5px;
+    }}
+    QComboBox QAbstractItemView::item:hover {{
+        background-color: {C('surface_high')};
+    }}
+    QComboBox QAbstractItemView::item:selected {{
+        background-color: {C('accent')}; color: {C('text')};
+    }}
+    QComboBoxPrivateContainer {{
+        background-color: {C('inset')}; border: none;
     }}
 
     QMenu {{
         background-color: {C('inset')};
         color: {C('text')};
-        border: 1px solid {C('border')};
-        border-radius: 6px;
-        padding: 4px;
+        border: 1px solid {_line_hi};
+        border-radius: 8px;
+        padding: 5px;
     }}
     QMenu::item {{
-        padding: 5px 18px 5px 12px;
-        border-radius: 4px;
+        padding: 6px 22px 6px 12px;
+        border-radius: 5px;
     }}
     QMenu::item:selected {{
         background-color: {C('accent')};
         color: {C('text')};
     }}
+    QMenu::item:disabled {{ color: {C('text_faint')}; }}
+    QMenu::separator {{
+        height: 1px; background: {C('border')}; margin: 5px 8px;
+    }}
 
-    QCheckBox {{
+    /* The spacing is the gap between the switch and ITS label; the right
+       padding is what keeps the NEXT switch on a bar off this one's label —
+       three switches in a row used to read "Imagery[switch]Radar". */
+    QCheckBox, QRadioButton {{
         background: transparent; color: {C('text')};
-        spacing: 8px; min-height: 22px;
+        spacing: 8px; min-height: 22px; padding-right: 6px;
     }}
-    QCheckBox::indicator {{
-        width: 34px; height: 18px; border-radius: 9px;
-        background-color: {C('slider_track')};
-        border: 1px solid {C('border')};
-    }}
-    QCheckBox::indicator:checked {{
-        background-color: {C('cyan')};
-        border: 1px solid {C('cyan')};
-    }}
-    QCheckBox:disabled {{ color: {C('text_faint')}; }}
-    /* Gray the pill itself when disabled (a context-disabled toggle like the
-       outlook-only Hatching switch must not sit bright-cyan while grayed). The
-       :checked:disabled rule wins over :checked above via higher specificity. */
-    QCheckBox::indicator:disabled,
-    QCheckBox::indicator:checked:disabled {{
-        background-color: {C('border_muted')};
-        border: 1px solid {C('border')};
-    }}
+    QCheckBox:disabled, QRadioButton:disabled {{ color: {C('text_faint')}; }}
+    {_switch_qss}
+    {_radio_qss}
 
     QProgressBar {{
         background-color: {C('inset')};
@@ -1072,23 +1462,38 @@ def build_stylesheet():
     QTabBar::tab:hover {{ background-color: {C('accent_hover')}; color: {C('text')}; }}
 
     QScrollArea {{ border: none; background: transparent; }}
-    QScrollBar:vertical {{ background: {C('inset')}; width: 12px; margin: 0; }}
-    QScrollBar::handle:vertical {{ background: {C('slider_track')}; border-radius: 6px; min-height: 24px; }}
-    QScrollBar:horizontal {{ background: {C('inset')}; height: 12px; margin: 0; }}
-    QScrollBar::handle:horizontal {{ background: {C('slider_track')}; border-radius: 6px; min-width: 24px; }}
+    QScrollBar:vertical {{ background: transparent; width: 12px; margin: 0; }}
+    QScrollBar::handle:vertical {{
+        background: {C('slider_track')}; border-radius: 4px; min-height: 28px;
+        margin: 2px;
+    }}
+    QScrollBar:horizontal {{ background: transparent; height: 12px; margin: 0; }}
+    QScrollBar::handle:horizontal {{
+        background: {C('slider_track')}; border-radius: 4px; min-width: 28px;
+        margin: 2px;
+    }}
+    QScrollBar::handle:hover {{ background: {_line_hover}; }}
+    QScrollBar::handle:pressed {{ background: {C('cyan')}; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
     QSlider::groove:horizontal {{ height: 4px; background: {C('slider_track')}; border-radius: 2px; }}
     QSlider::handle:horizontal {{
-        background: {C('cyan')}; width: 14px; margin: -6px 0; border-radius: 7px;
+        background: #FFFFFF; border: 3px solid {C('cyan')};
+        width: 10px; margin: -6px 0; border-radius: 8px;
     }}
+    QSlider::handle:horizontal:hover {{ border: 3px solid {C('cyan_bright')}; }}
+    QSlider::handle:horizontal:disabled {{
+        background: {C('text_faint')}; border: 3px solid {C('slider_track')};
+    }}
+    QSlider::sub-page:horizontal:disabled {{ background: {C('slider_track')}; }}
     QSlider::sub-page:horizontal {{ background: {C('cyan')}; border-radius: 2px; }}
 
     /* --- Navigation modernization additions (search palette + polish) --- */
     /* Hover/focus affordances so combos and buttons feel responsive and the
        keyboard-focused control is always obvious (mirrors QLineEdit:focus). */
-    QComboBox:hover {{ border: 1px solid {C('border_muted')}; }}
-    QComboBox:focus {{ border: 1px solid {C('cyan')}; }}
+    QComboBox:hover {{ border: 1px solid {_line_hover}; }}
+    QComboBox:focus, QComboBox:on {{ border: 1px solid {C('cyan')}; }}
     QPushButton:focus {{ border: 1px solid {C('cyan_bright')}; }}
 
     /* Command palette (Ctrl+K) result list. */
@@ -2921,6 +3326,7 @@ class JobCard(QFrame):
         self.toggle_btn.setStyleSheet(
             "QPushButton {"
             f"  background:transparent; color:{C('cyan')}; font-weight:bold;"
+            "   border:none;"
             "   font-size:17px; padding:0; padding-bottom:5px; border-radius:5px;"
             "}"
             f"QPushButton:hover {{ background:{C('surface_high')}; }}")
@@ -2934,6 +3340,7 @@ class JobCard(QFrame):
             self.close_btn.setStyleSheet(
                 "QPushButton {"
                 f"  background:transparent; color:{C('danger')}; font-weight:bold;"
+                "   border:none;"
                 "   font-size:15px; padding:0; border-radius:5px;"
                 "}"
                 f"QPushButton:hover {{ background:{C('danger')}; color:#FFFFFF; }}")
@@ -5150,6 +5557,10 @@ class StormGlobeWindow(QWidget, PopsOut):
 
         bar = QHBoxLayout()
         bar.setContentsMargins(8, 4, 8, 4)
+        # Said out loud: a nested layout with no spacing of its own takes its
+        # PARENT's, and the parent here is 0 -- which is how this bar's
+        # buttons came to touch each other.
+        bar.setSpacing(PAD_S)
         self._status = QLabel("starting…")
         self._status.setObjectName("Muted")
         bar.addWidget(self._status)
@@ -5792,6 +6203,10 @@ class SpaceViewPanel(QWidget, PopsOut):
 
         bar = QHBoxLayout()
         bar.setContentsMargins(8, 4, 8, 4)
+        # Said out loud: a nested layout with no spacing of its own takes its
+        # PARENT's, and the parent here is 0 -- which is how this bar's
+        # buttons came to touch each other.
+        bar.setSpacing(PAD_S)
         self.status = QLabel("starting…")
         self.status.setObjectName("Muted")
         bar.addWidget(self.status)
@@ -6365,6 +6780,10 @@ class SatRadGlobePanel(QWidget, PopsOut):
 
         bar = QHBoxLayout()
         bar.setContentsMargins(8, 4, 8, 4)
+        # Said out loud: a nested layout with no spacing of its own takes its
+        # PARENT's, and the parent here is 0 -- which is how this bar's
+        # buttons came to touch each other.
+        bar.setSpacing(PAD_S)
         self.status = QLabel("starting…")
         self.status.setObjectName("Muted")
         bar.addWidget(self.status)
@@ -6474,13 +6893,9 @@ class SatRadGlobePanel(QWidget, PopsOut):
         # is on screen" half to offer beside it.
         self._gen_btn = QPushButton("⤓ Generate")
         self._gen_btn.setObjectName("NexGo")
-        # The rail's accent, spelled out: the #NexGo rule is scoped to the
-        # rail's scroll area, and this button is on the globe's own bar.
-        self._gen_btn.setStyleSheet(
-            f"QPushButton {{ background-color:{C('accent')}; "
-            f"color:{C('text')}; border:none; border-radius:6px; "
-            f"padding:3px 10px; font-weight:bold; }}"
-            f"QPushButton:hover {{ background-color:{C('accent_hover')}; }}")
+        # No sheet of its own: off the rail, a plain QPushButton already IS
+        # the accent, and a private padding here is what stood this button
+        # four pixels shorter than the two beside it.
         self._gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._gen_btn.clicked.connect(
             lambda _c=False: getattr(self._owner, "satrad_generate",
@@ -8313,6 +8728,7 @@ def _section_header(text, hint=None):
     row tags (CONUS / ATL / Skew-T …) so a genuine section title stands apart
     from the controls under it. Returns a QWidget ready to add to a layout."""
     w = QWidget()
+    w.setObjectName("Row")             # a layout, not a surface — see QSS
     v = QVBoxLayout(w)
     v.setContentsMargins(0, PAD_XS, 0, PAD_S)
     v.setSpacing(PAD_XS)
@@ -8567,9 +8983,25 @@ def _engine_choice(label):
     return None, None
 
 
+def _style_combo_popup(cb):
+    """Let the app QSS reach a combo's open list. A QComboBox paints its rows
+    with a private QItemDelegate that ignores ::item rules outright, so the
+    row height, padding and rounded highlight in build_stylesheet only show
+    on a combo that has been handed a QStyledItemDelegate."""
+    from PyQt6.QtWidgets import QStyledItemDelegate
+    if not cb.property("fbPopupStyled"):
+        cb.setProperty("fbPopupStyled", True)
+        cb.setItemDelegate(QStyledItemDelegate(cb))
+        # The list-style popup scrolls past this many rows; the default 10
+        # makes a fifty-state picker a keyhole.
+        cb.setMaxVisibleItems(18)
+    return cb
+
+
 def _combo(values=None, default=None, width=None, editable=False, on_change=None):
     cb = QComboBox()
     cb.setEditable(editable)
+    _style_combo_popup(cb)
     if values:
         cb.addItems([str(v) for v in values])
     if default is not None:
@@ -8689,6 +9121,7 @@ def _menu_btn(text, items, on_pick, width=None, kind="accent"):
         act = menu.addAction(label)
         act.triggered.connect(lambda _checked=False, v=value: on_pick(v))
     b.setMenu(menu)
+    b.setProperty("fbMenu", True)      # room for the chevron — see the QSS
     b._fb_menu = menu          # keep a ref so it isn't GC'd
     if width:
         b.setMinimumWidth(width)
@@ -12264,6 +12697,7 @@ class WeatherLauncherApp(QMainWindow):
         self._presets_menu = QMenu(self._presets_btn)
         self._presets_menu.aboutToShow.connect(self._rebuild_presets_menu)
         self._presets_btn.setMenu(self._presets_menu)
+        self._presets_btn.setProperty("fbMenu", True)
         self._presets_btn.setEnabled(fb_recipes is not None)
         search_row.addWidget(self._presets_btn)
         # Reopen the product window from anywhere. Every map a run makes lands
@@ -12342,23 +12776,8 @@ class WeatherLauncherApp(QMainWindow):
         rib.addWidget(_ribbon_group([parent_btn, tree_btn], "Folders"))
         rib.addWidget(_rule(vertical=True))
 
-        # The clickable basemap. This was the one control on the Preview deck
-        # you could not reach any other way, and the deck is gone -- but it
-        # never belonged to a tab in the first place: "put a point on a map
-        # and tell me about it" is not a step in making a product, it is its
-        # own errand, and it used to require visiting a tab to run it. It
-        # opens the map in the product window, where the click behaves exactly
-        # as it did on the deck.
-        self.ribbon_locator_btn = _btn("\U0001F4CD Pick a point",
-                                       self._pick_locator_region,
-                                       width=None, kind="ghost")
-        self.ribbon_locator_btn.setToolTip(
-            "Open a clickable basemap (CONUS or World), then click anywhere on "
-            "it to run a point product there — weather briefing, meteogram, "
-            "GEFS plume, river gauge, or watch a location. No need to make a "
-            "product first.")
-        rib.addWidget(_ribbon_group([self.ribbon_locator_btn], "Point"))
-        rib.addWidget(_rule(vertical=True))
+        # (📍 Pick a point lived here as a group of its own. It is on the
+        # Mesoanalysis tab's sub-tab strip now — see setup_mesoanalysis_tab.)
 
         # Bundled documentation — always one click away on every tab.
         guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
@@ -12534,6 +12953,9 @@ class WeatherLauncherApp(QMainWindow):
         self._set_jobs_collapsed(self._jobs_collapsed, save=False)
 
         self.setStyleSheet(build_stylesheet())
+        # The freeze on a pressed button, and the styled rows in every
+        # combo's open list — see _UiPolish.
+        _UiPolish.install(QApplication.instance())
         self._init_tab_text_colors()
 
         # Before the tabs: the Generate buttons built below bind the handler
@@ -16079,6 +16501,28 @@ class WeatherLauncherApp(QMainWindow):
         lay = page.layout()
         self.meso_subtabs = QTabWidget()
         lay.addWidget(self.meso_subtabs, 1)
+        # The clickable basemap, on the sub-tab strip's far corner so it is
+        # there from Browse and Products alike. It had a ribbon group to
+        # itself, on every tab — Evan, 2026-09-18: if it is still usable it
+        # "should be an option within the mesoanalysis tab". It is: the flat
+        # CONUS / World / sector / state map whose click runs a point product
+        # (briefing, meteogram, GEFS plume, river gauge, watch) with nothing
+        # rendered first, which the globe's right-click does not offer at
+        # county scale.
+        self.locator_btn = _btn("\U0001F4CD Pick a point",
+                                self._pick_locator_region,
+                                width=None, kind="ghost")
+        self.locator_btn.setToolTip(
+            "Open a clickable basemap (CONUS, World, an SPC sector or a "
+            "state), then click anywhere on it to run a point product there "
+            "— weather briefing, meteogram, GEFS plume, river gauge, or "
+            "watch a location. No need to make a product first.")
+        corner = QWidget()
+        corner.setObjectName("Row")
+        ch = QHBoxLayout(corner)
+        ch.setContentsMargins(0, 0, PAD_XS, PAD_XS)
+        ch.addWidget(self.locator_btn)
+        self.meso_subtabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
         browse = QWidget()
@@ -25492,6 +25936,10 @@ class WeatherLauncherApp(QMainWindow):
         # every attempt. Off sends runs straight to the output tree, exactly as
         # builds before this did.
         self.preview_first = bool(data.get("preview_first", True))
+        # The freeze that runs across a button when it is pressed. On unless
+        # switched off in Settings › General.
+        self.frost_clicks = bool(data.get("frost_clicks", True))
+        _UiPolish.enabled = self.frost_clicks
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         # Which local model to serve when more than one is installed — a
@@ -26707,6 +27155,14 @@ class WeatherLauncherApp(QMainWindow):
             "Show renders in the app first, save the ones I want")
         self.preview_first_switch.setChecked(self.preview_first)
         vv.addWidget(self.preview_first_switch)
+        # Here because General has no "appearance" card and one switch does
+        # not earn one.
+        self.frost_clicks_switch = _switch(
+            "Freeze effect on buttons  —  ice runs across a button when "
+            "you press it")
+        self.frost_clicks_switch.setChecked(self.frost_clicks)
+        self.frost_clicks_switch.toggled.connect(self._save_frost_pref)
+        vv.addWidget(self.frost_clicks_switch)
 
         # Emptying the scratch by hand. The automatic sweep only takes what is
         # already older than PREVIEW_KEEP_DAYS, which is no help to someone who
@@ -27203,6 +27659,14 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._prefetch_stop.set()
         self._refresh_prefetch_status()
+
+    def _save_frost_pref(self, on):
+        """The button freeze, on or off. Takes effect on the next press."""
+        self.frost_clicks = _UiPolish.enabled = bool(on)
+        try:
+            self._update_config(frost_clicks=bool(on))
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
 
     def _save_preview_pref(self, on):
         """Preview-first switch. Takes effect on the NEXT run — a job already
