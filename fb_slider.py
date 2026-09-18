@@ -39,7 +39,7 @@ from PIL import Image as PILImage
 
 log = logging.getLogger(__name__)
 
-BASE = "https://rammb-slider.cira.colostate.edu/data"
+BASE = "https://slider.cira.colostate.edu/data"
 _HDRS = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 
 # Geostationary registration -- identical to the outlook maps'.

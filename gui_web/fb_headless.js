@@ -42,20 +42,98 @@ function Ctx(canvas) {
 }
 ["save", "restore", "beginPath", "closePath", "clip", "stroke", "fill",
  "setTransform", "clearRect", "fillRect", "strokeRect", "rect", "moveTo",
- "lineTo", "arc", "fillText", "strokeText", "setLineDash", "translate",
- "rotate", "drawImage", "createLinearGradient", "measureText"
+ "lineTo", "arc", "arcTo", "fillText", "strokeText", "setLineDash", "translate",
+ "rotate", "scale", "transform", "drawImage", "createLinearGradient",
+ "measureText", "ellipse"
 ].forEach(function (name) {
   Ctx.prototype[name] = function () {
     var rec = {op: name, args: Array.prototype.slice.call(arguments),
                fill: this.fillStyle, stroke: this.strokeStyle,
                lw: this.lineWidth, alpha: this.globalAlpha};
+    if ((name === "arc" && rec.args[2] < 0) ||
+        (name === "ellipse" && (rec.args[2] < 0 || rec.args[3] < 0))) {
+      refuse("Failed to execute '" + name + "': The radius provided is negative.");
+    }
+    // drawing a canvas with no pixels is an InvalidStateError in a browser
+    if (name === "drawImage" && rec.args[0] && rec.args[0].width !== undefined &&
+        (!(rec.args[0].width > 0) || !(rec.args[0].height > 0))) {
+      var de = new Error("Failed to execute 'drawImage': The image argument is a canvas element with a width or height of 0.");
+      de.name = "InvalidStateError";
+      throw de;
+    }
     this.ops.push(rec);
     if (name === "measureText") return {width: (arguments[0] || "").length * 6};
     if (name === "createLinearGradient") {
-      return {addColorStop: function () {}};
+      for (var gi = 0; gi < 4; gi++) {
+        if (typeof rec.args[gi] !== "number" || !isFinite(rec.args[gi])) {
+          var ge = new Error("Failed to execute 'createLinearGradient': argument " +
+                             (gi + 1) + " is not a finite number (" + rec.args[gi] + ").");
+          ge.name = "NotSupportedError";
+          throw ge;
+        }
+      }
+      return new Grad("linear", rec.args);
     }
   };
 });
+
+// A gradient KEEPS ITS STOPS. It used to swallow them, which was fine while
+// the only question asked of a frame was which marks it made -- but a fill
+// can land in exactly the right place and still be the wrong colour, and
+// that is not a hypothetical: the sky's water drew black at night because
+// every stop was a fraction of a sky that had gone out. The object is still
+// a value rather than a mark, so nothing new is pushed and every existing
+// census reads the same.
+function Grad(kind, args) {
+  this.kind = kind;
+  this.args = args;
+  this.stops = [];
+}
+// A STOP A BROWSER WOULD REFUSE IS REFUSED HERE TOO. The stub used to take
+// any offset at all, and that is how the sky's Moon halo shipped a stop of
+// 1.0000000000000002 with every census green: Chromium throws IndexSizeError
+// for anything outside [0, 1] or not a number, and one throw ended the
+// frame with the ground, the planets and the compass undrawn. Same rule for
+// a radial gradient's radii and an arc's, below, because those throw too.
+function refuse(what) {
+  var e = new Error(what);
+  e.name = "IndexSizeError";
+  throw e;
+}
+Grad.prototype.addColorStop = function (at, color) {
+  if (typeof at !== "number" || !(at >= 0 && at <= 1)) {
+    refuse("Failed to execute 'addColorStop' on 'CanvasGradient': The " +
+           "provided value (" + at + ") is outside the range (0.0, 1.0).");
+  }
+  // and a colour that will not parse -- "rgba(255,186,116,NaN)" is the one
+  // a computed alpha produces -- is a SyntaxError in a browser
+  if (typeof color !== "string" || /NaN|Infinity|undefined/.test(color)) {
+    var e = new Error("Failed to execute 'addColorStop' on 'CanvasGradient': " +
+                      "The value provided ('" + color + "') could not be parsed as a color.");
+    e.name = "SyntaxError";
+    throw e;
+  }
+  this.stops.push([at, color]);
+};
+// A radial gradient is a VALUE, not a mark: nothing lands on the canvas until
+// something is filled with it, and the fill is already recorded. Returning the
+// same do-nothing stop collector as createLinearGradient without pushing an op
+// keeps every existing census exactly as it was, while letting the pages that
+// build one (the sky's bloom, the globe's terminator) run instead of dying on
+// a missing method.
+Ctx.prototype.createRadialGradient = function () {
+  var a = Array.prototype.slice.call(arguments);
+  for (var i = 0; i < 6; i++) {
+    if (typeof a[i] !== "number" || !isFinite(a[i])) {
+      refuse("Failed to execute 'createRadialGradient': argument " + (i + 1) +
+             " is not a finite number (" + a[i] + ").");
+    }
+  }
+  if (a[2] < 0 || a[5] < 0) {
+    refuse("Failed to execute 'createRadialGradient': a radius is negative.");
+  }
+  return new Grad("radial", a);
+};
 Ctx.prototype.getImageData = function (x, y, w, h) {
   return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),
           width: w, height: h};
@@ -65,6 +143,10 @@ Ctx.prototype.getImageData = function (x, y, w, h) {
 // thing these tests actually assert on) readable, while letting the field
 // path run to completion instead of dying on a missing method.
 Ctx.prototype.createImageData = function (w, h) {
+  // a browser refuses a zero or non-finite size
+  if (!(w > 0) || !(h > 0) || !isFinite(w) || !isFinite(h)) {
+    refuse("Failed to execute 'createImageData': The source width or height is 0 or not finite.");
+  }
   return {width: w, height: h,
           data: new Uint8ClampedArray(Math.max(0, w * h * 4))};
 };
@@ -73,6 +155,22 @@ Ctx.prototype.putImageData = function () {
                  stroke: this.strokeStyle, lw: this.lineWidth,
                  alpha: this.globalAlpha});
 };
+
+/* A Path2D that only remembers. The aurora builds one filled path per
+   brightness bucket and hands it to ctx.fill(path) -- a real optimisation on
+   a real canvas, and under the stub it was simply a name that did not exist,
+   so any page drawing an aurora died with a ReferenceError.
+   
+   It went unnoticed because the layer only draws at NIGHT, so whether a test
+   met it depended on where on Earth it had moved the observer and what the
+   clock said. Recording the segments keeps ctx.fill(path) countable the way
+   every other mark here is. */
+function Path2D_() { this.ops = []; }
+Path2D_.prototype.moveTo = function (x, y) { this.ops.push(["moveTo", x, y]); };
+Path2D_.prototype.lineTo = function (x, y) { this.ops.push(["lineTo", x, y]); };
+Path2D_.prototype.closePath = function () { this.ops.push(["closePath"]); };
+Path2D_.prototype.arc = function () { this.ops.push(["arc"]); };
+Path2D_.prototype.rect = function () { this.ops.push(["rect"]); };
 
 /* ------------------------------------------------------------- element */
 function El(tag, doc) {
@@ -143,6 +241,10 @@ El.prototype.querySelectorAll = function (sel) { return this._doc.querySelectorA
  * their own known ids, so a real parser buys nothing here. Anything asked
  * for and not found is created on demand, which keeps the stub from having
  * to track markup edits. */
+/* every canvas made with createElement, so reset() can reach the ones no
+   id points at -- the glyph raster in particular */
+var offscreens = [];
+
 function Doc(html) {
   this._by = {};
   this._all = [];
@@ -176,7 +278,11 @@ Doc.prototype.get = function (id) {
   return this._by[id];
 };
 Doc.prototype.getElementById = function (id) { return this._by[id] || null; };
-Doc.prototype.createElement = function (tag) { return new El(tag, this); };
+Doc.prototype.createElement = function (tag) {
+  var el = new El(tag, this);
+  if (String(tag).toLowerCase() === "canvas") offscreens.push(el);
+  return el;
+};
 Doc.prototype.querySelectorAll = function (sel) {
   var out = [];
   this._attr.forEach(function (a) {
@@ -195,6 +301,9 @@ Doc.prototype.addEventListener = function () {};
  * Execute an emitted viewer page under the stub.
  *
  * opts.width/height  size of the plot pane (and of every element's box)
+ * opts.boxes         {id: {x, y, width, height}}: a real box for the elements
+ *                    whose size the page measures (a slider's handle)
+ * opts.storage       a localStorage stand-in shared across runs
  * opts.settle        when false, the ResizeObserver never fires — used to
  *                    reproduce the pre-layout draw the observer exists to fix
  */
@@ -207,14 +316,50 @@ function run(html, opts) {
   doc._all.forEach(function (el) { el.box = {x: 0, y: 0, width: W, height: H}; });
   var pane = doc.getElementById("plot-pane");
   if (pane) pane.box = {x: 0, y: 0, width: W, height: H};
+  // ...and opts.boxes {id: {x, y, width, height}} for the elements whose
+  // size a page's own arithmetic reads. With every element the full pane,
+  // a slider handle was as wide as its bar: the model page's hourAtX
+  // divides by (bar - handle), which came out 0, so every press clamped
+  // to the first or last hour and a scaling bug in between could never
+  // fail a test.
+  Object.keys(opts.boxes || {}).forEach(function (id) {
+    var b = opts.boxes[id], el = doc.get(id);
+    el.box = {x: b.x || 0, y: b.y || 0,
+              width: b.width === undefined ? W : b.width,
+              height: b.height === undefined ? H : b.height};
+  });
 
   var raf = [];
   var observers = [];
   var timers = [];
   // Timers are queued, not real. FB.observe debounces its redraw through
   // setTimeout, so a real one would leave the assertions racing the clock.
-  function setT(fn) { timers.push(fn); return timers.length; }
-  function clearT(id) { if (id >= 1 && id <= timers.length) timers[id - 1] = null; }
+  //
+  // IDS ARE HANDLES, NOT POSITIONS. They used to be the queue index at the
+  // time of the push, and settle() splices the queue empty every drain -- so
+  // a clearTimeout with an id from an EARLIER drain nulled whatever now sat
+  // at that position. FB.observe's debounce does exactly that on every
+  // settle (clearTimeout of its last id, then a fresh setTimeout), and the
+  // victim was the first timer any page had armed since: the model page's
+  // loop interval, killed on the settle that was meant to fire it. A
+  // handle looked up in a table cannot hit anything but its own timer.
+  var tid = 0;
+  var live = {};
+  function setT(fn) { var id = ++tid; live[id] = fn; timers.push(id); return id; }
+  function clearT(id) { delete live[id]; }
+  // AN INTERVAL THAT FIRES ONCE. Without a stub at all, `setInterval` in a
+  // page resolves to node's real one and keeps firing for the life of the
+  // process -- and a page whose interval REDRAWS (the live sky's clock)
+  // grows the ops recorder without bound until v8 runs out of heap. That is
+  // not a hypothetical; it is how this stub was found to be missing.
+  //
+  // Queued once rather than repeated, because settle() drains until nothing
+  // new is scheduled and a faithful interval would never let it finish. One
+  // firing is also the more useful answer: it proves the page armed its
+  // clock and left the census somewhere a test can read, instead of
+  // freezing it before the first tick or spinning past it forever.
+  function setI(fn) { return setT(fn); }
+  function clearI(id) { clearT(id); }
 
   // Window-level listeners are RECORDED, not dropped. The viewers put real
   // behaviour there -- mouseup ends a drag, keydown opens the polar discs --
@@ -241,10 +386,17 @@ function run(html, opts) {
     },
     requestAnimationFrame: function (fn) { raf.push(fn); return raf.length; },
     setTimeout: setT, clearTimeout: clearT,
+    setInterval: setI, clearInterval: clearI,
     ResizeObserver: function (fn) {
       this.observe = function (el) { observers.push({fn: fn, el: el}); };
     }
   };
+  // NO localStorage unless a test hands one over (opts.storage, anything
+  // with getItem/setItem). The pages guard every reach for it, and the
+  // guarded path not throwing is what most tests want; a test about what a
+  // page KEEPS passes one object to two runs, the way two file:// pages
+  // share one store in the app's web profile.
+  if (opts.storage) win.localStorage = opts.storage;
 
   // The page is three <script> blocks: the JSON payload, the inlined core,
   // and the viewer. Concatenating the two code blocks is exactly what the
@@ -265,13 +417,23 @@ function run(html, opts) {
   }
   var code = blocks.join("\n;\n");
 
+  // NOTE: there is deliberately no `Image` in here. The globe viewers reach
+  // for one and expect the reach to FAIL -- their tile loaders fall through
+  // to the field-painting branch when it does, which is how a census of
+  // their draws is possible at all -- so handing them a constructor that
+  // never fires onload leaves every tile pending and empties the rack. A
+  // page that wants a decorative bitmap has to cope with not getting one
+  // (live_sky checks `typeof Image` before it asks), which is the same thing
+  // a reader on a slow first paint sees.
   var fn = new Function(
     "window", "document", "requestAnimationFrame", "ResizeObserver",
     "devicePixelRatio", "console", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "Path2D",
     "var globalThis = window;\n" + code + "\nreturn typeof FB !== 'undefined' ? FB : null;");
 
   var FB = fn(win, doc, win.requestAnimationFrame, win.ResizeObserver,
-              win.devicePixelRatio, console, setT, clearT);
+              win.devicePixelRatio, console, setT, clearT, setI, clearI,
+              Path2D_);
 
   function settle() {
     // Deliver the observer callback, then drain animation frames and queued
@@ -284,7 +446,12 @@ function run(html, opts) {
       var frames = raf.splice(0, raf.length);
       frames.forEach(function (f) { f(); });
       var due = timers.splice(0, timers.length);
-      due.forEach(function (f) { if (f) f(); });
+      due.forEach(function (id) {
+        var f = live[id];
+        if (!f) return;                 // cleared before it fired
+        delete live[id];
+        f();
+      });
     }
   }
   settle();
@@ -315,6 +482,23 @@ function run(html, opts) {
     ops: function (id) {
       var el = doc.getElementById(id);
       return (el._ctx || {ops: []}).ops;
+    },
+    // FORGET EVERY MARK SO FAR, on every canvas there is.
+    //
+    // A test that repaints in a loop -- panning a camera through a sweep of
+    // bearings, stepping a clock -- accumulates the whole history, and the
+    // history is the expensive part: seventy frames of a sky page is a
+    // gigabyte and node stops. Clearing the one canvas under test is not
+    // enough either, because the glyph raster the Sun and Moon are drawn
+    // through is an offscreen of its own and nothing names it.
+    reset: function () {
+      Object.keys(doc._by).forEach(function (k) {
+        var el = doc._by[k];
+        if (el && el._ctx) el._ctx.ops.length = 0;
+      });
+      offscreens.forEach(function (el) {
+        if (el._ctx) el._ctx.ops.length = 0;
+      });
     },
     click: function (sel) {
       var el = doc.querySelector(sel);

@@ -163,8 +163,10 @@ def _thin(grid_x, grid_y, step_deg):
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
-         tlines=None, box=None, box_meta=None,
-         pcp=None, pcp_meta=None, topo=None, topo_meta=None):
+         tlines=None, box=None, box_meta=None, box_time=None,
+         pcp=None, pcp_meta=None, topo=None, topo_meta=None,
+         iso=None, iso_unit="", iso_step=None, swax=None,
+         trails=None, amlabels=None, jmax=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -212,6 +214,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         _bb = (np.asarray(box)[::sy, ::sx].astype("int16") + 8)
         bq = base64.b64encode(np.clip(_bb, 0, 16)
                               .astype("uint8").tobytes()).decode("ascii")
+    # ...and its readout's time, one byte per node beside the band byte
+    # (fb_boxology.box_time_bytes: hours per box on a log scale, or the code
+    # for why a shaded box carries none). Codes, not values -- the viewer
+    # reads them NEAREST like the band, and the words for each held-back
+    # code ride in box_meta["time"].
+    btq = None
+    if bq is not None and box_time is not None:
+        btq = base64.b64encode(np.asarray(box_time, dtype="uint8")[::sy, ::sx]
+                               .tobytes()).decode("ascii")
     # The precip-rate layer, same treatment: the chart draws it through a
     # BoundaryNorm, so a band INDEX per node (0 dry, 1..n the ladder, n+1
     # the over color) reproduces its exact banding — categorical, nearest.
@@ -273,8 +284,27 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                     "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
                             for p in t2["pts"]]}
                    for t2 in (tlines or []) if len(t2.get("pts", [])) >= 2],
+        # AIR-MASS ORIGIN's two channels. TRAILS are back-trajectories:
+        # SOLID (tlines is dashed, being contours), each carrying its own
+        # colour and the bolus count it delivered -- a signed decimal, where
+        # tlines' label is a rounded contour value. AMLABELS are TEXT at a
+        # point, which `marks` cannot carry: marks quantizes to a number and
+        # an air-mass code is 'mTw'.
+        "trails": [{"c": str(t3["color"]),
+                    "b": round(float(t3["boluses"]), 2),
+                    "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                            for p in t3["pts"]]}
+                   for t3 in (trails or []) if len(t3.get("pts", [])) >= 2],
+        "amlabels": [{"lon": round(float(a2["lon"]), 2),
+                      "lat": round(float(a2["lat"]), 2),
+                      "txt": str(a2["txt"])[:6],
+                      "mod": bool(a2.get("mod", False)),
+                      "tie": [[round(float(q[0]), 2), round(float(q[1]), 2)]
+                              for q in (a2.get("tie") or [])]}
+                     for a2 in (amlabels or []) if str(a2.get("txt", ""))],
         "box": bq,
         "box_meta": (dict(box_meta) if (bq is not None and box_meta) else None),
+        "boxt": btq,
         "pcp": pq,
         "pcp_meta": (dict(pcp_meta) if (pq is not None and pcp_meta) else None),
         "topo": tq,
@@ -296,6 +326,18 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                      "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
                              for p in s.get("pts", [])]}
                     for s in (streaks or []) if len(s.get("pts", [])) >= 2],
+        # Jet max ovals: the chart's green hatched ring, one per star
+        # (weather_maps.jet_max_oval). `kt` is the bounding isotach, `seed`
+        # zoom-gates a demoted star's oval with its star, and `closed` is
+        # False for a ring that runs off the grid edge — stroked, never
+        # hatched, since an open arc has no inside to fill.
+        "jmax": [{"kt": int(round(float(o["kt"]))),
+                  "peak": round(float(o.get("peak", o["kt"])), 1),
+                  "seed": bool(o.get("seed", True)),
+                  "closed": bool(o.get("closed", True)),
+                  "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                          for p in o.get("pts", [])]}
+                 for o in (jmax or []) if len(o.get("pts", [])) >= 4],
         "cores": [{"lon": round(float(c["lon"]), 3),
                    "lat": round(float(c["lat"]), 3),
                    "kt": round(float(c["kt"]), 1),
@@ -317,6 +359,39 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         # What the contour labels SAY: dam for the height ladders, mb for
         # the surface chart's isobars riding the same channel.
         "hgt_unit": str(hgt_unit),
+        # Isolines of the tile's OWN field, on its own ladder — the surface
+        # chart's 5 °F isotherms, the SST page's 2 °C ones. A SEPARATE
+        # channel from `hgt` because it is a different line family wearing
+        # a different treatment: `hgt` is the pressure/height line and
+        # always draws draw_isobars' heavy black-on-white, while an
+        # isotherm over a temperature fill is thin: dark and dashed by
+        # default (the SST page), or — where the builder ships a `c` with
+        # the line — drawn solid in the colour that value has on the
+        # fill's own colorbar and cased in white, which is what
+        # draw_labeled_isotherms does on the surface chart.
+        #
+        # `iso_step` is the ladder's interval, and it is on the wire rather
+        # than inferred in the browser because it is what the viewer thins
+        # by when a world frame packs the rungs solid: it has to know that
+        # the rung between 30 °F and 40 °F is 35, not some multiple it
+        # guessed from the values that happened to trace today.
+        "iso": [{"v": round(float(ln["v"]), 2),
+                 "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                         for p in ln["pts"]],
+                 **({"c": str(ln["c"])} if ln.get("c") else {}),
+                 **({"key": True} if ln.get("key") else {})}
+                for ln in (iso or []) if len(ln.get("pts", [])) >= 2],
+        "iso_unit": str(iso_unit),
+        "iso_step": (float(iso_step) if iso_step else None),
+        # Shortwave trough/ridge axes off the 500/700 height curvature —
+        # the chart's own tracer harvested as lon/lat runs. The RIDGE
+        # geometry ships smooth: the viewer zigzags it in pixels, so the
+        # dress stays uniform at every zoom instead of shrinking with
+        # the map the way a baked zigzag would.
+        "swax": [{"kind": str(a["kind"]),
+                  "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                          for p in a.get("pts", [])]}
+                 for a in (swax or []) if len(a.get("pts", [])) >= 2],
         # Surface-analysis extras: field-derived H/L pressure centers, and
         # the measured obs (buoys, METARs) as station points the viewer
         # draws zoom-gated. Both arrive pre-rounded from fb_meso_global.
@@ -419,45 +494,63 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
+         "trails": [], "amlabels": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
-         "axes": [], "cores": [], "hgt": [], "streaks": [],
-         "tlines": [], "box": None, "box_meta": None,
+         "iso": [], "iso_unit": "", "iso_step": None, "swax": [],
+         "axes": [], "cores": [], "hgt": [], "streaks": [], "jmax": [],
+         "tlines": [], "box": None, "box_meta": None, "boxt": None,
          "pcp": None, "pcp_meta": None, "topo": None, "topo_meta": None}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
-                  "streaks", "fld", "fmeta", "marks", "hgt_unit",
-                  "centers", "obs"):
+                  "streaks", "jmax", "fld", "fmeta", "marks", "hgt_unit",
+                  "centers", "obs", "iso", "iso_unit", "iso_step", "swax"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t
 
 
-def payload(tiles, meta=None):
+def payload(tiles, meta=None, overlays=None):
     """The wire payload: a stitched set of tiles, biggest first.
 
     Sorted HERE rather than in the viewer so the paint order is a property of
     the data — a tile added later cannot land under one it should cover.
     The theme rides every payload: the viewer built without one falls back
     to its baked-in look, but a FrostByte emit always looks like FrostByte.
+
+    `overlays` BAKES a live-overlay bundle (fb_globe_overlays.bundle) into
+    the page. Normally there is none: the overlays are pushed into the
+    loaded viewer on their own clock, precisely so a 45-minute globe build
+    does not decide how old the satellite is. A baked one is for the page
+    that leaves this process — a globe saved with what it was showing, or a
+    shipped sample — where "the imagery that was on it" has to travel with
+    the file or be lost.
     """
-    return fb_web_assets.clean({
+    out = {
         "meta": dict(meta or {}),
         "theme": theme(),
         "tiles": sorted(tiles, key=lambda t: -t["area"]),
-    })
+    }
+    if overlays:
+        out["overlays"] = overlays
+    return fb_web_assets.clean(out)
 
 
 def write_viewer(data, out_path, template=None):
     return fb_web_assets.bake(
         template or TEMPLATE, out_path, data, PLACEHOLDER,
         assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
-                "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
+                "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
+                "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
+                "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
+                "__FB_COUNTIES_JS__": fb_web_assets.counties_js(),
+                "__FB_ROADS_JS__": fb_web_assets.roads_js(),
+                "__FB_CITIES_JS__": fb_web_assets.cities_js()})
 
 
-def emit(out_dir, basename, tiles, meta=None):
+def emit(out_dir, basename, tiles, meta=None, overlays=None):
     """Stitch `tiles` and write `<out_dir>/<basename>.html`. Returns the path.
 
     Whatever tiles you have is a valid map: regions that have not been built
@@ -470,4 +563,4 @@ def emit(out_dir, basename, tiles, meta=None):
     if not tiles:
         raise ValueError("a stitched viewer needs at least one tile")
     out = os.path.join(out_dir, basename + ".html")
-    return write_viewer(payload(tiles, meta), out)
+    return write_viewer(payload(tiles, meta, overlays), out)

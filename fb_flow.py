@@ -1,10 +1,12 @@
 """fb_flow.py -- FlowLayout: a row of widgets that wraps instead of squeezing.
 
-Its own module because two panels in two files need it and neither imports the
-other. frostbyte_gui builds the Satellite & Radar cards with it; fb_mapwin
-builds the Mesoanalysis sector strip with it, and fb_mapwin is imported BY
-frostbyte_gui (lazily, so a test can build panels without paying for the tab),
-so the layout cannot live in either one without the import going the wrong way.
+Its own module because panels in different files need it and none imports the
+others. frostbyte_gui builds the Satellite & Radar cards with it, and
+fb_railform's switch/tool runs ride it inside every rail block; fb_mapwin is
+imported BY frostbyte_gui (lazily, so a test can build panels without paying
+for the tab), so the layout cannot live in any one of them without an import
+going the wrong way. (The Mesoanalysis sector strip used it too until the
+2026-09 rail redo re-set that strip as fb_railform cards.)
 """
 
 from PyQt6.QtCore import Qt, QPoint, QRect, QSize
@@ -31,6 +33,7 @@ class FlowLayout(QLayout):
         super().__init__(parent)
         self._items = []
         self._breaks = set()          # widgets that must start a line
+        self._pin = None              # the floor WE last asked the parent for
         self.setSpacing(spacing)
 
     def set_break_before(self, w):
@@ -87,7 +90,52 @@ class FlowLayout(QLayout):
 
     def setGeometry(self, rect):
         super().setGeometry(rect)
-        self._lay(rect, test=False)
+        used = self._lay(rect, test=False)
+        # Pin the row's floor to the height this wrap ACTUALLY needs.
+        #
+        # A wrap's height is a function of the width it is given, and Qt never
+        # asks at the right width: QLayout::totalSizeHint() asks
+        # heightForWidth at the layout's PREFERRED width — the widest item on
+        # it — so a row that would like 272px but is handed 234 answers for
+        # 272, which is a line short of the truth. The parent then allots the
+        # short answer and the last line is clipped. In the rail that is the
+        # Satellite card's Generate button, cut down to a few pixels of colour
+        # under the product combo.
+        #
+        # A minimum height is the one statement the parent cannot cache its
+        # way around. Compared against what WE last asked for, because the
+        # wrap also changes when the CONTENT does — these rows are filled
+        # after they are first laid out, and a combo that grows from 40px to
+        # 249px when its bird is picked pushes the button after it onto a
+        # line of its own.
+        #
+        # AND COMPARED AGAINST OUR OWN LAST ANSWER, NEVER AGAINST THE WIDGET.
+        #
+        # Reading the floor back off the parent is the obvious guard and it is
+        # a trap. Under the default size constraint QLayout::activate()
+        # re-applies the layout's own totalMinimumSize to its parent on every
+        # pass, so the floor set here is wiped before the next one: the guard
+        # then sees "a real change" every single time, invalidate() schedules
+        # another pass, and that pass wipes it again. Traced on the Satellite
+        # rail — two rows at 268px alternating used=35 and used=74, reading
+        # before=0 / after=35 and before=0 / after=74 on all 400 passes
+        # sampled, with the main thread pinned at 100% of one core for as long
+        # as the app was up. The window drew once and then never answered
+        # again, which is what "FrostByte froze" was.
+        #
+        # So: a genuinely NEW height is worth a fresh pass. The same height,
+        # wiped by activate(), is worth restoring quietly — the restore is the
+        # correction, the invalidate is what would make it a loop.
+        par = self.parentWidget()
+        if par is None:
+            return
+        if self._pin != used:
+            self._pin = used
+            par.setMinimumHeight(used)
+            self.invalidate()
+            par.updateGeometry()
+        elif par.minimumHeight() != used:
+            par.setMinimumHeight(used)
 
     def sizeHint(self):
         return self.minimumSize()

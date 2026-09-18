@@ -17,6 +17,7 @@ PROJ="${FROSTBYTE_PROJ:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" &
 PY="$PROJ/.venv-1/bin/python3"
 OUT="$PROJ/output"              # NRL microwave frames go to $OUT/mw (sat_tcweb --out-dir)
 LOG="$PROJ/watch_wpac.log"
+
 STATE="$PROJ/watch_state"       # per-cycle "already plotted" markers live here
 # NRL passive-microwave products to auto-grab per storm (override via env).
 MW_PRODUCTS="${MW_PRODUCTS:-color89,color37,89pct,37V,windspeed}"
@@ -43,6 +44,13 @@ if ! flock -n 9; then
     echo "$(date -u '+%Y-%m-%d %H:%MZ') another watch run in progress — skipping" >> "$LOG"
     exit 0
 fi
+
+# Keep the log from growing without end -- this runs from cron and has appended
+# to the same file since the day it was written. A no-op until the cap is hit.
+# Only the lock holder rotates: before the flock, an overlapping cron fire
+# copy-truncated the log under the run still writing it, then found the lock
+# held and left, losing that run's lines between the copy and the truncate.
+"$PY" "$PROJ/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
 
 # Once-per-boot cache sweep (instant no-op on every later run this boot).
 "$PY" fb_cache_prune.py >> "$LOG" 2>&1 || true

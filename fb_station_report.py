@@ -19,11 +19,22 @@ disagree with no way to tell which was which. So the plotted numbers are
 labelled with the build's own valid time, and the report is labelled with
 its own — see [MesoPointWindow], which shows both and says so.
 
+WHAT ELSE COMES BACK. A current report answers "what is it doing"; it does
+not answer "how did it get here" or "what happens next", and both of those
+are one more request to the same endpoint. So a station's dossier is three
+things: the report, the few hours of reports behind it, and the terminal
+forecast if the field issues one. All three are verbatim products; the two
+READINGS that ride along — the TAF's validity line and the decoded remarks
+from [fb_metar_rmk] — are FrostByte's own and sit outside the text where a
+reading belongs.
+
     https://aviationweather.gov/api/data/metar   (METAR/SPECI, raw)
+    https://aviationweather.gov/api/data/taf     (TAF, raw)
     https://www.ndbc.noaa.gov/data/latest_obs/   (NDBC buoys and C-MAN)
 """
 
 AWC_METAR = "https://aviationweather.gov/api/data/metar"
+AWC_TAF = "https://aviationweather.gov/api/data/taf"
 NDBC_LATEST = "https://www.ndbc.noaa.gov/data/latest_obs/%s.txt"
 
 
@@ -134,3 +145,131 @@ def station_report(station_id, kind):
     text = metar_report(sid)
     return ((text, "NWS AWC (ADDS)") if text else
             (None, f"the AWC returned no current METAR for {sid.upper()}"))
+
+
+def taf_report(station_id):
+    """The raw TAF text for an ICAO id, or None.
+
+    Raw for the reason [metar_report] is: a TAF is the primary product, it
+    carries its own issue group and validity period, and the decoded JSON is
+    a second opinion about a document a forecaster signed.
+
+    Most reporting stations are NOT terminal forecast sites, so None here is
+    the ordinary answer rather than a failure — see [station_dossier], which
+    says which of the two it got.
+    """
+    sid = str(station_id or "").strip().upper()
+    if not sid:
+        return None
+    return _get(AWC_TAF, {"ids": sid, "format": "raw"})
+
+
+def taf_window(raw, now=None):
+    """FrostByte's own one-line reading of a TAF's header — when it was
+    issued, what it covers, how much of that is still ahead — or None when
+    the header will not parse.
+
+    NOT a decode of the forecast. The window shows the TAF verbatim; what
+    the text cannot say for itself is whether you are looking at something
+    issued twenty minutes ago or an orphan that aged out overnight, and that
+    is the one thing worth computing. Because it IS computed it is labelled
+    as FrostByte's reading and sits outside the quoted product.
+
+    The parse is [fb_taf.decode_taf], deliberately: the impacts band already
+    reads TAF validity that way, and two readings of the same header that
+    could disagree would be worse than none.
+    """
+    from datetime import datetime, timezone
+    if not raw:
+        return None
+    try:
+        import fb_taf
+        dec = fb_taf.decode_taf(raw)
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] station report: TAF header unread ({e}).")
+        return None
+    if not dec or not dec.get("valid"):
+        return None
+    t0, t1 = dec["valid"]
+    now = now or datetime.now(timezone.utc)
+    bits = []
+    issued = dec.get("issued")
+    if issued:
+        bits.append("issued %s" % issued.strftime("%d/%H%MZ"))
+    bits.append("covers %s to %s" % (t0.strftime("%d/%HZ"),
+                                     t1.strftime("%d/%HZ")))
+    if now < t0:
+        bits.append("starts in %.0f h" % ((t0 - now).total_seconds() / 3600.0))
+    elif now >= t1:
+        # An expired TAF still served is not a forecast; say so loudly,
+        # because the text itself looks exactly like a current one.
+        bits.append("EXPIRED %.0f h ago"
+                    % ((now - t1).total_seconds() / 3600.0))
+    else:
+        bits.append("%.0f h in, %.0f h still to run"
+                    % ((now - t0).total_seconds() / 3600.0,
+                       (t1 - now).total_seconds() / 3600.0))
+    return " · ".join(bits)
+
+
+def metar_history(station_id, hours=6, cap=8):
+    """The last few hours of reports from one station, newest first, as a
+    list of raw lines — [] when only the current one came back.
+
+    WHY. The current report says what it is doing; it cannot say that the
+    pressure has fallen four millibars since 06Z or that the wind has backed
+    forty degrees. That is read down a column of reports, which is one more
+    request to the endpoint already being asked.
+
+    `cap` bounds a field having a bad afternoon: a station issuing SPECIs
+    every ten minutes would otherwise bury the rest of the window.
+    """
+    text = metar_report(station_id, hours=hours)
+    if not text:
+        return []
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[1:cap + 1]              # [0] is the current report, already
+                                         # shown above it and not a trend
+
+
+def station_dossier(station_id, kind, hours=6):
+    """Everything the network will say about one plotted station, in ONE
+    worker-thread call:
+
+        {"report": (text, source) or None, "why": str or None,
+         "taf": (text, source, note) or None, "taf_why": str or None,
+         "history": [line, ...]}
+
+    Assembled here rather than in the GUI so a right-click costs one hop to
+    a background thread instead of three, and so the buoy case is decided in
+    one place: NDBC stations have no terminal forecast and no comparable
+    hourly column, so they get neither and `taf_why` stays None — a heading
+    explaining that a buoy issues no TAF would be noise, not information.
+    """
+    sid = str(station_id or "").strip()
+    if not sid:
+        return {"report": None, "why": "the globe has no id for this station",
+                "taf": None, "taf_why": None, "history": []}
+    text, src = station_report(sid, kind)
+    out = {"report": (text, src) if text else None,
+           "why": None if text else src,
+           "taf": None, "taf_why": None, "history": [], "remarks": []}
+    if kind == "buoy":
+        return out                # NDBC posts a labelled block, not a code
+    if text:
+        # Decoded here rather than in the window: the window's job is
+        # layout, and it is handed everything already read.
+        try:
+            import fb_metar_rmk
+            out["remarks"] = fb_metar_rmk.decode(text)
+        except Exception as e:                                # noqa: BLE001
+            print(f"[WARN] station report: remarks unread ({e}).")
+    out["history"] = metar_history(sid, hours=hours)
+    taf = taf_report(sid)
+    if taf:
+        out["taf"] = (taf, "NWS AWC (ADDS)", taf_window(taf))
+    else:
+        out["taf_why"] = ("no current TAF under %s — most stations that "
+                          "report are not terminal forecast sites"
+                          % sid.upper())
+    return out

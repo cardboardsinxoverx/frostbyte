@@ -68,7 +68,10 @@ UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
 RAL = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
 NHC_BTK = "https://ftp.nhc.noaa.gov/atcf/btk"
 
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 CACHE_DIR = fb_paths.CACHE_DIR
 VERIFY_DIR = os.environ.get("FROSTBYTE_VERIFY_DIR") or os.path.join(fb_paths.DATA_DIR, "verify")
 

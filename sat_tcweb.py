@@ -54,9 +54,10 @@ import numpy as np
 
 import matplotlib
 try:
-    from fb_watermark import draw_dynamic_background
-except Exception:
+    from fb_watermark import draw_dynamic_background, draw_map_watermark
+except Exception:                                          # pragma: no cover
     draw_dynamic_background = None
+    draw_map_watermark = None
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -264,9 +265,187 @@ def _session(session=None):
 
 
 def _get_json(url, session=None, timeout=20, **params):
-    r = _session(session).get(url, params=params or None, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    """Fetch JSON with one fast retry on connection-level failures."""
+    s = _session(session)
+    last_exc = None
+    for attempt in range(2):
+        try:
+            r = s.get(url, params=params or None,
+                      timeout=timeout if attempt == 0 else min(timeout, 10))
+            r.raise_for_status()
+            return r.json()
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last_exc = e
+            logging.debug("_get_json attempt %d failed (%s): %s", attempt, url, e)
+            continue
+        except Exception:
+            raise
+    raise last_exc
+
+
+# -- UCAR b-deck fallback for active storm enumeration ----------------------
+# When the NRL tcweb API is unreachable, we fall back to scraping the UCAR RAL
+# ATCF b-deck directory to discover active storms worldwide.  This is the same
+# mirror that sat.py's fetch_bdeck_systems() reads, but we return dicts in the
+# shape that sat_tcweb.active_storms() callers expect.
+
+_BDECK_DIR_URL = "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/"
+_BDECK_MAX_AGE_H = 24.0
+_BDECK_MTIME_H = 72.0
+_ALL_PREFIXES = ('WP', 'IO', 'SH')       # basins NRL covers beyond NHC
+
+
+def _bdeck_coord(tok):
+    """Parse ATCF b-deck coordinate token: '266N' -> 26.6, '1265W' -> -126.5."""
+    tok = str(tok or '').strip().upper()
+    if len(tok) < 2 or tok[-1] not in 'NSEW' or not tok[:-1].isdigit():
+        return None
+    val = int(tok[:-1]) * 0.1
+    return -val if tok[-1] in 'SW' else val
+
+
+def _read_one_bdeck(url):
+    """Parse a single b-deck file -> dict in active_storms() shape, or None."""
+    try:
+        txt = requests.get(url, timeout=15).text
+    except Exception:
+        return None
+    fixes = {}
+    for line in txt.splitlines():
+        f = [c.strip() for c in line.split(',')]
+        if len(f) < 10 or f[4].upper() != 'BEST':
+            continue
+        try:
+            fixes[dt.strptime(f[2], '%Y%m%d%H')] = f
+        except ValueError:
+            continue
+    if not fixes:
+        return None
+    times = sorted(fixes)
+    when = times[-1]
+    now = dt.now(timezone.utc).replace(tzinfo=None)
+    age_h = (now - when).total_seconds() / 3600.0
+    if age_h > _BDECK_MAX_AGE_H or age_h < -48.0:
+        return None
+    last = fixes[when]
+    lat, lon = _bdeck_coord(last[6]), _bdeck_coord(last[7])
+    if lat is None or lon is None:
+        return None
+    try:
+        vmax = float(last[8])
+        vmax = vmax if vmax > 0 else None
+    except (ValueError, IndexError):
+        vmax = None
+    name = last[27].strip() if len(last) > 27 else ''
+    if name.upper() in ('', 'INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        name = ''
+    # Build the storm_id from the filename, matching NRL's format: "wp242026"
+    m = re.search(r'b([a-z]{2})(\d{2})(\d{4})\.dat$', url, re.I)
+    if not m:
+        return None
+    storm_id = f"{m.group(1).lower()}{m.group(2)}{m.group(3)}"
+    cls = last[10].strip() if len(last) > 10 else ''
+    return {
+        "id": storm_id,
+        "name": name,
+        "lat": lat,
+        "lon": lon,
+        "vmax": vmax,
+        "type": cls,
+        "basin": m.group(1).upper(),
+    }
+
+
+def _active_storms_bdeck_fallback():
+    """Worldwide active storms from the UCAR RAL b-deck mirror.
+
+    Only fetches WP/IO/SH basins (the ones NRL covers that NHC does not).
+    Returns a list in the same shape as the NRL tcweb active_storms() output."""
+    from concurrent.futures import ThreadPoolExecutor
+    now = dt.now(timezone.utc).replace(tzinfo=None)
+    row_re = re.compile(r'(b[a-z]{2}\d{6}\.dat)</a>.{0,300}?'
+                         r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', re.S)
+    urls = []
+    for year in (now.year, now.year + 1):
+        base = _BDECK_DIR_URL.format(year=year)
+        try:
+            listing = requests.get(base, timeout=20).text
+        except Exception as e:
+            logging.debug("b-deck fallback listing failed (%s): %s", base, e)
+            continue
+        rows = row_re.findall(listing)
+        if not rows:
+            rows = [(f, '') for f in re.findall(r'b[a-z]{2}\d{6}\.dat', listing)]
+        for fname, mtime in rows:
+            if fname[1:3].upper() not in _ALL_PREFIXES:
+                continue
+            if mtime:
+                try:
+                    age = abs((now - dt.strptime(mtime, '%Y-%m-%d %H:%M')).total_seconds())
+                    if age / 3600.0 > _BDECK_MTIME_H:
+                        continue
+                except ValueError:
+                    pass
+            u = base + fname
+            if u not in urls:
+                urls.append(u)
+    if not urls:
+        return []
+    systems = []
+    seen = set()
+    with ThreadPoolExecutor(max_workers=min(12, len(urls))) as ex:
+        for result in ex.map(_read_one_bdeck, urls):
+            if result is None:
+                continue
+            sid = result["id"]
+            if sid in seen:
+                continue
+            seen.add(sid)
+            systems.append(result)
+    logging.info("b-deck fallback found %d active WP/IO/SH systems", len(systems))
+    return systems
+
+
+def active_storms(session=None):
+    """List of live systems from tcweb4 /active-storms, normalized to dicts.
+
+    Falls back to scraping UCAR RAL b-decks for WP/IO/SH basins when the
+    NRL Monterey API is unreachable (the server resets connections periodically
+    due to security or maintenance windows)."""
+    try:
+        j = _get_json(f"{API_BASE}/active-storms", session=session)
+        out = []
+        for f in j.get("features", []):
+            p = f.get("properties", {})
+            out.append({
+                "id": p.get("storm_id"),
+                "name": p.get("storm_name"),
+                "lat": _f(p.get("center_latitude")),
+                "lon": _f(p.get("center_longitude")),
+                "vmax": _f(p.get("vmax")),
+                "type": p.get("storm_type"),
+                "basin": (p.get("sub_basin") or ""),
+            })
+        return [s for s in out if s["id"]]
+    except Exception as primary_exc:
+        logging.warning("NRL tcweb API unreachable (%s: %s); "
+                        "falling back to UCAR b-deck scan.",
+                        type(primary_exc).__name__, primary_exc)
+        try:
+            return _active_storms_bdeck_fallback()
+        except Exception as fb_exc:
+            logging.warning("UCAR b-deck fallback also failed (%s: %s); "
+                            "re-raising original NRL error.",
+                            type(fb_exc).__name__, fb_exc)
+            raise primary_exc
+
+
+def _f(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
 
 
 # =============================================================================
@@ -289,31 +468,6 @@ def _designation_to_prefix_num(query):
     if m and m.group(2).upper() in _BASIN_LETTER_TO_PREFIX:
         return _BASIN_LETTER_TO_PREFIX[m.group(2).upper()], m.group(1)
     return None, None
-
-
-def active_storms(session=None):
-    """List of live systems from tcweb4 /active-storms, normalized to dicts."""
-    j = _get_json(f"{API_BASE}/active-storms", session=session)
-    out = []
-    for f in j.get("features", []):
-        p = f.get("properties", {})
-        out.append({
-            "id": p.get("storm_id"),
-            "name": p.get("storm_name"),
-            "lat": _f(p.get("center_latitude")),
-            "lon": _f(p.get("center_longitude")),
-            "vmax": _f(p.get("vmax")),
-            "type": p.get("storm_type"),
-            "basin": (p.get("sub_basin") or ""),
-        })
-    return [s for s in out if s["id"]]
-
-
-def _f(x):
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return None
 
 
 def resolve_storm(query, basin=None, session=None, systems=None):
@@ -580,6 +734,8 @@ def plot_tcweb_product(pil_img, record, storm, output_path_preview,
     fig.canvas.draw()
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
+    if draw_map_watermark:
+        draw_map_watermark(ax)
     logging.info(f"Saving tcweb preview to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), dpi=200)
     if output_path_archive:

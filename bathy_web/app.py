@@ -5,9 +5,10 @@
     python3 bathy_web/app.py --port 9000
     python3 bathy_web/app.py --query "Mariana Trench"
 
-FrostByte's Bathymetry row opens this in an in-app window (🗺 Map), on a free
-port it picks, and kills the server when that window closes. It also runs
-standalone in a browser, which is how it was built.
+FrostByte's Bathymetry row puts this in the Hydrology tab's map slot (🗺 Map,
+beside the rail, in place of the river map), on a free port it picks, and
+kills the server when the app closes. It also runs standalone in a browser,
+which is how it was built.
 
 This is the *exploring* half of the product: click a spot, hover for a value,
 shift-drag a box, follow a hunch. `bathymetry_maps.py` is the *producing*

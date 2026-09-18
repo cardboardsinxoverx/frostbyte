@@ -393,6 +393,38 @@ def test_a_fresh_file_beats_an_absent_ledger_entry(empty_tree, led):
     assert "track:AL052026" not in keys(plan(storms, empty_tree, led))
 
 
+def test_half_a_suite_left_by_a_failed_build_does_not_hold_it(empty_tree, led):
+    """The tracker saves its model-track PNG ten minutes in and its cone
+    last. Killed or dead in between, that first PNG matched the globs and
+    held the job for three hours, so the tab showed a suite with no cone.
+    A file the failed attempt left is no proof; the fail leash decides."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    led.record("track:WP242026", ok=False, now=NOW - 300)   # killed after it
+    assert "track:WP242026" not in keys(plan(storms, empty_tree, led)), (
+        "still inside the fail leash")
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" in keys(late), (
+        "the leftover PNG held the job past the fail leash")
+
+
+def test_a_file_newer_than_the_failure_still_holds_the_job(empty_tree, led):
+    """A suite the watch script (or a hand run) finished after the auto-build
+    failed is a real product."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    led.record("track:WP242026", ok=False, now=NOW - 900)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_jtwc_cone.png",
+          age_s=600)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" not in keys(late)
+    led.record("track:WP242026", ok=True, now=NOW - 300)
+    assert "track:WP242026" not in keys(
+        plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S))
+
+
 # --------------------------------------------------------------------------
 # odds and ends
 # --------------------------------------------------------------------------
@@ -543,7 +575,8 @@ def win(tmp_path, monkeypatch):
 
     for name in ("_trop_auto_tick", "_trop_auto_done", "_trop_auto_toggled",
                  "_trop_auto_say", "_trop_auto_ledger", "_trop_auto_output",
-                 "_trop_auto_credit", "_trop_auto_credit_command"):
+                 "_trop_auto_credit", "_trop_auto_credit_command",
+                 "_trop_auto_book_killed"):
         setattr(_Win, name, getattr(G.WeatherLauncherApp, name))
     # Rebound as a staticmethod, which is what it is on the real class —
     # plain setattr would hand it `self` as the storm id.
@@ -611,6 +644,78 @@ def test_a_failed_build_stays_a_failure(win):
     assert not T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]["ok"]
 
 
+def _recon_job(sid="AL982026"):
+    return T.Job(f"recon:{sid}", f"Aircraft recon · INVEST ({sid})", "recon",
+                 ["python3", "tc_recon.py", "plot", "--basin", "atl",
+                  "--product", "both", "--storm", sid], [], T.REFRESH_DIAG_S, 5)
+
+
+def test_a_storm_no_aircraft_has_flown_is_not_a_failure(win):
+    """tc_recon says "no missions found" with its own exit code. Booked as a
+    failure (it used to exit 1), every unflown storm -- most East Pacific
+    storms and every NHC invest -- re-listed the HDOB archive every 45
+    minutes and put "failed Aircraft recon" on the tab each time."""
+    import tc_recon
+    assert tc_recon.EXIT_NO_FLIGHTS == T.EXIT_NOTHING, (
+        "the planner and the script must agree on what 'nothing' is")
+    win._trop_auto_plan = lambda **k: [_recon_job()]
+    win._trop_auto_tick()
+    win._trop_auto_done("recon:AL982026", tc_recon.EXIT_NO_FLIGHTS)
+    led = T.Ledger(win._trop_auto_led.path)
+    assert led.entries["recon:AL982026"]["ok"] is True
+    t = led.entries["recon:AL982026"]["t"]
+    assert led.held_until(_recon_job(), t) == t + T.REFRESH_DIAG_S, (
+        "held for the row's own window, not the fail leash")
+    assert "failed" not in win.trop_auto_status.text
+    assert "nothing to make" in win.trop_auto_status.text
+    assert not any("✘" in m or "failed" in m for m in win.said), win.said
+
+
+def test_nothing_to_make_is_only_spoken_by_the_rows_that_say_it():
+    """tc_discussion exits 3, 4 and 5 for real failures; no other row may
+    borrow the recon row's 'nothing flew'."""
+    assert T.outcome("recon:AL982026", 0) == "built"
+    assert T.outcome("recon:AL982026", T.EXIT_NOTHING) == "nothing"
+    assert T.outcome("recon:AL982026", 1) == "failed"
+    for key in ("discussion:AL052026", "track:AL052026", "diag:AL052026",
+                "outlook:AL"):
+        assert T.outcome(key, T.EXIT_NOTHING) == "failed", key
+
+
+@pytest.fixture
+def recon(monkeypatch, tmp_path):
+    """tc_recon with the archive answered offline."""
+    import tc_recon
+    monkeypatch.setattr(tc_recon, "CACHE_DIR", str(tmp_path / "recon_cache"))
+    monkeypatch.setattr(tc_recon, "_UNREAD", {"listings": set(), "files": 0})
+    return tc_recon
+
+
+def test_recon_exits_nothing_when_the_scan_read_everything(recon, monkeypatch):
+    class _Listing:
+        status_code = 200
+        text = ""                     # an archive with no HDOBs in it
+
+        def raise_for_status(self):
+            pass
+    monkeypatch.setattr(recon.requests, "get", lambda *a, **k: _Listing())
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == recon.EXIT_NO_FLIGHTS
+
+
+def test_recon_still_fails_when_the_archive_could_not_be_read(recon,
+                                                              monkeypatch):
+    """"Nothing flew" and "could not look" are different answers, and only
+    the first may hold a storm for six hours."""
+    def _down(*a, **k):
+        raise recon.requests.ConnectionError("no route to host")
+    monkeypatch.setattr(recon.requests, "get", _down)
+    code = recon._main(["plot", "--basin", "atl", "--storm", "AL982026",
+                        "--no-vdm"])
+    assert code == 1
+
+
 def test_only_one_build_runs_at_a_time(win):
     """Twenty-odd tropical renders fired at once would take the machine down;
     the whole schedule is serial on purpose."""
@@ -639,6 +744,19 @@ def test_turning_it_off_kills_the_build_in_flight(win):
     assert proc.killed
     assert proc.disconnected, "disconnect first, or the kill re-enters done()"
     assert win._trop_auto_proc is None
+
+
+def test_a_build_killed_half_way_is_booked_failed_at_the_kill(win):
+    """Booked only at launch, whatever it saved before the kill is newer
+    than the failure -- and a file newer than the last failure holds the
+    job for its whole refresh window."""
+    win._trop_auto_plan = lambda **k: [_job()]
+    win._trop_auto_tick()
+    win._trop_auto_led.record("track:AL052026", ok=False, now=NOW)  # launch
+    before = time.time()
+    win._trop_auto_toggled(False)
+    ent = T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]
+    assert ent["ok"] is False and ent["t"] >= before
 
 
 def test_an_empty_plan_says_so_and_starts_nothing(win):
@@ -724,6 +842,28 @@ def test_a_storm_that_forms_mid_session_joins_the_schedule(fetching):
     w._trop_auto_storms_ready([{"id": "AL052026", "name": "FIVE", "vmax_kt": 30},
                                {"id": "AL062026", "name": "GERT", "vmax_kt": 65}])
     assert [s[0] for s in w._trop_auto_storms] == ["AL062026", "AL052026"]
+
+
+def test_an_invest_jtwc_has_dropped_gets_no_builds(fetching, monkeypatch):
+    """NRL kept IO942026 listed after JTWC's ABIO10 said NONE, and the
+    schedule kept building it: a tracker that fetched for minutes and made
+    nothing, a shear trend that failed every 45 minutes."""
+    import fb_storm_globe as SG
+    import test_jtwc_stwa as J
+    w = fetching
+    monkeypatch.setattr(SG, "active_systems", lambda **k: [
+        {"id": "WP242026", "name": "DUJUAN", "basin": "WP", "invest": False,
+         "vmax": 50},
+        {"id": "IO942026", "name": "INVEST", "basin": "IO", "invest": True,
+         "lon": 65.0, "vmax": 25, "born": "2026-09-15T00:00Z"}])
+    monkeypatch.setattr(SG, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: (J.QUIET_2026 if "abio" in url
+                                                 else J.REISSUE_2024))
+    monkeypatch.setattr(SG, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    w._trop_auto_fetch_storms()
+    work, done = w.asked[-1]
+    done(work())
+    assert [s[0] for s in w._trop_auto_storms] == ["WP242026"]
 
 
 def test_a_fresh_storm_list_is_not_refetched_every_tick(fetching):
@@ -1152,9 +1292,290 @@ def test_the_schedule_does_not_build_for_a_storm_nobody_is_advising(monkeypatch)
     monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [
         {"id": "al042026", "name": "dolly", "lat": 17.9, "lon": -64.1,
          "vmax": 30, "type": "DB"}])
-    live = [s for s in (G.active_systems() or []) if not s.get("invest")]
+    live = list(G.active_systems() or [])
     keys = {j.key for j in T.plan(live, _script_for, ai_ok=True,
                                   include_fresh=True, root="/nonexistent")}
     assert "discussion:AL052026" in keys
     for row in ("track", "diag", "discussion", "recon"):
         assert f"{row}:AL042026" not in keys, row
+
+
+# --------------------------------------------------------------------------
+# the advisory stamp: freshness the mtime cannot see
+# --------------------------------------------------------------------------
+# An mtime answers "when was this rendered", never "what is in it". Lowell
+# (EP122026) spent four days quoting advisory 11 while this planner rebuilt its
+# tracker on schedule every three hours and the panel reported "all current" at
+# every tick — true about the file, blind to its contents. So the cone now leaves
+# a stamp naming the advisory it drew, and a stamp behind the advisory the office
+# currently has out retires the product however new the file is.
+
+def stamp(root, relpath, advisory, age_s=0.0):
+    """Write an advisory stamp beside a product, aged like touch() does."""
+    path = touch(root, relpath, age_s=age_s)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"sid": "EP122026", "advisory": str(advisory)}, fh)
+    os.utime(path, (NOW - age_s, NOW - age_s))
+    return path
+
+
+LOWELL = [{"id": "EP122026", "name": "LOWELL", "vmax": 120, "adv": "029"}]
+
+
+def test_a_consensus_stand_in_does_not_hold_off_the_official_cone(empty_tree, led):
+    """The TCP for advisory 29 parsed but NHC's cone was not up, so the tracker drew
+    FrostByte's consensus stand-in and stamped it 29. The official cone for 29 posted
+    minutes later -- and 29 == 29 kept the file brake on for three hours. A stand-in
+    stamp is stale whatever its number, on the fail leash like any other."""
+    rel = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1500.png"
+    touch(empty_tree, rel, age_s=600)
+    path = T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                                  "EP122026", "29", office="CPHC", consensus=True)
+    os.utime(path, (NOW - 600, NOW - 600))
+    job = next(j for j in plan(LOWELL, empty_tree, include_fresh=True)
+               if j.key == "track:EP122026")
+    assert T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree, led))
+    # an official cone stamped with the same number holds, as before
+    T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                           "EP122026", "29", office="CPHC")
+    assert not T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree, led))
+
+CONE = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1725.png"
+STAMP = "tropical_epac/20260903/EP122026_built_advisory.json"
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("029", 29), ("11A", 11), (29, 29), ("5", 5), ("", None), (None, None),
+    ("not a number", None),
+])
+def test_adv_major_reads_the_number(raw, want):
+    assert T.adv_major(raw) == want
+
+
+@pytest.mark.parametrize("feed, want", [
+    ([{"id": "ep122026", "adv": "029"}], {"EP122026": 29}),          # globe shape
+    ([{"id": "EP122026", "advisory": "029"}], {"EP122026": 29}),     # tc_discussion shape
+    ([{"id": "wp092026", "name": "KROVANH"}], {}),                   # JTWC: no advisory
+    ([{"id": "not a storm", "adv": "3"}], {}),
+    ([], {}),
+])
+def test_advisory_numbers_reads_both_feed_shapes(feed, want):
+    assert T.advisory_numbers(feed) == want
+
+
+def test_a_cone_quoting_a_replaced_advisory_is_rebuilt_however_new_it_is(empty_tree):
+    """THE Lowell case. One minute old — as fresh as a file gets — and wrong."""
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, 11, age_s=60)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree)), \
+        "a one-minute-old cone stamped advisory 11 must not pass for current at 29"
+
+
+def test_a_cone_quoting_the_current_advisory_is_left_alone(empty_tree):
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, "029", age_s=60)
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree))
+
+
+def test_an_intermediate_advisory_does_not_force_a_rebuild(empty_tree):
+    """5A republishes the position and the watches, not the forecast track — the
+    cone is still 5's. Comparing majors is what keeps the tracker from being run
+    again every three hours for a bulletin that did not move it."""
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, "29", age_s=60)
+    feed = [dict(LOWELL[0], adv="029A")]
+    assert "track:EP122026" not in keys(plan(feed, empty_tree))
+
+
+def test_a_product_with_no_stamp_falls_back_to_the_mtime_rule(empty_tree):
+    """Everything rendered before stamps existed. Reading 'no stamp' as 'stale'
+    would send the whole output tree round again on the first launch after this
+    lands, which is a background load, not a feature."""
+    touch(empty_tree, CONE, age_s=60)
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree))
+    touch(empty_tree, CONE, age_s=T.REFRESH_TRACK_S + 600)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree))
+
+
+def test_a_storm_the_feed_gives_no_advisory_for_is_untouched(empty_tree):
+    """JTWC numbers warnings, not advisories, and nothing stamps one for the West
+    Pacific — so those storms must keep exactly the behavior they had."""
+    touch(empty_tree, "tropical_wpac/20260903/WP092026_multi-model_consensus_cone_x.png",
+          age_s=60)
+    feed = [{"id": "WP092026", "name": "KROVANH", "vmax": 40}]
+    assert "track:WP092026" not in keys(plan(feed, empty_tree))
+
+
+def test_an_unreadable_stamp_does_not_strand_the_product(empty_tree):
+    """A truncated or half-written stamp is 'cannot tell', not 'stale' — and not a
+    crash in the planner either."""
+    touch(empty_tree, CONE, age_s=60)
+    path = touch(empty_tree, STAMP, age_s=60)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    os.utime(path, (NOW - 60, NOW - 60))
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree))
+
+
+def test_only_the_tracker_row_answers_to_the_advisory(empty_tree):
+    """The shear trend reads the best track, recon reads the HDOB feed, and the
+    discussion is billed per run and stays on its deliberate twice-a-day clock.
+    An advisory roll invalidates none of them, so none of them may be dragged
+    round by one."""
+    for rel in ("tc_diagnostics/20260903/tc_shear_EP122026.png",
+                "tc_discussion/20260903/EP122026_discussion_x.png"):
+        touch(empty_tree, rel, age_s=60)
+    stamp(empty_tree, STAMP, 11, age_s=60)
+    got = keys(plan(LOWELL, empty_tree))
+    assert "track:EP122026" in got
+    assert "diag:EP122026" not in got and "discussion:EP122026" not in got
+
+
+def test_a_superseded_product_retries_on_the_fail_leash_not_in_a_loop(empty_tree, led):
+    """If a rebuild cannot reach the new advisory — a feed outage, a bulletin NHC
+    has not posted — the stamp stays behind and the job stays due. The attempt
+    record has to hold it to the failure cadence, or the planner spins."""
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, 11, age_s=60)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree, ledger=led))
+
+    led.record("track:EP122026", ok=True, now=NOW)      # 'succeeded' into a stale cone
+    for wait, expect in ((60, False), (30 * 60, False),
+                         (T.RETRY_FAIL_S + 60, True)):
+        got = "track:EP122026" in keys(
+            plan(LOWELL, empty_tree, ledger=led, now=NOW + wait))
+        assert got is expect, f"{wait}s after the rebuild: due={got}, wanted {expect}"
+
+
+def test_a_current_product_still_holds_the_full_refresh_window(empty_tree, led):
+    """The shortened leash is only for a product we know is stale. A good one keeps
+    its three hours."""
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, "029", age_s=60)
+    led.record("track:EP122026", ok=True, now=NOW)
+    assert "track:EP122026" not in keys(
+        plan(LOWELL, empty_tree, ledger=led, now=NOW + T.RETRY_FAIL_S + 600))
+    assert "track:EP122026" in keys(
+        plan(LOWELL, empty_tree, ledger=led, now=NOW + T.REFRESH_TRACK_S + 600))
+
+
+def test_build_everything_now_still_ignores_all_of_this(empty_tree):
+    touch(empty_tree, CONE, age_s=60)
+    stamp(empty_tree, STAMP, "029", age_s=60)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree, include_fresh=True))
+
+
+# --------------------------------------------------------------------------
+# the discussion row: the same rule, on the product that costs money
+# --------------------------------------------------------------------------
+# The discussion is an argument ABOUT a bulletin — current conditions, the
+# intensity case, the forecast reasoning — so one written from a superseded
+# advisory describes a storm that has moved on, and no mtime can say so. Its
+# glob had a second problem: tc_discussion writes FLAT into tc_discussion/ while
+# the glob asked for tc_discussion/*/…, so it matched nothing, the file brake
+# never engaged, and a paid product was held only by the attempt ledger.
+
+DISC_CARD = "tc_discussion/EP122026_discussion_20260903_174739.png"
+DISC_STAMP = "tc_discussion/EP122026_built_advisory.json"
+
+
+def test_the_discussion_glob_matches_the_flat_folder_it_actually_writes_to(empty_tree):
+    """The bug this row shipped with: a fresh card that suppressed nothing.
+
+    With the file brake dead, a cleared or corrupt ledger re-ran every live
+    storm's discussion — and that one is billed per run."""
+    storms = [{"id": "EP122026", "name": "LOWELL", "adv": "029"}]
+    touch(empty_tree, DISC_CARD, age_s=60)
+    assert "discussion:EP122026" not in keys(plan(storms, empty_tree)), \
+        "a one-minute-old discussion card must suppress the rebuild"
+
+
+def test_a_discussion_past_its_own_clock_is_still_rebuilt(empty_tree):
+    """The other half: the twelve-hour cadence still applies on its own."""
+    storms = [{"id": "EP122026", "name": "LOWELL", "adv": "029"}]
+    touch(empty_tree, DISC_CARD, age_s=T.REFRESH_DISCUSSION_S + 600)
+    assert "discussion:EP122026" in keys(plan(storms, empty_tree))
+
+
+def test_a_discussion_reasoning_from_a_replaced_advisory_is_rebuilt(empty_tree):
+    touch(empty_tree, DISC_CARD, age_s=60)
+    stamp(empty_tree, DISC_STAMP, 11, age_s=60)
+    assert "discussion:EP122026" in keys(plan(LOWELL, empty_tree))
+
+
+def test_a_discussion_on_the_current_advisory_is_left_alone(empty_tree):
+    """It costs money; it does not get rebuilt for nothing."""
+    touch(empty_tree, DISC_CARD, age_s=60)
+    stamp(empty_tree, DISC_STAMP, "029", age_s=60)
+    assert "discussion:EP122026" not in keys(plan(LOWELL, empty_tree))
+
+
+def test_an_intermediate_advisory_does_not_buy_a_second_discussion(empty_tree):
+    """5A carries no new forecast reasoning, and this is the row where an
+    unnecessary rebuild is an unnecessary charge."""
+    touch(empty_tree, DISC_CARD, age_s=60)
+    stamp(empty_tree, DISC_STAMP, "29", age_s=60)
+    feed = [dict(LOWELL[0], adv="029A")]
+    assert "discussion:EP122026" not in keys(plan(feed, empty_tree))
+
+
+def test_a_superseded_discussion_also_holds_the_fail_leash(empty_tree, led):
+    """The loop guard matters most here: a discussion that cannot reach the new
+    advisory must retry on the failure cadence, not bill on every tick."""
+    touch(empty_tree, DISC_CARD, age_s=60)
+    stamp(empty_tree, DISC_STAMP, 11, age_s=60)
+    led.record("discussion:EP122026", ok=True, now=NOW)
+    for wait, expect in ((60, False), (30 * 60, False), (T.RETRY_FAIL_S + 60, True)):
+        got = "discussion:EP122026" in keys(
+            plan(LOWELL, empty_tree, ledger=led, now=NOW + wait))
+        assert got is expect, f"{wait}s after the run: due={got}, wanted {expect}"
+
+
+def test_a_jtwc_discussion_is_not_stamped_and_not_disturbed(empty_tree):
+    """list_active_storms_worldwide gives JTWC entries advisory='' — nothing to
+    stamp and nothing to compare, so that row keeps the behavior it had."""
+    assert T.write_advisory_stamp(str(empty_tree), "WP092026", "") is None
+    touch(empty_tree, "tc_discussion/WP092026_discussion_x.png", age_s=60)
+    feed = [{"id": "WP092026", "name": "KROVANH", "vmax": 40, "advisory": ""}]
+    assert "discussion:WP092026" not in keys(plan(feed, empty_tree))
+
+
+# --------------------------------------------------------------------------
+# the stamp contract itself
+# --------------------------------------------------------------------------
+def test_the_stamp_round_trips_through_the_planner(tmp_path, empty_tree):
+    """What the renderers write is what built_advisory reads. One definition, so
+    a producer and the planner cannot drift apart."""
+    folder = os.path.join(empty_tree, "tc_discussion")
+    os.makedirs(folder, exist_ok=True)
+    path = T.write_advisory_stamp(folder, "ep122026", "029", office="CPHC")
+    assert os.path.basename(path) == "EP122026_built_advisory.json"
+    with open(path, encoding="utf-8") as fh:
+        rec = json.load(fh)
+    assert rec["sid"] == "EP122026" and rec["advisory"] == "029"
+    assert rec["office"] == "CPHC" and rec["built"]
+
+    touch(empty_tree, DISC_CARD, age_s=60)
+    job = [j for j in plan(LOWELL, empty_tree, include_fresh=True)
+           if j.key == "discussion:EP122026"][0]
+    assert T.built_advisory(job, empty_tree) == 29
+
+
+@pytest.mark.parametrize("args", [
+    ("", "EP122026", "29"),          # no folder
+    ("dir", "", "29"),               # no storm
+    ("dir", "EP122026", ""),         # no advisory number to record
+    ("dir", "EP122026", None),
+])
+def test_the_stamp_writer_declines_rather_than_writing_a_useless_one(tmp_path, args):
+    folder, sid, nr = args
+    where = str(tmp_path) if folder else ""
+    assert T.write_advisory_stamp(where, sid, nr) is None
+
+
+def test_the_stamp_writer_never_raises_on_a_bad_path():
+    """It runs after the product is already saved; it may never be the thing that
+    fails a render."""
+    assert T.write_advisory_stamp("/nonexistent/nope", "EP122026", "29") is None

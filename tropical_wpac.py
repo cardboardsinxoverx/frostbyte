@@ -40,9 +40,11 @@ except Exception:
 # twins. Guarded so a missing file never breaks module load (only the marine product).
 try:
     from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track,
-                               category_legend_entries, style_category_header)
+                               category_legend_entries, style_category_header,
+                               graticule_lon_locator)
 except Exception:
     frame_marine_window = draw_observed_track = draw_forecast_track = None
+    graticule_lon_locator = None
     category_legend_entries = style_category_header = None
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -65,6 +67,10 @@ import tempfile
 import ssl
 import zipfile
 import xml.etree.ElementTree as ET
+import fb_softfail            # records a layer this file draws but loses
+# fetch_ocean_currents is the shared one: every basin writes and reads the same
+# cache/rtofs_today.nc, so one writer has to be the careful one for all of them.
+from tropical_core import fetch_ocean_currents, invest_label, invest_parts
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -401,7 +407,7 @@ def _draw_base_features(ax, ocean_alpha=1.0):
         ax.add_feature(cfeature.LAKES.with_scale(COAST_RES),
                        facecolor=OCEAN_COLOR, edgecolor=GLASS_ACCENT, linewidth=0.5, zorder=1.1)
     except Exception:
-        pass
+        fb_softfail.note_current('lakes')
 
 # Cone rendering. Two independent layers are drawn on the cone product:
 #   1) JTWC's official TRACK-uncertainty cone, straight from the KMZ polygon (white fill).
@@ -1507,166 +1513,9 @@ def kmz_official_forecast(parsed, initial_vmax, init_dt=None):
           ", ".join(f"({la:.1f},{lo:.1f})" for la, lo in zip(lat_a, lon_a)))
     return of
 
-def fetch_ocean_currents(extent):
-    print("\n[DEBUG] --- MARINE DATA FETCH (RTOFS Direct Download with Cache) ---")
-    import time
-    cache_dir = fb_paths.CACHE_DIR
-    os.makedirs(cache_dir, exist_ok=True)
-    temp_file = os.path.join(cache_dir, "rtofs_today.nc")
-    download_needed = True
-
-    if os.path.exists(temp_file):
-        file_age = time.time() - os.path.getmtime(temp_file)
-        file_size = os.path.getsize(temp_file)
-        if file_age < 43200 and file_size > 10000000:
-            print(f"[DEBUG] Found valid cached RTOFS data ({int(file_age/60)} mins old). Skipping download.", flush=True)
-            download_needed = False
-        else:
-            print("[DEBUG] Cached file is old or corrupted. Redownloading...", flush=True)
-            try: os.remove(temp_file)
-            except: pass
-
-    if download_needed:
-        print("[DEBUG] Attempting to fetch RTOFS data via direct HTTPS...")
-        today = datetime.now(timezone.utc)
-        dates_to_try = [today, today - timedelta(days=1), today - timedelta(days=2)]
-        session = requests.Session()
-        session.headers.update({'User-Agent': 'Mozilla/5.0 Frostbyte/1.0'})
-        files_to_try = ["rtofs_glo_2ds_f000_prog.nc", "rtofs_glo_2ds_f024_prog.nc", "rtofs_glo_2ds.f000.nc", "rtofs_glo_2ds.f024.nc"]
-
-        success = False
-        for date_obj in dates_to_try:
-            if success: break
-            date_str = date_obj.strftime('%Y%m%d')
-            base_url = f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtofs/prod/rtofs.{date_str}"
-
-            for filename in files_to_try:
-                url = f"{base_url}/{filename}"
-                print(f"[DEBUG] Trying {url}", flush=True)
-                try:
-                    head = session.head(url, timeout=10)
-                    if head.status_code != 200:
-                        print(f"[DEBUG] Not found (Status: {head.status_code}).", flush=True)
-                        continue
-                    total = int(head.headers.get('Content-Length', 0) or 0)
-                    print(f"[DEBUG] Downloading RTOFS ({total/1e6:.0f} MB)...", flush=True)
-                    r = session.get(url, stream=True, timeout=30)
-                    if r.status_code == 200:
-                        done = 0
-                        next_mark = 16 * 1024 * 1024
-                        t0 = time.time()
-                        with open(temp_file, 'wb') as f:
-                            for chunk in r.iter_content(chunk_size=8192):
-                                if not chunk: continue
-                                f.write(chunk)
-                                done += len(chunk)
-                                if done >= next_mark:
-                                    next_mark += 16 * 1024 * 1024
-                                    rate = done / max(time.time() - t0, 1e-6) / 1024
-                                    pct = f" ({100*done/total:.0f}%)" if total else ""
-                                    print(f"[DEBUG] RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
-                        success = True
-                        print(f"[DEBUG] RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
-                        break
-                    else:
-                        print(f"[DEBUG] Failed (Status: {r.status_code}).", flush=True)
-                except Exception as e:
-                    print(f"[DEBUG] Error ({e}).", flush=True)
-                    if os.path.exists(temp_file):
-                        try: os.remove(temp_file)
-                        except: pass
-                    continue
-        
-        if not success:
-            print("[DEBUG] All direct RTOFS downloads failed.")
-            return None, None, None, None, None, None
-
-    print("[DEBUG] Extracting RTOFS data...", end=" ", flush=True)
-    try:
-        ds = nc.Dataset(temp_file, 'r')
-        lat_var = next((v for v in ['lat', 'Latitude', 'latitude'] if v in ds.variables), None)
-        lon_var = next((v for v in ['lon', 'Longitude', 'longitude'] if v in ds.variables), None)
-
-        lats_raw = ds.variables[lat_var][:]
-        lons_raw = ds.variables[lon_var][:]
-        
-        # Safe fallback if extent crosses 180 (antimeridian)
-        lon_min, lon_max = extent[0] - 2, extent[1] + 2
-        if lon_max < lon_min: lon_min, lon_max = -180, 180
-
-        lons_raw = np.where(lons_raw > 180, lons_raw - 360, lons_raw)
-        lat_min, lat_max = extent[2] - 2, extent[3] + 2
-
-        if lats_raw.ndim == 2:
-            mask = (lats_raw >= lat_min) & (lats_raw <= lat_max) & (lons_raw >= lon_min) & (lons_raw <= lon_max)
-            y_idxs, x_idxs = np.where(mask)
-        else:
-            y_mask = (lats_raw >= lat_min) & (lats_raw <= lat_max)
-            x_mask = (lons_raw >= lon_min) & (lons_raw <= lon_max)
-            y_idxs = np.where(y_mask)[0]
-            x_idxs = np.where(x_mask)[0]
-
-        if len(y_idxs) == 0 or len(x_idxs) == 0:
-            print("[DEBUG] Extent not in grid.")
-            ds.close()
-            return None, None, None, None, None, None
-
-        y_min_idx, y_max_idx = y_idxs.min(), y_idxs.max()
-        x_min_idx, x_max_idx = x_idxs.min(), x_idxs.max()
-
-        if lats_raw.ndim == 2:
-            lats = lats_raw[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
-            lons = lons_raw[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
-        else:
-            lats = lats_raw[y_min_idx:y_max_idx+1]
-            lons = lons_raw[x_min_idx:x_max_idx+1]
-
-        sst_var = next((v for v in ['sst', 'SST', 'temperature', 'temp', 'sea_surface_temperature'] if v in ds.variables), None)
-        u_var   = next((v for v in ['u_velocity', 'u', 'water_u', 'U', 'u_comp', 'velocity_u', 'surf_u'] if v in ds.variables), None)
-        v_var   = next((v for v in ['v_velocity', 'v', 'water_v', 'V', 'v_comp', 'velocity_v', 'surf_v'] if v in ds.variables), None)
-        sal_var = next((v for v in ['sss', 'SSS', 'salinity', 'salt', 'Salinity'] if v in ds.variables), None)
-
-        def safe_slice(vname):
-            if not vname: return None
-            var_obj = ds.variables[vname]
-            ndim = len(var_obj.shape)
-            if ndim == 2: return var_obj[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
-            if ndim == 3: return var_obj[0, y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
-            if ndim == 4: return var_obj[0, 0, y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
-            return None
-
-        w_temp = safe_slice(sst_var)
-        w_temp = np.asarray(w_temp, dtype=np.float32) if w_temp is not None else np.full(lats.shape, np.nan, dtype=np.float32)
-        w_u = safe_slice(u_var)
-        w_u = np.asarray(w_u, dtype=np.float32) if w_u is not None else np.full_like(w_temp, np.nan)
-        w_v = safe_slice(v_var)
-        w_v = np.asarray(w_v, dtype=np.float32) if w_v is not None else np.full_like(w_temp, np.nan)
-        salinity = safe_slice(sal_var)
-        salinity = np.asarray(salinity, dtype=np.float32) if salinity is not None else np.full_like(w_temp, np.nan)
-
-        valid_temp = w_temp[np.isfinite(w_temp) & (w_temp > -50) & (w_temp < 100)]
-        if len(valid_temp) > 10 and np.nanmax(valid_temp) < 100:
-            w_temp = np.where(np.isfinite(w_temp), w_temp + 273.15, w_temp)
-
-        ocean_mask = (np.isfinite(w_temp) & (w_temp > 270) & (w_temp < 310) & np.isfinite(w_u) & np.isfinite(w_v)) 
-        w_temp = np.where(ocean_mask, w_temp, np.nan)
-        w_u    = np.where(ocean_mask, w_u,    np.nan)
-        w_v    = np.where(ocean_mask, w_v,    np.nan)
-        salinity = np.where(ocean_mask, salinity, np.nan)
-
-        print("Success! ✅ (ocean masked)")
-        ds.close()
-        return lats, lons, w_temp, w_u, w_v, salinity
-
-    except Exception as e:
-        print(f"Error ({e}).")
-        if 'ds' in locals():
-            try: ds.close()
-            except: pass
-        return None, None, None, None, None, None
 
 # --- HIMAWARI-9 GEOCOLOR via CIRA SLIDER (vis day / IR night "white clouds") ---
-SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
+SLIDER_BASE = "https://slider.cira.colostate.edu/data"
 SLIDER_SAT = "himawari"
 
 def fetch_himawari_geocolor(zoom=2, timeout=20):
@@ -4512,33 +4361,37 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         lats_oc = lons_oc = w_temp = w_u = w_v = salinity = None
 
     _sst_drawn = False
-    try:
-        if product_kind != 'ocean':
-            raise RuntimeError('SST layers live on the ocean product only')
-        color_stops_data = [(-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"), (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"), (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"), (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"), (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"), (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"), (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"), (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"), (125, "#FFDDC1"), (130, "#FFFFFF")]
-        sst_cmap = mcolors.LinearSegmentedColormap.from_list('ga_temp_cmap', [((v - -100) / (130 - -100), c) for v, c in color_stops_data])
-        sst_norm = mcolors.Normalize(vmin=-73.333, vmax=54.444)
-        sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{datetime.now(timezone.utc).year}.nc"
-        with xr.open_dataset(sst_url) as ds:
-            sst = ds['sst'].isel(time=-1).sortby('lat').sortby('lon')
-            lon_slice_min = (EXTENT_LON_MIN - 5) % 360
-            lon_slice_max = (EXTENT_LON_MAX + 5) % 360
+    # SST + currents are the ocean product's alone. This used to be a raise inside the
+    # try, caught by the handler below -- which the soft-failure sweep had turned into
+    # a recorded layer loss, so every guidance, ensemble and cone chart booked a lost
+    # 'filled contours' layer it was never meant to draw, burying real losses in the
+    # census (and failing every run under FB_STRICT_LAYERS).
+    if product_kind == 'ocean':
+        try:
+            color_stops_data = [(-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"), (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"), (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"), (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"), (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"), (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"), (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"), (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"), (125, "#FFDDC1"), (130, "#FFFFFF")]
+            sst_cmap = mcolors.LinearSegmentedColormap.from_list('ga_temp_cmap', [((v - -100) / (130 - -100), c) for v, c in color_stops_data])
+            sst_norm = mcolors.Normalize(vmin=-73.333, vmax=54.444)
+            sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{datetime.now(timezone.utc).year}.nc"
+            with xr.open_dataset(sst_url) as ds:
+                sst = ds['sst'].isel(time=-1).sortby('lat').sortby('lon')
+                lon_slice_min = (EXTENT_LON_MIN - 5) % 360
+                lon_slice_max = (EXTENT_LON_MAX + 5) % 360
             
-            if lon_slice_max < lon_slice_min:
-                sst1 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, 360))
-                sst2 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(0, lon_slice_max))
-                sst_region = xr.concat([sst1, sst2], dim='lon')
-            else:
-                sst_region = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, lon_slice_max))
+                if lon_slice_max < lon_slice_min:
+                    sst1 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, 360))
+                    sst2 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(0, lon_slice_max))
+                    sst_region = xr.concat([sst1, sst2], dim='lon')
+                else:
+                    sst_region = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, lon_slice_max))
                 
-            levels = np.arange(-10, 35, 1)
-            ax.contourf(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, alpha=1.0, zorder=0.5)
-            sst_contours = ax.contour(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, linewidths=1.5, alpha=0.9, zorder=2.5)
-            for label in ax.clabel(sst_contours, inline=True, fontsize=9, fmt='%1.0f°C'):
-                label.set_path_effects(text_outline)
-                label.set_fontweight('bold')
-            _sst_drawn = True
-    except Exception as e: pass
+                levels = np.arange(-10, 35, 1)
+                ax.contourf(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, alpha=1.0, zorder=0.5)
+                sst_contours = ax.contour(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, linewidths=1.5, alpha=0.9, zorder=2.5)
+                for label in ax.clabel(sst_contours, inline=True, fontsize=9, fmt='%1.0f°C'):
+                    label.set_path_effects(text_outline)
+                    label.set_fontweight('bold')
+                _sst_drawn = True
+        except Exception as e: fb_softfail.note_current('SST fill (ocean product)')
 
     # --- HIMAWARI GEOCOLOR (vis day / IR night), warped from its geostationary
     # CRS onto the PlateCarree map; sits over the SST fill, under the SST lines. ---
@@ -4563,7 +4416,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                           norm=mcolors.Normalize(vmin=0, vmax=35), alpha=0.35,
                           shading='auto', transform=ccrs.PlateCarree(), zorder=1.4)
         except Exception:
-            pass
+            fb_softfail.note_current('shaded field (create plot)')
 
     strm = None
     if lats_oc is not None and w_u is not None and w_temp is not None:
@@ -4571,7 +4424,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             stream_norm = mcolors.Normalize(vmin=0, vmax=35)
             strm = ax.streamplot(lons_oc[::4, ::4], lats_oc[::4, ::4], w_u[::4, ::4], w_v[::4, ::4], color=(w_temp - 273.15)[::4, ::4], cmap='jet', norm=stream_norm, density=1.2, linewidth=1.0, arrowsize=1.2, transform=ccrs.PlateCarree(), zorder=1.8)
             strm.lines.set_path_effects([pe.Stroke(linewidth=2.5, foreground='black'), pe.Normal()])
-        except Exception: pass
+        except Exception: fb_softfail.note_current('streamlines (create plot)')
 
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=COAST_HALO, linewidth=3.0, zorder=1.9)
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=GLASS_ACCENT, linewidth=1.4, zorder=2.0)
@@ -4588,6 +4441,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
     gl = ax.gridlines(draw_labels=True, alpha=0.6, color='#3932A0', linestyle='--', zorder=3.0, path_effects=[pe.Stroke(linewidth=1.5, foreground='black'), pe.Normal()])
     gl.top_labels = False; gl.right_labels = False
+    # Meridians from the RAW window (not the recentred axes coords): the
+    # default locator reads a dateline-recentred frame as near-global and
+    # draws almost none (see marine_common.graticule_lon_locator).
+    if graticule_lon_locator is not None:
+        gl.xlocator = graticule_lon_locator(_elon0, _elon1)
     gl.xlabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
     gl.ylabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
 
@@ -5094,6 +4952,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         if cone_is_consensus:
             _note = ('Cone = JTWC official (advisory KMZ)\nCenterline = multi-model consensus'
                      if drew_cone_from_kmz else
+                     'Cone centerline = multi-model consensus\n(an invest: JTWC issues no forecast)'
+                     if invest_label(storm_id, storm_name) else
                      'Cone centerline = multi-model consensus\n(JTWC official forecast unavailable)')
             ax.text(0.02, 0.02, _note,
                     transform=ax.transAxes, color='#00E5FF', fontsize=8.5, fontweight='bold',
@@ -5358,7 +5218,24 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                  if (show_cone_and_forecast and isinstance(official_forecast, dict)) else None)
     time_str = (_advisory_valid_str(_adv_disp, storm_id) if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nJoint Typhoon Warning Center Pearl Harbor, HI\nValid: {time_str}'
+    _invest = invest_label(storm_id, storm_name)
+    # "Valid:" only for a warning's own time. Without one the time on hand is when this
+    # chart was drawn, and a forecaster reads "VALID 0417Z" on a 120-h spaghetti plot as
+    # the time its fields are valid -- so it says Generated, after Initialized.
+    _time_field = (f'Valid: {time_str}' if _adv_disp is not None
+                   else f'Generated: {time_str}')
+    # Only the official cone is JTWC's product and wears JTWC's name. A consensus cone is
+    # FrostByte's stand-in until JTWC's warning is out -- or, for an invest, the only cone
+    # there will be, since JTWC warns on none -- and the model/ensemble charts are model
+    # guidance: neither gets the office line.
+    if show_cone_and_forecast:
+        _office_line = (('FrostByte Consensus Guidance  \u00b7  Invest (no JTWC warnings)'
+                         if _invest else
+                         'FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast')
+                        if cone_is_consensus else 'Joint Typhoon Warning Center Pearl Harbor, HI')
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\n{_time_field}'
+    else:
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's JTWC's official forecast. JTWC disseminates on the 03/09/15/21Z cycle (3 h
@@ -5370,17 +5247,21 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _disp = official_forecast.get('disseminated') if official_forecast else None
         if _disp is not None:
             title_str += f' | Warning {_disp.strftime("%d%H%MZ")}'
-    elif _init_cyc_dts:
-        _mn, _mx = _init_cyc_dts[0], _init_cyc_dts[-1]
-        if _mn == _mx:
-            title_str += f' | Initialized: {_mx.strftime("%Hz %b %d %Y")}'
-        elif _mn.date() == _mx.date():
-            title_str += f' | Initialized: {_mn:%Hz}\u2013{_mx:%Hz %b %d %Y}'
-        else:
-            title_str += f' | Initialized: {_mn:%d/%Hz}\u2013{_mx:%d/%Hz} {_mx:%b %Y}'
-    elif official_forecast and 'init' in official_forecast:
-        _it = synoptic_floor(official_forecast['init'])
-        title_str += f' | Initialized: {_it.strftime("%Hz %b %d %Y")}'
+    else:
+        # Model guidance: the model cycle leads, then when the chart was made.
+        _init_s = None
+        if _init_cyc_dts:
+            _mn, _mx = _init_cyc_dts[0], _init_cyc_dts[-1]
+            if _mn == _mx:
+                _init_s = f'Initialized: {_mx.strftime("%Hz %b %d %Y")}'
+            elif _mn.date() == _mx.date():
+                _init_s = f'Initialized: {_mn:%Hz}\u2013{_mx:%Hz %b %d %Y}'
+            else:
+                _init_s = f'Initialized: {_mn:%d/%Hz}\u2013{_mx:%d/%Hz} {_mx:%b %Y}'
+        elif official_forecast and 'init' in official_forecast:
+            _it = synoptic_floor(official_forecast['init'])
+            _init_s = f'Initialized: {_it.strftime("%Hz %b %d %Y")}'
+        title_str += ' | '.join(p for p in (_init_s, _time_field) if p)
 
     # Geographic reference layer (countries / cities / small islands), drawn LAST so it
     # filters against the FINAL extent (the cone refits its window to the 34-kt swath), at a
@@ -5657,7 +5538,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     #     wrapped in the FrostByte blue accent. Unlike the old inside-map box this also
     #     renders on the consensus cone (no official JTWC forecast required). ---
     if show_cone_and_forecast and (not np.isnan(lat)) and (not np.isnan(lon)):
-        if initial_vmax >= 64:   _cls = "TYPHOON"
+        if _invest:              _cls = "DISTURBANCE"
+        elif initial_vmax >= 64: _cls = "TYPHOON"
         elif initial_vmax >= 34: _cls = "TROPICAL STORM"
         else:                    _cls = "TROPICAL DEPRESSION"
         _lat_s = f"{abs(lat):.1f}\u00b0{'N' if lat >= 0 else 'S'}"
@@ -5683,7 +5565,9 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
         _disp = official_forecast.get('disseminated') if official_forecast else None
         _disp_s = f"     DISSEMINATED BY JTWC/NWS GUAM {_disp.strftime('%d%H%MZ')}" if _disp else ""
-        _hdr = f"{_cls}   {storm_name}  ({storm_id})          ADVISORY VALID {time_str}{_disp_s}"
+        # ADVISORY VALID only over a warning's own time; otherwise the time is the render's
+        _hdr = (f"{_cls}   {storm_name}  ({storm_id})          "
+                f"{'ADVISORY VALID' if _adv_disp is not None else 'GENERATED'} {time_str}{_disp_s}")
 
         # --- Max significant wave height (from the JTWC text warning, when harvested).
         #     JTWC drops the line entirely on plenty of warnings (and on every prognostic
@@ -6394,6 +6278,13 @@ async def spaghetti_WPAC(storm_id: str):
             motion_dir_deg, storm_speed_kt, storm_dir_str, storm_speed_mph = _derive_motion(obs_lats, obs_lons, official_forecast)
 
             storm_type = "Typhoon" if (vmax != 'N/A' and float(vmax) >= 64) else "Tropical Storm" if (vmax != 'N/A' and float(vmax) >= 34) else "Tropical Depression"
+            # An invest is nobody's depression or storm (see tropical_core.invest_label): its
+            # charts say INVEST 97W, not "Tropical Depression INVEST" off a 25-kt disturbance.
+            _invest = invest_label(storm_id, storm_name)
+            storm_label = _invest or f"{storm_type} {storm_name}"
+            # ...and the bundled products that print "<type> <name> (<id>)" get the same words
+            _sub_type, _sub_name = (invest_parts(_invest) if _invest
+                                    else (storm_type, storm_name))
             
             deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, intensity_tracks = {}, {}, {}, {}, {}, {}, {}, {}, {}
             
@@ -6745,35 +6636,35 @@ async def spaghetti_WPAC(storm_id: str):
 
             if deterministic_tracks: 
                 print("[DEBUG] Dispatching Deterministic Plot creation...")
-                await create_plot(deterministic_tracks, f"{storm_type} {storm_name} Model Track Guidance", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, output_dir=OUTPUT_DIR, kmz_file=kmz_file, obs_vmax=obs_vmax)
+                await create_plot(deterministic_tracks, f"{storm_label} Model Track Guidance", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, output_dir=OUTPUT_DIR, kmz_file=kmz_file, obs_vmax=obs_vmax)
             
             if gefs_tracks: 
                 print("[DEBUG] Dispatching GEFS Plot creation...")
-                await create_plot(gefs_tracks, f"{storm_type} {storm_name} GEFS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEFS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GFS ens mean'), obs_vmax=obs_vmax)
+                await create_plot(gefs_tracks, f"{storm_label} GEFS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEFS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GFS ens mean'), obs_vmax=obs_vmax)
             
             if geps_tracks: 
                 print("[DEBUG] Dispatching GEPS Plot creation...")
-                await create_plot(geps_tracks, f"{storm_type} {storm_name} GEPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('CMC ens mean'), obs_vmax=obs_vmax)
+                await create_plot(geps_tracks, f"{storm_label} GEPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('CMC ens mean'), obs_vmax=obs_vmax)
             
             if eps_tracks: 
                 print("[DEBUG] Dispatching EPS Plot creation...")
-                await create_plot(eps_tracks, f"{storm_type} {storm_name} EPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='EPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('ECMWF ens mean'), obs_vmax=obs_vmax)
+                await create_plot(eps_tracks, f"{storm_label} EPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='EPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('ECMWF ens mean'), obs_vmax=obs_vmax)
 
             if neps_tracks:
                 print("[DEBUG] Dispatching NAVGEM Ensemble Plot creation...")
-                await create_plot(neps_tracks, f"{storm_type} {storm_name} NAVGEM Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='NAVGEM', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('NAVGEM ens mean'), obs_vmax=obs_vmax)
+                await create_plot(neps_tracks, f"{storm_label} NAVGEM Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='NAVGEM', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('NAVGEM ens mean'), obs_vmax=obs_vmax)
 
             if fgn_tracks:
                 print("[DEBUG] Dispatching DeepMind FGN Ensemble Plot creation...")
-                await create_plot(fgn_tracks, f"{storm_type} {storm_name} DeepMind FGN Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='DeepMind FGN', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('DeepMind'), obs_vmax=obs_vmax)
+                await create_plot(fgn_tracks, f"{storm_label} DeepMind FGN Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='DeepMind FGN', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('DeepMind'), obs_vmax=obs_vmax)
 
             if gencast_tracks:
                 print("[DEBUG] Dispatching GenCast Ensemble Plot creation...")
-                await create_plot(gencast_tracks, f"{storm_type} {storm_name} GenCast Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GenCast', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GenCast'), obs_vmax=obs_vmax)
+                await create_plot(gencast_tracks, f"{storm_label} GenCast Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GenCast', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GenCast'), obs_vmax=obs_vmax)
 
             if fbyt_ens_tracks:
                 print("[DEBUG] Dispatching FBYT Ensemble Plot creation...")
-                await create_plot(fbyt_ens_tracks, f"{storm_type} {storm_name} FBYT Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='FBYT', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('FBYT ens mean'), obs_vmax=obs_vmax)
+                await create_plot(fbyt_ens_tracks, f"{storm_label} FBYT Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='FBYT', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('FBYT ens mean'), obs_vmax=obs_vmax)
             
             # Build a multi-model consensus forecast track from the guidance we already
             # fetched. It's used as the cone centerline when JTWC's official forecast can't
@@ -6847,18 +6738,18 @@ async def spaghetti_WPAC(storm_id: str):
 
                 print("[DEBUG] Dispatching Ocean Analysis (SST & Currents) Plot creation...")
                 try:
-                    await create_plot({}, f"{storm_type} {storm_name} SST and Ocean Currents", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, dict(radii_34), dict(radii_64), storm_dir_str, storm_speed_mph, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax, product_kind='ocean')
+                    await create_plot({}, f"{storm_label} SST and Ocean Currents", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, dict(radii_34), dict(radii_64), storm_dir_str, storm_speed_mph, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax, product_kind='ocean')
                 except Exception as _e:
                     print(f"[DEBUG] Ocean analysis plot failed (continuing): {_e}")
             
             if intensity_tracks: 
                 print("[DEBUG] Dispatching Intensity Plot creation...")
-                await create_intensity_plot(intensity_tracks, f"{storm_type} {storm_name} Model Intensity Guidance", storm_name, storm_id, vmax, mslp, official_forecast=official_forecast, output_dir=OUTPUT_DIR)
+                await create_intensity_plot(intensity_tracks, f"{storm_label} Model Intensity Guidance", storm_name, storm_id, vmax, mslp, official_forecast=official_forecast, output_dir=OUTPUT_DIR)
             
             if not any([deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, official_forecast, intensity_tracks, kmz_file]): 
                 if len(obs_lats) > 0:
                     print(f"[DEBUG] No models found, but historical track exists. Dispatching Observed Track plot...")
-                    await create_plot({}, f"{storm_type} {storm_name} Observed Track", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, None, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax)
+                    await create_plot({}, f"{storm_label} Observed Track", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, None, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax)
                 else:
                     print(f"[ERROR] No data available to plot for {storm_name} ({storm_id}). The lists were empty after parsing.")
 
@@ -6873,8 +6764,8 @@ async def spaghetti_WPAC(storm_id: str):
                 print("[DEBUG] Dispatching Landfall Wind Impacts board...")
                 from tc_impacts import render_tc_impacts
                 await render_tc_impacts(
-                    basin='wpac', storm_id=storm_id, storm_name=storm_name,
-                    storm_type=storm_type, lat=lat, lon=lon, vmax=vmax,
+                    basin='wpac', storm_id=storm_id, storm_name=_sub_name,
+                    storm_type=_sub_type, lat=lat, lon=lon, vmax=vmax,
                     official_forecast=official_forecast,
                     obs_lons=obs_lons, obs_lats=obs_lats, output_dir=OUTPUT_DIR,
                     session=session)
@@ -6890,8 +6781,8 @@ async def spaghetti_WPAC(storm_id: str):
                 print("[DEBUG] Dispatching Deep-Layer Shear Close-up...")
                 from tc_shear_closeup import render_storm_shear_closeup
                 await render_storm_shear_closeup(
-                    basin='wpac', storm_id=storm_id, storm_name=storm_name,
-                    storm_type=storm_type, lat=lat, lon=lon, vmax=vmax,
+                    basin='wpac', storm_id=storm_id, storm_name=_sub_name,
+                    storm_type=_sub_type, lat=lat, lon=lon, vmax=vmax,
                     official_forecast=official_forecast, consensus_forecast=consensus_forecast,
                     obs_lons=obs_lons, obs_lats=obs_lats, output_dir=OUTPUT_DIR,
                     draw_base_features=_draw_base_features, session=session)
@@ -7286,6 +7177,8 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                                    path_effects=[pe.Stroke(linewidth=1.5, foreground='black'),
                                                  pe.Normal()])
             _gl.top_labels = _gl.right_labels = False
+            if graticule_lon_locator is not None:
+                _gl.xlocator = graticule_lon_locator(_MAR_EXT[0], _MAR_EXT[1])
             _gl.xlabel_style = {'size': 9, 'color': 'white', 'path_effects': _txt_pe}
             _gl.ylabel_style = {'size': 9, 'color': 'white', 'path_effects': _txt_pe}
 
@@ -7493,7 +7386,10 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             if _icon_left is None:
                 _icon_left = pnl_x0 + pnl_w - 0.125
                 draw_frostbyte_banner(fig, _icon_left, _band_bottom, 0.125, 0.050)
-            _agency = "Joint Typhoon Warning Center  Pearl Harbor, HI"
+            # No official forecast yet -> this chart is FrostByte's read of the fixes, not an
+            # office product, so it must not wear the office's name in the title plate.
+            _agency = ("Joint Typhoon Warning Center  Pearl Harbor, HI" if _has_fcst
+                       else "FrostByte Marine Guidance  \u00b7  Awaiting JTWC Official Forecast")
             _acc = f'Storm data valid: {now:%H%M UTC %a %b %d %Y}'
             if wave_cycle is not None:
                 _acc += f'  |  Seas: {_wave_src} {wave_cycle:%d/%H}z analysis'

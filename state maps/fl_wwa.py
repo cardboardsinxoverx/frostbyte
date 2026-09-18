@@ -23,6 +23,9 @@ from fl_wx import (build_fl_base_map, load_nws_zone_lookup, get_nws_alerts,
                        outline_legend, load_json_cache, save_json_cache,
                        get_florida_polygon, add_radar_stack_with_colorbars,
                        ALERT_CACHE_DURATION, HEADER_ACCENT)
+import fl_wx as base        # _label_alert_polygon reads base.MAP_EXTENT; without this the
+                            # NameError was caught by its own handler and every hazard
+                            # chip was quietly dropped from the map.
 
 import requests
 import matplotlib.patches as mpatches
@@ -32,6 +35,7 @@ import cartopy.crs as ccrs
 from datetime import datetime
 from shapely.geometry import Polygon as ShpPolygon
 import fb_statekey                    # the key band under the map
+import state_hazard_chips             # where a hazard's name chip goes
 
 # SPC watches (keyless, from IEM -- same host the METAR/radar feeds use):
 # parallelogram boxes. Mesoscale discussions (SPC MCDs / WPC MPDs) now live on
@@ -272,65 +276,19 @@ def _label_alert_polygon(ax, rings, event, color, clip_patch=None, placed=None):
     """Drop a name chip on the biggest of `rings` so the hazard is findable
     without decoding the legend.
 
-    The chip rides just ABOVE the polygon's top edge (the way the SPC watch boxes
-    carry their 'WW ###'), because a storm-based warning is often no bigger than
-    the label -- centering it would hide the very box it's pointing at. It falls
-    below the polygon, then inside it (representative_point, which is guaranteed
-    interior even on a crescent-shaped warning), when the top edge is against the
-    map frame. Chips that would stack get nudged clear. Never raises."""
+    Where the chip goes (above the polygon, then beside, below or inside it, and
+    never walking away from it) is state_hazard_chips.draw_chip, shared by all
+    24 hazard maps; this file keeps only the wording and the ink. Never raises:
+    a chip that cannot be drawn is logged here and recorded in the softfail
+    ledger, and the polygon it would have named still draws."""
     try:
-        polys = []
-        for ring in rings:
-            if len(ring) < 3:
-                continue
-            p = ShpPolygon(ring)
-            if not p.is_valid:
-                p = p.buffer(0)
-            if not p.is_empty and p.area > 0:
-                polys.append(p)
-        if not polys:
-            return
-        big = max(polys, key=lambda p: p.area)
-        minx, miny, maxx, maxy = big.bounds
-        lon_min, lon_max, lat_min, lat_max = getattr(
-            base, 'MAP_EXTENT', [minx - 1, maxx + 1, miny - 1, maxy + 1])
-        # Every offset below is a FRACTION of the map's own span, not a fixed
-        # number of degrees: a chip is a fixed size on the page, so what it
-        # covers in degrees depends on the state. Fractions keep the spacing
-        # identical from Louisiana's 5.7-deg window to North Carolina's 9.6.
-        dlon, dlat = lon_max - lon_min, lat_max - lat_min
-        pad, step, margin = 0.018 * dlat, 0.061 * dlat, 0.08 * dlat
-        x, y, va = (minx + maxx) / 2, maxy + pad, 'bottom'
-        if y > lat_max - margin:                    # no room above -> hang it below
-            x, y, va, step = (minx + maxx) / 2, miny - pad, 'top', -step
-        if va == 'top' and y < lat_min + margin:    # nor below -> sit inside it
-            pt = big.representative_point()
-            x, y, va, step = pt.x, pt.y, 'center', -abs(step)
-        x = min(max(x, lon_min + 0.074 * dlon),     # keep the chip off the frame
-                lon_max - 0.074 * dlon)
-        if placed is not None:
-            # At most two steps clear of an existing chip, then place it anyway:
-            # a label that keeps walking to find room ends up naming empty ground
-            # nowhere near its own polygon, which is worse than a slight overlap.
-            for _ in range(2):
-                if not any(abs(x - px) < 0.098 * dlon and abs(y - py) < 0.054 * dlat
-                           for px, py in placed):
-                    break
-                y += step
-            placed.append((x, y))
-        txt = ax.text(x, y, _label_text(event), ha='center', va=va,
-                      fontsize=7.5, fontweight='bold', color=_ink(color),
-                      linespacing=1.15, zorder=HAZARD_LABEL_ZORDER,
-                      transform=ccrs.PlateCarree(),
-                      bbox=dict(boxstyle="round,pad=0.28", facecolor=color,
-                                edgecolor='black', linewidth=1.1, alpha=0.93))
-        txt.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black')]
-                             if _ink(color) == 'white' else
-                             [pe.withStroke(linewidth=2.0, foreground='white')])
-        if clip_patch:
-            txt.set_clip_path(clip_patch)
+        state_hazard_chips.draw_chip(
+            ax, rings, _label_text(event), color, _ink(color),
+            extent=getattr(base, 'MAP_EXTENT', None), zorder=HAZARD_LABEL_ZORDER,
+            clip_patch=clip_patch, placed=placed)
     except Exception as e:
         logging.warning(f"Hazard label skipped ({event}): {e}")
+        state_hazard_chips.note_lost_chip(ax, e)
 
 
 def _clip_polygon_to_fl(poly_coords, fl_poly):
@@ -583,10 +541,14 @@ def generate_fl_wwa_map(kind='conv'):
     # quiet days, which is most days -- so the corner the band was built to free
     # was occupied nearly all the time anyway. On a quiet day the band now
     # carries the one entry, and the title follows suit: "Active Hazards" over a
-    # lone Urban Area swatch would be naming the wrong thing.
+    # lone Urban Area swatch would be naming the wrong thing. The swatch is there
+    # only when the base map drew an urban footprint (Georgia's GDOT layer is the
+    # only source today); a quiet day elsewhere has no band rather than a key
+    # for shading that is nowhere on the map.
     key_handles = sorted(alert_handles.values(), key=lambda x: x.get_label())
-    key_handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
-                                      lw=0.6, alpha=0.55, label='Urban Area'))
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        key_handles.append(_urban)
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(key_handles,
                             title="Active Hazards" if alert_handles else "Map Key",
@@ -636,6 +598,11 @@ if __name__ == "__main__":
         generate_fl_wwa_map(_kind)
     except KeyboardInterrupt:
         logging.info("WWA map canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"WWA map failed: {e}", exc_info=True)
         print(f"--- WWA MAP ERROR: {e} ---")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

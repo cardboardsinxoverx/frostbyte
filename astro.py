@@ -56,6 +56,7 @@ import colorsys
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 from matplotlib.collections import LineCollection
 from matplotlib.font_manager import FontProperties
+import fb_softfail            # records a layer this file draws but loses
 
 # --- Setup Logging ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -428,18 +429,25 @@ def _measuring(fig, dpi=POSTER_DPI):
     save dpi while measuring, because hinted glyph advances are rounded in
     pixels -- widths taken at 100 dpi drift a few pixels along a line rendered
     at 150. Take any transform you need INSIDE the block: inverted() freezes
-    the matrix at the dpi it was called at."""
+    the matrix at the dpi it was called at.
+
+    The renderer is the block's own, never the canvas's. FigureCanvasAgg keeps
+    one renderer, keyed on pixel size and dpi, and that renderer IS the pixel
+    buffer the canvas paints into: asking the canvas for one at the save dpi
+    swapped a blank buffer in, and the next draw at the figure's own dpi swapped
+    in another. Live Sky blits -- it restores its cached background, draws the
+    bodies over it and reads the buffer back -- and draw_sky_bodies measures in
+    between, so every frame came out as chips and glyphs over nothing: no dome,
+    no stars, no grid. Text metrics come from the font and the dpi, not from
+    the size of a buffer, so a 1x1 renderer measures exactly what a full one
+    does and leaves the canvas alone."""
+    from matplotlib.backends.backend_agg import RendererAgg
     old = fig.get_dpi()
     changed = abs(old - dpi) > 1e-6
     if changed:
         fig.set_dpi(dpi)
     try:
-        try:
-            rend = fig.canvas.get_renderer()
-        except Exception:
-            fig.draw_without_rendering()
-            rend = fig.canvas.get_renderer()
-        yield rend
+        yield RendererAgg(1, 1, dpi)
     finally:
         if changed:
             fig.set_dpi(old)
@@ -455,8 +463,8 @@ def _two_tone_text(ax, x, y, line, fontsize, accent=GLASS_ACCENT,
     segment, laid end to end at their measured widths. Nothing is drawn twice.
     If the line is all words or all figures it is a single artist, and if the
     renderer can't be reached the line falls back to `value_color`. Pass `rend`
-    from an open _measuring() block when drawing many lines -- a renderer for a
-    poster this size is a big allocation, and one serves the whole block."""
+    from an open _measuring() block when drawing many lines, so they all measure
+    with one renderer at the one pinned dpi."""
     transform = ax.transAxes if transform is None else transform
     segs = _color_segments(line, accent, value_color)
     kw = dict(fontsize=fontsize, weight=weight, va=va, transform=transform,
@@ -721,8 +729,16 @@ GLOW_REQUIRE_ALL_UP = False
 # On-figure size of the Moon / Sun glyphs (tweak to taste). The Sun is
 # drawn at the SAME zoom as the Moon, so the two discs are identical in
 # size -- important when a body straddles the horizon.
-# Was 0.42 -- reduced so the Moon doesn't dominate the sky panel.
-MOON_ZOOM = 0.27
+# These are SYMBOLS, not a scale drawing: the real Sun and Moon are half a
+# degree across, which on this dome is three pixels -- too small to carry a
+# phase, an eclipse bite or a click target. So the disc is deliberately
+# exaggerated, and the only question is by how much. Was 0.42, then 0.27
+# (~18.6 deg of drawn altitude, ~35x life), which read as a balloon parked on
+# the sky and swamped the planets beside it. 0.15 puts the disc near 10 deg --
+# still the biggest thing in the sky, as it should be, but in proportion to the
+# markers around it. Anything under ~0.11 and the Moon shrinks below Jupiter's
+# marker and stops reading as the Moon at all.
+MOON_ZOOM = 0.15
 
 # Fixed half-width of the glyph images, in disc-radii. Keeping this
 # constant (instead of shrinking it when there's no glow) guarantees the
@@ -735,8 +751,12 @@ GLYPH_SPAN = 2.2
 # panel, measured from the figure geometry (figsize, GridSpec, MOON_ZOOM, the
 # -90..90 y-range). Used to decide when "part of the disc is above the horizon"
 # so a rising/setting Moon can be shown at full opacity rather than ghosted.
-# If the figure layout or MOON_ZOOM changes, re-measure this.
-GLYPH_ALT_RADIUS_DEG = 9.3
+# If the figure layout or MOON_ZOOM changes, re-measure this: it is strictly
+# proportional to MOON_ZOOM, since OffsetImage scales the bitmap linearly and
+# nothing else about the panel moves. Re-measured at MOON_ZOOM 0.15 -- the disc
+# comes out 4.90 deg, and this keeps the same slim margin over the measurement
+# that 9.3 kept over 8.81 at 0.27.
+GLYPH_ALT_RADIUS_DEG = 5.2
 
 # --- True-to-life glyph sizing -------------------------------------------------
 # The Sun and Moon are NOT a fixed size in the sky: both orbits are ellipses, so
@@ -773,8 +793,32 @@ def _angular_zoom(size_arcsec):
 # ALTITUDE (not azimuth): maximal at/below the horizon, easing to 1.0 by
 # HORIZON_ENLARGE_FADE_DEG via a cosine falloff. HORIZON_ENLARGE is the extra
 # fraction at the horizon (0 disables; ~0.4 = +40%; push toward 0.8 for drama).
-HORIZON_ENLARGE = 1.0
+# Held at 0.35: the illusion is worth keeping -- a setting Sun that does not
+# swell looks wrong to anyone who has watched one -- but 1.0 DOUBLED the disc,
+# and since a body below the horizon is pinned at the maximum, every night the
+# panel carried two ghost blobs the size of the twilight band.
+HORIZON_ENLARGE = 0.35
 HORIZON_ENLARGE_FADE_DEG = 32.0
+
+# The same effect, harder, for a FIRST-PERSON view. fb_space_sky's browser sky
+# is not a chart of the sky; it is a picture of standing outside looking at it,
+# and there 0.35 is a number rather than a moonrise. It can also afford more
+# than the poster can, for two reasons that are about the surface and not about
+# the astronomy:
+#
+#   * The poster is dense. Its dome carries the diurnal tracks, the twilight
+#     annuli, the planet markers and the labels, and a disc pushed toward
+#     double crowds all of them -- which is half of why 0.35 was chosen here.
+#     The browser sky is mostly empty air at the horizon.
+#   * The ghost-blob failure this comment records does not exist there. It is
+#     specifically about a body BELOW the horizon being pinned at the maximum,
+#     and the browser sky draws nothing below -2 degrees at all.
+#
+# It is a separate constant rather than a multiplier because the honest thing
+# to say is "these two surfaces sit at different points in the same documented
+# range", and the range is right here to be read. Retune one and look at the
+# other; they are three lines apart.
+HORIZON_ENLARGE_FIRST_PERSON = 0.8
 
 
 def _horizon_size_factor(alt_deg):
@@ -2023,7 +2067,7 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
 
     # --- Solar-eclipse modifiers -------------------------------------------
     # The eclipse can only change a sky the Sun still lights. Detection runs
-    # down to ECLIPSE_ALT_FLOOR_DEG (~-18.6 deg) so a setting eclipsed GLYPH
+    # down to ECLIPSE_ALT_FLOOR_DEG (~-7 deg) so a setting eclipsed GLYPH
     # keeps its bite, but with the Sun well below the horizon the sky above is
     # ordinary twilight/night already -- an eclipse happening behind the Earth
     # must not repaint a dark sky as eclipse twilight (on 2026-08-12 that
@@ -2448,24 +2492,60 @@ def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
                 color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
                 bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
                           ec="#CFE8FF", alpha=0.85))
+    # THE TWO "high" CHIPS, STAGGERED AND THEN MEASURED.
+    #
+    # Each is hung off its OWN marker -- first above, second below, far
+    # enough out (0.065 vs the old 0.02) that at a midday eclipse, with Sun
+    # and Moon culminating on the same spot, the pair frames the glyph
+    # instead of lying across the corona. That is right when the two
+    # culminate together and wrong just short of it: at KATL on 30 Sep 2026
+    # the Sun tops out at 53 degrees and the Moon at 80 on nearly the same
+    # bearing, which in dome units is about twice the stagger -- so the
+    # Moon's chip, hung BELOW its marker, landed exactly on the Sun's,
+    # hung above its own, and only the Moon's could be read.
+    #
+    # A fixed offset cannot know that, because the thing it has to clear is
+    # a box whose size is a font size and a dpi rather than a dome
+    # coordinate. So the placement is measured: each chip is pushed further
+    # along the side it was given until it clears the ones already placed.
+    # Nothing moves when nothing collides, which is the ordinary night.
+    _chips = []
     for _i, (az, alt, txt, col) in enumerate(highs or []):
         x, y = _dome_xy(az, alt)
         ax.scatter([x], [y], s=80, color=col, edgecolors="white", marker="^",
                    zorder=6.2)
-        # Stagger the two "high" boxes: first above its marker, second below,
-        # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
-        # -- Sun and Moon culminating on the same spot -- the pair frames the
-        # glyph instead of lying across the corona.
+        _out = 1.0 if _i % 2 == 0 else -1.0
         _hy, _hva = (y + 0.065, "bottom") if _i % 2 == 0 else (y - 0.065, "top")
-        ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
-                color="white", weight="bold", zorder=7.2,
-                path_effects=TEXT_OUTLINE,
-                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
-                          alpha=0.9))
+        _t1 = ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
+                      color="white", weight="bold", zorder=7.2,
+                      path_effects=TEXT_OUTLINE,
+                      bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
+                                ec=col, alpha=0.9))
         # Words cyan, numbers white, inside ONE chip: see _mask_digits.
-        ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center", va=_hva,
-                color=GLASS_ACCENT, weight="bold", zorder=7.3,
-                path_effects=TEXT_OUTLINE)
+        _t2 = ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center",
+                      va=_hva, color=GLASS_ACCENT, weight="bold", zorder=7.3,
+                      path_effects=TEXT_OUTLINE)
+        _chips.append((_t1, _t2, x, _hy, _out))
+    if len(_chips) > 1:
+        try:
+            with _measuring(ax.get_figure()) as _rend:
+                _boxes = []
+                for _t1, _t2, _cx, _cy, _out in _chips:
+                    for _step in range(12):
+                        # a little wider than the glyphs, because the chip
+                        # is a rounded box around them
+                        _bb = _t1.get_window_extent(
+                            renderer=_rend).expanded(1.12, 1.45)
+                        if not any(_bb.overlaps(_b) for _b in _boxes):
+                            break
+                        _cy += _out * 0.035
+                        _t1.set_position((_cx, _cy))
+                        _t2.set_position((_cx, _cy))
+                    _boxes.append(_t1.get_window_extent(
+                        renderer=_rend).expanded(1.12, 1.45))
+        except Exception:
+            logging.debug("Dome high chips left where they were placed.",
+                          exc_info=True)
     # Eclipse callout: (az, alt, text, edge_colour) anchored on the eclipsed
     # glyph, offset RADIALLY -- +12 deg altitude walks the chip toward the
     # zenith (dome centre) whatever the azimuth, so it never slides off the
@@ -2474,7 +2554,11 @@ def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
     if eclipse_callout is not None:
         try:
             _eaz, _ealt, _etxt, _eec = eclipse_callout
-            _calt = _ealt + 12.0 if _ealt <= 76.0 else _ealt - 12.0
+            # Clear of the disc by a fixed pad rather than a fixed distance, so
+            # the chip keeps hugging the glyph at whatever MOON_ZOOM is set to.
+            _eoff = GLYPH_ALT_RADIUS_DEG + 2.7
+            _calt = (_ealt + _eoff if _ealt <= 90.0 - (_eoff + 2.0)
+                     else _ealt - _eoff)
             _ex, _ey = _dome_xy(_eaz, _calt)
             ax.text(_ex, _ey, _etxt, fontsize=7.5, ha="center", va="center",
                     color="white", weight="bold", zorder=7.5,
@@ -2571,7 +2655,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         dome = make_sky_dome(sun_alt, sun_az, **(sky_kwargs or {}))
         ax.imshow(dome, extent=[-1, 1, -1, 1], origin="upper", zorder=0.5)
     except Exception:
-        pass
+        fb_softfail.note_current('sky dome')
     # Twilight bands, same stages/colours as the rectangle panel. Altitude maps
     # to dome radius as r = (90 - alt)/180, so the horizon (alt 0) is r=0.5 and
     # the -6/-12/-18 deg twilight edges fall at r = 0.533/0.567/0.600. Fill the
@@ -4322,6 +4406,73 @@ def resolve_location(location):
         location.upper()
 
 
+def local_when(lat, lon, date_str=None, time_str=None):
+    """The Date and Time boxes as an aware datetime on the LOCATION'S OWN
+    clock. Returns (local_time, tzinfo, tz_name).
+
+    Empty boxes mean now. A date with no time keeps the current time of day
+    and a time with no date keeps today, which is what somebody who filled
+    in one of the two boxes meant by leaving the other alone.
+
+    Localized against the REQUESTED date, so the offset and any daylight
+    saving are that date's rather than today's -- a July time asked for in
+    January is otherwise an hour out, and on the two changeover weekends it
+    is an hour out in the interesting direction.
+
+    LOCAL and not UTC: this is the sky over one spot, and "14:00" typed
+    against Sydney means two in the afternoon there. generate_sun_map is the
+    deliberate exception -- it reads the same two boxes as UTC, because a
+    map of the whole planet has no local anything to be in.
+
+    It lives here rather than inside generate_astro_plot because TWO
+    products now read those two boxes -- the poster and fb_space_sky's
+    browser sky -- and a date one accepts and the other refuses is the kind
+    of difference nobody can see until it bites.
+    """
+    tf = TimezoneFinder()
+    timezone_str = tf.timezone_at(lng=lon, lat=lat)
+    if not timezone_str:
+        raise ValueError("Could not determine timezone for the given coordinates.")
+
+    timezone = pytz.timezone(timezone_str)
+    now_local_base = datetime.now(timezone)
+
+    # Start from "now", then override the date and/or time if supplied.
+    year, month, day = now_local_base.year, now_local_base.month, now_local_base.day
+    hour, minute = now_local_base.hour, now_local_base.minute
+
+    if date_str:
+        ds = str(date_str).strip()
+        ym = re.match(r'^(\d{4})(\d{2})(\d{2})$', ds)                 # YYYYMMDD (e.g. 20260628)
+        md = re.match(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$', ds)   # MM/DD/YYYY (also accepted)
+        if ym:
+            year, month, day = int(ym.group(1)), int(ym.group(2)), int(ym.group(3))
+        elif md:
+            month, day, year = int(md.group(1)), int(md.group(2)), int(md.group(3))
+            if year < 100:                 # allow 2-digit years -> 20xx
+                year += 2000
+        else:
+            raise ValueError("Date must be in 'YYYYMMDD' format (e.g., '20260628').")
+
+    if time_str:
+        tm = re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', str(time_str).strip())
+        if not tm:
+            raise ValueError("Time must be in 'HH:MM' format (e.g., '14:30').")
+        hour, minute = int(tm.group(1)), int(tm.group(2))
+
+    if date_str or time_str:
+        # Build the requested wall-clock time and localize it, so the UTC
+        # offset / DST is correct for THAT date rather than today's.
+        try:
+            naive_dt = datetime(year, month, day, hour, minute, 0, 0)
+        except ValueError as e:
+            raise ValueError(f"Invalid date/time ({e}).")
+        local_time = timezone.localize(naive_dt)
+    else:
+        local_time = now_local_base
+    return local_time, timezone, timezone_str
+
+
 def generate_astro_plot(location: str, time_str: str = None, date_str: str = None,
                         also_polar: bool = None, interactive: bool = False,
                         light: bool = False):
@@ -4334,47 +4485,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         
         lat, lon, location_str, loc_file_slug = resolve_location(location)
         
-        tf = TimezoneFinder()
-        timezone_str = tf.timezone_at(lng=lon, lat=lat)
-        if not timezone_str:
-            raise ValueError("Could not determine timezone for the given coordinates.")
-       
-        timezone = pytz.timezone(timezone_str)
-        now_local_base = datetime.now(timezone)
-
-        # Start from "now", then override the date and/or time if supplied.
-        year, month, day = now_local_base.year, now_local_base.month, now_local_base.day
-        hour, minute = now_local_base.hour, now_local_base.minute
-
-        if date_str:
-            ds = date_str.strip()
-            ym = re.match(r'^(\d{4})(\d{2})(\d{2})$', ds)                 # YYYYMMDD (e.g. 20260628)
-            md = re.match(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$', ds)   # MM/DD/YYYY (also accepted)
-            if ym:
-                year, month, day = int(ym.group(1)), int(ym.group(2)), int(ym.group(3))
-            elif md:
-                month, day, year = int(md.group(1)), int(md.group(2)), int(md.group(3))
-                if year < 100:                 # allow 2-digit years -> 20xx
-                    year += 2000
-            else:
-                raise ValueError("Date must be in 'YYYYMMDD' format (e.g., '20260628').")
-
-        if time_str:
-            tm = re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', time_str)
-            if not tm:
-                raise ValueError("Time must be in 'HH:MM' format (e.g., '14:30').")
-            hour, minute = int(tm.group(1)), int(tm.group(2))
-
-        if date_str or time_str:
-            # Build the requested wall-clock time and localize it, so the UTC
-            # offset / DST is correct for THAT date rather than today's.
-            try:
-                naive_dt = datetime(year, month, day, hour, minute, 0, 0)
-            except ValueError as e:
-                raise ValueError(f"Invalid date/time ({e}).")
-            local_time = timezone.localize(naive_dt)
-        else:
-            local_time = now_local_base
+        local_time, timezone, timezone_str = local_when(lat, lon,
+                                                        date_str, time_str)
 
         now_utc = local_time.astimezone(pytz.utc)
 
@@ -4546,8 +4658,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             if _ecl_glyph_pos is None:
                 return False
             daz = abs((az_plot - _ecl_glyph_pos[0] + 180.0) % 360.0 - 180.0)
-            return (daz < 16.0 * pad
-                    and abs(alt_deg - _ecl_glyph_pos[1]) < 9.0 * pad)
+            return (daz < GLYPH_ALT_RADIUS_DEG * 1.72 * pad
+                    and abs(alt_deg - _ecl_glyph_pos[1]) < GLYPH_ALT_RADIUS_DEG * pad)
 
         # Shared eclipse-callout content -- (text, edge colour) or None --
         # consumed by BOTH the rectangle panel and the polar dome, so the two
@@ -4793,7 +4905,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             ax1.scatter([], [], facecolors='none', edgecolors='#9BE3FF',
                         s=60, label='Deep sky (galaxy/cluster/nebula)')
         except Exception:
-            pass
+            fb_softfail.note_current('constellations')
 
         # --- Sun: shines on the part that's above the horizon. The glowing
         #     glyph is clipped at the horizon line, so a rising/setting Sun lights
@@ -4881,8 +4993,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             if _ecl_callout and _ecl_glyph_pos is not None:
                 _ecl_txt, _ecl_ec = _ecl_callout
                 _ecl_x, _ecl_y = _ecl_glyph_pos
-                _above = _ecl_y < 68.0
-                _ecl_dy, _ecl_va = (11.5, 'bottom') if _above else (-11.5, 'top')
+                _eoff = GLYPH_ALT_RADIUS_DEG + 2.2      # pad past the disc
+                _above = _ecl_y < 90.0 - (_eoff + 10.5)
+                _ecl_dy, _ecl_va = ((_eoff, 'bottom') if _above
+                                    else (-_eoff, 'top'))
                 ax1.text(_ecl_x, _ecl_y + _ecl_dy, _ecl_txt, fontsize=9.5,
                          ha='center', va=_ecl_va, color='white', weight='bold',
                          bbox=dict(boxstyle='round,pad=0.32', fc=GLASS_FILL,
@@ -4917,7 +5031,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             ax1.scatter([], [], marker='*', color=APOPHIS_COLOR,
                         edgecolors='white', s=150, label='Apophis (NEO)')
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
 
         # --- Planets / satellites / Starlink (carried over from the dome) -----
         #     The rectangle already has stars, straddle dimming, sky glow and
@@ -4973,7 +5087,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 _planet_drawn = True
             except Exception:
-                pass
+                fb_softfail.note_current('markers (astro plot)')
         if _planet_drawn:
             ax1.scatter([], [], color='#EEDD82', edgecolors='white', s=90,
                         label='Planets')
@@ -4994,7 +5108,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 _geo_drawn = True
             except Exception:
-                pass
+                fb_softfail.note_current('geostationary satellites')
         if _geo_drawn:
             ax1.scatter([], [], marker='s', color='#3FD0E0', edgecolors='black',
                         s=85, label='Geostationary sats')
@@ -5017,7 +5131,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                                  weight='bold', zorder=7.9,
                                  path_effects=TEXT_OUTLINE)
             except Exception:
-                pass
+                fb_softfail.note_current('ISS track')
         # Starlink: terminals auto-track, so show the clear-sky aim cone (toward
         # the zenith, tilted toward the equator with latitude) rather than sats.
         # The pale fill only reads right against a LIT sky -- on night skies
@@ -5543,7 +5657,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             # Earth-centred flyby inset (only near the 2029-Apr-13 encounter).
             draw_apophis_flyby_inset(ax2, apophis_hz, now_utc)
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
         
         ax2.set_yticks([0.5, 1, 2, 3])
         ax2.set_yticklabels(['0.5 AU', '1 AU', '2 AU', '3 AU'], fontsize=14)
@@ -5701,7 +5815,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             plot_body_orbit_sideon(apophis, obs, ax5,
                                    color=planet_colors['Apophis'], orbit_points=600)
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
         
         ax5.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax5.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)

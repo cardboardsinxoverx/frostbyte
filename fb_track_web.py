@@ -163,8 +163,57 @@ def _frame(tracks, history, official, pad=2.0):
     return [round(lo0, 3), round(lo1, 3), round(la0, 3), round(la1, 3)]
 
 
+def _hazard_wire(hazards):
+    """Watch/warning areas -> the viewer's wire shape.
+
+    In: [{'event', 'color', 'marine', 'geom': shapely}] — the list
+    fetch_and_plot_wwa builds while it paints the PNG: zone-resolved land
+    fills, the MARINE zone areas the PNG deliberately does not paint (an
+    opaque ocean fill would bury the chart; the viewer's fills are
+    translucent and toggleable, which is where they belong), and NHC's
+    breakpoint segments. Out: rings (exterior + holes, drawn evenodd so a
+    hole stays a hole) for areas, polylines for breakpoint lines, 3-decimal
+    coords. None when nothing survives."""
+    out = []
+    for h in hazards or []:
+        g = (h or {}).get("geom")
+        gt = getattr(g, "geom_type", "")
+        entry = {"event": str(h.get("event", "")),
+                 "color": str(h.get("color", "#FF00FF")),
+                 "marine": bool(h.get("marine"))}
+        try:
+            if gt in ("LineString", "MultiLineString"):
+                lines = [g] if gt == "LineString" else list(g.geoms)
+                entry["lines"] = [
+                    [[round(float(x), 3), round(float(y), 3)]
+                     for x, y in ln.coords]
+                    for ln in lines if len(ln.coords) >= 2]
+                if not entry["lines"]:
+                    continue
+            elif gt in ("Polygon", "MultiPolygon", "GeometryCollection"):
+                polys = ([g] if gt == "Polygon" else
+                         [p for p in g.geoms
+                          if getattr(p, "geom_type", "") == "Polygon"])
+                rings = []
+                for p in polys:
+                    for ring in [p.exterior] + list(p.interiors):
+                        pts = [[round(float(x), 3), round(float(y), 3)]
+                               for x, y in ring.coords]
+                        if len(pts) >= 4:
+                            rings.append(pts)
+                if not rings:
+                    continue
+                entry["rings"] = rings
+            else:
+                continue
+        except Exception:                                     # noqa: BLE001
+            continue
+        out.append(entry)
+    return out or None
+
+
 def build_payload(meta, tracks, groups=None, history=None, official=None,
-                  cone=None, png_name=None):
+                  cone=None, png_name=None, hazards=None):
     """Assemble the JSON payload the viewer reads.
 
     meta     : dict — title, subtitle, storm_id, storm_name, stamp, generated
@@ -173,6 +222,7 @@ def build_payload(meta, tracks, groups=None, history=None, official=None,
     history  : {'lat','lon','vmax'} best-track history behind the fix
     official : {'lat','lon','fhr','vmax','mslp'} the official forecast
     cone     : [[lon, lat], ...] forecast cone polygon
+    hazards  : _hazard_wire output — watch/warning fills and breakpoint lines
     """
     tracks = [t for t in (tracks or []) if t["lat"]]
 
@@ -220,6 +270,7 @@ def build_payload(meta, tracks, groups=None, history=None, official=None,
         "history": hist,
         "official": offl,
         "cone": poly,
+        "hazards": hazards,
         "categories": [{"max": c, "color": col, "label": lab}
                        for c, col, lab in CATEGORY_COLORS],
         "png": png_name,
@@ -253,11 +304,67 @@ def emit(out_dir, basename, **kwargs):
 # moment one basin's legend or cone changed — the thing that already happened
 # to those modules once (see the .pre_epac_port backups).
 # ---------------------------------------------------------------------------
+def _official_track(fc):
+    """The official forecast, in the {'lat','lon','fhr','vmax','mslp'} shape
+    build_payload's `_line` reads. None when there is nothing drawable.
+
+    TWO SHAPES, and getting this wrong is silent. What every basin actually
+    hands over is a DICT OF PARALLEL SEQUENCES —
+
+        {'lat': ndarray, 'lon': ndarray, 'fhr': ndarray, ...}
+
+    which is what create_plot itself indexes (`cone_fc['lat']`) and what
+    build_consensus_forecast returns. This used to read it as a LIST OF
+    PER-TAU DICTS and filter with `isinstance(f, dict)`; iterating a dict
+    yields its KEYS, no key is a dict, so the filter came back empty and
+    `official` was None on every viewer this module has ever written — in
+    every basin, including the JTWC cone product, whose whole subject is
+    the official track. Nothing raised: the toolbar just had an Official
+    button lit over an overlay that was never in the payload.
+
+    The list-of-dicts branch stays, because it costs three lines and the
+    next caller may well be shaped that way. Key names are forgiven on both
+    roads (fhr/tau, vmax/wind, mslp/pres) — that part was always right.
+    """
+    if not fc:
+        return None
+
+    def _pick(get, *names):
+        for n in names:
+            v = get(n)
+            if v is not None:
+                return v
+        return None
+
+    try:
+        if isinstance(fc, dict):
+            got = {"lat": fc.get("lat"), "lon": fc.get("lon"),
+                   "fhr": _pick(fc.get, "fhr", "tau"),
+                   "vmax": _pick(fc.get, "vmax", "wind"),
+                   "mslp": _pick(fc.get, "mslp", "pres")}
+            return got if got["lat"] is not None and got["lon"] is not None \
+                else None
+        rows = [f for f in fc if isinstance(f, dict)]
+        if not rows:
+            return None
+        return {
+            "lat": [f.get("lat") for f in rows],
+            "lon": [f.get("lon") for f in rows],
+            "fhr": [_pick(f.get, "fhr", "tau") for f in rows],
+            "vmax": [_pick(f.get, "vmax", "wind") for f in rows],
+            "mslp": [_pick(f.get, "mslp", "pres") for f in rows],
+        }
+    except Exception:                                         # noqa: BLE001
+        # A shape neither road understands costs the overlay, never the
+        # export: the PNG is already saved and reported by the time this runs.
+        return None
+
+
 def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
                       title_suffix, official_forecast=None, obs_lats=None,
                       obs_lons=None, obs_vmax=None, is_ensemble=False,
                       ensemble_name=None, cone_lons=None, cone_lats=None,
-                      out_dir=None, stamp=None):
+                      out_dir=None, stamp=None, hazards=None):
     """Emit a viewer from what create_plot already has in hand.
 
     Colors match the figure exactly: the map walks tab20 in `tracks` order, so
@@ -292,23 +399,7 @@ def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
     if obs_lats is not None and obs_lons is not None and len(obs_lats):
         history = {"lat": obs_lats, "lon": obs_lons, "vmax": obs_vmax}
 
-    official = None
-    if official_forecast:
-        # A list of per-tau dicts. Be forgiving about key names: the WPac port
-        # and the consensus builder each shape this slightly differently, and
-        # a missing forecast track is not worth losing the whole export over.
-        try:
-            fo = [f for f in official_forecast if isinstance(f, dict)]
-            if fo:
-                official = {
-                    "lat": [f.get("lat") for f in fo],
-                    "lon": [f.get("lon") for f in fo],
-                    "fhr": [f.get("fhr", f.get("tau")) for f in fo],
-                    "vmax": [f.get("vmax", f.get("wind")) for f in fo],
-                    "mslp": [f.get("mslp", f.get("pres")) for f in fo],
-                }
-        except Exception:                                     # noqa: BLE001
-            official = None
+    official = _official_track(official_forecast)
 
     cone = None
     if cone_lons is not None and cone_lats is not None:
@@ -326,4 +417,5 @@ def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
               "storm_id": storm_id, "storm_name": storm_name,
               "stamp": stamp or "", "slug": base},
         tracks=out, groups=groups, history=history, official=official,
-        cone=cone, png_name=os.path.basename(png_path))
+        cone=cone, png_name=os.path.basename(png_path),
+        hazards=_hazard_wire(hazards))

@@ -1,0 +1,19 @@
+#!/bin/sh
+# ============================================================================
+# FrostByte .deb pre-removal: delete the bytecode postinst compiled.
+#
+# dpkg only removes files it unpacked. The __pycache__ folders postinst writes
+# under /opt/frostbyte/app are not among them, so without this a removal
+# leaves them behind (with "directory not empty" warnings for every app
+# folder), and an upgrade keeps the old version's .pyc files until the new
+# postinst recompiles. Runs for remove, upgrade and deconfigure alike; never
+# fails, because a stray cache folder is no reason to block a removal.
+# ============================================================================
+set -e
+
+if [ -d /opt/frostbyte/app ]; then
+    find /opt/frostbyte/app -type d -name __pycache__ -prune \
+        -exec rm -rf {} + 2>/dev/null || true
+fi
+
+exit 0

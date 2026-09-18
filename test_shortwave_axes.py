@@ -18,7 +18,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 
-PROJ_DIR = '/media/evan/Main/frostbyte/frostbyte_project'
+PROJ_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PROJ_DIR)
 os.chdir(PROJ_DIR)
 

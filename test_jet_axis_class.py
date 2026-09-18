@@ -2,20 +2,22 @@
 
 THE BUG THIS PINS.
 
-A jet axis is integrated on the FLOW, with only the TC vortex firewall punched
-out of the field (see weather_maps.clip_jet_axis) — deliberately, because a
-streamline that dies on a masked cell severs an axis that is physically
-continuous. Nothing therefore keeps a trajectory inside the class its seed was
-in, and nothing should: a jet running out of subtropical air into polar air is
-a real thing.
+A jet axis follows its jet wherever the jet goes. Nothing keeps the line inside
+the class its core was in, and nothing should: a jet running out of subtropical
+air into polar air is a real thing.
 
 What was wrong was painting the whole polyline the SEED's colour. An STJ core
-whose trajectory curved down into a trough drew a fully subtropical-coloured
-axis straight through polar-front air, so the chart asserted a class for ground
-the line had only passed over. The per-vertex machinery to fix it —
-jet_color_field, cmap_jets, norm_jets — was already built in the jet block and
-was never passed to streamplot; clip_jet_axis had been taking its solid-colour
-fallback the whole time.
+whose axis curved down into a trough drew a fully subtropical-coloured axis
+straight through polar-front air, so the chart asserted a class for ground the
+line had only passed over. The per-vertex machinery to fix it — jet_color_field,
+cmap_jets, norm_jets — was already built in the jet block and was never handed
+to the line.
+
+The axis was a streamplot trajectory when this was written; it is the crest of
+maximum wind now (weather_maps.trace_jet_ridges, test_jet_axis_crest.py) and
+is stroked by weather_maps.draw_jet_axis_line. The rule did not change, so
+these tests now hold the new line to it — through the engine's own two
+functions, not a copy of how the chart calls them.
 """
 import matplotlib
 
@@ -43,8 +45,9 @@ def grid():
 
 
 def trace(gx, gy, u, v, cls, seed):
-    """Draw one axis the way generate_upper_air_map does, and hand back the
-    per-segment colour array."""
+    """Trace and stroke one axis with the engine's own two functions -- the
+    ones trace_jet_axes and the polar discs call -- and hand back the
+    per-segment class sentinels."""
     fig = plt.figure()
     ax = plt.axes(projection=ccrs.PlateCarree())
     ax.set_extent([gx.min(), gx.max(), gy.min(), gy.max()], ccrs.PlateCarree())
@@ -54,18 +57,19 @@ def trace(gx, gy, u, v, cls, seed):
         [wm.JET_CLASS_COLORS[wm.JET_AJ], wm.JET_CLASS_COLORS[wm.JET_PFJ],
          wm.JET_CLASS_COLORS[wm.JET_STJ], wm.JET_SUP_COLOR])
     norm = matplotlib.colors.BoundaryNorm([-80, -34, -16, 5, 40], cmap.N)
-    strm = ax.streamplot(gx[0, :], gy[:, 0], u, v, color=field, cmap=cmap,
-                         norm=norm, start_points=[seed], density=2.0,
-                         integration_direction="both",
-                         transform=ccrs.PlateCarree())
-    arr = np.asarray(strm.lines.get_array())
-    segs = strm.lines.get_segments()
+    spd = np.hypot(u, v)
+    core = {"lon": seed[0], "lat": seed[1], "kt": 117.0, "cls": wm.JET_STJ,
+            "superposed": False, "seed": True}
+    line = wm.trace_jet_ridges(gx, gy, spd, u, v,
+                               np.ones(gx.shape, dtype=bool), [core])[0]
+    segs, arr = wm.draw_jet_axis_line(ax, line["pts"], gx, gy, field,
+                                      spd / 30.0, cmap, norm)
+    drawn = ax.collections[-1]
+    assert len(drawn.get_segments()) == len(segs), "a segment went undrawn"
     plt.close(fig)
-    # streamplot INTERPOLATES the colour field along the trajectory, so a
-    # segment straddling the boundary carries an in-between value (-12.4
-    # between STJ 0 and PFJ -20). BoundaryNorm quantises it back into a class
-    # bin, so the drawn colour is always one of the four -- which is why the
-    # assertions below are on rendered colour, not on the raw sentinel.
+    # The sentinel is read at the NEAREST cell, never interpolated, so every
+    # value is exactly one class's. The assertions below are still made on
+    # the rendered colour: that is the thing a person sees.
     rgba = cmap(norm(arr))
     colours = [matplotlib.colors.to_hex(c).upper() for c in rgba]
     return arr, segs, colours
@@ -90,8 +94,8 @@ def test_the_colour_follows_the_ground_not_the_seed(grid):
     stj = wm.JET_CLASS_COLORS[wm.JET_STJ].upper()
     pfj = wm.JET_CLASS_COLORS[wm.JET_PFJ].upper()
     want = np.where(mid_lon < -95.0, stj, pfj)        # STJ west, PFJ east
-    # Segments within a cell of the boundary carry an interpolated value and
-    # may quantise either way; everything clear of it must match.
+    # A segment straddling the boundary belongs to whichever cell its middle
+    # rounds into; everything clear of it must match.
     clear = np.abs(mid_lon + 95.0) > 1.0
     got = np.array(colours)
     assert (got[clear] == want[clear]).all(), \
@@ -129,3 +133,24 @@ def test_the_sampler_never_raises(grid):
                               gx, gy, cls, fb) == fb
     assert wm._class_color_at([np.array([[-100.0, 40.0], [-99.5, 40.0]])],
                               gx, gy, None, fb) == fb
+
+
+def test_the_arrow_wears_the_colour_of_the_line_it_caps(grid):
+    """An axis traced from a SUPERPOSED core is magenta only where the
+    superposition is. The arrow used to take the core's colour whole, so a
+    line that ran a thousand km on into plain polar-front air ended in a
+    magenta arrowhead on a PFJ-coloured tail."""
+    cmap = matplotlib.colors.ListedColormap(
+        [wm.JET_CLASS_COLORS[wm.JET_AJ], wm.JET_CLASS_COLORS[wm.JET_PFJ],
+         wm.JET_CLASS_COLORS[wm.JET_STJ], wm.JET_SUP_COLOR])
+    norm = matplotlib.colors.BoundaryNorm([-80, -34, -16, 5, 40], cmap.N)
+    sup = wm.JET_SUP_COLOR
+    # superposed at the core (+20), polar-front air (-20) at the end
+    got = wm.jet_axis_end_color(np.array([20.0, 20.0, -20.0]), cmap, norm, sup)
+    assert got.upper() == wm.JET_CLASS_COLORS[wm.JET_PFJ].upper()
+    got = wm.jet_axis_end_color(np.array([-20.0, 20.0]), cmap, norm, "#123456")
+    assert got.upper() == sup.upper()
+    # nothing drawn, or a bad value: the caller's colour, never a raise
+    assert wm.jet_axis_end_color(np.empty(0), cmap, norm, "#123456") == "#123456"
+    assert wm.jet_axis_end_color(np.array([np.nan]), cmap, norm, "#123456") \
+        == "#123456"

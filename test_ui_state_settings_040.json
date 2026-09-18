@@ -1,0 +1,1021 @@
+{
+ "interactive_mode": false,
+ "saved_look": "minimal",
+ "preview_first": false,
+ "goes_prefetch_enabled": true,
+ "jobs_collapsed": true,
+ "ai_backend": "local",
+ "update_check_enabled": false,
+ "recent_products": [
+  "Surface Analysis (MSLP)",
+  "GOES-East Loop"
+ ],
+ "job_durations": {
+  "Surface Analysis (MSLP)": [
+   95,
+   101
+  ]
+ },
+ "ui_state": {
+  "State Maps": {
+   "@combo_states": [
+    "combo",
+    "West Virginia (WV)"
+   ],
+   "@combo_ndfd": [
+    "combo",
+    "West Virginia (WV)"
+   ],
+   "@combo_city7day_state": [
+    "combo",
+    "Tennessee (TN)"
+   ],
+   "@combo_city7day": [
+    "combo",
+    "Tri-Cities, TN"
+   ],
+   "@city7_discussion": [
+    "check",
+    true
+   ],
+   "@city7_review": [
+    "check",
+    true
+   ],
+   "@combo_city7day_engine": [
+    "combo",
+    "Claude Haiku 4.5"
+   ],
+   "@combo_climrep_state": [
+    "combo",
+    "Wyoming (WY)"
+   ],
+   "@combo_climrep_station": [
+    "combo",
+    "KP60 — YELLOWSTONE (RAMOS)"
+   ]
+  },
+  "Regional Maps": {
+   "QCheckBox@0.0": [
+    "check",
+    false
+   ],
+   "QComboBox@0.3": [
+    "combo",
+    "Minimal"
+   ],
+   "@atl_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@atl_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@epac_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@epac_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@cpac_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@cpac_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@conus_sector": [
+    "combo",
+    "SE"
+   ],
+   "@conus_map_group": [
+    "combo",
+    "Severe 14-Day"
+   ],
+   "@conus_map_type": [
+    "combo",
+    "14-Day Severe: All Hazards"
+   ],
+   "@au_domain": [
+    "combo",
+    "R"
+   ],
+   "@au_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@au_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@wpac_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@wpac_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@eu_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@eu_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@mideast_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@mideast_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@ant_domain": [
+    "combo",
+    "MB"
+   ],
+   "@ant_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@ant_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@arc_domain": [
+    "combo",
+    "CA"
+   ],
+   "@arc_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@arc_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@arc_polar_product": [
+    "combo",
+    "all"
+   ],
+   "@arc_polar_fhr": [
+    "line",
+    "KATL"
+   ],
+   "@arc_polar_latmin": [
+    "line",
+    "KATL"
+   ],
+   "@arc_polar_lon0": [
+    "line",
+    "KATL"
+   ],
+   "@polar_product": [
+    "combo",
+    "all"
+   ],
+   "@polar_fhr": [
+    "line",
+    "KATL"
+   ],
+   "@polar_latmax": [
+    "line",
+    "KATL"
+   ],
+   "@polar_lon0": [
+    "line",
+    "KATL"
+   ],
+   "@conus_past_sector": [
+    "combo",
+    "SE"
+   ],
+   "@conus_past_group": [
+    "combo",
+    "Severe 14-Day"
+   ],
+   "@conus_past_type": [
+    "combo",
+    "14-Day Severe: Damaging Wind"
+   ],
+   "@conus_step": [
+    "combo",
+    "6"
+   ],
+   "@conus_fps": [
+    "line",
+    "8"
+   ],
+   "@conus_hatch": [
+    "check",
+    false
+   ],
+   "@conus_wwa_radar": [
+    "check",
+    true
+   ],
+   "@conus_sev_calibrated": [
+    "check",
+    true
+   ],
+   "@regional_itcz": [
+    "check",
+    true
+   ],
+   "@metar_models": [
+    "check",
+    true
+   ],
+   "@regional_roads": [
+    "check",
+    true
+   ],
+   "@regional_boxology": [
+    "check",
+    true
+   ],
+   "@fcst_region": [
+    "combo",
+    "CONUS"
+   ],
+   "@fcst_sector": [
+    "combo",
+    "SE"
+   ],
+   "@fcst_au_domain": [
+    "combo",
+    "R"
+   ],
+   "@fcst_ant_domain": [
+    "combo",
+    "MB"
+   ],
+   "@fcst_arc_domain": [
+    "combo",
+    "CA"
+   ],
+   "@fcst_model": [
+    "combo",
+    "HRRR"
+   ],
+   "@fcst_run": [
+    "combo",
+    "01 Sep 12Z"
+   ],
+   "@fcst_map_group": [
+    "combo",
+    "Radio Wx"
+   ],
+   "@fcst_map_type": [
+    "combo",
+    "Tropo Ducting (VHF/UHF)"
+   ],
+   "@fcst_fronts": [
+    "check",
+    true
+   ],
+   "@fcst_fhr": [
+    "line",
+    "18"
+   ],
+   "@fcst_step": [
+    "combo",
+    "24"
+   ],
+   "@fcst_fps": [
+    "line",
+    "8"
+   ]
+  },
+  "Satellite & Radar": {
+   "@radar_continent": [
+    "combo",
+    "World"
+   ],
+   "@radar_region": [
+    "combo",
+    "Global Composite"
+   ],
+   "@radar_product": [
+    "combo",
+    "QPE 72-hr"
+   ],
+   "@radar_wwa": [
+    "check",
+    false
+   ],
+   "@radar_animate": [
+    "check",
+    true
+   ],
+   "@radar_frames": [
+    "line",
+    "12"
+   ],
+   "@radar_fps": [
+    "line",
+    "5"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar/RadarMapPanel@1/QCheckBox@6.0": [
+    "check",
+    false
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar/RadarMapPanel@1/QComboBox@0.2": [
+    "combo",
+    "4×4 grid"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar/RadarMapPanel@1/MapPlayerControls@4/QComboBox@6": [
+    "combo",
+    "96 f"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar/RadarMapPanel@1/MapPlayerControls@4/QComboBox@7": [
+    "combo",
+    "12n"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar/RadarMapPanel@1/QCheckBox@6.1": [
+    "check",
+    false
+   ],
+   "@sat_bird": [
+    "combo",
+    "Passive Microwave (NRL TC)"
+   ],
+   "@sat_sector": [
+    "combo",
+    "Storm Floater (microwave)"
+   ],
+   "@sat_product": [
+    "combo",
+    "Lunar-Ref-IR - Lunar reflectance + IR"
+   ],
+   "@sat_basin": [
+    "combo",
+    "All basins"
+   ],
+   "@sat_storm": [
+    "combo",
+    "type 09W/05L • or ⟳ Storms"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/QScrollArea@0/QWidget@sib:0/QWidget@sib:0/QFrame@0/QWidget@2/QComboBox@2/QLineEdit@sib:0": [
+    "line",
+    "type 09W/05L • or ⟳ Storms"
+   ],
+   "@sat_source": [
+    "combo",
+    "FrostByte"
+   ],
+   "@glm_switch": [
+    "check",
+    true
+   ],
+   "@radar_switch": [
+    "check",
+    true
+   ],
+   "@sat_mw_platform": [
+    "combo",
+    "Auto (freshest)"
+   ],
+   "@sat_mw_fresh": [
+    "check",
+    false
+   ],
+   "@sat_animate_switch": [
+    "check",
+    true
+   ],
+   "@sat_frames": [
+    "line",
+    "12"
+   ],
+   "@sat_fps": [
+    "line",
+    "5"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/SatSectorMapPanel@1/QCheckBox@6.0": [
+    "check",
+    false
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/SatSectorMapPanel@1/QComboBox@0.1": [
+    "combo",
+    "Passive Microwave (NRL TC)"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/SatSectorMapPanel@1/MapPlayerControls@4/QComboBox@6": [
+    "combo",
+    "96 f"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/SatSectorMapPanel@1/MapPlayerControls@4/QComboBox@7": [
+    "combo",
+    "12n"
+   ],
+   "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/SatSectorMapPanel@1/QCheckBox@6.1": [
+    "check",
+    false
+   ]
+  },
+  "Specialty Plots": {
+   "@snow_product": [
+    "combo",
+    "Snowfall — 10:1 (GFS)"
+   ],
+   "@snow_region": [
+    "combo",
+    "Northern Hemisphere"
+   ],
+   "@snow_hours": [
+    "combo",
+    "120 h"
+   ],
+   "@hydro_product": [
+    "combo",
+    "Streamflow"
+   ],
+   "@hydro_region": [
+    "combo",
+    "West"
+   ],
+   "@hydro_gauge_loc": [
+    "line",
+    "KATL"
+   ],
+   "@climate_product": [
+    "combo",
+    "Teleconnections (AO/NAO/PNA)"
+   ],
+   "@climate_days": [
+    "line",
+    "KATL"
+   ],
+   "@anomaly_product": [
+    "combo",
+    "MSLP"
+   ],
+   "@anomaly_region": [
+    "combo",
+    "Europe"
+   ],
+   "@cfs_product": [
+    "combo",
+    "Hovmöller (weekly, big DL)"
+   ],
+   "@cfs_region": [
+    "combo",
+    "Atlantic"
+   ],
+   "@cfs_lead": [
+    "combo",
+    "+8 mo"
+   ],
+   "@cfs_span": [
+    "combo",
+    "3-month season"
+   ],
+   "@cfs_members": [
+    "line",
+    "KATL"
+   ],
+   "@cfs_plume_product": [
+    "combo",
+    "Point seasonal outlook"
+   ],
+   "@cfs_meteo_loc": [
+    "line",
+    "KATL"
+   ],
+   "@astro_loc": [
+    "line",
+    "KATL"
+   ],
+   "@astro_date": [
+    "line",
+    "KATL"
+   ],
+   "@astro_time": [
+    "line",
+    "KATL"
+   ],
+   "@astro_light": [
+    "check",
+    true
+   ],
+   "@astro_interactive": [
+    "check",
+    true
+   ],
+   "@spacewx_product": [
+    "combo",
+    "aurora"
+   ],
+   "@spacewx_hemi": [
+    "combo",
+    "both"
+   ],
+   "@spacewx_latmax": [
+    "line",
+    "KATL"
+   ],
+   "@spacewx_lon0": [
+    "line",
+    "KATL"
+   ],
+   "@spacewx_chart": [
+    "combo",
+    "bands"
+   ],
+   "@radiohf_product": [
+    "combo",
+    "grayline"
+   ],
+   "@windrose_icao": [
+    "line",
+    "KATL"
+   ],
+   "@windrose_start": [
+    "line",
+    "KATL"
+   ],
+   "@windrose_end": [
+    "line",
+    "KATL"
+   ],
+   "@windrose_source": [
+    "combo",
+    "blend"
+   ],
+   "@windrose_storm": [
+    "line",
+    "KATL"
+   ],
+   "@windrose_year": [
+    "line",
+    "KATL"
+   ],
+   "@meteogram_icao": [
+    "line",
+    "KATL"
+   ],
+   "@meteogram_hours": [
+    "line",
+    "KATL"
+   ],
+   "@fcst_meteo_loc": [
+    "line",
+    "KATL"
+   ],
+   "@fcst_meteo_hours": [
+    "line",
+    "KATL"
+   ],
+   "@gefs_plume_loc": [
+    "line",
+    "KATL"
+   ],
+   "@gefs_plume_hours": [
+    "line",
+    "KATL"
+   ],
+   "@skewt_type": [
+    "combo",
+    "Forecast"
+   ],
+   "@skewt_icao": [
+    "line",
+    "KATL"
+   ],
+   "@skewt_time": [
+    "combo",
+    "18Z"
+   ],
+   "@skewt_model": [
+    "combo",
+    "RAP"
+   ],
+   "@skewt_fhr": [
+    "line",
+    "KATL"
+   ],
+   "@cross_start": [
+    "line",
+    "KATL"
+   ],
+   "@cross_via": [
+    "line",
+    "KATL"
+   ],
+   "@cross_end": [
+    "line",
+    "KATL"
+   ],
+   "@cross_steps": [
+    "line",
+    "KATL"
+   ],
+   "@cross_model": [
+    "combo",
+    "HRRR"
+   ],
+   "@cross_date": [
+    "line",
+    "KATL"
+   ],
+   "@cross_time": [
+    "line",
+    "KATL"
+   ],
+   "@cross_animate": [
+    "check",
+    true
+   ],
+   "@cross_anim_hours": [
+    "line",
+    "KATL"
+   ],
+   "@cross_anim_step": [
+    "line",
+    "KATL"
+   ],
+   "@airsig_region": [
+    "combo",
+    "epac"
+   ],
+   "@airsig_hazard": [
+    "combo",
+    "ash"
+   ],
+   "@trop_auto": [
+    "check",
+    false
+   ],
+   "@trop_storm_id": [
+    "line",
+    "KATL"
+   ],
+   "@trop_action": [
+    "combo",
+    "Marine Key Messages"
+   ],
+   "@trop_sat": [
+    "check",
+    true
+   ],
+   "@interactive_mode": [
+    "check",
+    false
+   ],
+   "@meso_storm": [
+    "line",
+    "KATL"
+   ],
+   "@meso_model": [
+    "combo",
+    "HMON-Parent"
+   ],
+   "@meso_product": [
+    "combo",
+    "W-E cross section"
+   ],
+   "@meso_cycle": [
+    "combo",
+    "latest"
+   ],
+   "@meso_fhr": [
+    "combo",
+    "126"
+   ],
+   "QTabWidget@1/QStackedWidget@sib:0/QWidget@tab:Tropical/QScrollArea@0.0/QWidget@sib:0/QWidget@sib:0/QWidget@0/QWidget@1/QWidget@3/QComboBox@2/QLineEdit@sib:0": [
+    "line",
+    "126"
+   ],
+   "@meso_fps": [
+    "line",
+    "8"
+   ],
+   "@meso_anim": [
+    "check",
+    true
+   ],
+   "@tcdiag_storm": [
+    "line",
+    "KATL"
+   ],
+   "@tcdiag_product": [
+    "combo",
+    "Dvorak Trend"
+   ],
+   "@tcace_target": [
+    "line",
+    "KATL"
+   ],
+   "@tcace_product": [
+    "combo",
+    "Storm ACE"
+   ],
+   "@tcdisc_storm": [
+    "line",
+    "KATL"
+   ],
+   "@tcdisc_engine": [
+    "combo",
+    "Claude Haiku 4.5"
+   ],
+   "@tcdisc_review": [
+    "check",
+    true
+   ],
+   "@tcdisc_microwave": [
+    "check",
+    false
+   ],
+   "@tcdisc_infrared": [
+    "check",
+    false
+   ],
+   "@recon_basin": [
+    "combo",
+    "E. Pacific"
+   ],
+   "@recon_storm": [
+    "line",
+    "KATL"
+   ],
+   "@recon_product": [
+    "combo",
+    "Everything"
+   ],
+   "@recon_mission": [
+    "combo",
+    "— ⟳ or Check Active to list flights —"
+   ],
+   "@trop_outlook_basin": [
+    "combo",
+    "W. Pacific"
+   ],
+   "@shear_basin": [
+    "combo",
+    "W. Pacific"
+   ],
+   "@sst_basin": [
+    "combo",
+    "W. Pacific"
+   ],
+   "@wave_product": [
+    "combo",
+    "Point forecast"
+   ],
+   "@wave_region": [
+    "combo",
+    "Mideast"
+   ],
+   "@wave_fhr": [
+    "line",
+    "0"
+   ],
+   "@wave_pt": [
+    "line",
+    "KATL"
+   ],
+   "@bathy_product": [
+    "combo",
+    "Spot depth"
+   ],
+   "@bathy_loc": [
+    "line",
+    "KATL"
+   ],
+   "@bathy_span": [
+    "line",
+    "KATL"
+   ]
+  },
+  "Utilities": {
+   "@metar_icao": [
+    "line",
+    "KATL"
+   ],
+   "@metar_hours": [
+    "line",
+    "KATL"
+   ],
+   "@taf_icao": [
+    "line",
+    "KATL"
+   ],
+   "@mets_icao": [
+    "line",
+    "KATL"
+   ],
+   "@pirep_icao": [
+    "line",
+    "KATL"
+   ],
+   "@pirep_radius": [
+    "line",
+    "200"
+   ],
+   "@pirep_age": [
+    "line",
+    "3"
+   ],
+   "@pirep_decode": [
+    "check",
+    false
+   ],
+   "@alerts_state": [
+    "line",
+    "KATL"
+   ],
+   "@forecast_loc": [
+    "line",
+    "KATL"
+   ],
+   "@nwstext_type": [
+    "combo",
+    "TWD — Tropical Weather Discussion"
+   ],
+   "QFrame@1/QWidget@3/QComboBox@1/QLineEdit@sib:0": [
+    "line",
+    "TWD — Tropical Weather Discussion"
+   ],
+   "@nwstext_office": [
+    "line",
+    "KATL"
+   ],
+   "@nwstext_count": [
+    "line",
+    "1"
+   ],
+   "@buoy_station": [
+    "line",
+    "KATL"
+   ],
+   "@buoy_near": [
+    "line",
+    "KATL"
+   ],
+   "@buoy_radius": [
+    "line",
+    "200"
+   ],
+   "@ship_near": [
+    "line",
+    "KATL"
+   ],
+   "@ship_radius": [
+    "line",
+    "300"
+   ],
+   "@ship_hours": [
+    "line",
+    "2"
+   ],
+   "@marine_type": [
+    "combo",
+    "MWS — Marine Weather Statement"
+   ],
+   "@marine_office": [
+    "line",
+    "KATL"
+   ],
+   "@raob_cycle": [
+    "combo",
+    "18Z"
+   ],
+   "@status_filter": [
+    "line",
+    "KATL"
+   ],
+   "@calc_temp": [
+    "line",
+    "KATL"
+   ],
+   "@calc_temp_unit": [
+    "combo",
+    "°C"
+   ],
+   "@calc_rh": [
+    "line",
+    "KATL"
+   ],
+   "@calc_dewp": [
+    "line",
+    "KATL"
+   ],
+   "@calc_wind": [
+    "line",
+    "KATL"
+   ],
+   "@calc_wind_unit": [
+    "combo",
+    "m/s"
+   ],
+   "@calc_alt": [
+    "line",
+    "KATL"
+   ],
+   "@calc_elev": [
+    "line",
+    "KATL"
+   ],
+   "@calc_elev_unit": [
+    "combo",
+    "m"
+   ],
+   "@windc_heading": [
+    "line",
+    "KATL"
+   ],
+   "@windc_dir": [
+    "line",
+    "KATL"
+   ],
+   "@windc_speed": [
+    "line",
+    "KATL"
+   ],
+   "@nav_from": [
+    "line",
+    "KATL"
+   ],
+   "@nav_to": [
+    "line",
+    "KATL"
+   ],
+   "@dest_from": [
+    "line",
+    "KATL"
+   ],
+   "@dest_bearing": [
+    "line",
+    "KATL"
+   ],
+   "@dest_range": [
+    "line",
+    "KATL"
+   ],
+   "@coord_in": [
+    "line",
+    "KATL"
+   ],
+   "@dtg_in": [
+    "line",
+    "KATL"
+   ],
+   "@dtg_zone": [
+    "combo",
+    "Australia/Sydney"
+   ],
+   "QFrame@7/QWidget@2/QComboBox@3/QLineEdit@sib:0": [
+    "line",
+    "Australia/Sydney"
+   ],
+   "@convert_val": [
+    "line",
+    "KATL"
+   ],
+   "@convert_cat": [
+    "combo",
+    "Angle"
+   ],
+   "@convert_from": [
+    "combo",
+    "MIL — mils (NATO, 6400)"
+   ],
+   "@convert_to": [
+    "combo",
+    "MIL — mils (NATO, 6400)"
+   ],
+   "@watch_name": [
+    "line",
+    "KATL"
+   ],
+   "@watch_loc": [
+    "line",
+    "KATL"
+   ],
+   "@watch_rule": [
+    "line",
+    "KATL"
+   ],
+   "@adeck_storm": [
+    "line",
+    "KATL"
+   ]
+  }
+ },
+ "map_popout": {
+  "sat": {
+   "open": false,
+   "geo": null
+  },
+  "radar": {
+   "open": false,
+   "geo": null
+  }
+ }
+}

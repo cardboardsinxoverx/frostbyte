@@ -6,8 +6,7 @@
 Same product suite and FROSTBYTE glass styling as weather_maps.py, but
 driven by *forecast* fields from any of five freely available models:
 
-  gfs    GFS 0.25°           UCAR THREDDS NCSS      F000–F384 (3-hourly;
-                                                    12-hourly past F240)
+  gfs    GFS 0.25°           UCAR THREDDS NCSS      F000–F384 (3-hourly)
   nam    NAM 12 km           UCAR THREDDS NCSS      F000–F084
   nam3k  NAM 3 km CONUS nest NOMADS grib filter     F000–F060 (hourly)
          (NOMADS retired OPeNDAP per SCN 25-81; the grib-filter CGI is the
@@ -58,6 +57,7 @@ import sys
 import argparse
 import tempfile
 from datetime import datetime, timedelta, timezone
+import concurrent.futures
 
 import numpy as np
 import matplotlib
@@ -76,6 +76,7 @@ from siphon.catalog import TDSCatalog
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
 import fb_prs_profile                 # CAM full-depth profiles (wrfprs/nest)
+import fb_softfail            # records a layer this file draws but loses
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -94,8 +95,7 @@ MODELS = {
         kind='thredds', label='GFS 0.25\u00b0', max_fhr=384, stride=1, range_cache=True,
         profile=True,     # full-troposphere isobaric T/RH stack for parcel products
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml',
-        step_note='every 3 hours out to hour 240, then every 12 hours '
-                  'out to hour 384'),
+        step_note='every 3 hours out to hour 384'),
     'nam': dict(
         kind='thredds', label='NAM 12 km', max_fhr=84, stride=1, range_cache=True,
         profile=True,     # T/Z/u/v to 100 hPa; RH on its own set to 300 hPa
@@ -161,6 +161,14 @@ MODELS = {
         base='https://data.ecmwf.int/forecasts',
         step_note='every 3 hours out to hour 144, then every 6 hours out to '
                   'hour 360 (00Z and 12Z runs only)'),
+    'gefs': dict(
+        kind='thredds', label='GEFS 0.5\u00b0 Ensemble', max_fhr=384, stride=6,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GEFS/Global_1p0deg_Ensemble/member/latest.xml',
+        step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z, 18Z cycles)'),
+    'cfs': dict(
+        kind='thredds', label='CFS v2 Climate', max_fhr=720, stride=6,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/CFS/Global_0.5deg/latest.xml',
+        step_note='every 6 hours out to hour 720 (00Z, 06Z, 12Z, 18Z cycles)'),
 }
 
 # --- Run state (set in main) ----------------------------------------
@@ -234,35 +242,39 @@ def _thredds_run_refs():
 
 
 def _hrrr_nomads_posted(run, fhr=0):
-    """Has NOMADS posted this HRRR cycle out to hour ``fhr``? HEADs the
+    """Has NOMADS or AWS S3 posted this HRRR cycle out to hour ``fhr``? HEADs the
     file's .idx — a few kB against the wrfsfc file's ~130 MB, and NCEP writes
     it only once the grib2 beside it is complete."""
     md = MODELS['hrrr']
     url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
            + md['file_tpl'].format(hh=run.hour, fhr=int(fhr)) + '.idx')
-    try:
-        return _retry(lambda: requests.head(url, timeout=15,
-                                            allow_redirects=True).status_code,
-                      'HRRR cycle probe', tries=1) == 200
-    except Exception:
-        return False
+    s3_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{run.strftime('%Y%m%d')}/conus/hrrr.t{run.hour:02d}z.wrfsfcf{int(fhr):02d}.grib2.idx"
+    for target in (url, s3_url):
+        try:
+            if _retry(lambda u=target: requests.head(u, timeout=10,
+                                                    allow_redirects=True).status_code,
+                      'HRRR cycle probe', tries=1) == 200:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _hrrr_nomads_latest(need_fhr=0):
     """Newest HRRR cycle NOMADS carries THROUGH hour ``need_fhr`` -> run
-    datetime, or None when the site answers nothing at all.
-
-    Probing the hour the request actually needs is the whole point: the cycle
-    being written right now answers for f00 a good while before it answers
-    for f18, and half a run is worse than the previous whole one. Every HRRR
-    cycle reaches F18, so that's the ceiling worth probing — past it,
-    _preflight_hours does the 00/06/12/18Z trimming as it always has."""
+    datetime, or None when the site answers nothing at all. Probes cycles concurrently."""
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     need = max(0, min(int(need_fhr), 18))
-    for back in range(0, 8):
-        run = now - timedelta(hours=back)
-        if _hrrr_nomads_posted(run, need):
-            return run
+    candidates = [now - timedelta(hours=back) for back in range(0, 8)]
+
+    def _check(run):
+        return run if _hrrr_nomads_posted(run, need) else None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as ex:
+        results = list(ex.map(_check, candidates))
+        for r in results:
+            if r is not None:
+                return r
     return None
 
 
@@ -372,6 +384,7 @@ def list_runs():
     else:
         now = datetime.now(timezone.utc)
         days = 3 if md['kind'] == 'ecmwf' else 2
+        candidates = []
         for back in range(0, days):
             day = now - timedelta(days=back)
             for hh in sorted(md['cycles'], reverse=True):
@@ -381,15 +394,32 @@ def list_runs():
                 if md['kind'] == 'nomads_filter':
                     url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
                            + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+                    fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
                 else:
                     url = _ecmwf_index_url(_ecmwf_url(run, 0))
+                    fb_url = None
+                candidates.append((run, url, fb_url))
+
+        def _probe_cand(item):
+            run, u, fb = item
+            targets = [u]
+            if fb:
+                targets.append(fb)
+            for t in targets:
                 try:
-                    if _retry(lambda u=url: requests.head(
-                            u, timeout=15, allow_redirects=True).status_code,
+                    if _retry(lambda target=t: requests.head(
+                            target, timeout=10, allow_redirects=True).status_code,
                             'runs probe', tries=1) == 200:
-                        runs.append(run)
+                        return run
                 except Exception:
                     continue
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as ex:
+            results = list(ex.map(_probe_cand, candidates))
+            for r in results:
+                if r is not None:
+                    runs.append(r)
     if not runs:
         # Raise instead of returning: the GUI's run-picker refresh reads the
         # exit code, and a zero-cycle listing that exits 0 reads as "the model
@@ -1143,15 +1173,40 @@ def _ecmwf_fetch_grib(run, fhr, selectors):
     return tf.name
 
 
+def _no_grib_messages(path):
+    """The error for a GRIB reply that decodes to nothing, naming the file."""
+    try:
+        size = f"{os.path.getsize(path):,} bytes"
+    except OSError:
+        size = "unreadable"
+    return (f"no GRIB messages in {os.path.basename(path)} ({size}) -- the "
+            f"download was empty or cut short")
+
+
+def _pygrib_or_raise():
+    """pygrib, for a machine with no eccodes; otherwise say that neither
+    GRIB reader is installed rather than naming only the fallback."""
+    try:
+        import pygrib
+    except ImportError:
+        raise RuntimeError("cannot read GRIB: neither eccodes nor pygrib is "
+                           "installed") from None
+    return pygrib
+
+
 def _read_grib_messages(path):
     """Decode every message in a small GRIB file -> {shortName: (vals2d, lats,
     lons)}. Lat/lon come from eccodes' 'latitudes'/'longitudes' arrays, so this
     works for ANY grid — the ECMWF regular 0.25° lat/lon AND the NAM nest's
     Lambert conformal projection — with no regular-grid assumption. eccodes
-    first (already a FrostByte dep via meso_wpac.py), pygrib fallback."""
+    (already a FrostByte dep via meso_wpac.py), or pygrib where eccodes is
+    not installed at all."""
     out = {}
     try:
         import eccodes as ec
+    except ImportError:
+        ec = None
+    if ec is not None:
         with open(path, 'rb') as f:
             while True:
                 gid = ec.codes_grib_new_from_file(f)
@@ -1180,11 +1235,15 @@ def _read_grib_messages(path):
                     out[sn] = (vals, lats, lons)
                 finally:
                     ec.codes_release(gid)
-        if out:
-            return out
-    except ImportError:
-        pass
-    import pygrib
+        if not out:
+            # eccodes READ the file and found no messages in it: an empty or
+            # cut-off download. pygrib cannot find messages eccodes did not,
+            # and the shipped env does not carry it, so falling through to it
+            # reported a bad download as "No module named 'pygrib'" -- which
+            # reads as a broken install.
+            raise RuntimeError(_no_grib_messages(path))
+        return out
+    pygrib = _pygrib_or_raise()
     with pygrib.open(path) as g:
         for msg in g:
             lats, lons = msg.latlons()
@@ -1529,6 +1588,14 @@ def run_mslp():
                     norm=getattr(cf_temp, 'norm', None))
         if FHR <= 0:
             wm.stamp_metar_temperatures(ax, extent=extent, **_ink)
+        else:
+            # Said out loud, the way the WPC fronts and pressure centers say
+            # it: half of this overlay is deliberately inert on a forecast
+            # frame, and the chart still comes back covered in numbers, so
+            # nothing on it would tell you the measured half was dropped.
+            logging.info(f"METAR temperature stamps skipped at F{FHR:03d}: an "
+                         f"ob is valid at analysis time. The model lattice is "
+                         f"stamped instead.")
         wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
 
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
@@ -1574,6 +1641,7 @@ def run_mslp():
         draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
+    fb_softfail.attach(out_path)   # not saved through wm.save_map_buf
     if callable(wm.POST_SAVE_HOOK):
         try:
             wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -1624,6 +1692,7 @@ def _fcst_save_surface(buf, tag, run_date):
             f"fcst_{MODEL}_{tag}_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
     with open(out_path, 'wb') as f:
         f.write(buf.getbuffer())
+    fb_softfail.attach(out_path)   # not saved through wm.save_map_buf
     if callable(wm.POST_SAVE_HOOK):
         try:
             wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -1670,32 +1739,159 @@ def run_surfdew():
 #               used because surface fronts are LOW-LEVEL baroclinic features;
 #               the 300 mb jet / 500 mb shortwaves are their upper-level
 #               signatures, not their position.
-#   * classify: front-normal 850 theta-e advection. Cold advection along the
-#               line -> cold front; warm advection -> warm front; near-zero ->
-#               stationary; mixed-sign segments wrapped close to a closed MSLP
-#               low -> occluded.
+#   * classify: 850 theta-e advection by the full 850 flow, -V.grad(theta_e).
+#               Cold advection along the line -> cold front; warm advection ->
+#               warm front; near-zero -> stationary; mixed-sign segments
+#               wrapped close to a closed MSLP low -> occluded.
+#               The FULL advection and not the front-normal component, which
+#               these lines claimed for a year and the code never computed.
+#               Measured, when the discrepancy was found: against this hour's
+#               coded bulletin the total reproduces the analyst's label on
+#               13 of 25 cold/warm/stationary fronts (6 of 10 cold fronts) and
+#               the front-normal component on 10 of 25 (1 of 10 cold fronts,
+#               seven of them collapsing to stationary) -- because along the
+#               analysts' own lines the normal component runs a median
+#               +0.003 K/hr against the total's -0.513. The normal component
+#               is the more physical quantity and the worse classifier at this
+#               resolution: the TFP line is located on TEMPERATURE and the
+#               advection read on theta-e, so the two are tilted a few degrees
+#               apart and the normal of the drawn line is not the normal of
+#               the theta-e gradient. FRONT_ADV_SPLIT is calibrated on the
+#               total; moving to the normal would need its own calibration.
 #
 # Every backend already fetches 850 hgt/T/RH/u/v for the upper-air products,
 # so this costs one extra 850 fetch per frame (free after the first frame of
 # an animation thanks to the range cache).
-FRONT_GRAD_ZONE = 3.5     # K/100km: candidate baroclinic-zone mask for TFP
-FRONT_GRAD_KEEP = 6.0     # K/100km: segment-mean gradient needed to keep it
+# THE NUMBERS BELOW WERE CALIBRATED, NOT GUESSED. On 9 Sep 2026 the detector
+# was run on the GFS 06Z analysis over the whole northern hemisphere and
+# scored against the WPC/OPC/NHC coded surface bulletin for the same hour
+# (53 analysed fronts, troughs excluded; "reached" = an analysed front with a
+# detected one within two degrees). The old design -- a theta-e locator gated
+# on an absolute theta-e gradient of 6 K/100km -- kept 11 fronts at 45%
+# precision and reached 5 of the 53. Along the analysts' own lines the
+# smoothed theta-e gradient is a median 2.2 K/100km on cold fronts and 2.7
+# on warm; 6 is the background 95th percentile. Cold dry air never gets
+# there at all, which is why the Southern Ocean produced nothing in
+# September. The findings that set the design:
+#
+#   * The LOCATOR was never the problem. The fronts the old gates kept sat
+#     0.4-1.4 deg from the analysts' lines. A zero of the thermal front
+#     parameter on smoothed 850 TEMPERATURE reaches more analysed fronts
+#     than one on theta-e (18 vs 10 at the same precision), and the T
+#     gradient is the better keep-gate of the two: theta-e conflates the
+#     moisture field, which is strong where fronts are not (the subtropics)
+#     and weak where they are (the Southern Ocean).
+#   * The discriminator the analysts actually use is the WIND SHIFT. A zero
+#     of the TFP exists at every local gradient maximum -- sea-ice edges,
+#     the Greenland coast, terrain -- and analysts draw only the ones with
+#     a cyclonic shift across them. Cyclonic 850 relative vorticity along
+#     the line separates the two populations cleanly (median +1.8 on
+#     analysed fronts, -0.3 on the rest, 1e-5/s), and no other quantity
+#     tried did: not latitude (the false ones run 12N-79N), not gradient
+#     strength (the false ones are STRONGER), not the MSLP Laplacian.
+#   * The false candidates are LONG (median 1900 km against 940 for the
+#     real ones), so the old "strongest gradient x length" ranking kept the
+#     junk preferentially: its top ten reached ONE analysed front at 10%
+#     precision. Vorticity x sqrt(length) reaches five at 50%.
+#   * The old cold/warm split of 0.35 K/hr sat above the cold-front median
+#     advection (-0.26), and read three real cold fronts as stationary at
+#     -0.20 and -0.23.
+#
+# Net, on the calibration day: 33 fronts kept at 33% precision reaching 11
+# of 53, against 11 at 45% reaching 5 -- twice the analysts' fronts found,
+# and the ones found now split, classified and ORIENTED (see _locate_fronts).
+FRONT_TGRAD_ZONE = 1.0    # K/100km: 850 T gradient (smoothed) that marks a
+                          # candidate baroclinic zone for the TFP contour
+FRONT_TGRAD_KEEP = 1.0    # K/100km: segment-mean T gradient needed to keep it
+FRONT_TGRAD_JUNK = 12.0   # K/100km: post-smoothing gradients above this are
+                          # terrain / coverage-edge artifacts, not fronts
+FRONT_VORT_MIN = 1.0      # 1e-5/s: segment-mean CYCLONIC 850 relative
+                          # vorticity -- the wind shift the analysts require.
+                          # Signed by hemisphere, so cyclonic is positive
+                          # both sides of the equator
+FRONT_STAT_EXTRA = 0.5    # K/100km: a stationary front must beat KEEP by this
+                          # (a still-strong baroclinic zone, or it is not a
+                          # front but a weak boundary)
+FRONT_ADV_SPLIT = 0.15    # K/hr: |theta-e advection| separating cold / warm
+FRONT_SPLIT_MIN_KM = 300.0  # a piece of a front shorter than this after the
+                          # advection sign change is a wobble, not a front of
+                          # the other kind, and is folded into its neighbour
 FRONT_MAX_STRAIGHT = 0.985  # chord/path ratio ceiling for long fronts: real
                             # fronts meander, so a razor-straight long line is
                             # an interpolation-streak artifact, not weather
-FRONT_STAT_EXTRA = 1.5    # K/100km: stationary fronts must beat KEEP by this
-                          # (kills the weak-gradient summer spaghetti)
-FRONT_ADV_SPLIT = 0.35    # K/hr: |theta-e advection| separating cold/warm
+FRONT_MIN_OPEN = 0.25     # chord/path FLOOR -- the other end of the ratio
+                          # FRONT_MAX_STRAIGHT bounds from above, and the
+                          # ceiling alone is why this chart drew CIRCLES.
+                          # contourpy returns a CLOSED loop (first vertex is
+                          # literally the last) wherever the TFP zero line
+                          # encircles a thermal lobe, and a ring's chord/path
+                          # is 0.0, which is not > 0.985, so the one gate whose
+                          # job is implausible geometry waved it through. A
+                          # ring is not a front: the same air lies outside it
+                          # the whole way round, so it separates nothing -- and
+                          # it has no direction of travel for oriented() to
+                          # read, which is how a circle front is also a
+                          # backwards front. Tested on the emitted PIECE and
+                          # not on the traced contour, because one zero line
+                          # round a cyclone IS legitimately a closed horseshoe
+                          # and pieces_by_advection is what cuts it into a cold
+                          # half and a warm half.
+                          # A JUDGMENT CALL standing on two measurements, both
+                          # on the 14 Sep 2026 06Z analysis. The coded
+                          # bulletin's own lines never come near it: the
+                          # lowest chord/path an analyst drew that day is
+                          # 0.777 (p05 0.829, median 0.975), three times this
+                          # floor. And the detector's own pieces fall in two
+                          # populations with nothing between them -- 0.018,
+                          # 0.021, 0.031, 0.033, 0.184, then 0.299, 0.357 --
+                          # so 0.25 sits in the empty space.
+FRONT_LOW_ANCHOR_KM = 1250.0  # km from a closed MSLP low within which one END
+                          # of a front has to fall. An analyst draws fronts as
+                          # the boundaries of a CYCLONE's air masses; a line
+                          # that begins and ends with no low near either end is
+                          # a standing boundary -- a coastline, a heat trough,
+                          # the SPCZ -- and the ranking had no term for it, so
+                          # the Australian continental heat trough shipped as a
+                          # 3063 km cold front and the West Australian coast as
+                          # an 875 km warm front.
+                          # CALIBRATED against the analysts, on the same hour:
+                          # the nearer endpoint of the coded bulletin's 30
+                          # fronts sits a median 179 km from a closed low in
+                          # this GFS field (p75 566, p80 676, p85 827, p90
+                          # 1096, p95 1258, max 1503). 1250 keeps 93% of what
+                          # the analysts drew. Deliberately NOT the 750 that
+                          # first scored best: 750 keeps only 80% of their
+                          # lines, and a gate that throws away one real front
+                          # in five to buy precision is trading the wrong way.
+                          # The junk it is aimed at is not close to the line --
+                          # 1493, 1617, 1644, 1683, 2370, 2728, 2811 km.
+FRONT_OCC_KM = 390.0      # km from a closed low center within which a piece
+                          # still carrying both advection signs reads as the
+                          # occlusion. Was 3.5 in BARE DEGREES, compared by
+                          # np.hypot against a longitude difference that was
+                          # also in bare degrees -- so the radius was 389 km
+                          # north-south everywhere and 389*cos(lat) km
+                          # east-west: 147 km at 67S, where occlusions live.
+                          # A units repair, not a retune: 390 km is what the
+                          # old number already meant at the equator, so the
+                          # test gets stricter nowhere on Earth and simply
+                          # stops shrinking east-west. No occlusion-radius
+                          # distribution was measured against the bulletin,
+                          # so this is a JUDGMENT CALL inheriting an old one.
 FRONT_MIN_KM = 500.0      # minimum along-front length
-FRONT_SMOOTH_SIGMA = 8    # gaussian sigma (0.1-deg cells) on theta-e
-FRONT_GRAD_JUNK = 25.0    # K/100km: gradients above this (post-smoothing) are
-                          # terrain/coverage-edge artifacts, not fronts
-FRONT_ROUGH_MAX = 1.5     # K: small-scale theta-e roughness ceiling; below-
-                          # ground 850 extrapolation over high terrain is
-                          # speckly at the 3-cell scale where real fronts are
-                          # smooth, so rough zones are excluded
+FRONT_SMOOTH_SIGMA = 8    # gaussian sigma (0.1-deg cells) on the 850 fields;
+                          # rescaled by the mesh so it is 0.8 deg on any grid
+FRONT_ROUGH_MAX = 1.5     # K: small-scale 850 T roughness ceiling; below-
+                          # ground extrapolation over high terrain is speckly
+                          # at the 3-cell scale where real fronts are smooth,
+                          # so rough zones are excluded
+FRONT_LAT_MIN = 10.0      # deg: no fronts equatorward of this. A front is an
+                          # extratropical feature; the belt at the equator is
+                          # the ITCZ layer's, and a T-gradient zero line there
+                          # is the monsoon, not a front
 FRONT_EDGE_DEG = 0.7      # keep fronts this far off the display-extent frame
-FRONT_MAX_COUNT = 10      # busiest maps keep only the strongest N fronts
+FRONT_MAX_COUNT = 5       # busiest maps keep only the N with the strongest
+                          # wind shift, weighted mildly by length
 
 
 def _theta_e(t_k, rh, p_hpa):
@@ -1729,19 +1925,104 @@ def _find_mslp_lows(grid_x, grid_y, mslp, cell_deg=0.1):
     return list(zip(grid_x[m].ravel(), grid_y[m].ravel()))
 
 
+def _anchored(piece, lows, within_km=None):
+    """Does either END of this piece lie within FRONT_LOW_ANCHOR_KM of a
+    closed low? The lows come off the same grid as the piece, so both are in
+    the one longitude frame and no seam wrap is needed here."""
+    r = FRONT_LOW_ANCHOR_KM if within_km is None else within_km
+    for px, py in ((piece[0][0], piece[0][1]), (piece[-1][0], piece[-1][1])):
+        for lx, ly in lows:
+            if np.hypot((lx - px) * 111.0
+                        * np.cos(np.radians((ly + py) / 2.0)),
+                        (ly - py) * 111.0) <= r:
+                return True
+    return False
+
+
 def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                    cover=None, extent=None):
-    """Returns a list of (kind, xs, ys) with kind in cold/warm/stationary/
-    occluded. Coordinates are lon/lat on the display mesh. ``cover`` is the
-    model-domain coverage mask from the surface regrid: the engine's 850 blend
-    extrapolates in streaks beyond a regional model's footprint (the parallel
-    'phantom fronts' seen off the NAM nest's SE corner), so front detection is
-    confined to genuinely covered cells."""
-    # The 850 blend mesh is NOT always the 0.1° display mesh the MSLP/cover
-    # fields ride (sector zooms use a finer blend grid), so derive the cell
-    # size from the grid itself and index-resample the display-mesh inputs
-    # onto it. Hardcoding 0.1° here crashed every --sector fronts overlay
-    # (shape-mismatched boolean index) and halved gradient magnitudes.
+    """Fronts in an 850 hPa field, as a list of (kind, xs, ys) with kind in
+    cold / warm / stationary / occluded and the vertices ORIENTED so that the
+    front symbols fall on the side they belong on.
+
+    How it reads the field (the calibration that chose this is above the
+    constants):
+
+      locate    a zero of the thermal front parameter on smoothed 850 hPa
+                TEMPERATURE -- the warm edge of the baroclinic zone -- inside
+                the ground where the T gradient is at least FRONT_TGRAD_ZONE
+      keep      length, meander, a segment-mean T gradient of
+                FRONT_TGRAD_KEEP, and the WIND SHIFT: cyclonic 850 relative
+                vorticity along the line of at least FRONT_VORT_MIN. The last
+                is what separates a front from every other gradient maximum
+                on the planet
+      split     one zero line often runs round a cyclone, cold on one side
+                of the low and warm on the other. It is cut where the
+                theta-e advection changes sign (pieces under
+                FRONT_SPLIT_MIN_KM fold into their neighbour), and each piece
+                is classified on its own
+      shape     a piece has to be OPEN (FRONT_MIN_OPEN) and ANCHORED
+                (FRONT_LOW_ANCHOR_KM): a closed ring separates nothing and
+                has no direction of travel, and a line with no cyclone near
+                either end is a standing boundary, not a front
+      classify  theta-e advection by the 850 flow: cold advection is a cold
+                front, warm a warm front, neither a stationary one -- which
+                has to be a stronger zone to count -- and a piece still
+                carrying both signs within FRONT_OCC_KM of a closed MSLP
+                low is an occlusion
+      orient    the vertex order decides which side a drawn front's pips go
+                on, and a contour tracer's order is arbitrary. Each piece
+                is turned so that the left-hand side of travel (the side
+                MetPy and the globe draw the symbols on) faces the WARM air
+                for a cold, occluded or stationary front and the COLD air
+                for a warm one, i.e. the way the front is going.
+                Stationary sits with the cold fronts and not with the warm
+                ones, which is where it used to sit: measured on this hour's
+                coded bulletin, all five analyzed STNRY lines carry the warm
+                air on the left of travel, the same order WPC codes a cold
+                front in. That is the symbology -- a stationary front's blue
+                triangles face the warm air exactly as a cold front's do, and
+                the red semicircles face the cold air -- and the detector was
+                the only thing in the suite reading it the other way.
+                The side is decided by a LINE INTEGRAL over the piece, not by
+                its end-to-end chord; see oriented() for why a chord is a
+                coin flip on the curved pieces this detector emits.
+      rank      by cyclonic vorticity times the square root of length, and
+                only the top FRONT_MAX_COUNT ride: the longest lines are the
+                junk, the strongest shifts are the fronts
+
+    Works in either hemisphere: the vorticity is signed by hemisphere so
+    "cyclonic" means the same thing both sides of the equator, and the
+    advection sign is physics, not geometry. Works on a mesh handed over with
+    latitude descending (the GFS's own order) as well as ascending.
+
+    ``cover`` is the model-domain coverage mask from the surface regrid: the
+    engine's 850 blend extrapolates in streaks beyond a regional model's
+    footprint (the parallel 'phantom fronts' seen off the NAM nest's SE
+    corner), so detection is confined to genuinely covered cells.
+    """
+    import contourpy
+    from scipy.ndimage import gaussian_filter1d, uniform_filter1d
+
+    grid_x = np.asarray(grid_x, dtype='float64')
+    grid_y = np.asarray(grid_y, dtype='float64')
+    # A mesh that runs north-to-south (the GFS's own order) is flipped here
+    # once rather than trusted to every gradient sign and index below.
+    if grid_y.shape[0] > 1 and grid_y[1, 0] < grid_y[0, 0]:
+        flip = (lambda a: None if a is None
+                else np.asarray(a)[::-1] if np.asarray(a).shape == grid_y.shape
+                else a)
+        grid_x, grid_y = grid_x[::-1], grid_y[::-1]
+        u850, v850, t850, rh850 = (flip(u850), flip(v850), flip(t850),
+                                   flip(rh850))
+        mslp, cover = flip(mslp), flip(cover)
+
+    # The 850 blend mesh is NOT always the 0.1 deg display mesh the MSLP /
+    # cover fields ride (sector zooms use a finer blend grid), so derive the
+    # cell size from the grid itself and index-resample the display-mesh
+    # inputs onto it. Hardcoding 0.1 deg here crashed every --sector fronts
+    # overlay (shape-mismatched boolean index) and halved gradient
+    # magnitudes.
     dlat = float(np.median(np.abs(np.diff(grid_y[:, 0])))) or 0.1
     dlon = float(np.median(np.abs(np.diff(grid_x[0, :])))) or 0.1
     sig_scale = 0.1 / dlat        # keep smoothing lengths constant in DEGREES
@@ -1759,50 +2040,58 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
 
     mslp = _fit(mslp, 'MSLP')
     cover = _fit(cover, 'coverage mask')
+    t850 = np.asarray(t850, dtype='float64')
+    u850 = np.nan_to_num(np.asarray(u850, dtype='float64'))
+    v850 = np.nan_to_num(np.asarray(v850, dtype='float64'))
 
     # NaN-aware smoothing (wm._nan_gaussian renormalises by valid weight) so
     # a regional model's coverage edge doesn't bleed NaN 3-4 sigma inward and
     # shave usable area off the front analysis.
-    the_raw = _theta_e(t850, rh850, 850.0)
-    the = wm._nan_gaussian(the_raw, FRONT_SMOOTH_SIGMA * sig_scale)
+    sm = FRONT_SMOOTH_SIGMA * sig_scale
+    t_ok = np.where(np.isfinite(t850) & (t850 > 180.0) & (t850 < 340.0),
+                    t850, np.nan)
+    ts = wm._nan_gaussian(t_ok, sm)
+    the = wm._nan_gaussian(_theta_e(t850, rh850, 850.0), sm)
 
     # Below-ground 850 extrapolation over high terrain is SPECKLY at the
     # few-cell scale where real atmospheric fields are smooth; measure that
     # small-scale roughness and exclude rough zones from the search.
-    rough = wm._nan_gaussian(np.abs(the_raw - wm._nan_gaussian(
-        the_raw, 3 * sig_scale)), 3 * sig_scale)
+    rough = wm._nan_gaussian(np.abs(t_ok - wm._nan_gaussian(t_ok, 3 * sig_scale)),
+                             3 * sig_scale)
     smooth_enough = ~(rough > FRONT_ROUGH_MAX)   # NaN-safe: NaN rough -> keep
 
     with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
         dx_km = 111.0 * dlon * np.clip(np.cos(np.radians(grid_y)), 0.2, 1.0)
         dy_km = 111.0 * dlat
-        dthdy, dthdx = np.gradient(the)
-        dthdx, dthdy = dthdx / dx_km, dthdy / dy_km          # K/km
-        mag = np.hypot(dthdx, dthdy)
-        mag100 = mag * 100.0                                  # K/100km
-        nhx = dthdx / np.maximum(mag, 1e-9)
-        nhy = dthdy / np.maximum(mag, 1e-9)
-        dmdy, dmdx = np.gradient(wm._nan_gaussian(mag, 2 * sig_scale))
+        # the thermal locator
+        dtdy, dtdx = np.gradient(ts)
+        dtdx, dtdy = dtdx / dx_km, dtdy / dy_km                # K/km
+        tmag = np.hypot(dtdx, dtdy)
+        tmag100 = tmag * 100.0                                 # K/100km
+        nhx = dtdx / np.maximum(tmag, 1e-9)
+        nhy = dtdy / np.maximum(tmag, 1e-9)
+        dmdy, dmdx = np.gradient(wm._nan_gaussian(tmag, 2 * sig_scale))
         dmdx, dmdy = dmdx / dx_km, dmdy / dy_km
-        tfp = -(dmdx * nhx + dmdy * nhy)                      # K/km^2
+        tfp = -(dmdx * nhx + dmdy * nhy)                       # K/km^2
+        # theta-e for the classification and the orientation: + warm, - cold
+        dedy, dedx = np.gradient(the)
+        dedx, dedy = dedx / dx_km, dedy / dy_km
+        adv = -(u850 * dedx + v850 * dedy) * 3.6               # K/hr
+        # the wind shift: 850 relative vorticity, cyclonic POSITIVE in both
+        # hemispheres
+        us = wm._nan_gaussian(u850, 2 * sig_scale)
+        vs = wm._nan_gaussian(v850, 2 * sig_scale)
+        dvdy, dvdx = np.gradient(vs)
+        dudy, dudx = np.gradient(us)
+        vort = ((dvdx / (dx_km * 1000.0) - dudy / (dy_km * 1000.0)) * 1e5
+                * np.where(grid_y < 0.0, -1.0, 1.0))
 
-        # theta-e advection by the 850 flow (K/hr): + warm, - cold
-        adv = -(np.nan_to_num(u850) * dthdx
-                + np.nan_to_num(v850) * dthdy) * 3.6          # m/s*K/km -> K/hr
-
-        # Zero-TFP contours, only inside strong baroclinic zones. Gradients
-        # beyond FRONT_GRAD_JUNK are physically implausible at synoptic scale
-        # after this much smoothing — they mark below-ground 850 extrapolation
-        # over high terrain and coverage-edge artifacts, not fronts.
-        zone = (mag100 >= FRONT_GRAD_ZONE) & (mag100 <= FRONT_GRAD_JUNK)
-        zone &= smooth_enough
+        zone = ((tmag100 >= FRONT_TGRAD_ZONE) & (tmag100 <= FRONT_TGRAD_JUNK)
+                & smooth_enough & (np.abs(grid_y) >= FRONT_LAT_MIN))
         if cover is not None:
             if cover.shape == zone.shape:
                 zone &= cover
             else:
-                # Both meshes are supposed to be the same 0.1-deg display
-                # grid; if they ever drift apart, say so LOUDLY and resample
-                # by index rather than silently skipping the gate.
                 logging.warning(f"Front coverage mask shape {cover.shape} != "
                                 f"analysis grid {zone.shape}; resampling.")
                 jj = np.clip((np.arange(zone.shape[0]) * cover.shape[0])
@@ -1818,32 +2107,135 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                      & (grid_y >= extent[2] + FRONT_EDGE_DEG)
                      & (grid_y <= extent[3] - FRONT_EDGE_DEG))
         masked = np.where(zone, tfp, np.nan)
-    figt = plt.figure(figsize=(1, 1))
-    axt = figt.add_subplot(111)
-    try:
-        cs = axt.contour(grid_x, grid_y, masked, levels=[0.0])
-        segs = [s for lev in cs.allsegs for s in lev]
-    finally:
-        plt.close(figt)
+
+    # contourpy is matplotlib's own contour engine, without the figure the
+    # old code built and threw away for every call.
+    cg = contourpy.contour_generator(grid_x[0, :], grid_y[:, 0],
+                                     np.ma.masked_invalid(masked))
+    segs = [np.asarray(seg, dtype='float64') for seg in cg.lines(0.0)]
 
     lat0, lon0 = grid_y[0, 0], grid_x[0, 0]
     ny, nx = grid_x.shape
     lows = (_find_mslp_lows(grid_x, grid_y, mslp, cell_deg=dlat)
             if mslp is not None else [])
+    # Is this domain big enough to ASK whether a front has a cyclone?
+    # The anchor rule below drops a line with no low near either end, and on
+    # a small frame that is not a statement about the weather -- it is a
+    # statement about the edge of the map, because the low the front belongs
+    # to is simply outside it. So the rule applies only where the frame is
+    # comfortably wider than the radius it tests, in BOTH directions: the
+    # hemispheric basin boxes are 6600 km and more on their short side and
+    # qualify; a CONUS sector is about 2900 km north-south and does not, so
+    # the sector charts keep exactly the behaviour they had.
+    _span_km = min(float(np.ptp(grid_y)) * 111.0,
+                   float(np.ptp(grid_x)) * 111.0
+                   * float(np.cos(np.radians(np.nanmean(grid_y)))))
+    anchor_applies = bool(lows) and _span_km >= 3.0 * FRONT_LOW_ANCHOR_KM
 
     def sample(field, seg):
         jj = np.clip(np.round((seg[:, 1] - lat0) / dlat).astype(int), 0, ny - 1)
         ii = np.clip(np.round((seg[:, 0] - lon0) / dlon).astype(int), 0, nx - 1)
         return field[jj, ii]
 
+    def steps_km(seg):
+        return np.hypot(np.diff(seg[:, 0]) * 111.0
+                        * np.cos(np.radians(seg[:-1, 1])),
+                        np.diff(seg[:, 1]) * 111.0)
+
+    def pieces_by_advection(seg, a):
+        """Cut a segment where the smoothed along-front advection changes
+        sign, folding pieces under FRONT_SPLIT_MIN_KM into a neighbour."""
+        d = steps_km(seg)
+        cum = np.concatenate([[0.0], np.cumsum(d)])
+        step = max(float(np.median(d)), 1e-3)
+        win = max(3, int(round(FRONT_SPLIT_MIN_KM / step)) | 1)
+        sa = uniform_filter1d(np.nan_to_num(a), win, mode='nearest')
+        sign = np.where(sa <= -FRONT_ADV_SPLIT, -1,
+                        np.where(sa >= FRONT_ADV_SPLIT, 1, 0))
+        # neutral vertices take the sign of the last decided one
+        for i in range(1, len(sign)):
+            if sign[i] == 0:
+                sign[i] = sign[i - 1]
+        for i in range(len(sign) - 2, -1, -1):
+            if sign[i] == 0:
+                sign[i] = sign[i + 1]
+        cuts = [0] + [i for i in range(1, len(sign)) if sign[i] != sign[i - 1]] \
+            + [len(sign)]
+        bounds = list(zip(cuts[:-1], cuts[1:]))
+        # fold the short pieces into whichever neighbour is there
+        merged = []
+        for b in bounds:
+            if merged and (cum[b[1] - 1] - cum[b[0]]) < FRONT_SPLIT_MIN_KM:
+                merged[-1] = (merged[-1][0], b[1])
+            else:
+                merged.append(b)
+        if len(merged) > 1 and (cum[merged[0][1] - 1] - cum[merged[0][0]]) \
+                < FRONT_SPLIT_MIN_KM:
+            merged = [(merged[0][0], merged[1][1])] + merged[2:]
+        out = []
+        for i0, i1 in merged:
+            i1 = min(len(seg), i1 + 1)      # share the cut vertex
+            if i1 - i0 >= 2:
+                out.append(seg[i0:i1])
+        return out
+
+    def oriented(kind, xs, ys):
+        """The vertex order MetPy and the globe both draw the symbols by:
+        the left-hand side of travel in map coordinates (x east, y north).
+
+        Cold, occluded AND stationary fronts advance into the warm air, so
+        their pips point up the theta-e gradient; only a warm front's bulges
+        point into the cold air, down it. Stationary belongs on this side of
+        the line and not the other -- see the docstring above for the five
+        analyzed STNRY lines that say so.
+
+        THE SIDE IS A LINE INTEGRAL, not a chord. This used to reduce the
+        whole piece to one end-to-end tangent and one mean gradient, and that
+        is a coin flip on the pieces a contour tracer actually hands over:
+        77 of the 115 emitted on the 14 Sep 2026 06Z analysis turn more than
+        90 degrees end to end (median 147, max 347), and on those the chord
+        is not the direction of travel of anything -- on a piece that wraps a
+        low the two limbs cancel and the answer falls out of the residue. On
+        a CLOSED piece it was worse than under-determined: the chord is zero
+        by construction, but the gaussian_filter1d + [::3] at the bottom of
+        this function reflects rather than wraps at the ends, which pulled
+        the two coincident endpoints 49 km apart and handed this function a
+        heading made of filter noise. Rolling such a ring's start vertex --
+        a choice contourpy makes, not the atmosphere -- flipped the pip side
+        on half the rotations. FRONT_MIN_OPEN now rejects the rings outright,
+        and the vote below is what makes the answer independent of curvature
+        and of where the tracer started on every other piece.
+
+        Each vertex votes with its OWN local tangent against its OWN local
+        gradient, and the votes are weighted by the step length they stand
+        for -- which the tangent already carries, so the sum is the integral
+        of (left normal . grad theta_e) ds along the piece. No new constant:
+        a magnitude gate that dropped near-along-front vertices was tried at
+        0.0 through 0.5 of |grad| and moved not one front.
+        """
+        xs = np.asarray(xs, dtype='float64')
+        ys = np.asarray(ys, dtype='float64')
+        seg = np.column_stack([xs, ys])
+        gx = sample(dedx, seg)
+        gy = sample(dedy, seg)
+        # local tangent, longitude scaled to real distance at each vertex
+        dx = np.gradient(xs) * np.cos(np.radians(ys))
+        dy = np.gradient(ys)
+        left = -dy * gx + dx * gy           # left normal (-dy, dx) . grad
+        ok = np.isfinite(left)
+        vote = float(np.sum(left[ok])) if ok.any() else 0.0
+        if not np.isfinite(vote) or vote == 0.0:
+            return xs, ys
+        want_warm_on_left = kind != 'warm'
+        if (vote > 0) != want_warm_on_left:
+            return xs[::-1], ys[::-1]
+        return xs, ys
+
     fronts = []
-    from scipy.ndimage import gaussian_filter1d
     for seg in segs:
         if len(seg) < 8:
             continue
-        d = np.hypot(np.diff(seg[:, 0]) * 111.0
-                     * np.cos(np.radians(seg[:-1, 1])),
-                     np.diff(seg[:, 1]) * 111.0)
+        d = steps_km(seg)
         path_km = float(d.sum())
         if path_km < FRONT_MIN_KM:
             continue
@@ -1856,37 +2248,76 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             (seg[-1, 1] - seg[0, 1]) * 111.0))
         if path_km > 700.0 and chord_km / max(path_km, 1e-6) > FRONT_MAX_STRAIGHT:
             continue
-        g = sample(mag100, seg)
-        mean_g = np.nanmean(g)
-        if mean_g < FRONT_GRAD_KEEP:
+        mean_g = float(np.nanmean(sample(tmag100, seg)))
+        if not np.isfinite(mean_g) or mean_g < FRONT_TGRAD_KEEP:
             continue
-        a = sample(adv, seg)
-        if not np.isfinite(a).any():
+        mean_vort = float(np.nanmean(sample(vort, seg)))
+        if not np.isfinite(mean_vort) or mean_vort < FRONT_VORT_MIN:
+            continue                      # no wind shift: not a front
+        a_all = sample(adv, seg)
+        if not np.isfinite(a_all).any():
             continue
-        mean_a = np.nanmean(a)
-        frac_cold = np.nanmean(a < -FRONT_ADV_SPLIT)
-        frac_warm = np.nanmean(a > FRONT_ADV_SPLIT)
+        for piece in pieces_by_advection(seg, a_all):
+            pk = float(steps_km(piece).sum())
+            if pk < FRONT_SPLIT_MIN_KM:
+                continue
+            # Openness: the other end of the ratio the straightness rejector
+            # bounds from above, tested on the piece that is actually drawn.
+            # A piece whose ends meet is a closed loop of the TFP zero round a
+            # thermal lobe, not a boundary between two air masses -- and a
+            # closed line has no direction of travel, so oriented() below
+            # would be choosing its pip side from whatever vertex the contour
+            # tracer happened to open the loop at. This is where the circle
+            # fronts were coming from.
+            p_chord = float(np.hypot(
+                (piece[-1, 0] - piece[0, 0]) * 111.0
+                * np.cos(np.radians(piece[:, 1].mean())),
+                (piece[-1, 1] - piece[0, 1]) * 111.0))
+            if p_chord / max(pk, 1e-6) < FRONT_MIN_OPEN:
+                continue
+            a = sample(adv, piece)
+            mean_a = float(np.nanmean(a))
+            frac_cold = float(np.nanmean(a < -FRONT_ADV_SPLIT))
+            frac_warm = float(np.nanmean(a > FRONT_ADV_SPLIT))
+            kind = 'stationary'
+            if mean_a <= -FRONT_ADV_SPLIT:
+                kind = 'cold'
+            elif mean_a >= FRONT_ADV_SPLIT:
+                kind = 'warm'
+            # A stationary zone has to be a decisively strong one, or every
+            # weak boundary turns into red/blue spaghetti.
+            pg = float(np.nanmean(sample(tmag100, piece)))
+            if kind == 'stationary' and pg < FRONT_TGRAD_KEEP + FRONT_STAT_EXTRA:
+                continue
+            # Both signs still present after the split, wrapped close to a
+            # closed low -> the occlusion. In KILOMETRES: this compared a
+            # longitude difference in bare degrees against a latitude one,
+            # so its reach collapsed east-west with cos(lat) exactly where
+            # occlusions live -- 147 km at 67S against 389 km north-south.
+            if lows and frac_cold > 0.25 and frac_warm > 0.25:
+                mid = piece[len(piece) // 2]
+                if any(np.hypot((mid[0] - lx) * 111.0
+                                * np.cos(np.radians(mid[1])),
+                                (mid[1] - ly) * 111.0) < FRONT_OCC_KM
+                       for lx, ly in lows):
+                    kind = 'occluded'
+            # Cyclone anchor: a front is the boundary of a cyclone's air
+            # masses, so one of its ENDS belongs near a low. A line that
+            # begins and ends with nothing cyclonic near either is a standing
+            # boundary -- a coastline, a continental heat trough, the SPCZ --
+            # and the ranking had no term that could tell the difference.
+            # See anchor_applies above for the frames this is allowed to run
+            # on, and _find_mslp_lows for what counts as a low.
+            if anchor_applies and not _anchored(piece, lows):
+                continue
+            xs = gaussian_filter1d(piece[:, 0], 5)[::3]
+            ys = gaussian_filter1d(piece[:, 1], 5)[::3]
+            if len(xs) < 2:
+                continue
+            xs, ys = oriented(kind, xs, ys)
+            pv = float(np.nanmean(sample(vort, piece)))
+            fronts.append((pv * np.sqrt(pk), kind, xs, ys))
 
-        kind = 'stationary'
-        if mean_a <= -FRONT_ADV_SPLIT:
-            kind = 'cold'
-        elif mean_a >= FRONT_ADV_SPLIT:
-            kind = 'warm'
-        # Stationary zones need a decisively strong gradient, or every weak
-        # summer theta-e wrinkle turns into red/blue spaghetti.
-        if kind == 'stationary' and mean_g < FRONT_GRAD_KEEP + FRONT_STAT_EXTRA:
-            continue
-        # Mixed-sign segment wrapped around a closed low -> occluded.
-        if lows and frac_cold > 0.25 and frac_warm > 0.25:
-            mid = seg[len(seg) // 2]
-            if any(np.hypot(mid[0] - lx, mid[1] - ly) < 3.5 for lx, ly in lows):
-                kind = 'occluded'
-
-        xs = gaussian_filter1d(seg[:, 0], 2)[::3]
-        ys = gaussian_filter1d(seg[:, 1], 2)[::3]
-        fronts.append((float(mean_g) * path_km, kind, xs, ys))
-
-    # Busiest maps keep only the strongest fronts (gradient x length score).
     fronts.sort(key=lambda f: -f[0])
     return [(k, xs, ys) for _, k, xs, ys in fronts[:FRONT_MAX_COUNT]]
 
@@ -1971,8 +2402,10 @@ def _overlay_synth_fronts(ax, extent, mslp_display, cover=None):
 # accumulation engine. What each feed actually carries (probed 2026-07-15):
 #
 #   gfs    TDS posts BOTH a run-total (0,F) record AND the native 6-h-reset
-#          bucket at every 3-h step (12-h steps past F240), for APCP and
-#          ACPCP alike -> accumulations are pure record differencing.
+#          bucket at every 3-h step all the way to F384, for APCP and ACPCP
+#          alike -> accumulations are pure record differencing. (Past F240
+#          the feed was once 12-hourly; re-probed 2026-09-17 on the 16 Sep 18Z
+#          run: (0,243), (240,243), (0,246) ... (0,384), (378,384).)
 #          TCDC comes as a Mixed_intervals_Average (the true "avg cloud").
 #   nam    Uniform 3-h buckets (0-3, 3-6, ...) for APCP/ACPCP -> windows
 #          tile exactly. TCDC instantaneous. (NOAAPort NAM has REFC too,
@@ -2474,7 +2907,7 @@ def _ecmwf_sfc_field(param, fhr_snapped):
 def _accum_cadence():
     """The model's precip-accumulation cadence (hours) at the current FHR."""
     if MODEL == 'gfs':
-        return 12 if FHR > 240 else 3
+        return 3            # to F384; see the feed notes above the QPF family
     if MODEL == 'nam':
         return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
     if MODEL in ('hrrr', 'nam3k'):
@@ -2551,7 +2984,7 @@ def _hrrr_apcp_nomads(h0, h1):
                         finally:
                             ec.codes_release(gid)
             except ImportError:
-                import pygrib
+                pygrib = _pygrib_or_raise()
                 with pygrib.open(path) as g:
                     for msg in g:
                         if int(getattr(msg, 'startStep', -1)) == 0 and \
@@ -2921,10 +3354,42 @@ def _draw_wind_vectors(ax, wind_got):
     return True
 
 
+# Set by _overlay_thickness_lines: whether the boxology shading actually
+# drew, so the source line can say so. A module global for the same reason
+# weather_maps keeps DRAW_BOXOLOGY as one -- the product functions take no
+# arguments, and a chart that silently shades without saying it did is how a
+# reader ends up mistaking a diagnosis of the model for a forecast.
+_BOXOLOGY_DREW = False
+
+
 def _overlay_thickness_lines(ax):
     """Dashed 1000-500 hPa thickness contours (classic blue < 540 dam <= red,
-    bold 540) via the engine's model-patched blender. Best-effort: a failed
-    fetch drops the lines, never the chart. Returns True when drawn."""
+    bold 540) via the engine's model-patched blender, and -- under --boxology --
+    the advection boxes the two contour families cut the chart into.
+
+    Best-effort: a failed fetch drops the lines, never the chart. Returns True
+    when the lines drew; _BOXOLOGY_DREW says whether the shading did.
+
+    WHY THE BOXOLOGY BELONGS ON A FORECAST CHART. --boxology has been accepted
+    here since the flag was added and did nothing, because this product is a
+    PORT of run_thickness_pipeline's block rather than a call into it, and only
+    the analysis chart ever grew the shading. The identity behind it
+    (fb_boxology's module doc) is a statement about a pair of plotted fields,
+    not about when they are valid, so it reads exactly as well on an F048
+    thickness chart as on an analysis -- the two contour families are the two
+    contour families.
+
+    WHAT IT MEANS HERE, which is NOT what it means on the analysis. On a
+    forecast chart this diagnoses the MODEL's future state: it says where the
+    model has put its warm advection, in a quantity a forecaster can audit by
+    counting box crossings, so the model's own low-level thermal structure can
+    be checked against its hodographs and its precip instead of taken on
+    faith. It is not an independent forecast, and it must not be read as one --
+    there is no new information in it that the model did not already carry.
+    fb_boxfcst's header has the measurements that make that distinction matter.
+    """
+    global _BOXOLOGY_DREW
+    _BOXOLOGY_DREW = False
     if not _level_ok(50000, 100000):
         return False
     try:
@@ -2933,12 +3398,33 @@ def _overlay_thickness_lines(ax):
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
-        # Same weights as the analysis thickness block in weather_maps: this
-        # is the same chart drawn from a forecast field, and the two sat at
-        # different line weights.
-        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 0.9),
-                              (np.arange(546, 649, 6), '#FF4536', 0.9),
-                              ([540], '#2E7DFF', 2.0)]:
+        # Opt-in, under the dashed lines and over the precip fill -- the same
+        # place and the same call the analysis chart makes, including the same
+        # MSLP reduction (1000 + Z1000/8) so the boxes are cut from the field
+        # this chart's own isobars are drawn from, and the same ETOPO terrain
+        # taper. A failure drops the shading, never the chart.
+        if getattr(wm, 'DRAW_BOXOLOGY', False):
+            try:
+                import fb_boxology
+                mslp_box = 1000.0 + np.asarray(h1000) / 8.0
+                if fb_boxology.shade_boxes(
+                        ax, gx, gy, mslp_box, thk,
+                        elev_m=fb_boxology.sample_dem(gx, gy)) is not None:
+                    _BOXOLOGY_DREW = True
+            except Exception as _e:
+                logging.warning(f"Thickness: boxology shading skipped ({_e}).")
+        _accent = {528, 540, 570, 600}
+        blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
+        red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
+        line_specs = [
+            (blue_bg, '#2E7DFF', 0.9),
+            (red_bg,  '#FF4536', 0.9),
+            ([528],   '#B84DFF', 1.8),
+            ([540],   '#2E7DFF', 2.0),
+            ([570],   '#FF8C1A', 1.8),
+            ([600],   '#D62728', 2.0),
+        ]
+        for lv, color, lw in line_specs:
             cs = ax.contour(gx, gy, thk, levels=lv, colors=color,
                             linewidths=lw, linestyles='dashed', zorder=2.2,
                             transform=ccrs.PlateCarree())
@@ -2990,7 +3476,7 @@ def _relay_sat_geo(ax, res='10m'):
         ax.add_feature(cfeature.STATES.with_scale(res), facecolor='none', edgecolor=C,
                        linestyle=':', linewidth=0.55, alpha=0.6, zorder=3.14)
     except Exception:
-        pass
+        fb_softfail.note_current('map feature (relay sat geo)')
     # US Interstates over the simulated imagery -- same net every other CONUS
     # chart carries. (_relay_sat_geo bypasses wm._draw_geo_features, so the
     # DRAW_US_ROADS flag doesn't reach it; draw them explicitly here.)
@@ -3063,11 +3549,59 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
 
 
 # ---------------------- the products themselves -----------------------
+def _fetch_ptype():
+    """Categorical precip at VALID_DT for the active model -> (csnow, cice, cfrzr, lat2d, lon2d) or None.
+    Returned arrays are 1 for that precipitation type and 0 otherwise."""
+    md = _md()
+    try:
+        if _hrrr_off_thredds_span():
+            got = _hrrr_wrfsfc(('csnow', 'cice', 'cfrzr'))
+            if got['csnow'] is None: return None
+            return (got['csnow'][0], got['cice'][0], got['cfrzr'][0], got['csnow'][1], got['csnow'][2])
+        if md['kind'] == 'thredds':
+            sn = _thredds_at_valid(['Categorical_snow_surface', 'csnow'])
+            ic = _thredds_at_valid(['Categorical_ice_pellets_surface', 'cice'])
+            fz = _thredds_at_valid(['Categorical_freezing_rain_surface', 'cfrzr'])
+            if sn is None: return None
+            return (sn[0], ic[0] if ic else np.zeros_like(sn[0]), fz[0] if fz else np.zeros_like(sn[0]), sn[1], sn[2])
+        if md['kind'] == 'nomads_filter':
+            sn = _nam3k_field({'lev_surface': 'on', 'var_CSNOW': 'on'}, ('csnow',), what='CSNOW')
+            ic = _nam3k_field({'lev_surface': 'on', 'var_CICEP': 'on'}, ('cicep',), what='CICEP')
+            fz = _nam3k_field({'lev_surface': 'on', 'var_CFRZR': 'on'}, ('cfrzr',), what='CFRZR')
+            if sn is None: return None
+            return (sn[0], ic[0] if ic else np.zeros_like(sn[0]), fz[0] if fz else np.zeros_like(sn[0]), sn[1], sn[2])
+    except Exception as e:
+        pass
+
+    # FALLBACK: a model with no categorical snow/ice/freezing-rain fields
+    # still has a 2 m temperature, and the state maps type precipitation off
+    # it. The loaders are the SAME three this module's surface pipeline uses
+    # (a dict literal is built eagerly, so naming a loader that does not
+    # exist raised NameError here for every model, and the handler below
+    # swallowed it: the fallback never ran at all).
+    try:
+        extent = list(wm.EXTENT)
+        raw = {'thredds': _thredds_surface,
+               'nomads_filter': _nomads_surface,
+               'ecmwf': _ecmwf_surface}.get(md['kind'], lambda _e: None)(extent)
+        if raw and raw.get('t_k') is not None:
+            t_k = np.asarray(raw['t_k'])
+            temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
+            sn = np.where(temp_f <= 30, 1.0, 0.0)
+            fz = np.where((temp_f > 30) & (temp_f <= 33), 1.0, 0.0) # Wintry Mix / Ice Zone -> cfrzr
+            ic = np.where((temp_f > 33) & (temp_f <= 35), 1.0, 0.0) # Sleet Zone -> cice
+            return (sn, ic, fz, raw['lat2d'], raw['lon2d'])
+    except Exception as e:
+        logging.warning(f"P-type fallback unavailable ({e}).")
+
+    return None
+
+
 def run_slpprecip():
     """MSLP, 1000-500 hPa thickness lines & latest-step precip — the classic
     COD-style surface QPF panel at the forecast valid time. The fill is the
     model's NATIVE accumulation step (1 h for hrrr/nam3k, 3 h gfs/nam/ecmwf,
-    stretching to 12/6 h on the far GFS/ECMWF fences), drawn on the native
+    stretching to 6 h on ECMWF's far fence), drawn on the native
     mesh so HRRR/nest convective cells keep their texture."""
     F = _snap_to_cadence()
     step = _accum_cadence()
@@ -3084,22 +3618,112 @@ def run_slpprecip():
         logging.error("Neither the rainfall nor the pressure field came "
                       "back from the server, so there is nothing to draw.")
         return
+    
+    ptype = _fetch_ptype()
     fig, ax, tray = _open_chart()
+    
     pf = None
     if precip is not None:
         mm, la, lo = precip
-        inches = np.ma.masked_invalid(np.ma.masked_less(mm / 25.4, _PR_LEVELS[0]))
-        cmap, norm = _listed_cmap(_PR_COLORS, _PR_LEVELS, over='#e86ae8')
-        pf = ax.contourf(lo, la, inches, levels=_PR_LEVELS, cmap=cmap,
-                         norm=norm, transform=ccrs.PlateCarree(),
-                         extend='max', alpha=0.92, zorder=1.6)
+        inches = np.asarray(mm) / 25.4
+        
+        # Determine masks based on ptype
+        is_snow = is_ice = is_fzra = None
+        if ptype is not None:
+            cat_snow, cat_ice, cat_fzra, hlat, hlon = ptype
+            try:
+                from scipy.interpolate import NearestNDInterpolator
+                HLAT = np.asarray(hlat, dtype=np.float32)
+                HLON = np.asarray(hlon, dtype=np.float32)
+                HLON = np.where(HLON > 180, HLON - 360, HLON)
+                if HLAT.ndim == 1 and np.asarray(cat_snow).ndim == 2:
+                    HLON, HLAT = np.meshgrid(HLON, HLAT)
+                pts = np.column_stack([HLON.ravel(), HLAT.ravel()])
+
+                def _interp(cat):
+                    v = np.nan_to_num(np.asarray(cat, dtype=np.float32).ravel(), nan=0.0)
+                    return NearestNDInterpolator(pts, v)(lo, la)
+
+                is_snow = _interp(cat_snow) >= 0.5
+                is_ice  = _interp(cat_ice)  >= 0.5
+                is_fzra = _interp(cat_fzra) >= 0.5
+            except Exception as e:
+                logging.warning(f"P-type interpolation failed ({e}); precip shown as rain only.")
+                is_snow = is_ice = is_fzra = None
+
+        finite = (inches >= _PR_LEVELS[0]) & ~np.isnan(inches)
+        
+        if is_snow is None:
+            cats = [(finite, _PR_COLORS, '#e86ae8')]
+        else:
+            fz = finite & is_fzra
+            ic = finite & is_ice  & ~fz
+            sn = finite & is_snow & ~fz & ~ic
+            rn = finite & ~fz & ~ic & ~sn
+            
+            # Using discrete palette mapped from matplotlib colormaps
+            _SNOW_COLORS = ['#e6f2ff', '#b3d9ff', '#80bfff', '#4da6ff', '#1a8cff', '#0073e6', '#0059b3', '#004080', '#00264d', '#001a33', '#000d1a', '#000000', '#000000', '#000000']
+            _ICE_COLORS = ['#f2e6ff', '#d9b3ff', '#bf80ff', '#a64dff', '#8c1aff', '#7300e6', '#5900b3', '#400080', '#26004d', '#1a0033', '#0d001a', '#000000', '#000000', '#000000']
+            _FZRA_COLORS = ['#ffe6f2', '#ffb3d9', '#ff80bf', '#ff4da6', '#ff1a8c', '#e60073', '#b30059', '#800040', '#4d0026', '#33001a', '#1a000d', '#000000', '#000000', '#000000']
+            
+            cats = [
+                (rn, _PR_COLORS, '#e86ae8'),
+                (sn, _SNOW_COLORS, '#000000'),
+                (ic, _ICE_COLORS, '#000000'),
+                (fz, _FZRA_COLORS, '#000000'),
+            ]
+
+        for mask, colors, over_color in cats:
+            if not np.any(mask):
+                continue
+            arr = np.ma.masked_where(~mask, inches)
+            cmap, norm = _listed_cmap(colors, _PR_LEVELS, over=over_color)
+            pf_layer = ax.contourf(lo, la, arr, levels=_PR_LEVELS, cmap=cmap,
+                                   norm=norm, transform=ccrs.PlateCarree(),
+                                   extend='max', alpha=0.92, zorder=1.6)
+            if colors == _PR_COLORS:
+                pf = pf_layer
+
     _overlay_thickness_lines(ax)
     _draw_mslp_overlay(ax, mslp)
     src = (f"{_md()['label']} · fill: F{max(F - step, 0):03d}→F{F:03d} "
            f"precip · dashed: 1000-500 thickness (dam) · white: MSLP")
-    if pf is not None:
-        _glass_cbar(fig, ax, pf, f'{step}-h Precipitation (in)',
-                    ticks=_PR_LEVELS, extend='max')
+    if _BOXOLOGY_DREW:
+        # Said out loud, and said as a diagnosis of THIS MODEL's forecast --
+        # the shading carries no information the model did not already have.
+        src += " · shaded: boxology advection (model's own)"
+           
+    if True:
+        # Draw 4 side-by-side colorbars for the winter types ALWAYS, even at F=0
+        pos = ax.get_position()
+        w = (pos.width - 0.02 - 0.008) / 4.0
+        labels = ['Rain (in)', 'Snow', 'Ice/Sleet', 'Frz Rain']
+        
+        _SNOW_COLORS = ['#e6f2ff', '#b3d9ff', '#80bfff', '#4da6ff', '#1a8cff', '#0073e6', '#0059b3', '#004080', '#00264d', '#001a33', '#000d1a', '#000000', '#000000', '#000000']
+        _ICE_COLORS = ['#f2e6ff', '#d9b3ff', '#bf80ff', '#a64dff', '#8c1aff', '#7300e6', '#5900b3', '#400080', '#26004d', '#1a0033', '#0d001a', '#000000', '#000000', '#000000']
+        _FZRA_COLORS = ['#ffe6f2', '#ffb3d9', '#ff80bf', '#ff4da6', '#ff1a8c', '#e60073', '#b30059', '#800040', '#4d0026', '#33001a', '#1a000d', '#000000', '#000000', '#000000']
+        col_list = [_PR_COLORS, _SNOW_COLORS, _ICE_COLORS, _FZRA_COLORS]
+        over_list = ['#e86ae8', '#000000', '#000000', '#000000']
+        
+        for i, (lbl, col, over) in enumerate(zip(labels, col_list, over_list)):
+            cax = fig.add_axes([pos.x0 + 0.004 + i*(w + 0.006), 0.095, w, 0.025])
+            cmap, norm = _listed_cmap(col, _PR_LEVELS, over=over)
+            sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+            sm.set_array([])
+            cb = fig.colorbar(sm, cax=cax, orientation='horizontal', extend='max', extendfrac=0.012)
+            cb.set_label(lbl, fontsize=10, fontweight='bold', color=wm.GLASS_ACCENT, labelpad=2, path_effects=wm.TEXT_OUTLINE)
+            cb.set_ticks(list(_PR_LEVELS)[::2])  # Skip every other tick to fit
+            cb.ax.tick_params(axis='x', length=0, colors='white')
+            for tl in cb.ax.get_xticklabels():
+                tl.set_fontsize(8)
+                tl.set_fontweight('bold')
+                tl.set_color('white')
+                tl.set_path_effects(wm.TEXT_OUTLINE)
+            try:
+                wm.glassify_colorbar(fig, cb)
+            except Exception:
+                pass
+
     _finish_chart(fig, ax, tray,
                   _title(f'MSLP, Thickness & {step}-h Precip'),
                   f"fcst_{MODEL}_slpprecip_f{F:03d}", src_line=src)
@@ -4160,6 +4784,9 @@ def run_wind300():
         out_path = os.path.join(wm.OUTPUT_DIR, fn)
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        # The jet charts that motivated fb_softfail save here, not through
+        # wm.save_map_buf, so they attach their own sidecar.
+        fb_softfail.attach(out_path)
         if callable(wm.POST_SAVE_HOOK):
             try:
                 wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -4191,6 +4818,9 @@ def run_wind200():
         out_path = os.path.join(wm.OUTPUT_DIR, fn)
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        # The jet charts that motivated fb_softfail save here, not through
+        # wm.save_map_buf, so they attach their own sidecar.
+        fb_softfail.attach(out_path)
         if callable(wm.POST_SAVE_HOOK):
             try:
                 wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -4218,6 +4848,16 @@ def run_temp700():
 def run_temp850():
     _pipe(85000, 'temperature', 'RdYlBu_r', '850-hPa Temperature and Heights',
           'Temperature (°C)', np.arange(-27, 31, 3))
+
+
+def run_thetae850():
+    _pipe(85000, 'theta_e', 'turbo', '850-hPa Theta-E and Heights',
+          'Theta-E (K)', np.arange(240, 381, 5))
+
+
+def run_thetae700():
+    _pipe(70000, 'theta_e', 'turbo', '700-hPa Theta-E and Heights',
+          'Theta-E (K)', np.arange(250, 361, 5))
 
 
 def run_vort500():
@@ -4561,6 +5201,8 @@ COMMANDS = {
     'temp500': run_temp500,
     'temp700': run_temp700,
     'temp850': run_temp850,
+    'thetae850': run_thetae850,
+    'thetae700': run_thetae700,
     'vort500': run_vort500,
     '500wv': run_500wv,
     'rh925': run_rh925,
@@ -4623,13 +5265,61 @@ def _find_ffmpeg():
         return None
 
 
+def _live_frame_move(frames_dir, idx, hour, out_dir, names, run=None):
+    """One rendered hour into the animation folder NOW, with its web proxy
+    and its georeference sidecar, announced on a line the fan rota reads:
+
+        ANIM_FRAME <index> <hour> <path>
+
+    The fan rota's lane sets FB_FRAMES_LIVE, and the GUI's model page lights
+    that hour's square as soon as the line arrives instead of when the whole
+    twelve-hour piece lands minutes later — the difference between a grid
+    you can start reading and a dark one (College of DuPage's fills as its
+    server finishes each hour). Numbered by the hour's INDEX in the range,
+    which is what the end-of-run move numbers by too when every hour yields
+    one file; an hour that yielded more than one is left to that move.
+    Returns the frame's path, or None when nothing was moved."""
+    if len(names) != 1:
+        return None
+    src = os.path.join(out_dir, names[0])
+    dst = os.path.join(frames_dir, f"frame_{idx:03d}.png")
+    try:
+        shutil.move(src, dst)
+    except OSError as e:
+        logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
+        return None
+    fb_softfail.follow(src, dst)          # a lost layer stays marked on the frame
+    # The frame's OWN sidecar, stamped with the run, before the page hears of
+    # it: the one under the still's name stays in the stage until the piece
+    # ends and then joins every other lap's in the day folder, where nothing
+    # ties it to this fan (see fb_model_web.geo).
+    try:
+        import fb_model_web
+        fb_model_web.adopt_sidecar(src, dst, run)
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"F{hour:03d}: no frame sidecar ({e})")
+    try:
+        import fb_model_web
+        fb_model_web.make_proxies([dst])
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"F{hour:03d}: no web proxy ({e})")
+    print(f"ANIM_FRAME {idx} {hour} {dst}", flush=True)
+    return dst
+
+
 def _finish_animation(frames_dir, frames, fps):
     """Encode the MP4 (when ffmpeg is available) and print the same ANIM_*
     manifest sat.py / meso_wpac.py emit, so the GUI hands the frames to its
     in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
     mp4_path = ""
     exe = _find_ffmpeg()
-    if not exe:
+    if os.environ.get("FB_NO_MP4"):
+        # The fan rota's lane: its frames are browsed on the model page and
+        # nothing plays a per-piece MP4, so the minute of libx264 at
+        # 3600x2304 (and the 20 MB beside every twelve frames) is spent on
+        # nothing. A person's own Generate keeps the encode.
+        print("ANIM_MP4_NOTE skipped (FB_NO_MP4)", flush=True)
+    elif not exe:
         print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
               "pip install imageio-ffmpeg", flush=True)
     else:
@@ -4815,7 +5505,11 @@ def _hrrr_off_thredds(command):
 def _feed_step(h):
     """The model's POSTING cadence (hours between records) at hour h."""
     if MODEL == 'gfs':
-        return 3 if h <= 240 else 12
+        # 3-hourly to F384. UCAR's 0.25 deg collection once went 12-hourly
+        # past F240, and snapping to that ladder now throws away three
+        # hours in four that the feed carries: time1 on the 2026-09-16 18Z
+        # run is 129 points, 0-384 h at 3 h.
+        return 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
     return 1                              # hrrr / nam3k: hourly
@@ -4864,15 +5558,6 @@ def _preflight_hours(hours, command):
                             + ", ".join(f"hour {h}" for h in dropped)
                             + f": {why}")
             hours = [h for h in hours if h <= horizon]
-
-    if MODEL == 'gfs' and command == 'p6':
-        dropped = [h for h in hours if h > 240]
-        if dropped:
-            logging.warning("Past hour 240 the GFS only reports rainfall "
-                            "every 12 hours, so a 6-hour total can't be built "
-                            "that far out; skipping "
-                            + ", ".join(f"hour {h}" for h in dropped) + ".")
-            hours = [h for h in hours if h <= 240]
     return hours
 
 
@@ -4883,8 +5568,6 @@ def _reachable_max(command):
     if MODEL == 'hrrr':
         return (_cycle_max_fhr() if _hrrr_off_thredds(command)
                 else int(_md().get('thredds_max_fhr', _md()['max_fhr'])))
-    if MODEL == 'gfs' and command == 'p6':
-        return 240
     return _cycle_max_fhr()
 
 
@@ -4896,6 +5579,46 @@ def _explain_no_hours(command):
                   f"past the end of this {_md()['label']} run, which goes "
                   f"out to hour {ceiling}. Pick a forecast hour of {ceiling} "
                   f"or less and run it again.")
+
+
+# Every overlay flag that has to survive the 'all' fan-out, in one place.
+#
+# WHY THIS IS A FUNCTION AND NOT FOUR LINES INSIDE child_cmd. 'all' has two
+# code paths: --jobs 1 renders in-process, where the module globals these
+# flags set are simply still there, and the default fans out one SUBPROCESS
+# per product, where a child starts from a fresh import with every DRAW_*
+# back at its default. So an overlay flag that child_cmd forgets to forward
+# works with --jobs 1 and silently does nothing with the default -- accepted,
+# nothing drawn, nothing warned, exit 0. That is exactly what happened to
+# --boxology and --temp-stamps: both were honored by the products they name
+# (--boxology by `thickness`, which calls wm.run_thickness_pipeline; and
+# --temp-stamps by `mslp` and by every temperature level through
+# wm.run_upper_air_pipeline) and both vanished out of `all`.
+#
+# The list is deliberately ALL overlay flags rather than the ones each child
+# happens to use. A product that ignores a flag ignores it for free, and the
+# alternative -- a per-product table of which flags matter -- is the thing
+# that rots the next time a flag grows a second product, which is how this
+# bug got here.
+#
+# NOT here on purpose: --animate/--fps (main() refuses --animate with 'all'
+# out loud, which is the right pattern), --jobs (the parent owns the pool),
+# and --no-fronts/--no-roads (explicit spellings of the default; see
+# weather_maps' note on keeping them as no-ops).
+def _child_overlay_flags(args):
+    """The --sector/overlay flags to hand each 'all' child subprocess."""
+    out = []
+    if getattr(args, 'sector', None):
+        out += ['--sector', args.sector]
+    if DRAW_FRONTS:
+        out += ['--fronts']
+    if wm.SHOW_ROADS:
+        out += ['--roads']
+    if getattr(wm, 'DRAW_BOXOLOGY', False):
+        out += ['--boxology']
+    if getattr(wm, 'DRAW_TEMP_STAMPS', False):
+        out += ['--temp-stamps']
+    return out
 
 
 def main(argv=None):
@@ -4964,10 +5687,12 @@ def main(argv=None):
                         help='skip the road overlay (US Interstates and the '
                              'international major-highway net)')
     common.add_argument('--boxology', action='store_true',
-                        help='thickness chart only: shade the boxes the '
-                             'isobars and thickness lines cut the map into '
+                        help='thickness and slpprecip charts: shade the boxes '
+                             'the isobars and thickness lines cut the map into '
                              '-- red warm, blue cold, deeper as a box '
-                             'tightens (OFF by default; ignored elsewhere)')
+                             'tightens (OFF by default; ignored elsewhere). On '
+                             'a forecast hour this diagnoses the MODEL\'s own '
+                             'advection, not an independent forecast.')
     common.add_argument('--temp-stamps', action='store_true',
                         help='temperature products only (surface analysis, '
                              '850/700/500 hPa temperature): print the value on '
@@ -4985,6 +5710,8 @@ def main(argv=None):
         ('temp500', '500 hPa temperature'),
         ('temp700', '700 hPa temperature'),
         ('temp850', '850 hPa temperature'),
+        ('thetae850', '850 hPa theta-e'),
+        ('thetae700', '700 hPa theta-e'),
         ('500wv', '500mb vorticity over simulated WV'),
         ('thickness', 'MSLP & 1000-500 hPa thickness'),
         ('vort500', '500 hPa relative vorticity'),
@@ -5177,15 +5904,9 @@ def main(argv=None):
         run_pin = RUN_DT.strftime('%Y%m%d%H') if RUN_DT else 'latest'
 
         def child_cmd(name):
-            cmd = [sys.executable, os.path.abspath(__file__), name,
-                   '--model', MODEL, '--fhr', str(FHR), '--run', run_pin]
-            if getattr(args, 'sector', None):
-                cmd += ['--sector', args.sector]
-            if DRAW_FRONTS:
-                cmd += ['--fronts']
-            if wm.SHOW_ROADS:
-                cmd += ['--roads']
-            return cmd
+            return ([sys.executable, os.path.abspath(__file__), name,
+                     '--model', MODEL, '--fhr', str(FHR), '--run', run_pin]
+                    + _child_overlay_flags(args))
 
         names = [n for n in COMMANDS if n not in skip]
         logging.info(f"'all': {len(names)} products, {jobs} parallel workers "
@@ -5287,7 +6008,28 @@ def main(argv=None):
         v = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
         return f"{_md()['label']}, valid {v:%a %d %b %HZ}" if v else None
 
-    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+    # LIVE FRAMES for the fan rota (FB_FRAMES_LIVE): each hour moves into the
+    # animation folder as it finishes and is announced, see _live_frame_move.
+    live = animate and bool(os.environ.get("FB_FRAMES_LIVE"))
+    live_moved = {}
+
+    run_tag = f"{RUN_DT:%Y%m%d%H}" if (animate and RUN_DT is not None) else None
+
+    def _live_frame(idx, h, names):
+        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
+                               run=run_tag)
+        if dst:
+            live_moved[idx] = dst
+
+    # THE CYCLE, said before the first frame (and so before the first
+    # ANIM_FRAME line). The fan rota builds a 'Latest' fan a piece at a time,
+    # and each piece resolves 'Latest' for itself; this is how it files every
+    # hour under the run it came out of, and never shows two runs as one fan.
+    if animate and RUN_DT is not None:
+        print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
+                           on_frame=_live_frame if live else None)
 
     if animate:
         # Assemble in HOUR order, never completion order. MOVE, not copy:
@@ -5295,12 +6037,28 @@ def main(argv=None):
         # would otherwise pile up in output/ as duplicates of every frame.
         for i, h in enumerate(hours):
             sdir = _out_for(i)
-            for fn in made.get(i, []):
-                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+            if i in live_moved:
+                frames.append(live_moved[i])     # already in place, announced
+            for k, fn in enumerate([] if i in live_moved else made.get(i, [])):
+                if live:
+                    # by hour index, the way the live move numbers, so the
+                    # two paths can never hand one number to two hours
+                    name = f"frame_{i:03d}.png" if k == 0 else f"frame_{i:03d}_{k}.png"
+                else:
+                    name = f"frame_{len(frames):03d}.png"
+                dst = os.path.join(frames_dir, name)
                 shutil.move(os.path.join(sdir, fn), dst)
+                # its lost-layer ledger goes with it, renamed to match
+                fb_softfail.follow(os.path.join(sdir, fn), dst)
                 frames.append(dst)
+                try:
+                    import fb_model_web
+                    fb_model_web.adopt_sidecar(os.path.join(sdir, fn), dst, run_tag)
+                except Exception as e:                        # noqa: BLE001
+                    logging.debug(f"{name}: no frame sidecar ({e})")
             # Sidecars (e.g. .geo.json click-inspect georefs) go where they
-            # always landed: the real output dir.
+            # always landed: the real output dir. Each frame has a copy of its
+            # own beside it (fb_model_web.adopt_sidecar).
             try:
                 for fn in os.listdir(sdir):
                     s = os.path.join(sdir, fn)

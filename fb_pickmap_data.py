@@ -73,6 +73,43 @@ def region_discs():
     per polar region builds the Disc list from here."""
     return [disc for *_row, disc in REGIONS if disc]
 
+
+# Where the round N/S-POLAR charts actually reach: their rim sits at 50°, so
+# any point poleward of it is genuinely on those discs. NOT the badge
+# latitude in REGIONS' fifth field — that is picker geography, drawn over the
+# polar band where a click can find it.
+POLAR_RIM_LAT = 50.0
+
+
+def regions_at(lon, lat):
+    """The (key, label) rows whose product actually frames (lon, lat),
+    tightest frame first.
+
+    The answer to "I am looking HERE — what can the launcher draw of it?",
+    asked by the globe's right-click menu. Boxes come back ordered by area
+    so the most specific region leads (a Florida click reads CONUS, then
+    ATL); the circumpolar discs, which frame half a hemisphere each, come
+    last for the same reason. A point nothing frames returns [] — that is an
+    answer too, and the menu says so rather than hiding the ask."""
+    lon = float(lon)
+    lat = float(lat)
+    while lon > 180:
+        lon -= 360
+    while lon < -180:
+        lon += 360
+    hits = []
+    for key, label, (w, e, s, n), _tip, _disc in REGIONS:
+        if w <= lon <= e and s <= lat <= n:
+            hits.append(((e - w) * (n - s), key, label))
+    hits.sort()
+    out = [(key, label) for _area, key, label in hits]
+    for key, label, disc_lat, _tip in region_discs():
+        if (lat >= POLAR_RIM_LAT and disc_lat > 0) or \
+           (lat <= -POLAR_RIM_LAT and disc_lat < 0):
+            out.append((key, label))
+    return out
+
+
 WORLD_EXTENT = (-180, 180, -85, 85)
 REGION_IDLE = ("world region picker — hover a box, click to jump to that "
                "product row · scroll to zoom, drag to pan")
@@ -248,9 +285,13 @@ SPECIALTY_MODES = {
                      payload={"kind": "set", "combo": "airsig_region",
                               "value": "global", "rows": ["airsig"]})],
         point=None,
-        idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click one to "
-             "aim the map row, right-click for its bulletin; zoom in for "
-             "sounding sites, a region to fly there"),
+        # Tightened to the strip's own width. Naming the station plots cost
+        # this line 235 px more than the narrowest window that ships can
+        # show, and the tail is the half that gets clipped — so the map's
+        # newest trick was the part nobody would have read.
+        idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click aims "
+             "the row, right-click the bulletin; zoom for soundings and "
+             "station plots, a region to fly there"),
     "Meteograms": dict(
         view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],
@@ -258,10 +299,6 @@ SPECIALTY_MODES = {
                    tip="drop a point → fills Fcst Meteo + Ens Plume lat/lon"),
         idle="METEOGRAMS — click anywhere to fill Fcst Meteo + Ens Plume with "
              "that lat/lon"),
-    "Windrose": dict(
-        view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[], point=None,
-        idle="WINDROSE — station-based; pick the ASOS site with the row's map "
-             "button"),
     "Space & Astro": dict(
         view=WORLD_EXTENT, grat=30, boxes=[],
         discs=[dict(label="AURORA N", lat=75.5,
@@ -369,7 +406,6 @@ CHIP_TIPS = {
                 "· waves · meso models",
     "Aviation": "Skew-T soundings · route cross-sections · AIR/SIGMET hazard map",
     "Meteograms": "observed & forecast meteograms · GEFS 31-member ensemble plume",
-    "Windrose": "climatological wind roses — ASOS / model / ERA5 / blend",
     "Space & Astro": "sun & moon · aurora discs · space-weather dashboard · HF "
                      "propagation",
     "Climate": "MJO phase · ENSO monitor · AO/NAO/PNA · anomaly maps",

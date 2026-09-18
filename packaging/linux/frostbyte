@@ -11,6 +11,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"   # /opt/frostbyte
 
 export FROSTBYTE_HOME="$ROOT/app"     # read-only app source + assets
+# How the app restarts itself into a newly-installed build: fb_relaunch
+# re-runs THIS script rather than the interpreter, so an update that
+# changes the env path or the exports above is picked up on the restart
+# instead of on the launch after it.
+export FROSTBYTE_LAUNCHER="$(readlink -f "${BASH_SOURCE[0]}")"
 export PYTHONNOUSERSITE=1             # ignore ~/.local so nothing shadows the bundle
 
 # The GUI launches product scripts by relative name, so run from the app dir.

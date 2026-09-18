@@ -1,10 +1,14 @@
 \chapter{Satellite and Radar}
 \label{ch:satradar}
 
-Imagery has a tab of its own. \menu{Satellite \& Radar} holds two sub-tabs---a full
-multi-satellite engine and a self-rendered radar mosaic---and each is laid out the same
-way: the product card on top, and beneath it a \textbf{live sector map} that is both the
-picker and a preview of what you are about to render.
+Imagery has a tab of its own. \menu{Satellite \& Radar} holds two sub-tabs,
+\menu{Satellite} and \menu{Radar}, and both are laid out the same way: a \textbf{rail} of
+controls down the left, and the rest of the page given to the picture. On the
+\menu{Satellite} page that picture is either a live, spinnable \textbf{globe}
+(Section~\ref{sec:satradglobe}) or a flat \textbf{sector map} that is both the picker and a
+preview of what you are about to render (Section~\ref{sec:sectormap}). The \menu{Radar} page
+opens on a single-site NEXRAD dual-pol browser that FrostByte renders itself, with the
+mosaics one button away (Section~\ref{sec:radar}).
 
 \section{Satellite imagery}
 
@@ -20,32 +24,71 @@ combinations.
 \begin{optbox}[Satellite controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Bird}    & GOES-East, GOES-West, the GOES East+West and GOES+Meteosat composites, Himawari-9, Meteosat 0\degree{} and IODC, and NRL passive microwave.\\
-\textbf{Sector}  & Full disk, CONUS, regional crops, or mesoscale windows---use the map-picker button to click a sector on a locator map.\\
-\textbf{Product} & Single bands (visible, water vapor, IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, and Sandwich.\\
+\textbf{Sector}  & Full disk, CONUS, regional crops, or mesoscale windows---or click a sector on the map instead.\\
+\textbf{Product} & Single bands (visible, water vapor, IR, and the Dvorak-enhanced IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, Fire, and Sandwich.\\
 \end{tabularx}
 \end{optbox}
 
-\shot[0.62]{sat_goes.png}{GOES-East CONUS Channel-13 clean-window IR---the workhorse
-band that sees cloud tops day and night. Switch the product drop-down to any band or RGB
-recipe; the maths behind each recipe is in the theory reference.}{fig:sat}
+\shot[0.62]{sat_goes.png}{GOES-East CONUS in the Clean LW IR Window (10.3\,\textmu m)---the
+workhorse band that sees cloud tops day and night---drawn as the \menu{Broadcast (TV)}
+plate. Switch the product drop-down to any band or RGB recipe; the math behind each recipe
+is in the theory reference.}{fig:sat}
 
 \noindent
-The card also has a \textbf{storm floater} row---pick a basin and an active storm (press
-the storms-refresh button to update the list) to auto-center on it---plus toggles for the
-\emph{GLM} lightning overlay and a \emph{radar} overlay, a \emph{next-passes} predictor
-for the microwave birds, and an \emph{Animate} row for looped imagery.
+The rail also has a \textbf{Floater} row---pick a basin and an active storm (\uikey{Storms}
+refreshes the list) to auto-center on it---with a \menu{Source} choice, toggles for the
+\emph{GLM Lightning} overlay and a \emph{Radar} overlay, and \uikey{Next passes}, which
+predicts the next microwave overpasses of the storm. \menu{Style} decides what
+\uikey{Generate} writes: \menu{Broadcast (TV)} is the full plate, banner over the map and
+color scale under it, with the plain picture saved beside it; \menu{Simple} makes the plain
+picture the product. There is no Animate switch: Generate makes the still, and the map's
+player makes the loop (Section~\ref{sec:sectormap}).
 
-Both overlays reach the \textbf{live map under the switch}, not just the file a
+Both overlays reach the \textbf{live sector map}, not just the file a
 \uikey{Generate} writes---so what you toggle and what you are looking at agree without
 paying for a render to find out. They come from the same sources the products use, in the
 same colors, and in a loop each frame takes the radar sweep nearest its \emph{own} time: an
 hour of moving cloud tops over one frozen instant of echoes reads as a storm that stopped
 raining.
 
+\section{The globe}
+\label{sec:satradglobe}
+
+Unless you have asked for the flat map, the picture beside the rail is a \textbf{globe}: a
+bare relief earth with the live sky draped over it and refreshed on its own clock.
+\uikey{Flat map} on the globe's bar brings the flat sector map forward in the same place,
+and \uikey{Globe} on the sector map's breadcrumb row brings the globe back. It is one choice
+for both pages---fronting the globe on \menu{Satellite} fronts it on \menu{Radar} as well,
+whenever that page is showing the mosaics---and FrostByte reopens the way you left it. There
+is only one globe: switching pages carries it across, camera and sky intact.
+
+Drag to spin it. Scrolling moves you closer or farther, anchored on the ground under the
+pointer, and it stays a globe at every depth---it never flattens into a map as you zoom in.
+The view you are looking at is fetched as a finer sheet of its own, so leaning in sharpens
+the picture rather than magnifying it. \uikey{N} and \uikey{S} open the polar discs, and a
+double-click refits the whole planet.
+
+\begin{optbox}[The globe's bar]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Imagery} & The full-color satellite mosaic---GeoColor from GOES-East, GOES-West and Himawari, and each Meteosat's own full-color view---merged at the seam where two birds are equally foreshortened. On by default.\\
+\textbf{Style} & \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), or plain \menu{GeoColor}. The Meteosats keep their own day and night views either way.\\
+\uikey{Radar} & Live reflectivity over the imagery: NOAA MRMS over the US, RainViewer's worldwide composite everywhere else, one color table for both. On by default.\\
+\uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
+\uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
+\uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
+\uikey{Generate} & The same render the flat map's \uikey{Generate} makes, from the same rail.\\
+\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a page with this moment's imagery, echoes and hazards baked in, which opens anywhere; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Picking a box on the flat sector map aims the globe too, so it is already facing that
+ground the next time you bring it forward.
+
 \section{The live sector map}
 \label{sec:sectormap}
 
-The map under the card is not a diagram of where the sectors are---it is the current
+The flat map is not a diagram of where the sectors are---it is the current
 weather, with the sectors drawn on it. Live imagery is warped onto the map's own frame
 (the geostationary disks unprojected, the Meteosat frames and the radar mosaics
 resampled to match), coastlines go back on top, and a caption line under the map names
@@ -60,13 +103,14 @@ the map opens as an \textbf{index of the regions the bird actually covers}---CON
 Canada, Europe, Africa, East Asia, Australia--New Zealand, and so on, depending on which
 satellite you picked. Click a region and the map rebuilds as that region's own view: its
 sectors only, framed on them, and the imagery refetched at that extent, so a CONUS page
-is genuinely sharper rather than merely bigger. A breadcrumb and a \uikey{Back} button
-above the map are the way out.
+is genuinely sharper rather than merely bigger. A breadcrumb and a back button
+(\uikey{$\leftarrow$ Regions}) above the map are the way out.
 
 \textbf{Rest the cursor on a box} and the panel drills into it on its own: reframed on
 that sector, with the loop refetched at its extent. That earns its keep on the small
 ones---the eleven SPC mesoscale sectors stack across the middle of a CONUS frame, each a
-couple of hundred pixels of a picture drawn for a domain thirty times its size.
+couple of hundred pixels of a picture drawn for a domain thirty times its size. Untick
+\emph{Preview sector on hover} under the map and hovering only lights the box up.
 
 \begin{tipbox}
 \textbf{Right-click asks what is underneath.} These maps are pictures---an imagery sector
@@ -80,8 +124,8 @@ on that spot actually cover it.
 \begin{optbox}[Working the map]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Regions} & Membership is geometric, so new sectors sort themselves. A region too small to be worth a click---Cocos, Cape Verde, Hawaii---stays a direct pick on the index, and a bird whose whole sector list forms one region opens straight into it.\\
-\textbf{The buttons} & Sectors overlap heavily, so every box also gets a labeled button beside the map. Reaching a buried sector no longer means knowing it is under another one.\\
-\textbf{Both ways} & Picking a sector in the card's drop-down opens its region and lights it up on the map; picking a box on the map sets the card. The two never disagree.\\
+\textbf{The list} & Sectors overlap heavily, so every box on the map also gets a labeled button in a list on the rail, under the controls. Reaching a buried sector no longer means knowing it is under another one.\\
+\textbf{Both ways} & Picking a sector in the rail's drop-down opens its region and lights it up on the map; picking a box on the map sets the rail. The two never disagree.\\
 \textbf{Continental views} & The wide views---North America, the East Pacific basin, Mexico---are too big for any region to hold, so they sit on the index. Choosing one walks the map back out to the index that draws it.\\
 \end{tabularx}
 \end{optbox}
@@ -94,13 +138,20 @@ choosing a sector for.
 
 \begin{optbox}[Player controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Transport} & Play/pause, step one frame either way, jump to first or last, and a scrubber you can drag in real time.\\
-\textbf{Depth} & How many frames deep the loop runs: 6, 12, 24, 48, or 96.\\
-\textbf{Stride} & Thin a long loop by taking every 2nd, 4th, 6th, or 12th frame.\\
-\textbf{Speed \& mode} & Four speeds ($1\times$ to $8\times$), and a toggle between a straight loop and a rocker that bounces at the ends.\\
+\textbf{Transport} & Play/pause, step either way by the frame interval, jump to first or last, and a scrubber you can drag in real time.\\
+\textbf{Mode} & A toggle between a straight loop and a rocker that bounces at the ends.\\
 \textbf{Readout} & Frame \emph{i\,/\,n} with that frame's own timestamp---the point of scrubbing is knowing what you are looking at.\\
+\uikey{Generate} & Everything that leaves the pane, in one menu. Under \emph{Make the product}, \menu{Generate the full product\ldots} renders this view properly---the full plate or the plain picture, per \menu{Style}---and files it in the output tree and on the Preview tab. Under \emph{Keep what's on screen}, \menu{This frame (PNG)}, \menu{The loop (animated GIF)} and \menu{The loop (MP4)} save what is already loaded, in seconds.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+How deep, how far apart and how fast the loop runs are set once, on the rail, and the
+setting drives the flat map and the globe alike, so the two can never disagree about it:
+\menu{Choose Number of Frames} ($6$, $12$, $24$, $48$ or $96$), \menu{Choose Frame
+Interval} (\uikey{All} for every frame, or \uikey{2n}, \uikey{4n}, \uikey{6n} and
+\uikey{12n} for every 2nd, 4th, 6th or 12th), and \menu{Choose Animation Speed}, a minus
+and a plus either side of the frames per second ($10$ to start).
 
 \begin{tipbox}
 \textbf{The map refreshes itself, at the instrument's pace.} While it is on screen the
@@ -113,18 +164,21 @@ while the map is visible.
 \end{tipbox}
 
 \begin{tipbox}
-\textbf{Give the map the whole tab.} Press \uikey{Full pane} on the breadcrumb row and
-the card above the map and the Jobs dock fold away, leaving the map the whole
-window; pressing it again brings both back. FrostByte reopens the way you left it.
+\textbf{Give the map a window of its own.} Press \uikey{Pop out} on the breadcrumb row and
+the map leaves the tab for its own window---full width as well as full height, and free to
+go on a second screen---while the rail stays where you can reach it. \uikey{Put back}, or
+closing the window, returns it. FrostByte reopens the way you left it, including where the
+window was.
 \end{tipbox}
 
 \begin{tipbox}
 \textbf{Microwave imagery is storm-locked.} The passive-microwave products only make
 sense centered on a cyclone, so their menu stays disabled until you pick a storm in the
 floater row. Once picked, the microwave row shows \emph{per-platform} availability, lets
-you \emph{pin} a platform to stick with one sensor, and a freshness gate greys out passes
-older than your chosen age limit---so a stale swath never masquerades as current
-structure.
+you \emph{pin} a platform to stick with one sensor, and \emph{Fresh only} (on by default)
+locks any product whose newest pass is more than $12$ hours old---$3$ for the geostationary
+passthroughs---so a stale swath never masquerades as current structure. If a storm has gone
+quiet and nothing is current, the gate stands down rather than emptying the menu.
 \end{tipbox}
 
 \begin{tipbox}
@@ -144,31 +198,91 @@ EUMETSAT Data Store credentials from \menu{Settings} (Chapter~\ref{ch:settings})
 \end{tipbox}
 
 \section{Radar}
+\label{sec:radar}
 
 \begin{findbox}
 \textbf{Find it:} \menu{Satellite \& Radar} tab \; $\rightarrow$ \; \menu{Radar} sub-tab.
 \end{findbox}
 
-The radar card covers the whole planet. Its picker is a two-stage
+Two buttons at the top of the radar rail choose which radar the page fronts:
+\uikey{NEXRAD Site (Dual-Pol)}, the default, and \uikey{Mosaics (US \& World)}. FrostByte
+remembers which one you left it on, along with the product and the image count.
+
+\subsection{One NEXRAD site, at full depth}
+\label{sec:nexrad}
+
+In \uikey{NEXRAD Site (Dual-Pol)} mode the page is a single WSR-88D, browsed tilt by tilt
+and rendered by FrostByte from the Unidata Level III feed. Choose the \textbf{site}---any of
+the 158 radars on that feed, CONUS plus Alaska, Hawaii, Guam, San Juan, and the DoD sites in
+Korea---then a product from the bands under it. There is one selection across all of the
+bands, so picking a tilt \emph{is} picking the product.
+
+\begin{optbox}[Product bands]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Base Reflectivity} & Tilts 1--4.\\
+\textbf{Base Velocity} & Tilts 1--4.\\
+\textbf{Storm Relative Mean Velocity} & Tilt 1.\\
+\textbf{Differential Reflectivity} & Tilts 1--4.\\
+\textbf{Correlation Coefficient} & Tilts 1--4.\\
+\textbf{Specific Differential Phase} & Tilts 1--4.\\
+\textbf{Precipitation} & \uikey{1 hour} and \uikey{Storm Total}.\\
+\textbf{Other Products} & \uikey{VIL}, \uikey{Echo Tops}, \uikey{VWP} (the VAD wind profile, drawn as a time-height wall of barbs), and \uikey{HHC} (the hybrid hydrometeor classification).\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+\menu{Select Number of Images} sets how many scans the loop holds---$6$, $12$, $24$, $48$,
+$96$ or $200$, at roughly six minutes a scan; for VWP, how many volume scans wide the wall
+is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default, draws the
+active NWS watch, warning and advisory polygons on every scan.
+
+There is no Generate in this mode, and nothing is written to the output tree unless you
+save a loop yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
+pane beside the rail: scans appear as they are rendered,
+newest first, with the loop deepening behind them, and a product you have browsed before
+replays from cache straight away. Under the scan are back, play/pause, forward and fit
+buttons, a scrub track, and the frame count. Scroll to zoom, drag to pan, double-click to
+reset; the zoom holds while the loop plays, while new scans land, and when you change only
+the image count or \emph{Warnings}. While the pane is on screen it checks for new scans
+every five minutes.
+
+\begin{optbox}[The buttons down the scan's left edge]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Site map} & Pick a radar on a map of CONUS, Alaska, Hawaii, Puerto Rico or Guam.\\
+\textbf{Warnings} & The active severe weather warnings, one row each with its full text, and a button to load a radar that sees it.\\
+\uikey{?} & A description of the product on screen and how to read it.\\
+\uikey{!} & The radar's latest status message---an NWS outage or free-text notice.\\
+\textbf{Share} & Copy the scan on screen as an image, or copy the College of DuPage link for the same view.\\
+\textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} for one animated loop or \uikey{ZIP} for the scans as PNGs. This is the one thing in this mode that writes a file to the output tree.\\
+\end{tabularx}
+\end{optbox}
+
+\subsection{Mosaics}
+
+\uikey{Mosaics (US \& World)} brings back the stitched view, and with it the globe or the
+flat map beside the rail, whichever the tab is set to. Its picker is a two-stage
 \textbf{continent~$\rightarrow$~sublocation} cascade: choose \menu{CONUS} and a U.S.\
 region for the NOAA MRMS mosaic---which FrostByte renders itself, so it is
 distribution-clean and matches the house style---or choose any other continent and a
 sublocation (Europe, Japan, \menu{Okinawa \& Ryukyus}, India, Brazil, Australia, the
-global composite, and a couple of dozen more) for the worldwide composite. Pick a
-\textbf{product}, optionally tick \emph{Warnings} to overlay NWS watch/warning polygons,
-and \uikey{Generate}. The echoes draw over a terrain hillshade in both engines.
+global composite, and a couple of dozen more) for the RainViewer worldwide composite. A
+line under the picker says which of the two feeds you are about to draw and how often it
+updates: about every two minutes for MRMS, every ten for the worldwide composite. Pick a
+\textbf{product}, leave \emph{Warnings} on to overlay NWS watch/warning polygons, and
+\uikey{Generate} from the map's menu or the globe's bar. The echoes draw over a terrain
+hillshade in both engines.
 
 \subsection{The radar map has three levels}
 
-The map beneath the radar card works exactly like the satellite one
-(Section~\ref{sec:sectormap})---live echoes, the same player, the same \uikey{Full pane}
+The flat map in this mode works exactly like the satellite one
+(Section~\ref{sec:sectormap})---live echoes, the same player, the same \uikey{Pop out}
 ---with one difference: it drills through \textbf{three} levels rather than two, because
 its clutter is packed inside the lower 48.
 
 \begin{optbox}[Levels]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{World} & One global map with live echoes, the continents as drill-in tiles, and Canada, Mexico, South America, Southern Africa, and the Middle East as boxes on it.\\
-\textbf{United States} & The CONUS map with the SPC sectors, chase alley, and the Alaska / Hawaii / Puerto Rico / Guam insets. This is where the panel opens, since the card opens on CONUS. \uikey{Back} goes out to the world.\\
+\textbf{United States} & The CONUS map with the SPC sectors, chase alley, and the Alaska / Hawaii / Puerto Rico / Guam insets. This is where the panel opens, since the rail opens on CONUS. \uikey{$\leftarrow$ World} goes out to the world.\\
 \textbf{A region} & Europe opens the UK, Central Europe, Iberia, Italy, the Balkans and the Nordics; Asia the five China sectors plus Japan, Korea, Taiwan, Southeast Asia and India; Alaska its five sub-domains. Region views fetch at a finer zoom---the whole point of drilling in.\\
 \end{tabularx}
 \end{optbox}
@@ -176,21 +290,25 @@ its clutter is packed inside the lower 48.
 \noindent
 The full mosaics---CONUS, Hawaii, Puerto Rico, Guam---belong to no region and stay
 whole-domain picks on the index, which is right: the full mosaic is not a member of
-anything.
+anything. For something smaller than a sector, the \menu{Sub-sectors} drop-down above the
+map splits each SPC sector into a $2\times2$, $3\times3$ or $4\times4$ grid of boxes, and
+\textsc{shift}-drag draws a box of your own anywhere; either one lands on the rail as
+\menu{custom (map)}.
 
 \begin{optbox}[Radar products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Reflectivity} & Base reflectivity in dBZ (with an optional winter recolouring by precipitation type).\\
+\textbf{Reflectivity} & Base reflectivity in dBZ; over CONUS, recolored by HRRR precipitation type wherever snow, sleet or freezing rain is in view.\\
 \textbf{QPE 1-hr / 24-hr / 72-hr} & Multi-sensor quantitative precipitation estimate, in inches (CONUS/MRMS only).\\
 \end{tabularx}
 \end{optbox}
 
 \shot[0.72]{radar_mrms.png}{MRMS base reflectivity over CONUS, with cities and warning
-polygons. Tick \emph{Animate} and set a frame count for a radar loop.}{fig:radar}
+polygons---the still that \protect\uikey{Generate} writes. For a loop, play it on the map
+and save it from the same menu as a GIF or an MP4.}{fig:radar}
 
 \begin{tipbox}
 \textbf{Worldwide coverage has different rules.} The international composite is
 reflectivity-only (no QPE), warnings are U.S.-only, and its archive keeps roughly the
 last two hours at a ten-minute cadence---so worldwide loops max out around thirteen
-frames. Everything else works the same, including animation to MP4.
+frames. Everything else works the same, including saving the loop as a GIF or an MP4.
 \end{tipbox}

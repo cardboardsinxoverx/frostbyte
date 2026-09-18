@@ -55,6 +55,7 @@ while not os.path.isfile(os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != 
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_softfail            # records a layer this file draws but loses
 # --- end FrostByte paths ---
 
 try:
@@ -968,7 +969,9 @@ def render_station(props, day):
             lax.imshow(logo)
             lax.axis('off')
         except Exception:
-            pass
+            # The house logo is polish, not data (windrose records its
+            # emblem the same way): a report without it is not degraded.
+            fb_softfail.note_cosmetic_current('image layer (logo)')
         fig.text(0.098, 0.962, title.upper(), fontsize=19, fontweight='bold',
                  color='white', va='center', path_effects=_OUTLINE_THIN)
         fig.text(0.098, 0.922, f"For {day.strftime('%A, %B %d %Y')}  ·  {sub}",

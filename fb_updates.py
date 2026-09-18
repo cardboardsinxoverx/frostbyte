@@ -21,12 +21,11 @@ setting FROSTBYTE_NO_UPDATE_CHECK=1.
 THE REPO HAS TO BE PUBLICLY READABLE FOR THIS TO SAY ANYTHING. GitHub answers
 404 — not 403 — for a private repo hit without credentials, which is
 indistinguishable from "no release published yet" and is treated the same way:
-silence. So while the source repo is private, this check is a no-op on every
-user's machine no matter how it is configured. Making it useful means
-publishing the installers somewhere readable without a login, and pointing
-FROSTBYTE_UPDATE_REPO ("owner/name") at that. Shipping a personal access token
-to do it instead is not an option — a token in an installer is a published
-token.
+silence. The source repo is private, so through 0.4.1 this check was a no-op
+on every user's machine. Since 0.5.0 the installers are published from a
+public repo that holds releases and nothing else (REPO below), and that is
+what is read. Shipping a personal access token to read the private one instead
+was never an option — a token in an installer is a published token.
 
 WHAT COUNTS AS A RELEASE HERE. A published, non-draft, non-prerelease release
 whose tag parses as MAJOR.MINOR.PATCH ("v0.3.7" or "0.3.7"). Anything else is
@@ -36,12 +35,19 @@ build for exactly this reason: a versioned one the check reads, and a rolling
 `installer-latest-<os>` one — flagged prerelease — that only exists to give the
 docs a fixed download page URL.
 
+It also has to carry THIS OS's installer. The two installers are built by two
+separate, hand-dispatched workflows, and v0.4.0 went out with only the .exe: a
+.deb user was told 0.4.0 was available and sent to a page with nothing to
+install. So on Linux a release counts only once its .deb is attached, and on
+Windows only once its Setup .exe is; the highest version that does, wins.
+
 THREADS: `check()` is a blocking network round trip. Never call it on the Qt GUI
 thread — frostbyte_gui runs it from a daemon thread at startup.
 """
 import json
 import logging
 import os
+import sys
 import urllib.error
 import urllib.request
 
@@ -49,11 +55,10 @@ import fb_version
 
 log = logging.getLogger("fb_updates")
 
-# Where releases are read from. Overridable without a rebuild so the installers
-# can be published from a public mirror while the source repo stays private —
-# see the note above about why that indirection is needed at all.
+# Where releases are read from: the public installers repo, not the private
+# source repo (see the note above). Still overridable without a rebuild.
 REPO = os.environ.get("FROSTBYTE_UPDATE_REPO", "").strip() \
-    or "cardboardsinxoverx/frostbyte"
+    or "cardboardsinxoverx/frostbyte-releases"
 
 # The RELEASE LIST, not /releases/latest. Both are one request, but "latest" is
 # whatever GitHub last flagged as such, and that is a race the installer
@@ -83,8 +88,47 @@ def disabled_by_env():
         not in ("", "0", "false", "no")
 
 
-def _fetch_latest(repo, timeout):
-    """The highest published version's tag + page URL, or None. Never raises."""
+def installer_suffix(platform=None):
+    """How this OS's installer asset name ends, or None if none is built for it.
+
+    The names come from the workflows' `files:` globs --
+    frostbyte_<ver>_amd64.deb and FrostByte-<ver>-Setup.exe. None (a source
+    checkout on a Mac, say) means no asset can be required, so any release
+    counts, as it always did.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        return "-Setup.exe"
+    if platform.startswith("linux"):
+        return "_amd64.deb"
+    return None
+
+
+def _has_installer(rel, suffix):
+    """True when the release carries a fully uploaded asset ending in `suffix`.
+
+    The release is public while its asset is still uploading (the .exe is
+    close to a gigabyte), and GitHub lists that asset with a state other than
+    "uploaded" until it lands -- a link to it then is a link to nothing.
+    """
+    if suffix is None:
+        return True
+    for asset in rel.get("assets") or ():
+        if not isinstance(asset, dict):
+            continue
+        if str(asset.get("name") or "").endswith(suffix) \
+                and asset.get("state", "uploaded") == "uploaded":
+            return True
+    return False
+
+
+def _fetch_latest(repo, timeout, platform=None):
+    """The highest published version's tag + page URL, or None. Never raises.
+
+    Only releases carrying this platform's installer are considered (see
+    installer_suffix and the module notes).
+    """
+    suffix = installer_suffix(platform)
     req = urllib.request.Request(
         LIST_URL.format(repo),
         headers={
@@ -128,19 +172,26 @@ def _fetch_latest(repo, timeout):
             # is passed over rather than allowed to end the search.
             log.debug("update check: skipping unparseable tag %r", tag)
             continue
+        if not _has_installer(rel, suffix):
+            # Published for the other OS only (or still uploading). Skipped
+            # rather than announced, so an older release that does carry this
+            # OS's installer can still be the answer.
+            log.debug("update check: %r has no *%s asset yet", tag, suffix)
+            continue
         if best is None or parsed > best[0]:
             best = (parsed, {"tag": str(tag),
                              "url": rel.get("html_url") or releases_url(repo)})
     return best[1] if best else None
 
 
-def check(current=None, repo=REPO, timeout=TIMEOUT):
+def check(current=None, repo=REPO, timeout=TIMEOUT, platform=None):
     """Return {"version", "url"} when a NEWER release exists, else None.
 
     None covers every "nothing to say" case — up to date, offline, rate
-    limited, check disabled, or a version string neither side can parse. The
-    caller shows a notice if and only if it gets a dict back, so there is no
-    path where a failed check produces a wrong claim about being current.
+    limited, check disabled, no installer for this OS yet, or a version string
+    neither side can parse. The caller shows a notice if and only if it gets a
+    dict back, so there is no path where a failed check produces a wrong claim
+    about being current. `platform` defaults to sys.platform.
     """
     if disabled_by_env():
         return None
@@ -150,7 +201,7 @@ def check(current=None, repo=REPO, timeout=TIMEOUT):
         # Claiming an update here could nag someone already on the latest.
         log.debug("update check skipped: running version is unknown")
         return None
-    latest = _fetch_latest(repo, timeout)
+    latest = _fetch_latest(repo, timeout, platform)
     if not latest:
         return None
     if not fb_version.is_newer(latest["tag"], current):

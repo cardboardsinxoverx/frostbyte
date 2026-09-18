@@ -97,7 +97,7 @@ def stubbed(monkeypatch):
     monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _adeck())
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
     return G
 
@@ -141,6 +141,60 @@ def test_wind_radii_come_off_the_latest_fix_only(stubbed):
     assert st["radii"]["34"] == [120, 100, 80, 90]
     # the 64 kt SW quadrant is padded 0 in the fixture: "not measured"
     assert st["radii"]["64"][2] is None
+
+
+def test_the_storm_reports_which_way_it_is_going(stubbed):
+    """meso_globe's hover line has read st.mdir / st.mkt since it was
+    written and nothing ever set them, so every system on the globe gave its
+    position and its intensity and stayed silent about its motion — the one
+    thing a track is watched FOR.
+
+    Derived the way a forecaster derives it: bearing and rate between the
+    last two analyzed fixes. The fixture runs north and west at six-hourly
+    steps, so the answer is a northwesterly heading at a plausible rate."""
+    st = _sys()
+    G.storm_layers(st)
+    assert st["mdir"] in ("NW", "WNW", "NNW"), st["mdir"]
+    assert 8 < st["mkt"] < 25, st["mkt"]
+    assert 270 < st["mdeg"] < 340, st["mdeg"]
+
+
+def test_a_gap_in_the_deck_reports_no_motion_rather_than_a_stale_one(stubbed,
+                                                                    monkeypatch):
+    """Two fixes a day apart average away the very thing the reader wants
+    (which way it is going NOW). Better to say nothing than to publish a
+    number that looks current and is not."""
+    rows = _bdeck().splitlines()
+    # keep the first fix's rows and the last fix's rows: 18 h apart
+    keep = [r for r in rows if "2026082800" in r or "2026082818" in r]
+    import tc_discussion as td
+    monkeypatch.setattr(td, "fetch_bdeck", lambda sid: "\n".join(keep))
+    st = _sys()
+    G.storm_layers(st)
+    assert st.get("mdir") is None and st.get("mkt") is None, (
+        "an 18-hour gap was reported as present motion: %r"
+        % ({k: st.get(k) for k in ("mdir", "mkt")},))
+
+
+def test_every_forecast_point_carries_the_wind_field_forecast_for_it(stubbed):
+    """The cone says where the centre might go; it says nothing about how
+    big the storm will be, and two systems can share a cone while putting
+    damaging wind over quite different amounts of water. NHC forecasts the
+    radii tau by tau, so each forecast point carries its own."""
+    st = _sys()
+    G.storm_layers(st)
+    assert st["fcst"], "no forecast to hang a wind field on"
+    withr = [p for p in st["fcst"] if p["radii"]]
+    assert withr, "not one forecast point carried radii"
+    for p in withr:
+        assert sorted(p["radii"]) == ["34"], (
+            "the fixture publishes only the 34 kt row: %r" % (p["radii"],))
+        assert len(p["radii"]["34"]) == 4, p["radii"]
+        assert any(p["radii"]["34"]), "an all-zero quadrant set is not a field"
+    # ...and the wind field SHRINKS along this fixture's track, which is the
+    # whole reason to draw it per tau rather than once at the current fix.
+    first, last = withr[0]["radii"]["34"], withr[-1]["radii"]["34"]
+    assert sum(last) < sum(first), (first, last)
 
 
 def test_the_feed_position_is_backfilled_from_the_deck(stubbed):
@@ -233,7 +287,7 @@ def test_a_forecast_the_agency_stopped_issuing_is_not_drawn(monkeypatch):
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
     cone_asked = []
     monkeypatch.setattr(G, "_nhc_cone",
-                        lambda sid, adv="": cone_asked.append(sid) or [])
+                        lambda sid, adv="": cone_asked.append(sid) or ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert st["fcst"] == [], "a 45-hour-old forecast was drawn as current"
@@ -250,7 +304,7 @@ def test_a_current_forecast_is_still_drawn(monkeypatch):
     monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(3, 17.0, -63.4))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert len(st["fcst"]) >= 3, st["fcst"]
@@ -269,7 +323,7 @@ def test_a_forecast_that_starts_somewhere_else_is_not_drawn(monkeypatch):
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     # fresh cycle, but anchored 11 degrees of longitude east of the fix
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(2, 15.6, -48.5))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)          # the b-deck puts the storm at 17.0N 63.4W
     assert st["fcst"] == [], "a detached forecast was drawn"
@@ -286,7 +340,7 @@ def test_a_stale_plume_is_withheld_and_said_so(monkeypatch):
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(45))
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert st["members"] == [], "a stale plume was drawn"
@@ -762,9 +816,11 @@ def test_a_layer_whose_field_is_missing_is_not_offered():
 # ---------------------------------------------------------------------------
 # The genesis outlook's motion arrows
 # ---------------------------------------------------------------------------
-def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2"):
+def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2",
+              texts=None):
     """A miniature gtwo_shapefiles.zip: two basins, both numbering their
-    areas from 1, with one motion line."""
+    areas from 1, with one motion line -- and, when `texts` names them, the
+    outlook text files the real zip ships beside the shapes."""
     shapefile = pytest.importorskip("shapefile")
     import io
     import zipfile
@@ -807,6 +863,8 @@ def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2"):
                       _pack("gtwo_lines_x", shapefile.POLYLINE, _lines)):
             for n, b in files.items():
                 zf.writestr(n, b)
+        for n, body in (texts or {}).items():
+            zf.writestr(n, body)
     return buf.getvalue()
 
 
@@ -872,6 +930,719 @@ def test_an_area_nhc_left_unmarked_gets_no_arrow(gtwo, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# What the outlook SAYS about each area
+# ---------------------------------------------------------------------------
+# The Pacific text as it came inside the live zip on 2026-09-16 (a US
+# Government product), trimmed to two of its three areas.
+_TWO_PAC = """ZCZC MIATWOEP ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+Issued by the NWS Weather Prediction Center College Park MD
+1100 AM PDT Wed Sep 16 2026
+
+For the eastern and central North Pacific east of 180 longitude:
+
+1. Northwestern Mexico:
+An area of low pressure has moved inland over the western 
+portions of Sonora during the last few hours.  While development 
+chances have ended, the risk of heavy rains and flash flooding 
+continues to portions of Sonora and into the Southwestern deserts of 
+the United States. 
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...near 0 percent.
+
+2. Southwest of Southwestern Mexico:
+An area of low pressure could form well offshore of southwestern 
+Mexico within the next few days.  Environmental conditions appear 
+conducive for some gradual development, and this system could 
+become a tropical depression early next week while it moves slowly 
+northwestward or northward.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...medium...60 percent.
+
+
+Forecaster Gallina/Blake
+"""
+
+# Shaped like an Atlantic outlook on a busy day: an Active Systems preamble
+# that is not an area, and a High Seas note after the last one that is not
+# part of it.
+_TWO_ATL = """ZCZC MIATWOAT ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+200 AM EDT Thu Sep 17 2026
+
+For the North Atlantic...Caribbean Sea and the Gulf of America:
+
+Active Systems:
+The National Hurricane Center is issuing advisories on a hurricane
+over the central subtropical Atlantic.
+
+1. Central Subtropical Atlantic (AL98):
+A small area of low pressure located several hundred miles east of 
+Bermuda has become better defined over the last 24 hours. 
+* Formation chance through 48 hours...low...20 percent.
+* Formation chance through 7 days...low...30 percent.
+
+2. Eastern Tropical Atlantic:
+A tropical wave is forecast to move off the west coast of Africa
+by the end of the week.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+High Seas Forecasts issued by the National Weather Service can be
+found under AWIPS header NFDHSFAT1, WMO header FZNT01 KWBC.
+
+$$
+Forecaster Beven
+"""
+
+
+def test_the_outlook_text_is_read_by_area_number():
+    """The zip's copy of the outlook is the only one that numbers its
+    paragraphs, and the number is what ties a paragraph to its polygon."""
+    got = G.outlook_paragraphs(_TWO_PAC)
+    assert got["product"] == "MIATWOEP" and got["basin"] == "Pacific"
+    assert sorted(got["areas"]) == ["1", "2"]
+    two = got["areas"]["2"]
+    assert two["title"] == "Southwest of Southwestern Mexico"
+    assert two["body"].startswith("An area of low pressure could form")
+    assert two["body"].splitlines()[-1] == (
+        "* Formation chance through 7 days...medium...60 percent.")
+    assert got["office"] == [
+        "NWS National Hurricane Center Miami FL",
+        "Issued by the NWS Weather Prediction Center College Park MD"]
+    assert got["forecaster"] == "Gallina/Blake"
+    assert got["scope"].startswith("For the eastern and central North Pacific")
+
+
+def test_the_outlooks_local_time_is_turned_into_utc():
+    """1100 AM PDT is 18Z, 200 AM EDT is 06Z -- the page ages the paragraph
+    off this, so a wrong zone is a paragraph reading hours fresher or
+    staler than it is."""
+    assert G.outlook_paragraphs(_TWO_PAC)["issued"] == "2026-09-16T18:00Z"
+    assert G.outlook_paragraphs(_TWO_ATL)["issued"] == "2026-09-17T06:00Z"
+    assert G._local_to_iso("1200", "AM", "HST", "Sep", "16", "2026") == (
+        "2026-09-16T10:00Z")
+    assert G._local_to_iso("1200", "PM", "EDT", "Sep", "16", "2026") == (
+        "2026-09-16T16:00Z")
+    assert G._local_to_iso("800", "AM", "XYZ", "Sep", "16", "2026") == ""
+
+
+def test_an_area_paragraph_stops_where_the_area_does():
+    """Neither the Active Systems preamble nor the High Seas note after the
+    last area is any area's words."""
+    got = G.outlook_paragraphs(_TWO_ATL)
+    assert sorted(got["areas"]) == ["1", "2"]
+    assert got["areas"]["1"]["title"] == "Central Subtropical Atlantic (AL98)"
+    assert "High Seas" not in got["areas"]["2"]["body"]
+    assert "advisories on" not in got["areas"]["1"]["body"]
+    assert got["forecaster"] == "Beven"
+
+
+# 2026-08-31 00Z (the archived zip's two_atl_text_202608302354.rtf, area 2
+# trimmed): AL97 written in two paragraphs, the second opening with its
+# number again and carrying the watch/warning and recon words and the odds.
+_TWO_ATL_SPLIT = """ZCZC MIATWOAT ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+800 PM EDT Sun Aug 30 2026
+
+For the North Atlantic...Caribbean Sea and the Gulf of America:
+
+1. Northern Gulf of America (AL97):
+An area of low pressure located over the northern Gulf of America,
+about 125 miles south of the coast of southeastern Louisiana,
+continues to become better defined, and the associated shower and
+thunderstorm activity is gradually increasing. Continued gradual
+development is expected as the low moves slowly west-northwestward,
+and a short-lived tropical depression or tropical storm is likely to
+form before the system reaches the Upper Texas or southwestern
+Louisiana coasts on Tuesday or Tuesday night.
+
+1. Interests along the southwest Louisiana and Upper Texas coasts
+should monitor the progress of this system, as tropical storm
+watches or warnings could be required for portions of the area later
+tonight or Monday morning. Regardless of development, this system is
+expected to bring locally heavy rainfall to portions of the Upper
+Texas and southwestern Louisiana coasts during the next several
+days. An Air Force Reserve reconnaissance aircraft is scheduled to
+investigate the low-pressure area on Monday morning.
+* Formation chance through 48 hours...high...70 percent.
+* Formation chance through 7 days...high...70 percent.
+
+2. Near Puerto Rico and the Virgin Islands (Remnants of Dolly):
+A strong tropical wave, the remnants of Tropical Storm Dolly, is
+producing an area of showers and thunderstorms from Puerto Rico
+eastward across the Virgin Islands and the northern Leeward Islands.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Kelly
+"""
+
+# 2025-07-23 00Z (two_pac_text_202507222345.rtf): the odds split off after a
+# blank line under a repeated "1.".
+_TWO_PAC_SPLIT = """ZCZC MIATWOEP ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+500 PM PDT Tue Jul 22 2025
+
+For the eastern and central North Pacific east of 180 longitude:
+
+1. Well Southeast of the Hawaiian Islands:
+An area of low pressure is expected to form well southeast of the
+Hawaiian Islands this weekend.  Thereafter, some gradual development
+is possible as the system moves generally westward at 10 to 15 mph.
+
+1. * Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Papin/Gibbs
+"""
+
+
+def test_an_area_written_in_two_paragraphs_keeps_both_and_its_odds():
+    """On a landfall day NHC writes an area in two paragraphs, the second
+    repeating the number. The card calls its text verbatim, so the watch
+    and recon words and both odds lines have to be in it -- they were cut
+    off at the blank line."""
+    got = G.outlook_paragraphs(_TWO_ATL_SPLIT)
+    assert sorted(got["areas"]) == ["1", "2"]
+    one = got["areas"]["1"]
+    assert one["title"] == "Northern Gulf of America (AL97)"
+    lines = one["body"].splitlines()
+    assert lines[0].startswith("An area of low pressure located over")
+    assert "" in lines, "the paragraph break is gone"
+    assert lines[lines.index("") + 1] == (
+        "Interests along the southwest Louisiana and Upper Texas coasts"), (
+        "the repeated '1.' was left on the second paragraph")
+    assert "An Air Force Reserve reconnaissance aircraft" in one["body"]
+    assert lines[-2:] == [
+        "* Formation chance through 48 hours...high...70 percent.",
+        "* Formation chance through 7 days...high...70 percent."]
+    assert got["areas"]["2"]["body"].startswith("A strong tropical wave")
+
+    pac = G.outlook_paragraphs(_TWO_PAC_SPLIT)["areas"]["1"]["body"]
+    assert pac.splitlines()[-2:] == [
+        "* Formation chance through 48 hours...low...near 0 percent.",
+        "* Formation chance through 7 days...low...20 percent."]
+
+
+def test_an_rtf_outlook_is_read_as_its_words():
+    """The zip names these files .rtf and ships plain text. Should a real
+    RTF ever arrive under that name, it is stripped to its words."""
+    rtf = ("{\\rtf1\\ansi{\\fonttbl\\f0\\fmodern Courier;}\\f0 "
+           + _TWO_PAC.replace("\n", "\\par\n") + "}")
+    got = G.outlook_paragraphs(rtf)
+    assert got["areas"]["2"]["title"] == "Southwest of Southwestern Mexico"
+    assert "\\" not in got["areas"]["2"]["body"]
+
+
+def test_genesis_areas_carry_their_words(gtwo):
+    """Each shape learns where its paragraph is (`tkey`) and which office's
+    outlook a right-click should ask for (`atcf`)."""
+    got = gtwo(texts={"two_atl_text_202609161757.rtf": _TWO_ATL,
+                      "two_pac_text_202609161757.rtf": _TWO_PAC})
+    assert sorted(got["text"]) == ["Atlantic", "Pacific"]
+    by = {(a["basin"], a["area"]): a for a in got["areas"]}
+    assert by[("Atlantic", "2")]["tkey"] == "Atlantic"
+    assert by[("Atlantic", "2")]["atcf"] == "AL"
+    assert by[("Pacific", "1")]["tkey"] == "Pacific"
+    assert by[("Pacific", "1")]["atcf"] == "EP"
+    assert {p["tkey"] for p in got["points"]} == {"Atlantic", "Pacific"}
+
+
+def _pacific_west_of_140(text_product):
+    """A Central Pacific area whose polygon averages EAST of 140W and whose
+    X sits WEST of it, and the Pacific text the zip carried with it."""
+    texts = {}
+    if text_product:
+        texts["Pacific"] = {"product": text_product, "basin": "Pacific",
+                            "areas": {"2": {"title": "Central Pacific",
+                                            "body": "words"}}}
+    return {"areas": [{"basin": "Pacific", "area": "2",
+                       "pts": [[-145.0, 10.0], [-128.0, 10.0],
+                               [-128.0, 14.0], [-145.0, 14.0]]}],
+            "points": [{"basin": "Pacific", "area": "2", "lon": -142.0,
+                        "lat": 12.0}],
+            "text": texts}
+
+
+def test_nhcs_pacific_words_are_credited_to_nhc_west_of_140w_too():
+    """Since 2025 the zip's one Pacific text is MIATWOEP, "east of 180
+    longitude", numbered across the eastern and central Pacific. A card
+    west of 140W quoting it said CPHC over NHC Miami's words and fetched
+    HFOTWOCP -- unnumbered, another office -- on a right-click."""
+    gt = _pacific_west_of_140("MIATWOEP")
+    G._tie_words_to_shapes(gt)
+    for shape in gt["areas"] + gt["points"]:
+        assert shape["tkey"] == "Pacific"
+        assert (shape["office"], shape["atcf"]) == ("NHC", "EP"), shape
+
+
+def test_an_area_and_its_x_name_the_same_office():
+    """With no words to go on the water decides -- and it is the X's water
+    for both, not the X's for one and the polygon's mean for the other."""
+    gt = _pacific_west_of_140(None)
+    G._tie_words_to_shapes(gt)
+    got = {(sh["office"], sh["atcf"]) for sh in gt["areas"] + gt["points"]}
+    assert got == {("CPHC", "CP")}
+    gt = _pacific_west_of_140("HFOTWOCP")
+    gt["text"]["Pacific"]["basin"] = "Central Pacific"
+    G._tie_words_to_shapes(gt)
+    assert {(sh["office"], sh["atcf"]) for sh in gt["areas"]} == {
+        ("CPHC", "CP")}
+
+
+def test_the_outlook_card_names_the_office_the_builder_stamped(page):
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.gtwo.areas[0].atcf = "CP"; d.gtwo.points[0].atcf = "CP";
+      d.gtwo.areas[0].office = "NHC"; d.gtwo.points[0].office = "NHC";
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify((r.window.FB_GENESIS_CARD() || {}).html));
+    """ % _AIM_NHC)
+    assert '<span class="ga">NHC</span>' in got
+
+
+def test_an_area_never_borrows_another_basins_paragraph(gtwo):
+    """NHC numbers per basin: "1" is a Gulf low and a Mexican one on the
+    same day. With only the Atlantic text in the zip, the Pacific's area 1
+    gets NO words -- not the Atlantic's paragraph 1."""
+    got = gtwo(texts={"two_atl_text_202609161757.rtf": _TWO_ATL})
+    pac = [a for a in got["areas"] if a["basin"] == "Pacific"][0]
+    assert pac["tkey"] == ""
+    atl = [a for a in got["areas"] if a["basin"] == "Atlantic"][0]
+    assert atl["tkey"] == "Atlantic"
+
+
+def test_a_zip_without_text_still_draws_its_areas(gtwo):
+    got = gtwo()
+    assert got["text"] == {}
+    assert got["areas"] and all(a["tkey"] == "" for a in got["areas"])
+
+
+def test_a_jtwc_ring_is_a_true_circle_about_the_bulletins_point():
+    """The bulletin gives a point; the ring is the West Pacific chart's
+    2.3 degrees about it, as a real circle on the sphere."""
+    ring = G._nm_ring(135.0, 15.0, G.JTWC_RING_NM)
+    assert ring[0] == ring[-1] and len(ring) == 49
+    for lon, lat in ring:
+        assert abs(G._haversine_nm(15.0, 135.0, lat, lon)
+                   - G.JTWC_RING_NM) < 1.0
+
+
+def test_a_ring_across_the_date_line_stays_one_ring():
+    """Folded at 180 a ring round an invest at 179E is two slivers, and a
+    polygon filled from both spans the planet."""
+    ring = G._nm_ring(179.0, 10.0, G.JTWC_RING_NM)
+    assert max(p[0] for p in ring) > 180.0
+    assert all(abs(b[0] - a[0]) < 10.0 for a, b in zip(ring, ring[1:]))
+
+
+def test_jtwc_areas_are_both_bulletins_suspect_areas(monkeypatch):
+    """Everything JTWC is still watching, from both bulletins, as rings
+    with their paragraphs -- and nothing it has stopped watching."""
+    import test_jtwc_stwa as T
+    texts = {"abpwweb": T.ALERT_AND_CANCEL_2024,
+             "abioweb": T.INDIAN_OCEAN_2022}
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: texts[url.rsplit("/", 1)[-1][:7]])
+    # 99W is HIGH, so its alert is asked for: answered empty, never online
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    got = G.jtwc_areas()
+    assert sorted(got["bulletins"]) == ["ABIO10", "ABPW10"]
+    assert got["bulletins"]["ABPW10"]["issued"] == "2024-12-22T03:30Z"
+    assert got["bulletins"]["ABPW10"]["reissued"] is True
+    by = {a["invest"]: a for a in got["areas"]}
+    assert sorted(by) == ["98W", "99W"], "a dropped invest was drawn"
+    hi = by["99W"]
+    assert hi["potential"] == "HIGH" and hi["tcfa"] == "WTPN21 PGTW 220330"
+    assert hi["key"] == "ABPW10 1.B.(2)" and hi["basin"] == "WP"
+    assert hi["text"].startswith("AN AREA OF CONVECTION (INVEST 99W)")
+    assert len(hi["pts"]) == 49
+    assert by["98W"]["potential"] == "LOW" and by["98W"]["tcfa"] == ""
+
+
+def test_a_bulletin_that_did_not_come_back_is_absent_not_empty(monkeypatch):
+    """"JTWC has nothing out" and "JTWC did not answer" are different facts,
+    and `bulletins` is how the page tells them apart."""
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: T.QUIET_2026 if "abio" in url else "")
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    got = G.jtwc_areas()
+    assert got["areas"] == []
+    assert sorted(got["bulletins"]) == ["ABIO10"]
+
+
+def test_the_alert_box_is_the_box_jtwc_draws():
+    """"WITHIN 130 NM EITHER SIDE OF A LINE FROM 15.7N 141.7E TO 16.1N
+    137.8E" (99W, 2020-10-27). JTWC's own graphic draws a rotated rectangle
+    with the line down its middle and its SHORT sides on the two points;
+    its corners, read off that graphic, are pinned here."""
+    ring, axis = G._tcfa_box(((15.7, 141.7), (16.1, 137.8)), 130)
+    assert axis[0] == [141.7, 15.7] and axis[-1] == [137.8, 16.1]
+    corners = [ring[0], ring[12], ring[13], ring[25]]
+    assert ring[0] == ring[-1], "the box is not closed"
+    jtwc_gif = [(141.4, 13.5), (137.55, 13.95), (138.05, 18.25), (142.0, 17.8)]
+    for (lon, lat), (glon, glat) in zip(corners, jtwc_gif):
+        assert G._haversine_nm(lat, lon, glat, glon) < 25.0, (
+            "corner (%.2f, %.2f) is off JTWC's (%.2f, %.2f)"
+            % (lon, lat, glon, glat))
+    # each corner sits exactly the stated distance off its end of the line
+    for (lon, lat), (alon, alat) in ((ring[0], axis[0]), (ring[25], axis[0]),
+                                     (ring[12], axis[-1]),
+                                     (ring[13], axis[-1])):
+        assert abs(G._haversine_nm(lat, lon, alat, alon) - 130.0) < 1.0
+
+
+def test_a_box_across_the_date_line_stays_one_box():
+    ring, axis = G._tcfa_box(((10.0, 178.5), (12.0, -178.0)), 120)
+    assert max(p[0] for p in ring) > 180.0
+    for pts in (ring, axis):
+        assert all(abs(b[0] - a[0]) < 10.0 for a, b in zip(pts, pts[1:]))
+
+
+def _jtwc_pair(monkeypatch, stwa, tcfa):
+    """JTWC's two feeds answered from text: the bulletin, and whatever sits
+    at the invest's alert address."""
+    asked = []
+    monkeypatch.setattr(G, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: stwa if "abpw" in url else "")
+
+    def _tcfa(url, timeout=20):
+        asked.append(url)
+        return tcfa
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", _tcfa)
+    return asked
+
+
+def _utc(*a):
+    from datetime import datetime, timezone
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_the_alert_the_bulletin_points_at_is_drawn(monkeypatch):
+    """99W, 2020-10-27: the bulletin rates it HIGH and cites WTPN21 PGTW
+    271100; that alert is fetched from the invest's own address and rides
+    beside the ring, tied to it."""
+    import test_jtwc_stwa as T
+    asked = _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    got = G.jtwc_areas(now=_utc(2020, 10, 27, 12))
+    assert asked == ["https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"]
+    assert len(got["alerts"]) == 1
+    al = got["alerts"][0]
+    area = got["areas"][0]
+    assert area["alert"] == al["key"] and al["area"] == area["key"]
+    assert al["header"] == "WTPN21 PGTW 271100"
+    assert (al["issued"], al["expires"]) == ("2020-10-27T11:00Z",
+                                             "2020-10-28T11:00Z")
+    assert (al["shape"], al["width_nm"]) == ("line", 130)
+    assert al["line"] == [[141.7, 15.7], [137.8, 16.1]]
+    assert al["center"] == [141.4, 15.8]
+    assert len(al["pts"]) == 27 and len(al["axis"]) == 13
+    assert al["summary"].startswith("FORMATION OF A SIGNIFICANT")
+    assert al["expiry"].startswith("THIS ALERT WILL BE REISSUED")
+
+
+def test_an_alert_past_its_own_time_is_not_drawn(monkeypatch):
+    import test_jtwc_stwa as T
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    assert G.jtwc_areas(now=_utc(2020, 11, 3, 12))["alerts"] == []
+
+
+def test_an_earlier_invests_alert_under_the_same_number_is_not_drawn(
+        monkeypatch):
+    """JTWC reuses 90-99 all season, and an alert's stamps have no month.
+    The file at 99W's address holding an alert from a DIFFERENT 99W -- an
+    older issue, or one somewhere else -- must not become this 99W's box."""
+    import test_jtwc_stwa as T
+    older = T.TCFA_99W_2020.replace("WTPN21 PGTW 271100",
+                                    "WTPN21 PGTW 151100")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, older)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "an alert older than the one the bulletin cites was drawn")
+    elsewhere = (T.TCFA_99W_2020
+                 .replace("15.7N 141.7E TO 16.1N 137.8E",
+                          "25.7N 161.7E TO 26.1N 157.8E")
+                 .replace("NEAR 15.8N 141.4E", "NEAR 25.8N 161.4E"))
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, elsewhere)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "an alert for a disturbance 1,200 nm away was drawn")
+
+
+def test_an_alert_whose_subject_names_another_invest_is_still_drawn(
+        monkeypatch):
+    """JTWC has typed "(INVEST 95W)" over an alert about 96W, fetched from
+    96W's own address, its center on 96W's position."""
+    import test_jtwc_stwa as T
+    typo = T.TCFA_99W_2020.replace("ALERT (INVEST 99W)", "ALERT (INVEST 98W)")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, typo)
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+    # ...but not when the SUBJ is the only invest and the center is not this
+    # disturbance's (the 450 nm test alone would have let this one through)
+    moved = (typo.replace("2. REMARKS: THE AREA OF CONVECTION (INVEST 99W)",
+                          "2. REMARKS: THE AREA OF CONVECTION")
+                 .replace("NEAR 15.8N 141.4E. THE SYSTEM",
+                          "NEAR 17.8N 139.4E. THE SYSTEM"))
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, moved)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == []
+
+
+def test_the_alert_settles_a_hemisphere_the_bulletin_mistyped(monkeypatch):
+    """93P, 2025-02-22: "IS NOW LOCATED NEAR 14.9S 149.W", 261 nm east-
+    northeast of Cairns. 149W is in the South Pacific too, so the bulletin
+    alone cannot say which letter is wrong -- and the ring went to Tahiti
+    and the alert box, 3,500 nm from it, was thrown away. The alert's own
+    center says which: the ring moves to it and the box is drawn."""
+    import test_jtwc_stwa as T
+    stwa = (T.SOUTH_PACIFIC_2021
+            .replace("NOW LOCATED NEAR 16.9S 148.5E",
+                     "NOW LOCATED NEAR 16.9S 148.5W")
+            .replace("UPGRADED TO MEDIUM", "UPGRADED TO HIGH"))
+    monkeypatch.setattr(G, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: stwa if "abpw" in url else "")
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa",
+                        lambda url, timeout=20: T.TCFA_RADIUS_2021)
+    got = G.jtwc_areas(now=_utc(2021, 2, 28, 14))
+    area = got["areas"][0]
+    assert area["invest"] == "99P"
+    assert (area["lat"], area["lon"]) == (-16.9, 148.5)
+    assert area["placed"] == "corrected" and area["typed"] == [-16.9, -148.5]
+    ring_lon = sum(p[0] for p in area["pts"]) / len(area["pts"])
+    assert abs(ring_lon - 148.5) < 1.0, "the ring stayed where the typo put it"
+    assert len(got["alerts"]) == 1 and area["alert"] == got["alerts"][0]["key"]
+
+
+def test_the_jtwc_card_says_where_the_ring_is_and_why(page):
+    """A ring that is not on the paragraph's own figures says so under the
+    verbatim text, with the figures, so a reader comparing the two is not
+    left wondering which is wrong."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.jtwc.areas[0].placed = "corrected";
+      d.jtwc.areas[0].typed = [15.0, -135.0];
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      const one = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      r.fire('keydown', {key: 'Escape'});
+      d.jtwc.areas[0].placed = "previous";
+      d.jtwc.areas[0].typed = [15.0, 35.0];
+      r.window.FB_LOAD(d);
+      at('click', 640, 400);
+      const two = (r.window.FB_GENESIS_CARD() || {}).html || "";
+      console.log(JSON.stringify({one: one, two: two}));
+    """ % _AIM_JTWC)
+    assert ("ringed at 15.0N 135.0E: the paragraph\u2019s 15.0N 135.0W has a "
+            "hemisphere letter mistyped") in got["one"]
+    assert ("this bulletin\u2019s current one, 15.0N 35.0E, is outside the "
+            "Western North Pacific") in got["two"]
+
+
+def test_an_alert_file_the_server_dates_before_the_citation_is_not_drawn(
+        monkeypatch):
+    """The DDHHMM window alone lets through an earlier invest's alert whose
+    stamp lands within the hour before the one the bulletin cites -- 98W's
+    June and August 2022 alerts were 186 nm apart. The file's Last-Modified
+    dates it outright."""
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"
+    recycled = T.TCFA_99W_2020.replace("WTPN21 PGTW 271100",
+                                       "WTPN21 PGTW 271030")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, recycled)
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1, (
+        "with no Last-Modified the window rule alone decides, as before")
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url, _utc(2020, 8, 27, 10, 35))
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "a file posted two months before the bulletin was drawn")
+    # the alert the bulletin cites, posted when it was issued, still is
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url,
+                        _utc(2020, 10, 27, 10, 58))
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+
+
+def test_fetch_url_keeps_the_products_last_modified(monkeypatch):
+    import types
+    import requests
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9926web.txt"
+    headers = {"Last-Modified": "Wed, 26 Aug 2026 08:15:09 GMT"}
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: types.SimpleNamespace(
+        status_code=200, text=T.TCFA_99W_2020, headers=headers))
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) == _utc(2026, 8, 26, 8, 15, 9)
+    headers.clear()
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) is None, "a stale date was kept"
+
+
+def test_a_cancelled_alert_is_not_drawn(monkeypatch):
+    import test_jtwc_stwa as T
+    cancel = T.TCFA_CANCEL_2021.replace("93S", "99W")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, cancel)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == []
+
+
+def test_a_high_area_whose_paragraph_cites_no_alert_still_gets_its_box(
+        monkeypatch):
+    """HIGH means an alert is out, and a bulletin has shipped HIGH with the
+    alert only on its REF line and never in the paragraph. The alert is
+    still fetched and matched by time and place."""
+    import test_jtwc_stwa as T
+    uncited = T.STWA_99W_2020.replace(
+        " SEE REF B (WTPN21 PGTW 271100) FOR FURTHER DETAILS.", "")
+    assert "WTPN21" not in uncited.split("RMKS/")[1]
+    _jtwc_pair(monkeypatch, uncited, T.TCFA_99W_2020)
+    got = G.jtwc_areas(now=_utc(2020, 10, 27, 12))
+    assert len(got["alerts"]) == 1 and got["areas"][0]["tcfa"] == ""
+
+
+def test_the_box_right_click_brings_the_alert_ahead_of_the_bulletin(
+        monkeypatch):
+    urls = _text_stubs(monkeypatch, abpw=_BODY)
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa",
+                        lambda url, timeout=20: _BODY.replace(
+                            "WTNT34 KNHC", "WTPN21 PGTW"))
+    ask = {"id": "JTWC TCFA 99W", "name": "INVEST 99W", "agency": "JTWC",
+           "basin": "WP", "invest": True, "outlook": True, "lon": 141.4,
+           "tcfa_url": "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"}
+    assert [p["title"] for p in G.official_text(ask)] == [
+        "Formation Alert", "Significant Tropical Weather Advisory"]
+
+
+def _invest(sid, lon=None, born="2026-09-15T00:00Z"):
+    st = _sys(sid, sid[:2], invest=True)
+    st.update(lon=lon, born=born, name="INVEST")
+    return st
+
+
+def test_an_invest_no_agency_still_names_is_not_live():
+    """IO942026: NRL still listed 94A after JTWC's ABIO10 said NONE, so the
+    auto-build gave it a tracker that fetched for minutes and made nothing
+    and a shear trend that failed every 45 minutes, and the globe drew it."""
+    jtwc = {"areas": [{"invest": "97W"}],
+            "bulletins": {"ABIO10": {"issued": "2026-09-16T18:00Z"},
+                          "ABPW10": {"issued": "2026-09-16T06:00Z"}}}
+    gtwo = {"text": {"Atlantic": {
+        "issued": "2026-09-17T06:00Z",
+        "areas": {"1": {"title": "Central Subtropical Atlantic (AL98)",
+                        "body": "..."}}}}}
+    systems = [_sys("AL052026"),
+               _invest("IO942026", lon=65.0),             # JTWC: NONE
+               _invest("WP972026", lon=140.0),            # JTWC names 97W
+               _invest("AL982026"),                       # NHC names AL98
+               _invest("AL972026"),                       # NHC does not
+               # opened after the outlook was written: it cannot be in it
+               _invest("AL992026", born="2026-09-17T06:30Z"),
+               # no Pacific text came back: nothing can be said about it
+               _invest("EP902026"),
+               # the South Indian Ocean answers to ABIO10 west of 135E
+               _invest("SH912026", lon=80.0)]
+    got = [st["id"] for st in G.drop_unnamed_invests(systems, gtwo=gtwo,
+                                                     jtwc=jtwc)]
+    assert got == ["AL052026", "WP972026", "AL982026", "AL992026",
+                   "EP902026"]
+
+
+def test_an_outlook_that_did_not_come_back_drops_nothing():
+    systems = [_invest("IO942026", lon=65.0), _invest("AL972026")]
+    got = G.drop_unnamed_invests(systems, gtwo={"text": {}},
+                                 jtwc={"areas": [], "bulletins": {}})
+    assert [st["id"] for st in got] == ["IO942026", "AL972026"]
+
+
+def test_nrl_invest_ids_carry_the_hour_they_were_opened(monkeypatch):
+    import tc_discussion as td
+    import sat_tcweb
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=20: [])
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [
+        {"id": "al9820262026091612", "name": "INVEST", "lat": 32.8,
+         "lon": -58.2, "vmax": 25, "type": "DB"},
+        {"id": "wp242026", "name": "DUJUAN", "lat": 21.9, "lon": 150.4,
+         "vmax": 50, "type": "TS"}])
+    got = {st["id"]: st for st in G.active_systems()}
+    assert got["AL982026"]["born"] == "2026-09-16T12:00Z"
+    assert got["WP242026"]["born"] == ""
+
+
+def test_the_globe_does_not_draw_an_invest_jtwc_has_dropped(stubbed,
+                                                            monkeypatch):
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(G, "active_systems", lambda timeout=25: [
+        _sys("AL052026", "AL"), _invest("IO942026", lon=65.0)])
+    monkeypatch.setattr(G, "genesis_areas",
+                        lambda timeout=25: {"areas": [], "points": [],
+                                            "lines": [], "text": {}})
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: (T.QUIET_2026 if "abio" in url
+                                 else T.ALERT_AND_CANCEL_2024))
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    monkeypatch.setattr(G, "env_tiles", lambda **k: [])
+    pay = G.build_payload(env=False, decks=True)
+    assert [st["id"] for st in pay["storms"]] == ["AL052026"]
+    assert pay["meta"]["counts"]["invests"] == 0
+
+
+def test_live_systems_is_the_list_without_the_dead_invests(monkeypatch):
+    """18 Sep 2026: NHC dropped AL98 for AL99. NRL listed both, the 14:30Z
+    outlook named AL99 alone, the storm globe's page drew AL99 alone -- and
+    the Specialty hub's pickable dots and the surface analysis's symbols,
+    which read active_systems() raw, still showed AL98."""
+    monkeypatch.setattr(G, "active_systems", lambda timeout=25: [
+        _sys("WP242026", "WP"),
+        _invest("AL982026", born="2026-09-16T12:00Z"),
+        _invest("AL992026", born="2026-09-17T12:00Z")])
+    monkeypatch.setattr(G, "genesis_areas", lambda timeout=25: {"text": {
+        "Atlantic": {"issued": "2026-09-18T14:30Z", "areas": {"1": {
+            "title": "Eastern Subtropical Atlantic (AL99)",
+            "body": "Showers and thunderstorms are becoming better organized."}}}}})
+    assert [st["id"] for st in G.live_systems()] == ["WP242026", "AL992026"]
+    # the outlook did not come back: it cannot say, and the invest stays
+    monkeypatch.setattr(G, "genesis_areas", lambda timeout=25: {"text": {}})
+    assert "AL982026" in [st["id"] for st in G.live_systems()]
+
+    def boom(*a, **k):
+        raise RuntimeError("feed down")
+    monkeypatch.setattr(G, "drop_unnamed_invests", boom)
+    assert len(G.live_systems()) == 3, "a failed filter must not cost a live storm"
+
+
+def test_every_drawer_of_live_storms_reads_the_filtered_list():
+    """The two that did not, by name: a new caller of active_systems() that
+    draws or builds from it belongs here too."""
+    import inspect
+    import fb_sfc_analysis
+    assert "live_systems(" in inspect.getsource(fb_sfc_analysis.storms)
+    import frostbyte_gui
+    src = inspect.getsource(frostbyte_gui.WeatherLauncherApp._specialty_storms_refresh)
+    assert "live_systems()" in src and "active_systems()" not in src.replace(
+        "not active_systems", "")
+
+
+# ---------------------------------------------------------------------------
 # The payload
 # ---------------------------------------------------------------------------
 @pytest.fixture
@@ -890,6 +1661,14 @@ def payload(stubbed, monkeypatch):
                        "basin": "Atlantic"}],
             "points": [{"lon": -35.0, "lat": 15.0, "d2": 0, "d7": 0,
                         "basin": "Atlantic"}]})
+    # JTWC's outlook read for real, off a real bulletin -- never off JTWC's
+    # server in the middle of a test run
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: (T.ALERT_AND_CANCEL_2024 if "abpw" in url
+                                 else ""))
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
     monkeypatch.setattr(G, "env_tiles", lambda which=(), progress=None: [])
     return G.build_payload(env=False, decks=True)
 
@@ -922,7 +1701,7 @@ def test_the_payload_says_it_is_a_picker(payload):
     map you can read and not one you can pick from."""
     assert payload["meta"]["pick"] is True
     assert payload["meta"]["counts"] == {"storms": 2, "invests": 1,
-                                         "areas": 1}
+                                         "areas": 1, "jtwc": 2, "tcfa": 0}
 
 
 def test_bare_relief_is_asked_for_by_the_storm_page_only(payload):
@@ -945,6 +1724,14 @@ def test_invests_are_flagged_for_the_launcher(payload):
 
 def test_the_theme_rides_every_payload(payload):
     assert payload["theme"]["ramp"], "an emit without the suite's look"
+
+
+def test_jtwcs_outlook_rides_the_payload(payload):
+    """The JTWC basins' genesis layer ships beside NHC's."""
+    jt = payload["jtwc"]
+    assert [a["invest"] for a in jt["areas"]] == ["98W", "99W"]
+    assert "ABPW10" in jt["bulletins"]
+    assert "JTWC outlooks" in payload["meta"]["source"]
 
 
 # ---------------------------------------------------------------------------
@@ -991,8 +1778,20 @@ def _run(html_path, script, width=1280, height=800):
         det:     ops.filter(o => o.op === 'stroke' &&
                                  o.stroke === 'rgba(200,215,235,.75)').length,
         cons:    ops.filter(o => o.op === 'stroke' && o.stroke === '#41E4FF').length,
+        // NHC's areas wash at .20 and JTWC's rings at .16, in the same
+        // three colors (and cyan for a subtropical ring)
         gtwo:    ops.filter(o => o.op === 'fill' &&
-                                 /rgba\\(255,(69|149|214)/.test(String(o.fill))).length,
+                                 /^rgba\\((255,69,0|255,149,0|255,214,64),\\.20\\)$/
+                                   .test(String(o.fill))).length,
+        // JTWC's alert box, and the line down its middle: its crimson, at
+        // each one's weight
+        tcfa:    ops.filter(o => o.op === 'stroke' && o.stroke === '#FF5C8A' &&
+                                 Math.abs(o.lw - 3.0) < 0.01).length,
+        tcfaAxis: ops.filter(o => o.op === 'stroke' && o.stroke === '#FF5C8A' &&
+                                  Math.abs(o.lw - 1.5) < 0.01).length,
+        jtwc:    ops.filter(o => o.op === 'fill' &&
+                                 /^rgba\\((255,69,0|255,149,0|255,214,64|0,229,255),\\.16\\)$/
+                                   .test(String(o.fill))).length,
         labels:  ops.filter(o => o.op === 'fillText').map(o => String(o.args[0])),
         dashed:  ops.filter(o => o.op === 'setLineDash' &&
                                  (o.args[0] || []).length).length,
@@ -1049,8 +1848,13 @@ def page(tmp_path_factory):
             "cycle": "28/18Z",
             "hist": [[lon0 - i * 1.5, lat0 - i * 0.9, 50 + i * 12]
                      for i in range(5)][::-1],
+            # ...each with the wind field forecast FOR it, shrinking with
+            # tau, which is what makes drawing them per tau worth doing
             "fcst": [{"tau": t, "lon": lon0 + t * 0.04, "lat": lat0 + t * 0.05,
-                      "vmax": 95} for t in (0, 24, 48, 72)],
+                      "vmax": 95,
+                      "radii": ({"34": [120 - t, 100 - t, 80 - t, 90 - t]}
+                                if t < 72 else {})}
+                     for t in (0, 24, 48, 72)],
             "cone": [[lon0 - 3, lat0 - 2], [lon0 + 5, lat0 + 3],
                      [lon0 + 4, lat0 + 6], [lon0 - 5, lat0 + 2]],
             "cone_src": "NHC" if sid.startswith("AL") else "approx",
@@ -1071,6 +1875,8 @@ def page(tmp_path_factory):
                       "64": [30, 25, None, 20]},
         }
 
+    # 99W's alert box, built the way the builder builds one
+    _box = G._tcfa_box(((15.0, 136.0), (16.0, 131.0)), 120)
     sst_tile = _field("Sea Surface Temperature (°C)", "sst", 0, 34,
                       [40, 90, 160])
     sst_tile["iso"] = _iso(range(0, 34, 2))
@@ -1089,12 +1895,71 @@ def page(tmp_path_factory):
                    _storm("AL972026", "INVEST", -25.0, 11.0, invest=True)],
         "gtwo": {"areas": [{"pts": [[-45.0, 5.0], [-35.0, 5.0], [-35.0, 9.0],
                                     [-45.0, 9.0]],
-                            "d2": 20, "d7": 70, "basin": "Atlantic",
-                            "area": "1"}],
+                            "d2": 20, "d7": 70, "r2": "low", "r7": "high",
+                            "basin": "Atlantic", "area": "1",
+                            "tkey": "Atlantic", "atcf": "AL"}],
                  "points": [{"lon": -50.0, "lat": 7.0, "d2": 0, "d7": 0,
-                             "basin": "Atlantic", "area": "1"}],
+                             "r2": "low", "r7": "high",
+                             "basin": "Atlantic", "area": "1",
+                             "tkey": "Atlantic", "atcf": "AL"}],
                  "lines": [{"pts": [[-50.0, 7.0], [-44.0, 6.5], [-40.0, 6.0]],
-                            "basin": "Atlantic", "area": "1"}]},
+                            "basin": "Atlantic", "area": "1"}],
+                 "text": {"Atlantic": {
+                     "product": "MIATWOAT", "basin": "Atlantic",
+                     "office": ["NWS National Hurricane Center Miami FL"],
+                     "issued_local": "200 PM EDT Fri Aug 28 2026",
+                     "issued": "2026-08-28T18:00Z",
+                     "scope": "For the North Atlantic",
+                     "forecaster": "Beven",
+                     "areas": {"1": {
+                         "title": "Central Tropical Atlantic",
+                         "body": ("A tropical wave is producing a broad area "
+                                  "of\nshowers and <thunderstorms>.\n"
+                                  "* Formation chance through 48 hours"
+                                  "...low...20 percent.\n"
+                                  "* Formation chance through 7 days"
+                                  "...high...70 percent.")}}}}},
+        "jtwc": {"areas": [{
+                     "key": "ABPW10 1.B.(2)", "bulletin": "ABPW10",
+                     "para": "1.B.(2)", "region": "Western North Pacific",
+                     "basin": "WP", "invest": "99W", "kind": "tropical",
+                     "lon": 135.0, "lat": 15.0, "placed": "current",
+                     "potential": "HIGH", "trend": "upgraded",
+                     "tcfa": "WTPN21 PGTW 281530",
+                     "pts": G._nm_ring(135.0, 15.0, G.JTWC_RING_NM),
+                     "text": ("AN AREA OF CONVECTION (INVEST 99W) HAS "
+                              "PERSISTED NEAR 15.0N\n135.0E. THE POTENTIAL "
+                              "FOR THE DEVELOPMENT OF A SIGNIFICANT\n"
+                              "TROPICAL CYCLONE WITHIN THE NEXT 24 HOURS IS "
+                              "UPGRADED TO HIGH."),
+                     "alert": "ABPW10 1.B.(2) TCFA"}],
+                 "alerts": [{
+                     "key": "ABPW10 1.B.(2) TCFA", "area": "ABPW10 1.B.(2)",
+                     "invest": "99W", "region": "Western North Pacific",
+                     "basin": "WP", "bulletin": "ABPW10",
+                     "header": "WTPN21 PGTW 281530",
+                     "issued": "2026-08-28T15:30Z",
+                     "expires": "2026-08-29T15:30Z",
+                     "reissued": False, "corrected": False,
+                     "shape": "line", "width_nm": 120,
+                     "line": [[136.0, 15.0], [131.0, 16.0]], "point": [],
+                     "center": [135.0, 15.0],
+                     "motion": "MOVING WESTWARD AT 10 KNOTS",
+                     "winds": "20 TO 25 KNOTS", "window": "12 TO 24 HOURS",
+                     "pts": _box[0], "axis": _box[1],
+                     "summary": ("FORMATION OF A SIGNIFICANT TROPICAL CYCLONE "
+                                 "IS POSSIBLE WITHIN\n120 NM EITHER SIDE OF A "
+                                 "LINE FROM 15.0N 136.0E TO 16.0N 131.0E\n"
+                                 "WITHIN THE NEXT 12 TO 24 HOURS."),
+                     "expiry": ("THIS ALERT WILL BE REISSUED, UPGRADED TO "
+                                "WARNING OR CANCELLED BY\n291530Z."),
+                     "url": ("https://www.metoc.navy.mil/jtwc/products/"
+                             "wp9926web.txt")}],
+                 "bulletins": {"ABPW10": {
+                     "header": "ABPW10 PGTW 281530",
+                     "issued": "2026-08-28T15:30Z",
+                     "valid": ["2026-08-28T15:30Z", "2026-08-29T06:00Z"],
+                     "reissued": True, "corrected": False}}},
     }
     out = tmp_path_factory.mktemp("sg") / "storm_globe.html"
     return fb_meso_web.write_viewer(pay, str(out))
@@ -1182,17 +2047,16 @@ def test_every_layer_switch_changes_what_is_drawn(page):
     assert got["noG"] == 0
 
 
-def test_a_dateline_storms_track_survives_the_flat_sector_view(page):
-    """THE BUG. The storm layer is the one geometry on this page that is
-    UNWRAPPED -- _unwrap puts a West Pacific track in one continuous frame,
-    so 175E to 175W ships as 175 .. 185. That is right on the sphere, where
-    PT's trigonometry does not care, and wrong in flat mode, where lon2p is
-    linear: a sector view centred on 178W spans about -179..-177 and a
-    track stored at 174..182 projects a full 360 degrees off the edge.
-
-    Measured before the fix: the marker drew, the hover found the storm,
-    and every one of its track vertices landed off-screen. A dot with no
-    history, no forecast, no cone and no plume, and nothing looking broken.
+def test_a_dateline_storms_track_survives_the_deep_zoom(page):
+    """The storm layer is the one geometry on this page that is UNWRAPPED —
+    _unwrap puts a West Pacific track in one continuous frame, so 175E to
+    175W ships as 175 .. 185. The sphere's trigonometry does not care, and
+    the wheel now NEVER leaves the sphere (Evan, 2026-09-06: "i want it a
+    GLOBE completely" — the storm page's glide into the flat sector went
+    the way the field globe's already had). So the claim this pins moved
+    with the behavior: twenty notches deep over the dateline, the page is
+    still orthographic and the unwrapped track still draws on screen, in
+    its category colors, with the intensity each vertex carries.
     """
     got = _run(page, """
       const cv = r.el('cv');
@@ -1220,36 +2084,52 @@ def test_a_dateline_storms_track_survives_the_flat_sector_view(page):
         }
         return {on: on, all: all};
       }
+      // ASK FOR A FRAME, don't push a switch and hope. Pushing a layer
+      // where it already is repaints nothing (meso_globe's setLayer), so
+      // FB_LAYER('names', true) over names-already-on cleared the ops and
+      // recorded an empty frame -- every count below came back 0. FB_DRAW
+      // is the page's own "paint me one, now", added for exactly these
+      // callers.
       function frame() {
         r.el('cv')._ctx.ops.length = 0;
-        r.window.FB_LAYER('names', true);
+        r.window.FB_DRAW();
         return track();
       }
       const sphere = frame();
-      // spin to face the dateline, release the drag, then scroll into the
-      // flat sector view there
+      // spin to face the dateline, release the drag, then scroll DEEP —
+      // the wheel must keep the sphere the whole way down
       cv.dispatch('mousedown', {clientX: 200, clientY: 400});
       cv.dispatch('mousemove', {clientX: 733, clientY: 400});
       r.fire('mouseup', {});
       const facing = frame();
-      for (var i = 0; i < 20; i++)
+      // Every notch repaints on the spot, and the recorder keeps every op of
+      // every frame: twenty notches deep is some twelve million ops, about
+      // 2.8 GB, more than the heap node sizes for itself under a 9 GB memory
+      // cap. Only the last frame is measured, so forget each one as it lands.
+      for (var i = 0; i < 20; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
-      const flat = frame();
+        r.reset();
+      }
+      const deep = frame();
       cv.dispatch('mousemove', {clientX: 640, clientY: 400});
       console.log(JSON.stringify({sphere: sphere, facing: facing,
-                                  flat: flat,
+                                  deep: deep,
+                                  view: r.window.FB_VIEW(),
                                   hud: r.el('hud').textContent.slice(0, 30)}));
     """)
     assert "DATELINE" in got["hud"], (
         "the test never reached the storm: %r" % (got["hud"],))
     assert got["sphere"]["on"] > 0 and got["facing"]["on"] > 0
+    assert got["view"]["mode"] == "ortho", (
+        "twenty notches in and the storm page stopped being a globe: %r"
+        % (got["view"],))
     # the colored segments still exist at all -- inFrame must copy the whole
     # vertex, because the third element is the intensity each one is drawn in
-    assert got["flat"]["all"] > 0, (
-        "the track's intensity was lost in the reframe, so nothing drew in "
+    assert got["deep"]["all"] > 0, (
+        "the track's intensity was lost at depth, so nothing drew in "
         "its category color")
-    assert got["flat"]["on"] > 0, (
+    assert got["deep"]["on"] > 0, (
         "the dateline track projected entirely off-screen: %r" % (got,))
 
 
@@ -1396,8 +2276,12 @@ def test_the_34kt_envelope_draws_under_the_cone_and_switches(page):
                           o.stroke === 'rgba(255,255,255,.85)' &&
                           Math.abs(o.lw - 1.5) < 0.01)};
       }
-      reset(); r.window.FB_LAYER('r34', true);  const on = env();
-      reset(); r.window.FB_LAYER('r34', false); const off = env();
+      // Switch first, THEN clear and ask for a frame: a push that changes
+      // nothing paints nothing (see the dateline test), and r34 opens on.
+      r.window.FB_LAYER('r34', true);
+      reset(); r.window.FB_DRAW(); const on = env();
+      r.window.FB_LAYER('r34', false);
+      reset(); r.window.FB_DRAW(); const off = env();
       console.log(JSON.stringify({on: on, off: off}));
     """)
     assert got["on"]["line"] > 0, "no 34 kt envelope was drawn"
@@ -1432,16 +2316,52 @@ def test_the_radii_ladder_is_yellow_orange_red(page):
 
 def test_an_approximate_cone_is_drawn_dashed(page):
     """A swept cone is not NHC's cone, and the map must not let the two look
-    alike. TESTB's is 'approx' in the fixture."""
+    alike: NHC's is solid, a cone this module swept itself is dashed.
+
+    IT USED TO PIN NEITHER HALF. The assertion was `census().dashed > 0`,
+    which counts every setLineDash with a pattern anywhere in the frame --
+    and the shared fixture has no approximate cone in it at all. Every
+    storm on it is an AL id and the builder reads `"NHC" if
+    sid.startswith("AL") else "approx"`, so all three cones are NHC's and
+    all three are correctly solid. The count came back positive off the
+    forecast tracks and the hazard lines, and it would have stayed
+    positive with every cone on the page drawn solid -- more so now that
+    the state boundaries are dash-dot too.
+
+    So the storm carries its own cone_src here rather than borrowing the
+    fixture's, and the two are measured AGAINST EACH OTHER in one frame:
+    the dash that was in force when each cone's own line (white, 1.5 px)
+    was stroked. One storm swept, one from NHC, one frame, and the pattern
+    has to tell them apart.
+    """
     got = _run(page, """
-      reset(); r.window.FB_LAYER('cone', true);
-      console.log(JSON.stringify(census().dashed));
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms[0].cone_src = "NHC";      // TESTA, as the fixture has it
+      d.storms[1].cone_src = "approx";   // TESTB, swept by this module
+      d.storms[2].invest = false;        // keep the invest's cone out of it
+      d.storms[2].cone = [];
+      r.window.FB_LOAD(d);
+      r.window.FB_LAYER('cone', true);
+      reset(); r.window.FB_DRAW();
+      let dash = [], hits = [];
+      for (const o of r.ops('cv')) {
+        if (o.op === 'setLineDash') dash = o.args[0] || [];
+        else if (o.op === 'stroke' && o.stroke === 'rgba(255,255,255,.85)'
+                 && Math.abs(o.lw - 1.5) < 0.01) hits.push(dash.slice());
+      }
+      console.log(JSON.stringify(hits));
     """)
-    assert got > 0
+    assert len(got) == 2, ("expected one cone per storm, got %r" % (got,))
+    solid = [h for h in got if not h]
+    dashed = [h for h in got if h]
+    assert len(dashed) == 1, (
+        "the swept cone was drawn solid, like NHC's: %r" % (got,))
+    assert len(solid) == 1, (
+        "NHC's own cone was drawn dashed, like a swept one: %r" % (got,))
 
 
 def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
-    """The bug this pins, in both projections.
+    """The bug this pins, at both depths.
 
     The mesoanalysis viewer only ever paints ground UNDER a field: fieldRGBA
     answers from the tile stack, and the composite sheet is built out of
@@ -1449,10 +2369,11 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
     at all -- so the first cut opened on coastlines over black, with the
     relief decoded, in memory, and never asked for.
 
-    Both the sphere's value path and the flat sector's have to reach the
-    ground on their own. `drawImage` is the tell: it is the blit at the end
-    of drawFlatField / drawOrthoField, and with no tiles and no terrain
-    there is nothing for either to blit.
+    The sphere's value path has to reach the ground on its own, at world
+    scale and zoomed sixteen notches deep (the wheel keeps the sphere now;
+    the glide is gone). `drawImage` is the tell: it is the blit at the end
+    of drawOrthoField, and with no tiles and no terrain there is nothing
+    to blit.
     """
     got = _run(page, """
       const cv = r.el('cv');
@@ -1460,21 +2381,31 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
         return r.ops('cv').filter(o => o.op === 'drawImage').length;
       }
       function reset() { cv._ctx.ops.length = 0; }
-      reset(); r.window.FB_LAYER('env', 'none');
+      r.window.FB_LAYER('env', 'none');
+      reset(); r.window.FB_DRAW();
       const ortho = blits();
-      // scroll in until the viewer glides from the sphere to the flat sector
-      for (var i = 0; i < 16; i++)
+      // scroll DEEP — the page must still be the sphere down there. Each
+      // notch repaints, so the recorder is cleared as they land (see the
+      // dateline test): sixteen deep frames kept is near two gigabytes.
+      for (var i = 0; i < 16; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 470, clientY: 540,
                               preventDefault: function () {}});
-      reset(); r.window.FB_LAYER('storms', true);   // force one clean frame
-      const flat = blits();
-      reset(); r.window.FB_LAYER('env', 'sst');
+        r.reset();
+      }
+      reset(); r.window.FB_DRAW();                  // force one clean frame
+      const deep = blits();
+      r.window.FB_LAYER('env', 'sst');
+      reset(); r.window.FB_DRAW();
       const withFill = blits();
-      console.log(JSON.stringify({ortho: ortho, flat: flat,
+      console.log(JSON.stringify({ortho: ortho, deep: deep,
+                                  mode: r.window.FB_VIEW().mode,
                                   withFill: withFill}));
     """)
     assert got["ortho"] > 0, "the sphere painted nothing with the fill off"
-    assert got["flat"] > 0, "the flat sector painted nothing with the fill off"
+    assert got["mode"] == "ortho", (
+        "sixteen notches in and the storm page left the sphere: %r"
+        % (got["mode"],))
+    assert got["deep"] > 0, "the deep sphere painted nothing with the fill off"
     assert got["withFill"] > 0, "switching a field back on stopped the paint"
 
 
@@ -1528,6 +2459,651 @@ def test_right_clicking_a_system_asks_for_the_agencys_words(page):
         "the request has to carry what the fetch needs: %r" % (first,))
     assert got["second"] is None, "the request was handed over twice"
     assert "asking" in got["hud"], got["hud"]
+
+
+# ---------------------------------------------------------------------------
+# The outlook areas are things with words behind them
+# ---------------------------------------------------------------------------
+# JS shared by the tests below: frame one area so its middle is the middle
+# of the canvas, then point at it.
+_AIM_NHC = "r.window.FB_AIM(-45, -35, 5, 9);"      # the fixture's area 1
+_AIM_JTWC = "r.window.FB_AIM(130, 140, 10, 20);"   # 99W's ring
+_POINT = """
+      const cv = r.el('cv');
+      function at(ev, x, y, extra) {
+        cv.dispatch(ev, Object.assign({clientX: x, clientY: y,
+                                       preventDefault: function () {}},
+                                      extra || {}));
+      }
+"""
+
+
+def test_the_jtwc_rings_draw_and_switch(page):
+    """JTWC's suspect areas are drawn where the bulletin put them, and the
+    rack's switch takes them off -- a switch the census cannot see move is
+    a switch that does nothing."""
+    got = _run(page, """
+      reset(); %s
+      const on = census().jtwc;
+      reset(); r.window.FB_LAYER('jtwc', false);
+      const off = census().jtwc;
+      r.window.FB_LAYER('jtwc', true);
+      console.log(JSON.stringify({on: on, off: off,
+                                  rack: r.el('lay').innerHTML}));
+    """ % _AIM_JTWC)
+    assert got["on"] >= 1, "the JTWC ring was not drawn"
+    assert got["off"] == 0, "the ring outlived its switch"
+    assert "JTWC outlook" in got["rack"] and "NHC outlook" in got["rack"]
+
+
+def test_the_rack_counts_nhc_areas_not_their_pieces(page):
+    """The rack counted every polygon ring plus every X, so an area drawn
+    with its X read 2 and a night with three areas out read 5 against
+    NHC's own graphic. One area, however many pieces it is drawn in."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      function count() {
+        const m = r.el('lay').innerHTML.match(
+          /data-k="gtwo"[^>]*>(?:(?!<\\/label>)[\\s\\S])*?<span class="cnt">(\\d+)<\\/span>/);
+        return m ? +m[1] : 1;
+      }
+      const fixture = count();
+      // area 1 again as a second ring, and a second area drawn with its X
+      const a1 = p.gtwo.areas[0];
+      p.gtwo.areas.push(Object.assign({}, a1, {pts: a1.pts.map(
+        q => [q[0] + 12, q[1]])}));
+      p.gtwo.areas.push(Object.assign({}, a1, {area: '2', pts: a1.pts.map(
+        q => [q[0] + 30, q[1] + 3])}));
+      p.gtwo.points.push(Object.assign({}, p.gtwo.points[0], {area: '2'}));
+      r.window.FB_LOAD(p);
+      console.log(JSON.stringify({fixture: fixture, busy: count(),
+        pieces: p.gtwo.areas.length + p.gtwo.points.length}));
+    """ % json.dumps(str(page)))
+    assert got["fixture"] == 1, got      # one area and its X
+    assert got["pieces"] == 5 and got["busy"] == 2, got
+
+
+def test_hovering_an_nhc_area_names_it_without_losing_the_readout(page):
+    """The areas are large, so the SST under the pointer is still the
+    reading: the area rides on the END of the line, with its odds and the
+    click that reads it."""
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      console.log(JSON.stringify({hud: r.el('hud').textContent,
+                                  cursor: cv.style.cursor}));
+    """ % _AIM_NHC)
+    assert "NHC outlook area 1" in got["hud"], got["hud"]
+    assert "7 day 70% high" in got["hud"], got["hud"]
+    assert "click to read it" in got["hud"], got["hud"]
+    assert got["hud"].index("NHC outlook") > 5, (
+        "the area replaced the field readout instead of riding after it")
+    assert got["cursor"] == "pointer"
+
+
+def test_clicking_an_nhc_area_opens_what_nhc_wrote(page):
+    """THE ASK. Click the area NHC circled and read the paragraph NHC wrote
+    about it -- from the same issue as the shape, under NHC's name and the
+    issue time. The click is a READ: it must not re-aim the rows or drop
+    the storm being worked."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const card = r.window.FB_GENESIS_CARD();
+      console.log(JSON.stringify({
+        card: card, shown: r.el('gcard').style.display,
+        point: r.window.FB_TAKE_POINT(), pick: r.window.FB_TAKE_PICK(),
+        hud: r.el('hud').textContent}));
+    """ % _AIM_NHC)
+    card = got["card"]
+    assert card, "no card opened on the area"
+    assert card["keys"][0].startswith("NHC|Atlantic|1|"), card["keys"]
+    html = card["html"]
+    assert "Tropical Weather Outlook" in html
+    assert "Central Tropical Atlantic" in html
+    assert "A tropical wave is producing a broad area of showers" in html, (
+        "the teletype line breaks were not taken out of the prose")
+    assert "Formation chance through 7 days...high...70 percent." in html
+    assert "200 PM EDT Fri Aug 28 2026" in html and "Beven" in html
+    assert got["shown"] == "block"
+    assert got["point"] is None and got["pick"] is None, (
+        "reading an area re-aimed the rows")
+    assert "reading NHC outlook area 1" in got["hud"], got["hud"]
+
+
+def test_the_card_shows_the_offices_words_escaped(page):
+    """Verbatim means as TEXT: a "<" in a product must not become markup."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().html));
+    """ % _AIM_NHC)
+    assert "&lt;thunderstorms&gt;" in got and "<thunderstorms>" not in got
+
+
+def test_clicking_a_jtwc_ring_opens_the_bulletin_paragraph(page):
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      const hud = r.el('hud').textContent;
+      at('click', 640, 400);
+      console.log(JSON.stringify({hud: hud,
+                                  card: r.window.FB_GENESIS_CARD()}));
+    """ % _AIM_JTWC)
+    assert "JTWC INVEST 99W" in got["hud"] and "HIGH within 24 h" in got["hud"]
+    card = got["card"]
+    assert card and card["keys"][0].startswith("JTWC|ABPW10 1.B.(2)|")
+    html = card["html"]
+    assert "Significant Tropical Weather Advisory" in html
+    assert "INVEST 99W" in html and "Western North Pacific" in html
+    assert ">HIGH<" in html and "upgraded" in html
+    assert "Formation Alert out" in html and "WTPN21 PGTW 281530" in html
+    assert ("AN AREA OF CONVECTION (INVEST 99W) HAS PERSISTED NEAR 15.0N "
+            "135.0E.") in html
+    assert "ABPW10 PGTW 281530" in html and "reissued" in html
+    assert "paragraph 1.B.(2)" in html
+
+
+def test_the_open_card_lights_the_shape_it_is_about(page):
+    got = _run(page, _POINT + """
+      %s
+      reset(); r.window.FB_DRAW();
+      function lit() {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       o.stroke === 'rgba(255,255,255,.9)' &&
+                                       Math.abs(o.lw - 4.4) < 0.01).length;
+      }
+      const before = lit();
+      reset(); at('click', 640, 400);
+      const open = lit();
+      reset(); r.fire('keydown', {key: 'Escape'});
+      const shut = lit();
+      console.log(JSON.stringify({before: before, open: open, shut: shut,
+                                  card: r.window.FB_GENESIS_CARD()}));
+    """ % _AIM_NHC)
+    assert got["before"] == 0
+    assert got["open"] >= 1, "the area its card is about did not light up"
+    assert got["card"] is None, "Esc did not put the card away"
+    assert got["shut"] == 0
+
+
+def test_a_click_on_open_water_puts_the_card_away(page):
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const opened = !!r.window.FB_GENESIS_CARD();
+      at('click', 640, 90);          // north of the area, still on the disc
+      console.log(JSON.stringify({opened: opened,
+                                  card: r.window.FB_GENESIS_CARD(),
+                                  point: r.window.FB_TAKE_POINT()}));
+    """ % _AIM_NHC)
+    assert got["opened"]
+    assert got["card"] is None
+    assert got["point"], "the open-water click stopped aiming the rows"
+
+
+def test_right_clicking_an_outlook_area_asks_for_the_whole_outlook(page):
+    """The card is the paragraph from the issue that drew the shape; the
+    right-click is the office's WHOLE product, fetched now, through the
+    same window a storm's discussion opens in."""
+    got = _run(page, _POINT + """
+      %s
+      at('contextmenu', 640, 400);
+      const nhc = r.window.FB_TAKE_TEXT();
+      %s
+      at('contextmenu', 640, 400);
+      const jtwc = r.window.FB_TAKE_TEXT();
+      console.log(JSON.stringify({nhc: nhc, jtwc: jtwc,
+                                  again: r.window.FB_TAKE_TEXT()}));
+    """ % (_AIM_NHC, _AIM_JTWC))
+    nhc, jtwc = got["nhc"], got["jtwc"]
+    assert nhc["agency"] == "NHC" and nhc["basin"] == "AL"
+    assert nhc["invest"] is True and nhc["outlook"] is True
+    assert nhc["name"] == "Central Tropical Atlantic" and nhc["id"]
+    assert jtwc["agency"] == "JTWC" and jtwc["basin"] == "WP"
+    assert jtwc["invest"] is True and jtwc["lon"] == 135.0
+    assert jtwc["name"] == "INVEST 99W"
+    assert got["again"] is None, "the request was handed over twice"
+
+
+def test_the_whole_outlook_request_fetches_the_basins_outlook(monkeypatch):
+    """What the page sends for an area is exactly an invest-shaped ask, and
+    official_text answers it with the right basin's outlook."""
+    urls = _text_stubs(monkeypatch, two=_BODY, abpw=_BODY)
+    nhc = {"id": "NHC area 2", "name": "Southwest of Southwestern Mexico",
+           "agency": "NHC", "basin": "EP", "invest": True, "outlook": True}
+    assert [p["title"] for p in G.official_text(nhc)] == [
+        "Tropical Weather Outlook"]
+    assert any("MIATWOEP" in u for u in urls), urls
+    jt = {"id": "JTWC 1.B.(2)", "name": "INVEST 99W", "agency": "JTWC",
+          "basin": "WP", "invest": True, "outlook": True, "lon": 135.0}
+    assert [p["title"] for p in G.official_text(jt)] == [
+        "Significant Tropical Weather Advisory"]
+
+
+def test_a_rebuild_keeps_the_card_and_a_new_outlook_closes_it(page):
+    """The card is rebuilt from the payload by key. The same outlook landing
+    again (the twenty-minute rebuild) keeps it open; a NEW issue closes it,
+    because a newer outlook's area 1 may be another disturbance."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      r.window.FB_LOAD(JSON.parse(JSON.stringify(d)));
+      const same = r.window.FB_GENESIS_CARD();
+      d.gtwo.text.Atlantic.issued = "2026-08-29T00:00Z";
+      r.window.FB_LOAD(d);
+      console.log(JSON.stringify({same: same,
+                                  newer: r.window.FB_GENESIS_CARD(),
+                                  shown: r.el('gcard').style.display}));
+    """ % _AIM_NHC)
+    assert got["same"], "a rebuild of the same outlook closed the card"
+    assert got["newer"] is None, "a new outlook left an old paragraph open"
+    assert got["shown"] == "none"
+
+
+def test_an_area_whose_words_did_not_come_says_so(page):
+    """No paragraph under the number: the card shows the odds the shape
+    itself carries and says the words did not come -- it does not borrow
+    another area's."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.gtwo.areas[0].tkey = ""; d.gtwo.points[0].tkey = "";
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().html));
+    """ % _AIM_NHC)
+    assert "did not come with this area" in got
+    assert "70%" in got and "Central Tropical Atlantic" not in got
+
+
+def test_a_switched_off_outlook_cannot_be_clicked(page):
+    """Only what is drawn answers the pointer."""
+    got = _run(page, _POINT + """
+      r.window.FB_LAYER('gtwo', false);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD()));
+    """ % _AIM_NHC)
+    assert got is None
+
+
+def test_an_older_payloads_area_still_asks_the_right_office(page):
+    """A payload built before the areas carried `atcf` must not send an
+    Atlantic area's right-click to JTWC by way of its id."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      delete d.gtwo.areas[0].atcf; delete d.gtwo.points[0].atcf;
+      r.window.FB_LOAD(d);
+      %s
+      at('contextmenu', 640, 400);
+      console.log(JSON.stringify(r.window.FB_TAKE_TEXT()));
+    """ % _AIM_NHC)
+    assert got["basin"] == "AL" and got["agency"] == "NHC", got
+
+
+_AIM_BOX_WEST = "r.window.FB_AIM(131, 133, 14.8, 16.8);"   # in the box, off 99W's ring
+
+
+def test_the_formation_alert_box_draws_and_switches(page):
+    got = _run(page, """
+      reset(); r.window.FB_AIM(128, 140, 9, 22);
+      const c = census();
+      reset(); r.window.FB_LAYER('tcfa', false);
+      const c2 = census();
+      r.window.FB_LAYER('tcfa', true);
+      console.log(JSON.stringify({on: [c.tcfa, c.tcfaAxis],
+                                  off: [c2.tcfa, c2.tcfaAxis],
+                                  rack: r.el('lay').innerHTML}));
+    """)
+    assert got["on"][0] >= 1, "the alert box was not drawn"
+    assert got["on"][1] >= 1, "the line down its middle was not drawn"
+    assert got["off"] == [0, 0], "the box outlived its switch"
+    assert "JTWC alerts" in got["rack"]
+
+
+def test_hovering_the_box_names_the_alert(page):
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      console.log(JSON.stringify(r.el('hud').textContent));
+    """ % _AIM_BOX_WEST)
+    assert "JTWC formation alert" in got and "INVEST 99W" in got, got
+    assert "runs to 291530Z" in got, got
+
+
+def test_clicking_in_the_box_reads_the_alert_and_then_its_invest(page):
+    """The alert's statement is the box; JTWC's discussion of the invest is
+    in the bulletin. A click anywhere in the box reads both -- the alert
+    first, because the box is what was clicked."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD()));
+    """ % _AIM_BOX_WEST)
+    assert got, "no card opened in the box"
+    keys = got["keys"]
+    assert len(keys) == 2, keys
+    assert keys[0].startswith("TCFA|ABPW10 1.B.(2) TCFA|"), keys
+    assert keys[1].startswith("JTWC|ABPW10 1.B.(2)|"), keys
+    html = got["html"]
+    assert html.index("Tropical Cyclone Formation Alert") < html.index(
+        "Significant Tropical Weather Advisory")
+    assert ("FORMATION OF A SIGNIFICANT TROPICAL CYCLONE IS POSSIBLE WITHIN "
+            "120 NM EITHER SIDE OF A LINE FROM 15.0N 136.0E TO 16.0N 131.0E")\
+        in html
+    assert "reissued, upgraded or canceled by 291530Z" in html
+    assert "WTPN21 PGTW 281530" in html
+
+
+def test_a_click_on_the_ring_inside_the_box_still_opens_on_the_ring(page):
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().keys));
+    """ % _AIM_JTWC)
+    assert got[0].startswith("JTWC|ABPW10 1.B.(2)|"), got
+    assert any(k.startswith("TCFA|") for k in got), (
+        "the ring sits inside its alert box, and the card left the box out")
+
+
+def test_right_clicking_the_box_asks_for_the_alert_itself(page):
+    got = _run(page, _POINT + """
+      %s
+      at('contextmenu', 640, 400);
+      const box = r.window.FB_TAKE_TEXT();
+      %s
+      at('contextmenu', 640, 400);
+      const ring = r.window.FB_TAKE_TEXT();
+      console.log(JSON.stringify({box: box, ring: ring}));
+    """ % (_AIM_BOX_WEST, _AIM_JTWC))
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9926web.txt"
+    for which in ("box", "ring"):
+        ask = got[which]
+        assert ask["tcfa_url"] == url, (which, ask)
+        assert ask["agency"] == "JTWC" and ask["basin"] == "WP", ask
+        assert ask["invest"] is True and ask["lon"] == 135.0, ask
+    assert got["box"]["id"] == "JTWC TCFA 99W"
+
+
+def test_a_layer_with_options_wears_a_gear(page):
+    """Some layers have more to say than on/off, and their choices belong
+    UNDER the layer they belong to rather than flattened into the same list
+    — where "Hour + wind" reads as a layer of its own and the rack grows a
+    row for every option in the payload.
+
+    The rack's markup is the assertion: the gear is emitted for exactly the
+    layers that have options and for no others. (The drawer's open/close is
+    a DOM gesture; the node stub does not query markup it did not parse at
+    load, so the OPTIONS are exercised through their effect on the drawing
+    in the tests below.)"""
+    got = _run(page, """
+      const html = r.el('lay').innerHTML;
+      const keys = [];
+      const re = /data-g="([^"]+)"/g;
+      let m;
+      while ((m = re.exec(html))) keys.push(m[1]);
+      console.log(JSON.stringify({keys: keys,
+                                  hasSub: html.indexOf('class="sub"') >= 0}));
+    """)
+    assert sorted(got["keys"]) == ["fcst", "fradii", "radii"], got["keys"]
+    assert not got["hasSub"], "an option drawer was open before any gear click"
+
+
+def test_the_forecast_dot_can_say_the_intensity_forecast_for_it(page):
+    """"48h" says WHEN. "48h · 95kt" says what you are being TOLD — which is
+    the question a forecast dot is there to answer. Off, hour, or hour and
+    wind, from the forecast layer's own gear.
+
+    The setting is a STRING among booleans, so it needs setLayer's otlkday
+    branch rather than its `!!val` default: without one the rack drove an
+    option that read back as `true` and changed nothing on the map."""
+    got = _run(page, """
+      function hours() {
+        return r.ops('cv').filter(o => o.op === 'fillText')
+                .map(o => String(o.args[0])).filter(t => /^\\d+h/.test(t));
+      }
+      // The hour labels are gated on the drawn span, and on the SPHERE that
+      // is not the view's degree width -- a 20-degree box is still a
+      // 60-plus-degree span of visible globe. Frame it tight enough to earn
+      // them, and re-aim for each reading because FB_LAYER only repaints
+      // when the value it is handed actually changes.
+      function frame(mode) {
+        r.window.FB_LAYER('fcstlbl', mode);
+        reset(); r.window.FB_AIM(-64, -56, 18, 26);
+        return hours();
+      }
+      console.log(JSON.stringify({tau: frame('tau'), wind: frame('wind'),
+                                  off: frame('off'),
+                                  state: r.window.FB_LAYER().fcstlbl}));
+    """)
+    assert got["tau"], "no forecast hour labels even framed tight"
+    assert all("kt" not in t for t in got["tau"]), got["tau"]
+    assert got["wind"] and all("kt" in t for t in got["wind"]), got["wind"]
+    assert got["off"] == [], got["off"]
+    assert got["state"] == "off", (
+        "the setting came back coerced to a boolean: %r" % (got["state"],))
+
+
+def test_the_radii_gear_picks_which_thresholds_are_drawn(page):
+    """The wind-radii layers draw three nested quadrant sets at once, which
+    is a lot of ink when the question is only "where is hurricane-force
+    wind?". The gear's thresholds answer that: each is its own switch, and
+    turning them all off leaves the layer on with nothing to say."""
+    got = _run(page, """
+      const RAD = {'34': '#FFD400', '50': '#FF9500', '64': '#FF3B3B'};
+      function rings(key) {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       o.stroke === RAD[key]).length;
+      }
+      // the analyzed rings, alone: the 34 kt ENVELOPE shares the 34 kt
+      // colour on purpose, so it has to be out of the way
+      r.window.FB_LAYER('r34', false);
+      r.window.FB_LAYER('radii', true);
+      function frame() { reset(); r.window.FB_AIM(-70, -50, 12, 30); }
+      frame();
+      const all = [rings('34'), rings('50'), rings('64')];
+      r.window.FB_LAYER('rad50', false);
+      r.window.FB_LAYER('rad64', false);
+      frame();
+      const only34 = [rings('34'), rings('50'), rings('64')];
+      r.window.FB_LAYER('rad34', false);
+      frame();
+      const none = rings('34') + rings('50') + rings('64');
+      console.log(JSON.stringify({all: all, only34: only34, none: none}));
+    """)
+    assert all(n > 0 for n in got["all"]), (
+        "all three thresholds should draw by default: %r" % (got["all"],))
+    assert got["only34"][0] > 0, got["only34"]
+    assert got["only34"][1] == 0 and got["only34"][2] == 0, (
+        "50 and 64 kt kept drawing with their switches off: %r"
+        % (got["only34"],))
+    assert got["none"] == 0, "the layer drew with every threshold off"
+
+
+def test_clicking_a_system_pins_its_vitals(page):
+    """The hover line answers "what is this?" for whatever is under the
+    cursor and is gone the moment it moves. A click PINS the system you are
+    working on: winds, pressure, motion and position as a labelled block
+    that holds still while you go and look at something else.
+
+    Labelled, not a sentence: these four get read off one at a time, and a
+    sentence makes you hunt for each."""
+    got = _run(page, """
+      const cv = r.el('cv');
+      let spot = null;
+      outer:
+      for (var y = 20; y < 780; y += 7) {
+        for (var x = 20; x < 1260; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          if (r.el('hud').textContent.indexOf('right-click') >= 0) {
+            spot = [x, y]; break outer;
+          }
+        }
+      }
+      const before = r.el('vitals').innerHTML;
+      cv.dispatch('click', {clientX: spot[0], clientY: spot[1]});
+      const pinned = r.el('vitals').innerHTML;
+      const shown = r.el('vitals').style.display;
+      // ...and it survives the pointer wandering off the system
+      cv.dispatch('mousemove', {clientX: 5, clientY: 5});
+      const after = r.el('vitals').innerHTML;
+      console.log(JSON.stringify({before: before, shown: shown,
+                                  pinned: pinned, after: after}));
+    """)
+    assert not got["before"], "the plate was filled before anything was picked"
+    assert got["shown"] != "none", "the vitals never came up"
+    for label in ("WINDS", "PRESSURE", "MOTION", "POSITION"):
+        assert label in got["pinned"], (label, got["pinned"])
+    assert "95 kt" in got["pinned"] and "960 hPa" in got["pinned"], got["pinned"]
+    assert "WNW at 12 kt" in got["pinned"], got["pinned"]
+    assert got["after"] == got["pinned"], (
+        "the pinned vitals followed the pointer away")
+
+
+def test_feed_strings_reach_the_plates_as_text_not_markup(page):
+    """The storm's name, class, motion, id, cycle and agency come off
+    NHC/NRL/ATCF feeds, the rack's field names off the payload, the key
+    line's valid times off the overlay wire -- and all three plates are
+    built as markup in a file:// page. The outlook cards already escape
+    what they show; these did not."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      p.storms.forEach(function (s) {
+        s.name = '<img src=x onerror=alert(1)>'; s.cls = 'HU<b>';
+        s.mdir = 'W&<i>'; s.cycle = '28/18Z<u>'; s.agency = 'NHC<s>';
+        s.id = s.id + '<em>';
+      });
+      p.tiles[0].layer_label = '<script>SST';
+      r.window.FB_LOAD(p);
+      r.window.FB_OVERLAY({sfc: {fronts: [], centers: [], waves: [],
+                                 itcz: [], storms: [], sym: {},
+                                 valid: '06Z <b>9 Sep</b>', valid_fill: '',
+                                 tafb: '', model: '', source: 'fixture',
+                                 colors: {}}});
+      r.window.FB_LAYER('fronts', true);
+      const cv = r.el('cv');
+      let spot = null;
+      outer:
+      for (var y = 20; y < 780; y += 7) {
+        for (var x = 20; x < 1260; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          if (r.el('hud').textContent.indexOf('right-click') >= 0) {
+            spot = [x, y]; break outer;
+          }
+        }
+      }
+      cv.dispatch('click', {clientX: spot[0], clientY: spot[1]});
+      console.log(JSON.stringify({vitals: r.el('vitals').innerHTML,
+                                  rack: r.el('lay').innerHTML,
+                                  keys: r.el('keys').innerHTML}));
+    """ % json.dumps(str(page)))
+    v = got["vitals"]
+    for raw in ("<img", "<b>", "<i>", "<u>", "<s>", "<em>"):
+        assert raw not in v, (raw, v)
+    assert "&lt;img src=x onerror=alert(1)&gt;" in v, v
+    assert "HU&lt;b&gt;" in v and "W&amp;&lt;i&gt; at 12 kt" in v, v
+    assert "&lt;u&gt;" in v and "NHC&lt;s&gt;" in v, v
+    assert "<script>" not in got["rack"] and "&lt;script&gt;SST" in got["rack"]
+    assert "<b>9 Sep</b>" not in got["keys"], got["keys"]
+
+
+def test_the_forecast_wind_field_draws_dashed_along_the_track(page):
+    """The advisory forecasts the SIZE of the storm as well as its track,
+    and the cone says nothing about it. Off by default — it is a lot of ink
+    — and dashed when it is on, because the whole difference between these
+    rings and the analyzed ones is observed versus forecast."""
+    got = _run(page, """
+      const RAD = ['#FF3B3B', '#FF9500', '#FFD400'];
+      function rings() {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       RAD.includes(o.stroke)).length;
+      }
+      // The 34 kt ENVELOPE is drawn in the 34 kt ring's own colour on
+      // purpose (same threshold, same claim), so it has to be off or it
+      // counts as rings that were never drawn.
+      r.window.FB_LAYER('r34', false);
+      r.window.FB_LAYER('radii', false);
+      reset(); r.window.FB_LAYER('fradii', false);
+      const off = rings();
+      reset(); r.window.FB_LAYER('fradii', true);
+      const on = rings();
+      const dashed = r.ops('cv').filter(o => o.op === 'setLineDash' &&
+                                             (o.args[0] || []).length).length;
+      console.log(JSON.stringify({off: off, on: on, dashed: dashed}));
+    """)
+    assert got["off"] == 0, "the forecast wind field drew with its switch off"
+    assert got["on"] > 0, "switching it on drew nothing"
+    assert got["dashed"] > 0, "the forecast rings drew solid, like analyzed ones"
+
+
+def test_hour_zero_is_not_drawn_twice_around_the_storm(page):
+    """The payload now starts the official track AT the storm's own fix, so
+    tau 0 lands under the glyph — and its dashed rings would be a copy of the
+    ANALYZED wind field already drawn there, two near-identical sets of arcs
+    beating against each other around the centre. The analysis wins; the
+    dashed hour-0 ring only draws when the analyzed one is off."""
+    got = _run(page, """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms = [d.storms[0]];              // one storm, so the count is one
+      r.window.FB_LOAD(d);
+      // drawRadii dashes 5,4 -- and so does an ordinary isoline (the key
+      // one draws solid), so the fill's contours come off first or they
+      // are counted as wind rings.
+      r.window.FB_LAYER('iso', false);
+      function dashed() {
+        return r.ops('cv').filter(o => o.op === 'setLineDash' &&
+                                       String(o.args[0]) === '5,4').length;
+      }
+      // ONE frame per count. A layer push can repaint more than once, and
+      // these numbers are compared against each other -- FB_BENCH(1) is
+      // exactly one draw().
+      function frame() { reset(); r.window.FB_BENCH(1); return dashed(); }
+      r.window.FB_LAYER('radii', false);
+      r.window.FB_LAYER('fradii', false); const none = frame();
+      r.window.FB_LAYER('fradii', true);  const alone = frame();
+      r.window.FB_LAYER('radii', true);   const both = frame();
+      const taus = d.storms[0].fcst.filter(p => p.radii &&
+                                           Object.keys(p.radii).length).length;
+      console.log(JSON.stringify({none: none, alone: alone, both: both,
+                                  taus: taus}));
+    """)
+    assert got["taus"] >= 2, "the fixture has no forecast wind field to draw"
+    assert got["none"] == 0, ("something other than the wind rings is dashing "
+                              "5,4 -- the count below is not theirs", got)
+    assert got["alone"] == got["taus"], (
+        "with the analyzed rings off, every forecast tau including hour 0 "
+        "should draw its own", got)
+    assert got["both"] == got["taus"] - 1, (
+        "hour 0 drew a dashed copy of the analyzed wind field on top of it",
+        got)
+
+
+def test_the_marker_says_which_hour_it_is_for(page):
+    """Three clocks on one map is fine as long as the map says so. The fix
+    time rides the payload and the readouts date the position with it."""
+    got = _run(page, """
+      const cv = r.el('cv');
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms[0].fix_t = '2026-09-08T09:00:00.000Z';
+      r.window.FB_LOAD(d);
+      let hud = '';
+      for (var y = 20; y < 780 && !hud; y += 7)
+        for (var x = 20; x < 1260 && !hud; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          const t = r.doc.getElementById('hud').textContent || '';
+          if (t.indexOf('TESTA') >= 0) hud = t;
+        }
+      console.log(JSON.stringify({hud: hud}));
+    """)
+    assert "08/0900Z" in got["hud"], (
+        "the readout gives the position without the hour it was fixed at",
+        got["hud"])
 
 
 def test_the_map_offers_the_right_office(page):
@@ -1661,9 +3237,15 @@ def test_zooming_in_never_grows_the_render_buffer_past_the_screen(page):
       };
       const seen = [];
       for (var n = 0; n < 7; n++) {
-        for (var i = 0; i < 3; i++)
+        for (var i = 0; i < 3; i++) {
+          // the ops recorder retains every moveTo/lineTo it sees; with the
+          // full political/hydro layer stack that is real memory across
+          // seven un-cleared repaints, and this test only ever reads
+          // `sizes`, so the geography census is dead weight here.
+          r.el('cv')._ctx.ops.length = 0;
           cv.dispatch('wheel', {deltaY: -120, clientX: 700, clientY: 400,
                                 preventDefault: function () {}});
+        }
         sizes = [];
         r.settle();                        // the full-quality repaint
         var mx = 0;
@@ -1686,9 +3268,14 @@ def test_the_fill_still_answers_after_zooming_in(page):
     its fill and still report the product under the cursor."""
     got = _run(page, """
       const cv = r.el('cv');
-      for (var i = 0; i < 24; i++)
+      for (var i = 0; i < 24; i++) {
+        // same dead-weight-ops issue as the buffer-size test above: only
+        // the LAST frame's ops matter here (the blit count after settling),
+        // so clear between ticks rather than retain all 24 coarse repaints.
+        r.el('cv')._ctx.ops.length = 0;
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+      }
       r.settle();
       cv.dispatch('mousemove', {clientX: 640, clientY: 400});
       const hud = r.el('hud').textContent;
@@ -1714,10 +3301,13 @@ def test_the_sst_page_carries_isotherms_and_they_switch(page):
       }
       function reset() { r.el('cv')._ctx.ops.length = 0; }
       const cv = r.el('cv');
-      // zoom in a little so the rung thinning relaxes
-      for (var i = 0; i < 6; i++)
+      // zoom in a little so the rung thinning relaxes; every notch repaints,
+      // and only the settled frame is read
+      for (var i = 0; i < 6; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+        r.reset();
+      }
       reset(); r.settle(); const on = iso();
       reset(); r.window.FB_LAYER('iso', false); const off = iso();
       reset(); r.window.FB_LAYER('iso', true);  const back = iso();
@@ -1749,6 +3339,121 @@ def test_the_key_isotherm_survives_the_zoom_thinning(page):
     assert got["key"] > 0, "the 26 C line was thinned away at world scale"
     assert got["plain"] > 0, "the ordinary isotherms stopped drawing"
     assert got["named"] > 0, "the key isotherm was drawn but never named"
+
+
+@pytest.fixture(scope="module")
+def sfc_page(tmp_path_factory):
+    """A SURFACE page: the mesoanalysis globe's own isobar and isotherm
+    families, on a small enough frame that the viewer opens already zoomed
+    past the rung thinning. Same template as the storm page, a different
+    line treatment on it -- which is the thing under test."""
+    import numpy as np
+    import fb_meso_global as MG
+    lon = np.arange(-100.0, -80.0, 0.25)
+    lat = np.arange(30.0, 45.0, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    g_p = 1013.0 - 20.0 * np.exp(
+        -(((gx + 90.0) / 6.0) ** 2 + ((gy - 37.0) / 4.0) ** 2))
+    temp = 40.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 45.0
+    t = fb_meso_web.tile(
+        gx, gy, np.zeros_like(gx), np.zeros_like(gx),
+        name="Probe", source="probe",
+        hgt_lines=MG._mslp_lines(gx, gy, g_p), hgt_unit="mb",
+        iso=MG._sfc_isotherms(gx, gy, temp), iso_unit="\u00b0F",
+        iso_step=MG.SFC_ISOTHERM_STEP,
+        field=temp,
+        fmeta={"label": "2 m Temperature (\u00b0F)", "lo": MG.SFC_TEMP_LO,
+               "hi": MG.SFC_TEMP_HI, "ramp": MG._ga_temp_ramp(),
+               "ticks": [float(v) for v in range(-40, 121, 10)]},
+        step_deg=0.25)
+    d = tmp_path_factory.mktemp("sfc")
+    return fb_meso_web.emit(str(d), "sfc", [t],
+                            meta={"title": "probe", "source": "probe",
+                                  "valid": "now"})
+
+
+def test_the_surface_isotherms_wear_the_charts_own_treatment(sfc_page):
+    """draw_labeled_isotherms inverted against every other contour family
+    on the page: the line and its number take the colour of that value on
+    the fill's colorbar, and the casing is WHITE.
+
+    Which is not a style preference. A fixed ink disappears at one end or
+    the other of a ramp running violet through deep red, and an isotherm
+    that vanishes over the ground it describes is worth nothing. So the
+    census is on the COLOURS: every core a hex the builder computed, every
+    number drawn in its own line's hex, and no dash under any of them --
+    the dashed dark line is the SST page's family and must not leak into
+    this one."""
+    got = _run(sfc_page, r"""
+      const ops = r.ops('cv');
+      const hex = /^#[0-9a-f]{6}$/i;
+      const txt = o => String(o.args[0]);
+      const cores = ops.filter(o => o.op === 'stroke' && hex.test(String(o.stroke))
+                                 && Math.abs(o.lw - 0.9) < 0.01);
+      console.log(JSON.stringify({
+        cores: cores.map(o => o.stroke),
+        casings: ops.filter(o => o.op === 'stroke'
+                              && o.stroke === 'rgba(255,255,255,.85)'
+                              && Math.abs(o.lw - 2.0) < 0.01).length,
+        labels: ops.filter(o => o.op === 'fillText' && /\u00b0F$/.test(txt(o)))
+                   .map(o => [txt(o), String(o.fill)]),
+        sstDark: ops.filter(o => o.op === 'stroke' &&
+                                 o.stroke === 'rgba(10,14,20,.85)').length,
+        isobars: ops.filter(o => o.op === 'fillText' && / mb$/.test(txt(o)))
+                    .length,
+      }));
+    """)
+    assert got["cores"], "no isotherm drew in its colorbar colour"
+    assert got["casings"] >= len(got["cores"]), \
+        "an isotherm core drew without its white casing"
+    assert got["sstDark"] == 0, \
+        "the SST page's dark dashed family leaked onto the surface chart"
+    assert got["labels"], "the isotherms drew but were never named"
+    for text, fill in got["labels"]:
+        assert fill in got["cores"], \
+            f"{text} was set in {fill}, which is not one of its line's colours"
+    assert got["isobars"], "the isobars stopped labelling themselves"
+
+
+def test_the_sst_isotherms_keep_their_own_look(page):
+    """The two families share one channel and must not share a look: a
+    line with no colour on it is still the SST page's thin dark dashed
+    isotherm, not a colourless version of the surface chart's."""
+    got = _run(page, r"""
+      const ops = r.ops('cv');
+      const hex = /^#[0-9a-f]{6}$/i;
+      console.log(JSON.stringify({
+        dark: ops.filter(o => o.op === 'stroke' &&
+                              o.stroke === 'rgba(10,14,20,.85)').length,
+        coloured: ops.filter(o => o.op === 'stroke' && hex.test(String(o.stroke))
+                                && Math.abs(o.lw - 0.9) < 0.01).length,
+      }));
+    """)
+    assert got["dark"] > 0, "the SST isotherms stopped drawing"
+    assert got["coloured"] == 0, \
+        "the surface chart's coloured family leaked onto the SST page"
+
+
+def test_the_rung_thinning_counts_in_the_ladders_own_step(sfc_page):
+    """At world scale the rungs pack solid and every second one drops. Which
+    ones drop has to be counted in the LADDER'S step: the old rule divided
+    by a hardcoded 2, so on a 5 degF ladder -40/-35/-30 scored -20/-18/-15
+    and the survivors were an arbitrary subset that reshuffled with the
+    zoom instead of a clean every-other-rung."""
+    import json as _json
+    import re as _re
+    d = _json.loads(_re.search(r'id="fb-data">(.*?)</script>',
+                               open(sfc_page, encoding="utf-8").read(),
+                               _re.S).group(1).replace("<\\/", "</"))
+    t = [x for x in d["tiles"] if x.get("iso")][0]
+    assert t["iso_step"] == 5.0 and t["iso_unit"] == "\u00b0F"
+    # Every rung is a multiple of the step, so halving the ladder by
+    # round(v / step) % 2 keeps a strictly alternating set.
+    vals = sorted({l["v"] for l in t["iso"]})
+    kept = [v for v in vals if not round(v / t["iso_step"]) % 2]
+    assert kept, "the thinning kept nothing"
+    assert all(abs(b - a) == 2 * t["iso_step"]
+               for a, b in zip(kept, kept[1:])), kept
 
 
 def test_the_graticule_is_dashed_and_says_where_it_is(page):
@@ -1784,9 +3489,13 @@ def test_the_marks_thin_out_rather_than_pile_up(page):
       }
       function reset() { r.el('cv')._ctx.ops.length = 0; }
       const world = marks();
-      for (var i = 0; i < 20; i++)
+      // Each notch repaints; kept, twenty deep frames overrun a 2 GB node
+      // heap (see the dateline test). Only the settled frame is read.
+      for (var i = 0; i < 20; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+        r.reset();
+      }
       reset(); r.settle();
       const zoomed = marks();
       console.log(JSON.stringify({world: world.length, zoomed: zoomed.length,
@@ -1821,17 +3530,29 @@ def field_page(tmp_path_factory):
 
 def test_a_field_page_has_no_storm_layer_at_all(field_page):
     """The storm block rides the SAME viewer. Every entry point in it must be
-    inert on a payload that has no storms -- not merely harmless."""
+    inert on a payload that has no storms -- not merely harmless.
+
+    The RACK is no longer the test for that. It used to be: a field page had
+    nothing to switch, so the rack stayed hidden and "hidden" stood in for
+    "no storm layer". The live overlays and the field-fill switch gave a
+    field page things of its own to switch (see test_globe_overlays), so the
+    rack opens on both kinds of page now and the test asks the question it
+    always meant: are there STORM rows in it, and does the storm block draw
+    anything.
+    """
     got = _run(field_page, """
       console.log(JSON.stringify({
-        rack: r.el('lay').style.display,
+        rows: (r.el('lay').innerHTML.match(/data-k="([a-z]+)"/g) || [])
+                .map(x => x.slice(8, -1)),
         layer: typeof r.window.FB_LAYER,
         pick: r.window.FB_TAKE_PICK(),
         markers: census().markers,
         gtwo: census().gtwo,
       }));
     """)
-    assert got["rack"] == "none", "the layer rack opened on a field page"
+    storm_rows = {"env", "storms", "invest", "hist", "fcst", "cone", "r34",
+                  "radii", "cons", "det", "ens", "gtwo", "names"}
+    assert not storm_rows & set(got["rows"]), got["rows"]
     assert got["pick"] is None
     assert got["markers"] == 0 and got["gtwo"] == 0
 
@@ -1943,3 +3664,957 @@ def test_an_nhc_basin_is_judged_on_the_advisory_not_the_class():
     settles it in NHC's basins is whether NHC is still writing about it."""
     assert G.is_advised({"basin": "AL", "feed": "NHC", "cls": "DB"})
     assert not G.is_advised({"basin": "AL", "feed": "NRL", "cls": "TS"})
+
+
+# ---------------------------------------------------------------------------
+# fbExportPNG — the pixels the GUI's capture buttons actually keep
+#
+# The Mesoanalysis pane's 💾 Save (Minimal) and the Tropical tab's
+# 📸 Screenshot both ask the PAGE for its picture rather than grabbing the
+# widget, so what this function draws IS the saved product. It re-draws the
+# two DOM plates onto the canvas, and it knew only the field page's: every
+# tropical capture came back wearing a jet key it had never drawn, and
+# without the ladder that says what the dots mean.
+# ---------------------------------------------------------------------------
+def _export(html_path, width=1280, height=800):
+    """Run fbExportPNG and census the canvas it composed onto.
+
+    The out-canvas is made with document.createElement and never enters the
+    document, so it cannot be reached with r.el() -- the factory is wrapped
+    to catch it on the way past."""
+    return _run(html_path, """
+      const made = [];
+      const orig = r.doc.createElement.bind(r.doc);
+      r.doc.createElement = function (tag) {
+        const e = orig(tag);
+        if (String(tag).toLowerCase() === 'canvas') made.push(e);
+        return e;
+      };
+      const url = r.window.fbExportPNG();
+      const ops = made.length ? made[made.length - 1].getContext('2d').ops : [];
+      console.log(JSON.stringify({
+        url: typeof url,
+        canvases: made.length,
+        text: ops.filter(o => o.op === 'fillText').map(o => String(o.args[0])),
+        swatches: ops.filter(o => o.op === 'fillRect').map(o => String(o.fill)),
+        cases: ops.filter(o => o.op === 'strokeRect').map(o => String(o.stroke)),
+        copied: ops.filter(o => o.op === 'drawImage').length,
+      }));
+    """, width, height)
+
+
+def test_the_export_carries_the_map_and_its_title(page):
+    got = _export(page)
+    assert got["url"] == "string", "the export handed back nothing to save"
+    assert got["canvases"] == 1, "the export did not compose onto a canvas"
+    assert got["copied"] == 1, "the map itself was never drawn into the export"
+    assert any("Tropical" in t or "Global" in t for t in got["text"]), got["text"]
+
+
+def test_a_storm_export_carries_the_category_ladder_not_the_jet_key(page):
+    """THE BUG. A tropical capture is read for what its dots mean, and the
+    ladder is the only thing on the page that says so. The jet key it used
+    to get instead is not merely the wrong legend -- it is a legend for
+    three lines the storm page does not draw."""
+    got = _export(page)
+    for cat in ("TD", "TS", "Cat 1", "Cat 3", "Cat 5"):
+        assert cat in got["text"], f"{cat} missing from the saved key"
+    for jet in ("AJ", "PFJ", "STJ", "superposed"):
+        assert jet not in got["text"], f"the storm capture wears the {jet} key"
+    assert "#000000" in got["swatches"], "no Cat 5 swatch in the ladder"
+    assert any("230,240,250" in c for c in got["cases"]), \
+        "the black Cat 5 swatch lost the light casing that survives a dark map"
+
+
+def test_a_field_export_still_carries_the_jet_key(field_page):
+    """The other half of the branch: nothing about the storm page may cost
+    the mesoanalysis capture the legend it has always had."""
+    got = _export(field_page)
+    for jet in ("AJ", "PFJ", "STJ", "superposed"):
+        assert jet in got["text"], f"the field capture lost the {jet} key"
+    assert "Cat 1" not in got["text"], "a field page grew a hurricane ladder"
+
+
+def test_the_export_leaves_the_interaction_hints_out(page):
+    """"drag to spin" shares #keys with the ladder on screen. It is how you
+    drive the view, not part of what the view says, and it has no business
+    in a filed picture."""
+    joined = " ".join(_export(page)["text"]).lower()
+    for hint in ("drag to spin", "stays the globe", "right-click",
+                 "click a system"):
+        assert hint not in joined, f"the saved picture tells the reader to {hint!r}"
+
+
+# ---------------------------------------------------------------------------
+# Contour resolution
+#
+# Two knobs that were being spent as one. `step_deg` is the grid a contour is
+# TRACED on and decides how much shape the line can have at all; the vertex
+# thinning is how finely that shape is then described. The first cut traced
+# the isobars at 1 degree off a 0.25 degree GFS field and then dropped every
+# other vertex — coarse twice over, and visibly faceted the moment the viewer
+# scrolls into the flat sector.
+# ---------------------------------------------------------------------------
+def _straight_then_bent(n=200):
+    """A polyline that runs dead straight and then turns hard. A stride
+    treats both halves alike; a shape-aware thinner should not."""
+    import numpy as np
+    xs = np.linspace(0.0, 10.0, n)
+    ys = np.where(xs < 5.0, 0.0, (xs - 5.0) ** 2 * 0.4)
+    return np.column_stack([xs, ys])
+
+
+def test_simplify_spends_its_vertices_on_the_bends():
+    """THE POINT of replacing seg[::2]. Half an isobar's vertices sit on
+    straight runs across an ocean, where they describe nothing."""
+    import math
+    import numpy as np
+    seg = _straight_then_bent()
+    kept = G._simplify(seg, 0.03)
+    assert len(kept) < len(seg), "nothing was simplified"
+    flat = sum(1 for p in kept if p[0] < 5.0)
+    bent = sum(1 for p in kept if p[0] >= 5.0)
+    assert bent > flat * 2, (
+        f"{flat} vertices on the straight half vs {bent} on the bend — the "
+        "thinning is still blind to shape")
+    # and the line it keeps has to still BE the line: every traced vertex
+    # within the tolerance of the SIMPLIFIED POLYLINE (not of its nearest
+    # kept vertex — that measures spacing, not fidelity)
+    def _dist_to_poly(pt, poly):
+        best = float("inf")
+        for a, b in zip(poly, poly[1:]):
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            L = vx * vx + vy * vy
+            t = 0.0 if L < 1e-15 else max(0.0, min(
+                1.0, ((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / L))
+            best = min(best, math.hypot(pt[0] - (a[0] + t * vx),
+                                        pt[1] - (a[1] + t * vy)))
+        return best
+    worst = max(_dist_to_poly(p, kept) for p in seg)
+    assert worst <= 0.031, f"the simplified line left the traced one by {worst}"
+
+
+def test_simplify_never_returns_a_stub():
+    """A contour too short to survive simplification is kept as traced —
+    better a four-point line than a two-point one that draws as a chord."""
+    import numpy as np
+    tiny = np.array([[0.0, 0.0], [0.1, 0.02], [0.2, 0.0], [0.1, -0.02],
+                     [0.0, 0.0]])
+    assert len(G._simplify(tiny, 5.0)) >= 4
+
+
+def _fine_grid():
+    """A 0.25 degree pressure field with a trough NARROWER THAN A DEGREE in
+    it — the feature a 1 degree trace cannot see because it never samples
+    it."""
+    import numpy as np
+    lon = np.arange(120.0, 140.0, 0.25)
+    lat = np.arange(10.0, 30.0, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    base = 1012.0 + (gy - 20.0) * 0.4
+    trough = -18.0 * np.exp(-(((gx - 130.0) / 0.35) ** 2))
+    return gx, gy, base + trough
+
+
+def test_a_feature_narrower_than_a_degree_is_traced():
+    """A 0.35 degree trough. At the old 1 degree step the contour generator
+    saw at most one sample across it."""
+    gx, gy, fld = _fine_grid()
+    coarse = G._iso_lines(gx, gy, fld, [1000.0], step_deg=1.0)
+    fine = G._iso_lines(gx, gy, fld, [1000.0], step_deg=0.5, simplify_deg=0.03)
+    cv = sum(len(l["pts"]) for l in coarse)
+    fv = sum(len(l["pts"]) for l in fine)
+    assert fv > cv * 1.5, (
+        f"0.5 deg trace gave {fv} vertices against {cv} at 1 deg — the finer "
+        "step is not reaching the contour generator")
+
+
+def test_the_isobar_ladder_and_its_key_line_survive_the_finer_trace():
+    """Resolution is not allowed to cost the meteorology: still the charts'
+    4 mb ladder, still 1012 flagged as the reference line."""
+    import numpy as np
+    gx, gy, fld = _fine_grid()
+    lines = G._iso_lines(gx, gy, fld, np.arange(940.0, 1061.0, 4.0),
+                         step_deg=0.5, key=1012.0, simplify_deg=0.03)
+    vals = sorted({l["v"] for l in lines})
+    assert vals, "no isobars traced at all"
+    assert all(abs(v % 4.0) < 1e-6 for v in vals), vals
+    keyed = [l for l in lines if l.get("key")]
+    assert keyed and all(abs(l["v"] - 1012.0) < 1e-6 for l in keyed)
+
+
+# ---------------------------------------------------------------------------
+# The swept shapes: smoothness measured, not counted
+#
+# "Smooth" is a property of the TURN at each vertex, so that is what these
+# assert. A vertex count can be met by a shape that still has four corners in
+# it; a turn-angle bound cannot.
+# ---------------------------------------------------------------------------
+def _jtwc_shaped():
+    """What a JTWC warning actually gives: a handful of points across 5 days."""
+    return [{"tau_h": 0, "lon": 140.0, "lat": 15.0},
+            {"tau_h": 24, "lon": 139.2, "lat": 18.4},
+            {"tau_h": 48, "lon": 138.0, "lat": 22.0},
+            {"tau_h": 72, "lon": 136.1, "lat": 26.0},
+            {"tau_h": 120, "lon": 133.0, "lat": 31.0}]
+
+
+def _turns(ring):
+    """Every interior turn in a ring, in degrees."""
+    import math as _m
+    out = []
+    for i in range(1, len(ring) - 1):
+        ax, ay = ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]
+        bx, by = ring[i + 1][0] - ring[i][0], ring[i + 1][1] - ring[i][1]
+        na, nb = _m.hypot(ax, ay), _m.hypot(bx, by)
+        if na < 1e-9 or nb < 1e-9:
+            out.append(0.0)
+            continue
+        c = max(-1.0, min(1.0, (ax * bx + ay * by) / (na * nb)))
+        out.append(_m.degrees(_m.acos(c)))
+    return out
+
+
+def _assert_smooth(ring, what):
+    """A swept shape is smooth when its outline has no CHORD in it.
+
+    Not a turn-angle bound: the shapes are unions of per-point reach now, so
+    a vertex-to-vertex angle measures the union's discretization rather than
+    anything a reader sees, and a cone legitimately comes to a point at the
+    storm (its radius at tau 0 is zero). What a reader does see is a long
+    straight edge cutting across a curve — the signature of both defects
+    this file records, the reversed centerline and the after-the-fact
+    repair. So that is what is asserted."""
+    frac = _longest_chord_fraction(ring)
+    # 15%, not 10%: a swath around a nearly straight track has a genuinely
+    # straight flank, and the simplifier collapses it to one long edge. The
+    # guard is for an edge that CUTS ACROSS the shape, which runs far higher
+    # than that; the tight assertions on this behaviour are the containment
+    # and standoff tests, which say what the shape must be rather than what
+    # its vertices must not do.
+    assert frac < 0.15, (
+        f"{what}: one edge carries {frac*100:.0f}% of the outline — that is "
+        "a chord across the shape, not a step around it")
+
+
+def test_the_swept_cone_has_no_chord_across_it():
+    ring = G._swept_cone(_jtwc_shaped(), "WP")
+    assert len(ring) >= 30, f"only {len(ring)} vertices"
+    _assert_smooth(ring, "cone")
+
+
+def test_the_wind_envelope_has_no_chord_across_it():
+    radii = {0: (120, 100, 80, 90), 24: (130, 110, 85, 95),
+             48: (140, 120, 90, 100), 72: (150, 130, 95, 110),
+             120: (160, 140, 100, 120)}
+    ring = G._wind_envelope(_jtwc_shaped(), "WP", radii)
+    assert len(ring) >= 30, f"only {len(ring)} vertices"
+    _assert_smooth(ring, "34 kt envelope")
+
+
+def test_densifying_follows_the_bend_instead_of_cutting_it():
+    """WHY the centerline is still resampled, now that consecutive shapes are
+    joined by capsules. The capsule between two fixes is straight-sided, so a
+    sweep off the raw fixes cuts the CHORD of every bend the track makes —
+    five fixes, four straight flanks. Splining puts the shapes on the curve,
+    and the flanks follow it.
+
+    Measured on the outline rather than on area: the area between a chord and
+    its arc is small (a tenth of a percent here) while the shape difference
+    is the whole point."""
+    from shapely.geometry import Polygon
+    fc = _jtwc_shaped()
+    raw_pts = [[p["lon"], p["lat"]] for p in fc]
+    raw_taus = [float(p["tau_h"]) for p in fc]
+    coarse = G._sweep(raw_pts, raw_taus, lambda _i, _t, _b: 60.0)
+    fine_pts, fine_taus = G._densify(fc)
+    fine = G._sweep(fine_pts, fine_taus, lambda _i, _t, _b: 60.0)
+    c_edge = _longest_chord_fraction(coarse)
+    f_edge = _longest_chord_fraction(fine)
+    assert f_edge < c_edge * 0.8, (
+        f"densifying barely changed the outline ({c_edge*100:.1f}% -> "
+        f"{f_edge*100:.1f}% worst edge) — the flanks are still chords")
+    # and it may only ever ADD: a bend cut by a chord is area the sweep owes
+    assert Polygon(fine).area >= Polygon(coarse).area
+
+
+def test_the_centerline_curves_through_the_fixes_instead_of_cornering():
+    """THE FIX behind both of the above. Resampling a piecewise-linear track
+    only puts more vertices on the straight bits — the heading is constant
+    inside a segment and jumps at every forecast point, so the offset wall
+    jumped with it. The centerline is splined through the fixes now."""
+    import math as _m
+    fc = _jtwc_shaped()
+    pts, taus = G._densify(fc)
+    head = []
+    for i in range(len(pts) - 1):
+        head.append(_m.degrees(_m.atan2(pts[i + 1][0] - pts[i][0],
+                                        pts[i + 1][1] - pts[i][1])))
+    jumps = [abs(b - a) for a, b in zip(head, head[1:])]
+    assert max(jumps) < 6.0, (
+        f"the heading jumps {max(jumps):.1f} deg — the centerline is still "
+        "turning corners at the forecast points")
+    # and it still goes exactly where the agency said it would
+    for p in fc:
+        d = min(_m.hypot(q[0] - p["lon"], q[1] - p["lat"]) for q in pts)
+        assert d < 1e-6, f"the spline missed the {p['tau_h']} h fix by {d}"
+
+
+def test_the_spline_does_not_overshoot_the_track():
+    """Centripetal Catmull-Rom, not uniform: the taus are unevenly spaced
+    (12-hourly to 72 h, then a 48-hour jump), which is exactly where the
+    uniform variety loops. A cone with a loop in it is worse than corners."""
+    fc = _jtwc_shaped()
+    pts, _ = G._densify(fc)
+    lons = [p["lon"] for p in fc]
+    lats = [p["lat"] for p in fc]
+    pad = 0.5
+    assert min(p[0] for p in pts) > min(lons) - pad
+    assert max(p[0] for p in pts) < max(lons) + pad
+    assert min(p[1] for p in pts) > min(lats) - pad
+    assert max(p[1] for p in pts) < max(lats) + pad
+
+
+def test_both_swept_shapes_share_one_centerline():
+    """They are drawn on top of each other. A resolution change that reached
+    only one would put a smooth envelope around a faceted cone, so they take
+    the same densifier and the same cap count."""
+    fc = _jtwc_shaped()
+    pts, taus = G._densify(fc)
+    assert len(pts) == len(taus)
+    # 120 h at _SWEEP_STEP_H, plus the final point
+    assert len(pts) == int(120 / G._SWEEP_STEP_H) + 1, len(pts)
+    assert taus[0] == 0.0 and taus[-1] == 120.0
+
+
+def test_a_single_point_forecast_still_yields_nothing_rather_than_raising():
+    assert G._swept_cone([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP") == []
+    assert G._wind_envelope([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP",
+                            {0: (10, 10, 10, 10)}) == []
+
+
+# ---------------------------------------------------------------------------
+# The basketball court
+#
+# Evan, looking at a live map: "what are these areas? looks like a basketball
+# court". They were 34 kt envelopes, drawn inside out.
+#
+# The envelope is anchored at the latest advisory fix rather than at the
+# deck's hour 0, because NHC draws its cone from that fix and the two must
+# not disagree near the storm. But the fix is NEWER IN TIME than hour 0, and
+# a quick mover can already be past its own hour-3 point. Replacing the
+# position and keeping that point makes the centerline's first leg run
+# BACKWARDS: every bearing taken off it reverses, the walls swap sides, the
+# rear cap is drawn across the front, and the ring crosses itself. The two
+# chords closing the crossing are the straight edges — the court.
+#
+# Seen live on KARINA, whose fix sat 54 nm ALONG-TRACK of its own OFCL hour 0.
+# ---------------------------------------------------------------------------
+def _karina():
+    """KARINA's real geometry on 05 Sep 2026, the shape that showed it."""
+    fcst = [{"tau_h": 0, "lon": -142.2, "lat": 21.2},
+            {"tau_h": 3, "lon": -142.5, "lat": 21.4},
+            {"tau_h": 12, "lon": -143.3, "lat": 21.9},
+            {"tau_h": 24, "lon": -144.9, "lat": 22.6},
+            {"tau_h": 36, "lon": -146.4, "lat": 23.1},
+            {"tau_h": 48, "lon": -148.0, "lat": 23.5},
+            {"tau_h": 60, "lon": -149.6, "lat": 24.0},
+            {"tau_h": 72, "lon": -151.2, "lat": 24.6}]
+    fix = {"lon": -143.0, "lat": 21.7}          # 54 nm along-track of hour 0
+    return fcst, fix
+
+
+def _anchored(fcst, fix):
+    """The production anchor, not a copy of it. This used to re-implement
+    the four lines storm_layers ran inline; they now live in one function
+    that the drawn track and the envelope both go through, and a test that
+    kept its own copy would be pinning the shape of code nothing runs."""
+    return G._anchor_at_fix(fcst, fix["lat"], fix["lon"])
+
+
+def test_the_anchor_drops_the_fix_it_has_already_passed():
+    fcst, fix = _karina()
+    kept = _anchored(fcst, fix)
+    assert [p["tau_h"] for p in kept] == [0, 12, 24, 36, 48, 60, 72], \
+        "the overtaken hour-3 point is still on the centerline"
+
+
+def test_the_anchored_centerline_runs_forward():
+    """The whole defect in one number: the first leg's heading."""
+    import math
+    fcst, fix = _karina()
+    kept = _anchored(fcst, fix)
+    clat = math.cos(math.radians(fix["lat"]))
+
+    def hd(a, b):
+        return (math.degrees(math.atan2((b["lon"] - a["lon"]) * clat,
+                                        b["lat"] - a["lat"])) + 360) % 360
+    track = hd(fcst[0], fcst[-1])
+    first = hd(kept[0], kept[1])
+    off = abs((first - track + 180) % 360 - 180)
+    assert off < 45, (
+        f"the first leg heads {first:.0f} deg against a track running "
+        f"{track:.0f} deg — it is running backwards again")
+
+
+def test_a_forecast_the_fix_has_not_overtaken_is_left_alone():
+    """The common case: the fix is beside hour 0, not past hour 3. Nothing
+    may be dropped, or the envelope loses its near-storm detail."""
+    fcst, _ = _karina()
+    kept = _anchored(fcst, {"lon": -142.3, "lat": 21.35})
+    assert [p["tau_h"] for p in kept] == [p["tau_h"] for p in fcst]
+
+
+def test_dropping_never_leaves_less_than_a_line():
+    """An envelope needs two points. A fix past EVERY forecast point must
+    give back the forecast rather than nothing."""
+    fcst = [{"tau_h": 0, "lon": -140.0, "lat": 20.0},
+            {"tau_h": 12, "lon": -140.5, "lat": 20.3},
+            {"tau_h": 24, "lon": -141.0, "lat": 20.6}]
+    kept = _anchored(fcst, {"lon": -145.0, "lat": 23.0})
+    assert len(kept) >= 2
+
+
+def _crosses(ring):
+    """Does this closed ring intersect itself? The court's straight edges are
+    the two chords that close a crossing, so this is the symptom itself."""
+    def seg(a, b, c, d):
+        def o(p, q, r):
+            v = ((q[1] - p[1]) * (r[0] - q[0]) - (q[0] - p[0]) * (r[1] - q[1]))
+            return 0 if abs(v) < 1e-12 else (1 if v > 0 else 2)
+        o1, o2, o3, o4 = o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b)
+        return o1 != o2 and o3 != o4
+    n = len(ring)
+    for i in range(n):
+        a, b = ring[i], ring[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue                       # they share the closing vertex
+            c, dd = ring[j], ring[(j + 1) % n]
+            if seg(a, b, c, dd):
+                return (i, j)
+    return None
+
+
+def test_the_envelope_ring_does_not_cross_itself():
+    fcst, fix = _karina()
+    radii = {0: (110, 90, 70, 80), 12: (115, 95, 72, 84), 24: (120, 100, 75, 88),
+             36: (125, 105, 78, 92), 48: (130, 110, 80, 96),
+             60: (135, 115, 82, 100), 72: (140, 120, 85, 104)}
+    ring = G._wind_envelope(_anchored(fcst, fix), "EP", radii)
+    assert len(ring) > 60
+    hit = _crosses(ring)
+    assert hit is None, (
+        f"the envelope crosses itself at segments {hit} — that is the "
+        "basketball court, drawn inside out")
+
+
+def test_the_envelope_reaches_behind_the_storm():
+    """The wind field BEHIND the centre. It used to be a cap walked off the
+    heading, and on a reversed heading it landed across the FRONT — which is
+    what put a lobe on the wrong side of every storm. The union has no cap
+    to orient: the shape at the current position carries the storm's own
+    34 kt reach in every direction, so this asks the shape directly."""
+    import math
+    from shapely.geometry import Polygon, LineString
+    fcst, fix = _karina()
+    reach = 110.0
+    radii = {t: (reach, reach, reach, reach)
+             for t in (0, 12, 24, 36, 48, 60, 72)}
+    kept = _anchored(fcst, fix)
+    ring = G._wind_envelope(kept, "EP", radii)
+    P = Polygon(ring)
+    clat = math.cos(math.radians(fix["lat"]))
+    track = (math.degrees(math.atan2((fcst[-1]["lon"] - fcst[0]["lon"]) * clat,
+                                     fcst[-1]["lat"] - fcst[0]["lat"])) + 360) % 360
+    rear = math.radians((track + 180) % 360)
+    ray = LineString([(fix["lon"], fix["lat"]),
+                      (fix["lon"] + math.sin(rear) * 12 / clat,
+                       fix["lat"] + math.cos(rear) * 12)])
+    hit = ray.intersection(P.boundary)
+    pts = [hit] if hit.geom_type == "Point" else list(getattr(hit, "geoms", []))
+    assert pts, "the envelope does not reach behind the storm at all"
+    back = max(math.hypot((q.x - fix["lon"]) * clat, q.y - fix["lat"])
+               for q in pts if q.geom_type == "Point") * 60.0
+    assert back > reach * 0.75, (
+        f"the envelope reaches only {back:.0f} nm behind the storm on a "
+        f"{reach:.0f} nm wind field — the rear of the field is missing")
+
+
+# ---------------------------------------------------------------------------
+# The other way a swept shape crosses itself
+#
+# Not a bad centerline (that is _drop_overtaken above) but the construction
+# itself. Walking a boundary out one side of a track and back down the other
+# draws the swept region correctly only while the track is straighter than
+# the offset is wide -- and a 130 kt hurricane carries 150 nm of 34 kt wind
+# and turns through 60 degrees in twelve hours. The walls lapped, the ring
+# came back a bowtie, and repairing that after the fact cut a straight chord
+# across the shape: which is how KARINA and MARIE ended up with an envelope
+# sitting INSIDE the cone it is supposed to contain.
+#
+# Both shapes are unions of per-point reach now (_sweep), so there are no
+# walls to cross. These pin that, and pin the chord that used to be left
+# behind by the repair.
+# ---------------------------------------------------------------------------
+def _longest_chord_fraction(ring):
+    """The longest edge as a fraction of the whole perimeter. A repair chord
+    across a swept shape is a single edge carrying a big slice of it; every
+    honest edge is one step of the outline."""
+    import math as _m
+    n = len(ring)
+    seg = [_m.hypot(ring[(i + 1) % n][0] - ring[i][0],
+                    ring[(i + 1) % n][1] - ring[i][1]) for i in range(n)]
+    total = sum(seg) or 1.0
+    return max(seg) / total
+
+
+def test_a_sharply_recurving_storm_gets_a_simple_envelope():
+    """LOWELL's shape: a big wind field on a track that turns hard right at
+    hour 0. The walked ring bowties; what ships must not."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": 0, "lon": -162.4, "lat": 13.4},
+            {"tau_h": 12, "lon": -163.4, "lat": 13.8},
+            {"tau_h": 24, "lon": -164.1, "lat": 14.6},
+            {"tau_h": 36, "lon": -164.2, "lat": 15.7},
+            {"tau_h": 48, "lon": -163.8, "lat": 17.0},
+            {"tau_h": 72, "lon": -162.6, "lat": 19.7},
+            {"tau_h": 120, "lon": -160.5, "lat": 25.6}]
+    radii = {p["tau_h"]: (150, 130, 110, 130) for p in fcst}
+    ring = G._wind_envelope(fcst, "EP", radii)
+    assert len(ring) > 40
+    assert Polygon(ring).is_valid, "a 130 kt recurver still ships a bowtie"
+    assert _crosses(ring) is None
+
+
+def test_the_cone_takes_the_same_repair():
+    """It is the same offset construction, so it has the same failure and
+    must have the same guard — a cone with a loop in it is worse than one
+    with corners."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": 0, "lon": 140.0, "lat": 15.0},
+            {"tau_h": 12, "lon": 138.5, "lat": 15.4},
+            {"tau_h": 24, "lon": 137.4, "lat": 16.6},
+            {"tau_h": 36, "lon": 137.2, "lat": 18.4},
+            {"tau_h": 48, "lon": 138.0, "lat": 20.4},
+            {"tau_h": 120, "lon": 143.0, "lat": 28.0}]
+    ring = G._swept_cone(fcst, "WP")
+    assert len(ring) > 40
+    assert Polygon(ring).is_valid
+
+
+# ---------------------------------------------------------------------------
+# The 34 kt danger swath is the DRAWN PRODUCT's layer
+#
+# tropical_atl/_epac/_wpac have drawn this all along -- "34-kt Wind Danger
+# Area (FrostByte swath)", the cyan dashed outline on the cone-forecast PNG --
+# and the globe was computing a weaker version of the same claim beside it.
+# Evan, comparing the two: "yes it is correct here. just copy what this does."
+#
+# So it was copied, constant for constant. These are the tripwires that keep
+# it copied: the sizing numbers are read straight back out of the product
+# modules by AST (no import -- those pull in cartopy and matplotlib, and this
+# module is the light half of the build on purpose).
+# ---------------------------------------------------------------------------
+def _module_const(path, name):
+    """One module-level literal, read without importing the module."""
+    import ast
+    tree = ast.parse(open(os.path.join(HERE, path), encoding="utf-8").read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    return ast.literal_eval(node.value)
+    raise AssertionError(f"{path} no longer defines {name}")
+
+
+@pytest.mark.parametrize("basin,module", [
+    ("AL", "tropical_atl.py"), ("EP", "tropical_epac.py"),
+    ("CP", "tropical_epac.py"), ("WP", "tropical_wpac.py"),
+    ("IO", "tropical_wpac.py"), ("SH", "tropical_wpac.py"),
+])
+def test_the_swath_table_matches_the_drawn_products(basin, module):
+    """The globe and the PNG must pad the same layer by the same amount.
+    They had already drifted several nm apart by lead time before this."""
+    theirs = _module_const(module, "TRACK_ERROR_NM")
+    mine = G._SWATH_ERR_NM[basin]
+    assert mine == theirs, (
+        f"{basin}: the globe's swath table and {module}'s TRACK_ERROR_NM "
+        f"disagree — {sorted(set(mine.items()) ^ set(theirs.items()))}")
+
+
+@pytest.mark.parametrize("module", ["tropical_atl.py", "tropical_epac.py",
+                                    "tropical_wpac.py"])
+def test_the_swath_sizing_constants_match_the_drawn_products(module):
+    assert G._SWATH_BASE_NM == _module_const(module, "SWATH_BASE_BUFFER_NM")
+    assert G._SWATH_ERROR_SCALE == _module_const(module, "DANGER_ERROR_SCALE")
+
+
+def test_the_swath_is_not_the_cone_table():
+    """Two tables that sound like one quantity. A future tidy-up that
+    collapses them puts the swath back on cone-sized padding, which is the
+    bug this whole section exists for."""
+    assert G._SWATH_ERR_NM["EP"] != G._CONE_NM["EP"]
+
+
+def test_the_swath_stands_off_the_cone_it_is_drawn_around():
+    """THE COMPLAINT, as a number. Evan: "the 34 knot wind contour should be
+    a persistent distance away from the cone, how could the storm go full
+    left and it still have no 34 kt wind impacts on that side".
+
+    It could not, and the swath must never touch the cone: a centre anywhere
+    on that boundary still blows 34 kt for its own radius beyond it, plus the
+    fixed standoff, plus the scaled position error."""
+    from shapely.geometry import Polygon, Point
+    fcst = [{"tau_h": t, "lon": -143.0 - t * 0.11, "lat": 21.7 + t * 0.04}
+            for t in (0, 12, 24, 36, 48, 60, 72)]
+    radii = {t: (120, 110, 110, 110) for t in (0, 12, 24, 36, 48, 60, 72)}
+    cone = G._swept_cone(fcst, "EP")
+    ring = G._wind_envelope(fcst, "EP", radii, cone=cone)
+    assert ring and cone
+    P, C = Polygon(ring), Polygon(cone)
+    assert P.contains(C), "the swath does not even contain the cone"
+    gaps = [Point(p).distance(P.boundary) * 60.0
+            for p in cone[::max(1, len(cone) // 120)]]
+    assert min(gaps) > 60.0, (
+        f"the swath comes within {min(gaps):.0f} nm of the cone edge — it is "
+        "restating the cone rather than standing off it")
+
+
+def test_a_weakening_storm_still_gets_a_swath():
+    """Past the hour it drops below 34 kt the wind radii are zero, and the
+    swath there is pure position uncertainty — it must not pinch shut, which
+    is what a wind-radius-only construction would do."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": t, "lon": -143.0 - t * 0.11, "lat": 21.7 + t * 0.04}
+            for t in (0, 12, 24, 36, 48, 60, 72)]
+    radii = {0: (120, 110, 110, 110), 12: (110, 100, 100, 100),
+             24: (90, 80, 80, 80), 36: (60, 50, 50, 50),
+             48: (0, 0, 0, 0), 60: (0, 0, 0, 0), 72: (0, 0, 0, 0)}
+    ring = G._wind_envelope(fcst, "EP", radii)
+    assert ring
+    P = Polygon(ring)
+    assert P.is_valid
+    far = fcst[-1]
+    from shapely.geometry import Point
+    assert P.contains(Point(far["lon"], far["lat"])), \
+        "the swath pinched shut where the storm stops being a tropical storm"
+
+
+# ---------------------------------------------------------------------------
+# Three clocks, one map
+#
+# Evan, on a live page: "can you get the mslp and the initial cyclone spot
+# synchronized? also it doesn't look like lowell is plotted on the initial
+# spot, it looks like its name and wind is marked on the 2nd plot".
+#
+# EP122026 LOWELL, 08 Sep 2026 0927Z, running 18 kt north of Hawaii. Three
+# different hours were drawn as one picture:
+#
+#   19.5N  the GFS 00Z ANALYSIS low, under an f000 fill nine hours old
+#   21.1N  the 06Z b-deck fix, where the best track stopped and where the
+#          OFCL hour-0 dot sat with the hour-0 wind field around it
+#   21.9N  the 09Z advisory fix, carrying the glyph, the name and "95kt"
+#
+# Every one of them was correct and the map was wrong: the pressure centre
+# sat 150 nm from the storm it belonged to, and the labelled cyclone looked
+# like the second point on its own forecast.
+#
+# The fills are now asked for at the hour the map is valid at, and hour 0 --
+# which is a FIX, not a forecast -- is the marker's.
+# ---------------------------------------------------------------------------
+def _lowell():
+    """LOWELL's real geometry that morning."""
+    fcst = [{"tau_h": 0, "lon": -161.0, "lat": 21.1, "vmax_kt": 95},
+            {"tau_h": 12, "lon": -160.6, "lat": 24.0, "vmax_kt": 78},
+            {"tau_h": 24, "lon": -161.0, "lat": 26.2, "vmax_kt": 61},
+            {"tau_h": 36, "lon": -162.4, "lat": 27.6, "vmax_kt": 53}]
+    hist = [[-162.9, 17.0, 100.0], [-162.2, 18.0, 95.0],
+            [-161.5, 19.5, 95.0], [-161.0, 21.1, 95.0]]
+    return fcst, hist, (21.9, -160.8, 95.0)
+
+
+def test_the_environment_fill_is_valid_when_the_map_is(monkeypatch, tmp_path):
+    """THE FIRST HALF OF THE COMPLAINT. A cycle becomes a candidate three and
+    a half hours after its own hour, so f000 of the newest one is between
+    3.5 and 9.5 hours old the whole time it is newest — and the storms on top
+    of it are current. The hour asked for is the hour the map is FOR."""
+    from datetime import datetime, timezone
+    import requests
+    asked = []
+
+    class _Refused:
+        status_code, content = 404, b""
+
+    monkeypatch.setattr(G, "_gfs_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: asked.append(url) or _Refused())
+    now = datetime(2026, 9, 8, 9, 41, tzinfo=timezone.utc)
+    assert G._gfs_fields(now=now) is None          # every candidate refused
+    files = [u.split("&file=")[1].split("&")[0] for u in asked]
+    assert files[0] == "gfs.t06z.pgrb2.0p25.f003", (
+        f"the first thing asked for is {files[0]} — 06Z f003 is the run hour "
+        "that lands on 09Z, which is when this map is valid")
+    # the analyses are the BACKSTOP, not the first answer: an older cycle
+    # timed onto the map beats a newer one three hours behind it
+    timed = [f for f in files if not f.endswith("f000")]
+    assert files.index("gfs.t06z.pgrb2.0p25.f000") > len(timed) - 1
+    assert "gfs.t00z.pgrb2.0p25.f009" in files, \
+        "the previous run was never offered the hour that lands on 09Z"
+
+
+def test_the_fill_hour_is_snapped_to_the_advisory_clock():
+    """Not to the minute. GFS 0.25 posts hourly, but chasing the clock hour
+    by hour refetches fifteen megabytes for a synchronization the advisories
+    themselves do not have — they come on threes, and so does this."""
+    from datetime import datetime, timezone
+
+    def at(h, m):
+        return G._env_valid_at(datetime(2026, 9, 8, h, m, tzinfo=timezone.utc))
+    assert at(9, 41).hour == 9 and at(9, 41).minute == 0
+    assert at(10, 20).hour == 9
+    assert at(13, 5).hour == 12
+    assert all(t.hour % G.ENV_STEP_H == 0 for t in (at(0, 5), at(7, 59),
+                                                    at(20, 30)))
+
+
+def test_the_fill_is_built_for_the_hour_the_STORMS_are_at():
+    """A MARKER IS NEVER IN THE FUTURE. Snapping the wall clock to the
+    nearest three hours asked, at 1353Z, for a field valid 1500Z — and put a
+    1500Z pressure centre beside a marker on the 1200Z fix: three hours
+    apart again, the other way. The newest fix on the map is the hour, and
+    with nothing to go on the clock rounds DOWN."""
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 8, 13, 53, tzinfo=timezone.utc)
+    assert G._env_valid_at(now, ["2026-09-08T12:00:00.000Z"]).hour == 12
+    # the NEWEST of them, not the first
+    assert G._env_valid_at(now, ["2026-09-08T09:00:00.000Z",
+                                 "2026-09-08T12:00:00.000Z"]).hour == 12
+    # nothing usable: down to the step, never up
+    assert G._env_valid_at(now).hour == 12
+    assert G._env_valid_at(now, ["", None, "not a time"]).hour == 12
+    assert G._env_valid_at(datetime(2026, 9, 8, 14, 59,
+                                    tzinfo=timezone.utc)).hour == 12
+
+
+def test_the_fills_are_aimed_at_the_storms_the_page_carries(monkeypatch):
+    """...and the fix times actually reach the fetch. add_env is the path
+    that matters: the launcher builds the storms first, puts them on screen,
+    and folds the fields in afterwards off the payload alone."""
+    seen = {}
+    monkeypatch.setattr(G, "_gfs_fields",
+                        lambda timeout=180, now=None, fixes=():
+                        seen.setdefault("fixes", list(fixes)) and None)
+    monkeypatch.setattr(G, "sst_tile", lambda: None)
+    G.add_env({"tiles": [], "storms": [
+        {"id": "EP122026", "fix_t": "2026-09-08T12:00:00.000Z"},
+        {"id": "WP222026", "fix_t": ""}]})
+    assert seen.get("fixes") == ["2026-09-08T12:00:00.000Z"], seen
+
+
+def test_the_layer_says_which_run_and_which_hour(monkeypatch):
+    """A fill that is no longer always an analysis owes the reader both: the
+    run that made it, and the hour it describes."""
+    import numpy as np
+    from datetime import datetime, timedelta, timezone
+    ny, nx = 30, 60
+    cyc = datetime(2026, 9, 8, 6, tzinfo=timezone.utc)
+    g = {"lat": np.linspace(-80, 80, ny), "lon": np.linspace(-180, 177, nx),
+         "prmsl": np.full((ny, nx), 101300.0), "cycle": cyc, "fhr": 3,
+         "valid": cyc + timedelta(hours=3)}
+    t = G._gfs_env_tile("mslp", "MSLP", g)
+    assert "06Z f003" in t["source"], t["source"]
+    assert "valid 08 Sep 09Z" in t["source"], t["source"]
+
+
+def test_the_forecast_starts_where_the_storm_is():
+    """THE SECOND HALF. NHC advises on threes and writes the b-deck on sixes,
+    so the OFCL hour-0 position is routinely a fix older than the marker.
+    Drawn as it came, the map had an unlabelled dot at hour 0 and the named
+    glyph a step further along — which is exactly what it looked like."""
+    fcst, _, (lat, lon, vmax) = _lowell()
+    kept = G._anchor_at_fix(fcst, lat, lon, vmax)
+    assert (kept[0]["lat"], kept[0]["lon"]) == (lat, lon), \
+        "hour 0 is still on the deck's fix, half a step behind the storm"
+    assert kept[0]["vmax_kt"] == vmax, \
+        "the initial dot carries the previous cycle's intensity"
+    assert [p["tau_h"] for p in kept[1:]] == [12, 24, 36], \
+        "a later tau moved — those are NHC's and are not ours to touch"
+    assert fcst[0]["lat"] == 21.1, "the caller's forecast was mutated"
+
+
+def test_a_fix_beside_hour_zero_moves_nothing():
+    """On the synoptic hours the two are the same fix rounded twice — both
+    feeds report to a tenth of a degree — and the line must not jitter on
+    the difference."""
+    fcst, _, _ = _lowell()
+    kept = G._anchor_at_fix(fcst, 21.12, -161.02, 95.0)      # under 2 nm
+    assert (kept[0]["lat"], kept[0]["lon"]) == (21.1, -161.0)
+
+
+def test_a_three_hourly_step_is_not_rounding():
+    """...and the bar is low enough to catch one. EP132026 MARIE, ambling at
+    8 kt, put its 09Z advisory 24 nm from its own 06Z hour 0: a real step,
+    and a visible gap between the glyph and the dot."""
+    fcst, _, _ = _lowell()
+    kept = G._anchor_at_fix(fcst, 21.4, -160.75, 95.0)
+    assert (kept[0]["lat"], kept[0]["lon"]) == (21.4, -160.75), \
+        "a slow storm's three-hourly step read as rounding noise"
+
+
+def test_the_best_track_runs_up_to_the_marker():
+    """The same split from behind: the drawn history stopped at the last
+    b-deck fix and left the glyph hanging off the end of its own line."""
+    _, hist, (lat, lon, vmax) = _lowell()
+    out = G._join_fix(hist, lat, lon, vmax)
+    assert out[-1] == [lon, lat, vmax]
+    assert out[:-1] == hist, "the b-deck's own fixes were disturbed"
+
+
+def test_a_feed_position_behind_the_deck_is_not_appended():
+    """Guarded on direction, not on trust. A stale feed position appended to
+    a newer deck draws the last leg backwards."""
+    _, hist, _ = _lowell()
+    assert G._join_fix(hist, 19.4, -161.6, 95.0) == hist
+
+
+def test_a_dateline_crossers_fix_joins_its_own_frame():
+    """_bdeck_track unwraps the track past 180 to keep it continuous. A raw
+    feed longitude appended to that would draw a segment right around the
+    world."""
+    hist = [[178.0, 12.0, 55.0], [179.4, 12.8, 60.0], [180.6, 13.4, 65.0]]
+    out = G._join_fix(hist, 14.0, -178.4, 70.0)     # the feed's raw longitude
+    assert out[-1][0] == pytest.approx(181.6), out[-1]
+    assert abs(out[-1][0] - hist[-1][0]) < 5.0, \
+        "the last leg jumps most of the way around the world"
+
+
+def test_the_newer_of_the_two_fixes_owns_the_marker(stubbed, monkeypatch):
+    """The feed is usually ahead of the deck, but not always — a b-deck
+    posted while the next advisory is being written leads instead, and the
+    marker follows whichever fix is actually newer."""
+    from datetime import datetime, timedelta, timezone
+    st = _sys()
+    st["lat"], st["lon"] = 12.0, -50.0            # a plainly older advisory
+    st["fix_t"] = (datetime.now(timezone.utc)
+                   - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    G.storm_layers(st)
+    assert (st["lat"], st["lon"]) == (17.0, -63.4), \
+        "the marker stayed on an advisory the b-deck has overtaken"
+    assert st["fix_t"].startswith("2026-08-28T18"), st["fix_t"]
+
+
+def test_a_current_advisory_keeps_the_marker(stubbed):
+    """...and the common case is untouched: an advisory newer than the deck
+    is the position, which is the whole reason the feed is read at all."""
+    from datetime import datetime, timezone
+    st = _sys()
+    st["lat"], st["lon"] = 17.4, -63.6
+    st["fix_t"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    G.storm_layers(st)
+    assert (st["lat"], st["lon"]) == (17.4, -63.6)
+    assert st["hist"][-1] == [-63.6, 17.4, 95.0], \
+        "the track did not run up to the advisory fix"
+
+
+def test_the_marker_carries_the_hour_it_is_for(monkeypatch):
+    """The stamp itself has to reach the wire, or the readout cannot say
+    which clock the position is on."""
+    import tc_discussion as td
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=25: [
+        {"id": "ep122026", "name": "LOWELL", "classification": "HU",
+         "lat": 21.9, "lon": -160.8, "vmax_kt": 95, "mslp_mb": 963,
+         "last_update": "2026-09-08T09:00:00.000Z", "advisory": "049"}])
+    monkeypatch.setattr(G, "warning_agency", lambda b: "NHC")
+    import sat_tcweb
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [])
+    got = G.active_systems()
+    assert got[0]["fix_t"] == "2026-09-08T09:00:00.000Z"
+
+
+# ---------------------------------------------------------------------------
+# The cone belongs to an advisory, and advisories have letters
+#
+# Evan, on the next build: "now the cone lags behind the initial point".
+#
+# EP122026 LOWELL again, 1301Z. Everything else on the map was on the 1200Z
+# fix — the marker, the best track, the forecast's hour 0 — and the cone was
+# the one drawn from the 0900Z position, 60 nm to the south. It was not a
+# stale download: NHC had published ep122026_5day_049A.zip at 1200Z with the
+# cone redrawn, and the builder asked for ep122026_5day_049.zip. It stripped
+# the "A" out of advisory 049A to make the filename, got a 200 from a real
+# file three hours older, and never fell through to _latest, which was the
+# right package all along.
+#
+# An intermediate advisory is an advisory. Its letter is part of its name.
+# ---------------------------------------------------------------------------
+def test_the_advisory_letter_survives_into_the_filename():
+    """049A is not 049. They are three hours and sixty miles apart."""
+    assert G._adv_slug("049a") == "049A"
+    assert G._adv_slug("049A") == "049A"
+    assert G._adv_slug("49") == "049"
+    assert G._adv_slug("9") == "009"
+    # ...and nothing that is not an advisory number becomes one
+    assert G._adv_slug("") == "" and G._adv_slug(None) == ""
+    assert G._adv_slug("ADV 3") == ""
+
+
+def test_the_cone_is_asked_for_by_the_advisory_that_is_on_the_map(monkeypatch):
+    """The numbered package first — it is the cone belonging to the very
+    advisory the marker came from — and _latest only as the fallback."""
+    import requests
+    asked = []
+
+    class _Refused:
+        status_code, content = 404, b""
+
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: asked.append(url) or _Refused())
+    assert G._nhc_cone("EP122026", "049a") == ([], None)
+    names = [u.rsplit("/", 1)[-1] for u in asked]
+    assert names == ["ep122026_5day_049A.zip", "ep122026_5day_latest.zip"], \
+        names
+
+
+def test_a_cone_that_is_not_drawn_from_this_fix_says_so(stubbed, monkeypatch):
+    """Some lag is normal — the best track is fixed on the synoptic sixes and
+    a cone is published with an advisory, so a storm being analyzed but not
+    re-advised has moved on. What the map may not do is draw the two as one
+    claim: the package carries the position it was drawn from, so this is
+    measured rather than assumed."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             [-64.4, 16.6]))   # ~70 nm back
+    G.storm_layers(st)
+    assert st["cone_src"] == "NHC"
+    assert st.get("cone_lag_nm") and 60 < st["cone_lag_nm"] < 80, \
+        st.get("cone_lag_nm")
+
+
+def test_a_cone_drawn_from_this_fix_says_nothing(stubbed, monkeypatch):
+    """...and the normal case stays quiet. A note on every storm is a note
+    nobody reads."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             [-63.4, 17.0]))
+    G.storm_layers(st)
+    assert st["cone_src"] == "NHC" and not st.get("cone_lag_nm")
+
+
+def test_a_package_without_a_track_layer_still_ships_its_cone(stubbed,
+                                                              monkeypatch):
+    """The origin is a CHECK, not a requirement. A package that does not
+    carry one draws its cone unremarked, the way every package did before
+    the check existed."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             None))
+    G.storm_layers(st)
+    assert st["cone"] and st["cone_src"] == "NHC"
+    assert not st.get("cone_lag_nm")

@@ -42,17 +42,45 @@ import math
 
 import numpy as np
 from PyQt6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
-                         QPainterPath, QPen, QPolygonF, QRadialGradient)
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
+                         QLinearGradient, QPainter, QPainterPath, QPen,
+                         QPolygonF, QRadialGradient)
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
 
+import fb_metar_live
 import fb_pickmap_geo as geo
 
 # --- palette (the night console; same values the canvas pages used) ---------
 GROUND_TOP = "#0a1826"
 GROUND_MID = "#08131f"
 COAST_INK = "#3a556e"
+# INLAND REFERENCE, IN ITS OWN HAND. Once the wheel is deep enough to be over
+# one state, a coastline three states away places nothing -- so the state and
+# province borders come in (Evan, 2026-09-09: "add the state borders"). They
+# are drawn DASHED and in a cooler, lighter ink than the shore because they
+# are a different KIND of line: a coastline is where the world ends and a
+# state line is an agreement about it, and a map that draws both in one hand
+# is a map where Lake Michigan and the Illinois line read the same. The bake
+# is the inland boundary only (fb_pickmap_geo._STATE_FILE), so nothing here
+# retraces a shore in the other style.
+STATE_INK = "#7d93a8"
+STATE_DASH = (5.0, 4.0)         # on, off — in pen widths, so px at width 1
+# What the layer costs to earn, in PIXELS PER DEGREE like everything else
+# here that has to mean the same thing in a strip and a full pane (see
+# STATION_PX_PER_DEG, GLOBE_MAX_PX_PER_DEG). Twenty is the whole country
+# across a wide pane -- the framing the surface chart itself is drawn at,
+# which is the point of comparison Evan named -- and a few states across a
+# short one. Wider than that and it is every province on earth, which is a
+# hairnet over the continents and, measured, 90 ms a repaint.
+STATE_PX_PER_DEG = 20.0
+# ...and the ink budget that goes with it. The gate above says a degree has
+# room to be read; this says the frame is not asking for more line than a
+# drag can carry. It binds where the gate cannot: at a fixed pixels per
+# degree a 4K pane holds twice the ground a laptop does, so the same zoom
+# that costs 7 ms there costs 90 here. 16,000 vertices is about 9 ms of
+# path building, measured -- the layer stays a layer, not a stall.
+STATE_MAX_VERTS = 16000
 CYAN = (0, 191, 255)
 AMBER = (255, 176, 32)
 DIM = (157, 179, 201)
@@ -65,8 +93,46 @@ GLOBE_FLY_MS = 420      # how long the globe takes to glide to a new framing
 DISC_R = 15
 DOT_R = 5
 DRAG_PX = 4             # movement before a click becomes a pan
-MAX_ZOOM = 8
+MAX_ZOOM = 8            # flat frame: deepest the wheel goes, in full views
+# HOW CLOSE THE GLOBE LETS YOU STAND. The flat frame's cap is a multiple of
+# its own extent; a sphere has no extent to be a multiple of, and eight
+# whole-earth widths bottomed the wheel out around 34 deg across a wide pane
+# -- which is where the station models start being useful rather than where
+# they run out (Evan, 2026-09-09: "allow this to zoom in further like the
+# sfc chart"). So the globe's ceiling is written in PIXELS PER DEGREE
+# instead: the same unit the models are gated in, and the only one that
+# means the same thing in a 330 px strip and a full pane. At 320 px/deg a
+# wide pane holds a metro and the ring of fields around it -- about a state
+# sector of the drawn surface chart, with room for every one of them to wear
+# a model. It doubles as the painter's own safety rail: the disc's radius is
+# px/deg * 180/pi, so nothing on the sphere projects past ~18,300 px, well
+# inside the raster engine's coordinate limit (where whole paths vanish
+# rather than clip).
+GLOBE_MAX_PX_PER_DEG = 320.0
 ASPECT = 0.42           # map height as a fraction of its width
+
+# --- station models --------------------------------------------------------
+# Below this scale a station model is a smear of numbers over a map too small
+# to place them on, so the dots stay dots. Measured in PIXELS PER DEGREE
+# rather than in a zoom factor, because the same panel is a 330 px strip above
+# the tabs and a full column beside a rail, and "how much room a station has"
+# is the question either way.
+STATION_PX_PER_DEG = 14.0
+# The drawn model's footprint, in pixels: what one station reserves so the
+# next cannot land on top of it. Wider than tall, the way the plot is.
+STATION_FOOT = (84.0, 44.0)
+# AWC flight-category palette — weather_maps._FLTCAT_COLORS, so a station
+# reads the same category here as on the chart this map launches.
+FLTCAT_COLOR = {"VFR": "#00d26a", "MVFR": "#35a7ff",
+                "IFR": "#ff4d4d", "LIFR": "#d65cff"}
+# The corner colors the meso globe's station models already use.
+INK_TEMP = "#ff6b5e"
+INK_DEWP = "#5fd08a"
+INK_ALTIM = "#e0e0e0"
+INK_ID = "#9fb3c8"
+INK_VIS = "#d7b8ff"
+INK_CEIL = "#8fd6ff"
+INK_WX = "#ffd166"
 
 
 def _c(rgb, a=1.0):
@@ -81,10 +147,59 @@ def _esc(text):
             .replace(">", "&gt;"))
 
 
+def _grat_ticks(a, b, step, closed=True):
+    """The multiples of `step` inside [a, b] — the graticule's own lines for
+    a window that no longer starts on a round number. `closed=False` drops
+    the far end, so a full turn of longitude does not draw the antimeridian
+    at both -180 and +180."""
+    out = []
+    t = math.ceil(a / step - 1e-9) * step
+    while (t <= b + 1e-9) if closed else (t < b - 1e-9):
+        out.append(t)
+        t += step
+    return out
+
+
 def _line(color, name, tip):
     """One readout line: a colored name, then what it does."""
     return ('<span style="color:%s;font-weight:bold">&#9656; %s</span>&nbsp; %s'
             % (color, _esc(name), _esc(tip)))
+
+
+def _ob_summary(ob):
+    """One plain-text line of what a station is reporting, for the readout
+    strip under the map: the model's own numbers plus the two things a
+    four-corner plot has no room for — the gust and the report's age."""
+    bits = []
+    t, d = ob.get("atmp_f"), ob.get("dewp_f")
+    if t is not None and d is not None:
+        bits.append("%.0f/%.0f°F" % (t, d))
+    elif t is not None:
+        bits.append("%.0f°F" % t)
+    if ob.get("wspd_kt") is not None:
+        if ob["wspd_kt"] < 1:
+            bits.append("calm")
+        else:
+            gust = ob.get("gust_kt")
+            bits.append("%s %.0f%s kt" % (
+                "%03.0f°" % ob["wdir"] if ob.get("wdir") is not None
+                else "variable", ob["wspd_kt"],
+                "G%.0f" % gust if gust else ""))
+    if ob.get("vis_mi") is not None:
+        bits.append(("%.2f" % ob["vis_mi"]).rstrip("0").rstrip(".") + " mi")
+    if ob.get("wx"):
+        bits.append(str(ob["wx"]))
+    if ob.get("ceil_hft") is not None:
+        bits.append("ceiling %d ft" % round(ob["ceil_hft"] * 100))
+    if ob.get("altim_inhg") is not None:
+        bits.append("A%04d" % (round(ob["altim_inhg"] * 100) % 10000))
+    if ob.get("fltcat"):
+        bits.append(str(ob["fltcat"]))
+    age = ob.get("age_h")
+    if age is not None:
+        bits.append("%d min ago" % max(0, round(age * 60)) if age < 1.5
+                    else "%.1f h ago" % age)
+    return " · ".join(bits) if bits else "reporting"
 
 
 def _mono(size, bold=True):
@@ -254,6 +369,11 @@ class PickMap(QWidget):
     pointPicked = pyqtSignal(float, float)
     detailRequested = pyqtSignal(object)
     readout = pyqtSignal(str)
+    # The frame settled somewhere new — a spin, a wheel, a pan, the end of a
+    # fly. Carries the visible box (lon0, lon1, lat0, lat1) so a caller that
+    # fetches per view has the box in hand. Debounced: a drag is one signal
+    # when the hand stops, not sixty on the way.
+    viewChanged = pyqtSignal(tuple)
 
     def __init__(self, extent, parent=None, grat=None, coast=True,
                  zoomable=True, idle_text=""):
@@ -267,6 +387,13 @@ class PickMap(QWidget):
         self._features = []
         self._legend = []
         self._context = ()
+        self._obs = {}                    # feature key -> plotted observation
+        self._station_at = {}             # key -> (x, y) for the models drawn
+        self._view_timer = QTimer(self)   # the settle debounce for viewChanged
+        self._view_timer.setSingleShot(True)
+        self._view_timer.setInterval(350)
+        self._view_timer.timeout.connect(
+            lambda: self.viewChanged.emit(self.visible_box()))
         self._proj = "flat"
         self._label_keys = None           # globe: which boxes may caption
         self._gdefault = (30.0, -90.0)    # (lat, lon) the globe faces
@@ -312,6 +439,7 @@ class PickMap(QWidget):
         self._view = list(extent)
         if grat is not None:
             self._grat = grat
+        self._view_settled()
         self.update()
 
     def set_armed(self, key):
@@ -343,6 +471,123 @@ class PickMap(QWidget):
         self._context = tuple(lines or ())
         self.update()
 
+    def set_station_obs(self, obs):
+        """What the dots are REPORTING: {feature key: ob}, or {} to clear.
+
+        The surface chart has plotted station models for years and this map
+        had the same airports on it as bare dots, so it could name 1,485
+        fields and say nothing about any of them. An ob here puts the chart's
+        own model on the dot — sky cover in the flight category's color, a
+        wind barb, temperature and dewpoint at the corners, the altimeter,
+        the ceiling — and the dot becomes the reading instead of a pin.
+
+        Paint-only, like the legend and the FIR lines: the FEATURES do not
+        change, so picking, arming and the hover readout are exactly what
+        they were, and a refresh is a repaint rather than 1,485 rebuilt
+        features. An ob is the plot-ready dict [fb_metar_live] returns,
+        which is the shape weather_maps.fetch_metar_obs hands the charts.
+        """
+        self._obs = dict(obs or {})
+        self.update()
+
+    def station_obs(self):
+        return self._obs
+
+    def visible_box(self):
+        """(lon0, lon1, lat0, lat1) for what is on screen — the view itself
+        on the flat map, the front hemisphere's box on the globe.
+
+        Clamped to the world and never wrapped: a globe facing the dateline
+        has a box that would run past ±180, and a caller asking a feed for
+        it wants the belt rather than a box the wrong way round."""
+        if self._proj != "globe":
+            return tuple(self._view)
+        span = 360.0 / max(self._gzoom, 1e-6)
+        if span >= 180.0:
+            return (-180.0, 180.0, -90.0, 90.0)
+        w, e = self._glon - span / 2.0, self._glon + span / 2.0
+        if w < -180.0 or e > 180.0:        # straddling the seam: the belt
+            w, e = -180.0, 180.0
+        return (w, e, max(-90.0, self._glat - span / 3.0),
+                min(90.0, self._glat + span / 3.0))
+
+    def visible_dots(self, limit=None):
+        """The point features a caller should go and get data FOR: spread
+        evenly over the frame rather than heaped in the middle, and [] when
+        the map has no room to draw station models at all.
+
+        This is how a caller fetches for the view without guessing. The map
+        already knows which dots pass their zoom gate, which are on the
+        visible face and how many will fit — so it answers "which stations
+        am I showing", and the launcher turns that into one request.
+
+        SPREAD FIRST, then the rest. The head of the list is packed at HALF
+        a model's footprint, so a `limit` that cannot hold the whole frame
+        still covers all of it instead of heaping every id in the middle and
+        leaving the edges bare; whatever budget is left goes to the dots
+        that packing passed over, nearest the middle first. Under the limit
+        the answer is simply every dot on screen, which is what makes it a
+        superset of whatever the drawing pass later picks.
+        """
+        r = self._map_rect()
+        if self._px_per_deg(r) < STATION_PX_PER_DEG:
+            return []
+        cx, cy = r.center().x(), r.center().y()
+        packed = self._pack_dots(
+            r, (STATION_FOOT[0] / 2.0, STATION_FOOT[1] / 2.0),
+            lambda f, x, y: math.hypot(x - cx, y - cy), spill=True)
+        if limit is not None:
+            packed = packed[:int(limit)]
+        return [f for f, _x, _y in packed]
+
+    def _pack_dots(self, r, foot, order, keep=None, spill=False):
+        """Greedy screen-space packing of the visible dots: [(f, x, y), ...]
+        in the order they were taken, none within `foot` = (w, h) pixels of
+        another on both axes.
+
+        The rule the charts' own METAR plots use, and the reason two station
+        models can never overlap at any zoom, projection or panel size: the
+        reserve is measured in PIXELS, so a tighter view simply fits more of
+        them. `order(f, x, y)` is the sort key that decides who gets a
+        slot first when two want the same one, and `keep(f)` drops a dot
+        before any of that — this runs on every repaint, and 1,485 dots the
+        caller has already ruled out are work to skip rather than sort.
+
+        `spill` appends the dots that lost their slot, in the same order,
+        after the ones that won: still spread-first, but no longer thinned —
+        which is what a caller wants when it is choosing what to FETCH
+        rather than what to draw.
+        """
+        zoom = self._gzoom if self._proj == "globe" else self._zoom()
+        fw, fh = foot
+        mx, my = 0.25 * fw, 0.25 * fh      # a model half off the frame is noise
+        cand = []
+        for f in self._features:
+            if f.kind != "dot" or not f.visible_at(zoom):
+                continue
+            if keep is not None and not keep(f):
+                continue
+            x, y, vis = self._feature_xy(f.lon, f.lat, r)
+            if not vis:                    # behind the globe
+                continue
+            if not (r.left() - mx <= x <= r.right() + mx
+                    and r.top() - my <= y <= r.bottom() + my):
+                continue
+            cand.append((order(f, x, y), f, x, y))
+        cand.sort(key=lambda t: t[0])
+        out, rest, kept = [], [], []
+        for _k, f, x, y in cand:
+            if any(abs(x - kx) < fw and abs(y - ky) < fh for kx, ky in kept):
+                rest.append((f, x, y))
+                continue
+            kept.append((x, y))
+            out.append((f, x, y))
+        return out + rest if spill else out
+
+    def _view_settled(self):
+        """The frame moved; tell anyone fetching per view once it stops."""
+        self._view_timer.start()
+
     def set_idle_text(self, text):
         self._idle = text
         if self._hover is None:
@@ -365,6 +610,7 @@ class PickMap(QWidget):
             self._proj = proj
             self._glat, self._glon = self._gdefault
             self._gzoom = 1.0
+        self._view_settled()
         self.update()
 
     # --- projection -------------------------------------------------------
@@ -397,6 +643,22 @@ class PickMap(QWidget):
         wheel; the disc centers in the same frame the flat map used."""
         return (r.center().x(), r.center().y(),
                 0.49 * min(r.width(), r.height()) * self._gzoom)
+
+    def _globe_zoom_cap(self, r):
+        """Deepest zoom this panel allows: where a degree is worth
+        GLOBE_MAX_PX_PER_DEG pixels. Read from the frame rather than fixed,
+        because the same zoom NUMBER is a different closeness in a 330 px
+        strip and a full pane — what the wheel should stop at is how big the
+        ground has got, which is the same question in both.
+
+        A frame with no size is a panel that has not been laid out yet, and
+        the whole globe is the safe answer for it: the first wheel notch
+        after layout gets the real ceiling, where letting it through
+        unclamped would leave a sphere too big to paint."""
+        base = 0.49 * min(r.width(), r.height()) * math.pi / 180.0
+        if base <= 1e-9:
+            return 1.0
+        return max(1.0, GLOBE_MAX_PX_PER_DEG / base)
 
     def _project(self, lon, lat, r):
         """(x, y, visible) — orthographic, centered on (_glat, _glon).
@@ -460,7 +722,8 @@ class PickMap(QWidget):
         ms = GLOBE_FLY_MS if ms is None else ms
         lat = max(-88.0, min(88.0, float(lat)))
         lon = ((float(lon) + 180.0) % 360.0) - 180.0
-        zoom = max(1.0, min(float(MAX_ZOOM), float(zoom)))
+        zoom = max(1.0, min(self._globe_zoom_cap(self._map_rect()),
+                            float(zoom)))
         if ms <= 0:
             self._stop_fly()
             self._glat, self._glon, self._gzoom = lat, lon, zoom
@@ -493,6 +756,7 @@ class PickMap(QWidget):
         if t >= 1.0:
             self._stop_fly()
             self._emit_idle()
+            self._view_settled()
         self.update()
 
     def _emit_idle(self):
@@ -576,6 +840,19 @@ class PickMap(QWidget):
         if span > 30:
             return 5
         return 2
+
+    def _globe_grat_step(self, span):
+        """Graticule interval for a globe showing `span` degrees, never
+        coarser than the mode asked for. The flat frame has always refined
+        its mesh as the view tightened; the globe could not, because until
+        the wheel went deep there was nothing below 30 deg to refine for."""
+        for edge, step in ((180.0, 30.0), (80.0, 15.0), (30.0, 5.0),
+                           (8.0, 2.0), (3.0, 1.0), (1.2, 0.5)):
+            if span > edge:
+                break
+        else:
+            step = 0.2
+        return min(float(self._grat or 30), step)
 
     def _clamp_view(self):
         sx = self._view[1] - self._view[0]
@@ -670,6 +947,7 @@ class PickMap(QWidget):
                 self._glat = max(-88.0, min(88.0, self._glat + d.y() * k))
                 self._pan_at = e.position()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._view_settled()
                 self.update()
                 return
         elif self._panning and self._zoomable and self._zoom() > 1.01:
@@ -683,6 +961,7 @@ class PickMap(QWidget):
                 self._clamp_view()
                 self._pan_at = e.position()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._view_settled()
                 self.update()
                 return
         f = self.pick_at(e.position())
@@ -763,6 +1042,7 @@ class PickMap(QWidget):
             return
         self._view = list(self._full)
         self.readout.emit(self._idle_html())
+        self._view_settled()
         self.update()
 
     def wheelEvent(self, e):
@@ -771,11 +1051,11 @@ class PickMap(QWidget):
             if not step:
                 return
             self._stop_fly()
+            r = self._map_rect()
             z = self._gzoom * (1.25 if step > 0 else 0.8)
-            z = max(1.0, min(float(MAX_ZOOM), z))
+            z = max(1.0, min(self._globe_zoom_cap(r), z))
             if abs(z - self._gzoom) < 1e-6:
                 return
-            r = self._map_rect()
             # Anchor under the cursor, the Google-Earth gesture: whatever
             # point the wheel turned over stays under the wheel.
             before = self._unproject(e.position().x(), e.position().y(), r)
@@ -788,6 +1068,7 @@ class PickMap(QWidget):
                     self._glat = max(-88.0, min(
                         88.0, self._glat + before[1] - after[1]))
             self.readout.emit(self._idle_html())
+            self._view_settled()
             self.update()
             e.accept()
             return
@@ -814,6 +1095,7 @@ class PickMap(QWidget):
         self._view[3] = lat + (self._view[3] - lat) / f
         self._clamp_view()
         self.readout.emit(self._idle_html())
+        self._view_settled()
         self.update()
         e.accept()
 
@@ -863,7 +1145,16 @@ class PickMap(QWidget):
             color = "#63798f"
         elif f.kind == "hazard":
             color = "#%02x%02x%02x" % tuple(f.color)
-        return _line(color, f.label, f.tip)
+        line = _line(color, f.label, f.tip)
+        ob = self._obs.get(f.key)
+        if ob:
+            # The plotted model is deliberately terse -- four corners and a
+            # barb. The strip is where the rest of the report goes: the gust
+            # the barb cannot show, the cloud layer the disc only counts, and
+            # how old the whole thing is.
+            line += ('<br><span style="color:#9fb3c8">&nbsp;&nbsp;%s</span>'
+                     % _esc(_ob_summary(ob)))
+        return line
 
     # --- painting ---------------------------------------------------------
     def paintEvent(self, _e):
@@ -885,14 +1176,23 @@ class PickMap(QWidget):
             self._label_keys = None
             self._paint_graticule(p, r)
             if self._coast:
+                # Under the shore, so where a border runs down a river to
+                # the sea the coastline is the line that survives.
+                self._paint_states(p, r, tuple(self._view))
                 self._paint_coast(p, r)
             if self._context:
                 self._paint_context(p, r)
         glow = self._flash_glow()
         hot_keys = {self._hover, self._flash}
+        # Which dots wear a station model this frame, decided BEFORE anything
+        # is drawn: a dot that is about to become a sky-cover disc must not
+        # also paint its plain pin underneath it.
+        self._station_at = self._plan_station_models(r)
         for f in self._features:
             if f.key not in hot_keys:
                 self._paint_feature(p, r, f, False, 0.0)
+        if self._station_at:
+            self._paint_station_models(p, r)
         for f in self._features:
             if f.key == self._hover:
                 self._paint_feature(p, r, f, True, 0.6)
@@ -930,20 +1230,50 @@ class PickMap(QWidget):
         # the charts, nothing clips for a QPainter, and the whole 10m world
         # rebuilt per repaint is 348 ms of Python, which is a map that lags
         # under the cursor.
-        p.setPen(QPen(QColor(COAST_INK), 1))
-        path = QPainterPath()
         coast, _n = geo.coast_for_view(self._view)
-        for lons, lats in coast:
+        p.strokePath(self._flat_path(coast, r), QPen(QColor(COAST_INK), 1))
+
+    def _state_pen(self):
+        """The borders' own hand: a fine dash, cooler than the shore."""
+        pen = QPen(QColor(STATE_INK), 1.0)
+        pen.setStyle(Qt.PenStyle.CustomDashLine)
+        pen.setDashPattern(list(STATE_DASH))
+        return pen
+
+    def _paint_states(self, p, r, box):
+        """The state and province borders inside `box`, or nothing at all.
+
+        Gated on how much room a degree has rather than on the zoom NUMBER,
+        which means the same thing in either projection and at any panel
+        size. Culled by the geometry module the way the coastline is: the
+        world's inland borders are a quarter of a million vertices, and
+        this is a layer that only ever wants the few dozen runs in
+        frame."""
+        if self._px_per_deg(r) < STATE_PX_PER_DEG:
+            return
+        lines, verts = self._cull_lines(box, geo.state_lines_for_view)
+        if not lines or verts > STATE_MAX_VERTS:
+            return
+        if self._proj == "globe":
+            p.strokePath(self._lines_path(lines, r), self._state_pen())
+        else:
+            p.strokePath(self._flat_path(lines, r), self._state_pen())
+
+    def _flat_path(self, lines, r):
+        """One QPainterPath for a stack of geographic polylines on the flat
+        frame, with the dateline guard every layer here needs: a >180 deg
+        jump breaks the stroke instead of drawing a line back across the
+        whole map."""
+        path = QPainterPath()
+        for lons, lats in lines:
             path.moveTo(self._lon2x(lons[0], r), self._lat2y(lats[0], r))
             for j in range(1, len(lons)):
                 pt = QPointF(self._lon2x(lons[j], r), self._lat2y(lats[j], r))
-                # dateline guard: break the stroke on a >180 deg jump rather
-                # than drawing a line back across the whole map
                 if abs(lons[j] - lons[j - 1]) > 180:
                     path.moveTo(pt)
                 else:
                     path.lineTo(pt)
-        p.strokePath(path, p.pen())
+        return path
 
     def _paint_context(self, p, r):
         """The furniture polylines, coast-style but fainter. The FIR bake
@@ -987,37 +1317,81 @@ class PickMap(QWidget):
 
     def _lines_path(self, lines, r):
         """One QPainterPath for a stack of geographic polylines on the
-        globe, array-projected."""
+        globe, array-projected.
+
+        A line with no point on the front face is skipped outright. That is
+        not a guess about what is on screen -- _arr_path lifts the pen over
+        every back-face point, so such a line contributes nothing to the
+        path either way. It is the FIR bake, whose far half is half the
+        world's worth of segments to walk on every repaint of a globe that
+        has zoomed past them."""
         path = QPainterPath()
         for lons, lats in lines:
             xs, ys, vis = self._project_arr(lons, lats, r)
+            if not vis.any():
+                continue
             self._arr_path(path, xs, ys, vis)
         return path
 
-    def _globe_coast(self):
-        """The coastline for the current spin/zoom — the same scale rule the
-        flat map uses (coarse on a whole disc, finer as the wheel comes in),
-        with the cull box split at the antimeridian so a Pacific-facing spin
-        does not lose half its shore."""
-        span = 360.0 / self._gzoom
-        if span > 150.0:
-            return geo.coast_at("110m")
-        w, e = self._glon - span / 2.0, self._glon + span / 2.0
-        s = max(-90.0, self._glat - span / 3.0)
-        n = min(90.0, self._glat + span / 3.0)
+    def _globe_view_box(self, r, pad=1.25):
+        """(w, e, s, n) — what the front of the sphere actually shows in
+        this frame, padded, unwrapped, and (-180, 180, -90, 90) once that is
+        most of a hemisphere.
+
+        Read off the FRAME rather than off a fraction of the sphere's span:
+        a wide pane shows far more longitude than a square one at the same
+        zoom, and a box that assumed the square dropped the coastline down
+        both edges. Near the middle of the disc the projection is close
+        enough to linear for pixels/degree to be the whole story; the pad is
+        what covers the rest, and it only ever costs a few polylines that
+        turn out to be off screen."""
+        ppd = self._globe_geom(r)[2] * math.pi / 180.0
+        if ppd <= 1e-9:
+            return (-180.0, 180.0, -90.0, 90.0)
+        dlat = pad * (r.height() / 2.0) / ppd
+        # Meridians crowd towards the poles, so a degree of longitude is
+        # worth cos(lat) of one at the equator -- taken at the far edge of
+        # the box, which is where they are tightest.
+        edge = min(85.0, abs(self._glat) + dlat)
+        dlon = pad * (r.width() / 2.0) / ppd / max(0.09, math.cos(
+            math.radians(edge)))
+        if dlon >= 175.0 or dlat >= 85.0:
+            return (-180.0, 180.0, -90.0, 90.0)
+        return (self._glon - dlon, self._glon + dlon,
+                max(-90.0, self._glat - dlat), min(90.0, self._glat + dlat))
+
+    @staticmethod
+    def _seam_boxes(box):
+        """`box` split at the antimeridian if it runs past it, so a
+        dateline-facing view can be answered by bakes indexed in
+        -180..180 — otherwise a Pacific spin loses half its geography."""
+        w, e, s, n = box
         if w < -180.0:
-            boxes = ((-180.0, e, s, n), (w + 360.0, 180.0, s, n))
-        elif e > 180.0:
-            boxes = ((w, 180.0, s, n), (-180.0, e - 360.0, s, n))
-        else:
-            boxes = ((w, e, s, n),)
-        out, seen = [], set()
-        for b in boxes:
-            for line in geo.coast_for_view(b)[0]:
+            return ((-180.0, e, s, n), (w + 360.0, 180.0, s, n))
+        if e > 180.0:
+            return ((w, 180.0, s, n), (-180.0, e - 360.0, s, n))
+        return ((w, e, s, n),)
+
+    def _cull_lines(self, box, reader):
+        """(polylines, vertex_count) from `reader(box)` over every box the
+        seam split produced, each line taken once."""
+        out, seen, count = [], set(), 0
+        for b in self._seam_boxes(box):
+            for line in reader(b)[0]:
                 if id(line) not in seen:
                     seen.add(id(line))
                     out.append(line)
-        return out
+                    count += len(line[0])
+        return tuple(out), count
+
+    def _globe_coast(self, r):
+        """The coastline for the current spin/zoom — the same scale rule the
+        flat map uses (coarse on a whole disc, finer as the wheel comes in),
+        culled to the frame and split at the antimeridian."""
+        box = self._globe_view_box(r)
+        if box[1] - box[0] > 150.0:
+            return geo.coast_at("110m")
+        return self._cull_lines(box, geo.coast_for_view)[0]
 
     def _globe_label_keys(self, r):
         """Which boxes may draw their label this frame.
@@ -1057,28 +1431,46 @@ class PickMap(QWidget):
         p.drawEllipse(QPointF(cx, cy), R, R)
         p.save()
         p.setClipPath(disc, Qt.ClipOperation.IntersectClip)
-        step = self._grat or 30
-        lat_run = np.arange(-88.0, 88.01, 2.0)
-        lon_run = np.arange(-180.0, 180.01, 2.0)
+        # THE MESH FOLLOWS THE ZOOM, the way the flat frame's always has: a
+        # 30 deg graticule on a view five degrees across is no graticule at
+        # all, and a mesh sampled every two degrees is a chord once the zoom
+        # has made two degrees a screenful. Both the interval and the
+        # sampling come off the span, and the runs are cut to the window in
+        # front of the camera -- a deep globe should not project the far side
+        # of the world to draw four lines.
+        span = 360.0 / max(self._gzoom, 1e-6)
+        step = self._globe_grat_step(span)
+        if span >= 150.0:
+            lo0, lo1, la0, la1, run, closed = -180.0, 180.0, -88.0, 88.0, \
+                2.0, False
+        else:
+            lo0, lo1 = self._glon - span, self._glon + span
+            la0 = max(-88.0, self._glat - span)
+            la1 = min(88.0, self._glat + span)
+            run, closed = max(0.02, min(2.0, span / 60.0)), True
+        lat_run = np.arange(la0, la1 + 1e-9, run)
+        lon_run = np.arange(lo0, lo1 + 1e-9, run)
         grat = QPainterPath()
-        for lon in range(-180, 180, step):
+        for lon in _grat_ticks(lo0, lo1, step, closed):
             xs, ys, vis = self._project_arr(
                 np.full_like(lat_run, float(lon)), lat_run, r)
             self._arr_path(grat, xs, ys, vis)
-        for lat in range(-90 + step, 90, step):
-            if lat == 0:
+        for lat in _grat_ticks(la0, la1, step):
+            if abs(lat) < 1e-9 or abs(lat) >= 90.0:
                 continue
             xs, ys, vis = self._project_arr(
                 lon_run, np.full_like(lon_run, float(lat)), r)
             self._arr_path(grat, xs, ys, vis)
         p.strokePath(grat, QPen(_c(CYAN, 0.07), 1))
-        eq = QPainterPath()
-        xs, ys, vis = self._project_arr(
-            lon_run, np.zeros_like(lon_run), r)
-        self._arr_path(eq, xs, ys, vis)
-        p.strokePath(eq, QPen(_c(CYAN, 0.13), 1))
+        if la0 <= 0.0 <= la1:
+            eq = QPainterPath()
+            xs, ys, vis = self._project_arr(
+                lon_run, np.zeros_like(lon_run), r)
+            self._arr_path(eq, xs, ys, vis)
+            p.strokePath(eq, QPen(_c(CYAN, 0.13), 1))
         if self._coast:
-            p.strokePath(self._lines_path(self._globe_coast(), r),
+            self._paint_states(p, r, self._globe_view_box(r))
+            p.strokePath(self._lines_path(self._globe_coast(r), r),
                          QPen(QColor(COAST_INK), 1))
         if self._context:
             p.strokePath(self._lines_path(self._context, r),
@@ -1275,23 +1667,296 @@ class PickMap(QWidget):
         c = QPointF(x, y)
         rad = DOT_R + 1 if hot else DOT_R - 1
         tint = getattr(f, "color", None) or AMBER
-        path = QPainterPath()
-        path.addEllipse(c, rad, rad)
-        self._glow(p, path, tint, glow, 1.0)
-        p.fillPath(path, _c(tint, 0.95 if hot else 0.75))
-        # A coloured dot is carrying a reading, so it gets a casing to keep
-        # a dark fill (Cat 5 is black) legible on the night plate.
-        if getattr(f, "color", None):
-            p.setPen(QPen(_c((10, 14, 20), 0.9), 1.1))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(c, rad, rad)
+        # A station wearing its model IS its sky-cover disc; painting the pin
+        # under it would put an amber ring inside the cloud circle and read
+        # as two stations at one field.
+        if f.key not in self._station_at:
+            path = QPainterPath()
+            path.addEllipse(c, rad, rad)
+            self._glow(p, path, tint, glow, 1.0)
+            p.fillPath(path, _c(tint, 0.95 if hot else 0.75))
+            # A coloured dot is carrying a reading, so it gets a casing to
+            # keep a dark fill (Cat 5 is black) legible on the night plate.
+            if getattr(f, "color", None):
+                p.setPen(QPen(_c((10, 14, 20), 0.9), 1.1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, rad, rad)
         if hot:
             p.setPen(QPen(_c(AMBER, 0.95), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(c, DOT_R + 5, DOT_R + 5)
             p.setFont(_mono(10))
             p.setPen(QColor(LABEL_AMBER_HOT))
-            p.drawText(QPointF(c.x() + 9, c.y() - 6), f.label)
+            # The label's usual place is the model's altimeter corner, so a
+            # station wearing one gets named above the plot instead of over
+            # its own numbers.
+            dy = -22 if f.key in self._station_at else -6
+            p.drawText(QPointF(c.x() + 9, c.y() + dy), f.label)
+
+    # --- station models ---------------------------------------------------
+    def _px_per_deg(self, r):
+        """How many pixels a degree is worth at the middle of the frame —
+        the one number that says whether there is room for station models,
+        in either projection and at any panel size."""
+        if self._proj == "globe":
+            return self._globe_geom(r)[2] * math.pi / 180.0
+        span = self._view[1] - self._view[0]
+        return r.width() / span if span > 1e-9 else 0.0
+
+    def _plan_station_models(self, r):
+        """Which dots draw a model this frame: {key: (x, y, ob, lon, lat)},
+        in paint order.
+
+        COLLISION-FREE BY CONSTRUCTION, the way the charts' METAR plots are:
+        candidates are packed greedily in SCREEN space against the drawn
+        model's own footprint, so two plots cannot overlap at any zoom or
+        projection, and density follows the zoom because a tighter view
+        simply fits more of them. The fullest report wins a slot first and
+        the freshest breaks the tie — if only one field in a metro area can
+        be drawn, it should be the one with the most to say.
+        """
+        if not self._obs:
+            return {}
+        if self._px_per_deg(r) < STATION_PX_PER_DEG:
+            return {}                      # no room; the dots stay dots
+
+        def order(f, _x, _y):
+            ob = self._obs[f.key]
+            rich = sum(ob.get(k) is not None for k in
+                       ("atmp_f", "dewp_f", "wspd_kt", "altim_inhg", "sky",
+                        "fltcat", "ceil_hft", "vis_mi"))
+            rich += 1 if ob.get("wx") else 0
+            age = ob.get("age_h")
+            return (-rich, age if age is not None else 99.0)
+
+        return {f.key: (x, y, self._obs[f.key], f.lon, f.lat)
+                for f, x, y in self._pack_dots(
+                    r, STATION_FOOT, order,
+                    keep=lambda f: f.key in self._obs)}
+
+    def _screen_compass(self, lon, lat, r):
+        """((ex, ey), (nx, ny)) — which way is east and north ON SCREEN at a
+        point. The identity on the flat map; the local tangent on the globe,
+        where a barb near the limb leans with its own meridian."""
+        if self._proj != "globe":
+            return (1.0, 0.0), (0.0, -1.0)
+        x, y, _v = self._project(lon, lat, r)
+        xn, yn, _vn = self._project(lon, min(89.5, lat + 0.8), r)
+        dx, dy = xn - x, yn - y
+        n = math.hypot(dx, dy)
+        if n < 1e-6:
+            return (1.0, 0.0), (0.0, -1.0)
+        nx, ny = dx / n, dy / n
+        return (-ny, nx), (nx, ny)
+
+    def _ink_text(self, p, x, y, text, color, size=10, align="left"):
+        """One outlined number. The models sit on coastline, on hazard fill
+        and on the night plate all at once, so every glyph is stroked black
+        before it is filled — the TEXT_OUTLINE the charts give theirs."""
+        font = _mono(size)
+        path = QPainterPath()
+        w = QFontMetricsF(font).horizontalAdvance(text)
+        path.addText(QPointF(x - (w if align == "right" else 0), y),
+                     font, text)
+        p.strokePath(path, QPen(_c((6, 10, 16), 0.92), 2.6))
+        p.fillPath(path, QColor(color))
+
+    def _paint_sky_cover(self, p, x, y, sky, fltcat):
+        """The disc at the model's centre: a pie filled to the reported
+        oktas and COLORED BY FLIGHT CATEGORY, the way aviationweather.gov
+        draws its METARs and the way this map's own charts do. A clear sky
+        still gets the category ring, so VFR/MVFR/IFR/LIFR is never lost to
+        an empty circle; obscured (fog hiding the layers, not eight oktas of
+        cloud) gets an X so it cannot read as overcast."""
+        c = QPointF(x, y)
+        rad = 5.5
+        col = QColor(FLTCAT_COLOR.get(fltcat or "", "#f2f6fb"))
+        p.setBrush(_c((10, 14, 20), 0.94))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, rad, rad)
+        if sky is not None and sky > 0:
+            pie = QPainterPath()
+            pie.moveTo(c)
+            # Qt angles: degrees counter-clockwise from 3 o'clock. The pie
+            # fills clockwise from 12, the way an okta circle is drawn.
+            pie.arcTo(QRectF(x - rad, y - rad, 2 * rad, 2 * rad),
+                      90.0, -360.0 * min(sky, 8) / 8.0)
+            pie.closeSubpath()
+            p.fillPath(pie, col)
+            if sky >= 9:
+                p.setPen(QPen(_c((10, 14, 20), 0.94), 1.2))
+                d = rad * 0.7
+                p.drawLine(QPointF(x - d, y - d), QPointF(x + d, y + d))
+                p.drawLine(QPointF(x - d, y + d), QPointF(x + d, y - d))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_c((0, 0, 0), 0.9), 1.6))
+        p.drawEllipse(c, rad, rad)
+        p.setPen(QPen(col, 0.9))
+        p.drawEllipse(c, rad, rad)
+
+    def _paint_barb(self, p, x, y, wdir, wspd, lat, east, north):
+        """One WMO barb: the staff points INTO the wind, feathers hang
+        poleward off it and flip in the southern hemisphere — the charts'
+        flip_barb rule, on the station's own screen compass so a barb near
+        the limb leans with its meridian instead of with the window.
+
+        Calm and near-calm draw nothing: a 1-knot barb is a bare staff
+        pointing somewhere the anemometer is not really sure about."""
+        if wspd is None or wdir is None or wspd < 2.5:
+            return
+        th = math.radians(wdir)
+        u, v = -wspd * math.sin(th), -wspd * math.cos(th)
+        ex, ey = east
+        nx, ny = north
+        sx, sy = -(u * ex + v * nx), -(u * ey + v * ny)
+        n = math.hypot(sx, sy)
+        if n < 1e-6:
+            return
+        sx, sy = sx / n, sy / n
+        flip = lat < 0
+        fx = (sy if flip else -sy) + sx * 0.45      # the classic rake
+        fy = (-sx if flip else sx) + sy * 0.45
+        L, FL, seg = 20.0, 9.0, 4.6
+
+        def at(d):
+            return x + sx * (L - d), y + sy * (L - d)
+
+        path = QPainterPath()
+        path.moveTo(QPointF(x, y))
+        path.lineTo(QPointF(x + sx * L, y + sy * L))
+        pennants = []
+        kt = round(wspd / 5.0) * 5
+        pos = 0.0
+        while kt >= 50:                     # pennants: filled triangles
+            ax, ay = at(pos)
+            bx, by = at(pos + seg)
+            tri = QPainterPath()
+            tri.moveTo(QPointF(ax, ay))
+            tri.lineTo(QPointF(ax + fx * FL, ay + fy * FL))
+            tri.lineTo(QPointF(bx, by))
+            tri.closeSubpath()
+            pennants.append(tri)
+            pos += seg + 2.2
+            kt -= 50
+        while kt >= 10:                     # full barbs
+            cx, cy = at(pos)
+            path.moveTo(QPointF(cx, cy))
+            path.lineTo(QPointF(cx + fx * FL, cy + fy * FL))
+            pos += seg
+            kt -= 10
+        if kt >= 5:                         # the half barb, never at the tip
+            if pos == 0.0:
+                pos = seg * 0.8
+            hx, hy = at(pos)
+            path.moveTo(QPointF(hx, hy))
+            path.lineTo(QPointF(hx + fx * FL * 0.5, hy + fy * FL * 0.5))
+        for tri in pennants:
+            path.addPath(tri)
+        # Black under ink: the outline that keeps a barb legible over the
+        # coastline and over a hazard's fill both.
+        p.strokePath(path, QPen(_c((6, 10, 16), 0.92), 2.6,
+                                Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.strokePath(path, QPen(_c((235, 243, 252), 0.95), 1.0,
+                                Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for tri in pennants:
+            p.fillPath(tri, _c((235, 243, 252), 0.95))
+
+    def _paint_wx(self, p, x, y, wx):
+        """Present weather, west of the model — the family the report's own
+        letters name, not the ~100-glyph WMO font the charts plot from
+        metpy. A family nothing matches prints the raw group instead of
+        drawing something that would be a guess."""
+        fam = fb_metar_live.wx_family(wx)
+        col = QColor(INK_WX)
+        heavy = str(wx)[:1] == "+"
+        if fam == "ts":
+            path = QPainterPath()
+            path.moveTo(QPointF(x + 2, y - 5))
+            path.lineTo(QPointF(x - 2, y))
+            path.lineTo(QPointF(x + 1, y))
+            path.lineTo(QPointF(x - 2, y + 5))
+            p.strokePath(path, QPen(_c((6, 10, 16), 0.9), 2.6))
+            p.strokePath(path, QPen(col, 1.2))
+        elif fam == "sn":
+            self._ink_text(p, x - 3, y + 4, "*", INK_WX, 12)
+        elif fam == "ra":
+            n = 3 if heavy else 2
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(n):
+                dx = (i - (n - 1) / 2.0) * 3.4
+                p.setBrush(_c((6, 10, 16), 0.9))
+                p.drawEllipse(QPointF(x + dx, y + 3), 2.0, 2.0)
+                p.setBrush(col)
+                p.drawEllipse(QPointF(x + dx, y + 3), 1.2, 1.2)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        elif fam == "fz":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawEllipse(QPointF(x, y + 1), 1.2, 1.2)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(_c((6, 10, 16), 0.9), 2.6))
+            p.drawLine(QPointF(x - 4, y + 5), QPointF(x + 4, y + 5))
+            p.setPen(QPen(col, 1.1))
+            p.drawLine(QPointF(x - 4, y + 5), QPointF(x + 4, y + 5))
+        elif fam == "ip":
+            path = QPainterPath()
+            path.moveTo(QPointF(x, y - 4))
+            path.lineTo(QPointF(x + 3, y + 3))
+            path.lineTo(QPointF(x - 3, y + 3))
+            path.closeSubpath()
+            p.strokePath(path, QPen(_c((6, 10, 16), 0.9), 2.6))
+            p.strokePath(path, QPen(col, 1.1))
+        elif fam in ("fg", "du"):
+            rows = (-3, 0, 3) if fam == "fg" else (-2.5, 2.5)
+            path = QPainterPath()
+            for dy in rows:
+                path.moveTo(QPointF(x - 5, y + dy))
+                path.lineTo(QPointF(x + 5, y + dy))
+            p.strokePath(path, QPen(_c((6, 10, 16), 0.9), 2.6))
+            p.strokePath(path, QPen(col, 1.1, Qt.PenStyle.SolidLine
+                                    if fam == "fg" else Qt.PenStyle.DashLine))
+        elif wx:
+            self._ink_text(p, x + 6, y + 3, str(wx)[:8], INK_WX, 9, "right")
+
+    def _paint_station_models(self, p, r):
+        """The measured world on the dots: what each airport is reporting,
+        in the layout the surface chart already uses — sky cover at the
+        centre, barb off it, temperature NW and dewpoint SW, the altimeter's
+        last three digits NE, the id SE, visibility and ceiling below."""
+        for x, y, ob, lon, lat in self._station_at.values():
+            self._paint_sky_cover(p, x, y, ob.get("sky"), ob.get("fltcat"))
+            east, north = self._screen_compass(lon, lat, r)
+            self._paint_barb(p, x, y, ob.get("wdir"), ob.get("wspd_kt"),
+                             lat, east, north)
+            if ob.get("wx"):
+                self._paint_wx(p, x - 24, y, ob["wx"])
+            # RESTRICTED visibility only, the analyst's rule the charts'
+            # METAR plots already follow: ten miles under every station is
+            # ink for "nothing to report", and the point of the column is
+            # that a number there means something is in the way.
+            vis = ob.get("vis_mi")
+            for val, dx, dy, align, color, fmt in (
+                    (ob.get("atmp_f"), -9, -5, "right", INK_TEMP, "%.0f"),
+                    (ob.get("dewp_f"), -9, 13, "right", INK_DEWP, "%.0f"),
+                    (ob.get("altim_inhg"), 9, -5, "left", INK_ALTIM, "alt3"),
+                    (vis if vis is not None and vis < 6.0 else None,
+                     -9, 26, "right", INK_VIS, "vis"),
+                    (ob.get("ceil_hft"), 9, 26, "left", INK_CEIL, "%03.0f")):
+                if val is None:
+                    continue
+                if fmt == "alt3":
+                    # the setting's last three digits (29.92" -> 992)
+                    text = "%03d" % (int(round(val * 100)) % 1000)
+                elif fmt == "vis":
+                    # whole miles once there is more than a mile or two of
+                    # it; the fraction a METAR reports below that
+                    text = ("%.0f" % val if val >= 3
+                            else ("%.2f" % val).rstrip("0").rstrip("."))
+                else:
+                    text = fmt % val
+                self._ink_text(p, x + dx, y + dy, text, color, 10, align)
+            if ob.get("id"):
+                self._ink_text(p, x + 9, y + 13, str(ob["id"])[:5], INK_ID, 10)
 
     def _hazard_path(self, r, f):
         """The unwrapped ring as pixels, plus a ±360° copy for whatever part
@@ -1449,6 +2114,14 @@ class PickMapPanel(QWidget):
         self.strip.setSizePolicy(QSizePolicy.Policy.Ignored,
                                  QSizePolicy.Policy.Preferred)
         self.strip.setMinimumWidth(0)
+        # AND IT MUST NOT RESIZE THE MAP EITHER. A hovered station adds a
+        # second line (what it is reporting, under what it is), and a strip
+        # that grew for it would take those pixels off the map above --
+        # which would twitch every time the cursor crossed an airport. Two
+        # lines' worth is reserved once, so the readout says more without
+        # anything moving.
+        self.strip.setMinimumHeight(
+            int(2 * QFontMetricsF(self.strip.font()).height()) + 12)
         lay.addWidget(self.strip)
         self.map.readout.connect(self.strip.setText)
         self.strip.setText(self.map._idle_html())

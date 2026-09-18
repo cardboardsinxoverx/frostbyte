@@ -14,3 +14,45 @@
 # make_radio_guide.py produces and what stays in step with the products.
 GUIDES/.restyled-v2-backup export-ignore
 GUIDES/.restyled-v2-backup/** export-ignore
+
+# The test suite and its configuration. Tests run from a checkout (CI and the
+# dev box), never from an install: 130-odd test_*.py modules and check scripts
+# rode along into every .deb and .exe. Nothing the app runs imports or launches
+# one -- test_packaging.py checks that against the GUI's SCRIPT_FILES and every
+# module those reach, so a product named test_*.py would fail the suite rather
+# than vanish from the installers.
+test_*.py export-ignore
+conftest.py export-ignore
+pytest.ini export-ignore
+ruff.toml export-ignore
+
+# Build inputs. The vendored wheels are pip-installed into the bundled env at
+# build time (see the workflows); a second copy inside app/ is 14 MB of nothing.
+packaging/wheels/** export-ignore
+
+# Dev-box leftovers: a front-detector before/after dump, and the cron
+# collectors/watchers that run against the dev checkout with its caches.
+# watch_locations.sh is NOT here -- the Location watches dialog installs an
+# hourly cron entry that runs it (ManageWatchesDialog), so it has to ship.
+cmp.json export-ignore
+collect_fbyt_verify.sh export-ignore
+collect_severe_verify.sh export-ignore
+watch_adeck.sh export-ignore
+watch_wpac.sh export-ignore
+
+# Reading material that is not a reading GUIDE. GUIDES/RGB sat guides/ ships
+# to every install: FrostByte's own seven <base>_guide.pdf sheets, which the
+# Guides tab opens, and the CIRA/NOAA quick guides they were written from,
+# which are the source they credit. A PDF in there on another subject entirely
+# reaches nobody through the app (the viewer only ever asks for
+# <base>_guide.pdf) and rides into every .deb and .exe. It stays in the
+# checkout; it just stops shipping. test_packaging.py holds the rule.
+# (The pattern is quoted because the folder name has spaces in it; without
+# the quotes git reads the rest of the line as attribute names.)
+"GUIDES/RGB sat guides/Flutoprazepam.pdf" export-ignore
+
+# The boxology preprint: manuscript, figures, per-run results and the typhoon
+# track (12 MB). It is the paper's release, not something the app opens --
+# nothing under it is read at run time -- so it stays out of both installers.
+docs/boxology export-ignore
+docs/boxology/** export-ignore

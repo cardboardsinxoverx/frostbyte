@@ -102,7 +102,7 @@ if compgen -G "packaging/wheels/*.whl" >/dev/null; then
 fi
 # QtWebEngine BINDINGS: --no-deps is load-bearing (with deps this wheel pulls
 # the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
-run python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
+run python -s -m pip install -q --no-deps -r packaging/webengine-requirements.txt
 # Fail fast if the bindings can't load. The GUI's import is guarded (it falls
 # back to the browser), so check_env_imports can NOT catch a broken WebEngine
 # -- this explicit import is the only gate (caught missing qt6-positioning).

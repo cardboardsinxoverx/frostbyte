@@ -96,8 +96,12 @@ def test_both_run_paths_share_one_scrape(tmp_path):
 # The card
 # ---------------------------------------------------------------------------
 def _web_buttons(card):
+    # The 🌐 prefix, not the word "Interactive": the label is the PRODUCT's
+    # name now (see _viewer_label), and only the glyph is common to all of
+    # them. That is the point — a basin run puts seventeen of these on one
+    # card and they used to be seventeen identical buttons.
     return [b for b in card.findChildren(QPushButton)
-            if "Interactive" in b.text()]
+            if b.text().startswith("\U0001f310")]
 
 
 def test_the_card_grows_a_button_per_page_and_opens_it(tmp_path):
@@ -132,8 +136,8 @@ def test_the_card_grows_a_button_per_page_and_opens_it(tmp_path):
 
 
 def test_the_button_carries_the_product_identity_in_its_tooltip(tmp_path):
-    """A card is narrow, so the label stays generic and the tooltip has to say
-    WHICH product — a tropical run drops several viewers on one card."""
+    """The full slug stays on the tooltip — the label is short by necessity,
+    and a forecaster checking WHICH cycle a viewer came from needs the stamp."""
     card = frostbyte_gui.JobCard("WP12", closable=True)
     try:
         p = tmp_path / "wp122026_spaghetti_20260815.html"
@@ -141,6 +145,57 @@ def test_the_button_carries_the_product_identity_in_its_tooltip(tmp_path):
         card.add_interactive([str(p)], lambda _p: None)
         tip = _web_buttons(card)[0].toolTip()
         assert "wp122026_spaghetti_20260815" in tip
+    finally:
+        card.deleteLater()
+
+
+def test_the_buttons_are_told_apart_by_their_labels(tmp_path):
+    """THE BUG. A basin run emits one viewer per storm per product — seventeen
+    off a single EPac pass — and every button read "🌐 Interactive", with the
+    identity parked in a tooltip. Seventeen identical buttons is not a list of
+    products, it is a hover hunt.
+
+    fb_web_assets.bake stamps the payload's own title into <title>, so the
+    label is what the PRODUCT calls itself. What is kept is the TAIL: these
+    titles share a long head (the storm, its type, its name again) and differ
+    only in the two words that say GEPS from EPS."""
+    card = frostbyte_gui.JobCard("EPac", closable=True)
+    try:
+        pages = []
+        for slug, title in (
+                ("a", "KROVANH (WP222026) — Tropical Storm KROVANH GEPS Tracks"),
+                ("b", "KROVANH (WP222026) — Tropical Storm KROVANH EPS Tracks"),
+                ("c", "KROVANH (WP222026) — JTWC Cone Forecast"),
+                ("d", "KARINA (EP112026) — Hurricane KARINA Model Track Guidance")):
+            f = tmp_path / f"{slug}_20260905_065721.html"
+            f.write_text(
+                f"<html><head><title>FrostByte — {title}</title></head></html>",
+                encoding="utf-8")
+            pages.append(str(f))
+        card.add_interactive(pages, lambda _p: None)
+        labels = [b.text().lstrip("\U0001f310 ") for b in _web_buttons(card)]
+        assert len(set(labels)) == len(labels), f"buttons still alike: {labels}"
+        assert "WP22 · GEPS Tracks" in labels, labels
+        assert "WP22 · EPS Tracks" in labels, labels
+        assert "WP22 · JTWC Cone Forecast" in labels, labels
+        assert "EP11 · Model Track Guidance" in labels, labels
+    finally:
+        card.deleteLater()
+
+
+def test_a_page_with_no_product_title_still_gets_a_label(tmp_path):
+    """An older viewer on disk, or one whose title is still the template's
+    family name, must not come back with a blank button."""
+    card = frostbyte_gui.JobCard("old", closable=True)
+    try:
+        f = tmp_path / "WP222026_krovanh_geps_tracks_20260905_065721.html"
+        f.write_text("<html><head><title>FrostByte — Interactive Track Map"
+                     "</title></head></html>", encoding="utf-8")
+        card.add_interactive([str(f)], lambda _p: None)
+        label = _web_buttons(card)[0].text()
+        assert label.strip() not in ("\U0001f310", "\U0001f310 "), label
+        # elided from the FRONT, so the product half survives
+        assert "geps tracks" in label.lower(), label
     finally:
         card.deleteLater()
 

@@ -14,6 +14,7 @@ THE RULES THESE PIN.
 3. No field is an ERROR, not a placeholder. A fabricated calm world looks
    plausible on screen, which is exactly why it must never exist.
 """
+import base64
 import json
 import re
 from unittest import mock
@@ -31,9 +32,11 @@ def _no_dem_fetch(monkeypatch):
     this the suite would reach out to NCEI for a DEM the moment any test
     builds a tile -- once per extent, but still a network call inside a unit
     test. Off by default; the terrain tests below opt back in with a DEM of
-    their own."""
+    their own. The thickness page's boxology reads its OWN raster (the ice
+    surface, for the terrain taper), so that door is shut too."""
     import fb_topo
     monkeypatch.setattr(fb_topo, "get_dem", lambda extent: None)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: None)
 
 
 def _world(nx=41, ny=21, u_ms=15.0):
@@ -47,6 +50,21 @@ def _world(nx=41, ny=21, u_ms=15.0):
     v = np.zeros_like(gx)
     z = np.zeros_like(gx)
     return gx, gy, z, u, v, z, z
+
+
+def _fringe(nx=9, ny=5):
+    """A GFS surface fetch that arrived — the outer tier of the surface
+    blend, in the shape fetch_gfs_sfc returns it. The blend itself is
+    stubbed in these tests, so only its ARRIVAL matters: _sfc_fringe
+    refuses to build a blended global frame without one (a world map whose
+    every ring outside North America would be blank)."""
+    lon = np.linspace(-180.0, 180.0, nx)
+    lat = np.linspace(-85.0, 85.0, ny)
+    gx, gy = np.meshgrid(lon, lat)
+    return {"lon": gx, "lat": gy, "temp": np.full(gx.shape, 60.0),
+            "dewpoint": np.full(gx.shape, 50.0),
+            "pressure": np.full(gx.shape, 1013.0),
+            "u": np.zeros_like(gx), "v": np.zeros_like(gx)}
 
 
 def test_build_tile_runs_the_engines_own_global_sector(monkeypatch):
@@ -226,6 +244,64 @@ def test_the_streak_ladders_come_off_the_charts_masked_field():
         assert 0.0 <= ln["g"] <= 0.5
 
 
+
+def _oval_jca(cores):
+    """A hand-built jet analysis for the oval builder: one 126-kt max over
+    a 40-kt background, class-blind field = wind (nothing masked)."""
+    lon = np.arange(-130.0, -59.75, 0.25)
+    lat = np.arange(25.0, 60.25, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    spd = 40.0 + 86.0 * np.exp(-(((gx - -95.0) / 9.0) ** 2
+                                 + ((gy - 45.0) / 3.0) ** 2))
+    return gx, gy, {"cls_grid": np.full(gx.shape, wm.JET_PFJ),
+                    "streak_base": spd, "wind_kts": spd, "cores": cores}
+
+
+def test_a_jet_max_wears_the_charts_green_oval():
+    """One star, one oval: the builder runs the chart's own jet_max_oval,
+    so a 126-kt max is bounded by the fill ladder's 120-kt rung, the ring
+    closes, and it encloses its star."""
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([{"lon": -95.0, "lat": 45.0, "kt": 126.0,
+                              "cls": wm.JET_PFJ, "seed": True}])
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1, "a clean 126-kt max drew no oval"
+    o = ovals[0]
+    assert o["kt"] == 120.0 and o["closed"] and o["seed"]
+    pts = np.asarray(o["pts"])
+    assert pts[:, 0].min() < -95.0 < pts[:, 0].max()
+    assert pts[:, 1].min() < 45.0 < pts[:, 1].max()
+
+
+def test_no_star_no_oval_and_a_flat_field_earns_none():
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([])
+    assert g._jet_max_ovals(gx, gy, jca, 30000) == []
+    gx, gy, jca = _oval_jca([{"lon": -95.0, "lat": 45.0, "kt": 60.0,
+                              "cls": wm.JET_PFJ, "seed": True}])
+    jca["streak_base"] = np.full(gx.shape, 60.0)
+    assert g._jet_max_ovals(gx, gy, jca, 30000) == []
+
+
+def test_a_demoted_max_cannot_zoom_gate_a_seeded_stars_oval():
+    """The ledger is walked in core order, so a demoted secondary max can
+    claim the region first (found on the first real build: the Ontario
+    121-kt max opened a world frame bare). The oval is seeded if ANY
+    seeded star sits inside it."""
+    import fb_meso_global as g
+    gx, gy, jca = _oval_jca([
+        {"lon": -93.0, "lat": 45.0, "kt": 123.0, "cls": wm.JET_PFJ,
+         "seed": False},
+        {"lon": -95.0, "lat": 45.0, "kt": 126.0, "cls": wm.JET_PFJ,
+         "seed": True}])
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1 and ovals[0]["seed"] is True
+    # ...and a lone demoted max keeps its gate
+    jca["cores"] = jca["cores"][:1]
+    ovals = g._jet_max_ovals(gx, gy, jca, 30000)
+    assert len(ovals) == 1 and ovals[0]["seed"] is False
+
+
 def test_every_product_triple_matches_the_engines_own_chart():
     """UA_PRODUCTS deliberately COPIES each chart's (level, variable, cmap)
     triple instead of refactoring the engine's wrappers — this tripwire is
@@ -242,7 +318,8 @@ def test_every_product_triple_matches_the_engines_own_chart():
     # and the derivations name real engine functions
     for fn in ("compute_wind_speed", "compute_vorticity", "compute_dewpoint",
                "temperature_advection_khr", "moisture_advection_gkghr",
-               "compute_divergence", "frontogenesis_700hPa"):
+               "compute_divergence", "frontogenesis_700hPa",
+               "compute_theta_e"):
         assert callable(getattr(wm, fn)), fn
 
 
@@ -250,10 +327,43 @@ def test_supports_knows_its_families():
     for sub in ("wind300", "vort500", "rh700", "500wv", "mslp",
                 "sbcape", "mucape", "cape3", "muli", "tropo",
                 "scp", "sigtorf", "sbshear",
-                "surfdew", "surfrh", "pwat", "thickness"):
+                "surfdew", "surfrh", "pwat", "thickness",
+                # the bulk-shear ladder (2026-09-17: it was never the
+                # physics that kept these off the globe, only that no GFS
+                # adapter had the CHART wired -- see SHEAR_PRODUCTS)
+                "eshear", "shear1", "shear3", "shear6", "shear8",
+                # ...and the rest of SPC's two pages
+                "esrh", "srh1", "srh3", "bunkers", "critang",
+                "srw02", "srw46", "srw911", "mnwind",
+                "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
+                "thetaesfc"):
         assert fb_meso_global.supports(sub), sub
-    assert not fb_meso_global.supports("eshear")   # RAP-native shear ladder
+    assert not fb_meso_global.supports("wwa")      # a fetched PNG, not a field
     assert not fb_meso_global.supports("")
+
+
+def test_the_globe_lists_every_parameter_the_engine_defines():
+    """PARAM_PRODUCTS is written out rather than read off weather_maps, so
+    that this module stays importable without cartopy. This is the price:
+    a product added to the engine and forgotten here would quietly have no
+    globe, and the panel would grey its button on every GFS sector."""
+    assert tuple(sorted(fb_meso_global.PARAM_PRODUCTS)) == \
+        tuple(sorted(wm.PARAM_KINDS)), \
+        "fb_meso_global.PARAM_PRODUCTS has drifted from wm.PARAM_KINDS"
+    for sub in fb_meso_global.SHEAR_PRODUCTS:
+        assert sub in wm.SHEAR_KINDS, sub
+
+
+def test_the_panels_parameters_all_have_an_engine():
+    """Every button in Browse names a subcommand the engine can actually
+    build -- as a chart, a globe, or both. A typo in the table is a button
+    that greys out forever with no way to tell that from a data gate."""
+    import fb_mapwin
+    for _cat, rows in fb_mapwin.CATEGORIES:
+        for _label, sub, _engine in rows:
+            assert (sub in wm.CAPE_KINDS or sub in wm.SHEAR_KINDS
+                    or sub in wm.PARAM_KINDS
+                    or fb_meso_global.supports(sub)), sub
 
 
 
@@ -299,6 +409,290 @@ def test_thermo_fields_come_off_the_engines_own_specs(monkeypatch):
             "sbcin": np.zeros(gx.shape), "layers": {}})
     t2 = fb_meso_global.build_thermo_tile("sbcape")
     assert t2["fld"] is None, "a field entirely under the mask still shipped"
+
+
+def _stack_stub(monkeypatch, gx, gy, **fields):
+    """A profile-stack fetch that returns a synthetic stack on the world
+    grid. Shared by the shear and SPC-parameter builders below, which both
+    go through wm.fetch_profile_stack and nothing else."""
+    flat = gx.size
+    base = {"p": np.array([100000.0, 85000.0, 50000.0, 30000.0]),
+            "T": np.zeros((4, flat)), "RH": np.zeros((4, flat)),
+            "Z": np.zeros((4, flat)), "U": np.zeros((4, flat)),
+            "V": np.zeros((4, flat)),
+            "psfc": np.full(flat, 101300.0), "lon": gx, "lat": gy}
+    base.update(fields)
+    monkeypatch.setattr(
+        wm, "fetch_profile_stack",
+        lambda ext, catalog=None, valid_dt=None, stride=1,
+        want_thermo=False, want_winds=False: base)
+    return base
+
+
+def _lambertish(nx=24, ny=14):
+    """A curvilinear lon/lat pair shaped the way RAP's Lambert grid is:
+    the rows bow and the columns lean, so neither axis is a straight
+    lat/lon ladder and the tile wire format cannot take it as it stands."""
+    i = np.linspace(0.0, 1.0, nx)
+    j = np.linspace(0.0, 1.0, ny)
+    ii, jj = np.meshgrid(i, j)
+    lon = -124.0 + ii * 56.0 + 2.0 * np.cos(np.pi * jj)
+    lat = 22.0 + jj * 26.0 + 1.5 * np.cos(np.pi * ii)
+    return lon, lat
+
+
+def _conus_cape(gx, gy, rap_grid, asked=None, hrrr_grid=None,
+                gfs=1500.0, rap=2500.0, hrrr=4500.0):
+    """A fetch_cape_layers stub that answers each CONUS tier differently,
+    so a test can tell which model's numbers landed where."""
+    def _cape(ext, catalog=None, valid_dt=None):
+        if asked is not None:
+            asked.append((catalog, tuple(round(v, 1) for v in ext)))
+        if catalog == wm.RAP_CATALOG:
+            lx, ly = rap_grid
+            return {"lon": lx, "lat": ly, "sbcape": np.full(lx.shape, rap),
+                    "sbcin": np.zeros(lx.shape), "layers": {}}
+        if catalog == fb_meso_global.HRRR_CATALOG:
+            if hrrr_grid is None:
+                return None
+            hx, hy = hrrr_grid
+            return {"lon": hx, "lat": hy, "sbcape": np.full(hx.shape, hrrr),
+                    "sbcin": np.zeros(hx.shape), "layers": {}}
+        return {"lon": gx, "lat": gy, "sbcape": np.full(gx.shape, gfs),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+    return _cape
+
+
+def test_the_severe_globe_carries_a_rap_conus_inset(monkeypatch):
+    """Evan, 2026-09-17: the thermodynamic and kinematic data should be
+    fueled the way the surface charts are. So every severe product ships
+    a CONUS tile off the CONUS models — the ones the CONUS charts draw
+    from — under the GFS world tile, the way build_sfc_tile has always
+    laid RAP/HRRR/RTMA under the global surface blend."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    lx, ly = _lambertish()
+    asked = []
+    monkeypatch.setattr(wm, "fetch_cape_layers",
+                        _conus_cape(gx, gy, (lx, ly), asked))
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    rap = [a for a in asked if a[0] == wm.RAP_CATALOG]
+    assert rap, "the inset never asked RAP for anything"
+    assert rap[0][1] == tuple(fb_meso_global.SEVERE_INSET_EXT), \
+        "the inset asked for the wrong box"
+    ins = t["_insets"]
+    assert len(ins) == 1 and ins[0]["name"] == "CONUS"
+    assert "RAP" in ins[0]["source"], ins[0]["source"]
+    assert ins[0]["fld"] is not None
+    assert ins[0]["area"] < t["area"], \
+        "the inset must be the smaller tile, or the viewer paints it under"
+    # ...and it landed on a REGULAR mesh inside the box, because the wire
+    # format reads an extent off the corners and samples by proportion
+    e = ins[0]["extent"]
+    assert e[0] == pytest.approx(fb_meso_global.SEVERE_INSET_EXT[0]), e
+    assert e[1] <= fb_meso_global.SEVERE_INSET_EXT[1] + 1e-6, e
+    assert ins[0]["fmeta"]["ticks"] == t["fmeta"]["ticks"], \
+        "the inset wears a different ladder and the seam would show it"
+
+
+def test_the_world_tile_carries_the_rap_it_is_given(monkeypatch):
+    """The inset is not a patch laid over the GFS world: the world tile's
+    OWN field takes RAP where RAP covers, feathered inward at the edge,
+    the way build_sfc_tile's world tile is the RAP/HRRR/RTMA blend rather
+    than GFS with a rectangle on it. Alpha-feathering the tile alone is
+    enough for a 2 m temperature and nowhere near enough for CAPE, where
+    the two models can differ by a factor of two and the seam reads as a
+    bright box over the country."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world(nx=361, ny=181)
+    lx, ly = _lambertish()
+    hx, hy = _lambertish(nx=40, ny=24)
+    monkeypatch.setattr(wm, "fetch_cape_layers",
+                        _conus_cape(gx, gy, (lx, ly), hrrr_grid=(hx, hy),
+                                    gfs=1000.0, rap=4000.0, hrrr=4000.0))
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert "RAP" in t["source"] and "HRRR" in t["source"], \
+        "the world tile took the CONUS models' values without saying so"
+
+    # read the world tile's own field back off the wire
+    q = np.frombuffer(base64.b64decode(t["fld"]["b64"]),
+                      dtype="uint8").reshape(t["fld"]["h"], t["fld"]["w"])
+    lo, hi = t["fld"]["lo"], t["fld"]["hi"]
+    val = np.where(q > 0, lo + (q.astype("float64") - 1) / 254.0 * (hi - lo),
+                   np.nan)
+    e = t["extent"]
+    lons = np.linspace(e[0], e[1], t["fld"]["w"])
+    lats = np.linspace(e[2], e[3], t["fld"]["h"])
+
+    def at(lon, lat):
+        return float(val[int(np.argmin(np.abs(lats - lat))),
+                         int(np.argmin(np.abs(lons - lon)))])
+
+    assert at(-98.0, 38.0) > 3000.0, \
+        "the middle of CONUS is still the GFS value"
+    assert at(20.0, 10.0) == pytest.approx(1000.0, abs=60.0), \
+        "a CONUS model reached the other side of the planet"
+    # ...and the handoff is a RAMP, not a cliff: around the source's edge
+    # there are cells holding neither model's value but a mix of the two.
+    mid = np.isfinite(val) & (val > 1200.0) & (val < 3800.0)
+    assert mid.any(), "the seam is a step, not a feather"
+    assert mid.mean() < 0.05, \
+        "the feather smeared RAP across the planet instead of its edge"
+
+
+def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
+    """A late RAP feed, an hour its archive does not carry, a regrid with
+    nothing to interpolate: none of those may take the globe down with
+    them. The world tile is the product; the inset is a sharpening."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+
+    def _cape(ext, catalog=None, valid_dt=None):
+        if catalog in (wm.RAP_CATALOG, fb_meso_global.HRRR_CATALOG):
+            raise RuntimeError("the CONUS feeds are late")
+        return {"lon": gx, "lat": gy,
+                "sbcape": np.full(gx.shape, 1500.0),
+                "sbcin": np.zeros(gx.shape), "layers": {}}
+
+    monkeypatch.setattr(wm, "fetch_cape_layers", _cape)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert t["fld"] is not None and t["_insets"] == []
+    assert "over CONUS" not in t["source"], \
+        "the source line claimed a tier that never landed"
+
+
+def test_hrrr_tiers_only_where_it_posts_the_field(monkeypatch):
+    """HRRR is a 3 km convection-allowing model and its CAPE has storms in
+    it, which is why it is the top tier — but its isobaric stack carries
+    four levels and tops at 500 mb, so a parcel integral cannot be run on
+    it at all. It may therefore tier ONLY on the fields it posts itself
+    (SB/ML/MU CAPE). Everything computed from a profile asks RAP and stops
+    there, and never quietly runs the parcel engine on four levels."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    lx, ly = _lambertish()
+    asked = []
+    monkeypatch.setattr(
+        wm, "fetch_profile_stack",
+        lambda ext, catalog=None, valid_dt=None, stride=1,
+        want_thermo=False, want_winds=False: (
+            asked.append(catalog) or {
+                "p": np.array([100000.0, 85000.0, 50000.0, 30000.0]),
+                "T": np.zeros((4, gx.size)), "RH": np.zeros((4, gx.size)),
+                "Z": np.zeros((4, gx.size)), "U": np.zeros((4, gx.size)),
+                "V": np.zeros((4, gx.size)),
+                "psfc": np.full(gx.size, 101300.0),
+                "lon": gx, "lat": gy}))
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"dcape": np.full(gx.shape, 900.0)})
+    fb_meso_global.build_thermo_tile("dcape")
+    assert wm.RAP_CATALOG in asked, "the CONUS tier never ran"
+    assert fb_meso_global.HRRR_CATALOG not in asked, \
+        "a computed product asked HRRR for a profile it does not carry"
+
+
+def test_a_single_model_frame_ships_no_rap_inset(monkeypatch):
+    """The same rule the upper-air insets and the surface obs follow: a
+    forecast hour or a named-model pick is that model's own solution,
+    whole. RAP has no forecast on this road at all."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(
+        wm, "fetch_cape_layers",
+        lambda ext, catalog=None, valid_dt=None: {
+            "lon": gx, "lat": gy, "sbcape": np.full(gx.shape, 1500.0),
+            "sbcin": np.zeros(gx.shape), "layers": {}})
+    monkeypatch.setattr(fb_meso_global, "_single_model", lambda: True)
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    assert t["_insets"] == []
+
+
+def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):
+    """The five bulk-shear products build on the globe off the SAME
+    functions generate_shear_map calls, wear wm.SHEAR_KINDS' own ladder,
+    and stay FILL-ONLY -- the shear vector is not a wind, and shipping it
+    as u/v would put a forecast nobody made on the readout."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    monkeypatch.setattr(
+        wm, "compute_bulk_shear",
+        lambda p, U, V, Z, ps, depths: {
+            d: (np.full(gx.shape, 20.0), np.zeros(gx.shape)) for d in depths})
+    t = fb_meso_global.build_shear_tile("shear6")
+    spec = wm.SHEAR_KINDS["shear6"]
+    assert t["fmeta"]["label"] == spec["label"]
+    assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
+    assert t["fld"] is not None
+    assert t["u"] is None and t["speed"] is None
+    assert "Chart" in t["source"], \
+        "the missing shear barbs are not named honestly"
+
+    # ...and the effective layer runs the effective-shear body, not this one
+    seen = {}
+    monkeypatch.setattr(
+        wm, "compute_effective_shear",
+        lambda *a, **k: (seen.setdefault("ran", True),
+                         np.full(gx.shape, 30.0), np.zeros(gx.shape),
+                         None)[1:])
+    t2 = fb_meso_global.build_shear_tile("eshear")
+    assert seen.get("ran") and t2["fld"] is not None
+
+
+def test_the_spc_parameters_ride_the_engines_own_field_body(monkeypatch):
+    """Every PARAM_KINDS product goes through wm._param_fields -- the same
+    call generate_param_map makes -- so the globe and the PNG of it cannot
+    compute the same parameter two different ways. The ladder, label and
+    ramp come off wm.param_spec at runtime."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    calls = []
+    real_fields = wm._param_fields
+
+    def _spy(kind, spec, prof, model_label='RAP Analysis'):
+        calls.append((kind, model_label))
+        return real_fields(kind, spec, prof, model_label)
+
+    monkeypatch.setattr(wm, "_param_fields", _spy)
+    monkeypatch.setattr(
+        wm, "compute_kinematics",
+        lambda *a, **k: {"srh1": np.full(gx.shape, 250.0),
+                         "rm_u": np.full(gx.shape, 10.0),
+                         "rm_v": np.zeros(gx.shape),
+                         "rm_spd": np.full(gx.shape, 20.0)})
+    t = fb_meso_global.build_param_tile("srh1")
+    assert calls and calls[0][0] == "srh1"
+    spec = wm.PARAM_KINDS["srh1"]
+    assert t["fmeta"]["label"] == spec["label"]
+    assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
+    assert t["u"] is None, "a helicity tile has no vector to draw"
+
+    # the storm-motion product DOES carry its vector, and says which one
+    t2 = fb_meso_global.build_param_tile("bunkers")
+    assert t2["u"] is not None and t2["speed"] is not None
+    assert "Bunkers" in t2["source"]
+
+
+def test_an_inhibition_ladder_masks_the_other_way(monkeypatch):
+    """ML CIN and the LCL height fill BELOW their mask, not above it: a
+    -300 J/kg cap is more inhibition, not less, and wm.param_mask is the
+    one body that knows which way each ladder runs."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    _stack_stub(monkeypatch, gx, gy)
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"mlcin": np.full(gx.shape, -150.0)})
+    t = fb_meso_global.build_param_tile("mlcin")
+    assert t["fld"] is not None, "a -150 J/kg cap should fill"
+
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"mlcin": np.full(gx.shape, -5.0)})
+    t2 = fb_meso_global.build_param_tile("mlcin")
+    assert t2["fld"] is None, "a -5 J/kg world is uncapped and fills nothing"
 
 
 def test_composites_ride_compute_composites(monkeypatch):
@@ -384,18 +778,99 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
     esrc = open(wm.__file__, encoding="utf-8").read()
     assert "1000.0 + np.asarray(hgt1000) / 8.0" in gsrc
     assert "1000.0 + np.asarray(hgt1000) / 8.0" in esrc
-    for probe in ("#2E7DFF", "#FF4536", "#B84DFF", "#FF8C1A",
-                  "{528, 540, 570}"):
+    for probe in ("#2E7DFF", "#FF4536", "#B84DFF", "#FF8C1A", "#D62728",
+                  "{528, 540, 570, 600}"):
         assert probe in gsrc and probe in esrc, probe
     assert "fb_boxology.WARM_COLOR" in gsrc and "fb_boxology.COLD_COLOR" in gsrc
     # one body: the chart shades via shade_boxes, whose bands come from
-    # box_shading — the globe ships box_shading's field directly
-    assert "fb_boxology.box_shading" in gsrc
+    # box_shading — box_fields' band, which the globe ships directly
+    assert "fb_boxology.box_fields" in gsrc
     assert "fb_boxology.shade_boxes" in esrc
+    # ...and one terrain taper: both fade over the ground sample_dem reads.
+    # The CHART still calls it inline; the globe reads it ONCE into `elev` and
+    # hands the same array to the box shading and to the air-mass overlays,
+    # which is why this checks the taper reaches the call rather than pinning
+    # one expression -- the sibling test below counts the reads.
+    assert "elev_m=fb_boxology.sample_dem(grid_x, grid_y)" in esrc
+    assert "return bx.sample_dem(grid_x, grid_y)" in gsrc
+    assert "elev_m=elev)" in gsrc
     # the precip layer's ladder and its color table, both copies
     for probe in ("[0.2, 0.5, 1, 2, 4, 8, 16, 32]", "'#9BE29B'", "'#C21F1F'",
                   "'#7A0F0F'"):
         assert probe in gsrc and probe in esrc, probe
+
+
+def test_the_globe_boxology_carries_the_charts_terrain_taper(monkeypatch):
+    """The chart has faded boxology over high ground since the 09-07 tapers.
+    The globe's call predated them and never got elev_m, so the globe shaded
+    every plateau the chart withdraws -- 593 top-rung knots on Antarctica
+    on 09-16. The page must hand box_fields the elevation sample_dem reads
+    for its own mesh."""
+    import fb_boxology
+    gx, gy, *_ = _world()
+
+    def fake_blend(level, extent):
+        h = np.full(gx.shape, 5640.0 if level == 50000 else 120.0)
+        return gx, gy, h, None, None, None, None
+
+    ground = np.full(gx.shape, 2500.0)
+    meshes, seen = [], {}
+
+    def fake_sample(lon2d, lat2d):
+        meshes.append((np.asarray(lon2d).shape, np.asarray(lat2d).shape))
+        return ground
+
+    real = fb_boxology.box_fields
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    monkeypatch.setattr(fb_boxology, "sample_dem", fake_sample)
+    monkeypatch.setattr(fb_boxology, "box_fields", spy)
+    fb_meso_global.build_thickness_tile()
+    assert seen.get("elev_m") is ground
+    assert meshes == [(gx.shape, gy.shape)]      # the blend's own mesh
+
+
+def test_the_thickness_page_ships_each_boxs_time_beside_its_band(monkeypatch):
+    """The hover's hours per box ride the wire as their own byte per node,
+    decoded by the words and scale in box_meta["time"]: a code exactly where
+    a box is shaded, 0 everywhere else, so the readout can never time a box
+    the shade does not draw."""
+    import base64
+    import fb_boxology
+    lon = np.arange(-180.0, 180.01, 0.5)
+    lat = np.arange(-60.0, 60.01, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    x = np.radians(gx) * fb_boxology.EARTH_R * np.cos(np.radians(gy))
+    y = np.radians(gy) * fb_boxology.EARTH_R
+
+    def fake_blend(level, extent):
+        # 1000 hPa heights rising east (4 hPa per 300 km), thickness falling
+        # poleward (6 dam per 300 km): isobars crossing thickness lines in
+        # ~300 km boxes, ~9 K/day at 45N and ~40 cells of this mesh apiece
+        z1000 = 32.0 * x / 3e5
+        if level == 100000:
+            return gx, gy, z1000, None, None, None, None
+        if level == 50000:
+            return gx, gy, z1000 + 5500.0 - 60.0 * np.abs(y) / 3e5, \
+                None, None, None, None
+        return gx, gy, z1000, None, None, None, None
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_thickness_tile()
+    ny, nx = t["shape"]
+    band = np.frombuffer(base64.b64decode(t["box"]), dtype="uint8"
+                         ).reshape(ny, nx).astype(int) - 8
+    code = np.frombuffer(base64.b64decode(t["boxt"]), dtype="uint8"
+                         ).reshape(ny, nx)
+    assert (band != 0).any(), "the fixture shades nothing to time"
+    assert np.array_equal(code > 0, band != 0)
+    meta = t["box_meta"]["time"]
+    assert meta == fb_boxology.box_time_meta()
+    assert (code[band != 0] <= meta["steps"]).any(), "nothing was timed"
 
 
 def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
@@ -403,7 +878,7 @@ def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
     monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
     monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
-    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
         lambda rap, hrrr, rtma, ext, gfs_data=None:
@@ -492,8 +967,13 @@ def test_emit_for_routes_the_jets_to_their_own_path(monkeypatch, tmp_path):
     out = fb_meso_global.emit_for(str(tmp_path), "wind300")
     assert out.endswith("global_300mb.html")
     with pytest.raises(ValueError, match="no globe form"):
-        # eshear: the one family with no path at all (RAP-native levels)
-        fb_meso_global.emit_for(str(tmp_path), "eshear")
+        # The outlook and hazard charts are the products with no path at
+        # all, and never will have one: they are fetched PNGs re-framed,
+        # so there is no field to put on the wire (see fb_mapwin's note on
+        # why they are absent from the panel too). Everything the panel
+        # DOES list builds -- the bulk-shear ladder and the rest of SPC's
+        # two pages joined on 2026-09-17.
+        fb_meso_global.emit_for(str(tmp_path), "wwa")
 
 
 def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
@@ -522,7 +1002,7 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
     monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_gfs_sfc",
-                        lambda e, buffer=8.0: {})
+                        lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
         lambda rap, hrrr, rtma, ext, gfs_data=None:
@@ -562,6 +1042,92 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
 
     out = fb_meso_global.emit_for(str(tmp_path), "mslp")
     assert out.endswith("global_mslp.html")
+
+
+def test_a_blended_surface_frame_without_its_fringe_does_not_build(
+        monkeypatch):
+    """Rule 3, at the tier that owns five sixths of the planet.
+
+    07 Sep 2026 18Z: the GFS surface fetch came back empty, the blend fell
+    to RAP / HRRR / RTMA alone, and the page shipped anyway — isobars and
+    barbs stopping dead at the CONUS border while the temperature fill,
+    the one field that bypasses interp_group's extrapolation mask, fanned
+    Kansas's edge values out over the Pacific in Voronoi wedges. A world
+    map made of one continent's air.
+
+    A blended global frame with no fringe is now refused outright, so the
+    complete build already on disk keeps the pane."""
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {"temp": 1})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: None)
+    monkeypatch.setattr(wm, "blend_surface_models",
+                        lambda *a, **k: pytest.fail(
+                            "the blend ran without a fringe to blend"))
+    for build in (lambda: fb_meso_global.build_sfc_tile(),
+                  lambda: fb_meso_global.build_sfc_extra_tile("surfdew")):
+        with pytest.raises(RuntimeError, match="fringe is unavailable"):
+            build()
+
+
+def test_the_surface_source_line_names_the_fringe_that_arrived(monkeypatch):
+    """The frame credits the model that actually filled the outer ring.
+    An ECMWF frame used to say "GFS beyond" over ECMWF's own field."""
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_sfc_browse",
+                        lambda e, buffer=0.0: _fringe())
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
+             np.zeros_like(gx), np.zeros_like(gx),
+             np.full(gx.shape, 1013.0)))
+    monkeypatch.setattr(wm, "ingest_surface_obs", lambda *a, **k: ([], []))
+    assert "GFS beyond" in fb_meso_global.build_sfc_tile()["source"]
+    monkeypatch.setattr(fb_meso_global, "_TIME_MODEL", "ecmwf")
+    src = fb_meso_global.build_sfc_tile()["source"]
+    assert "ECMWF IFS beyond" in src and "GFS beyond" not in src
+
+
+def test_the_temperature_background_stops_short_of_inventing_a_world():
+    """The blend's ONE unmasked field, bounded.
+
+    Temperature skips interp_group's 0.3° extrapolation mask on purpose —
+    the chart wants the Gulf and the Atlantic shelf filled out of the
+    models that ring them, not a hole around every domain. Unbounded, that
+    same line let a CONUS-only cloud answer for the whole planet. The
+    background now stops at SFC_BACKGROUND_MAX_DEG, which has to be far
+    enough that a bounded chart never notices and near enough that an
+    ocean away is blank."""
+    lon = np.arange(-125.0, -66.0, 0.5)
+    lat = np.arange(25.0, 49.5, 0.5)
+    LO, LA = np.meshgrid(lon, lat)
+    conus_only = {"lon": LO, "lat": LA,
+                  "temp": 70.0 + 0.3 * (LO + 95.0) - 0.8 * (LA - 37.0),
+                  "dewpoint": np.full(LO.shape, 55.0),
+                  "pressure": np.full(LO.shape, 1013.0),
+                  "u": np.full(LO.shape, 10.0), "v": np.zeros_like(LO)}
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    wm.EXTENT[:] = ext
+    gy, gx, g_temp, *_ = wm.blend_surface_models(
+        conus_only, None, None, ext, gfs_data=None)
+
+    def at(lon_q, lat_q):
+        return g_temp[int(np.argmin(np.abs(gy[:, 0] - lat_q))),
+                      int(np.argmin(np.abs(gx[0] - lon_q)))]
+
+    assert np.isfinite(at(-95.0, 39.0)), "the models' own ground went blank"
+    assert np.isfinite(at(-70.0, 39.0)), \
+        "the shelf just off the coast is the background this fill is for"
+    for away in ((120.0, 40.0), (-150.0, -40.0), (60.0, 0.0), (0.0, 70.0)):
+        assert not np.isfinite(at(*away)), \
+            f"Kansas is still answering for {away}"
+    assert np.isfinite(g_temp).mean() < 0.10, \
+        "a CONUS cloud is filling more of the planet than CONUS"
 
 
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
@@ -851,3 +1417,972 @@ def test_every_globe_tile_goes_through_the_terrain_door():
     assert "fb_meso_web.tile(" not in outside, (
         "a globe tile is being built around _tile, and will have no terrain")
     assert src.count("fb_meso_web.tile(") == 1
+
+
+def test_the_isobars_trace_on_the_blends_own_grid_not_the_wire():
+    """Higher-resolution isobars, measured against a contour whose true
+    shape is known.
+
+    A radial pressure field puts the 1000-mb isobar on an exact circle,
+    so the traced polyline can be compared with the answer rather than
+    with itself. The old path — thin to the half-degree wire, contour,
+    then keep every other vertex — cut that circle into visible facets;
+    tracing on the blend's own grid and simplifying by SHAPE instead of by
+    count holds it to a fraction of a grid cell."""
+    lon = np.arange(-30.0, 30.01, 0.25)
+    lat = np.arange(20.0, 70.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # p = 1013 - 30 * exp(-(r/R)^2): the 1000-mb ring is a circle about
+    # (0, 45) whose radius solves 30 * exp(-(r/R)^2) = 13, in degrees.
+    r2 = (gx - 0.0) ** 2 + (gy - 45.0) ** 2
+    R = 10.0
+    g_p = 1013.0 - 30.0 * np.exp(-r2 / (R * R))
+    want = R * np.sqrt(np.log(30.0 / 13.0))
+
+    lines = fb_meso_global._mslp_lines(gx, gy, g_p)
+    ring = [ln for ln in lines if ln["dam"] == 1000.0]
+    assert ring, "the 1000-mb ring did not trace"
+    pts = np.asarray(max((ln["pts"] for ln in ring), key=len), dtype="float64")
+    rad = np.hypot(pts[:, 0], pts[:, 1] - 45.0)
+    # Every vertex sits on the true circle to well inside one grid cell.
+    assert float(np.max(np.abs(rad - want))) < 0.05, \
+        f"traced radius wandered: {float(np.max(np.abs(rad - want))):.3f}°"
+    # And the CHORDS do too — a facet cutting the corner is the artifact
+    # this change exists to remove, and it shows up between the vertices,
+    # not at them. Sagitta of each chord vs the true arc.
+    mid = 0.5 * (pts[:-1] + pts[1:])
+    sag = np.abs(np.hypot(mid[:, 0], mid[:, 1] - 45.0) - want)
+    assert float(np.max(sag)) < fb_meso_global.LINE_TOL_DEG * 3, \
+        f"chord sagged {float(np.max(sag)):.3f}° off the arc"
+
+
+def test_douglas_peucker_keeps_the_bends_and_drops_the_straights():
+    """The vertex budget goes where the shape is."""
+    simp = fb_meso_global._simplify
+    straight = np.stack([np.linspace(0.0, 10.0, 400),
+                         np.linspace(0.0, 5.0, 400)], axis=1)
+    out = simp(straight, 0.02)
+    assert len(out) == 2, "a straight run kept interior vertices"
+    assert out[0].tolist() == straight[0].tolist()
+    assert out[-1].tolist() == straight[-1].tolist()
+
+    # A sawtooth whose teeth are far larger than the tolerance keeps
+    # every one of them.
+    x = np.arange(0.0, 20.0, 0.5)
+    y = np.where(np.arange(x.size) % 2 == 0, 0.0, 1.0)
+    teeth = np.stack([x, y], axis=1)
+    assert len(simp(teeth, 0.02)) == len(teeth)
+    # ...and a ripple entirely under it does not.
+    y2 = np.where(np.arange(x.size) % 2 == 0, 0.0, 0.001)
+    assert len(simp(np.stack([x, y2], axis=1), 0.02)) == 2
+
+
+def test_the_isobar_band_extends_like_the_chart_does():
+    """draw_isobars' beyond-the-band rungs, mirrored.
+
+    A fixed 950-1050 ladder leaves a deep tropical cyclone or a Siberian
+    high drawing as a blank disc inside its last ring. The chart extends
+    the band to cover its own field, doubling the step while the extension
+    would run past 8 lines; so does the globe."""
+    import inspect
+    src = inspect.getsource(wm.draw_isobars)
+    for needle in ("gaussian_filter(grid_p, sigma=3.0)", "while gap / s > 8:",
+                   "if lo < levels[0]:", "if hi > levels[-1]:"):
+        assert needle in src, (
+            f"draw_isobars changed ({needle!r}) — retune _isobar_band")
+
+    base = np.arange(*fb_meso_global.SFC_ISOBAR_LADDER)
+    # A field inside the band changes nothing.
+    inside = np.array([[960.0, 1040.0]])
+    assert np.array_equal(fb_meso_global._isobar_band(base, inside), base)
+    # A 928-mb core opens rungs below the floor, still on the 2-mb step
+    # (22 mb of extension is 11 rungs, inside the 8-line doubling gate at
+    # a doubled step of 4).
+    deep = np.array([[928.0, 1010.0]])
+    lv = fb_meso_global._isobar_band(base, deep)
+    assert lv.min() <= 928.0 and lv.max() == base.max()
+    assert (lv[1] - lv[0]) in (2.0, 4.0)
+    # A 1063-mb high opens them above the ceiling.
+    high = np.array([[1000.0, 1063.0]])
+    lv2 = fb_meso_global._isobar_band(base, high)
+    assert lv2.max() >= 1063.0 and lv2.min() == base.min()
+    # An all-NaN field is not an occasion to invent a ladder.
+    assert np.array_equal(
+        fb_meso_global._isobar_band(base, np.full((2, 2), np.nan)), base)
+
+
+def test_the_surface_isotherms_wear_the_sign_inks(monkeypatch):
+    """The chart's 5 °F ladder in the temperature charts' sign inks: red
+    above freezing, blue below, and the 32 °F line — off the ladder,
+    drawn anyway — bold purple and key. The DRAWN chart keeps its
+    colormap-hued draw_labeled_isotherms family; the tripwires pin that
+    the step and span here still mirror it."""
+    import inspect
+    src = inspect.getsource(wm.generate_mslp_temp_map)
+    assert "draw_labeled_isotherms(" in src and "interval=5" in src, \
+        "the surface chart's isotherms moved — retune the globe's copy"
+    isrc = inspect.getsource(wm.draw_labeled_isotherms)
+    assert "np.arange(-40, 121, interval)" in isrc, \
+        "draw_labeled_isotherms' ladder changed — retune _sfc_isotherms"
+    assert fb_meso_global.SFC_ISOTHERM_STEP == 5.0
+
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # -12 °F at the south edge to 102 °F at the north, so the -10 and 100
+    # rungs both lie strictly inside the field and trace — 32 included
+    temp = -12.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 114.0
+    lines = fb_meso_global._sfc_isotherms(gx, gy, temp)
+    assert lines, "a sloped temperature field traced no isotherms"
+    vals = sorted({ln["v"] for ln in lines})
+    assert all(-40.0 <= v <= 120.0 and (v % 5.0 == 0 or v == 32.0)
+               for v in vals), vals
+    assert vals[0] == -10.0 and vals[-1] == 100.0
+    assert 32.0 in vals, "the freezing line must draw off the 5 °F ladder"
+    assert all(len(ln["pts"]) >= 2 for ln in lines)
+
+    for ln in lines:
+        if ln["v"] == 32.0:
+            assert ln["c"] == fb_meso_global.UA_ISO_ZERO
+        elif ln["v"] > 32.0:
+            assert ln["c"] == fb_meso_global.UA_ISO_WARM
+        else:
+            assert ln["c"] == fb_meso_global.UA_ISO_COLD
+        # only the freezing line is key — bold, never thinned, always named
+        assert bool(ln.get("key")) == (ln["v"] == 32.0)
+
+
+def test_the_upper_air_isotherms_ink_by_sign_and_bold_the_freezing_line():
+    """The temperature charts' 5 °C family: rungs off the field's own
+    span, red above freezing, blue below, and 0 °C purple wearing the
+    `key` flag the viewer bolds and always labels."""
+    assert fb_meso_global.UA_ISOTHERM_STEP == 5.0
+
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # -12 °C at the south edge to +12 °C at the north: the -10..10 rungs
+    # all lie strictly inside the field, freezing line included
+    temp = -12.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 24.0
+    lines = fb_meso_global._ua_isotherms(gx, gy, temp)
+    assert lines, "a sloped temperature field traced no isotherms"
+    vals = sorted({ln["v"] for ln in lines})
+    assert vals == [-10.0, -5.0, 0.0, 5.0, 10.0]
+    assert all(len(ln["pts"]) >= 2 for ln in lines)
+    for ln in lines:
+        if ln["v"] > 0:
+            assert ln["c"] == fb_meso_global.UA_ISO_WARM
+        elif ln["v"] < 0:
+            assert ln["c"] == fb_meso_global.UA_ISO_COLD
+        else:
+            assert ln["c"] == fb_meso_global.UA_ISO_ZERO
+        # only the freezing line is key — it must never thin out of a zoom
+        assert bool(ln.get("key")) == (ln["v"] == 0.0)
+
+    # an all-NaN field traces nothing rather than raising
+    assert fb_meso_global._ua_isotherms(gx, gy, np.full_like(temp, np.nan)) \
+        == []
+
+
+def test_the_field_contour_families_are_an_analysts_call():
+    """Which fills contour their own field, and on whose ladder: wind gets
+    isotachs from 40 kt up, RH the 30/50/70/90 saturation rungs with 70 as
+    the key, theta-e and dewpoint their ladders — and the signed cellular
+    fields stay fill-only on purpose."""
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    slope = (gy - gy.min()) / (gy.max() - gy.min())
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "wind_speed", gx, gy, 5.0 + slope * 110.0,
+        cmap="YlOrBr", lo=20, hi=180)
+    assert (unit, step) == (" kt", 20.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals and vals[0] == 40.0 and all(v % 20 == 0 for v in vals), \
+        "isotachs start at 40 kt, every 20"
+    # each isotach wears its own rung on the fill's colorbar
+    from matplotlib import colormaps
+    cm = colormaps["YlOrBr"]
+    for ln in iso:
+        want = "#%02x%02x%02x" % tuple(
+            int(round(c * 255)) for c in cm((ln["v"] - 20) / 160.0)[:3])
+        assert ln["c"] == want, f"{ln['v']} kt is not its colorbar rung"
+    # without a ramp handed in (the caller has no cmap), plain dashed
+    iso, _u, _s = fb_meso_global._field_isolines(
+        "wind_speed", gx, gy, 5.0 + slope * 110.0)
+    assert iso and not any(ln.get("c") for ln in iso)
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "relative_humidity", gx, gy, slope * 100.0)
+    assert (unit, step) == ("%", 20.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals == [30.0, 50.0, 70.0, 90.0]
+    for ln in iso:
+        assert bool(ln.get("key")) == (ln["v"] == 70.0), \
+            "70% is the key rung, and only 70%"
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "theta_e", gx, gy, 300.0 + slope * 42.0,
+        cmap="turbo", lo=240, hi=380)
+    assert (unit, step) == ("K", 5.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals and all(v % 5 == 0 for v in vals)
+    assert all(ln.get("c", "").startswith("#") for ln in iso), \
+        "theta-e rungs ride the fill's colorbar"
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "dewpoint", gx, gy, -12.0 + slope * 24.0)
+    assert (unit, step) == ("°C", 5.0)
+    assert iso and not any(ln.get("c") or ln.get("key") for ln in iso), \
+        "dewpoint rungs are the plain dashed family"
+
+    # temperature routes to the sign-inked family
+    iso, unit, step = fb_meso_global._field_isolines(
+        "temperature", gx, gy, -12.0 + slope * 24.0)
+    assert iso and all("c" in ln for ln in iso)
+
+    # the signed cellular fields ship no lines
+    for var in ("vorticity", "divergence", "temp_advection",
+                "moisture_advection", "frontogenesis"):
+        assert fb_meso_global._field_isolines(var, gx, gy, slope) \
+            == ([], "", None), var
+
+
+def test_the_shortwave_axes_ride_the_globe(monkeypatch):
+    """The 500/700 trough/ridge tracer, harvested as geometry: the
+    engine's OWN draw_shortwave_axes on a throwaway axes, its kept axes
+    read back through _AXES_DEBUG_SINK as lon/lat runs — and only at the
+    levels whose drawn charts run it."""
+    lon = np.arange(-140.0, -59.99, 0.5)
+    lat = np.arange(20.0, 60.01, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    slope = (gy - gy.min()) / (gy.max() - gy.min())
+    # a wave train deep enough to clear the flank gate at 700 (40 m
+    # contour interval): 80 m crests riding a poleward height drop
+    hgt = 3200.0 - 350.0 * slope + 80.0 * np.sin(np.radians(gx) * 5)
+    u = np.full_like(hgt, 10.0)
+    v = np.zeros_like(hgt)
+    monkeypatch.setattr(wm, "EXTENT", [-140.0, -60.0, 20.0, 60.0])
+
+    axes = fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 70000)
+    assert axes, "a waved height field traced no shortwave axes"
+    for a in axes:
+        assert a["kind"] in ("TROUGH", "RIDGE")
+        assert len(a["pts"]) >= 2
+        for p in a["pts"]:
+            assert -140.0 <= p[0] <= -60.0 and 20.0 <= p[1] <= 60.0
+    # the sink is restored, not left armed
+    assert wm._AXES_DEBUG_SINK is None
+    # off the 500/700 pair the tracer stands down
+    assert fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 85000) == []
+
+
+def test_the_seam_padded_global_grid_is_trimmed_to_one_wrap(monkeypatch):
+    """The real blend's wire grid runs −180.5..180.25 — its own seam
+    padding, 360.75° of longitude. The engine pads the seam AGAIN for a
+    wrapping domain, and scipy refused the overlapping axis (the first
+    real build traced no axes). The tracer must hand it exactly one
+    clean wrap, [−180, 180), strictly ascending."""
+    lon = np.arange(-180.5, 180.26, 0.25)          # the blend's own padding
+    lat = np.arange(-89.5, 89.51, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    hgt = np.full_like(gx, 3000.0)
+    u = v = np.zeros_like(gx)
+    monkeypatch.setattr(wm, "EXTENT", [-180.0, 180.0, -89.5, 89.5])
+
+    seen = []
+
+    def _spy(ax, grid_x, grid_y, *_a, **_k):
+        seen.append(np.asarray(grid_x)[0, :])
+        return 0, 0
+    monkeypatch.setattr(wm, "draw_shortwave_axes", _spy)
+    fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 70000)
+    assert seen, "the tracer never reached the engine"
+    for row in seen:
+        assert row[0] >= -180.0 and row[-1] < 180.0
+        assert np.all(np.diff(row) > 0), "lon must be strictly ascending"
+        assert row[-1] - row[0] < 360.0, "one wrap, no duplicated seam"
+
+
+def test_theta_e_is_boltons():
+    """compute_theta_e against Bolton eq 39 ballparks: a saturated 20 °C
+    parcel at 850 hPa carries ~360 K, and drying the air can only lower
+    it."""
+    t = np.full((4, 4), 293.15)
+    wet = wm.compute_theta_e(t, np.full((4, 4), 100.0), 85000)
+    assert 350.0 < float(wet[0, 0]) < 370.0
+    dry = wm.compute_theta_e(t, np.full((4, 4), 20.0), 85000)
+    assert np.all(dry < wet)
+    # and the globe's derivation is the engine's function, temp in K
+    got = fb_meso_global._derive("theta_e", 85000, None, None, None, None,
+                                 t, np.full((4, 4), 100.0))
+    assert np.allclose(got, wet)
+
+
+# ---------------------------------------------------------------------------
+# THE TIME AXIS — the same page at another hour.
+#
+# THE RULES THESE PIN.
+#
+# 4. Time travel is the ENGINE'S own machinery, aimed: the archive side is
+#    weather_maps' --past state (ANALYSIS_DT — Best series, archived obs,
+#    tier cycles landing on the hour), the forecast side raises
+#    FORECAST_HOUR so the analysis-only tiers gate themselves out. Nothing
+#    is re-fetched by private code that could drift from the charts.
+#
+# 5. A frame must not pass for the live analysis: its basename carries the
+#    absolute valid hour, its source line says archive or forecast, and a
+#    forecast frame ships no insets, no observations, and no CONUS surface
+#    trio — nothing has been measured at a future hour, and RTMA's Best
+#    series would answer a future ask with its LAST analysis wearing the
+#    asked-for hour.
+#
+# 6. The engine is borrowed WITH its clock: _release_engine clears
+#    ANALYSIS_DT on every exit path, because reset_engine deliberately
+#    does not (it is CLI state, not an adapter hook).
+from datetime import datetime, timedelta, timezone
+
+
+@pytest.fixture()
+def _clock(monkeypatch):
+    """A reference cycle RELATIVE TO NOW — set_valid_time's window checks
+    and its archive/forecast boundary read the real clock, so a hardcoded
+    date here is a test that rots in three days — plus an offline
+    hourly-cycle resolver, and a clean time state either side of the
+    test."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                             microsecond=0)
+    run = now - timedelta(hours=4)
+    run = run.replace(hour=(run.hour // 6) * 6)
+
+    def _fake_resolve(t):
+        """The real resolver's shape, offline: newest 6-hourly cycle at or
+        before the target, fhr = the hours between."""
+        c = run
+        while c > t:
+            c -= timedelta(hours=6)
+        return c, int(round((t - c).total_seconds() / 3600.0))
+
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", _fake_resolve)
+    monkeypatch.setattr(fb_meso_global, "_resolve_ecmwf", _fake_resolve)
+    # the forecast consensus is a TRY that reaches data.ecmwf.int — a unit
+    # test answers it "unavailable" and the blend degrades to GFS alone;
+    # the consensus tests below override this with their own fake fields
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_upper",
+                        lambda level_pa, run_fhr: None)
+    yield run
+    fb_meso_global.set_valid_time(None)
+    fb_meso_global.set_model("blend")
+    wm.ANALYSIS_DT = None
+
+
+def test_an_hour_behind_the_clock_is_the_archive_road(_clock):
+    t = fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    assert not fb_meso_global._forecast_frame()
+    suffix = fb_meso_global._apply_time(wm)
+    assert wm.ANALYSIS_DT == t, "the archive hour never reached the engine"
+    assert wm.FORECAST_HOUR == 0, "an archive frame must keep its tiers"
+    assert suffix == " · archive"
+    fb_meso_global._release_engine(wm)
+    assert wm.ANALYSIS_DT is None, "rule 6: the borrowed clock leaked"
+
+
+def test_an_hour_ahead_of_the_clock_is_a_single_model_forecast(_clock):
+    target = _clock + timedelta(hours=30)
+    t = fb_meso_global.set_valid_time(target.strftime("%Y%m%d%H"))
+    assert fb_meso_global._forecast_frame()
+    suffix = fb_meso_global._apply_time(wm)
+    assert wm.ANALYSIS_DT == t
+    # the lead is measured from NOW (the archive/forecast boundary), and
+    # _clock sits 4-9 h behind now — so +30 h from the cycle is +21..+26 h
+    # of real lead, and the exact figure is the clock's to decide
+    lead = int(round((target - datetime.now(timezone.utc))
+                     .total_seconds() / 3600.0))
+    assert wm.FORECAST_HOUR == max(1, lead), \
+        "the analysis-only tiers gate on FORECAST_HOUR and it never rose"
+    assert suffix == f" · forecast +{max(1, lead)} h"
+    fb_meso_global._release_engine(wm)
+    assert wm.ANALYSIS_DT is None and wm.FORECAST_HOUR == 0
+
+
+def test_hours_the_feeds_cannot_serve_are_refused(_clock):
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ValueError, match="archive window"):
+        fb_meso_global.set_valid_time(
+            (now - timedelta(hours=fb_meso_global.PAST_LIMIT_H + 24))
+            .strftime("%Y%m%d%H"))
+    with pytest.raises(ValueError, match="horizon"):
+        fb_meso_global.set_valid_time(
+            (now + timedelta(hours=fb_meso_global.FUTURE_LIMIT_H + 24))
+            .strftime("%Y%m%d%H"))
+    # a refused ask leaves the state LIVE, not half-aimed
+    fb_meso_global.set_valid_time(None)
+    assert fb_meso_global._frame_suffix() == ""
+    assert fb_meso_global._apply_time(wm) == ""
+    assert wm.ANALYSIS_DT is None
+
+
+def test_frames_file_by_their_absolute_valid_hour(_clock):
+    stamp = (_clock - timedelta(hours=18)).strftime("%Y%m%d%H")
+    t = fb_meso_global.set_valid_time(stamp)
+    assert fb_meso_global._frame_suffix() == f"_v{stamp}"
+    # ONE naming door for the builder and the GUI's lookups alike
+    assert fb_meso_global.product_stem("wind300") == "global_300mb"
+    assert fb_meso_global.product_stem("wind200") == "global_200mb"
+    assert fb_meso_global.product_stem("temp850") == "global_temp850"
+    assert fb_meso_global.product_stem("mslp") == "global_mslp"
+    assert fb_meso_global.frame_stem("wind300", t) == \
+        f"global_300mb_v{stamp}"
+    assert fb_meso_global.frame_stem("temp850", stamp) == \
+        f"global_temp850_v{stamp}"
+
+
+def test_a_forecast_frame_ships_no_insets_and_names_gfs_alone(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    seen = {"extents": []}
+
+    def fake_blend(level, extent):
+        seen["extents"].append(list(extent))
+        lon = np.linspace(-180.0, 180.0, 41)
+        lat = np.linspace(-85.0, 85.0, 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        return gx, gy, z, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    tile = fb_meso_global.build_product_tile("temp850")
+    assert seen["extents"] == [[-180.0, 180.0, -89.5, 89.5]], \
+        "a single-model frame re-blended an inset it must not ship"
+    assert tile["_insets"] == []
+    assert tile["source"].startswith("GFS 0.25° · forecast +"), \
+        tile["source"]
+
+
+def test_an_archive_frame_keeps_the_full_blend_and_its_insets(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    seen = {"extents": []}
+
+    def fake_blend(level, extent):
+        seen["extents"].append(list(extent))
+        lon = np.linspace(-180.0, 180.0, 41)
+        lat = np.linspace(-85.0, 85.0, 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        return gx, gy, z, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    tile = fb_meso_global.build_product_tile("temp850")
+    # world + the two regional insets, exactly as a live build
+    assert len(seen["extents"]) == 3
+    assert tile["source"].endswith(" · archive")
+    assert "NAM 3 km" in tile["source"], \
+        "an archive frame is the full blend and must say so"
+
+
+def test_a_forecast_surface_frame_has_no_trio_and_no_obs(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    called = {"trio": 0, "obs": 0, "gfs": 0}
+    lon = np.arange(-180.0, 180.01, 10.0)
+    lat = np.arange(-80.0, 80.01, 10.0)
+    gx, gy = np.meshgrid(lon, lat)
+    flat = np.full(gx.shape, 60.0)
+
+    for name in ("fetch_rap_full", "fetch_hrrr_sfc", "fetch_rtma_sfc"):
+        monkeypatch.setattr(
+            wm, name,
+            lambda *a, _n=name, **k: called.__setitem__(
+                "trio", called["trio"] + 1))
+    monkeypatch.setattr(
+        wm, "fetch_gfs_sfc",
+        lambda *a, **k: called.__setitem__("gfs", called["gfs"] + 1))
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        (gy, gx, flat, flat - 10.0, flat * 0.0, flat * 0.0, flat + 953.0))
+    monkeypatch.setattr(
+        wm, "ingest_surface_obs",
+        lambda *a, **k: called.__setitem__("obs", called["obs"] + 1))
+    monkeypatch.setattr(fb_meso_global, "_pressure_centers",
+                        lambda *a: [])
+    tile = fb_meso_global.build_sfc_tile()
+    assert called["trio"] == 0, \
+        "RTMA has no forecast — the trio must sit a future hour out"
+    assert called["obs"] == 0, "nothing has been measured at a future hour"
+    assert called["gfs"] == 1
+    assert tile["obs"] == []
+    assert tile["source"].startswith("GFS 0.25° surface · no observations")
+
+
+def test_the_gfs_upper_fetch_honors_the_browsed_hour(_clock, monkeypatch):
+    """us_weather_maps.fetch_gfs_upper predates --past; the globe's time
+    rail taught it wm.ANALYSIS_DT — the Best-series handle AND the hour
+    filter, exactly the contract every CONUS fetcher keeps."""
+    import us_weather_maps as us
+    used = {"best": 0, "latest": 0, "times": []}
+
+    class _Q:
+        def lonlat_box(self, **k): pass
+        def accept(self, *_a): pass
+        def add_lonlat(self, *_a): pass
+        def variables(self, *_a): pass
+        def vertical_level(self, *_a): pass
+        def time(self, t): used["times"].append(t)
+
+    class _DS:
+        def query(self):
+            return _Q()
+
+    class _Boom(RuntimeError):
+        pass
+
+    monkeypatch.setattr(
+        wm, "_tds_subset",
+        lambda url: used.__setitem__("best", used["best"] + 1) or _DS())
+    monkeypatch.setattr(
+        wm, "latest_dataset",
+        lambda url: (_ for _ in ()).throw(_Boom("latest.xml opened")))
+    monkeypatch.setattr(
+        us, "_polite_get_data",
+        lambda *a, **k: (_ for _ in ()).throw(_Boom("stop before network")))
+
+    t = fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    fb_meso_global._apply_time(wm)
+    try:
+        assert us.fetch_gfs_upper(50000) is None   # the fetch eats _Boom
+        assert used["best"] == 1, "the browse hour rode the newest run"
+        assert used["times"] == [t.replace(tzinfo=None)], \
+            "no hour filter went on the Best-series query"
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+# ---------------------------------------------------------------------------
+# THE HOURLY ROAD — rungs between the Best series' 3-hourly steps.
+#
+# 7. The Best axis is 3-hourly and NCSS SNAPS a missing hour to its
+#    neighbor — so an off-grid hour must never reach it. The GFS base
+#    swaps for the NOMADS hourly file (the NAM nest's own filter road),
+#    resolved to the cycle that lands on the hour, and the frame's source
+#    line names that cycle and lead.
+# 8. What cannot follow says so: the parcel/composite families keep the
+#    3-hour ladder (hour_served, asked by the GUI before any build), and
+#    the thickness precip layer sits hourly frames out.
+def test_an_off_grid_hour_rides_the_nomads_hourly_road(_clock, monkeypatch):
+    t = fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=5)).strftime("%Y%m%d%H"))
+    assert fb_meso_global._off_grid(t)
+    cycle, fhr = fb_meso_global._TIME_HOURLY
+    assert cycle == _clock - timedelta(hours=6) and fhr == 1, \
+        "the hourly rung must resolve to the cycle that LANDS on it"
+    import us_weather_maps as us
+    suffix = fb_meso_global._apply_time(wm, us)
+    try:
+        assert wm.fetch_upper_air_model is \
+            fb_meso_global._fetch_gfs_upper_hourly, \
+            "an off-grid hour must never reach the snapping Best axis"
+        assert "archive" in suffix and f"F{fhr:03d}" in suffix, suffix
+        # the precip layer is a Best-series read: it sits hourly frames out
+        assert wm.fetch_precip_rate([0, 1, 0, 1]) is None
+    finally:
+        fb_meso_global._release_engine(wm)
+    assert wm.fetch_upper_air_model is not \
+        fb_meso_global._fetch_gfs_upper_hourly, \
+        "rule 2: the borrowed engine hook leaked past the reset"
+
+
+def test_an_on_grid_hour_keeps_the_best_series_road(_clock):
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    assert fb_meso_global._TIME_HOURLY is None
+    fb_meso_global._apply_time(wm)
+    try:
+        assert wm.fetch_upper_air_model is not \
+            fb_meso_global._fetch_gfs_upper_hourly
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_an_unreachable_hourly_rung_is_refused(_clock, monkeypatch):
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly",
+                        lambda t: None)
+    with pytest.raises(ValueError, match="hourly"):
+        fb_meso_global.set_valid_time(
+            (_clock - timedelta(hours=5)).strftime("%Y%m%d%H"))
+
+
+def test_the_parcel_family_keeps_the_three_hour_ladder(_clock, tmp_path):
+    off = _clock - timedelta(hours=5)
+    on = _clock - timedelta(hours=6)
+    assert "3-hourly" in fb_meso_global.hour_served("sbcape", off)
+    assert "3-hourly" in fb_meso_global.hour_served("scp", off)
+    assert fb_meso_global.hour_served("sbcape", on) == ""
+    assert fb_meso_global.hour_served("wind300", off) == ""
+    assert fb_meso_global.hour_served("mslp", off) == ""
+    fb_meso_global.set_valid_time(off.strftime("%Y%m%d%H"))
+    with pytest.raises(ValueError, match="3-hourly"):
+        fb_meso_global.emit_for(str(tmp_path), "sbcape")
+
+
+def _hourly_msgs_360(fields):
+    """Synthetic grib decode on GFS's own 0..360 grid: lon runs 0..359
+    so the fold-and-roll has a dateline cut to find."""
+    lon1 = np.arange(0.0, 360.0, 1.0)
+    lat1 = np.arange(-90.0, 91.0, 1.0)
+    lo, la = np.meshgrid(lon1, lat1)
+    return {name: (make(lo, la), la.copy(), lo.copy())
+            for name, make in fields.items()}
+
+
+def test_the_hourly_fetch_folds_the_dateline(monkeypatch):
+    """The grib's 0..360 axis must come back one ascending −180..180 run —
+    the mid-array 180 → −179 jump is the exact bug _fetch_precip_rate_ncss
+    documents (a single wet cell painting its band around the planet)."""
+    monkeypatch.setattr(fb_meso_global, "_TIME_HOURLY",
+                        (datetime(2026, 9, 6, 6, tzinfo=timezone.utc), 1))
+    monkeypatch.setattr(
+        fb_meso_global, "_gfs_hourly_msgs",
+        lambda params: _hourly_msgs_360({
+            "gh": lambda lo, la: np.full_like(lo, 1500.0),
+            "t": lambda lo, la: np.full_like(lo, 288.0),
+            "r": lambda lo, la: np.full_like(lo, 50.0),
+            # u CARRIES half its original longitude (inside the ±200 kt
+            # sanity clamp), so roll alignment is checkable per cell
+            "u": lambda lo, la: lo * 0.5,
+            "v": lambda lo, la: np.full_like(lo, 999.0),   # clamps to NaN
+        }))
+    d = fb_meso_global._fetch_gfs_upper_hourly(85000)
+    assert d is not None
+    row = d["lon"][0]
+    assert np.all(np.diff(row) > 0), "the folded axis is not one run"
+    assert row[0] == -180.0 and row[-1] == 179.0
+    # every field rolled WITH its axis: u still matches its own longitude
+    want = np.where(d["lon"] < 0, d["lon"] + 360.0, d["lon"]) * 0.5
+    assert np.allclose(d["u"], want), "a field rolled apart from its axis"
+    assert np.isnan(d["v"]).all(), "the sanity clamp went missing"
+
+
+def test_the_hourly_surface_dict_wears_the_blends_units(monkeypatch):
+    """fetch_gfs_sfc's own wire: °F, kt, hPa — blend_surface_models must
+    not be able to tell which road the fringe came in on."""
+    monkeypatch.setattr(fb_meso_global, "_TIME_HOURLY",
+                        (datetime(2026, 9, 6, 6, tzinfo=timezone.utc), 1))
+    monkeypatch.setattr(
+        fb_meso_global, "_gfs_hourly_msgs",
+        lambda params: _hourly_msgs_360({
+            "2t": lambda lo, la: np.full_like(lo, 283.15),   # 10 °C
+            "2d": lambda lo, la: np.full_like(lo, 273.15),   # 0 °C
+            "10u": lambda lo, la: np.full_like(lo, 10.0),    # m/s
+            "10v": lambda lo, la: np.full_like(lo, 0.0),
+            "prmsl": lambda lo, la: np.full_like(lo, 101300.0),
+        }))
+    d = fb_meso_global._fetch_gfs_sfc_hourly([-180, 180, -90, 90])
+    assert d is not None
+    assert abs(float(d["temp"][0, 0]) - 50.0) < 1e-6         # °F
+    assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6     # °F
+    assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3         # kt
+    assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6   # hPa
+
+
+# ---------------------------------------------------------------------------
+# THE MODEL PICKER — Blend | GFS | ECMWF.
+#
+# 9. The blend is the mesoanalysis; a model PICK is that model's own
+#    solution, whole: the base hook swaps, the tiers stay out at every
+#    hour, no insets, no observations — the pages a forecaster lays side
+#    by side. Frames file with the model's tag so no pick can overwrite
+#    another's work.
+# 10. "Blend it if you can": a blend-model FORECAST frame tries the ECMWF
+#    consensus — equal-weight mean on the blend's own grid — and the
+#    source line names what actually happened, because the consensus is a
+#    TRY and the plate must not claim a partner that never arrived.
+def test_set_model_validates_and_tags_the_frames(_clock):
+    assert fb_meso_global.set_model("ecmwf") == "ecmwf"
+    stamp = (_clock - timedelta(hours=6)).strftime("%Y%m%d%H")
+    assert fb_meso_global.frame_stem("wind300", stamp, "ecmwf") == \
+        f"global_300mb_v{stamp}_ec"
+    assert fb_meso_global.frame_stem("wind300", stamp, "gfs") == \
+        f"global_300mb_v{stamp}_gfs"
+    assert fb_meso_global.frame_stem("wind300", stamp) == \
+        f"global_300mb_v{stamp}", "the blend wears no tag (old frames keep)"
+    fb_meso_global.set_valid_time(stamp)
+    assert fb_meso_global._frame_suffix() == f"_v{stamp}_ec"
+    with pytest.raises(ValueError, match="picker offers"):
+        fb_meso_global.set_model("ukmet")
+
+
+def test_an_ecmwf_pick_is_that_models_own_page(_clock):
+    fb_meso_global.set_model("ecmwf")
+    t = fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=6)).strftime("%Y%m%d%H"))
+    assert fb_meso_global._TIME_ECMWF is not None, \
+        "the pick's landing cycle must resolve up front"
+    assert fb_meso_global._single_model(), \
+        "a model pick is single-model at EVERY hour, archive included"
+    suffix = fb_meso_global._apply_time(wm)
+    try:
+        assert wm.fetch_upper_air_model is \
+            fb_meso_global._fetch_ecmwf_upper_browse
+        assert wm._ICON_BLEND is False and wm.UA_EXTRA_TIERS == (), \
+            "rule 9: a pick's page must not be 91% ICON-EU over Europe"
+        assert "archive" in suffix and "run F" in suffix, suffix
+        assert fb_meso_global._ua_source("").startswith("ECMWF IFS")
+    finally:
+        fb_meso_global._release_engine(wm)
+    assert wm._ICON_BLEND is True, "the tier switch leaked past the reset"
+    # ...and the hours/products it cannot serve refuse in words
+    off = t + timedelta(hours=1)
+    assert "3 hours" in fb_meso_global.hour_served("wind300", off, "ecmwf")
+    assert "GFS" in fb_meso_global.hour_served("sbcape", t, "ecmwf")
+    with pytest.raises(ValueError, match="ECMWF"):
+        fb_meso_global.set_valid_time(off.strftime("%Y%m%d%H"))
+
+
+def _flat_blend(value):
+    lon = np.linspace(-180.0, 180.0, 41)
+    lat = np.linspace(-85.0, 85.0, 21)
+    gx, gy = np.meshgrid(lon, lat)
+    f = np.full(gx.shape, float(value))
+    return gx, gy, f, f.copy(), f.copy(), f.copy(), f.copy()
+
+
+def test_the_forecast_consensus_mixes_equal_weight(_clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_upper",
+                        lambda level_pa, run_fhr: {"marker": run_fhr})
+    monkeypatch.setattr(
+        wm, "_interp_upper_to_grid",
+        lambda d, gx, gy: tuple(np.full(gx.shape, 20.0)
+                                for _ in range(6)))
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 15.0, \
+            "the consensus is an EQUAL-weight mean, and this is not it"
+        assert all(float(out[k][0, 0]) == 15.0 for k in range(2, 7))
+        assert fb_meso_global._EC_USED
+        assert fb_meso_global._ua_source("").startswith(
+            "GFS 0.25° + ECMWF IFS consensus")
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_the_consensus_never_touches_the_archive(_clock, monkeypatch):
+    """Rule 10's other half: observed hours take NO consensus — every
+    source there is pinned to the same observations, and ECMWF 0.25° buys
+    no resolution over GFS 0.25°."""
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    monkeypatch.setattr(
+        fb_meso_global, "_fetch_ecmwf_upper",
+        lambda *a: (_ for _ in ()).throw(AssertionError(
+            "an archive frame reached for ECMWF")))
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 10.0
+        assert not fb_meso_global._EC_USED
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_a_missing_consensus_partner_degrades_to_gfs_alone(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    # the fixture already answers _fetch_ecmwf_upper with None
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 10.0
+        assert not fb_meso_global._EC_USED
+        assert fb_meso_global._ua_source("") == "GFS 0.25°", \
+            "the plate must not claim a partner that never arrived"
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_the_rh_from_q_copy_matches_forecast_maps():
+    """_rh_from_q is a DELIBERATE COPY (forecast_maps' URL builders read
+    that module's globals, so the physics traveled instead) — pin the
+    Bolton constants against the original so a retune breaks the TEST."""
+    import inspect
+    import forecast_maps
+    theirs = inspect.getsource(forecast_maps._rh_from_q)
+    ours = inspect.getsource(fb_meso_global._rh_from_q)
+    for lit in ("6.112", "17.67", "273.15", "29.65", "0.622", "0.378"):
+        assert lit in theirs and lit in ours, \
+            f"Bolton constant {lit} drifted between the copies"
+
+
+def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
+    fb_meso_global.set_model("ecmwf")
+    fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=6)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(
+        fb_meso_global, "_ec_msgs",
+        lambda run_fhr, sels: fb_meso_global._fold_hourly(
+            _hourly_msgs_360({
+                "2t": lambda lo, la: np.full_like(lo, 283.15),
+                "2d": lambda lo, la: np.full_like(lo, 273.15),
+                "10u": lambda lo, la: np.full_like(lo, 10.0),
+                "10v": lambda lo, la: np.full_like(lo, 0.0),
+                "msl": lambda lo, la: np.full_like(lo, 101300.0),
+            })))
+    d = fb_meso_global._fetch_ecmwf_sfc_browse([-180, 180, -90, 90])
+    assert d is not None
+    assert abs(float(d["temp"][0, 0]) - 50.0) < 1e-6          # °F
+    assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6      # °F
+    assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3          # kt
+    assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6    # hPa
+
+
+# ---------------------------------------------------------------------------
+# The lag under the ocean
+#
+# Evan, with the mesoanalysis surface page and the tropical globe side by
+# side: "can you line the mesoanalysis sfc MSLP with the source for the
+# tropical tab? the mesoanalysis lags behind - i know its a blend but it
+# shouldnt lag behind that much".
+#
+# It was not the blending. Outside the CONUS models every ring of that map is
+# the GFS fringe, and the fringe asked for the RUN'S OWN f000. UCAR's relay
+# trails NCEP by hours — on 09 Sep 2026 at 0507Z the newest dataset there was
+# the PREVIOUS DAY'S 18Z run — so the "analysis" filling the Pacific was
+# eleven hours old under a plate stamped 05Z. Lowell's centre sat at 24.5N in
+# it and at 26.2N in the tropical tab's fill: 105 nm, both labelled current.
+#
+# The run is the relay's business. The HOUR asked of it is ours.
+# ---------------------------------------------------------------------------
+def _ncss_stub(asked, boom, variables=("Temperature_height_above_ground",
+                                       "Pressure_reduced_to_MSL_msl")):
+    """A THREDDS subset that records the hour asked for and stops there."""
+    class _Q:
+        def lonlat_box(self, **k): pass
+        def accept(self, *_a): pass
+        def add_lonlat(self, *_a): pass
+        def variables(self, *_a): pass
+        def vertical_level(self, *_a): pass
+        def time(self, t): asked.append(t)
+
+    class _NCSS:
+        def __init__(self):
+            self.variables = set(variables)
+
+        def query(self):
+            return _Q()
+
+        def get_data(self, _q):
+            raise boom("stop before the decode")
+
+    class _DS:
+        # the shape the pin used to read its f000 out of
+        name = "GFS_Global_0p25deg_20260908_1800.grib2"
+
+        def subset(self):
+            return _NCSS()
+
+    return _DS()
+
+
+def test_the_surface_fringe_asks_for_the_hour_the_chart_is_drawing(monkeypatch):
+    """THE LAG, as one number: which hour went on the query."""
+    class _Boom(RuntimeError):
+        pass
+
+    asked = []
+    monkeypatch.setattr(wm, "latest_dataset",
+                        lambda url: _ncss_stub(asked, _Boom))
+    monkeypatch.setattr(wm, "ANALYSIS_DT", None)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                             microsecond=0)
+    assert wm.fetch_gfs_sfc([-10, 10, -10, 10]) is None   # the fetch eats it
+    assert asked, "no hour filter went on the query at all"
+    got = asked[-1]
+    assert got.replace(tzinfo=timezone.utc) == now, (
+        f"the fringe asked for {got}, not the hour the chart is drawing")
+    assert got.hour != 18 or got.day != 8, (
+        "the fringe is back on the run's own f000 — that is the eleven-hour "
+        "lag Evan saw over the Pacific")
+
+
+def test_an_archived_hour_still_asks_for_its_own_hour(monkeypatch):
+    """--past was always right; it simply never applied to the live page.
+    The archive road must not move."""
+    class _Boom(RuntimeError):
+        pass
+
+    asked = []
+    monkeypatch.setattr(wm, "_tds_subset",
+                        lambda url: _ncss_stub(asked, _Boom).subset())
+    monkeypatch.setattr(
+        wm, "latest_dataset",
+        lambda url: pytest.fail("an archive frame opened latest.xml"))
+    when = datetime(2026, 9, 7, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(wm, "ANALYSIS_DT", when)
+    try:
+        assert wm.fetch_gfs_sfc([-10, 10, -10, 10]) is None
+    finally:
+        monkeypatch.setattr(wm, "ANALYSIS_DT", None)
+    assert asked == [when.replace(tzinfo=None)], asked
+
+
+def test_the_fringe_reports_the_hour_that_actually_answered():
+    """NCSS SNAPS to the nearest step it carries, so what was asked for and
+    what arrived are two facts. The one that goes on the plate is what
+    arrived — and reading it back is what lets the source line say so."""
+    class _Var:
+        units = "Hour since 2026-09-08T18:00:00Z"
+
+        def __getitem__(self, _k):
+            return np.asarray([12.0])
+
+    class _Data:
+        variables = {"time1": _Var(),
+                     "Pressure_reduced_to_MSL_msl": object()}
+
+    got = wm._ncss_valid_time(_Data())
+    assert got == datetime(2026, 9, 9, 6, tzinfo=timezone.utc), got
+
+
+def test_an_unreadable_time_axis_costs_nothing():
+    """It decorates a source line. A field that arrived must never be
+    thrown away over the label for it."""
+    class _Data:
+        variables = {"nothing": object()}
+
+    assert wm._ncss_valid_time(_Data()) is None
+    assert wm._ncss_valid_time(None) is None
+
+
+def test_the_source_line_names_the_hour_that_filled_the_ring(monkeypatch):
+    """A reader laying this page beside the tropical globe's fill is
+    comparing two GFS hours, and the plate has to say which one it is."""
+    gx, gy, *_ = _world()
+    fringe = _fringe()
+    fringe["valid"] = datetime(2026, 9, 9, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: fringe)
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
+             np.zeros_like(gx), np.zeros_like(gx),
+             np.full(gx.shape, 1013.0)))
+    monkeypatch.setattr(wm, "ingest_surface_obs", lambda *a, **k: ([], []))
+    assert "GFS 09/06Z beyond" in fb_meso_global.build_sfc_tile()["source"]
+    # ...and a tier that does not report one is named the way it always was
+    fringe.pop("valid")
+    assert "GFS beyond" in fb_meso_global.build_sfc_tile()["source"]

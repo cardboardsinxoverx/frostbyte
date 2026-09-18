@@ -71,6 +71,7 @@ except Exception:                                              # noqa: BLE001
 import fb_bathy_location as bathy_loc
 import fb_bathy_sources as bathy_src
 import fb_bathy_terrain as bathy_terr
+import fb_softfail            # records a layer this file draws but loses
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger("bathymetry")
@@ -525,7 +526,9 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
                     t.set_color('white')
                     t.set_path_effects(sc['text_outline'])
             except Exception:                                  # noqa: BLE001
-                pass                # unlabellable contours are not worth failing over
+                # unlabellable contours are not worth failing over: the lines
+                # still draw, so this is polish, not a lost layer
+                fb_softfail.note_cosmetic_current('contour labels (area)')
 
     _draw_frame(ax, sc)
 

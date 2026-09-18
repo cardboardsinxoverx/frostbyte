@@ -177,9 +177,100 @@ GUARD_FULL_FRAC   = 1.50       # sep >= this x r_in : ring is in the vortex, ful
 VORTEX_MIN_ZETA   = 5e-5       # 1/s; below this there is no resolved vortex to contaminate
 VORTEX_SEARCH_DEG = 5.0        # half-width of the 850-mb vorticity search box
 VORTEX_SEARCH_N   = 25         # mesh points per side (0.4 deg at a 5 deg half-width)
+# --- vortex removal from the steering winds (2026-09-18) --------------------------------
+# The guard above only moves the ring off the vortex. This takes the vortex OUT: follow the
+# environment's own storm through its frames, and at every steering level subtract the wind
+# induced by the relative vorticity and divergence inside VORTEX_R0_DEG of that centre
+# (free-space Biot-Savart on a tangent plane, after Galarneau & Davis 2013). What is left is
+# the flow the storm is embedded in, which is what a steering average is supposed to see.
+# Only the TRACK reads the cleaned winds; shear and everything else in the intensity ODE
+# keep the raw fields, so INTENSITY_CAL's fit is untouched. See Environment.devortexed.
+#
+# BUILT, VERIFIED, AND NOT ADOPTED (2026-09-18). The inversion does its job: on EP06 (90 kt)
+# the 850-mb azimuthal-mean tangential wind goes 20 -> 0.1 m/s at 2 deg and 13 -> 0.1 at 4,
+# and what is left inside is a steady -6.3 m/s that matches the GFS vortex's own motion at
+# that level. It is the STEERING CONCEPT that loses. Mean track error nm, 113 cycles:
+#                                                   f024   f048   f072   f096
+#     committed (raw winds, stale clock)            43.8   75.3  102.5  131.0
+#     removal + aligned clock, today's weights      69.0  133.4  186.4  235.9
+#     removal + aligned, weights and drift REFIT    44.3   79.4  113.2  164.9
+# Regressing the GFS vortex's own motion on the cleaned layer flow (973 samples, leave-one-
+# storm-out) leaves 3.4 kt of mean vector residual under the BEST non-negative weights --
+# and the raw winds do exactly as well (3.37) on a ring concentric with the vortex. A real
+# storm does not move with a layer mean to better than that; no ring, weight table or
+# drift vector closes it. The committed model beats "pure" steering only because the
+# un-removed GFS vortex sweeps a drifting FBYT centre back toward itself -- it was riding
+# the host model's track by accident. VORTEX_FOLLOW below does it on purpose.
+VORTEX_REMOVAL    = False      # master switch
+VORTEX_R0_DEG     = 5.0        # removal radius about the environment's vortex centre
+VORTEX_TAPER_FRAC = 0.25       # outer fraction of R0 over which the removal fades to zero
+VORTEX_TRACK_DEG  = 4.0        # frame-to-frame search radius when following the vortex
+VORTEX_SEED_DEG   = 3.0        # first-frame search radius about the observed fix
+# --- follow the host model's own vortex (2026-09-18) -------------------------------------
+# While the environment has a coherent vortex for this storm, move with THAT vortex's
+# motion (so the track is the host model's, carried from the observed fix at a constant
+# offset -- what an interpolated aid like AVNI does); wherever it has none, or loses it,
+# integrate steering + beta exactly as before. Always time-aligned: the follower reads the
+# host vortex at the valid time, so it has none of env_lag_h's contamination problem.
+# No tuned parameters: the seed / track radii and the 40-kt guard were set a priori.
+# Full-model replay on the GFS cycle each live run used, mean track error nm:
+#                                       f012   f024   f036   f048   f072   f096
+#     5 July storms, 113 cycles   off   27.3   43.8   59.4   75.3  102.5  131.0
+#                                 on    18.7   27.0   34.3   43.9   63.7  102.3
+#     7 Sept storms,  66 cycles   off   54.4   90.9  121.9  149.5  179.3  232.9
+#     (in no fit of anything)     on    46.5   65.5   81.0   88.6  121.0  162.3
+# Better on 8 of 9 storms with an f048 sample (EP97, n=2, worse). The GFS keeps a vortex
+# to follow for >= 48 h in 89-100% of cycles, systems under 30 kt included; 77-88% ride it
+# the full 120 h. Intensity is unchanged by construction (VORTEX_FOLLOW_INTENSITY below).
+# What it costs: FBYT's track stops being an independent opinion and becomes the GFS's own
+# carried from the observed fix.
+# ON since the 2026-09-18 18Z cycle -- Evan's call -- for the GFS-DRIVEN aids only (FBYT,
+# FBYT-dry). The follower has never been run on ECMWF or GEFS fields, there being none
+# cached to replay, so fbyt_e and fbyt_ensemble pass run_model(follow=False) and stay
+# pure steering until the bank can say otherwise. run_model(follow=...) overrides this.
+VORTEX_FOLLOW        = True    # default for callers that do not say
+VORTEX_FOLLOW_MAX_KT = 40.0    # a 12-h hop faster than this is the follower changing
+                               # vortices, not a storm moving: stop following there
+# Which track the INTENSITY equation reads its ocean and shear along, under VORTEX_FOLLOW:
+#   'steer'  -- the legacy steering + beta track, integrated in parallel and never
+#               reported. INTENSITY_CAL was fitted on the ODE run along THAT track, and its
+#               right-of-track bias puts forecast storms over cooler water and into more
+#               shear than the real one met (independent storms, f072: 26.3 C / 18 kt there
+#               vs 27.3 C / 15 kt on the true track) -- a brake the over-eager ODE was
+#               leaning on. Move the ODE onto the better track and its raw warm bias goes
+#               +33 -> +48 kt at f072. A statistical correction is tied to the pipeline it
+#               was trained on; until there are enough banked forecasts along follow tracks
+#               to refit it (12 replayable storms are not: the held-out refit is WORSE,
+#               20.9 vs 17.9 kt), the pipeline stays frozen. Land decay still follows the
+#               REPORTED track, so a landfall on the map is a landfall in the wind.
+#   'follow' -- the reported track. Correct in principle; +15% intensity error today.
+VORTEX_FOLLOW_INTENSITY = 'steer'
 
 # --- beta drift ---
-BETA_DRIFT_KT = 4.3            # classic NW-ward drift, ~2.2 m/s
+# 4.3 -> 3.0 kt, 2026-09-18. The classic BAM figure (~2.2 m/s) was calibrated for steering
+# taken from a T25-smoothed analysis with no vortex in it. FBYT steers on 0.25-deg GFS winds
+# that RESOLVE the storm, and a resolved storm's beta gyres already ventilate the annulus
+# mean -- adding the full classic drift on top counts it twice. Three independent reads:
+#   * whole bank, 56 storms / 876 forecasts: strong storms carry a ~2 kt NW motion bias
+#     (E -1.5, N +1.6 kt over the first 24 h), the bank as a whole +0.95 kt poleward;
+#   * whole bank, first-order (beta displacement rebuilt along each banked track, fitted
+#     leave-one-storm-out): best single factor x0.77 = 3.3 kt, the same within +-0.1 for
+#     the weak / mid / deep steering classes, so it is ONE number, not a class table;
+#   * full replay on the environments the live runs actually used (113 cycles, 5 storms):
+#     beta sets the ALONG-track bias almost alone -- f048 +54 nm at 4.3, +9 at 3.0, -8 at
+#     2.5, -26 at 2.0 -- and mean error bottoms out flat between 2.5 and 3.0:
+#                 f012   f024   f036   f048   f072   f096   f120
+#         4.3     32.2   54.8   76.9   97.2  126.7  155.0  202.1
+#         3.0     27.3   43.8   59.4   75.3  102.3  130.8  180.6
+#     (the first-order bank fit UNDER-states the gain, -8% vs -23% at f048: it cannot see a
+#     displaced storm going on to sample the wrong steering, which is most of the damage).
+# 3.0 sits where the bank's estimate (3.3) and the replay's zero-bias point (~2.75) overlap.
+# Out of sample, storms in neither fit: EP14 (22 cycles) 99 -> 90 nm at f048, 114 -> 96 at
+# f072, and 3.0-3.5 best with 2.5 overshooting; WP24 (10 cycles, an erratic hairpin) 114 ->
+# 121 at f024. All seven replayable storms, 145 cycles: f024 61.2 -> 52.4, f048 103.9 ->
+# 85.2, f072 125.2 -> 101.6; five storms better at f048, AL02 (+4 nm) and WP24 worse.
+# BETA_MIN_FRAC was re-tested at 3.0 (0.35 / 0.6 / 1.0): 0.35 stays.
+BETA_DRIFT_KT = 3.0            # was 4.3 (classic ~2.2 m/s) until 2026-09-18
 BETA_DRIFT_DIR = 315.0         # toward (deg)
 # latitude scaling ~ sqrt(cos(lat)/cos(20)) : drift weakens toward the subtropics
 # Intensity scaling (ADOPTED 2026-07-24): the beta gyres scale with the vortex, and the
@@ -191,6 +282,26 @@ BETA_DRIFT_DIR = 315.0         # toward (deg)
 # Set BETA_MIN_FRAC = 1.0 to disable (pre-2026-07-24 behavior).
 BETA_V_REF_KT = 65.0
 BETA_MIN_FRAC = 0.35
+# --- candidate track terms (2026-09-18; see the BETA_DRIFT_KT note for what was adopted) --
+# TRACK_V_CALIBRATED: the steering-depth class and the beta V-scaling read the running
+#   intensity. True feeds them the calibrated value (INTENSITY_CAL) instead of the raw ODE
+#   state, which runs ~2x too fast and so deepens the layer / grows the drift too early.
+# MOTION_BLEND_*: relax from the storm's OBSERVED motion at init (init['motion_kt'] =
+#   (u, v) kt, e.g. the last 12 h of b-deck fixes) to the model's own, weight
+#   W0 * exp(-t / EFOLD_H). W0 = 0 (or no 'motion_kt') is the pure model.
+#   TESTED 2026-09-18 AT 0.5 / 12 h, NOT ADOPTED. It looked good everywhere it was fitted:
+#   whole bank first-order -7% / -5% / -3% at f012 / f024 / f048, the five cached storms
+#   -5%, and EP14 (independent) -20% / -11% / -7%. Then WP24 (independent): stationary,
+#   north at 24 kt, hard left to 20 kt west inside two days -- the last 12 h of motion
+#   pointed the wrong way at every cycle and the blend cost +25% at f024 (121 -> 151 nm).
+#   Pooled over the two independent storms it is a wash (f024 85.3 -> 88.4). A few percent
+#   on well-behaved storms is not worth a failure mode on exactly the storms that matter,
+#   so no caller passes 'motion_kt' (motion_from_fixes and fbyt_replay's inits exist for
+#   the next test). A version worth retrying would gate on the motion being STEADY --
+#   compare the last 6 h against the last 12-24 h and blend only when they agree.
+TRACK_V_CALIBRATED = False
+MOTION_BLEND_W0 = 0.0
+MOTION_BLEND_EFOLD_H = 6.0
 
 # --- intensity ---
 # Empirical MPI of SST, DeMaria & Kaplan (1994) functional form V = A + B*exp(C*(T-30)).
@@ -354,6 +465,80 @@ LAND_ALPHA_PER_H = 0.095       # Kaplan-DeMaria (1995) inland decay rate
 LAND_VB_KT = 26.7              # ... background decay floor
 LAND_R_FACTOR = 0.90           # ... instantaneous reduction applied at landfall
 V_FLOOR_KT = 15.0
+# --- verified intensity calibration (2026-09-18: the first fix fitted on the WHOLE bank) --
+# Rounds 1-9 above each tuned a constant against 1-5 replayable storms and each moved the
+# bias somewhere else. By September the verification bank held 56 storms / 8723 scoreable
+# FBYT intensity forecasts from the CURRENT physics (init >= 2026-07-27 12Z), enough to ask
+# the question the replays could not: is the forecast CHANGE the right size? It is not.
+# Regressing observed (V_obs - V0) on forecast (V_fbyt - V0), through the origin:
+#     f024 0.45    f048 0.55    f072 0.65    f120 0.86          (IVCN/LGEM/HFAI: 0.8-1.0)
+# i.e. the integrator moves about twice as fast as real storms do, both up (slope 0.63
+# pooled) and down (0.70), which is why FBYT sat outside an envelope every other aid agreed
+# on. Raw FBYT LOST TO PERSISTENCE ("no change") at every lead through 48 h -- 11.7 vs 10.1
+# kt at f024. The damage concentrates where the gap to MPI is widest: invests +15.8 kt bias
+# at f048, TDs +14.5. FBY2, FBYE and FEMN run this same integrator and fit the same line
+# (0.39+0.41, 0.25+0.53, 0.36+0.39), so this is run_model's property, not the GFS's.
+#
+# The correction is that regression and nothing more:
+#     V_out(t) = V0 + (INTENSITY_CAL_A0 + INTENSITY_CAL_A1 * t/120) * (V_raw(t) - V0)
+# Scored leave-one-STORM-out (every number below is on storms the fit never saw), MAE kt:
+#              f012   f024   f036   f048   f072   f096   f120
+#     raw       6.8   11.7   15.8   18.5   21.7   21.8   22.3
+#     corrected 5.3    8.6   11.4   13.5   17.6   19.3   21.2
+# Invests at f048 16.3 -> 6.7, TDs 18.4 -> 10.2; every basin and every strength class
+# improves at 24-72 h. Two numbers beat twenty: a free coefficient per lead scored the same
+# (12.55 vs 12.54 all-lead), and every richer form tried -- intercept, V0 term, basin term,
+# separate up/down slopes, pre-init persistence -- was WORSE on held-out storms at long
+# lead. Exempting inland decay from the shrink was a wash (528 land cases, no consistent
+# winner), so it is not special-cased.
+#
+# The ODE, and therefore the TRACK (steering depth and beta drift read the running V), still
+# integrate the raw intensity: tracks are byte-identical to the uncalibrated model, and the
+# raw trace rides along in rec['vmax_raw']. Known residuals this does NOT fix -- weak systems
+# still +5..+7 kt at f048-f072, WPac +6..+8, EP/CP -14 at f120 -- are target (MPI/shear)
+# problems; a slope cannot reach them.
+#
+# REFIT with `fbyt_verify.py calibrate`. It un-does whichever entry of INTENSITY_CAL_HISTORY
+# was in force at each banked row's init, so rows banked before and after a change fit
+# together: append a new (dtg, A0, A1) entry when you adopt new numbers, never edit an old
+# one. INTENSITY_CAL = False restores the raw model (replay variant XRAW).
+INTENSITY_CAL = True
+# Banked rows from inits before this came out of a different raw intensity ODE, so the
+# refit ignores them. Bump it whenever the RAW intensity changes behavior (the 08-03
+# trend gates ship off, so 07-27 still holds); a new calibration entry is not such a change.
+INTENSITY_ODE_EPOCH = '2026072712'
+# --- the weak-system factor (2026-09-18, second fit on the same bank) -------------------
+# The line above fixed the bank as a whole and left its worst corner: systems that START
+# weak in the NHC basins. Held out, calibrated FBYT still ran +7.5 kt at f048 and +16.9 at
+# f072 on Atlantic / EPac / CPac inits under 35 kt, forecasting twice the intensification
+# that verified (+11.6 vs +6.2 kt at f048) and LOSING TO NO CHANGE at every lead (6.75 vs
+# 4.52 kt all-lead). The ODE has nothing that tells a seedling that will organize from
+# one that will not, so in a warm low-shear column it develops them all; in these basins
+# most do not. (IVCN and Decay-SHIPS over-forecast the same cases, +8.8 and +13.8 at f048.)
+# One more number: for basin in 'k', the gain is multiplied by
+#     1 - w(V0) * (1 - k),   w = 1 at V0 <= v_lo, falling linearly to 0 at V0 >= v_hi
+# Leave-one-storm-out, 26 NHC-basin storms / 1089 weak-init forecasts, MAE(bias) kt:
+#                 f024        f048        f072        f096      all leads
+#     before    5.1(+2.3)   9.5(+7.5)  17.1(+16.9) 15.7(+15.5)    6.75
+#     k = 0.31  4.4(-1.4)   6.4(-0.8)   8.5(+3.3)   7.5(+3.1)     4.59
+# k is 0.31 +- 0.02 across the folds. 35-kt inits (w = 0.5) go 7.70 -> 6.35; 40 kt and up
+# are untouched by construction. A ramp, not a step at 35: a 30-kt and a 35-kt analysis of
+# the same system must not be handed to two different models. FBY2, FBYE and FEMN fit
+# 0.35 / 0.05 / 0.35 on their own and all improve at 0.31 (FBYE 11.1 -> 6.8 kt).
+# NOT the WPac: calibrated FBYT already beats no-change there (7.84 vs 8.12), its best k
+# is 0.73 with folds from 0.27 to 0.91, and every k tried ties or hurts. Monsoon-trough
+# seedlings do develop.
+# WHAT IT COSTS: a class factor damps the real developers too -- 16 storms better, 10 worse,
+# CP01 5.2 -> 15.7 kt. The discriminator exists and is not the ODE: where the a-deck carries
+# the GFS tracker, its own forecast change correlates 0.69 with what happened at f072
+# against the ODE's 0.21. Reading that signal is the next step, not more damping.
+INTENSITY_CAL_HISTORY = (
+    ('2026091812', 0.350, 0.505),      # first fit: 56 storms, init 2026-07-27..09-18
+    ('2026091818', 0.350, 0.505,       # + weak-system factor, NHC basins only
+     {'v_lo': 30.0, 'v_hi': 40.0, 'k': {'AL': 0.31, 'EP': 0.31, 'CP': 0.31}}),
+)
+INTENSITY_CAL_A0, INTENSITY_CAL_A1 = INTENSITY_CAL_HISTORY[-1][1:3]
+INTENSITY_CAL_WEAK = INTENSITY_CAL_HISTORY[-1][3] if len(INTENSITY_CAL_HISTORY[-1]) > 3 else None
 
 _ATCF_BASIN_LETTER = {'WP': 'w', 'EP': 'e', 'CP': 'c', 'AL': 'l', 'SH': 's', 'IO': 'b'}
 
@@ -441,6 +626,165 @@ class Environment:
         else:
             k = np.unravel_index(np.nanargmax(zeta), zeta.shape)
             out = (float(LA[k]), float(LO[k]), float(zeta[k]))
+        cache[key] = out
+        return out
+
+    # -- vortex removal (see VORTEX_REMOVAL) -------------------------------------------
+    def _vort_div(self, u2d, v2d):
+        """(zeta, delta) 1/s on the native grid, spherical metric."""
+        a = 6.371e6
+        phi = np.radians(self.lat)[:, None]
+        cphi = np.maximum(np.cos(phi), 0.05)
+        dphi = np.radians(np.gradient(self.lat))[:, None]
+        dlam = np.radians(np.gradient(self.lon))[None, :]
+        dv_dx = np.gradient(v2d, axis=1) / (a * cphi * dlam)
+        du_dx = np.gradient(u2d, axis=1) / (a * cphi * dlam)
+        ducos_dy = np.gradient(u2d * cphi, axis=0) / (a * cphi * dphi)
+        dvcos_dy = np.gradient(v2d * cphi, axis=0) / (a * cphi * dphi)
+        return dv_dx - ducos_dy, du_dx + dvcos_dy
+
+    def _frame_vortex(self, k, la, lo, rad_deg):
+        """Low-level (850+700 mb mean) vorticity centre of frame k within rad_deg of
+        (la, lo): the zeta-weighted centroid of the 1.5 deg around the smoothed extremum,
+        so the answer is not quantized to the grid. (lat, lon, zeta_max) or None."""
+        lo = lo + 360.0 * np.round((0.5 * (self.lon[0] + self.lon[-1]) - lo) / 360.0)
+        z = 0.5 * (self._vort_div(self.u[850][k], self.v[850][k])[0]
+                   + self._vort_div(self.u[700][k], self.v[700][k])[0])
+        z = z * (1.0 if la >= 0 else -1.0)                 # cyclonic-positive in both hemis
+        n = max(1, int(round(0.5 / max(abs(self.lat[1] - self.lat[0]), 1e-6))))
+        if n > 1:                                          # ~1 deg box smoother, numpy only
+            pad = np.pad(z, n, mode='edge')
+            c = np.cumsum(np.cumsum(pad, 0), 1)
+            c = np.pad(c, ((1, 0), (1, 0)))
+            w = 2 * n + 1
+            z = (c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w]) / (w * w)
+        LO, LA = np.meshgrid(self.lon, self.lat)
+        cl = max(0.2, math.cos(math.radians(la)))
+        near = np.hypot((LA - la), (LO - lo) * cl) <= rad_deg
+        if not near.any():
+            return None
+        zz = np.where(near, z, -np.inf)
+        i, j = np.unravel_index(np.argmax(zz), zz.shape)
+        zmax = float(z[i, j])
+        if not np.isfinite(zmax) or zmax < VORTEX_MIN_ZETA:
+            return None
+        core = (np.hypot(LA - self.lat[i], (LO - self.lon[j]) * cl) <= 1.5) & (z > 0.5 * zmax)
+        wgt = np.where(core, z, 0.0)
+        tot = float(wgt.sum())
+        if tot <= 0:
+            return float(self.lat[i]), float(self.lon[j]), zmax
+        return float((wgt * LA).sum() / tot), float((wgt * LO).sum() / tot), zmax
+
+    def follow_vortex(self, la0, lo0, track_deg=None, seed_deg=None):
+        """Follow this environment's own storm through its frames: [(t_h, lat, lon, zeta)
+        or None] per frame. (la0, lo0) seeds the first frame within VORTEX_SEED_DEG; each
+        later frame is searched within VORTEX_TRACK_DEG of the previous centre plus its
+        last displacement. A frame with nothing coherent (zeta < VORTEX_MIN_ZETA) is None
+        and the search point coasts on. Cached per (seed rounded to 0.1 deg, radii)."""
+        trk = VORTEX_TRACK_DEG if track_deg is None else float(track_deg)
+        seed = VORTEX_SEED_DEG if seed_deg is None else float(seed_deg)
+        key = (round(float(la0), 1), round(float(lo0), 1), trk, seed)
+        cache = getattr(self, '_follow_cache', None)
+        if cache is None:
+            cache = self._follow_cache = {}
+        if key in cache:
+            return cache[key]
+        track, guess, step = [], (float(la0), float(lo0)), (0.0, 0.0)
+        for k in range(len(self.t)):
+            hit = self._frame_vortex(k, guess[0], guess[1], seed if k == 0 else trk)
+            if hit is None:
+                track.append(None)
+                guess = (guess[0] + step[0], guess[1] + step[1])
+                continue
+            cla, clo, zmax = hit
+            if track and track[-1] is not None:
+                step = (cla - track[-1][1], clo - track[-1][2])
+            track.append((float(self.t[k]), cla, clo, zmax))
+            guess = (cla + step[0], clo + step[1])
+        cache[key] = track
+        return track
+
+    def devortexed(self, la0, lo0, r0_deg=None, taper=None, track_deg=None):
+        """A copy of this environment whose steering winds have the storm's own
+        circulation taken out, frame by frame, about the centres follow_vortex finds. A
+        frame with nothing coherent is left as it is. Everything but u and v is shared
+        with the original, by reference.
+
+        The cleaned copy carries .vortex_track = [(t_h, lat, lon, zeta) or None per frame].
+        Cached per (seed rounded to 0.1 deg, parameters): the replay harness re-runs many
+        variants on one environment."""
+        r0 = VORTEX_R0_DEG if r0_deg is None else float(r0_deg)
+        tp = VORTEX_TAPER_FRAC if taper is None else float(taper)
+        key = (round(float(la0), 1), round(float(lo0), 1), r0, tp, track_deg)
+        cache = getattr(self, '_devortex_cache', None)
+        if cache is None:
+            cache = self._devortex_cache = {}
+        if key in cache:
+            return cache[key]
+
+        a = 6.371e6
+        dlat = abs(float(self.lat[1] - self.lat[0]))
+        dlon = abs(float(self.lon[1] - self.lon[0]))
+        LO, LA = np.meshgrid(self.lon, self.lat)
+        u_new = {l: np.array(f, dtype=float, copy=True) for l, f in self.u.items()}
+        v_new = {l: np.array(f, dtype=float, copy=True) for l, f in self.v.items()}
+        track = self.follow_vortex(la0, lo0, track_deg=track_deg)
+        for k, hit in enumerate(track):
+            if hit is None:
+                continue
+            _t, cla, clo, zmax = hit
+            ccl = max(0.2, math.cos(math.radians(cla)))
+            x = a * ccl * np.radians(LO - clo)             # tangent plane about the centre
+            y = a * np.radians(LA - cla)
+            rdeg = np.hypot(LA - cla, (LO - clo) * ccl)
+            m = np.clip((r0 - rdeg) / max(r0 * tp, 1e-6), 0.0, 1.0)
+            m = 0.5 - 0.5 * np.cos(np.pi * m)              # 1 inside, cosine to 0 at R0
+            src = m > 0.0
+            if not src.any():
+                continue
+            area = (a * math.radians(dlat)) * (a * np.cos(np.radians(LA[src])) * math.radians(dlon))
+            # targets: every other grid point out to R0 + 9 deg, then bilinear back to the
+            # native grid -- the induced wind is smooth where any steering ring samples it
+            reach = r0 + 9.0
+            ii = np.where(np.abs(self.lat - cla) <= reach)[0]
+            jj = np.where(np.abs(self.lon - clo) * ccl <= reach)[0]
+            if ii.size < 4 or jj.size < 4:
+                continue
+            it, jt = ii[::2], jj[::2]
+            if it[-1] != ii[-1]:
+                it = np.append(it, ii[-1])
+            if jt[-1] != jj[-1]:
+                jt = np.append(jt, jj[-1])
+            xt, yt = x[np.ix_(it, jt)].ravel(), y[np.ix_(it, jt)].ravel()
+            dx = xt[:, None] - x[src][None, :]
+            dy = yt[:, None] - y[src][None, :]
+            r2 = dx * dx + dy * dy + (0.5 * a * math.radians(dlat)) ** 2
+            kx, ky = dx / r2, dy / r2
+            del dx, dy, r2
+            for lev in self.u:
+                zeta, delta = self._vort_div(self.u[lev][k], self.v[lev][k])
+                gz = (zeta[src] * m[src] * area) / (2.0 * math.pi)
+                gd = (delta[src] * m[src] * area) / (2.0 * math.pi)
+                ui = (-(ky @ gz) + (kx @ gd)).reshape(it.size, jt.size)
+                vi = ((kx @ gz) + (ky @ gd)).reshape(it.size, jt.size)
+                # bilinear from the stride-2 target mesh back onto the native sub-box
+                fi = np.interp(ii, it, np.arange(it.size))
+                fj = np.interp(jj, jt, np.arange(jt.size))
+                i0 = np.clip(np.floor(fi).astype(int), 0, it.size - 2)
+                j0 = np.clip(np.floor(fj).astype(int), 0, jt.size - 2)
+                wy = (fi - i0)[:, None]
+                wx = (fj - j0)[None, :]
+                def _up(f):
+                    return (f[np.ix_(i0, j0)] * (1 - wy) * (1 - wx) + f[np.ix_(i0 + 1, j0)] * wy * (1 - wx)
+                            + f[np.ix_(i0, j0 + 1)] * (1 - wy) * wx + f[np.ix_(i0 + 1, j0 + 1)] * wy * wx)
+                u_new[lev][k][np.ix_(ii, jj)] -= _up(ui)
+                v_new[lev][k][np.ix_(ii, jj)] -= _up(vi)
+
+        out = Environment(self.t, self.lat, self.lon, u_new, v_new, self.rh600, self.sst_c, self.land)
+        for extra in ('rh700', 'rh500', 'rh300', 'cycle'):
+            if hasattr(self, extra):
+                setattr(out, extra, getattr(self, extra))
+        out.vortex_track = track
         cache[key] = out
         return out
 
@@ -764,6 +1108,39 @@ def _beta_drift_kt(la, v_kt=None):
     return BETA_DRIFT_KT * s * math.sin(th), BETA_DRIFT_KT * s * math.cos(th)   # (u,v) kt
 
 
+def motion_from_fixes(times, lats, lons):
+    """Observed storm motion (u, v) kt for init['motion_kt'], from a run of position fixes
+    (the b-deck as the caller already holds it): newest fix against the one ~12 h before
+    it, else ~6 h. None when there is no usable pair -- a first advisory, a gap, or a
+    relocation jump (> 40 kt) -- and run_model then simply runs unblended."""
+    try:
+        n = len(times)
+        if n < 2:
+            return None
+        t1, la1, lo1 = times[-1], float(lats[-1]), float(lons[-1])
+        best = None
+        for want, tol in ((12.0, 3.0), (6.0, 1.5)):
+            for k in range(n - 2, -1, -1):
+                d = t1 - times[k]
+                age = d.total_seconds() / 3600.0 if hasattr(d, 'total_seconds') \
+                    else float(d / np.timedelta64(1, 'h'))
+                if age > want + tol:
+                    break
+                if abs(age - want) <= tol and (best is None or abs(age - want) < abs(best[0] - want)):
+                    best = (age, float(lats[k]), float(lons[k]))
+            if best is not None:
+                break
+        if best is None or not all(np.isfinite([la1, lo1, best[1], best[2]])):
+            return None
+        age, la0, lo0 = best
+        dlon = (lo1 - lo0 + 180.0) % 360.0 - 180.0
+        u = dlon * 60.0 * math.cos(math.radians(0.5 * (la0 + la1))) / age
+        v = (la1 - la0) * 60.0 / age
+        return (u, v) if math.hypot(u, v) <= 40.0 else None
+    except Exception:
+        return None
+
+
 def _advect(la, lo, u_kt, v_kt, dt_h):
     dla = v_kt * dt_h / 60.0
     dlo = u_kt * dt_h / 60.0 / max(0.2, math.cos(math.radians(la)))
@@ -879,6 +1256,40 @@ def _ri_cap_kt_day(v_kt):
     return float(np.clip(ramp, RI_CAP_BASE_KT_D, RI_CAP_MAX_KT_D))
 
 
+_LIVE = object()        # 'use the module's current value' (None has a meaning of its own)
+
+
+def intensity_cal_weak_factor(v0_kt, basin, weak=_LIVE):
+    """The weak-system multiplier on the calibration gain (see INTENSITY_CAL_WEAK): k for a
+    listed basin at V0 <= v_lo, rising linearly to 1 at V0 >= v_hi; 1 for every other basin,
+    for an unknown one, and when weak is None."""
+    w = INTENSITY_CAL_WEAK if weak is _LIVE else weak
+    if not w or v0_kt is None or not basin:
+        return 1.0
+    k = w['k'].get(str(basin)[:2].upper())
+    if k is None:
+        return 1.0
+    wk = 1.0 - float(np.clip((float(v0_kt) - w['v_lo']) / max(w['v_hi'] - w['v_lo'], 1e-6), 0.0, 1.0))
+    return 1.0 - wk * (1.0 - float(k))
+
+
+def intensity_cal_gain(t_h, a0=None, a1=None, v0_kt=None, basin=None, weak=_LIVE):
+    """Fraction of the raw forecast CHANGE that verifies at lead t_h (see INTENSITY_CAL).
+    Linear in lead, held to [0, 1]: the fit never supports amplifying the model. Given the
+    initial intensity and the basin, times the weak-system factor."""
+    a0 = INTENSITY_CAL_A0 if a0 is None else a0
+    a1 = INTENSITY_CAL_A1 if a1 is None else a1
+    return float(np.clip(a0 + a1 * t_h / 120.0, 0.0, 1.0)) * intensity_cal_weak_factor(v0_kt, basin, weak)
+
+
+def _calibrated_kt(v0_kt, v_raw_kt, t_h, basin=None):
+    """The emitted intensity for a raw integrator value at lead t_h."""
+    if not INTENSITY_CAL:
+        return v_raw_kt
+    g = intensity_cal_gain(t_h, v0_kt=v0_kt, basin=basin)
+    return max(v0_kt + g * (v_raw_kt - v0_kt), V_FLOOR_KT)
+
+
 def _fmt_lon(lo):
     """Hemisphere-aware lon for DEBUG lines ('121.6W', not '-121.6E')."""
     e = lo % 360.0
@@ -891,8 +1302,52 @@ def _ah_mslp(v_kt):
     return max(870.0, 1010.0 - (max(v_kt, 1.0) / 6.7) ** (1.0 / 0.644))
 
 
+def _cycle_lag_h(env, init):
+    """Hours the forecast init lags the environment's cycle; 0.0 when either is unknown
+    or the pairing is garbage (negative, or more than two days)."""
+    try:
+        cyc = getattr(env, 'cycle', None)
+        if cyc is None or not init.get('dtg'):
+            return 0.0
+        idt = datetime.strptime(str(init['dtg']), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+        if isinstance(cyc, str):
+            cyc = datetime.strptime(cyc, '%Y%m%d%H')
+        if cyc.tzinfo is None:
+            cyc = cyc.replace(tzinfo=timezone.utc)
+        lag = (idt - cyc).total_seconds() / 3600.0
+        return lag if 0.0 <= lag <= 48.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _follow_table(env, la0, lo0):
+    """(t_h, lat, lon-unwrapped) arrays of the host vortex for VORTEX_FOLLOW: the frames
+    found contiguously from the first, cut at the first implausibly fast hop. None when
+    there are fewer than two."""
+    trk = env.follow_vortex(la0, lo0)
+    pts = []
+    for hit in trk:
+        if hit is None:
+            break
+        pts.append(hit)
+    if len(pts) < 2:
+        return None
+    T = np.array([q[0] for q in pts], float)
+    LA = np.array([q[1] for q in pts], float)
+    LO = np.degrees(np.unwrap(np.radians([q[2] for q in pts])))
+    keep = 1
+    for k in range(1, len(T)):
+        dt = max(T[k] - T[k - 1], 1e-6)
+        cl = max(0.2, math.cos(math.radians(0.5 * (LA[k] + LA[k - 1]))))
+        spd = math.hypot((LO[k] - LO[k - 1]) * 60.0 * cl, (LA[k] - LA[k - 1]) * 60.0) / dt
+        if spd > VORTEX_FOLLOW_MAX_KT:
+            break
+        keep = k + 1
+    return (T[:keep], LA[:keep], LO[:keep]) if keep >= 2 else None
+
+
 def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
-              env_lag_h=0.0, steer_v=None):
+              env_lag_h=0.0, steer_v=None, follow=None, follow_intensity=None, basin=None):
     """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp','dtg').
     Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
     dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
@@ -902,7 +1357,29 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     the WPac-hot default. The UPWARD relaxation rate is always organization-gated
     (SPINUP_*) and hard rate-capped (RI_CAP_*), so a weak invest cannot balloon toward MPI.
 
-    env_lag_h: hours the environment CYCLE lags the forecast INIT time. When the loader
+    env_lag_h -- READ THIS BEFORE "FIXING" THE DEFAULT (2026-09-18). 96% of live runs
+    integrate the GFS cycle six hours BEFORE init (the newer one has not posted yet) and,
+    at the default 0, sample it unshifted: the atmosphere is 6 h stale at every tau. That
+    is wrong on its face and it is also the better model. Replayed on 108 cycles / 5
+    storms, mean track error nm:      f024   f048   f072     f048 cross-track bias
+        stale cycle, unshifted (live)  53.5   94.6  124.3          +14 nm
+        stale cycle, time-aligned      71.6  132.6  178.1          +69 nm
+        init's own cycle               73.2  136.0  185.1          (same family)
+    Correctly-timed fields put the GFS's own vortex under the steering annulus, and the
+    annulus mean then carries a right-of-track (poleward) push that no value of
+    BETA_DRIFT_KT removes (+69 / +67 / +71 nm at beta 4.3 / 2.5 / 0). With the stale
+    fields the GFS vortex trails ~60 nm behind the storm, and its outer circulation
+    pushes LEFT of track, cancelling most of it. Aligning the clock alone makes the
+    track 40% worse. (It does help intensity -- see below -- which no longer steers the
+    decision now that INTENSITY_CAL exists.)
+    CORRECTED LATER THE SAME DAY: this note used to say the real fix was to take the
+    resolved vortex out of the steering flow. That was built (VORTEX_REMOVAL) and it is
+    not: with the vortex gone and the clock aligned the track is WORSE still (133 nm at
+    f048), because pure layer-mean steering is 3.4 kt off the vortex's true motion however
+    it is weighted. The contamination was doing FBYT a favor. See VORTEX_REMOVAL and
+    VORTEX_FOLLOW.
+
+    Mechanically: hours the environment CYCLE lags the forecast INIT time. When the loader
     fell back to an older model run (GFS f120 not posted yet, ECMWF 00/12z-only...), the
     fields valid at wall-clock init+t live at frame lag+t, and sampling frame t instead
     phase-shifts the whole environmental evolution by the lag. DEFAULT 0 = legacy
@@ -918,7 +1395,14 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     TRACK terms -- the steering-depth class and the beta-drift V scaling -- instead of this
     run's own vmax. The returned dict carries its own trace under '_vsteer', so passing a
     baseline run's trace into a variant run (see FBY2_STEER_ON_BASELINE_V) holds the track
-    physics fixed and isolates the intensity change. None = self-consistent (legacy)."""
+    physics fixed and isolates the intensity change. None = self-consistent (legacy).
+
+    follow / follow_intensity: per-call overrides of VORTEX_FOLLOW (True / False) and
+    VORTEX_FOLLOW_INTENSITY ('steer' / 'follow'); None takes the module value. An aid
+    whose environment the follower was never validated on passes follow=False.
+
+    basin: the storm id's two letters ('AL', 'EP', 'WP' ...), for the calibration's weak-
+    system factor (INTENSITY_CAL_WEAK). None = no factor, the pre-2026-09-18-18Z output."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
     # Observed pre-init 24-h trend (kt/24h) for the round-9 gates; absent/garbage -> the
@@ -945,8 +1429,44 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     if lag > 0:
         print(f"[DEBUG] FBYT: env cycle lags init by {lag:.0f} h -> "
               f"sampling fields at t+{lag:.0f} (time-aligned).")
+    # Observed motion at init for the MOTION_BLEND relaxation; absent/garbage/implausible
+    # (> 40 kt: a relocated invest, not a moving storm) -> the blend is inert.
+    motion0 = None
+    if MOTION_BLEND_W0 > 0.0:
+        try:
+            mu, mv = (float(x) for x in init.get('motion_kt'))
+            if np.isfinite(mu) and np.isfinite(mv) and math.hypot(mu, mv) <= 40.0:
+                motion0 = (mu, mv)
+        except (TypeError, ValueError):
+            motion0 = None
+    # The TRACK steers on winds with the storm's own circulation taken out (VORTEX_REMOVAL);
+    # shear, SST and moisture below keep reading the raw environment. Best-effort: any
+    # failure in the removal falls back to the raw winds rather than costing the forecast.
+    env_trk = env
+    if VORTEX_REMOVAL:
+        try:
+            env_trk = env.devortexed(la, lo)
+        except Exception as e:
+            print(f"[DEBUG] FBYT: vortex removal failed ({type(e).__name__}: {e}); "
+                  f"steering on the raw winds.")
+    follow_lag, n_follow = 0.0, 0
+    la_s, lo_s = la, lo    # legacy steering track (VORTEX_FOLLOW_INTENSITY == 'steer')
+    want_follow = VORTEX_FOLLOW if follow is None else bool(follow)
+    follow = None
+    if want_follow:
+        try:
+            follow = _follow_table(env, la, lo)
+            follow_lag = _cycle_lag_h(env, init)
+        except Exception as e:
+            print(f"[DEBUG] FBYT: vortex follower failed ({type(e).__name__}: {e}); "
+                  f"steering the whole track.")
+            follow = None
+    split_env = follow is not None and (
+        VORTEX_FOLLOW_INTENSITY if follow_intensity is None else follow_intensity) == 'steer'
     was_land = env.is_land(la, lo)
-    out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))]}
+    V0 = V                 # the calibration shrinks the forecast CHANGE from this
+    out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))],
+           'vmax_raw': [round(V)]}
     vsteer = []            # this run's per-step steering intensity (see steer_v)
     t = 0.0
     while t < FCST_HOURS - 1e-6:
@@ -955,17 +1475,42 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         # Vs is the intensity the TRACK terms see: this run's own V normally, or the
         # supplied baseline trace when a variant is being held to the same track physics.
         if steer_v is None or not len(steer_v):
-            Vs = V
+            Vs = _calibrated_kt(V0, V, t, basin) if TRACK_V_CALIBRATED else V
         else:
             Vs = float(steer_v[min(len(vsteer), len(steer_v) - 1)])
         vsteer.append(V)
-        u1, v1 = _steering_kt(env, t + lag, la, lo, Vs)
-        bu, bv = _beta_drift_kt(la, Vs)
-        la_p, lo_p = _advect(la, lo, u1 + bu, v1 + bv, DT_H)
-        u2, v2 = _steering_kt(env, t + lag + DT_H, la_p, lo_p, Vs)
-        um, vm = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
-        la_n, lo_n = _advect(la, lo, um, vm, DT_H)
-        trans_kt = math.hypot(um, vm)
+        def _steer_step(la_, lo_):
+            u1, v1 = _steering_kt(env_trk, t + lag, la_, lo_, Vs)
+            bu, bv = _beta_drift_kt(la_, Vs)
+            la_p, lo_p = _advect(la_, lo_, u1 + bu, v1 + bv, DT_H)
+            u2, v2 = _steering_kt(env_trk, t + lag + DT_H, la_p, lo_p, Vs)
+            um_, vm_ = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
+            if motion0 is not None:
+                wm = MOTION_BLEND_W0 * math.exp(-(t + 0.5 * DT_H) / MOTION_BLEND_EFOLD_H)
+                um_, vm_ = um_ + wm * (motion0[0] - um_), vm_ + wm * (motion0[1] - vm_)
+            return _advect(la_, lo_, um_, vm_, DT_H) + (um_, vm_)
+
+        la_n, lo_n, um, vm = _steer_step(la, lo)
+        if follow is not None:
+            te0, te1 = t + follow_lag, t + follow_lag + DT_H
+            if te0 >= follow[0][0] - 1e-6 and te1 <= follow[0][-1] + 1e-6:
+                # the host vortex's own displacement over this step, applied to OUR centre
+                dla = float(np.interp(te1, follow[0], follow[1]) - np.interp(te0, follow[0], follow[1]))
+                dlo = float(np.interp(te1, follow[0], follow[2]) - np.interp(te0, follow[0], follow[2]))
+                la_n, lo_n = la + dla, lo + dlo
+                um = dlo * 60.0 * max(0.2, math.cos(math.radians(la + 0.5 * dla))) / DT_H
+                vm = dla * 60.0 / DT_H
+                n_follow += 1
+        # Where the intensity ODE reads its environment (see VORTEX_FOLLOW_INTENSITY): the
+        # legacy steering track, carried in parallel, or simply the reported one.
+        la_e, lo_e, um_e, vm_e = la_n, lo_n, um, vm
+        if split_env:
+            la_s, lo_s, um_e, vm_e = _steer_step(la_s, lo_s)
+            if not env.is_land(la_s, lo_s):
+                la_e, lo_e = la_s, lo_s
+            else:
+                um_e, vm_e = um, vm          # legacy track ashore: read the reported one
+        trans_kt = math.hypot(um_e, vm_e)
 
         # --- intensity ------------------------------------------------------------
         on_land = env.is_land(la_n, lo_n)
@@ -974,24 +1519,24 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
                 V *= LAND_R_FACTOR                                  # landfall knockdown
             V = LAND_VB_KT + (V - LAND_VB_KT) * math.exp(-LAND_ALPHA_PER_H * DT_H)
         else:
-            sst = env.disk_mean_static(env.sst_c, la_n, lo_n, 60.0)
+            sst = env.disk_mean_static(env.sst_c, la_e, lo_e, 60.0)
             cool = min(COOL_MAX_C, 0.55 * (V / 100.0) ** 2
                        * float(np.clip(6.0 / max(trans_kt, 3.0), 0.5, 2.2)))
             vpot = _mpi_kt((sst if np.isfinite(sst) else 26.0) - cool, mpi_coeffs)
-            shr = _shear_kt(env, t + lag + DT_H, la_n, lo_n)
+            shr = _shear_kt(env, t + lag + DT_H, la_e, lo_e)
             if dry_air_aware:
                 # FBY2: sample RH by quadrant and weight the UPSHEAR (driest reachable)
                 # side, which the annulus mean structurally hides. An asymmetric dry
                 # notch -- exactly Bavi's NW intrusion -- now pulls the target down.
-                _suv = _shear_vec_kt(env, t + lag + DT_H, la_n, lo_n)
+                _suv = _shear_vec_kt(env, t + lag + DT_H, la_e, lo_e)
                 # Sample a TIGHTER ring (60-300 nm: where an intrusion actually reaches the
                 # core) and the DRIER of 600/700 mb -- dry slots often sit at 700 mb (exactly
                 # where the FrostByte RH map shows Bavi's notch) while 600 mb stays moist.
-                _ann, _dry, _up = _rh_quadrant_min(env, env.rh600, t + lag + DT_H, la_n, lo_n,
+                _ann, _dry, _up = _rh_quadrant_min(env, env.rh600, t + lag + DT_H, la_e, lo_e,
                                                    60.0, 300.0, upshear_uv=_suv)
                 _rh7 = getattr(env, 'rh700', None)
                 if _rh7 is not None:
-                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, t + lag + DT_H, la_n, lo_n,
+                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, t + lag + DT_H, la_e, lo_e,
                                                      60.0, 300.0, upshear_uv=_suv)
                     if np.isfinite(_u7) and (not np.isfinite(_up) or _u7 < _up):
                         _ann, _dry, _up = _a7, _d7, _u7
@@ -1006,7 +1551,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
                     rhf *= float(np.clip(DRY_VENT_PENALTY + (1 - DRY_VENT_PENALTY) * (_up / DRY_VENT_RH),
                                          DRY_VENT_PENALTY, 1.0))
             else:
-                rh = env.annulus_mean(env.rh600, t + lag + DT_H, la_n, lo_n, 120.0, 420.0)
+                rh = env.annulus_mean(env.rh600, t + lag + DT_H, la_e, lo_e, 120.0, 420.0)
                 rhf = float(np.clip(0.6 + 0.008 * (rh if np.isfinite(rh) else RH_REF), 0.70, 1.04))
             # Target = MPI, discounted for moisture (rhf, capped at 1.0 so dry air can only
             # LOWER it -- never a super-MPI bonus) and braked nonlinearly for shear, harder on
@@ -1061,11 +1606,17 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
         if abs(t / 6.0 - round(t / 6.0)) < 1e-6:
             out['fhr'].append(int(round(t)))
             out['lat'].append(la); out['lon'].append(lo)
-            out['vmax'].append(int(round(V))); out['mslp'].append(int(round(_ah_mslp(V))))
+            # Emit the verified intensity; V itself (the ODE state, and what steers the
+            # track) stays raw. MSLP follows the emitted wind so the pair stays consistent.
+            Vc = _calibrated_kt(V0, V, t, basin)
+            out['vmax'].append(int(round(Vc))); out['mslp'].append(int(round(_ah_mslp(Vc))))
+            out['vmax_raw'].append(int(round(V)))
     out['_vsteer'] = vsteer
+    out['follow_h'] = n_follow * DT_H       # hours of the track that rode the host vortex
     if verbose:
         print(f"[DEBUG] FBYT: integrated {len(out['fhr'])} taus; "
-              f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt.")
+              f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt"
+              + (f" (raw {out['vmax_raw'][-1]}kt)." if INTENSITY_CAL else "."))
     return out
 
 
@@ -1086,7 +1637,7 @@ def to_atcf(storm_id, dtg, rec, tech=TECH_ID):
     return "\n".join(lines)
 
 
-def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
+def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True, bank_raw=False):
     """Splice-ready entry point. init={'dtg','lat','lon','vmax',['mslp']}. '' on ANY failure.
     Emits the baseline FBYT and, when include_fby2, the dry-air-aware FBY2 -- both from ONE
     GFS environment load (they read identical fields, so the second run is nearly free)."""
@@ -1104,7 +1655,8 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
             return ''
         dtg = str(init.get('dtg') or f"{datetime.now(timezone.utc):%Y%m%d%H}")
         _mpi = mpi_coeffs_for_basin(storm_id)   # cooler ceiling for AL/EP/CP; hot for WPac
-        rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi)
+        _basin = (storm_id or '')[:2].upper()
+        rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi, basin=_basin)
         parts = [to_atcf(storm_id, dtg, rec, tech='FBYT')]
         if include_fby2:
             # Run the dry-air-aware variant so the self-check below can compare the two
@@ -1112,7 +1664,7 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
             # environment. It reads identical fields, so the second integration is nearly
             # free. Under FBY2_STEER_ON_BASELINE_V the two runs share a track by
             # construction, so any divergence the check reports is purely the dry air.
-            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi,
+            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi, basin=_basin,
                              steer_v=(rec.get('_vsteer') if FBY2_STEER_ON_BASELINE_V else None))
             try:
                 _suv0 = _shear_vec_kt(env, 0.0, float(init['lat']), float(init['lon']))
@@ -1179,7 +1731,9 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                                                      60.0, 300.0, upshear_uv=_sv)
                         if np.isfinite(_u7) and (not np.isfinite(_uu) or _u7 < _uu):
                             _uu = _u7
-                    _scan.append((int(_th), _uu, int(rec['vmax'][_k])))
+                    # raw V: the brake keys off the integrator's own state, and the
+                    # calibrated output would shrink a real divergence under 1 kt.
+                    _scan.append((int(_th), _uu, int(rec['vmax_raw'][_k])))
                 # Count only taus where the brake is MATERIALLY engaged (upshear below
                 # DRY_VENT_MATERIAL_RH). Just under the onset (DRY_VENT_RH) the ramp is ~0 and
                 # rounds away, so keying this self-check off the onset falsely demanded a
@@ -1199,8 +1753,8 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                     # the end (both >= 0). Endpoints often re-converge at the land/floor value,
                     # so a lower FBY2 PEAK is the signal that the brake actually bit. It is only
                     # a bug if the storm was materially dry WHILE ALIVE yet FBY2 never budged.
-                    _pk_div = max(rec['vmax']) - max(rec2['vmax'])
-                    _end_div = rec['vmax'][-1] - rec2['vmax'][-1]
+                    _pk_div = max(rec['vmax_raw']) - max(rec2['vmax_raw'])
+                    _end_div = rec['vmax_raw'][-1] - rec2['vmax_raw'][-1]
                     _diverged = (_pk_div >= 1) or (_end_div >= 1)
                     if not _live:
                         _verdict = ("brake only bites once storm already <40kt "
@@ -1219,6 +1773,26 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
             print(f"[DEBUG] FBYT: FBYT end {rec['vmax'][-1]}kt, "
                   f"FBY2 end {rec2['vmax'][-1]}kt "
                   f"(peak {max(rec['vmax'])} vs {max(rec2['vmax'])}kt).")
+        if bank_raw:
+            # FBYR, for the verification bank ONLY (the collector asks; no chart does): the
+            # RAW intensity behind the FBYT row above -- exactly what INTENSITY_CAL is fitted
+            # on. The refit can un-do a banked FBYT row's calibration, but under the weak-
+            # system factor the gain is as small as 0.11 and a row rounded to the knot comes
+            # back +-4 kt; this is the number itself.
+            recr = dict(rec, vmax=list(rec['vmax_raw']),
+                        mslp=[int(round(_ah_mslp(v))) for v in rec['vmax_raw']])
+            parts.append(to_atcf(storm_id, dtg, recr, tech='FBYR'))
+        if bank_raw and rec.get('follow_h', 0.0) > 0.0:
+            # FBYX, bank only as well: the RAW intensity ODE run along the reported, vortex-
+            # following track. It is what INTENSITY_CAL will have to be refitted on before
+            # VORTEX_FOLLOW_INTENSITY can move to 'follow', and like FBYT itself it is gone
+            # forever if not banked live.
+            recx = run_model(env, init, verbose=False, mpi_coeffs=_mpi, follow_intensity='follow')
+            recx = dict(recx, vmax=list(recx['vmax_raw']),
+                        mslp=[int(round(_ah_mslp(v))) for v in recx['vmax_raw']])
+            parts.append(to_atcf(storm_id, dtg, recx, tech='FBYX'))
+        print(f"[DEBUG] FBYT: rode the host vortex for {rec.get('follow_h', 0.0):.0f} of "
+              f"{FCST_HOURS} h (steering + beta for the rest).")
         txt = "\n".join(p for p in parts if p)
         print(f"[DEBUG] FBYT: emitted {len(txt.splitlines())} ATCF lines "
               f"(cycle {getattr(env, 'cycle', None)}, {time.monotonic() - t0:.1f}s).")

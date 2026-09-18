@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.4.0 (Beta)
+                              Version 0.5.0 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -8,8 +8,9 @@ Thank you for installing FrostByte. Please read this file BEFORE first use.
 FrostByte is a desktop application that renders live meteorological, oceanic,
 tropical-cyclone, aviation, radar/satellite, and space-weather graphics from
 official public data sources. A full illustrated overview and how-to is the
-User Guide, which the app opens from the Jobs bar on any tab (button
-"User Guide"); on disk it is docs/userguide/frostbyte_userguide.pdf.
+User Guide, which the app opens from the Reference group of the ribbon at the
+top of the window, on any tab (button "User Guide"); on disk it is
+docs/userguide/frostbyte_userguide.pdf.
 
 
 -------------------------------------------------------------------------------
@@ -27,10 +28,13 @@ User Guide, which the app opens from the Jobs bar on any tab (button
     much faster.
 
   * IT IS CPU- AND MEMORY-INTENSIVE. Rendering high-resolution maps and
-    animation loops is demanding. Each job is sandboxed with its own CPU and
-    memory ceiling so a single render cannot freeze or crash your machine, but
-    running several heavy jobs at once will still load the system. A modern
-    multi-core CPU and 16 GB+ of RAM are recommended.
+    animation loops is demanding, and the app also builds some products in
+    the background (the globe, the tropical products). On Linux desktops
+    running systemd, render jobs run at lower priority inside a hard memory
+    and CPU ceiling, so one runaway render is stopped before it takes the
+    desktop down; Windows has no such ceiling yet. Either way, several heavy
+    jobs at once will load the system. A modern multi-core CPU and at least
+    16 GB of RAM are needed; 32 GB is recommended (see Section 2).
 
   * IT USES DISK SPACE FOR CACHING. Downloaded data and finished images are
     cached locally and can grow to several gigabytes, especially with heavy
@@ -46,7 +50,10 @@ User Guide, which the app opens from the Jobs bar on any tab (button
 
   Operating system : Windows 10/11 (64-bit) or a modern 64-bit Linux desktop
   CPU              : 4+ physical cores recommended (renders scale with cores)
-  Memory           : 8 GB minimum, 16 GB or more recommended
+  Memory           : 16 GB minimum, 32 GB recommended. The app itself holds
+                     roughly 2-4.5 GB in steady use, and the products it builds
+                     in the background come on top of that (on default
+                     settings the whole app peaked near 10 GB in testing).
   Disk             : ~6 GB for the application; several GB more for the data
                      cache during active use
   Display          : 1920x1080 or larger recommended (the interface is dense)
@@ -70,9 +77,12 @@ User Guide, which the app opens from the Jobs bar on any tab (button
   Linux   : Launch "FrostByte" from your applications menu, or run the
             "frostbyte" command that the installer places on your PATH.
 
-  On first launch the main window opens on the STATE MAPS tab. Pick a product,
-  press Generate, and watch its progress in the Jobs panel at the bottom. When
-  it finishes, the image (or animation) appears on the PREVIEW tab.
+  The main window opens on MESOANALYSIS > Browse: a globe you can spin and
+  click, showing the current analysis. To make a product, go to the tab it
+  lives on (or find it with the search bar at the top, Ctrl+K), set its
+  pickers, press Generate, and watch its progress in the Jobs panel below the
+  tabs. When it finishes, the image (or animation) appears on the PREVIEW tab,
+  which comes to the front by itself.
 
   IMPORTANT: allow the first render to finish. Because it is downloading data,
   it may sit for a while before the progress bar moves. This is expected.
@@ -82,44 +92,89 @@ User Guide, which the app opens from the Jobs bar on any tab (button
 4. WHAT'S INSIDE  (tour of the interface)
 -------------------------------------------------------------------------------
 
-  The window is organized into tabs:
+  Across the top of the window, the search bar (Ctrl+K) finds any product by
+  keyword, and the ribbon under it holds your Recent products, the output
+  Folders, "Pick a point", the Reference documents ("User Guide",
+  "Theory & Math", "Shortcuts") and the Jobs panel toggle.
 
-  STATE MAPS      Detailed single-state weather packages for 24 states —
-                  detailed conditions, forecast highs/lows, SPC severe outlook
-                  overlays, and NWS watch/warning/advisory maps. The daily
-                  climate report card covers every state.
+  Below that, the window is organized into eight tabs, left to right:
 
-  REGIONAL MAPS   Analysis and forecast maps for large domains: CONUS, the
-                  Atlantic, West Pacific, Australia, Europe, the Middle East,
-                  and Antarctica. Includes surface and upper-air fields, CAPE /
-                  shear / severe parameters, precipitation and cloud forecasts,
-                  SPC/CPC outlooks, plus SATELLITE imagery (GOES, Himawari,
-                  Meteosat — visible/IR/water-vapor and multi-band RGBs) and
-                  self-rendered MRMS RADAR with warning overlays.
+  STATE MAPS      Weather packages for 24 states — current-conditions maps,
+                  NDFD forecast highs/lows and rain chances, SPC outlook and
+                  NWS watch/warning/advisory maps — plus a city 7-day forecast
+                  poster. The Daily Climate Report card covers every state and
+                  territory with NWS climate (CLI) sites.
 
-  SPECIALTY PLOTS Grouped into sub-tabs:
-                    - Tropical : hurricane/typhoon spaghetti-track forecasts,
-                      cones, wind radii, storm-surge, TC diagnostics, recon
-                      (Hurricane Hunter) data, and marine key messages for the
-                      Atlantic, East Pacific, and West Pacific basins. Includes
-                      FBYT, FrostByte's own experimental track/intensity aid.
-                    - Aviation : Skew-T soundings (observed & forecast) and
-                      vertical cross-sections along custom routes.
-                    - Meteograms : time-series plots for a station.
-                    - Windrose : wind climatology roses.
-                    - Polar : Arctic/Antarctic polar-stereographic products.
-                    - Space & Astro : aurora/space-weather dashboards, HF radio
-                      propagation, and astronomy/sky products.
+  MESOANALYSIS    Two sub-tabs:
+                    - Browse : the globe the app opens on. Every analysis
+                      parameter is one click away; a time rail steps back
+                      through archived analyses to now, and right-clicking a
+                      point opens its menu.
+                    - Products : where maps are made (formerly the Regional
+                      Maps tab). It opens on the model page: Analysis or
+                      Forecast, the region, the model and run, a parameter,
+                      and the forecast hours as a grid you slide through;
+                      a lit hour is one already built in the background.
+                      Analysis maps cover CONUS (with SPC sector zooms and an
+                      archive), the Atlantic, East and Central Pacific,
+                      Europe, the Middle East, West Pacific, Australia, the
+                      Arctic and Antarctica (sectors and round polar charts),
+                      and the whole planet; forecasts run on the FrostByte
+                      Blend, GFS, NAM, NAM 3km, HRRR and ECMWF. The "Rows"
+                      button brings back the older per-region launcher rows
+                      for the few things the page does not carry.
 
-  PREVIEW         Where finished images and animation loops are displayed. Each
-                  finished job becomes its own slide, paged with the < > bar, so
-                  concurrent jobs don't overwrite each other. Animations have
-                  play/pause and can be exported to MP4.
+  SATELLITE &     Two sub-tabs, each a control rail beside a clickable sector
+  RADAR           map (or a globe):
+                    - Satellite : GOES-East, GOES-West, Himawari-9, and
+                      Meteosat 0° and IODC imagery, cross-satellite
+                      composites, storm floaters, and loops.
+                    - Radar : NEXRAD single-site dual-pol scans, with US and
+                      world mosaics (NOAA MRMS inside the US) one mode button
+                      away.
 
-  UTILITIES       Quick text lookups: METAR, TAF, AIRMET/SIGMET, NWS alerts,
-                  NWS point forecast, world clock, and unit conversion.
+  SPECIALTY PLOTS Seven sub-tabs:
+                    - Tropical : the storm tracker (spaghetti tracks, which
+                      include FBYT, FrostByte's own experimental
+                      track/intensity aid, and marine key messages), the storm
+                      globe, TC diagnostics, tropical meso models (HAFS, HWRF,
+                      HMON), TC discussions, aircraft recon, and basin
+                      outlook, shear, SST and wave maps. While its "Auto"
+                      switch is on, the tab builds these by itself in the
+                      background for every live NHC and JTWC storm.
+                    - Aviation : Skew-T soundings (analysis, observed and
+                      forecast), cross-sections along a route you type or
+                      draw on a map, and the AIRMET/SIGMET hazard map.
+                    - Meteograms : observed and forecast meteograms, the GEFS
+                      ensemble plume, and wind roses.
+                    - Space & Astro : sun and moon, aurora, the space-weather
+                      dashboard, and HF radio propagation.
+                    - Climate : MJO, ENSO, AO/NAO/PNA, and anomaly maps.
+                    - Hydrology : river flood status, streamflow, single-gauge
+                      hydrographs, and seabed bathymetry.
+                    - Snow : SNODAS snow depth and SWE, and GFS snowfall.
 
-  SETTINGS        Application preferences (saved between sessions).
+  PREVIEW         Where every finished product lands; the tab comes to the
+                  front when a run finishes, showing the newest result. Page
+                  through earlier ones with the ‹ › buttons (the newest 12 are
+                  kept). Loops play in place with a Speed slider; "Open MP4"
+                  opens a loop's video when one was encoded, and "Save loop"
+                  writes the loop as one self-contained web page. "Save this"
+                  and "Save all" keep results (see Section 6).
+
+  UTILITIES       Quick lookups and desk tools: METAR, TAF, AIRMET/SIGMET and
+                  PIREPs; NWS alerts, point forecasts and office text products;
+                  buoy and ship observations and marine forecasts; sounding and
+                  data-feed status; weather, wind-component, navigation, time
+                  and unit calculators; cache and output-folder housekeeping;
+                  and threshold watches.
+
+  GUIDES          The FrostByte Weather School course, and illustrated reading
+                  guides: the satellite RGB products, each ABI band (1-16),
+                  Skew-T, radio weather, bathymetry, and landfall wind impacts.
+
+  SETTINGS        Application preferences, saved between sessions, on three
+                  sub-tabs: General, Keys & AI, and System.
 
   Many map products offer a "Map" picker button that lets you choose the exact
   region or station by clicking on a locator map instead of typing codes.
@@ -142,11 +197,11 @@ User Guide, which the app opens from the Jobs bar on any tab (button
   A few optional products (the Meteosat / SEVIRI satellite views over Europe,
   Africa, and the Middle East) can use a free EUMETSAT account. This is OPTIONAL
   — without credentials those specific products are simply skipped; GOES,
-  Himawari, and the rest of the app are unaffected. For a step-by-step guide to
-  creating the account and finding your key (including the easy-to-miss licence
-  step), see "Getting a free EUMETSAT key" in the Settings chapter of the
-  User Guide (Jobs bar -> "User Guide"), then enter the key on the app's
-  Settings tab.
+  Himawari, and the rest of the app are unaffected. The EUMETSAT Data Store
+  panel on the app's Settings > Keys & AI tab says where to get the free key;
+  paste your Consumer Key and Consumer Secret there and press "Save". The
+  Settings chapter of the User Guide (ribbon > Reference > "User Guide") covers
+  the panel too.
 
   Data providers may occasionally be slow, throttle requests, or have outages.
   When that happens a product may fail or fall back to slightly older data —
@@ -157,14 +212,26 @@ User Guide, which the app opens from the Jobs bar on any tab (button
 6. FILES, OUTPUT, AND CACHE
 -------------------------------------------------------------------------------
 
-  * Finished images (PNG) and animations (MP4) are saved automatically so you
-    can reuse them outside the app. The Preview tab shows where each result was
-    written; you can also open the output folder from your file manager.
+  * LOOK FIRST, THEN KEEP. With "Preview before saving" on (the default, on
+    Settings > General), a finished render goes to a scratch area and is shown
+    on the PREVIEW tab. To keep it, press "Save this" there (or "Save all" for
+    every unsaved result on the tab); that copies it into your output folder
+    as <output folder>/<product>/<YYYYMMDD>/, one folder per product, split by
+    date. Anything you do not save is swept automatically after 3 days, and
+    "Clear scratch now" on the same panel empties the scratch at once. Turn
+    the switch off to send every render straight to the output folder.
+
+  * The output folder is Documents/FrostByte unless you choose another under
+    Settings > General ("Save maps to"). In the ribbon's Folders group,
+    "This product" opens the folder for the product on screen and
+    "Output tree" opens the whole output folder.
 
   * Downloaded raw data is kept in a local cache to speed up repeat renders.
-    The cache is pruned automatically once per system reboot. If you are low on
-    disk space, you can safely delete the cache folder while the app is closed —
-    it will be rebuilt on demand (the next renders will just be slower again).
+    The cache is pruned automatically once per system reboot, and
+    Utilities > Housekeeping has "Prune now" to do it on demand. If you are low
+    on disk space, you can safely delete the cache folder while the app is
+    closed — it will be rebuilt on demand (the next renders will just be
+    slower again).
 
 
 -------------------------------------------------------------------------------
@@ -182,7 +249,12 @@ User Guide, which the app opens from the Jobs bar on any tab (button
 
   The app feels heavy / fans spin up
       - Rendering is CPU-intensive by design. Avoid launching many heavy jobs
-        simultaneously. Each job is capped so it cannot take over the machine.
+        simultaneously. On Linux each job is capped (see Section 1); on
+        Windows it is not.
+      - Background building adds to the load. Three switches stop it: "Auto"
+        on Mesoanalysis > Browse (the globes), "Auto" on the Tropical tab,
+        and "Auto-update" in the model page's Feature settings on
+        Mesoanalysis > Products (the forecast hours).
 
   Disk filling up
       - Clear the data cache while the app is closed (see Section 6).

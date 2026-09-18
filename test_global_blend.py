@@ -46,19 +46,27 @@ def _flat(val, box, step=0.5):
             'temp': f, 'rh': f}
 
 
-@pytest.fixture
-def world(monkeypatch):
-    """A global frame with a synthetic ladder: GFS 0, ICON 1, NAM 2."""
-    monkeypatch.setitem(wm.__dict__, 'EXTENT', list(GLOBAL_EXTENT))
-    monkeypatch.setattr(wm, 'fetch_upper_air_model',
-                        lambda level: _flat(0, GLOBAL_EXTENT))
-    monkeypatch.setattr(wm, 'fetch_icon_upper',
-                        lambda level, extent: _flat(1, ICON_BOX))
-    monkeypatch.setattr(wm, 'UA_EXTRA_TIERS',
-                        ((lambda level, extent: _flat(2, NAM_BOX), 'NAM'),))
-    monkeypatch.setattr(wm, '_ICON_BLEND', True)
-    monkeypatch.setattr(wm, 'FORECAST_HOUR', 0)
-    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000, GLOBAL_EXTENT)
+@pytest.fixture(scope="module")
+def world():
+    """A global frame with a synthetic ladder: GFS 0, ICON 1, NAM 2.
+
+    Blended ONCE for the module: the blend is about nine seconds, and the
+    five tests that read it only sample the finished field. The patches are
+    undone as soon as the blend returns, inside this fixture, so a
+    module-scoped fixture leaks no engine state into the tests that run
+    between its users."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(wm.__dict__, 'EXTENT', list(GLOBAL_EXTENT))
+        mp.setattr(wm, 'fetch_upper_air_model',
+                   lambda level: _flat(0, GLOBAL_EXTENT))
+        mp.setattr(wm, 'fetch_icon_upper',
+                   lambda level, extent: _flat(1, ICON_BOX))
+        mp.setattr(wm, 'UA_EXTRA_TIERS',
+                   ((lambda level, extent: _flat(2, NAM_BOX), 'NAM'),))
+        mp.setattr(wm, '_ICON_BLEND', True)
+        mp.setattr(wm, 'FORECAST_HOUR', 0)
+        gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000,
+                                                                GLOBAL_EXTENT)
     assert hgt is not None, "the base fetch itself failed"
 
     def at(lon, lat):
@@ -473,3 +481,271 @@ def test_a_clean_regional_field_is_untouched_by_the_repair():
     assert out is not None
     assert np.allclose(out[1], 10.0, atol=0.01)
     assert np.allclose(out[2], -5.0, atol=0.01)
+
+
+# ---------------------------------------------------------------------------
+# Rule 5 -- a tier is placed where its COORDINATES say, so the coordinates
+#           have to be coordinates
+#
+# The bug this section exists for shipped and drew a picture nobody could
+# argue with. NCSS returns the requested fields FIRST and the lat/lon arrays
+# it appends LAST, and the fetchers picked their latitude with a scan for the
+# first variable whose name CONTAINS "lat" -- which is
+# "Re-LAT-ive_humidity_height_above_ground". RAP's latitude therefore came
+# back as relative humidity: 5..100 "degrees", 28% of it past the pole.
+#
+# Nothing downstream could catch it. RH arrives shaped (1, 1, ny, nx) and
+# flattens to exactly as many points as the (ny, nx) longitudes beside it, so
+# the shapes agreed; the values were finite; the field was real weather. The
+# only symptom was that RAP -- the HIGHER tier -- claimed a wedge of Arctic
+# Canada it cannot see, and won it from GFS, painting 2.3 in of precipitable
+# water over 85N ice in September at roughly seven times the real value.
+# ---------------------------------------------------------------------------
+class _FakeVar:
+    def __init__(self, arr):
+        self._a = np.asarray(arr)
+        self.shape = self._a.shape
+        self.ndim = self._a.ndim
+
+    def __getitem__(self, k):
+        return self._a[k]
+
+
+class _FakeNC:
+    """An NCSS response in the order NCSS actually returns one: the data
+    variables, then the coordinates add_lonlat(True) appends."""
+    def __init__(self, pairs):
+        self.variables = dict(pairs)
+
+
+def _rap_shaped_response():
+    lon, lat = np.meshgrid(np.linspace(-139.9, -57.4, 40),
+                           np.linspace(16.3, 58.4, 30))
+    rh = np.random.default_rng(0).uniform(5.0, 100.0, (1, 1, 30, 40))
+    return _FakeNC([
+        ('Relative_humidity_height_above_ground', _FakeVar(rh)),
+        ('Precipitable_water_entire_atmosphere_single_layer',
+         _FakeVar(np.full((1, 30, 40), 20.0))),
+        ('lat', _FakeVar(lat)),
+        ('lon', _FakeVar(lon)),
+    ])
+
+
+def test_latitude_is_not_relative_humidity():
+    """The whole bug in one assertion: 'lat' is a substring of "relative"."""
+    assert 'lat' in 'Relative_humidity_height_above_ground'.lower()
+    data = _rap_shaped_response()
+    lat, lon = wm._latlon_arrays(
+        data, ('Relative_humidity_height_above_ground',
+               'Precipitable_water_entire_atmosphere_single_layer'))
+    assert lat.shape == (30, 40), "picked a (1, 1, ny, nx) field, not the grid"
+    assert np.abs(lat).max() <= 90.0
+    assert lat.min() == pytest.approx(16.3, abs=0.1)
+    assert lat.max() == pytest.approx(58.4, abs=0.1)
+
+
+def test_a_requested_field_is_never_mistaken_for_a_coordinate():
+    """Belt and braces for a feed that ships no plain 'lat': the fallback
+    scan still may not hand back something we asked for."""
+    data = _rap_shaped_response()
+    del data.variables['lat']
+    with pytest.raises(ValueError):
+        wm._latlon_arrays(data, ('Relative_humidity_height_above_ground',
+                                 'Precipitable_water_entire_atmosphere_'
+                                 'single_layer'))
+
+
+def test_a_latitude_off_the_planet_is_an_error_not_a_relocation():
+    """A tier that goes MISSING is visible in the log and on the chart. A
+    tier drawn in the wrong hemisphere is neither, so this raises."""
+    lon, lat = np.meshgrid(np.linspace(-140, -57, 20), np.linspace(5, 100, 15))
+    data = _FakeNC([('lat', _FakeVar(lat)), ('lon', _FakeVar(lon))])
+    with pytest.raises(ValueError, match="past the 90"):
+        wm._latlon_arrays(data)
+
+
+def _box_source(box, val, step=0.5):
+    """A PWAT source over `box` only, in the fetcher dict shape."""
+    lon, lat = np.meshgrid(np.arange(box[0], box[1], step),
+                           np.arange(box[2], box[3], step))
+    return {'lat': lat, 'lon': lon, 'pwat': np.full(lon.shape, float(val))}
+
+
+def test_the_conus_tier_cannot_claim_the_arctic():
+    """The end-to-end property. RAP over CONUS at 60 mm, GFS everywhere at
+    5 mm: north of RAP's domain the answer is GFS's, whatever longitude you
+    stand at. Sampled inside the CONUS longitude band, which is exactly where
+    the mis-read latitude used to smear RAP to the pole."""
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, _box_source([-140, -57, 16, 58], 60.0),
+        _box_source([-180, 180, -89, 89], 5.0, step=1.0), ext)
+    assert pw is not None
+
+    def at(lon, lat):
+        j = int(np.abs(gx[0, :] - lon).argmin())
+        i = int(np.abs(gy[:, 0] - lat).argmin())
+        return float(pw[i, j])
+
+    assert at(-100, 40) == pytest.approx(60.0, abs=1.0), "RAP must win CONUS"
+    for lat in (70, 80, 88):
+        assert at(-100, lat) == pytest.approx(5.0, abs=1.0), \
+            f"RAP leaked to {lat}N"
+
+
+def test_a_tier_whose_coordinates_do_not_fit_its_field_is_dropped():
+    """The structural guard, independent of where the coordinates came from:
+    the shapes agreed only by accident before (a (1, 1, ny, nx) array flattens
+    to the same count as (ny, nx)), so the blend checks them itself."""
+    bad = _box_source([-140, -57, 16, 58], 60.0)
+    bad['lat'] = bad['lat'][None, None, ...][:, :, :-1, :]     # wrong shape
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, bad, _box_source([-180, 180, -89, 89], 5.0, step=1.0), ext)
+    assert pw is not None, "the GFS tier must still draw"
+    assert np.nanmax(pw) == pytest.approx(5.0, abs=1.0), \
+        "the mis-shaped tier was blended in anyway"
+
+
+def test_a_humidity_field_wearing_the_latitudes_name_is_dropped():
+    """The bug itself, end to end, with the mis-read array left in place: the
+    shape check cannot see it — (1, 1, ny, nx) squeezes to the grid's own
+    shape — so the blend checks that the latitudes MARCH. Random humidity
+    does not, and the tier is dropped instead of scattered up the globe."""
+    rap = _box_source([-140, -57, 16, 58], 60.0)
+    rap['lat'] = np.random.default_rng(0).uniform(
+        5.0, 100.0, (1, 1) + rap['lat'].shape)          # RH, as it arrived
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, rap, _box_source([-180, 180, -89, 89], 5.0, step=1.0), ext)
+    j = int(np.abs(gx[0, :] + 100).argmin())
+    i = int(np.abs(gy[:, 0] - 80).argmin())
+    assert float(pw[i, j]) == pytest.approx(5.0, abs=1.0), \
+        "relative humidity was accepted as latitude and RAP reached 80N"
+
+
+def test_a_north_first_grid_is_not_mistaken_for_a_broken_one():
+    """Half the feeds arrive north-first (see _axis_index). Descending
+    latitudes march just as honestly as ascending ones."""
+    rap = _box_source([-140, -57, 16, 58], 60.0)
+    rap = {k: v[::-1] for k, v in rap.items()}
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, rap, _box_source([-180, 180, -89, 89], 5.0, step=1.0), ext)
+    j = int(np.abs(gx[0, :] + 100).argmin())
+    i = int(np.abs(gy[:, 0] - 40).argmin())
+    assert float(pw[i, j]) == pytest.approx(60.0, abs=2.0), \
+        "a north-first RAP tier was wrongly dropped"
+
+
+# ---------------------------------------------------------------------------
+# Rule 6 -- a tier may only be weighted where it HAS data
+#
+# griddata() interpolates inside the source's hull and returns NaN outside it;
+# blend_pwat_tiered then nearest-fills those cells so the array stays defined.
+# That fill is fabricated, and it is piecewise CONSTANT -- a Voronoi plateau,
+# whose cells have straight edges.
+#
+# The weight used to be a feather on distance to the nearest native POINT,
+# which cannot tell the two apart: a cell just past the domain edge is still
+# only half a grid step from the outermost native point, so it scored FULL
+# weight while holding a fabricated value. The result was a thin ring of
+# straight-edged fill at full strength around each limited-area model, which
+# drew that model's domain boundary across the map -- HRRR's western edge and
+# RAP's, two faint straight lines down the eastern Pacific on the global PWAT
+# field, in a place neither model can see.
+# ---------------------------------------------------------------------------
+def _pwat_box(box, val, step=0.5):
+    lon, lat = np.meshgrid(np.arange(box[0], box[1], step),
+                           np.arange(box[2], box[3], step))
+    return {'lat': lat, 'lon': lon, 'pwat': np.full(lon.shape, float(val))}
+
+
+def test_a_tier_is_not_weighted_outside_its_own_data():
+    """A cell one grid step beyond the regional model belongs to the global
+    one. Sampled just past a CONUS-shaped box, on a constant-valued pair so
+    the VALUE names which tier won there."""
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, _pwat_box([-130, -65, 25, 50], 60.0),
+        _pwat_box([-180, 180, -89, 89], 5.0, step=1.0), ext)
+
+    def at(lon, lat):
+        j = int(np.abs(gx[0, :] - lon).argmin())
+        i = int(np.abs(gy[:, 0] - lat).argmin())
+        return float(pw[i, j])
+
+    assert at(-100, 38) == pytest.approx(60.0, abs=1.0), "the regional tier must win inside"
+    # Sampled a QUARTER DEGREE outside the box, which is the whole point: that
+    # is where the old distance-to-nearest-point feather still scored 0.93 and
+    # handed the fabricated fill almost full strength. Three degrees out, both
+    # the old rule and the new one say GFS, and the test would prove nothing.
+    for lon, lat in ((-130.25, 38.0), (-64.75, 38.0), (-100.0, 50.25), (-100.0, 24.75)):
+        assert at(lon, lat) == pytest.approx(5.0, abs=1.5), \
+            f"the regional tier leaked to {lat}N {lon}E, a quarter degree " \
+            f"outside its own data"
+
+
+def test_the_seam_is_made_of_real_data_on_both_sides():
+    """Across the handoff the field must move monotonically from one tier's
+    value to the other's. A plateau of nearest-fill riding at full weight
+    puts a flat step in the middle of that ramp -- the straight line."""
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, _pwat_box([-130, -65, 25, 50], 60.0),
+        _pwat_box([-180, 180, -89, 89], 5.0, step=1.0), ext)
+    i = int(np.abs(gy[:, 0] - 38).argmin())
+    j0 = int(np.abs(gx[0, :] + 136).argmin())
+    j1 = int(np.abs(gx[0, :] + 126).argmin())
+    prof = pw[i, j0:j1]
+    d = np.diff(prof)
+    assert (d >= -1e-6).all(), "the handoff reverses direction partway across"
+    assert prof[0] == pytest.approx(5.0, abs=1.0)
+    assert prof[-1] == pytest.approx(60.0, abs=1.5)
+
+
+def test_longitude_is_a_circle_at_the_wrap_seam():
+    """The blend grid is padded half a degree past +/-180, so a global source
+    has to be handed its seam columns a full turn round -- otherwise the
+    padding falls outside the triangulation's hull, carries no weight, and
+    the globe gets a discontinuity exactly where it wraps."""
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    lon, lat = np.meshgrid(np.arange(-180, 180, 1.0), np.arange(-89, 89, 1.0))
+    # a smooth zonal wave -- continuous ACROSS the seam, so any step there
+    # is the blend's own doing and not the field's
+    src = {'lat': lat, 'lon': lon, 'pwat': 25.0 + 10.0 * np.cos(np.radians(lon))}
+    gy, gx, pw = wm.blend_pwat_tiered(None, None, src, ext)
+    assert pw is not None
+    jp = int(np.abs(gx[0, :] - 180.0).argmin())
+    jm = int(np.abs(gx[0, :] + 180.0).argmin())
+    step = np.abs(pw[:, jp] - pw[:, jm])
+    assert np.nanmax(step) < 1.0, \
+        f"+180 and -180 are the same meridian but differ by {np.nanmax(step):.2f} mm"
+
+
+def test_a_tier_does_not_bridge_the_gap_in_its_own_footprint():
+    """griddata fills the CONVEX hull, so anything concave in a source's
+    footprint gets spanned by long thin triangles and filled with pure
+    interpolation across the gap. A Lambert domain is exactly that shape --
+    its lat/lon edges are curved, and HRRR's hull reached 3.1 deg past its own
+    data into the eastern Pacific and over the Caribbean, drawing straight
+    lines through water it cannot see. Two lobes make the same defect big
+    enough to assert on: the gap between them belongs to the global tier.
+    """
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    west = _pwat_box([-130, -115, 25, 50], 60.0)
+    east = _pwat_box([-85, -70, 25, 50], 60.0)
+    two_lobed = {k: np.concatenate([west[k], east[k]], axis=1) for k in west}
+    gy, gx, pw = wm.blend_pwat_tiered(
+        None, two_lobed, _pwat_box([-180, 180, -89, 89], 5.0, step=1.0), ext)
+
+    def at(lon, lat):
+        j = int(np.abs(gx[0, :] - lon).argmin())
+        i = int(np.abs(gy[:, 0] - lat).argmin())
+        return float(pw[i, j])
+
+    assert at(-122, 38) == pytest.approx(60.0, abs=1.5), "the western lobe"
+    assert at(-77, 38) == pytest.approx(60.0, abs=1.5), "the eastern lobe"
+    for lon in (-108, -100, -92):
+        assert at(lon, 38) == pytest.approx(5.0, abs=1.5), \
+            f"the tier bridged its own gap at {lon}E — convex hull, not coverage"

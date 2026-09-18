@@ -52,9 +52,10 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 from matplotlib.cm import ScalarMappable
 try:
-    from fb_watermark import draw_dynamic_background
-except Exception:
+    from fb_watermark import draw_dynamic_background, draw_map_watermark
+except Exception:                                          # pragma: no cover
     draw_dynamic_background = None
+    draw_map_watermark = None
 from matplotlib.colors import (ListedColormap, BoundaryNorm,
                                LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
@@ -402,9 +403,20 @@ def fetch_hrrr_ptype(extent, timeout=20):
                 return
             q.variables(*use)
             d = ncss.get_data(q)
-            latn = next(v for v in d.variables if 'lat' in v.lower())
-            lonn = next(v for v in d.variables if 'lon' in v.lower())
-            lats = d.variables[latn][:]; lons = d.variables[lonn][:]
+            # By NAME first, never a bare substring scan: 'lat' is a
+            # substring of "Re-LAT-ive_humidity" and 'lon' of any longwave
+            # field, and NCSS returns the data variables BEFORE the
+            # coordinates it appends (see weather_maps._latlon_arrays, which
+            # this deliberately mirrors rather than imports -- weather_maps
+            # imports THIS module).
+            def coord(exact, token):
+                for n in exact:
+                    if n in d.variables:
+                        return n
+                return next(v for v in d.variables
+                            if token in v.lower() and v not in set(use))
+            lats = d.variables[coord(('lat', 'latitude'), 'lat')][:]
+            lons = d.variables[coord(('lon', 'longitude'), 'lon')][:]
 
             def grid(name):
                 return (d.variables[name][:].squeeze() if name in d.variables
@@ -1323,6 +1335,8 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
+    if draw_map_watermark:
+        draw_map_watermark(ax)
     # Save with the figure's OWN facecolor (draw_dynamic_background retones it to
     # the texture's dark vignette edge, '#171b26') so nothing outside the texture
     # is bare black. pad_inches=0 is the key: any pad is drawn OUTSIDE the

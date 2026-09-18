@@ -4,18 +4,20 @@
 The heart of FrostByte is the \menu{Mesoanalysis} tab, and it has two halves that answer
 two different questions.
 
-\menu{Browse} is for \emph{looking}. Every parameter is one click away, the chart redraws
-in place, and nothing is written to disk until you say so---the way you work a shift when
-you do not yet know what you are looking for. \menu{Products} is for \emph{making}: the
-region-by-region launcher with pickers and a \uikey{Generate} that files a styled map.
+\menu{Global Analysis} is for \emph{looking}. The analysis is on a globe, every parameter is one
+click away, and nothing is written to disk until you say so---the way you work a shift
+when you do not yet know what you are looking for. It is the analysis and nothing else:
+its time rail runs back through the archive and stops at now. \menu{Products} is for
+\emph{making}: the model page, where the forecast lives and where \uikey{Generate} files a
+styled map, analysis or forecast.
 
 They drive the same engines. The difference is what you get at the end---a look, or a
 file.
 
 \begin{findbox}
-\textbf{Find it:} \menu{Mesoanalysis} tab \; $\rightarrow$ \; \menu{Browse} sub-tab (the
-browser) or \menu{Products} sub-tab (the launcher, with the \menu{Analysis \& Regional
-Maps} and \menu{Forecast Models} cards).
+\textbf{Find it:} \menu{Mesoanalysis} tab \; $\rightarrow$ \; \menu{Global Analysis} sub-tab (the
+analysis globe) or \menu{Products} sub-tab (the model page, with the per-region launcher
+rows one click away behind \uikey{Rows}).
 \end{findbox}
 
 \begin{tipbox}
@@ -27,83 +29,185 @@ different-looking maps, and now the look of a saved file is a dropdown both halv
 \section{Browse: every parameter one click away}
 \label{sec:browse}
 
-The \menu{Browse} panel opens already drawing---the CONUS 300\,mb jet---rather than on an
-empty pane waiting for you to choose something. From there the parameters are laid out as
-tabs of buttons: \menu{Surface}, \menu{Upper Air}, \menu{Thermodynamics}, \menu{Wind
-Shear}, and \menu{Composite Indices}. Click one and the chart is replaced in place. There
-is no \uikey{Generate} here and no job card; the point is the speed of the next click.
+FrostByte opens here. The main window comes up on \menu{Global Analysis} with the globe already
+drawn---\menu{300 mb Jet} on the \menu{Global} region, the newest build on disk---rather
+than on an empty pane waiting for you to choose something. The parameters are tabs of
+buttons down the left rail: \menu{Surface}, \menu{Upper Air}, \menu{Thermodynamics},
+\menu{Wind Shear}, and \menu{Composite Indices}. Click one and the globe takes the new
+field in place, with the camera left where you had it. There is no \uikey{Generate} here
+and no job card; the point is the speed of the next click.
 
-Above the parameters sit \menu{Analysis} and \menu{Forecast} mode tabs, and a strip that
-says \emph{where} and \emph{when}: \menu{Region}, \menu{Sector}, \menu{Model} and an
-\menu{F-hr} box. Blank or \texttt{0} in \menu{F-hr} draws the analysis; any other whole
-number draws that forecast hour. The \menu{Model} box picks which model \emph{bases} the
-blend---FrostByte builds the same base-plus-high-res mixture the analysis does, so this
-chooses the base rather than replacing the mixture.
+Browse is the analysis and nothing else. There is no forecast hour and no model picker on
+this view: the time rail over the globe steps back through the archived analyses and
+stops at now (Section~\ref{sec:timerail}), and the forecast lives on the \menu{Products}
+model page (Section~\ref{sec:forecast}).
+
+Every parameter rides the globe except the Middle East's \menu{Dust / Shamal} button,
+which has no globe form; click it and the status line says so and points you at
+\uikey{Chart in Products}, where that chart is made.
+
+The \menu{Thermodynamics} and \menu{Wind Shear} tabs carry SPC's own parameter set.
+Thermodynamics runs the buoyancy ladder---\menu{SB}, \menu{ML} and \menu{MU CAPE},
+\menu{0-3 km CAPE}, \menu{Normalized CAPE}, \menu{Downdraft CAPE}, \menu{MU Lifted
+Index}---and the ingredients you read to decide whether to believe it: \menu{ML CIN},
+\menu{Surface Theta-E}, the \menu{100 mb Mixing Ratio} the mixed parcel was made from,
+its \menu{ML LCL Height}, and the \menu{700-500}, \menu{850-500} and \menu{0-3 km Lapse
+Rate}s. Wind Shear runs the bulk-shear ladder---\menu{Effective}, \menu{Sfc-1},
+\menu{Sfc-3}, \menu{Sfc-6} and \menu{Sfc-8 km}---and the rotation half:
+\menu{Effective SRH}, \menu{0-1 km SRH}, \menu{0-3 km SRH}, the \menu{Bunkers Storm
+Motion} every storm-relative number is measured against, the \menu{Critical Angle}, the
+\menu{0-2}, \menu{4-6} and \menu{9-11 km SR Wind}s, and the \menu{850-300 mb Mean Wind}.
+
+Both tabs are clickable on every region. Their flat charts are drawn by the CONUS engine
+alone, so on a GFS sector the button's tooltip says the chart half is gated while the
+globe still builds the product---which is what a click here does anyway.
+
+\menu{Region} and \menu{Sector} sit at the top of the rail. \menu{Region} opens on
+\menu{Global}; \menu{United States} carries the SPC sectors and the offshore boxes, and
+\menu{Australia}, \menu{Arctic} and \menu{Antarctica} carry their domains. The pair decides
+what \uikey{Chart in Products} arms and what a \menu{Broadcast (TV)} save renders.
 
 \begin{optbox}[Browse controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Fit}            & Put the chart back to the framing the product drew it at. Grayed out until you have zoomed or panned.\\
-\uikey{Hide controls}  & Fold the parameter tabs away and give the whole pane to the chart. The sector strip stays, so you can still change where and when without unfolding.\\
-\uikey{Pop out}        & Detach the panel into its own window---minimize it, maximize it, park it on a second screen. Press again to put it back on the tab.\\
-\uikey{Save}           & Keep the chart on screen in your output folder, styled per the \menu{Saved look} dropdown beside the button.\\
-\menu{Saved look}      & How \uikey{Save} styles the file: \menu{Broadcast (TV)} for the full furniture, or \menu{Minimal} to save exactly what is on screen. The view on screen is always the minimal one---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map.\\
-\uikey{Chart} \; \uikey{Last} & Swap between the drawn chart and the globe. \uikey{Last} brings back the newest globe---one you just built, one kept in your output folder, or an older stitched map---with no refetch and no wait.\\
+\uikey{Global}         & Build a fresh global blend of the checked parameter now. With \emph{Auto} on you seldom need to (Section~\ref{sec:globe}).\\
+\uikey{Chart in Products} & Make the flat chart of what is on screen. It arms the \menu{Products} page's analysis row on this region, sector and parameter, puts the model page on that region's \menu{Analysis} side, and takes you there, one press of \uikey{Generate} away. It never presses \uikey{Generate} for you. On \menu{1000-500 mb Thickness} your \emph{Boxology} switch goes along, on or off.\\
+\uikey{Last}           & Reopen the newest globe on disk, whatever its parameter, with no refetch and no wait.\\
+\menu{Saved look} \; \uikey{Save} & How \uikey{Save} keeps the view. \menu{Minimal} sends a picture of the globe as it stands to the \menu{Preview} tab, where the deck's own \uikey{Save} files it. \menu{Broadcast (TV)} re-renders the checked parameter as a flat chart through the launcher, exactly as a \menu{Products} \uikey{Generate} would; watch the \menu{Jobs} bar. The view on screen is always the minimal one---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map.\\
+\uikey{Save to output folder} & At the right end of the time rail: keep the globe itself, as a page you can open and spin later, with whichever live layers were showing folded into the copy. It reads \uikey{$\checkmark$ Saved} afterward.\\
+\uikey{Fit}            & Put a drawn chart back to its framing. The globe is not a chart, so over it the button stays grayed out; double-click the globe to refit it instead.\\
+\uikey{Hide controls}  & Fold the parameter tabs away. \menu{Region}, \menu{Sector} and the live layers stay.\\
+\uikey{Pop out}        & Detach the panel into its own window---minimize it, maximize it, park it on a second screen. \uikey{Put back}, or closing the window, returns it to the tab.\\
 \end{tabularx}
 \end{optbox}
 
-\shot[0.95]{browse.png}{The \menu{Browse} panel with the globe up. The parameter
-categories are tabs down the left, with the sector strip above them. The plate across the
-top of the map names the product and the blend behind it; the line opposite it is the
-gesture key---drag to spin, scroll in for the flat sector view, N or S for the polar
-discs. The readout under the map follows the pointer.}{fig:browse}
+Under the parameter tabs, the \menu{Options} card holds the switches you set once.
+\emph{Auto}, on by default, keeps every globe product fresh: anything older than about
+45 minutes is rebuilt in the background, one at a time, in a separate process, and the
+view you are on redraws itself when its build lands. \emph{Roads} draws the road network
+on the globe.
 
-\subsection{The forecast fan}
+\shot[0.95]{browse.png}{The \menu{Global Analysis} panel. Down the left rail: \menu{Region} and
+\menu{Sector}, the \menu{Live layers}, the action buttons, then the parameter tabs. Across
+the top of the globe run the time rail and \menu{Save to output folder}. The title card
+names the product and the blend behind it; the line opposite it is the gesture
+key---drag to spin, scroll to zoom (it stays the globe), N or S for the polar discs.}{fig:browse}
 
-On the \menu{Forecast} tab the hour becomes a \textbf{fan} you can scroll through: the
-next 24 hours, an hour a step. A playback row appears with \uikey{$\blacktriangleright$}
-to play it, a \emph{stride} box for hours per step (\texttt{1} plays every hour,
-\texttt{6} the synoptic ladder---F000, F006, F012\,\dots), a speed control cycling
-$1\times$ through $8\times$, and a loop-mode button that switches between a straight
-repeat and a rocker that bounces back and forth.
+\subsection{The time rail}
+\label{sec:timerail}
 
-\uikey{Save loop} keeps the fan as an animation rather than a still. Styled
-\menu{Broadcast (TV)} it encodes an MP4 at the playback speed you set; styled
-\menu{Minimal} it sends the drawn hours, at the stride, to the product window.
+The button strip across the top of the globe is a time rail over the archive. Its readout
+says \emph{live analysis} until you move it, and after that the valid hour and how many
+hours back it is. Positions are absolute hours, not offsets, so a parked rail keeps
+naming the same sky.
+
+\begin{optbox}[Time rail]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+Step back       & The single left arrow steps an hour back. \menu{Thermodynamics} and \menu{Composite Indices} ride the 3-hourly isobaric stack, so for those a step lands on the next 00, 03, 06\,Z\dots\ hour instead.\\
+Day jumps       & The outer pair of buttons jumps 24 hours, back or forward.\\
+Step forward    & The single right arrow steps an hour forward, back toward now. A step past the newest archived hour lands on the live analysis: the rail never goes past the clock. Both forward buttons are grayed out while you are on the live analysis.\\
+\uikey{$\blacktriangleright$} & Play, in the middle of the cluster: loop this parameter's built hours from the last day, oldest to newest, wrapping. It plays what is on disk and never builds; the missing hours fill in behind it (with \emph{Auto} on) and join the loop as they land.\\
+\uikey{Now}     & Back to the live analysis. Stops the loop.\\
+\uikey{1x}      & Loop speed, cycling 1x, 2x and 4x.\\
+\end{tabularx}
+\end{optbox}
+
+A frame that is not built yet builds in the background---a few minutes---and lands on the
+globe when it is done. With \emph{Auto} on, once the live globes are fresh the background
+builds the hours on either side of a parked rail, so the next step is often already on
+disk. The archive reaches back about 72 hours; an
+hour behind that is refused on the status line. A parameter click while the rail is
+parked browses that same hour rather than snapping back to now, and the live layers stay
+dark on a past hour---they are observations of now---until \uikey{Now} brings them back.
+
+\subsection{Live layers}
+\label{sec:livelayers}
+
+The \menu{Live layers} card switches what rides on the globe. Flipping one repaints the
+page in place; nothing re-renders. \emph{Isotherms} starts on, because the lines are
+already in the page; the fetched layers start off, and turning one on is instant when its
+data is warm and about half a minute when it is not.
+
+\begin{optbox}[Live layers]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\emph{Isotherms} & \menu{Surface Analysis (MSLP)} only: the chart's own $5\degree$F isotherms over the temperature fill, each line in its colorbar color.\\
+\emph{Satellite} & Live cloud: the IR window channel in the suite's enhancement, transparent where the scene is warm, so the field and the terrain keep reading. All five geostationary satellites make one mosaic---GOES-19, GOES-18 and Himawari from CIRA SLIDER, the two Meteosats from EUMETView fitted to their neighbors' temperatures. A new frame every ten minutes, and the header says how old the one on screen is. Low stratus comes through faint, and each disk fades toward its limb.\\
+\emph{Radar} & Live base reflectivity: the NOAA MRMS mosaics over the US and its territories, RainViewer's worldwide composite everywhere else, both in the color table the radar products use.\\
+\emph{NWS} & Every active watch, warning and advisory, the SPC watch boxes, the SPC and WPC mesoscale discussions, and the SPC categorical convective outlook for Days 1--3. Hover a polygon and the readout names it; right-click inside a discussion to read it (Section~\ref{sec:globeask}).\\
+\emph{Surface analysis} & The hand analysis over the model's field---see below.\\
+\emph{Boxology} & \menu{1000-500 mb Thickness} only: fill the boxes the isobars and the thickness lines cut the map into, red where the crossing means warm advection, blue where it means cold, deeper the tighter the box. Instant either way on the globe, and \uikey{Chart in Products} carries it to the flat chart.\\
+\end{tabularx}
+\end{optbox}
+
+\emph{Surface analysis} draws what the desks drew, not what the model computed. The
+fronts, troughs and analyzed H and L centers come from the WPC / OPC / NHC unified surface
+analysis, read out of its coded bulletin every three hours. The tropical wave axes and the
+ITCZ / monsoon trough come from TAFB's Tropical Weather Discussions, the belt drawn along
+the 850\,mb wind field between the positions TAFB states. Where no desk publishes
+coordinates, FrostByte detects them from a global GFS analysis and keeps the two apart:
+fronts east of Greenwich in the Northern Hemisphere and across the whole Southern
+Hemisphere, and the belt past $140\degree$W, across the Indian Ocean and south of the
+equator, which wears a finer dash and reads \emph{ITCZ (GFS)}. Live tropical cyclones ride
+along in the symbols the tropical products stamp.
+
+\emph{NWS} and \emph{Surface analysis} each bring several families, and the rack on the
+map splits them so you can keep one and drop the rest: \menu{Watches / warnings},
+\menu{SPC watches}, \menu{Discussions (MD/MPD)} and \menu{Convective outlook (SPC)} with its
+day rungs; \menu{Fronts\,$\cdot$\,troughs}, \menu{Pressure centers (H / L)},
+\menu{Tropical waves (TAFB)}, \menu{ITCZ / monsoon trough} and \menu{Tropical cyclones},
+with a GFS rung under the fronts and the belt for the detected lines.
 
 \section{The globe}
 \label{sec:globe}
 
-\uikey{Global} blends the whole planet for the parameter you have selected and opens it
-as \textbf{data} rather than as a picture. One FrostByte blend---GFS at
-$0.25\degree$ for the base, ICON at 13\,km across the frame, ICON-EU over Europe, and the
-NAM 3\,km nest over CONUS---a few minutes end to end. Every \menu{Upper Air} product
-rides it.
+Every globe is the whole planet for one parameter, delivered as \textbf{data} rather
+than as a picture. One FrostByte blend---GFS at $0.25\degree$ for the base, ICON at
+13\,km across the frame, ICON-EU over Europe, and the NAM 3\,km nest over CONUS---a few
+minutes end to end. Everything on the Browse tabs rides it but \menu{Dust / Shamal}.
+
+Which model you are reading depends on where you are pointed, and the page says so on
+its own source line. The surface fields blend RAP, HRRR and RTMA over CONUS into the
+GFS world, with real observations folded in. The \menu{Thermodynamics}, \menu{Wind
+Shear} and \menu{Composite Indices} products do the same thing as of September 2026:
+the world is the GFS isobaric stack, CONUS is the RAP 13\,km stack it is drawn from on
+the \menu{Products} page, feathered together across four degrees and carried at
+RAP's own $0.1\degree$ where you zoom in. Hover anywhere and the readout names the
+tile that answered---\menu{CONUS} or \menu{Global}---and the model behind it.
+
+You rarely wait for one. A parameter click shows that product's newest build off disk at
+once; with \emph{Auto} on, any globe older than about 45 minutes is rebuilt in the
+background and the pane redraws itself when the build lands; and \uikey{Global} asks for a
+fresh one now.
 
 Because it is data and not a rendered image, the map is yours to move:
 
 \begin{itemize}\itemsep2pt
   \item \textbf{Orbit} the sphere by dragging.
-  \item \textbf{Zoom} with the wheel; past a point the projection flattens into a sector
-        view so you can work a region without the curvature fighting you.
+  \item \textbf{Zoom} with the wheel, anchored on the cursor. It stays a globe at every
+        depth---it never flattens into a sector map---and scrolling out stops at the whole
+        planet.
   \item \uikey{N} and \uikey{S} snap to the polar discs---the pole-centered view that a
-        rectangular map cannot show without tearing the vortex in half.
+        rectangular map cannot show without tearing the vortex in half. Drag to rotate a
+        disc; scroll far enough out of one and you are back in orbit over that pole.
+  \item A \textbf{double-click} refits the whole planet.
   \item The value under the cursor is read out continuously, anywhere on the globe.
 \end{itemize}
 
-The globe is the panel's main view, not a separate window: a parameter click swaps the
-drawn chart back over it, and \uikey{Last} brings the globe back.
+The globe is the panel's main view, not a separate window, and nothing is drawn over it:
+the flat chart of the same parameter is made on the \menu{Products} page, and
+\uikey{Chart in Products} takes you there.
 
 \begin{tipbox}
 \textbf{The terrain is real.} The globe wears the same shaded-relief base the state maps
-use, sampled finely enough to stay smooth when you zoom into a flat sector---so coastlines
+use, sampled finely enough to stay smooth however close you zoom---so coastlines
 and mountains stay legible underneath the fill rather than dissolving into blocks.
 \end{tipbox}
 
 \subsection{Asking a point what it is}
 \label{sec:globeask}
 
-A \textbf{right-click} anywhere on the globe asks the point to explain itself, and the
-answer is the same question the hover readout asks, put properly:
+A \textbf{right-click} anywhere on the globe opens the point's menu. Its first entry,
+\menu{Explain this point}, asks the point to explain itself, and the answer is the same
+question the hover readout asks, put properly:
 
 \begin{itemize}\itemsep2pt
   \item the product's own value at that point, in its own units;
@@ -116,7 +220,9 @@ answer is the same question the hover readout asks, put properly:
 
 If the right-click lands on a \textbf{plotted station}, it also fetches that station's own
 report---the METAR or the NDBC block, verbatim---which carries the remarks, the sky layers
-and the pressure tendency a station model has no room to draw.
+and the pressure tendency a station model has no room to draw. For a METAR station the
+remarks come decoded, with the last six hours of reports and the TAF when the station
+issues one.
 
 \begin{tipbox}
 \textbf{Two clocks, and they are supposed to disagree.} The build's \emph{valid} time says
@@ -126,20 +232,108 @@ ago is a normal and informative disagreement, so the report is shown under its o
 with its own source and time rather than folded into one ``valid'' line that would hide it.
 \end{tipbox}
 
-\section{Products: the map launcher}
+The rest of the menu works from the same point:
+
+\begin{itemize}\itemsep2pt
+  \item \menu{Capture this view (PNG $\rightarrow$ Preview deck)} keeps exactly what is on
+        screen---camera, layers, key and all---as a picture on the \menu{Preview} tab.
+  \item With \emph{NWS} on, each mesoscale discussion drawn under the click gets a
+        \menu{Read SPC MD \dots\ --- what they wrote} entry (\menu{Read WPC MPD \dots} for a
+        precipitation discussion) that opens the discussion verbatim.
+  \item \menu{Create sounding} runs a Skew-$T$ at the point itself or at the nearest BUFKIT
+        site, and \menu{Forecast meteogram here} draws the hourly point forecast.
+  \item Each region whose charts frame the spot gets a submenu of its products
+        (\menu{CONUS products}, say); picking one renders it through that region's
+        launcher row, exactly as that row's \uikey{Generate} would.
+\end{itemize}
+
+\section{Products: the model page}
 \label{sec:products}
 
-The \menu{Products} sub-tab is the launcher: pick a region, a category and a product, press
-\uikey{Generate}, and get a styled file. Its controls run down a column on the left with the
-region map beside them.
+The \menu{Products} sub-tab is where maps are made: pick a region and a product, press
+\uikey{Generate}, and get a styled file. Most of it is the \textbf{model page}, laid out
+after the College of DuPage forecast page---a sidebar of choices down the left, the chart
+beside it with a player bar underneath. It opens on its \menu{Forecast} side.
 
-\shot[0.95]{products.png}{The \menu{Products} launcher. Each region has its own row---%
-category, product, \protect\uikey{Generate}---and the \menu{World Region Picker} beside them is
-live: hover a box to see what that region carries, click it to jump to the matching row.
-The \menu{Saved look} dropdown at the top is the same control the \menu{Browse} panel
-carries.}{fig:products}
+A row above the page, \menu{This half}, trades what the view shows. \uikey{Charts}
+is the page; \uikey{Region map} swaps in the \menu{World Region Picker}, where hovering a
+box says what that region carries and clicking one puts the model page on that region and
+brings it back (\uikey{Hide map} on the picker brings the page back too). \uikey{Rows}
+unfolds the per-region launcher column beside the page for what the page does not carry:
+the CONUS archive scroll, the round polar discs and the render overlays
+(Section~\ref{sec:analysismaps}). The \menu{Saved look} dropdown sits at the top of that
+column.
+
+\begin{optbox}[The model page sidebar]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Analysis} \; \uikey{Forecast} & Which side of the page you are on. \menu{Analysis} shows the current analysis of the product you pick, already made and on the page: no model, run or hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the hour window and the hour grid.\\
+\menu{Select Model} & Six models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}), and \menu{FrostByte Blend}. Each names its last forecast hour, and the same six ride as buttons across the top of the chart. The choice is CONUS-only; every other region's forecast is GFS.\\
+\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. CONUS-only, like the model.\\
+\menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
+\menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach.\\
+Product groups & The catalog as accordions, one group open at a time---the same menus the launcher rows carry.\\
+Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now.\\
+\uikey{Generate this hour} & Render the hour on screen as a file, styled per \menu{Saved look}. Once an hour is up it names it: \uikey{Generate F024 as a file}.\\
+\uikey{Generate the loop + MP4} & Render the whole hour window as a loop with an MP4.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Whatever a \uikey{Generate} button makes lands on the \menu{Preview} tab when the job
+finishes. The \menu{Analysis} side has none: its charts land on the page itself.
+
+\subsection{The Analysis side is already made}
+\label{sec:anarota}
+
+Pick a product on the \menu{Analysis} side and, as a rule, the chart is simply there. A
+background lane renders the chart on screen first and then walks the rest of the
+catalog for that region---charts that have never been built before the stalest ones---so
+the next product you open is usually waiting too. It renders each one with the very
+command that product's launcher row would run, so the chart on the page is the chart a
+click would have made.
+
+A chart answers for its product for an hour on CONUS, whose analysis reads the hourly
+RAP and the surface observations, and for three hours everywhere else, where the
+analysis moves with the GFS cycle. What has been built is remembered on disk, so
+relaunching the app does not start the walk over. The lane runs one chart at a time, at
+low priority, and never while a run of your own is going. The \menu{Severe 14-Day} group
+is the exception to the walk: each of its products is an ensemble run, so those are built
+only when one of them is on screen.
+
+While there is nothing to show yet, the sentence under the button says why: the chart is
+rendering, another chart is rendering first and yours is next, your own run is in flight,
+or the last render failed and the lane will try again in so many minutes.
+\uikey{Render again} renders the chart on screen now, whatever its age, and the new one
+replaces it on the page. \uikey{Save this chart} (\uikey{D}) files the chart on screen in
+your output folder. The lane follows the same \menu{Auto-update} switch in
+\menu{Feature settings} as the forecast hours; with it off, only the chart you ask for is
+rendered.
+
+\begin{optbox}[Reading the hours]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+Timer bar & Drag the handle, or press anywhere on the bar, to move through the built hours; a drag pauses a running loop and resumes it on release. The bar reads \emph{Incomplete data set} while hours are still missing.\\
+\uikey{|$\blacktriangleleft$} \; \uikey{$\blacktriangleright$|} & Step to the previous or next built hour, wrapping at the ends (\uikey{$\leftarrow$} \uikey{$\rightarrow$}). \uikey{Home} and \uikey{End} go to the first and last built hour.\\
+\uikey{$\blacktriangleright$} & Play or stop the loop (\uikey{Space}).\\
+\uikey{$\ll$} \; \uikey{$\gg$} & Slower and faster (\uikey{$-$} \uikey{+}).\\
+The chart & The wheel zooms on the cursor, a drag pans, a double-click fits (\uikey{[} \uikey{]} zoom from the keyboard). The latitude and longitude under the cursor follow the pointer.\\
+Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which keeps the full-resolution frame on screen in your output folder.\\
+\menu{Feature settings} & Loop rate, a dwell on the last frame, \menu{Auto-update} (the background pre-build, below), \menu{Fronts on the surface chart}, how many frames are kept decoded around the hour on screen, fading the corner buttons, and the hour window's start, end and step.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.95]{products.png}{The launcher rows, unfolded with \protect\uikey{Rows}, beside
+the \menu{World Region Picker}. Each region has its own row---category, product,
+\protect\uikey{Generate}---and the picker is live: hover a box to see what that region
+carries, click it to put the model page on that region. The \menu{Saved look} dropdown at
+the top is the same control the \menu{Global Analysis} panel carries.}{fig:products}
 
 \section{Analysis maps by region}
+\label{sec:analysismaps}
+
+The model page's \menu{Analysis} side is the quick way in: pick a region and a product and
+press \uikey{Generate}, and the page runs that region's row of the \menu{Analysis \&
+Regional Maps} card for you. The card itself is in the launcher column behind
+\uikey{Rows}.
 
 The analysis card has one row per region: \menu{ATL}, \menu{CONUS}, \menu{AU},
 \menu{WPAC}, \menu{EPAC}, \menu{CPAC}, \menu{EU}, \menu{MIDEAST}, \menu{ANTARCTICA},
@@ -152,7 +346,9 @@ Below the regional rows, a \menu{POLAR} section holds the \emph{round} circumpol
 charts: an \menu{N-POLAR} row for the whole Arctic and an \menu{S-POLAR} row for the
 whole Antarctic, each on a pole-centered stereographic disc with analysis products and
 forecast hours. (The \menu{ANTARCTICA} and \menu{ARCTIC} rows above them draw the
-rectangular \emph{sector} maps---Greenland, the Ross Sea, and so on.)
+rectangular \emph{sector} maps---Greenland, the Ross Sea, and so on.) Last, a
+\menu{WHOLE PLANET} section holds the \menu{GLOBAL} row: the flat chart of the whole
+planet, which is where \uikey{Chart in Products} lands from a \menu{Global} globe.
 
 \begin{tipbox}
 \textbf{Eastern-Pacific basins.} \menu{EPAC} (the East Pacific out to $140\degree$W) and
@@ -164,7 +360,7 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. On CONUS the thickness analysis also carries \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high, and hatching where the technique declines to say. It is transport, not a forecast, and a forecast hour never draws it. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
 \menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
@@ -188,24 +384,44 @@ from the \menu{Upper Air} category. The model, region, and level all come from t
 controls.}{fig:rap500}
 
 \section{Forecast maps}
+\label{sec:forecast}
 
-The \menu{Forecast Models} card steps a model forward. Choose a \textbf{region} and, for
-CONUS, a \textbf{sector}; a \textbf{model} (\menu{GFS}, \menu{NAM}, \menu{NAM 3km},
-\menu{HRRR}, or \menu{ECMWF}); and a \textbf{model run} (press the refresh button to update the
-list of available cycles). Then pick the category and product exactly as on the analysis
-card---the forecast catalogue adds a \menu{Precip \& Clouds} category (accumulated
-precipitation, cloud cover, simulated reflectivity, and simulated satellite).
+The forecast lives on the model page's \menu{Forecast} side (Section~\ref{sec:products}).
+Choose a \textbf{region} and, for CONUS, a \textbf{sector}; a \textbf{model} and a
+\textbf{run}; and a product from the groups. The forecast catalog carries the analysis
+side's \menu{Surface}, \menu{Upper Air}, \menu{Severe Wx} and \menu{Radio Wx} groups (the
+outlooks, hazards and 14-day severe charts stay analysis-only), and for CONUS adds a
+\menu{Precip \& Clouds} group---MSLP with thickness and precip,
+convective precip, accumulated precipitation, average cloud cover, and simulated
+reflectivity and satellite from the high-resolution models.
 
-\begin{optbox}[Still frame vs.\ animation]
-\begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Still frame} & Draw one map at a single forecast hour---type the hour in the F-hr box.\\
-\uikey{Animation (MP4)} & Draw a loop over an hour range---set the \emph{start}--\emph{end} range slider, a step, and the frames-per-second, then \uikey{Generate}. The movie opens in the Preview playback bar.\\
-\end{tabularx}
-\end{optbox}
+\textbf{The hours are already made.} A background rota builds the fan the page is pointed
+at---twelve hours a piece, oldest first---and the hour grid lights up as each piece lands,
+so a product you come back to usually plays straight through. It builds one fan at a
+time, at low priority, never while a run of your own is going, and no more than 200
+charts unasked; past that, narrow the window or press \uikey{Build} for the next piece.
+Picking a new product aims it there at once. The rota is on unless you turn off
+\menu{Auto-update} in \menu{Feature settings}.
+
+The rota's frames are scratch in the minimal look, for browsing; none of them lands in
+your output folder. When you want a file, \uikey{Generate this hour}
+renders the hour on screen, and \uikey{Generate the loop + MP4} renders the whole window
+as a loop; both land on the \menu{Preview} tab. The \menu{Forecast Models} card behind
+\uikey{Rows} holds the same recipe---the page is a second view of its pickers, not a copy.
+
+\begin{tipbox}
+\textbf{How far each model reaches.} \menu{FrostByte Blend} runs to F384: HRRR out to F018
+(F048 off the 00, 06, 12 and 18\,Z runs), GFS beyond. \menu{GFS} runs to F384, three-hourly
+to F240 and twelve-hourly after; \menu{ECMWF} to F360, three-hourly to F144 and six-hourly
+after, from the 00 and 12\,Z runs; \menu{NAM} to F084, hourly to F036 and three-hourly
+after; \menu{NAM 3km} to F060. \menu{HRRR} reaches F018 on \menu{Latest}; pin a 00, 06, 12
+or 18\,Z run under \menu{Select Run} to open F048.
+\end{tipbox}
 
 \shot[0.62]{map_gfs850.png}{An 850\,mb wind-speed forecast at F024 from the
-\menu{Upper Air} category. On the CONUS \menu{MSLP} product a \emph{Fronts} toggle
-overlays analyzed frontal boundaries.}{fig:gfs850}
+\menu{Upper Air} category. On the CONUS \menu{Surface Forecast (MSLP)} product,
+\menu{Fronts on the surface chart} in \menu{Feature settings} overlays fronts the engine
+locates from the model's 850\,mb theta-e and classifies by thermal advection.}{fig:gfs850}
 
 \section{Visibility, ceiling and flight category}
 \label{sec:visibility}
@@ -388,8 +604,10 @@ and its legend says so.
 \end{tipbox}
 
 \begin{tipbox}
-\textbf{Past-hours animation.} On the CONUS analysis row you can also animate the recent
-\emph{past}: set the hours-back range slider, tick \emph{Animate past hrs}, and FrostByte
-strings together the last several analyses into a loop---handy for watching a system
-evolve up to now.
+\textbf{Past-hours animation.} The \menu{Archive} row under the CONUS analysis row (behind
+\uikey{Rows}) animates the recent \emph{past}: pick a sector and a product, set the
+\menu{Past hours (ago)} range slider, a step and a frame rate, and its \uikey{Generate}
+strings the archived analyses into a loop---handy for watching a system evolve up to now.
+For a look rather than a file, the Browse time rail steps the same archive on the globe
+(Section~\ref{sec:timerail}).
 \end{tipbox}

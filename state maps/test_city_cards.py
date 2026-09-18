@@ -32,9 +32,17 @@ MAX_OVERLAP_FRAC = 0.25
 
 def reserved_from_source(src):
     """The reserved_axes_fracs literal from the script's own plan_card_slots
-    call -- the test must reserve exactly what production reserves."""
+    call -- the test must reserve exactly what production reserves.
+
+    Production reserves nothing now: the hazard keys moved off the map into
+    the band beneath it (bca9b40), and the calls dropped the argument. So no
+    mention at all means no reserved corner, while a mention this regex cannot
+    read is still an error -- guessing [] there would test a layout the
+    script does not draw."""
+    if 'reserved_axes_fracs' not in src:
+        return []
     m = re.search(r'reserved_axes_fracs=\[(.*?)\]', src, re.S)
-    assert m, 'no reserved_axes_fracs found'
+    assert m, 'reserved_axes_fracs is passed in a form this check cannot read'
     body = re.sub(r'#[^\n]*', '', m.group(1))
     return ast.literal_eval('[' + body + ']')
 
@@ -130,62 +138,29 @@ def main():
     print("surface-analysis family (*_wx.py):")
     for path in sorted(glob.glob(os.path.join(HERE, '*_wx.py'))):
         name = os.path.basename(path)
-        if name.endswith('_wx_fcst.py') or name in ('ga_wx_old.py', 'se_conus_wx.py'):
+        if name.endswith('_wx_fcst.py') or name == 'ga_wx_old.py':
             continue
         src = open(path).read()
         cfg = grab_assign(src, {'CITIES', 'CUSTOM_LAYOUTS', 'MAP_EXTENT'})
         layouts = cfg.get('CUSTOM_LAYOUTS', {})
         cities = cfg['CITIES']
-        if name == 'ga_wx.py':
-            # ga_wx.py CITIES is ga-style {name: (lat, lon, icao)}? fall back
-            # to CUSTOM_LAYOUTS membership against CITIES coords.
-            stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
-            axes = axes_size_from_source(src)
-            gfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
-                                            axes_size_in=axes,
-                                            card_pt=(180.0, 112.0))
-            card_pt = (180.0 * gfs, 112.0 * gfs)
-            reserved = reserved_from_source(src)
-        else:
-            stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
-            fig_m = re.search(r'plt\.figure\(figsize=\(([\d.]+),\s*([\d.]+)\),\s*facecolor=FIG_BG_COLOR', src)
-            figw = float(fig_m.group(1)) if fig_m else 11.7
-            span_x = cfg['MAP_EXTENT'][1] - cfg['MAP_EXTENT'][0]
-            fs = min(1.0, max(0.62, ((figw * 0.83) / span_x / 2.2) ** 0.5))
-            axes = axes_size_from_source(src)
-            fs *= city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
-                                            axes_size_in=axes,
-                                            card_pt=(170.0 * fs, 80.0 * fs))
-            card_pt = (170.0 * fs, 80.0 * fs)
-            reserved = reserved_from_source(src)
+        stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
+        fig_m = re.search(r'plt\.figure\(figsize=\(([\d.]+),\s*([\d.]+)\),\s*facecolor=FIG_BG_COLOR', src)
+        figw = float(fig_m.group(1)) if fig_m else 11.7
+        span_x = cfg['MAP_EXTENT'][1] - cfg['MAP_EXTENT'][0]
+        fs = min(1.0, max(0.62, ((figw * 0.83) / span_x / 2.2) ** 0.5))
+        axes = axes_size_from_source(src)
+        fs *= city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
+                                        axes_size_in=axes,
+                                        card_pt=(170.0 * fs, 80.0 * fs))
+        card_pt = (170.0 * fs, 80.0 * fs)
+        reserved = reserved_from_source(src)
         m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
         glow = ast.literal_eval(m.group(1)) if m else []
         ok = check_state(name, stations, cfg['MAP_EXTENT'], axes,
                          card_pt, glow, reserved)
         if not ok:
             failures.append(name)
-
-    # se_conus separately (regional composite, its own card size)
-    path = os.path.join(HERE, 'se_conus_wx.py')
-    if os.path.exists(path):
-        print("regional composite:")
-        src = open(path).read()
-        cfg = grab_assign(src, {'CITIES', 'CUSTOM_LAYOUTS', 'MAP_EXTENT'})
-        stations = {c: (v[1], v[0]) for c, v in cfg['CITIES'].items()
-                    if c in cfg.get('CUSTOM_LAYOUTS', {})}
-        m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
-        glow = ast.literal_eval(m.group(1)) if m else []
-        # 30 metro cards cover roughly half this regional frame -- overlap is
-        # inherent to the product; the placer minimizes it but cannot zero it.
-        axes = axes_size_from_source(src)
-        sfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
-                                        axes_size_in=axes,
-                                        card_pt=(150.0, 96.0))
-        ok = check_state('se_conus_wx.py', stations, cfg['MAP_EXTENT'],
-                         axes, (150.0 * sfs, 96.0 * sfs), glow,
-                         reserved_from_source(src), max_overlap=0.65)
-        if not ok:
-            failures.append('se_conus_wx.py')
 
     if failures:
         print(f"\nFAILED: {failures}")

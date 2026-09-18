@@ -142,6 +142,7 @@ from xarray.backends import NetCDF4DataStore
 from fb_pressure_centers import (mark_pressure_centers_from_da,
                                  artist_snapshot, added_in_frame)
 import fb_statekey                    # the key band under the map
+import fb_softfail            # records a layer this file draws but loses
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -188,6 +189,13 @@ logging.info("INFO - Using HRRR surface temp as IR (professional quality)")
 
 # --- MAP CONFIGURATION ---
 MAP_EXTENT = [-84.20, -74.70, 36.05, 39.90]
+
+# The state's own clock (an IANA zone). The valid-time labels read in it, and
+# the afternoon-high and overnight-low instants are picked in it. It used to be
+# a fixed UTC-5 labeled "ET": an hour off all summer, and Eastern times on every
+# Central, Mountain and Pacific state. A state split across zones reads in its
+# capital's. scripts/state_port/inject_fcst.py sets it per state.
+STATE_TZ = "America/New_York"
 
 # --- VIRGINIA CITY LIST (pos = station dot + label seed; lon/lat) ---
 CITIES = {
@@ -713,6 +721,54 @@ def determine_wpc_day_offset(target_time_utc):
     
     return 1 if is_day_1 else 2
 
+def _state_clock():
+    """tzinfo for STATE_TZ. zoneinfo reads the OS zone database, which a Windows
+    Python only has through the tzdata package; pytz carries its own copy and is
+    already a FrostByte dependency, so it is the fallback."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(STATE_TZ)
+    except Exception:
+        import pytz
+        return pytz.timezone(STATE_TZ)
+
+
+def _at_local_hour(day, hour, tz):
+    """`hour`:00 on `day`'s calendar date in `tz`, as an aware datetime. A pytz
+    zone needs localize(): replace(tzinfo=) would pin its first-ever offset (LMT)
+    instead of the one in force that day."""
+    naive = datetime(day.year, day.month, day.day, hour)
+    localize = getattr(tz, "localize", None)
+    return localize(naive) if localize else naive.replace(tzinfo=tz)
+
+
+def forecast_instants(now_utc):
+    """(afternoon, overnight) instants this map shows, as naive UTC datetimes.
+
+    4 PM local for the highs and 7 AM local the next morning for the lows, on the
+    state's own calendar day -- which rolls to tomorrow at 11 PM local, so a late
+    run maps the day ahead rather than one that is already over."""
+    tz = _state_clock()
+    now_local = now_utc.astimezone(tz)
+    target = now_local + timedelta(days=1) if now_local.hour >= 23 else now_local
+    day_instant = _at_local_hour(target, 16, tz)
+    night_instant = _at_local_hour(target + timedelta(days=1), 7, tz)
+    return (day_instant.astimezone(timezone.utc).replace(tzinfo=None),
+            night_instant.astimezone(timezone.utc).replace(tzinfo=None))
+
+
+def valid_time_label(dt_utc):
+    """'TUE AUG 04 5 AM PDT' for the map header: the state's own clock, with the
+    zone named, so a daylight-time hour cannot pass for a standard-time one."""
+    if dt_utc is None:
+        return "N/A"
+    if dt_utc.tzinfo is None:
+        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+    local = dt_utc.astimezone(_state_clock())
+    return "%s %s %s" % (local.strftime('%a %b %d').upper(),
+                         local.strftime('%I %p').lstrip('0'), local.strftime('%Z'))
+
+
 def fetch_ndfd_data():
     # 1. TRY LOADING FROM CACHE FIRST (1 Hour TTL)
     cache_file = f"ndfd_cache_{'_'.join(str(v) for v in MAP_EXTENT)}.pkl"
@@ -771,16 +827,7 @@ def fetch_ndfd_data():
         return None, None, None, None
         
     # --- PROCESSING (Standard Logic) ---
-    now_et = now.astimezone(timezone(timedelta(hours=-5)))
-    target_date = now_et
-    if now_et.hour >= 23:
-        target_date += timedelta(days=1)
-
-    day_instant = target_date.replace(hour=16, minute=0, second=0, microsecond=0)
-    night_instant = (day_instant + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
-
-    day_instant_utc = day_instant.astimezone(timezone.utc).replace(tzinfo=None)
-    night_instant_utc = night_instant.astimezone(timezone.utc).replace(tzinfo=None)
+    day_instant_utc, night_instant_utc = forecast_instants(now)
     
     day_period = day_instant_utc 
     night_period = night_instant_utc
@@ -1559,41 +1606,19 @@ def fetch_and_plot_topography(ax, extent):
     """
     logging.info("Adding Topography/Terrain overlay with Hillshading...")
 
-    # --- 1. CONFIG: Correct 10m URL ---
-    SR_URL = "https://naturalearth.s3.amazonaws.com/10m_raster/NE1_HR_LC_SR_W_DR.zip"
-    SR_FILENAME = "NE1_HR_LC_SR_W_DR.tif"
-    
-    if CACHE_DIR:
-        zip_path = os.path.join(CACHE_DIR, "NE1_HR_LC_SR_W_DR.zip")
-        tif_path = os.path.join(CACHE_DIR, SR_FILENAME)
-    else:
-        return 
+    if not CACHE_DIR:
+        return
 
-    # --- 2. DOWNLOAD (If needed) ---
-    if not os.path.exists(tif_path):
-        logging.info("Downloading High-Res Terrain (160MB)... This may take 1-2 mins...")
-        try:
-            headers = {"User-Agent": "Mozilla/5.0"}
-            r = requests.get(SR_URL, headers=headers, stream=True, timeout=120)
-            if r.status_code == 200:
-                with open(zip_path, 'wb') as f:
-                    r.raw.decode_content = True
-                    shutil.copyfileobj(r.raw, f)
-                
-                logging.info("Extracting High-Res data...")
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    for file in zip_ref.namelist():
-                        if file.endswith(".tif"):
-                            with open(tif_path, 'wb') as target, zip_ref.open(file) as source:
-                                shutil.copyfileobj(source, target)
-                            break
-                logging.info("Topography ready.")
-            else:
-                logging.error(f"Download failed: {r.status_code}")
-                return
-        except Exception as e:
-            logging.error(f"Error fetching topography: {e}")
-            return
+    # --- 1-2. THE RASTER (fetched once per install) ---
+    # fb_relief_raster downloads the 324 MB zip and unpacks the 700 MB tif whole
+    # (a canceled or concurrent run can no longer leave a truncated tif that
+    # blocks every later attempt), makes a second map wait for the first one's
+    # download, and prints PROGRESS lines so the job card shows it arriving.
+    import fb_relief_raster
+    tif_path = fb_relief_raster.relief_tif(CACHE_DIR)
+    if not tif_path:
+        fb_softfail.note('terrain relief (not downloaded)')
+        return
 
     # --- 3. PLOTTING WITH HILLSHADE ---
     try:
@@ -2041,7 +2066,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
                 ring = poly_coords[0]
                 poly_patch = mpatches.Polygon(ring, closed=True, transform=ccrs.PlateCarree(),
                                               facecolor=face_color, edgecolor='none', 
-                                              alpha=alpha_val, zorder=z_order)
+                                              alpha=alpha_val, zorder=z_order, gid=fb_statekey.URBAN_GID)
                 ax.add_patch(poly_patch)
                 count += 1
             except Exception: continue
@@ -2226,7 +2251,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     ax.add_feature(cfeature.COASTLINE, edgecolor='navy', linewidth=0.8, zorder=3)
     ax.add_feature(cfeature.STATES, edgecolor=STATE_BORDER_COLOR, linewidth=1.5, zorder=4)
     try: ax.add_feature(USCOUNTIES.with_scale('20m'), edgecolor=COUNTY_BORDER_COLOR, linewidth=0.8, linestyle='-.', zorder=2.5, alpha=0.8).set_clip_path(clip_patch)
-    except: pass
+    except: fb_softfail.note_current('county boundaries')
     try:
         # The road net has to be the SAME geometry draw_interstate_shields
         # marks, or the two disagree. Natural Earth's 10m net is Interstates
@@ -2331,6 +2356,10 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             priority=GLOW_CITIES,
         )
 
+        # A missing wind grid fails EVERY city's barb. Keep the first failure and
+        # record it once after the loop: one lost field is one lost layer, and
+        # a ledger entry per city made the exit census read '17 layers lost'.
+        _barbs_lost = None
         for city, layout_data in CITIES.items():
             lon, lat = layout_data['pos']
             if not (MAP_EXTENT[0]-0.5 < lon < MAP_EXTENT[1]+0.5 and MAP_EXTENT[2]-0.5 < lat < MAP_EXTENT[3]+0.5): 
@@ -2363,7 +2392,9 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             try:
                 u, v = wind_components(w_spd * units.knots, w_dir * units.degrees)
                 safe_clip(ax.barbs(lon, lat, u.m, v.m, length=7, pivot='tip', zorder=21, color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree()))
-            except: pass
+            except:
+                if _barbs_lost is None:
+                    _barbs_lost = _sys.exc_info()[1]
             
 
             if city in GLOW_CITIES:
@@ -2421,11 +2452,15 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             grid_ab = make_card_annotation(master_packer, (lon, lat),
                                            _card_slots.get(city), zorder=26)
             ax.add_artist(grid_ab)
+        if _barbs_lost is not None:
+            fb_softfail.note('wind barbs (forecast map)', _barbs_lost)
 
     # --- KEYS: mirror va_wx.py's layout -- both keys ride in the band
     #     under the map (fb_statekey) rather than on it, so no card can
     #     ever sit under one.
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), fb_statekey.urban_area_handle(ax)]
+    # No urban footprint on this map (every state but Georgia today), no swatch.
+    legend_handles = [h for h in legend_handles if h is not None]
     flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=10, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
 
     flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=10, mec='black', mfc='black', label='Wind Direction'))
@@ -2464,17 +2499,8 @@ if __name__ == "__main__":
         logging.info("--- Starting Regional Forecast Map Gen (V70 - Hillshade & Aviation) ---")
         highs_data, lows_data, day_time, night_time = fetch_ndfd_data()
         
-        def to_et_str(dt_utc):
-            if dt_utc is None: return "N/A"
-            if dt_utc.tzinfo is None:
-                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-            et_dt = dt_utc.astimezone(timezone(timedelta(hours=-5)))
-            date_part = et_dt.strftime('%a %b %d').upper()
-            time_part = et_dt.strftime('%I %p ET').lstrip('0')
-            return f"{date_part} {time_part}"
-
-        radar_day_str = to_et_str(day_time)
-        radar_night_str = to_et_str(night_time)
+        radar_day_str = valid_time_label(day_time)
+        radar_night_str = valid_time_label(night_time)
         
         nam_day, nam_night = None, None
         if highs_data and highs_data.get('temp') is not None:
@@ -2510,11 +2536,18 @@ if __name__ == "__main__":
                 logging.info("Lows map saved.")
         else:
             logging.error("NDFD Data Fetch failed. Maps not generated.")
+            # No grids means no map; say so in the exit status (see below).
+            raise SystemExit(1)
         logging.info("Done.")
 
     except KeyboardInterrupt:
         logging.info("Map generation canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}", exc_info=True)
         print(f"--- A CRITICAL UNEXPECTED ERROR OCCURRED ---")
         print(f"{e}")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

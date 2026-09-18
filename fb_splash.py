@@ -80,6 +80,34 @@ def _runtime_line():
         return ""
 
 
+# Who the app is to a Linux desktop. Left unset, Qt names the application after
+# argv[0], so the window class was "frostbyte_gui.py": GNOME could not tie the
+# window to frostbyte.desktop (generic icon in the dock, "Add to Favorites"
+# pinning the wrong thing) and Qt's per-app folders came out as
+# ~/.local/share/frostbyte_gui.py. The X11 window class is the application name
+# and the Wayland app id is the desktop file name, so both are set, and
+# packaging/linux/frostbyte.desktop's StartupWMClass has to match APP_NAME
+# (test_packaging.py holds the two together).
+APP_NAME = "FrostByte"
+DESKTOP_FILE_NAME = "frostbyte"
+
+
+def set_app_identity():
+    """Name the application for the desktop before any window exists.
+
+    Not on Windows: taskbar grouping there is the AppUserModelID set in
+    begin(), and Qt's per-app cache folder would be
+    %LOCALAPPDATA%\\FrostByte\\cache -- inside the per-user install directory.
+    """
+    if os.name == "nt":
+        return
+    try:
+        QApplication.setApplicationName(APP_NAME)
+        QApplication.setDesktopFileName(DESKTOP_FILE_NAME)
+    except Exception:
+        pass       # cosmetic; never a reason to lose the boot window
+
+
 def app_icon():
     """The FrostByte icon at every generated size (empty QIcon if absent)."""
     ic = QIcon()
@@ -88,6 +116,17 @@ def app_icon():
         if os.path.exists(path):
             ic.addFile(path, QSize(size, size))
     return ic
+
+
+def _quit_requested():
+    """Has SIGTERM/SIGINT/SIGHUP asked the app to close? Read off fb_watchdog
+    through sys.modules rather than imported: this module stays import-light,
+    and without the watchdog there is no such request to honor."""
+    watchdog = sys.modules.get("fb_watchdog")
+    try:
+        return bool(watchdog is not None and watchdog.quit_requested())
+    except Exception:
+        return False
 
 
 class BootWindow(QWidget):
@@ -286,7 +325,10 @@ class Boot:
                 state["ok"] = True
                 loop.quit()
                 return
-            if self.win.cancelled or time.monotonic() >= deadline:
+            # A signal's quit is checked here too: before app.exec() runs,
+            # the QCoreApplication.quit() the watchdog queues is a no-op.
+            if (self.win.cancelled or _quit_requested()
+                    or time.monotonic() >= deadline):
                 loop.quit()
                 return
             if upto is not None:
@@ -309,6 +351,14 @@ class Boot:
     def finish(self, text="Ready."):
         """Last frame, then the box goes away. Called after the launcher's own
         window is up, so the desktop never flashes empty between the two."""
+        # The boot's own allocation is over: arm the memory watch's jump rule
+        # (looked up, not imported -- this module stays import-light).
+        watch = sys.modules.get("fb_memwatch")
+        if watch is not None:
+            try:
+                watch.arm()
+            except Exception:
+                pass
         try:
             self.win.set_stage(text, "")
             self.win.set_frac(1.0)
@@ -321,7 +371,19 @@ class Boot:
             pass
 
     def _bail_if_cancelled(self):
-        if getattr(self.win, "cancelled", False):
+        """The user closed the boot box, or a signal asked the app to close:
+        either way the launch is abandoned the same way."""
+        signalled = _quit_requested()
+        if signalled:
+            # The watchdog's forced exit used to take the lanes the boot had
+            # started (the world-base warm, above all) down with it; a boot
+            # that now unwinds cleanly must not leave them running instead.
+            watchdog = sys.modules.get("fb_watchdog")
+            try:
+                watchdog.kill_descendants()
+            except Exception:
+                pass
+        if getattr(self.win, "cancelled", False) or signalled:
             # SystemExit unwinds cleanly from wherever the boot happens to be,
             # including out of a module-level import in frostbyte_gui.
             sys.exit(0)
@@ -347,6 +409,9 @@ def begin(argv=None):
                     "FrostByte.WeatherLauncher")
             except Exception:
                 pass
+        # Before the QApplication, as Qt recommends; the window class is read
+        # when the first window is created, which is the BootWindow below.
+        set_app_identity()
         app = QApplication.instance() or QApplication(argv)
         app.setWindowIcon(app_icon())
         win = BootWindow()

@@ -13,6 +13,12 @@ Both structures are plain tuples of floats in lon/lat degrees:
     COAST   ((lons, lats), ...)          -- one entry per polyline
     STATES  {"GA": {"name": ..., "rings": ((lons, lats), ...)}, ...}
 
+The finer sets are baked npz files in gis_data/ rather than literals, read
+lazily through the accessors below -- coast_at / coast_for_view for the 50m
+and 10m coastlines, fir_lines for the FIR furniture, state_lines /
+state_lines_for_view for the world's state and province borders. Same
+((lons, lats), ...) shape, so nothing that draws them needs to know.
+
 A polyline whose successive longitudes jump more than 180 deg has crossed the
 dateline; the caller breaks the stroke there rather than drawing a line back
 across the whole map.
@@ -522,6 +528,16 @@ _COAST_FILES = {"50m": "ne_50m_coastline.npz", "10m": "ne_10m_coastline.npz"}
 # source keeps a dateline-crossing FIR continuous by running its longitudes
 # past 180 (to 240) -- the drawer paints a ±360° copy for what pokes out.
 _FIR_FILE = "awc_firpoly.npz"
+# State / province borders, baked from Natural Earth 10m
+# admin_1_states_provinces_lines by scripts/bake_state_lines.py -- the same
+# cartopy cache the charts draw their borders from, same npz layout as the
+# coastlines. The LINES layer, not the polygons the web globe serializes:
+# a polygon retraces the shore around every seaboard state, and this layer
+# is drawn in its own hand (dashed, see fb_pickmap.STATE_INK) precisely so
+# it is not mistaken for the coastline -- a dashed copy of every shoreline
+# is the one thing that ruins that. Inland boundary only, and the STATES
+# rings above stay what they always were: the pickable CONUS shapes.
+_STATE_FILE = "ne_10m_admin_1_lines.npz"
 
 
 def _load_lines_npz(fname):
@@ -572,6 +588,55 @@ def fir_lines():
     if "fir" not in cache:
         cache["fir"] = _load_lines_npz(_FIR_FILE) or ()
     return cache["fir"]
+
+
+def state_lines():
+    """The state / province borders ((lons, lats), ...), read once and kept.
+
+    Welded into long runs at bake time, so a border is one polyline rather
+    than the forty six-vertex fragments Natural Earth splits it into. A
+    missing or unreadable bake is (), and the maps simply draw no inland
+    borders -- like the FIR furniture, there is nothing coarser to fall
+    back to, and unlike the coastline its absence costs orientation rather
+    than the map itself."""
+    cache = globals().setdefault("_STATE_LINE_CACHE", {})
+    if "lines" not in cache:
+        cache["lines"] = _load_lines_npz(_STATE_FILE) or ()
+    return cache["lines"]
+
+
+def state_lines_for_view(view):
+    """The state borders to DRAW for a lon/lat `view` (w, e, s, n), culled
+    to it: (polylines, vertex_count).
+
+    Same bounding-box cull the coastline gets and for the same reason --
+    nothing clips for a QPainter -- but there is no coarse tier to fall
+    back on here: the whole world's inland borders are 252,464 vertices,
+    which is a view to cull hard rather than a view to draw. The CALLER
+    decides whether the zoom has earned them at all; this only answers
+    which ones are in frame."""
+    w, e, s, n = (float(v) for v in view)
+    lines = state_lines()
+    if not lines:
+        return (), 0
+    out, count = [], 0
+    for i, line in enumerate(lines):
+        bw, be, bs, bn = _state_boxes()[i]
+        if be < w or bw > e or bn < s or bs > n:
+            continue
+        out.append(line)
+        count += len(line[0])
+    return tuple(out), count
+
+
+def _state_boxes():
+    """One bounding box per state-border polyline, built once -- the cull
+    reads these on every repaint and cannot recompute them there."""
+    cache = globals().setdefault("_STATE_BOXES", {})
+    if "boxes" not in cache:
+        cache["boxes"] = tuple((min(a), max(a), min(b), max(b))
+                               for a, b in state_lines())
+    return cache["boxes"]
 
 
 def coast_at(scale):

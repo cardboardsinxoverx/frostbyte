@@ -324,6 +324,11 @@ def test_a_right_click_on_a_site_asks_by_its_own_id_first(monkeypatch):
     monkeypatch.setattr(sr, "station_report",
                         lambda code, kind: asked.append(code) or
                         ("METAR KABQ 021152Z 00000KT", "NWS AWC"))
+    monkeypatch.setattr(sr, "metar_history",
+                        lambda *a, **k: ["METAR KABQ 021052Z 00000KT"])
+    monkeypatch.setattr(sr, "taf_report",
+                        lambda sid: "TAF KABQ 021120Z 0212/0318 00000KT")
+    monkeypatch.setattr(sr, "taf_window", lambda raw, now=None: None)
     monkeypatch.setattr(sr, "nearest_metar",
                         lambda la, lo: pytest.fail("searched anyway"))
     G.WeatherLauncherApp._on_specialty_detail(host, pm.Dot(
@@ -333,6 +338,9 @@ def test_a_right_click_on_a_site_asks_by_its_own_id_first(monkeypatch):
     assert asked == ["KABQ"], "it did not ask by the site's own id"
     body = host._mappointwin.body.toPlainText()
     assert "METAR KABQ" in body and "REPORTING" in body
+    # A sounding site that IS a terminal answers the aviation question too.
+    assert "METAR KABQ 021052Z" in body and "THE HOURS BEFORE IT" in body
+    assert "TAF KABQ 021120Z 0212/0318" in body
 
 
 def test_a_site_that_does_not_report_falls_back_to_what_does(monkeypatch):
@@ -343,6 +351,11 @@ def test_a_site_that_does_not_report_falls_back_to_what_does(monkeypatch):
     host = _StateHost()
     monkeypatch.setattr(sr, "station_report",
                         lambda code, kind: (None, "no METAR under K06D"))
+    monkeypatch.setattr(sr, "metar_history", lambda *a, **k: [])
+    monkeypatch.setattr(sr, "taf_report",
+                        lambda sid: "TAF KBIS 021120Z 0212/0318 31012KT"
+                        if sid == "KBIS" else None)
+    monkeypatch.setattr(sr, "taf_window", lambda raw, now=None: None)
     monkeypatch.setattr(sr, "nearest_metar",
                         lambda la, lo: {"id": "KBIS", "name": "Bismarck",
                                         "km": 61.0, "raw": "METAR KBIS 021153Z"})
@@ -354,3 +367,6 @@ def test_a_site_that_does_not_report_falls_back_to_what_does(monkeypatch):
     assert "NOT REPORTING ITSELF" in body
     assert "no METAR under K06D" in body
     assert "KBIS" in body and "61 km away" in body
+    # The stand-in station answers the forecast question as well as the
+    # observation one -- it is the nearest thing to this spot either way.
+    assert "TAF KBIS 021120Z 0212/0318" in body

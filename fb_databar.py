@@ -159,28 +159,87 @@ def _caps(s):
     return "".join(out)
 
 
-def bar_text(ident, valid):
+def bar_text(ident, valid, res=None):
     """The one line the bar carries: what it is, then when it is good for,
     upper-cased and pipe-separated the way COD's reads. Either half may be
-    empty."""
-    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
+    empty.
+
+    `res` is the sampling of the picture ("2.0 km"), and it rides the IDENTITY
+    half, which is where COD sets theirs -- their band-13 frames read
+    '... ("CLEAN" LONGWAVE INFRARED WINDOW) 2.0 KM | VALID ...'. It belongs
+    with what the picture IS rather than with when: two frames of the same
+    channel at the same minute can be different pictures if one was blended
+    onto a coarser grid, and on a composite that is exactly what varies."""
+    ident = (ident or "").strip()
+    res = (res or "").strip()
+    if ident and res:
+        ident = f"{ident}  \u00b7  {res}"
+    elif res:
+        ident = res
+    parts = [p for p in (ident, (valid or "").strip()) if p]
     return _caps(_SEP.join(parts))
 
 
+# The dpi the family SAVES at: 200 for the satellite plates and the plain
+# pictures, 140 for the radar, world-radar and meso products. Both are measured
+# and the WIDEST wins, so one strip fits whichever of them writes it -- see
+# _text_frac for why a fit at one dpi does not hold at another.
+FIT_DPIS = (140, 200)
+
+
+def _text_frac(fig, text, dpi):
+    """`text`'s width as a fraction of the figure, AS IT WILL RENDER AT `dpi`.
+
+    Not the same number at every dpi, which is the whole reason this exists.
+    Glyph advances are hinted to whole pixels at the resolution being drawn, so
+    a line measured on the 100-dpi canvas and then written by savefig(dpi=200)
+    comes out a different width -- measured at 8% wider on the 182-character
+    North America composite line, which is enough to run a fitted strip off both
+    ends of the picture. It does not even move in one direction: the same line
+    measured 0.728 of the figure at 100 dpi, 0.809 at 150 and 0.789 at 200.
+
+    So the fit asks a renderer at the SAVE dpi instead of the canvas one. The
+    renderer is a throwaway 10x10 -- its buffer bounds nothing about text
+    metrics, only the canvas it would draw into, and full-size ones measure to
+    the same fraction."""
+    from matplotlib.backends.backend_agg import RendererAgg
+    fw = fig.get_size_inches()[0]
+    bb = text.get_window_extent(RendererAgg(10, 10, dpi))
+    return (bb.x1 - bb.x0) / max(fw * dpi, 1e-9)
+
+
+def _widest(fig, text):
+    """The widest this line renders at any dpi the family saves at (plus the
+    figure's own, for anything looking at the canvas)."""
+    dpis = set(FIT_DPIS) | {int(round(fig.dpi))}
+    return max(_text_frac(fig, text, d) for d in dpis)
+
+
 def _fit(fig, text, span_frac, start_pt, floor_pt=3.5):
-    """Shrink `text` until it fits inside `span_frac` of the FIGURE's width.
-    Matplotlib can only measure a laid-out artist, so this draws first; a figure
-    that cannot be drawn yet keeps the starting size rather than raising."""
+    """Shrink `text` until it fits inside `span_frac` of the FIGURE's width --
+    at the resolution the file will be WRITTEN at, not the one the canvas
+    happens to be carrying (see _text_frac).
+
+    Falls back to the canvas renderer if the Agg one cannot be built (a
+    non-Agg backend), which needs a laid-out artist and so draws first; a
+    figure that cannot be drawn yet keeps the starting size rather than
+    raising."""
     try:
-        fig.canvas.draw()
-        rend = fig.canvas.get_renderer()
-        inv = fig.transFigure.inverted()
+        try:
+            measure = lambda: _widest(fig, text)
+            measure()                       # probe: raises here, not mid-loop
+        except Exception:
+            fig.canvas.draw()
+            rend = fig.canvas.get_renderer()
+            inv = fig.transFigure.inverted()
+
+            def measure():
+                bb = text.get_window_extent(rend)
+                return (inv.transform((bb.x1, bb.y0))[0]
+                        - inv.transform((bb.x0, bb.y0))[0])
         pt = start_pt
         for _ in range(40):
-            bb = text.get_window_extent(rend)
-            x0 = inv.transform((bb.x0, bb.y0))[0]
-            x1 = inv.transform((bb.x1, bb.y0))[0]
-            if (x1 - x0) <= span_frac or pt <= floor_pt:
+            if measure() <= span_frac or pt <= floor_pt:
                 return pt
             pt -= 0.5
             text.set_fontsize(pt)
@@ -189,7 +248,7 @@ def _fit(fig, text, span_frac, start_pt, floor_pt=3.5):
         return start_pt
 
 
-def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
+def draw_on_axes(ax, ident, valid, *, res=None, h_in=None, accent=BANNER_ACCENT,
                  face="#000000"):
     """Lay the data bar along the bottom edge of `ax` -- inside the map frame,
     which is where COD's sits and what makes it survive a crop down to the
@@ -202,6 +261,7 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
 
     ident -- what this is: bird, sector, channel.
     valid -- when it is good for.
+    res   -- how finely it is sampled ("2.0 km"); joins the identity half.
 
     The two are joined into ONE line and centred, which is how COD's reads and
     what keeps the strip legible when the map is narrow: split left and right, a
@@ -212,7 +272,7 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
     switched off or there is nothing to put in it."""
     if not enabled():
         return 0.0
-    line = bar_text(ident, valid)
+    line = bar_text(ident, valid, res)
     if not line:
         return 0.0
 
@@ -220,6 +280,10 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)
+    # Whatever was already in that corner, noted BEFORE the strip adds anything
+    # of its own -- _lift_texts moves what the bar would bury, and must not be
+    # handed the bar's own line to shuffle around (see below).
+    _prior_texts = list(ax.texts)
     # Axes fractions, so the strip keeps its INCHES whatever shape cartopy
     # settles the map into.
     pos = ax.get_position()
@@ -262,7 +326,44 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
                 zorder=_Z + 0.2, transform=ax.transAxes, clip_on=False)
     _fit(fig, t, (1.0 - 2 * pad) * pos.width, pt)
     _lift_legends(ax, h)
+    _lift_texts(ax, h, _prior_texts)
     return h
+
+
+def _lift_texts(ax, h, texts):
+    """Move the corner stamps the strip would bury up clear of it.
+
+    Same job as _lift_legends, for plain text: meso_wpac sets its headline
+    number 1.4% up the axes, in the lower-left corner, and the band runs to
+    about 5% -- so the strip has been sitting on top of it. A number that is
+    half there is worse than none, because it still reads as a number.
+
+    THE WHOLE CORNER MOVES, not just the buried rows. Corner text comes in
+    stacks -- sat.py writes three GLM strike-time rows this way, 3% apart, where
+    the order IS the reading (earliest at the top, latest at the foot) -- so
+    lifting only the rows that fell under the bar would shuffle the middle one
+    above the first and leave unrelated timestamps. Everything anchored in the
+    bottom half of the axes goes up by the same band, which clears the strip and
+    leaves the stack exactly as its author stacked it.
+
+    AXES-FRACTION TEXT ONLY. A label placed in data coordinates -- every city
+    name, every storm tag -- is pinned to a place on the ground, and sliding it
+    up the frame would move it off the town it names. Those are left alone; the
+    strip covers the map's bottom edge and whatever ground is down there, which
+    is the trade the band already made.
+
+    `texts` is the axes' text as it stood BEFORE the bar drew: the bar's own
+    line lives in the same band, and lifting it would carry it off its strip."""
+    try:
+        low = [t for t in texts
+               if t.get_transform() is ax.transAxes and t.get_position()[1] < 0.5]
+        if not any(t.get_position()[1] < h for t in low):
+            return                      # nothing of theirs is under the strip
+        for t in low:
+            x, y = t.get_position()
+            t.set_position((x, y + h))
+    except Exception:
+        pass            # cosmetic -- never lose a render over a corner stamp
 
 
 def _lift_legends(ax, h):

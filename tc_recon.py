@@ -79,6 +79,7 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.lines import Line2D
 
 import requests
+import fb_softfail            # records a layer this file draws but loses
 
 UTC = timezone.utc
 ARCHIVE = "https://www.nhc.noaa.gov/archive/recon/{year}/{prod}/"
@@ -88,7 +89,10 @@ ARCHIVE = "https://www.nhc.noaa.gov/archive/recon/{year}/{prod}/"
 TCPOD_IEM_URL = ("https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py"
                  "?pil=REPRPD&limit=1&fmt=text")
 UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 CACHE_DIR = os.path.join("data", "recon_cache")
 
 # Basin -> archive product ids + display label. The archive files inside carry
@@ -223,6 +227,25 @@ def _index_cache_path(prod, year):
     return os.path.join(CACHE_DIR, f"index_{prod}_{year}.json")
 
 
+# What this process could not read from the archive, so a scan that found no
+# missions can tell "nothing flew" from "could not look". Listings as
+# (prod, year); files as a count.
+_UNREAD = {"listings": set(), "files": 0}
+
+# `plot` found no mission to render, and the scan behind that answer read
+# everything it asked for: nothing flew, which is not a failure. The tropical
+# auto-build (fb_trop_auto.EXIT_NOTHING) books this as a finished run on the
+# normal refresh, where exit 1 put an unflown storm -- most East Pacific
+# storms, and every invest -- on the 45-minute retry leash with a "failed"
+# line each time. Not 3-5: tc_discussion already uses those for real failures.
+EXIT_NO_FLIGHTS = 10
+
+# Why, in the words the Tropical tab uses for the same outcome
+# (fb_trop_auto.NOTHING_SAID["recon"]), for the NOTHING_TO_MAKE line
+# cmd_plot prints beside that exit code.
+NOTHING_SAID = "no aircraft has flown it"
+
+
 def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
     """Filenames in the archive directory for `prod`/`year`, sorted by the
     embedded transmission stamp. The listing is cached briefly (immutable past
@@ -251,6 +274,7 @@ def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
             _dbg(f"{prod}/{year} listing fetch failed ({e}); using cached index")
             return cached["files"]
         _dbg(f"{prod}/{year} listing unavailable: {e}")
+        _UNREAD["listings"].add((prod, str(year)))
         return []
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -288,6 +312,7 @@ def fetch_archive_text(prod, year, fname, timeout=20):
         txt = r.text
     except Exception as e:
         _dbg(f"fetch failed {fname}: {e}")
+        _UNREAD["files"] += 1
         return None
     try:
         os.makedirs(fdir, exist_ok=True)
@@ -1395,6 +1420,24 @@ def style_glass_legend(leg, fontsize=None):
 # and descent tails); the G-IV airframe forces "surveillance" regardless of any
 # brief low pass. This says nothing about tasking specifics like Tail Doppler
 # Radar vs a plain fix -- that comes from the TCPOD ('Planned' view).
+def mission_is_ground_check(mi):
+    """True when every good position in the ob set sits inside one ramp-sized
+    box: the "mission" is an avionics ground check transmitted on deck, not a
+    flight (AF304 into LOWELL on 2026-09-05 sat at Kona Intl through two whole
+    HDOB sets doing exactly this -- calm winds, 25-m heights, SFMR dark).
+    Position is the discriminator: a parked aircraft's met groups look like a
+    perfectly plausible calm sea-level ob, but nothing airborne holds one spot
+    for minutes on end -- even a holding pattern sweeps tens of km."""
+    a = mi.arrays()
+    ok = a["pos_ok"] & np.isfinite(a["lat"]) & np.isfinite(a["lon"])
+    if not ok.any():
+        return False
+    lat = a["lat"][ok]
+    lon = _unwrap_lon(a["lon"][ok], float(np.median(a["lon"][ok])))
+    return (float(lat.max() - lat.min()) < 0.05
+            and float(lon.max() - lon.min()) < 0.05)
+
+
 def mission_profile(mi):
     """Classify a flown mission's KIND from airframe + median flight level.
     Returns {kind, ft, hpa, is_giv}.
@@ -1404,6 +1447,12 @@ def mission_profile(mi):
     is an 850/700-mb fix mission, and a median over the whole flight calls it
     synoptic surveillance -- exactly the distinction you pick a mission by."""
     a = mi.arrays()
+    air_ = aircraft_label(mi.callsign)
+    if mission_is_ground_check(mi):
+        pg = a["p_stat"][np.isfinite(a["p_stat"])]
+        return {"kind": "Ground check", "ft": float("nan"),
+                "hpa": float(np.median(pg)) if pg.size else float("nan"),
+                "is_giv": "G-IV" in air_ or "Gulfstream" in air_}
     p = a["p_stat"]
     onstn = _onstation_mask(mi, np.where(a["pos_ok"], a["lat"], np.nan),
                             np.where(a["pos_ok"], a["lon"], np.nan))
@@ -1436,6 +1485,8 @@ def mission_profile(mi):
 def _profile_level_str(prof):
     """'~2,500 ft (925 hPa)', or '~FL420' for the high-altitude G-IV."""
     ft, hpa = prof["ft"], prof["hpa"]
+    if prof["kind"] == "Ground check":
+        return "on deck"
     if not np.isfinite(ft):
         return "level n/a"
     if prof["is_giv"] or ft > 25000:
@@ -1457,7 +1508,7 @@ def _profile_short(mi):
 _PROFILE_ABBR = {"Low-level invest": "LL-invst", "Low-level fix": "low-lvl",
                  "850-mb fix": "850mb", "700-mb fix": "700mb",
                  "Synoptic surveillance": "G-IV syn", "High-level fix": "hi-lvl",
-                 "Reconnaissance": "recon"}
+                 "Reconnaissance": "recon", "Ground check": "grd-chk"}
 
 
 def _mission_subtitle(mi):
@@ -1665,7 +1716,7 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
         ax.add_feature(cfeature.LAND.with_scale("50m"), facecolor="#3A3A3A",
                        edgecolor="none", zorder=0.5)
     except Exception:
-        pass
+        fb_softfail.note_current('map feature (recon map)')
     ax.add_feature(cfeature.COASTLINE.with_scale("10m"), linewidth=1.2,
                    edgecolor=GLASS_ACCENT, zorder=2)
     ax.add_feature(cfeature.BORDERS.with_scale("10m"), linewidth=0.9,
@@ -1928,6 +1979,31 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
 # =============================================================================
 #  Product 2: time-series dashboard
 # =============================================================================
+# HDOBs stream every 30 s, message by 10-minute message; a hole much longer
+# than one message is a transmission gap (or, on a ground check, the crew
+# powering the system down between attempts), and a line drawn across it is a
+# trend nobody measured -- AF304's two Kona ramp sets, 2 h apart, drew as one
+# long steady climb until these breaks existed.
+TS_GAP_BREAK_S = 900.0
+
+
+def _gap_break_idx(t):
+    """Indices i where the step t[i] -> t[i+1] exceeds the break threshold."""
+    if len(t) < 2:
+        return np.array([], dtype=int)
+    dt = np.array([(t[i + 1] - t[i]).total_seconds() for i in range(len(t) - 1)])
+    return np.where(dt > TS_GAP_BREAK_S)[0]
+
+
+def _with_breaks(x, y, brk):
+    """(x2, y2) with a NaN vertex spliced in after each break index, so a line
+    plot shows a hole over the gap instead of bridging it."""
+    y = np.asarray(y, dtype=float)
+    if brk.size == 0:
+        return x, y
+    return np.insert(x, brk + 1, x[brk]), np.insert(y, brk + 1, np.nan)
+
+
 def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     a = mi.arrays()
     t = a["t"]
@@ -1935,6 +2011,13 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
         _dbg(f"{mi.key}: too few obs for a time series")
         return None
     x = mdates.date2num(t)
+    grounded = mission_profile(mi)["kind"] == "Ground check"
+    brk = _gap_break_idx(t)
+
+    def _bplot(ax, y, **kw):
+        """ax.plot with the mission's transmission gaps left open."""
+        xb, yb = _with_breaks(x, y, brk)
+        ax.plot(xb, yb, **kw)
 
     # Window the axes on the tasked pattern, by the same rule as the track map:
     # a deployment leg otherwise squeezes the eyewall passes into the last third
@@ -1985,20 +2068,20 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     w_dots = {"marker": ".", "markersize": 5} if 0 < wcov < 0.05 else {}
     s_dots = {"marker": ".", "markersize": 5} if 0 < scov < 0.05 else {}
     if np.isfinite(a["peak"]).any():
-        ax_w.plot(x, a["peak"], color="white", lw=1.0, alpha=0.75, zorder=3,
-                  label="Peak 10-s FL wind", **w_dots)
+        _bplot(ax_w, a["peak"], color="white", lw=1.0, alpha=0.75, zorder=3,
+               label="Peak 10-s FL wind", **w_dots)
     if have_wind:
-        ax_w.plot(x, a["wspd"], color=GLASS_ACCENT, lw=2.3, zorder=4,
-                  label="Flight-level wind", **w_dots)
+        _bplot(ax_w, a["wspd"], color=GLASS_ACCENT, lw=2.3, zorder=4,
+               label="Flight-level wind", **w_dots)
         # Reduced-to-surface estimate: the TS/Hurricane/Major reference lines
         # are SURFACE thresholds, so give the trace they should be read against.
         est = a["wspd"] * _sfc_reduction(a["p_stat"])
         if np.isfinite(est).any():
-            ax_w.plot(x, est, color="#A9E8FF", lw=1.8, ls=(0, (4, 2)),
-                      zorder=4.5, label="Est. sfc wind (FL × 0.75–0.90)", **w_dots)
+            _bplot(ax_w, est, color="#A9E8FF", lw=1.8, ls=(0, (4, 2)),
+                   zorder=4.5, label="Est. sfc wind (FL × 0.75–0.90)", **w_dots)
     if np.isfinite(a["sfmr"]).any():
-        ax_w.plot(x, a["sfmr"], color="#FFA500", lw=2.3, zorder=5,
-                  label="SFMR surface wind", **s_dots)
+        _bplot(ax_w, a["sfmr"], color="#FFA500", lw=2.3, zorder=5,
+               label="SFMR surface wind", **s_dots)
     top = np.nanmax([_vis_max("wspd"), _vis_max("sfmr"), _vis_max("peak"), 40.0])
     ax_w.set_ylim(0, top * 1.22)
     for thr, lab in ((34, "TS"), (64, "Hurricane"), (96, "Major")):
@@ -2009,7 +2092,14 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
                       fontsize=7.5, fontweight="bold", va="bottom", ha="left",
                       zorder=2.5, path_effects=LINE_OUTLINE)
     ax_w.set_ylabel("Wind (kt)", weight="bold")
-    if wcov < 0.01 and scov < 0.01:
+    if grounded:
+        # Calm-zero traces hugging the axis read as a rendering failure unless
+        # the chart says out loud that the aircraft never left the ramp.
+        ax_w.text(0.5, 0.5, "GROUND SYSTEM CHECK — aircraft on deck, never "
+                  "airborne (winds calm at the ramp)",
+                  transform=ax_w.transAxes, ha="center", va="center", fontsize=11,
+                  color="#FFC64D", fontweight="bold", path_effects=LINE_OUTLINE)
+    elif wcov < 0.01 and scov < 0.01:
         ax_w.text(0.5, 0.5, "flight-level winds not transmitted on this mission",
                   transform=ax_w.transAxes, ha="center", va="center", fontsize=11,
                   color=BYLINE_GRAY, fontweight="bold")
@@ -2048,19 +2138,19 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     p_series = None                       # which series panel 2 actually drew
     if frac_psfc >= 0.25 or (frac_psfc > 0 and not have_dval):
         p_series = "p_sfc"
-        ax_p.plot(x, a["p_sfc"], color="#7CFC00", lw=2.3, zorder=4,
-                  label="Extrapolated sfc pressure")
+        _bplot(ax_p, a["p_sfc"], color="#7CFC00", lw=2.3, zorder=4,
+               label="Extrapolated sfc pressure")
         ax_p.set_ylabel("Extrap sfc pressure (hPa)", weight="bold")
     elif have_dval:
         p_series = "d_val"
-        ax_p.plot(x, a["d_val"], color="#7CFC00", lw=2.3, zorder=4,
-                  label="D-value (obs − std height)")
+        _bplot(ax_p, a["d_val"], color="#7CFC00", lw=2.3, zorder=4,
+               label="D-value (obs − std height)")
         ax_p.set_ylabel("D-value (m)", weight="bold")
     else:
         ax_p.set_ylabel("Pressure", weight="bold")
     if np.isfinite(a["ght"]).any():
-        ax_p2.plot(x, a["ght"], color=BYLINE_GRAY, lw=1.4, ls="--", zorder=3,
-                   label="Geopotential height")
+        _bplot(ax_p2, a["ght"], color=BYLINE_GRAY, lw=1.4, ls="--", zorder=3,
+               label="Geopotential height")
         ax_p2.set_ylabel("Flight geopot. height (m)", weight="bold", color="white")
         ax_p2.tick_params(colors="white")
     h_p, l_p = ax_p.get_legend_handles_labels()
@@ -2075,9 +2165,9 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     # --- Panel 3: thermo + rain ---
     ax_t2 = ax_t.twinx()
     if np.isfinite(a["temp"]).any():
-        ax_t.plot(x, a["temp"], color="#FF6347", lw=2.0, zorder=4, label="Temperature")
+        _bplot(ax_t, a["temp"], color="#FF6347", lw=2.0, zorder=4, label="Temperature")
     if np.isfinite(a["dewp"]).any():
-        ax_t.plot(x, a["dewp"], color="#32CD32", lw=1.8, zorder=3.8, label="Dew point")
+        _bplot(ax_t, a["dewp"], color="#32CD32", lw=1.8, zorder=3.8, label="Dew point")
     ax_t.set_ylabel("Flight-level T / Td (°C)", weight="bold")
     rain_top = _vis_max("rain", floor=0.0)
     if rain_top > 0:
@@ -2200,14 +2290,26 @@ def _emit_interactive_ts(mi, a, vis, p_series, png_path):
     _sfc_reduction so the two cannot disagree."""
     import fb_meteogram_web as W
 
+    times = [t for t, keep in zip(a["t"], vis) if keep]
+    # The figure leaves transmission gaps open (_with_breaks); splice one None
+    # sample into the middle of each here too, so the page's lines break in
+    # the same places instead of bridging what the PNG refuses to.
+    gaps = list(_gap_break_idx(times))
+
+    def _open_gaps(vals):
+        vals = list(vals)
+        for i in reversed(gaps):
+            vals.insert(i + 1, None)
+        return vals
+
     def col(key):
         arr = np.asarray(a[key], dtype=float)[vis]
-        return [None if not np.isfinite(v) else float(v) for v in arr]
-
-    times = [t for t, keep in zip(a["t"], vis) if keep]
+        return _open_gaps(None if not np.isfinite(v) else float(v) for v in arr)
 
     est = np.asarray(a["wspd"], dtype=float) * _sfc_reduction(a["p_stat"])
-    est = [None if not np.isfinite(v) else float(v) for v in est[vis]]
+    est = _open_gaps(None if not np.isfinite(v) else float(v) for v in est[vis])
+    for i in reversed(gaps):
+        times.insert(i + 1, times[i] + (times[i + 1] - times[i]) / 2)
 
     def keep(*ss):
         return [x for x in ss if x is not None]
@@ -2848,10 +2950,16 @@ def cmd_status(args):
               f"last ob {_fmt_since(age):12} · {extra}{tail}")
 
     for mi, age in active:
-        _line("\U0001f7e2 AIRBORNE    ", mi, age,      # padded == "winding down"
-              "" if age <= 20 else "brief gap")
+        if mission_is_ground_check(mi):    # transmitting, but from the ramp
+            _line("\U0001f7e0 ON DECK     ", mi, age, "ground check — launch pending?")
+        else:
+            _line("\U0001f7e2 AIRBORNE    ", mi, age,  # padded == "winding down"
+                  "" if age <= 20 else "brief gap")
     for mi, age in recent:
-        _line("\U0001f7e1 winding down", mi, age, "likely landing / RTB")
+        if mission_is_ground_check(mi):
+            _line("\U0001f7e1 on deck     ", mi, age, "ground check went quiet")
+        else:
+            _line("\U0001f7e1 winding down", mi, age, "likely landing / RTB")
 
     covered = {mi.basin for mi, _ in active + recent}
     for basin in basins:
@@ -3018,17 +3126,39 @@ def cmd_plot(args):
                   f"Run 'tc_recon.py list' to see what's there.")
             return 1
     if not missions:
-        print(f"SCRIPT FAILED: no recon missions found ({', '.join(basins)}, "
-              f"{t0:%Y-%m-%d} → {t1:%Y-%m-%d}"
-              + (f", storm '{args.storm}'" if args.storm else "")
-              + "). No aircraft may be flying in that window — try --days 7, "
-                "--date YYYYMMDD for an archived flight, or 'list' mode.")
-        return 1
+        window = (f"{', '.join(basins)}, {t0:%Y-%m-%d} → {t1:%Y-%m-%d}"
+                  + (f", storm '{args.storm}'" if args.storm else ""))
+        if _UNREAD["listings"] or _UNREAD["files"]:
+            # Could not look, which is not the same as nothing there.
+            print(f"SCRIPT FAILED: the NHC recon archive could not be read "
+                  f"({window}; {len(_UNREAD['listings'])} listing(s) and "
+                  f"{_UNREAD['files']} file(s) unavailable).")
+            return 1
+        print(f"No recon missions found ({window}). No aircraft has flown in "
+              f"that window, so there is nothing to plot — try --days 7, "
+              f"--date YYYYMMDD for an archived flight, or 'list' mode.")
+        # The line that keeps the exit code below from reading as a failure
+        # on a job card or in a scheduled batch log: the GUI's ScriptRunner
+        # and fb_batch both watch for it. The auto-build needs no line -- it
+        # reads the code (fb_trop_auto.outcome) -- so the two paths say the
+        # same thing in the same words.
+        print(f"NOTHING_TO_MAKE {NOTHING_SAID}", flush=True)
+        return EXIT_NO_FLIGHTS
 
     # 'all', or a named id whose legs got split at a >6 h gap (training ids like
     # WXWXE come back flight after flight), gives several targets; bare default
-    # is the newest by last ob, as before.
-    targets = list(missions) if (plot_all or named) else [missions[-1]]
+    # is the newest by last ob -- among missions that actually FLEW. A crew
+    # running ground checks on the ramp transmits newer HDOBs than the flight
+    # that just worked the storm, and "the newest" must not hand the rota a
+    # chart of the ramp while the real pattern sits one mission back.
+    if plot_all or named:
+        targets = list(missions)
+    else:
+        flew = [m for m in missions if not mission_is_ground_check(m)]
+        if flew and flew[-1] is not missions[-1]:
+            print(f"Note: newest transmissions are {missions[-1].key} ground "
+                  f"checks (aircraft on deck); plotting the newest flight.")
+        targets = [flew[-1] if flew else missions[-1]]
     if len(targets) > 1:
         print(f"Rendering {len(targets)} recon mission(s): "
               + ", ".join(m.key for m in targets))

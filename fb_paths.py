@@ -82,6 +82,32 @@ def _harden_eccodes():
 _harden_eccodes()
 
 
+# --- cartopy: Natural Earth downloads that land whole ------------------------
+def _harden_cartopy():
+    """Apply cartopy_userconfig to a cartopy imported before this folder was
+    on sys.path.
+
+    cartopy applies cartopy_userconfig by itself when it is imported with the
+    app folder on the path, which is every script at the app's root. The
+    "state maps/" scripts import cartopy first and put the app folder on the
+    path afterwards, just before they import this module, so their cartopy
+    never saw it; this is the late call for them. Without it a first launch
+    could still hand one of those lanes a half-written shapefile set, or
+    leave one behind for good when the lane is killed mid-download (see
+    cartopy_userconfig). Never imports cartopy itself, and never fails."""
+    mod = sys.modules.get("cartopy")
+    if mod is None or not hasattr(mod, "config"):
+        return
+    try:
+        import cartopy_userconfig
+        cartopy_userconfig.update_config(mod.config)
+    except Exception:
+        pass   # a cartopy detail is never a reason a product does not run
+
+
+_harden_cartopy()
+
+
 # --- Base dir: read-only assets --------------------------------------------
 BASE_DIR = os.environ.get("FROSTBYTE_HOME") or os.path.dirname(os.path.abspath(__file__))
 
@@ -208,12 +234,18 @@ def refresh_output_dir():
     return OUTPUT_DIR
 
 
-def output_dir(product=None, when=None):
+def output_dir(product=None, when=None, create=True):
     """Dated per-product output folder: ``<OUTPUT_DIR>/<product>/<YYYYMMDD>/``.
 
     This is where products should write ALL their rendered files, so everything
     lands under one root, one folder per tool, split by the day it was made.
     Created on demand.
+
+    * ``create=False`` only computes the path. For a module constant resolved
+      at IMPORT time: a library that merely gets imported -- weather_maps
+      under the globe, storm and overlay lanes -- must not leave an empty
+      ``<lane name>/<today>/`` in the user's output folder every day. Whoever
+      writes there creates it at save time.
 
     * ``product`` defaults to the name of the running script (e.g. ``sat``,
       ``weather_maps``), so a bare ``fb_paths.output_dir()`` groups a tool's
@@ -233,6 +265,8 @@ def output_dir(product=None, when=None):
     else:
         day = str(when)
     d = os.path.join(OUTPUT_DIR, str(product), day)
+    if not create:
+        return d
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:

@@ -275,9 +275,10 @@ def test_every_view_reset_goes_through_the_fit():
 
 def test_the_planet_opens_as_a_sphere_and_sectors_go_flat():
     """A global payload orbits: orthographic, drag to spin, N/S for the
-    poles. PlateCarree is what a SPECIFIC AREA gets — scroll in past a
-    sector-sized span and the view goes flat there; scroll back out and
-    the orbit returns. Regional payloads never leave the flat map."""
+    poles. The FIELD globe now stays that sphere at every zoom (see
+    test_the_field_globe_stays_a_globe); PlateCarree remains for regional
+    payloads, which never leave the flat map, and for the STORM page's
+    scroll-into-a-sector glide."""
     js = _template()
     assert "GLOBAL_DATA" in js and '(EX[1] - EX[0]) >= 300' in js
     assert "function PT(" in js and "function invPT(" in js
@@ -316,7 +317,7 @@ def test_a_picture_tile_still_carries_the_geometry():
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
     keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks",
-            "fld", "fmeta", "marks", "hgt_unit", "centers", "obs",
+            "jmax", "fld", "fmeta", "marks", "hgt_unit", "centers", "obs",
             "tlines", "box", "box_meta"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
@@ -368,6 +369,24 @@ def test_axes_keep_their_arrow_and_streaks_their_gray():
     assert s["pts"][0] == [-105.56, 41.0]
 
 
+
+def test_a_jet_max_oval_rides_the_tile():
+    """The green oval ships as a ring with its bounding rung, its star's
+    zoom gate, and whether it closed (an arc is stroked, never hatched)."""
+    ring = [[-100.0, 44.0], [-95.0, 46.0], [-90.004, 44.0], [-95.0, 42.0],
+            [-100.0, 44.0]]
+    t = _tile([-125, -66, 24, 50], name="CONUS",
+              jmax=[{"kt": 120.0, "peak": 126.4, "seed": False,
+                     "closed": True, "pts": ring},
+                    {"kt": 90.0, "pts": ring[:2]}])
+    assert len(t["jmax"]) == 1, "a two-point stub is not an oval"
+    o = t["jmax"][0]
+    assert (o["kt"], o["peak"], o["seed"], o["closed"]) == \
+        (120, 126.4, False, True)
+    assert o["pts"][2] == [-90.0, 44.0]
+    assert _tile([-125, -66, 24, 50], name="CONUS")["jmax"] == []
+
+
 def test_a_tiles_edges_feather_into_the_tile_beneath():
     """A regional tile blitted opaque over the basin under it puts a hard
     rectangle exactly where the meteorology has a handoff -- the map reads
@@ -396,6 +415,44 @@ def test_political_borders_ride_the_bake():
     b0, b1 = json.loads(m.group(1)), json.loads(m.group(2))
     assert b0 and b1, "empty borders on a machine with the chart cache"
     assert len(b0[0]) == 2 and len(b0[0][0]) >= 2     # [[lons],[lats]]
+
+
+def test_the_cities_ride_the_bake_rank_first():
+    """Natural Earth's populated places, as the rows the viewer labels
+    from -- sorted by NE's scalerank then by population, because the
+    viewer walks the list and stops at the first rank its zoom does not
+    earn. A capital is flagged; the diacritics stay."""
+    import fb_web_assets
+    js = fb_web_assets.cities_js()
+    assert js.startswith("var CITIES = ")
+    rows = json.loads(js[len("var CITIES = "):-1])
+    assert len(rows) > 7000, "the populated places did not bake"
+    ranks = [c[3] for c in rows]
+    assert ranks == sorted(ranks), "not rank-first"
+    assert rows[0][0] == "Tokyo" and rows[0][5] == 1
+    names = {c[0] for c in rows}
+    assert "São Paulo" in names and "Riyadh" in names
+    assert all(len(c) == 6 and -180 <= c[1] <= 180 and -90 <= c[2] <= 90
+               for c in rows)
+
+
+def test_the_roads_bake_in_two_tiers_the_world_over():
+    """The trunk tier is cut on Natural Earth's own scalerank (plus every
+    road it classes major), not on the major classes alone -- those exist
+    mostly in North America and Europe, and the Middle East had 53 roads.
+    The rest of the net rides as ROADS2."""
+    import fb_web_assets
+    js = fb_web_assets.roads_js()
+    m = re.match(r"var ROADS = (.*?);\nvar ROADS2 = (.*?);$", js, re.S)
+    assert m, "the two tiers are not on the wire"
+    r1, r2 = json.loads(m.group(1)), json.loads(m.group(2))
+    assert len(r1) > 15000 and len(r2) > len(r1)
+
+    def mid_east(lines):
+        return sum(1 for l in lines
+                   if 25 < l[0][0] < 65 and 10 < l[1][0] < 45)
+    assert mid_east(r1) > 1000, "the trunk tier is still North America's"
+    assert mid_east(r2) > 1000
 
 
 def test_state_lines_wait_for_the_zoom_that_earns_them():
@@ -527,14 +584,67 @@ def test_the_fill_is_resampled_by_value_not_stretched():
 
 def test_polar_locations_get_the_polar_charts():
     """'Use the POLAR charts for the POLAR locations of the earth': the
-    ortho->sector zoom transition routes by the latitude under the cursor
-    — poleward of 60 it lands on the npolar/spolar disc framing (rotated
-    to that meridian), never on PlateCarree with the pole smeared across
-    the top of a rectangle."""
+    npolar/spolar disc framings survive as DELIBERATE destinations — the
+    N/S keys — now that no page glides anywhere on the wheel. What must
+    never come back is the wheel deciding a mode for you: the whole
+    handler carries no mode assignment on the way in."""
     js = _template()
-    assert "cn[1] > 60 || cn[1] < -60" in js, (
-        "the sector transition no longer routes polar zooms")
-    assert 'cn[1] > 60 ? "npolar" : "spolar"' in js
+    assert '"npolar"' in js and '"spolar"' in js, (
+        "the polar disc framings themselves went missing")
+    assert re.search(r'key.*[Nn]\b|"n"|"N"', js), (
+        "no key route into the polar discs survives")
+    wheel = js.split('cv.addEventListener("wheel"', 1)[1]
+    wheel = wheel.split(", {passive: false});", 1)[0]
+    assert 'mode = "flat"' not in wheel and \
+        'mode = cn[1] > 60' not in wheel, (
+        "the wheel is choosing projections again")
+
+
+def test_every_globe_stays_a_globe():
+    """Evan, 2026-09-06: 'just stay as the globe when you zoom in and
+    out' — and later, at the storm page's surviving glide: 'i want it a
+    GLOBE completely. none of this switch to landscape view crap.' So
+    BOTH pages now: the wheel never changes modes — no glide into the
+    flat sector view, no polar-disc handoff — it only changes how close
+    you stand, anchored on the ground under the cursor (project, pan the
+    residual, iterate), on every payload the viewer serves. The SG gate
+    that kept the storm page's glide is gone WITH the glide."""
+    js = _template()
+    wheel = js.split('cv.addEventListener("wheel"', 1)[1]
+    wheel = wheel.split(", {passive: false});", 1)[0]
+    assert "spanNow() < 65" not in wheel, (
+        "the storm page's glide threshold is back")
+    assert not re.search(r"if\s*\(!SG\)\s*\{", wheel), (
+        "the wheel is split by page again — both stay globes now")
+    # The cursor anchor — project, pan the residual, iterate — and only
+    # on the way IN (O.R grew).
+    assert "var q = PT(under[0], under[1]);" in wheel, (
+        "zooming no longer anchors on the ground under the cursor")
+    assert "under && O.R > oldR" in wheel, (
+        "zooming OUT must not walk the centre")
+    # And FB_VIEW answers the zoomed sphere honestly — the visible cap,
+    # not the fixed 70° the un-zoomable sphere used to claim — which is
+    # what lets the overlay fetcher hand a zoomed globe fine sheets.
+    #
+    # Read as the MECHANISM rather than as one line of source. This used to
+    # pin `r = Math.min(70, spanNow() / 2)`, which met the letter of the
+    # rule and not its point: spanNow() is pi times the degrees actually on
+    # screen for an ortho view, and one radius was being applied to both
+    # axes, so a wide pane showing 65x32 degrees reported a 101-degree
+    # square and the fetcher sized the fine sheet for a view twice the real
+    # one. The box is measured off the projection now (O.R * DEG pixels per
+    # degree, W and H asked separately) and still clamped at the cap.
+    # to the end of the file: FB_VIEW is the last thing the viewer defines,
+    # and an inner "};" (the flat branch's) is not the end of it
+    view = js.split("window.FB_VIEW = function", 1)[1]
+    assert "O.R * DEG" in view, (
+        "FB_VIEW no longer measures the sphere off its own projection — a "
+        "zoomed globe cannot be handed sheets sized for the view it shows")
+    assert "Math.min(70," in view, (
+        "a zoomed-in sphere is claiming more than the visible cap again")
+    assert "W / 2" in view and "H / 2" in view, (
+        "the pane's two axes are one number again — a wide view reports a "
+        "square nobody is looking at")
 
 
 def test_wind_fill_binds_one_ceiling_across_the_composite():

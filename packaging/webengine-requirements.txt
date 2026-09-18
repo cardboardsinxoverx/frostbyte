@@ -1,0 +1,13 @@
+# QtWebEngine BINDINGS for the bundled env -- the one place the pin lives.
+#
+# Installed with `pip install --no-deps -r` by every build path:
+#   .github/workflows/build-linux.yml, .github/workflows/build-windows.yml,
+#   packaging/linux/build_deb_local.sh, packaging/windows/build_exe_local.ps1
+# --no-deps is load-bearing: with deps this wheel drags the pip PyQt6-Qt6 stack
+# over the conda Qt. The version must match the conda `pyqt6` pinned in
+# environment.yml (bindings are built against one PyQt6 ABI).
+#
+# The CI workflows once skipped this entirely. The GUI's WebEngine import is
+# guarded, so the 0.4.0 .exe built and passed its smoke test without it and
+# opened with no globe; packaging/check_env_imports.py now fails the build.
+PyQt6-WebEngine==6.11.0

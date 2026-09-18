@@ -73,6 +73,16 @@ def test_the_storm_globe_has_its_own_button(launcher):
     assert launcher.storm_globe_btn is not launcher.storm_pick_btn
 
 
+def _label(win, btn):
+    """The label a deck-bar button is CARRYING.
+
+    Docked in a slot too narrow to spell them out (the Mesoanalysis
+    launcher's other half is ~1000px against the ~1090px the words want),
+    the bar wears glyphs instead — so text() is the rendering and this is
+    the meaning, which is what these tests are about."""
+    return getattr(win, "_bar_full", {}).get(btn, btn.text())
+
+
 def test_both_pickers_aim_the_same_rows(launcher):
     """Whatever picks a storm, every per-storm row ends up on it -- the map
     goes through _apply_active_storm exactly as the menu does."""
@@ -576,6 +586,76 @@ def test_a_running_worker_is_not_destroyed_with_the_window(launcher):
         "window, not merely waited on")
 
 
+_EXIT_WITH_A_RUNNING_WORKER = r"""
+import os, sys, time
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import frostbyte_gui as G
+from PyQt6.QtCore import QCoreApplication, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QWidget
+
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+
+class Host(QWidget):
+    # The launcher's own runner on a bare window: its worker set, and the
+    # signal it bounces results back to the GUI thread through.
+    sig_invoke = pyqtSignal(object)
+    _run_ai = G.WeatherLauncherApp._run_ai
+
+    def __init__(self):
+        super().__init__()
+        self._ai_workers = set()
+        self.sig_invoke.connect(lambda fn: fn())
+
+
+host = Host()
+got = []
+quick = host._run_ai(lambda: 42, got.append)
+deadline = time.monotonic() + 20
+while not got and time.monotonic() < deadline:
+    QCoreApplication.processEvents()
+    time.sleep(0.01)
+print("DELIVERED", got, flush=True)
+
+slow = host._run_ai(lambda: time.sleep(30), got.append)
+while not slow.isRunning():
+    time.sleep(0.01)
+print("RUNNING", flush=True)
+# Out through SystemExit with the window never closed -- what cancelling the
+# boot box does from inside prewarm_imagery.
+sys.exit(0)
+"""
+
+
+def test_exiting_with_a_worker_running_and_the_window_never_closed_is_clean(
+        tmp_path):
+    """closeEvent is not the only way out. Cancelling the boot box exits from
+    inside prewarm_imagery through SystemExit, after __init__ has already
+    started the hub's storm-feed fetch and before the window was ever
+    closed; so does a test module that builds the launcher and simply ends
+    (test_skewt_web died this way). A worker parented to the window was
+    destroyed with it, still running: "QThread: Destroyed while thread ''
+    is still running", SIGABRT, a core file. Run in a child interpreter,
+    because the failure is the process aborting."""
+    import subprocess
+    import sys
+    script = tmp_path / "exit_with_worker.py"
+    script.write_text(_EXIT_WITH_A_RUNNING_WORKER, encoding="utf-8")
+    env = dict(os.environ)
+    here = os.path.dirname(os.path.abspath(__file__))
+    env["PYTHONPATH"] = here + os.pathsep + env.get("PYTHONPATH", "")
+    res = subprocess.run([sys.executable, str(script)], cwd=here, env=env,
+                         capture_output=True, text=True, timeout=300)
+    out = res.stdout + res.stderr
+    assert "DELIVERED [42]" in res.stdout, (
+        "the runner no longer hands a result back: %s" % out[-2000:])
+    assert "RUNNING" in res.stdout, out[-2000:]
+    assert "Destroyed while thread" not in out, out[-2000:]
+    assert res.returncode == 0, (
+        "exit with a worker still running aborted (rc %d): %s"
+        % (res.returncode, out[-2000:]))
+
+
 # ---------------------------------------------------------------------------
 # Products already on disk: don't make the user wait for what exists
 # ---------------------------------------------------------------------------
@@ -730,8 +810,9 @@ def test_an_already_kept_stack_can_still_be_saved(launcher, monkeypatch,
     win = frostbyte_gui.ProductWindow(launcher, "demo", imgs)
     assert win.save_one_btn.isEnabled() and win.save_btn.isEnabled()
     # the LABEL says which of the two meanings applies
-    assert "as" in win.save_one_btn.text() or "…" in win.save_one_btn.text()
-    assert "…" in win.save_btn.text(), win.save_btn.text()
+    one = _label(win, win.save_one_btn)
+    assert "as" in one or "…" in one
+    assert "…" in _label(win, win.save_btn), _label(win, win.save_btn)
     dest = tmp_path / "dest"
     dest.mkdir()
     monkeypatch.setattr(frostbyte_gui.QFileDialog, "getExistingDirectory",
@@ -752,8 +833,8 @@ def test_an_unkept_stack_still_means_keep(launcher, monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_keep_preview",
                         lambda p: kept.append(p) or str(img))
     win = frostbyte_gui.ProductWindow(launcher, "demo", [str(img)])
-    assert win.save_one_btn.text() == "💾 Save this"
-    assert win.save_btn.text() == "💾 Save all"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
+    assert _label(win, win.save_btn) == "💾 Save all"
     win._save_one()
     assert kept == [str(img)], "saving a preview stopped keeping it"
     win.close()
@@ -774,7 +855,7 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
     state["preview"] = False           # the keep landed
     win._sync_save_buttons()
     assert win.save_btn.isEnabled(), "the stack became unsaveable after a keep"
-    assert "…" in win.save_btn.text()
+    assert "…" in _label(win, win.save_btn)
     win.close()
 
 
@@ -853,11 +934,21 @@ def test_dropping_one_and_clearing_the_lot(launcher, tmp_path):
 
 
 def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
-                                                              tmp_path):
+                                                              tmp_path,
+                                                              monkeypatch):
     """Closing it is 'put it away', not 'throw it out' -- _forget_popup drops
-    every OTHER pop-out so it can be GC'd, and used to drop this one too."""
+    every OTHER pop-out so it can be GC'd, and used to drop this one too.
+
+    Pinned on the WINDOW path specifically. A run docks into the Preview tab
+    now, so without taking that slot away there would be no window for the
+    test to be about. No slot on offer is what makes _open_product_popup take
+    the branch under test -- it used to be reachable by standing on a tab
+    that had none, and the only way to have none now is the tab not being
+    built."""
     img = tmp_path / "keep.png"
     img.write_bytes(b"x")
+    monkeypatch.delattr(launcher, "_preview_view", raising=False)
+    assert launcher._view_host() is None
     launcher._product_win = None
     launcher._product_popups = []
     launcher._open_product_popup([str(img), str(img)], "run A")
@@ -939,9 +1030,16 @@ def test_the_window_is_a_window_and_not_a_dialog(launcher, tmp_path):
     could never clear the Dialog bit -- the type is a field under
     WindowType_Mask, not a bag of bits you add to. The old viewer's hints
     arrived and were ignored, because the window still told the WM it was
-    _NET_WM_WINDOW_TYPE_DIALOG. Checking the hints alone does NOT catch it."""
+    _NET_WM_WINDOW_TYPE_DIALOG. Checking the hints alone does NOT catch it.
+
+    A run docks into the Preview tab now, where the deck is a plain child
+    widget and has no window flags worth the name -- so this enlarges it
+    first. The flags under test are the ones ⧉ Enlarge gives it."""
     from PyQt6.QtCore import Qt
     win = _live_window(launcher, 1)
+    if win.docked:
+        win._toggle_dock()              # -> its own window
+        app.processEvents()
     f = win.windowFlags()
     assert (f & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
     assert f & Qt.WindowType.WindowMinimizeButtonHint
@@ -955,7 +1053,7 @@ def test_a_live_slide_is_kept_into_this_products_output_folder(launcher, tree):
     STATIC run of the same command writes into."""
     from datetime import datetime
     win = _live_window(launcher, 2)
-    assert win.save_one_btn.text() == "💾 Keep this"
+    assert _label(win, win.save_one_btn) == "💾 Keep this"
     win._save_one()
     folder = tree / "weather_maps" / datetime.now().strftime("%Y%m%d")
     kept = list(folder.iterdir())
@@ -980,7 +1078,7 @@ def test_keeping_a_live_slide_gives_it_a_file_and_lights_up_folder(launcher,
 
 def test_keep_all_writes_every_live_page_under_one_stamp(launcher, tree):
     win = _live_window(launcher, 3)
-    assert win.save_btn.text() == "💾 Keep all"
+    assert _label(win, win.save_btn) == "💾 Keep all"
     win._save_all()
     kept = sorted(p.name for p in (tree / "weather_maps").rglob("*.png"))
     assert [n.split("_view_")[0] for n in kept] == [
@@ -1034,15 +1132,15 @@ def test_the_save_button_is_relabelled_per_slide(launcher, tmp_path,
     """Three meanings, and the label always says which. A stack-wide label
     would be wrong for half a window that can hold both kinds."""
     win = _live_window(launcher, 1)
-    assert win.save_one_btn.text() == "💾 Keep this"
+    assert _label(win, win.save_one_btn) == "💾 Keep this"
     img = tmp_path / "AL052026_a.png"
     img.write_bytes(b"x")
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: True)
     win.set_stack("demo", [str(img)])
-    assert win.save_one_btn.text() == "💾 Save this"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
     win._sync_save_buttons()
-    assert win.save_one_btn.text() == "💾 Save as…"
+    assert _label(win, win.save_one_btn) == "💾 Save as…"
     win.close()
 
 
@@ -1119,6 +1217,20 @@ def _frames(tmp_path, n=4, name="loop"):
     return str(d)
 
 
+def _decoded(player, seconds=20):
+    """Wait for the player to finish decoding its loop. Frame 0 is on screen
+    when the loop lands; the rest decode off the GUI thread and arrive over
+    the event loop (AnimPlayer._decode_loop), and playback steps over frames
+    still on their way — so a transport test drives a loaded loop."""
+    import time
+    end = time.time() + seconds
+    while getattr(player, "_loading", False) and time.time() < end:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    assert all(f is not None for f in player._frames), "the loop never finished"
+
+
 def test_a_loop_lands_in_the_product_window(launcher, tmp_path):
     launcher._product_win = None
     launcher._product_popups = []
@@ -1188,11 +1300,14 @@ def test_the_loop_transport_plays_pauses_and_scrubs(launcher, tmp_path):
     launcher._on_anim_result(_frames(tmp_path, 6), 6, 8, "", "", "loop")
     win = launcher._product_win
     player = win.stack.widget(1)
+    _decoded(player)
     assert player._playing and player.play_btn.text().startswith("⏸")
     player.toggle()
     assert not player._playing and player.play_btn.text().startswith("▶")
+    at = player._idx                      # where the wait left it playing
     player._advance()                     # paused: must not move
-    assert player._idx == 0
+    assert player._idx == at
+    player._show(0)
     player.play()
     player._advance()
     assert player._idx == 1
@@ -1208,6 +1323,7 @@ def test_a_loop_wraps_only_when_loop_is_ticked(launcher, tmp_path):
     launcher._on_anim_result(_frames(tmp_path, 3), 3, 8, "", "", "loop")
     win = launcher._product_win
     player = win.stack.widget(1)
+    _decoded(player)
     player.loop_check.setChecked(False)
     player._show(2)
     player.play()
@@ -1234,7 +1350,7 @@ def test_keeping_a_loop_carries_the_whole_frame_folder(launcher, tmp_path,
                         lambda p: kept.setdefault("src", p) or p)
     launcher._on_anim_result(d, 3, 8, "", "", "loop")
     win = launcher._product_win
-    assert win.save_one_btn.text() == "💾 Save this"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
     win._save_one()
     assert kept.get("src") == d, "the frames folder was not what got kept"
     win.close()
@@ -1289,3 +1405,294 @@ def test_save_all_handles_a_mixed_deck(launcher, tmp_path, monkeypatch):
     assert len(list((tmp_path / "out").rglob("*_view_*.png"))) == 2, \
         "the live figures were skipped"
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# 📸 Screenshot — the mesoanalysis globe's capture, on the tropical globe
+#
+# What these pin is the DIFFERENCE as much as the feature. There are three
+# saves in this app that all put a globe somewhere, and they are not each
+# other:
+#
+#   * the Mesoanalysis Products page's Saved look (Broadcast / Minimal) —
+#     restyles a file an ENGINE re-renders. Nothing on this tab.
+#   * the mesoanalysis pane's "Save to output folder" — files the
+#     interactive HTML. The storm build already does that itself.
+#   * 📸 Screenshot — the pixels on screen, into the preview scratch and
+#     onto the product window, where 💾 Save keeps them. This.
+# ---------------------------------------------------------------------------
+def _shot_win(**kw):
+    """A StormGlobeWindow with just the state the capture road reads."""
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._status = type("L", (), {"setText": lambda s, t: None,
+                                 "text": lambda s: "up to date"})()
+    win._said = []
+    win._set_status = lambda t: win._said.append(t)
+    for k, v in kw.items():
+        setattr(win, k, v)
+    return win
+
+
+def _data_url(w=8, h=6, color="#123456"):
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QColor, QPixmap
+    import base64
+    pm = QPixmap(w, h)
+    pm.fill(QColor(color))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pm.save(buf, "PNG")
+    return ("data:image/png;base64,"
+            + base64.b64encode(bytes(buf.data())).decode("ascii"))
+
+
+class _FakeView:
+    """A web view that answers the export call, and grabs something."""
+
+    def __init__(self, reply, grabbed=None):
+        self._reply = reply
+        self._grabbed = grabbed
+        self.asked = []
+
+    def page(self):
+        view = self
+
+        class _P:
+            def runJavaScript(self, js, cb):
+                view.asked.append(js)
+                cb(view._reply)
+        return _P()
+
+    def grab(self):
+        from PyQt6.QtGui import QPixmap
+        return self._grabbed if self._grabbed is not None else QPixmap()
+
+
+def _drawn_on(w=240, h=180):
+    """A pixmap with real content on it, at a size the blankness guard can
+    actually see. That guard censuses on a 29 px stride (it is looking for a
+    compositor that painted one flat colour over a whole globe), so a
+    thumbnail-sized fixture reads as blank no matter what is on it."""
+    from PyQt6.QtGui import QColor, QPainter, QPixmap
+    pm = QPixmap(w, h)
+    pm.fill(QColor("#0b1a2a"))
+    p = QPainter(pm)
+    for i, c in enumerate(("#ff8800", "#66ffaa", "#e0f0ff", "#c04070")):
+        p.fillRect(i * 55, i * 35, 50, 60, QColor(c))
+    p.end()
+    return pm
+
+
+class _Owner:
+    def __init__(self):
+        self.kept = []
+
+    def _keep_globe_capture(self, pm, label, where, product="mesoanalysis"):
+        self.kept.append((pm.width(), pm.height(), label, where, product))
+        return "/dev/null/shot.png"
+
+
+def _reply(png, title="Tropical Systems — Worldwide", sub="NHC · 05 Sep 06Z"):
+    import json as _json
+    return _json.dumps({"png": png, "title": title, "sub": sub})
+
+
+def test_the_screenshot_comes_from_the_page_not_the_widget():
+    """A QWebEngineView renders through its own compositor and a NESTED one
+    grabs back blank white here, which is why the mesoanalysis pane asks the
+    PAGE for its pixels. The tropical globe is the same nested view in the
+    same tab, so it takes the same road — the widget grab is the fallback,
+    not the plan."""
+    from PyQt6.QtGui import QColor, QPixmap
+    white = QPixmap(40, 40)
+    white.fill(QColor("white"))
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(_data_url(9, 9, "#204060")), white),
+                    _owner=owner)
+    win.screenshot()
+    assert owner.kept, "the capture never reached the keeper"
+    assert owner.kept[0][:2] == (9, 9), "the widget grab won over the page"
+    assert "fbExportPNG" in win._view.asked[0]
+
+
+def test_the_screenshot_falls_back_to_the_widget_grab():
+    """A seeded page, or an older build on disk, may carry no exporter. That
+    is a page worth capturing, not a dead button."""
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(None), _drawn_on()), _owner=owner)
+    win.screenshot()
+    assert owner.kept and owner.kept[0][:2] == (240, 180)
+
+
+def test_a_blank_screenshot_is_refused_rather_than_filed():
+    """A compositor that declined to draw hands back a perfectly good pixmap
+    full of one colour. Filing that looks like a product and carries
+    nothing, which is worse than not saving."""
+    from PyQt6.QtGui import QColor, QPixmap
+    white = QPixmap(60, 40)
+    white.fill(QColor("white"))
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(None), white), _owner=owner)
+    win.screenshot()
+    assert not owner.kept, "a blank capture was filed"
+    assert any("could not capture" in t for t in win._said), win._said
+
+
+def test_the_screenshot_lands_beside_the_page_it_is_a_picture_of():
+    """The storm build already files its interactive page under
+    globe/<YYYYMMDD>/. A picture of that page belongs in the same tree, not
+    in the mesoanalysis one — which is what the `product` argument carries,
+    and which is the whole reason the keeper takes one."""
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(_data_url())), _owner=owner)
+    win.screenshot()
+    assert owner.kept and owner.kept[0][4] == "globe"
+
+
+def test_the_screenshot_is_captioned_off_the_page_itself():
+    """The caption is the page's own title card — asked for in the SAME
+    round trip as the pixels, because a second trip for two strings is a
+    second chance to race a reload."""
+    owner = _Owner()
+    win = _shot_win(
+        _view=_FakeView(_reply(_data_url(), "Tropical Systems — Worldwide",
+                               "NHC advisories · 05 Sep 2026 0612Z")),
+        _owner=owner)
+    win.screenshot()
+    _, _, label, where, _ = owner.kept[0]
+    assert label == "Tropical Systems — Worldwide"
+    assert "0612Z" in where
+
+
+def test_a_page_that_answers_with_junk_still_gets_a_capture():
+    """runJavaScript can come back None (a page mid-navigation) or with
+    something that is not our JSON. Neither is a reason to lose the view."""
+    pm = _drawn_on()
+    for junk in (None, "", "undefined", "[1,2]"):
+        owner = _Owner()
+        win = _shot_win(_view=_FakeView(junk, pm), _owner=owner)
+        win.screenshot()
+        assert owner.kept, f"{junk!r} lost the capture"
+        label, where = owner.kept[0][2], owner.kept[0][3]
+        assert label == "Tropical Systems", "no fallback caption"
+        # NOT the status line, which by then reads "capturing the globe…"
+        assert "capturing" not in where.lower() and where.endswith("Z"), where
+
+
+def test_the_tropical_globe_carries_no_saved_look_dropdown(launcher,
+                                                           monkeypatch):
+    """Evan's note when he asked for this: the screenshot is NOT the Minimal
+    product the Mesoanalysis Products page makes.
+
+    That dropdown chooses between saving the on-screen picture and
+    RE-RENDERING the chart as a broadcast launcher job. A live storm globe
+    has no engine to re-run — its build is an HTML page, not a plate — so
+    there is nothing for a second look to mean here, and offering one would
+    be a switch with a dead position on it. One button, and it says
+    'Screenshot' so it cannot be read as the other thing."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    for name in ("show", "raise_", "activateWindow"):
+        monkeypatch.setattr(frostbyte_gui.StormGlobeWindow, name,
+                            lambda self: None)
+    monkeypatch.setattr(frostbyte_gui.StormGlobeWindow, "rebuild",
+                        lambda self, force=False: None)
+    launcher._storm_globe_win = None
+    launcher.on_storm_globe()
+    win = launcher._storm_globe_win
+    from PyQt6.QtWidgets import QComboBox
+    bar = getattr(win, "_bar", None)
+    assert bar is not None and bar.save is not None, \
+        "the tropical globe grew no capture"
+    # The capture moved onto the shared ProductBar, so it carries the standard
+    # 💾 Save label and the tooltip is what says a SCREENSHOT is what you get.
+    assert "screenshot" in bar.save.toolTip().lower(), bar.save.toolTip()
+    assert not win.findChildren(QComboBox), \
+        "a Saved-look dropdown reached a pane with nothing to re-render"
+    # And it must not be reachable as a launcher job either.
+    monkeypatch.setattr(launcher, "_spawn_job", lambda *a, **k: pytest.fail(
+        "the screenshot queued an engine run"))
+    win._view = _FakeView(_reply(_data_url()))
+    win._owner = _Owner()
+    win.screenshot()
+    assert win._owner.kept
+
+
+def _baked(viewer_js, payload):
+    """A built page the way fb_storm_globe writes one: the viewer, then its
+    payload inside the fb-data script tag."""
+    return ('<html><script>' + viewer_js + '</script>'
+            '<script type="application/json" id="fb-data">' + payload +
+            '</script></html>')
+
+
+def test_a_newer_viewer_is_loaded_rather_than_fed_to_the_old_one(tmp_path):
+    """A payload swap replaces the DATA and nothing else, so it must refuse
+    a page whose viewer differs from the one already on screen.
+
+    This is not hypothetical. First open shows `existing()`, and on a
+    machine with no build for today yet that is the shipped SEED -- a page
+    baked the day the installer was cut. Minutes later the real build lands
+    and, unguarded, its payload went into the seed's drawing code: live
+    advisories, current title card, and an installer-vintage rack. The
+    Forecast wind radii row -- which the current rack pushes
+    unconditionally -- was simply not on the map.
+    """
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    old = tmp_path / "seed.html"
+    old.write_text(_baked("var RACK = ['radii'];", '{"storms": []}'))
+    same = tmp_path / "fresh_same_viewer.html"
+    same.write_text(_baked("var RACK = ['radii'];", '{"storms": [1]}'))
+    new = tmp_path / "fresh_new_viewer.html"
+    new.write_text(_baked("var RACK = ['radii', 'fradii'];",
+                          '{"storms": [1]}'))
+
+    ran = []
+
+    class _Page:
+        def runJavaScript(self, js, *a):
+            ran.append(js)
+
+    class _View:
+        def page(self):
+            return _Page()
+
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._view = _View()
+    win._sig = frostbyte_gui.StormGlobeWindow._viewer_sig(str(old))
+    assert win._sig, "a baked page gave up no viewer signature"
+
+    # Same viewer, newer weather: the swap is the whole point -- the camera
+    # survives the second stage of the build.
+    assert win._swap_payload(str(same)) is True
+    assert ran and '"storms": [1]' in ran[-1]
+
+    # Different viewer: refused, and the caller navigates instead.
+    ran.clear()
+    assert win._swap_payload(str(new)) is False
+    assert not ran, "new data was poured into the old drawing code"
+
+
+def test_the_live_viewer_is_remembered_when_a_page_loads(tmp_path):
+    """The signature the guard above compares against is taken from the page
+    that actually landed -- so it tracks the viewer on screen, not the last
+    one built."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    page = tmp_path / "storm_globe.html"
+    page.write_text(_baked("var RACK = ['radii'];", '{"storms": []}'))
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._sig = None
+    win._path = str(page)
+    win._timer = type("T", (), {"start": lambda self, ms: None})()
+    frostbyte_gui.StormGlobeWindow._load_done(win, True)
+    assert win._sig == frostbyte_gui.StormGlobeWindow._viewer_sig(str(page))
+
+    # A load that FAILED leaves nothing to compare against.
+    win._sig = None
+    frostbyte_gui.StormGlobeWindow._load_done(win, False)
+    assert win._sig is None

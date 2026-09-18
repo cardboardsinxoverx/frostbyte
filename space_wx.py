@@ -86,7 +86,10 @@ CACHE_DIR = fb_paths.CACHE_DIR          # cwd is the read-only app dir when inst
 OVATION_CACHE = os.path.join(CACHE_DIR, 'ovation_latest.json')
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached grid at most this long
 
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 
 # Equatorward edge of the disc (magnitude, both hemispheres). 40° shows the
 # whole auroral oval plus the mid-latitude "is it visible from here" belt.
@@ -859,7 +862,13 @@ def render_dashboard():
                 color=[_kp_color(v) for v in k], edgecolor='none', zorder=5)
         have_kp = True
     if kpfc:
-        fut = [r for r in kpfc if str(r.get('observed')).lower() == 'predicted'
+        # SWPC labels the current day's remaining 3-hour periods 'estimated'
+        # and only tomorrow's onward 'predicted'. Drawing the predicted rows
+        # alone left the rest of today blank -- the hours a reader planning
+        # tonight actually wants -- so both go on, hatched as a forecast.
+        # 'observed' rows are past and the 1-minute series already has them.
+        fut = [r for r in kpfc
+               if str(r.get('observed')).lower() in ('predicted', 'estimated')
                and r['t'] >= now - timedelta(hours=1)]
         if fut:
             axB.bar(mdates.date2num([r['t'] for r in fut]), [r['kp'] for r in fut],

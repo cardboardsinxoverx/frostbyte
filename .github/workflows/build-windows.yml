@@ -10,9 +10,9 @@ name: build-windows
 # Manual rather than on-push by design: private-repo Actions time is metered and
 # Windows bills at a 2x multiplier, so this runs when a release is cut, not on
 # every commit. Actions tab -> build-windows -> Run workflow -> pick the branch.
-# Bump the version FIRST -- the app is staged with `git archive HEAD`, so the
-# .iss AppVer has to be committed and pushed before the run, or the installer
-# comes out carrying the previous version.
+# Bump VERSION at the repo root FIRST -- the app is staged with `git archive
+# HEAD` and the .iss reads VERSION at compile time, so the bump has to be
+# committed and pushed before the run, or the installer carries the old number.
 on:
   workflow_dispatch:
 
@@ -37,10 +37,15 @@ jobs:
         run: |
           micromamba install -n fb -y conda-pack
           python -m pip install --no-deps packaging/wheels/*.whl
+          # QtWebEngine bindings (pin + why: packaging/webengine-requirements.txt).
+          # Without this step the installer builds and passes every check
+          # and the app opens with no globe -- how the 0.4.0 .exe shipped.
+          python -s -m pip install --no-deps -r packaging/webengine-requirements.txt
 
       - name: Smoke-test the environment
         run: |
           python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('libs import OK')"
+          python -s -c "import PyQt6.QtWebEngineWidgets; print('QtWebEngine bindings load')"
           QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "import frostbyte_gui; print('GUI module imports OK')"
           # Every product script's third-party imports must resolve (user-site
           # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
@@ -71,6 +76,22 @@ jobs:
         id: ver
         run: echo "v=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
 
+      # A version tag that ALREADY exists is reused where it stands, so the
+      # target_commitish below cannot move it: re-dispatching the same VERSION
+      # from a later commit attaches this build to a tag on an older tree.
+      # Loud rather than fatal, because rebuilding a release after a CI fix is
+      # a legitimate thing to do -- but then move the tag (or bump VERSION) so
+      # the release's source archive is the tree that was built.
+      - name: Check an existing version tag is on this commit
+        run: |
+          tag="v${{ steps.ver.outputs.v }}"
+          # An annotated tag lists twice; its peeled ^{} line (the commit) is last.
+          have="$(git ls-remote --tags origin \
+                  | awk -v t="refs/tags/$tag" '$2 == t || $2 == t "^{}" { sha = $1 } END { print sha }')"
+          if [ -n "$have" ] && [ "$have" != "$GITHUB_SHA" ]; then
+            echo "::warning::$tag already points at $have, not at this build's commit $GITHUB_SHA. Move the tag (git tag -f $tag $GITHUB_SHA, then git push -f origin $tag) or bump VERSION."
+          fi
+
       # THE RELEASE THE UPDATE CHECK READS. fb_updates compares the running
       # version against release tags, so the tag has to parse as
       # MAJOR.MINOR.PATCH -- "installer-latest-windows" does not, which is why
@@ -88,6 +109,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.v }}
+          # The commit this run built. Without it a tag that does not exist yet
+          # is created on the DEFAULT branch's head, which is not what was
+          # built whenever the run was dispatched from a branch that has not
+          # merged -- v0.4.0 landed on a master commit whose VERSION said 0.3.6.
+          # It only applies when the tag is created; see the check step above.
+          target_commitish: ${{ github.sha }}
           name: FrostByte ${{ steps.ver.outputs.v }}
           files: dist/FrostByte-*-Setup.exe
           fail_on_unmatched_files: true
@@ -119,8 +146,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: installer-latest-windows
+          target_commitish: ${{ github.sha }}
           name: FrostByte Windows installer (latest build)
-          body: Windows .exe built from ${{ github.ref_name }} by a manual build-windows run.
+          body: Windows .exe built from ${{ github.ref_name }} at ${{ github.sha }} by a manual build-windows run.
           files: dist/FrostByte-*-Setup.exe
           fail_on_unmatched_files: true
           prerelease: true

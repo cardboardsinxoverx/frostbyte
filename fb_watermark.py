@@ -221,8 +221,6 @@ def draw_map_watermark(ax, frac=0.10, pad_frac=0.25, corner='bl', alpha=None,
     zoom = frac * height_in * 72 / data_px holds at any dpi.
     Never raises; returns the AnnotationBbox, or None if skipped.
     """
-    if lite():
-        return None
     try:
         if ax is None:
             return None

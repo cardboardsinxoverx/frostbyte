@@ -1,0 +1,521 @@
+"""nexrad_tools.py — the NEXRAD pane's side buttons, minus the widgets.
+
+COD's single-site page hangs six buttons down the left edge of the scan: a
+site map, the active severe warnings, a product description, the radar
+status message, share, and save. The pane in frostbyte_gui draws the
+buttons; this answers them. Qt-free and plotting-free on purpose, the same
+reason nexrad_sites is its own module: the GUI process asks these questions
+and must not pay for the render stack to do it.
+
+    active_warnings()        TOR / SVR / FFW / SQW out now, with the radars that see them
+    radar_status(icao)       the site's latest FTM (radar status / outage notice)
+    product_note(code)       what the product is and how to read it
+    cod_link(icao, code, n)  the same view on weather.cod.edu (None off COD)
+    save_loop(paths, ...)    the loaded scans as a GIF or a ZIP
+"""
+import contextlib
+import errno
+import math
+import os
+import zipfile
+from datetime import datetime, timezone
+
+from nexrad_sites import SITES, site3
+
+NWS_API = "https://api.weather.gov"
+UA = "FrostByte (weather desktop app)"
+
+# The four warnings a radar operator is watching for, in the order a list
+# should read them. COD's table is the first two; flash flood and snow squall
+# are storm-based polygons too, and a radar is how both get warned.
+WARNING_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning",
+                  "Flash Flood Warning", "Snow Squall Warning")
+# How far a radar can be from a warning and still count as "available" for
+# it: the Level III products' own 230 km reach.
+RADAR_REACH_KM = 230.0
+MAX_RADARS = 4
+
+
+# --- product descriptions ---------------------------------------------------
+_NOTES = {
+    "refl": (
+        "Base Reflectivity",
+        "Returned power at one elevation angle, in dBZ, on the 0.25 km x 0.5° "
+        "super-resolution grid out to 460 km. It is the intensity of whatever "
+        "the beam hit: rain, snow and hail, but also insects, birds, chaff, "
+        "ground clutter and anomalous propagation. Clear-air VCPs make the "
+        "biological bloom around the site obvious on warm evenings.\n\n"
+        "The beam climbs with range (about 3 kft at 60 nm on the 0.5° tilt, "
+        "near 10 kft at 120 nm) and broadens, so distant echoes are sampled "
+        "high and smoothed. Higher tilts look over the low-level structure; "
+        "stepping through them is a poor man's cross-section."),
+    "vel": (
+        "Base Velocity",
+        "Radial velocity, the component of target motion along the beam, in "
+        "kt. Green is inbound, red outbound; the zero isodop runs "
+        "perpendicular to the flow. Only the along-beam part is measured, so "
+        "wind blowing across the beam reads zero however strong it is.\n\n"
+        "Look for couplets (tight inbound/outbound pairs), convergence and "
+        "divergence signatures, and the S-shape of veering or backing with "
+        "height. Range folding (purple) and aliasing are artifacts of the "
+        "pulse repetition frequency, not weather."),
+    "srm": (
+        "Storm Relative Mean Velocity",
+        "Base velocity with the mean storm motion subtracted, so the flow is "
+        "shown as the storm feels it. Rotation that is smeared by fast storm "
+        "motion in base velocity stands out here as a tighter couplet.\n\n"
+        "The subtracted motion is the algorithm's average for the volume, not "
+        "for any one cell: a storm moving differently from the mean (a right "
+        "mover, say) is only partly corrected."),
+    "zdr": (
+        "Differential Reflectivity",
+        "Horizontal minus vertical reflectivity, in dB, which reads the shape "
+        "of the targets. Large oblate raindrops run high (+2 to +5 dB); "
+        "tumbling hail and dry snow sit near 0; vertically oriented ice can "
+        "go negative.\n\n"
+        "Useful signatures: the ZDR column above the melting level marks an "
+        "updraft lofting liquid; a ZDR arc along the forward-flank gradient "
+        "marks size sorting in strong low-level shear; very high values in "
+        "weak reflectivity are usually insects."),
+    "cc": (
+        "Correlation Coefficient",
+        "How alike the horizontal and vertical returns are from pulse to "
+        "pulse, 0 to 1. Uniform meteorological targets (rain, snow) run above "
+        "0.97. Mixtures drop it: the melting layer (bright band) at 0.90-0.97, "
+        "large or wet hail lower.\n\n"
+        "Non-meteorological targets fall well below 0.80. A low-CC area "
+        "collocated with a velocity couplet and reflectivity is the tornado "
+        "debris signature; broad low CC in clear air is biology."),
+    "kdp": (
+        "Specific Differential Phase",
+        "The range derivative of differential phase, in °/km. It responds to "
+        "the liquid water content along the beam and is immune to attenuation, "
+        "partial beam blockage and calibration error, which makes it the "
+        "better rainfall-rate field in heavy rain.\n\n"
+        "High KDP with high reflectivity is heavy rain; high reflectivity "
+        "with near-zero KDP points to hail dominating the return. KDP columns "
+        "above the melting level mark updrafts, like ZDR columns."),
+    "OHA": (
+        "One-Hour Precipitation",
+        "Radar-estimated rainfall over the last 60 minutes, in inches, from "
+        "the dual-pol QPE (rate by hydrometeor class, R(Z), R(KDP) and "
+        "R(Z,ZDR) blended). Updated every volume.\n\n"
+        "Estimates are poorest in hail contamination, the bright band, beyond "
+        "the melting level at long range, and under beam blockage; gauges "
+        "remain the ground truth."),
+    "DTA": (
+        "Storm Total Precipitation",
+        "Radar-estimated accumulation since the start of the current "
+        "precipitation event, in inches (the digital DTA, which this feed "
+        "carries in 0.02 in steps). "
+        "The event resets after an hour with no rain over the domain, so the "
+        "start time differs site to site.\n\n"
+        "The same dual-pol QPE as the one-hour product, with the same "
+        "weaknesses; totals near hail cores and in the bright band run high."),
+    "DVL": (
+        "Vertically Integrated Liquid",
+        "Liquid water content summed through the column, in kg/m², computed "
+        "from reflectivity at every tilt (the digital, high-resolution "
+        "version). A quick look at where the deep, water-loaded cores are.\n\n"
+        "VIL tracks hail potential only loosely: the value needed for severe "
+        "hail rises with the freezing level, which is why VIL density (VIL "
+        "over echo top) is the better comparison across seasons."),
+    "EET": (
+        "Enhanced Echo Tops",
+        "The highest altitude, in kft, where reflectivity reaches 18 dBZ. "
+        "The enhanced algorithm interpolates between tilts instead of "
+        "reporting the tilt height, removing the old stair-step look.\n\n"
+        "Tall tops mark strong updrafts; a rapid rise often leads severe "
+        "reports. Above the highest tilt close to the radar the top cannot "
+        "be seen (cone of silence) and reads low."),
+    "NVW": (
+        "VAD Wind Profile",
+        "Wind barbs by height from the velocity-azimuth display: a sine fit "
+        "to radial velocity around a ring at each altitude. Columns are "
+        "volume scans, so the wall shows how the profile evolves.\n\n"
+        "It needs scatterers at each level; ND means not enough return. In "
+        "precipitation it samples the whole cylinder around the radar, so it "
+        "is a local mean rather than a point sounding."),
+    "HHC": (
+        "Hybrid Hydrometeor Classification",
+        "The dual-pol algorithm's best guess at what each gate is: biological, "
+        "ground clutter, ice crystals, dry or wet snow, light/moderate or "
+        "heavy rain, big drops, graupel, hail with rain, large or giant hail, "
+        "or unknown. Built from reflectivity, ZDR, CC and KDP with the "
+        "melting-layer height.\n\n"
+        "It is fuzzy logic, and most wrong where the inputs are noisy: near "
+        "the melting layer, at long range and in non-uniform beam filling. "
+        "Treat it as a summary of the dual-pol fields, not a replacement."),
+}
+
+
+def _note_key(code):
+    code = str(code or "").upper()
+    if code in _NOTES:
+        return code
+    return {"B": "refl", "G": "vel", "U": "vel", "S": "srm", "X": "zdr",
+            "C": "cc", "K": "kdp"}.get(code[-1:], "")
+
+
+def product_note(code):
+    """(title, text) describing the product `code`, or None if unknown."""
+    return _NOTES.get(_note_key(code))
+
+
+# --- COD link -----------------------------------------------------------------
+# COD's own menu still says DSP for Storm Total; we load DTA (see radar_nexrad).
+_COD_CODE = {"DTA": "DSP"}
+
+# Radars on the Level III feed that COD's NEXRAD page does not carry. Asked
+# for one, COD does not say so: it quietly shows Chicago (the page title
+# reads "COD NEXRAD: LOT"). Checked 2026-09-17 against COD's site map (154
+# sites) and the page each of our 158 opens: only the two Korean radars fall
+# back. San Juan and Guam are carried although the US map has no dot for them,
+# and COD moves Alaska and Hawaii to their own regions by itself.
+COD_MISSING = frozenset({"RKJK", "RKSG"})
+
+
+def cod_link(icao, code, n=24):
+    """The same site, product and loop length on COD's NEXRAD page, or None
+    for a radar COD does not carry."""
+    if str(icao or "").upper() in COD_MISSING:
+        return None
+    return ("https://weather.cod.edu/satrad/nexrad/?parms="
+            f"{site3(icao)}-{_COD_CODE.get(code, code)}-1-{int(n)}-100-usa-rad")
+
+
+# --- geometry -------------------------------------------------------------------
+def _km(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _ring(geometry):
+    """The outer ring of a Polygon/MultiPolygon as [(lon, lat)], or []."""
+    g = geometry or {}
+    coords = g.get("coordinates") or []
+    try:
+        if g.get("type") == "Polygon":
+            return [tuple(p[:2]) for p in coords[0]]
+        if g.get("type") == "MultiPolygon":
+            return [tuple(p[:2]) for poly in coords for p in poly[0]]
+    except (IndexError, TypeError):
+        pass
+    return []
+
+
+def radars_for(ring, reach_km=RADAR_REACH_KM, limit=MAX_RADARS):
+    """Sites within reach of any vertex of a warning polygon, nearest first."""
+    if not ring:
+        return []
+    best = {}
+    for icao, (_n, _s, lat, lon) in SITES.items():
+        d = min(_km(lat, lon, plat, plon) for plon, plat in ring)
+        if d <= reach_km:
+            best[icao] = d
+    return sorted(best, key=best.get)[:limit]
+
+
+# --- warnings -------------------------------------------------------------------
+def _first(v):
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else ""
+    return str(v or "").strip()
+
+
+def _utc(s):
+    try:
+        return datetime.fromisoformat(str(s)).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+# The warning offices whose ICAO id is not K + their three-letter AWIPS
+# node: Alaska, Hawaii, Puerto Rico, Guam and American Samoa. (San Juan is
+# TJSJ, not a letter in front of SJU, so a prefix rule cannot do it.)
+_OFFICE_ICAO = {"AFC": "PAFC", "AFG": "PAFG", "AJK": "PAJK", "HFO": "PHFO",
+                "SJU": "TJSJ", "GUM": "PGUM", "PPG": "NSTU"}
+
+
+def office_icao(node):
+    """The issuing office's ICAO id from its three-letter AWIPS node
+    ('LOT' -> 'KLOT', 'AFC' -> 'PAFC'), or "" for none."""
+    node = str(node or "").strip().upper()
+    if not node:
+        return ""
+    return _OFFICE_ICAO.get(node, "K" + node)
+
+
+def parse_warning(feature):
+    """One alerts-API feature -> the row the warnings table shows, or None
+    for anything that is not one of WARNING_EVENTS."""
+    p = (feature or {}).get("properties") or {}
+    event = (p.get("event") or "").strip()
+    if event not in WARNING_EVENTS:
+        return None
+    par = p.get("parameters") or {}
+    sender = _first(par.get("AWIPSidentifier"))[-3:] or ""
+    hail = _first(par.get("maxHailSize"))
+    wind = _first(par.get("maxWindGust"))
+    ring = _ring(feature.get("geometry"))
+    return {
+        "id": p.get("id") or feature.get("id") or "",
+        "event": event,
+        "areas": "; ".join(z.strip() for z in
+                           (p.get("areaDesc") or "").split(";") if z.strip()),
+        "tornado": _first(par.get("tornadoDetection")),
+        "damage": (_first(par.get("tornadoDamageThreat"))
+                   or _first(par.get("thunderstormDamageThreat"))
+                   or _first(par.get("flashFloodDamageThreat"))),
+        "hail": f"{hail} in" if hail and hail[0].isdigit() else hail,
+        "wind": wind.upper() if wind else "",
+        "radars": radars_for(ring),
+        "office": office_icao(sender) or (p.get("senderName") or ""),
+        "sender": p.get("senderName") or "",
+        "issued": _utc(p.get("sent") or p.get("effective")),
+        "expires": _utc(p.get("expires") or p.get("ends")),
+        "headline": p.get("headline") or "",
+        "text": "\n\n".join(t for t in (p.get("description"),
+                                         p.get("instruction")) if t),
+    }
+
+
+def active_warnings(timeout=15):
+    """Every active TOR/SVR/FFW/SQW, tornado first then newest first.
+
+    Returns a list of parse_warning rows, or None when the feed could not
+    be reached -- which is a different answer from "nothing is out"."""
+    import requests
+    try:
+        r = requests.get(f"{NWS_API}/alerts/active",
+                         params={"status": "actual",
+                                 "event": ",".join(WARNING_EVENTS)},
+                         timeout=timeout,
+                         headers={"User-Agent": UA,
+                                  "Accept": "application/geo+json"})
+        r.raise_for_status()
+        feats = r.json().get("features", [])
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] nexrad warnings: fetch failed ({e}).")
+        return None
+    rows = [w for w in (parse_warning(f) for f in feats or []) if w]
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    rows.sort(key=lambda w: (WARNING_EVENTS.index(w["event"]),
+                             -(w["issued"] or epoch).timestamp()))
+    return rows
+
+
+# --- radar status ---------------------------------------------------------------
+def radar_status(icao, timeout=15):
+    """The site's newest FTM (the WSR-88D status / outage notice).
+
+    Returns {"issued": datetime, "text": str}, {} when the NWS feed holds no
+    message for this radar (it keeps roughly two weeks), or None when the
+    feed could not be reached."""
+    import requests
+    hdr = {"User-Agent": UA}
+    try:
+        r = requests.get(
+            f"{NWS_API}/products/types/FTM/locations/{site3(icao)}",
+            timeout=timeout, headers=hdr)
+        r.raise_for_status()
+        graph = r.json().get("@graph") or []
+        if not graph:
+            return {}
+        newest = max(graph, key=lambda g: g.get("issuanceTime") or "")
+        r = requests.get(f"{NWS_API}/products/{newest['id']}",
+                         timeout=timeout, headers=hdr)
+        r.raise_for_status()
+        body = r.json()
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] nexrad status: {icao} fetch failed ({e}).")
+        return None
+    return {"issued": _utc(body.get("issuanceTime")),
+            "text": (body.get("productText") or "").strip()}
+
+
+# --- is there a newer scan? (newest_scan, the pane's catch-up check) -------------
+THREDDS_L3 = "https://thredds.ucar.edu/thredds/catalog/nexrad/level3"
+# The names radar_nexrad's catalog reader (_CAT_RE, _parse_valid) lists and
+# dates: Level3_<SITE3>_<PROD>_<YYYYMMDD>_<HHMM>.nids.
+_SCAN_PATTERN = r'name="Level3_[A-Z0-9]+_[A-Z0-9]+_(\d{8})_(\d{4})\.nids"'
+
+
+def newest_scan(icao, code, now=None, timeout=15):
+    """Valid time (UTC) of the newest scan THREDDS lists for one site and
+    product, or None when that cannot be told.
+
+    The pane's five-minute catch-up asks this before it starts a renderer.
+    radar_nexrad --panel is a whole interpreter with matplotlib, cartopy and
+    MetPy behind it -- about ten seconds of a core and a few hundred MB just
+    to list the day's catalog -- and in clear air (VCP 31/32, a volume every
+    ten minutes) half of those catch-ups found nothing new. One catalog GET
+    answers the same question.
+
+    Today's catalog first, then yesterday's when today's lists nothing (just
+    past 00Z, or a product gone quiet). None -- "don't know, go and look" --
+    on any network or HTTP trouble, and when neither day lists a scan."""
+    import re
+    from datetime import timedelta
+    import requests
+    now = now or datetime.now(timezone.utc)
+    s3 = site3(icao)
+    for back in (0, 1):
+        day = (now - timedelta(days=back)).strftime("%Y%m%d")
+        url = f"{THREDDS_L3}/{code.upper()}/{s3}/{day}/catalog.xml"
+        try:
+            r = requests.get(url, timeout=timeout, headers={"User-Agent": UA})
+        except Exception as e:                                # noqa: BLE001
+            print(f"[WARN] nexrad catch-up: {icao} {code} listing failed ({e}).")
+            return None
+        if r.status_code == 404:
+            continue                  # no directory for that day (yet)
+        if r.status_code != 200:
+            return None
+        stamps = re.findall(_SCAN_PATTERN, r.text)
+        if stamps:
+            d, hm = max(stamps)
+            return datetime.strptime(d + hm, "%Y%m%d%H%M").replace(
+                tzinfo=timezone.utc)
+    return None
+
+
+# --- save -----------------------------------------------------------------------
+def save_name(icao, code, n, kind, when=None):
+    """kvwx_n0b_24f_20260917_0023.gif -- site, product, depth, newest scan."""
+    stamp = (when or datetime.now(timezone.utc)).strftime("%Y%m%d_%H%M")
+    return f"{icao.lower()}_{code.lower()}_{int(n)}f_{stamp}.{kind}"
+
+
+def save_loop(paths, out_path, kind="gif", fps=8):
+    """Write the scans in `paths` (oldest first) as an animated GIF or a ZIP
+    of the PNGs. Returns the path written: `out_path`, or a numbered
+    neighbor of it (kvwx_n0b_24f_..._2.gif) when `out_path` is held open by
+    another program.
+
+    The GIF shares one palette, so the colorbar and the map do not shimmer
+    from frame to frame the way per-frame quantizing makes them. It is built
+    from a strip of scans sampled across the loop, not the newest alone: an
+    echo only the older scans carry would otherwise snap to the nearest
+    color the newest one had.
+
+    Everything is written to a .part file first and moved into place at the
+    end; a write that fails for any reason removes it, rather than leaving
+    tens of megabytes of half a GIF in the reader's output folder."""
+    if kind not in ("gif", "zip"):
+        raise ValueError(f"unknown kind {kind!r}")
+    paths = [p for p in paths if p and os.path.exists(p)]
+    if not paths:
+        raise ValueError("no frames to save")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    tmp = out_path + ".part"
+    try:
+        if kind == "zip":
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
+                for p in paths:
+                    z.write(p, os.path.basename(p))
+        else:
+            _write_gif(paths, tmp, fps)
+        return _move_into_place(tmp, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def _write_gif(paths, tmp, fps):
+    """The loop as a GIF, one frame in memory at a time.
+
+    Pillow's save_all holds every frame of the animation until it has seen
+    the last one, and this used to hand it a list besides: a 200-scan save
+    held both, about 0.56 GB, inside the GUI process. The frames are written
+    here as they are decoded instead, each cropped to what changed since the
+    one before (the delta Pillow's own writer takes), through Pillow's GIF
+    header and frame encoders."""
+    from PIL import GifImagePlugin, Image, ImageChops
+    picks = sorted({0, len(paths) // 3, (2 * len(paths)) // 3,
+                    len(paths) - 1})
+    thumbs = []
+    for i in picks:
+        with Image.open(paths[i]) as im:
+            t = im.convert("RGB")
+            t.thumbnail((400, 400))
+            thumbs.append(t)
+    strip = Image.new("RGB", (sum(t.width for t in thumbs),
+                              max(t.height for t in thumbs)))
+    x = 0
+    for t in thumbs:
+        strip.paste(t, (x, 0))
+        x += t.width
+    base = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
+    ms = int(round(1000.0 / max(1, int(fps))))
+    last = len(paths) - 1
+    prev = None
+    with open(tmp, "wb") as fp:
+        for k, p in enumerate(paths):
+            with Image.open(p) as im:
+                frame = im.convert("RGB").quantize(
+                    palette=base, dither=Image.Dither.NONE)
+            if prev is None:
+                # The first frame's size is the canvas; its palette (every
+                # frame's, quantized to `base`) is the global color table.
+                header, _used = GifImagePlugin.getheader(frame,
+                                                         info={"loop": 0})
+                for chunk in header:
+                    fp.write(chunk)
+                box = (0, 0) + frame.size
+            elif frame.size != prev.size:
+                raise ValueError("the scans are not all the same size")
+            else:
+                box = (ImageChops.subtract_modulo(frame, prev).getbbox()
+                       or (0, 0, 1, 1))       # identical: a 1 px no-op frame
+            piece = frame if box == (0, 0) + frame.size else frame.crop(box)
+            # Hold the newest scan, as COD's loop does, so the end reads as
+            # "now".
+            for chunk in GifImagePlugin.getdata(
+                    piece, offset=box[:2], disposal=1,
+                    duration=ms * 4 if k == last else ms):
+                fp.write(chunk)
+            prev = frame
+        fp.write(b";")
+
+
+def _move_into_place(tmp, out_path, tries=20):
+    """os.replace, except that a file of the same name held open elsewhere --
+    the last save still up in a viewer, a sync client uploading it -- makes
+    Windows refuse the rename. Saving twice before a new scan lands gives the
+    same name, so that is not rare; the loop then takes the next free
+    numbered name beside it instead of failing."""
+    try:
+        os.replace(tmp, out_path)
+        return out_path
+    except PermissionError:
+        stem, ext = os.path.splitext(out_path)
+        for k in range(2, tries + 2):
+            alt = f"{stem}_{k}{ext}"
+            if os.path.exists(alt):
+                continue
+            try:
+                os.replace(tmp, alt)
+                return alt
+            except PermissionError:
+                continue
+        raise
+
+
+def save_error_text(e):
+    """A failed save, in a sentence for the pane's status line rather than
+    the OS's own wording."""
+    if isinstance(e, PermissionError):
+        return ("save failed — the file is open in another program, or the "
+                "folder is read-only; close it and save again")
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+        return "save failed — the disk is full"
+    if isinstance(e, OSError):
+        return "save failed — the file could not be written"
+    if isinstance(e, ValueError) and "no frames" in str(e):
+        return "save failed — none of the loaded scans are on disk any more"
+    return f"save failed — {e}"

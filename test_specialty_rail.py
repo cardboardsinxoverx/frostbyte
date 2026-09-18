@@ -17,7 +17,7 @@ from PyQt6.QtGui import QMouseEvent                            # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel,     # noqa: E402
                              QPushButton, QWidget)
 
-ALL = ("Tropical", "Aviation", "Meteograms", "Windrose", "Space & Astro",
+ALL = ("Tropical", "Aviation", "Meteograms", "Space & Astro",
        "Climate", "Hydrology", "Snow")
 
 
@@ -115,14 +115,137 @@ def test_the_top_hub_card_is_out_of_the_way(win):
 
 
 def test_the_rail_rows_fit_the_column(win):
-    """_fit_to_rail relaxes the widths the rows were given for a full-width
-    page. A control still demanding 260px drags the scroller past its frame."""
+    """fb_railform frees the widths the rows were given for a full-width
+    page. A control still demanding 260px drags the scroller past its frame,
+    and the scrollbar lands ON TOP of the clipped edge."""
     usable = win._RAIL_W - 28
     for name in ALL:
         card = win._specialty_rail_cards[name]
         wide = [w for w in card.findChildren(QLabel)
                 if w.minimumWidth() > usable]
         assert not wide, f"{name}: {len(wide)} control(s) wider than the rail"
+
+
+def _block_of(w):
+    """The RailBlock that holds `w`, or None."""
+    node = w.parentWidget()
+    while node is not None and node.objectName() != "RailBlock":
+        node = node.parentWidget()
+    return node
+
+
+def test_every_row_is_a_block(win):
+    """Each product reads as one bordered form (fb_railform), not a wrap
+    that folded wherever the column width cut it. Evan, 2026-09-06:
+    "reorganize and redone completely... it's very sloppy." """
+    for name in ALL:
+        card = win._specialty_rail_cards[name]
+        for _hdr, body in _sections(card) or [(None, None)]:
+            if body is None:
+                continue
+            for blk in [c for c in body.findChildren(QWidget)
+                        if c.parentWidget() is body]:
+                assert blk.objectName() == "RailBlock", \
+                    f"{name}: a bare row survived the re-set"
+
+
+def test_the_block_still_names_itself_in_its_head_row(win):
+    """The tag stays up top, which is how you tell one block from the next
+    when they are stacked in a column."""
+    blk = _block_of(win.trop_storm_id)
+    assert blk is not None
+    head = blk.layout().itemAt(0).layout()
+    assert head is not None, "no head row"
+    kids = [head.itemAt(i).widget() for i in range(head.count())]
+    assert any(isinstance(w, QLabel) and w.text() == "Storm Tracker"
+               for w in kids), "the product tag left the head row"
+
+
+def test_every_product_has_a_generate_of_its_own(win):
+    """Each block runs itself, from a button in its own head row.
+
+    The rail spent a while with NO Generate in it at all — one button under
+    the product display, aimed at whichever row you last clicked. That bar
+    is still there and still says what it will run, but it cannot be the
+    only way in: the rail scrolls and the bar does not, so a reader sitting
+    on Trop Outlook read "⟳ Generate Storm tracker" under the globe with no
+    button beside the controls they had just set. Evan, 2026-09-17:
+    "generate buttons, for each thing."
+    """
+    _goto(win, "Tropical")
+    rows = win._run_rows.get("Tropical") or []
+    assert rows, "Tropical registered no rows"
+    missing = []
+    for row, label, _fn, _gate in rows:
+        if not [b for b in row.findChildren(QPushButton)
+                if b.text().strip() == "Generate" and not b.isHidden()]:
+            missing.append(label)
+    assert not missing, f"no Generate in the rail for: {missing}"
+
+
+def test_the_bar_under_the_display_is_out_of_the_scroller_entirely(win):
+    """The shared bar survives the per-row buttons, and keeps its own
+    promise: it is OUTSIDE the scroll area, so no amount of folding or
+    scrolling can put a Generate out of reach."""
+    _goto(win, "Tropical")
+    btn = win._run_btns["Tropical"]
+    rail = win._specialty_rail_scrolls["Tropical"]
+    assert not rail.isAncestorOf(btn), "the action is inside the scroller"
+    assert btn.text().startswith("⟳ Generate ")
+
+
+def test_a_rows_own_generate_runs_it_and_aims_the_bar(win, monkeypatch):
+    """Press the Wind Shear block's button and two things must happen: the
+    shear map is spawned, and the bar under the globe stops saying
+    "⟳ Generate Storm tracker" — two controls disagreeing about what just
+    ran is worse than either of them alone."""
+    _goto(win, "Tropical")
+    rows = win._run_rows["Tropical"]
+    btns = win._row_run_btns["Tropical"]
+    idx = next(i for i, (_r, lab, _f, _g) in enumerate(rows)
+               if lab == "Wind shear")
+    spawned = []
+    monkeypatch.setattr(win, "_spawn_job",
+                        lambda cmd, *a, **kw: spawned.append(cmd))
+    win._set_active_run_row("Tropical", 0)
+    btns[idx].click()
+    assert spawned, "the row's Generate ran nothing"
+    assert any("shear" in str(part) for part in spawned[0]), spawned[0]
+    assert win._active_run_row["Tropical"] == idx
+    assert win._run_btns["Tropical"].text().endswith("Wind shear")
+
+
+def test_a_tag_less_overflow_row_folds_into_its_product(win):
+    """The meso animation strip and the cross-section model strip were
+    written as second _hrow calls only because one line ran out of tab.
+    On the rail each is HALF of a product, so it merges into the block
+    above it — one card, one Generate."""
+    assert _block_of(win.cross_model) is _block_of(win.cross_start)
+
+
+def test_the_hurricane_models_left_the_rail_for_a_page_of_their_own(win):
+    """Evan, 2026-09-18: the Meso Model block "should be a subtab 'Tropical
+    Models' within the tropical tab ... where the products already exist
+    instead of making them on demand". The widgets stay (they are the state
+    the page and on_run_meso read, and the storm picker aims meso_storm) but
+    in a hidden holder; the rail has no such row and no such Generate."""
+    tabs = win.trop_subtabs
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Storms", "Tropical Models"]
+    assert tabs.widget(1) is win.trop_models
+    labels = [lab for _r, lab, _f, _g in win._run_rows["Tropical"]]
+    assert "Meso model" not in labels and "Storm tracker" in labels
+    card = win._specialty_rail_cards["Tropical"]
+    for w in (win.meso_storm, win.meso_model, win.meso_product, win.meso_fhr):
+        assert not card.isAncestorOf(w)
+        assert win._meso_holder.isAncestorOf(w)
+    assert win._meso_holder.isHidden()
+    # the page follows the picker that aims every storm row
+    win._apply_active_storm("AL052026", "ERIN")
+    # (the bare id: ERIN is not in the tab's live list, which is where the
+    # page takes names from)
+    state = win.trop_models.payload()
+    assert state["region"] == "AL052026"
+    assert state["regions"][0]["code"] == "AL052026"
 
 
 # --------------------------------------------------------------------------
@@ -192,7 +315,9 @@ def test_the_map_can_still_be_hidden(win):
     btns = [b for b in page.findChildren(QPushButton)
             if b.text() in ("Hide map", "Show map")]
     assert btns, "no map toggle on a rail tab"
-    tog, host = btns[0], win._specialty_rail_hosts["Tropical"]
+    # the PANE, not the view inside it: the map area grew a Generate bar
+    # under the map (see _build_specialty_rail), and Hide map takes both
+    tog, host = btns[0], win._specialty_rail_panes["Tropical"]
     assert not host.isHidden()
     tog.click()
     assert host.isHidden(), "Hide map did not hide the map"
@@ -229,7 +354,7 @@ def _toggle_btn(win, name):
     page = win.specialty_subtabs.currentWidget()
     btn = [b for b in page.findChildren(QPushButton)
            if b.text() in ("Hide map", "Show map")][0]
-    if win._specialty_rail_hosts[name].isHidden():
+    if win._specialty_rail_panes[name].isHidden():
         btn.click()
         QApplication.processEvents()
     return btn
@@ -267,42 +392,32 @@ def test_the_wide_layout_opens_every_section(win):
         "the fold comes back with the column"
 
 
-def test_the_original_widths_come_back(win):
-    """_fit_to_rail caps every maximum at the column width. Left capped, the
-    rows would still stack in single file across a 1900px tab."""
+def test_the_wide_layout_keeps_the_form(win):
+    """Wide mode used to re-flow the rows into their pre-rail shape, because
+    the narrow column was a crushed version of a full-width design. The
+    blocks ARE the design now, so hiding the map only relaxes the column —
+    to _RAIL_WIDE_W, not the whole tab: a text field the width of a 1900px
+    window is not a bigger convenience, it is a longer walk to Generate."""
     tog = _toggle_btn(win, "Tropical")
-    card = win._specialty_rail_cards["Tropical"]
-    usable = win._RAIL_W - 28
+    rail = win._specialty_rail_scrolls["Tropical"]
     tog.click()
     QApplication.processEvents()
-    capped = [w for w, _mn, mx, _wrap in card._fb_rail_snap
-              if mx > usable and w.maximumWidth() <= usable]
-    assert not capped, f"{len(capped)} control(s) still pinned to the column"
+    assert rail.maximumWidth() == win._RAIL_WIDE_W, \
+        "wide mode should relax the column to the wide cap"
+    blk = _block_of(win.trop_storm_id)
+    assert blk is not None and blk.objectName() == "RailBlock", \
+        "the block form dissolved in wide mode"
     tog.click()
     QApplication.processEvents()
-
-
-def test_the_forced_line_breaks_are_cleared_and_restored(win):
-    """A caption pinned to the start of a line cannot flow horizontally."""
-    from fb_flow import FlowLayout
-    tog = _toggle_btn(win, "Tropical")
-    card = win._specialty_rail_cards["Tropical"]
-
-    def _breaks():
-        return sum(len(r.layout()._breaks) for r in card.findChildren(QWidget)
-                   if isinstance(r.layout(), FlowLayout))
-    tog.click()
-    QApplication.processEvents()
-    assert _breaks() == 0, "breaks survived into the wide layout"
-    tog.click()
-    QApplication.processEvents()
-    assert _breaks() > 0, "the column needs them back"
+    assert rail.maximumWidth() == win._RAIL_W
+    assert _block_of(win.trop_storm_id) is blk, \
+        "the narrow column rebuilt the block instead of keeping it"
 
 
 def test_the_toggle_round_trips_on_every_tab(win):
     for name in ALL:
         tog = _toggle_btn(win, name)
-        host = win._specialty_rail_hosts[name]
+        host = win._specialty_rail_panes[name]
         assert not host.isHidden(), name
         tog.click()
         QApplication.processEvents()
@@ -377,3 +492,230 @@ def test_a_hub_aim_opens_the_section_it_flashes_into(win):
     assert body.isHidden()
     win._flash_row(row)
     assert not body.isHidden()
+
+
+def test_merged_rows_survive_a_real_event_loop(win):
+    """The rail's merge pass must not leave the Generate bar holding a
+    destroyed widget.
+
+    _fit_specialty_rails folds a tag-less overflow row into the block above
+    it and calls deleteLater() on the shell. Two products spread their
+    controls over two _hrow calls and register the SECOND one -- Aviation's
+    Cross-section and Tropical's Meso model -- so the registry named exactly
+    the widgets that pass destroys.
+
+    THIS IS WHY THE TEST FLUSHES DeferredDelete BY HAND. Qt reaps a
+    deleteLater() only inside a real event loop; QApplication.processEvents()
+    does not deliver DeferredDelete, so under pytest those rows stayed alive
+    and the defect was invisible. In the running app they were destroyed, and
+    eventFilter -- which walks every registered row on every mouse press --
+    raised RuntimeError out of a Qt event handler on the first click anywhere
+    on this tab. Do not "simplify" this to processEvents().
+    """
+    from PyQt6.QtCore import QCoreApplication
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+    dead = [(tab, label)
+            for tab, rows in (win._run_rows or {}).items()
+            for row, label, _fn, _gate in rows
+            if _destroyed(row)]
+    assert not dead, f"Generate bar holds destroyed rows: {dead}"
+
+
+def _destroyed(w):
+    if w is None:
+        return False
+    try:
+        w.objectName()
+        return False
+    except RuntimeError:
+        return True
+
+
+def test_every_registered_row_clicks_without_raising(win):
+    """A press on any rail row points the bar at that row and names it.
+
+    The regression this guards is not cosmetic: eventFilter runs for every
+    mouse press in the window, so one stale entry in _run_rows took the whole
+    app down on the next click, whichever row was clicked.
+    """
+    from PyQt6.QtCore import QCoreApplication
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+    checked = 0
+    for tab, rows in (win._run_rows or {}).items():
+        for row, label, _fn, _gate in rows:
+            ev = QMouseEvent(QEvent.Type.MouseButtonPress,
+                             QPointF(5, 5), QPointF(5, 5),
+                             Qt.MouseButton.LeftButton,
+                             Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier)
+            win.eventFilter(row, ev)          # raised RuntimeError before
+            btn = win._run_btns.get(tab)
+            assert btn is not None, f"{tab} has rows but no Generate bar"
+            assert btn.text() == "⟳ Generate " + label
+            checked += 1
+    assert checked >= 28, f"only {checked} rows registered — did a tab lose its bar?"
+
+
+# --------------------------------------------------------------------------
+# Hydrology: the map slot shows the river product, and the rows' Map
+# buttons swap it rather than opening windows
+# --------------------------------------------------------------------------
+def _fake_gauges(n=600):
+    import random
+    rnd = random.Random(7)
+    cats = ["major", "moderate", "minor", "action"] + ["no_flooding"] * 20
+    return [{"lid": f"G{i:04d}", "name": f"Gauge {i}",
+             "lat": rnd.uniform(25, 49), "lon": rnd.uniform(-124, -67),
+             "obs_cat": rnd.choice(cats), "fcst_cat": rnd.choice(cats),
+             "flow": rnd.lognormvariate(0, 2)} for i in range(n)]
+
+
+@pytest.fixture
+def hydro(win, monkeypatch):
+    """The Hydrology tab with its river map hosted and fed a fixed gauge set
+    (no cache read, no NWPS fetch), put back the way it was afterwards so
+    the tests above that count on the shared picker keep their premise."""
+    import time
+    import sector_map
+    import hydro_maps
+    gauges = _fake_gauges()
+    monkeypatch.setattr(sector_map, "load_hydro_gauges", lambda: gauges)
+    monkeypatch.setattr(hydro_maps, "fetch_gauges", lambda *a, **k: gauges)
+    monkeypatch.setattr(sector_map, "hydro_cache_stamp", lambda: time.time())
+    # Whatever the saved settings restored into the rail: the tests below
+    # start from the whole CONUS, observed.
+    win.hydro_region.setCurrentText("CONUS")
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    win._hydro_map_ready = True
+    _goto(win, "Hydrology")
+    panel = win.hydro_map_panel
+    # The launcher under test is never shown, so the panel's first-show
+    # load never fires on its own; warm() is the boot splash's way in.
+    panel.warm()
+    for _ in range(300):
+        QApplication.processEvents()
+        if panel._gauges is not None:
+            break
+        time.sleep(0.02)
+    assert panel._gauges is not None, "the gauge load never landed"
+    yield win, panel
+    win._hydro_view = "flood"
+    win._hydro_map_ready = False
+    panel.set_pick_mode("flood")
+    win.hydro_region.setCurrentText("CONUS")
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    # Off the host and hidden, the way a widget leaves a layout for good;
+    # the next test's _hydro_map_host puts the same panel back and shows it.
+    panel.setParent(None)
+    panel.hide()
+    win._rehome_specialty_map()
+    QApplication.processEvents()
+
+
+def _boxes(panel):
+    import sector_map
+    return [it for it in panel.scene.items()
+            if isinstance(it, sector_map.SectorBoxItem)]
+
+
+def test_hydrology_opens_on_the_river_map(hydro):
+    """Evan: "the river flood/streamflow section should be the default
+    display." The slot holds the live product -- the gauges themselves,
+    with hydro_maps' regions as boxes -- and the shared picker stays out."""
+    win, panel = hydro
+    host = win._specialty_rail_hosts["Hydrology"]
+    assert panel.parentWidget() is host
+    assert win._specialty_panel.parentWidget() is not host
+    assert sorted(b.label for b in _boxes(panel)) == sorted(
+        n for n in panel.regions if n != "CONUS")
+
+
+def test_a_region_box_frames_it_and_aims_the_combo(hydro):
+    """...then you're able to click on smaller sectors like you can on the
+    flat sat products. A click drills the map into the region and the
+    rail's Region combo follows, so Generate files what is on screen."""
+    win, panel = hydro
+    win.hydro_region.setCurrentText("CONUS")
+    QApplication.processEvents()
+    box = next(b for b in _boxes(panel) if b.label == "Northeast")
+    box.activate(box.sceneBoundingRect().center())
+    QApplication.processEvents()
+    assert panel.frame_name() == "Northeast"
+    assert win.hydro_region.currentText() == "Northeast"
+    assert _boxes(panel) == [], "a framed region has nothing to drill into"
+    assert not panel.back_btn.isHidden()
+    panel.go_back()
+    QApplication.processEvents()
+    assert panel.frame_name() == "CONUS"
+    assert win.hydro_region.currentText() == "CONUS", \
+        "← CONUS moved the map and left the combo on the region"
+
+
+def test_the_rail_combos_drive_the_map(hydro):
+    win, panel = hydro
+    win.hydro_region.setCurrentText("West")
+    QApplication.processEvents()
+    assert panel.frame_name() == "West"
+    win.hydro_product.setCurrentText("Streamflow")
+    QApplication.processEvents()
+    assert panel._product == "streamflow"
+    win.hydro_product.setCurrentText("Flood status (observed)")
+    win.hydro_region.setCurrentText("CONUS")
+    QApplication.processEvents()
+    assert panel.frame_name() == "CONUS"
+
+
+def test_the_gauge_map_button_swaps_the_slot_not_a_window(hydro):
+    """The Single River Gauge row's 🗺 Map used to open a modal picker. It
+    puts the same map into gauge mode in place: no region boxes, a click
+    picks the nearest gauge into the box, ← River map comes back."""
+    win, panel = hydro
+    win.on_hydro_gauge_map()
+    QApplication.processEvents()
+    assert win._hydro_view == "gauge"
+    assert panel._pick_mode == "gauge"
+    assert _boxes(panel) == []
+    assert not panel.isHidden()
+    # Generate under the map now names the row the view serves.
+    rows = win._run_rows["Hydrology"]
+    assert rows[win._active_run_row["Hydrology"]][1] == "River gauge"
+    sp = panel._panel.pos_for(-95.0, 38.0)
+    panel._hover_boxes_update(sp)
+    panel._on_catcher_click(sp)
+    QApplication.processEvents()
+    assert win.hydro_gauge_loc.text().startswith("G")
+    win._set_hydro_view("flood")
+    QApplication.processEvents()
+    assert panel._pick_mode == "flood"
+    assert _boxes(panel)
+    assert rows[win._active_run_row["Hydrology"]][1] == "River flood"
+
+
+def test_map_brings_a_hidden_map_pane_back(hydro):
+    """A control whose whole effect is in the map pane must not act on a
+    pane Hide map has put away."""
+    win, panel = hydro
+    tog = win._specialty_map_toggles["Hydrology"]
+    tog.click()
+    QApplication.processEvents()
+    assert win._specialty_rail_panes["Hydrology"].isHidden()
+    win.on_hydro_gauge_map()
+    QApplication.processEvents()
+    assert not win._specialty_rail_panes["Hydrology"].isHidden()
+    assert tog.text() == "Hide map"
+    win._set_hydro_view("flood")
+
+
+def test_the_picker_still_serves_the_other_tabs(hydro):
+    win, panel = hydro
+    _goto(win, "Snow")
+    assert win._specialty_panel.parentWidget() is \
+        win._specialty_rail_hosts["Snow"]
+    _goto(win, "Hydrology")
+    assert panel.parentWidget() is win._specialty_rail_hosts["Hydrology"]

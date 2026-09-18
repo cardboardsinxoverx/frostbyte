@@ -128,6 +128,17 @@ def newest_urls(fs, side, dirname, tok, band, n, hours):
 
 
 def main():
+    # This runs from cron every 10 minutes with its output appended to
+    # goes_prefetch.log, and nothing had ever trimmed that file. Rotation has to
+    # happen HERE rather than in the crontab line, because the shell hands this
+    # process an already-open fd -- see fb_logrotate for why that rules out
+    # rename-based rotation. A no-op when stdout is a terminal or under the cap.
+    try:
+        import fb_logrotate
+        fb_logrotate.rotate_own_output(max_mb=20, keep=3)
+    except Exception:
+        pass
+
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--sides', default='east,west')

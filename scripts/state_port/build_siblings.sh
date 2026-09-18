@@ -34,7 +34,7 @@ for kind in spc wwa wx_fcst; do
     fi
     "$PY" -m py_compile "$out"
 
-    LEAK="carolina|south_carolina|_SC_POLYGON_CACHE|build_sc_base_map|add_non_sc_veil|US-SC|import sc_wx|Congaree|Wateree|Orangeburg|Spartanburg|Myrtle Beach"
+    LEAK="carolina|south_carolina|_SC_POLYGON_CACHE|build_sc_base_map|add_non_sc_veil|US-SC|import sc_wx|Congaree|Wateree|Orangeburg|Spartanburg|Myrtle Beach|get_nws_alerts\\('SC'|SC-clipped|over SC\\."
     if grep -qE "$LEAK" "$out"; then
         echo "FAIL $AB/$kind: South Carolina content survived:"
         grep -nE "$LEAK" "$out" | head -5

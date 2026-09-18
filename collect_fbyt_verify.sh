@@ -43,6 +43,13 @@ if ! flock -n 9; then
     exit 0
 fi
 
+# Keep the log from growing without end -- this runs from cron and has appended
+# to the same file since the day it was written. A no-op until the cap is hit.
+# Only the lock holder rotates: before the flock, an overlapping cron fire
+# copy-truncated the log under the run still writing it, then found the lock
+# held and left, losing that run's lines between the copy and the truncate.
+"$PY" "$PROJ/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
+
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
 echo "==== $STAMP  collect args=[${ARGS[*]:-auto}] ====" >> "$LOG"
 

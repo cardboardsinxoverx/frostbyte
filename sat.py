@@ -381,7 +381,48 @@ def frost_header_top_in(fig):
     return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
 
 
-def frost_databar(ax, title_top, title_bottom, enabled=True):
+KM_PER_DEG = 111.32          # a degree of latitude, near enough for a label
+
+
+def grid_res_km(span, ncols, degrees=False):
+    """The sampling of a drawn image, in km: the ground one column covers.
+
+    `span` is the width the image was blitted at -- projection metres on the
+    satellite grids, degrees of longitude when `degrees` -- and `ncols` the
+    columns it was blitted with.
+
+    Measured off what reached the canvas rather than looked up in a spec sheet,
+    because what a product SHOWS is not the instrument's number: the regional
+    crops stride the 2 km fixed grid before they plot it, and a composite lands
+    on whatever grid its span asked for. Read this way the strip cannot claim
+    detail the picture does not carry. On a geostationary grid it is the nadir
+    figure, the same one COD prints."""
+    try:
+        span = abs(float(span))
+        ncols = int(ncols)
+        if ncols < 2 or not (span > 0):
+            return None
+        per = span / ncols
+        km = per * KM_PER_DEG if degrees else per / 1000.0
+        return km if 0.0 < km < 1000.0 else None
+    except Exception:
+        return None
+
+
+def res_note(km):
+    """'2.0 km' for the data bar, or None when there is no honest number."""
+    if km is None:
+        return None
+    try:
+        km = float(km)
+    except Exception:
+        return None
+    if not (km > 0) or km != km:
+        return None
+    return f"{km:.1f} km" if km < 10 else f"{km:.0f} km"
+
+
+def frost_databar(ax, title_top, title_bottom, enabled=True, res=None):
     """COD-style data bar along the bottom edge of the map itself: what this is
     on the left of a pipe, when it is good for on the right, centred, monospace
     caps, cyan on black (see fb_databar).
@@ -399,8 +440,11 @@ def frost_databar(ax, title_top, title_bottom, enabled=True):
     with them.
 
     `enabled=False` skips the strip entirely (no band reserved) -- for products
-    that borrow this header but don't want the bar, e.g. the rendered-satellite
-    imagery call sites below.
+    whose header already says what the strip would. The rendered-satellite plates
+    below opt out on exactly that ground: banner and bar carry the SAME two
+    strings there, so the bar is the title twice on one picture. Where the GUI
+    shows that imagery with no banner over it, the strip is drawn by the panel
+    itself (sector_map.MapPanel.set_databar).
 
     Returns its height as a fraction of the axes (0.0 when it drew nothing), so
     what else lives in that corner -- the provider attribution -- can sit clear
@@ -408,10 +452,452 @@ def frost_databar(ax, title_top, title_bottom, enabled=True):
     if not enabled:
         return 0.0
     try:
-        return fb_databar.draw_on_axes(ax, title_top, title_bottom)
+        return fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res)
     except Exception as e:
         logging.warning(f"Data bar skipped: {e}")
         return 0.0
+
+
+# --- which picture IS the product -------------------------------------------
+# TV: the broadcast plate -- banner over the map, scale under it -- with the
+# plain picture written beside it as <name>_plain. SIMPLE: the plain picture is
+# the product and takes the output path, and no plate is written; an animation
+# rendered this way encodes a plain loop, frame for frame.
+#
+# A module global, set by sat() from its `style=` argument, because the four
+# engines are called through a long chain that has no business carrying a
+# presentation flag -- the same reason _PROGRESS_ENABLED is one.
+_PRODUCT_STYLE = "tv"
+PRODUCT_STYLES = ("tv", "simple")
+
+
+def simple_style():
+    """Is this run drawing the plain picture as the product?"""
+    return _PRODUCT_STYLE == "simple"
+
+
+# --- the plain picture, saved beside the plate -------------------------------
+# Off during animation: the frame renders write into the run directory that the
+# encoder then globs, and a second PNG per frame would either land in the MP4 or
+# be mistaken for a frame that failed to number itself. A print-out is a still.
+# _render_frame_task and sat_animate's sequential loop switch it off around each
+# frame, the way they already do _PROGRESS_ENABLED.
+_BARE_IMAGE_ENABLED = True
+
+BARE_SUFFIX = "_plain"
+
+
+def bare_image_path(preview_path):
+    """Where the plain picture goes: beside the plate, same name + _plain."""
+    root, ext = os.path.splitext(preview_path or "")
+    return f"{root}{BARE_SUFFIX}{ext or '.png'}" if root else None
+
+
+def bare_image_enabled():
+    """Is the plain save on? (FB_BARE_IMAGE=0 opts out; animation frames off.)"""
+    return _BARE_IMAGE_ENABLED and str(
+        os.environ.get("FB_BARE_IMAGE", "1")).strip().lower() not in (
+            "0", "false", "no", "off")
+
+
+def _bare_graticule(ax):
+    """Put a fresh graticule on the plain picture and return its label ticks.
+
+    The plate's gridliner is REPLACED rather than reused. Its labels are set
+    outside the axes, and on a geostationary crop -- boundary an arc, axes box a
+    rectangle -- "outside the axes" is the corner between the two, which is
+    inside the box the plain save crops: half a "50°N" hanging in the black.
+    Turning its labels off does not survive savefig's own redraw (the Gridliner
+    rebuilds them on every draw; see _dedupe_gridliner_labels), so it goes and
+    an unlabelled one takes its place, thinner and dotted where the plate's is
+    dashed -- the labels are drawn by _bare_edge_labels, on the picture's own
+    edges.
+
+    Spacing is picked for the view rather than fixed at the plate's 10°: that is
+    five lines across a CONUS sector and none at all across a 6°-wide storm
+    floater, so the step comes down with the span."""
+    for gl in [c for c in ax.get_children() if type(c).__name__ == "Gridliner"]:
+        try:
+            gl.remove()
+        except Exception:
+            pass
+    lon0, lon1, lat0, lat1 = ax.get_extent(ccrs.PlateCarree())
+    span = max(abs(lon1 - lon0), abs(lat1 - lat0))
+    step = next((d for d in (1, 2, 5, 10, 20, 30) if span / d <= 8), 30)
+    xlocs = list(np.arange(-180, 181, step))
+    ylocs = list(np.arange(-90, 91, step))
+    ax.gridlines(draw_labels=False, xlocs=xlocs, ylocs=ylocs,
+                 color=GRIDLINE_COLOR, linestyle=':', linewidth=0.6,
+                 alpha=0.55, zorder=9)
+    return xlocs, ylocs
+
+
+def _bare_edge_labels(ax, xlocs, ylocs, floor):
+    """Small thin lat/lon labels, set along the picture's own left and bottom
+    edges.
+
+    Cartopy will place these inline (x_inline/y_inline) instead, and that
+    scatters them through the middle of the scene -- a 40°N sitting on the
+    imagery is exactly what a plain picture is trying not to have. It will also
+    place them outside the axes, where this save's crop cuts them in half.
+
+    So the edge is found in AXES space and the labels are hung on it: a grid of
+    candidate points is tested against the map's drawn boundary, the first hit
+    in each row is the left edge and the first in each column is the bottom,
+    and each of those points is converted back to a longitude and latitude. A
+    tick is then labelled at the edge point closest to it. On a disk they step
+    up the limb; on a rectangular sector they sit flush.
+
+    Doing it in axes space is not fussiness. Walking in from lon0 instead breaks
+    on any view that crosses the antimeridian -- cartopy reports the extent of
+    the Himawari western Pacific as a full -180..180, so "start at the left" put
+    every latitude on the RIGHT-hand limb, measured.
+
+    `floor` keeps the bottom row clear of the data bar."""
+    pc = ccrs.PlateCarree()
+    try:
+        boundary = ax.patch.get_transform().transform_path(ax.patch.get_path())
+        xs = np.linspace(0.014, 0.986, 140)
+        ys = np.linspace(min(floor + 0.012, 0.9), 0.986, 110)
+        gx, gy = np.meshgrid(xs, ys)
+        disp = ax.transAxes.transform(np.column_stack([gx.ravel(), gy.ravel()]))
+        on_map = boundary.contains_points(disp).reshape(gx.shape)
+        data = ax.transData.inverted().transform(disp)
+        ll = pc.transform_points(ax.projection, data[:, 0], data[:, 1])
+        lon = ll[:, 0].reshape(gx.shape)
+        lat = ll[:, 1].reshape(gx.shape)
+        on_map &= np.isfinite(lon) & np.isfinite(lat)
+    except Exception as e:
+        logging.warning(f"Plain-image graticule labels skipped: {e}")
+        return
+
+    def _first(axis):
+        """(row/col index of the first on-map cell, or -1 where there is none)"""
+        any_hit = on_map.any(axis=axis)
+        idx = on_map.argmax(axis=axis)
+        return np.where(any_hit, idx, -1)
+
+    left = _first(1)                    # per row: first column on the map
+    bottom = _first(0)                  # per column: first row on the map
+
+    step = (abs(ylocs[1] - ylocs[0]) if len(ylocs) > 1 else 10.0)
+    tol = 0.45 * step                   # a tick with no edge near it is not drawn
+    style = dict(fontsize=6.5, color='#DCEBF5', zorder=30,
+                 transform=ax.transAxes, clip_on=True,
+                 path_effects=[pe.withStroke(linewidth=1.2, foreground='black',
+                                             alpha=0.85)])
+
+    # WHAT IS ALREADY IN THE CORNER. The GLM frames stack three strike-time rows
+    # in the lower left, and the licence attribution sits under them -- the same
+    # corner a graticule label walks into. A degree label landed on top of a
+    # strike time reads as neither, so a label that would collide is DROPPED:
+    # one missing parallel is a small loss, and the line it names is still drawn.
+    # Placed labels join the list, so they do not stack on each other either.
+    def _boxes():
+        try:
+            rend = ax.figure.canvas.get_renderer()
+        except Exception:
+            return None, []
+        inv = ax.transAxes.inverted()
+        out = []
+        for t in ax.texts:
+            if t.get_transform() is not ax.transAxes:
+                continue            # data-coordinate labels are the map's own
+            try:
+                out.append(t.get_window_extent(rend).transformed(inv))
+            except Exception:
+                pass
+        return rend, out
+
+    rend, taken = _boxes()
+    pad = 0.004
+
+    def _place(x, y, txt, **kw):
+        """Draw it, then take it back if it landed on something."""
+        t = ax.text(x, y, txt, **kw)
+        if rend is None:
+            return
+        try:
+            bb = t.get_window_extent(rend).transformed(ax.transAxes.inverted())
+        except Exception:
+            return
+        grown = bb.expanded(1.0 + pad, 1.0 + pad)
+        if any(grown.overlaps(b) for b in taken):
+            t.remove()
+            return
+        taken.append(bb)
+
+    for tick in ylocs:
+        rows = [(abs(lat[j, i] - tick), j, i)
+                for j, i in enumerate(left) if i >= 0]
+        if not rows:
+            break
+        d, j, i = min(rows)
+        if d > tol:
+            continue
+        _place(xs[i] + 0.004, ys[j], f"{abs(tick):g}°{'N' if tick >= 0 else 'S'}",
+               ha='left', va='center', **style)
+
+    for tick in xlocs:
+        cols = [(abs(((lon[j, i] - tick + 180.0) % 360.0) - 180.0), j, i)
+                for i, j in enumerate(bottom) if j >= 0]
+        if not cols:
+            break
+        d, j, i = min(cols)
+        if d > tol:
+            continue
+        _t = tick if tick <= 180 else tick - 360
+        _place(xs[i], ys[j] + 0.004, f"{abs(_t):g}°{'W' if _t < 0 else 'E'}",
+               ha='center', va='bottom', **style)
+
+
+def _plate_colorbar(fig, skip=()):
+    """The colorbar the plate already built, or None.
+
+    Found by asking the figure rather than the engine: matplotlib parks the
+    Colorbar on the axes it was drawn into, and every scalar product here has
+    made one by the time the plain save runs. That is also what makes RGB come
+    out right with no test for it -- GeoColor blits an image and never builds
+    one, and the swatch keys the RGB recipes draw are patches on a bare axes.
+
+    The LAST one wins where a product built two: that is the Sandwich, whose
+    pair is a grayscale visible bar and an IR bar drawn over it, and the colour
+    a reader is trying to put a number to is the IR."""
+    found = [getattr(a, "_colorbar", None) for a in fig.axes if a not in skip]
+    found = [c for c in found if c is not None]
+    return found[-1] if found else None
+
+
+def _bare_scale(ax, floor=0.0):
+    """A slim colour scale up the inside of the picture's right edge.
+
+    The plate hangs its colorbar off the bottom of the map, outside the box the
+    plain save crops -- so a plain picture of a brightness-temperature field had
+    colours and no way to read them. This is the plate's own scale, moved inside
+    and made narrow enough to cost the imagery about one percent of its width:
+    the strip is 1.2% of the axes, its numbers are set on the map with a thin
+    black outline to carry them over bright cloud tops, and the whole thing
+    clears the data bar.
+
+    Same mappable, same ticks, same wording as the plate -- copied off it (see
+    _plate_colorbar), so the two pictures can never disagree about what a colour
+    means. Products with no colorbar get no scale."""
+    src = _plate_colorbar(ax.figure)
+    if src is None:
+        return None
+    try:
+        fig = ax.figure
+        label = src.ax.get_xlabel() or src.ax.get_ylabel()
+        ticks = list(src.get_ticks())
+        ticklabels = [t.get_text() for t in
+                      (src.ax.get_xticklabels() if src.orientation == "horizontal"
+                       else src.ax.get_yticklabels())]
+        cax = ax.inset_axes([0.955, max(floor + 0.04, 0.10), 0.012, 0.40],
+                            zorder=30)
+        cb = fig.colorbar(src.mappable, cax=cax, orientation='vertical',
+                          extend=getattr(src, "extend", "both"))
+        if ticks:
+            cb.set_ticks(ticks)
+            if any(ticklabels):
+                cb.set_ticklabels(ticklabels)
+        # Numbers on the INSIDE of the strip: to its right is the edge of the
+        # picture, and half a number falling off it is worse than none.
+        cax.yaxis.set_ticks_position('left')
+        cax.tick_params(labelsize=5.5, length=1.8, width=0.5, pad=1.4,
+                        colors='white')
+        for t in cax.get_yticklabels():
+            t.set_path_effects([pe.withStroke(linewidth=1.2, foreground='black',
+                                              alpha=0.85)])
+        cb.outline.set_edgecolor(GLASS_ACCENT)
+        cb.outline.set_linewidth(0.7)
+        if label:
+            cax.set_title(label, fontsize=5.5, color='#DCEBF5', pad=2.5,
+                          path_effects=[pe.withStroke(linewidth=1.2,
+                                                      foreground='black',
+                                                      alpha=0.85)])
+        return cb
+    except Exception as e:
+        logging.warning(f"Plain-image scale skipped: {e}")
+        return None
+
+
+def _bare_rgb_key(ax, floor=0.0):
+    """The RGB interpretation key, laid across the picture just above the data
+    bar. Returns the height it took, in axes fractions.
+
+    An RGB composite has no colour SCALE -- what a colour means is a scene type,
+    not a number -- so the plate answers it with a swatch key hung under the
+    map, and the plain crop was leaving with nothing at all. A Nighttime
+    Microphysics frame is unreadable without it: mint is fog, red is deep
+    convection, and neither is guessable from the picture.
+
+    On the imagery rather than under it, and small: one row of chips at 4.4% of
+    the axes, two at 3.6% each when the recipe carries six or more. The chips
+    are opaque with the house cyan edge, so their labels sit on a solid ground
+    and need no backing plate over the scene.
+
+    The recipe comes off the figure, where _draw_rgb_scale left it."""
+    key = getattr(ax.figure, "_fb_rgb_key", None)
+    if not key:
+        return 0.0
+    try:
+        recipe, _caption = key
+        chips = (recipe or {}).get('legend') or []
+        if not chips:
+            return 0.0
+        pad = 0.012                       # clear of the picture's own edges
+        if len(chips) >= 6:
+            rows, band, fs = 2, 0.036, 5.0
+        else:
+            rows, band, fs = 1, 0.044, 5.8
+        y = floor + 0.010
+        if rows == 1:
+            rgb_chip_row(ax, chips, y, y + band, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+        else:
+            split = (len(chips) + 1) // 2
+            rgb_chip_row(ax, chips[split:], y, y + band, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+            rgb_chip_row(ax, chips[:split], y + band + 0.006,
+                         y + 2 * band + 0.006, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+        return (band * rows + 0.006 * (rows - 1)) + 0.010
+    except Exception as e:
+        logging.warning(f"Plain-image RGB key skipped: {e}")
+        return 0.0
+
+
+def save_bare_image(ax, title_top, title_bottom, out_path, required=False,
+                    res=None):
+    """The picture on its own -- imagery, its graticule, a slim scale (or an RGB
+    recipe's swatch key), and the COD-style data bar along the foot. No banner,
+    no colorbar hung off the bottom, no margins: the thing you print, or paste
+    into a chat, where the strip is the only caption there is.
+
+    Everything it keeps is INSIDE the frame and sized to stay out of the way:
+    a dotted graticule with 6.5pt labels walked in from the picture's own edges
+    (_bare_graticule, _bare_edge_labels) and a colour scale 1.2% of the axes
+    wide up the right side (_bare_scale). The scale is COPIED off the plate's
+    own colorbar, which is already built by the time this runs -- same mappable,
+    same ticks, same wording -- rather than passed in: the engines hold those in
+    branch-local variables that a product taking another path never binds, and
+    reading one at this call site would raise an UnboundLocalError out of a
+    function whose whole contract is that it cannot lose the product.
+
+    THE PLATE IS NOT THIS. The rendered product carries the banner overhead and
+    the scale underneath, and there the strip would be the title twice -- which
+    is why the engines pass databar=False to the header. This is the other half
+    of that decision: the information the banner was holding has to go somewhere
+    when the banner is cropped off, and the strip is where.
+
+    CALLED LAST, and this is not a preference. Drawing the bar takes its band
+    out of the map's view, which cartopy pays for by narrowing the settled box
+    -- so every layout measured off ax.get_position(), the plate's save bbox
+    included, must already be measured and written. The figure is closed
+    immediately after, so nothing is put back.
+
+    The corner furniture comes along: the licence attribution and the GLM
+    strike-time stamps are axes-fraction text in the band the strip takes, and
+    fb_databar lifts that corner clear as it draws (see _lift_texts). The
+    watermark is an image rather than text, so it is lifted here.
+
+    `required=True` when this picture IS the product (simple style): the
+    animation suppression and FB_BARE_IMAGE, which exist to keep an EXTRA file
+    from appearing, have no business cancelling the thing that was asked for.
+
+    Never raises: an extra picture must not be what loses the product."""
+    if not out_path or not (required or bare_image_enabled()):
+        return None
+    try:
+        fig = ax.figure
+        h = fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res)
+        wm = getattr(ax, "_fb_watermark", None)
+        if wm is not None and h:
+            try:
+                wx, wy = wm.xy
+                wm.xy = (wx, wy + h)
+            except Exception:
+                pass
+        # The RGB key sits on the strip's shoulders, and the graticule labels
+        # and the scale both start above whatever it took.
+        key_h = _bare_rgb_key(ax, floor=h)
+        xlocs, ylocs = _bare_graticule(ax)
+        _bare_edge_labels(ax, xlocs, ylocs, floor=h + key_h + 0.02)
+        _bare_scale(ax, floor=h + key_h)
+        fig.canvas.draw()               # settle the narrowed box before cropping
+        from matplotlib.transforms import Bbox
+        fw, fh = fig.get_size_inches()
+        pos = ax.get_position()
+        # Exactly the map axes: the banner sits above it and the plate's own
+        # colorbar below, so cropping to the box is what leaves the picture and
+        # everything drawn ON it and drops the rest.
+        crop = Bbox.from_extents(pos.x0 * fw, pos.y0 * fh,
+                                 pos.x1 * fw, pos.y1 * fh)
+        logging.info(f"Saving plain image to: {out_path}")
+        fig.savefig(out_path, facecolor=fig.get_facecolor(),
+                    bbox_inches=crop, dpi=200)
+        return out_path
+    except Exception as e:
+        logging.warning(f"Plain image skipped: {e}")
+        return None
+
+
+def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
+                 bbox=None, res=None):
+    """Write this render out in the style the run asked for.
+
+    TV (the default): the plate at `preview` -- what the engines have always
+    written, cropped to `bbox` -- and the plain picture beside it as
+    <name>_plain, so a print-out is always there without being asked for.
+
+    SIMPLE: the plain picture IS the product and takes `preview`; no plate is
+    written. If the plain save fails for any reason the plate is written in its
+    place -- the caller is a GUI job or a rota waiting on that exact path, and
+    an empty path is a failed product no matter how good the reason.
+
+    `archive` gets a copy of whatever was written, rather than a second render:
+    the two are the same picture, and a re-encode of a 5 MB plate is seconds.
+
+    One function for all four engines so the style rule lives in one place --
+    they wrote near-identical tails before this, which is how the archive copy
+    ended up as a copy in three of them and a re-render in the fourth."""
+    kw = dict(facecolor=fig.get_facecolor(), dpi=200)
+    if bbox is not None:
+        kw["bbox_inches"] = bbox
+    try:
+        from fb_watermark import draw_map_watermark
+        if draw_map_watermark:
+            draw_map_watermark(ax)
+    except Exception:
+        pass
+
+    wrote = None
+    if simple_style():
+        wrote = save_bare_image(ax, title_top, title_bottom, preview,
+                                required=True, res=res)
+        if wrote is None:
+            logging.warning("Plain picture unavailable; writing the plate.")
+    if wrote is None:
+        logging.info(f"Saving preview image to: {preview}")
+        fig.savefig(preview, **kw)
+        wrote = preview
+        if not simple_style():
+            save_bare_image(ax, title_top, title_bottom,
+                            bare_image_path(preview), res=res)
+    if archive:
+        logging.info(f"Saving archive image to: {archive}")
+        try:
+            shutil.copyfile(preview, archive)
+        except Exception as e:
+            logging.warning(f"Archive copy failed ({e}); re-rendering instead.")
+            try:
+                fig.savefig(archive, **kw)
+            except Exception as e2:
+                logging.warning(f"Archive save failed: {e2}")
+    return wrote
 
 
 def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
@@ -464,7 +950,8 @@ def frost_image_box(ax):
 
 
 def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
-                        stamp=None, box=None, attribution=None, databar=True):
+                        stamp=None, box=None, attribution=None, databar=True,
+                        res=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
@@ -478,8 +965,10 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
 
     `databar`: set False to skip the bottom data-bar strip (see frost_databar).
     Defaults on since radar_mrms, radar_world, sat_tcweb and meso_wpac all
-    borrow this header and still want it; the rendered-satellite call sites in
-    this file opt out explicitly."""
+    borrow this header and still want it -- their strip carries what the banner
+    does not (the MRMS variable, the source, the live hazard count). The
+    rendered-satellite call sites in this file opt out explicitly: on those the
+    two lines are word for word the same."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
@@ -493,7 +982,7 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # site each. AFTER the settle: the strip is sized in inches off the map's
     # own box, and cartopy has not finished deciding what that box is until the
     # draw above has run.
-    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar)
+    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar, res=res)
     # The strip reserves its band by pushing the map's bottom edge DOWN rather
     # than covering the picture, and cartopy pays for the taller view out of the
     # settled box's width. So the map is a few percent narrower than it was one
@@ -517,8 +1006,10 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     try:
         from fb_watermark import draw_map_watermark
         _wm_frac = 0.10
-        draw_map_watermark(ax, frac=_wm_frac,
-                           pad_frac=0.25 + _bar_h / _wm_frac)
+        # Kept on the axes: save_bare_image draws the strip after this and has
+        # to lift the emblem off it, and by then this is the only handle on it.
+        ax._fb_watermark = draw_map_watermark(
+            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac)
     except Exception:
         pass
 
@@ -672,36 +1163,12 @@ def resource_path(*parts):
     """Absolute path to a bundled asset, working both in dev and when frozen."""
     return os.path.join(_resource_dir(), *parts)
 
-def _writable_data_dir(app="frostbyte"):
-    """A per-user WRITABLE dir for caches/outputs (never inside a read-only bundle)."""
-    if sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":
-        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
-    d = os.path.join(base, app)
-    try:
-        os.makedirs(d, exist_ok=True)
-    except OSError:
-        d = os.path.abspath(".")  # last-ditch fallback
-    return d
-
-# Point cartopy's Natural Earth downloads at a writable cache *when frozen*, so
-# first-run feature fetches succeed even if the app is installed read-only. In
-# normal dev runs we leave cartopy's default cache alone (so your already-
-# downloaded data keeps working with no re-download). If you pre-bundle the data
-# in a 'cartopy_data' folder beside the app, cartopy uses it with no network.
-if getattr(sys, 'frozen', False):
-    try:
-        _CARTOPY_CACHE = os.path.join(_writable_data_dir(), "cartopy")
-        os.makedirs(_CARTOPY_CACHE, exist_ok=True)
-        cartopy.config['data_dir'] = _CARTOPY_CACHE
-        _BUNDLED_NE = resource_path('cartopy_data')
-        if os.path.isdir(_BUNDLED_NE):
-            cartopy.config['pre_existing_data_dir'] = _BUNDLED_NE
-    except Exception as e:
-        logging.warning(f"Could not configure cartopy cache dir: {e}")
+# Natural Earth is configured for EVERY process in cartopy_userconfig.py, not
+# here: a 'cartopy_data' folder shipped beside the app is used before any
+# download, and downloads land whole even with several lanes fetching the same
+# set on a first launch. This used to be a sat.py-only block that ran only in
+# a PyInstaller build, which the micromamba installers are not. cartopy's own
+# data_dir (~/.local/share/cartopy) is per-user and writable everywhere.
 
 # Archived plots go to the shared dated per-product folder --
 # <OUTPUT_DIR>/sat/<YYYYMMDD>/ -- which is where the GUI already sends animation
@@ -1182,6 +1649,9 @@ cities = [
     {'name': 'Mendoza',       'lat': -32.8895, 'lon': -68.8458, 'pop': 1_200_000},
 ]
 
+CITY_LABEL_GID = 'fb-city-label'
+
+
 def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0,
                      color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4):
     """City name labels that stay INSIDE the map. The old fixed offset
@@ -1216,11 +1686,16 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         # glyphs and the name reads as its outline. The city style owns its own
         # thinner stroke -- see weather_maps.place_city_label, which applies the
         # identical treatment to the regional gazetteers.
-        ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
-                transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
-                weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
-                path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
-                              pe.Normal()])
+        t = ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
+                    transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
+                    weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
+                    path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
+                                  pe.Normal()])
+        # Tagged, with its dot, so a layer drawn LATER that outranks a place
+        # name (boxology_origin's air-mass codes) can swing the name to the
+        # dot's other flank instead of printing over it.
+        t.set_gid(CITY_LABEL_GID)
+        t._fb_city_dot = (float(c['lon']), float(c['lat']))
 
 
 # --- Population-aware city selection ----------------------------------------
@@ -1681,6 +2156,11 @@ WEST_REGIONAL_CROPS = (
 HEMISPHERE_REGIONS = {
     'northern_hemisphere': [-135, -20, 2, 58],   # N. America + Caribbean + N. S.America
     'southern_hemisphere': [-100, -20, -58, 4],  # S. America + S. Atlantic / Pacific
+    'south_america':     [-85, -33, -56, 13],    # South America Continent
+    'north_atlantic':    [-80, -15, 20, 62],    # North Atlantic Ocean
+    'south_atlantic':    [-70, -10, -58, 4],    # South Atlantic Ocean
+    'tropical_atlantic': [-85, -15, 2, 32],     # Tropical Atlantic / MDR
+    'se_pacific':        [-125, -68, -56, 10],   # SE Pacific Ocean (GOES-East)
     # These two sit below the CONUS grid's ~14.6N southern edge, so they ride the
     # GOES-East FULL DISK feed and get cropped natively, same as the hemispheres.
     'caribbean':       [-90, -58, 8, 28],
@@ -1698,6 +2178,7 @@ HEMISPHERE_REGIONS = {
 WEST_HEMI_REGIONS = {
     'west_hawaii': [-161.5, -153.5, 18, 23.5],   # Hawaiian Islands
     'west_epac':   [-140, -95, 5, 33],           # E. Pacific tropical / subtropical
+    'west_spac':   [-175, -85, -60, 5],          # South Pacific Ocean (GOES-West)
     'west_alaska': [-170, -134, 51, 71],         # Alaska + Aleutians (limb-distorted N.)
 
     # SPC mesoanalysis sectors, GOES-West single-bird: the 3 WESTERN SPC sectors
@@ -1831,7 +2312,7 @@ _HIM_HALF_ANGLE = 0.151872                       # full-disk limb half-angle (~A
 HIM_X_MAX = HIMAWARI_SAT_HEIGHT * math.tan(_HIM_HALF_ANGLE)
 HIM_X_MIN = HIM_Y_MIN = -HIM_X_MAX
 HIM_Y_MAX = HIM_X_MAX
-SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
+SLIDER_BASE = "https://slider.cira.colostate.edu/data"
 SLIDER_SAT = "himawari"                          # Himawari-9 full disk
 
 # Default framing for the GeoColor products (lon_min, lon_max, lat_min, lat_max).
@@ -2945,7 +3426,10 @@ def _compose_seviri_rgb(recipe, data, obs_time=None, central_lon=0.0, row0_south
             fields[ch] = _seviri_planck_bt_k(arr, ch)
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        return _sandwich_rgb(fields[vt], fields[it])
+        # mu0 was already built for the reflectance calibration above (VIS006 is
+        # a solar channel); its 0.05 floor sits below SANDWICH_NIGHT_MU, so the
+        # night side still reaches the pure-IR end of the blend.
+        return _sandwich_rgb(fields[vt], fields[it], mu0=mu0)
     return _compose_rgb(recipe, fields)
 
 
@@ -3172,6 +3656,10 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
                           and _y_coord[0] < _y_coord[-1]) else 'upper'
     mesh = ax.imshow(arr_plot, origin=_origin, extent=img_extent,
                      transform=proj, cmap=cmap, norm=norm, interpolation='none')
+    # What the strip will say this is sampled at -- read off the blit, so a
+    # Data Tailor crop that came back coarser than SEVIRI's 3 km says so.
+    _res = res_note(grid_res_km(img_extent[1] - img_extent[0],
+                                np.asarray(arr_plot).shape[1]))
 
     _add_frost_map_features(ax, res='50m', wv=is_wv_channel)
     
@@ -3289,13 +3777,8 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
         (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    
-    if output_path_archive:
-        logging.info(f"Saving archive image to: {output_path_archive}")
-        fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 # --- GOES/Himawari Utility Functions ---
@@ -4128,7 +4611,10 @@ def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
     progress(0.62, "Compositing RGB...")
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        rgb = _sandwich_rgb(fields[vt], fields[it])
+        # AHI navigation per isatss_to_dataarray's projection attrs.
+        mu0 = _geos_mu0_grid(tgt_x, tgt_y, 140.7, tslot,
+                             satellite_height=_ISATSS_PPH, sweep='y')
+        rgb = _sandwich_rgb(fields[vt], fields[it], mu0=mu0)
     else:
         rgb = _compose_rgb(recipe, fields)
     extent = [float(tgt_x.min()), float(tgt_x.max()),
@@ -4556,9 +5042,15 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         mesh = ax.imshow(arr_plot, origin=origin, extent=img_extent,
                          transform=proj, cmap=cmap, norm=norm,
                          interpolation='nearest', **warp_kw)
+        _res_span = img_extent[1] - img_extent[0]
     else:
         mesh = ax.pcolormesh(x_vals, y_vals, arr_plot,
                              cmap=cmap, norm=norm, transform=proj, rasterized=True)
+        _res_span = float(np.asarray(x_vals)[-1] - np.asarray(x_vals)[0])
+    # The sampling the strip reports: measured after the stride, so a decimated
+    # regional crop says 4 km rather than the fixed grid's 2.
+    _res = res_note(grid_res_km(_res_span, np.asarray(arr_plot).shape[1],
+                                degrees=coords_are_lonlat))
 
     # Coastline / border resolution. 110m on a full disk, 50m for a regional
     # view -- but 10m on a TIGHT crop: the 50m Natural Earth coast drops small
@@ -4724,6 +5216,12 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         'west_gb': 'Great Basin (GOES-West)',
         'northern_hemisphere': 'GOES-East Northern Hemisphere',
         'southern_hemisphere': 'GOES-East Southern Hemisphere',
+        'south_america': 'GOES-East South America',
+        'north_atlantic': 'GOES-East North Atlantic Ocean',
+        'south_atlantic': 'GOES-East South Atlantic Ocean',
+        'tropical_atlantic': 'GOES-East Tropical Atlantic',
+        'se_pacific': 'GOES-East SE Pacific Ocean',
+        'west_spac': 'GOES-West South Pacific Ocean',
         # Canada, GOES-East single-bird (native full-disk crops)
         'ca_e_national':  'Canada (GOES-East)',
         'ca_e_prairies':  'Canada — Prairies (GOES-East)',
@@ -4851,19 +5349,8 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     )
 
     progress(0.90, "Saving image...")
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
-    # Archive is identical to the preview -> copy the file instead of paying for
-    # a second full render + JPEG encode.
-    if output_path_archive:
-        logging.info(f"Saving archive image to: {output_path_archive}")
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception as e:
-            logging.warning(f"Archive copy failed ({e}); re-rendering instead.")
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 
@@ -4879,6 +5366,53 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 # are still well-resolved and the ABI IR/WV bands are cross-calibrated.
 COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
 
+# --- how finely a composite is blended ---------------------------------------
+# Two knobs used to be set by hand, per sector, and they fought each other: a
+# 0.02 deg grid was being fed from a source strided to 4 km, so half the detail
+# the sector asked for could not arrive. They are one decision, so they are made
+# in one place now, off the extent actually being rendered -- which is also what
+# makes a drilled-in box sharper than the basin it came out of, without a table
+# entry per zoom.
+#
+# THE FLOOR is the data: ABI samples 2 km at nadir (0.5 km on C02, 1 km on C05)
+# and coarser off it, so a grid finer than that interpolates rather than
+# resolves. THE CEILING is the picture: the saved plate carries about 2325 px of
+# map, so a grid much past ~2600 columns spends seconds on detail that no viewer
+# will ever be shown. Between the two, the grid follows the span.
+COMPOSITE_NATIVE_KM = {2: 0.5, 5: 1.0}     # ABI channel -> km at nadir
+COMPOSITE_NATIVE_KM_DEFAULT = 2.0          # every other channel, and MCMIP
+COMPOSITE_TARGET_COLS = 2600
+
+
+def composite_native_deg(product_code=None):
+    """The source's own spacing in degrees, at nadir."""
+    km = COMPOSITE_NATIVE_KM.get(product_code, COMPOSITE_NATIVE_KM_DEFAULT)
+    return km / KM_PER_DEG
+
+
+def composite_res_for(extent, product_code=None):
+    """Grid spacing (degrees) for blending `extent`. Finer for a smaller box,
+    never finer than the data underneath it."""
+    try:
+        span = abs(float(extent[1]) - float(extent[0]))
+    except Exception:
+        span = 60.0
+    if not (span > 0):
+        span = 60.0
+    return max(composite_native_deg(product_code), span / COMPOSITE_TARGET_COLS)
+
+
+def composite_skip_for(res, product_code=None):
+    """How far to stride the source rows/columns for a grid of `res`.
+
+    The stride is what the grid can actually use: keep the source spacing at or
+    below the target and nothing is thrown away that the blend would have kept,
+    while a coarse continental grid still gets to skip most of the disk. This
+    replaced a pair of constants (2 on the CONUS scan, 3 or 8 on the full disk)
+    that had no relationship to the grid they were feeding."""
+    native = composite_native_deg(product_code)
+    return max(1, int(res / native)) if native > 0 else 1
+
 # Per-sector composite framing. `scan` picks which ABI product feeds the mosaic:
 #   CONUS    -- ABI-L2-CMIPC (~14.5-53.5N only, 5-min cadence, small files).
 #   FullDisk -- ABI-L2-CMIPF, index-cropped to the sector box in geostationary
@@ -4889,13 +5423,13 @@ COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
 # the output lon/lat grid step (coarser for the wider views).
 COMPOSITE_SECTORS = {
     'composite_conus':  {'label': 'CONUS',         'extent': [-125, -66, 23, 50.5],
-                         'scan': 'CONUS',    'seam': -100.0, 'res': 0.03},
+                         'scan': 'CONUS',    'seam': -100.0},
     'composite_mexico': {'label': 'Mexico',        'extent': [-118, -85, 13, 33.5],
-                         'scan': 'FullDisk', 'seam': -103.0, 'res': 0.03},
+                         'scan': 'FullDisk', 'seam': -103.0},
     'composite_canada': {'label': 'Canada',        'extent': [-141, -52, 41, 71],
-                         'scan': 'FullDisk', 'seam': -95.0,  'res': 0.05},
+                         'scan': 'FullDisk', 'seam': -95.0},
     'composite_na':     {'label': 'North America', 'extent': [-170, -52, 7, 75],
-                         'scan': 'FullDisk', 'seam': -100.0, 'res': 0.06},
+                         'scan': 'FullDisk', 'seam': -100.0},
 
     # --- Canada regional sub-sectors (national view = composite_canada above).
     # Environment-Canada-style groupings. All ride the FULL DISK (they reach past
@@ -4906,17 +5440,17 @@ COMPOSITE_SECTORS = {
     # (minus the 4° feather) renders pure GOES-West, east of it pure GOES-East;
     # the two straddling boxes (Prairies, North) blend across it. ---
     'composite_ca_bc':       {'label': 'British Columbia',    'extent': [-139.0, -113.5, 48.0, 60.5],
-                              'scan': 'FullDisk', 'seam': -108.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -108.0},
     'composite_ca_prairies': {'label': 'Prairies',            'extent': [-120.5,  -94.5, 48.5, 60.5],
-                              'scan': 'FullDisk', 'seam': -105.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -105.0},
     'composite_ca_on':       {'label': 'Ontario',             'extent': [ -96.0,  -73.5, 41.5, 57.0],
-                              'scan': 'FullDisk', 'seam': -100.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -100.0},
     'composite_ca_qc':       {'label': 'Quebec',              'extent': [ -80.0,  -56.5, 44.5, 63.0],
-                              'scan': 'FullDisk', 'seam':  -86.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam':  -86.0},
     'composite_ca_atl':      {'label': 'Atlantic Canada',     'extent': [ -70.0,  -51.5, 43.0, 52.5],
-                              'scan': 'FullDisk', 'seam':  -78.0, 'res': 0.025},
+                              'scan': 'FullDisk', 'seam':  -78.0},
     'composite_ca_north':    {'label': 'Northern Canada / Territories', 'extent': [-141.0, -61.0, 59.5, 74.0],
-                              'scan': 'FullDisk', 'seam': -100.0, 'res': 0.05},
+                              'scan': 'FullDisk', 'seam': -100.0},
 
     # NHC's Pacific Tropical Weather Outlook domain -- "the eastern and central
     # North Pacific east of 180 longitude" -- so the box spans the dateline to the
@@ -4929,7 +5463,7 @@ COMPOSITE_SECTORS = {
     # degradation the SPC sectors rely on). No bt_match: both are ABI Ch14 and are
     # cross-calibrated bird-to-bird, unlike the ABI/SEVIRI pairs below.
     'composite_epac':   {'label': 'E. Pacific',    'extent': [-180, -75, 0, 35],
-                         'scan': 'FullDisk', 'seam': -106.0, 'res': 0.05},
+                         'scan': 'FullDisk', 'seam': -106.0},
 
     # Cross-agency: GOES-East (75.2°W) + Meteosat-0° (SEVIRI). Seam at the sub-lon
     # midpoint (-37.6°) = mid-Atlantic, where both birds are ~equally off-nadir --
@@ -4938,14 +5472,11 @@ COMPOSITE_SECTORS = {
     # 10.8/6.25 µm aren't the same bands, so BTs differ systematically -- offset-
     # matched at the seam before blending.
     'composite_atlantic': {'label': 'Atlantic', 'extent': [-95, 20, 0, 60],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.06,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
     'composite_tropatl':  {'label': 'Tropical Atlantic', 'extent': [-100, 5, 0, 32],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.05,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
     'composite_natl':     {'label': 'North Atlantic', 'extent': [-82, 12, 33, 66],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.06,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
 
     # --- SPC mesoanalysis sectors (match weather_maps.py SPC_SECTORS; keys are
     # 'composite_' + the --sector key). All ride the East+West CONUS-scan blend:
@@ -4956,27 +5487,27 @@ COMPOSITE_SECTORS = {
     # composite_conus's eastern third). res 0.02: ~half the CONUS box span at
     # the same output pixel count. ---
     'composite_nw':      {'label': 'Pacific Northwest', 'extent': [-129.00, -100.75, 36.75, 52.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_sw':      {'label': 'Southwest',         'extent': [-126.75, -100.50, 27.75, 43.75],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_gb':      {'label': 'Great Basin',       'extent': [-121.75,  -99.50, 33.75, 47.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_nplains': {'label': 'Northern Plains',   'extent': [-110.50,  -83.50, 38.00, 51.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_cplains': {'label': 'Central Plains',    'extent': [-108.50,  -86.00, 31.75, 44.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_splains': {'label': 'Southern Plains',   'extent': [-110.00,  -85.00, 25.25, 39.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_mw':      {'label': 'Midwest',           'extent': [-102.50,  -79.50, 32.75, 46.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_gl':      {'label': 'Great Lakes',       'extent': [ -96.75,  -74.00, 38.25, 50.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_ne':      {'label': 'Northeast',         'extent': [ -89.75,  -64.00, 36.50, 51.75],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_ec':      {'label': 'East Central',      'extent': [ -92.75,  -71.00, 30.00, 44.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_se':      {'label': 'Southeast',         'extent': [ -97.25,  -76.50, 24.25, 38.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
 }
 
 # Bird registry for the composite. Each entry's fetcher must return the SAME
@@ -5093,7 +5624,7 @@ ABI_RGB_RECIPES = {
               legend=_LEGEND_FIRE),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('02', '13'), sandwich=('02', '13'),
-              caption="0.64µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.64µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('08', '10', '12', '13'),
               comps=[('08-10', -26.2, 0.6, 1.0), ('12-13', -43.2, 6.7, 1.0), ('08', 243.9, 208.5, 1.0)],
@@ -5137,7 +5668,7 @@ AHI_RGB_RECIPES = {
               legend=_LEGEND_FIRE),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('M1C03', 'M1C13'), sandwich=('M1C03', 'M1C13'),
-              caption="0.64µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.64µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('M1C08', 'M1C10', 'M1C12', 'M1C13'),
               comps=[('M1C08-M1C10', -26.2, 0.6, 1.0), ('M1C12-M1C13', -43.2, 6.7, 1.0), ('M1C08', 243.9, 208.5, 1.0)],
@@ -5180,7 +5711,7 @@ SEVIRI_RGB_RECIPES = {
                       ("burn scar", (0.45, 0.20, 0.15)), ("water", (0.04, 0.07, 0.13))]),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('VIS006', 'IR_108'), sandwich=('VIS006', 'IR_108'),
-              caption="0.6µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.6µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('WV_062', 'WV_073', 'IR_097', 'IR_108'),
               comps=[('WV_062-WV_073', -25.0, 0.0, 1.0), ('IR_097-IR_108', -40.0, 5.0, 1.0), ('WV_062', 243.0, 208.0, 1.0)],
@@ -5222,11 +5753,103 @@ def _compose_rgb(recipe, data):
     return np.dstack(comps)
 
 
-def _sandwich_rgb(vis_refl, bt_k, cold_start_c=-20.0, feather_c=15.0):
-    """Vis/IR 'sandwich': visible luminance multiplied by the house IR enhancement
+# Where the Sandwich's IR tint starts feathering in over the visible, and how
+# far below that it takes to reach full strength. Module constants because the
+# blend is rendered in two places now -- here, from radiance, and in
+# sector_map's live map preview, from SLIDER's 8-bit counts -- and a tint that
+# starts at a different temperature in the preview than in the product is a map
+# that lies about which tops are cold.
+SANDWICH_COLD_START_C = -20.0
+SANDWICH_FEATHER_C = 15.0
+
+# Day/night luminance handover. The visible term carries the Sandwich by day
+# but is noise after sunset -- a meso loop parked on a Pacific storm used to
+# render twelve black hours out of every day. Below a few degrees of sun the
+# luminance crossfades (per pixel, across the terminator) to an IR-derived
+# gray, cold tops bright, so night frames keep their structure under the very
+# same tint. mu0 = cos(solar zenith).
+SANDWICH_DAY_MU = 0.156        # cos(81 deg): full visible luminance sunward of this
+SANDWICH_NIGHT_MU = 0.052      # cos(87 deg): pure IR luminance darkward of this
+SANDWICH_NIGHT_WARM_C = 30.0   # night gray anchor: this BT and warmer sit at the floor
+SANDWICH_NIGHT_SPAN_C = 100.0  # ...brightening linearly to 1.0 at warm-span (-70 C)
+SANDWICH_NIGHT_FLOOR = 0.04    # never quite black: night surface reads as scene, not space
+
+
+def _geos_mu0_grid(x_m, y_m, central_lon, when_utc, satellite_height=35785831.0,
+                   sweep='y', coarse=64):
+    """cos(solar zenith) over a geostationary grid (1-D x/y in metres, passed in
+    DATA order so the result stays row-aligned), computed coarse and
+    nearest-upsampled -- SZA is smooth at these scales. Off-disk pixels come
+    back NaN; None when time/navigation is missing (-> day-only blend)."""
+    if when_utc is None:
+        return None
+    try:
+        gx = np.linspace(float(x_m[0]), float(x_m[-1]), coarse)
+        gy = np.linspace(float(y_m[0]), float(y_m[-1]), coarse)
+        XX, YY = np.meshgrid(gx, gy)
+        proj = ccrs.Geostationary(satellite_height=satellite_height,
+                                  central_longitude=central_lon, sweep_axis=sweep)
+        ll = ccrs.PlateCarree().transform_points(proj, XX, YY)
+        lon, lat = ll[..., 0], ll[..., 1]
+        bad = ~np.isfinite(lon) | (np.abs(lon) > 1e9)
+        mu_c = _solar_zenith_cos(np.where(bad, 0.0, lat), np.where(bad, 0.0, lon),
+                                 when_utc)
+        mu_c = np.where(bad, np.nan, mu_c)
+        ny, nx = len(y_m), len(x_m)
+        ri = np.clip(np.arange(ny) * coarse // ny, 0, coarse - 1)
+        ci = np.clip(np.arange(nx) * coarse // nx, 0, coarse - 1)
+        return mu_c[np.ix_(ri, ci)]
+    except Exception as e:
+        logging.warning(f"Sandwich mu0 grid unavailable ({e}); day-only blend.")
+        return None
+
+
+def _goes_ds_mu0(ds):
+    """Sandwich day/night mask for a parsed ABI dataset: cos(solar zenith) on
+    its y/x grid at the scan time. None -> callers render the day-only blend."""
+    try:
+        gip = None
+        for _k in ("goes_imager_projection", "geostationary"):
+            if _k in ds:
+                gip = ds[_k]; break
+        if gip is None or 'x' not in ds.dims or 'y' not in ds.dims:
+            return None
+        H = float(gip.perspective_point_height)
+        lon0 = float(gip.longitude_of_projection_origin)
+        sweep = str(getattr(gip, 'sweep_angle_axis', 'x'))
+        # Same units dance as _crop_goes_to_box: post-parse_cf coords may be
+        # metres already, or still scan-angle radians.
+        x_units = str(ds['x'].attrs.get('units', '')).lower()
+        scale = 1.0 if x_units.startswith('m') else H
+        x_m = np.asarray(ds['x'].values, dtype='float64') * scale
+        y_m = np.asarray(ds['y'].values, dtype='float64') * scale
+        when = None
+        if 't' in ds:
+            tv = np.asarray(ds['t'].values).ravel()[0]
+            when = dt.fromtimestamp(int(np.datetime64(tv, 's').astype('int64')),
+                                    tz=timezone.utc)
+        else:
+            iso = str(ds.attrs.get('time_coverage_end',
+                                   ds.attrs.get('time_coverage_start', '')))
+            if iso:
+                when = dt.fromisoformat(iso.rstrip('Z')).replace(tzinfo=timezone.utc)
+        return _geos_mu0_grid(x_m, y_m, lon0, when, satellite_height=H, sweep=sweep)
+    except Exception as e:
+        logging.warning(f"Sandwich day/night mask unavailable ({e}); day-only blend.")
+        return None
+
+
+def _sandwich_rgb(vis_refl, bt_k, cold_start_c=SANDWICH_COLD_START_C,
+                  feather_c=SANDWICH_FEATHER_C, mu0=None):
+    """Vis/IR 'sandwich': scene luminance multiplied by the house IR enhancement
     (the plot_goes Ch14 palette) over cold cloud tops. Warm/clear scene stays pure
-    grayscale visible; the tint feathers in from cold_start_c down over feather_c
-    degrees so there's no hard seam. Day product: night scenes render dark."""
+    grayscale; the tint feathers in from cold_start_c down over feather_c degrees
+    so there's no hard seam. By day the luminance is the visible band (adaptive
+    white point + gamma, same as the single-band product); where `mu0` (cos solar
+    zenith, array broadcastable to the fields) says the sun is down it crossfades
+    to an IR-derived gray -- cold tops bright -- so night frames keep their
+    structure instead of rendering black. mu0=None keeps the historical day-only
+    blend (sector_map's preview contract depends on it)."""
     v = np.asarray(vis_refl, dtype='float64')
     bt_c = np.asarray(bt_k, dtype='float64') - 273.15
     space = ~np.isfinite(v) & ~np.isfinite(bt_c)
@@ -5235,6 +5858,14 @@ def _sandwich_rgb(vis_refl, bt_k, cold_start_c=-20.0, feather_c=15.0):
     white = np.nanpercentile(lit, 95) if lit.size > 100 else 1.0
     white = float(np.clip(white, 0.15, 1.0))
     v = np.clip(np.nan_to_num(v, nan=0.0) / (white + 1e-6), 0.0, 1.0) ** 0.55
+    if mu0 is not None:
+        night = np.clip((SANDWICH_NIGHT_WARM_C - bt_c) / SANDWICH_NIGHT_SPAN_C,
+                        SANDWICH_NIGHT_FLOOR, 1.0)
+        night = np.where(np.isfinite(bt_c), night, 0.0)
+        dayw = np.clip((np.asarray(mu0, dtype='float64') - SANDWICH_NIGHT_MU)
+                       / (SANDWICH_DAY_MU - SANDWICH_NIGHT_MU), 0.0, 1.0)
+        dayw = np.nan_to_num(dayw, nan=1.0)   # off-disk/unknown -> historical day path
+        v = dayw * v + (1.0 - dayw) * night
     cmap, norm = _goes_ir_wv_cmap('ch 14')[:2]
     col = cmap(norm(np.nan_to_num(bt_c, nan=56.0)))[..., :3]
     w = np.clip((cold_start_c - bt_c) / max(feather_c, 1e-6), 0.0, 1.0)
@@ -5253,7 +5884,9 @@ def _wrap_rgb_caption(caption):
     return caption
 
 
-def _sandwich_tint_cmap(cold_start_c=-20.0, feather_c=15.0, bt_min=-110.0, bt_max=-5.0):
+def _sandwich_tint_cmap(cold_start_c=SANDWICH_COLD_START_C,
+                        feather_c=SANDWICH_FEATHER_C,
+                        bt_min=-110.0, bt_max=-5.0):
     """(cmap, norm) reproducing the Sandwich IR tint exactly as blended over a
     white (vis=1) pixel: full house-IR color for cold tops, feathering to pure
     gray as BT warms through cold_start_c."""
@@ -5263,6 +5896,55 @@ def _sandwich_tint_cmap(cold_start_c=-20.0, feather_c=15.0, bt_min=-110.0, bt_ma
     w = np.clip((cold_start_c - bts) / max(feather_c, 1e-6), 0.0, 1.0)[:, None]
     cols = (1.0 - w) + w * ircmap(irnorm(bts))[:, :3]
     return ListedColormap(cols), Normalize(vmin=bt_min, vmax=bt_max)
+
+
+def rgb_chip_row(axes, row_chips, y0, y1, fs, text_outline, gap=0.012,
+                 x0=0.0, x1=1.0, clip=False, lw=1.4, zorder=2):
+    """One row of RGB interpretation swatches, in `axes` fractions.
+
+    Shared by the plate's colorbar strip (_draw_rgb_scale) and the plain
+    picture's key over the imagery (_bare_rgb_key) so the two can never end up
+    describing the same composite differently. Rows below a band pass negative
+    y and clip=False; a key drawn inside a map passes clip=True, since there the
+    axes edge is the edge of the picture.
+
+    A chip whose color is a LIST renders as a smooth gradient (e.g. the NT-Micro
+    convection ramp) and gets extra width for its longer label."""
+    from matplotlib.patches import Rectangle
+    h = y1 - y0
+    weights = [1.9 if isinstance(col, (list,)) else 1.0 for _, col in row_chips]
+    wsum = sum(weights) or 1.0
+    avail = (x1 - x0) - gap * (len(row_chips) - 1)
+    x = x0
+    for (label, col), wt in zip(row_chips, weights):
+        w = avail * (wt / wsum)
+        if isinstance(col, list):
+            # Interpolate the color stops into thin slivers, then outline the
+            # whole chip so it reads as ONE swatch with a ramp inside it.
+            steps = 48
+            for si in range(steps):
+                f = si / (steps - 1.0) * (len(col) - 1)
+                i0 = min(int(f), len(col) - 2)
+                t = f - i0
+                c = tuple((1 - t) * a + t * b for a, b in zip(col[i0], col[i0 + 1]))
+                axes.add_patch(Rectangle((x + w * si / steps, y0),
+                                         w / steps * 1.06, h,
+                                         transform=axes.transAxes, facecolor=c,
+                                         edgecolor='none', clip_on=clip,
+                                         zorder=zorder))
+            axes.add_patch(Rectangle((x, y0), w, h, transform=axes.transAxes,
+                                     facecolor='none', edgecolor=GLASS_ACCENT,
+                                     linewidth=lw, clip_on=clip,
+                                     zorder=zorder + 0.5))
+        else:
+            axes.add_patch(Rectangle((x, y0), w, h, transform=axes.transAxes,
+                                     facecolor=col, edgecolor=GLASS_ACCENT,
+                                     linewidth=lw, clip_on=clip, zorder=zorder))
+        axes.text(x + w / 2.0, (y0 + y1) / 2.0, label,
+                  transform=axes.transAxes, ha='center', va='center',
+                  color='white', fontsize=fs, weight='bold',
+                  path_effects=text_outline, zorder=zorder + 1, clip_on=clip)
+        x += w + gap
 
 
 def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
@@ -5305,7 +5987,7 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
         vis_sm.set_array([])
         cb1 = fig.colorbar(vis_sm, cax=lax, orientation='horizontal')
         cb1.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
-        _style_cbar(cb1, "Visible reflectance (luminance)")
+        _style_cbar(cb1, "Luminance — visible (day) · IR gray (night)")
         # Right bar: the IR tint ramp, feather included.
         rax = fig.add_axes([pos.x0 + pos.width * 0.56, pos.y0,
                             pos.width * 0.44, pos.height])
@@ -5318,6 +6000,14 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
         return 0.0
 
     chips = recipe.get('legend')
+    # Left on the figure for the plain save, which has the map axes but not the
+    # engine's locals -- same route _plate_colorbar takes to the scale. Set even
+    # when there are no chips, so a product with a caption-only key is known to
+    # have nothing to draw rather than looking un-asked.
+    try:
+        fig._fb_rgb_key = (recipe, caption) if chips else None
+    except Exception:
+        pass
     if not chips:
         # No swatch key defined: keep the plain two-line caption behavior.
         if caption:
@@ -5330,40 +6020,8 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
     gap = 0.012
 
     def _chip_row(row_chips, y0, y1, fs):
-        """One row of chips across the full cax width, y0..y1 in cax.transAxes
-        (rows below the band use negative y; everything draws clip_on=False)."""
-        h = y1 - y0
-        # A chip whose color is a LIST renders as a smooth gradient (e.g. the
-        # NT-Micro convection ramp) and gets extra width for its longer label.
-        weights = [1.9 if isinstance(col, (list,)) else 1.0 for _, col in row_chips]
-        wsum = sum(weights)
-        avail = 1.0 - gap * (len(row_chips) - 1)
-        x0 = 0.0
-        for (label, col), wt in zip(row_chips, weights):
-            w = avail * (wt / wsum)
-            if isinstance(col, list):
-                # Interpolate the color stops into thin slivers, then outline the
-                # whole chip so it reads as ONE swatch with a ramp inside it.
-                steps = 48
-                for s in range(steps):
-                    f = s / (steps - 1.0) * (len(col) - 1)
-                    i0 = min(int(f), len(col) - 2)
-                    t = f - i0
-                    c = tuple((1 - t) * a + t * b for a, b in zip(col[i0], col[i0 + 1]))
-                    cax.add_patch(Rectangle((x0 + w * s / steps, y0), w / steps * 1.06, h,
-                                            transform=cax.transAxes, facecolor=c,
-                                            edgecolor='none', clip_on=False, zorder=2))
-                cax.add_patch(Rectangle((x0, y0), w, h, transform=cax.transAxes,
-                                        facecolor='none', edgecolor=GLASS_ACCENT,
-                                        linewidth=1.4, clip_on=False, zorder=2.5))
-            else:
-                cax.add_patch(Rectangle((x0, y0), w, h, transform=cax.transAxes,
-                                        facecolor=col, edgecolor=GLASS_ACCENT,
-                                        linewidth=1.4, clip_on=False, zorder=2))
-            cax.text(x0 + w / 2.0, (y0 + y1) / 2.0, label, transform=cax.transAxes,
-                     ha='center', va='center', color='white', fontsize=fs,
-                     weight='bold', path_effects=text_outline, zorder=3)
-            x0 += w + gap
+        rgb_chip_row(cax, row_chips, y0, y1, fs, text_outline, gap=gap,
+                     clip=False)
 
     if n >= 6:
         # Crowded key -> two rows (top row keeps the cax band, second row hangs
@@ -5456,11 +6114,13 @@ def _fetch_goes_mcmip_rgb(satellite_name, scan_area, region, product_code,
             v = ds[f'CMI_C{ctok}' if not ctok.startswith('CMI') else ctok]
             data[ctok] = np.asarray(v.values, dtype='float64')   # reflectance 0-1 / BT K
         arr = ds[f"CMI_C{recipe['channels'][0]}"].metpy.quantify().load()
+        # After any crop/decimation, so the mask lands row-aligned with `data`.
+        mu0 = _goes_ds_mu0(ds) if 'sandwich' in recipe else None
 
     progress(0.60, "Compositing RGB...")
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        rgb = _sandwich_rgb(data[vt], data[it])
+        rgb = _sandwich_rgb(data[vt], data[it], mu0=mu0)
     else:
         rgb = _compose_rgb(recipe, data)
     return ds, arr, rgb, recipe, sat_id, is_backup
@@ -5744,12 +6404,11 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     scan = cfg['scan']
     ext = list(extent) if extent is not None else list(cfg['extent'])
     lon0, lon1, lat0, lat1 = ext
-    res = cfg['res']
+    res = composite_res_for(ext, product_code)
     seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
-    # CONUS scan strides 2 everywhere (0.5-2 km native -> ~1-4 km). Full-disk
-    # crops stride per native resolution (C02 0.5 km, C05 1 km, rest 2 km) since
-    # the output grid is coarse anyway.
-    skip = 2 if scan == 'CONUS' else {2: 8, 5: 4}.get(product_code, 3)
+    skip = composite_skip_for(res, product_code)
+    logging.info(f"Composite grid: {res:.4f}deg (~{res * KM_PER_DEG:.1f} km), "
+                 f"source stride {skip}")
 
     # Fetch the sector's bird pair (default: the original GOES West+East). Bird 1
     # covers the WEST side of the seam, bird 2 the EAST side.
@@ -5777,8 +6436,9 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     if sev_idx is None:
         progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
         sides[0] = _fetch_bird(birds[0])
+        _b0_t = _parse_ts_dt(sides[0][4])
         progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
-        sides[1] = _fetch_bird(birds[1])
+        sides[1] = _fetch_bird(birds[1], target_time=_b0_t)
     else:
         other = 1 - sev_idx
         progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[sev_idx]]['short']} data...")
@@ -5897,9 +6557,13 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
                          "support the single-band products only).")
     scan = cfg['scan']
     ext = list(extent) if extent is not None else list(cfg['extent'])
-    res = cfg['res']
+    # MCMIP carries every band on the one 2 km grid, so the recipe's channels
+    # do not change the floor -- ask for the default rather than a band's.
+    res = composite_res_for(ext)
     seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
-    skip = 2 if scan == 'CONUS' else 3          # MCMIP is all-2 km
+    skip = composite_skip_for(res)
+    logging.info(f"Composite RGB grid: {res:.4f}deg "
+                 f"(~{res * KM_PER_DEG:.1f} km), source stride {skip}")
     chans = tuple(recipe['channels'])
 
     progress(0.08, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} multi-band data...")
@@ -5908,8 +6572,9 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
         b0['sat_id'], b0['bucket'], chans, scan, ext, offset, skip)
     progress(0.30, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} multi-band data...")
     b1 = COMPOSITE_BIRDS[birds[1]]
+    _w_t = _parse_ts_dt(wts)
     ex, ey, eproj, evals, ets, _ = _composite_fetch_side(
-        b1['sat_id'], b1['bucket'], chans, scan, ext, offset, skip)
+        b1['sat_id'], b1['bucket'], chans, scan, ext, offset, skip, target_time=_w_t)
 
     progress(0.52, "Resampling recipe bands to common grid...")
     tgt_lon = np.arange(ext[0], ext[1], res)
@@ -5962,7 +6627,12 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         lon0, lon1, lat0, lat1 = extent
         if 'sandwich' in rgb_recipe:
             vt, it = rgb_recipe['sandwich']
-            rgb = _sandwich_rgb(planes[vt], planes[it])
+            # Lon/lat target grid -> mu0 directly; scene time = west bird's stamp.
+            _swt = _parse_ts_dt(wts) or _parse_ts_dt(ets) or dt.now(timezone.utc)
+            LON2, LAT2 = np.meshgrid(tgt_lon, tgt_lat)
+            mu0 = _solar_zenith_cos(LAT2, LON2, _swt)
+            del LON2, LAT2
+            rgb = _sandwich_rgb(planes[vt], planes[it], mu0=mu0)
         else:
             rgb = _compose_rgb(rgb_recipe, planes)
         del planes
@@ -6042,6 +6712,9 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
     mesh = ax.imshow(arr_plot, origin='lower', extent=[lon0, lon1, lat0, lat1],
                      transform=ccrs.PlateCarree(), cmap=cmap, norm=norm,
                      interpolation='nearest', zorder=1)
+    # The blend grid this sector asked for (composite_res_for), in km.
+    _res = res_note(grid_res_km(lon1 - lon0, np.asarray(arr_plot).shape[1],
+                                degrees=True))
 
     _add_frost_map_features(ax, res='50m', wv=is_wv)
     if GLOBAL_ROAD_GEOMS:
@@ -6187,13 +6860,8 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
                                     (pos.x1 * fw) + FROST_PAD_R_IN,
                                     (pos.y1 * fh) + frost_header_top_in(fig))
     progress(0.90, "Saving image...")
-    logging.info(f"Saving composite preview to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    if output_path_archive:
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception:
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 
@@ -6842,6 +7510,9 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
     # GeoColor RGB is a straight blit in the native geostationary frame (no warp).
     ax.imshow(sat_img, origin='upper', extent=(_dx0, _dx1, _dy0, _dy1),
               transform=proj, zorder=1, interpolation='bilinear')
+    # SLIDER serves GeoColor as tiles at a zoom level, so the sampling is
+    # whatever the mosaic came back at rather than a fixed AHI number.
+    _res = res_note(grid_res_km(_dx1 - _dx0, np.asarray(sat_img).shape[1]))
 
     # Cyan coastlines/borders over GeoColor (matches the meso_wpac / tropical_wpac maps).
     ax.add_feature(cfeature.COASTLINE.with_scale('10m'), edgecolor=GLASS_ACCENT,
@@ -6915,13 +7586,8 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
                                     (pos.x1 * fw) + FROST_PAD_R_IN,
                                     (pos.y1 * fh) + frost_header_top_in(fig))
 
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    if output_path_archive:
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception:
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 
@@ -7027,9 +7693,16 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         source: str = 'auto', rt_product: str = TC_RT_PRODUCT,
         slider_product: str = None, mw_product: str = None, mw_platform: str = None,
         radar_overlay: bool = False, announce: bool = True,
-        anchor_time=None):
+        anchor_time=None, style: str = "tv"):
+    global _PRODUCT_STYLE
+    # Which picture this run writes: the broadcast plate or the plain one (see
+    # _PRODUCT_STYLE). Set here rather than threaded through the engines, and
+    # normalised loosely -- it arrives from a GUI switch and a CLI flag, and
+    # anything that is not the plain style is the plate.
+    _PRODUCT_STYLE = "simple" if str(style).strip().lower() in (
+        "simple", "plain", "s") else "tv"
     logging.info("=== SAT.PY START ===")
-    logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}")
+    logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}, Style: {_PRODUCT_STYLE}")
     region = region.lower()
     orig_region = region
     region, sat_override = _remap_forced_floater(region, sat_override, product_code)
@@ -7092,6 +7765,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         product_codes.setdefault(_ck, product_codes['goes_composite'])
     # Canada single-bird crops (EAST_HEMI ca_e_* + WEST_HEMI ca_w_*) share the
     # standard GOES 3-product menu; RGBs/extra bands get added by the loop below.
+    for _ck in HEMISPHERE_REGIONS:
+        product_codes.setdefault(_ck, dict(product_codes['goes_east_fd']))
     for _ck in EAST_HEMI_REGIONS:
         product_codes.setdefault(_ck, dict(product_codes['goes_east_fd']))
     for _ck in WEST_HEMI_REGIONS:
@@ -8005,8 +8680,11 @@ def _render_frame_task(payload):
     Launched via a 'spawn' pool, so each worker is a fresh interpreter with its
     own s3fs client and matplotlib Agg state -- no shared globals, no forked
     async loops. Returns (offset, path_or_None, error_or_None)."""
-    global _PROGRESS_ENABLED
+    global _PROGRESS_ENABLED, _BARE_IMAGE_ENABLED
     _PROGRESS_ENABLED = False          # silence the inner per-frame PROGRESS chatter
+    # A frame is not a print-out, and the plain PNGs would land in the run
+    # directory the encoder globs (see _BARE_IMAGE_ENABLED).
+    _BARE_IMAGE_ENABLED = False
     k = payload["k"]
     try:
         sat(payload["region"], payload["product_code"], payload["tmp_path"],
@@ -8020,7 +8698,8 @@ def _render_frame_task(payload):
             slider_product=payload.get("slider_product"),
             mw_product=payload.get("mw_product"), mw_platform=payload.get("mw_platform"),
             radar_overlay=payload.get("radar_overlay", False),
-            anchor_time=payload.get("anchor_time"))
+            anchor_time=payload.get("anchor_time"),
+            style=payload.get("style", "tv"))
         ok = os.path.exists(payload["tmp_path"])
         return (k, payload["tmp_path"] if ok else None, None if ok else "no output file")
     except Exception as e:
@@ -8159,7 +8838,8 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                 storm_id=None, storm_lat=None, storm_lon=None, geo_zoom=None, box_deg=FLOATER_HALF_DEG,
                 basin='wpac', sat_override=None,
                 source='auto', rt_product=TC_RT_PRODUCT, slider_product=None,
-                mw_product=None, mw_platform=None, radar_overlay=False):
+                mw_product=None, mw_platform=None, radar_overlay=False,
+                style="tv"):
     """
     Render an N-frame loop for a region/product and (optionally) encode an MP4.
 
@@ -8180,7 +8860,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
         ANIM_FPS <int>
         ANIM_MP4 <abs path | NONE>
     """
-    global _PROGRESS_ENABLED
+    global _PROGRESS_ENABLED, _BARE_IMAGE_ENABLED
     region = region.lower()
     orig_region = region
     region, sat_override = _remap_forced_floater(region, sat_override, product_code)
@@ -8236,7 +8916,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                      sat_override=sat_override, storm_obj=storm_obj,
                      source=source, rt_product=rt_product, slider_product=slider_product,
                      mw_product=mw_product, mw_platform=mw_platform,
-                     radar_overlay=radar_overlay)
+                     radar_overlay=radar_overlay, style=style)
                 for k in range(n_frames)]
 
     # Pre-warm the EUMETSAT SEVIRI slot cache before fanning out the render pool.
@@ -8303,6 +8983,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
             # Per-frame bar: spread frames across 0.02..0.90 of the run.
             _emit_progress(0.02 + 0.88 * (k / n_frames), f"Rendering frame {k+1}/{n_frames}...")
             _PROGRESS_ENABLED = False
+            _BARE_IMAGE_ENABLED = False
             try:
                 sat(region, product_code, tmp_path, overlay_glm=overlay_glm,
                     frame_offset=k, archive=False, announce=False,
@@ -8311,7 +8992,8 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                     basin=basin, sat_override=sat_override, storm_obj=storm_obj,
                     source=source, rt_product=rt_product, slider_product=slider_product,
                     mw_product=mw_product, mw_platform=mw_platform,
-                    radar_overlay=radar_overlay, anchor_time=anchor_time)
+                    radar_overlay=radar_overlay, anchor_time=anchor_time,
+                    style=style)
                 if os.path.exists(tmp_path):
                     rendered.append((k, tmp_path))
                 else:
@@ -8323,6 +9005,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                 break
             finally:
                 _PROGRESS_ENABLED = True
+                _BARE_IMAGE_ENABLED = True
 
     if len(rendered) < 2:
         raise RuntimeError(f"Animation needs at least 2 frames; only rendered {len(rendered)}.")
@@ -8415,6 +9098,13 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=0, help="render an N-frame animation instead of one image")
     parser.add_argument("--fps", type=int, default=10, help="animation playback / MP4 frame rate")
     parser.add_argument("--no-mp4", action="store_true", help="skip MP4 encoding (frames only)")
+    parser.add_argument("--style", choices=PRODUCT_STYLES, default="tv",
+                        help="tv (default): the broadcast plate -- banner over "
+                             "the map, scale under it -- with the plain picture "
+                             "saved beside it as <name>_plain. simple: the plain "
+                             "picture IS the product (imagery, graticule, slim "
+                             "scale, data bar along the foot) and no plate is "
+                             "written; an animation encodes a plain loop.")
     parser.add_argument("--radar", action="store_true",
                         help="blend NOAA MRMS base reflectivity over US GOES regions "
                              "(conus, meso sectors, and the regional crops: southeast, "
@@ -8573,7 +9263,7 @@ if __name__ == "__main__":
                         source=args.source, rt_product=args.rt_product,
                         slider_product=args.slider_product,
                         mw_product=args.mw_product, mw_platform=args.mw_platform,
-                        radar_overlay=args.radar)
+                        radar_overlay=args.radar, style=args.style)
         else:
             result = sat(region, product_code, output_path, overlay_glm,
                          archive=not args.no_archive,
@@ -8583,7 +9273,7 @@ if __name__ == "__main__":
                          source=args.source, rt_product=args.rt_product,
                          slider_product=args.slider_product,
                          mw_product=args.mw_product, mw_platform=args.mw_platform,
-                         radar_overlay=args.radar)
+                         radar_overlay=args.radar, style=args.style)
             if result:
                 print(result)
         sys.exit(0)

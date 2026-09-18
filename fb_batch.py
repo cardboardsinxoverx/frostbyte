@@ -23,11 +23,19 @@ the failure.
 Output goes wherever the products normally put it. The runner deliberately does
 NOT set FROSTBYTE_OUTPUT to a preview scratch: nobody is at the keyboard to
 approve a render, so "preview first" makes no sense here.
+
+Each step runs under the same ceilings as a render started from the GUI: its
+BLAS/OpenMP pools pinned, background priority, the memory scope where the
+platform has one (fb_limits), and its own process group, so the runaway guard
+below takes the step's frame-pool workers down with it. An unattended 0600
+batch is the situation those ceilings were built for.
 """
 import argparse
 import datetime as dt
 import logging
 import os
+import re
+import signal
 import subprocess
 import sys
 
@@ -39,6 +47,11 @@ except ImportError:                                   # noqa: BLE001
     fb_platform = None
 
 try:
+    import fb_limits
+except ImportError:                                   # noqa: BLE001
+    fb_limits = None
+
+try:
     import fb_paths
 except ImportError:                                   # noqa: BLE001
     fb_paths = None
@@ -48,6 +61,23 @@ log = logging.getLogger("fb_batch")
 # A single product can legitimately take minutes (a satellite animation builds
 # one frame per download). This is a runaway guard, not a deadline.
 STEP_TIMEOUT = 60 * 30
+
+# Lines of a failed step's output kept in batch.log -- the same tail the GUI
+# shows for a failed run, long enough for a traceback.
+TAIL_LINES = 25
+
+# fb_softfail's exit census: "⚠️  us_300jet: 2 layers lost (jet max hatching)".
+# A step that printed one still exited 0, and the census is the only place a
+# scheduled run says a chart is missing a layer.
+_CENSUS_RE = re.compile(r"^\s*⚠️\s+\S+: .*\blost\b")
+
+# NOTHING TO MAKE. A product that can legitimately produce nothing says so on
+# this line and exits non-zero for the planners that read exit codes (tc_recon:
+# no aircraft has flown the storm). Unread, a nightly recon step on a quiet
+# basin wrote "failed (exit 10)" and a twenty-five line tail into batch.log
+# every morning, and a scheduled batch that ends with failures is the one thing
+# this log exists to make findable.
+_NOTHING_RE = re.compile(r"^\s*NOTHING_TO_MAKE\b\s*(.*)$")
 
 
 def _log_path():
@@ -72,7 +102,7 @@ def _enter_app_dir():
     """Run from the app directory, the way the GUI does.
 
     The GUI launches product scripts by RELATIVE name ("sat.py", "state
-    maps/ga_wx.py") and its launcher cd's to the app dir before starting it.
+    maps/ga_wx_old.py") and its launcher cd's to the app dir before starting it.
     Recorded commands inherit those relative paths, so a batch fired from cron
     -- whose working directory is the user's home -- would fail every step with
     "can't open file". Matching the GUI's cwd is what makes a recorded command
@@ -103,28 +133,97 @@ def _run_step(step, index, total, dry_run=False):
     if command and command[0] != sys.executable and _looks_like_python(command[0]):
         command[0] = sys.executable
 
-    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1",
+    base = fb_limits.child_env() if fb_limits is not None else dict(os.environ)
+    env = {**base, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1",
            "PYTHONIOENCODING": "utf-8"}
+    if fb_limits is not None:
+        command = fb_limits.wrap_command(command)
+    popen_kw = {}
+    if os.name == "posix":
+        # Its own process group, so the timeout below reaches pool workers.
+        popen_kw["start_new_session"] = True
+    elif fb_platform is not None:
+        popen_kw["creationflags"] = fb_platform.NO_WINDOW
     try:
-        proc = subprocess.run(command, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace",
-                              timeout=STEP_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
-        log.error("      timed out after %d min", STEP_TIMEOUT // 60)
-        return False
+        # stderr folded into stdout, the way the GUI's ScriptRunner reads a
+        # run: a traceback and fb_softfail's census are both written to
+        # stderr, and a log that kept only stdout said "failed (exit 1)" over
+        # fifteen lines of progress narration and never why.
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", env=env,
+                                **popen_kw)
     except (OSError, ValueError) as e:
         log.error("      could not start: %s", e)
         return False
-
-    for line in (proc.stdout or "").splitlines():
-        log.debug("      %s", line)
-    if proc.returncode != 0:
-        log.error("      failed (exit %d)", proc.returncode)
-        for line in (proc.stdout or "").splitlines()[-15:]:
+    if fb_limits is not None:
+        fb_limits.renice(proc.pid)
+    try:
+        output, _ = proc.communicate(timeout=STEP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            output, _ = proc.communicate(timeout=30)
+        except Exception:                             # noqa: BLE001
+            output = ""
+        log.error("      timed out after %s", _duration(STEP_TIMEOUT))
+        for line in (output or "").splitlines()[-TAIL_LINES:]:
             log.error("      | %s", line)
         return False
+
+    lines = (output or "").splitlines()
+    for line in lines:
+        log.debug("      %s", line)
+    nothing = next((m.group(1).strip() or "there was nothing to make"
+                    for m in (_NOTHING_RE.match(ln) for ln in lines) if m), None)
+    if proc.returncode != 0 and nothing is not None:
+        log.info("      nothing to make — %s", nothing)
+        return True
+    if proc.returncode != 0:
+        log.error("      failed (exit %d)", proc.returncode)
+        for line in lines[-TAIL_LINES:]:
+            log.error("      | %s", line)
+        return False
+    for line in lines:
+        if _CENSUS_RE.match(line):
+            log.warning("      %s", line.strip())
     log.info("      done")
     return True
+
+
+def _duration(seconds):
+    return ("%d min" % (seconds // 60)) if seconds >= 60 else ("%d s" % seconds)
+
+
+def _kill_tree(proc):
+    """Kill a timed-out step AND everything it started.
+
+    subprocess.run's own timeout kills only the direct child, which left a
+    forecast_maps --jobs pool's workers rendering with no parent. The
+    descendants are listed before anything dies (once the parent is gone they
+    are reparented and no longer look like ours); the process group covers
+    POSIX, and the psutil list covers Windows, which has no process groups to
+    signal."""
+    victims = []
+    try:
+        import psutil
+        victims = psutil.Process(proc.pid).children(recursive=True)
+    except Exception:                                 # noqa: BLE001
+        pass
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    for victim in victims:
+        try:
+            victim.kill()
+        except Exception:                             # noqa: BLE001
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _looks_like_python(path):

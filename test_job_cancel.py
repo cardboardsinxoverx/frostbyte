@@ -43,3 +43,48 @@ def test_is_card_valid():
 
     card.cancelled = True
     assert not dummy._is_card_valid(card)
+
+
+class _Proc:
+    """Just enough of a Popen for kill_tree."""
+    pid = 424242
+
+    def __init__(self):
+        self.calls = []
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+
+
+def _runner_without_init():
+    r = frostbyte_gui.ScriptRunner.__new__(frostbyte_gui.ScriptRunner)
+    r.process = _Proc()
+    r.cancelled = False
+    return r
+
+
+def test_a_hard_cancel_on_windows_never_names_sigkill(monkeypatch):
+    """Windows has no signal.SIGKILL. The ✕ on a running job used to schedule
+    kill_tree(signal.SIGKILL) 2.5 s later, which raised AttributeError there
+    (an error box after every cancel) and cut closeEvent's teardown short."""
+    import types
+    fake_signal = types.SimpleNamespace(SIGTERM=15, SIGINT=2)      # no SIGKILL
+    monkeypatch.setattr(frostbyte_gui, "signal", fake_signal)
+    monkeypatch.setattr(frostbyte_gui.os, "name", "nt")
+    r = _runner_without_init()
+    r.kill_tree()
+    r.kill_tree(hard=True)
+    assert r.process.calls == ["terminate", "kill"]
+    assert r.cancelled
+
+
+def test_no_caller_passes_a_posix_only_signal_to_kill_tree():
+    import inspect
+    src = inspect.getsource(frostbyte_gui)
+    assert "kill_tree(signal." not in src

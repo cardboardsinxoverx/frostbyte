@@ -51,6 +51,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QScrollArea, QColorDialog)
+import fb_softfail            # records a layer this file draws but loses
 
 # FrostByte tooltip palette (kept local so the viewer pulls in no heavy deps).
 GLASS_ACCENT = "#00BFFF"
@@ -260,6 +261,110 @@ class _FitWidthScroll(QScrollArea):
         self._canvas.setFixedSize(w, h)
 
 
+class _NavPreview:
+    """The pan/zoom gesture preview: the last-RENDERED frame, slid and scaled
+    in Qt while the real cartopy redraw waits for the gesture to end.
+
+    Why: these figures are heavy on purpose -- a re-warped GOES raster, 10m
+    coastlines, zone-resolved WWA fills -- and a full matplotlib draw runs
+    seconds. Navigation used to call draw_idle() on EVERY mouse move, so a
+    swipe was a slideshow. The limits still update per move (the readout,
+    the zoom-detail callbacks and the tests all read them live); what moves
+    on screen during the gesture is a pixmap of the frame already drawn,
+    composed in the axes' own screen rectangle -- titles, legends and
+    colorbars hold still while the map slides under them. One real draw
+    happens when the gesture settles (`end`), never during it.
+
+    Ground the frame has not rendered yet shows as plain background until
+    the settle-draw fills it in -- the standard slippy-map bargain."""
+
+    def __init__(self, canvas, ax):
+        self.canvas = canvas
+        self.ax = ax
+        self.label = None
+        self.base = None            # QPixmap of the rendered canvas
+        self.base_limits = None     # (x0, x1, y0, y1) when grabbed
+
+    @property
+    def active(self):
+        return self.label is not None
+
+    def _axes_rect(self):
+        """The axes' screen rectangle in Qt LOGICAL coords (y down)."""
+        bb = self.ax.bbox
+        dpr = float(self.canvas.devicePixelRatioF() or 1.0)
+        fig_h = float(self.ax.figure.bbox.height)
+        return (bb.x0 / dpr, (fig_h - bb.y1) / dpr,
+                bb.width / dpr, bb.height / dpr)
+
+    def begin(self):
+        if self.label is not None:
+            return
+        try:
+            from PyQt6.QtWidgets import QLabel
+            self.base = self.canvas.grab()
+            self.base_limits = (*self.ax.get_xlim(), *self.ax.get_ylim())
+            self.label = QLabel(self.canvas)
+            self.label.setGeometry(0, 0, self.canvas.width(),
+                                   self.canvas.height())
+            self.label.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.label.setPixmap(self.base)
+            self.label.show()
+        except Exception:
+            self.label = None       # preview unavailable -> caller draws live
+
+    def update(self):
+        """Recompose from the CURRENT limits versus the grabbed ones."""
+        if self.label is None:
+            return
+        try:
+            from PyQt6.QtCore import QRectF
+            from PyQt6.QtGui import QPainter
+            bx0, bx1, by0, by1 = self.base_limits
+            cx0, cx1 = self.ax.get_xlim()
+            cy0, cy1 = self.ax.get_ylim()
+            bsx, bsy = (bx1 - bx0), (by1 - by0)
+            csx, csy = (cx1 - cx0), (cy1 - cy0)
+            if not (bsx and bsy and csx and csy):
+                return
+            qx, qy, qw, qh = self._axes_rect()
+            sx, sy = bsx / csx, bsy / csy
+            ox = qx * (1.0 - sx) + (bx0 - cx0) * qw / csx
+            oy = qy * (1.0 - sy) + (cy1 - by1) * qh / csy
+            out = self.base.copy()          # furniture stays put
+            p = QPainter(out)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.fillRect(QRectF(qx, qy, qw, qh), QColor("#06090D"))
+            p.setClipRect(QRectF(qx, qy, qw, qh))
+            p.translate(ox, oy)
+            p.scale(sx, sy)
+            dpr = float(self.base.devicePixelRatioF() or 1.0)
+            p.drawPixmap(QRectF(qx, qy, qw, qh), self.base,
+                         QRectF(qx * dpr, qy * dpr, qw * dpr, qh * dpr))
+            p.end()
+            self.label.setPixmap(out)
+        except Exception:
+            pass
+
+    def end(self, draw=True):
+        """Tear the preview down and (once) really redraw."""
+        if self.label is not None:
+            try:
+                self.label.hide()
+                self.label.deleteLater()
+            except Exception:
+                pass
+            self.label = None
+        self.base = None
+        self.base_limits = None
+        if draw:
+            try:
+                self.canvas.draw_idle()
+            except Exception:
+                pass
+
+
 def _iter_geoaxes(page):
     """Yield the cartopy GeoAxes on a page (those carry a `.projection` and
     `.get_extent`), so map pages can gain zoom-reveals-detail behavior."""
@@ -401,18 +506,23 @@ def enable_zoom_detail(ax):
     timer.setSingleShot(True)
 
     def _scan_towns():
+        """The settle pass: towns for the settled view, plus the one
+        draw_idle that renders whatever the burst added (towns AND any
+        feature layer _on_lim laid in) -- the burst itself never draws."""
         try:
             x0, x1, y0, y1 = ax.get_extent(crs=ccrs.PlateCarree())
         except Exception:
             return
         span = max(abs(x1 - x0), abs(y1 - y0))
-        if span >= 14:                    # only once zoomed in past the town threshold
-            return
-        max_rank = 8 if span < 6 else 6
-        limit = 120 if span < 6 else 60
+        if span < 14:                    # zoomed in past the town threshold
+            max_rank = 8 if span < 6 else 6
+            limit = 120 if span < 6 else 60
+            try:
+                _add_towns(ax, x0, x1, y0, y1, max_rank=max_rank, limit=limit)
+                _add_provinces(ax, x0, x1, y0, y1)   # state/province names
+            except Exception:
+                pass
         try:
-            _add_towns(ax, x0, x1, y0, y1, max_rank=max_rank, limit=limit)
-            _add_provinces(ax, x0, x1, y0, y1)     # state/province/prefecture names
             ax.figure.canvas.draw_idle()
         except Exception:
             pass
@@ -449,9 +559,12 @@ def enable_zoom_detail(ax):
                     ax.add_feature(cfeature.NaturalEarthFeature(
                         "cultural", "roads", "10m", edgecolor="#B98A5A",
                         facecolor="none"), linewidth=0.35, alpha=0.55, zorder=3.15)
-                ax.figure.canvas.draw_idle()
+                # No draw HERE: mid-gesture this is exactly the seconds-long
+                # render the _NavPreview exists to hold back. The features
+                # are on the axes; the settle pass below draws them.
+                timer.start(180)
             except Exception:
-                pass
+                fb_softfail.note_current('rivers')
         # Towns: rescan (debounced) on ANY pan/zoom while zoomed in, so panning to a
         # new region reveals its towns too. _add_towns de-dups against what's drawn.
         if span < 14:
@@ -676,6 +789,21 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
              "label": None, "draw_mode": False, "draw_color": "#FF3B30",
              "stroke": None, "stroke_pts": None, "strokes": [],
              "context": None}
+    # The gesture preview (see _NavPreview): limits update live on every
+    # move, but the expensive cartopy draw runs ONCE, when the gesture
+    # settles -- drag release, or the wheel going quiet for a beat.
+    preview = _NavPreview(canvas, ax)
+    # Parentless on purpose: a page rendered on a plain Agg canvas (no Qt)
+    # must keep degrading to no-navigation, not raise at wiring time.
+    wheel_commit = QTimer()
+    wheel_commit.setSingleShot(True)
+
+    def _commit_wheel():
+        if state["drag"] is None and preview.active:
+            preview.end()
+
+    wheel_commit.timeout.connect(_commit_wheel)
+    ax._fb_nav_commit = wheel_commit   # same lifetime idiom as _fb_zoom_timer
 
     def _limits():
         return list(ax.get_xlim()), list(ax.get_ylim())
@@ -713,9 +841,16 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
                 # Land ON the framing rather than a hair inside it, so
                 # is_fitted() agrees and the Fit button grays back out.
                 nx0, nx1, ny0, ny1 = hx0, hx1, hy0, hy1
+        if (nx0, nx1, ny0, ny1) == (x0, x1, y0, y1):
+            return                     # bottomed out on the framing: no-op
+        preview.begin()                # grabs the frame + limits AS RENDERED
         ax.set_xlim(nx0, nx1)
         ax.set_ylim(ny0, ny1)
-        canvas.draw_idle()
+        if preview.active:
+            preview.update()
+            wheel_commit.start(200)    # the real draw, once the wheel settles
+        else:
+            canvas.draw_idle()
 
     def on_press(event):
         if event.inaxes is not ax:
@@ -790,9 +925,13 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
             dx = state["drag"][0] - event.xdata
             dy = state["drag"][1] - event.ydata
             (x0, x1), (y0, y1) = _limits()
+            preview.begin()            # first move grabs the rendered frame
             ax.set_xlim(x0 + dx, x1 + dx)
             ax.set_ylim(y0 + dy, y1 + dy)
-            canvas.draw_idle()
+            if preview.active:
+                preview.update()       # the pixmap slides; the draw waits
+            else:
+                canvas.draw_idle()
             return
 
         # --- readout ---
@@ -833,6 +972,8 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
         press = state["press"]
         state["drag"] = state["press"] = state["measure"] = None
         _set_cursor(canvas, Qt.CursorShape.CrossCursor)
+        if preview.active:
+            preview.end()              # the ONE real draw of the whole drag
         if was_measuring:
             return                     # leave the leg on screen to read
         if press is None or event.button != 1:

@@ -63,6 +63,7 @@ from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SI
 from tropical_outlook_atl import (
     GLASS_ACCENT, GLASS_FILL, icon_dir, get_category_color, ImageHandler,
 )
+import fb_softfail            # records a layer this file draws but loses
 
 # FrostByte in-map watermark (guarded; never fatal).
 try:
@@ -208,7 +209,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
                                      lat, lon, vmax,
                                      official_forecast=None, consensus_forecast=None,
                                      obs_lons=None, obs_lats=None,
-                                     output_dir=fb_paths.output_dir(), draw_base_features=None,
+                                     output_dir=None, draw_base_features=None,
                                      session=None):
     """Render a storm-centered deep-layer shear favorability close-up.
 
@@ -308,7 +309,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
             ax.add_feature(cfeature.LAND.with_scale('50m'), facecolor='#3A3A3A',
                            edgecolor='none', zorder=0.5)
         except Exception:
-            pass
+            fb_softfail.note_current('map feature (storm shear closeup)')
     ax.add_feature(cfeature.COASTLINE.with_scale('10m'), linewidth=1.2,
                    edgecolor=GLASS_ACCENT, zorder=2)
     ax.add_feature(cfeature.BORDERS.with_scale('10m'), linewidth=0.9,
@@ -562,6 +563,9 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
 
     # --- SAVE (timestamped, house '✅ Generated' line for the GUI scrape) ---
     try:
+        # Resolved HERE, not as the default argument: a default is evaluated
+        # at import, and made an empty dated folder for whatever imported this.
+        output_dir = output_dir or fb_paths.output_dir()
         os.makedirs(output_dir, exist_ok=True)
     except Exception:
         pass

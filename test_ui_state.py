@@ -8,10 +8,13 @@ list, so on Satellite & Radar the capture order flipped with whichever sub-tab
 was open. Written on the Satellite sub-tab and replayed on the Radar one, every
 radar value landed on a satellite picker.
 """
+import json
 import os
 
+import pytest
 from PyQt6.QtCore import QTimer, QEventLoop
-from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QLineEdit,
+                             QWidget)
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import frostbyte_gui                                            # noqa: E402
@@ -310,3 +313,431 @@ def test_capture_and_apply_round_trips():
     win.conus_sector.setCurrentText("CONUS")
     win._apply_ui_state(snap)
     assert win.conus_sector.currentText() == "SE"
+
+
+# --------------------------------------------------------------------------
+# a settings.json written by a released build still restores
+# --------------------------------------------------------------------------
+# Every test above builds its snapshot from THIS build's layout, so a change
+# that moves a path-keyed widget, or unparents a named one, passes all of them
+# and is found only when somebody upgrades. The forecast model pick, the map
+# panels' hover box and typed time zones all got through that way.
+#
+# The fixture beside this file is the settings.json the released 0.4.0 build
+# (95032de) wrote through its own capture and close, after a harness had moved
+# every picker off its default: each combo to its last item, each switch
+# flipped, each empty field filled with KATL, and the forecast card pinned to
+# CONUS, HRRR and a listed cycle. It holds no credentials and no paths. One
+# value differs from what the harness left: interactive_mode. The harness wrote
+# it True after the walk had switched Interactive off, and 0.4.0 writes that
+# key on every toggle, so a file 0.4.0 wrote on its own never disagrees with
+# its switches.
+SETTINGS_040 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "test_ui_state_settings_040.json")
+
+_SAT_PANEL = ("QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite"
+              "/SatSectorMapPanel@1")
+_RADAR_PANEL = ("QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Radar"
+                "/RadarMapPanel@1")
+_MESO_FHR_TWIN = ("QTabWidget@1/QStackedWidget@sib:0/QWidget@tab:Tropical"
+                  "/QScrollArea@0.0/QWidget@sib:0/QWidget@sib:0/QWidget@0"
+                  "/QWidget@1/QWidget@3/QComboBox@2/QLineEdit@sib:0")
+_DTG_ZONE_TWIN = "QFrame@7/QWidget@2/QComboBox@3/QLineEdit@sib:0"
+
+# The line edit inside an editable combo has no attribute of its own, so 0.4.0
+# keyed it by layout path. Each one sat inside the combo named here.
+_TWINS_040 = {
+    ("Satellite & Radar",
+     "QTabWidget@0/QStackedWidget@sib:0/QWidget@tab:Satellite/QScrollArea@0"
+     "/QWidget@sib:0/QWidget@sib:0/QFrame@0/QWidget@2/QComboBox@2"
+     "/QLineEdit@sib:0"): "sat_storm",
+    ("Specialty Plots", _MESO_FHR_TWIN): "meso_fhr",
+    ("Utilities", "QFrame@1/QWidget@3/QComboBox@1/QLineEdit@sib:0"):
+        "nwstext_type",
+    ("Utilities", _DTG_ZONE_TWIN): "dtg_zone",
+}
+
+# Values changed on top of the file (never keys), for the two breaks its
+# mechanical choices cannot show.
+CHOICES_040 = {
+    # Every switch was flipped, so both boxes on each map panel read False,
+    # and a value restored one box over looks exactly like one restored home.
+    # Each panel gets one of the two mixed choices a real user makes.
+    "Satellite & Radar": {
+        f"{_SAT_PANEL}/QCheckBox@6.0": ["check", True],    # Generate on pick
+        f"{_SAT_PANEL}/QCheckBox@6.1": ["check", False],   # hover preview
+        f"{_RADAR_PANEL}/QCheckBox@6.0": ["check", False],
+        f"{_RADAR_PANEL}/QCheckBox@6.1": ["check", True],
+    },
+    # Every zone and hour came off its menu, and the combo's own key carries
+    # one of those alone. A TYPED value is not in the menu, so only the line
+    # edit's key brought it back; 0.4.0 wrote it under both keys, as here.
+    "Specialty Plots": {"@meso_fhr": ["combo", "3"],
+                        _MESO_FHR_TWIN: ["line", "3"]},
+    "Utilities": {"@dtg_zone": ["combo", "Asia/Kolkata"],
+                  _DTG_ZONE_TWIN: ["line", "Asia/Kolkata"]},
+}
+
+# Where _load_settings puts each top-level key the file carries.
+TOP_LEVEL_040 = {
+    "interactive_mode": "_interactive_pref",
+    "saved_look": "_saved_look_pref",
+    "preview_first": "preview_first",
+    "goes_prefetch_enabled": "goes_prefetch_enabled",
+    "jobs_collapsed": "_jobs_collapsed",
+    "ai_backend": "ai_backend",
+    "update_check_enabled": "update_check_enabled",
+    "recent_products": "_recent_products",
+    "job_durations": "_job_durations",
+    "map_popout": "_map_popout",
+}
+
+# Keys whose widget a deliberate change removed. The reason names the commit.
+_RAIL_ANIMATION = ("6979e6b removed the rail's Animate / Frames / FPS row: "
+                   "Generate makes the still, the player makes the loop")
+_GENERATE_ON_PICK = ("6979e6b removed Generate-on-pick from the map panels: "
+                     "Generate is one press on the map itself")
+RETIRED_040 = {
+    "Satellite & Radar": {
+        "@sat_animate_switch": _RAIL_ANIMATION,
+        "@sat_frames": _RAIL_ANIMATION,
+        "@sat_fps": _RAIL_ANIMATION,
+        "@radar_animate": _RAIL_ANIMATION,
+        "@radar_frames": _RAIL_ANIMATION,
+        "@radar_fps": _RAIL_ANIMATION,
+        f"{_SAT_PANEL}/QCheckBox@6.0": _GENERATE_ON_PICK,
+        f"{_RADAR_PANEL}/QCheckBox@6.0": _GENERATE_ON_PICK,
+    },
+}
+
+# Keys that fail today because of an open audit item. These are bugs, not
+# retirements: each maps to the item that fixes it, and the test fails once
+# the key restores, so the entry goes when the fix lands.
+PENDING_040 = {
+    # ed3ac04a (the hidden model combo), e7f7213d (hover in Generate-on-pick's
+    # old slot) and 5f19c1d3 (the players' depth and interval) all landed with
+    # the punch-list clusters, and their keys restore now.
+    # a typed value restores only through the line edit's path, which moved
+    "Specialty Plots": {"@meso_fhr": "303d6863", _MESO_FHR_TWIN: "303d6863"},
+    "Utilities": {"@dtg_zone": "303d6863", _DTG_ZONE_TWIN: "303d6863"},
+}
+
+# Widgets that are still here but that the picker snapshot deliberately skips
+# (fb_state_skip): their value lives in a settings key of its own, so letting
+# the snapshot restore it too would let a stale snapshot -- or a preset -- turn
+# a switch back on behind the reader. Held both ways: a key here that starts
+# restoring through the snapshot is a failure, and so is one that quietly
+# stops being honored by its own settings key (the tests below cover that
+# half).
+OWN_KEY_040 = {
+    "Regional Maps": {
+        "QCheckBox@0.0": "3dbf7423 -- the fan Pre-build switch keeps "
+                         "fan_prebuild_enabled",
+        "QComboBox@0.3": "3dbf7423 -- the Saved-look combo keeps its own key",
+    },
+    "Specialty Plots": {
+        "@interactive_mode": "3dbf7423 -- the Interactive switch keeps its "
+                             "own key",
+    },
+}
+
+# Values the restore skips on purpose because the menu does not list them at
+# launch: since 6ee89a1 only a label still in the menu is restored, so a stale
+# one is never forced. Held both ways: restored, or listed and still not
+# restored, is a failure.
+UNLISTED_040 = {
+    "Regional Maps": {
+        "@fcst_run": "cycles are listed only once ⟳ asks the model server; "
+                     "0.4.0 dropped this pin on its own relaunch as well",
+    },
+}
+
+
+def _checkbox_saying(root, text):
+    """The one checkbox under `root` that reads `text`, or None."""
+    hits = [c for c in root.findChildren(QCheckBox)
+            if c.text().replace("&&", "&") == text]
+    assert len(hits) <= 1, f"{len(hits)} checkboxes read {text!r}"
+    return hits[0] if hits else None
+
+
+def _regional_saved_look(win):
+    page = win._tab_pages["Regional Maps"]
+    hits = [cb for cb in win._saved_look_combos if page.isAncestorOf(cb)]
+    assert len(hits) <= 1, f"{len(hits)} Saved-look combos on the page"
+    return hits[0] if hits else None
+
+
+def _loop_depth(win):
+    """The 0.4.0 player's depth label for the loop depth this build keeps."""
+    return lambda: f"{win._satrad_loop_frames} f"
+
+
+def _loop_interval(win):
+    """The 0.4.0 player's interval label for the interval this build keeps."""
+    return lambda: ("all" if win._satrad_loop_stride == 1
+                    else f"{win._satrad_loop_stride}n")
+
+
+# What each 0.4.0 path key named, found in this build by something that does
+# not move with the layout. A map-panel checkbox is found by its own words,
+# which is how a key restoring onto the wrong box shows up: the box that reads
+# 'Preview sector on hover' holds the value saved for Generate-on-pick.
+PATHS_040 = {
+    ("Regional Maps", "QCheckBox@0.0"): lambda win: _checkbox_saying(
+        win._tab_pages["Regional Maps"],
+        "Live figures — view the chart in the app instead of saving a PNG"),
+    ("Regional Maps", "QComboBox@0.3"): _regional_saved_look,
+    ("Satellite & Radar", f"{_SAT_PANEL}/QComboBox@0.1"):
+        lambda win: win.sat_map_panel.bird_combo,
+    ("Satellite & Radar", f"{_RADAR_PANEL}/QComboBox@0.2"):
+        lambda win: win.radar_map_panel.grid_combo,
+}
+for _attr, _panel in (("sat_map_panel", _SAT_PANEL),
+                      ("radar_map_panel", _RADAR_PANEL)):
+    for _slot, _words in (("6.0", "Generate immediately on pick"),
+                          ("6.1", "Preview sector on hover")):
+        PATHS_040[("Satellite & Radar", f"{_panel}/QCheckBox@{_slot}")] = (
+            lambda win, a=_attr, t=_words: _checkbox_saying(getattr(win, a), t))
+    PATHS_040[("Satellite & Radar",
+               f"{_panel}/MapPlayerControls@4/QComboBox@6")] = _loop_depth
+    PATHS_040[("Satellite & Radar",
+               f"{_panel}/MapPlayerControls@4/QComboBox@7")] = _loop_interval
+
+# _load_settings exports these; the test puts them back.
+_ENV_FROM_SETTINGS = ("EUMETSAT_KEY", "EUMETSAT_SECRET", "ANTHROPIC_API_KEY",
+                      "FROSTBYTE_BRIEFING_MODEL", "FROSTBYTE_AI_MODEL",
+                      "FROSTBYTE_AI_BACKEND", "FROSTBYTE_LLM_MODEL_NAME")
+
+
+def _named_040(win, tab, key):
+    """What a 0.4.0 key named: a widget, a reader for the setting that took
+    over a removed dial's value, or None when nothing is left to name."""
+    if (tab, key) in _TWINS_040:
+        return getattr(win, _TWINS_040[(tab, key)]).lineEdit()
+    if (tab, key) in PATHS_040:
+        return PATHS_040[(tab, key)](win)
+    assert key.startswith("@"), (
+        f"{tab} › {key}: a 0.4.0 path key with no entry in PATHS_040; "
+        f"say which widget it named")
+    w = getattr(win, key[1:], None)
+    return w if isinstance(w, (QComboBox, QCheckBox, QLineEdit)) else None
+
+
+def _read(target):
+    if isinstance(target, QComboBox):
+        return target.currentText()
+    if isinstance(target, QCheckBox):
+        return bool(target.isChecked())
+    if isinstance(target, QLineEdit):
+        return target.text()
+    return target()
+
+
+def _clear(w, saved):
+    """Take `w` off its saved value with its signals blocked, so no cascade
+    runs and nothing starts. Text is emptied outright: a storm that an earlier
+    test typed into the Satellite card is what the restore's own handlers
+    would go and probe tcweb for. A switch or a menu pick is moved only when
+    it already shows the saved value, which would pass whether or not its key
+    restored anything."""
+    w.blockSignals(True)
+    try:
+        if isinstance(w, QLineEdit):
+            w.setText("")
+        elif isinstance(w, QComboBox) and w.isEditable():
+            w.setEditText("")
+        elif isinstance(w, QComboBox) and w.currentText() == saved:
+            other = [i for i in range(w.count()) if w.itemText(i) != saved]
+            if other:
+                w.setCurrentIndex(other[0])
+        elif isinstance(w, QCheckBox) and w.isChecked() == saved:
+            w.setChecked(not saved)
+    finally:
+        w.blockSignals(False)
+
+
+def _launch_on(win, data, tmp_path):
+    """Load `data` as settings.json and restore it the way a launch does:
+    _load_settings, then _restore_ui_state. Returns what each top-level key
+    loaded as, and for each picker key (named, value now, value listed)."""
+    cfg = tmp_path / "settings.json"
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        # Every write the restore's own handlers make lands here too.
+        mp.setattr(win, "_config_dir", lambda: str(tmp_path))
+        mp.setattr(win, "_config_path", lambda: str(cfg))
+        unset = object()
+        for attr in TOP_LEVEL_040.values():
+            setattr(win, attr, unset)
+        win._load_settings()
+        loaded = {k: getattr(win, a) for k, a in TOP_LEVEL_040.items()}
+
+        named = {}
+        for tab, entries in data["ui_state"].items():
+            for key, (_kind, saved) in entries.items():
+                target = named[(tab, key)] = _named_040(win, tab, key)
+                if isinstance(target, QWidget):
+                    _clear(target, saved)
+        win._restore_ui_state()
+        _settle(300)
+        got = {}
+        for (tab, key), target in named.items():
+            saved = data["ui_state"][tab][key][1]
+            listed = (not isinstance(target, QComboBox)
+                      or target.findText(str(saved)) >= 0)
+            got[(tab, key)] = (target,
+                               None if target is None else _read(target),
+                               listed)
+    return loaded, got
+
+
+def test_the_0_4_0_lists_name_only_keys_the_file_has():
+    """RETIRED, PENDING and UNLISTED name keys the 0.4.0 file really has, no
+    key sits on two of them, CHOICES_040 edits values and never adds a key,
+    and every top-level key is accounted for."""
+    with open(SETTINGS_040, encoding="utf-8") as f:
+        data = json.load(f)
+    ui = data["ui_state"]
+    assert set(data) == set(TOP_LEVEL_040) | {"ui_state"}
+    seen = set()
+    for table in (RETIRED_040, PENDING_040, UNLISTED_040, OWN_KEY_040,
+                  CHOICES_040):
+        for tab, keys in table.items():
+            for key in keys:
+                assert key in ui.get(tab, {}), f"{tab} › {key} is not in the file"
+                if table is not CHOICES_040:
+                    assert (tab, key) not in seen, f"{tab} › {key} listed twice"
+                    seen.add((tab, key))
+    for tab, key in list(_TWINS_040) + list(PATHS_040):
+        assert key in ui.get(tab, {}), f"{tab} › {key} is not in the file"
+
+
+def test_a_settings_file_written_by_0_4_0_restores_every_key_it_still_can(
+        tmp_path):
+    """Load the released build's settings.json the way a launch does, and
+    hold every key to one of five outcomes: its value is back on the widget
+    it named; that widget is gone by a commit named on RETIRED_040; an open
+    item on PENDING_040 is why it fails; the widget keeps its own settings key
+    and the snapshot skips it on purpose (OWN_KEY_040); or the menu does not
+    list the value at launch (UNLISTED_040). A pending key that starts restoring fails too,
+    so the list cannot outlive the fixes it waits on."""
+    win = window()
+    with open(SETTINGS_040, encoding="utf-8") as f:
+        data = json.load(f)
+    for tab, edits in CHOICES_040.items():
+        data["ui_state"][tab].update(edits)
+
+    with pytest.MonkeyPatch.context() as env:
+        for name in _ENV_FROM_SETTINGS:
+            if name in os.environ:
+                env.setenv(name, os.environ[name])
+            else:
+                env.delenv(name, raising=False)
+        try:
+            loaded, got = _launch_on(win, data, tmp_path)
+        finally:
+            # This run's own settings again. The pickers stay on 0.4.0's:
+            # putting the earlier ones back switches Tropical Auto on, and
+            # its first tick fetches storms off the network on a thread
+            # that is still running when the interpreter exits.
+            win._load_settings()
+
+    problems = [f"top level › {k}: saved {data[k]!r}, loaded {v!r}"
+                for k, v in loaded.items() if v != data[k]]
+    for (tab, key), (target, value, listed) in got.items():
+        saved = data["ui_state"][tab][key][1]
+        where = f"{tab} › {key}"
+        restored = target is not None and value == saved
+        if key in RETIRED_040.get(tab, {}):
+            if target is not None:
+                problems.append(f"{where} is on RETIRED_040 but still names "
+                                f"a live {type(target).__name__}")
+        elif key in PENDING_040.get(tab, {}):
+            if restored:
+                problems.append(f"{where} restores now; remove it from "
+                                f"PENDING ({PENDING_040[tab][key]})")
+        elif key in OWN_KEY_040.get(tab, {}):
+            if restored:
+                problems.append(f"{where} restores through the snapshot now; "
+                                f"remove it from OWN_KEY_040 "
+                                f"({OWN_KEY_040[tab][key]})")
+        elif key in UNLISTED_040.get(tab, {}):
+            if restored:
+                problems.append(f"{where} restores now; remove it from "
+                                f"UNLISTED_040")
+            elif listed:
+                problems.append(f"{where}: {saved!r} is in the menu now and "
+                                f"still did not restore (got {value!r})")
+        elif target is None:
+            problems.append(f"{where}: the widget it named in 0.4.0 is gone; "
+                            f"restore the key, or retire it on RETIRED_040 "
+                            f"with the commit that removed the widget")
+        elif not restored:
+            problems.append(f"{where}: saved {saved!r}, restored {value!r}")
+    assert not problems, "\n".join(problems)
+
+# the forecast model, and the switches that keep their own settings
+# --------------------------------------------------------------------------
+def test_the_forecast_model_is_saved_and_restored():
+    """The model row's buttons are a view of a hidden combo, and that combo
+    had no parent: the snapshot walks the tab page's children, so the model
+    was never written at close nor restored at launch. A 0.4.0 settings file's
+    '@fcst_model' was dropped, presets lost it, and every relaunch came back
+    on GFS."""
+    win = window()
+    win.fan_prebuild_enabled = False          # no rota builds from this test
+    tab = "Regional Maps"
+    page = win._tab_pages[tab]
+    assert page.isAncestorOf(win.fcst_model), "the model combo is nobody's child"
+    assert not win.fcst_model.isVisible()
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_model.setCurrentText("HRRR")
+    _settle(50)
+    snap = win._capture_ui_state()
+    assert snap[tab].get("@fcst_model") == ["combo", "HRRR"]
+    win.fcst_model.setCurrentText("GFS")
+    _settle(50)
+    win._apply_ui_state(snap)                 # a relaunch, or a ★ preset
+    _settle(50)
+    assert win.fcst_model.currentText() == "HRRR"
+    # what a 0.4.0 settings.json wrote comes back too
+    win.fcst_model.setCurrentText("GFS")
+    win._apply_ui_state({tab: {"@fcst_region": ["combo", "CONUS"],
+                               "@fcst_model": ["combo", "NAM"]}})
+    assert win.fcst_model.currentText() == "NAM"
+    win.fcst_model.setCurrentText("GFS")
+
+
+def test_a_control_with_its_own_setting_is_left_out_of_the_snapshot(
+        monkeypatch):
+    """🔁 Pre-build writes fan_prebuild_enabled when flipped, and the
+    snapshot is written only at a clean close. After a crash the stale
+    snapshot switched a user's OFF back ON, and loading a preset did the same
+    and started the rota. The Interactive switches and the Saved-look combos
+    are the same two-place shape."""
+    win = window()
+    writes = []
+    monkeypatch.setattr(win, "_update_config",
+                        lambda **kw: writes.append(kw), raising=False)
+    own = [win.fan_prebuild] + list(win._interactive_switches) \
+        + list(win._saved_look_combos)
+    snap = win._capture_ui_state()
+    for tab in win._UI_STATE_TABS:
+        keys = dict(win._ui_state_slots(tab))
+        for w in own:
+            if w in keys:
+                assert keys[w] not in snap[tab], \
+                    f"{keys[w]} is saved in the picker snapshot too"
+    assert "@fan_prebuild" not in snap["Regional Maps"]
+
+    win.fan_prebuild.blockSignals(True)
+    win.fan_prebuild.setChecked(False)
+    win.fan_prebuild.blockSignals(False)
+    win.fan_prebuild_enabled = False
+    stale = {"Regional Maps": {"@fan_prebuild": ["check", True]}}
+    win._apply_ui_state(stale)                # a stale close, or a preset
+    _settle(50)
+    assert not win.fan_prebuild.isChecked(), "a stale snapshot turned it back on"
+    assert not win.fan_prebuild_enabled
+    assert not [w for w in writes if "fan_prebuild_enabled" in w]

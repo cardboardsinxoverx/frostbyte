@@ -71,6 +71,7 @@ from scipy.interpolate import griddata
 from siphon.catalog import TDSCatalog
 
 import weather_maps as wm
+import fb_softfail            # sidecar beside each chart; follow() on a moved frame
 import antarctica_weather_maps as ant   # reuse its PURE helpers + station list
 from fb_legend import attach_legend   # single-draw legend attach
 try:
@@ -142,6 +143,81 @@ def _dedupe_seam(lon, *fields):
     return (lon, *fields)
 
 
+# THE RUN THIS PROCESS DRAWS. main() resolves 'latest' ONCE and pins every
+# fetch to that cycle's own THREDDS catalog, as forecast_maps does. The
+# fetchers used to re-read latest.xml each time, so a cycle posting in the
+# middle of an animation moved the later frames onto the new run while
+# RUN_DT, the titles, the F-hours and the ANIM_RUN line stayed on the old one.
+_RUN_CAT = None
+
+
+def _gfs_catalog():
+    """The catalog every fetch opens: this run's own once pinned, else latest."""
+    return _RUN_CAT or GFS_CATALOG
+
+
+def _resolve_run():
+    """Resolve the newest GFS cycle and pin this process to it: sets
+    ant.RUN_DT (which the titles, valid times and ANIM_RUN read) and
+    _RUN_CAT from ONE read of latest.xml, so the run named and the run drawn
+    can't be two different reads apart. If the catalog can't be read, the
+    adapter's resolver retries or guesses the cycle, unpinned; the reply check
+    below then refuses any field that came from a different run."""
+    global _RUN_CAT
+    _RUN_CAT = None
+    try:
+        name = getattr(TDSCatalog(GFS_CATALOG).datasets[0], 'name', '') or ''
+        m = ant._DSNAME_RE.search(name)
+        if m:
+            ant.RUN_DT = datetime.strptime(m.group(1) + m.group(2),
+                                        '%Y%m%d%H%M').replace(tzinfo=timezone.utc)
+            _RUN_CAT = GFS_CATALOG.replace('latest.xml', name + '/catalog.xml')
+            logging.info(f"Latest GFS cycle: {ant.RUN_DT:%Y-%m-%d %HZ} "
+                         f"(every fetch is pinned to it).")
+            return
+    except Exception as e:
+        logging.warning(f"Could not read the GFS cycle from the catalog: {e}")
+    ant._resolve_run()
+
+
+def _gfs_hours(hours):
+    """Snap the requested hours onto the GFS 3-hourly ladder, ONCE, up front
+    (forecast_maps' _preflight_hours does the same). NCSS answers a time it
+    doesn't have with the nearest one it does, so a 1-hour step drew F000's
+    fields under an 'F001' title and a valid time an hour off."""
+    snapped = sorted({min(int(round(h / 3.0)) * 3, 384) for h in hours})
+    if snapped != list(hours):
+        logging.info("GFS posts every 3 hours, so the forecast hours were "
+                     "moved to the nearest ones it has: "
+                     + ", ".join(f"hour {h}" for h in snapped) + ".")
+    return snapped
+
+
+def _refuse_other_hour(data, valid_dt):
+    """Raise unless an NCSS reply is the hour -- and the run -- it was asked
+    for. The server snaps a time it doesn't carry to the nearest one it does
+    (a run still posting, an off-ladder hour) and says so only in the reply's
+    coordinates; a chart titled with the requested hour must not show another.
+    Same 90-minute tolerance as forecast_maps' fetchers."""
+    if valid_dt is None:
+        return
+    if valid_dt.tzinfo is None:
+        valid_dt = valid_dt.replace(tzinfo=timezone.utc)
+    valid, ref = wm.ncss_reply_times(data)
+    for t in valid:
+        if abs((t - valid_dt).total_seconds()) > 5400:
+            raise RuntimeError(
+                f"the GFS run has no field valid {valid_dt:%d %b %HZ} (the "
+                f"server offered {t:%d %b %HZ}); skipping it rather than "
+                f"drawing one time under another's label")
+    run = ant.RUN_DT
+    for r in ref:
+        if run is not None and r != run:
+            raise RuntimeError(
+                f"the server answered from the {r:%d %b %HZ} GFS run, not the "
+                f"{run:%d %b %HZ} run this chart is titled with; skipping it")
+
+
 def _fetch_isobaric(lat_max, level, valid_dt=None, want_thermo=False):
     """GFS isobaric fields on the NATIVE grid over the whole SH cap. Returns
     {lon,lat,hgt,u,v,temp,rh} (2-D), lon folded to -180..180 and sorted
@@ -154,7 +230,7 @@ def _fetch_isobaric(lat_max, level, valid_dt=None, want_thermo=False):
     n, s, w, e = ant._clamped_box(_cap(lat_max))
     # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
     # banner's source list — the chip names every dataset a chart drew from.
-    ds = wm.latest_dataset(GFS_CATALOG).subset()
+    ds = wm.latest_dataset(_gfs_catalog()).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
@@ -167,6 +243,7 @@ def _fetch_isobaric(lat_max, level, valid_dt=None, want_thermo=False):
     if valid_dt is not None:
         q.time(valid_dt)
     data = ant._polite_get_data(ds, q, 'GFS NCSS')
+    _refuse_other_hour(data, valid_dt)
 
     def gv(name, alt=None):
         for nm in [name] + (alt or []):
@@ -212,7 +289,7 @@ def _fetch_surface(lat_max, valid_dt=None):
     n, s, w, e = ant._clamped_box(_cap(lat_max))
     # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
     # banner's source list — the chip names every dataset a chart drew from.
-    ds = wm.latest_dataset(GFS_CATALOG).subset()
+    ds = wm.latest_dataset(_gfs_catalog()).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
@@ -228,6 +305,7 @@ def _fetch_surface(lat_max, valid_dt=None):
     if valid_dt is not None:
         q.time(valid_dt)
     data = ant._polite_get_data(ds, q, 'GFS sfc')
+    _refuse_other_hour(data, valid_dt)
 
     def gv(name):
         try:
@@ -653,6 +731,10 @@ def _finish(fig, ax, cf, cbar_label, title, valid_dt, product, lat_max, src_line
     out = os.path.join(wm.OUTPUT_DIR, f"{tag}_{valid_dt.strftime('%Y%m%d_%H%MZ')}.png")
     plt.savefig(out, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
+    # Saved without weather_maps.save_map_buf, so its sidecar hook is called
+    # here: what the layers above lost lands beside this chart.
+    fb_softfail.attach(out)
+    _SAVED.append(out)
     logging.info(f"✅ Saved: {out}")
     print(f"✅ Saved: {out}", flush=True)
 
@@ -846,7 +928,7 @@ def render_jet300(lat_max, lon0, valid_dt):
     """300 hPa jet with the ENGINE's full classification suite: STJ/PFJ/AJ
     airmass classes (500-hPa thermal + |lat| + height-floor + curvature gates),
     gradient-wind-scaled thresholds, TC firewall, per-class isotach streaks,
-    per-core axis streamlines, and starred jet maxima — ported from
+    crest-of-maximum-wind jet axes, and starred jet maxima — ported from
     generate_upper_air_map onto the polar disc."""
     from matplotlib.colors import BoundaryNorm, ListedColormap
     d = _fetch_isobaric(lat_max, 30000, _fetch_dt(valid_dt))
@@ -889,22 +971,29 @@ def render_jet300(lat_max, lon0, valid_dt):
         # vorticity via the module-global compute_vorticity; SH cyclones have
         # negative raw zeta, so flip ONLY around this call (a process-global
         # patch would double-flip z500's own manual negation).
+        #
+        # The firewall is for TROPICAL cyclones: the detector keeps a closed
+        # low only if its 500-hPa core is warm and it sits equatorward of
+        # wm.TC_ZONE_LAT_MAX_DEG, so the temperature is read FIRST. On this
+        # disc that leaves the zone empty nearly always, which is the point --
+        # it used to blank the jet beside every Southern Ocean low.
+        t500_c, cls = None, None
+        if d5 and d5.get('temp') is not None \
+                and np.asarray(d5['temp']).shape == wind_kts.shape:
+            t500_c = np.asarray(d5['temp'], dtype='float64') - 273.15
         _orig_cv = wm.compute_vorticity
         wm.compute_vorticity = lambda uu, vv, la, lo: -_orig_cv(uu, vv, la, lo)
         try:
-            tc_zone, tc_centres = wm.detect_closed_low_zone(lon, lat, hgt, u, v)
+            tc_zone, tc_centres = wm.detect_closed_low_zone(
+                lon, lat, hgt, u, v, temp_500=t500_c)
         finally:
             wm.compute_vorticity = _orig_cv
         cyc = wm.compute_cyclonic_curvature(u, v, lat, lon,
                                             smooth_sigma=1.0 * _sig,
                                             kappa_sigma=3.0 * _sig)
-        vortex_cell = tc_zone | ((cyc > 1.0 / wm.TC_CURV_RADIUS_M) &
-                                 (wind_kts >= 45))
+        vortex_cell = wm.jet_vortex_cell(tc_zone, cyc, wind_kts)
         gw = wm.gradient_wind_speed_factor(hgt, lon, lat, cyc, wind_kts)
-        t500_c, cls = None, None
-        if d5 and d5.get('temp') is not None \
-                and np.asarray(d5['temp']).shape == wind_kts.shape:
-            t500_c = np.asarray(d5['temp'], dtype='float64') - 273.15
+        if t500_c is not None:
             cls = wm.classify_jet_airmass(t500_c, cyc, lat, hgt, 30000,
                                           wind_kts=wind_kts)
         if cls is not None:
@@ -949,13 +1038,10 @@ def render_jet300(lat_max, lon0, valid_dt):
             core_eff = core_thr * _gw_gate
             mask_eff = mask_thr * _gw_gate
             jet_mask = wind_kts >= mask_eff
-            # Integrate on the FLOW (vortex firewall only); the speed floor is
-            # applied to the drawn line afterwards by wm.clip_jet_axis. A
-            # speed-NaN'd field kills the whole trajectory the first time the
-            # streamline crosses its own membership isotach — see the helper.
+            # Where an axis may run: jet-grade air outside the vortex
+            # firewall. A test on the LINE -- the crest walk reads the whole
+            # wind and ends where the air under it stops being jet-grade.
             jet_grade = (wind_kts >= mask_eff * 0.85) & (~vortex_cell)
-            u_jet = np.where(~vortex_cell, u_kt_sm, np.nan)
-            v_jet = np.where(~vortex_cell, v_kt_sm, np.nan)
             color_field = np.select(_sel, [-40.0, -20.0, 0.0])
             ext = [-180.0, 180.0, -90.0, float(lat_max)]
             cores = wm.select_jet_cores(lon, lat, wind_kts, u_kt_sm, v_kt_sm, cls,
@@ -972,44 +1058,33 @@ def render_jet300(lat_max, lon0, valid_dt):
                                         wm.JET_CLASS_COLORS[wm.JET_STJ],
                                         wm.JET_SUP_COLOR])
             norm_jets = BoundaryNorm([-80, -34, -16, 5, 40], cmap_jets.N)
-            # Regrid the vector field to PROJECTED space ONCE (rotating the
-            # vectors into the map frame). streamplot with transform= would
-            # redo this per seed — ~20 seeds × a hemispheric regrid is what
-            # once blew a 500 s render budget.
-            from cartopy.vector_transform import vector_scalar_to_grid
-            # jet_grade rides along as a scalar so the post-trim happens on the
-            # same projected grid the streamlines were integrated on.
-            xs, ys, uP, vP, cP, lwP, gP = vector_scalar_to_grid(
-                ccrs.PlateCarree(), proj, 240, lon, lat, u_jet, v_jet,
-                color_field, lw_dyn, jet_grade.astype(float))
-            keepP = np.isfinite(gP) & (gP >= 0.5)
-            x1p, y1p = xs[0, :], ys[:, 0]
-            drawn_seeds = {cid: [] for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ)}
-            for c in sorted(cores, key=lambda k: -k['kt']):
-                if not c.get('seed', True):
-                    continue          # secondary max: star only, no axis
-                near = [s for s in drawn_seeds[c['cls']]
-                        if np.hypot((s[0] - c['lon']) * np.cos(np.deg2rad(c['lat'])),
-                                    s[1] - c['lat']) < 2.0]
-                if near:
-                    continue
-                px, py = proj.transform_point(
-                    float(np.clip(c['lon'], -180.0 + d_deg, 180.0 - d_deg)),
-                    float(np.clip(c['lat'], -90.0 + d_deg, lat_max - d_deg)),
-                    ccrs.PlateCarree())
-                if not (x1p[0] < px < x1p[-1] and y1p[0] < py < y1p[-1]):
-                    continue
-                try:
-                    _strm = ax.streamplot(x1p, y1p, uP, vP, color=cP,
-                                          cmap=cmap_jets, norm=norm_jets,
-                                          linewidth=lwP, arrowsize=3.0,
-                                          start_points=[(px, py)], density=2.0,
-                                          integration_direction='both',
-                                          zorder=4.5)
-                    wm.clip_jet_axis(ax, _strm, xs, ys, keepP)
-                    drawn_seeds[c['cls']].append((c['lon'], c['lat']))
-                except Exception as _se:
-                    logging.warning(f"jet axis streamline skipped: {_se}")
+            # The axes: the engine's crest tracer, the same body the sector
+            # charts and the browser globe draw from. An axis is the line of
+            # MAXIMUM WIND through its jet maxima -- it used to be a
+            # streamline seeded at each max, and a streamline peels off the
+            # core onto the jet's shoulder (see wm.trace_jet_ridges). The
+            # walk is great-circle on the sphere over a ring of longitudes,
+            # so the disc needs no projected regrid and the pole is not a
+            # special case.
+            try:
+                for _ln in wm.trace_jet_ridges(lon, lat, wind_kts, u_kt_sm,
+                                               v_kt_sm, jet_grade, cores):
+                    _c = _ln["core"]
+                    _segs, _vals = wm.draw_jet_axis_line(
+                        ax, _ln["pts"], lon, lat, color_field, lw_dyn,
+                        cmap_jets, norm_jets)
+                    if _segs and _ln["arrow"]:
+                        # the arrow wears the colour of the line it caps
+                        _ac = wm.jet_axis_end_color(
+                            _vals, cmap_jets, norm_jets,
+                            wm.JET_SUP_COLOR if _c.get('superposed')
+                            else wm.JET_CLASS_COLORS[_c['cls']])
+                        wm.arrow_jet_axis_end(ax, _segs[-3:], lon[0, :],
+                                              lat[:, 0], u_kt_sm, v_kt_sm,
+                                              color=_ac, ordered=True)
+            except Exception as _se:
+                fb_softfail.note("300 mb jet axes", _se)
+                logging.warning(f"jet axes skipped: {_se}")
             # Jet-max stars + tags (engine styling; place_map_label reads
             # wm.EXTENT, which main() points at this disc).
             if hasattr(wm, 'reset_label_anchors'):
@@ -1063,7 +1138,13 @@ def render_jet300(lat_max, lon0, valid_dt):
 
 def render_pwat(lat_max, lon0, valid_dt):
     """Precipitable water — moisture intrusions toward the continent."""
-    data = wm.fetch_gfs_pwat(_cap(lat_max), valid_dt=(valid_dt if _FHR > 0 else None), buffer=2.0)
+    # Pinned to this run, and a forecast hour the run doesn't carry is refused
+    # rather than drawn from a neighbor (analysis keeps fetch_gfs_pwat's own
+    # chart-hour rule, which deliberately asks for the hour being drawn).
+    data = wm.fetch_gfs_pwat(
+        _cap(lat_max), valid_dt=(valid_dt if _FHR > 0 else None), buffer=2.0,
+        catalog=_gfs_catalog(),
+        reply_check=((lambda d: _refuse_other_hour(d, valid_dt)) if _FHR > 0 else None))
     if not data:
         logging.error("pwat fetch failed."); return
     lon = ant._norm_lon180(np.asarray(data['lon'])); lat = np.asarray(data['lat'])
@@ -1373,8 +1454,38 @@ PRODUCTS = {
 }
 
 _FHR = 0   # forecast hour currently being rendered (0 = analysis)
+_SAVED = []   # every chart this process wrote; main() exits 1 when it stays empty
 _DRAW_OBS = True   # SYNOP obs overlay on mslp (--no-obs disables; forecast
                    # hours > ~6 h auto-skip: obs are stale next to the fill)
+
+
+def _new_frames_dir(parent, stem):
+    """A frames folder no other run shares -- not even one started in the same
+    second, which the timestamp alone would have handed to both."""
+    now = datetime.now(timezone.utc)
+    for k in range(120):
+        d = os.path.join(parent, f"{stem}_{now + timedelta(seconds=k):%Y%m%d%H%M%S}")
+        try:
+            os.makedirs(d)
+            return d
+        except FileExistsError:
+            continue
+    d = os.path.join(parent, f"{stem}_{now:%Y%m%d%H%M%S}_{os.getpid()}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _park_stage(stage, real_out):
+    """Whatever else an hour left in its staging folder goes to the output
+    folder, where a still's sidecars always landed; then the folder goes."""
+    try:
+        for fn in os.listdir(stage):
+            src = os.path.join(stage, fn)
+            if os.path.isfile(src):
+                os.replace(src, os.path.join(real_out, fn))
+        os.rmdir(stage)
+    except OSError:
+        pass
 
 
 def main():
@@ -1413,17 +1524,23 @@ def main():
     # mask, select_jet_cores diagnostics and place_map_label all read it.
     wm.EXTENT[:] = [-180.0, 180.0, -90.0, lat_max]
     # Own output subfolder (matches the forecast adapter's output/antarctica/
-    # convention). Every save path — statics, animation frame dirs, and the
-    # mtime-scan frame collector — flows through wm.OUTPUT_DIR, so one redirect
-    # covers them all; the dedicated folder also means the collector can never
-    # sweep a concurrently-rendering sector product into an animation.
-    wm.OUTPUT_DIR = os.path.join(os.getcwd(), 'output', 'antarctica', 'polar')
+    # convention). Every save path flows through wm.OUTPUT_DIR, so one
+    # redirect covers stills and animation frame dirs alike. An animation
+    # renders each hour into a private staging folder inside its own frames
+    # folder (below), so a second run of the SAME product at the same time --
+    # the fan rota's piece beside a person's Generate -- can't take its frames.
+    # Through fb_paths, not the cwd: the GUI's lanes divert a run into the
+    # scratch with FROSTBYTE_OUTPUT, and a cwd path ignored it -- the fan
+    # rota filed every background polar frame into the real output tree.
+    import fb_paths
+    wm.OUTPUT_DIR = fb_paths.output_dir('antarctica_polar')
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-    hours = ant._parse_fhr_spec(args.fhr)
+    hours = _gfs_hours(ant._parse_fhr_spec(args.fhr))
     # Always resolve the cycle: forecast hours need it for valid times, and
     # analysis fetches pin to it (see _fetch_dt) so NCSS can't silently serve a
-    # few forecast hours into the run. Falls back gracefully to unpinned.
-    ant._resolve_run()
+    # few forecast hours into the run. Every fetch then opens that cycle's own
+    # catalog (see _resolve_run); falls back to unpinned when it can't.
+    _resolve_run()
     _RUN0 = ant.RUN_DT
 
     animate = bool(args.animate)
@@ -1454,44 +1571,73 @@ def main():
                     PRODUCTS[name](lat_max, lon0, v)
                 except Exception as e:
                     logging.error(f"'{name}' F{h:03d} failed: {e}")
+        if not _SAVED:
+            # The GUI's success banner reads the exit code (forecast_maps
+            # exits 1 here too): a THREDDS outage must not read as success.
+            logging.error("No charts were produced — every requested "
+                          "product/hour failed (see the errors above).")
+            sys.exit(1)
         return
 
     # --- animation: one product across the forecast range ---
     if args.product == 'all':
-        logging.error("--animate needs a single product, not 'all'."); return
+        logging.error("--animate needs a single product, not 'all'."); sys.exit(2)
     if len(hours) < 2:
-        logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6."); return
+        logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6."); sys.exit(2)
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-    frames_dir = os.path.join(
-        wm.OUTPUT_DIR, f"anim_antpolar_{args.product}_"
-        f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
-    os.makedirs(frames_dir, exist_ok=True)
+    real_out = wm.OUTPUT_DIR
+    frames_dir = _new_frames_dir(real_out, f"anim_antpolar_{args.product}")
+    # THE CYCLE, said before the first ANIM_FRAME: the GUI's fan rota files
+    # every hour under the run it came out of, so a piece off a newer cycle is
+    # never shown beside an older one.
+    if ant.RUN_DT is not None:
+        print(f"ANIM_RUN {ant.RUN_DT:%Y%m%d%H}", flush=True)
     frames = []
     for i, h in enumerate(hours):
         _FHR = h
         _CACHE.clear()              # one hour's fields at a time; capped memory
         print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
               f"Rendering F{h:03d}...", flush=True)
-        before = {fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                  for fn in os.listdir(wm.OUTPUT_DIR)
-                  if fn.startswith(f"ant_polar_{args.product}")}
+        # PRIVATE STAGING. The hour renders into its own folder inside this
+        # run's frames folder and is collected from there alone. The old
+        # collector diffed the shared day folder by name and mtime, so the fan
+        # rota's piece and a person's Generate of the same product swept up
+        # each other's hours: a jumbled, unlabeled loop, and a piece that
+        # announced no frames at all.
+        stage = os.path.join(frames_dir, f".stage-{i:03d}")
+        os.makedirs(stage, exist_ok=True)
+        wm.OUTPUT_DIR = stage
         try:
             PRODUCTS[args.product](lat_max, lon0, _valid(h))
         except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}"); continue
-        new = sorted(fn for fn in os.listdir(wm.OUTPUT_DIR)
-                     if fn.startswith(f"ant_polar_{args.product}") and fn.endswith('.png')
-                     and (fn not in before
-                          or os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn)) > before[fn] + 0.5))
+            logging.error(f"F{h:03d} failed: {e}")
+        finally:
+            wm.OUTPUT_DIR = real_out
+        new = sorted(fn for fn in os.listdir(stage) if fn.lower().endswith('.png'))
         for fn in new:
             dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-            shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+            # MOVE, not copy (forecast_maps' rule): the frame lives in the
+            # animation folder only. A copy left a 3 MB still in the day
+            # folder beside every frame -- 600 MB of duplicates per 0-384 fan.
+            shutil.move(os.path.join(stage, fn), dst)
+            fb_softfail.follow(os.path.join(stage, fn), dst)
             frames.append(dst)
+        _park_stage(stage, real_out)
+        if len(new) == 1:
+            # Light this hour's square on the model page NOW rather than when
+            # the whole piece lands (forecast_maps._live_frame_move's line).
+            try:
+                import fb_model_web
+                fb_model_web.make_proxies([frames[-1]])
+            except Exception as e:                            # noqa: BLE001
+                logging.debug(f"F{h:03d}: no web proxy ({e})")
+            print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}", flush=True)
     if len(frames) >= 2:
         print("PROGRESS 0.95 Encoding animation...", flush=True)
         ant._finish_animation(frames_dir, frames, fps)
     else:
         logging.error("Animation produced fewer than 2 frames; nothing to play.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

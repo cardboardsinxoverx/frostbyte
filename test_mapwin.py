@@ -20,9 +20,10 @@ THE RULES THESE PIN.
    instant; if it can make you wait behind twenty background jobs for the chart
    you actually clicked, it has made things worse than no prefetch at all.
 
-5. The cache key carries EVERY input. Same parameter at a different sector,
-   hour or model is a different chart. A key that forgot one would serve a
-   stale image under the right label -- the failure mode with no symptom.
+5. The cache key carries EVERY input. Same parameter at a different region,
+   sector or render switch is a different chart. A key that forgot one would
+   serve a stale image under the right label -- the failure mode with no
+   symptom.
 
 6. The US sector list spans two engines, and the RAP-only parameters GREY OUT
    on a GFS sector rather than vanishing. A button that disappears reads as a
@@ -35,9 +36,9 @@ THE RULES THESE PIN.
 """
 import base64
 import os
+import re
 import sys
 import time
-from datetime import datetime, timezone
 
 # Qt first, at module scope: the platform plugin is chosen before frostbyte_gui
 # imports, and the QApplication exists before the first widget.
@@ -47,11 +48,11 @@ import matplotlib                                        # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
-from PyQt6.QtCore import (Qt, QBuffer,                   # noqa: E402
-                          QIODevice, pyqtSignal)
+from PyQt6.QtCore import (Qt, QBuffer, QEvent,           # noqa: E402
+                          QIODevice, QProcess, pyqtSignal)
 from PyQt6.QtGui import QColor, QPixmap                  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
-                             QPushButton, QWidget)
+                             QLabel, QPushButton, QTabBar, QWidget)
 
 import fb_mapwin                                         # noqa: E402
 import frostbyte_gui                                     # noqa: E402
@@ -70,24 +71,55 @@ def owner():
     return _owner
 
 
-def forecast(w, hours=None, model=None):
-    """Put the panel on the FORECAST tab, the way a user does before an hour
-    or a model means anything. Analysis is tab 0 and answers F000 whatever the
-    box remembers, so every forecast test has to come through here."""
-    w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST)
-    if hours is not None:
-        w.fhr.setText(str(hours))
-        # setText is silent; a person typing an hour finishes editing, which is
-        # the signal the panel listens to (and what moves the time bar).
-        w.fhr.editingFinished.emit()
-    if model is not None:
-        w.model.setCurrentText(model)
-    return w
+@pytest.fixture(scope="session", autouse=True)
+def _put_the_owner_down():
+    """Take the launcher apart at the END of the session, in an order Qt
+    can survive.
+
+    Left to the interpreter's own teardown this module reported every test
+    passing and then dumped core, which is a broken CI signal whatever the
+    results line says. Two reasons, both about order:
+
+      * A QWebEngineProfile must outlive the pages on it. Python's exit
+        dropped the last reference to the window while its web views were
+        still alive -- "Release of profile requested but WebEnginePage
+        still not deleted. Expect troubles!", and then the trouble.
+      * A QProcess destroyed while its child runs prints exactly that and
+        leaves the child running. This suite flips live Auto switches, so
+        real chart and globe builds get spawned; they used to outlive
+        pytest entirely.
+
+    So: kill the children, close the window, and flush DeferredDelete by
+    hand (a deleteLater with no event loop left to run it is a no-op --
+    see the same rule in the app's own teardown) while the QApplication is
+    still standing."""
+    yield
+    global _owner
+    w, _owner = _owner, None
+    if w is None:
+        return
+    for proc in w.findChildren(QProcess):
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+            proc.waitForFinished(2000)
+    w.close()
+    w.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 @pytest.fixture
 def win():
-    """A FRESH map window per test, with rendering stubbed out.
+    """A FRESH map window per test, with rendering stubbed out, and with
+    MesoPanel._globe_click REPLACED by a stub that draws a chart.
+
+    So a test on this fixture covers the chart FALLBACK: the chart, prefetch
+    queue and cache machinery that only warm_start's first-launch chart (no
+    globe on disk) and Chart in Products with no launcher behind the panel
+    can reach. It does NOT cover Browse as shipped. In the app a launcher
+    owner is always there, and every click goes to the globe and never
+    reaches the chart. Browse as shipped, with no _globe_click override, a
+    stub owner and a recording web page, is test_mapwin_shipped.py.
 
     Fresh because almost everything here is about render/cache/queue state, and
     a window carried between tests would make each one depend on the last.
@@ -97,16 +129,31 @@ def win():
     w.calls = []
     w._render = lambda cmd, ok, log, err: w.calls.append((cmd, ok, log, err))
     w._paint = lambda page: None            # no real canvas in a test
-    # The legacy suite exercises the CHART path. The panel now opens on
-    # Global and routes analysis clicks onto the globe, so pin the region
-    # back and disable the routing here; the globe-first behavior has its
-    # own tests below (test_the_panel_opens_on_the_globe and friends).
+    # The legacy suite exercises the CHART FALLBACK, not the shipped click.
+    # The panel opens on Global and routes EVERY click onto the globe, so
+    # this pins the region back and stands the chart road up in the globe's
+    # place. A test on this fixture therefore says nothing about what a click
+    # does in the app; the globe-first behavior is pinned in
+    # test_mapwin_shipped.py (and test_the_panel_opens_on_the_globe below).
+    #
+    # The stub RENDERS rather than declining, because declining no longer
+    # falls through to a chart: a product the globe cannot wear now says so
+    # and sends you to the Products page (see MesoPanel._no_globe_form). One
+    # seam here keeps the hundred chart assertions below asking the question
+    # they were written to ask.
     w.region.setCurrentText("United States")
     # Construction on Global force-unchecked Prefetch (the world-render
     # rule); the regional legacy suite expects it on, as it was when the
     # panel opened regional.
     w.prefetch.setChecked(True)
-    w._globe_click = lambda btn: False
+
+    def _chart_instead(btn):
+        w._user_clicked = True
+        w._globe_hold = False
+        w._show(btn)
+        w._queue_prefetch()
+        return True
+    w._globe_click = _chart_instead
     return w
 
 
@@ -157,7 +204,7 @@ def test_every_parameter_is_its_own_button(win):
 def test_it_opens_on_the_300mb_jet(win):
     """Where a synoptic look starts."""
     assert win.tabs.tabText(win.tabs.currentIndex()) == "Upper Air"
-    assert win._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
+    assert win._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Wind Speed"
 
 
 def test_it_lives_in_the_tab_bar(win):
@@ -171,7 +218,7 @@ def test_it_lives_in_the_tab_bar(win):
     # and the sub-tab strip offers exactly the two merged views.
     assert w._tab_pages["Mesoanalysis"].isAncestorOf(w._meso)
     assert [w.meso_subtabs.tabText(i)
-            for i in range(w.meso_subtabs.count())] == ["Browse", "Products"]
+            for i in range(w.meso_subtabs.count())] == ["Global Analysis", "Products"]
     # The launcher page is a sibling view on the same tab, not the panel's
     # host — and no Mesoanalysis buttons leak into it.
     assert w._tab_pages["Mesoanalysis"].isAncestorOf(
@@ -211,24 +258,24 @@ def test_opening_the_window_renders_nothing(win):
 def test_prefetch_starts_only_after_a_click(win):
     win._queue_prefetch()
     assert not win._queue, "prefetch ran before any click"
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._queue, "prefetch did not start after a click"
 
 
 def test_prefetch_can_be_turned_off(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win._queue) > 5
     win.prefetch.setChecked(False)
     assert not win._queue
     # A click still queues ITSELF — that is the user asking, not prefetch.
     # What must not come back is the rest of the category behind it.
-    click(win, "500 mb Wind")
+    click(win, "500 mb Wind Speed")
     assert [k[2] for k in win._queue] == ["wind500"], \
         "prefetch re-armed itself while switched off"
 
 
 def test_prefetch_only_covers_the_open_category(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     queued = {k[2] for k in win._queue} | {win._active[2]}
     upper = {s for lab, s, e in dict(fb_mapwin.CATEGORIES)["Upper Air"]}
     assert queued <= upper, "prefetch reached outside the open tab"
@@ -239,9 +286,9 @@ def test_prefetch_only_covers_the_open_category(win):
 # ---------------------------------------------------------------------------
 def test_only_one_render_is_ever_in_flight(win):
     """Rule 3. This is a correctness rule, not a politeness one."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win.calls) == 1
-    click(win, "300 mb Jet")            # while the first is still running
+    click(win, "300 mb Wind Speed")            # while the first is still running
     click(win, "850 mb Temperature")
     assert len(win.calls) == 1, "a second render started before the first ended"
     finish(win)
@@ -250,9 +297,9 @@ def test_only_one_render_is_ever_in_flight(win):
 
 def test_a_click_jumps_the_prefetch_queue(win):
     """Rule 4."""
-    click(win, "500 mb Vorticity")      # running; 22 prefetch jobs behind it
+    click(win, "500 mb Relative Vorticity")      # running; 22 prefetch jobs behind it
     assert len(win._queue) > 5
-    want = click(win, "200 mb Jet")     # clicked while prefetch is stacked up
+    want = click(win, "200 mb Wind Speed")     # clicked while prefetch is stacked up
     assert win._queue[0][2] == want.subcommand, \
         "the clicked parameter is not next in line"
     finish(win)
@@ -260,7 +307,7 @@ def test_a_click_jumps_the_prefetch_queue(win):
 
 
 def test_the_queue_drains_in_order(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     first = win._active[2]
     nxt = win._queue[0][2]
     finish(win)
@@ -269,7 +316,7 @@ def test_the_queue_drains_in_order(win):
 
 @pytest.mark.parametrize("change", [
     lambda w: w.sector.setCurrentText("SPC: Southeast"),
-    lambda w: forecast(w, 24),
+    lambda w: w.roads.setChecked(True),
     lambda w: w.tabs.setCurrentIndex(0),
     lambda w: w.region.setCurrentText("Europe"),
 ])
@@ -283,7 +330,7 @@ def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
     you are about to make. What must not survive is work aimed at where you
     just were. The render already RUNNING is left alone: it cannot be
     cancelled mid-flight and its result is still worth caching."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     before = set(win._queue)
     assert len(before) > 5
     running = win._active
@@ -296,21 +343,17 @@ def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
 # Rule 5 -- the cache
 # ---------------------------------------------------------------------------
 def test_a_drawn_chart_comes_back_instantly(win):
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     n = len(win.calls)
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win.calls) == n, "a cached chart was re-rendered"
     assert "cached" in win.status.text()
 
 
 @pytest.mark.parametrize("change,field", [
     (lambda w: w.sector.setCurrentText("SPC: Southeast"), "sector"),
-    (lambda w: forecast(w, 24), "forecast hour"),
-    (lambda w: (w.sector.setCurrentText("CONUS"),
-                forecast(w, 24, "HRRR")), "model"),
     (lambda w: w.region.setCurrentText("Europe"), "region"),
-    (lambda w: w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST), "tab"),
 ])
 def test_the_cache_key_carries_every_input(change, field, win):
     """Rule 5. Two charts that differ in ANY of these are different charts."""
@@ -340,8 +383,8 @@ def test_the_visible_chart_is_never_closed_underneath_you(win):
     """Eviction must skip whatever is on screen, or a long browse would close
     the canvas the user is currently looking at."""
     win._paint = fb_mapwin.MesoPanel._paint.__get__(win)   # real paint
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     on_screen = win._page_widget._fb_page
     for i in range(fb_mapwin.CACHE_MAX + 4):
         win._store(("filler", i), Page(plt.figure(), title=str(i)))
@@ -364,9 +407,10 @@ def test_the_us_tab_carries_both_engines():
 @pytest.mark.parametrize("sector", GFS_SECTORS)
 def test_rap_only_parameters_grey_out_offshore(sector, win):
     """Rule 6. RAP has no grid over any of these, so the RAP-only CHARTS
-    cannot be computed — but a product the GLOBE can build (the 925 suite)
-    stays clickable with the dual tooltip, and only chart-and-globe
-    incapable products grey out. Greyed, never hidden."""
+    cannot be computed — but a product the GLOBE can build (the 925 suite,
+    and since 2026-09-17 the whole severe half of the panel) stays
+    clickable with the dual tooltip, and only chart-and-globe incapable
+    products grey out. Greyed, never hidden."""
     win.sector.setCurrentText("CONUS")
     assert all(b.isEnabled() for b in all_buttons(win) if b.engine == "rap")
     win.sector.setCurrentText(sector)
@@ -382,213 +426,81 @@ def test_rap_only_parameters_grey_out_offshore(sector, win):
     assert "RAP only" in rap[0].toolTip()
 
 
-def test_a_disabled_parameter_cannot_stay_selected(win):
-    """Standing on effective shear and moving to Hawaii would otherwise leave a
-    highlighted parameter that does not match the chart on screen."""
+def test_a_disabled_parameter_cannot_stay_selected(win, monkeypatch):
+    """A highlighted parameter that the sector cannot serve would not match
+    what is on screen, so the panel falls back to the default.
+
+    EVERY product the panel lists is servable on every sector now (the
+    globe builds them all -- 2026-09-17), so there is no live product left
+    to walk this road with. The RULE still has to hold for the next one,
+    so the globe is told it cannot build effective shear and the sector
+    change is what has to notice; a gate that only ran on a product nobody
+    can name any more is a gate nobody would find broken."""
+    import fb_meso_global
+    real = fb_meso_global.supports
+    monkeypatch.setattr(fb_meso_global, "supports",
+                        lambda s: False if s == "eshear" else real(s))
     win.sector.setCurrentText("CONUS")
-    click(win, "Effective Bulk Shear")
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Effective Bulk Shear"))
     win.sector.setCurrentText("Hawaii")
     assert win._checked().text() == fb_mapwin.DEFAULT_PARAM
     assert win._checked().isEnabled()
 
 
-def test_the_model_picker_is_dead_where_there_is_no_choice(win):
-    """Offshore US and every OCONUS region are GFS only."""
-    forecast(win)
-    win.sector.setCurrentText("SPC: Midwest")
-    assert win.model.isEnabled()
-    win.sector.setCurrentText("Alaska")
-    assert not win.model.isEnabled() and win.model.currentText() == "GFS"
-    win.region.setCurrentText("Europe")
-    assert not win.model.isEnabled()
+def test_the_severe_parameters_survive_a_sector_change(win):
+    """...and the other half of that rule, which is the one that broke: a
+    product the new sector CAN serve stays selected. Effective shear used
+    to be thrown back to the default on every GFS sector because its
+    button greyed out there."""
+    win.sector.setCurrentText("CONUS")
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Effective Bulk Shear"))
+    win.sector.setCurrentText("Hawaii")
+    assert win._checked().text() == "Effective Bulk Shear"
 
 
 # ---------------------------------------------------------------------------
-# The two tabs
+# The analysis only
 # ---------------------------------------------------------------------------
-def test_the_analysis_tab_asks_no_question_about_time(win):
-    """It opens on Analysis, and Analysis has no hour and no model on it. The
-    controls are HIDDEN, not greyed: a disabled box still asks its question."""
-    assert win.modes.currentIndex() == fb_mapwin.MODE_ANALYSIS
-    assert win.modes.tabText(0) == "Analysis"
-    assert win.modes.tabText(1) == "Forecast"
-    assert win.fcst_box.isHidden()
+def test_the_panel_asks_no_question_about_time(win):
+    """Browse is the analysis. There is no hour and no model anywhere on the
+    panel, and every chart it asks for is the analysis engine's."""
     cmd, _ = win.build_command("wind300")
     assert os.path.basename(cmd[0]) == "weather_maps.py"
     assert "--fhr" not in cmd and "--model" not in cmd
 
 
-def test_the_forecast_tab_brings_its_two_controls_with_it(win):
-    forecast(win)
-    assert not win.fcst_box.isHidden()
-    assert win.fhr.text() == "12", "a Forecast tab must not open on the analysis"
-    assert {win.model.itemText(i) for i in range(win.model.count())} == \
-        set(fb_mapwin.FCST_MODELS)
-    cmd, why = win.build_command("wind300")
-    assert cmd is not None, why
-    assert os.path.basename(cmd[0]) == "forecast_maps.py"
-    assert cmd[cmd.index("--fhr") + 1] == "12"
+def test_the_rail_fits_the_column(win):
+    """NOTHING in the rail may ask for more than the column is wide.
+
+    The regression this pins had no error and no traceback. The old Forecast
+    tab's time bar was one QHBoxLayout of thirteen controls with a 706px
+    minimum; the rail is 300px with no horizontal scrollbar, so showing it
+    stretched the rail's inner widget to 710 and every parameter button
+    stretched with it. A QPushButton CENTERS its label, so thirty labels moved
+    off the right edge at once and the tab came up as a wall of blank rows --
+    the navigation gone, with nothing to say it had happened.
+
+    So the assertion is on the WIDTHS, not on the symptom: a block that
+    outgrows the column fails here rather than silently blanking the wall."""
+    rail_w = fb_mapwin.MesoPanel.RAIL_W
+    inner = win._rail.widget()
+    assert inner.maximumWidth() <= rail_w, \
+        "the rail's inner widget must be capped, or one wide control takes " \
+        "the whole column with it"
+    for name, block in (("strip", win._strip), ("tabs", win.tabs),
+                        ("extras", win._extras), ("log", win._log_box)):
+        got = block.minimumSizeHint().width()
+        assert got <= rail_w, f"{name} wants {got}px in a {rail_w}px rail"
+    assert inner.minimumSizeHint().width() <= rail_w
 
 
-def test_the_analysis_tab_ignores_an_hour_the_forecast_tab_remembers(win):
-    """Switching back and forth must not leak F+24 into the analysis, and must
-    not forget it either -- the box holds your place."""
-    forecast(win, 24)
-    assert "--fhr" in win.build_command("wind300")[0]
-    win.modes.setCurrentIndex(fb_mapwin.MODE_ANALYSIS)
-    cmd, _ = win.build_command("wind300")
-    assert "--fhr" not in cmd and os.path.basename(cmd[0]) == "weather_maps.py"
-    assert win.fhr.text() == "24", "the hour was thrown away"
-    forecast(win)
-    assert win.build_command("wind300")[0][-2:] == ["--fhr", "24"] or \
-        "--fhr" in win.build_command("wind300")[0]
-
-
-def test_the_model_picker_is_dead_on_the_analysis_tab(win):
-    """It is a forecast question. On Analysis there is no run to choose."""
-    win.sector.setCurrentText("CONUS")
-    assert not win.model.isEnabled()
-    forecast(win)
-    assert win.model.isEnabled()
-
-
-def test_switching_tabs_redraws(win):
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
-    before = win._want
-    forecast(win)
-    assert win._want != before, "the forecast tab showed the analysis chart"
-
-
-def test_the_blend_is_the_default_and_is_a_real_choice(win):
-    """It sits in the picker like any other model, and it is what you get
-    unless you say otherwise -- the point being that the panel is no longer
-    choosing a model behind your back."""
-    forecast(win)
-    assert win.model.itemText(0) == fb_mapwin.FCST_BLEND
-    assert win.model.currentText() == fb_mapwin.FCST_BLEND
-
-
-@pytest.mark.parametrize("lead,cycle_h,base", [
-    (1,  15, "hrrr"),          # near: every cycle posts F18
-    (18, 15, "hrrr"),          # ...including the last hour of it
-    (24, 14, "hrrr"),          # active cycle ~12Z: synoptic, runs to F48
-    (24, 15, "gfs"),           # active cycle ~13Z: hourly, stops at F18
-    (48, 14, "hrrr"),          # the synoptic cycle's last hour
-    (49, 14, "gfs"),           # past every HRRR cycle
-    (120, 14, "gfs"),
-])
-def test_the_blend_picks_its_base_by_lead(lead, cycle_h, base):
-    """High-res near, global far, with the boundary set by what HRRR actually
-    posts rather than by its registry maximum."""
-    now = datetime(2026, 8, 22, cycle_h, 30, tzinfo=timezone.utc)
-    assert fb_mapwin.blend_base_for(lead, now=now) == base
-
-
-def test_the_blend_reaches_the_engine_as_a_real_model(win):
-    """--model has to name something forecast_maps can patch: the blend is
-    resolved here, not passed through as a label the engine never heard of."""
-    win.sector.setCurrentText("SPC: Southeast")
-    forecast(win, 6)
-    cmd, why = win.build_command("wind300")
-    assert cmd is not None, why
-    assert cmd[cmd.index("--model") + 1] in set(fb_mapwin.FCST_MODEL_ARG.values())
-    assert fb_mapwin.FCST_BLEND not in cmd
-
-
-def test_a_single_model_still_overrules_the_blend(win):
-    win.sector.setCurrentText("SPC: Southeast")
-    forecast(win, 6, "ECMWF")
-    cmd, _ = win.build_command("wind300")
-    assert cmd[cmd.index("--model") + 1] == "ecmwf"
-
-
-# ---------------------------------------------------------------------------
-# The forecast tab's time bar
-# ---------------------------------------------------------------------------
-def test_the_bar_belongs_to_the_forecast_tab(win):
-    assert win.time_row.isHidden(), "the analysis tab has no hour to scroll"
-    forecast(win)
-    assert not win.time_row.isHidden()
-    assert (win.scrub.minimum(), win.scrub.maximum()) == (0, fb_mapwin.SCRUB_HOURS)
-
-
-def test_the_bar_and_the_box_are_one_number(win):
-    """Two views, not two copies."""
-    forecast(win, 6)
-    assert win.scrub.value() == 6, "typing in the box did not move the handle"
-    win.scrub.setValue(19)
-    assert win.fhr.text() == "19", "dragging the handle did not write the box"
-    cmd, _ = win.build_command("wind300")
-    assert cmd[cmd.index("--fhr") + 1] == "19"
-
-
-def test_a_lead_past_the_bar_parks_the_handle_without_editing_the_box(win):
-    """The box is the value. Clamping a typed 72 down to 24 would be the
-    control quietly rewriting the request."""
-    forecast(win, 72)
-    assert win.scrub.value() == fb_mapwin.SCRUB_HOURS
-    assert win.fhr.text() == "72"
-    assert win.build_command("wind300")[0][-1] != "--roads"
-    assert "72" in win.build_command("wind300")[0]
-
-
-def test_the_readout_names_the_base_the_lead_resolves_to(win):
-    """The answer to 'what drew this' is on screen, not in the argv."""
-    win.sector.setCurrentText("SPC: Southeast")
-    forecast(win, 6)
-    assert "F006" in win.when.text() and "hrrr" in win.when.text()
-    win.model.setCurrentText("ECMWF")
-    assert "F006" in win.when.text() and "hrrr" not in win.when.text()
-
-
-def test_dragging_the_bar_draws_once_at_the_end(win):
-    """A day of drag is one chart, not twenty-four."""
-    forecast(win, 0)
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
-    before = win._want
-    win.scrub.sliderPressed.emit()
-    for h in range(1, 13):
-        win.scrub.setValue(h)
-        assert win._want == before, f"a render fired mid-drag at F{h:03d}"
-        assert f"F{h:03d}" in win.when.text(), "the readout froze"
-    win.scrub.sliderReleased.emit()
-    assert win._want != before and win.fhr.text() == "12"
-
-
-def test_the_forecast_tab_fans_the_product_across_the_bar(win):
-    """Nearest lead first, and ahead of the category -- the hour beside the one
-    you are on is the one you are most likely to scroll onto."""
-    forecast(win, 12)
-    click(win, "500 mb Vorticity")
-    fan = [k for k in win._queue if k[2] == "vort500"]
-    assert len(fan) == fb_mapwin.SCRUB_HOURS, "the bar is not fully fanned"
-    leads = [k[3] for k in fan]
-    assert 12 not in leads, "the lead on screen was queued twice"
-    assert [abs(l - 12) for l in leads] == sorted(abs(l - 12) for l in leads)
-    tail = [k for k in win._queue if k[2] != "vort500"]
-    assert tail and win._queue.index(tail[0]) > win._queue.index(fan[-1])
-
-
-def test_the_analysis_tab_does_not_fan(win):
-    """There is one analysis. Fanning it across leads it does not have would
-    queue two dozen copies of the same chart."""
-    click(win, "500 mb Vorticity")
+def test_a_click_queues_its_own_chart_once(win):
+    """There is one analysis per parameter: prefetch queues the REST of the
+    category, never a second copy of the chart on screen."""
+    click(win, "500 mb Relative Vorticity")
     assert [k for k in win._queue if k[2] == "vort500"] == []
-    assert all(k[3] == 0 for k in win._queue)
-
-
-def test_a_fanned_lead_renders_its_own_hour(win):
-    """The worker takes the hour off the KEY. Trusting the widget would draw
-    the same chart two dozen times under two dozen labels."""
-    forecast(win, 0)
-    click(win, "500 mb Vorticity")
-    finish(win)
-    cmd = win.calls[-1][0]
-    lead = win._active[3]
-    assert lead != 0
-    assert cmd[cmd.index("--fhr") + 1] == str(lead)
 
 
 def test_the_mideast_extra_shows_only_on_the_mideast(win):
@@ -617,55 +529,16 @@ def test_conus_sectors_stay_on_rap(sector, win):
     assert os.path.basename(cmd[0]) == "weather_maps.py"
 
 
-def test_conus_analysis_and_forecast_are_different_engines(win):
-    win.sector.setCurrentText("SPC: Southeast")
-    assert os.path.basename(win.build_command("wind300")[0][0]) == "weather_maps.py"
-    forecast(win, 24)
-    cmd, _ = win.build_command("wind300")
-    assert os.path.basename(cmd[0]) == "forecast_maps.py"
-    assert "--model" in cmd and cmd[cmd.index("--fhr") + 1] == "24"
-
-
-@pytest.mark.parametrize("region", [r for r in fb_mapwin.REGIONS
-                                    if r != "United States"])
-def test_oconus_forecasts_are_the_analysis_adapter_at_fhr(region, win):
-    win.region.setCurrentText(region)
-    analysis = win.build_command("wind300")[0][0]
-    forecast(win, 48)
-    cmd, _ = win.build_command("wind300")
-    assert cmd[0] == analysis
-    assert cmd[cmd.index("--fhr") + 1] == "48"
-
-
-def test_a_model_is_not_asked_past_its_horizon(win):
-    win.sector.setCurrentText("CONUS")
-    forecast(win, 120, "HRRR")
-    cmd, why = win.build_command("wind300")
-    assert cmd is None and "F048" in why
-    win.fhr.setText("36")
-    assert win.build_command("wind300")[0] is not None
-
-
-def test_a_non_numeric_fhr_is_refused_before_anything_runs(win):
-    forecast(win, "tomorrow")
-    click(win, "500 mb Vorticity")
-    assert win._active is None and not win.calls
-    assert "whole number" in win.status.text()
-
-
 @pytest.mark.parametrize("region", list(fb_mapwin.REGIONS))
 def test_every_region_resolves_to_a_script_that_exists(region, win):
     win.region.setCurrentText(region)
-    forecast(win)
-    for fhr in ("", "24"):
-        win.fhr.setText(fhr)
-        cmd, why = win.build_command("wind300")
-        assert cmd is not None, f"{region} @ {fhr!r}: {why}"
-        assert os.path.exists(cmd[0]), f"{region} @ {fhr!r}: missing {cmd[0]}"
+    cmd, why = win.build_command("wind300")
+    assert cmd is not None, f"{region}: {why}"
+    assert os.path.exists(cmd[0]), f"{region}: missing {cmd[0]}"
 
 
 def test_a_parameter_with_no_live_figure_says_so(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     win.calls[-1][1]([])                 # the hook drew nothing
     assert "doesn't draw its own figure" in win.status.text()
 
@@ -696,16 +569,24 @@ def _drawn(panel):
     panel._paint = lambda page: None
     # chart-path exercise: the shared panel opens on Global, which routes
     # clicks onto the globe AND forces Prefetch off (the world-render
-    # rule) — pin the regional chart context, like the win fixture does
-    panel._globe_click = lambda b: False
+    # rule) — pin the regional chart context, like the win fixture does.
+    # The stub RENDERS rather than declining, because declining no longer
+    # falls through to a chart (see the win fixture).
+    def _chart_instead(b):
+        panel._user_clicked = True
+        panel._globe_hold = False
+        panel._show(b)
+        panel._queue_prefetch()
+        return True
+    panel._globe_click = _chart_instead
     panel.region.setCurrentText("United States")
     panel.prefetch.setChecked(True)
     for btns in panel.buttons.values():
         for b in btns:
-            if b.text() == "500 mb Vorticity":
+            if b.text() == "500 mb Relative Vorticity":
                 panel._on_param(b)
     assert calls, "nothing rendered — the panel served a cached chart"
-    calls[-1][1]([Page(plt.figure(), title="500 mb Vorticity")])
+    calls[-1][1]([Page(plt.figure(), title="500 mb Relative Vorticity")])
     return (len(panel._cache), len(panel._queue), panel._checked().text())
 
 
@@ -884,21 +765,21 @@ def test_warm_start_does_not_arm_prefetch(win):
     assert win._user_clicked is False
     # ...and the first real click still does arm it.
     win._active = None
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._user_clicked is True and len(win._queue) > 5
 
 
 def test_warm_start_is_idempotent(win):
     """Called twice, the second finds the chart cached and touches nothing."""
     win.warm_start()
-    finish(win, "300 mb Jet")
+    finish(win, "300 mb Wind Speed")
     n = len(win.calls)
     win.warm_start()
     assert len(win.calls) == n, "a cached opening chart was re-rendered"
 
 
 def test_warm_start_never_interrupts_a_render_in_flight(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     n = len(win.calls)
     win.warm_start()
     assert len(win.calls) == n
@@ -919,7 +800,7 @@ def test_the_opening_chart_is_not_landed_until_it_lands(win):
     assert win.warm_landed() is False
     win.warm_start()
     assert win.warm_landed() is False, "landed before it had drawn anything"
-    finish(win, "300 mb Jet")
+    finish(win, "300 mb Wind Speed")
     assert win.warm_landed() is True
 
 
@@ -1020,7 +901,7 @@ def test_it_opens_in_a_known_state_every_time():
     p = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     assert p.region.currentText() == "Global"
     assert p.sector.currentText() == "(whole region)"
-    assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
+    assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Wind Speed"
     assert p.roads.isChecked() is False
     assert p.prefetch.isChecked() is False   # the world-render rule
     # ...and one region pick away, the regional chart contract is intact
@@ -1071,14 +952,14 @@ def test_the_bar_appears_on_dispatch_not_on_the_first_progress_line(win):
     happens before there is anything to report -- and an empty pane for those
     twenty seconds is the frozen look the bar exists to remove."""
     assert win.bar.isHidden()
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert not win.bar.isHidden()
     assert win.bar.maximum() == 0, "a determinate bar parked at 0 reads as hung"
     assert "Drawing" in win.status.text()
 
 
 def test_progress_lines_drive_the_bar(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     log = win.calls[-1][2]
     log("PROGRESS 0.250 Fetching RAP 300 mb\n")
     assert win.bar.value() == 250
@@ -1089,7 +970,7 @@ def test_progress_lines_drive_the_bar(win):
 
 
 def test_the_bar_ignores_everything_that_is_not_progress(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     log = win.calls[-1][2]
     log("PROGRESS 0.500 halfway\n")
     log("some ordinary line the engine printed\n")
@@ -1103,7 +984,7 @@ def test_the_bar_ignores_everything_that_is_not_progress(win):
     lambda w: w.calls[-1][3]("boom"),                            # failed
 ])
 def test_every_ending_puts_the_bar_away(finish_it, win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert not win.bar.isHidden()
     finish_it(win)
     assert win.bar.isHidden(), "the bar outlived the render"
@@ -1111,7 +992,7 @@ def test_every_ending_puts_the_bar_away(finish_it, win):
 
 def test_the_bar_sweeps_until_the_engine_has_something_to_say(win):
     """Busy, then real. Qt reads range (0, 0) as the indeterminate sweep."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.bar.maximum() == 0
     win.calls[-1][2]("PROGRESS 0.400 Fetching RAP\n")
     assert win.bar.maximum() == 1000 and win.bar.value() == 400
@@ -1122,32 +1003,32 @@ def test_waiting_behind_another_render_keeps_the_bar_alive(win):
     waits. The bar used to wait at a dead 0 -- progress lines belong to the
     OTHER chart and are dropped -- for the length of a chart you are not even
     looking at."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")          # a prefetch job is now running
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")          # a prefetch job is now running
     running = win._active
-    click(win, "500 mb Wind")                # jumps the queue, but must wait
+    click(win, "500 mb Wind Speed")                # jumps the queue, but must wait
     assert win._active is running, "the running render was not left alone"
     assert not win.bar.isHidden(), "the bar went away while we were waiting"
     assert win.bar.maximum() == 0, "a dead trough for the whole other render"
     assert "Waiting" in win.status.text()
-    assert "500 mb Wind" in win.detail.text()
+    assert "500 mb Wind Speed" in win.detail.text()
 
 
 def test_progress_for_a_chart_you_did_not_ask_for_does_not_move_the_bar(win):
     """60% of a prefetch is not 60% of your wait."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
-    click(win, "500 mb Wind")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
+    click(win, "500 mb Wind Speed")
     win.calls[-1][2]("PROGRESS 0.600 Fetching something else\n")
     assert win.bar.maximum() == 0, "someone else's progress took over the bar"
 
 
 def test_a_cached_chart_shows_no_bar_at_all(win):
     """Instant is instant; a bar that flashes is worse than none."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     win._active = None
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.bar.isHidden()
     assert "cached" in win.status.text()
 
@@ -1156,9 +1037,9 @@ def test_the_status_line_survives_the_engine_talking(win):
     """Two lines, the way the boot window does it. Putting both on one label
     meant the first PROGRESS line erased the answer to "what am I even waiting
     for" -- ninety seconds of engine commentary with no subject."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     subject = win.status.text()
-    assert "500 mb Vorticity" in subject
+    assert "500 mb Relative Vorticity" in subject
     win.calls[-1][2]("PROGRESS 0.250 Fetching RAP 300 mb\n")
     assert win.status.text() == subject, "the engine overwrote the subject"
     assert "25%" in win.detail.text() and "Fetching RAP" in win.detail.text()
@@ -1168,16 +1049,14 @@ def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
     """A long wait should say WHICH model and which box it is waiting on, not
     just spin -- the boot window's detail line, for one chart."""
     win.sector.setCurrentText("SPC: Southeast")
-    forecast(win, 24, "HRRR")
-    click(win, "300 mb RH")
+    click(win, "300 mb Relative Humidity")
     d = win.detail.text()
-    assert "forecast_maps.py" in d and "rh300" in d
-    assert "model hrrr" in d and "fhr 24" in d
+    assert "weather_maps.py" in d and "rh300" in d
     assert "sector se" in d
 
 
 def test_roads_shows_in_the_sources_line_only_when_on(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert "roads" not in win.detail.text()
     win.roads.setChecked(True)
     # Free the worker AFTER the toggle: flipping roads redraws what is on
@@ -1185,12 +1064,12 @@ def test_roads_shows_in_the_sources_line_only_when_on(win):
     # WAITING rather than dispatched -- and the detail line of a wait names
     # what you are waiting for, not an argv.
     win._active = None
-    click(win, "500 mb Wind")
+    click(win, "500 mb Wind Speed")
     assert "roads" in win.detail.text()
 
 
 def test_the_detail_line_clears_with_the_bar(win):
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win.detail.text()
     finish(win, "x")
     assert win.detail.text() == ""
@@ -1310,13 +1189,13 @@ def test_temps_and_boxology_are_independent_key_members(win):
     assert "--temp-stamps" in mslp and "--boxology" not in mslp
 
 
-def test_the_forecast_hour_stays_at_index_3(win):
-    """_add and _label_for_key read this tuple POSITIONALLY, so a new member
-    has to go on the end. Inserting one ahead of the hour makes every queued
-    chart label itself wrong and breaks the analysis/forecast test in _add."""
-    assert win.key_for("thickness")[3] == 0
-    forecast(win, 24)
-    assert win.key_for("thickness")[3] == 24
+def test_the_key_keeps_its_positional_members_in_place(win):
+    """_pump and _label_for_key read this tuple POSITIONALLY -- the sector at
+    1, the subcommand at 2 -- so a new member has to go on the end, or every
+    queued chart renders and labels itself as something else."""
+    key = win.key_for("thickness")
+    assert key[1] == win.sector.currentText() and key[2] == "thickness"
+    assert win._label_for_key(key) == f"thickness analysis ({key[1]})"
 
 
 # ---------------------------------------------------------------------------
@@ -1458,21 +1337,11 @@ def test_global_routes_to_the_gfs_adapters_global_sector(win):
     assert cmd[cmd.index("--sector") + 1] == "global"
 
 
-def test_global_forecasts_are_the_same_adapter_at_an_fhr(win):
-    win.region.setCurrentText("Global")
-    forecast(win, hours=12)
-    cmd, err = win.build_command("wind300")
-    assert err is None
-    assert cmd[0] == "us_weather_maps.py"
-    assert cmd[cmd.index("--fhr") + 1] == "12"
-
-
 def test_the_rap_only_parameters_grey_out_on_global(win):
     """Global is GFS, so the RAP-only CHARTS cannot be computed there — but
-    a RAP-tagged product whose GLOBE form exists stays clickable (the 925
-    suite), with the tooltip naming which half is gated. Only a product
-    neither engine nor globe can serve greys out (the shear ladder) — and
-    it greys, never hides (Rule 6)."""
+    a RAP-tagged product whose GLOBE form exists stays clickable, with the
+    tooltip naming which half is gated. Only a product neither engine nor
+    globe can serve greys out — and it greys, never hides (Rule 6)."""
     win.region.setCurrentText("Global")
     rap = [b for b in all_buttons(win) if b.engine == "rap"]
     assert rap, "test is vacuous"
@@ -1484,6 +1353,31 @@ def test_the_rap_only_parameters_grey_out_on_global(win):
         else:
             assert not b.isEnabled(), f"{b.text()} has no path but is live"
     assert not any(b.isHidden() for b in rap), "greyed out, not hidden"
+
+
+@pytest.mark.parametrize("tab", ["Wind Shear", "Thermodynamics"])
+@pytest.mark.parametrize("region", ["Global", "Atlantic"])
+def test_the_severe_tabs_are_live_everywhere(tab, region, win):
+    """THE BUG THIS PINS (2026-09-17). Every parameter on both severe tabs
+    was greyed out on every GFS sector -- the whole Wind Shear tab, dead,
+    on the region the app opens in. Nothing about the data said so: the
+    gate is a CHART gate (only weather_maps.py wires the shear ladder, so
+    a GFS sector has no PNG to make), and Browse's click lands on the
+    globe, which builds all of it off the GFS isobaric stack.
+
+    So: on a GFS region, every button on these two tabs is clickable, and
+    each one's tooltip says which half is gated rather than leaving the
+    reader to guess the data is missing."""
+    win.region.setCurrentText(region)
+    rows = dict(fb_mapwin.CATEGORIES)[tab]
+    subs = {s for _lab, s, _e in rows}
+    assert len(subs) >= 14, f"{tab} lost its SPC parameters"
+    live = [b for b in all_buttons(win) if b.subcommand in subs]
+    assert len(live) == len(subs), "a parameter has no button"
+    for b in live:
+        assert b.isEnabled(), f"{b.text()} is greyed on {region}"
+        if b.engine == "rap":
+            assert "GLOBE" in b.toolTip(), b.text()
 
 
 def test_global_is_a_badge_on_the_landing_map_not_a_box():
@@ -1508,7 +1402,7 @@ def test_prefetch_is_forced_off_on_the_global_frame(win):
     renders on the global frame, each measured in minutes. That is hours of
     fetching for charts nobody asked for, sitting on a queue a user click then
     has to jump."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert len(win._queue) > 5, "test is vacuous — nothing was queued"
     win.region.setCurrentText(fb_mapwin.GLOBAL_REGION)
     assert not win.prefetch.isChecked()
@@ -1531,32 +1425,51 @@ def test_prefetch_comes_back_when_you_leave_the_global_frame(win):
 def test_the_stitch_reads_its_level_off_the_parameter(win):
     """Every upper-air parameter already ends in its level, so the subcommand
     IS the mapping -- a second table could be added to without it."""
-    for label, want in (("300 mb Jet", 30000), ("200 mb Jet", 20000),
-                        ("850 mb Temperature", 85000), ("925 mb RH", 92500)):
+    for label, want in (("300 mb Wind Speed", 30000), ("200 mb Wind Speed", 20000),
+                        ("850 mb Temperature", 85000), ("925 mb Relative Humidity", 92500)):
         click(win, label)
         assert win._globe_level_pa() == want, label
 
 
 def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
-    """The RAP-native shear ladder is the one family with no globe form,
-    and the panel must say so instead of spawning a worker to fail minutes
-    later. (CAPE, the composites and MSLP all left this list as their
-    globe builds landed.)"""
-    for label in ("Effective Bulk Shear", "Sfc-6 km Shear"):
-        click(win, label)
-        assert win._globe_level_pa() is None, label
-        win._active = None
-        win._globe_busy = False
-        win._build_global()
-        assert not win._globe_busy, f"{label} started a build"
-        assert "globe form" in win.status.text().lower()
+    """A product with no globe form must SAY so instead of spawning a
+    worker to fail minutes later.
+
+    The list of such products has been shrinking since the globe learned
+    each family in turn -- MSLP, then CAPE, then the composites, and on
+    2026-09-17 the shear ladder and the rest of SPC's two pages. What is
+    left is the Mideast dust chart: a RAP gust-and-dryness gate with no
+    field to put on the wire."""
+    # Highlighted directly: a click on a no-globe product leaves the
+    # highlight where it was (MesoPanel._on_param).
+    win._check_only(win._mideast_btn)
+    assert win._globe_level_pa() is None
+    win._active = None
+    win._globe_busy = False
+    win._build_global()
+    assert not win._globe_busy, "dust started a build"
+    assert "globe form" in win.status.text().lower()
+
+
+def test_a_shear_parameter_no_longer_refuses_the_globe(win):
+    """The other side of it, and the bug that made the Wind Shear tab
+    useless: a bulk-shear product has no isobaric LEVEL, which is not the
+    same thing as having no globe form. It builds."""
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Sfc-6 km Bulk Shear"))
+    assert win._globe_level_pa() is None, "shear is not a level product"
+    win._active = None
+    win._globe_busy = False
+    win._build_global()
+    assert win._globe_busy, "the shear ladder still refuses the globe"
+    win._globe_busy = False
 
 
 def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
     """Rule 3. The adapters re-point weather_maps by mutating its module
     globals, so a blend running beside a chart render would stomp EXTENT and
     the fetchers and both would come out wrong, silently."""
-    click(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
     assert win._active is not None, "test is vacuous"
     win._build_global()
     assert not getattr(win, "_globe_busy", False), "the build jumped the engine"
@@ -1566,8 +1479,8 @@ def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
 def test_the_queue_is_HELD_while_the_globe_runs_not_dropped(win):
     """The other direction of the same rule. Held, because dropping would make
     a stitch build silently cancel the browsing you had queued up."""
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Relative Vorticity")
+    finish(win, "500 mb Relative Vorticity")
     win._active = None
     queued, started = len(win._queue), len(win.calls)
     assert queued, "test is vacuous — nothing queued"
@@ -1592,7 +1505,7 @@ def test_two_globe_builds_cannot_overlap(win):
     started = []
     win._owner._mapwin_global = lambda *a, **k: started.append(a)
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._globe_busy = True
         win._build_global()
@@ -1679,17 +1592,18 @@ def test_last_reopens_the_newest_build_without_building(win, tmp_path,
 
 
 def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
-    """No modal, no build: the status line names 🌐 Global as the way to
+    """No modal, no build: the status line names 🌐 Refresh as the way to
     get one, the same register every other soft miss in this panel uses."""
     monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: None,
                         raising=False)
     win._reopen_globe()
-    assert "Global" in win.status.text()
+    assert "Refresh" in win.status.text()
     assert not win.calls
 
 
 def test_the_stitch_option_is_gone_but_its_machinery_is_not():
-    """🌐 Global replaced the 🧵 Stitch OPTION (2026-08-29): one button
+    """🌐 Refresh (🌐 Global until 2026-09-17) replaced the 🧵 Stitch
+    OPTION (2026-08-29): one button
     builds the globe. The stitch machinery deliberately survives
     un-buttoned — stitch_jobs, the launcher's _mapwin_globe, and 🧵 Last
     opening old stitched builds — so a future deep-analysis entry point
@@ -1762,7 +1676,7 @@ def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
     assert win.stack.currentWidget() is win._globe_pane, \
         "a background paint stole the main view"
 
-    click(win, "300 mb Jet")            # a fresh deliberate ask
+    click(win, "300 mb Wind Speed")            # a fresh deliberate ask
     real_paint(win, Page(plt.figure(), title="clicked"))
     assert win.stack.currentWidget() is win._page_widget, \
         "a person's click no longer swaps the chart in"
@@ -1774,9 +1688,10 @@ def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
 
 
 def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
-    """Globe-first: the region defaults to Global, an ANALYSIS click on a
-    supported product shows its newest built page instantly (no render),
-    and 🗺 Chart is what CREATES the PlateCarree chart now."""
+    """Globe-first: the region defaults to Global, a click on a supported
+    product shows its newest built page instantly (no render), and 🗺 Chart
+    in Products is what MAKES the PlateCarree chart now — on the Products
+    page, never over the globe."""
     monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
                         raising=False)
     f = tmp_path / "global_vort500.html"
@@ -1792,31 +1707,157 @@ def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
 
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() == "500 mb Vorticity":
+            if b.text() == "500 mb Relative Vorticity":
                 w._on_param(b)
     assert not w.calls, "an analysis click still rendered a chart"
     assert w.stack.currentWidget() is w._globe_pane, \
         "the click did not land on the globe"
 
-    w._make_chart()                       # the explicit chart ask
-    assert w.calls, "🗺 Chart no longer creates the chart"
+    # 🗺 Chart in Products hands off; it does not draw over the earth.
+    armed = []
+    setattr(owner(), "_mapwin_in_products",
+            lambda *a, **k: (armed.append(a) or (True, "armed")))
+    w._chart_in_products()
+    assert armed, "🗺 Chart in Products did not arm the Products page"
+    assert armed[0][0] == "vort500", "it armed the wrong product"
+    assert not w.calls, "the chart was drawn in Browse instead of Products"
+    assert w.stack.currentWidget() is w._globe_pane, \
+        "the handoff took the globe off the pane"
+    delattr(owner(), "_mapwin_in_products")
+
+
+def test_browse_is_the_analysis_only():
+    """Evan, 2026-09-16: "get rid of the forecast stuff in the mesoanalysis
+    tab, it takes too long to work" -- "specifically the page you see in the
+    image, the forecast stuff under the products tab works fine". No Analysis
+    / Forecast tabs, no F-hr, no model menu, no forecast bar with its player
+    and 🎞 Save loop: every forecast hour here was a globe built on demand,
+    and the Products view's model page has its hours made before anyone
+    asks."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    for name in ("modes", "fhr", "model", "fcst_box", "time_row", "scrub",
+                 "loop_play", "loop_save", "model_rows", "when"):
+        assert not hasattr(w, name), f"the Browse view grew {name} back"
+    for name in ("MODE_FORECAST", "FCST_MODELS", "SCRUB_HOURS",
+                 "GLOBE_MODELS", "blend_base_for"):
+        assert not hasattr(fb_mapwin, name), f"fb_mapwin.{name} is back"
+    rail = w._rail.widget()
+    tabs = [bar.tabText(i) for bar in rail.findChildren(QTabBar)
+            for i in range(bar.count())]
+    assert "Forecast" not in tabs, tabs
+    labels = [lab.text() for lab in rail.findChildren(QLabel)]
+    assert "Model" not in labels and not [t for t in labels
+                                          if "Forecast" in t], labels
+
+
+def test_chart_in_products_never_draws_over_the_globe():
+    """The button hands off; it does not render, and it does not press
+    Generate on the far side either -- spending a render is the launcher's
+    own decision."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "925 mb Relative Humidity":
+                w._check_only(b)
+    armed = []
+    setattr(owner(), "_mapwin_in_products",
+            lambda *a, **k: (armed.append(a) or (True, "armed")))
+    try:
+        w._chart_in_products()
+    finally:
+        delattr(owner(), "_mapwin_in_products")
+    assert armed, "nothing was armed on the Products page"
+    assert armed[0] == ("rh925", "Global", None), \
+        "the handoff is the product and where it is -- no hour, no model"
+    assert not w.calls, "the chart was drawn in Browse instead of Products"
+
+
+def test_chart_in_products_hands_over_the_boxology_switch():
+    """Evan, 2026-09-16: "make chart in products carry it". The panel sends
+    its Boxology state with every handoff; the launcher decides it only
+    matters on thickness (test_meso_products_layout pins that half)."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w._render = lambda cmd, ok, log, err: None
+    w._paint = lambda page: None
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.subcommand == "thickness":
+                w._check_only(b)
+    assert w._checked() is not None and w._checked().subcommand == "thickness"
+    got = []
+    setattr(owner(), "_mapwin_in_products",
+            lambda *a, **k: (got.append(k) or (True, "armed")))
+    try:
+        w.boxology.setChecked(True)
+        w._chart_in_products()
+        w.boxology.setChecked(False)
+        w._chart_in_products()
+    finally:
+        delattr(owner(), "_mapwin_in_products")
+    assert [k.get("boxology") for k in got] == [True, False], got
+
+
+def test_a_product_with_no_globe_form_says_so_instead_of_going_flat():
+    """A product with no globe form used to fall through to a chart over
+    the earth; now it names the Products page, which is where a chart is
+    made. The Mideast dust gate is what is left of that family -- the
+    shear ladder stood here until the globe learned to build it."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    w.region.setCurrentText("Middle East")
+    w._on_param(w._mideast_btn)
+    assert not w.calls, "a no-globe product still drew a chart in Browse"
+    assert "Products" in w.status.text(), \
+        f"the status line did not say where it is made: {w.status.text()!r}"
+
+
+def test_a_where_change_moves_the_globe_that_is_already_on_screen():
+    """The panel lands on a globe at boot without anyone clicking it, so the
+    region combo has to work against THAT — a control that does nothing until
+    you click a parameter you can already see highlighted is broken. The gate
+    still shuts out a startup restore: nothing moves these combos on its
+    own."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    aimed = []
+    w._globe_click = lambda b: (aimed.append(b.text()) or True)
+
+    # Untouched, no globe landed: a region change starts nothing.
+    w.region.setCurrentText("Europe")
+    assert not aimed and not w.calls, "an idle panel started work on its own"
+
+    # A globe on screen, and the same kind of change moves it.
+    w._globe_hold = True
+    w.region.setCurrentText("Atlantic")
+    assert aimed == [fb_mapwin.DEFAULT_PARAM]
+    assert not w.calls, "it drew a chart instead of moving the globe"
 
 
 def test_a_globe_capable_product_stays_clickable_on_gfs_sectors():
     """The RAP-only gate is a CHART fact; with the globe able to build the
     product, the button stays enabled and the tooltip says which half is
-    gated (a 925 wind on the Global region, for instance)."""
+    gated (a 925 wind on the Global region, for instance).
+
+    Since 2026-09-17 that covers the bulk-shear ladder as well -- it was
+    the one family the globe could not build, which is why the whole Wind
+    Shear tab greyed out here, and the globe builds it now."""
     w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     assert w._region() == "Global"
+    seen = 0
     for btns in w.buttons.values():
         for b in btns:
-            if b.text() == "925 mb Wind":
-                assert b.isEnabled(), \
-                    "925 wind is globe-capable but greyed out"
+            if b.text() in ("925 mb Wind Speed", "Sfc-6 km Bulk Shear", "0-1 km Storm-Relative Helicity"):
+                seen += 1
+                assert b.isEnabled(), f"{b.text()} is globe-capable but grey"
                 assert "GLOBE" in b.toolTip()
-            if b.text() == "Sfc-6 km Shear":
-                assert not b.isEnabled(), \
-                    "a product with no globe form came ungated"
+    assert seen == 3, "the panel lost one of the products this pins"
 
 
 def test_the_globe_first_boot_skips_the_warm_world_chart(tmp_path,
@@ -1877,7 +1918,7 @@ def test_the_globe_build_narrates_into_the_engine_log(win, monkeypatch):
 
     win._owner._mapwin_global = fake_build
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._build_global()
     finally:
@@ -1998,7 +2039,7 @@ def test_every_tropical_section_reaches_the_equator():
 
 
 def test_the_global_view_shares_the_stitchs_engine_guards(win):
-    """🌐 Global holds the same one engine the stitch and the chart queue
+    """🌐 Refresh holds the same one engine the stitch and the chart queue
     hold, so it refuses under exactly the same conditions — busy globe,
     chart in flight, or a parameter that names no level."""
     calls = []
@@ -2015,12 +2056,16 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         assert not calls, "a global build jumped the engine"
         win._active = None
 
-        click(win, "Sfc-6 km Shear")
+        # A product with NO globe form at all: the Mideast dust chart is a
+        # RAP gust/dryness gate with no field on the wire (the shear ladder
+        # used to stand here, and stopped being an example of this on
+        # 2026-09-17 when the globe learned to build it).
+        win._check_only(win._mideast_btn)
         win._active = None
         win._build_global()
-        assert not calls, "the shear ladder has no globe form but built"
+        assert not calls, "a product with no globe form built anyway"
 
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._build_global()
         assert calls == ["wind300"]
@@ -2036,7 +2081,7 @@ def test_the_global_build_releases_the_queue_when_it_lands(win):
     win._owner._mapwin_global = lambda lvl, done, progress=None, log=None: \
         done_cb.update(done=done)
     try:
-        click(win, "300 mb Jet")
+        click(win, "300 mb Wind Speed")
         win._active = None
         win._queue.clear()      # or done()'s _pump repaints the status line
         win._build_global()
@@ -2164,7 +2209,6 @@ class _SaveHost(QWidget):
         super().__init__()
         self.spawned = []
         self.kept = []
-        self.loops = []
         self.look = look
 
     def saved_look(self):
@@ -2181,10 +2225,6 @@ class _SaveHost(QWidget):
     def _keep_mesoanalysis_preview(self, fig, label, where):
         self.kept.append((fig, label, where))
         return "/dev/null"
-
-    def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
-        self.loops.append((list(figs), label, where, fps))
-        return True
 
 
 @pytest.fixture
@@ -2306,14 +2346,14 @@ def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
     _globe_up(w)
     w._globe_web = _FakeWeb(_png_data_url())
     got = []
-    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+    host._keep_globe_capture = lambda pm, label, where: (
         got.append((pm.width(), pm.height(), label)) or "/dev/null")
     host._keep_preview = lambda path: pytest.fail(
         "the strip save filed the globe straight to the output tree")
     w._save_current()
-    assert got, "the globe never reached the Preview deck"
+    assert got, "the globe never reached the product window"
     assert got[0][:2] == (8, 6), "what was kept is not the page's own pixels"
-    assert "Sent to Preview" in w.status.text()
+    assert "Sent to the Preview tab" in w.status.text()
     assert not host.kept, "a globe must not go down the chart's figure path"
 
 
@@ -2331,7 +2371,7 @@ def test_the_globe_capture_comes_from_the_page_not_the_widget(save_win):
     white.fill(QColor("white"))
     w._globe_web = _FakeWeb(_png_data_url(9, 9, "#204060"), grabbed=white)
     got = []
-    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+    host._keep_globe_capture = lambda pm, label, where: (
         got.append((pm.width(), pm.height())) or "/dev/null")
     w._save_current()
     assert got and got[0] == (9, 9), "the widget grab won over the page"
@@ -2348,7 +2388,7 @@ def test_a_blank_capture_is_refused_rather_than_filed(save_win):
     white = QPixmap(60, 40)
     white.fill(QColor("white"))
     w._globe_web = _FakeWeb(None, grabbed=white)      # no exporter, blank grab
-    host._keep_mesoanalysis_globe = lambda *a: pytest.fail(
+    host._keep_globe_capture = lambda *a: pytest.fail(
         "a blank capture was filed")
     w._save_current()
     assert "Could not capture" in w.status.text()
@@ -2368,11 +2408,19 @@ def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
     app_._product_popups = []
     pm = QPixmap(24, 18)
     pm.fill(QColor("#1b3a5c"))
-    path = app_._keep_mesoanalysis_globe(pm, "1000-500 mb Thickness",
+    path = app_._keep_globe_capture(pm, "1000-500 mb Thickness",
                                          "Global · analysis")
     assert path and os.path.exists(path)
     norm = path.replace(os.sep, "/")
-    assert "/cache/preview/mesoanalysis/" in norm, norm
+    # Under the preview scratch, in the <product>/<YYYYMMDD>/ layout the
+    # deck and the scratch sweep understand. Against PREVIEW_ROOT rather
+    # than the literal "/cache/preview/...": the cache is wherever
+    # FROSTBYTE_CACHE says, which is a throwaway directory for the whole
+    # suite (conftest), and pinning the default layout's spelling made
+    # this test fail over a path that was exactly right.
+    root = frostbyte_gui.PREVIEW_ROOT.replace(os.sep, "/").rstrip("/")
+    assert norm.startswith(root + "/"), f"{norm} is outside {root}"
+    assert re.search(r"/mesoanalysis/\d{8}/[^/]+$", norm), norm
     assert path.endswith(".png")
     win = app_._product_win
     assert win is not None and win.paths() == [path]
@@ -2456,243 +2504,6 @@ def test_the_saved_look_tokens_agree_across_modules():
     assert fb_mapwin.SAVED_LOOKS == frostbyte_gui.SAVED_LOOKS
 
 
-# ---------------------------------------------------------------------------
-# The forecast loop player -- the satellite bar's controls over the hour fan
-# ---------------------------------------------------------------------------
-# THE RULE THAT HOLDS IT TOGETHER: the player CONSUMES the cache and never
-# renders. ▶ queues the fan once through the same strictly-serial queue as
-# everything else; every tick, step and jump after that only ever shows a
-# chart that is already drawn, holding at gaps while the queue fills them.
-# That is what lets a play button coexist with a one-worker engine.
-
-def fill_fan(w, hours):
-    """Drawn hour-fan frames for the CHECKED parameter, straight into the
-    cache -- the state the player consumes. Returns {hour: fig}."""
-    sub = w._checked().subcommand
-    figs = {}
-    for h in hours:
-        page = Page(plt.figure(), title=f"F{h:03d}")
-        w._cache[w.key_for(sub, fhr=h)] = page
-        figs[h] = page.fig
-    return figs
-
-
-def test_the_player_rides_the_forecast_bar(win):
-    """The controls live on the time row, so the Analysis tab -- whose whole
-    point is asking no question about time -- never shows a play button."""
-    for w in (win.loop_first, win.loop_prev, win.loop_play, win.loop_next,
-              win.loop_last, win.loop_stride, win.loop_speed, win.loop_mode,
-              win.loop_save):
-        assert win.time_row.isAncestorOf(w)
-    assert not win.time_row.isVisibleTo(win)
-    forecast(win)
-    assert win.time_row.isVisibleTo(win)
-
-
-def test_play_queues_the_whole_fan_even_with_prefetch_off(win):
-    """The Prefetch switch stops SPECULATION; ▶ is an order. Every hour of
-    the bar queues, and the press counts as the user's first click."""
-    forecast(win, 0)
-    win.prefetch.setChecked(False)
-    win._loop_toggle()
-    assert win._loop_playing and win._user_clicked
-    keys = list(win._queue) + ([win._active] if win._active else [])
-    assert sorted(k[3] for k in keys) == list(range(fb_mapwin.SCRUB_HOURS + 1))
-
-
-def test_play_flips_through_cached_hours_only(win):
-    """Ticks walk the drawn hours in order, skip the gap the fan has not
-    filled, and 🔁 wraps at the end. Nothing renders: the queue is untouched
-    and the render stub never fires."""
-    forecast(win, 0)
-    fill_fan(win, [0, 1, 2, 5])
-    paints = []
-    win._paint = lambda page: paints.append(page)
-    win._loop_playing = True
-    for expect in ("1", "2", "5", "0"):
-        win._loop_tick()
-        assert win.fhr.text() == expect
-    assert len(paints) == 4 and not win.calls and not win._queue
-
-
-def test_a_gap_holds_while_the_fan_is_filling(win):
-    """One drawn frame and work still queued: the player HOLDS and says so.
-    The same state with an empty queue means nothing is coming, and holding
-    forever would be the hang the hold exists to not be -- so it stops."""
-    forecast(win, 0)
-    fill_fan(win, [0])
-    win._queue.append(win.key_for(win._checked().subcommand, fhr=1))
-    win._loop_playing = True
-    win._loop_tick()
-    assert win._loop_playing and win.fhr.text() == "0"
-    assert "Waiting" in win.status.text()
-    win._queue.clear()
-    win._loop_tick()
-    assert not win._loop_playing
-
-
-def test_the_stride_thins_the_ladder(win):
-    """6n plays the synoptic ladder off a fully drawn fan."""
-    forecast(win, 0)
-    fill_fan(win, range(fb_mapwin.SCRUB_HOURS + 1))
-    win.loop_stride.setCurrentIndex(
-        next(i for i, (_l, v) in enumerate(fb_mapwin.LOOP_STRIDES) if v == 6))
-    win._loop_playing = True
-    seen = []
-    for _ in range(5):
-        win._loop_tick()
-        seen.append(int(win.fhr.text()))
-    assert seen == [6, 12, 18, 24, 0]
-
-
-def test_rocker_mode_bounces_at_the_ends(win):
-    forecast(win, 2)
-    fill_fan(win, [0, 1, 2])
-    win._loop_toggle_mode()
-    assert win.loop_mode.text() == "🔀"
-    win._loop_playing = True
-    seen = []
-    for _ in range(5):
-        win._loop_tick()
-        seen.append(int(win.fhr.text()))
-    assert seen == [1, 0, 1, 2, 1]
-
-
-def test_the_step_buttons_walk_the_drawn_ladder_clamped(win):
-    """◄/► move along DRAWN hours and clamp at the ends like the satellite
-    bar; │◄/►│ jump to the oldest/newest drawn hour, not the bar's ends --
-    F024 may not exist yet. Stepping is reading, so it pauses playback."""
-    forecast(win, 0)
-    fill_fan(win, [0, 1, 5])
-    win._loop_playing = True
-    win._loop_step(+1)
-    assert not win._loop_playing and win.fhr.text() == "1"
-    win._loop_step(+1)
-    assert win.fhr.text() == "5"
-    win._loop_step(+1)
-    assert win.fhr.text() == "5", "the last drawn hour must clamp, not wrap"
-    win._loop_ends(last=False)
-    assert win.fhr.text() == "0"
-    win._loop_ends(last=True)
-    assert win.fhr.text() == "5"
-
-
-def test_the_speed_button_cycles_and_names_the_mp4_rate(win):
-    """Same ladder as the satellite bar (1x/2x/4x/8x, 4x the default), and
-    _loop_fps is its exact MP4 translation -- the loop you watched is the
-    loop you file."""
-    assert win.loop_speed.text() == "4x" and win._loop_fps() == 4
-    win._loop_cycle_speed()
-    assert win.loop_speed.text() == "8x" and win._loop_fps() == 8
-    win._loop_cycle_speed()
-    assert win.loop_speed.text() == "1x" and win._loop_fps() == 1
-
-
-@pytest.mark.parametrize("change", [
-    lambda w: w.sector.setCurrentIndex(1),
-    lambda w: w.region.setCurrentText("Europe"),
-    lambda w: w.modes.setCurrentIndex(fb_mapwin.MODE_ANALYSIS),
-    lambda w: click(w, "500 mb Vorticity"),
-    lambda w: w.scrub.sliderPressed.emit(),
-])
-def test_taking_the_wheel_pauses_playback(change, win):
-    """Any manual move -- a new sector, region, mode or parameter, or a hand
-    on the scrubber -- is the user taking over, and playback yields."""
-    forecast(win, 0)
-    fill_fan(win, [0, 1])
-    win._loop_toggle()
-    assert win._loop_playing
-    change(win)
-    assert not win._loop_playing
-    assert win.loop_play.text() == "▶"
-
-
-def test_save_loop_minimal_hands_the_drawn_fan_to_preview(save_win):
-    """Minimal is the drawn frames, kept: ascending hour order, gaps skipped,
-    at the player's own fps -- handed to the owner's scratch-and-deck hook
-    the same way 💾 Save hands one figure."""
-    host, w = save_win
-    _pick_look(w, "minimal")
-    forecast(w, 0)
-    figs = fill_fan(w, [7, 0, 3])          # cache order is not hour order
-    w._save_loop()
-    (got, label, where, fps), = host.loops
-    assert got == [figs[0], figs[3], figs[7]]
-    assert w._checked().text() in label and "loop" in label
-    assert "F000" in where and "F007" in where
-    assert fps == w._loop_fps()
-    assert not host.spawned and not host.kept
-
-
-def test_save_loop_broadcast_queues_one_animate_job(save_win):
-    """Broadcast (TV) is ONE launcher job in the engine's own --animate mode:
-    the whole bar as --fhr 0-24/stride at the player's fps, want_anim so the
-    manifest lands on the deck's flip-player, pinned static like every
-    explicit save."""
-    host, w = save_win
-    _pick_look(w, "tv")
-    forecast(w, 12)
-    w._save_loop()
-    (command, out_name, interactive, want_anim), = host.spawned
-    assert want_anim is True and interactive is False
-    assert out_name == "DYNAMIC_CONUS"
-    assert os.path.basename(command[1]) == "forecast_maps.py"
-    assert "--animate" in command
-    assert command[command.index("--fhr") + 1] == \
-        f"0-{fb_mapwin.SCRUB_HOURS}/1"
-    assert command[command.index("--fps") + 1] == str(w._loop_fps())
-    assert not host.loops
-
-
-def test_save_loop_with_a_thin_fan_refuses(save_win):
-    """A loop needs two frames. One drawn hour warns instead of handing the
-    deck a one-frame animation it would refuse to load."""
-    host, w = save_win
-    _pick_look(w, "minimal")
-    forecast(w, 0)
-    fill_fan(w, [0])
-    w._save_loop()
-    assert not host.loops
-    assert "two hours" in w.status.text()
-
-
-def test_keep_mesoanalysis_loop_writes_frames_and_lands_on_the_deck(
-        tmp_path, monkeypatch):
-    """The owner's half of a Minimal loop save: frames written into the
-    preview scratch under mesoanalysis/<date>/<slug>/, named consecutively
-    for ffmpeg's frame_%03d, and the finished loop pushed onto the result
-    deck as an anim slide -- indistinguishable from an --animate run's, so
-    the deck's own 💾 Save files it in the output tree. The final progress
-    call (total, total) is the panel's re-arm signal, so it must arrive."""
-    w = owner()
-    w._product_win = None
-    w._product_popups = []
-    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(tmp_path))
-    monkeypatch.setattr(frostbyte_gui, "_encode_anim_mp4",
-                        lambda d, f, fps, vf: ("", "no ffmpeg in tests"))
-    seen = []
-    figs = [plt.figure() for _ in range(3)]
-    assert w._keep_mesoanalysis_loop(
-        figs, "300 mb Jet loop", "United States · CONUS · F000–F024", 4,
-        progress=lambda done, total: seen.append((done, total))) is True
-    deadline = time.time() + 15
-    while (getattr(w, "_meso_loop_busy", False)
-           or not seen or seen[-1] != (3, 3)) and time.time() < deadline:
-        app.processEvents()
-        time.sleep(0.01)
-    assert seen[-1] == (3, 3)
-    win = w._product_win
-    assert win is not None
-    slide = win._slides[-1]
-    assert slide.is_anim and slide.anim["count"] == 3 and slide.anim["fps"] == 4
-    assert slide.title.startswith("300 mb Jet loop — ")
-    rel = os.path.relpath(slide.anim["dir"], str(tmp_path))
-    assert rel.split(os.sep)[0] == "mesoanalysis"
-    assert sorted(os.listdir(slide.anim["dir"])) == \
-        ["frame_000.png", "frame_001.png", "frame_002.png"]
-    win.close()                          # stops the player it started
-
-
 class _SwapWeb(_StubWeb):
     """A stub whose page is LIVE: it answers show_globe's FB_LOAD probe and
     records every script handed to it, so the tests can see which road —
@@ -2760,6 +2571,58 @@ def test_a_page_without_FB_LOAD_never_arms_the_swap(
     assert web.urls == [str(f1), str(f2)], "an unarmed pane must navigate"
 
 
+def test_a_page_from_a_newer_viewer_is_loaded_not_swapped_into(
+        win, tmp_path, monkeypatch):
+    """A swap carries the DATA and nothing else, so it must refuse a page
+    built from a different VIEWER.
+
+    The swap road is tried first and wins whenever the page is live, so
+    without this the pane keeps whatever viewer it happened to land on for
+    the whole session while the numbers under it go on refreshing. That is
+    exactly how new station fields (ICAO / ceiling / visibility / flight
+    category) stayed invisible against freshly built pages that carried
+    them: the payload was current, the drawing code was not.
+
+    Same viewer must still swap — an ordinary product switch has to keep the
+    camera."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    tag = '<script type="application/json" id="fb-data">'
+
+    def bake(viewer_js, title):
+        # Each page wears its own product's <title>, the way
+        # fb_web_assets.bake stamps it: the title is not part of the viewer.
+        return ("<html><head><title>FrostByte — " + title + "</title></head>"
+                "<script>" + viewer_js + "</script>"
+                + tag + blob + "</script></html>")
+
+    old = tmp_path / "global_300mb.html"
+    old.write_text(bake("function draw(){/* v1 */}", "Global 300 mb Wind"))
+    same = tmp_path / "global_vort500.html"       # same viewer, other product
+    same.write_text(bake("function draw(){/* v1 */}",
+                         "Global 500 mb Vorticity"))
+    newer = tmp_path / "global_mslp.html"         # viewer changed underneath
+    newer.write_text(bake("function draw(){/* v2, station models */}",
+                          "Global Surface Analysis"))
+
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.show_globe(str(old))
+    assert web.urls == [str(old)], "the FIRST show must be a real page load"
+    win._globe_load_done(True)
+    assert win._globe_web_ready
+    assert win._globe_sig, "the live viewer was never fingerprinted"
+
+    assert win.show_globe(str(same))
+    assert web.urls == [str(old)], \
+        "same viewer: this had to swap, or the camera dies on every switch"
+
+    assert win.show_globe(str(newer))
+    assert web.urls == [str(old), str(newer)], \
+        "a newer viewer was swapped into instead of loaded — the page would " \
+        "keep drawing the old way with fresh data under it"
+
+
 def test_the_auto_refresh_teardown_survives_a_dead_process():
     """Closing the app mid-build kills the refresher's QProcess, and Qt can
     destroy the wrapper before the finished signal drains — the signal then
@@ -2774,6 +2637,79 @@ def test_the_auto_refresh_teardown_survives_a_dead_process():
     o._globe_auto_proc = _Dead()
     o._globe_auto_done("wind300", 1)     # non-zero exit: logs and returns
     assert o._globe_auto_proc is None
+
+
+def test_a_failed_build_cools_its_product_down_instead_of_starving():
+    """The failure ledger: a nonzero exit books a linear cooldown (capped),
+    a success clears it. Without this a product that always fails is
+    always the stalest, wins every rota slot, and starves the planet —
+    measured before the fix: two days of rota produced five pages."""
+    import time
+    o = owner()
+    o._globe_auto_fail = {}
+    o._globe_book_result("temp700", 1, "auto-refresh")
+    n1, t1 = o._globe_auto_fail["temp700"]
+    assert n1 == 1 and t1 > time.time()
+    o._globe_book_result("temp700", 1, "auto-refresh")
+    n2, t2 = o._globe_auto_fail["temp700"]
+    assert n2 == 2 and t2 > t1, "the cooldown must grow with each failure"
+    for _ in range(40):
+        o._globe_book_result("temp700", 1, "auto-refresh")
+    _, tcap = o._globe_auto_fail["temp700"]
+    assert tcap - time.time() <= frostbyte_gui.GLOBE_FAIL_COOLDOWN_MAX_S + 60, \
+        "the cooldown must cap — an outage backs off, it does not banish"
+    o._globe_book_result("temp700", 0, "auto-refresh")
+    assert "temp700" not in o._globe_auto_fail
+
+
+def test_the_watch_lane_refuses_the_wrong_moments(monkeypatch):
+    """_globe_watch_build starts nothing when the page is already fresh,
+    the rota lane already holds the product, the product is cooling down,
+    or its own lane is busy — the panel's status wording keys off that
+    False, so a refusal must be a clean False, not a spawned build."""
+    import time
+    o = owner()
+    fresh_path = os.path.join(frostbyte_gui.PREVIEW_ROOT, "globe", "x",
+                              "global_temp700.html")
+    monkeypatch.setattr(o, "_mapwin_globe_product_path",
+                        lambda s: fresh_path, raising=False)
+    monkeypatch.setattr(os.path, "getmtime", lambda p: time.time())
+    monkeypatch.setattr(o, "_globe_watch_proc", None, raising=False)
+    monkeypatch.setattr(o, "_globe_auto_sub", None, raising=False)
+    monkeypatch.setattr(o, "_globe_auto_fail", {}, raising=False)
+    assert o._globe_watch_build("temp700") is False       # fresh on disk
+
+    monkeypatch.setattr(o, "_globe_auto_sub", "temp700", raising=False)
+    assert o._globe_watch_build("temp700") is False       # rota has it
+    monkeypatch.setattr(o, "_globe_auto_sub", None, raising=False)
+
+    monkeypatch.setattr(o, "_globe_auto_fail",
+                        {"temp700": (1, time.time() + 999)}, raising=False)
+    assert o._globe_watch_build("temp700") is False       # cooling down
+    monkeypatch.setattr(o, "_globe_auto_fail", {}, raising=False)
+
+    monkeypatch.setattr(o, "_globe_watch_proc", object(), raising=False)
+    assert o._globe_watch_build("temp700") is False       # lane busy
+
+
+def test_a_stale_globe_page_kicks_the_watch_lane(monkeypatch):
+    """A parameter click that lands on an off-disk page must not leave the
+    user parked on it: the panel asks the owner's watch lane to freshen
+    the product on screen, and its status says a fresh build is coming
+    rather than telling the user to go press Global."""
+    o = owner()
+    w = fb_mapwin.MesoPanel(o, o._mapwin_script, lambda *a: None)
+    kicked = []
+    monkeypatch.setattr(o, "_mapwin_globe_product_path",
+                        lambda s: "/tmp/global_temp700.html", raising=False)
+    monkeypatch.setattr(o, "_globe_watch_build",
+                        lambda s: kicked.append(s) or True, raising=False)
+    monkeypatch.setattr(w, "show_globe", lambda p: True)
+    btn = next(b for btns in w.buttons.values() for b in btns
+               if getattr(b, "subcommand", None) == "temp700")
+    assert w._globe_click(btn)
+    assert kicked == ["temp700"], "the watch lane was never asked"
+    assert "fresh one is building" in w.status.text()
 
 
 def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
@@ -2804,6 +2740,71 @@ def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
     f2.write_text(body)
     assert win.show_globe(str(f2))           # swap -> state re-pushed
     assert any("FB_BOX(true)" in s for s in web.scripts)
+
+
+def test_the_isotherm_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
+    """The surface globe carries the chart's 5 degF isotherms in its
+    payload; the panel's Isotherms checkbox turns them on and off LIVE
+    through the viewer's own layer switch — no rebuild, no reload. Pushed
+    when the page arms, after every payload swap, and on every toggle,
+    exactly like Boxology beside it.
+
+    ON at construction, and that is part of the contract: the lines are
+    already in the page and the chart draws them, so the switch exists to
+    take them AWAY, not to go and get them."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    body = ('<html><script type="application/json" id="fb-data">'
+            + blob + '</script></html>')
+    f1 = tmp_path / "global_mslp.html"
+    f1.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.globe_iso.isChecked(), "the isotherms opened hidden"
+    assert win.show_globe(str(f1))
+    win._globe_load_done(True)               # arm -> pushes current state
+    assert any("FB_LAYER('iso', true)" in s for s in web.scripts), (
+        "arming the page never told it the switch position")
+    web.scripts = []
+    win.globe_iso.setChecked(False)          # toggle -> live push
+    assert any("FB_LAYER('iso', false)" in s for s in web.scripts), (
+        "the Isotherms toggle no longer reaches the loaded page")
+    web.scripts = []
+    f2 = tmp_path / "global_thickness.html"
+    f2.write_text(body)
+    assert win.show_globe(str(f2))           # swap -> state re-pushed
+    assert any("FB_LAYER('iso', false)" in s for s in web.scripts)
+
+
+def test_both_globe_switches_ride_one_push(win, tmp_path, monkeypatch):
+    """Boxology and Isotherms are pushed TOGETHER at the two moments state
+    has to be re-asserted — a page arming and a payload swapped under a
+    live one. Pinned as a pair because the failure mode is silent: a third
+    switch wired to only one of those sites looks right on every toggle and
+    is simply wrong after the next product change."""
+    body = ('<html><script type="application/json" id="fb-data">'
+            '{"meta":{"title":"x"},"tiles":[]}</script></html>')
+    f1 = tmp_path / "global_mslp.html"
+    f1.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    win.boxology.setChecked(True)
+    win.globe_iso.setChecked(False)
+    assert win.show_globe(str(f1))
+    web.scripts = []
+    win._globe_load_done(True)
+    armed = " ".join(web.scripts)
+    assert "FB_BOX(true)" in armed and "FB_LAYER(\'iso\', false)" in armed, \
+        f"arming pushed only some of the panel's switches: {web.scripts}"
+    web.scripts = []
+    f2 = tmp_path / "global_thickness.html"
+    f2.write_text(body)
+    assert win.show_globe(str(f2))
+    swapped = " ".join(web.scripts)
+    assert ("FB_BOX(true)" in swapped
+            and "FB_LAYER(\'iso\', false)" in swapped), \
+        f"a payload swap pushed only some of them: {web.scripts}"
 
 
 def test_the_panel_lands_on_the_checked_product_not_just_the_newest(
@@ -2942,8 +2943,21 @@ def test_the_boot_starts_the_landing_before_it_waits_on_it():
 def test_the_embedded_pane_is_dark_before_its_page_paints():
     """Qt paints a web view WHITE until the document has a background of its
     own, which is the white pane itself while a page loads. The pane is
-    given the viewer's own background instead."""
+    given the viewer's own background instead.
+
+    ASKED OF THE VIEW, not of the source. This used to read the text of
+    _mapwin_web_view looking for setBackgroundColor, and when the four
+    copies of that dance were folded into make_web_view the test failed on a
+    string having moved while the pane was as dark as it ever was. What it
+    is about is the colour, and the colour can simply be read back."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("QtWebEngine is not installed here; the launcher builds no web view")
+    view, _page = frostbyte_gui.make_web_view()
+    assert view.page().backgroundColor().name().lower() == \
+        frostbyte_gui.C("terminal_bg").lower()
+    # and the meso pane asks for one WITHOUT turning that off
     import inspect
     src = inspect.getsource(
         frostbyte_gui.WeatherLauncherApp._mapwin_web_view)
-    assert "setBackgroundColor" in src and 'C("terminal_bg")' in src
+    assert "make_web_view(" in src
+    assert "background=False" not in src

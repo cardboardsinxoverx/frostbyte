@@ -4,6 +4,7 @@ The exit code is the whole interface as far as cron and Task Scheduler are
 concerned, and the "one bad step must not cancel the morning" rule is the
 behavior a scheduled brief lives or dies by. Both are pinned here.
 """
+import logging
 import os
 import sys
 
@@ -113,6 +114,96 @@ def test_list_shows_steps_and_schedule(store, capsys):
     assert fb_batch.list_batches() == 0
     out = capsys.readouterr().out
     assert "Brief" in out and "daily at 06:00" in out and "metar" in out
+
+
+def test_a_failed_step_logs_its_traceback(store, caplog):
+    """Tracebacks go to stderr. The log kept only stdout, so a 0600 failure
+    read 'failed (exit 1)' with nothing saying why."""
+    caplog.set_level(logging.DEBUG, logger="fb_batch")
+    step = {"title": "boom",
+            "command": [sys.executable, "-c",
+                        "print('fetching...'); raise RuntimeError('the real reason')"]}
+    fb_recipes.upsert_batch("Boom", [step])
+    assert fb_batch.run_batch("Boom") == 1
+    errors = "\n".join(r.getMessage() for r in caplog.records
+                       if r.levelno >= logging.ERROR)
+    assert "RuntimeError: the real reason" in errors
+
+
+def test_a_clean_step_that_lost_a_layer_says_so(store, caplog):
+    """fb_softfail's census is the only place a scheduled run admits a chart
+    is missing a layer, and it is written to stderr by a run that exits 0."""
+    caplog.set_level(logging.INFO, logger="fb_batch")
+    step = {"title": "jet",
+            "command": [sys.executable, "-c",
+                        "import sys; print('saved');"
+                        "print('\u26a0\ufe0f  us_300jet: 1 layer lost (jet max hatching)',"
+                        " file=sys.stderr)"]}
+    fb_recipes.upsert_batch("Jet", [step])
+    assert fb_batch.run_batch("Jet") == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("us_300jet: 1 layer lost (jet max hatching)" in w for w in warnings)
+
+
+def test_a_step_runs_under_the_render_ceilings(store, caplog, monkeypatch):
+    """The GUI pins BLAS pools and drops renders to background priority; a
+    cron batch of the same products used to get neither."""
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    caplog.set_level(logging.DEBUG, logger="fb_batch")
+    code = ("import os, time; time.sleep(0.5);"
+            "print('OMP=' + str(os.environ.get('OMP_NUM_THREADS')));"
+            "print('NICE=' + (str(os.getpriority(os.PRIO_PROCESS, 0))"
+            " if hasattr(os, 'getpriority') else 'n/a'))")
+    fb_recipes.upsert_batch("Pinned", [{"title": "env",
+                                         "command": [sys.executable, "-c", code]}])
+    assert fb_batch.run_batch("Pinned") == 0
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "OMP=1" in text
+    if hasattr(os, "getpriority"):
+        import fb_limits
+        assert f"NICE={fb_limits.LANE_NICE}" in text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process check")
+def test_a_timed_out_step_takes_its_workers_with_it(store, tmp_path, monkeypatch):
+    """subprocess.run's timeout kills the direct child only; a --jobs pool's
+    workers were orphaned and kept rendering."""
+    import time
+    monkeypatch.setattr(fb_batch, "STEP_TIMEOUT", 3)
+    pidfile = tmp_path / "worker.pid"
+    code = ("import subprocess, sys, time;"
+            "w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+            " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL);"
+            f"open({str(pidfile)!r}, 'w').write(str(w.pid));"
+            "time.sleep(60)")
+    fb_recipes.upsert_batch("Runaway", [{"title": "runaway",
+                                          "command": [sys.executable, "-c", code]}])
+    assert fb_batch.run_batch("Runaway") == 1
+    pid = int(pidfile.read_text())
+    try:
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            if _zombie(pid):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("the step's worker outlived the timeout")
+    finally:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def _zombie(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
 
 
 def test_the_log_lands_in_the_config_dir(store):

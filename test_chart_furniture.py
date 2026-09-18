@@ -1,4 +1,4 @@
-"""Two pieces of furniture every chart carries: the H/L stamps and the header.
+"""Furniture every chart carries: the H/L stamps, the header, the graticule.
 
 THE BUGS THESE PIN.
 
@@ -199,7 +199,7 @@ def test_the_dataarray_wrapper_survives_junk(axes):
 # ---------------------------------------------------------------------------
 # "Did the WPC fetch put a centre ON this map?"
 # ---------------------------------------------------------------------------
-GA = [-86.8, -80.7, 30.2, 35.8]           # a state-scale frame, from ga_wx.py
+GA = [-86.8, -80.7, 30.2, 35.8]           # a state-scale frame, from ga_wx_old.py
 
 
 def edge_stamp(ax, lon, lat, extent=GA):
@@ -293,7 +293,7 @@ def test_the_title_never_runs_under_the_stamp(figwidth):
 def test_a_short_title_is_left_alone(axes):
     """The fit is a rescue, not a policy: a title that already fits keeps the
     size every other chart uses."""
-    (_t0, _t1, title), _stamp = header(18, title="500 mb Wind")
+    (_t0, _t1, title), _stamp = header(18, title="500 mb Wind Speed")
     assert title.get_fontsize() == pytest.approx(min(13.0, 0.72 * 18))
     assert "…" not in title.get_text()
 
@@ -303,3 +303,66 @@ def test_an_impossible_title_is_trimmed_not_overlapped():
     (_t0, t1, title), (s0, _s1, _stamp) = header(9, title="Analysis " * 40)
     assert t1 <= s0
     assert title.get_text().endswith("…")
+
+
+# ---------------------------------------------------------------------------
+# The graticule: meridians on a dateline-recentred storm frame
+# ---------------------------------------------------------------------------
+# Cartopy's default LongitudeLocator reads a window whose projection was
+# recentred for the antimeridian as nearly the whole globe, and hands back a
+# meridian every 20-30 deg: Lowell's (CP, Sep 2026) cone drew ONE labelled
+# line -- 180 -- across a 39-deg frame whose parallels ran every 5.
+# marine_common.graticule_lon_locator works from the RAW window instead.
+import marine_common as mc                                    # noqa: E402
+
+
+def test_a_dateline_window_gets_its_meridians():
+    locs = mc.graticule_lon_locator(-198.6, -159.8).locs
+    assert len(locs) == 8
+    assert -180.0 in locs and 165.0 in locs and -160.0 in locs
+
+
+def test_the_wpac_window_wraps_the_same_way():
+    """96..183.5E is the recentring comment's own example window."""
+    locs = mc.graticule_lon_locator(96.0, 183.5).locs
+    assert -180.0 in locs and 100.0 in locs and 170.0 in locs
+    assert all(-180.0 <= v <= 180.0 for v in locs)
+
+
+def test_a_tight_window_steps_down_the_ladder():
+    """A compact storm frame gets a finer step, not four lonely lines."""
+    locs = mc.graticule_lon_locator(-84.0, -70.0).locs      # 14 deg span
+    assert 6 <= len(locs) <= 9
+
+
+def test_the_meridians_survive_the_recentred_projection():
+    """Render-level: the fixed ticks draw AND label on an axes recentred for
+    the antimeridian, which is exactly where the default locator collapsed."""
+    e0, e1 = -198.6, -159.8
+    clon = ((0.5 * (e0 + e1)) + 180.0) % 360.0 - 180.0
+    proj = ccrs.PlateCarree(central_longitude=clon)
+    half = 0.5 * (e1 - e0)
+    fig = plt.figure(figsize=(8, 5))
+    try:
+        ax = fig.add_axes([0.05, 0.05, 0.9, 0.9], projection=proj)
+        ax.set_extent([-half, half, 10.0, 33.5], crs=proj)
+        gl = ax.gridlines(draw_labels=True)
+        gl.top_labels = gl.right_labels = False
+        gl.xlocator = mc.graticule_lon_locator(e0, e1)
+        fig.canvas.draw()
+        texts = [t.get_text() for t in gl.bottom_label_artists
+                 if t.get_visible()]
+        assert len(texts) == 8, texts
+        assert "180°" in texts and "165°E" in texts and "160°W" in texts
+    finally:
+        plt.close(fig)
+
+
+def test_a_wide_storm_frame_keeps_the_five_degree_rhythm():
+    """Lowell's advisory-41 refit framed 45.1 deg of longitude and a
+    9-meridian budget dropped it to the 10-deg rung: four meridians under
+    five parallels. The frames run ~2:1, so the budget is ~2x the parallel
+    count and the 5-deg step holds."""
+    locs = mc.graticule_lon_locator(-189.0, -143.9).locs
+    assert len(locs) == 9
+    assert 175.0 in locs and -180.0 in locs and -145.0 in locs

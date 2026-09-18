@@ -53,6 +53,7 @@ import requests
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
+from matplotlib.path import Path as MplPath
 import cartopy.crs as ccrs
 from shapely.geometry import Polygon as ShpPolygon, Point as ShpPoint
 from shapely.ops import unary_union
@@ -65,9 +66,21 @@ ZONE_URL = "https://api.weather.gov/zones"
 # Persistent cache of resolved zone geometry. Forecast/county zones are static
 # (NWS revises them a few times a year), so once a zone is fetched it never needs
 # refetching -- the file just accumulates coverage across renders.
-_ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
+#
+# It lives under fb_paths.CACHE_DIR, not next to this file: an installed app's
+# code dir is read-only (/opt/frostbyte/app in the .deb), so a cache rooted
+# there could never be written, and every render -- every NEXRAD panel lane
+# among them -- re-fetched each zone-based alert's geometry, some 260 GETs to
+# api.weather.gov. A dev checkout resolves CACHE_DIR back to <repo>/cache, the
+# same file as before.
+try:
+    import fb_paths
+    _ZONE_CACHE_FILE = os.path.join(fb_paths.CACHE_DIR, "nws_zone_geom.json")
+except ImportError:
+    _ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
 # NWS asks every client to send a descriptive User-Agent with contact info.
 _UA = "FrostByte-WX/1.0 (weather map overlay; usmclane92@gmail.com)"
+NWS_USER_AGENT = _UA        # the same identity for other api.weather.gov callers
 
 # Many WWAs are ZONE-based -- they carry NO polygon in the alerts feed and
 # instead list forecast/county (UGC) zones: the whole winter/cold suite, the
@@ -94,6 +107,25 @@ WINTER_ZONE_EVENTS = [
 # Zone-based hazard products that do NOT end in Warning/Watch/Advisory but still
 # belong on the chart.
 _ZONE_WWA_EXTRA = {"Air Quality Alert"}
+
+# The coastal tropical cyclone products. Zone-based like the winter suite, but
+# the feed ALSO attaches a courtesy CAP polygon -- Niihau as 22 vertices -- and
+# an alert that carries geometry normally rides the storm path. For these, the
+# crude polygon is a sketch OF the zones, not the product: the geometry that
+# means anything is the coastal zones themselves, whose seaward edge is the
+# actual coastline. So the zone pass claims them, rebuilds them from the
+# per-zone endpoint, and keeps the CAP sketch only as a fallback for a zone
+# endpoint that will not answer. (Hurricane Force Wind Warning is NOT here --
+# that is the marine gale ladder wearing a tropical-sounding name -- and
+# Extreme Wind Warning is genuinely storm-based.) fb_globe_overlays keys its
+# finer wire tolerance off this same set, so what hugs the coast here still
+# hugs it after the trip to the browser.
+COASTAL_TC_EVENTS = frozenset({
+    "Hurricane Watch", "Hurricane Warning",
+    "Tropical Storm Watch", "Tropical Storm Warning",
+    "Typhoon Watch", "Typhoon Warning",
+    "Storm Surge Watch", "Storm Surge Warning",
+})
 
 # Products the alerts feed carries that are NOT weather hazards -- civil / AMBER /
 # administrative. Several end in "Warning" (Civil Danger Warning, ...), so the
@@ -456,6 +488,31 @@ _ROUND_JOIN = {"joinstyle": "round", "capstyle": "round"}
 WPC_MPD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/wpc_mpd.geojson"
 MPD_COLOR = "#00E5B4"   # aqua-teal
 
+# SPC categorical convective outlooks, off the SPC's own site rather than IEM
+# because the .lyr.geojson carries the OFFICIAL fill hex per category -- the
+# palette rides the data, exactly the property weather_maps' drawn outlook
+# charts lean on (see fetch_spc_convective_outlook there). LAYERED: each
+# category's polygon still contains the higher categories nested inside it,
+# so a consumer that paints low risk to high reproduces SPC's own chart
+# without any geometry surgery. The fallback fills mirror
+# weather_maps.SPC_CONV_CATS for the day the feed ships a feature bare.
+SPC_OUTLOOK_URL = ("https://www.spc.noaa.gov/products/outlook/"
+                   "day%dotlk_cat.lyr.geojson")
+OUTLOOK_CATS = {   # LABEL -> (long label, fallback fill, rank)
+    "TSTM": ("General Thunderstorms", "#C1E9C1", 1),
+    "MRGL": ("Marginal (1/5)",        "#66A366", 2),
+    "SLGT": ("Slight (2/5)",          "#FFE066", 3),
+    "ENH":  ("Enhanced (3/5)",        "#FFA366", 4),
+    "MDT":  ("Moderate (4/5)",        "#E06666", 5),
+    "HIGH": ("High (5/5)",            "#EE99EE", 6),
+}
+
+# One NWS text product, verbatim, by the IEM product id the MCD/MPD features
+# carry ('202609021251-KWNS-ACUS11-SWOMCD'). This is how "read the discussion"
+# works from a drawn polygon: the feeds above ship geometry and identity, and
+# the words are one keyless fetch away when somebody actually asks for them.
+IEM_TEXT_URL = "https://mesonet.agron.iastate.edu/api/1/nwstext/%s"
+
 
 def fetch_spc_mcds(timeout=15):
     """Active SPC Mesoscale Discussions (GeoJSON polygon features) from IEM.
@@ -493,6 +550,37 @@ def fetch_spc_watches(timeout=15):
     except Exception as e:
         log.warning("SPC watch fetch failed: %s", e)
     return []
+
+
+def fetch_spc_outlook(day, timeout=15):
+    """The SPC Day-`day` categorical convective outlook (GeoJSON polygon
+    features, layered low risk to high -- see SPC_OUTLOOK_URL's note).
+    Returns [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(SPC_OUTLOOK_URL % int(day), timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC day-%s outlook fetch failed: %s", day, e)
+    return []
+
+
+def fetch_nws_text(product_id, timeout=15):
+    """One NWS text product, verbatim, by IEM product id. Returns '' on any
+    error rather than raising: 'the fetch died' and 'the office wrote
+    nothing' are different answers, and the caller words them differently."""
+    pid = str(product_id or "").strip()
+    if not pid:
+        return ""
+    try:
+        r = requests.get(IEM_TEXT_URL % pid, timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.text or ""
+    except Exception as e:
+        log.warning("NWS text fetch failed (%s): %s", pid, e)
+    return ""
 
 
 def _watch_style(props):
@@ -575,7 +663,10 @@ def _watch_tag_point(rings, extent):
 # Fetch
 # ---------------------------------------------------------------------------
 def _geojson_rings(geom):
-    """Exterior-ring [(lon, lat), ...] lists for a GeoJSON Polygon/MultiPolygon."""
+    """Exterior-ring [(lon, lat), ...] lists for a GeoJSON Polygon/MultiPolygon.
+    The exterior-only view, for feeds whose polygons never carry holes (storm
+    boxes, watch parallelograms, courtesy sketches); zone geometry goes
+    through _geojson_polys, where the interiors are real."""
     if not geom:
         return []
     t, c = geom.get("type"), geom.get("coordinates")
@@ -583,6 +674,23 @@ def _geojson_rings(geom):
         return [c[0]]
     if t == "MultiPolygon" and c:
         return [poly[0] for poly in c if poly]
+    return []
+
+
+def _geojson_polys(geom):
+    """[[exterior, hole, ...], ...] ring lists for a GeoJSON Polygon/
+    MultiPolygon -- every ring, with its association kept. The zone
+    endpoint is where this matters: PHZ112 (Kauai Leeward Waters) records
+    Niihau and Lehua as interior rings of its one polygon, and flattening
+    them to the exterior painted Niihau as covered by any alert on those
+    waters."""
+    if not geom:
+        return []
+    t, c = geom.get("type"), geom.get("coordinates")
+    if t == "Polygon" and c:
+        return [list(c)]
+    if t == "MultiPolygon" and c:
+        return [list(poly) for poly in c if poly]
     return []
 
 
@@ -813,10 +921,13 @@ def identity_fields(p):
     }
 
 
-def _alert_record(p, rings, zone=False):
+def _alert_record(p, rings, zone=False, holes=None):
     """The per-alert dict every draw/summary path consumes: geometry + styling
     (event / severity / color / rank / rings) alongside the identity and text
     fields a chart panel or terminal summary prints (see identity_fields).
+    `holes` is aligned with `rings` -- holes[i] lists the interior rings
+    punched out of rings[i] -- and is present on every record (empty for the
+    storm polygons, which never have any) so no consumer has to ask.
     Pure -- no network."""
     event = p.get("event", "") or ""
     return {
@@ -827,13 +938,14 @@ def _alert_record(p, rings, zone=False):
                                     p.get("headline", ""), p.get("description", "")),
         "rank": _SEVERITY_RANK.get(event, 10),
         "rings": rings,
+        "holes": holes if holes is not None else [[] for _ in rings],
         "zone": zone,
         **identity_fields(p),
     }
 
 
 def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
-                          convective=None):
+                          convective=None, defer_coastal_tc=False):
     """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
     {event, severity, headline, color, rank, tag, rings:[[(lon,lat),...]]},
     sorted so severe paints last. `statements` picks which informational
@@ -842,7 +954,10 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
     Severe Weather Statement, which just restates a warning already drawn), False
     keeps none. `tiers` restricts to a tier tuple (see alert_tier) and
     `convective` to the thunderstorm-driven half (True) or the synoptic half
-    (False); None keeps everything on either axis. Pure -- no network."""
+    (False); None keeps everything on either axis. `defer_coastal_tc` hands the
+    COASTAL_TC_EVENTS that list zones to the zone pass (fetch_alerts sets it
+    exactly when that pass will run, so nothing is deferred into a void and
+    nothing is drawn twice). Pure -- no network."""
     alerts = []
     for f in feats:
         p = f.get("properties", {}) or {}
@@ -855,6 +970,9 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
         # (convective) kind by construction.
         if not _convective_ok(event, convective, zone=False):
             continue
+        if (defer_coastal_tc and event in COASTAL_TC_EVENTS
+                and p.get("affectedZones")):
+            continue          # the zone pass rebuilds it from zone geometry
         rings = _geojson_rings(f.get("geometry"))
         rings = [ring for ring in rings if _ring_hits_extent(ring, extent)]
         if not rings:
@@ -884,6 +1002,7 @@ def fetch_active_alerts(extent, timeout=15, events=None, statements=True,
 # list endpoint drops geometry), cached to disk since zone shapes are static.
 # ---------------------------------------------------------------------------
 _zone_cache = None
+_zone_cache_save_warned = False
 
 
 def _load_zone_cache():
@@ -902,15 +1021,23 @@ def _save_zone_cache():
     # rendering at once can't interleave into a half-written file -- a torn
     # nws_zone_geom.json would fail to parse next load and silently drop the whole
     # accumulated cache. os.replace is atomic on the same filesystem.
+    global _zone_cache_save_warned
+    tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
     try:
-        d = os.path.dirname(_ZONE_CACHE_FILE)
-        os.makedirs(d, exist_ok=True)
-        tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
+        os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
         with open(tmp, "w") as f:
             json.dump(_zone_cache, f)
         os.replace(tmp, _ZONE_CACHE_FILE)
     except Exception as e:
-        log.debug("zone cache save skipped (%s)", e)
+        # A WARNING, and once: an unwritable cache is not a cosmetic miss --
+        # every later run fetches the same zones all over again, and at
+        # DEBUG that is how the .deb crawled api.weather.gov unnoticed.
+        # Once, because a long-lived process saves after every resolve.
+        if not _zone_cache_save_warned:
+            _zone_cache_save_warned = True
+            log.warning("NWS zone geometry cache not saved to %s (%s); "
+                        "zone-based alerts will be re-fetched next run.",
+                        _ZONE_CACHE_FILE, e)
         try:
             os.remove(tmp)
         except Exception:
@@ -922,44 +1049,115 @@ def _zone_type(zid):
     return "county" if len(zid) >= 3 and zid[2] == "C" else "forecast"
 
 
+def _flat_entry(entry):
+    """True for a cache entry from the era that stored bare exterior rings
+    ([[pt, ...], ...]): its first element's first element is a coordinate
+    pair, where the current format ([[exterior, hole, ...], ...]) has a
+    ring there."""
+    return (bool(entry) and bool(entry[0]) and bool(entry[0][0])
+            and isinstance(entry[0][0][0], (int, float)))
+
+
+def _zone_polys(entry):
+    """A zone-cache entry as [[exterior, hole, ...], ...], whichever era
+    wrote it: a flat-era entry's bare rings each become a hole-less
+    polygon -- which is exactly what the old consumers built from them."""
+    if not entry:
+        return []
+    if _flat_entry(entry):
+        return [[ring] for ring in entry]
+    return entry
+
+
+def _zone_shape(poly_rings):
+    """One cache polygon ([exterior, hole, ...]) as a healed shapely
+    Polygon, holes kept -- buffer(0) mends self-intersections without
+    filling interiors. None when the exterior is degenerate."""
+    if not poly_rings or len(poly_rings[0]) < 3:
+        return None
+    try:
+        return ShpPolygon(poly_rings[0],
+                          holes=[h for h in poly_rings[1:] if len(h) >= 3]
+                          ).buffer(0)
+    except Exception:
+        return None
+
+
 def _resolve_zone_geoms(zone_ids, timeout=15):
-    """{zone_id: [rings]} for the given UGC ids, filling any cache misses from
-    the per-zone NWS endpoint in parallel. Only successful fetches are cached, so
-    a transient failure simply retries next render."""
+    """{zone_id: [[exterior, hole, ...], ...]} for the given UGC ids,
+    filling any cache misses from the per-zone NWS endpoint in parallel.
+
+    Flat-era entries (see _flat_entry) count as misses too: their interior
+    rings were dropped at fetch time and only the endpoint still knows them
+    (Niihau out of PHZ112), so the cache heals itself the next time an
+    alert actually needs the zone -- but a refetch that fails leaves the
+    flat entry standing, because crude geometry beats a zone missing from
+    a live warning. Only successful fetches are cached, so a transient
+    failure simply retries next render. Read entries through _zone_polys,
+    which levels both eras."""
     cache = _load_zone_cache()
-    missing = sorted({z for z in zone_ids if z not in cache})
+    missing = sorted({z for z in zone_ids
+                      if z not in cache or _flat_entry(cache.get(z))})
     if missing:
         def _one(zid):
             try:
                 r = requests.get(f"{ZONE_URL}/{_zone_type(zid)}/{zid}", timeout=timeout,
                                  headers={"User-Agent": _UA, "Accept": "application/geo+json"})
                 if r.status_code == 200:
-                    return zid, _geojson_rings(r.json().get("geometry"))
+                    return zid, _geojson_polys(r.json().get("geometry"))
             except Exception:
                 pass
             return zid, None
         got = 0
         with ThreadPoolExecutor(max_workers=12) as ex:
-            for zid, rings in ex.map(_one, missing):
-                if rings:
-                    cache[zid] = rings
+            for zid, polys in ex.map(_one, missing):
+                if polys:
+                    cache[zid] = polys
                     got += 1
         if got:
             _save_zone_cache()
-            log.info("Resolved %d/%d new NWS zone geometries.", got, len(missing))
+            log.info("Resolved %d/%d new or flat-era NWS zone geometries.",
+                     got, len(missing))
     return cache
 
 
+def zone_shapes(zone_ids, timeout=15):
+    """{zone_id: shapely geometry} for UGC zone ids, through the same on-disk
+    cache as everything above: misses are fetched in parallel and kept, so a
+    zone is fetched once per install rather than once per render.
+
+    For callers that union zones themselves -- the 24 state hazard maps, which
+    used to fetch each zone one GET at a time on every run and throw the shapes
+    away at exit. A zone the endpoint would not answer is simply absent."""
+    ids = sorted(set(zone_ids))
+    geoms = _resolve_zone_geoms(ids, timeout=timeout)
+    out = {}
+    for zid in ids:
+        shapes = [s for s in map(_zone_shape, _zone_polys(geoms.get(zid)))
+                  if s is not None and not s.is_empty]
+        if shapes:
+            out[zid] = shapes[0] if len(shapes) == 1 else unary_union(shapes)
+    return out
+
+
 def _shape_rings(geom):
-    """Exterior rings of a shapely Polygon/MultiPolygon as [(lon,lat),...] lists."""
+    """(rings, holes) of a shapely Polygon/MultiPolygon as parallel lists:
+    rings[i] is an exterior [(lon,lat),...] and holes[i] the list of interior
+    rings punched out of it. The interiors are not a nicety -- the marine
+    zones around an island UNION to an annulus (PHZ110-113 make a ring of
+    water around Kauai), and dropping the interior ring painted the one piece
+    of ground the alert explicitly does not cover."""
     if geom is None or geom.is_empty:
-        return []
+        return [], []
     if geom.geom_type == "Polygon":
-        return [list(geom.exterior.coords)]
-    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
-        return [list(g.exterior.coords) for g in geom.geoms
-                if getattr(g, "geom_type", "") == "Polygon"]
-    return []
+        polys = [geom]
+    elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        polys = [g for g in geom.geoms
+                 if getattr(g, "geom_type", "") == "Polygon"]
+    else:
+        return [], []
+    return ([list(g.exterior.coords) for g in polys],
+            [[list(i.coords) for i in g.interiors] for g in polys])
 
 
 def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
@@ -975,10 +1173,13 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
     keep = keep or _zone_keep(statements)
     per_alert, ids = [], set()
     for f in feats:
-        if f.get("geometry") is not None:
-            continue                              # polygon-carrying -> storm path
         p = f.get("properties", {}) or {}
         event = p.get("event", "") or ""
+        # Polygon-carrying -> storm path, EXCEPT the coastal TC family: their
+        # attached polygon is a ~20-vertex sketch of the zones they list, and
+        # the zones are the product (see COASTAL_TC_EVENTS).
+        if f.get("geometry") is not None and event not in COASTAL_TC_EVENTS:
+            continue
         # Tier-filter BEFORE the zone-geometry resolve so a warnings-only chart
         # never pays for the advisories' zone fetches.
         if not keep(event) or not _tier_ok(event, tiers):
@@ -992,31 +1193,129 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
         if not zids:
             continue
         ids.update(zids)
-        per_alert.append((p, zids))
+        per_alert.append((p, zids, f.get("geometry")))
     if not per_alert:
         return []
     geoms = _resolve_zone_geoms(sorted(ids), timeout=min(timeout, 15))
     alerts = []
-    for p, zids in per_alert:
+    for p, zids, cap_geom in per_alert:
         polys = []
         for zid in zids:
-            for ring in geoms.get(zid, []):
-                if len(ring) >= 3:
-                    try:
-                        polys.append(ShpPolygon(ring).buffer(0))   # heal self-intersections
-                    except Exception:
-                        pass
+            for poly in _zone_polys(geoms.get(zid)):
+                sp = _zone_shape(poly)
+                if sp is not None:
+                    polys.append(sp)
         if not polys:
+            # The courtesy CAP sketch rather than nothing: crude edges beat a
+            # Hurricane Warning that vanishes because the zone endpoint would
+            # not answer. zone=False -- it IS the attached polygon.
+            rings = [r for r in _geojson_rings(cap_geom)
+                     if len(r) >= 3 and _ring_hits_extent(r, extent)]
+            if rings:
+                alerts.append(_alert_record(p, rings))
             continue
         try:
-            rings = _shape_rings(unary_union(polys))
+            rings, holes = _shape_rings(unary_union(polys))
         except Exception:
-            rings = [list(pp.exterior.coords) for pp in polys]
-        rings = [rr for rr in rings if _ring_hits_extent(rr, extent)]
-        if not rings:
+            rings, holes = [list(pp.exterior.coords) for pp in polys], None
+        holes = holes or [[] for _ in rings]
+        # Extent-filter by POLYGON, not by ring: a hole belongs to its
+        # exterior and goes (or stays) with it.
+        keep_ix = [i for i, rr in enumerate(rings) if _ring_hits_extent(rr, extent)]
+        if not keep_ix:
             continue
-        alerts.append(_alert_record(p, rings, zone=True))
+        alerts.append(_alert_record(p, [rings[i] for i in keep_ix], zone=True,
+                                    holes=[holes[i] for i in keep_ix]))
     return alerts
+
+
+# UGC prefixes that mark a MARINE zone (coastal waters, offshore, Great
+# Lakes). The 3rd-char Z/C split says forecast-vs-county; it does not say
+# wet-vs-dry -- that is the first two letters.
+_MARINE_UGC_PREFIXES = frozenset({
+    "AM", "AN", "GM", "LC", "LE", "LH", "LM", "LO", "LS",
+    "PH", "PK", "PM", "PS", "PZ", "SL",
+})
+
+
+def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
+    """The active coastal-TC watches/warnings as [(event, shapely_geom,
+    is_marine)], ZONE-resolved.
+
+    For the NHC cone charts: the alerts feed attaches a ~20-vertex courtesy
+    sketch to these zone products, and a chart that draws it paints Niihau
+    as a lump. The zones are the product (see COASTAL_TC_EVENTS); their
+    union hugs the coastline the base map draws, and staying in shapely the
+    whole way keeps any holes the union has. The attached sketch is only
+    the per-alert fallback for a zone endpoint that will not answer.
+
+    Each alert contributes up to TWO entries -- its land zones and its
+    marine zones, unioned separately -- because the consumers differ: the
+    cone PNG paints the land side opaque and leaves the water to NHC's own
+    coastal-breakpoint layer (an ocean-sized opaque fill would bury the map
+    it is warning about), while the interactive viewer carries both as
+    translucent, toggleable fills. `land_only` drops the marine side
+    entirely and never resolves its zones. Best-effort: returns [] rather
+    than raising."""
+    evs = tuple(events) if events else tuple(sorted(COASTAL_TC_EVENTS))
+    try:
+        feats = _fetch_active_features(evs, timeout)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("TC zone geoms: alerts fetch failed (%s)", e)
+        return []
+    per, ids = [], set()
+    for f in feats:
+        p = f.get("properties", {}) or {}
+        event = p.get("event", "") or ""
+        if event not in evs:
+            continue
+        zids = [u.rstrip("/").split("/")[-1]
+                for u in (p.get("affectedZones") or [])]
+        zids = [z for z in zids if z]
+        land = [z for z in zids if z[:2] not in _MARINE_UGC_PREFIXES]
+        marine = ([] if land_only
+                  else [z for z in zids if z[:2] in _MARINE_UGC_PREFIXES])
+        if land_only and not land:
+            continue              # marine-only: the breakpoint layer's job
+        if not land and not marine and f.get("geometry") is None:
+            continue
+        ids.update(land)
+        ids.update(marine)
+        per.append((event, land, marine, f.get("geometry")))
+    geoms = _resolve_zone_geoms(sorted(ids), timeout=min(timeout, 15)) if ids else {}
+
+    def _union(zone_ids):
+        polys = []
+        for zid in zone_ids:
+            for poly in _zone_polys(geoms.get(zid)):
+                sp = _zone_shape(poly)
+                if sp is not None:
+                    polys.append(sp)
+        if not polys:
+            return None
+        try:
+            return unary_union(polys)
+        except Exception:
+            return None
+
+    out = []
+    for event, land, marine, cap in per:
+        lg = _union(land)
+        if lg is None and cap is not None and (land or not marine):
+            # The courtesy sketch, rather than nothing -- but only on the
+            # land side, and never for a marine-only alert (the sketch
+            # outlines water the breakpoint layer already owns).
+            try:
+                from shapely.geometry import shape as _shape
+                lg = _shape(cap)
+            except Exception:
+                lg = None
+        if lg is not None and not lg.is_empty:
+            out.append((event, lg, False))
+        mg = _union(marine)
+        if mg is not None and not mg.is_empty:
+            out.append((event, mg, True))
+    return out
 
 
 def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
@@ -1030,6 +1329,42 @@ def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
     return _build_zone_alerts(feats, extent, timeout=min(timeout, 15), keep=keep,
                               statements=statements, tiers=tiers,
                               convective=convective)
+
+
+# Where an NWS alert can be at all: the states, the territories and the marine
+# zones around them, as lon/lat boxes (lon W, lon E, lat S, lat N). Generous on
+# purpose -- a box too big costs one pointless fetch, a box too small silently
+# drops a live warning -- so the first box runs south to the equator and east
+# to 50W to take in the NHC offshore zones of the Caribbean and the tropical
+# Atlantic, and the Guam box spans the Micronesian zones WFO Guam covers.
+NWS_ALERT_AREAS = (
+    (-180.0, -50.0, 0.0, 75.0),      # CONUS, Alaska, Hawaii, PR/USVI + waters
+    (160.0, 180.0, 45.0, 60.0),      # Aleutians and Bering Sea past the dateline
+    (130.0, 175.0, 0.0, 25.0),       # Guam, the CNMI and Micronesia
+    (-175.0, -165.0, -17.0, -10.0),  # American Samoa
+)
+
+
+def nws_alerts_can_reach(extent):
+    """True when `extent` (lon_min, lon_max, lat_min, lat_max) overlaps an
+    area the NWS issues alerts for (NWS_ALERT_AREAS).
+
+    fetch_alerts downloads the national feed and resolves every zone-based
+    product in it to geometry before it can filter by extent, so a view
+    abroad (the WSR-88Ds in Korea) pays all of that to draw nothing. Callers
+    ask this first. A view across the dateline is also tried shifted by 360
+    degrees, and an extent that cannot be read answers True, so a doubt
+    costs a fetch rather than a warning."""
+    try:
+        x0, x1, y0, y1 = (float(v) for v in extent)
+    except (TypeError, ValueError):
+        return True
+    for shift in (0.0, 360.0, -360.0):
+        for bx0, bx1, by0, by1 in NWS_ALERT_AREAS:
+            if (x0 + shift < bx1 and x1 + shift > bx0
+                    and y0 < by1 and y1 > by0):
+                return True
+    return False
 
 
 def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
@@ -1057,7 +1392,11 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
     is_convective) -- so the three charts are convective / non-convective
     watch-warn / advisory."""
     feats = _fetch_active_features(timeout=timeout)
-    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective)
+    # The coastal TC family defers to the zone pass exactly when that pass
+    # will run; with winter off, the polygon pass keeps their CAP sketch --
+    # a crude Hurricane Watch on the triad-only chart beats a missing one.
+    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective,
+                                   defer_coastal_tc=winter)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if winter:
         try:
@@ -1068,6 +1407,13 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
                                                  convective=convective)
         except Exception as e:
             log.warning("Zone-based alerts skipped (%s)", e)
+            # The coastal TC alerts were deferred INTO that pass; salvage
+            # their CAP sketches rather than losing them with it.
+            have = {a.get("id") for a in alerts}
+            alerts = alerts + [
+                a for a in _build_polygon_alerts(feats, extent, statements,
+                                                 tiers, convective)
+                if a["event"] in COASTAL_TC_EVENTS and a.get("id") not in have]
     alerts.sort(key=lambda a: a["rank"])
     return alerts, valid
 
@@ -1314,6 +1660,52 @@ def seed_spots(ax, extent, points, *, chars=9):
     return [(float(lo), float(la), cw, ch) for lo, la in points]
 
 
+def _ring_signed_area(ring):
+    """Shoelace sum (doubled): > 0 means counterclockwise. Works whether or
+    not the ring repeats its first point at the end."""
+    s = 0.0
+    n = len(ring)
+    for i in range(n):
+        x0, y0 = ring[i][0], ring[i][1]
+        x1, y1 = ring[(i + 1) % n][0], ring[(i + 1) % n][1]
+        s += x0 * y1 - x1 * y0
+    return s
+
+
+def _poly_path(ring, holes=()):
+    """One fillable matplotlib Path: `ring` minus its `holes`, as subpaths of
+    a single compound path. Winding is ENFORCED (exterior counterclockwise,
+    holes clockwise) rather than trusted, because every matplotlib backend
+    fills by the nonzero rule, under which a hole wound the same way as its
+    exterior fills right back in -- and neither the GeoJSON feeds nor a
+    shapely union promise an orientation. Returns None when the exterior
+    itself is degenerate (nothing honest to fill).
+
+    For DRAWING only: the returned path's contains_point ignores winding
+    (it answers "in any subpath?"), so hit-testing must ask the rings
+    individually -- inside the exterior and inside no hole -- the way the
+    globe's hazardAt does."""
+    def _pts(r, ccw):
+        pts = [(float(q[0]), float(q[1])) for q in r]
+        if len(pts) >= 2 and pts[0] == pts[-1]:
+            pts = pts[:-1]                       # CLOSEPOLY closes it below
+        if len(pts) < 3:
+            return None
+        if (_ring_signed_area(pts) > 0) != ccw:
+            pts.reverse()
+        return pts
+    ext = _pts(ring, True)
+    if ext is None:
+        return None
+    verts, codes = [], []
+    for pts in [ext] + [p for p in (_pts(h, False) for h in holes or ())
+                        if p is not None]:
+        verts += pts + [pts[0]]
+        codes += ([MplPath.MOVETO] + [MplPath.LINETO] * (len(pts) - 1)
+                  + [MplPath.CLOSEPOLY])
+    return MplPath(verts, codes)
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
                 tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10,
@@ -1365,12 +1757,21 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
         if is_warn:
             stroke.append(pe.withStroke(linewidth=lw + 1.7, foreground="white",
                                         **_ROUND_JOIN))
-        for ring in a["rings"]:
-            ax.add_patch(mpatches.Polygon(
-                ring, closed=True, facecolor=color, edgecolor="none",
+        holes = a.get("holes") or ()
+        for k, ring in enumerate(a["rings"]):
+            # One compound path per polygon, the interior rings riding as
+            # subpaths: the fill leaves them empty and the outline strokes
+            # their rims too -- an annular marine alert draws the island's
+            # coast exactly because that coast is its own inner boundary.
+            # (Hatch follows the fill logic, so a hatched hole stays bare.)
+            path = _poly_path(ring, holes[k] if k < len(holes) else ())
+            if path is None:
+                continue
+            ax.add_patch(mpatches.PathPatch(
+                path, facecolor=color, edgecolor="none",
                 alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
-            outline = mpatches.Polygon(
-                ring, closed=True, facecolor="none", edgecolor=color,
+            outline = mpatches.PathPatch(
+                path, facecolor="none", edgecolor=color,
                 linewidth=lw, alpha=1.0, zorder=zorder + 0.02, hatch=hatch,
                 linestyle=ls, transform=ccrs.PlateCarree(), **_ROUND_JOIN)
             outline.set_path_effects(stroke)

@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.dates as mdates
 from matplotlib.ticker import FuncFormatter
+import fb_softfail            # records a layer this file draws but loses
 
 # Solar elevation for the night shading comes from the shared icon module (the
 # same NOAA low-precision solution that picks day vs night artwork), so the
@@ -514,7 +515,7 @@ def _peak_callout(twin, times, values, idx, text, color, text_outline, dy):
                       fontsize=10, weight='bold', path_effects=text_outline,
                       zorder=7)
     except Exception:                                    # noqa: BLE001
-        pass
+        fb_softfail.note_current('markers (peak callout)')
 
 
 def speed_axis(ax, times, sustained, gusts=None, *, accent=GLASS_ACCENT,
@@ -691,7 +692,7 @@ def annotate_extremes(ax, times, values, *, color='#FF6B6B', fmt='{:.0f}°',
                         ha='center', va=va, color=color, fontsize=10,
                         weight='bold', path_effects=text_outline, zorder=7)
     except Exception:                                    # noqa: BLE001
-        pass
+        fb_softfail.note_current('markers (annotate extremes)')
 
 
 def twilight_ribbon(ax, t0, t1, lat, lon, *, alpha=0.9, zorder=0.05):

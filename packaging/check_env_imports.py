@@ -33,7 +33,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_DIRS = [REPO, os.path.join(REPO, "state maps")]  # where products live
 OPTIONAL = {
     "pytest",   # dev/test tooling, never imported by a shipped product
-    "pygrib",   # weather_maps.py GRIB fallback engine; cfgrib (shipped) is primary
+    # GRIB reader of last resort: forecast_maps/weather_maps use it ONLY on a
+    # machine with no eccodes at all (eccodes + cfgrib ship). A file eccodes
+    # decodes to nothing is reported as a bad download, never handed to it.
+    "pygrib",
 }
 
 
@@ -97,6 +100,24 @@ while queue:
 
 std = set(sys.stdlib_module_names)
 missing = []
+
+# Modules the app imports behind a guard, so the scan above can never see them
+# go missing: the GUI falls back quietly and the build looks healthy. PRESENCE
+# is checked with find_spec (no shared libraries loaded), so this holds on a
+# headless CI runner too. PyQt6.QtWebEngineWidgets is every in-app web view --
+# the landing globe, the model page, Space & Astro -- and its absence is how
+# the 0.4.0 .exe shipped. Pin + install: packaging/webengine-requirements.txt.
+import importlib.util  # noqa: E402
+REQUIRED_GUARDED = {
+    "PyQt6.QtWebEngineWidgets": "frostbyte_gui.py (in-app web views)",
+}
+for name, where in REQUIRED_GUARDED.items():
+    try:
+        found = importlib.util.find_spec(name) is not None
+    except ImportError:
+        found = False
+    if not found:
+        missing.append((name, where))
 for name in sorted(third):
     if name in std or name in OPTIONAL:
         continue
@@ -114,7 +135,8 @@ if missing:
           "the environment:")
     for name, where in missing:
         print(f"  {name}   (first imported in {where})")
-    print("\nFix: add them to environment.yml (and packaging/construct.yaml), "
+    print("\nFix: add them to environment.yml (PyQt6.QtWebEngineWidgets: "
+          "pip install --no-deps -r packaging/webengine-requirements.txt), "
           "then rebuild the env (--recreate / -Recreate if reusing one).")
     sys.exit(1)
 

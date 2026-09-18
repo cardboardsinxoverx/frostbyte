@@ -7,7 +7,9 @@ the official forecast cone to aircraft-reconnaissance decodes and FrostByte's ow
 intensity model.
 
 \begin{findbox}
-\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab.
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab. It
+has two pages: \menu{Storms}, the storm globe and every product row in this chapter, and
+\menu{Tropical Models}, the hurricane models (Section~\ref{sec:tropmodels}).
 \end{findbox}
 
 \section{The storm globe: the tab's map}
@@ -24,7 +26,8 @@ your camera position intact.
 It also \textbf{builds itself}. By the time the loading window closes, the globe has
 already opened whatever is on disk and started refreshing anything stale behind it, so the
 tab opens on a drawn map rather than on a progress message. Your own clicks always win: a
-build in flight never overrides where you have aimed the tab.
+build in flight never overrides where you have aimed the tab. The charts on the rows below
+the globe are made in the background too (Section~\ref{sec:tropauto}).
 
 \shot[0.9]{stormglobe.png}{The storm globe on the \menu{Tropical} sub-tab, with sea-surface
 temperature as the environment layer and four live East-Pacific and Atlantic systems on it.
@@ -44,6 +47,12 @@ picker:
   \item \textbf{Right-click a storm} for what the National Hurricane Center or the Joint
         Typhoon Warning Center actually wrote about it---verbatim and attributed, not a
         paraphrase.
+  \item \textbf{Click an outlook area}---one of NHC's dashed genesis areas, or one of JTWC's
+        suspect-area rings in the West Pacific, Indian Ocean and Southern Hemisphere---and
+        the paragraph that office wrote about it opens beside the click, with the issue time
+        and its age. The words come from the same issue as the shape, so area~2's paragraph
+        is always area~2's. \textbf{Right-click} the area for the whole outlook, fetched
+        fresh. Clicking an area only reads it: the rows stay aimed where they were.
   \item \textbf{Click open water} and the point reports its latitude and longitude; the
         basin is read from that, which is what aims the genesis-outlook, shear, SST and
         waves rows. One gesture does what used to take two, and you no longer have to find
@@ -69,6 +78,81 @@ The wind-radii ladder is drawn as a filled envelope rather than three thin rings
 in yellow, $50$\,kt in orange, $64$\,kt in red---so the asymmetry reads at a glance instead
 of having to be traced quadrant by quadrant.
 
+\section{Built in the background}
+\label{sec:tropauto}
+
+A cone or a shear map costs a fetch and a minute or two, for a storm on a six-hour advisory
+cycle, so the tab does not wait for you to ask. The \uikey{Auto} switch at the end of the
+storm-picker row is on by default. A couple of seconds after the window comes up it asks
+the feeds what is alive---the same live systems the storm globe draws, invests
+included---aims the tab at the strongest named system (or invest, when that is all there
+is) unless the tracker box already holds a live storm you chose, and starts working down a
+queue: one product at a time, each in its own process, so a background build never
+competes with a chart you asked for. Anything rendered recently enough is skipped, whoever
+made it. The storm list is re-read every half hour, so a cyclone that forms while the app
+is open joins the queue by itself. \uikey{Open $N$ made} on the same row opens everything
+already rendered for the storm the tab is aimed at, and its count goes up as each build
+lands.
+
+\begin{optbox}[What the queue builds, and how old it may get]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Storm tracker} & Every live system's spaghetti run, which also draws its cone. Rebuilt after $3$\,h.\\
+\textbf{Shear trend}   & Every live system's shear-history plot. $6$\,h.\\
+\textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. $6$\,h.\\
+\textbf{AI discussion} & Every system but the invests, and only when an AI engine is ready: an invest has no official forecast to reason about, so it gets the tracker, the shear trend and recon but never a discussion. $12$\,h---twice a day per storm, because every run is billed.\\
+\textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Named systems are worked before invests, strongest first, and every row of one storm is
+queued ahead of the next storm's. The hurricane models are not on this list: they are the
+\menu{Tropical Models} page's, which builds them on a switch of its own
+(Section~\ref{sec:tropmodels}).
+
+\subsection{What holds a product back}
+
+Two brakes, and either one is enough. The first is a \textbf{fresh file on disk}, inside the
+windows above. The second is a \textbf{recent attempt}: every try is recorded and kept
+across restarts, because some runs rightly write nothing---recon on a storm no aircraft has
+flown---and would otherwise be re-run at every launch. A success holds the product for its
+full window; a failure, or a build cut short by closing the app, holds it for
+\textbf{45~minutes}, long enough that relaunching does not re-fire it and short enough that
+a dropped connection costs one cycle rather than half a day.
+
+The storm tracker and the AI discussion answer to a third test, because they quote the
+bulletin rather than the data under it. Each leaves a stamp beside itself naming the
+advisory it was built from, and once NHC or CPHC has a newer advisory out, that product is
+rebuilt however new its file is. Only the advisory number counts, so an intermediate
+advisory such as \texttt{5A}---which does not reissue the forecast track---does not send
+the tracker round again. A product that cannot reach the new advisory yet retries on the
+same 45-minute leash rather than continuously. JTWC numbers warnings rather than
+advisories, so West Pacific, Indian Ocean and Southern Hemisphere storms stay on the
+file-age rule.
+
+\subsection{Your own runs are credited}
+
+A tracker, shear-trend, recon, discussion or basin run you start yourself is booked against
+the queue the moment it launches, so the queue will not start a second copy while you are
+waiting on yours. When it finishes it is crossed off for that product's full window; if it
+failed, the queue picks it up again in 45~minutes. The credit is for the exact product, not
+the row: a \menu{Marine Key Messages} run does not cross off the spaghetti plot, and a recon
+run pinned to one named flight does not count as the newest-mission plot the queue builds.
+
+\begin{tipbox}
+\textbf{Where the queue reports.} A short status beside the \uikey{Auto} switch says what is
+happening now: \emph{building Storm tracker $\cdot$ ERIN (AL052026) $\cdot$ 7 to go},
+\emph{built \ldots}, \emph{failed \ldots}, \emph{all current}, or \emph{waiting for the
+box} when the machine is already running as many background renders as FrostByte allows
+(it tries again on the next minute). The full narration---each product's own progress
+lines, then one line saying it was built or, with the exit code, that it failed---goes to
+the terminal FrostByte was started from, every line prefixed \texttt{[trop-auto]}. A line
+such as \emph{Aircraft recon $\cdot$ INVEST (AL952026) failed} is one product that exited
+with an error; nothing else waits on it, and it comes back round in 45~minutes. Turning
+\uikey{Auto} off stops the queue, kills the build in flight, and also stops the storm
+globe's own background refresh.
+\end{tipbox}
+
 \section{Storm tracker}
 
 The \menu{Storm Tracker} is the front door for the \emph{drawn} products. Pick a storm---on
@@ -83,7 +167,7 @@ the $34$-kt danger swath. The cone geometry is derived in the theory reference.}
 \begin{optbox}[Tracker actions]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{Spaghetti Tracks} & Every model's track for the storm on one chart, against the official forecast---the spread at a glance.\\
-\menu{Marine Key Messages} & The mariner's one-sheet: the official forecast track with its fix dots colored by Saffir--Simpson category, the $34/50/64$-kt wind radii at every tau, the seas envelope, and the hazard messages, over a key that now spells the intensity scale out rather than assuming you know the palette.\\
+\menu{Marine Key Messages} & The mariner's one-sheet: the official forecast track with its fix dots colored by Saffir--Simpson category, the $34/50/64$-kt wind radii at every tau, the seas envelope, and the hazard messages, over a key that now spells the intensity scale out rather than assuming you know the palette. With no official forecast out yet, the sheet draws the observed track and the current-fix hazards only---never an invented forecast---and says so on its title plate (below).\\
 \end{tabularx}
 \end{optbox}
 
@@ -93,6 +177,18 @@ track plus about a day of observed tail---so a long-lived system no longer pushe
 forecast into one corner of the chart to keep a week of old track on it. Its forecast,
 radii, and gusts are read from the warning the agency actually issued, so the sheet is
 populated even on a day when the model deck behind the cone is unavailable.
+
+\begin{tipbox}
+\textbf{A chart with no official forecast behind it says so.} Until the office has a
+forecast track out---on an invest, say---the tracker still draws a cone, but its centerline
+is the multi-model consensus: dashed cyan instead of red, keyed \emph{Consensus Track} and
+\emph{Consensus Cone}, with a note in the lower-left corner saying which parts are the
+consensus and which, if any, are official. Its title plate then reads \emph{FrostByte Consensus Guidance $\cdot$ Awaiting
+NHC Official Forecast}---or CPHC, or JTWC---where the office's name would go. A Marine Key
+Messages sheet with no official track does the same under \emph{FrostByte Marine Guidance
+$\cdot$ Awaiting \ldots\ Official Forecast}. The office's name goes on a plate only when the
+forecast under it is the office's.
+\end{tipbox}
 
 \section{Landfall wind impacts}
 
@@ -131,7 +227,7 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 \menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
-\menu{Meso Model}     & High-resolution hurricane-model (HAFS) fields for a chosen storm.\\
+\menu{Tropical Models} & High-resolution hurricane-model (HAFS) fields for a chosen storm---a page of its own, next section.\\
 \end{tabularx}
 \end{optbox}
 
@@ -148,6 +244,37 @@ the other water-depth products on \menu{Specialty Plots} $\rightarrow$ \menu{Hyd
 box for you---this is the right map to pick an ocean point on, and the Hydrology hub is a
 CONUS river frame.
 \end{tipbox}
+
+\section{Tropical Models}
+\label{sec:tropmodels}
+
+The \menu{Tropical Models} page is the hurricane models, browsed rather than ordered. It
+is the \menu{Charts} page of Section~\ref{sec:products} with its furniture renamed: the
+region is a \emph{storm}, the sector is the model's \emph{domain}---the storm-following
+nest or the parent grid---and the models are \menu{HAFS-A} and \menu{HAFS-B}, with the
+legacy \menu{HWRF} and \menu{HMON} where they still post. Hours run from F000 to F126, and
+the hour grid, the timer bar and the keys all work as they do there.
+
+\begin{optbox}[The ten products]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Surface} & MSLP with 10\,m wind; MSLP with precipitable water; simulated radar with MSLP; surface CAPE with MSLP.\\
+\menu{Aloft} & 700--300\,mb mean RH with 500\,mb heights; 850 and 700\,mb heights with 850\,mb wind; 850\,mb vorticity with 850 and 500\,mb heights and wind; 850\,mb $\theta_e$ with MSLP.\\
+\menu{Imagery and section} & Simulated infrared; a west--east cross section through the storm.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A rota of its own renders the storm on the page in the background: the product on screen
+first, then the rest of that storm and model's catalog, a few hours at a time so the grid
+lights in pieces. What is built is remembered on disk across relaunches, and a complete
+set asks every half hour whether a newer run has posted. Unlike the forecast rota, this
+one downloads model GRIB, so it has its own switch in the page's \menu{Feature settings}; it is on by
+default. The pre-built frames wear the minimal in-app look.
+
+On demand is still there, and small: the two \uikey{Generate} buttons at the foot of the
+sidebar render the hour on screen, or the whole window as a loop with an MP4, in the
+broadcast plate, and those land on the \menu{Preview} tab. \uikey{Pick active storm} on
+the \menu{Storms} page aims this page's storm too.
 
 \section{Cumulative ACE}
 
@@ -248,6 +375,22 @@ line to frame every observation including the ferry.
 The \menu{Trop Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
 probabilities and areas of interest for the chosen basin (Atlantic, East Pacific, or West
 Pacific).
+
+The West Pacific has no seven-day odds to draw: JTWC's Significant Tropical Weather
+Advisory gives each disturbance a position and one rating, the chance of a significant
+tropical cyclone within $24$ hours---yellow for LOW, orange for MEDIUM, red for HIGH (a
+Formation Alert is out), and cyan for a subtropical system. The West Pacific chart and the
+storm globe's JTWC rings read that bulletin with the same code, so the two never disagree
+about which invests are out.
+
+When an invest goes HIGH, the storm globe also draws JTWC's \textbf{Formation Alert} the
+way JTWC's own graphic does: a solid crimson box covering everything within the alert's
+stated distance either side of its line, with the line down the middle (or a circle, when the
+alert gives a radius instead). Clicking anywhere in the box reads JTWC's paragraph on the
+invest and then the alert's own statement, including the time it will be reissued, upgraded
+or canceled by; right-clicking fetches the whole alert. JTWC reuses invest numbers all season,
+so an alert is only drawn when it is the one the current bulletin points to, it is about the
+same disturbance, and its time has not run out.
 
 \section{TC discussion}
 

@@ -99,11 +99,44 @@ jobs:
           git ls-files '*.py' -z | xargs -0 python -m py_compile
           echo "all tracked Python files compile"
 
+      # Ahead of the suite because it is seconds against minutes, and because
+      # the class of bug it catches is the class no test would: a name that is
+      # undefined on a path nothing exercises. Its first run over the tree found
+      # `base` undefined in all 24 state WWA products, where the resulting
+      # NameError was swallowed by the handler around it -- every hazard chip
+      # missing from every state hazard map, exit code 0.
+      #
+      # The rule set in ruff.toml is scoped to what the tree already passes, so
+      # this gate fails only on something NEW. Widening it is a deliberate act;
+      # the backlog and the reasoning are written down at the bottom of that file.
+      - name: Lint gate
+        run: |
+          python -m pip install 'ruff>=0.16,<0.17'
+          ruff check .
+
+      # ONE MODULE PER PROCESS, not a bare `pytest`: two launcher-building
+      # modules in one interpreter abort it (PR #20 died a third of the way
+      # through with the failure summary lost). The script has the story, and
+      # retries a failing module once alone before calling it a failure.
       - name: Run the test suite
-        run: pytest
+        run: scripts/run_tests_per_module.sh -j 2
 
       # Mirrors the checks the installer builds run, so a dependency that went
       # missing is caught here rather than at pack time.
+      # The QtWebEngine bindings, as both build workflows install them
+      # (pin + why: packaging/webengine-requirements.txt). check_env_imports
+      # below has required PyQt6.QtWebEngineWidgets since the app grew in-app
+      # web views, and this job never installed it. PR #20 was the first run
+      # since then to get past the test step and reach the check.
+      #
+      # AFTER the tests, on purpose. With the bindings present HAVE_WEBENGINE
+      # turns true and some seventy web-view tests stop skipping and start
+      # driving offscreen Chromium on this runner, which has never been tried
+      # here. That is worth doing -- together with Natural Earth data for the
+      # chart tests -- as its own change, not as a side effect of this one.
+      - name: Add the QtWebEngine bindings
+        run: python -s -m pip install --no-deps -r packaging/webengine-requirements.txt
+
       - name: Import smoke tests
         run: |
           python -c "import cartopy, metpy, netCDF4, cfgrib, sharppy, mplcursors, eumdac, tropycal; print('core libs import OK')"

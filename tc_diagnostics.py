@@ -68,7 +68,10 @@ SSEC = "https://tropic.ssec.wisc.edu/real-time"
 RAL = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
-OUTPUT_DIR = fb_paths.output_dir()
+# Computed, not created: every writer below makes the folder before it saves,
+# and a module that is merely imported (a lane, the GUI) must not leave an
+# empty <script>/<today>/ in the output tree. See fb_paths.output_dir.
+OUTPUT_DIR = fb_paths.output_dir(create=False)
 CACHE_DIR = fb_paths.CACHE_DIR
 
 # =============================================================================

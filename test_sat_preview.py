@@ -174,13 +174,21 @@ def test_imagery_cache():
     qimg.fill(QColor(255, 0, 0))
 
     key = ("goes-19", (-100, -50, 20, 50), "13")
-    panel._cache_frame(key, qimg, "GOES-East · IR 13")
+    panel._cache_frame(key, qimg, "GOES-East · IR 13",
+                       ("GOES-East · Clean IR", "2026-08-06 22:30 UTC"))
 
     cached = panel._cached_frame(key)
     assert cached is not None
-    img, cap = cached
+    img, cap, bar = cached
     assert cap == "GOES-East · IR 13"
     assert img.width() == 100
+    # The data bar rides the cache, so the bridge still put up while the loop
+    # refetches carries the same strip the loop will.
+    assert bar == ("GOES-East · Clean IR", "2026-08-06 22:30 UTC")
+
+    # A frame cached without one is still a hit; it just has no strip.
+    panel._cache_frame("bare", qimg, "cap")
+    assert panel._cached_frame("bare")[2] is None
 
     # Non-existent key
     assert panel._cached_frame("invalid_key") is None
@@ -199,6 +207,35 @@ def test_imagery_debounce():
     # Cancel before debounce timer fires
     panel._cancel_pending()
     assert panel._img_pending is None
+
+
+def test_the_auto_refresh_waits_for_the_build_still_in_flight():
+    """The five-minute tick leaves a build that is still running alone.
+
+    Regression: the tick's only guard was a gap measured from when the last
+    fetch STARTED, and a 96-frame composite outlasts the tick -- so a second
+    build started beside it. Now that a new build cancels the one before it,
+    the same tick would throw a long loop away every five minutes, forever."""
+    import threading
+    panel = DummyImageryPanel()
+    panel.isVisible = lambda: True
+    refreshes = []
+    panel._refresh_imagery = lambda force=False, **_k: refreshes.append(force)
+    release = threading.Event()
+    before = threading.active_count()
+    panel._start_imagery(lambda token: release.wait(10) and ([], "done"))
+    # A long loop: it started well over the minimum gap ago.
+    panel._last_preview_at = time.monotonic() - 10 * panel._AUTO_MIN_GAP_S
+    panel._auto_refresh()
+    assert refreshes == [], "the tick started over on a build still running"
+
+    panel._img_sig.ready.disconnect()     # nothing here to drape it on
+    release.set()
+    deadline = time.monotonic() + 10
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    panel._auto_refresh()
+    assert refreshes == [True], "the tick did nothing once the build was done"
 
 
 def test_map_player_controls():
@@ -317,13 +354,17 @@ def test_the_drilled_in_frame_is_sharper_than_the_level_above_it():
     assert sector_map.zoom_is_worth_it(box, [-126.0, -62.0, 21.0, 53.0])
 
 
-def test_an_unarmed_pick_drills_into_the_zone():
-    """Generate-on-pick OFF means the click was a look, not a render order, so
-    the map drills into the zone that was clicked: reframed on that sector's own
-    box, with the loop refetched there. Lighting a Florida-sized box inside a
-    CONUS-wide frame left the sector you asked about a couple hundred pixels
-    wide on a map that never moved. Armed, nothing moves -- that pick is on its
-    way out to a render.
+def test_a_pick_drills_into_the_zone():
+    """A click on this map is a look, never a render order, so it drills into
+    the zone that was clicked: reframed on that sector's own box, with the loop
+    refetched there. Lighting a Florida-sized box inside a CONUS-wide frame
+    left the sector you asked about a couple hundred pixels wide on a map that
+    never moved.
+
+    There used to be a Generate-on-pick checkbox that made the click a render
+    order instead, and armed, nothing moved. It went with the rail's Generate
+    button -- Generate is a press on the map's own ⤓ now, so a pick has only
+    the one meaning left.
 
     Offline here: the rebuild and its framing are what this pins, and the fetch
     it kicks off is deferred (the panel has never been shown)."""
@@ -338,12 +379,6 @@ def test_an_unarmed_pick_drills_into_the_zone():
     region_ppd = panel._geo_panel.ppd
     assert panel._zoom is None
 
-    panel.generate_chk.setChecked(True)
-    panel.on_pick("composite_se", "SPC: Southeast")
-    assert panel._zoom is None                      # armed: the map holds still
-    assert panel._geo_panel.ppd == region_ppd
-
-    panel.generate_chk.setChecked(False)
     panel.on_pick("composite_se", "SPC: Southeast")
     assert panel._zoom[0] == "composite_se"
     box = panel.extents["composite_se"]
@@ -351,11 +386,11 @@ def test_an_unarmed_pick_drills_into_the_zone():
     assert panel._geo_panel.ppd > region_ppd        # the whole point
     # The sector the frame IS is no longer a box on it: as a target it only ever
     # lit the box you were standing in, and on a frame that is 86% one sector it
-    # swallowed the cursor everywhere. Its edge is still drawn — that is where
-    # Generate crops, inside the frame's padding — just not as a target.
+    # swallowed the cursor everywhere. Nor is its edge drawn any more — over
+    # live imagery a rectangle inside the frame reads as something IN the
+    # weather. What says where you are is the graticule.
     assert panel._box_item("composite_se") is None
-    assert panel._frame_outline is not None
-    assert not isinstance(panel._frame_outline, sector_map.SectorBoxItem)
+    assert not panel._geo_panel._grat_items[1].path().isEmpty()
     # It still counts as shown by this page, which is what keeps a sync from
     # bouncing straight back out of the frame.
     assert panel._drawn_keys == {"composite_se"}
@@ -393,7 +428,6 @@ def test_a_pick_with_no_frame_to_drill_into_magnifies_what_is_drawn():
     back out."""
     panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
     _nav_panels.append(panel)
-    panel.generate_chk.setChecked(False)
     panel.show_sector("composite_se", "SPC: Southeast")
     panel.on_pick("composite_se", "SPC: Southeast")   # drill in
     assert panel._zoom is not None
@@ -435,7 +469,6 @@ def test_the_frame_on_screen_bridges_the_refetch():
                            ("GOES · GeoColor", "05:00 UTC"))]
     panel._anim_idx = 0
 
-    panel.generate_chk.setChecked(False)
     panel.on_pick("composite_se", "SPC: Southeast")
     drilled = panel._geo_panel
     assert drilled is not src
@@ -457,14 +490,13 @@ def test_the_frame_on_screen_bridges_the_refetch():
     assert not panel._drape_bridge(panel._geo_panel)
 
 
-def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
+def test_a_radar_pick_drills_into_the_cell_that_was_clicked():
     """Same rule on the radar side, where the smaller zone is usually a
     sub-sector cell. Those route through the custom-extent path (picked_key is
     '__custom__', the box rides picked_extent), so the drill-in has to work off
     the extent rather than off a key with a box in the catalog."""
     panel = sector_map.RadarMapPanel(None)
     _nav_panels.append(panel)
-    panel.generate_chk.setChecked(False)
     panel.grid_combo.setCurrentIndex(2)             # 3x3 cells on the SPC boxes
     cells = len(panel._quads)
     assert cells
@@ -479,10 +511,9 @@ def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
     assert panel._main.ppd > index_ppd
     assert "drilled in" in panel.crumb.text()
     assert "drilled in" in panel.preview_cap.text()
-    # The cell's own bounds are drawn as an edge — a quadrant cell is in no
-    # catalog, so this is the only place --extent's box is shown — and it is not
-    # a target on the frame it defines.
-    assert panel._frame_outline is not None
+    # A quadrant cell is a target nowhere on the frame it defines — and gets
+    # no edge of its own there either; the crumb says the loop is fetched at
+    # this cell's own extent and the degree labels say where that is.
     assert panel._box_item(key) is None
     # A 3x3 of a 3x3 cell is not a view anyone asked for.
     assert not panel.grid_combo.isEnabled()
@@ -668,17 +699,215 @@ def test_composite_declines_a_raster_it_cannot_line_up():
     assert (base[:, 2:, :3] == 0).all()             # the rest kept the base
 
 
+def test_databar_line_matches_the_products_bar():
+    """The panel's strip and the rendered product's strip say the SAME thing.
+    sector_map keeps its own copy of the wording rule so the GUI doesn't import
+    matplotlib to open a window; this is what stops the copy drifting."""
+    import fb_databar
+    for ident, valid in (
+            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC"),
+            ("GOES East + West (Composite) · GeoColor", ""),
+            ("", "2026-08-06 22:30 UTC"),
+            ("", "")):
+        assert sector_map._databar_line(ident, valid) \
+            == fb_databar.bar_text(ident, valid), (ident, valid)
+
+
+def test_databar_line_matches_the_products_bar_with_a_resolution():
+    """The two copies of the wording rule must stay in sync on the resolution
+    field too, not just identity and valid time -- it joins the IDENTITY half,
+    which is where COD sets theirs."""
+    import fb_databar
+    for ident, valid, res in (
+            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC", "2.0 km"),
+            ("GOES East + West (Composite) · GeoColor", "", "4.5 km"),
+            ("", "2026-08-06 22:30 UTC", "2.0 km"),
+            ("GOES-East", "2026-08-06 22:30 UTC", None),
+            ("", "", "")):
+        assert sector_map._databar_line(ident, valid, res) \
+            == fb_databar.bar_text(ident, valid, res), (ident, valid, res)
+
+
+def test_databar_resolution_joins_the_identity_not_the_time():
+    """'2.0 KM' sits with WHAT the picture is, between the identity and the
+    pipe, not with WHEN it is good for -- two frames of the same channel at the
+    same minute can be different pictures if one landed on a coarser grid,
+    which is exactly what varies on a composite."""
+    import fb_databar
+    line = fb_databar.bar_text("GOES-East Clean IR", "2026-08-06 22:30 UTC", "2.0 km")
+    assert line == "GOES-EAST CLEAN IR  \u00b7  2.0 KM  |  2026-08-06 22:30 UTC"
+    # Resolution alone (no identity) still reads, and stays out of the time half.
+    assert fb_databar.bar_text("", "2026-08-06 22:30 UTC", "2.0 km") \
+        == "2.0 KM  |  2026-08-06 22:30 UTC"
+    # No resolution at all -> the line is exactly what it always was.
+    assert fb_databar.bar_text("GOES-East Clean IR", "2026-08-06 22:30 UTC") \
+        == "GOES-EAST CLEAN IR  |  2026-08-06 22:30 UTC"
+
+
+def test_grid_res_km_reads_what_was_actually_drawn():
+    """The number comes off the image that was blitted -- span and column
+    count -- not an instrument spec sheet. A regional crop that strided the
+    fixed 2 km grid down to 4 km must say 4, not repeat ABI's nadir number."""
+    import sat
+    # 2000 km across, 1000 columns -> 2 km/px, the ABI nadir figure.
+    assert sat.grid_res_km(2_000_000, 1000) == 2.0
+    # The same span at half the columns (a strided crop) reads coarser.
+    assert sat.grid_res_km(2_000_000, 500) == 4.0
+    # Degrees of longitude convert through KM_PER_DEG.
+    got = sat.grid_res_km(10.0, 100, degrees=True)
+    assert abs(got - 11.132) < 0.01
+    # Degenerate input answers None rather than raising or dividing by zero.
+    assert sat.grid_res_km(0, 100) is None
+    assert sat.grid_res_km(100, 1) is None
+    assert sat.grid_res_km(100, 0) is None
+
+
+def test_res_note_formats_for_the_strip():
+    import sat
+    assert sat.res_note(2.0) == "2.0 km"
+    assert sat.res_note(0.5) == "0.5 km"
+    assert sat.res_note(11.132) == "11 km"          # >= 10 km drops the decimal
+    assert sat.res_note(None) is None
+    assert sat.res_note(0) is None
+    assert sat.res_note(-3) is None
+    assert sat.res_note(float("nan")) is None
+
+
+def test_composite_resolution_follows_the_span_not_a_hand_set_table():
+    """A drilled-in box gets a finer grid than the basin it came out of, with no
+    per-sector table entry -- the grid follows the extent actually being
+    rendered. Never finer than the source: ABI's own 2 km (0.5 km on the
+    visible channel) is the floor no span can push past."""
+    import sat
+    wide = sat.composite_res_for([-170, -52, 7, 75], 14)      # North America
+    narrow = sat.composite_res_for([-84.5, -80.0, 26.0, 30.0], 14)  # a drilled-in box
+    assert narrow < wide
+    # The floor holds regardless of how small the box gets.
+    tiny = sat.composite_res_for([-80.1, -80.0, 26.0, 26.1], 14)
+    assert tiny >= sat.composite_native_deg(14) - 1e-9
+    # The visible channel's floor is finer (0.5 km native vs 2 km).
+    assert sat.composite_native_deg(2) < sat.composite_native_deg(14)
+
+
+def test_composite_skip_never_throws_away_more_than_the_grid_can_use():
+    """The stride keeps the source at or below the grid's own spacing -- nothing
+    is discarded that the blend would have kept, and a coarse continental view
+    still gets to skip most of the disk."""
+    import sat
+    native = sat.composite_native_deg(14)
+    assert sat.composite_skip_for(native, 14) == 1        # as fine as the source
+    assert sat.composite_skip_for(native * 4, 14) == 4     # 4x coarser -> stride 4
+    assert sat.composite_skip_for(0.0, 14) >= 1            # never zero or negative
+
+
+def test_panel_resolution_note_matches_the_products():
+    """sector_map's own res note reads the same units the same way."""
+    import sector_map
+    assert sector_map._res_note([-125, -66], 1967) is not None
+    assert sector_map._res_note([-125, -66], 0) is None
+    assert sector_map._res_note(None, 1967) is None
+
+
 def test_databar_keeps_microns_out_of_millimetres():
     """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
     plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels
     micrometres as millimetres on the face of the product. Every IR and WV
     channel on the menu carries one."""
     import fb_databar
-    line = fb_databar.bar_text("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
-    assert "µm" in line, line
-    assert "MM" not in line, line
-    assert "CLEAN IR WINDOW" in line            # the rest still capitalises
-    assert "  |  " in line                      # COD's separator
+    for fn in (sector_map._databar_line, fb_databar.bar_text):
+        line = fn("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
+        assert "µm" in line, line
+        assert "MM" not in line, line
+        assert "CLEAN IR WINDOW" in line            # the rest still capitalises
+        assert "  |  " in line                      # COD's separator
+
+
+def test_databar_is_one_centred_line_on_the_panel():
+    """COD's strip is ONE centred line, not a left/right split: a centred line
+    has nowhere to overflow to, so a long one just sets smaller instead of the
+    identity and the stamp colliding in the middle."""
+    from PyQt6.QtWidgets import QGraphicsScene
+
+    class _Owner:                       # MapPanel pins itself to its owner
+        _live_map_panels = []
+
+    scene = QGraphicsScene()
+    # 960 x 720 — a real embedded-panel size, wide enough that a normal line
+    # fits at full size and only a silly one has to be cut down.
+    panel = sector_map.MapPanel(scene, _Owner(), [-100, -60, 20, 50], {}, 24.0)
+
+    panel.set_databar("GOES-East · Clean IR Window (10.3 µm)",
+                      "2026-08-06 22:30 UTC")
+    assert panel._bar_items is not None
+    rect, rule, text = panel._bar_items
+    # The band spans the panel's full width and sits on its foot.
+    assert abs(rect.rect().width() - panel.width) < 0.5
+    assert abs(rect.rect().bottom() - (panel.y0 + panel.height)) < 0.5
+    assert rule.rect().top() == rect.rect().top()          # a lid, not a box
+
+    # Centred, and inside the bar's own padding.
+    br = text.boundingRect()
+    centre = text.pos().x() + br.width() / 2.0
+    assert abs(centre - (panel.x0 + panel.width / 2.0)) < 1.0
+    assert br.width() <= panel.width - 2 * panel._BAR_PAD
+
+    # A very long line sets smaller, then elides — but never runs off the ends,
+    # and never past the floor where it would stop being readable at all.
+    before = text.font().pointSizeF()
+    panel.set_databar("GOES East + West (Composite) · " + "X" * 200,
+                      "2026-08-06 22:30 UTC")
+    assert text.font().pointSizeF() < before
+    assert text.font().pointSizeF() >= panel._BAR_PT_MIN
+    assert text.boundingRect().width() <= panel.width - 2 * panel._BAR_PAD
+
+    # Eliding is applied to what is DRAWN, never folded back into the source —
+    # re-laying the panel out must not eat the string a word at a time.
+    long_line = panel._bar_line
+    for _ in range(5):
+        panel._place_databar()
+    assert panel._bar_line == long_line
+
+    # Nothing to say -> no strip at all, not an empty black band.
+    panel.set_databar("", "")
+    assert panel._bar_items is None
+
+
+def test_the_strip_rides_the_frame_through_the_player():
+    """What the panel shows and what its strip says step together. The fetch
+    hands each frame its own (identity, valid) alongside the QImage, so
+    scrubbing the loop rewrites the line instead of leaving the first frame's
+    time under the twelfth frame's weather.
+
+    Frames that carry no strip — a cached still, the radar insets — leave the
+    foot of the map alone rather than getting a line parsed out of a caption.
+    """
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.show_sector("composite_conus", "CONUS")
+    geo = panel._geo_panel
+    img = QImage(600, 300, QImage.Format.Format_RGBA8888)
+    img.fill(QColor(10, 200, 250))
+
+    panel._anim_frames = [
+        ([(geo, img)], "cap one", ("GOES-East · Clean IR Window (10.3 µm)",
+                                   "2026-08-06 22:30 UTC")),
+        ([(geo, img)], "cap two", ("GOES-East · Clean IR Window (10.3 µm)",
+                                   "2026-08-06 22:40 UTC")),
+    ]
+    panel._show_anim_frame(0)
+    assert geo._bar_items is not None
+    assert "22:30 UTC" in geo._bar_items[2].text()
+
+    panel._show_anim_frame(1)                       # the strip follows the step
+    assert "22:40 UTC" in geo._bar_items[2].text()
+
+    # A 2-tuple frame is the insets' shape: no strip asked for, none invented.
+    bare = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(bare)
+    bare.show_sector("composite_conus", "CONUS")
+    bare._anim_frames = [([(bare._geo_panel, img)], "cap")]
+    bare._show_anim_frame(0)
+    assert bare._geo_panel._bar_items is None
 
 
 def test_databar_sits_inside_the_map_not_under_the_plate():
@@ -800,6 +1029,337 @@ def test_databar_lifts_a_legend_it_would_cover():
 
     assert before < h                                # it was in the way
     assert after >= h - 1e-6                         # and now it is clear
+    plt.close(fig)
+
+
+def test_databar_fits_at_the_dpi_the_file_is_written_at():
+    """The fit has to hold in the FILE, not on the canvas.
+
+    Glyph advances are hinted to whole pixels at the resolution being drawn, so
+    a line measured on the 100-dpi canvas renders a different width when
+    savefig writes it at 200 — 8% wider on the North America composite's
+    182-character line, which ran a fitted strip off both ends of the picture
+    and cut the G off GOES. It does not even move one way: that line measured
+    0.728 of the figure at 100 dpi, 0.809 at 150, 0.789 at 200.
+
+    So the strip is pinned at every dpi the family saves at: 200 for the
+    satellite plates and plain pictures, 140 for radar and meso."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    long_line = ("GOES East + West Composite (North America) - Ch 14 Brightness "
+                 "Temperature", "WEST 2026-09-03 12:25:06 UTC  |  EAST "
+                 "2026-09-03 12:25:06 UTC  |  GLM Flashes (300s window, 5s age bins)")
+    fig = plt.figure(figsize=(15, 10))
+    ax = fig.add_axes([0.125, 0.10, 0.775, 0.80])
+    fig.canvas.draw()
+    fb_databar.draw_on_axes(ax, *long_line)
+
+    bar = [t for t in ax.texts if "COMPOSITE" in t.get_text()]
+    assert len(bar) == 1
+    t = bar[0]
+    avail = ax.get_position().width
+    for dpi in (140, 200, 100):
+        frac = fb_databar._text_frac(fig, t, dpi)
+        assert frac <= avail, (dpi, round(frac, 4), round(avail, 4))
+    plt.close(fig)
+
+
+def test_databar_lifts_the_corner_stamps_as_one_stack():
+    """Corner stamps land in the band the bar takes — meso_wpac's headline
+    number sits 1.4% up the axes — and they come in stacks: sat.py writes three
+    GLM strike-time rows 3% apart, where the order IS the reading (earliest at
+    the top, latest at the foot). So the whole corner goes up by one band, not
+    just the rows that were covered; lifting only those would shuffle the middle
+    row above the first and leave three unrelated timestamps."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.2, 0.9, 0.7])
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ys = [0.072, 0.042, 0.012]              # earliest, mid, latest — top to foot
+    rows = [ax.text(0.012, y, f"20260806: 22:3{i}:00:000", transform=ax.transAxes)
+            for i, y in enumerate(ys)]
+    # A label in DATA coordinates is pinned to the ground and must not move.
+    pinned = ax.text(0.5, 0.02, "Havana")
+
+    h = fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    after = [t.get_position()[1] for t in rows]
+
+    assert all(y >= h - 1e-9 for y in after)            # the stack cleared the band
+    assert all(abs((a - b) - h) < 1e-9                  # ...by ONE band, all of it
+               for a, b in zip(after, ys))
+    assert after == sorted(after, reverse=True)         # and kept its order
+    assert pinned.get_position() == (0.5, 0.02)         # the ground label stayed put
+    # The bar's own line is not one of the stamps: it stays centred on the strip.
+    bar = [t for t in ax.texts if "GOES-EAST" in t.get_text()]
+    assert len(bar) == 1 and abs(bar[0].get_position()[1] - h / 2.0) < 1e-9
+    plt.close(fig)
+
+
+def test_databar_leaves_a_clear_corner_alone():
+    """Nothing under the strip, nothing moves — the lift is for stamps the bar
+    would bury, not a standing offset applied to every corner."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.2, 0.9, 0.7])
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    t = ax.text(0.012, 0.30, "well clear", transform=ax.transAxes)
+    fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    assert t.get_position() == (0.012, 0.30)
+    plt.close(fig)
+
+
+def test_the_plain_image_lands_beside_the_plate():
+    """The print-out is named off the product it came from, so the two sit
+    together in the product folder and it is obvious which plate a plain
+    picture belongs to."""
+    import sat
+    assert sat.bare_image_path("/out/sat/20260903/conus_14.png") \
+        == "/out/sat/20260903/conus_14_plain.png"
+    assert sat.bare_image_path("frame.jpg") == "frame_plain.jpg"
+    assert sat.bare_image_path("noext") == "noext_plain.png"
+    assert sat.bare_image_path("") is None
+    assert sat.bare_image_path(None) is None
+
+
+def test_the_plain_image_is_off_for_animation_frames(monkeypatch):
+    """A frame is not a print-out. The frames render into the directory the
+    encoder then reads, and a second PNG beside each one would either land in
+    the loop or read as a frame that failed to number itself — so sat_animate
+    and the pool worker switch the plain save off around each frame, the way
+    they already do the progress chatter.
+
+    FB_BARE_IMAGE=0 is the standing opt-out, for a run that wants the plate
+    and nothing else."""
+    import sat
+    assert sat.bare_image_enabled()
+
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", False)
+    assert not sat.bare_image_enabled()          # a frame render, mid-loop
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", True)
+
+    for off in ("0", "false", "no", "off", "OFF"):
+        monkeypatch.setenv("FB_BARE_IMAGE", off)
+        assert not sat.bare_image_enabled(), off
+    monkeypatch.setenv("FB_BARE_IMAGE", "1")
+    assert sat.bare_image_enabled()
+
+
+def test_the_plain_image_is_the_map_and_everything_drawn_on_it():
+    """What the crop takes: the map axes — the picture, the strip, the
+    graticule and the slim scale that were just drawn on it. The banner sits
+    above that box and the plate's own colorbar below, so neither rides
+    along."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import numpy as np
+    import sat, os, tempfile
+
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    mesh = ax.pcolormesh(np.linspace(-125, -66, 12), np.linspace(23, 50, 8),
+                         np.random.rand(7, 11), transform=ccrs.PlateCarree())
+    ax.gridlines(draw_labels=True)          # the plate's, labels outside
+    # The plate's furniture: a colorbar below the map, which is what the plain
+    # picture copies its scale from.
+    cax = fig.add_axes([0.2, 0.03, 0.6, 0.02])
+    cb = fig.colorbar(mesh, cax=cax, orientation="horizontal")
+    cb.set_label("Temp (°C)")
+    fig.canvas.draw()
+
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "conus_14_plain.png")
+        got = sat.save_bare_image(ax, "GOES-East CONUS · Ch 14",
+                                  "2026-09-03 08:11 UTC", out)
+        assert got == out and os.path.exists(out)
+
+        # The strip is on the map, and the labels are ours: axes-fraction text
+        # on the picture, not cartopy's margin labels outside the crop.
+        assert any(t.get_text().startswith("GOES-EAST CONUS") for t in ax.texts)
+        edge = [t.get_text() for t in ax.texts
+                if "°" in t.get_text() and t.get_transform() is ax.transAxes]
+        assert edge, "no graticule labels on the picture"
+        assert any(t.endswith("N") for t in edge) and any(t.endswith("W")
+                                                          for t in edge)
+        # The lines are still there — an unlabelled gridliner of our own.
+        assert [c for c in ax.get_children()
+                if type(c).__name__ == "Gridliner"]
+
+        # The scale is INSIDE the map — an inset, so it lives on the axes as a
+        # child rather than in fig.axes.
+        scales = [a for a in ax.child_axes if a is not ax]
+        assert scales, "no slim scale on the plain picture"
+        inset = scales[-1]
+        p_ax, p_in = ax.get_position(), inset.get_position()
+        assert p_ax.x0 <= p_in.x0 and p_in.x1 <= p_ax.x1
+        assert p_ax.y0 <= p_in.y0 and p_in.y1 <= p_ax.y1
+        assert p_in.width / p_ax.width < 0.03      # thin: ~1% of the picture
+
+        # The crop is the map's box: as wide as the axes, not as the figure.
+        from PIL import Image
+        w, h = Image.open(out).size
+        fw, fh = fig.get_size_inches()
+        assert abs(w - p_ax.width * fw * 200) < 3, (w, p_ax.width * fw * 200)
+        assert abs(h - p_ax.height * fh * 200) < 3
+    plt.close(fig)
+
+
+def test_the_plain_scale_is_the_plate_s_own():
+    """It is copied off the colorbar the product already drew, not passed in:
+    the engines keep those numbers in branch-local variables that a product
+    taking another path never binds. RGB recipes build no colorbar (their key
+    is swatches), so they get no scale and need no test for it. Where a product
+    built two — the Sandwich, a grayscale visible bar with an IR bar over it —
+    the IR one is the one a reader is putting a number to."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import sat
+
+    fig, ax = plt.subplots()
+    assert sat._plate_colorbar(fig) is None         # nothing drawn one yet
+
+    first = fig.colorbar(ax.pcolormesh(np.random.rand(4, 4)),
+                         cax=fig.add_axes([0.2, 0.10, 0.6, 0.02]),
+                         orientation="horizontal")
+    last = fig.colorbar(ax.pcolormesh(np.random.rand(4, 4)),
+                        cax=fig.add_axes([0.2, 0.03, 0.6, 0.02]),
+                        orientation="horizontal")
+    assert sat._plate_colorbar(fig) is last is not first
+    plt.close(fig)
+
+
+def test_the_style_decides_which_picture_is_the_product(monkeypatch):
+    """TV writes the plate and keeps the plain picture beside it; Simple writes
+    the plain picture AS the product and no plate at all. Either way the
+    archive is a copy of whatever was written, not a second render."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat, os, tempfile
+
+    def _fig():
+        f = plt.figure(figsize=(12, 8))
+        a = f.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+        a.set_extent([-125, -66, 23, 50])
+        f.canvas.draw()
+        return f, a
+
+    with tempfile.TemporaryDirectory() as d:
+        # --- TV: plate at the path, plain picture beside it
+        fig, ax = _fig()
+        out = os.path.join(d, "tv.png")
+        arch = os.path.join(d, "tv_archive.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out, archive=arch) == out
+        assert os.path.exists(out) and os.path.exists(arch)
+        assert os.path.exists(sat.bare_image_path(out))
+        assert os.path.getsize(out) == os.path.getsize(arch)   # a copy
+        plt.close(fig)
+
+        # --- Simple: the plain picture IS the product, and stands alone
+        monkeypatch.setattr(sat, "_PRODUCT_STYLE", "simple")
+        fig, ax = _fig()
+        out2 = os.path.join(d, "simple.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out2) == out2
+        assert os.path.exists(out2)
+        assert not os.path.exists(sat.bare_image_path(out2)), \
+            "simple style wrote a sibling as well as the product"
+        plt.close(fig)
+
+
+def test_simple_style_survives_the_switches_that_suppress_the_extra_file(monkeypatch):
+    """The animation suppression and FB_BARE_IMAGE exist to stop an EXTRA file
+    appearing beside the plate. Neither may cancel the plain picture when it is
+    the product itself — a Generate that returns no file is a failed job, and
+    an animation in Simple style is a plain loop by definition."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat, os, tempfile
+
+    monkeypatch.setattr(sat, "_PRODUCT_STYLE", "simple")
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", False)      # mid-animation
+    monkeypatch.setenv("FB_BARE_IMAGE", "0")
+    assert not sat.bare_image_enabled()
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    fig.canvas.draw()
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "frame_000.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out) == out
+        assert os.path.exists(out)
+    plt.close(fig)
+
+
+def test_the_rgb_key_rides_the_plain_picture():
+    """An RGB composite has no colour scale — what a colour means is a scene
+    type — so the plate answers it with a swatch key hung under the map, and
+    the plain crop was leaving with nothing. The chips come along, laid over
+    the imagery just above the data bar, from the same recipe the plate drew
+    (left on the figure by _draw_rgb_scale)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    fig.canvas.draw()
+
+    # Nothing stashed -> nothing drawn, and no complaint: that is every
+    # single-channel product.
+    assert sat._bare_rgb_key(ax, floor=0.05) == 0.0
+    assert not ax.patches
+
+    fig._fb_rgb_key = ({"legend": sat._LEGEND_NTM}, None)
+    took = sat._bare_rgb_key(ax, floor=0.05)
+    assert took > 0.0
+    labels = [t.get_text() for t in ax.texts]
+    assert "fog / low stratus" in labels
+    assert any(t.startswith("convection") for t in labels)   # the ramp chip
+    # Every chip sits ABOVE the bar's band and inside the picture.
+    for pch in ax.patches:
+        box = pch.get_bbox()
+        assert box.y0 >= 0.05 - 1e-9 and box.y1 <= 1.0
+    plt.close(fig)
+
+
+def test_the_plain_image_never_loses_the_product():
+    """A second picture is a bonus; the product is not. Anything that goes
+    wrong in here is logged and swallowed — the plate is already on disk by the
+    time this runs."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import sat
+
+    fig = plt.figure(figsize=(6, 4))
+    ax = fig.add_subplot(1, 1, 1)
+    # An unwritable path: savefig raises inside, and the caller sees None.
+    assert sat.save_bare_image(ax, "X", "Y", "/proc/nope/deeper/x.png") is None
     plt.close(fig)
 
 
@@ -1080,6 +1640,56 @@ def test_eumetview_loop_survives_a_dead_service(monkeypatch):
         "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
 
 
+def test_composite_loop_frames_land_already_blended(monkeypatch):
+    """Every frame the progress callback sees on East+West is already a blend.
+
+    Regression: GOES-18 was fetched as a whole loop of its own AFTER GOES-19's
+    finished (127 s cold on a 48-frame Sandwich), so every partial drape until
+    then was GOES-East alone -- limb smear over the Northwest that Evan could
+    see. It also counted 48 full-disk slots back from its own newest, reaching
+    eight hours against the primary's four."""
+    ext, w, h = [-127, -55, 22, 58], 64, 32
+    stamps = [f"2026-09-16 2{i}:00 UTC" for i in range(4)]
+    asked = []
+
+    def _slider_map(sat_id, extent, ow, oh, product=None, ts_override=None,
+                    cache_only=False, **_k):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., 3] = 255
+        a[..., :3] = 40
+        i = int(str(ts_override)[-1])
+        return a, stamps[i]
+
+    def _fill(sat_id, extent, ow, oh, product=None, near_ts=None,
+              cache_only=False, **_k):
+        assert sat_id == "goes-18"
+        asked.append(near_ts)
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., 3] = 255
+        a[..., :3] = 200
+        return a, "x", "GeoColor", None
+
+    monkeypatch.setattr(sector_map, "_slider_pick_sector",
+                        lambda *a, **k: ("conus", 1.0))
+    monkeypatch.setattr(sector_map, "_slider_slots",
+                        lambda *a, **k: [3, 2, 1, 0, 9, 8])
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _slider_map)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery", _fill)
+    seen = []
+
+    def _progress(n, total, landed):
+        seen.extend(f[0][0, 0, 0] for f in landed)
+
+    loop = sector_map.fetch_map_imagery_loop_multi(
+        ["goes-19", "goes-18"], ext, w, h, "geocolor", num_frames=4,
+        progress=_progress)
+    assert len(loop) == 4
+    # The NW corner is GOES-18's side: nothing that landed is East's 40 there.
+    assert seen and all(v > 40 for v in seen), seen
+    # One fill fetch per frame, each aimed at that frame's own scan minute.
+    assert sorted(asked) == sorted(sector_map._slot_of(s) for s in stamps)
+
+
 def hashlib_md5(a):
     import hashlib
     return hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
@@ -1124,7 +1734,13 @@ def test_getmap_sends_the_style_it_was_given(monkeypatch):
         sent.update(kw.get("params", {}))
         raise RuntimeError("stop here -- params captured")
 
-    monkeypatch.setattr("requests.get", _fake_get)
+    # Every fetch in the module goes through the one pooled keep-alive session
+    # (sector_map._slider_http), not through requests.get -- see the note on
+    # _slider_session. Standing in for the session is what patches the door.
+    class _Sess:
+        get = staticmethod(_fake_get)
+
+    monkeypatch.setattr(sector_map, "_slider_http", lambda: _Sess())
     when = _dt.datetime(2026, 8, 11, 5, 30)
     for layer, want_layer, want_style in (
             (("mtg_fd:ir105_hrfi", "sty"), "mtg_fd:ir105_hrfi", "sty"),
@@ -1136,3 +1752,763 @@ def test_getmap_sends_the_style_it_was_given(monkeypatch):
             pass
         assert sent.get("layers") == want_layer, sent.get("layers")
         assert sent.get("styles") == want_style, sent.get("styles")
+
+
+# --- the Sandwich, blended out of two SLIDER pyramids ------------------------
+
+
+def test_the_sandwich_is_blended_where_both_ingredients_exist():
+    """CIRA publishes no sandwich, so the map builds one -- but only for a bird
+    whose GeoColor and clean-window pyramids are both there. Everywhere else
+    the old apology still has to reach the caption."""
+    for sat in ("goes-19", "goes-18", "himawari"):
+        pid, label, missing = sector_map._slider_product_for(sat, "204")
+        assert pid == sector_map._SLIDER_SANDWICH
+        assert missing is None                  # nothing to apologise for now
+        assert "Sandwich" in label
+
+    # Meteosat comes off EUMETView here: no counts to read, no blend.
+    pid, label, missing = sector_map._slider_product_for("meteosat-0deg", "204")
+    assert pid == sector_map._SLIDER_DEFAULT_PRODUCT
+    assert label == "GeoColor"
+    assert "Sandwich" in missing                # ... and the caption says so
+
+
+def test_the_sandwich_runs_on_the_ir_bands_clock():
+    """Its slots are the window channel's, so the loop, the sector pick and the
+    CONUS/full-disk pairing all walk a list that exists."""
+    key = ("goes-18", "band_13", "full_disk")
+    sector_map._slider_times[key] = (time.monotonic(), [20260905175021,
+                                                        20260905174021])
+    try:
+        got = sector_map._slider_latest_ts("goes-18", sector_map._SLIDER_SANDWICH)
+        assert got == [20260905175021, 20260905174021]
+        # A bird with nothing to blend from doesn't invent a clock either.
+        assert sector_map._slider_latest_ts(
+            "meteosat-9", sector_map._SLIDER_SANDWICH) is None
+    finally:
+        sector_map._slider_times.clear()
+
+
+def test_ir_counts_read_back_as_the_color_tables_own_anchors():
+    """The blend's whole footing: SLIDER's band tiles are palette PNGs, so the
+    index behind the color is still the brightness count. Under the McIDAS
+    curve, ircimss2's breaks land on the temperatures CIMSS published them at
+    -- which is what says we are reading the scale it was drawn on."""
+    anchors = {174: -30.0, 186: -41.0, 196: -51.0, 216: -71.0,
+               225: -80.0, 237: -92.0}
+    for count, want_c in anchors.items():
+        got = float(sector_map._ir_bt_from_counts(np.array([count]))[0]) - 273.0
+        assert abs(got - want_c) < 0.51, (count, got, want_c)
+
+    # Continuous across the break, and colder every count of the way up.
+    bt = sector_map._ir_bt_from_counts(np.arange(256))
+    assert abs(bt[176] - bt[177] - 1.0) < 1e-4
+    assert (np.diff(bt) < 0).all()
+    assert abs(bt[0] - 330.0) < 1e-4 and abs(bt[255] - 163.0) < 1e-4
+
+
+def test_the_previews_tint_is_the_products_tint():
+    """Over a white base the blend must BE sat._sandwich_rgb -- same color
+    table, same feather. A preview that starts tinting at its own temperature
+    is a map that disagrees with the product it is previewing."""
+    import sat
+    counts = np.arange(256, dtype=np.uint8).reshape(1, -1)
+    white = np.full(counts.shape + (4,), 255, np.uint8)
+    mine = sector_map._sandwich_blend(
+        white, counts, np.ones(counts.shape, bool))[..., :3] / 255.0
+    theirs = sat._sandwich_rgb(np.ones(counts.shape, dtype=float),
+                               sector_map._ir_bt_from_counts(counts))
+    assert np.abs(mine - theirs).max() <= 1.0 / 255      # 8-bit rounding only
+
+
+def test_the_sandwich_only_tints_what_the_ir_actually_covered():
+    """A hole in the window channel's block leaves plain GeoColor there. The
+    alternative is count 0 read as a temperature and a cold-looking bruise
+    across ground the IR never reached."""
+    base = np.zeros((4, 4, 4), np.uint8)
+    base[..., :3] = 180
+    base[..., 3] = 255
+    counts = np.full((4, 4), 210, np.uint8)      # about -65 C: full tint
+    ok = np.ones((4, 4), bool)
+    ok[0, :] = False
+    out = sector_map._sandwich_blend(base, counts, ok)
+    assert (out[0, :, :3] == 180).all()          # untouched where uncovered
+    assert not (out[1:, :, :3] == 180).all()     # tinted where it was
+    assert (out[..., 3] == 255).all()            # alpha stays the base's
+
+
+def test_the_sandwiches_base_is_aged_onto_the_ir_slot(monkeypatch):
+    """The two pyramids render on their own schedules. Pair them wrong and the
+    tint sits on cloud that has already moved out from under it."""
+    asked = {}
+    ir_slot = 20260905175021
+    sector_map._slider_times[("goes-18", "band_13", "full_disk")] = (
+        time.monotonic(), [ir_slot])
+    sector_map._slider_times[("goes-18", "geocolor", "full_disk")] = (
+        time.monotonic(), [20260905180021, 20260905175030, 20260905174030])
+
+    def fake_counts(sat_id, extent, out_w, out_h, **kw):
+        asked["ir"] = kw.get("ts_override")
+        return (np.full((3, 3), 210, np.uint8), np.ones((3, 3), bool),
+                "2026-09-05 17:50 UTC")
+
+    def fake_warp(sat_id, extent, out_w, out_h, **kw):
+        asked["base"] = kw.get("ts_override")
+        rgba = np.zeros((3, 3, 4), np.uint8)
+        rgba[..., :3], rgba[..., 3] = 200, 255
+        return rgba, "2026-09-05 17:50 UTC"
+
+    monkeypatch.setattr(sector_map, "_slider_warp_counts", fake_counts)
+    monkeypatch.setattr(sector_map, "_slider_warp", fake_warp)
+    try:
+        got = sector_map._sandwich_warp("goes-18", [-171, -155, 7, 20], 3, 3)
+    finally:
+        sector_map._slider_times.clear()
+    assert got is not None
+    assert asked["ir"] == ir_slot
+    # The nearest GeoColor slot to the IR's -- not the newest one going.
+    assert asked["base"] == 20260905175030
+    assert got[1] == "2026-09-05 17:50 UTC"      # the IR's slot names the frame
+
+
+def test_an_unpairable_base_is_not_blended_at_all(monkeypatch):
+    """The band pyramids run ahead of GeoColor's -- sometimes by a scan CIRA
+    never rendered in color. Nearest-slot alone would tint that one with a
+    two-hour-old base; the pairing window sends it to an older IR slot
+    instead, and failing that, back to the plain frame and its apology."""
+    tried = []
+    sector_map._slider_times[("goes-18", "band_13", "full_disk")] = (
+        time.monotonic(), [20260905200021, 20260905175021])
+    sector_map._slider_times[("goes-18", "geocolor", "full_disk")] = (
+        time.monotonic(), [20260905175021])
+
+    def fake_counts(sat_id, extent, out_w, out_h, **kw):
+        tried.append(kw.get("ts_override"))
+        return (np.full((2, 2), 210, np.uint8), np.ones((2, 2), bool),
+                "2026-09-05 17:50 UTC")
+
+    def fake_warp(sat_id, extent, out_w, out_h, **kw):
+        rgba = np.zeros((2, 2, 4), np.uint8)
+        rgba[..., :3], rgba[..., 3] = 200, 255
+        return rgba, "2026-09-05 17:50 UTC"
+
+    monkeypatch.setattr(sector_map, "_slider_warp_counts", fake_counts)
+    monkeypatch.setattr(sector_map, "_slider_warp", fake_warp)
+    try:
+        got = sector_map._sandwich_warp("goes-18", [-171, -155, 7, 20], 2, 2)
+    finally:
+        sector_map._slider_times.clear()
+    assert got is not None                       # the 17:50 pair still lands
+    assert tried == [20260905175021]             # ... and the 20:00Z cost no fetch
+
+    # And the window is real time, not the digits either side of an hour.
+    assert sector_map._slots_pair(20260905175021, 20260905180021)
+    assert not sector_map._slots_pair(20260905200021, 20260905175021)
+
+
+def test_the_full_disk_square_is_the_pyramid_not_the_disk():
+    """`half` is how much sky the DISK fills; `span` is how much the tile
+    PYRAMID covers. Collapse the two and every map off a bird whose pyramid
+    carries a margin is drawn toward nadir by the difference -- which is how
+    Himawari-9's coastlines came to sit a quarter degree off northern
+    Australia and half a degree off Indochina.
+
+    Both numbers are checked against what they are, not against each other:
+    GOES crops its full disk to the limb, so its square IS the disk's
+    bounding box; AHI publishes the whole 5500 x 5500 2 km grid, so its square
+    is that grid's half-width off CFAC/COFF."""
+    import math
+    limb = math.asin(6378137.0 / (6378137.0 + sector_map._SLIDER_H))
+    for sat in ("goes-19", "goes-18"):
+        span = sector_map._SLIDER_GEO[sat]["span"]
+        assert abs(span - limb) < 1e-5, (sat, span, limb)
+
+    ahi = math.radians((5500 / 2) * 2 ** 16 / 20466275)   # AHI 2 km FD grid
+    him = sector_map._SLIDER_GEO["himawari"]
+    assert abs(him["span"] - ahi) < 1e-5, (him["span"], ahi)
+    # The margin is real and not a rounding difference: 1.2% of the square.
+    assert him["span"] > him["half"] * 1.011
+
+    # And the view has to be built on the pyramid, or none of the above lands.
+    for sat, meta in sector_map._SLIDER_GEO.items():
+        view = sector_map._slider_view(sat, "full_disk")
+        assert abs(view["side"] - 2 * sector_map._SLIDER_H * meta["span"]) < 1.0
+        assert abs(view["left"] + view["side"] / 2) < 1.0   # disk-centred square
+        assert abs(view["top"] - view["side"] / 2) < 1.0
+
+
+def test_the_limb_lands_where_the_tiles_show_it():
+    """The same fact stated the way the tiles show it. Measured off the zoom-2
+    pyramids: the disk fills the GOES square edge to edge, 0.9877 of
+    Himawari's, 0.9741 of Meteosat's. That fill is exactly half/span, so it is
+    what the pair of constants has to reproduce -- and it is what goes wrong
+    if anyone collapses them back into one number."""
+    for sat, measured in (("goes-19", 1.0000), ("goes-18", 1.0000),
+                          ("himawari", 0.9877), ("meteosat-0deg", 0.9741),
+                          ("meteosat-9", 0.9741)):
+        meta = sector_map._SLIDER_GEO[sat]
+        view = sector_map._slider_view(sat, "full_disk")
+        limb_frac = 2 * (sector_map._SLIDER_H * meta["half"]) / view["side"]
+        assert abs(limb_frac - measured) < 0.002, (sat, limb_frac, measured)
+
+
+# --- the instant first paint -------------------------------------------------
+
+
+def test_the_cache_only_pass_never_reaches_the_network(tmp_path, monkeypatch):
+    """The promise the instant paint is built on: cache_only draws from tiles
+    already on disk and does not open a socket, however slow or absent the
+    network is. If it ever does, the "instant" pass costs a round trip and the
+    panel is back to sitting on a loading line."""
+    import io as _io
+    import numpy as np
+    from PIL import Image as PILImage
+
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_slider_tiles", type(
+        sector_map._slider_tiles)())
+    monkeypatch.setattr(sector_map, "_slider_cached_slots_at", {})
+
+    def _no_network(*a, **k):
+        raise AssertionError("the cache-only pass opened a connection")
+
+    monkeypatch.setattr(sector_map, "_slider_http", _no_network)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts", _no_network)
+
+    # One slot of the CONUS pyramid's deepest level, laid out the way the
+    # cache lays it out -- the slot directory IS how the pass finds the time.
+    ts = "20260907182617"
+    blob = _io.BytesIO()
+    PILImage.fromarray(np.full((625, 625, 3), 120, "uint8")).save(blob, "PNG")
+    for ty in range(4):
+        for tx in range(4):
+            d = (tmp_path / "2026" / "09" / "07" / "goes-19---conus" /
+                 "band_13" / ts / "02")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{ty:03d}_{tx:03d}.png").write_bytes(blob.getvalue())
+
+    assert sector_map._slider_cached_slots(
+        "goes-19", "band_13", "conus") == [int(ts)], \
+        "the slot list has to come out of the cache's own layout"
+
+    got = sector_map.fetch_map_imagery("goes-19", [-100.0, -80.0, 30.0, 45.0],
+                                       600, 400, product="13", cache_only=True)
+    assert got is not None, "a fully cached block did not come back"
+    assert got[1] == "2026-09-07 18:26 UTC"
+    assert got[0].shape == (400, 600, 4)
+
+
+def test_a_cache_miss_stays_a_miss_instead_of_downloading(tmp_path,
+                                                          monkeypatch):
+    """The other half: a block the cache cannot complete returns None rather
+    than quietly falling through to a fetch. The live pass behind it is what
+    downloads."""
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_slider_cached_slots_at", {})
+    monkeypatch.setattr(sector_map, "_slider_http", lambda: 1 / 0)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts",
+                        lambda *a, **k: 1 / 0)
+    got = sector_map.fetch_map_imagery("goes-19", [-100.0, -80.0, 30.0, 45.0],
+                                       600, 400, product="13", cache_only=True)
+    assert got is None
+
+
+def test_the_block_holds_its_zoom_when_the_link_times_out(monkeypatch):
+    """A tile that timed out is not a tile that does not exist. The walk down
+    the pyramid is for a level the service does not publish; spending it on a
+    busy link drapes the map two levels coarse and says nothing about why."""
+    seen = []
+
+    def _tiles(sat_id, product, ts, zoom, *a, **kw):
+        seen.append(zoom)
+        report = kw.get("report")
+        if report is not None:
+            report["transport"] = True          # every attempt times out
+        return None
+
+    monkeypatch.setattr(sector_map, "_slider_fetch_tiles", _tiles)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts",
+                        lambda *a, **k: [20260907182617])
+    assert sector_map._slider_block("goes-19", (0.4, 0.5, 0.4, 0.5),
+                                    target_px=1200, product="band_13",
+                                    sector="conus") is None
+    # Two passes at the level it wanted before any resolution is given up.
+    assert seen[:2] == [seen[0], seen[0]], seen
+    assert seen[0] == sector_map._SLIDER_CONUS_MAX_ZOOM, seen
+
+
+def test_the_whole_conus_scan_gets_the_pyramids_deepest_level():
+    """The CONUS view's sharpness, stated in source pixels.
+
+    GOES CONUS publishes to zoom 2 and no further: a 4 x 4 grid of 625 px
+    tiles. A map framed on the whole scan therefore needs all sixteen or it
+    cannot have that level -- and at a twelve-tile ceiling it fell to zoom 1,
+    1250 px stretched across a 1300 px panel. That is not a subtle loss; it is
+    the soft, upscaled look, caused by a number and not by the satellite."""
+    seen = []
+
+    def _tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1, **kw):
+        seen.append((zoom, (ty1 - ty0 + 1) * (tx1 - tx0 + 1)))
+        return None
+
+    orig_tiles = sector_map._slider_fetch_tiles
+    orig_ts = sector_map._slider_latest_ts
+    sector_map._slider_fetch_tiles = _tiles
+    sector_map._slider_latest_ts = lambda *a, **k: [20260907182617]
+    try:
+        for cap, want_zoom, want_tiles in ((12, 1, 4),
+                                           (sector_map._SLIDER_BLOCK_TILES,
+                                            2, 16)):
+            seen.clear()
+            sector_map._slider_block("goes-19", (0.0, 1.0, 0.0, 1.0),
+                                     target_px=1300, max_tiles=cap,
+                                     product="band_13", sector="conus")
+            assert seen[0] == (want_zoom, want_tiles), (cap, seen[0])
+    finally:
+        sector_map._slider_fetch_tiles = orig_tiles
+        sector_map._slider_latest_ts = orig_ts
+
+    # 2500 px of scan under a 1300 px panel, against 1250 before.
+    assert sector_map._SLIDER_BLOCK_TILES >= 16
+
+
+def test_a_new_scan_costs_one_frame_not_the_loop(monkeypatch):
+    """The auto-refresh hands the loop the frames it already holds; only the
+    slot nobody has yet is fetched. A fallback frame is fetched again, since
+    the product may have rendered since."""
+    calls = []
+
+    def _fetch(sat, ext, w, h, product=None, ts_override=None, **k):
+        calls.append(ts_override)
+        t = ts_override
+        return ("new", f"{t[:4]}-{t[4:6]}-{t[6:8]} {t[8:10]}:{t[10:12]} UTC")
+
+    monkeypatch.setattr(sector_map, "_slider_product_for",
+                        lambda s, p: ("band_13", "IR", None))
+    monkeypatch.setattr(sector_map, "_slider_pick_sector",
+                        lambda *a, **k: ("conus", 1.0))
+    monkeypatch.setattr(sector_map, "_slider_slots", lambda *a, **k: [
+        "20260916203117", "20260916202617", "20260916202117",
+        "20260916201617"])
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _fetch)
+    held = [("held", "2026-09-16 20:16 UTC", "IR", None),  # pushed off the end
+            ("held", "2026-09-16 20:21 UTC", "IR", "Visible"),  # a fallback
+            ("held", "2026-09-16 20:26 UTC", "IR", None)]
+    out = sector_map.fetch_map_imagery_loop(
+        "goes-19", [0, 1, 0, 1], 10, 10, "14", num_frames=3, reuse=held,
+        progress=lambda *a: None)
+    assert sorted(calls) == ["20260916202117", "20260916203117"]
+    assert [f[0] for f in out] == ["new", "held", "new"]
+
+
+def test_a_new_mrms_scan_joins_the_radar_loop(monkeypatch):
+    """The radar map's refresh adds the newest scan to the loop that is up
+    instead of draping it alone, and reuses the frames it already drew."""
+    import types
+    import radar_mrms
+
+    grids = [(None, None, "rgba", f"2026-09-16 20:{m:02d} UTC")
+             for m in (30, 32, 34)]
+
+    def _frames(ext, n_frames, product, domain, on_frame, keep_going):
+        on_frame(*grids[-1])
+        return grids
+
+    monkeypatch.setattr(radar_mrms, "domain_for_extent", lambda e: "")
+    monkeypatch.setattr(radar_mrms, "panel_frames", _frames)
+    resampled = []
+    monkeypatch.setattr(sector_map, "resample_rgba_to_extent",
+                        lambda rgba, lo, la, ext, w, h:
+                        resampled.append(1) or np.zeros((4, 4, 4), np.uint8))
+    emitted = []
+    fake = types.SimpleNamespace(
+        _alive=True, _img_token=7,
+        _MRMS_PANEL_PRODUCT=sector_map.RadarMapDialog._MRMS_PANEL_PRODUCT,
+        _emit_imagery=lambda out, cap, tok: emitted.append(out))
+    label = radar_mrms.PRODUCT_TITLE.get(fake._MRMS_PANEL_PRODUCT,
+                                         "Reflectivity")
+    ident = f"NOAA MRMS CONUS · {label}"
+    prior = {(ident, ts): ("pairs", "cap", (ident, ts, ""))
+             for ts in ("2026-09-16 20:28 UTC", "2026-09-16 20:30 UTC",
+                        "2026-09-16 20:32 UTC")}
+    loop = sector_map.RadarMapDialog._mrms_loop(
+        fake, "main", [0, 1, 0, 1], 4, 4, 3, "", 7, prior=prior)
+
+    assert len(resampled) == 1                    # only the new scan is drawn
+    assert [sector_map._anim_frame_ts(f) for f in emitted[0]] == [
+        "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]
+    assert [sector_map._anim_frame_ts(f) for f in loop] == [
+        "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]
+
+
+# --- what the loop SHIPS, told by the tiles it was drawn from ----------------
+# Stubbed at the transport and nowhere above it -- the tile files on disk and
+# the HTTP session -- so the zoom walk, the CONUS fill, the loop's `reuse` and
+# _refresh_imagery's seeding all run as they ship. A tile's gray level says
+# where it came from, so a frame's brightness says which tiles made it.
+# test_a_new_scan_costs_one_frame_not_the_loop stubs the whole warp and cannot
+# see any of that.
+
+_SLOTS_10_MIN = [int((dt.datetime(2026, 9, 16, 12, 0)
+                      - dt.timedelta(minutes=10 * i)).strftime("%Y%m%d%H%M%S"))
+                 for i in range(24)]
+
+
+class _SliderTransport:
+    """A disk and a network for SLIDER tiles. `on_disk(product, sector, zoom)`
+    and `served(...)` answer a gray level, or None for no tile there;
+    `disk_slots`, if given, is the only slots the disk holds anything for.
+    Every request waits `delay_s`, and `on_get(key)` sees it go out."""
+
+    def __init__(self, monkeypatch, on_disk, served, disk_slots=None,
+                 delay_s=0.0, on_get=None):
+        import collections
+        import io
+        import re
+        import threading
+        from PIL import Image as PILImage
+
+        self.asked = collections.Counter()      # (product, sector, zoom) -> n
+        self.asked_slots = collections.Counter()
+        self.lock = threading.Lock()
+        pngs, disk = {}, {}
+
+        def png(level, sector):
+            px = 625 if sector == "conus" else 678
+            if (level, px) not in pngs:
+                b = io.BytesIO()
+                PILImage.fromarray(np.full((px, px, 3), level, np.uint8)).save(
+                    b, "PNG")
+                pngs[(level, px)] = b.getvalue()
+            return pngs[(level, px)]
+
+        def parse(url):
+            m = re.search(r"---(\w+)/(\w+)/\d{14}/(\d\d)/\d{3}_\d{3}\.png$", url)
+            return m.group(2), m.group(1), int(m.group(3))
+
+        def slot(url):
+            return int(re.search(r"/(\d{14})/\d\d/", url).group(1))
+
+        def read(url):
+            if url in disk:
+                return disk[url]
+            if disk_slots is not None and slot(url) not in disk_slots:
+                return None
+            product, sector, zoom = parse(url)
+            level = on_disk(product, sector, zoom)
+            return None if level is None else png(level, sector)
+
+        def write(url, blob):
+            disk[url] = blob
+
+        transport = self
+
+        class _Resp:
+            def __init__(self, level, sector):
+                self.status_code = 200 if level is not None else 404
+                self.headers = {"Content-Type": "image/png"
+                                if level is not None else "text/html"}
+                self.content = png(level, sector) if level is not None else b""
+
+        class _Session:
+            def get(self, url, timeout=None, **_k):
+                key = parse(url)
+                with transport.lock:
+                    transport.asked[key] += 1
+                    transport.asked_slots[slot(url)] += 1
+                if on_get is not None:
+                    on_get(key)
+                if delay_s:
+                    time.sleep(delay_s)
+                return _Resp(served(*key), key[1])
+
+        session = _Session()
+        monkeypatch.setattr(sector_map, "_slider_disk_read", read)
+        monkeypatch.setattr(sector_map, "_slider_disk_write", write)
+        monkeypatch.setattr(sector_map, "_slider_http", lambda: session)
+        monkeypatch.setattr(sector_map, "_slider_slots",
+                            lambda sat, product, sector, cache_only=False:
+                            list(_SLOTS_10_MIN))
+        monkeypatch.setattr(sector_map, "_slider_tiles",
+                            type(sector_map._slider_tiles)())
+        monkeypatch.setattr(sector_map, "_slider_tile_px", {})
+
+
+class _SatMapStandIn:
+    """Just enough of SatSectorMapDialog for its own _refresh_imagery to build
+    the fetch worker, which the test then runs where it likes."""
+    _STALE_S = sector_map._MapImageryMixin._STALE_S
+    _PARTIAL_EMIT_S = sector_map._MapImageryMixin._PARTIAL_EMIT_S
+    _RADAR_OVERLAY_FRAMES = sector_map.SatSectorMapDialog._RADAR_OVERLAY_FRAMES
+    _overlay_glm = False
+    _overlay_radar = False
+    _alive = True
+
+    def __init__(self, sat_id, extent, w, h, frames, product=None):
+        import types
+        self.bird_combo = types.SimpleNamespace(currentText=lambda: "Test Bird")
+        self._geo_panel = types.SimpleNamespace(extent=list(extent), width=w,
+                                                height=h)
+        self._sat_id = sat_id
+        self._num_frames = frames
+        self._product_code = product
+        self._img_token = 0
+        self.emitted = []                       # (token, frames)
+        self.worker = None
+
+    def _imagery_ids_for_bird(self, bird):
+        return [self._sat_id]
+
+    def _cached_frame(self, key):
+        return None
+
+    def _cache_frame(self, *a, **k):
+        pass
+
+    def _emit_imagery(self, pairs, caption, token):
+        self.emitted.append((token, pairs))
+
+    def _emit_note(self, text, token):
+        pass
+
+    def _fetch_soon(self, worker, loading, debounce_ms=0):
+        self.worker = worker
+
+    def build(self):
+        """What _start_imagery does before its thread: the worker, and a
+        token that is now the current one."""
+        sector_map.SatSectorMapDialog._refresh_imagery(self, force=True)
+        self._img_token += 1
+        return self._img_token, self.worker
+
+
+def _drawn(frame):
+    """A player frame's picture as (H, W, 3); transparent pixels read black."""
+    return sector_map._qimage_to_array(frame[0][0][1])
+
+
+def _tone(frame):
+    a = _drawn(frame)
+    return int(round(float(a[..., 0][a.sum(axis=-1) > 0].mean())))
+
+
+_JAPAN = [123.0, 152.0, 26.4, 49.6]          # a Himawari sector, drilled into
+
+
+def test_a_drilled_in_loop_ships_the_zoom_it_asked_for(monkeypatch):
+    """Drilling into a sector from the index view must not keep the index's
+    tiles, upscaled.
+
+    Regression: the cache-only pass walked DOWN the pyramid, found the zoom-2
+    blocks the index view had left on disk, and returned them as this sector's
+    frames. The live loop then held those (matched on the slot alone) and
+    never asked for the zoom-3 tiles, and the sharp live still was dropped
+    because its slot was already built -- so a loop captioned as fetched at
+    this sector's own extent stayed soft until its slots aged out."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if z <= 2 else None,   # the index view's
+        served=lambda p, s, z: 200 if z >= 3 else 60)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    assert [_tone(f) for f in frames] == [200] * 4, "soft index tiles shipped"
+    assert net.asked and all(z >= 3 for _p, _s, z in net.asked), dict(net.asked)
+
+
+def test_a_product_the_cache_lacks_ships_the_live_channel(monkeypatch):
+    """A cached GeoColor stand-in is replaced by the channel that was asked for
+    the moment the live pass has it.
+
+    Regression: the cache-only pass had no IR tiles, fell back to GeoColor at
+    the same timestamps, and seeded the loop with those. The live pass then
+    downloaded every IR frame and threw each one away because its slot was
+    "already built", and shipped GeoColor under "no live IR Window"."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if p == "geocolor" else None,
+        served=lambda p, s, z: 150 if p == "band_14" else 60)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4, product="14")
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    assert [_tone(f) for f in frames] == [150] * 4, "the stand-in shipped"
+    assert not any("no live" in f[1] for f in frames), frames[-1][1]
+    assert net.asked[("band_14", "full_disk", 3)] > 0, dict(net.asked)
+
+
+def test_a_cached_conus_frame_is_not_held_without_its_fill(monkeypatch):
+    """A CONUS frame the cache cannot finish -- its full-disk fill north of
+    the scan is not on disk -- is not a frame the loop may hold.
+
+    Regression: the cache-only pass returned it with a bald strip across the
+    top, leaving the strip to the live fetch; the live fetch held the frame
+    instead and never filled it."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 90 if s == "conus" else None,
+        served=lambda p, s, z: 90 if s == "conus" else 220)
+    ext = [-100.0, -80.0, 35.0, 55.0]            # reaches past 51 N
+    assert 0.55 < sector_map._conus_cover("goes-19", ext) < 0.985
+    m = _SatMapStandIn("goes-19", ext, 400, 400, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    for f in frames:
+        assert (_drawn(f)[..., 0] == 220).any(), f"{f[1]}: strip never filled"
+    assert net.asked[("geocolor", "full_disk", 2)] > 0, dict(net.asked)
+
+
+def test_a_warm_refresh_still_warps_only_the_new_scan(monkeypatch):
+    """The other side of the three above. A cache that DOES hold this view's
+    own tiles is still trusted, so a refresh for one new scan downloads one
+    block and warps one loop frame, not the whole loop."""
+    new = _SLOTS_10_MIN[0]
+    net = _SliderTransport(monkeypatch,
+                           on_disk=lambda p, s, z: 200,
+                           served=lambda p, s, z: 200,
+                           disk_slots=set(_SLOTS_10_MIN[1:]))
+    real, warped = sector_map.fetch_slider_map, []
+
+    def _counting(*a, **k):
+        if not k.get("cache_only") and k.get("ts_override") is not None:
+            warped.append(k["ts_override"])         # a loop frame, live
+        return real(*a, **k)
+
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _counting)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert [_tone(f) for f in frames] == [200] * 4
+    assert warped == [new]
+    assert set(net.asked_slots) == {new}
+
+
+def _loop_tone(frame):
+    """A loop tuple's mean gray over the pixels it drew, whether the loop
+    hands its picture back as an RGBA array or as an image."""
+    pic = frame[0]
+    if isinstance(pic, np.ndarray):
+        return int(round(float(pic[..., 0][pic[..., 3] > 0].mean())))
+    a = sector_map._qimage_to_array(pic)
+    return int(round(float(a[..., 0][a.sum(axis=-1) > 0].mean())))
+
+
+def test_a_loop_reusing_the_cache_pass_still_ships_its_own_zoom(monkeypatch):
+    """The promise `reuse` rests on, checked at the loop fetch itself rather
+    than through the map's worker: whatever the cache-only pass hands back,
+    a live loop given it to reuse ships the zoom it would have fetched.
+
+    Regression: with only the index view's zoom-2 tiles on disk, the cache
+    pass walked down the pyramid to them and returned them upscaled under
+    each slot's time. The live pass, given those frames, held every one
+    (a held frame is matched on its slot alone), never asked for a zoom-3
+    tile, and the drilled-in loop stayed soft until its slots aged out."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if z <= 2 else None,   # the index view's
+        served=lambda p, s, z: 200 if z >= 3 else 60)
+    frames = 4
+    cached = sector_map.fetch_map_imagery_loop_multi(
+        ["himawari"], _JAPAN, 800, 640, None, num_frames=frames,
+        cache_only=True)
+    # Nothing downloaded yet, so a sharp live frame below can only have come
+    # from the live pass.
+    assert not net.asked, dict(net.asked)
+    live = sector_map.fetch_map_imagery_loop_multi(
+        ["himawari"], _JAPAN, 800, 640, None, num_frames=frames,
+        reuse=cached, progress=lambda *a: None)
+    assert len(live) == frames
+    assert [_loop_tone(f) for f in live] == [200] * frames, \
+        "the cache pass's soft frames were held"
+    assert set(net.asked_slots) == set(_SLOTS_10_MIN[:frames]), \
+        "a slot was held instead of fetched at its own zoom"
+    assert all(z >= 3 for _p, _s, z in net.asked), dict(net.asked)
+
+
+# --- a superseded build stops ------------------------------------------------
+
+
+def test_a_superseded_loop_stops_fetching_and_the_new_one_lands_whole(
+        monkeypatch):
+    """A product change while a loop is still downloading ends that loop's
+    downloads there and then, and the build that replaced it runs untouched.
+
+    Regression: the token only gated what a build DELIVERED. Every earlier
+    build ran its whole loop to the end and was thrown away on arrival, so a
+    reader arrowing through products stacked one 48-frame build per step --
+    nine at once in one session's memory dump at 15.6 GB -- all sharing the
+    connection ceiling with the loop they were actually waiting on."""
+    import threading
+    frames, ir_tiles = 12, ("band_14", "full_disk", 3)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=frames,
+                       product="14")
+    ir_token, ir_work = m.build()
+    swapped, geo = threading.Event(), {}
+
+    def _on_get(key):
+        # Twenty IR tiles in -- the still and a frame or two of the loop --
+        # the reader picks GeoColor, which is a new build and a new token.
+        if key == ir_tiles and net.asked[key] >= 20 and not swapped.is_set():
+            swapped.set()
+            m._product_code = None
+            geo["build"] = m.build()
+
+    net = _SliderTransport(monkeypatch,
+                           on_disk=lambda p, s, z: None,
+                           served=lambda p, s, z: 150 if p == "band_14" else 200,
+                           delay_s=0.01, on_get=_on_get)
+    got = {}
+    ir = threading.Thread(target=lambda: got.__setitem__("ir",
+                                                         ir_work(ir_token)),
+                          daemon=True)
+    ir.start()
+    assert swapped.wait(60), "the IR build never got going"
+    geo_token, geo_work = geo["build"]
+    got["geo"] = geo_work(geo_token)
+    ir.join(60)
+    assert not ir.is_alive()
+
+    # One IR loop is a still and twelve frames of nine tiles each, 117
+    # requests. What may still come after the swap is what was already on
+    # the wire: no more than the shared connection ceiling.
+    full = 9 * (frames + 1)
+    assert net.asked[ir_tiles] <= 20 + sector_map._SLIDER_HTTP_CAP < full, \
+        dict(net.asked)
+    assert got["ir"] is None, "a superseded build still handed back a loop"
+    # ...and the build that took over is the whole loop, in its own channel,
+    # in everything it put on screen along the way.
+    assert len(got["geo"]) == frames
+    assert [_tone(f) for f in got["geo"]] == [200] * frames
+    for token, drape in m.emitted:
+        if token == geo_token:
+            assert all(_tone(f) == 200 for f in drape)
+
+
+def test_an_abandoned_block_is_not_a_missing_one(monkeypatch):
+    """A tile block a superseded build walked away from is not a slot still
+    uploading or a zoom the service lacks, so it must not send the fetch on
+    to an older slot or down a zoom -- each of those is another whole block
+    for a map nobody is waiting on."""
+    wanted = [True]
+    blocks = []
+    real = sector_map._slider_fetch_tiles
+
+    def _counting(*a, **k):
+        blocks.append(a[3])                       # the zoom it was asked at
+        return real(*a, **k)
+
+    def _on_get(key):
+        wanted[0] = False               # superseded while its tiles were out
+
+    monkeypatch.setattr(sector_map, "_slider_fetch_tiles", _counting)
+    net = _SliderTransport(monkeypatch, on_disk=lambda p, s, z: None,
+                           served=lambda p, s, z: 200, delay_s=0.01,
+                           on_get=_on_get)
+    got = sector_map.fetch_slider_map("himawari", _JAPAN, 800, 640,
+                                      keep_going=lambda: wanted[0])
+    assert got is None
+    assert blocks == [3], blocks                   # one block, no walk
+    assert sum(net.asked.values()) <= sector_map._SLIDER_HTTP_CAP

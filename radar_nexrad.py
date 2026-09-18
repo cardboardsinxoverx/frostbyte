@@ -1,0 +1,1364 @@
+#!/usr/bin/env python3
+"""FrostByte NEXRAD Level III browser — the COD NEXLAB dual-pol radar page,
+self-rendered.
+
+One WSR-88D at a time, every product on NEXLAB's menu: base reflectivity and
+velocity by tilt, SRM, the dual-pol trio (ZDR / CC / KDP) by tilt, one-hour and
+storm-total precip, VIL, echo tops, the VAD wind profile and the hydrometeor
+classification. Raw NIDS files come from the Unidata THREDDS Level III feed
+(keyless, the same wire COD's own images are built from), are decoded with
+MetPy's Level3File, and render on an azimuthal equidistant map centered on
+the radar. The default look is the SIMPLE view — the maximized picture with
+the COD-style data bar along its foot as the only caption and a slim scale
+inside the right edge (Evan: no banner, no output theme, "just keep the
+bottom bar"); --style tv renders the broadcast glass plate instead.
+
+Data source (verified live):
+    https://thredds.ucar.edu/thredds/catalog/nexrad/level3/<PROD>/<SITE3>/<YYYYMMDD>/
+    -> Level3_<SITE3>_<PROD>_<YYYYMMDD>_<HHMM>.nids   (~every 5-10 minutes)
+
+Usage:
+    .venv-1/bin/python radar_nexrad.py KLOT N0B
+    .venv-1/bin/python radar_nexrad.py KFFC N0C --animate --frames 24
+    .venv-1/bin/python radar_nexrad.py KLOT NVW --frames 12   (VAD time-height)
+"""
+import os
+import re
+import sys
+import math
+import time
+import shutil
+import logging
+import argparse
+import contextlib
+import subprocess
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import requests
+
+import matplotlib
+matplotlib.use('Agg')                      # headless render; matches sat.py
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import matplotlib.patheffects as pe
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import ListedColormap, BoundaryNorm
+import cartopy.crs as ccrs
+
+from metpy.io import Level3File
+
+from nexrad_sites import SITES, site3, resolve as resolve_site
+
+# The MRMS module is this frame's older sibling: theme, terrain, counties,
+# the WWA overlay plumbing and the animation pool sizing all come from there
+# so a site frame and a mosaic frame are the same picture at two zooms.
+import radar_mrms as rm
+from radar_mrms import (GLASS_ACCENT, MAP_BG, draw_radar_terrain,
+                        warm_terrain_cache, _add_counties, _find_ffmpeg,
+                        _emit, _radar_worker_count, _pin_worker_blas_threads,
+                        _restore_worker_thread_env, _anim_pool_init,
+                        _HAVE_THEME, _HAVE_WWA, WWA_TIERS)
+if _HAVE_THEME:
+    from sat import (_add_frost_map_features, _frost_title_header,
+                     _style_map_frame, draw_us_overlays)
+if _HAVE_WWA:
+    import wwa_overlay
+try:
+    from fb_watermark import draw_dynamic_background, draw_map_watermark
+except Exception:                                          # pragma: no cover
+    draw_dynamic_background = None
+    draw_map_watermark = None
+try:
+    import fb_databar
+except Exception:                                          # pragma: no cover
+    fb_databar = None
+
+logging.basicConfig(level=logging.INFO, format='%(message)s')
+log = logging.getLogger('radar_nexrad')
+
+THREDDS = "https://thredds.ucar.edu/thredds"
+
+# --------------------------------------------------------------------------
+# The product menu, exactly as NEXLAB's rail offers it (weather.cod.edu/
+# satrad/nexrad, read off table#prodSelect): section -> ((code, button), ...).
+# The codes are the NIDS product ids the THREDDS directories are named by.
+# The GUI hardcodes its copy of this table (the rail never imports the render
+# stack); test_radar_nexrad pins the two together.
+# --------------------------------------------------------------------------
+PRODUCT_MENU = (
+    ("Base Reflectivity", (("N0B", "1"), ("N1B", "2"), ("N2B", "3"), ("N3B", "4"))),
+    ("Base Velocity", (("N0G", "1"), ("N1G", "2"), ("N2U", "3"), ("N3U", "4"))),
+    ("Storm Relative Mean Velocity", (("N0S", "1"),)),
+    ("Differential Reflectivity", (("N0X", "1"), ("N1X", "2"), ("N2X", "3"), ("N3X", "4"))),
+    ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
+    ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
+    ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
+    ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+)
+
+IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)     # NEXLAB's "Select Number of Images"
+
+# code -> (header label, colorbar unit, style key). Tilt numbers stay out of
+# the label — the rendered elevation angle comes from the file itself, which
+# is the truth (tilt 4's angle changes with the VCP).
+PRODUCTS = {
+    "N0B": ("Base Reflectivity", "dBZ", "refl"),
+    "N1B": ("Base Reflectivity", "dBZ", "refl"),
+    "N2B": ("Base Reflectivity", "dBZ", "refl"),
+    "N3B": ("Base Reflectivity", "dBZ", "refl"),
+    "N0G": ("Base Velocity", "kt", "vel"),
+    "N1G": ("Base Velocity", "kt", "vel"),
+    "N2U": ("Base Velocity", "kt", "vel"),
+    "N3U": ("Base Velocity", "kt", "vel"),
+    "N0S": ("Storm Relative Mean Velocity", "kt", "vel"),
+    "N0X": ("Differential Reflectivity", "dB", "zdr"),
+    "N1X": ("Differential Reflectivity", "dB", "zdr"),
+    "N2X": ("Differential Reflectivity", "dB", "zdr"),
+    "N3X": ("Differential Reflectivity", "dB", "zdr"),
+    "N0C": ("Correlation Coefficient", "ρhv", "cc"),
+    "N1C": ("Correlation Coefficient", "ρhv", "cc"),
+    "N2C": ("Correlation Coefficient", "ρhv", "cc"),
+    "N3C": ("Correlation Coefficient", "ρhv", "cc"),
+    "N0K": ("Specific Differential Phase", "°/km", "kdp"),
+    "N1K": ("Specific Differential Phase", "°/km", "kdp"),
+    "N2K": ("Specific Differential Phase", "°/km", "kdp"),
+    "N3K": ("Specific Differential Phase", "°/km", "kdp"),
+    "OHA": ("One-Hour Precipitation", "in", "precip"),
+    "DTA": ("Storm Total Precipitation", "in", "precip"),
+    "DVL": ("Vertically Integrated Liquid", "kg/m²", "vil"),
+    "EET": ("Enhanced Echo Tops", "kft", "eet"),
+    "NVW": ("VAD Wind Profile", "kt", "vad"),
+    "HHC": ("Hybrid Hydrometeor Classification", "", "hhc"),
+}
+
+
+# --------------------------------------------------------------------------
+# Colortables. Reflectivity extends the house dBZ ramp downward with faint
+# blue-grays so clear-air returns read (a site view goes to -30 dBZ where the
+# mosaic starts at 5); precip reuses the MRMS QPE ramp unchanged. The rest
+# follow the standard AWIPS/NWS looks so a reader trained on any D2D or COD
+# image needs no relearning.
+# --------------------------------------------------------------------------
+_CLEAR_AIR_BOUNDS = [-30., -25., -20., -15., -10., -5., 0.]
+_CLEAR_AIR_COLORS = ['#1d2430', '#22303f', '#27404d', '#2b4f5c',
+                     '#2f5666', '#33606e', '#3a6c72']
+_REFL_BOUNDS = _CLEAR_AIR_BOUNDS + list(rm._DBZ_BOUNDS)
+_REFL_COLORS = _CLEAR_AIR_COLORS + list(rm._DBZ_COLORS)
+
+_VEL_BOUNDS = [-70., -60., -50., -40., -30., -20., -10., -5.,
+               0., 5., 10., 20., 30., 40., 50., 60., 70.]
+_VEL_COLORS = [                       # inbound greens (bright = fast) ...
+    '#63ffff', '#22e9e9', '#00ff00', '#00d500', '#00ab00', '#008200',
+    '#005a00', '#3d4d3d',
+    '#4d3d3d',                        # ... outbound reds (bright = fast)
+    '#5a0000', '#820000', '#ab0000', '#d50000', '#ff0000', '#ff5a5a',
+    '#ff9e9e']
+
+_ZDR_BOUNDS = [-4., -2., -1., -.5, 0., .25, .5, 1., 1.5, 2., 2.5, 3., 4., 5., 6., 8.]
+_ZDR_COLORS = ['#404040', '#606060', '#8c8c8c', '#b5b5b5', '#312878',
+               '#2a5cbc', '#25a4e0', '#28d0a0', '#3ee23e', '#c8e63c',
+               '#eec832', '#f08c22', '#e6501e', '#d21eb4', '#f08cf0']
+
+_CC_BOUNDS = [.45, .60, .70, .80, .85, .90, .93, .95, .965, .975, .985, .995, 1.005, 1.05]
+_CC_COLORS = ['#1d1d4d', '#28288c', '#2853c8', '#28a0c8', '#28c88c',
+              '#50d228', '#b4dc28', '#f0dc28', '#f0a028', '#f05a28',
+              '#e62828', '#c828b4', '#f0b4f0']
+
+_KDP_BOUNDS = [-2., -1., -.5, -.25, 0., .25, .5, 1., 1.5, 2., 2.5, 3., 4., 5., 7.]
+_KDP_COLORS = ['#404040', '#6c6c6c', '#9a9a9a', '#c4c4c4', '#312878',
+               '#2a5cbc', '#25a4e0', '#28d0a0', '#3ee23e', '#c8e63c',
+               '#eec832', '#f08c22', '#e6501e', '#d21eb4']
+
+_VIL_BOUNDS = [.1, 5., 10., 15., 20., 25., 30., 35., 40., 45., 50., 55., 60., 65., 70., 80.]
+_VIL_COLORS = ['#209a9a', '#28b48c', '#30c85a', '#64d228', '#b4dc28',
+               '#f0dc28', '#f0b428', '#f08c28', '#f05a28', '#e62828',
+               '#c81e50', '#b41e96', '#d228d2', '#f064f0', '#ffffff']
+
+_EET_BOUNDS = [1., 5., 10., 15., 20., 25., 30., 35., 40., 45., 50., 55., 60., 70.]
+_EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
+               '#28c85a', '#78d228', '#c8dc28', '#f0c828', '#f08c28',
+               '#e65028', '#d21e78', '#f078f0']
+
+# Range-folded gates, on every product that flags them. MetPy decodes a
+# folded gate to NaN, the same as "no return", so left alone the folded
+# sectors of a velocity scan (and the HHC's class 15) came out transparent and
+# read as clear air -- while the velocity note and the HHC key both promised
+# purple. read_level3 recovers them from the raw levels and render_ppi paints
+# them this one color: AWIPS's range-folded purple, and the HHC key's swatch.
+RANGE_FOLD_COLOR = '#77007d'
+
+# HHC classes: the file's mapped value is class/10 (scale in the threshold
+# block), so 1 = biological ... 15 = range folded.
+HHC_CLASSES = {
+    1: ("Biological", '#9a9a9a'),
+    2: ("Ground clutter", '#5a5a5a'),
+    3: ("Ice crystals", '#f0b4d2'),
+    4: ("Dry snow", '#8cb4f0'),
+    5: ("Wet snow", '#2853c8'),
+    6: ("Light/mod rain", '#3ee23e'),
+    7: ("Heavy rain", '#188c18'),
+    8: ("Big drops", '#e6dc28'),
+    9: ("Graupel", '#d228b4'),
+    10: ("Hail + rain", '#e62828'),
+    11: ("Large hail", '#a01414'),
+    12: ("Giant hail", '#780a28'),
+    13: ("—", '#404040'),
+    14: ("Unknown", '#b478f0'),
+    15: ("Range folded", RANGE_FOLD_COLOR),
+}
+
+
+def _listed(bounds, colors):
+    cmap = ListedColormap(colors)
+    cmap.set_under((0, 0, 0, 0))
+    cmap.set_over(colors[-1])
+    cmap.set_bad((0, 0, 0, 0))
+    return cmap, BoundaryNorm(bounds, cmap.N)
+
+
+def product_style(code):
+    """cmap/norm/bounds/ticks for one product code — same dict shape as
+    radar_mrms._product_style so a colorbar builds the same way."""
+    label, unit, key = PRODUCTS[code]
+    tables = {
+        "refl": (_REFL_BOUNDS, _REFL_COLORS),
+        "vel": (_VEL_BOUNDS, _VEL_COLORS),
+        "zdr": (_ZDR_BOUNDS, _ZDR_COLORS),
+        "cc": (_CC_BOUNDS, _CC_COLORS),
+        "kdp": (_KDP_BOUNDS, _KDP_COLORS),
+        "precip": (list(rm._QPE_BOUNDS), list(rm._QPE_COLORS)),
+        "vil": (_VIL_BOUNDS, _VIL_COLORS),
+        "eet": (_EET_BOUNDS, _EET_COLORS),
+    }
+    if key in ("vad", "hhc"):
+        return dict(label=label, unit=unit, key=key, cmap=None, norm=None,
+                    bounds=None, ticks=None)
+    bounds, colors = tables[key]
+    cmap, norm = _listed(bounds, colors)
+    step = max(1, len(bounds) // 9)
+    return dict(label=label, unit=unit, key=key, cmap=cmap, norm=norm,
+                bounds=bounds, ticks=bounds[::step], extend='both')
+
+
+# --------------------------------------------------------------------------
+# Fetch: THREDDS catalogs by (product, site, day), files into the shared
+# cache so a rerun (or the next product of the same volume) never re-downloads.
+# --------------------------------------------------------------------------
+_CAT_RE = re.compile(r'name="(Level3_[^"]+\.nids)"')
+
+
+def _cache_dir(icao, code):
+    import fb_paths
+    d = os.path.join(fb_paths.CACHE_DIR, "nexrad_l3", icao.upper(), code.upper())
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+class FeedUnreachable(RuntimeError):
+    """THREDDS answered a listing with an error, or did not answer at all.
+
+    A different answer from an empty day. Both used to come back as [], so
+    a 503 or a hung server walked back four days (a 30 s timeout each) and
+    then told the reader the product might be idle."""
+
+    def __init__(self, why):
+        super().__init__(f"the Unidata THREDDS radar feed is not answering "
+                         f"({why})")
+        self.why = why
+
+
+def _day_files(code, icao, day, timeout=30):
+    """[(filename, url)] for one UTC day, oldest -> newest. A missing day
+    (THREDDS answers 404) is just an empty list — OHA goes quiet with the
+    rain and DTA resets between events; neither is an error. Any other
+    failure raises FeedUnreachable."""
+    s3 = site3(icao)
+    base = f"{THREDDS}/catalog/nexrad/level3/{code}/{s3}/{day}"
+    try:
+        r = requests.get(f"{base}/catalog.xml", timeout=timeout)
+    except requests.Timeout as e:
+        log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable(f"no answer in {timeout} s") from e
+    except requests.RequestException as e:
+        log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable("could not connect") from e
+    if r.status_code == 404:
+        return []
+    if r.status_code != 200:
+        log.warning("THREDDS catalog %s/%s/%s: HTTP %s", code, s3, day,
+                    r.status_code)
+        raise FeedUnreachable(f"HTTP {r.status_code}")
+    names = sorted(set(_CAT_RE.findall(r.text)))
+    return [(n, f"{THREDDS}/fileServer/nexrad/level3/{code}/{s3}/{day}/{n}")
+            for n in names]
+
+
+def recent_nexrad_files(icao, code, n, max_days=4):
+    """The N most recent NIDS files for one site+product, oldest -> newest,
+    walking back day by day until the count is met (a 200-image loop spans
+    two calendar days; a quiet product may not have produced for several).
+
+    The walk stops at the first listing THREDDS fails: a feed that is down
+    for today is down for yesterday too, and every step of the walk is
+    another timeout. With nothing listed yet that raises FeedUnreachable;
+    with some days already listed, the loop is what they hold."""
+    now = datetime.now(timezone.utc)
+    files = []
+    for back in range(max_days):
+        day = (now - timedelta(days=back)).strftime('%Y%m%d')
+        try:
+            got = _day_files(code, icao, day)
+        except FeedUnreachable:
+            if not files:
+                raise
+            break
+        files = got + files
+        if len(files) >= n:
+            break
+    return files[-n:]
+
+
+# Products that can simply stop producing while nothing is happening. Any
+# other product with no files in four days means the radar (or its feed) is
+# down, and the status message says which.
+_IDLE_PRODUCTS = ("OHA", "DTA")
+
+
+def _no_files_note(icao, code):
+    """What to tell the reader when THREDDS lists no recent files."""
+    if code in _IDLE_PRODUCTS:
+        return (f"no recent {code} files for {icao} — the product may be "
+                "idle at this site")
+    return (f"no {code} files for {icao} in four days — the radar may be "
+            "down; its status message (!) says why")
+
+
+def download_nids(url, fname, icao, code, timeout=60):
+    """One NIDS file into the cache; an already-cached file is not refetched.
+    Returns the local path."""
+    d = _cache_dir(icao, code)
+    path = os.path.join(d, fname)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    r = requests.get(url, timeout=timeout)
+    r.raise_for_status()
+    tmp = path + ".part"
+    with open(tmp, 'wb') as f:
+        f.write(r.content)
+    os.replace(tmp, path)
+    _prune_cache(d)
+    return path
+
+
+# A write killed partway (a lane stopped mid-render, a dropped download)
+# leaves its temp file behind, and nothing renames it later. Older than this,
+# nobody is still writing it.
+_STALE_TEMP_S = 10 * 60
+_TEMP_SUFFIXES = ('.part', '.tmp.png')
+
+
+def _prune_cache(d, keep=260, suffix='.nids', protect=()):
+    """A 200-frame loop plus headroom; beyond that the oldest files go.
+
+    `suffix` is what the directory holds: the NIDS dirs keep .nids, the
+    panel dirs keep .png. It used to be .nids everywhere, and the panel
+    dirs hold nothing else, so every panel prune was a no-op and a site
+    left on screen grew its frame cache by a megabyte a scan for good.
+    `protect` names files the caller has just handed out (a replayed loop
+    whose oldest frames were rendered yesterday) and are never removed.
+    Temp files a killed write left behind go once they are stale."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    keepers = {os.path.abspath(p) for p in protect}
+    now = time.time()
+    entries = []
+    for f in names:
+        path = os.path.join(d, f)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue                      # gone already (another lane)
+        if f.endswith(_TEMP_SUFFIXES):
+            if now - mtime > _STALE_TEMP_S:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            continue
+        if f.endswith(suffix):
+            entries.append((mtime, f))
+    entries.sort()
+    for _, f in entries[:-keep]:
+        path = os.path.join(d, f)
+        if os.path.abspath(path) in keepers:
+            continue
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _parse_valid(fname):
+    m = re.search(r'_(\d{8})_(\d{4})\.nids$', fname)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M').replace(
+        tzinfo=timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# Decode: one NIDS file -> the mesh a PPI needs (or the VAD table, or an
+# honest "empty").
+# --------------------------------------------------------------------------
+MS_TO_KT = 1.0 / 0.514444     # exact: 1 kt = 1852 m / 3600 s
+
+
+def _range_fold_level(mapper, thresholds):
+    """The raw data level a product uses for range-folded gates, or None
+    for a product that has none.
+
+    MetPy knows which level it is -- each of these mappers sends it to its
+    RANGE_FOLD, which is NaN, indistinguishable from "no return" once
+    decoded -- so this reads the same facts off the same classes. By class
+    NAME, so a MetPy that moves its mappers between modules costs the purple
+    and never the decode."""
+    name = type(mapper).__name__
+    if name == 'DigitalVelMapper':
+        # N0G/N1G (154), N2U/N3U (99): 0 is below threshold, 1 is folded.
+        return 1
+    if name == 'DigitalHMCMapper':
+        # HHC (177): level 150 is class 15, "range folded".
+        return 150
+    if name == 'GenericDigitalMapper':
+        # The dual-pol tilts (159/161/163): level 1 is folded whenever the
+        # product declares two leading flag levels; DTA declares one.
+        try:
+            return 1 if int(thresholds[6]) > 1 else None
+        except (TypeError, ValueError, IndexError):
+            return None
+    if name == 'LegacyMapper':
+        # SRM (56): the threshold table names its RF level.
+        labels = list(getattr(mapper, 'labels', None) or [])
+        return labels.index('RF') if 'RF' in labels else None
+    return None
+
+
+def read_level3(path):
+    """Decode one Level III file.
+
+    Returns a dict: kind='radial' carries az edges (deg), range edges (km),
+    a masked 2-D field, elevation angle and valid time; kind='empty' means
+    the product genuinely has nothing to draw (OHA with no rain in the last
+    hour ships only a text packet); kind='vad' carries the parsed VAD table.
+    """
+    f = Level3File(path)
+    valid = f.metadata.get('vol_time') or f.metadata.get('prod_time')
+    if valid is not None and valid.tzinfo is None:
+        valid = valid.replace(tzinfo=timezone.utc)
+    el = f.metadata.get('el_angle')
+    out = dict(valid=valid, el=el, lat=getattr(f, 'lat', None),
+               lon=getattr(f, 'lon', None))
+
+    if f.prod_desc.prod_code == 48:                      # NVW
+        out.update(kind='vad', levels=parse_vad_pages(f.tab_pages))
+        return out
+
+    pkt = None
+    for page in (f.sym_block or []):
+        for pk in page:
+            if isinstance(pk, dict) and 'data' in pk and 'start_az' in pk:
+                pkt = pk
+    if pkt is None:
+        out.update(kind='empty')
+        return out
+
+    raw = np.asarray(pkt['data'])
+    data = np.asarray(f.map_data(raw), dtype=float)
+    rf = None
+    level = _range_fold_level(f.map_data, getattr(f, 'thresholds', None))
+    if level is not None and raw.shape == data.shape:
+        rf = raw == level
+    if getattr(f.map_data, 'units', None) == 'm/s':
+        # Digital velocity (N0G/N1G = product 154, N2U/N3U = 99): MetPy's
+        # DigitalVelMapper decodes meters per second, and this page draws
+        # velocity on a knots scale like NEXLAB. Unconverted, a 70 kt gate
+        # painted in the 30-40 kt bin -- every couplet read at half strength,
+        # and flipping to SRM (legacy product 56, already knots) on the same
+        # scan seemed to double the speeds. The product header's own max/min
+        # are in knots, which is how this was caught and how it is tested.
+        data = data * MS_TO_KT
+    if f.prod_desc.prod_code == 172:
+        # DTA (digital storm total): MetPy's generic digital mapper hands back
+        # the raw count, which is hundredths of an inch -- the header's own
+        # 'max' reads 5.0 over a field whose largest value is 500.
+        data = data * 0.01
+    if data.ndim == 3:
+        # EET ships two planes per radial (tops + the "topped" flag);
+        # the first plane is the picture.
+        data = data[0]
+    az = np.array(list(pkt['start_az']) + [pkt['end_az'][-1]], dtype=float)
+    rng = np.linspace(0, float(f.max_range), data.shape[-1] + 1)
+    data = np.ma.masked_invalid(data)
+    # `rf`: which gates were range folded (a bool array shaped like `data`),
+    # or None for a product that never folds.
+    out.update(kind='radial', az=az, rng=rng, data=data,
+               rf=rf if rf is not None and rf.any() else None)
+    return out
+
+
+_VAD_ROW = re.compile(
+    r'^\s*(\d{3})\s+(-?[\d.]+|NA)\s+(-?[\d.]+|NA)\s+(-?[\d.]+|NA)\s+'
+    r'(\d{3})\s+(\d{3})')
+
+
+def parse_vad_pages(tab_pages):
+    """The NVW tabular block -> [(alt_kft, dir_deg, spd_kt), ...], one entry
+    per reported altitude (duplicates keep the last report)."""
+    levels = {}
+    for page in (tab_pages or []):
+        text = page if isinstance(page, str) else ''.join(page)
+        for line in text.splitlines():
+            m = _VAD_ROW.match(line)
+            if not m:
+                continue
+            alt_kft = int(m.group(1)) / 10.0             # hundreds of ft
+            levels[alt_kft] = (float(m.group(5)), float(m.group(6)))
+    return sorted((alt, d, s) for alt, (d, s) in levels.items())
+
+
+# --------------------------------------------------------------------------
+# Render: the PPI frame. Azimuthal equidistant centered on the radar, so a
+# range gate paints at its true ground distance; counties/states/roads and
+# the WWA polygons all arrive through PlateCarree transforms and cartopy
+# reprojects them onto the site view.
+# --------------------------------------------------------------------------
+NM_M = 1852.0                                # meters per nautical mile
+MAP_RECT = (0.03, 0.115, 0.94, 0.775)
+WWA_BAND_FRAC = 0.075
+WWA_BAND_GAP = 0.008
+
+
+def nexrad_map_layout(reserve_band):
+    """Same contract as radar_mrms.wwa_map_layout: (map_rect, legend_box or
+    None), the hazard key's band carved out of the map's height fraction."""
+    x0, y0, w, h = MAP_RECT
+    if not reserve_band:
+        return [x0, y0, w, h], None
+    rect = [x0, y0 + WWA_BAND_FRAC, w, h - WWA_BAND_FRAC]
+    box = [x0, y0, w, WWA_BAND_FRAC - WWA_BAND_GAP]
+    return rect, box
+
+
+def _degree_extent(lat, lon, radius_km):
+    dlat = radius_km / 111.32
+    dlon = radius_km / (111.32 * max(0.2, math.cos(math.radians(lat))))
+    return [lon - dlon, lon + dlon, lat - dlat, lat + dlat]
+
+
+def _draw_range_rings(ax, max_km):
+    """COD's 50/100 NMI rings plus the product's own range limit, and the
+    site cross at center."""
+    th = np.linspace(0, 2 * np.pi, 361)
+    for nmi in (50, 100):
+        r = nmi * NM_M
+        if r >= max_km * 1000:
+            continue
+        ax.plot(r * np.sin(th), r * np.cos(th), color=GLASS_ACCENT, lw=0.7,
+                alpha=0.55, zorder=11.5)
+        ax.text(0, r, f"{nmi} NMI", color=GLASS_ACCENT, fontsize=7,
+                ha='center', va='bottom', alpha=0.85, zorder=11.5,
+                path_effects=[pe.withStroke(linewidth=2, foreground='black')])
+    r = max_km * 1000
+    ax.plot(r * np.sin(th), r * np.cos(th), color=GLASS_ACCENT, lw=1.0,
+            alpha=0.35, zorder=11.5)
+    ax.plot([0], [0], marker='+', color=GLASS_ACCENT, ms=10, mew=1.6, zorder=12.5)
+
+
+STYLES = ("simple", "tv")
+
+
+def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
+               counties=True, style="simple", dpi=140, view_km=None):
+    """One NIDS file -> one PPI frame.
+
+    style 'simple' (the default — Evan: "just keep the bottom bar, all the
+    info is there"): the picture IS the product. The map runs full-bleed to
+    the canvas, the COD-style data bar along its foot carries everything the
+    broadcast banner would have said, a slim scale rides inside the right
+    edge, and none of the plate chrome comes along — no banner, no textured
+    margin background, no emblem, no hazard-key band (the live hazard count
+    stays in the bar's text).
+
+    style 'tv': the broadcast plate the rest of the suite ships — glass
+    header, margin colorbar, the hazard key band, the dynamic background."""
+    simple = style != "tv"
+    icao = icao.upper()
+    name, st, slat, slon = SITES[icao]
+    decoded = read_level3(nids_path)
+    lat = decoded.get('lat') or slat
+    lon = decoded.get('lon') or slon
+    pstyle = product_style(code)
+
+    # Display window: the product's own range, capped at 300 km — NEXLAB's
+    # local view. Super-res reflectivity carries data to 460 km, but framed
+    # at that radius the weather is a patch in the middle of the plate; the
+    # far gates are clipped by the axes, exactly as COD crops them.
+    # `view_km` may be dictated by the caller so that every frame of a loop
+    # draws the same window. It has to be: a file with no radial packet has no
+    # range to read and falls back to the 230 km below, and a loop that mixes
+    # that with its neighbours' 300 km is the same 1150 px showing different
+    # ground. Nobody could see it while each frame was shown whole; a shared
+    # zoom lands the odd frame somewhere else entirely.
+    #
+    # The range-limit ring is the PRODUCT'S reach either way, never the
+    # window. Drawn at a dictated window it was a circle inscribed in the
+    # frame, touching all four edges, on every panel frame and on no CLI
+    # frame of the same scan -- a ring that looked like a range mark and was
+    # neither COD's 50/100 NMI nor the product's limit.
+    max_km = 230.0
+    if decoded['kind'] == 'radial':
+        max_km = float(decoded['rng'][-1])
+    if view_km is None:
+        view_km = min(max_km, 300.0)
+    extent_deg = _degree_extent(lat, lon, view_km)
+
+    proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)
+    fig_w = 10.0
+    if simple:
+        # Full bleed: the axes ARE the canvas. The figure gets the data
+        # bar's height back on top of the square, so when draw_on_axes
+        # grows the y-range downward for its band the picture itself still
+        # fills a 10x10 square instead of letterboxing.
+        wwa_legend_box = None
+        fig = plt.figure(figsize=(fig_w, fig_w), facecolor='black')
+        bar_in = fb_databar.default_h_in(fig) if fb_databar else 0.0
+        fig.set_size_inches(fig_w, fig_w + bar_in)
+        ax = fig.add_axes([0.0, 0.0, 1.0, 1.0], projection=proj)
+    else:
+        map_rect, wwa_legend_box = nexrad_map_layout(wwa and _HAVE_WWA)
+        # The PPI is square (equal x/y range), so size the figure so the
+        # axes box is square too: fig_w * frac_w == fig_h * frac_h. GeoAxes
+        # would letterbox a wrong box rather than distort, but the frame
+        # should be tight.
+        fig_h = fig_w * map_rect[2] / map_rect[3]
+        fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
+        ax = fig.add_axes(map_rect, projection=proj)
+    lim = view_km * 1000.0
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_facecolor(MAP_BG)
+    draw_radar_terrain(ax)
+
+    if decoded['kind'] == 'radial':
+        az = np.deg2rad(decoded['az'])
+        rng_m = decoded['rng'] * 1000.0
+        x = rng_m[None, :] * np.sin(az)[:, None]
+        y = rng_m[None, :] * np.cos(az)[:, None]
+        data = decoded['data']
+        if pstyle['key'] == 'hhc':
+            colors = ['#00000000'] + [c for _, c in HHC_CLASSES.values()]
+            cmap = ListedColormap(colors)
+            norm = BoundaryNorm(np.arange(len(colors) + 1) - 0.5, cmap.N)
+            ax.pcolormesh(x, y, np.ma.round(data), cmap=cmap, norm=norm,
+                          shading='flat', zorder=1.5)
+        else:
+            ax.pcolormesh(x, y, data, cmap=pstyle['cmap'], norm=pstyle['norm'],
+                          shading='flat', zorder=1.5)
+        rf = decoded.get('rf')
+        if rf is not None:
+            # Painted, not left blank: a folded sector is a place the radar
+            # could not measure, and transparent it reads as a place with
+            # nothing in it. Its gates are masked in `data`, so the two
+            # meshes never overlap.
+            ax.pcolormesh(x, y, np.ma.masked_where(~rf, np.ones(rf.shape)),
+                          cmap=ListedColormap([RANGE_FOLD_COLOR]),
+                          vmin=0.0, vmax=2.0, shading='flat', zorder=1.5)
+    else:
+        box = dict(boxstyle='round,pad=0.6', facecolor='#0b1016',
+                   edgecolor=GLASS_ACCENT, alpha=0.92)
+        ax.text(0.5, 0.62, "No data to draw\nthe product is idle "
+                "(no precipitation in its window)",
+                transform=ax.transAxes, ha='center', color='white',
+                fontsize=12, fontweight='bold', bbox=box, zorder=40,
+                linespacing=1.6)
+
+    if counties:
+        _add_counties(ax, extent_deg)
+    if _HAVE_THEME:
+        _add_frost_map_features(ax, res='50m', states=True, borders=True)
+        if simple:
+            # No frame: the map edge IS the image edge, and a cyan border
+            # would be the theme sneaking back in.
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        else:
+            _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
+        draw_us_overlays(ax, extent_deg, z_lift=rm._REF_Z_LIFT)
+    _draw_range_rings(ax, max_km)
+
+    n_wwa = 0
+    if wwa and _HAVE_WWA:
+        alerts = wwa_alerts
+        if alerts is None:
+            try:
+                alerts, _ = wwa_overlay.fetch_alerts(extent_deg, winter=True,
+                                                     tiers=WWA_TIERS)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("WWA fetch failed (%s); rendering without.", e)
+                alerts = []
+        try:
+            # Simple keeps the polygons and drops the key band — the live
+            # hazard count still rides the data bar's text.
+            n_wwa = wwa_overlay.draw_alerts(
+                ax, alerts, extent_deg, legend=not simple, zorder=12.0,
+                accent=GLASS_ACCENT, legend_box=wwa_legend_box)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA draw failed: %s", e)
+
+    valid = decoded.get('valid') or _parse_valid(os.path.basename(nids_path))
+    vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
+    el = decoded.get('el')
+    el_str = f" {el:.1f}°" if isinstance(el, (int, float)) and el else ""
+    place = f"{name}, {st}" if st else name
+    title_top = f"NEXRAD {icao} {place} — {pstyle['label']}{el_str}"
+    title_bot = f"{vstr}  ·  {code}  ·  NWS WSR-88D Level III via Unidata"
+    if n_wwa:
+        title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
+
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    if simple:
+        # The bottom bar is the caption — banner's two lines, one strip.
+        bar_h = 0.0
+        if fb_databar is not None:
+            try:
+                bar_h = fb_databar.draw_on_axes(ax, title_top, title_bot)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("data bar skipped: %s", e)
+        if pstyle['key'] == 'hhc':
+            _hhc_legend(ax, anchor=(0.005, bar_h + 0.012))
+        elif pstyle['cmap'] is not None:
+            _inset_scale(ax, pstyle, floor=bar_h)
+        fig.savefig(out_path, dpi=dpi, facecolor='black')
+    else:
+        if pstyle['key'] == 'hhc':
+            _hhc_legend(ax)
+        elif pstyle['cmap'] is not None:
+            cax = fig.add_axes([0.5 - 0.30, 0.045, 0.60, 0.020])
+            sm = ScalarMappable(cmap=pstyle['cmap'], norm=pstyle['norm'])
+            sm.set_array([])
+            cb = fig.colorbar(sm, cax=cax, orientation='horizontal',
+                              boundaries=pstyle['bounds'], ticks=pstyle['ticks'],
+                              extend=pstyle['extend'])
+            cb.set_label(pstyle['unit'] or pstyle['label'], color=GLASS_ACCENT,
+                         fontsize=10, path_effects=[
+                             pe.withStroke(linewidth=2.5, foreground='black'),
+                             pe.Normal()])
+            cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white',
+                                        labelsize=8)
+            cb.outline.set_edgecolor(GLASS_ACCENT)
+        if _HAVE_THEME:
+            _frost_title_header(ax, title_top, title_bot)
+        else:                                            # pragma: no cover
+            fig.suptitle(title_top + "\n" + title_bot, color='white')
+        if draw_dynamic_background:
+            draw_dynamic_background(fig, panels=None)
+        if draw_map_watermark:
+            draw_map_watermark(ax)
+        fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
+                    bbox_inches='tight', pad_inches=0)
+    plt.close(fig)
+    log.info("Saved %s", out_path)
+    return out_path
+
+
+def _hhc_legend(ax, anchor=None):
+    """The HHC class key. `anchor` lifts it clear of the simple view's data
+    bar; None keeps the plate's lower-left placement."""
+    handles = [mpatches.Patch(facecolor=c, edgecolor='white', linewidth=0.5,
+                              label=lbl)
+               for cls, (lbl, c) in HHC_CLASSES.items() if cls != 13]
+    kw = {}
+    if anchor is not None:
+        kw = dict(bbox_to_anchor=anchor, borderaxespad=0.0)
+    leg = ax.legend(handles=handles, loc='lower left', fontsize=6.5, ncol=2,
+                    framealpha=0.82, facecolor='#0b1016',
+                    edgecolor=GLASS_ACCENT, labelcolor='white', **kw)
+    leg.set_zorder(51)
+    return leg
+
+
+def _inset_scale(ax, pstyle, floor=0.0):
+    """The simple view's scale: the plate's colorbar moved INSIDE the right
+    edge and made slim (sat.py's _bare_scale geometry), so the picture keeps
+    every margin. Costs ~1% of the width; the unit sits atop the strip."""
+    fig = ax.figure
+    cax = ax.inset_axes([0.958, max(floor + 0.04, 0.10), 0.012, 0.40],
+                        zorder=30)
+    sm = ScalarMappable(cmap=pstyle['cmap'], norm=pstyle['norm'])
+    sm.set_array([])
+    cb = fig.colorbar(sm, cax=cax, orientation='vertical',
+                      boundaries=pstyle['bounds'], ticks=pstyle['ticks'],
+                      extend=pstyle['extend'])
+    cax.yaxis.set_ticks_position('left')
+    cax.tick_params(labelsize=5.5, length=1.8, width=0.5, pad=1.4,
+                    colors='white')
+    for t in cax.get_yticklabels():
+        t.set_path_effects([pe.withStroke(linewidth=1.2, foreground='black',
+                                          alpha=0.85)])
+    cb.outline.set_edgecolor(GLASS_ACCENT)
+    if pstyle['unit']:
+        cax.set_title(pstyle['unit'], color='white', fontsize=6.0, pad=2.5,
+                      path_effects=[pe.withStroke(linewidth=1.2,
+                                                  foreground='black')])
+    return cb
+
+
+# --------------------------------------------------------------------------
+# The VAD Wind Profile: not a PPI at all. COD serves the radar's own VWP
+# graphic; ours rebuilds the same time-height barb wall from the last N NVW
+# tables, which reads better and stays in the house frame.
+# --------------------------------------------------------------------------
+def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
+    icao = icao.upper()
+    name, st, _lat, _lon = SITES[icao]
+    columns = []
+    for p in nids_paths:
+        d = read_level3(p)
+        if d['kind'] == 'vad' and d['levels']:
+            columns.append((d['valid'] or _parse_valid(os.path.basename(p)),
+                            d['levels']))
+    if not columns:
+        raise RuntimeError("No VAD wind data in any fetched NVW file.")
+    columns.sort(key=lambda c: c[0] or datetime.min.replace(tzinfo=timezone.utc))
+
+    top = max_kft or max(alt for _, lv in columns for alt, _d, _s in lv)
+    top = min(max(top * 1.1, 5.0), 70.0)
+
+    fig = plt.figure(figsize=(12.0, 7.5), facecolor='black')
+    ax = fig.add_axes([0.07, 0.12, 0.90, 0.72])
+    ax.set_facecolor(MAP_BG)
+    xs = np.arange(len(columns))
+    for i, (valid, levels) in enumerate(columns):
+        for alt, wdir, spd in levels:
+            if alt > top:
+                continue
+            u = -spd * math.sin(math.radians(wdir))
+            v = -spd * math.cos(math.radians(wdir))
+            frac = min(spd, 70.0) / 70.0
+            ax.barbs([i], [alt], [u], [v], length=6,
+                     color=plt.cm.turbo(0.15 + 0.8 * frac), zorder=3,
+                     linewidth=1.1)
+    ax.set_xticks(xs)
+    ax.set_xticklabels([(v.strftime('%H:%M') if v else '?')
+                        for v, _ in columns], rotation=45, fontsize=8,
+                       color='white')
+    ax.set_ylim(0, top)
+    ax.set_ylabel("Altitude (kft AGL)", color=GLASS_ACCENT)
+    ax.set_xlabel("Volume scan (UTC)", color=GLASS_ACCENT)
+    ax.tick_params(colors='white')
+    ax.grid(color='#26313d', lw=0.6, zorder=0)
+    for spine in ax.spines.values():
+        spine.set_edgecolor(GLASS_ACCENT)
+    newest = columns[-1][0]
+    vstr = newest.strftime('%Y-%m-%d %H:%M UTC') if newest else 'valid time n/a'
+    fig.text(0.07, 0.92, f"NEXRAD {icao} {name}, {st} — VAD Wind Profile",
+             color='white', fontsize=15, fontweight='bold')
+    fig.text(0.07, 0.885, f"latest volume {vstr}  ·  NVW  ·  "
+             "NWS WSR-88D Level III via Unidata  ·  barbs in kt, "
+             "colored by speed", color='#9ab', fontsize=9)
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
+                bbox_inches='tight', pad_inches=0)
+    plt.close(fig)
+    log.info("Saved %s", out_path)
+    return out_path
+
+
+# --------------------------------------------------------------------------
+# Panel mode: the COD page's own behavior, spoken over stdout.
+#
+# Picking a product on NEXLAB does not produce a file — the site renders the
+# scans on request and the page shows them as they arrive. This is that:
+# frames land in the shared CACHE (never the output tree), each is announced
+# the moment it is ready, and the GUI's NEXRAD pane draws them live. Newest
+# first, so the pane has a picture in seconds; the older scans backfill and
+# the loop deepens behind it. A product already rendered replays instantly.
+# --------------------------------------------------------------------------
+PANEL_DPI = 115          # ~1150 px — pane-sized, and ~2/3 the render cost
+
+
+def panel_dir(icao, code):
+    import fb_paths
+    d = os.path.join(fb_paths.CACHE_DIR, "nexrad_l3", "panel",
+                     icao.upper(), code.upper())
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# The style keys whose products carry a range-fold level (_range_fold_level).
+_FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
+
+
+def panel_frame_path(icao, code, valid, wwa):
+    """Cache slot for one panel frame. The wwa tag is part of the name:
+    a frame with warning polygons baked on is a different picture from the
+    same scan without them, and flipping the switch must not replay the
+    wrong one."""
+    stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
+    tag = 'w' if wwa else 'nw'
+    key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
+    # Velocity frames cached before read_level3 converted m/s to knots were
+    # painted at half speed; a new name means they are never replayed.
+    if key == "vel":
+        tag += "_kt"
+    # Nor are frames of a product that folds, drawn before folded gates were
+    # painted: a loop mixing them would blink its purple sectors on and off.
+    if key in _FOLDING_KEYS:
+        tag += "_rf"
+    return os.path.join(panel_dir(icao, code),
+                        f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
+
+
+def _say(tag, *parts):
+    print(" ".join([tag, *map(str, parts)]), flush=True)
+
+
+def panel(icao, code, n, wwa=True, counties=True):
+    """Render the last N scans for the GUI's NEXRAD pane.
+
+    Speaks one line per frame the moment it is ready (cached ones first,
+    then the missing renders, newest scan first):
+        PANEL_FRAME <valid-iso> <abs path>
+        PANEL_DONE <count>
+    PANEL_NOTE <text> for progress the pane should tell the reader, and
+    PANEL_ERROR <text> for why a load brought nothing (or nothing new): the
+    feed not answering, or no files to show. The pane puts that one in the
+    picture when it has no picture."""
+    icao = icao.upper()
+    if code == "NVW":
+        return _panel_vwp(icao, n)
+    try:
+        files = recent_nexrad_files(icao, code, n)
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, code))
+        _say("PANEL_DONE", 0)
+        return 0
+
+    # Cached frames speak first — a product browsed an hour ago replays
+    # before a single new pixel is drawn. First means ahead of the scan
+    # downloads and the warning fetch too: a cached picture needs neither,
+    # and the warning fetch alone has held a fully cached loop back by ten
+    # seconds. The listing above is the one wait they share, because it is
+    # what says which scans the loop holds.
+    todo = []
+    served = []
+    for fname, url in files:
+        valid = _parse_valid(fname)
+        out = panel_frame_path(icao, code, valid, bool(wwa))
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            _say("PANEL_FRAME", valid.isoformat() if valid else "?",
+                 os.path.abspath(out))
+            served.append(out)
+        else:
+            todo.append((valid, fname, url, out))
+
+    # Then the missing renders, newest scan first, so the pane's picture is
+    # current in seconds and the loop deepens backward behind it. Only their
+    # scans are fetched.
+    ready = []
+    if todo:
+        _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
+        paths = {}
+        failed = None
+        with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+            futs = {ex.submit(download_nids, url, fname, icao, code): k
+                    for k, (_v, fname, url, _o) in enumerate(todo)}
+            for fut in as_completed(futs):
+                try:
+                    paths[futs[fut]] = fut.result()
+                except Exception as e:                   # noqa: BLE001
+                    log.warning("fetch failed: %s", e)
+                    failed = failed or e
+        ready = [(valid, paths[k], out)
+                 for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
+        if not ready:
+            _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed "
+                 f"{len(todo)} new scans but would not serve them "
+                 f"({_fetch_why(failed)})")
+
+    # Warnings only for frames that will actually be drawn, and only where
+    # the NWS issues any: fetch_alerts resolves the national feed's zone
+    # products before it can filter by place, so a replay-only lane, or a
+    # site abroad, would pay all of that for nothing. An empty list rather
+    # than None tells render_ppi not to go and fetch them itself.
+    wwa_alerts = None
+    if ready and wwa and _HAVE_WWA:
+        _lat, _lon = SITES[icao][2], SITES[icao][3]
+        extent = _degree_extent(_lat, _lon, 230.0)
+        wwa_alerts = []
+        if wwa_overlay.nws_alerts_can_reach(extent):
+            try:
+                wwa_alerts, _ = wwa_overlay.fetch_alerts(
+                    extent, winter=True, tiers=WWA_TIERS)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("WWA fetch failed (%s); frames render without.",
+                            e)
+                wwa_alerts = []
+
+    panel_view_km = None
+    for k, (valid, nids, out) in enumerate(reversed(ready)):
+        _say("PANEL_NOTE", f"rendering {k + 1}/{len(ready)}…")
+        tmp = out + ".tmp.png"
+        # The window is settled by the first scan that can name one and then
+        # imposed on the rest, so the frames of one loop are registered pixel
+        # for pixel and a zoom means the same place on all of them.
+        if panel_view_km is None:
+            panel_view_km = _panel_window_km(nids)
+        try:
+            render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
+                       counties=counties, style="simple", dpi=PANEL_DPI,
+                       view_km=panel_view_km)
+            os.replace(tmp, out)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("panel frame failed (%s); skipping.", e)
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            continue
+        _say("PANEL_FRAME", valid.isoformat() if valid else "?",
+             os.path.abspath(out))
+        served.append(out)
+    # The pane holds every frame just spoken, and decodes them lazily.
+    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
+    _say("PANEL_DONE", len(served))
+    return len(served)
+
+
+def _fetch_why(e):
+    """A download failure in a few words: the HTTP status when there was
+    one, else the kind of failure."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status:
+        return f"HTTP {status}"
+    if isinstance(e, requests.Timeout):
+        return "no answer"
+    return type(e).__name__ if e is not None else "unknown"
+
+
+def _panel_window_km(nids_path):
+    """The display radius a loop should share, read off one scan, or None to
+    let render_ppi decide per file. None on anything unreadable: a window is
+    a nicety and a render is not, so this never costs a frame."""
+    try:
+        decoded = read_level3(nids_path)
+        if decoded.get('kind') == 'radial':
+            return min(float(decoded['rng'][-1]), 300.0)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("panel window undecided (%s); per-frame ranges.", e)
+    return None
+
+
+def _panel_vwp(icao, n):
+    """The VWP is one time-height wall, not a loop — the pane gets a single
+    frame whose cache slot is keyed by the newest volume AND the width asked
+    for (a 48-column wall is not a 12-column wall rendered lazily)."""
+    try:
+        files = recent_nexrad_files(icao, "NVW", max(2, n))
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, "NVW"))
+        _say("PANEL_DONE", 0)
+        return 0
+    try:
+        paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    except Exception as e:                               # noqa: BLE001
+        log.warning("NVW fetch failed: %s", e)
+        _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed the VAD "
+             f"tables but would not serve them ({_fetch_why(e)})")
+        _say("PANEL_DONE", 0)
+        return 0
+    newest = _parse_valid(files[-1][0])
+    stamp = newest.strftime('%Y%m%d_%H%M') if newest else 'unknown'
+    out = os.path.join(panel_dir(icao, "NVW"),
+                       f"{icao.lower()}_nvw_{stamp}_x{len(files)}.png")
+    if not (os.path.exists(out) and os.path.getsize(out) > 0):
+        _say("PANEL_NOTE", "building the VAD wind wall…")
+        tmp = out + ".tmp.png"
+        render_vwp(paths, icao, tmp, dpi=PANEL_DPI)
+        os.replace(tmp, out)
+    _say("PANEL_FRAME", newest.isoformat() if newest else "?",
+         os.path.abspath(out))
+    _prune_cache(panel_dir(icao, "NVW"), suffix='.png', protect=(out,))
+    _say("PANEL_DONE", 1)
+    return 1
+
+
+# --------------------------------------------------------------------------
+# Single frame + the loop. Same manifest contract as radar_mrms.animate, so
+# the GUI flip-player picks these up with zero new wiring.
+# --------------------------------------------------------------------------
+def render_frame(icao, code, out_path, wwa=True, counties=True,
+                 style="simple"):
+    files = recent_nexrad_files(icao, code, 1)
+    if not files:
+        raise RuntimeError(_no_files_note(icao, code))
+    fname, url = files[-1]
+    path = download_nids(url, fname, icao, code)
+    return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,
+                      style=style)
+
+
+def _render_frame_task(payload):
+    """Worker entry: one PPI in a spawn process."""
+    try:
+        render_ppi(payload['path'], payload['icao'], payload['code'],
+                   payload['out'], wwa=payload['wwa'],
+                   wwa_alerts=payload['wwa_alerts'],
+                   counties=payload['counties'],
+                   style=payload.get('style', 'simple'))
+        return payload['i'], payload['out'], None
+    except Exception as e:                               # noqa: BLE001
+        return payload['i'], None, str(e)
+
+
+def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
+            counties=True, style="simple"):
+    icao = icao.upper()
+    n_frames = max(2, min(max(IMAGE_COUNTS), int(n_frames)))
+    fps = max(1, int(fps))
+    _lat, _lon = SITES[icao][2], SITES[icao][3]
+    extent_deg = _degree_extent(_lat, _lon, 230.0)
+    warm_terrain_cache(extent_deg)
+
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        try:
+            wwa_alerts, _ = wwa_overlay.fetch_alerts(extent_deg, winter=True,
+                                                     tiers=WWA_TIERS)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA fetch failed (%s); loop renders without.", e)
+            wwa_alerts = []
+
+    run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    base_tag = f"{icao.lower()}_{code.lower()}_{run_stamp}"
+    run_dir = f"{out_dir.rstrip('/').rstrip(os.sep)}_{run_stamp}"
+    os.makedirs(run_dir, exist_ok=True)
+
+    _emit(0.01, f"Listing {n_frames} most-recent {code} scans for {icao}...")
+    files = recent_nexrad_files(icao, code, n_frames)
+    if len(files) < 2:
+        raise RuntimeError(
+            f"Animation needs >=2 scans; THREDDS listed only {len(files)} "
+            f"{code} files for {icao}.")
+
+    _emit(0.03, f"Downloading {len(files)} scans...")
+    paths = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+        futs = {ex.submit(download_nids, url, fn, icao, code): i
+                for i, (fn, url) in enumerate(files)}
+        for fut in as_completed(futs):
+            paths[futs[fut]] = fut.result()
+
+    n = len(files)
+    payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
+                     out=os.path.join(run_dir, f"_off_{i:03d}.png"),
+                     wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
+                     style=style)
+                for i in range(n)]
+    rendered = {}
+    workers = _radar_worker_count(n)
+    used_parallel = False
+    if workers > 1:
+        ctx = multiprocessing.get_context("spawn")
+        _blas_prior = _pin_worker_blas_threads(1)
+        ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
+                                 initializer=_anim_pool_init)
+        try:
+            _emit(0.05, f"Rendering {n} frames on {workers} workers...")
+            futs = [ex.submit(_render_frame_task, p) for p in payloads]
+            done = 0
+            for fut in as_completed(futs, timeout=max(600, 30 * n)):
+                i, out, err = fut.result()
+                done += 1
+                if out:
+                    rendered[i] = out
+                else:
+                    log.warning("Frame %d failed (%s); skipping.", i, err)
+                _emit(0.05 + 0.85 * (done / n), f"Rendered {done}/{n} frames...")
+            used_parallel = True
+        except Exception as e:                           # noqa: BLE001
+            log.warning("Parallel render unavailable (%s); sequential.", e)
+            rendered = {}
+        finally:
+            ex.shutdown(wait=used_parallel, cancel_futures=not used_parallel)
+            _restore_worker_thread_env(_blas_prior)
+
+    if not used_parallel:
+        for p in payloads:
+            i = p['i']
+            try:
+                render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
+                           wwa_alerts=wwa_alerts, counties=counties,
+                           style=style)
+                rendered[i] = p['out']
+            except Exception as e:                       # noqa: BLE001
+                log.warning("Frame %d failed (%s); skipping.", i, e)
+            _emit(0.05 + 0.85 * ((i + 1) / n), f"Rendered {i + 1}/{n} frames...")
+
+    frames = []
+    for j, i in enumerate(sorted(rendered)):
+        final = os.path.join(run_dir, f"{base_tag}_{j:03d}.png")
+        try:
+            os.replace(rendered[i], final)
+        except OSError:
+            shutil.copyfile(rendered[i], final)
+        frames.append(final)
+    if len(frames) < 2:
+        raise RuntimeError(f"Only {len(frames)} frames rendered; need >=2.")
+    count = len(frames)
+
+    mp4_path, mp4_note = "", ""
+    if make_mp4:
+        ffmpeg_exe = _find_ffmpeg()
+        if not ffmpeg_exe:
+            mp4_note = ("ffmpeg not found. Install ffmpeg, or: "
+                        "pip install imageio-ffmpeg")
+            log.warning(mp4_note)
+            print(f"ANIM_MP4_NOTE {mp4_note}", flush=True)
+        else:
+            mp4_path = os.path.join(run_dir, f"anim_{base_tag}.mp4")
+            _emit(0.95, "Encoding MP4 (ffmpeg, crf 18)...")
+            import matplotlib.image as mpimg
+            try:
+                h0, w0 = mpimg.imread(frames[0]).shape[:2]
+            except Exception:                            # noqa: BLE001
+                h0, w0 = 0, 0
+            if w0 >= 2 and h0 >= 2:
+                w0 -= w0 % 2
+                h0 -= h0 % 2
+                vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+                      f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+            else:
+                vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            cmd = [ffmpeg_exe, "-y", "-framerate", str(fps),
+                   "-i", os.path.join(run_dir, f"{base_tag}_%03d.png"),
+                   "-vf", vf, "-c:v", "libx264", "-crf", "18",
+                   "-pix_fmt", "yuv420p", mp4_path]
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as e:
+                mp4_note = ("ffmpeg failed: "
+                            f"{((e.stderr or '').strip()[-300:]) or 'unknown'}")
+                log.warning(mp4_note)
+                print(f"ANIM_MP4_NOTE {mp4_note}", flush=True)
+                mp4_path = ""
+
+    _emit(1.0, "Done")
+    print(f"ANIM_FRAMES_DIR {os.path.abspath(run_dir)}")
+    print(f"ANIM_FRAME_COUNT {count}")
+    print(f"ANIM_FPS {fps}")
+    print(f"ANIM_MP4 {os.path.abspath(mp4_path) if mp4_path else 'NONE'}")
+    print(f"Success: {icao} {code} loop with {count} frames -> {run_dir}"
+          + (f" (MP4: {mp4_path})" if mp4_path else f" (MP4: none - {mp4_note})"))
+    return run_dir
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        description="FrostByte NEXRAD Level III dual-pol frame/loop")
+    p.add_argument('site', help="WSR-88D site (KLOT, LOT, 'KLOT — Chicago, IL')")
+    p.add_argument('product', help="NIDS product code (N0B, N0C, DVL, NVW, ...)")
+    p.add_argument('--out', default=None, help="Output PNG path (single frame) "
+                   "or directory stem (--animate)")
+    p.add_argument('--animate', action='store_true',
+                   help="Render an N-frame loop + MP4")
+    p.add_argument('--frames', type=int, default=24,
+                   help="Frames in the loop / VAD columns in the VWP "
+                        "(default: %(default)s)")
+    p.add_argument('--fps', type=int, default=10,
+                   help="Playback fps (default: %(default)s)")
+    p.add_argument('--no-mp4', action='store_true',
+                   help="Skip MP4 encode (frames only)")
+    wwa_grp = p.add_mutually_exclusive_group()
+    wwa_grp.add_argument('--wwa', dest='wwa', action='store_true', default=True,
+                         help="Overlay active NWS hazards (default: on)")
+    wwa_grp.add_argument('--no-wwa', dest='wwa', action='store_false',
+                         help="Disable the NWS warning overlay")
+    cty_grp = p.add_mutually_exclusive_group()
+    cty_grp.add_argument('--counties', dest='counties', action='store_true',
+                         default=True, help="County boundaries (default: on)")
+    cty_grp.add_argument('--no-counties', dest='counties',
+                         action='store_false')
+    p.add_argument('--style', default='simple', choices=STYLES,
+                   help="simple (default): the maximized picture with the "
+                        "COD-style data bar as its only caption. tv: the "
+                        "broadcast plate — glass header, margin colorbar, "
+                        "hazard key band.")
+    p.add_argument('--panel', action='store_true',
+                   help="GUI pane mode: render the last --frames scans into "
+                        "the shared cache (never the output tree) and speak "
+                        "PANEL_FRAME lines as each is ready — the COD page's "
+                        "click-to-load, not a file product. Implies the "
+                        "simple style; ignores --animate/--out.")
+    p.add_argument('--no-topo', action='store_true',
+                   help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
+    args = p.parse_args(argv)
+
+    if args.no_topo:
+        os.environ['FB_NO_TOPO'] = '1'
+
+    icao = resolve_site(args.site)
+    if icao is None:
+        p.error(f"Unknown NEXRAD site {args.site!r}")
+    code = args.product.strip().upper()
+    if code not in PRODUCTS:
+        p.error(f"Unknown Level III product {args.product!r} "
+                f"(one of: {' '.join(sorted(PRODUCTS))})")
+
+    try:
+        import fb_paths
+        if args.panel:
+            n = max(1, min(max(IMAGE_COUNTS), args.frames))
+            panel(icao, code, n, wwa=args.wwa, counties=args.counties)
+            return 0
+        if code == "NVW":
+            # The VWP is one time-height wall built FROM the last N tables —
+            # looping it frame by frame would just wiggle the newest column.
+            n = max(2, min(max(IMAGE_COUNTS), args.frames))
+            files = recent_nexrad_files(icao, code, n)
+            if not files:
+                raise RuntimeError(f"THREDDS lists no NVW files for {icao}.")
+            paths = [download_nids(url, fn, icao, code) for fn, url in files]
+            out = args.out or os.path.join(
+                fb_paths.output_dir("radar_nexrad"),
+                f"radar_nexrad_{icao.lower()}_nvw.png")
+            render_vwp(paths, icao, out)
+            return 0
+        if args.animate:
+            out_dir = args.out or os.path.join(
+                fb_paths.output_dir("radar_nexrad"),
+                f"anim_nexrad_{icao.lower()}_{code.lower()}")
+            animate(icao, code, out_dir, n_frames=args.frames, fps=args.fps,
+                    make_mp4=not args.no_mp4, wwa=args.wwa,
+                    counties=args.counties, style=args.style)
+            return 0
+        out = args.out or os.path.join(
+            fb_paths.output_dir("radar_nexrad"),
+            f"radar_nexrad_{icao.lower()}_{code.lower()}.png")
+        render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
+                     style=args.style)
+    except Exception as e:                               # noqa: BLE001
+        log.error("Failed to render NEXRAD frame: %s", e)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

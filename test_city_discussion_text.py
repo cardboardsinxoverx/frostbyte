@@ -26,12 +26,18 @@ logging.disable(logging.CRITICAL)
 import city_discussion as cd
 
 _RESULTS = []
+# main() turns this on. Run as a script, every check prints and main() turns
+# the tally into the exit code. Under pytest nothing reads the tally, so a
+# failed check has to raise, or the test passes whatever the check found.
+_SCRIPT = False
 
 
 def check(name, cond, detail=""):
     _RESULTS.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}"
           + (f"  --  {detail}" if detail else ""))
+    if not cond and not _SCRIPT:
+        raise AssertionError(name + (f"  --  {detail}" if detail else ""))
 
 
 PAYLOAD = {
@@ -224,6 +230,8 @@ def test_the_two_files_find_each_other():
 
 
 def main():
+    global _SCRIPT
+    _SCRIPT = True
     print("=" * 70)
     print("city_discussion — editable text round trip")
     print("=" * 70)
