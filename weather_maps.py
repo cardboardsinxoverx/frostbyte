@@ -10209,12 +10209,47 @@ def _icon_resolve(model, target_dt):
     return result
 
 
-def fetch_icon_upper(level_pa, extent):
+def icon_field(run_dt, fhr, var_dir, var_up, extent, level_mb=None,
+               model='icon'):
+    """ONE ICON field of a NAMED run at a NAMED hour, as scattered points cut
+    to `extent` (+1 degree): (values, lat, lon) or None. The piece the tier
+    fetchers below are made of, handed out for forecast_maps' ICON model row
+    (precipitation, gusts, cloud, omega)."""
+    is_global = (model == 'icon')
+    coords = _icon_global_coords() if is_global else None
+    if is_global and coords is None:
+        return None
+    p = _icon_download(_icon_url(model, run_dt, int(fhr), var_dir, var_up,
+                                 level_mb))
+    if p is None:
+        return None
+    try:
+        vals, la, lo = _icon_decode(p, want_coords=not is_global)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    lat, lon = coords if is_global else (la, np.where(lo > 180, lo - 360, lo))
+    xmin, xmax, ymin, ymax = extent
+    idx = np.where((lon >= xmin - 1) & (lon <= xmax + 1)
+                   & (lat >= ymin - 1) & (lat <= ymax + 1))[0]
+    if idx.size == 0:
+        return None
+    return vals[idx].astype('float64'), lat[idx], lon[idx]
+
+
+def fetch_icon_upper(level_pa, extent, run=None):
     """ICON high-res upper-air at `level_pa` over `extent`, valid at the chart
     time, as scattered points in the fetch_upper_air_model dict shape. Uses
     ICON-EU (6.5 km) when the extent sits inside the Europe box, else the
-    pole-safe ICON global (13 km). None on any failure (caller keeps GFS)."""
-    if not _ICON_BLEND or (FORECAST_HOUR > 0 and not icon_forecast_tier()):
+    pole-safe ICON global (13 km). None on any failure (caller keeps GFS).
+
+    `run` = (cycle, fhr) names the run outright -- forecast_maps' ICON model
+    row, where ICON is the model and not a tier, so neither the blend switch
+    nor the analysis-only gate applies."""
+    if run is None and (not _ICON_BLEND
+                        or (FORECAST_HOUR > 0 and not icon_forecast_tier())):
         return None
     # A tier that has to be thinned below the base it is meant to REFINE is
     # not a refinement, so a global frame declines this one BEFORE paying for
@@ -10229,14 +10264,14 @@ def fetch_icon_upper(level_pa, extent):
     # instead -- ICON-EU over Europe, the NAM nest over CONUS -- which the
     # adapter layers on through UA_EXTRA_TIERS, each asked for its OWN box.
     # Same 150-degree threshold blend_grid_res uses to call a frame global.
-    if (extent[1] - extent[0]) > 150:
+    if run is None and (extent[1] - extent[0]) > 150:
         logging.info("ICON: a global frame cannot carry this tier at useful "
                      "density (the mesh would thin to ~0.5 deg, coarser than "
                      "the GFS base) — bounded regional tiers only.")
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
-    run = _icon_resolve(model, target)
+    run = run or _icon_resolve(model, target)
     if run is None:
         logging.info(f"ICON ({model}): no reachable cycle; GFS-only.")
         return None
@@ -10322,16 +10357,17 @@ def _extent_in_icon_eu(extent):
     return (ox * oy) / area >= 0.9
 
 
-def fetch_icon_surface(extent):
+def fetch_icon_surface(extent, run=None):
     """ICON high-res 2 m T/Td, 10 m wind and MSLP over `extent`, valid at the
     chart time, as scattered points already in the adapter surface units
     (degF, knots, hPa). ICON-EU (6.5 km) over Europe, pole-safe ICON global
     (13 km) elsewhere. None on any failure so the caller keeps its GFS grids."""
-    if not _ICON_BLEND or (FORECAST_HOUR > 0 and not icon_forecast_tier()):
+    if run is None and (not _ICON_BLEND
+                        or (FORECAST_HOUR > 0 and not icon_forecast_tier())):
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
-    run = _icon_resolve(model, target)
+    run = run or _icon_resolve(model, target)
     if run is None:
         return None
     cyc, fhr = run

@@ -21490,6 +21490,8 @@ class WeatherLauncherApp(QMainWindow):
                                 # beside it for as long as both run
                                 "RRFS": 60,
                                 "ECMWF": 360,
+                                # DWD's global model on the triangular mesh
+                                "ICON": 180,
                                 # ECMWF's machine-learned forecast, off the
                                 # same open-data portal (forecast_maps 'aifs')
                                 "ECMWF AIFS": 360,
@@ -26346,6 +26348,7 @@ class WeatherLauncherApp(QMainWindow):
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
+                       "ICON": "icon",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
@@ -26515,6 +26518,7 @@ class WeatherLauncherApp(QMainWindow):
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
+                     "ICON": "icon",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
@@ -26911,6 +26915,10 @@ class WeatherLauncherApp(QMainWindow):
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
                  "reflectivity and gusts; no parcel or shear products yet"),
+        "ICON": ("ICON — DWD's global model on its 13 km triangular mesh: "
+                 "0–180 h, hourly to F78 then 3-hrly (00/12Z runs). Upper "
+                 "air, surface, precip, gusts, sky, PWAT, snow depth; no "
+                 "vertical velocity, visibility or parcel products"),
         "NBM": ("NBM — the NWS National Blend of Models, 2.5 km: the "
                 "calibrated best guess at SURFACE weather. Temperature, "
                 "dewpoint, RH, heat index/wind chill, wind and gusts, sky, "

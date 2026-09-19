@@ -89,7 +89,7 @@ RAIL_W = 250
 MODEL_GROUPS = (
     ("Short Range", ("HRRR", "RRFS", "NAM 3km")),
     ("Medium Range", ("NAM",)),
-    ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
+    ("Long Range", ("GFS", "ECMWF", "ICON", "GEFS Ensemble")),
     ("AI", ("ECMWF AIFS", "AIGFS")),
     ("Climate", ("CFS",)),
     ("Blend", ("NBM", "FrostByte Blend")),

@@ -352,3 +352,39 @@ def test_the_nbm_is_surface_only_and_its_siblings_stay_out(monkeypatch):
         assert fm._level_ok(50000) is False
     finally:
         fm.MODEL, fm.RUN_DT = model, run
+
+
+def test_icon_on_the_model_row_names_its_run_and_skips_the_blend_gates():
+    """As a tier, ICON is gated (blend switch, analysis-only); as a MODEL it
+    names its run and neither gate applies. Its scattered points are gridded
+    before anything contours them, and its windows difference the run total."""
+    import datetime as dt
+    import forecast_maps as fm
+    import weather_maps as wm
+    md = fm.MODELS["icon"]
+    assert md["kind"] == "icon" and md["cycles"] == (0, 12) and md["max_fhr"] == 180
+    run = dt.datetime(2026, 9, 19, 0, tzinfo=dt.timezone.utc)
+    seen = []
+    keep = (wm._icon_download, wm._icon_global_coords, wm._ICON_BLEND,
+            wm.FORECAST_HOUR, fm.MODEL, fm.RUN_DT, fm.FHR)
+    try:
+        wm._icon_download = lambda url: (seen.append(url), None)[1]
+        wm._icon_global_coords = lambda: (np.zeros(3), np.zeros(3))
+        wm._ICON_BLEND, wm.FORECAST_HOUR = False, 48        # both gates shut
+        assert wm.fetch_icon_upper(50000, [-130, -60, 20, 55]) is None
+        assert seen == []                                   # the tier stayed out
+        wm.fetch_icon_upper(50000, [-130, -60, 20, 55], run=(run, 48))
+        assert seen and "2026091900_048_500_FI" in seen[0]  # the model did not
+        fm.MODEL, fm.RUN_DT, fm.FHR = "icon", run, 48
+        assert [fm._feed_step(h) for h in (6, 78, 81)] == [1, 1, 3]
+        fm._ICON_MESH.clear()
+        gy, gx = np.mgrid[20:22:0.5, -100:-98:0.5]
+        fm._ICON_MESH[("TOT_PREC", 48)] = (np.full(gx.shape, 30.0), gy, gx)
+        fm._ICON_MESH[("TOT_PREC", 24)] = (np.full(gx.shape, 12.0), gy, gx)
+        amt, _la, _lo = fm.fetch_accum_precip("total", 24, 48)
+        assert float(amt.max()) == 18.0 and float(amt.min()) == 18.0
+        assert fm.fetch_accum_precip("conv", 24, 48) is None
+    finally:
+        (wm._icon_download, wm._icon_global_coords, wm._ICON_BLEND,
+         wm.FORECAST_HOUR, fm.MODEL, fm.RUN_DT, fm.FHR) = keep
+        fm._ICON_MESH.clear()

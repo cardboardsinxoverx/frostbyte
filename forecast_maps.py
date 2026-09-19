@@ -183,6 +183,19 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
             'rrfs.{ymd}/{hh:02d}/',
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs)'),
+    # DWD's ICON, the global model on the ICOSAHEDRAL mesh (13 km triangles,
+    # no pole problem), read off DWD's open data: one bz2 GRIB per variable
+    # per level per hour. weather_maps already reads it as the OCONUS
+    # analyses' high-res tier; here it is a MODEL, with a run of its own
+    # (wm.fetch_icon_upper / fetch_icon_surface with run=, wm.icon_field for
+    # single fields). Scattered points, so the 2-D products grid them first
+    # (_icon_mesh). 00Z and 12Z reach F180; 06/18Z stop at F120 and are left
+    # off rather than offered with a shorter horizon under the same button.
+    'icon': dict(
+        kind='icon', label='ICON 13 km (DWD)', max_fhr=180, cycles=(0, 12),
+        latency_h=4,
+        step_note='every hour out to hour 78, then every 3 hours to hour 180 '
+                  '(00Z and 12Z runs)'),
     # THE NATIONAL BLEND OF MODELS. Not a model: a statistically calibrated
     # blend of dozens of them, posted as the NWS's own best guess at the
     # SENSIBLE WEATHER -- temperature, moisture, wind and gusts, sky, ceiling
@@ -482,6 +495,8 @@ def list_runs():
 
         def _probe_cand(item):
             run, u, fb = item
+            if md['kind'] == 'icon':
+                return run if _icon_posted(run) else None
             if md['kind'] == 'ecmwf':
                 # buckets first: six throttled HEADs at the portal is how a
                 # busy afternoon listed "no cycles found"
@@ -1442,6 +1457,95 @@ def _nomads_surface(extent):
             pass
 
 
+# ---------------------- ICON (DWD open data) --------------------------
+def _icon_posted(run):
+    try:
+        return requests.head(wm._icon_url('icon', run, 0, 'fi', 'FI', 500),
+                             timeout=15, allow_redirects=True).status_code == 200
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _icon_resolve_run():
+    global RUN_DT
+    md = _md()
+    now = datetime.now(timezone.utc)
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(md['cycles'], reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=md.get('latency_h', 4)):
+                continue
+            if _icon_posted(run):
+                RUN_DT = run
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} "
+                             f"(DWD open data)")
+                return
+    raise RuntimeError("No recent ICON cycle reachable on DWD's open data.")
+
+
+def _icon_box():
+    return [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
+
+
+def fetch_icon_upper_fcst(level):
+    """ICON isobaric fields of THIS run at F{FHR}, in the engine's dict."""
+    # (No omega: DWD posts the global model's vertical motion only as w on
+    # model levels, so the vertical-velocity charts decline ICON in words.)
+    return wm.fetch_icon_upper(level, _icon_box(), run=(RUN_DT, int(FHR)))
+
+
+def _icon_surface(extent):
+    """ICON 2 m T/Td, 10 m wind and MSLP in _surface_to_display's raw units
+    (the engine's reader hands them back in chart units; turned back here so
+    one regrid serves every model)."""
+    got = wm.fetch_icon_surface(extent, run=(RUN_DT, int(FHR)))
+    if got is None:
+        return dict(t_k=None, dp_k=None, rh=None, u_ms=None, v_ms=None,
+                    p_pa=None, lon2d=None, lat2d=None)
+
+    def back(a, f):
+        return None if a is None else f(np.asarray(a, dtype='float64'))
+    return dict(t_k=back(got['temp_f'], lambda a: (a - 32.0) * 5.0 / 9.0 + 273.15),
+                dp_k=back(got['dp_f'], lambda a: (a - 32.0) * 5.0 / 9.0 + 273.15),
+                rh=None,
+                u_ms=back(got['u_kt'], lambda a: a / 1.94384),
+                v_ms=back(got['v_kt'], lambda a: a / 1.94384),
+                p_pa=back(got['mslp_hpa'], lambda a: a * 100.0),
+                lon2d=got['lon'], lat2d=got['lat'])
+
+
+_ICON_MESH = {}
+
+
+def _icon_mesh(var_dir, var_up, fhr=None, res=0.125):
+    """One ICON single-level field as a regular lat/lon mesh over the fetch
+    box -> (field2d, lat2d, lon2d) or None. The icosahedral points cannot be
+    contoured as they come; 0.125 degrees is the mesh's own spacing, so
+    nothing is invented and nothing is lost. Kept for the process: a fan
+    revisits the same hour's precipitation for every window that ends on it."""
+    fhr = int(FHR if fhr is None else fhr)
+    ck = (var_up, fhr)
+    if ck in _ICON_MESH:
+        return _ICON_MESH[ck]
+    got = wm.icon_field(RUN_DT, fhr, var_dir, var_up, _icon_box())
+    out = None
+    if got is not None:
+        v, la, lo = got
+        ok = np.isfinite(v)
+        if ok.sum() >= 50:
+            b = _icon_box()
+            gx, gy = np.meshgrid(np.arange(b[0], b[1] + res, res),
+                                 np.arange(b[2], b[3] + res, res))
+            f = griddata(np.column_stack((lo[ok], la[ok])), v[ok], (gx, gy),
+                         method='linear')
+            out = (f, gy, gx)
+    else:
+        logging.error(f"ICON posted no {var_up} at F{fhr:03d} for this run.")
+    _ICON_MESH[ck] = out
+    return out
+
+
 # ---------------------- ECMWF open data ------------------------------
 def _ecmwf_resolve_run():
     """Find the newest 00z/12z IFS oper cycle whose open-data files exist.
@@ -2015,7 +2119,8 @@ def run_mslp():
     try:
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
-               'ecmwf': _ecmwf_surface}[md['kind']](extent)
+               'ecmwf': _ecmwf_surface,
+               'icon': _icon_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -2059,7 +2164,7 @@ def run_mslp():
                           cmap=temp_cmap, norm=norm, transform=ccrs.PlateCarree(),
                           extend='both', alpha=0.85, zorder=1.5)
 
-    if g_p is not None:                 # the NBM posts no pressure
+    if g_p is not None:
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4),
                         fmt='%d mb')
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
@@ -2168,7 +2273,8 @@ def _fcst_surface_fields(product_label):
     try:
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
-               'ecmwf': _ecmwf_surface}[md['kind']](extent)
+               'ecmwf': _ecmwf_surface,
+               'icon': _icon_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -3658,6 +3764,22 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
         cands = _ACPCP_CANDS if kind == 'conv' else _APCP_CANDS
         return _thredds_accum_window(cands, h0, h1)
+    if md['kind'] == 'icon':
+        if kind == 'conv':
+            logging.error("ICON's convective precipitation is posted as "
+                          "separate rain and snow parts this suite does not "
+                          "read; the total is on the precip charts.")
+            return None
+        g1 = _icon_mesh('tot_prec', 'TOT_PREC', fhr=int(round(h1)))
+        if g1 is None:
+            return None
+        amt = g1[0]                        # kg m-2 since the run began
+        if h0 > _BND_TOL:
+            g0 = _icon_mesh('tot_prec', 'TOT_PREC', fhr=int(round(h0)))
+            if g0 is None:
+                return None
+            amt = amt - g0[0]
+        return np.clip(amt, 0.0, None), g1[1], g1[2]
     if MODEL == 'nbm':
         if kind == 'conv':
             logging.error("The NBM blends total precipitation; it has no "
@@ -3705,6 +3827,10 @@ def _fetch_mslp_hpa():
     md = _md()
     if md.get('surface_only'):
         return None                       # the NBM posts no pressure at all
+    if md['kind'] == 'icon':
+        g = _icon_mesh('pmsl', 'PMSL')
+        return None if g is None else (_phys(g[0] / 100.0, 870.0, 1090.0),
+                                       g[1], g[2])
     try:
         if _hrrr_off_thredds_span():
             # THREDDS stops at F18, so every HRRR product that runs past it
@@ -3740,6 +3866,13 @@ def _fetch_wind10():
     the vector overlays -> (u, v, lat2d, lon2d) or None. Model stride is fine
     here — the arrows get decimated far below it anyway."""
     md = _md()
+    if md['kind'] == 'icon':
+        gu = _icon_mesh('u_10m', 'U_10M')
+        gv = _icon_mesh('v_10m', 'V_10M')
+        if gu is None or gv is None:
+            return None
+        return (_phys(gu[0], -125.0, 125.0), _phys(gv[0], -125.0, 125.0),
+                gu[1], gu[2])
     try:
         if _hrrr_off_thredds_span():
             got = _hrrr_wrfsfc(('u', 'v'))
@@ -4251,7 +4384,8 @@ def _fetch_ptype():
         extent = list(wm.EXTENT)
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
-               'ecmwf': _ecmwf_surface}.get(md['kind'], lambda _e: None)(extent)
+               'ecmwf': _ecmwf_surface,
+               'icon': _icon_surface}.get(md['kind'], lambda _e: None)(extent)
         if raw and raw.get('t_k') is not None:
             t_k = np.asarray(raw['t_k'])
             temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
@@ -4915,7 +5049,9 @@ def run_gust():
     data post no gust this suite reads, and say so."""
     md = _md()
     g = None
-    if _hrrr_off_thredds_span():
+    if md['kind'] == 'icon':
+        g = _icon_mesh('vmax_10m', 'VMAX_10M')     # max gust since the last post
+    elif _hrrr_off_thredds_span():
         g = _hrrr_wrfsfc(('gust',))['gust']
     elif md['kind'] == 'thredds':
         g = _thredds_at_valid(['Wind_speed_gust_surface'])
@@ -5076,6 +5212,18 @@ def _snow_depth_at(h):
 
 def run_snod():
     """The model's own snow depth at F."""
+    if _md()['kind'] == 'icon':
+        got = _icon_mesh('h_snow', 'H_SNOW')
+        if got is None:
+            return
+        d = np.nan_to_num(got[0], nan=0.0)
+        _draw_inches(d * 1000.0, got[1], got[2], _DEPTH_BOUNDS, _DEPTH_COLORS,
+                     'Snow Depth (in)', [1, 2, 4, 6, 12, 24, 48, 96],
+                     'Snow Depth', f"fcst_{MODEL}_snod_f{FHR:03d}",
+                     f"{_md()['label']} · model snow depth · max "
+                     f"{_frame_max(d, got[1], got[2]) * 39.3701:.1f}\"",
+                     smooth=False)
+        return
     if MODEL == 'nbm':
         got = _nam3k_field({'lev_surface': 'on', 'var_SNOD': 'on'},
                            ('sde', 'snod'), what='snow depth')
@@ -5164,6 +5312,11 @@ def run_clouds():
                         '(considered_as_a_single_layer)'): 'on',
                  'var_TCDC': 'on'},
                 ('tcc', 'tcdc'), what='TCDC')
+            if got is None:
+                return
+            tc, la, lo = got
+        elif md['kind'] == 'icon':
+            got = _icon_mesh('clct', 'CLCT')
             if got is None:
                 return
             tc, la, lo = got
@@ -5824,6 +5977,11 @@ def run_vis():
     HRRR reaches past the THREDDS feed's F18 wall through the same wrfsfc
     side door the reflectivity and smoke products use."""
     md = _md()
+    if md['kind'] == 'icon':
+        logging.error("ICON's open data posts no surface visibility, so "
+                      "there's no fog chart from it — switch the model to "
+                      "HRRR (best for fog), RRFS, NAM 3 km, NAM, GFS or NBM.")
+        return
     if md['kind'] == 'ecmwf':
         logging.error("ECMWF's open-data set doesn't include a surface "
                       "visibility field, so there's no fog chart from this "
@@ -6270,6 +6428,17 @@ def run_pwat():
     md = _md()
     logging.info(f"CONUS PWAT forecast ({md['label']}, F{FHR:03d})...")
     kind = md['kind']
+    if kind == 'icon':
+        got = _icon_mesh('tqv', 'TQV')         # column water vapor, kg m-2
+        if got is None:
+            return
+        wm.render_pwat_chart(got[2], got[1], _phys(got[0], 0.0, 120.0),
+                             _title('Precipitable Water'),
+                             VALID_DT or datetime.now(timezone.utc),
+                             f"fcst_{MODEL}_pwat_f{FHR:03d}",
+                             src_line=f"{md['label']} column water vapor · "
+                                      f"F{FHR:03d}")
+        return
     try:
         if kind == 'thredds':
             ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
@@ -6765,6 +6934,7 @@ def _apply_model_patches():
         'thredds': fetch_thredds_upper,
         'nomads_filter': fetch_nomads_upper,
         'ecmwf': fetch_ecmwf_upper,
+        'icon': fetch_icon_upper_fcst,
     }[_md()['kind']]
     # Models with no usable isobaric feed -- the HRRR's THREDDS subset is
     # five levels deep, the NAM nest has no THREDDS collection at all -- read
@@ -6805,6 +6975,8 @@ def _resolve_run(command=None, need_fhr=0):
         _apply_run_pin(command, need_fhr)
     elif kind == 'thredds':
         _thredds_resolve_run(command, need_fhr)
+    elif kind == 'icon':
+        _icon_resolve_run()
     elif kind == 'nomads_filter':
         _nomads_resolve_run()
     else:
@@ -6864,6 +7036,8 @@ def _feed_step(h):
         return 1 if h <= 36 else 3
     if MODEL == 'nbm':
         return 1 if h <= 36 else 3 if h <= 192 else 6
+    if MODEL == 'icon':
+        return 1 if h <= 78 else 3
     return int(_md().get('step_h') or 1)  # aigfs 6; hrrr / nam3k / rrfs hourly
 
 
