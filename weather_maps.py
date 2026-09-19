@@ -9786,16 +9786,32 @@ UA_WANT_OMEGA = False
 _UA_OMEGA = None
 
 
-def anomaly_display(hgt, temp, normal, variable):
+def anomaly_display(hgt, temp, normal, variable, grid_res=None):
     """The anomaly as the chart and the globe both paint it: dam for height,
     degrees for temperature, and EMPTY where the departure is inside the
     first rung (3 dam / 2 degrees) -- near-normal is most of most maps, and a
-    pale veil over all of it hides the terrain for nothing."""
+    pale veil over all of it hides the terrain for nothing.
+
+    SAME SPATIAL SCALE FIRST -- anomaly_maps' Matching Rule 2, which was
+    written before this chart and applies to it unchanged: a 0.1-0.25 degree
+    model field cannot be differenced against a 2.5 degree normal, because
+    what survives is mostly the two systems' terrain, not the weather (worst
+    at 850 mb over high ground). With `grid_res` (the mesh spacing, degrees)
+    the model field is low-passed to the normal's own scale -- a Gaussian of
+    half a climatology cell, that module's own number -- before differencing."""
+    fld = np.asarray(hgt if variable == 'height_anomaly' else temp,
+                     dtype='float64')
+    if grid_res:
+        fld = _nan_gaussian(fld, 0.5 * CLIMO_GRID_DEG / max(float(grid_res),
+                                                            1e-6))
     if variable == 'height_anomaly':
-        a, floor = (np.asarray(hgt, dtype='float64') - normal) / 10.0, 3.0
+        a, floor = (fld - normal) / 10.0, 3.0
     else:
-        a, floor = np.asarray(temp, dtype='float64') - normal, 2.0
+        a, floor = fld - normal, 2.0
     return np.where(np.abs(a) < floor, np.nan, a)
+
+
+CLIMO_GRID_DEG = 2.5      # the NCEP/NCAR reanalysis normals (fb_climo)
 
 
 def omega_display(omega_pa_s):
@@ -16718,13 +16734,14 @@ def kuchera_ratio(tmax_k):
     """Kuchera's snow-to-liquid ratio from the warmest temperature in the
     lowest 500 hPa (K): 12:1 at 271.16 K, climbing a point per degree colder
     and falling TWO per degree warmer -- a warm nose costs more than cold air
-    buys. Floored at 0 (rain) and capped at 30:1, past which the method is
-    extrapolating beyond anything it was fitted to. Shared by the Kuchera
-    Ratio chart and forecast_maps' Kuchera snowfall, so the two agree."""
+    buys. Floored at 0 (rain), and NOT capped: this is snow_maps.kuchera_slr's
+    formula to the digit (that module's GFS snowfall came first), so a Kuchera
+    total drawn here and one drawn there are the same arithmetic. Shared by
+    the Kuchera Ratio chart and forecast_maps' Kuchera snowfall."""
     t = np.asarray(tmax_k, dtype='float64')
     ratio = np.where(t > 271.16, 12.0 + 2.0 * (271.16 - t),
                      12.0 + (271.16 - t))
-    return np.where(np.isfinite(t), np.clip(ratio, 0.0, 30.0), np.nan)
+    return np.where(np.isfinite(t), np.clip(ratio, 0.0, None), np.nan)
 
 
 def compute_column_max_temp(p_lev, T_in, psfc, top_pa=50000.0):
@@ -18524,7 +18541,9 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                               "from NOAA PSL and that fetch failed), so there "
                               "is no anomaly chart.")
                 return None
-            data = anomaly_display(hgt, temp, _norm, variable)
+            data = anomaly_display(
+                hgt, temp, _norm, variable,
+                grid_res=abs(float(grid_x[0, 1] - grid_x[0, 0])))
         elif variable == 'vertical_velocity':
             if _UA_OMEGA is None:
                 logging.error("This model's feed posts no vertical velocity at "

@@ -1043,7 +1043,10 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh, hgt=None):
         if norm is None or (variable == "height_anomaly" and hgt is None):
             raise RuntimeError("no climatology to subtract (the one-time "
                                "fetch from NOAA PSL failed)")
-        return wm.anomaly_display(hgt, temp, norm, variable)
+        return wm.anomaly_display(
+            hgt, temp, norm, variable,
+            grid_res=abs(float(np.asarray(grid_x)[0, 1]
+                               - np.asarray(grid_x)[0, 0])))
     if variable == "vertical_velocity":
         if wm._UA_OMEGA is None:
             raise RuntimeError("this frame's model posts no vertical "

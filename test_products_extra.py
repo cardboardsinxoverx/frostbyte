@@ -74,7 +74,12 @@ def test_kuchera_ratio_pivots_at_minus_two():
     assert r[0] == pytest.approx(12.0)
     assert r[1] == pytest.approx(22.0)         # a point per degree colder
     assert r[2] == pytest.approx(8.0)          # two per degree warmer
-    assert r[3] == 0.0 and r[4] == 30.0 and np.isnan(r[5])
+    assert r[3] == 0.0 and np.isnan(r[5])
+    # uncapped, and the same arithmetic as the module that came first
+    import snow_maps
+    assert r[4] == pytest.approx(12.0 + 71.16)
+    np.testing.assert_allclose(r[:5], snow_maps.kuchera_slr(
+        [271.16, 261.16, 273.16, 290.0, 200.0]))
 
 
 def test_column_max_ignores_below_ground_and_above_500():
@@ -388,3 +393,21 @@ def test_icon_on_the_model_row_names_its_run_and_skips_the_blend_gates():
         (wm._icon_download, wm._icon_global_coords, wm._ICON_BLEND,
          wm.FORECAST_HOUR, fm.MODEL, fm.RUN_DT, fm.FHR) = keep
         fm._ICON_MESH.clear()
+
+
+def test_an_anomaly_is_taken_at_the_normals_scale():
+    """anomaly_maps' Matching Rule 2, on the Charts-page anomalies too: a
+    one-cell spike in a 0.25 degree field is terrain or noise against a 2.5
+    degree normal, and must not come out as a 20-degree anomaly."""
+    import weather_maps as wm
+    temp = np.full((81, 81), 280.0)
+    temp[40, 40] = 300.0
+    raw = wm.anomaly_display(None, temp, 280.0, "temp_anomaly")
+    assert raw[40, 40] == pytest.approx(20.0)
+    matched = wm.anomaly_display(None, temp, 280.0, "temp_anomaly",
+                                 grid_res=0.25)
+    assert np.isnan(matched[40, 40]) or matched[40, 40] < 2.5
+    # a synoptic-scale departure survives the low-pass intact
+    broad = np.full((81, 81), 280.0) + 10.0
+    out = wm.anomaly_display(None, broad, 280.0, "temp_anomaly", grid_res=0.25)
+    assert out[40, 40] == pytest.approx(10.0, abs=0.01)
