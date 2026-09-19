@@ -2663,6 +2663,35 @@ except OSError:
 # scratch folder is not output, and putting it there would show up in the file
 # browser next to the real thing (see the output-tree scheme).
 PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
+
+
+def _reload_reskinned_panes(root):
+    """Reload every globe pane under `root` whose page on disk now carries a
+    different viewer than the one the pane loaded -- the page was re-skinned
+    beneath it (see _refresh_baked_pages). A payload swap cannot do this: it
+    replaces the data and nothing else. The pane's own crash-reload is the
+    road, because it already means "load the page you hold now". Costs the
+    camera, once, on the first launch after an upgrade; a pane whose page was
+    current is not touched. Returns how many panes it reloaded."""
+    n = 0
+    for w in [root] + list(root.findChildren(QWidget)):
+        for path_a, sig_a, reload_a in (
+                ("_globe_path", "_globe_sig", "_globe_reload_after_crash"),
+                ("_path", "_sig", "_reload_after_crash")):
+            sig_of = getattr(w, "_viewer_sig", None)
+            reload = getattr(w, reload_a, None)
+            if not callable(sig_of) or not callable(reload):
+                continue
+            try:
+                path, live = getattr(w, path_a, None), getattr(w, sig_a, None)
+                if path and live and os.path.exists(path):
+                    now = sig_of(path)
+                    if now and now != live:
+                        reload()
+                        n += 1
+            except Exception:                                  # noqa: BLE001
+                logging.debug("re-skin reload skipped", exc_info=True)
+    return n
 # Unsaved renders older than this are swept at launch. Long enough to relaunch
 # and still find yesterday's chart, short enough that the scratch never becomes
 # a second output tree.
@@ -18493,6 +18522,44 @@ class WeatherLauncherApp(QMainWindow):
         # the minute between every one.
         QTimer.singleShot(1500, self._ana_tick)
 
+    # -- the pages an UPGRADE finds already in the cache ----------------------
+    # A baked globe page is the viewer and the data in one file, so the cache
+    # an upgrade inherits goes on drawing the way the OLD build drew until
+    # each page happens to be rebuilt. 0.5.1 moved the FrostByte mark out
+    # from under the colorbar; the installed app kept drawing it under the
+    # colorbar, while the dev tree -- where a viewer edit is patched into the
+    # cached pages by hand -- looked right. Evan, 2026-09-19: "im getting
+    # sick of the installed app behaving differently".
+    #
+    # One lane, once per viewer (fb_meso_web.refresh_pages stamps the root it
+    # has swept and returns at once after that). It is not a rota and does not
+    # ask the lane budget: it is ten seconds of nice-10 work that has to win,
+    # because every page a rota or a click opens before it lands is old.
+    def _refresh_baked_pages(self):
+        if getattr(self, "_reskin_proc", None) is not None:
+            return
+        script = os.path.join(fb_paths.BASE_DIR, "fb_meso_web.py")
+        if not os.path.exists(script):
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.finished.connect(self._baked_pages_refreshed)
+        self._reskin_proc = proc
+        _start_lane(proc, sys.executable, [script, "--refresh", PREVIEW_ROOT])
+
+    def _baked_pages_refreshed(self, *_a):
+        proc, self._reskin_proc = getattr(self, "_reskin_proc", None), None
+        if proc is not None:
+            try:
+                said = bytes(proc.readAllStandardOutput()).decode(
+                    "utf-8", "replace").strip()
+                if said:
+                    logging.info("baked pages: %s", said.splitlines()[-1])
+            except Exception:                                  # noqa: BLE001
+                pass
+            proc.deleteLater()
+        _reload_reskinned_panes(self)
+
     def _globe_auto_tick(self):
         """One step of the CONSTANT globe refresh: find the stalest product
         (the checked one jumps the rota when stale), rebuild it in a
@@ -22636,6 +22703,10 @@ class WeatherLauncherApp(QMainWindow):
             self._globe_overlay_timer.timeout.connect(
                 self._globe_overlay_tick)
             self._globe_overlay_timer.start(60_000)
+
+        # Before any rota: bring the pages an upgrade left in the cache up to
+        # this build's viewer (see _refresh_baked_pages).
+        QTimer.singleShot(3_000, self._refresh_baked_pages)
 
         # THE FORECAST FAN, on the same once-a-minute look as the globe rota
         # and for the same reason: the tick is what decides whether anything is

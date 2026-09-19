@@ -59,6 +59,8 @@ import fb_web_assets
 
 TEMPLATE = os.path.join(fb_web_assets.WEB_DIR, "meso_globe.html")
 PLACEHOLDER = "__FB_MESO_DATA__"
+# refresh_pages leaves this in a cache root it has swept: the viewer it swept to.
+SWEPT_STAMP = ".viewer_swept"
 
 # The engine's isotach fill for the wind charts (weather_maps passes 'cool'
 # to run_upper_air_pipeline) and the floor jet_fill_levels starts its ladder
@@ -538,16 +540,74 @@ def payload(tiles, meta=None, overlays=None):
     return fb_web_assets.clean(out)
 
 
+def _assets():
+    return {"__FB_COAST_JS__": fb_web_assets.coastline_js(),
+            "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
+            "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
+            "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
+            "__FB_COUNTIES_JS__": fb_web_assets.counties_js(),
+            "__FB_ROADS_JS__": fb_web_assets.roads_js(),
+            "__FB_CITIES_JS__": fb_web_assets.cities_js()}
+
+
 def write_viewer(data, out_path, template=None):
     return fb_web_assets.bake(
-        template or TEMPLATE, out_path, data, PLACEHOLDER,
-        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
-                "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
-                "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
-                "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
-                "__FB_COUNTIES_JS__": fb_web_assets.counties_js(),
-                "__FB_ROADS_JS__": fb_web_assets.roads_js(),
-                "__FB_CITIES_JS__": fb_web_assets.cities_js()})
+        template or TEMPLATE, out_path, data, PLACEHOLDER, assets=_assets())
+
+
+def refresh_pages(root, template=None):
+    """Re-skin every globe page under `root` that was baked by a different
+    viewer than this build ships. Returns (rewritten, looked_at).
+
+    The GUI runs this once per launch as a background lane, which is what
+    makes an upgrade reach the pages already in the cache -- see
+    fb_web_assets.reskin. Every globe in the app is this one viewer
+    (mesoanalysis, storm, Satellite & Radar, Space & Astro's field globe), so
+    one sweep covers them all; a page of another family has no fb-data tag
+    and is passed over. One bad page never stops the sweep."""
+    import hashlib
+    import logging
+    # ONE SWEEP PER VIEWER, not per launch: the stamp is the viewer's own
+    # source, and every page baked after the sweep is current by construction.
+    # Without it each launch would read the whole cache (2 GB and more) to
+    # learn that nothing had changed.
+    sig = hashlib.blake2b(digest_size=16)
+    with open(template or TEMPLATE, "rb") as fh:
+        sig.update(fh.read())
+    sig.update(fb_web_assets.core_js().encode("utf-8"))
+    sig.update(fb_web_assets.core_css().encode("utf-8"))
+    sig = sig.hexdigest()
+    stamp = os.path.join(root, SWEPT_STAMP)
+    try:
+        with open(stamp, "r", encoding="utf-8") as fh:
+            if fh.read().strip() == sig:
+                return 0, 0
+    except OSError:
+        pass
+
+    shell = None
+    done = seen = 0
+    for folder, _dirs, files in os.walk(root):
+        for name in sorted(files):
+            if not name.endswith(".html"):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                if shell is None:
+                    shell = fb_web_assets._shell(template or TEMPLATE,
+                                                 PLACEHOLDER, _assets())
+                seen += 1
+                if fb_web_assets.reskin(path, shell):
+                    done += 1
+            except Exception:                                  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "refresh_pages: left %s as it was", path, exc_info=True)
+    try:
+        with open(stamp, "w", encoding="utf-8") as fh:
+            fh.write(sig + "\n")
+    except OSError:
+        pass
+    return done, seen
 
 
 def emit(out_dir, basename, tiles, meta=None, overlays=None):
@@ -564,3 +624,12 @@ def emit(out_dir, basename, tiles, meta=None, overlays=None):
         raise ValueError("a stitched viewer needs at least one tile")
     out = os.path.join(out_dir, basename + ".html")
     return write_viewer(payload(tiles, meta, overlays), out)
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) == 3 and sys.argv[1] == "--refresh":
+        _done, _seen = refresh_pages(sys.argv[2])
+        print("re-skinned %d of %d pages under %s" % (_done, _seen, sys.argv[2]))
+    else:
+        sys.exit("usage: fb_meso_web.py --refresh <cache root>")
