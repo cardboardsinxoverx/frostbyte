@@ -21511,6 +21511,8 @@ class WeatherLauncherApp(QMainWindow):
                                 "ECMWF AIFS": 360,
                                 # ...and NOAA's, GraphCast off the GFS analysis
                                 "AIGFS": 384,
+                                # ...and its 31-member ensemble, as the mean
+                                "AIGEFS": 384,
                                 # the NWS's National Blend: surface weather only
                                 "NBM": 264}
 
@@ -26372,7 +26374,7 @@ class WeatherLauncherApp(QMainWindow):
                        "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                        "ICON": "icon", "GEFS Ensemble": "gefs",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
-                       "NBM": "nbm"}
+                       "AIGEFS": "aigefs", "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
     _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
@@ -26542,7 +26544,8 @@ class WeatherLauncherApp(QMainWindow):
                      "HRRR": "hrrr", "RRFS": "rrfs",
                      "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                      "ICON": "icon",
-                     "ECMWF AIFS": "aifs", "AIGFS": "aigfs", "NBM": "nbm",
+                     "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
+                     "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
         page = getattr(self, "model_browser", None)
@@ -26958,6 +26961,10 @@ class WeatherLauncherApp(QMainWindow):
                 "ceiling, visibility, precip totals, snowfall (its own snow "
                 "ratio), FRAM ice, snow depth. Hourly to F36, 3-hrly to "
                 "F192, 6-hrly to F264. No upper air, no pressure"),
+        "AIGEFS": ("AIGEFS — NOAA's machine-learned ENSEMBLE (31 GraphCast "
+                   "members) as its mean: 0–384 h, 6-hrly. Works with the "
+                   "Ensemble group's mean-and-spread charts, to lay beside "
+                   "the GEFS's. No surface humidity, no parcel products"),
         "AIGFS": ("AIGFS — NOAA's machine-learned GFS (GraphCast from the GFS "
                   "analysis): 0–384 h, 6-hrly, four runs a day. Upper air "
                   "on 13 levels, vertical velocity, MSLP/temperature/wind "

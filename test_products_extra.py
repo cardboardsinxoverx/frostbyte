@@ -521,3 +521,17 @@ def test_the_rrfs_ensemble_is_read_member_by_member_and_serves_only_ensembles(
         assert urls and "/m00" not in urls[0]
     finally:
         fm.MODEL, fm.RUN_DT, fm._IDX_MEMBER = model, run, mem
+
+
+def test_aigefs_is_a_table_row_made_of_two_others():
+    """The AI ensemble is the AIGFS's files posted the GEFS's way, and needed
+    no code: if either parent's keys change, this says so."""
+    import forecast_maps as fm
+    a, g, e = (fm.MODELS[k] for k in ("aigfs", "gefs", "aigefs"))
+    for k in ("ua_stride", "step_h", "q_not_rh", "omega", "plevels"):
+        assert e[k] == a[k], k                       # the AIGFS's grid and fields
+    for k in ("ens", "bucket6", "idx_extra"):
+        assert e[k] == g[k], k                       # the GEFS's way of posting
+    assert e["idx_alt"]["spr"]["extra"] == g["idx_alt"]["spr"]["extra"]
+    assert e["idx"]["prs"] != e["idx"]["sfc"]        # two files here, not one
+    assert ".spr." in e["idx_alt"]["spr"]["sfc"] and "ens_only" not in e

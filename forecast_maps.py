@@ -257,6 +257,28 @@ MODELS = {
             'rrfsens.{ymd}/{hh:02d}/',
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs), '
                   'five members'),
+    # NOAA's MACHINE-LEARNED ENSEMBLE (AIGEFS: 31 GraphCast members), as its
+    # MEAN, with the spread files beside it. Nothing here is new: the AIGFS's
+    # files (13 levels, q for humidity, omega, no 2 m moisture) posted the
+    # GEFS's way (ens mean / ens std dev, pres and sfc apart, 6-hour
+    # precipitation buckets and no run total). A table row.
+    'aigefs': dict(
+        kind='nomads_filter', label='AIGEFS 0.25\u00b0 ensemble mean (AI)',
+        max_fhr=384, cycles=(0, 6, 12, 18), step_h=6, ua_stride=1,
+        q_not_rh=True, omega=True, ens=True, bucket6=True,
+        plevels=(100000, 92500, 85000, 70000, 60000, 50000, 40000, 30000,
+                 25000, 20000, 15000, 10000, 5000),
+        idx=dict(prs='aigefs.t{hh:02d}z.pres.avg.f{fhr:03d}.grib2',
+                 sfc='aigefs.t{hh:02d}z.sfc.avg.f{fhr:03d}.grib2'),
+        idx_extra=r'^ens mean$',
+        idx_alt=dict(spr=dict(
+            prs='aigefs.t{hh:02d}z.pres.spr.f{fhr:03d}.grib2',
+            sfc='aigefs.t{hh:02d}z.sfc.spr.f{fhr:03d}.grib2',
+            extra=r'^ens std dev$')),
+        file_tpl='aigefs.t{hh:02d}z.pres.avg.f{fhr:03d}.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigefs/prod/'
+            'aigefs.{ymd}/{hh:02d}/ensstat/products/atmos/grib2/',
+        step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z and 18Z runs)'),
     # ECMWF's MACHINE-LEARNED forecast (AIFS single), on the same open-data
     # portal and mirrors as the IFS, in the same files with a different
     # product folder -- so it is the IFS path with three numbers changed: four
@@ -5315,28 +5337,38 @@ def _run_spread(kind):
     m2, la, lo = mean
     s2 = np.asarray(spr[0], dtype='float64') * sp['scale']
     fig, ax, tray = _open_chart()
-    s_s, la_s, lo_s = _smooth_for_display(s2, la, lo, sigma_cells=0.6)
-    m_s, _a, _b = _smooth_for_display(sp['mean'](np.asarray(m2, 'float64')),
-                                      la, lo, sigma_cells=0.6)
+    # NaN-aware, and NOT _smooth_for_display: that one was written for
+    # precipitation, where a missing cell is rightly zero. A missing cell of
+    # PRESSURE turned to zero is a cliff of isobars down the frame's edge.
+    la_s, lo_s = la, lo
+    s_s = wm._nan_gaussian(np.asarray(s2, dtype='float64'), 1.0)
+    m_s = wm._nan_gaussian(sp['mean'](np.asarray(m2, dtype='float64')), 1.0)
     pf = ax.contourf(lo_s, la_s, np.ma.masked_less(s_s, sp['levels'][0]),
                      levels=sp['levels'], cmap='YlOrRd', extend='max',
                      transform=ccrs.PlateCarree(), alpha=0.85, zorder=1.6)
-    cs = ax.contour(lo_s, la_s, m_s, levels=sp['lines'], colors='white',
-                    linewidths=1.5, transform=ccrs.PlateCarree(), zorder=2.2)
-    # cased in black: a white line over a pale-yellow fill is no line at all
-    _case = [pe.Stroke(linewidth=3.2, foreground='black'), pe.Normal()]
+    # DARK lines with a white halo: the fill under them is pale by design
+    # (little spread is most of the map), and a white line there is no line.
+    # Only what is inside the frame is contoured -- the fetch margin outside
+    # it otherwise stacks a column of labels down the frame's edge.
+    w_, e_, s_, n_ = wm.EXTENT
+    m_in = np.where((lo_s >= w_) & (lo_s <= e_) & (la_s >= s_) & (la_s <= n_),
+                    m_s, np.nan)
+    cs = ax.contour(lo_s, la_s, m_in, levels=sp['lines'], colors='#10141c',
+                    linewidths=1.7, transform=ccrs.PlateCarree(), zorder=2.2)
+    _halo = [pe.Stroke(linewidth=3.4, foreground='white'), pe.Normal()]
     if hasattr(cs, 'set_path_effects'):
-        cs.set_path_effects(_case)
+        cs.set_path_effects(_halo)
     for c in getattr(cs, 'collections', []) or []:
-        c.set_path_effects(_case)
+        c.set_path_effects(_halo)
     for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=9, inline=True) or []:
-        t.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'),
+        t.set_color('#10141c')
+        t.set_fontweight('bold')
+        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
                             pe.Normal()])
-        t.set_color('white')
     _glass_cbar(fig, ax, pf, sp['label'], extend='max')
     _finish_chart(fig, ax, tray, _title(sp['title']),
                   f"fcst_{MODEL}_{kind}_f{FHR:03d}",
-                  src_line=f"{md['label']} \u00b7 31 members \u00b7 mean in white, "
+                  src_line=f"{md['label']} \u00b7 31 members \u00b7 mean as lines, "
                            f"spread filled \u00b7 max spread in frame "
                            f"{_frame_max(s2, la, lo):.1f}")
 
