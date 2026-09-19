@@ -18,7 +18,7 @@ def test_bird_preview_is_slow():
     assert not sector_map.bird_preview_is_slow("GOES-West (GOES-18)")
     assert sector_map.bird_preview_is_slow("Meteosat-0° (0.0°E)")
     assert sector_map.bird_preview_is_slow("Meteosat-9 (IODC, 45.5°E)")
-    assert sector_map.bird_preview_is_slow("GOES-East + Meteosat-0° (Composite)")
+    assert sector_map.bird_preview_is_slow("Composite: GOES+Meteosat")
 
 
 def test_preview_product_label():
@@ -126,7 +126,7 @@ def test_index_frame_keeps_a_sector_that_runs_past_the_limb():
         assert frame[0] <= box[0] and box[1] <= frame[1]
         assert frame[2] <= box[2] and box[3] <= frame[3]
 
-    comp = "GOES East + West (Composite)"
+    comp = "Composite: GOES East+West"
     if comp in sats:
         cgeo = geo_for(comp, sats)
         assert D._index_extent(comp, cgeo) == D._auto_extent(cgeo)
@@ -706,7 +706,7 @@ def test_databar_line_matches_the_products_bar():
     import fb_databar
     for ident, valid in (
             ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC"),
-            ("GOES East + West (Composite) · GeoColor", ""),
+            ("Composite: GOES East+West · GeoColor", ""),
             ("", "2026-08-06 22:30 UTC"),
             ("", "")):
         assert sector_map._databar_line(ident, valid) \
@@ -720,7 +720,7 @@ def test_databar_line_matches_the_products_bar_with_a_resolution():
     import fb_databar
     for ident, valid, res in (
             ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC", "2.0 km"),
-            ("GOES East + West (Composite) · GeoColor", "", "4.5 km"),
+            ("Composite: GOES East+West · GeoColor", "", "4.5 km"),
             ("", "2026-08-06 22:30 UTC", "2.0 km"),
             ("GOES-East", "2026-08-06 22:30 UTC", None),
             ("", "", "")):
@@ -854,7 +854,7 @@ def test_databar_is_one_centred_line_on_the_panel():
     # A very long line sets smaller, then elides — but never runs off the ends,
     # and never past the floor where it would stop being readable at all.
     before = text.font().pointSizeF()
-    panel.set_databar("GOES East + West (Composite) · " + "X" * 200,
+    panel.set_databar("Composite: GOES East+West · " + "X" * 200,
                       "2026-08-06 22:30 UTC")
     assert text.font().pointSizeF() < before
     assert text.font().pointSizeF() >= panel._BAR_PT_MIN

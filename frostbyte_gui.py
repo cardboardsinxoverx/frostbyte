@@ -12808,6 +12808,24 @@ def _legacy_satrad_loop(ui_state):
     return (frames or 12), (stride or 1)
 
 
+# Menu rows that were renamed, old -> new, so a saved session or preset that
+# names the old row still restores onto it (_apply_ui_state).
+_RENAMED_COMBO_LABELS = {
+    "GOES East + West (Composite)": "Composite: GOES East+West",
+    "GOES-East + Meteosat-0° (Composite)": "Composite: GOES+Meteosat",
+}
+_SAT_BIRD_TIPS = {
+    "Composite: GOES East+West":
+        "GOES-19 and GOES-18 blended into one picture.\n"
+        "North America, CONUS, Mexico, Canada, the E. Pacific basin and the\n"
+        "SPC sectors — views wider than either satellite sees well alone.",
+    "Composite: GOES+Meteosat":
+        "GOES-19 and Meteosat 0° blended into one picture.\n"
+        "The whole Atlantic basin, the tropical Atlantic (MDR) and the North\n"
+        "Atlantic, from the Americas to Africa. Needs EUMETSAT credentials.",
+}
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -23214,7 +23232,13 @@ class WeatherLauncherApp(QMainWindow):
                     "SPC: Great Basin": "west_gb",
                 },
             },
-            "GOES East + West (Composite)": {
+            # The two composites lead with the word and END on what is blended:
+            # "GOES East + West (Composite)" and "GOES-East + Meteosat-0°
+            # (Composite)" both elided to "GOES East + … (Composite)" in the
+            # Bird menu and read as one entry listed twice. sector_map keys on
+            # the words "composite" / "east" / "west" / "meteosat" in these
+            # labels (_imagery_ids_for_bird), so a rename keeps them.
+            "Composite: GOES East+West": {
                 "pos": "75.2°W + 137.2°W", "prods": goes_comp_prods,
                 "sectors": {
                     "North America (w/ Central America)": "composite_na",
@@ -23248,7 +23272,7 @@ class WeatherLauncherApp(QMainWindow):
                     "SPC: Southeast": "composite_se",
                 },
             },
-            "GOES-East + Meteosat-0° (Composite)": {
+            "Composite: GOES+Meteosat": {
                 "pos": "75.2°W + 0.0°", "prods": atl_comp_prods,
                 "sectors": {
                     "Atlantic (full basin)": "composite_atlantic",
@@ -23338,9 +23362,11 @@ class WeatherLauncherApp(QMainWindow):
         # side, so every sector under that bird needs the same creds gate even
         # though its product menu is GOES-style.
         self.eumetsat_regions.update(
-            self.SATELLITES["GOES-East + Meteosat-0° (Composite)"]["sectors"].values())
+            self.SATELLITES["Composite: GOES+Meteosat"]["sectors"].values())
         self.glm_capable_regions = {
-            rk for name, info in self.SATELLITES.items() if name.startswith("GOES")
+            # "GOES" anywhere, not at the front: the composites lead with
+            # "Composite:" and were GLM-capable under their old names too.
+            rk for name, info in self.SATELLITES.items() if "GOES" in name
             for rk in info["sectors"].values()
         } - {"goes_east_floater", "goes_west_floater"}
         # (goes_composite fetches BOTH birds' GLM, flashes split at the blend seam.)
@@ -23357,6 +23383,17 @@ class WeatherLauncherApp(QMainWindow):
         # "Floater" would spend 49px of the scarcest space here on cosmetics.
         f1.addWidget(_bold("Bird"))
         self.sat_bird = _combo(list(self.SATELLITES.keys()), width=190)
+        # What a composite IS, on the row itself: the name only has room to
+        # say which birds are blended, not what the blend is for.
+        for bird, tip in _SAT_BIRD_TIPS.items():
+            i = self.sat_bird.findText(bird)
+            if i >= 0:
+                self.sat_bird.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
+        # The open menu is as wide as its longest row, so no bird's name is
+        # elided in the list you choose from (the closed box is rail-bound).
+        _pv = self.sat_bird.view()
+        _pv.setMinimumWidth(min(self._RAIL_W - 28,
+                                _pv.sizeHintForColumn(0) + 28))
         f1.addWidget(self.sat_bird)
         self.sat_pos_label = QLabel(""); self.sat_pos_label.setObjectName("Muted")
         f1.addWidget(self.sat_pos_label)
@@ -27158,6 +27195,7 @@ class WeatherLauncherApp(QMainWindow):
                         # combos repopulate as earlier ones are set, so the
                         # order slots come back in (creation order) matters
                         # and stale labels are skipped instead of forced.
+                        val = _RENAMED_COMBO_LABELS.get(str(val), val)
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
                     elif kind == "check" and isinstance(w, QCheckBox):

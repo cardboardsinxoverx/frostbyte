@@ -587,3 +587,32 @@ def test_a_storm_pick_off_the_map_aims_the_whole_card():
                             "bird": "Himawari-9",
                             "storm": dict(_INVEST, basin="cpac")})
     assert win._selected_storm_arg() == "IO902026"
+
+
+# --- the Bird menu --------------------------------------------------------
+def test_no_two_birds_read_alike_in_the_menu():
+    """"GOES East + West (Composite)" and "GOES-East + Meteosat-0° (Composite)"
+    both elided to "GOES East + … (Composite)" and looked like one entry
+    listed twice. Names now differ from the front, the open menu is wide
+    enough to show every one whole, and the composites say what they are."""
+    from PyQt6.QtCore import Qt
+    win = window()
+    c = win.sat_bird
+    names = [c.itemText(i) for i in range(c.count())]
+    assert sum("Himawari" in n for n in names) == 1
+    fm = c.view().fontMetrics()
+    assert c.view().minimumWidth() >= max(fm.horizontalAdvance(n) for n in names)
+    heads = [n[:18] for n in names]
+    assert len(set(heads)) == len(heads), heads
+    for n in names:
+        if n.startswith("Composite"):
+            assert c.itemData(names.index(n), Qt.ItemDataRole.ToolTipRole)
+
+
+def test_a_session_saved_under_an_old_bird_name_still_restores():
+    win = window()
+    win.sat_bird.setCurrentText("GOES-East (GOES-19)")
+    win._apply_ui_state({"Satellite & Radar": {
+        "@sat_bird": ["combo", "GOES East + West (Composite)"]}})
+    assert win.sat_bird.currentText() == "Composite: GOES East+West"
+    assert "composite_conus" in win.glm_capable_regions     # was name-keyed
