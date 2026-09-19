@@ -955,3 +955,36 @@ def test_the_geps_wears_the_datamarts_old_names_and_is_averaged_here():
     assert url.endswith("/ensemble/geps/grib2/raw/12/024/CMC_geps-raw_HGT_"
                         "ISBL_0500_latlon0p5x0p5_2026091912_P024_allmbrs.grib2")
     assert all("msc" in sp for sp in fm._SPREAD.values())
+
+
+# ---- CPC gauge analysis (fb_cpcprecip) -----------------------------------
+def test_a_cpc_day_is_tenths_of_a_millimetre_and_a_total_has_no_holes():
+    import fb_cpcprecip as cp
+    from datetime import datetime, timezone
+    rec = np.full((cp.NLAT, cp.NLON), -999.0, dtype="<f4")
+    rec[10, 20] = 254.0                       # 25.4 mm: an inch
+    raw = rec.tobytes() + np.zeros(rec.size, dtype="<f4").tobytes()
+    day = cp.decode_day(raw)
+    assert day.shape == (120, 300) and day[10, 20] == pytest.approx(25.4)
+    assert np.isnan(day[0, 0]) and cp.decode_day(raw[:100]) is None
+    lon2d, lat2d = cp.grid()
+    assert lat2d[0, 0] == 20.125 and lat2d[-1, 0] == 49.875
+    assert lon2d[0, 0] == -129.875 and lon2d[0, -1] == pytest.approx(-55.125)
+    # 29 February reads 28 February's normal; 31 December is the last row
+    at = lambda y, m, d: datetime(y, m, d, tzinfo=timezone.utc)
+    assert cp.ltm_index(at(2028, 2, 29)) == cp.ltm_index(at(2028, 2, 28)) == 58
+    assert cp.ltm_index(at(2028, 12, 31)) == cp.ltm_index(at(2027, 12, 31)) == 364
+
+
+def test_percent_of_normal_is_blank_where_the_normal_is_nothing():
+    import fb_cpcprecip as cp
+    import weather_maps as wm
+    obs = np.array([[0.0, 18.0, 50.0, np.nan]])
+    norm = np.array([[40.0, 2.0, 25.0, 30.0]])
+    pct = cp.percent_of_normal(obs, norm)
+    assert pct[0, 0] == 0.0 and np.isnan(pct[0, 1]) and pct[0, 2] == 200.0
+    assert np.isnan(pct[0, 3])
+    assert len(wm._PCT_NORMAL_COLORS) == len(wm._PCT_NORMAL_BOUNDS) - 1
+    assert set(wm.GAUGE_CHARTS) <= wm._CURRENT_ONLY
+    for days, b in wm._GAUGE_TOTAL_BOUNDS.items():
+        assert len(b) - 1 == len(wm._WPC_QPF_COLORS), days

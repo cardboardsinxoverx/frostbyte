@@ -14688,8 +14688,10 @@ def _wpc_frame_max(field, lat, lon):
 
 
 def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
-               valid, file_tag, stamp):
-    """The WPC grids' shared chart: a banded fill over the house base map."""
+               valid, file_tag, stamp, zero_is_data=False, ticks=None):
+    """The WPC grids' shared chart: a banded fill over the house base map.
+    `zero_is_data`: only missing cells are left clear (a percent of normal,
+    where nothing at all is the darkest band, not an empty one)."""
     fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -14702,7 +14704,8 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     cmap = mcolors.ListedColormap(colors)
     cmap.set_over(over)
     norm = mcolors.BoundaryNorm(bounds, cmap.N)
-    shown = np.ma.masked_less(np.nan_to_num(field, nan=0.0), bounds[0])
+    shown = (np.ma.masked_invalid(field) if zero_is_data else
+             np.ma.masked_less(np.nan_to_num(field, nan=0.0), bounds[0]))
     if shown.count():
         cf = ax.contourf(lon, lat, shown, levels=bounds, cmap=cmap, norm=norm,
                          alpha=0.92, transform=ccrs.PlateCarree(),
@@ -14723,7 +14726,7 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
                           x0=0.08, width=0.86, tray=_tray,
                           badge_text="FROSTBYTE", ax=ax)
-    add_clean_colorbar(fig, ax, cf, cb_label)
+    add_clean_colorbar(fig, ax, cf, cb_label, ticks=ticks)
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -14732,6 +14735,61 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
         f"{file_tag}_{stamp.strftime('%Y%m%d_%H%MZ')}.png"))
     save_map_buf(buf, out_path)
     return out_path
+
+
+# ---------------- What the gauges measured (CPC Unified) -----------------
+# sub -> (days, percent of normal?)
+GAUGE_CHARTS = {'gauge7': (7, False), 'gauge30': (30, False),
+                'gauge90': (90, False), 'gaugepn30': (30, True),
+                'gaugepn90': (90, True)}
+_GAUGE_TOTAL_BOUNDS = {7: [0.01, 0.10, 0.25, 0.50, 0.75, 1.0, 1.5, 2.0, 2.5,
+                           3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0],
+                       30: [0.1, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 15,
+                            20, 25, 30, 40],
+                       90: [0.5, 1, 2, 3, 4, 6, 8, 10, 12, 15, 18, 21, 25, 30,
+                            35, 40, 50]}
+_PCT_NORMAL_BOUNDS = [0, 5, 10, 25, 50, 75, 90, 110, 125, 150, 200, 300, 400]
+_PCT_NORMAL_COLORS = ['#5a2d0c', '#8c4a15', '#b9722c', '#dba355', '#f0d08f',
+                      '#f7ecc8', '#f2f2f2', '#d2ecc4', '#9bd48f', '#55b567',
+                      '#1f8f5a', '#0d6b6b']
+
+
+def generate_gauge_map(which):
+    import fb_cpcprecip
+    days, pct = GAUGE_CHARTS[which]
+    logging.info(f"CPC gauge analysis, last {days} days"
+                 + (" (percent of normal)" if pct else "") + "...")
+    r = fb_cpcprecip.totals(days, want_normal=pct)
+    if r is None:
+        return None
+    stamp = r['last'].replace(hour=12)
+    span = (f"{r['first']:%d %b} \u2192 {r['last']:%d %b %Y} "
+            f"({days} days ending 12Z)")
+    if pct:
+        if r['norm_mm'] is None:
+            logging.error("The 1991-2020 normals come from NOAA PSL, which "
+                          "is not answering (it throttles); the totals chart "
+                          "needs only CPC and still draws. Try again later "
+                          "\u2014 the normals are kept once fetched.")
+            return None
+        field = fb_cpcprecip.percent_of_normal(r['obs_mm'], r['norm_mm'])
+        return _wpc_chart(
+            r['lon2d'], r['lat2d'], field, _PCT_NORMAL_BOUNDS,
+            _PCT_NORMAL_COLORS, '#063d52',
+            f"Observed Precipitation, Last {days} Days: Percent of Normal",
+            f"{fb_cpcprecip.CREDIT} \u00b7 {span} \u00b7 vs 1991-2020 "
+            f"\u00b7 blank where the normal is under 5 mm",
+            'Percent of 1991-2020 Normal', stamp, which, stamp,
+            zero_is_data=True, ticks=_PCT_NORMAL_BOUNDS)
+    inches = r['obs_mm'] / 25.4
+    return _wpc_chart(
+        r['lon2d'], r['lat2d'], inches, _GAUGE_TOTAL_BOUNDS[days],
+        _WPC_QPF_COLORS, '#a6a6a6',
+        f"Observed Precipitation, Last {days} Days (Gauges)",
+        f"{fb_cpcprecip.CREDIT} \u00b7 {span} \u00b7 max "
+        f"{_wpc_frame_max(inches, r['lat2d'], r['lon2d']):.2f}\" in frame",
+        'Observed Precipitation (in)', stamp, which, stamp,
+        ticks=_GAUGE_TOTAL_BOUNDS[days])
 
 
 
@@ -21918,6 +21976,11 @@ def run_wpcsnow3(): generate_wpc_winter_map('wpcsnow3')
 def run_wpcice1(): generate_wpc_winter_map('wpcice1')
 def run_wpcice2(): generate_wpc_winter_map('wpcice2')
 def run_wpcice3(): generate_wpc_winter_map('wpcice3')
+def run_gauge7(): generate_gauge_map('gauge7')
+def run_gauge30(): generate_gauge_map('gauge30')
+def run_gauge90(): generate_gauge_map('gauge90')
+def run_gaugepn30(): generate_gauge_map('gaugepn30')
+def run_gaugepn90(): generate_gauge_map('gaugepn90')
 def run_aqpm(): generate_aq_map('aqpm')
 def run_aqo3(): generate_aq_map('aqo3')
 def run_aqpmd1(): generate_aq_map('aqpmd1')
@@ -22035,7 +22098,8 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wpcsnow1', 'wpcsnow2', 'wpcsnow3',
                  'wpcice1', 'wpcice2', 'wpcice3', 'glmdens',
                  'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
-                 'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod'}
+                 'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod',
+                 'gauge7', 'gauge30', 'gauge90', 'gaugepn30', 'gaugepn90'}
 
 
 # ---------------------------------------------------------------------------
@@ -22259,6 +22323,9 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    for _q in GAUGE_CHARTS:
+        subparsers.add_parser(_q, parents=[sector_parent],
+                              help='CPC gauge analysis: observed precipitation total / percent of normal')
     for _q in GEOS_DUST:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help='NASA GEOS dust tracer (surface concentration / optical depth)')
@@ -22483,6 +22550,8 @@ def main(argv=None):
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
         'glmdens': run_glmdens,
+        'gauge7': run_gauge7, 'gauge30': run_gauge30, 'gauge90': run_gauge90,
+        'gaugepn30': run_gaugepn30, 'gaugepn90': run_gaugepn90,
         'geosdust': run_geosdust, 'geosaod': run_geosaod,
         'aqpm': run_aqpm, 'aqo3': run_aqo3,
         'aqpmd1': run_aqpmd1, 'aqpmd2': run_aqpmd2, 'aqpmd3': run_aqpmd3,

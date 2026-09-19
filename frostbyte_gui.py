@@ -1705,6 +1705,11 @@ PLAIN_ENGLISH = {
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
     "Dust Concentration (NASA GEOS)": "Dust actually in the air near the ground, from NASA's GEOS model, which carries dust as a tracer \u2014 where the plume IS, not where one could lift.",
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
+    "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
+    "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
+    "Gauge Precip: Last 90 Days": "Measured precipitation over the last 90 days \u2014 the season so far.",
+    "Percent of Normal: 30 Days": "The last 30 days' measured precipitation against the 1991-2020 average for the same days: brown is drier than normal, green wetter.",
+    "Percent of Normal: 90 Days": "The last 90 days against normal \u2014 where a drought is building or breaking.",
     "PM2.5 Now (NOAA AQM)": "Fine particles in the air this hour (smoke, haze, soot), from NOAA's air-quality model, in the EPA index's colors.",
     "Ozone Now (NOAA AQM)": "Ground-level ozone this hour from NOAA's air-quality model, in the EPA index's colors.",
     "15-min Reflectivity (HRRR)": "The HRRR's simulated radar every 15 minutes: each hour's frame shows its four quarter hours side by side, so a storm line's motion can be followed between the hourly charts. HRRR only, hours 1-18.",
@@ -21424,6 +21429,13 @@ class WeatherLauncherApp(QMainWindow):
                                            "Mesoscale Discussions (SPC + WPC)",
                                            # GLM counted, not dotted
                                            "Lightning Flash Density (GLM, 30 min)"]
+                # What the gauges measured (fb_cpcprecip): CPC's daily
+                # analysis summed, and set against the 1991-2020 normal.
+                groups["Observed Precip"] = [
+                    "Gauge Precip: Last 7 Days", "Gauge Precip: Last 30 Days",
+                    "Gauge Precip: Last 90 Days",
+                    "Percent of Normal: 30 Days",
+                    "Percent of Normal: 90 Days"]
                 # NOAA's air-quality model (fb_aqm): the hour under way,
                 # then the three days the EPA's index is forecast for.
                 groups["Air Quality"] = [
@@ -25847,6 +25859,11 @@ class WeatherLauncherApp(QMainWindow):
         "Mesoscale Discussions (SPC + WPC)": "md",
         "Lightning Flash Density (GLM, 30 min)": "glmdens",
         "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
+        "Gauge Precip: Last 7 Days": "gauge7",
+        "Gauge Precip: Last 30 Days": "gauge30",
+        "Gauge Precip: Last 90 Days": "gauge90",
+        "Percent of Normal: 30 Days": "gaugepn30",
+        "Percent of Normal: 90 Days": "gaugepn90",
         "24-h PM2.5 Day 1": "aqpmd1", "24-h PM2.5 Day 2": "aqpmd2",
         "24-h PM2.5 Day 3": "aqpmd3", "Max 8-h Ozone Day 1": "aqo3d1",
         "Max 8-h Ozone Day 2": "aqo3d2", "Max 8-h Ozone Day 3": "aqo3d3",
