@@ -21407,7 +21407,9 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Hazards (WWA)"] = ["Convective Hazards",
                                            "Non-Convective W/W",
                                            "Advisories",
-                                           "Mesoscale Discussions (SPC + WPC)"]
+                                           "Mesoscale Discussions (SPC + WPC)",
+                                           # GLM counted, not dotted
+                                           "Lightning Flash Density (GLM, 30 min)"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
                 # The analysis half of COD's winter menu: the two rows that
                 # are a state of the column rather than an accumulation.
@@ -25810,6 +25812,7 @@ class WeatherLauncherApp(QMainWindow):
         "Non-Convective W/W": "wwanc",
         "Advisories": "wwaadv",
         "Mesoscale Discussions (SPC + WPC)": "md",
+        "Lightning Flash Density (GLM, 30 min)": "glmdens",
     }
 
     # Forecast-catalog labels -> forecast_maps subcommand. A CLASS constant

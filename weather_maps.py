@@ -14398,6 +14398,93 @@ def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
 
 
 # ====================================================================
+# --- GLM LIGHTNING: flash DENSITY -----------------------------------
+# ====================================================================
+# The satellite pages draw GLM flashes as points, which is the right picture
+# of the last five minutes and the wrong one of the last half hour: ten
+# thousand dots are a blob, and a blob has no scale. This is the same data
+# counted instead of dotted -- flashes per 100 km2 per hour on a 0.1 degree
+# mesh -- so a line of storms shows where it is electrically busiest.
+# sat.py owns GLM (the granule finder follows the operational/standby bird
+# swap, the loader drops quality-flagged flashes); this only counts what they
+# return, from BOTH birds, since neither sees the whole CONUS well.
+GLM_DENSITY_MINUTES = 30
+GLM_DENSITY_RES = 0.1
+_GLM_DENS_BOUNDS = [0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256]
+_GLM_DENS_COLORS = ['#3b4cc0', '#5a78e0', '#7fa6f0', '#a9cdf0', '#f2e08a',
+                    '#f5b14a', '#ee7a2e', '#d83a2a', '#a51a4a']
+
+
+def _glm_density_flashes(end_dt, minutes):
+    """(lon, lat) of every good flash in the window, from both GOES birds,
+    granules opened in parallel (a half hour is ~90 twenty-second files a
+    bird). Overlap between the birds is left in: a flash both of them saw is
+    rare against the count, and picking a winner per cell is a seam."""
+    import sat
+    from concurrent.futures import ThreadPoolExecutor
+    urls = []
+    for bird in ('goes_east', 'goes_west'):
+        try:
+            urls += sat.get_glm_files_window(bird, end_dt, minutes * 60)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning(f"GLM {bird}: {e}")
+    if not urls:
+        return None
+
+    def one(u):
+        got = sat.load_glm_flashes([u], end_dt, minutes * 60)
+        return None if not got else (got['lon'], got['lat'])
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        parts = [p_ for p_ in ex.map(one, urls) if p_ is not None]
+    if not parts:
+        return np.array([]), np.array([])
+    return (np.concatenate([p_[0] for p_ in parts]),
+            np.concatenate([p_[1] for p_ in parts]))
+
+
+def glm_flash_density(lon, lat, extent, minutes, res=GLM_DENSITY_RES):
+    """Flash counts on a `res`-degree mesh over `extent`, as flashes per
+    100 km2 per hour -> (density2d, lon2d, lat2d). The cell's true area is
+    used (it shrinks with the cosine of latitude), so a count in Minnesota
+    and one in Florida mean the same thing."""
+    w, e, so, no = extent
+    xe = np.arange(w, e + res, res)
+    ye = np.arange(so, no + res, res)
+    cnt, _x, _y = np.histogram2d(np.asarray(lon, dtype='float64'),
+                                 np.asarray(lat, dtype='float64'),
+                                 bins=[xe, ye])
+    cnt = cnt.T
+    lon2d, lat2d = np.meshgrid(0.5 * (xe[:-1] + xe[1:]),
+                               0.5 * (ye[:-1] + ye[1:]))
+    area = (res * 111.195) ** 2 * np.cos(np.radians(lat2d))
+    return cnt / np.maximum(area, 1e-6) * 100.0 / (minutes / 60.0), lon2d, lat2d
+
+
+def generate_glm_density_map(minutes=GLM_DENSITY_MINUTES):
+    logging.info(f"GLM lightning flash density, last {minutes} min...")
+    end_dt = datetime.now(timezone.utc)
+    try:
+        got = _glm_density_flashes(end_dt, minutes)
+    except Exception as e:
+        logging.error(f"GLM flashes unavailable: {e}")
+        return None
+    if got is None:
+        logging.error("No GLM granules reachable on either GOES bird.")
+        return None
+    lon, lat = got
+    dens, lon2d, lat2d = glm_flash_density(lon, lat, EXTENT, minutes)
+    n_in = int(((lon >= EXTENT[0]) & (lon <= EXTENT[1])
+                & (lat >= EXTENT[2]) & (lat <= EXTENT[3])).sum()) if lon.size else 0
+    dens_s = gaussian_filter(dens, 0.7)
+    return _wpc_chart(
+        lon2d, lat2d, dens_s, _GLM_DENS_BOUNDS, _GLM_DENS_COLORS, '#ffffff',
+        f"GLM Lightning Flash Density \u2014 Last {minutes} Minutes",
+        f"GOES-East + GOES-West GLM \u00b7 {n_in:,} flashes in frame \u00b7 "
+        f"peak {float(dens.max()) if dens.size else 0.0:.0f} per 100 km\u00b2 per hour",
+        'Flashes per 100 km\u00b2 per hour', end_dt, 'glmdens', end_dt)
+
+
+# ====================================================================
 # --- WPC QPF: the forecasters' own rainfall ---------------------------
 # ====================================================================
 # The Outlooks group had WPC's excessive-rain RISK (ERO) but not the AMOUNTS
@@ -21468,6 +21555,7 @@ def run_md(): generate_md_map(radar=_HAZARD_RADAR)
 def run_spc1(): generate_outlook_map('spc', 1)
 def run_spc2(): generate_outlook_map('spc', 2)
 def run_spc3(): generate_outlook_map('spc', 3)
+def run_glmdens(): generate_glm_density_map()
 def run_wpcsnow1(): generate_wpc_winter_map('wpcsnow1')
 def run_wpcsnow2(): generate_wpc_winter_map('wpcsnow2')
 def run_wpcsnow3(): generate_wpc_winter_map('wpcsnow3')
@@ -21581,7 +21669,7 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wwanc', 'wwaadv', 'md',
                  'wpcqpf1', 'wpcqpf2', 'wpcqpf3', 'wpcqpf5d', 'wpcqpf7d',
                  'wpcsnow1', 'wpcsnow2', 'wpcsnow3',
-                 'wpcice1', 'wpcice2', 'wpcice3'}
+                 'wpcice1', 'wpcice2', 'wpcice3', 'glmdens'}
 
 
 # ---------------------------------------------------------------------------
@@ -21805,6 +21893,8 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    subparsers.add_parser('glmdens', parents=[sector_parent],
+                          help='GLM lightning flash density, last 30 minutes (both GOES birds)')
     for _q, (_stem, _end, _what, _day) in WPC_WINTER.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC winter probability, {_what}, {_day}')
@@ -22020,6 +22110,7 @@ def main(argv=None):
         'mueshear': run_mueshear, 'mleshear': run_mleshear,
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
+        'glmdens': run_glmdens,
         'wpcsnow1': run_wpcsnow1, 'wpcsnow2': run_wpcsnow2,
         'wpcsnow3': run_wpcsnow3, 'wpcice1': run_wpcice1,
         'wpcice2': run_wpcice2, 'wpcice3': run_wpcice3,

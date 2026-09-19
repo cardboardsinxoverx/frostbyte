@@ -674,3 +674,26 @@ def test_the_canadian_models_are_named_files_on_a_dated_path(monkeypatch):
     finally:
         fm.MODEL, fm.RUN_DT, fm.FHR = keep
         fm._MSC_FIELDS.clear()
+
+
+def test_flash_density_means_the_same_thing_at_every_latitude():
+    """Flashes per 100 km2 per hour, on the cell's TRUE area: the same ten
+    flashes in one 0.1 degree cell are a denser storm in Minnesota (a smaller
+    cell) than in Florida, and half an hour of them is twice the hourly rate."""
+    import weather_maps as wm
+    ext = [-100.0, -80.0, 24.0, 50.0]
+    lon = np.r_[np.full(10, -90.05), np.full(10, -90.05)]
+    lat = np.r_[np.full(10, 27.05), np.full(10, 47.05)]
+    d, lon2d, lat2d = wm.glm_flash_density(lon, lat, ext, minutes=30)
+    j = int(np.argmin(np.abs(lon2d[0] - -90.05)))
+    fl = d[int(np.argmin(np.abs(lat2d[:, 0] - 27.05))), j]
+    mn = d[int(np.argmin(np.abs(lat2d[:, 0] - 47.05))), j]
+    assert fl > 0 and mn > fl
+    assert mn / fl == pytest.approx(np.cos(np.radians(27.05))
+                                    / np.cos(np.radians(47.05)), rel=1e-3)
+    hour, _a, _b = wm.glm_flash_density(lon, lat, ext, minutes=60)
+    assert d.max() == pytest.approx(2.0 * hour.max())
+    area = (0.1 * 111.195) ** 2 * np.cos(np.radians(27.05))
+    assert fl == pytest.approx(10.0 / area * 100.0 / 0.5, rel=1e-6)
+    empty, _a, _b = wm.glm_flash_density(np.array([]), np.array([]), ext, 30)
+    assert float(empty.max()) == 0.0 and "glmdens" in wm._CURRENT_ONLY
