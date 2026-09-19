@@ -8559,8 +8559,16 @@
   }
 
   /* The translucent corner mark the imagery pages wear, COD-style --
-     bottom left, ABOVE whatever bottom plate is up, part of the canvas so
-     an export keeps it. */
+     bottom RIGHT, ABOVE whatever bottom plate is up, part of the canvas so
+     an export keeps it.
+
+     It was bottom left, which is where this page puts its legends: the
+     colorbar's plate starts 6 px from the left edge and stands 84 px tall,
+     so on any field with a fill the mark was drawn and then papered over
+     (Evan, 2026-09-18: "buried under a legend"). Nothing of the page's own
+     lives in the bottom-right corner -- the overlay keys hang off the
+     right edge but are centred on it -- so that is where a mark can be
+     read. */
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     ctx.save();
@@ -8573,7 +8581,7 @@
     var sy = (r0.height ? cv.height / r0.height : 1);
     var px = Math.max(11, Math.round(15 * sy));
     ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
-    ctx.textAlign = "left";
+    ctx.textAlign = "right";
     ctx.textBaseline = "alphabetic";
     ctx.shadowColor = "rgba(0,0,0,.8)";
     ctx.shadowBlur = 3;
@@ -8586,7 +8594,7 @@
        one. Floored at the text height so a pane too short to hold both
        still shows the mark rather than drawing it off the top. */
     var y = H - bottomChromePx() - Math.round(px * 1.5);
-    ctx.fillText("FrostByte", Math.round(px * 0.9), Math.max(px, y));
+    ctx.fillText("FrostByte", W - Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
 
