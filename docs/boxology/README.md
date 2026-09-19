@@ -4,10 +4,14 @@ The per-run results behind every number in sections 9-10 of the Boxology
 preprint, the typhoon track drawn on its figures, and the commands that made
 both.
 
-- `boxology_preprint.pdf` / `.tex`, `figs/` — the manuscript (revision 3, 18 September 2026)
-  and the six figures it includes. The PDF is the pdfLaTeX build of this source;
-  rebuild with `pdflatex boxology_preprint.tex` from this directory. The availability
-  statement still carries its repository URL/DOI placeholder.
+- `boxology_preprint.pdf` / `.tex`, `figs/` — the manuscript (revision 3, EarthArXiv
+  version 3) and the six figures it includes. The PDF is the pdfLaTeX build of this
+  source; rebuild with `pdflatex boxology_preprint.tex` from this directory. The
+  availability statement carries the public repository
+  (https://github.com/cardboardsinxoverx/boxology), its Zenodo archive
+  (https://doi.org/10.5281/zenodo.22844862), and the companion technical reference
+  (https://doi.org/10.5281/zenodo.22844942); no placeholders remain. The manuscript
+  and figures are CC BY 4.0, unlike the code.
 - `results/verify_12cycles_4windows.json` / `.log` — sec. 9, 12 cycles x 4 windows (48 runs)
 - `results/consistency_fig3_2026090712.json` — sec. 10, the three consistency checks on the Figure 3 case
 - `krovanh_jma_track.csv` — Krovanh (2624), Japan Meteorological Agency track data as archived by
