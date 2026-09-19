@@ -2011,8 +2011,10 @@ SATRAD_SUBTAB_HINTS = {
              "velocity, SRM, ZDR, CC, KDP, precip, VIL, echo tops, VWP, HHC "
              "— the COD NEXLAB menu). Picking a product LOADS it into the "
              "pane, newest scan first, and ▶ plays the loop — nothing is "
-             "filed. The Mosaics option (NOAA MRMS + RainViewer worldwide) "
-             "keeps the 🌍 globe / 🗺 sector picker pair, each with its own "
+             "filed until the side strip's ⤓ saves the loaded scans as a "
+             "GIF, an MP4 or a ZIP. The Mosaics option (NOAA MRMS + "
+             "RainViewer worldwide) keeps the 🌍 globe / 🗺 sector picker "
+             "pair, each with its own "
              "⤓ Generate.",
 }
 

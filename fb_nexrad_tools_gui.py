@@ -30,7 +30,8 @@ TOOLS = (
     ("status", "!", "Radar status message — the site's latest NWS outage / "
                     "free-text notice (FTM)"),
     ("share", "🔗", "Share — copy this scan, or the same view on COD"),
-    ("save", "⤓", "Save the loop — pick how many scans, then GIF or ZIP"),
+    ("save", "⤓", "Save the loop — pick how many scans, then GIF, MP4 or "
+                   "ZIP"),
 )
 
 
@@ -256,8 +257,13 @@ _EVENT_COLOR = {
 
 
 class SaveDialog(QDialog):
-    """COD's "Save Data": how many scans, then ZIP or GIF. `kind` is set to
-    'zip' or 'gif' when the reader picks one."""
+    """COD's "Save Data": how many scans, then ZIP, GIF or MP4. `kind` is set
+    to 'zip', 'gif' or 'mp4' when the reader picks one.
+
+    MP4 is grayed, and says why on its face, where the machine has no ffmpeg
+    to encode with — the same way the share menu grays a COD link for a radar
+    COD does not carry. A button that fails after the reader has already
+    chosen how many scans to keep is worse than one that never offered."""
 
     def __init__(self, parent, loaded):
         super().__init__(parent)
@@ -276,11 +282,18 @@ class SaveDialog(QDialog):
         row.addStretch(1)
         v.addLayout(row)
         btns = QHBoxLayout()
+        have_ffmpeg = bool(nexrad_tools.ffmpeg_exe())
         for kind, label, tip in (
                 ("zip", "ZIP", "The scans as PNGs, one file each"),
-                ("gif", "GIF", "One animated loop, newest scan held")):
+                ("gif", "GIF", "One animated loop, newest scan held"),
+                ("mp4", "MP4" if have_ffmpeg else "MP4 — needs ffmpeg",
+                 "One H.264 video, newest scan held — every color the scans "
+                 "have, in about half a GIF's size" if have_ffmpeg else
+                 "No ffmpeg on this machine. Install ffmpeg, or: pip "
+                 "install imageio-ffmpeg")):
             b = QPushButton(label)
             b.setToolTip(tip)
+            b.setEnabled(kind != "mp4" or have_ffmpeg)
             b.clicked.connect(lambda _c=False, k=kind: self._pick(k))
             btns.addWidget(b)
         cancel = QPushButton("Cancel")

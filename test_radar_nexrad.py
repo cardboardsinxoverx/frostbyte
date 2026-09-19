@@ -912,15 +912,22 @@ def _save_host(gui, tmp_path, monkeypatch, frames):
     """A bare QWidget standing in for the launcher (the save's dialogs and
     relay need a real parent), carrying a pane loaded with `frames`. The
     output root is tmp_path, and Popen is stubbed so no run of this test
-    can open a file manager on the desk it runs on."""
+    can open a file manager on the desk it runs on. ffmpeg is let through:
+    the MP4 save IS a Popen, and stubbing it out would test the stub."""
     import fb_paths
     from PyQt6.QtWidgets import QWidget
     out_root = tmp_path / "output"
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out_root))
     monkeypatch.setenv("FROSTBYTE_OUTPUT", str(out_root))
     opened = []
-    monkeypatch.setattr(gui.subprocess, "Popen",
-                        lambda *a, **k: opened.append(a))
+    real_popen = gui.subprocess.Popen
+
+    def popen(*a, **k):
+        cmd = (a[0] if a else k.get("args")) or []
+        if cmd and os.path.basename(str(cmd[0])).startswith("ffmpeg"):
+            return real_popen(*a, **k)
+        opened.append(a)
+    monkeypatch.setattr(gui.subprocess, "Popen", popen)
     viewer = gui.NexradSiteViewer()
     viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames))
     for valid, path in frames:
@@ -977,6 +984,64 @@ def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
     with zipfile.ZipFile(written[0]) as z:
         assert z.namelist() == [os.path.basename(p) for _v, p in frames[1:]]
     assert not opened
+
+
+def test_the_save_dialog_offers_mp4_and_files_one(monkeypatch, tmp_path):
+    """MP4 sits beside GIF and ZIP, and picking it lands a playable video in
+    the same radar_nexrad folder under the same name, extension apart."""
+    if not __import__("nexrad_tools").ffmpeg_exe():
+        pytest.skip("no ffmpeg on this machine")
+    gui, app = _qt()
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    frames = _scan_files(str(tmp_path / "panel"), ["1400", "1405", "1410"])
+    host, viewer, out_root, opened = _save_host(gui, tmp_path, monkeypatch,
+                                                frames)
+
+    def answer(w):
+        if isinstance(w, ntg.SaveDialog):
+            next(b for b in w.findChildren(QPushButton)
+                 if b.text() == "MP4").click()
+        else:
+            w.reject()
+
+    with _modals_answered(answer) as seen:
+        gui.WeatherLauncherApp._nexrad_save(host, "KFFC", "N0B", "KFFC")
+        deadline = time.monotonic() + 30
+        while (viewer._status.text().startswith("saving")
+               and time.monotonic() < deadline):
+            app.processEvents()
+            time.sleep(0.01)
+    assert seen and isinstance(seen[0], ntg.SaveDialog)
+    assert viewer._status.text().startswith("saved"), viewer._status.text()
+    written = _files_under(out_root)
+    assert [os.path.basename(p) for p in written] == [
+        "kffc_n0b_3f_20260909_1410.mp4"]
+    assert os.path.getsize(written[0]) > 0
+    assert not opened
+
+
+def test_mp4_is_grayed_when_there_is_no_ffmpeg(monkeypatch):
+    """No encoder on the machine: the button says so on its face rather than
+    taking the pick and failing after the reader chose a frame count."""
+    gui, _app = _qt()                                        # noqa: F841
+    import nexrad_tools
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    monkeypatch.setattr(nexrad_tools, "ffmpeg_exe", lambda: "")
+    dlg = ntg.SaveDialog(None, 12)
+    _qt_kept.append(dlg)
+    mp4 = [b for b in dlg.findChildren(QPushButton) if "MP4" in b.text()]
+    assert len(mp4) == 1 and not mp4[0].isEnabled()
+    assert "ffmpeg" in mp4[0].text() and "ffmpeg" in mp4[0].toolTip()
+    for other in ("GIF", "ZIP"):
+        assert next(b for b in dlg.findChildren(QPushButton)
+                    if b.text() == other).isEnabled()
+    monkeypatch.setattr(nexrad_tools, "ffmpeg_exe", lambda: "/usr/bin/ffmpeg")
+    dlg2 = ntg.SaveDialog(None, 12)
+    _qt_kept.append(dlg2)
+    assert next(b for b in dlg2.findChildren(QPushButton)
+                if b.text() == "MP4").isEnabled()
 
 
 def test_save_with_nothing_loaded_or_a_cancelled_dialog_writes_nothing(
