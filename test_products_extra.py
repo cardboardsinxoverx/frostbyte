@@ -577,3 +577,27 @@ def test_the_rrfs_tier_reaches_alaska_hawaii_and_puerto_rico(monkeypatch):
     assert "prslev.2p5km.f003.hi.grib2.idx" in heads[-1]
     assert "prslev.3km." in wm._RRFS_FILE.format(hh=13, res="3km", fhr=3,
                                                   dom="ak")
+
+
+def test_wpc_qpf_takes_the_newest_issuance_of_each_kind(monkeypatch):
+    """WPC's directory holds several days of issuances; the newest file of a
+    kind is the forecast in force. The five charts are current-only (there is
+    no archive to scroll) and every one has a parser and a runner."""
+    import weather_maps as wm
+    listing = ('<a href="p24m_2026091900f024.grb">x</a>'
+               '<a href="p24m_2026091912f024.grb">x</a>'
+               '<a href="p24m_2026092000f096.grb">x</a>'      # no f024 of its own
+               '<a href="p120m_2026091912f120.grb">x</a>')
+
+    class R:
+        text = listing
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(wm.requests, "get", lambda *a, **k: R())
+    issued, url = wm._wpc_qpf_newest("p24m", 24)
+    assert url.endswith("p24m_2026091912f024.grb") and issued.hour == 12
+    assert wm._wpc_qpf_newest("p168m", 168) is None
+    for sub in wm.WPC_QPF:
+        assert sub in wm._CURRENT_ONLY and callable(getattr(wm, f"run_{sub}"))

@@ -21330,6 +21330,11 @@ class WeatherLauncherApp(QMainWindow):
                          "WPC Excessive Rain (Day 1)",
                          "WPC Excessive Rain (Day 2)",
                          "WPC Excessive Rain (Day 3)",
+                         # the AMOUNTS the risk is drawn from: WPC's own
+                         # forecaster QPF (weather_maps.generate_wpc_qpf_map)
+                         "WPC QPF (Day 1)", "WPC QPF (Day 2)",
+                         "WPC QPF (Day 3)", "WPC QPF (Days 1-5)",
+                         "WPC QPF (Days 1-7)",
                          "SPC Fire Wx Outlook (Day 1)",
                          "CPC 6-10 Day Temp Outlook",
                          "CPC 6-10 Day Precip Outlook",
@@ -25770,6 +25775,9 @@ class WeatherLauncherApp(QMainWindow):
         "WPC Excessive Rain (Day 1)": "ero1",
         "WPC Excessive Rain (Day 2)": "ero2",
         "WPC Excessive Rain (Day 3)": "ero3",
+        "WPC QPF (Day 1)": "wpcqpf1", "WPC QPF (Day 2)": "wpcqpf2",
+        "WPC QPF (Day 3)": "wpcqpf3", "WPC QPF (Days 1-5)": "wpcqpf5d",
+        "WPC QPF (Days 1-7)": "wpcqpf7d",
         "SPC Fire Wx Outlook (Day 1)": "fire1",
         "SPC Tornado Outlook (Day 1)": "torn1",
         "SPC Tornado Outlook (Day 2)": "torn2",
