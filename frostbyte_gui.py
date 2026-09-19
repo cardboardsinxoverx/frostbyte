@@ -21549,6 +21549,14 @@ class WeatherLauncherApp(QMainWindow):
                 # the AQM is its own 72-hour run (forecast_maps._fcst_aq).
                 groups["Air Quality"] = ["Hourly PM2.5 (NOAA AQM)",
                                          "Hourly Ozone (NOAA AQM)"]
+            else:
+                # Every regional engine sums GFS snowfall over its own frame
+                # (fb_products_extra.SNOW_EXTRA -> snow_maps.accumulate_box),
+                # under the CONUS engine's subcommand names.
+                groups["Winter Wx"] = ["24-h Snowfall (10:1)",
+                                       "Total Snowfall (10:1)",
+                                       "24-h Snowfall (Kuchera)",
+                                       "Total Snowfall (Kuchera)"]
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)

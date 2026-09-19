@@ -116,6 +116,45 @@ def _geos_runner(pipe, prefix, sub):
     return run
 
 
+# FORECAST SNOWFALL for the regional engines, under the CONUS engine's own
+# subcommand names (forecast_maps sn24 / sntot / snk24 / snktot) so one GUI
+# table serves both. The arithmetic is snow_maps' (GFS buckets x ratio x the
+# model's snow fraction); the frame and the hour are the engine's.
+SNOW_EXTRA = {
+    # sub: (ratio, hours back or None for the whole run, title tail, help)
+    'sn24': ('ten', 24, '24-h Snowfall (10:1)',
+             'GFS 24-h snowfall ending at the forecast hour, 10:1'),
+    'sntot': ('ten', None, 'Total Snowfall (10:1)',
+              'GFS snowfall since the run began, 10:1'),
+    'snk24': ('kuchera', 24, '24-h Snowfall (Kuchera)',
+              'GFS 24-h snowfall ending at the forecast hour, Kuchera ratio'),
+    'snktot': ('kuchera', None, 'Total Snowfall (Kuchera)',
+               'GFS snowfall since the run began, Kuchera ratio'),
+}
+
+
+def _snow_runner(pipe, prefix, sub):
+    def run():
+        import logging
+        import re
+        import weather_maps as wm
+        g = pipe.__globals__
+        ratio, back, tail, _help = SNOW_EXTRA[sub]
+        fhr = int(g.get('FHR') or 0)
+        if fhr <= 0 or g.get('VALID_DT') is None:
+            # INFO, as the CONUS engine says it: in a loop from hour 0 this
+            # is the expected first frame, not a failure
+            logging.info("    F000 skipped \u2014 snowfall is a forecast sum, "
+                         "and at the analysis there is nothing to add up yet.")
+            return
+        title = g['_fx_title'](prefix + tail)
+        m = re.search(r'\u2014 ([^:]+):', title)
+        slug = re.sub(r'[^a-z0-9]+', '', (m.group(1) if m else 'region').lower())
+        wm.regional_snowfall_chart(ratio, back, g['VALID_DT'], title,
+                                   f"{sub}_{slug}{g['_fhr_tag']()}")
+    return run
+
+
 def _runner(pipe, prefix, spec):
     level, variable, cmap, tail, cb_label, levels, _help = spec
 
@@ -136,6 +175,9 @@ def register(commands, pipe, prefix):
     for sub in GEOS_EXTRA:
         if sub not in commands:
             commands[sub] = _geos_runner(pipe, prefix, sub)
+    for sub in SNOW_EXTRA:
+        if sub not in commands:
+            commands[sub] = _snow_runner(pipe, prefix, sub)
     return commands
 
 
@@ -145,4 +187,6 @@ def parser_entries(have=()):
     return ([(sub, spec[6]) for sub, spec in UA_EXTRA.items()
              if sub not in set(have)]
             + [(sub, spec[1]) for sub, spec in GEOS_EXTRA.items()
+               if sub not in set(have)]
+            + [(sub, spec[3]) for sub, spec in SNOW_EXTRA.items()
                if sub not in set(have)])

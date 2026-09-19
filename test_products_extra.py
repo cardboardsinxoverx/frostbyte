@@ -1067,3 +1067,32 @@ def test_a_lambert_field_lands_on_a_mesh_with_its_corners_clear():
     assert mid == pytest.approx(40.0, abs=0.2)
     assert np.isnan(out[0, 0]) and np.isnan(out[-1, -1])
     assert gx.shape == gy.shape == out.shape
+
+
+# ---- forecast snowfall on the regional engines ----------------------------
+def test_a_snowfall_window_sits_on_the_gfs_ladder_and_needs_a_posted_end():
+    import snow_maps as sm
+    from datetime import datetime, timezone
+    at = lambda d, h: datetime(2026, 9, d, h, tzinfo=timezone.utc)
+    run = at(19, 12)
+    assert sm.snow_window(at(23, 12), run) == (0, 96)
+    assert sm.snow_window(at(23, 12), run, 24) == (72, 96)
+    assert sm.snow_window(at(23, 15), run, 24) == (72, 96)     # snaps back
+    assert sm.snow_window(at(20, 6), run, 24) == (0, 18)       # clipped at 0
+    assert sm.snow_window(at(19, 15), run) is None             # nothing yet
+    # the 18Z run is up to F078 only: a day-five total must come off the 12Z
+    posted = lambda url: not ("t18z" in url and int(url[-7:-4]) > 78)
+    got = sm.resolve_cycle_reaching(at(24, 12), now=at(19, 22), head=posted)
+    assert got == at(19, 12)
+    assert sm.resolve_cycle_reaching(at(22, 0), now=at(19, 22),
+                                     head=posted) == at(19, 18)
+
+
+def test_every_regional_engine_sums_snow_under_the_conus_names():
+    import mideast_weather_maps as me
+    import forecast_maps as fm
+    assert set(px.SNOW_EXTRA) == {"sn24", "sntot", "snk24", "snktot"}
+    assert set(px.SNOW_EXTRA) <= set(me.COMMANDS) and \
+        set(px.SNOW_EXTRA) <= set(fm.COMMANDS)
+    assert {s for s, _ in px.parser_entries()} >= set(px.SNOW_EXTRA)
+    assert {r for r, *_ in px.SNOW_EXTRA.values()} == {"ten", "kuchera"}

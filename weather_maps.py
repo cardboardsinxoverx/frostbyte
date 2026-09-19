@@ -14737,6 +14737,46 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     return out_path
 
 
+
+# ---------------- Forecast snowfall on a REGIONAL engine's frame ----------
+def regional_snowfall_chart(ratio, hours_back, valid, title, file_tag):
+    """GFS snowfall ending at `valid` over the calling engine's EXTENT:
+    snow_maps' accumulator (its Kuchera formula is THE one here), this
+    module's banded chart. ratio 'ten' | 'kuchera'; hours_back None = since
+    the run began. The window sits on the GFS's 6-hour ladder, so its end can
+    fall up to five hours before the frame's hour -- the source line says
+    exactly which hours were summed."""
+    import snow_maps
+    try:
+        run = snow_maps.resolve_cycle_reaching(valid)
+        win = snow_maps.snow_window(valid, run, hours_back)
+        if win is None:
+            logging.error("Nothing to sum yet: the snowfall charts start six "
+                          "hours into the GFS run.")
+            return None
+        h0, h1 = win
+        ext = list(EXTENT)
+        lon, lat, snow_k, snow_10, run = snow_maps.accumulate_box(
+            [ext[0] - 1, ext[1] + 1, ext[2] - 1, ext[3] + 1], h0, h1, run=run)
+    except Exception as e:
+        logging.error(f"GFS snowfall fetch failed: {e}")
+        return None
+    field = snow_k if ratio == 'kuchera' else snow_10
+    end = run + timedelta(hours=h1)
+    src = (f"GFS 0.25\u00b0 run {run:%d %b %HZ} \u00b7 F{h0:03d}\u2192"
+           f"F{h1:03d} ({run + timedelta(hours=h0):%d %b %HZ} \u2192 "
+           f"{end:%d %b %HZ}) \u00b7 "
+           + ("Kuchera ratio" if ratio == 'kuchera' else "10:1 ratio")
+           + f" \u00d7 the model's snow fraction \u00b7 max "
+             f"{_wpc_frame_max(field, lat, lon):.1f}\" in frame")
+    return _wpc_chart(lon, lat, field, snow_maps.SNOWFALL_LEVELS,
+                      snow_maps.SNOWFALL_COLORS[:len(snow_maps.SNOWFALL_LEVELS)
+                                                - 1],
+                      snow_maps.SNOWFALL_COLORS[-1], title, src,
+                      'Accumulated Snowfall (in)', end, file_tag, end,
+                      ticks=snow_maps.SNOWFALL_LEVELS)
+
+
 # ---------------- WPC's Winter Storm Severity Index ----------------------
 # Not how much snow: how much TROUBLE. WPC folds the NDFD's snow, ice, wind
 # and temperature into where people live and what the ground is, and posts

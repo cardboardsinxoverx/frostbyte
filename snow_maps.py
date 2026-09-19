@@ -575,6 +575,114 @@ def accumulate_snowfall(region, hours, run=None):
     return lon2d, lat2d, snow_k, snow_10, run, tmax_last
 
 
+def resolve_cycle_reaching(valid, now=None, head=None):
+    """The newest GFS cycle whose file for the LAST step of a snowfall ending
+    at `valid` is posted. A cycle fills in over an hour and a half, and
+    _gfs_resolve_cycle asks only for f000 -- so for a day-five total it names
+    a run whose day five is not there yet."""
+    now = now or datetime.now(timezone.utc)
+    if head is None:
+        def head(url):
+            try:
+                return requests.head(url, timeout=20).status_code == 200
+            except Exception:                       # noqa: BLE001
+                return False
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(GFS_CYCLES, reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=3) or run >= valid:
+                continue
+            win = snow_window(valid, run)
+            if win is None or win[1] > 384:
+                continue
+            if head(f"{GFS_PUB}/gfs.{run:%Y%m%d}/{hh:02d}/atmos/"
+                    f"gfs.t{hh:02d}z.pgrb2.0p25.f{win[1]:03d}.idx"):
+                return run
+    raise RuntimeError("No posted GFS 0.25 cycle reaches that hour yet.")
+
+
+def snow_window(valid, run, hours_back=None, step=6):
+    """(h0, h1) on the GFS's 6-hour ladder for a snowfall ending at `valid`
+    off `run`: h1 is the last whole step at or before the valid time, h0 the
+    step `hours_back` before it (None = the run's start). None when there is
+    nothing to sum yet."""
+    h1 = int((valid - run).total_seconds() // 3600) // step * step
+    if h1 < step:
+        return None
+    h0 = 0 if hours_back is None else max(0, h1 - int(hours_back))
+    return (h0, h1) if h1 > h0 else None
+
+
+def _step_cached(run, fhr, box):
+    """One decoded GFS step for one box, kept on disk: a forecast loop asks
+    for hour 6 again at every frame after it, and a run's file never
+    changes."""
+    key = "_".join(f"{v:g}" for v in box).replace("-", "m")
+    path = os.path.join(CACHE_DIR, "steps",
+                        f"{run:%Y%m%d%H}_f{fhr:03d}_{key}.npz")
+    try:
+        with np.load(path) as z:
+            return tuple(z[k] for k in ("lon", "lat", "apcp", "tmax", "csnow"))
+    except (OSError, ValueError, KeyError):
+        pass
+    p = _gfs_grib(run, fhr, box)
+    try:
+        got = _read_gfs_step(p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".part.npz"
+        np.savez_compressed(tmp, lon=got[0], lat=got[1], apcp=got[2],
+                            tmax=got[3], csnow=got[4])
+        os.replace(tmp, path)
+        cut = time.time() - 2 * 86400
+        for n in os.listdir(os.path.dirname(path)):
+            q = os.path.join(os.path.dirname(path), n)
+            if os.path.getmtime(q) < cut:
+                os.unlink(q)
+    except OSError:
+        pass
+    return got
+
+
+def accumulate_box(box, h0, h1, run=None):
+    """Snowfall over (h0, h1] for ANY box [w, e, s, n] -- the regional chart
+    engines borrow this for their own frame (fb_products_extra). The same
+    arithmetic as accumulate_snowfall: per 6 h step the fresh liquid (the
+    run total, differenced) times the ratio times the snow fraction.
+    -> (lon2d, lat2d, kuchera_in, ten_in, run)."""
+    if run is None:
+        run = _gfs_resolve_cycle()
+    box = [max(-180.0, float(box[0])), min(180.0, float(box[1])),
+           max(-90.0, float(box[2])), min(90.0, float(box[3]))]
+    steps = ([h0] if h0 > 0 else []) + list(range(h0 + 6, h1 + 1, 6))
+    from concurrent.futures import ThreadPoolExecutor
+    # three at a time: NOMADS refuses a burst, and a loop asks for these
+    # steps once (they are on disk for every later frame)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        results = dict(zip(steps, ex.map(
+            lambda h: _step_cached(run, h, box), steps)))
+    lon2d = lat2d = snow_k = snow_10 = prev = None
+    for fhr in steps:
+        lon2d, lat2d, total, tmax, csnow = results[fhr]
+        if fhr == h0:                     # the baseline, not a bucket
+            prev = total
+            continue
+        if snow_k is None:
+            snow_k, snow_10 = np.zeros_like(total), np.zeros_like(total)
+            prev = np.zeros_like(total) if prev is None else prev
+        liquid_in = np.clip(total - prev, 0.0, None) / MM_PER_IN
+        prev = total
+        snow_k += liquid_in * kuchera_slr(tmax) * csnow
+        snow_10 += liquid_in * 10.0 * csnow
+    return lon2d, lat2d, snow_k, snow_10, run
+
+
 def _render_snowfall(kind, region, hours, output):
     r = REGIONS[region]
     extent = r['extent']
