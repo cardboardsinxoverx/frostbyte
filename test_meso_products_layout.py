@@ -5,6 +5,7 @@ are 460–776px wide against a specialty row's ~250, so they get a column sized
 to the widest of them rather than the 268px one — a rail that wraps the CONUS
 row into a stack has not made anything easier to read.
 """
+import json
 import os
 
 import pytest
@@ -2280,3 +2281,84 @@ def test_the_page_is_told_a_minute_fans_unit_and_its_built_minutes(page, fan,
     assert mb._label(135) == "+2:15"
     win.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
     assert mb.payload()["unit"] == "h"
+
+
+def test_the_saved_look_stands_in_the_row_above_the_page(page):
+    """Evan, 2026-09-19: "put back the option to save the analysis and
+    forecast products in mesoanalysis as minimal or broadcast style."
+
+    Nothing had removed the setting — the Charts page had hidden the column it
+    stood in. Its one copy has always been at the top of the launcher rail,
+    this page hides that rail (see _build_model_browser), and so the choice
+    governing how this page's Generate styles a product went behind ⚙ Rows
+    with it. A copy stands in the row above the page now, beside the two sides
+    it governs, and it is the SAME setting: set it either place and both read
+    alike."""
+    from PyQt6.QtWidgets import QComboBox                        # noqa: PLC0415
+    win, _mb = page
+    products = win._meso_products_page
+    host = win._meso_map_host
+    on_row = [cb for cb in win._saved_look_combos
+              if host.isAncestorOf(cb) and _on_screen(cb, products)]
+    assert on_row, "the Saved-look choice is not on the Charts page's row"
+    assert len(on_row) == 1, f"{len(on_row)} Saved-look combos on one row"
+    cb = on_row[0]
+    assert isinstance(cb, QComboBox)
+    # Both positions, matched by DATA — set_saved_look syncs on that, not on
+    # the label, so a combo offering only the words would silently never move.
+    assert sorted(cb.itemData(i) for i in range(cb.count())) \
+        == ["minimal", "tv"]
+    # In the row the two sides are in, not somewhere else on the page.
+    assert cb.parentWidget() is win._mb_ana_btn.parentWidget()
+    was = win.saved_look()
+    try:
+        win.set_saved_look("tv")
+        assert cb.currentData() == "tv", "the row's copy ignored the setting"
+        cb.setCurrentIndex(cb.findData("minimal"))
+        assert win.saved_look() == "minimal", "the row's copy is a second setting"
+        assert all(c.currentData() == "minimal"
+                   for c in win._saved_look_combos)
+    finally:
+        win.set_saved_look(was)
+
+
+def test_minimal_is_the_look_an_install_with_no_answer_gets(tmp_path):
+    """"default is minimal" (Evan, 2026-09-19). Minimal is what the app draws
+    everywhere it draws — Browse, the Charts page, the pre-built frames — so a
+    saved file that matches what you were looking at is the unsurprising
+    answer, and the broadcast plate is the deliberate pick. Only the word "tv"
+    asks for the plate: an absent key, a nonsense one or no settings file at
+    all all mean minimal.
+
+    Read off _load_settings itself rather than the shared window: this module's
+    window is loaded once and every later test reads the state it came up
+    with."""
+    class _Bare:
+        """Just enough of the app for _load_settings to run against a file.
+
+        It only ever WRITES attributes on self; the handful it reads are the
+        class's own constants and one classmethod, none of them widgets, so
+        the fallback below covers the lot without building a window."""
+
+        def __init__(self, path):
+            self._path = str(path)
+
+        def _config_path(self):
+            return self._path
+
+        def __getattr__(self, name):
+            return getattr(G.WeatherLauncherApp, name)
+
+    assert G.WeatherLauncherApp.saved_look(_Bare(tmp_path)) == "minimal", \
+        "with nothing loaded at all, the default is not minimal"
+    for stored, want in (({}, "minimal"),
+                         ({"saved_look": "tv"}, "tv"),
+                         ({"saved_look": "minimal"}, "minimal"),
+                         ({"saved_look": "broadcast"}, "minimal")):
+        cfg = tmp_path / "settings.json"
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(stored, f)
+        bare = _Bare(cfg)
+        G.WeatherLauncherApp._load_settings(bare)
+        assert bare._saved_look_pref == want, stored
+        assert G.WeatherLauncherApp.saved_look(bare) == want, stored

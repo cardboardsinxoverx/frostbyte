@@ -17075,8 +17075,14 @@ class WeatherLauncherApp(QMainWindow):
         return cb
 
     def saved_look(self):
-        """The Saved-look choice: "tv" (broadcast, the default) or "minimal"."""
-        return getattr(self, "_saved_look_pref", "tv")
+        """The Saved-look choice: "minimal" (the default) or "tv" (broadcast).
+
+        Minimal by default since 2026-09-19 (Evan: "default is minimal"). It
+        is what the app itself draws everywhere — Browse, the Charts page, the
+        pre-built frames — so a saved file matching what you were looking at
+        is the unsurprising answer; the broadcast plate is the deliberate
+        pick."""
+        return getattr(self, "_saved_look_pref", "minimal")
 
     def set_saved_look(self, value):
         """Set the choice everywhere at once: state, every registered combo
@@ -21167,6 +21173,21 @@ class WeatherLauncherApp(QMainWindow):
             if split is not None:
                 split.setStretch(0, 0)
                 split.setStretch(1, 1)
+        # THE SAVED-LOOK CHOICE, back where it governs. It has always lived at
+        # the top of the launcher rail — and this page hides that rail, so the
+        # day the Charts page fronted, the one control that decides whether an
+        # Analysis or Forecast product comes out minimal or broadcast went
+        # behind ⚙ Rows with it (Evan, 2026-09-19: "put back the option to
+        # save the analysis and forecast products in mesoanalysis as minimal
+        # or broadcast style"). The same combo, not a second setting —
+        # _make_saved_look_combo registers every copy and set_saved_look syncs
+        # them, so this and the rail's read alike.
+        _mb_sl = QLabel("Saved look")
+        _mb_sl.setToolTip("How Generate styles the Analysis and Forecast "
+                          "products this page makes — see the dropdown "
+                          "beside this label.")
+        row.addWidget(_mb_sl)
+        row.addWidget(self._make_saved_look_combo())
         self._mb_rows_btn = _btn("⚙ Rows", self._toggle_product_rows,
                                  width=84, kind="outline")
         self._mb_rows_btn.setObjectName("Param")
@@ -27833,11 +27854,13 @@ class WeatherLauncherApp(QMainWindow):
         # maps lost their interactivity" now that static runs pop windows too.
         self._interactive_pref = bool(data.get("interactive_mode", False))
         # Saved-look dropdown (Mesoanalysis tab): how saved regional products
-        # are styled. "tv" (broadcast banner) is the historical output, so an
-        # absent or unrecognized key renders exactly what it always did.
-        self._saved_look_pref = ("minimal"
-                                 if data.get("saved_look") == "minimal"
-                                 else "tv")
+        # are styled. MINIMAL is the default now — "tv" (the broadcast banner)
+        # was the historical output and stays one keystroke away, but it is no
+        # longer what an install with no answer on file gets, so an absent or
+        # unrecognized key means the slim header the app draws on screen.
+        self._saved_look_pref = ("tv"
+                                 if data.get("saved_look") == "tv"
+                                 else "minimal")
         # Recently launched products (titles), newest first — powers the
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
