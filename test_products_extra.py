@@ -988,3 +988,15 @@ def test_percent_of_normal_is_blank_where_the_normal_is_nothing():
     assert set(wm.GAUGE_CHARTS) <= wm._CURRENT_ONLY
     for days, b in wm._GAUGE_TOTAL_BOUNDS.items():
         assert len(b) - 1 == len(wm._WPC_QPF_COLORS), days
+
+
+# ---- WPC Winter Storm Severity Index --------------------------------------
+def test_wssi_impacts_are_ranked_least_first_so_the_worst_draws_on_top():
+    import weather_maps as wm
+    assert wm.wssi_class("WINTER WEATHER AREA") == 0
+    assert wm.wssi_class("Minor Impacts") == 1
+    assert wm.wssi_class("MODERATE") == 2 and wm.wssi_class("MAJOR") == 3
+    assert wm.wssi_class("EXTREME") == 4
+    assert wm.wssi_class("") is None and wm.wssi_class(None) is None
+    assert set(wm.WSSI_CHARTS) == {"wssi1", "wssi2", "wssi3", "wssi13"}
+    assert set(wm.WSSI_CHARTS) <= wm._CURRENT_ONLY

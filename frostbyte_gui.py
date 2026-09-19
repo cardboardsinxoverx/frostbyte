@@ -1705,6 +1705,8 @@ PLAIN_ENGLISH = {
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
     "Dust Concentration (NASA GEOS)": "Dust actually in the air near the ground, from NASA's GEOS model, which carries dust as a tracer \u2014 where the plume IS, not where one could lift.",
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
+    "Winter Storm Severity (Day 1)": "WPC's Winter Storm Severity Index: not how much snow, but how much disruption \u2014 snow, ice and wind weighed against where people live. Blank outside winter.",
+    "Winter Storm Severity (Days 1-3)": "The worst winter-storm impact WPC expects anywhere in the next three days.",
     "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
     "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
     "Gauge Precip: Last 90 Days": "Measured precipitation over the last 90 days \u2014 the season so far.",
@@ -21455,7 +21457,12 @@ class WeatherLauncherApp(QMainWindow):
                                        "WPC Snow 4 in+ Probability (Day 3)",
                                        "WPC Ice 0.25 in+ Probability (Day 1)",
                                        "WPC Ice 0.25 in+ Probability (Day 2)",
-                                       "WPC Ice 0.25 in+ Probability (Day 3)"]
+                                       "WPC Ice 0.25 in+ Probability (Day 3)",
+                                       # impacts, not amounts (polygons)
+                                       "Winter Storm Severity (Day 1)",
+                                       "Winter Storm Severity (Day 2)",
+                                       "Winter Storm Severity (Day 3)",
+                                       "Winter Storm Severity (Days 1-3)"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -25838,6 +25845,10 @@ class WeatherLauncherApp(QMainWindow):
         "WPC Ice 0.25 in+ Probability (Day 1)": "wpcice1",
         "WPC Ice 0.25 in+ Probability (Day 2)": "wpcice2",
         "WPC Ice 0.25 in+ Probability (Day 3)": "wpcice3",
+        "Winter Storm Severity (Day 1)": "wssi1",
+        "Winter Storm Severity (Day 2)": "wssi2",
+        "Winter Storm Severity (Day 3)": "wssi3",
+        "Winter Storm Severity (Days 1-3)": "wssi13",
         "WPC QPF (Day 1)": "wpcqpf1", "WPC QPF (Day 2)": "wpcqpf2",
         "WPC QPF (Day 3)": "wpcqpf3", "WPC QPF (Days 1-5)": "wpcqpf5d",
         "WPC QPF (Days 1-7)": "wpcqpf7d",

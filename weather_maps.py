@@ -14737,6 +14737,117 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     return out_path
 
 
+# ---------------- WPC's Winter Storm Severity Index ----------------------
+# Not how much snow: how much TROUBLE. WPC folds the NDFD's snow, ice, wind
+# and temperature into where people live and what the ground is, and posts
+# the result as polygons by impact class, all year (a September chart is a
+# patch of high Rockies, or nothing, and both are the forecast).
+_WSSI_DIR = 'https://www.wpc.ncep.noaa.gov/wwd/wssi/gis/shp/'
+WSSI_CHARTS = {'wssi1': ('Day_1', 'Day 1'), 'wssi2': ('Day_2', 'Day 2'),
+               'wssi3': ('Day_3', 'Day 3'), 'wssi13': ('Days_1_3', 'Days 1-3')}
+WSSI_CLASSES = [   # (IMPACT starts with, legend words, color), least first
+    ('WINTER WEATHER', 'Winter Weather Area: expect winter weather',
+     '#7aa0c4'),
+    ('MINOR', 'Minor: a few inconveniences', '#ffe95c'),
+    ('MODERATE', 'Moderate: disruptions to daily life', '#ff9b2f'),
+    ('MAJOR', 'Major: considerable disruptions', '#e0281f'),
+    ('EXTREME', 'Extreme: substantial, widespread disruptions', '#7a1fa2'),
+]
+
+
+def wssi_class(impact):
+    """Index into WSSI_CLASSES for a shapefile IMPACT string, or None."""
+    text = str(impact or '').upper().strip()
+    for k, (starts, _words, _color) in enumerate(WSSI_CLASSES):
+        if text.startswith(starts):
+            return k
+    return None
+
+
+def generate_wssi_map(which):
+    import tempfile
+    import zipfile
+    import matplotlib.patches as mpatches
+    stem, words = WSSI_CHARTS[which]
+    logging.info(f"WPC Winter Storm Severity Index, {words}...")
+    try:
+        r = requests.get(f"{_WSSI_DIR}WSSI_OVERALL_{stem}_latest.zip",
+                         timeout=60, headers={'User-Agent': 'FrostByte/1.0'})
+        r.raise_for_status()
+        with tempfile.TemporaryDirectory() as td:
+            zipfile.ZipFile(io.BytesIO(r.content)).extractall(td)
+            shp = next(os.path.join(td, n) for n in os.listdir(td)
+                       if n.lower().endswith('.shp'))
+            gdf = gpd.read_file(shp).to_crs(epsg=4326)
+    except Exception as e:
+        logging.error(f"WPC WSSI fetch failed: {e}")
+        return None
+    issue = valid_txt = ''
+    if len(gdf):
+        issue = str(gdf.iloc[0].get('ISSUE_TIME') or '')
+        valid_txt = str(gdf.iloc[0].get('VALID_TIME') or '')
+    try:
+        stamp = datetime.strptime(issue, '%Y-%m-%d %H%MZ').replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        stamp = datetime.now(timezone.utc)
+
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    draw_geo_cyan(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+    drawn = set()
+    rows = sorted(((wssi_class(row.get('IMPACT')), row.geometry)
+                   for _i, row in gdf.iterrows()),
+                  key=lambda t: -1 if t[0] is None else t[0])
+    for k, geom in rows:                       # least first, worst on top
+        if k is None or geom is None or geom.is_empty:
+            continue
+        ax.add_geometries([geom], crs=ccrs.PlateCarree(),
+                          facecolor=WSSI_CLASSES[k][2], edgecolor='black',
+                          linewidth=0.6, alpha=0.85, zorder=1.6 + 0.01 * k)
+        drawn.add(k)
+    reset_label_anchors()
+    draw_major_cities(ax)
+    handles = [mpatches.Patch(facecolor=c, edgecolor='black', label=w)
+               for _s, w, c in WSSI_CLASSES]
+    leg = ax.legend(handles=handles, loc='lower right', fontsize=10,
+                    framealpha=0.9, facecolor=LAND_COLOR, edgecolor='black',
+                    labelcolor='white', title='Potential Winter Storm Impacts')
+    leg.get_title().set_color('white'); leg.get_title().set_fontweight('bold')
+    leg.set_zorder(11)
+    worst = WSSI_CLASSES[max(drawn)][1].split(':')[0] if drawn else None
+    ax.text(0.008, 0.012,
+            f"WPC Winter Storm Severity Index \u00b7 issued {issue or '?'} "
+            f"\u00b7 valid {valid_txt or '?'} \u00b7 "
+            + (f"worst in the forecast: {worst}" if worst else
+               "no winter impacts in the forecast \u2014 a blank chart is "
+               "the forecast"),
+            transform=ax.transAxes, fontsize=8.5, color='white',
+            fontweight='bold', va='bottom', ha='left', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                          pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.35', alpha=0.85))
+    draw_glass_map_header(fig, f"WPC Winter Storm Severity Index: {words}",
+                          stamp.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{which}_{stamp.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
 # ---------------- What the gauges measured (CPC Unified) -----------------
 # sub -> (days, percent of normal?)
 GAUGE_CHARTS = {'gauge7': (7, False), 'gauge30': (30, False),
@@ -21976,6 +22087,10 @@ def run_wpcsnow3(): generate_wpc_winter_map('wpcsnow3')
 def run_wpcice1(): generate_wpc_winter_map('wpcice1')
 def run_wpcice2(): generate_wpc_winter_map('wpcice2')
 def run_wpcice3(): generate_wpc_winter_map('wpcice3')
+def run_wssi1(): generate_wssi_map('wssi1')
+def run_wssi2(): generate_wssi_map('wssi2')
+def run_wssi3(): generate_wssi_map('wssi3')
+def run_wssi13(): generate_wssi_map('wssi13')
 def run_gauge7(): generate_gauge_map('gauge7')
 def run_gauge30(): generate_gauge_map('gauge30')
 def run_gauge90(): generate_gauge_map('gauge90')
@@ -22099,7 +22214,8 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wpcice1', 'wpcice2', 'wpcice3', 'glmdens',
                  'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
                  'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod',
-                 'gauge7', 'gauge30', 'gauge90', 'gaugepn30', 'gaugepn90'}
+                 'gauge7', 'gauge30', 'gauge90', 'gaugepn30', 'gaugepn90',
+                 'wssi1', 'wssi2', 'wssi3', 'wssi13'}
 
 
 # ---------------------------------------------------------------------------
@@ -22323,6 +22439,9 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    for _q, (_stem, _words) in WSSI_CHARTS.items():
+        subparsers.add_parser(_q, parents=[sector_parent],
+                              help=f'WPC Winter Storm Severity Index, {_words}')
     for _q in GAUGE_CHARTS:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help='CPC gauge analysis: observed precipitation total / percent of normal')
@@ -22550,6 +22669,8 @@ def main(argv=None):
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
         'glmdens': run_glmdens,
+        'wssi1': run_wssi1, 'wssi2': run_wssi2, 'wssi3': run_wssi3,
+        'wssi13': run_wssi13,
         'gauge7': run_gauge7, 'gauge30': run_gauge30, 'gauge90': run_gauge90,
         'gaugepn30': run_gaugepn30, 'gaugepn90': run_gaugepn90,
         'geosdust': run_geosdust, 'geosaod': run_geosaod,
