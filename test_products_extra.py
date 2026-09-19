@@ -187,3 +187,31 @@ def test_the_normal_for_the_date_is_read_off_the_cache_not_the_network(tmp_path,
     a = wm.anomaly_display(np.array([5020.0, 5100.0]), None,
                            np.array([5000.0, 5000.0]), "height_anomaly")
     assert np.isnan(a[0]) and a[1] == pytest.approx(10.0)
+
+
+def test_aifs_is_the_ifs_path_with_its_own_folder_cadence_and_units():
+    """ECMWF AIFS rides the IFS reader. What differs is pinned here: the
+    product folder (and so the cache keys), a 6-hourly ladder, four cycles,
+    and precipitation that is ALREADY millimetres."""
+    import datetime as dt
+    import fb_ecmwf_open as eo
+    import forecast_maps as fm
+    md = fm.MODELS["aifs"]
+    assert md["kind"] == "ecmwf" and md["product"] == "aifs-single"
+    assert md["cycles"] == (0, 6, 12, 18) and md["tp_to_mm"] == 1.0
+    assert "tp_to_mm" not in fm.MODELS["ecmwf"]            # metres -> x1000
+    run = dt.datetime(2026, 9, 19, 6, tzinfo=dt.timezone.utc)
+    was, model = eo.PRODUCT, fm.MODEL
+    try:
+        eo.set_product("aifs-single")
+        assert "/06z/aifs-single/0p25/oper/" in eo.step_url("B", run, 24)
+        eo.set_product("ifs")
+        assert "/06z/ifs/0p25/oper/" in eo.step_url("B", run, 24)
+        fm.MODEL = "aifs"
+        assert [fm._snap_ecmwf(h) for h in (0, 4, 9, 148, 400)] == \
+            [0, 6, 12, 150, 360]
+        fm.MODEL = "ecmwf"
+        assert [fm._snap_ecmwf(h) for h in (4, 146, 148)] == [3, 144, 150]
+    finally:
+        eo.set_product(was)
+        fm.MODEL = model

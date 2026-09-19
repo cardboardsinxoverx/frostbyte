@@ -162,6 +162,20 @@ MODELS = {
         base='https://data.ecmwf.int/forecasts',
         step_note='every 3 hours out to hour 144, then every 6 hours out to '
                   'hour 360 (00Z and 12Z runs only)'),
+    # ECMWF's MACHINE-LEARNED forecast (AIFS single), on the same open-data
+    # portal and mirrors as the IFS, in the same files with a different
+    # product folder -- so it is the IFS path with three numbers changed: four
+    # cycles a day instead of two, every 6 hours the whole way out, and
+    # humidity as q (which the fetch already turns into RH). Same 0.25 degree
+    # grid, so nothing here is sharper than the IFS; it is a different KIND of
+    # forecast to lay beside it.
+    'aifs': dict(
+        kind='ecmwf', product='aifs-single', step_h=6, latency_h=5,
+        tp_to_mm=1.0,     # AIFS tp is kg m-2; the IFS's is metres
+        label='ECMWF AIFS 0.25\u00b0 (AI, open data)', max_fhr=360,
+        cycles=(0, 6, 12, 18),
+        base='https://data.ecmwf.int/forecasts',
+        step_note='every 6 hours out to hour 360 (00Z, 06Z, 12Z and 18Z runs)'),
     'gefs': dict(
         kind='thredds', label='GEFS 0.5\u00b0 Ensemble', max_fhr=384, stride=6,
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GEFS/Global_1p0deg_Ensemble/member/latest.xml',
@@ -460,6 +474,9 @@ def _snap_ecmwf(fhr):
     """ECMWF oper open data posts 3-hourly steps to F144, 6-hourly F150-F360.
     Snaps to the NEAREST legal step (the 145-149 gap goes to whichever of
     F144/F150 is closer, not blindly up to F150)."""
+    step = _md().get('step_h')
+    if step:                                 # AIFS: one cadence, start to end
+        return min(_md()['max_fhr'], int(round(fhr / float(step))) * int(step))
     if fhr <= 144:
         return int(round(fhr / 3.0)) * 3
     if fhr < 150:
@@ -1219,14 +1236,14 @@ def _ecmwf_resolve_run():
         day = now - timedelta(days=back)
         for hh in sorted(md['cycles'], reverse=True):
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
-            if run > now - timedelta(hours=7):
+            if run > now - timedelta(hours=md.get('latency_h', 7)):
                 continue
             # Any mirror, buckets first (fb_ecmwf_open): the portal alone
             # answers a busy fan with 429s, and a throttled probe here read
             # as "no cycle reachable" for a run that was up everywhere.
             if _ecmwf_posted(run):
                 RUN_DT = run
-                logging.info(f"ECMWF IFS cycle: {run:%Y-%m-%d %HZ} (open data)")
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ}")
                 return
     raise RuntimeError("No recent ECMWF open-data cycle reachable on any mirror.")
 
@@ -1242,7 +1259,8 @@ def _ecmwf_posted(run):
 
 
 def _ecmwf_url(run, fhr):
-    return (f"{_md()['base']}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/oper/"
+    return (f"{_md()['base']}/{run:%Y%m%d}/{run:%H}z/"
+            f"{_md().get('product', 'ifs')}/0p25/oper/"
             f"{run:%Y%m%d%H}0000-{fhr}h-oper-fc.grib2")
 
 
@@ -1343,7 +1361,7 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
     # comes down once and is already on disk); the instantaneous ones do.
     series = [k for k in _S2D_CACHE if k[0] == MODEL and not k[3]]
     ec = []
-    if MODEL == 'ecmwf':
+    if _md()['kind'] == 'ecmwf':
         try:
             import fb_ecmwf_open
             ec = list(fb_ecmwf_open.REQUESTS)
@@ -3204,7 +3222,7 @@ def _accum_cadence():
         return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
     if MODEL in ('hrrr', 'nam3k'):
         return 1
-    return 6 if FHR > 144 else 3   # ecmwf
+    return _md().get('step_h') or (6 if FHR > 144 else 3)   # aifs / ecmwf
 
 
 def _snap_to_cadence():
@@ -3322,7 +3340,7 @@ def fetch_accum_precip(kind, h0, h1):
                           "explicit, so there is no ACPCP field. Use "
                           "slpprecip/ptotal for QPF or refc for the storms.")
             return None
-        if MODEL == 'ecmwf':
+        if _md()['kind'] == 'ecmwf':
             logging.error("ECMWF open data does not include convective "
                           "precipitation (no 'cp' in the index).")
             return None
@@ -3376,7 +3394,10 @@ def fetch_accum_precip(kind, h0, h1):
         if got0 is None:
             return None
         amt = amt - got0[0]
-    return np.clip(amt * 1000.0, 0.0, None), la, lo   # m -> mm
+    # The IFS posts tp in METRES; the AIFS posts the same parameter in
+    # kg m-2, which is millimetres already (its first chart here read a
+    # 72-hour maximum of 3,433 inches). The model table says which.
+    return np.clip(amt * _md().get('tp_to_mm', 1000.0), 0.0, None), la, lo
 
 
 def _fetch_mslp_hpa():
@@ -4143,9 +4164,9 @@ def _unsupported_products():
         skip |= {'refc', 'simsat'}
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
-    if MODEL in ('hrrr', 'ecmwf'):
+    if MODEL == 'hrrr' or _md()['kind'] == 'ecmwf':
         skip |= {'cprecip'}
-    if MODEL == 'ecmwf':
+    if _md()['kind'] == 'ecmwf':
         skip |= {'haboob'}
     for name, (need, _menu) in _WINDOW_FLOOR.items():
         if FHR < need or need > _cycle_max_fhr():
@@ -5151,7 +5172,7 @@ def run_haboob():
     """Haboob (thunderstorm-outflow dust) potential at F{FHR}: the dust gate
     confined to ~80 km of >=35 dBZ simulated cells. Needs a reflectivity
     field, so gfs/nam/hrrr/nam3k; ECMWF open data has none -> clean error."""
-    if MODEL == 'ecmwf':
+    if _md()['kind'] == 'ecmwf':
         logging.error("ECMWF open data carries no reflectivity (or convective "
                       "precip) for the storm-proximity gate — haboob runs on "
                       "gfs/nam/hrrr/nam3k; the plain dust product works on ECMWF.")
@@ -6410,7 +6431,7 @@ def _preflight_hours(hours, command):
     cleaned sorted list (possibly empty; caller explains and exits)."""
     if command == 'runs':
         return hours
-    if MODEL == 'ecmwf':
+    if _md()['kind'] == 'ecmwf':
         snapped = sorted({_snap_ecmwf(h) for h in hours})
     else:
         snapped = sorted({min(int(round(h / float(_feed_step(h))))
@@ -6727,6 +6748,10 @@ def main(argv=None):
     if MODEL not in MODELS:
         logging.error(f"Unknown model '{MODEL}'. Valid: {', '.join(MODELS)}")
         sys.exit(2)
+    if _md()['kind'] == 'ecmwf':
+        # IFS or AIFS: the reader is told once, and keys its cache by it
+        import fb_ecmwf_open
+        fb_ecmwf_open.set_product(_md().get('product', 'ifs'))
 
     # SPC mesoscale sector: mutate the wm engine's EXTENT/title/filename
     # state exactly like the analysis CLI does — every product here reads

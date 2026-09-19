@@ -90,6 +90,7 @@ MODEL_GROUPS = (
     ("Short Range", ("HRRR", "NAM 3km")),
     ("Medium Range", ("NAM",)),
     ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
+    ("AI", ("ECMWF AIFS",)),
     ("Climate", ("CFS",)),
     ("Blend", ("FrostByte Blend",)),
 )

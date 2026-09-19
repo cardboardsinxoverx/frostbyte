@@ -104,8 +104,25 @@ def _stamp(run):
     return run.strftime('%Y%m%d%H') if hasattr(run, 'strftime') else str(run)
 
 
+# WHICH of ECMWF's open-data systems this process reads: 'ifs' (the physical
+# model) or 'aifs-single' (the AIFS, ECMWF's machine-learned forecast, posted
+# under the same roof since 2025 with the same file naming). One per process,
+# set by whoever owns the run (forecast_maps sets it from its model table);
+# it is part of every cache key, because an IFS and an AIFS message for the
+# same run, step and parameter are different forecasts with the same name.
+PRODUCT = 'ifs'
+
+
+def set_product(name):
+    global PRODUCT
+    name = str(name or 'ifs')
+    if name != PRODUCT:
+        PRODUCT = name
+        _INDEX.clear()
+
+
 def step_url(base, run, fhr, stream='oper'):
-    return (f"{base}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/{stream}/"
+    return (f"{base}/{run:%Y%m%d}/{run:%H}z/{PRODUCT}/0p25/{stream}/"
             f"{run:%Y%m%d%H}0000-{int(fhr)}h-{stream}-fc.grib2")
 
 
@@ -162,7 +179,9 @@ def _cache_key(run, kind, parts, ext):
     if fb_fcst_cache is None:
         return None
     try:
-        return fb_fcst_cache.key('ecmwf', _stamp(run), kind, parts, ext)
+        # the IFS keeps the keys it always had (a warm cache stays warm)
+        source = 'ecmwf' if PRODUCT == 'ifs' else f'ecmwf-{PRODUCT}'
+        return fb_fcst_cache.key(source, _stamp(run), kind, parts, ext)
     except Exception:                                    # noqa: BLE001
         return None
 
