@@ -51,7 +51,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest                                              # noqa: E402
 from PyQt6.QtCore import QEvent, QProcess, pyqtSignal      # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QCheckBox,      # noqa: E402
-                             QComboBox, QPushButton, QWidget)
+                             QComboBox, QWidget)
 
 import fb_mapwin                                           # noqa: E402
 import fb_meso_global                                      # noqa: E402
@@ -191,10 +191,6 @@ class ShippedOwner(QWidget):
         self.regional_boxology = QCheckBox(self)
         self.model_browser = StubModelPage(self)
         self._region_map_card = QWidget(self)
-        self._mb_page_btn = QPushButton(self)
-        self._mb_page_btn.setCheckable(True)
-        self._mb_map_btn = QPushButton(self)
-        self._mb_map_btn.setCheckable(True)
         self._show_model_browser(False)
 
     # --- recorded, not run -------------------------------------------------
@@ -667,7 +663,7 @@ def test_chart_in_products_arms_the_row_and_fronts_the_model_page(
     assert "500 mb Relative Vorticity" in said
     assert p.status.text().endswith(" " + said), \
         "Browse and the model page say different things"
-    assert mb.isVisibleTo(o) and o._mb_page_btn.isChecked(), \
+    assert mb.isVisibleTo(o) and o._mb_on_page, \
         "the model page is not in front"
     assert not o._region_map_card.isVisibleTo(o)
     assert not p._globe_playing, "the loop kept running under the handoff"
@@ -718,7 +714,7 @@ def test_save_and_capture_print_the_globe_under_the_product_on_it(browse):
         "the label below would name a product that is not on screen"
     browse.page.answer("window.FB_PRINT",
                        '{"png": "data:image/png;base64,AAAA", "keys": []}')
-    assert p.saved_look.currentData() == "minimal"
+    assert not hasattr(p, "saved_look"), "this view saves minimal, always"
     p.save_btn.click()
     browse.check()
     assert p.capture_view()

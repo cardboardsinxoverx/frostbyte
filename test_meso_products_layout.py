@@ -45,10 +45,33 @@ def _products(win):
 
 
 def _toggle(page):
+    """The button on the region card. It is named for what pressing it does,
+    which depends on what else this half has: "📈 Charts" with the model page
+    built (it is the way back to it), Hide map / Show map without one."""
     btns = [b for b in page.findChildren(QPushButton)
-            if b.text() in ("Hide map", "Show map")]
+            if b.text() in ("Hide map", "Show map", "📈 Charts")]
     assert btns, "no map toggle on the Products view"
     return btns[0]
+
+
+def test_products_opens_on_the_charts_page_not_the_picker(win):
+    """Evan, 2026-09-19: "i want it to appear like this when you click the
+    products tab, not that earth selection page. that should only appear when
+    you click the button i circled in green."
+
+    So: the sub-tab lands on the Charts page, on its Forecast side, with the
+    World Region Picker put away — the picker is what 🗺 (or M) asks for, and
+    nothing else brings it up on its own. FIRST in this module on purpose: the
+    window is shared, and this is the state it was BUILT in, before any test
+    trades the two halves."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    page = _products(win)
+    assert win._mb_on_page, "Products opened on the region picker"
+    assert _on_screen(win.model_browser, page), "the Charts page is not in front"
+    assert not _on_screen(win._region_map_card, page), \
+        "the earth selection page is up without anyone asking for it"
+    assert win._mb_fcst_btn.isChecked() and not win._mb_ana_btn.isChecked()
 
 
 def test_the_map_sits_beside_the_controls(win):
@@ -136,23 +159,25 @@ def _on_screen(w, page):
 
 
 def test_hide_map_never_blanks_the_model_page_half(win):
-    """The dead end this closes: 🗺 Region map puts the picker in front, and
-    its Hide map folded away the whole right half — the model page, the
-    🗺/📈/⚙ swap row and the button itself — beside a rows column the model
-    page keeps hidden. The view went blank with nothing on screen to bring it
+    """The dead end this closes: the region picker in front of the page, and
+    its Hide map folded away the whole right half — the model page, the row
+    above it and the button itself — beside a rows column the model page
+    keeps hidden. The view went blank with nothing on screen to bring it
     back. The old test pressed the hidden Show map from code, so it passed.
 
-    Hide map means the page comes back now, and after it every control that
-    trades this half is still somewhere a person can press it."""
+    Hide map means the page comes back now — and it is the ONLY button that
+    says so since the 🗺/📈 pair went (the picker opens from the chart's own
+    🗺 now), so it wears that name and it has to be on screen."""
     if getattr(win, "model_browser", None) is None:
         pytest.skip("fb_codmodels not importable in this environment")
     page = _products(win)
     mb = win.model_browser
     try:
-        win._mb_map_btn.click()                    # 🗺 Region map
+        mb.apply_event({"kind": "map"})            # 🗺 on the chart
         QApplication.processEvents()
         tog = _toggle(page)
-        assert _on_screen(tog, page), "Hide map is not on the region card"
+        assert _on_screen(tog, page), "the way back is not on the region card"
+        assert "Charts" in tog.text(), tog.text()
         assert not _on_screen(mb, page)
 
         tog.click()
@@ -160,15 +185,15 @@ def test_hide_map_never_blanks_the_model_page_half(win):
         assert not win._meso_map_host.isHidden(), \
             "Hide map blanked the whole right half"
         assert _on_screen(mb, page), "the model page did not come back"
-        assert win._mb_page_btn.isChecked() and not win._mb_map_btn.isChecked()
+        assert win._mb_on_page
         assert win._meso_grid_cols == 1, "the rows restacked behind the page"
         pressable = [b for b in page.findChildren(QPushButton)
                      if _on_screen(b, page)]
-        for b in (win._mb_map_btn, win._mb_page_btn, win._mb_rows_btn):
+        for b in (win._mb_ana_btn, win._mb_fcst_btn, win._mb_rows_btn):
             assert b in pressable, f"{b.text()!r} went off screen"
 
-        # ...and the map is one press away again, Hide map and all.
-        win._mb_map_btn.click()
+        # ...and the map is one press away again, its way back and all.
+        mb.apply_event({"kind": "map"})
         QApplication.processEvents()
         assert _on_screen(win._region_map_card, page)
         assert _on_screen(_toggle(page), page)
@@ -185,7 +210,7 @@ def test_the_region_picker_describes_the_model_page_it_serves(win):
         pytest.skip("fb_codmodels not importable in this environment")
     sub = win.meso_subtabs
     hint = win._region_map_card.findChild(QLabel, "SectionHint")
-    words = [hint.text(), win._mb_map_btn.toolTip(),
+    words = [hint.text(), win._region_map_toggle.toolTip(),
              sub.tabToolTip(sub.indexOf(win._meso_products_page))]
     for text in words:
         assert "product row" not in text, text
@@ -640,7 +665,7 @@ def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
         assert (st["mode"], st["region"]) == ("Analysis", "Europe")
         assert st["product"] == "300 mb Wind Speed"
 
-        assert mb.isVisibleTo(page) and win._mb_page_btn.isChecked(), \
+        assert mb.isVisibleTo(page) and win._mb_on_page, \
             "the model page is not in front"
         assert not win._meso_products_scroll.isVisibleTo(page), \
             "the rows came back: two product pickers on screen again"
@@ -1161,13 +1186,40 @@ def test_build_goes_through_the_rotas_own_lane(page, monkeypatch):
 def test_the_two_halves_trade_places_without_a_third_sub_tab(page):
     win, mb = page
     win._show_model_browser(False)
-    assert not mb.isVisible() or win._mb_map_btn.isChecked()
+    assert not mb.isVisible() or not win._mb_on_page
     win._show_model_browser(True)
-    assert win._mb_page_btn.isChecked()
+    assert win._mb_on_page
     # ...and the page's own map icon is the same swap.
     mb.apply_event({"kind": "map"})
-    assert win._mb_map_btn.isChecked()
+    assert not win._mb_on_page
     win._show_model_browser(True)
+
+
+def test_the_row_above_the_page_is_the_two_sides_and_follows_a_handoff(page):
+    """Evan, 2026-09-19: the region picker moved onto the chart, so the
+    button beside Charts is "redundant... maybe Analysis and Forecast can be
+    brought up to where the region map and charts tabs are now." They are —
+    and being Qt buttons now, they have to follow the side when it moves
+    without them, which it does on every Browse handoff."""
+    win, mb = page
+    try:
+        win._pick_model_mode("Analysis")
+        assert mb._mode == "Analysis"
+        assert win._mb_ana_btn.isChecked() and not win._mb_fcst_btn.isChecked()
+        assert win._mb_on_page, "a side is the page's; the map cannot show one"
+
+        win._pick_model_mode("Forecast")
+        assert mb._mode == "Forecast" and win._mb_fcst_btn.isChecked()
+
+        # Moved from underneath (the page's own picks, and Browse's handoff):
+        # the row is lit by the refresh every one of those ends in.
+        mb.apply_event({"kind": "mode", "value": "Analysis"})
+        mb.refresh(now=True)
+        assert win._mb_ana_btn.isChecked() and not win._mb_fcst_btn.isChecked()
+    finally:
+        mb._mode = "Forecast"
+        mb.refresh(now=True)
+        win._show_model_browser(True)
 
 
 def test_there_is_exactly_one_place_to_pick_a_product(page):
@@ -1246,7 +1298,6 @@ def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     win, mb = page
     win.fcst_ant_domain.setCurrentText("AP")          # left on a sector
     win._show_model_browser(False)                    # the map in front
-    win._mb_map_btn.setChecked(True)
     win._on_region_picked("antarctica")
     assert win.fcst_region.currentText() == "ANTARCTICA"
     assert win.fcst_ant_domain.currentText() == "POLAR"
@@ -2075,10 +2126,11 @@ def test_an_hour_the_model_skipped_is_asked_for_again_a_cycle_later(fan,
 
 def test_a_hand_run_loop_files_under_the_run_it_drew(win, tmp_path,
                                                      monkeypatch):
-    """A person's own --animate files its fan too (see _on_anim_result), so
-    the job runner has to carry the engine's ANIM_RUN line across — or a
-    hand-built fan would be a fan of no run, and the rota's next piece would
-    throw it away."""
+    """The job runner carries the engine's ANIM_RUN line across to
+    _on_anim_result, so a loop knows which cycle it drew. (It used to be FILED
+    under that run as a page fan too; since the page's fans became the pane
+    look, 2026-09-19, no loop a person runs is -- see
+    test_fan_rota.test_no_hand_run_loop_is_filed_for_the_page.)"""
     import sys
     import frostbyte_gui as GG
     frames = tmp_path / "anim_hand"

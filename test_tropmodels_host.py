@@ -81,7 +81,9 @@ def _land(tm, tmp_path, run, hours, product="mslp_wind10"):
 
 def test_the_page_is_the_charts_page_with_its_furniture_renamed(host):
     s = host.payload()
-    assert s["modes"] is False and s["map"] is False and s["light_png"] is True
+    assert s["map"] is False and s["light_png"] is True
+    assert "modes" not in s, \
+        "the Analysis/Forecast pair left the page; there is nothing to hide"
     assert s["labels"]["brand"] == "Tropical Models" and s["labels"]["region"] == "Storm"
     assert s["region"] == "DUJUAN (WP242026)"
     assert [r["label"] for r in s["regions"]] == ["DUJUAN (WP242026)", "GRETA (AL072026)"]
@@ -278,3 +280,23 @@ def test_the_engine_draws_the_slim_header_only_when_lite(monkeypatch):
     meso_wpac._header(ax, "t", "b")
     assert plated, "the broadcast version lost its plate"
     plt.close(fig)
+
+
+def test_the_slim_header_moves_the_hour_into_the_blue_row(monkeypatch):
+    """Evan, 2026-09-19: "i decided to put the forecast hour in the blue text
+    part, can you remove it from the white text part of the title"."""
+    import meso_wpac
+    top, bottom = meso_wpac._hour_to_blue_row(
+        "HAFS-A \u2014 DUJUAN \u00b7 Sfc MSLP + 10-m wind (F012)",
+        "init 06z Sep 18 \u00b7 valid 1800Z Sep 18 2026")
+    assert "F012" not in top and top.endswith("10-m wind")
+    assert bottom == ("init 06z Sep 18 \u00b7 FH012 \u00b7 "
+                      "valid 1800Z Sep 18 2026"), "after the init it counts from"
+    # the cross section says more after the valid time, and keeps saying it
+    _, xs = meso_wpac._hour_to_blue_row(
+        "HAFS-A \u2014 DUJUAN W-E cross section (F108)",
+        "init 06z \u00b7 valid 1800Z \u00b7 RH fill \u00b7 \u03b8e contours")
+    assert xs.startswith("init 06z \u00b7 FH108 \u00b7 valid") and xs.endswith("contours")
+    # an analysis frame has no hour to move and is left exactly as it was
+    assert meso_wpac._hour_to_blue_row("HAFS-A \u2014 DUJUAN (analysis)", "init 06z") \
+        == ("HAFS-A \u2014 DUJUAN (analysis)", "init 06z")

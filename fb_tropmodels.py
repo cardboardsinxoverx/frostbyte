@@ -172,7 +172,7 @@ class TropicalModelBrowser(ModelBrowser):
         fhr = self._w("meso_fhr")
         return {
             "key": (spec["key"] + "|" + (self._run_shown or "-")) if spec else "tropical|none",
-            "mode": "Forecast", "modes": False, "map": False, "light_png": True,
+            "mode": "Forecast", "map": False, "light_png": True,
             "labels": {
                 "brand": "Tropical Models", "region": "Storm",
                 "quiet": "On demand · broadcast version",

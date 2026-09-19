@@ -29,7 +29,7 @@ import fb_codmodels                                                # noqa: E402
 def test_the_key_is_the_command_without_the_interpreter():
     a = R.key(["/venv/bin/python3", "/x/weather_maps.py", "wind300", "--sector", "NW"])
     b = R.key(["/usr/bin/python", "/y/weather_maps.py", "wind300", "--sector", "NW"])
-    assert a == b == "weather_maps.py wind300 --sector NW"
+    assert a == b == "weather_maps.py wind300 --sector NW @all-" + R.EPOCH_ALL
     assert R.key(["py", "weather_maps.py", "wind300"]) != a, "the sector fell out of the key"
     assert R.key([]) == ""
 
@@ -184,7 +184,7 @@ def test_asking_a_row_for_its_command_runs_nothing_and_moves_nothing(owner):
 def test_a_pick_builds_the_chart_on_screen_at_once(owner):
     owner._ana_aim()
     assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"]
-    assert owner.built[0]["key"] == "eu_weather_maps.py wind300"
+    assert owner.built[0]["key"] == "eu_weather_maps.py wind300 @all-" + R.EPOCH_ALL
     assert owner._ana_state()[0] == "building"
 
 
@@ -364,7 +364,8 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
     origin layers in every region and at every forecast hour, with no change
     to any argv. Frames rendered before that must stop answering for it --
     for a fan pinned with --run they would have answered for ever."""
-    mark = "@" + R.CHART_EPOCH["thickness"]
+    _all = "@all-" + R.EPOCH_ALL          # the mark EVERY chart carries
+    mark = _all + " @" + R.CHART_EPOCH["thickness"]
     ana = R.key(["/py", "/x/atl_weather_maps.py", "thickness"])
     assert ana == "atl_weather_maps.py thickness " + mark
     fan = G.fan_key(["/py", "/x/atl_weather_maps.py", "thickness",
@@ -374,11 +375,13 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
                         "gfs", "--run", "2026091812", "--fhr", "0-36/3"])
     assert pinned.endswith(mark) and "--run" in pinned.split(), \
         "a pinned fan is still read as pinned (_fan_keep_s splits the key)"
-    # every other chart's key is exactly what it was
-    assert R.key(["/py", "/x/weather_maps.py", "wind300"]) == "weather_maps.py wind300"
+    # a chart with no entry of its own carries the shared mark and nothing else
+    assert R.key(["/py", "/x/weather_maps.py", "wind300"]) == \
+        "weather_maps.py wind300 " + _all
     assert G.fan_key(["/py", "/x/forecast_maps.py", "vort500", "--model", "gfs",
-                      "--fhr", "0-36/3"]) == "forecast_maps.py vort500 --model gfs"
-    assert R.epoch(["/py", "x.py"]) == [] and R.epoch([]) == []
+                      "--fhr", "0-36/3"]) == "forecast_maps.py vort500 --model gfs " + _all
+    # ...and a command with no script in it is not a chart at all
+    assert R.epoch([]) == [] and R.key([]) == ""
     # every chart whose H/L stamps changed that day is on the list: the surface
     # chart, and the four forecast products that draw the stamped MSLP overlay
     import inspect
@@ -388,3 +391,37 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
         assert sub in R.CHART_EPOCH, sub
     for run in (fm.run_slpprecip, fm.run_cprecip, fm.run_ceil, fm.run_vis):
         assert "_draw_mslp_overlay(" in inspect.getsource(run)
+
+
+def test_one_engines_chart_can_move_without_the_others_that_share_its_name():
+    """2026-09-19, the same morning: the CONUS surface FORECAST turned out to
+    have no H/L stamps at all (forecast_maps.run_mslp drew the isobars and
+    never asked for centers), so the "mslp" bump above had retired its frames
+    for a chart that had not changed, and Evan opened a fan of eighty-eight
+    bare hours: "nothings here". Twelve engines answer to "mslp". Retiring the
+    one that changed must not retire the eleven that did not -- they had just
+    been rebuilt once that day already."""
+    import inspect
+
+    import forecast_maps as fm
+    own = "@all-" + R.EPOCH_ALL + " @" + R.CHART_EPOCH["forecast_maps.py:mslp"]
+    shared = "@all-" + R.EPOCH_ALL + " @" + R.CHART_EPOCH["mslp"]
+    assert own != shared
+    fcst = ["/py", "/x/forecast_maps.py", "mslp", "--model", "gfs"]
+    assert R.key(fcst) == "forecast_maps.py mslp --model gfs " + own
+    assert G.fan_key(fcst + ["--fhr", "0-36/3", "--animate"]) == \
+        "forecast_maps.py mslp --model gfs " + own
+    # the engines that share the word keep the key they had
+    for script in ("atl_weather_maps.py", "weather_maps.py", "us_weather_maps.py"):
+        assert R.key(["/py", "/x/" + script, "mslp"]) == script + " mslp " + shared
+    assert G.fan_key(["/py", "/x/eu_weather_maps.py", "mslp", "--fhr", "0-36/3"]) \
+        == "eu_weather_maps.py mslp " + shared
+    # and an engine's own entry never leaks onto another subcommand of it
+    assert R.epoch(["/py", "/x/forecast_maps.py", "vort500"]) == \
+        ["@all-" + R.EPOCH_ALL]
+    # WHY the frames had to go: the chart stamps now. After the isobars, whose
+    # note on the axes is what turns the closed-isobar rule on; before the
+    # cities, whose names move off a stamp.
+    draw = inspect.getsource(fm.run_mslp)
+    at = draw.index("wm.mark_pressure_centers(ax, grid_x, grid_y, g_p")
+    assert draw.index("wm.draw_isobars(") < at < draw.index("wm.draw_major_cities(")

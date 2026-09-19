@@ -1310,3 +1310,68 @@ def test_save_hour_routes_to_preview_tab(host, tmp_path):
     assert len(saved_pop) == 1
     assert saved_pop[0][0] == [str(dest_path)]
     assert "F012" in saved_pop[0][1]
+
+
+def test_saving_a_pane_frame_renders_the_hour_again_at_full_size(host,
+                                                                tmp_path):
+    """The page's frames are drawn for its pane (fb_pane: about 2000 px, the
+    type enlarged to be read at 630 px of height) -- the right picture to look
+    at and the wrong one to keep. Evan, 2026-09-19, the same hour he asked for
+    them: "i want to keep the big size for the rendered or saved product
+    though. im not sure if that's possible without rerendering it via a python
+    command". It is not, so that is what Save does: the FAN'S OWN command for
+    that one hour, pinned to the cycle the frame on screen came out of, and
+    the page says so while it waits. Nothing is copied."""
+    import json
+    owner, mb = host
+    frame = tmp_path / "frame_004.png"
+    frame.write_bytes(b"PNG...")
+    (tmp_path / "frame_004.png.geo.json").write_text(json.dumps(
+        {"axes_px": [1, 2, 3, 4], "extent": [0, 1, 2, 3], "look": "pane"}))
+    mb._frames = {12: str(frame)}
+    owner.warm = {"hours": {12: str(frame)}, "skip": set(),
+                  "run": "2026091900"}
+    asked, copied, popped = [], [], []
+    owner._keep_anim_frame = lambda *a: copied.append(a) or "x"
+    owner._open_product_popup = lambda paths, title: popped.append((paths, title))
+    owner._still_of_fan = staticmethod(G.WeatherLauncherApp._still_of_fan)
+    owner._save_full = lambda cmd, done: asked.append((cmd, done)) or True
+
+    mb._save_hour(12)
+    assert not copied, "a picture drawn for a 630 px pane was filed as the product"
+    assert len(asked) == 1
+    cmd, done = asked[0]
+    assert cmd[cmd.index("--fhr") + 1] == "12"
+    assert "--animate" not in cmd and "--fps" not in cmd
+    assert cmd[cmd.index("--run") + 1] == "2026091900", \
+        "the saved chart must be off the cycle that was on screen"
+    assert "full size" in mb._status and "Rendering F012" in mb._status
+
+    out = tmp_path / "fcst_gfs_mslp_f012.png"
+    out.write_bytes(b"PNG...")
+    done(str(out), "")
+    assert "Saved F012 at full size" in mb._status
+    assert popped == [([str(out)], "Model Frame (F012)")]
+    done(None, "the render exited 1")
+    assert "Could not save F012" in mb._status and "exited 1" in mb._status
+
+    # one at a time: the lane says no, and the page says why
+    owner._save_full = lambda cmd, done: False
+    mb._save_hour(12)
+    assert "one at a time" in mb._status
+
+
+def test_a_frame_that_is_a_product_is_still_copied(host, tmp_path):
+    """A frame made before the pane look, or by an engine that does not draw
+    it, IS the product: it says nothing in its sidecar, and Save copies it the
+    way it always did, without a render."""
+    owner, mb = host
+    frame = tmp_path / "frame_012.png"
+    frame.write_bytes(b"PNG...")
+    mb._frames = {12: str(frame)}
+    rendered = []
+    owner._save_full = lambda *a: rendered.append(a) or True
+    owner._keep_anim_frame = lambda path, label: str(frame)
+    owner._open_product_popup = lambda *a: None
+    mb._save_hour(12)
+    assert not rendered and "Saved F012" in mb._status

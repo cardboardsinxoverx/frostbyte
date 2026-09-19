@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel,
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import frostbyte_gui                                            # noqa: E402
+import sector_map                                                # noqa: E402
 from frostbyte_gui import FlowLayout                             # noqa: E402
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
@@ -357,6 +358,45 @@ def test_the_globe_can_generate_the_page_it_is_sitting_on():
         sub.setCurrentIndex(idx_was)
 
 
+def test_the_bar_and_the_rail_are_one_speed():
+    """HOW FAST is on the player bar as well as the rail -- it is about this
+    playback, not about what the loop contains, and a map popped out into a
+    window of its own takes the bar and leaves the rail behind.
+
+    One SETTING with two faces, though, not two dials: the rail moves both
+    bars and the globe, and a nudge on a bar writes settings.json and moves
+    the rail's number back. Neither may feed the other -- the way back only
+    shows the number (set_loop_shape), it never re-emits."""
+    win = window()
+    sat, rad = win.sat_map_panel.player_bar, win.radar_map_panel.player_bar
+    was = win._satrad_loop_fps
+    try:
+        win._set_satrad_loop(fps=7)
+        assert (sat.fps, rad.fps) == (7, 7), "the rail did not reach the bars"
+        assert sat.lbl_fps.text() == "7 fps"
+
+        # ...and the other way: the bar's − writes the setting, moves the
+        # rail's band and reaches the other instrument's bar.
+        sat.btn_fps_down.click()
+        assert win._satrad_loop_fps == 6
+        assert win._loop_fps_label.text() == "6 fps"
+        assert rad.fps == 6
+        assert sat.fps == 6, "the bar's own number did not stick"
+        # ...and the frames really go past at it: the bar's own timer, which
+        # is also the speed the ⤓ menu writes a GIF or an MP4 at.
+        assert (win.sat_map_panel._anim_timer.interval()
+                == sector_map.MapPlayerControls.interval_for_fps(6))
+
+        # Clamped at both ends, and silent about a nudge that cannot move.
+        win._set_satrad_loop(fps=1)
+        moved = []
+        sat.sig_fps_changed.connect(lambda n: moved.append(n))
+        sat.btn_fps_down.click()
+        assert sat.fps == 1 and not moved
+    finally:
+        win._set_satrad_loop(fps=was)
+
+
 # --- one set of loop dials, not two ----------------------------------------
 def test_the_loop_dials_exist_once_and_drive_both_instruments():
     """HOW DEEP, HOW FAR APART, HOW FAST used to exist twice on one screen:
@@ -376,7 +416,11 @@ def test_the_loop_dials_exist_once_and_drive_both_instruments():
         bar = panel.player_bar
         assert bar.combo_frames is None, "the frame-depth combo is back"
         assert bar.combo_stride is None, "the interval combo is back"
-        assert bar.btn_speed is None, "the speed button is back"
+        # ...but HOW FAST stays on the bar, because it is about this
+        # playback and not about what the loop contains -- and because a
+        # popped-out map takes the bar and leaves the rail behind. It is
+        # the same setting as the rail's band, not a second one.
+        assert bar.lbl_fps is not None, "the speed left the player bar"
         assert bar.btn_play is not None and bar.scrubber is not None
         assert bar.btn_mode is not None and bar.btn_save is not None
 
@@ -616,3 +660,53 @@ def test_a_session_saved_under_an_old_bird_name_still_restores():
         "@sat_bird": ["combo", "GOES East + West (Composite)"]}})
     assert win.sat_bird.currentText() == "Composite: GOES East+West"
     assert "composite_conus" in win.glm_capable_regions     # was name-keyed
+
+
+# --- ⤓ makes two things, and says which ------------------------------------
+def test_generate_offers_the_animation_at_the_dials_numbers():
+    """⤓ has TWO product items on the satellite side: the still and the
+    loop. The loop's line carries the numbers the rail is actually set to,
+    and the run it spends carries the same two as --frames and --fps -- so
+    what the reader clicked and what the file plays at are the same thing.
+
+    (Generate made the still and only the still for a while; the choice
+    between them lived on a rail switch before that, which meant the menu
+    could not say which of the two it was about to spend.)"""
+    win = window()
+    bar = win.sat_map_panel.player_bar
+    was = (win._satrad_loop_frames, win._satrad_loop_fps)
+    try:
+        win._set_satrad_loop(frames=24)
+        win._set_satrad_loop(fps=12)
+        assert bar.act_generate_anim is not None, "no animation on the menu"
+        assert "24 frames at 12 fps" in bar.act_generate_anim.text(), \
+            bar.act_generate_anim.text()
+        # The radar page's product is one mosaic: it keeps the one item.
+        assert win.radar_map_panel.player_bar.act_generate_anim is None
+
+        # What the item actually spends. _cmd_capture answers the argv
+        # without starting anything (see _spawn_job).
+        win._cmd_capture = []
+        try:
+            bar.act_generate_anim.trigger()
+        finally:
+            cmd, win._cmd_capture = win._cmd_capture, None
+        assert cmd, "the animation item ran nothing"
+        argv = cmd[0]
+        assert argv[argv.index("--frames") + 1] == "24"
+        assert argv[argv.index("--fps") + 1] == "12"
+        # A loop is a FOLDER of frames, and sat.py files it itself.
+        assert "--no-archive" not in argv
+        assert os.path.basename(argv[4]).startswith("anim_")
+
+        # ...and the still is still the still.
+        win._cmd_capture = []
+        try:
+            bar.act_generate.trigger()
+        finally:
+            cmd, win._cmd_capture = win._cmd_capture, None
+        argv = cmd[0]
+        assert "--frames" not in argv and argv[4].endswith(".jpg")
+    finally:
+        win._set_satrad_loop(frames=was[0])
+        win._set_satrad_loop(fps=was[1])

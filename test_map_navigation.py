@@ -359,16 +359,30 @@ def test_the_reclaim_leaves_room_for_the_lite_title():
     plt.close(fig)
 
 
-def test_the_furniture_actually_stops_drawing_in_lite_mode():
+def test_the_print_furniture_actually_stops_drawing_in_lite_mode():
+    """The tamper-evident background and the ghost watermark are for a saved
+    deliverable. Lite mode is the screen, so they draw nothing at all.
+
+    THE HEADER IS NO LONGER IN THAT COMPANY. Until 2026-09-19 the minimal look
+    drew no header either, and a whole-figure product saved in it came out with
+    no title, no valid time and no mark of whose it was. draw_top_banner now
+    draws the slim row instead, and mark() marks, so the product's own legacy
+    plate can be lifted off from under it -- test_chart_furniture.py holds that
+    contract. What stays pinned here is that the PRINT furniture did not come
+    along with it.
+    """
     fig = plt.figure(figsize=(6, 4))
     fb_banner.LITE = fb_watermark.LITE = True
     try:
         before = len(fig.axes) + len(fig.artists) + len(fig.texts)
-        assert fb_banner.draw_top_banner(fig, "title") is None
         assert fb_watermark.draw_dynamic_background(fig) is None
-        assert fb_banner.mark(fig) is None
         after = len(fig.axes) + len(fig.artists) + len(fig.texts)
-        assert after == before, "lite mode still drew something"
+        assert after == before, "lite mode still drew print furniture"
+        # ...and the slim row IS drawn, with the brand and without the byline.
+        assert fb_banner.draw_top_banner(fig, "title") is not None
+        said = [t.get_text() for t in fig.texts]
+        assert fb_banner.LITE_BRAND in said, said
+        assert not any("created by" in s for s in said), said
     finally:
         fb_banner.LITE = fb_watermark.LITE = False
         plt.close(fig)
@@ -708,7 +722,7 @@ def _lite_header_stamp(monkeypatch, hour, f000=False):
     monkeypatch.setattr(wm, "FORECAST_F000", f000)
     monkeypatch.setattr(fb_banner, "take_stamp", lambda: "GFS RUN 00Z")
     monkeypatch.setattr(fb_banner, "draw_banner",
-                        lambda fig, title, sub, *a, **kw: seen.update(kw))
+                        lambda fig, title, sub, *a, **kw: seen.update(kw, title=title))
     fig = plt.figure(figsize=(18, 11))
     ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
     try:
@@ -726,6 +740,62 @@ def test_a_forecast_frame_says_its_hour_in_the_blue_row(monkeypatch):
     assert seen["stamp"] == "GFS RUN 00Z · FH030"
     assert seen["lite_brand"] == "FROSTBYTE"
     assert _lite_header_stamp(monkeypatch, 120)["stamp"].endswith("FH120")
+
+
+def test_the_hour_leaves_the_white_title_for_the_blue_row(monkeypatch):
+    """Evan, 2026-09-19: "i decided to put the forecast hour in the blue text
+    part, can you remove it from the white text part of the title". One row,
+    two kinds of type, and the same fact was in both."""
+    seen = {}
+    import weather_maps as wm
+    monkeypatch.setattr(fb_banner, "LITE", True)
+    monkeypatch.setattr(wm, "FORECAST_HOUR", 108)
+    monkeypatch.setattr(fb_banner, "take_stamp", lambda: "GFS RUN 06Z")
+    monkeypatch.setattr(fb_banner, "draw_banner",
+                        lambda fig, title, sub, *a, **kw: seen.update(kw, title=title))
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    try:
+        wm.draw_glass_map_header(
+            fig, "CONUS Surface F108 Forecast \u2014 MSLP, Temperature & Winds "
+                 "(GFS 0.25\u00b0)", "20 September 2026 06:00Z",
+            x0=0.085, width=0.855, ax=ax)
+    finally:
+        plt.close(fig)
+    assert seen["title"] == ("CONUS Surface Forecast \u2014 MSLP, Temperature & "
+                             "Winds (GFS 0.25\u00b0)")
+    assert seen["stamp"].endswith("FH108"), "said once, in the blue row"
+
+
+def test_the_title_keeps_its_hour_on_the_broadcast_plate(monkeypatch):
+    """The plate has no blue row and nowhere else that carries the hour, so a
+    saved product's title is left alone."""
+    seen = {}
+    import weather_maps as wm
+    monkeypatch.setattr(fb_banner, "LITE", False)
+    monkeypatch.setattr(wm, "FORECAST_HOUR", 108)
+    monkeypatch.setattr(fb_banner, "draw_banner",
+                        lambda fig, title, sub, *a, **kw: seen.update(kw, title=title))
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    try:
+        wm.draw_glass_map_header(fig, "CONUS Surface F108 Forecast \u2014 MSLP",
+                                 "20 September 2026 06:00Z",
+                                 x0=0.085, width=0.855, ax=ax)
+    finally:
+        plt.close(fig)
+    assert seen["title"] == "CONUS Surface F108 Forecast \u2014 MSLP", \
+        "the saved look lost the only place it says the hour"
+
+
+def test_a_title_with_no_hour_in_it_is_left_alone():
+    assert fb_banner.strip_forecast_hour(
+        "United States Overview Surface Analysis \u2014 MSLP") == \
+        "United States Overview Surface Analysis \u2014 MSLP"
+    assert fb_banner.strip_forecast_hour("GFS 500mb F006 Forecast \u2014 Heights") == \
+        "GFS 500mb Forecast \u2014 Heights"
+    assert fb_banner.strip_forecast_hour("HAFS-A \u00b7 10 m wind (F048)") == \
+        "HAFS-A \u00b7 10 m wind"
 
 
 def test_an_analysis_carries_no_forecast_hour(monkeypatch):

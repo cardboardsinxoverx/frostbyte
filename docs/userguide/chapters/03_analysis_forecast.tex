@@ -65,14 +65,14 @@ globe still builds the product---which is what a click here does anyway.
 \menu{Region} and \menu{Sector} sit at the top of the rail. \menu{Region} opens on
 \menu{Global}; \menu{United States} carries the SPC sectors and the offshore boxes, and
 \menu{Australia}, \menu{Arctic} and \menu{Antarctica} carry their domains. The pair decides
-what \uikey{Chart in Products} arms and what a \menu{Broadcast (TV)} save renders.
+what \uikey{Chart in Products} arms.
 
 \begin{optbox}[Browse controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Global}         & Build a fresh global blend of the checked parameter now. With \emph{Auto} on you seldom need to (Section~\ref{sec:globe}).\\
 \uikey{Chart in Products} & Make the flat chart of what is on screen. It arms the \menu{Products} page's analysis row on this region, sector and parameter, puts the model page on that region's \menu{Analysis} side, and takes you there, one press of \uikey{Generate} away. It never presses \uikey{Generate} for you. On \menu{1000-500 mb Thickness} your \emph{Boxology} switch goes along, though the flat chart no longer needs it: it shades the boxes either way, with its air-mass origin layers.\\
 \uikey{Last}           & Reopen the newest globe on disk, whatever its parameter, with no refetch and no wait.\\
-\menu{Saved look} \; \uikey{Save} & How \uikey{Save} keeps the view. \menu{Minimal} sends a picture of the globe as it stands to the \menu{Preview} tab, where the deck's own \uikey{Save} files it. \menu{Broadcast (TV)} re-renders the checked parameter as a flat chart through the launcher, exactly as a \menu{Products} \uikey{Generate} would; watch the \menu{Jobs} bar. The view on screen is always the minimal one---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map.\\
+\uikey{Save} & Send a picture of the globe as it stands to the \menu{Preview} tab, where the deck's own \uikey{Save} files it. Always the minimal look, on screen and in what it keeps---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map. For the broadcast plate, \uikey{Generate} the chart on \menu{Products}, where the \menu{Saved look} dropdown lives.\\
 \uikey{Save to output folder} & At the right end of the time rail: keep the globe itself, as a page you can open and spin later, with whichever live layers were showing folded into the copy. It reads \uikey{$\checkmark$ Saved} afterward.\\
 \uikey{Fit}            & Put a drawn chart back to its framing. The globe is not a chart, so over it the button stays grayed out; double-click the globe to refit it instead.\\
 \uikey{Hide controls}  & Fold the parameter tabs away. \menu{Region}, \menu{Sector} and the live layers stay.\\
@@ -255,10 +255,15 @@ The \menu{Products} sub-tab is where maps are made: pick a region and a product,
 after the College of DuPage forecast page---a sidebar of choices down the left, the chart
 beside it with a player bar underneath. It opens on its \menu{Forecast} side.
 
-A row above the page, \menu{This half}, trades what the view shows. \uikey{Charts}
-is the page; \uikey{Region map} swaps in the \menu{World Region Picker}, where hovering a
-box says what that region carries and clicking one puts the model page on that region and
-brings it back (\uikey{Hide map} on the picker brings the page back too). \uikey{Rows}
+A row above the page holds the two sides, \uikey{Analysis} and \uikey{Forecast}, and the
+side you press is the side the page comes to. \menu{Analysis} shows the current analysis
+of the product you pick, already made and waiting on the page: no model, no run and no
+hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the
+hour window and the hour grid. The \menu{World Region Picker} takes the
+same half when you ask for it---\uikey{M}, or the \uikey{Region map} button in the
+chart's top-left corner---and there, hovering a box says what that region carries and
+clicking one puts the model page on that region and brings it back (\uikey{Charts} on the
+picker brings the page back without picking anything). \uikey{Rows}
 unfolds the per-region launcher column beside the page for what the page does not carry:
 the CONUS archive scroll, the round polar discs and the render overlays
 (Section~\ref{sec:analysismaps}). The \menu{Saved look} dropdown sits at the top of that
@@ -266,7 +271,6 @@ column.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Analysis} \; \uikey{Forecast} & Which side of the page you are on. \menu{Analysis} shows the current analysis of the product you pick, already made and on the page: no model, run or hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the hour window and the hour grid.\\
 \menu{Select Model} & Six models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}), and \menu{FrostByte Blend}. Each names its last forecast hour, and the same six ride as buttons across the top of the chart. The choice is CONUS-only; every other region's forecast is GFS.\\
 \menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. CONUS-only, like the model.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
@@ -315,8 +319,8 @@ Timer bar & Drag the handle, or press anywhere on the bar, to move through the b
 \uikey{|$\blacktriangleleft$} \; \uikey{$\blacktriangleright$|} & Step to the previous or next built hour, wrapping at the ends (\uikey{$\leftarrow$} \uikey{$\rightarrow$}). \uikey{Home} and \uikey{End} go to the first and last built hour.\\
 \uikey{$\blacktriangleright$} & Play or stop the loop (\uikey{Space}).\\
 \uikey{$\ll$} \; \uikey{$\gg$} & Slower and faster (\uikey{$-$} \uikey{+}).\\
-The chart & The wheel zooms on the cursor, a drag pans, a double-click fits (\uikey{[} \uikey{]} zoom from the keyboard). The latitude and longitude under the cursor follow the pointer.\\
-Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which keeps the full-resolution frame on screen in your output folder.\\
+The chart & Always fitted to the pane: it does not zoom or pan, and the \menu{Sector} list is the way in closer. The charts on this page are drawn \emph{for} the pane---the same plate on fewer inches, so town names, contour labels and the header read at its size, with the empty matte trimmed away. The latitude and longitude under the cursor follow the pointer.\\
+Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which renders the hour on screen again as the full-size product (about fifteen seconds; its data is already on disk) and files it in your output folder. What you save is the 3600-pixel chart \uikey{Generate} makes, in your \menu{Saved look}, off the same model run---not the smaller picture drawn for the pane.\\
 \menu{Feature settings} & Loop rate, a dwell on the last frame, \menu{Auto-update} (the background pre-build, below), \menu{Fronts on the surface chart}, how many frames are kept decoded around the hour on screen, fading the corner buttons, and the hour window's start, end and step.\\
 \end{tabularx}
 \end{optbox}
@@ -325,7 +329,7 @@ Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{
 the \menu{World Region Picker}. Each region has its own row---category, product,
 \protect\uikey{Generate}---and the picker is live: hover a box to see what that region
 carries, click it to put the model page on that region. The \menu{Saved look} dropdown at
-the top is the same control the \menu{Global Analysis} panel carries.}{fig:products}
+the top decides how every file these rows generate is styled.}{fig:products}
 
 \section{Analysis maps by region}
 \label{sec:analysismaps}

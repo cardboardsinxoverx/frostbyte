@@ -560,7 +560,7 @@ def test_analysis_mode_has_no_hours_and_says_its_chart_lands_here(page, tmp_path
                                   gen: r.el('genhour').textContent,
                                   loopBtn: r.el('genloop').style.display,
                                   ev: events(),
-                                  modeSel: r.el('mode-analysis').classList.contains('selected')}));
+                                  brand: r.el('brandKind').textContent}));
     """, tmp_path, next_state=ana)
     assert got["playing"] is False
     assert "Preview" not in got["msg"] and "appears here" in got["msg"]
@@ -568,7 +568,9 @@ def test_analysis_mode_has_no_hours_and_says_its_chart_lands_here(page, tmp_path
     assert got["gen"] == "↻ Render again" and got["loopBtn"] == "none", \
         "Analysis has one thing to make; the loop button belongs to Forecast"
     assert got["ev"] == [{"kind": "generate", "what": "analysis"}]
-    assert got["modeSel"]
+    # The pair that used to light is a Qt control now (the row above this
+    # page), so the brand is what names the side on the page itself.
+    assert got["brand"] == "Analysis"
 
 
 # ---------------------------------------------------------------------------
@@ -651,7 +653,6 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
       E('model-HRRR').dispatch('click', {});
       E('qm-HRRR').dispatch('click', {});
       E('prod-500_mb_Relative_Vorticity').dispatch('click', {});
-      r.el('mode-analysis').dispatch('click', {});
       r.el('region').value = 'Europe'; r.el('region').dispatch('change', {});
       r.el('sector').value = 'NW'; r.el('sector').dispatch('change', {});
       r.el('step').value = '3'; r.el('step').dispatch('change', {});
@@ -671,22 +672,22 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
                                   again: W.FB_TAKE_EVENTS()}));
     """, tmp_path)
     kinds = [e["kind"] for e in got["ev"]]
-    assert kinds == ["model", "model", "param", "mode", "region", "sector", "step", "window",
+    assert kinds == ["model", "model", "param", "region", "sector", "step", "window",
                      "runs_open", "run", "runs_open", "build", "generate", "generate",
                      "fan", "fronts", "map", "save"], kinds
     assert got["ev"][0]["value"] == "HRRR"
     assert got["ev"][2] == {"kind": "param", "group": "Upper Air", "label": "500 mb Relative Vorticity"}
-    assert got["ev"][4]["value"] == "Europe" and got["ev"][5]["value"] == "NW"
-    assert got["ev"][6]["value"] == "3" and got["ev"][7] == {"kind": "window", "lo": 0, "hi": 120}
-    assert got["ev"][8] == {"kind": "runs_open"}
-    assert got["ev"][9]["value"] == "12Z Wed 16 Sep"
-    assert got["ev"][10] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
-    assert got["ev"][12] == {"kind": "generate", "what": "still", "hour": 0}, \
+    assert got["ev"][3]["value"] == "Europe" and got["ev"][4]["value"] == "NW"
+    assert got["ev"][5]["value"] == "3" and got["ev"][6] == {"kind": "window", "lo": 0, "hi": 120}
+    assert got["ev"][7] == {"kind": "runs_open"}
+    assert got["ev"][8]["value"] == "12Z Wed 16 Sep"
+    assert got["ev"][9] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
+    assert got["ev"][11] == {"kind": "generate", "what": "still", "hour": 0}, \
         "Generate must say WHAT it makes — the hour on screen as a chart"
-    assert got["ev"][13] == {"kind": "generate", "what": "fan"}
-    assert got["ev"][14] == {"kind": "fan", "value": False}
-    assert got["ev"][15] == {"kind": "fronts", "value": True}
-    assert got["ev"][17]["hour"] == 0
+    assert got["ev"][12] == {"kind": "generate", "what": "fan"}
+    assert got["ev"][13] == {"kind": "fan", "value": False}
+    assert got["ev"][14] == {"kind": "fronts", "value": True}
+    assert got["ev"][16]["hour"] == 0
     # ...and nothing on the page changed its own mind: the state is Qt's.
     assert (got["model"], got["product"], got["mode"]) == ("GFS", "Surface Forecast (MSLP)", "Forecast")
     assert got["again"] is None, "the queue was not drained by the take"
@@ -790,40 +791,57 @@ def test_the_readout_scales_the_sidecar_onto_the_proxy(page, tmp_path):
     assert re.match(r"^\d+px$", got["left"]), "the readout must follow the cursor"
 
 
-def test_a_resize_keeps_the_readers_zoom_and_refits_an_untouched_view(page, tmp_path):
-    """⚙ Rows, a splitter drag and a maximize all resize the pane, and each
-    one threw a zoom into Oklahoma back out to the whole of CONUS. A view the
-    reader zoomed keeps the point in its middle and its zoom relative to the
-    fit; a double-click hands it back to the fit, which then follows the
-    pane again."""
+def test_the_picture_is_fit_and_nothing_wheels_or_drags_it(page, tmp_path):
+    """Evan, 2026-09-19, with a chart wheeled down to a thumbnail in a corner
+    of a black pane: "prevent it from being able to be zoomed out on like
+    that. the zooming in may be a bit on the silly side too seeing how
+    there's drill down sections within CONUS on this now". The wheel went from
+    a twentieth of the fit to twelve times it because the frames could not be
+    read AT the fit; they are drawn for the pane now (fb_pane). So the
+    picture is the fit: the wheel, a drag, a double-click and [ ] change
+    nothing, and a resized pane is simply fit again."""
     got = _run(page, """
       flush(); r.settle();
       const st = r.el('stage');
-      const mid = s => ({x: (st.box.width / 2 - s.tx) / s.scale, y: (st.box.height / 2 - s.ty) / s.scale});
-      const fitOf = (w, h) => Math.min(w / S().natW, h / (S().natW * 1024 / 1600));
-      for (let i = 0; i < 4; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
-      const a = S(), midA = mid(a), ratioA = a.scale / fitOf(1200, 800);
+      const fitOf = (w, h) => Math.min(w / S().natW, h / S().natH);
+      const a = S();
+      for (let i = 0; i < 6; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: 1});
+      for (let i = 0; i < 6; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
+      st.dispatch('mousedown', {clientX: 300, clientY: 250, button: 0});
+      r.fire('mousemove', {clientX: 420, clientY: 330});
+      r.fire('mouseup', {});
+      st.dispatch('dblclick', {});
+      r.fire('keydown', {key: '[', preventDefault() {}}); r.fire('keydown', {key: ']', preventDefault() {}}); r.settle();
+      const b = S();
       st.box = {x: 0, y: 0, width: 900, height: 560};
       r.fire('resize'); r.settle();
-      const b = S(), midB = mid(b), ratioB = b.scale / fitOf(900, 560);
-      W.FB_FIT(); r.settle();                          // Qt's nudge after a maximize
       const c = S();
-      st.dispatch('dblclick', {}); r.settle();
-      st.box = {x: 0, y: 0, width: 1200, height: 800};
-      r.fire('resize'); r.settle();
-      const d = S();
-      console.log(JSON.stringify({midA, midB, ratioA, ratioB, zoomedA: a.userView,
-                                  sameC: c.scale === b.scale && c.tx === b.tx,
-                                  scaleD: d.scale, fitD: fitOf(1200, 800), zoomedD: d.userView}));
+      console.log(JSON.stringify({a: [a.scale, a.tx, a.ty], b: [b.scale, b.tx, b.ty],
+                                  fitA: fitOf(1200, 800), scaleC: c.scale, fitC: fitOf(900, 560),
+                                  help: r.el('help').textContent}));
     """, tmp_path)
-    assert abs(got["ratioA"] - 1.15 ** 4) < 1e-6
-    assert abs(got["ratioB"] - got["ratioA"]) < 1e-6, "a resize threw the reader's zoom away"
-    assert got["zoomedA"] is True
-    assert abs(got["midB"]["x"] - got["midA"]["x"]) < 1e-6 and \
-        abs(got["midB"]["y"] - got["midA"]["y"]) < 1e-6, "the middle of the view moved"
-    assert got["sameC"], "Qt's refit nudge reset a zoom the pane had not changed"
-    assert got["zoomedD"] is False and abs(got["scaleD"] - got["fitD"]) < 1e-9, \
-        "an untouched view did not follow the pane"
+    assert abs(got["a"][0] - got["fitA"]) < 1e-9, "the picture did not open at the fit"
+    assert got["b"] == got["a"], "something still zooms or pans the picture"
+    assert abs(got["scaleC"] - got["fitC"]) < 1e-9, "a resized pane was not fit again"
+    assert "oom" not in got["help"], "the help still offers a zoom"
+
+
+def test_the_picture_is_never_blown_up_past_its_real_pixels(page, tmp_path):
+    """On a pane larger than the chart the fit would enlarge it, and an
+    enlarged raster is soft type again. It sits at one to one instead: the
+    FULL frame's pixels (the sidecar's `native`), since the page may be
+    drawing a smaller proxy of it."""
+    got = _run(page, """
+      flush(); r.settle();
+      const st = r.el('stage');
+      st.box = {x: 0, y: 0, width: 9000, height: 6000};
+      r.fire('resize'); r.settle();
+      const s = S();
+      console.log(JSON.stringify({scale: s.scale, natW: s.natW, tx: s.tx}));
+    """, tmp_path)
+    # the fixture's frames are 1600 px proxies of 3600 px frames: 2.25 at most
+    assert abs(got["scale"] - 3600 / 1600) < 1e-9, got
+    assert abs(got["tx"] - (9000 - 1600 * got["scale"]) / 2) < 1e-6, "not centered"
 
 
 def test_keys_open_panels_and_escape_closes_them(page, tmp_path):
@@ -1211,27 +1229,27 @@ def test_the_run_stamp_never_names_another_laps_cycle(tmp_path):
 # its furniture renamed by the state.
 # ---------------------------------------------------------------------------
 def test_a_host_may_rename_the_furniture_and_the_charts_page_is_untouched(page, tmp_path):
-    st = _state(modes=False, map=False, light_png=True,
+    st = _state(map=False, light_png=True,
                 labels={"brand": "Tropical Models", "region": "Storm",
                         "quiet": "On demand · broadcast version",
                         "genhour": "On demand: a file on the Preview tab."},
                 built={str(h): f"file:///tm/f{h:03d}.png" for h in (0, 6, 12, 18)})
     got = _run(page, """
       const before = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
-                      modes: r.el('modes').style.display, map: r.el('mapToggle').style.display};
+                      map: r.el('mapToggle').style.display};
       W.FB_SET(NEXT);
       flush(); r.settle();
       const after = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
-                     modes: r.el('modes').style.display, map: r.el('mapToggle').style.display,
+                     map: r.el('mapToggle').style.display,
                      tip: r.el('genhour').title, decoded: S().decoded,
                      cap: r.el('gensCap').textContent,
                      quiet: r.el('gens').classList.contains('quiet')};
       console.log(JSON.stringify({before, after}));
     """, tmp_path, next_state=st)
-    assert got["before"] == {"brand": "Forecast", "region": "Region", "modes": "", "map": ""}
+    assert got["before"] == {"brand": "Forecast", "region": "Region", "map": ""}
     a = got["after"]
     assert a["brand"] == "Tropical Models" and a["region"] == "Storm"
-    assert a["modes"] == "none" and a["map"] == "none"
+    assert a["map"] == "none"
     assert a["tip"].startswith("On demand")
     assert a["quiet"] and a["cap"] == "On demand · broadcast version"
     assert a["decoded"] == [0, 6, 12, 18], "light PNGs get the whole decode window"

@@ -87,7 +87,7 @@ def test_the_navigation_is_all_in_the_rail(panel):
 BAR_SWITCHES = ("globe_iso", "globe_sat", "globe_radar", "globe_nws",
                 "globe_sfc", "boxology")
 BAR_BUTTONS = ("chart_btn", "globe_last_btn", "fit_btn", "collapse_btn",
-               "saved_look", "globe_world_btn", "save_btn", "popout_btn")
+               "globe_world_btn", "save_btn", "popout_btn")
 
 
 def test_the_layers_and_actions_ride_a_bar_over_the_globe(panel):
@@ -113,7 +113,7 @@ def test_the_bar_ends_in_the_standard_trio(panel):
     xs = [getattr(panel, n).mapTo(panel, getattr(panel, n).rect().topLeft()).x()
           for n in ("globe_world_btn", "save_btn", "popout_btn")]
     assert xs == sorted(xs)
-    for name in BAR_SWITCHES + BAR_BUTTONS[:5]:
+    for name in BAR_SWITCHES + BAR_BUTTONS[:4]:
         w = getattr(panel, name)
         assert w.mapTo(panel, w.rect().topLeft()).x() < xs[0], \
             f"{name} is right of the trio"
@@ -187,8 +187,7 @@ def test_the_set_once_switches_sit_below_the_wall(panel):
     wall = idx_of(panel.tabs)
     assert wall >= 0
     assert idx_of(panel.region) < wall, "the location card sank"
-    for w in (panel.temp_stamps, panel.roads,
-              panel.prefetch, panel.globe_auto):
+    for w in (panel.roads, panel.prefetch, panel.globe_auto):
         assert idx_of(w) > wall, "a set-once switch is back above the wall"
 
 

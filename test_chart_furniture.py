@@ -403,3 +403,186 @@ def test_a_key_bands_title_is_fitted_to_the_band():
     other = wm.draw_key_band(fig, ax, handles, "Key", rows=1)
     assert short.get_title().get_fontsize() == other.get_title().get_fontsize()
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# The minimal header on a WHOLE-FIGURE product
+#
+# The map family has had one since the Saved-look dropdown (draw_glass_map_
+# header). The specialty family -- tropical tracks, intensity guidance,
+# landfall boards, meteograms, wind roses -- had nothing: their legacy headers
+# hand off to draw_top_banner as soon as the banner is enabled, and under
+# FB_LITE that returned None, so a chart saved in the minimal look came out
+# with no title, no valid time and no mark of whose it was.
+# ---------------------------------------------------------------------------
+def _whole_figure(reaches_top=False):
+    """A specialty-plot shape: one big panel, a strip under it. With
+    reaches_top the panel runs to the canvas edge, which is the case the
+    header has to make room for rather than print over."""
+    fig = plt.figure(figsize=(12, 9))
+    top = 0.995 if reaches_top else 0.88
+    ax = fig.add_axes([0.06, 0.16, 0.88, top - 0.16])
+    ax.plot(np.linspace(0, 120, 50), np.linspace(40, 75, 50))
+    strip = fig.add_axes([0.2, 0.06, 0.6, 0.03])
+    strip.set_xticks([])
+    strip.set_yticks([])
+    return fig, ax
+
+
+@pytest.fixture
+def lite(monkeypatch):
+    monkeypatch.setattr(fb_banner, "LITE", True)
+    return True
+
+
+def test_a_whole_figure_product_gets_the_slim_header(lite):
+    """Title, run and valid time, FROSTBYTE, a hairline. The same row the
+    maps wear, on the family that used to get nothing at all."""
+    fig, _ax = _whole_figure()
+    fb_banner.draw_top_banner(fig, "Typhoon Dujuan (WP242026) Intensity "
+                              "Guidance", "valid Sat 19 Sep 2026 · 0600Z",
+                              stamp="JTWC WARN 06Z")
+    said = [t.get_text() for t in fig.texts]
+    assert any("Dujuan" in s for s in said), said
+    assert any("JTWC WARN 06Z" in s and "0600Z" in s for s in said), said
+    assert fb_banner.LITE_BRAND in said, said
+    assert not any("created by" in s for s in said), "the plate's byline came too"
+    plt.close(fig)
+
+
+def test_the_slim_header_does_not_print_over_the_data(lite):
+    """A panel already at the canvas edge has no band to put a title in, so
+    the FIGURE grows -- the same answer the broadcast path gives, and the one
+    that leaves a hand-tuned layout intact."""
+    fig, ax = _whole_figure(reaches_top=True)
+    h0 = fig.get_figheight()
+    y1_before = ax.get_position().y1
+    fb_banner.draw_top_banner(fig, "Landfall Wind Impacts", "valid 0600Z")
+    assert fig.get_figheight() > h0, "the header had nowhere to go and took it"
+    assert ax.get_position().y1 < y1_before, "the panel did not slide clear"
+    plt.close(fig)
+
+
+def test_the_reserved_band_is_spent_on_the_chart(lite):
+    """The product reserved the top for a plate that is not being drawn. That
+    strip belongs to the data, which is the whole point of the minimal look."""
+    fig, ax = _whole_figure()
+    y1_before = ax.get_position().y1
+    fb_banner.draw_top_banner(fig, "Model Intensity Guidance", "valid 0600Z")
+    assert ax.get_position().y1 > y1_before, "the bald strip was left bald"
+    plt.close(fig)
+
+
+def test_the_legacy_plate_is_lifted_in_the_minimal_look_too(lite):
+    """mark() used to decline under lite, which left the product's own plate
+    on the figure. Harmless while the slim row drew nothing; a DOUBLE header
+    the moment it does. tc_shear_closeup is the caller that found this."""
+    fig, _ax = _whole_figure()
+    marker = fb_banner.mark(fig)
+    assert marker is not None, "the minimal look stopped marking"
+    legacy = [fig.text(0.1, 0.93, "LEGACY PLATE TITLE"),
+              fig.text(0.9, 0.93, "created by: Evan J. Lane")]
+    fb_banner.replace_legacy_header(fig, "Deep-Layer Shear Close-up",
+                                    "valid 0600Z", marker=marker, byline=None)
+    said = [t.get_text() for t in fig.texts]
+    assert "LEGACY PLATE TITLE" not in said, said
+    assert not any("created by" in s for s in said), said
+    assert any("Deep-Layer Shear" in s for s in said), said
+    for art in legacy:
+        assert art not in fig.texts
+    plt.close(fig)
+
+
+def test_the_broadcast_plate_is_still_the_default():
+    """Minimal is a choice, not a migration. With FB_LITE off the specialty
+    family gets the plate, emblem and byline it always had."""
+    fig, _ax = _whole_figure()
+    assert not fb_banner.lite()
+    fb_banner.draw_top_banner(fig, "Model Intensity Guidance", "valid 0600Z")
+    said = " ".join(t.get_text() for t in fig.texts)
+    assert "created by" in said, said
+    assert fb_banner.LITE_BRAND not in [t.get_text() for t in fig.texts]
+    plt.close(fig)
+
+
+def test_the_legacy_header_is_kept_when_the_banner_is_off(monkeypatch):
+    """FB_BANNER_THEME=0 asks for the old flat header on purpose. It is the
+    one caller that must still get a no-op marker, minimal or not."""
+    monkeypatch.setattr(fb_banner, "LITE", True)
+    monkeypatch.setenv("FB_BANNER_THEME", "0")
+    fig, _ax = _whole_figure()
+    assert fb_banner.mark(fig) is None
+    plt.close(fig)
+
+
+def test_a_tight_save_keeps_the_header_off_the_border(lite, tmp_path):
+    """This family saves itself with bbox_inches='tight' and pad_inches=0, so
+    whatever sits furthest out BECOMES the image edge. The row is placed with
+    clear air around it and the tight box trimmed every pixel of it, printing
+    the title and FROSTBYTE hard against the border with their ink shaved --
+    which is what the real Dujuan intensity chart came out looking like.
+
+    The broadcast plate never showed it: its bars run to the figure edges, so
+    the crop lands on them. The minimal look gets the same anchor in the
+    figure's own color."""
+    fig, _ax = _whole_figure()
+    fb_banner.draw_top_banner(fig, "Typhoon DUJUAN Model Intensity Guidance",
+                              "19 September 2026 16:18Z")
+    r = fig.canvas.get_renderer()
+    inv = fig.transFigure.inverted()
+    tops = [inv.transform((0, t.get_window_extent(renderer=r).y1))[1]
+            for t in fig.texts]
+    rights = [inv.transform((t.get_window_extent(renderer=r).x1, 0))[0]
+              for t in fig.texts]
+    assert max(tops) < 1.0 and max(rights) < 1.0, "the row is already at the edge"
+    out = tmp_path / "tight.png"
+    fig.savefig(out, dpi=80, bbox_inches="tight", pad_inches=0,
+                facecolor=fig.get_facecolor())
+    # The anchor has to reach FURTHER than the text in both directions, or the
+    # crop trims back to the text and the margin is gone again.
+    band = [a for a in fig.artists
+            if getattr(a, "get_width", None) and a.get_width() == 1.0]
+    assert band, "nothing anchors the crop"
+    bb = band[0].get_window_extent(renderer=r)
+    assert inv.transform((0, bb.y1))[1] >= max(tops)
+    assert inv.transform((bb.x1, 0))[0] >= max(rights)
+    assert out.stat().st_size > 0
+    plt.close(fig)
+
+
+def test_the_chart_keeps_background_under_its_foot(lite):
+    """Evan, 2026-09-19: "the legend's bottom boundary is flush with the edge
+    of the product, give it a little bit of extra background space below the
+    legend". Same tight trim as the header's, at the other end -- the
+    intensity chart pulls its legend up until an eighth of an inch of figure
+    is left below it, and pad_inches=0 took every pixel of that.
+
+    Measured off what is DRAWN rather than off y=0: a footer hanging below the
+    figure would otherwise take the gutter back down with it."""
+    fig = plt.figure(figsize=(12, 9))
+    ax = fig.add_axes([0.06, 0.16, 0.88, 0.72])
+    ax.plot([0, 1], [0, 1], label="MODEL 65/70/75")
+    # a footer BELOW the figure floor, which is the case y=0 gets wrong
+    foot = fig.text(0.5, -0.03, "created by: Evan J. Lane", ha="center")
+    r = fig.canvas.get_renderer()
+    low_before = fig.get_tightbbox(r).y0 / fig.get_figheight()
+    fb_banner.draw_top_banner(fig, "Model Intensity Guidance", "valid 0600Z")
+    low_after = fig.get_tightbbox(r).y0 / fig.get_figheight()
+    assert low_after < low_before, "nothing was added under the foot"
+    assert low_after == pytest.approx(low_before - fb_banner.LITE_FOOT,
+                                      abs=1e-3), (low_before, low_after)
+    assert foot in fig.texts
+    plt.close(fig)
+
+
+def test_the_crop_anchor_stays_behind_the_chart(lite):
+    """It is the figure's own color across the whole frame. Drawn at the wrong
+    zorder it is not an anchor, it is a lid."""
+    fig, _ax = _whole_figure()
+    fb_banner.draw_top_banner(fig, "Model Intensity Guidance", "valid 0600Z")
+    band = [a for a in fig.artists
+            if getattr(a, "get_width", None) and a.get_width() == 1.0]
+    assert band, "nothing anchors the crop"
+    assert band[0].get_zorder() < 0, "the anchor would paint over the chart"
+    assert min(a.get_zorder() for a in fig.axes) >= band[0].get_zorder()
+    plt.close(fig)

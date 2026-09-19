@@ -23,6 +23,11 @@ class _SatMapStandIn:
     the fetch worker, which the test then runs where it likes."""
     _STALE_S = sector_map._MapImageryMixin._STALE_S
     _PARTIAL_EMIT_S = sector_map._MapImageryMixin._PARTIAL_EMIT_S
+    # The real ones: the loop bank is part of what _refresh_imagery
+    # builds now, and a stand-in that stubbed it out would be testing
+    # a worker the app does not run.
+    _bank_loop = sector_map._MapImageryMixin._bank_loop
+    _banked_loop = sector_map._MapImageryMixin._banked_loop
     _RADAR_OVERLAY_FRAMES = sector_map.SatSectorMapDialog._RADAR_OVERLAY_FRAMES
     _overlay_glm = False
     _overlay_radar = False
@@ -128,6 +133,127 @@ def test_frames_landing_together_are_each_built_once_and_drawn_once(
     assert sorted(during["built"]) == [40, 41, 42, 43], during["built"]
     assert len(during["drapes"]) <= 1, len(during["drapes"])
 
+
+# --- a refresh costs one scan, not the whole loop ----------------------------
+
+
+def test_a_refresh_keeps_the_frames_already_on_screen(monkeypatch):
+    """The five-minute tick exists to pick up ONE new scan, and one scan is
+    what it costs.
+
+    It used to cost the whole loop: the cache pass read all 48 slots back off
+    disk, decoded them, warped them onto the panel's grid and built 48 fresh
+    QImages -- to hand 47 of them back looking exactly as they already did on
+    screen. The finished frames are banked instead (see _bank_loop), so the
+    next build puts them straight up, hands them to the fetch as `reuse`, and
+    never opens the disk cache at all.
+    """
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+    slots = list(_STAMPS)
+    cache_passes, fetched = [], []
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        """fetch_map_imagery_loop_multi's bargain: a slot one of the caller's
+        held frames answers is handed back as it stands."""
+        if cache_only:
+            cache_passes.append(1)
+            return []
+        held = {f[1]: f for f in reuse or ()}
+        out = []
+        for ts in slots[-num_frames:]:
+            if ts in held:
+                out.append(held[ts])
+                continue
+            fetched.append(ts)
+            fr = (np.full((h, w, 4), 40 + slots.index(ts), np.uint8), ts,
+                  "GeoColor", None)
+            out.append(hold(fr) if hold is not None else fr)
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert fetched == slots, "the first build pays for every frame"
+
+    # Five minutes on: a new scan, and the oldest slot walks off the end.
+    slots = _STAMPS[1:] + ["2026-09-16 12:40 UTC"]
+    del fetched[:], cache_passes[:], m.emitted[:]
+    token, work = m.build()
+    out = work(token)
+
+    assert len(out) == 4
+    assert fetched == ["2026-09-16 12:40 UTC"], fetched
+    assert not cache_passes, "the disk cache was read for frames already held"
+    # ...and the loop went back up whole, before the fetch, rather than the
+    # animation collapsing to a still and counting back up from 1.
+    drapes = [e for e in m.emitted if len(e[1]) > 1]
+    assert drapes and len(drapes[0][1]) == 4, \
+        [len(e[1]) for e in m.emitted]
+    # The three frames that stayed are the SAME PICTURES -- the very QImage
+    # objects, not copies of them. Nothing was drawn again, which is the
+    # whole of what this saves.
+    assert ([f[0][0][1] for f in out[:3]]
+            == [f[0][0][1] for f in drapes[0][1][1:]])
+
+
+def test_a_composite_may_reuse_its_own_finished_frames(monkeypatch):
+    """A cache-pass seed is not reusable on a composite: it may have been
+    blended out of the disk cache alone, with its fill bird's mate missing.
+    A BANKED frame has no such doubt -- it was blended by a live pass and is
+    the frame this call would draw -- so `reuse_blended` lets it through, and
+    an East+West loop refreshes for one scan like any other.
+    """
+    seen = {}
+
+    def _loop(sat_id, extent, ow, oh, product=None, reuse=(), **_k):
+        seen[sat_id] = list(reuse)
+        return [(np.zeros((4, 4, 4), np.uint8), "2026-09-16 12:00 UTC",
+                 "GeoColor", None)]
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop", _loop)
+    held = [(None, "2026-09-16 12:00 UTC", "GeoColor", None)]
+    ids, ext = ["goes-19", "goes-18"], [-100.0, -80.0, 25.0, 40.0]
+
+    sector_map.fetch_map_imagery_loop_multi(ids, ext, 64, 48, reuse=held)
+    assert seen["goes-19"] == [], "a cache seed was offered to a composite"
+
+    sector_map.fetch_map_imagery_loop_multi(ids, ext, 64, 48, reuse=held,
+                                            reuse_blended=True)
+    assert seen["goes-19"] == held
+
+def test_a_reframed_map_drops_the_bank_instead_of_adapting_it(monkeypatch):
+    """A frame drawn for another extent is not a saving, it is the wrong
+    picture -- and holding it while its replacement is built doubles what the
+    panel costs at its peak. So the bank is dropped the moment a build asks
+    it for a key it does not have."""
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        assert not reuse, "a frame from the old extent was offered for reuse"
+        out = []
+        for i, ts in enumerate(_STAMPS):
+            fr = (np.full((h, w, 4), 40 + i, np.uint8), ts, "GeoColor", None)
+            out.append(hold(fr) if hold is not None else fr)
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert m._loop_bank is not None
+
+    m._geo_panel.extent = [-90.0, -70.0, 25.0, 40.0]
+    token, work = m.build()
+    assert len(work(token)) == 4
 
 # --- the warp's geometry is projected once per view --------------------------
 

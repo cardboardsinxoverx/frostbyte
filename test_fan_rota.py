@@ -454,12 +454,15 @@ def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
     assert "no MP4" in card.flashes[-1]
 
 
-def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
-                                                           monkeypatch):
-    """A person's own Browse hours run is filed under the same recipe key the
-    rota uses, so the next ask finds it warm. A Broadcast one filed there is
-    served to the model page and to the next Minimal Generate as if it were
-    the minimal look."""
+def test_no_hand_run_loop_is_filed_for_the_page(card, tmp_path, monkeypatch):
+    """A person's own Browse hours run used to be filed under the rota's
+    recipe key when it was Minimal, because that was then the same picture the
+    rota made. The page's fans are the PANE look now (fb_pane: 0.7 of the
+    plate's inches, drawn to be read in a 630 px pane), and a person's loop
+    is the 3600 px product in either Saved look ("i want to keep the big size
+    for the rendered or saved product", Evan, 2026-09-19). Filed under the
+    fan's key it would reach the page as twelve frames of eight-pixel type
+    among the readable ones, so no loop a person runs is filed there."""
     import sys
     for n in ("_attach_runner",):
         monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
@@ -491,7 +494,7 @@ def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
             pass
 
     cmd = [sys.executable, str(eng), "vort500", "--fhr", "0-6/6", "--animate"]
-    for look, filed in (("tv", False), ("minimal", True)):
+    for look, filed in (("tv", False), ("minimal", False)):
         card._saved_look_pref = look
         card.served.clear()
         card._attach_runner(_JobCard(), cmd, None, True)
@@ -688,3 +691,135 @@ def test_the_lane_hears_the_hours_the_engine_tried(card):
     card._fan_read(_P("ANIM_RUN 2026091900\nANIM_HOURS 144,150,156\n"))
     assert card._fan_run == "2026091900"
     assert card._fan_tried == [144, 150, 156]
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-19 — "its hard to read the town names" / "keep the big size for the
+# rendered or saved product": the page's frames are the pane look (fb_pane)
+# ---------------------------------------------------------------------------
+def test_the_fan_lane_asks_for_the_pane_look_and_files_it_apart(card,
+                                                               monkeypatch):
+    """A product is an 18-inch poster; fit by height into a 630 px pane its
+    map came out 842 px wide and its town names under 8 px. The fan lane asks
+    for frames drawn FOR the pane, and they are filed in an index of their
+    own: a 3600 px frame under the same recipe key is a different picture,
+    and the older "_fans.json" must not go on answering for it (for good, on
+    a fan pinned to a run)."""
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    card._fan_build(spec)
+    card._fan_proc = None
+    assert seen["env"].get("FB_PANE") == "1"
+    assert seen["env"].get("FB_LITE") == "1"
+    assert os.path.basename(card._fan_index_path()) == "_fans.pane.json"
+    import fb_ana_rota
+    assert fb_ana_rota.INDEX_NAME == "_analysis.pane.json"
+    # ...and no key changed to do it
+    assert "pane" not in spec["key"]
+
+
+def test_the_analysis_lane_asks_for_the_pane_look_too():
+    import inspect
+    src = inspect.getsource(W._ana_build)
+    assert '"FB_PANE": "1"' in src and '"FB_LITE": "1"' in src
+
+
+def test_a_generate_is_never_answered_with_a_fan_drawn_for_the_pane(card,
+                                                                    tmp_path):
+    """The warm fan used to BE the product in the Minimal look, so a whole one
+    answered a Generate without a render. A pane fan is about 2000 px across
+    with its type enlarged: handed back as "your animation" it is not what a
+    Generate makes ("i want to keep the big size for the rendered ...
+    product"). A frame says which it is in its sidecar; one that does not say
+    is the product it always was, and is still served."""
+    card.fcst_anim.setChecked(True)
+    card.fcst_rng.set_handles(0, 12)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_pane", len(spec["hours"]))
+    assert card._fan_register(spec["key"], str(d), 8, command=spec["command"],
+                              hours=spec["hours"], run="2026091700") == "filed"
+    card.on_run_fcst()
+    assert card.served and not card.spawned, "a fan of PRODUCTS is still served"
+    # the same fan, drawn for the pane
+    for i in range(len(spec["hours"])):
+        (d / f"frame_{i:03d}.png.geo.json").write_text(json.dumps(
+            {"axes_px": [1, 2, 3, 4], "extent": [0, 1, 2, 3], "look": "pane"}))
+    card.served.clear()
+    card.on_run_fcst()
+    assert card.spawned and not card.served, \
+        "a Generate was answered with pictures drawn for a 630 px pane"
+
+
+def test_the_still_of_a_fan_is_the_fans_own_command_for_one_hour():
+    spec = {"command": ["py", "/x/forecast_maps.py", "thickness", "--model",
+                        "gfs", "--sector", "cplains", "--fhr", "36-69/3",
+                        "--boxology", "--no-roads", "--animate", "--fps", "2"]}
+    cmd = W._still_of_fan(spec, 48, "2026091900")
+    assert cmd == ["py", "/x/forecast_maps.py", "thickness", "--model", "gfs",
+                   "--sector", "cplains", "--fhr", "48", "--boxology",
+                   "--no-roads", "--run", "2026091900"]
+    # a recipe that is already pinned keeps ITS run
+    pinned = {"command": spec["command"][:5] + ["--run", "2026091812"]
+              + spec["command"][5:]}
+    cmd = W._still_of_fan(pinned, 48, "2026091900")
+    assert cmd.count("--run") == 1 and "2026091812" in cmd
+    # only forecast_maps takes --run; a run nobody named is not invented
+    atl = {"command": ["py", "/x/atl_weather_maps.py", "mslp", "--fhr",
+                       "0-36/6", "--animate"]}
+    assert "--run" not in W._still_of_fan(atl, 12, "2026091900")
+    assert "--run" not in W._still_of_fan(spec, 48, "")
+    assert W._still_of_fan({}, 48) is None
+
+
+def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
+                                                                monkeypatch):
+    """No FB_PANE and no scratch: this is the one run on the page that is FOR
+    the tree. The engine's own "Saved:" line names what it wrote; a render
+    that names nothing is a failure the page is told about, in words."""
+    import fb_paths
+    for n in ("_save_full", "_save_read", "_save_done"):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            program=program, args=list(args or []), env=dict(env or {})))
+    card._saved_look_pref = "minimal"
+    got = []
+    cmd = ["py", "/x/forecast_maps.py", "mslp", "--model", "gfs", "--fhr", "12"]
+    assert card._save_full(cmd, lambda p, why: got.append((p, why))) is True
+    assert seen["args"] == cmd[1:]
+    assert "FB_PANE" not in seen["env"], "the saved chart would be the pane look"
+    assert seen["env"]["FROSTBYTE_OUTPUT"] == fb_paths.OUTPUT_DIR
+    # The look is NOT a property of the render any more. Since 2026-09-19 one
+    # run writes BOTH looks and the dropdown says which one is opened (see
+    # _saved_look_env and look_path), so nothing about it rides on the child.
+    assert "FB_LITE" not in seen["env"], "the look was baked into the render"
+    # one at a time
+    assert card._save_full(cmd, lambda *a: got.append(a)) is False
+    out = tmp_path / "fcst_gfs_mslp_f012.png"
+    out.write_bytes(b"\x89PNG")
+    proc = card._save_proc
+    card._save_out = ["fetching...", f"✅ Saved: {out}", "done"]
+    card._save_done(proc, 0, lambda p, why: got.append((p, why)))
+    assert got == [(str(out), "")] and card._save_proc is None
+    # a render that wrote nothing
+    assert card._save_full(cmd, lambda *a: None) is True
+    proc = card._save_proc
+    card._save_out = ["Traceback ..."]
+    card._save_done(proc, 1, lambda p, why: got.append((p, why)))
+    assert got[-1][0] is None and "exited 1" in got[-1][1]
+    # ...and the other look asks nothing of the child either.
+    card._saved_look_pref = "tv"
+    assert card._save_full(cmd, lambda *a: None) is True
+    assert "FB_LITE" not in seen["env"] and "FB_PANE" not in seen["env"]
+    card._save_proc = None
+    # ...and the lane is one the app tears down when it closes
+    import inspect
+    assert '"_save_proc"' in inspect.getsource(W.closeEvent)

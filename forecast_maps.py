@@ -2434,7 +2434,8 @@ def run_mslp():
     """CONUS surface FORECAST: MSLP isobars, temperature fill, 10 m barbs —
     FROSTBYTE glass theme. Dewpoint lives on its own chart (surfdew), so no Td
     contours here. The WPC fronts / pressure-center overlays are analysis
-    products and intentionally absent at forecast valid times."""
+    products and absent at forecast valid times; the H/L stamps are the
+    model's own, found in the MSLP field under the closed-isobar rule."""
     md = _md()
     extent = list(wm.EXTENT)
     logging.info(f"CONUS surface forecast ({md['label']}, F{FHR:03d})...")
@@ -2490,6 +2491,18 @@ def run_mslp():
     if g_p is not None:
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4),
                         fmt='%d mb')
+    # THE HIGHS AND LOWS, out of the field the isobars were just drawn from.
+    # This chart had none at all: WPC's hand-analyzed centers stop at analysis
+    # time, and nothing took their place at a forecast hour -- so when the
+    # surface charts took the thickness chart's rule (6771a0b) there was no
+    # stamp here for the rule to land on, and the one surface chart a reader
+    # steps through day by day stayed bare (Evan, 2026-09-19: "nothings
+    # here"). draw_isobars has left its note on the axes, so the finder runs
+    # that rule: a stamp only inside a closed DRAWN isobar, on the contoured
+    # surface's own extremum, never on high ground. Before the cities, which
+    # move their names off a stamp.
+    if g_p is not None:
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=extent)
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
     skip = 13
@@ -4589,7 +4602,7 @@ def _overlay_thickness_lines(ax):
 def _open_chart():
     """Standard FROSTBYTE chart scaffold (figure, glass tray, geo features) —
     the render_pwat_chart opening block, shared by every product below."""
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+    fig = plt.figure(figsize=wm.SFC_FIG_IN, facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(wm.EXTENT, crs=ccrs.PlateCarree())
     wm.draw_geo_cyan(ax)

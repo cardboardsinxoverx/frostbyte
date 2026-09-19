@@ -2185,10 +2185,12 @@ class MapPlayerControls(QFrame):
     sig_play_toggled = pyqtSignal(bool)
     sig_frame_changed = pyqtSignal(int)
     sig_speed_changed = pyqtSignal(int)      # delay ms
+    sig_fps_changed = pyqtSignal(int)        # ...the same move, in fps
     sig_frames_count_changed = pyqtSignal(int)
     sig_stride_changed = pyqtSignal(int)
     sig_save_requested = pyqtSignal(str)     # "frame" | "gif" | "mp4"
     sig_generate_requested = pyqtSignal()    # the rail's old Generate
+    sig_generate_anim_requested = pyqtSignal()   # ...the same view, as a loop
 
     def __init__(self, parent=None, loop_dials=True):
         super().__init__(parent)
@@ -2275,9 +2277,7 @@ class MapPlayerControls(QFrame):
         # pane. Two sets of the same three settings, one of them hidden
         # whenever the other instrument is up, is how you end up looking
         # at a 12-frame loop while a control that says 48 is on screen.
-        self.speeds = [(1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x")]
-        self.speed_idx = 2  # default 4x (250 ms / 4 fps)
-        self.combo_frames = self.combo_stride = self.btn_speed = None
+        self.combo_frames = self.combo_stride = None
         if loop_dials:
             # Playable Frame Count Selector: 6, 12, 24, 48, 96
             self.combo_frames = QComboBox()
@@ -2297,11 +2297,51 @@ class MapPlayerControls(QFrame):
             self.combo_stride.setCurrentIndex(0)  # Default 'all'
             lay.addWidget(self.combo_stride)
 
-            self.btn_speed = QPushButton(self.speeds[self.speed_idx][1])
-            self.btn_speed.setToolTip("Playback speed (cycles 1x, 2x, 4x, 8x)")
-            self.btn_speed.setStyleSheet(btn_style)
-            self.btn_speed.setFixedWidth(34)
-            lay.addWidget(self.btn_speed)
+        # HOW FAST — and this one stays on the bar whoever owns the other
+        # two. Depth and interval describe what the loop has to CONTAIN, so
+        # they are a property of the product and belong wherever the product
+        # is described; speed describes only how fast what is already held
+        # goes past, which is a property of THIS playback, on this screen,
+        # right now. It is also the one dial that never buys a fetch.
+        #
+        # It matters most where the rail cannot follow: a map popped out into
+        # a window of its own takes its player bar and leaves the rail behind
+        # (see enable_popout), and until now that window had no way to slow a
+        # loop down at all.
+        #
+        # A minus, the number, a plus — the same control the rail carries and
+        # the saved loop page carries, because a reader tuning an animation is
+        # nudging it until it reads right, not choosing from a menu of four
+        # speeds. (It replaced exactly that: a 1x/2x/4x/8x cycler, four
+        # multiples of nothing in particular, which had to be clicked past 8x
+        # to get back to 1x.)
+        self._fps = self._DEFAULT_FPS
+        fps_tip = ("Frames per second this loop plays at. It is also the "
+                   "speed the ⤓ menu writes a GIF or an MP4 at.")
+        self.btn_fps_down = QPushButton("−")
+        self.lbl_fps = QLabel("%d fps" % self._fps)
+        self.btn_fps_up = QPushButton("+")
+        # Tabular figures so 9 fps and 10 fps are the same width: the label
+        # sits between two buttons, and proportional digits walk them left and
+        # right by a pixel or two on every click.
+        try:
+            fnt = self.lbl_fps.font()
+            fnt.setFeature(QFont.Tag("tnum"), 1)
+            self.lbl_fps.setFont(fnt)
+        except Exception:                                    # noqa: BLE001
+            pass
+        self.lbl_fps.setStyleSheet(
+            f"color:{PAL['cyan']}; font-size:11px; font-weight:bold;")
+        self.lbl_fps.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_fps.setMinimumWidth(46)
+        for wgt in (self.btn_fps_down, self.lbl_fps, self.btn_fps_up):
+            wgt.setToolTip(fps_tip)
+        for b in (self.btn_fps_down, self.btn_fps_up):
+            b.setStyleSheet(btn_style)
+            b.setFixedWidth(24)
+        lay.addWidget(self.btn_fps_down)
+        lay.addWidget(self.lbl_fps)
+        lay.addWidget(self.btn_fps_up)
 
         self.rocker_mode = False
         self.btn_mode = QPushButton("🔁")
@@ -2332,6 +2372,7 @@ class MapPlayerControls(QFrame):
         # offer; the standalone dialogs have none and keep the three quick
         # saves on their own, unsectioned.
         self.act_generate = None
+        self.act_generate_anim = None
         self.act_save_frame = self._save_menu.addAction("This frame (PNG)")
         self.act_save_gif = self._save_menu.addAction("The loop (animated GIF)")
         self.act_save_mp4 = self._save_menu.addAction("The loop (MP4)")
@@ -2354,8 +2395,9 @@ class MapPlayerControls(QFrame):
         self.btn_prev.clicked.connect(self._step_prev)
         self.btn_next.clicked.connect(self._step_next)
         self.btn_mode.clicked.connect(self._toggle_mode)
+        self.btn_fps_down.clicked.connect(lambda: self._nudge_fps(-1))
+        self.btn_fps_up.clicked.connect(lambda: self._nudge_fps(1))
         if loop_dials:
-            self.btn_speed.clicked.connect(self._cycle_speed)
             self.combo_frames.currentIndexChanged.connect(self._on_frames_count_changed)
             self.combo_stride.currentIndexChanged.connect(self._on_stride_changed)
         self.scrubber.valueChanged.connect(self._on_scrubber_changed)
@@ -2363,7 +2405,8 @@ class MapPlayerControls(QFrame):
         self._playing = False
 
     # -- the full product, on the same menu ---------------------------------
-    def enable_generate(self, label="Generate the full product…", tip=""):
+    def enable_generate(self, label="Generate the full product…", tip="",
+                        anim_label="", anim_tip=""):
         """Put the owner's Generate at the top of the ⤓ menu.
 
         WHY IT MOVED HERE. It used to be an accent button at the top of the
@@ -2377,14 +2420,29 @@ class MapPlayerControls(QFrame):
         menu now: the product at the top, the quick saves under it, with
         what each one costs said in the item's own words.
 
+        `anim_label` adds a SECOND product item under the first: the same
+        view rendered as a loop rather than as one frame. Two items and not
+        a switch somewhere else, because they are two different files with
+        two different costs -- one scan against however many the rail's
+        depth says, at the speed its band says -- and a reader asking for a
+        movie should be able to see the price in the words of the thing they
+        are clicking. (An earlier build put that choice on a rail switch and
+        left this menu saying only "the full product"; then which of the two
+        you got depended on a control on the other side of the page.) An
+        owner with nothing to animate passes none and keeps one item.
+
         Idempotent -- calling it again only re-labels, so a panel whose
-        product changes underneath it (still vs. animation) can keep the
-        item honest without rebuilding the menu.
+        product changes underneath it, or whose loop just got deeper, can
+        keep the items honest without rebuilding the menu.
         """
         if self.act_generate is not None:
             self.act_generate.setText(label)
             if tip:
                 self.act_generate.setToolTip(tip)
+            if anim_label and self.act_generate_anim is not None:
+                self.act_generate_anim.setText(anim_label)
+                if anim_tip:
+                    self.act_generate_anim.setToolTip(anim_tip)
             return
         first = (self._save_menu.actions() or [None])[0]
         act = QAction(label, self)
@@ -2397,6 +2455,14 @@ class MapPlayerControls(QFrame):
         # reader meeting the menu for the first time needs that said, not
         # inferred from a rule between two groups of items.
         self._save_menu.insertAction(first, act)
+        if anim_label:
+            anim = QAction(anim_label, self)
+            if anim_tip:
+                anim.setToolTip(anim_tip)
+            anim.triggered.connect(
+                lambda: self.sig_generate_anim_requested.emit())
+            self._save_menu.insertAction(first, anim)
+            self.act_generate_anim = anim
         self._save_menu.insertSection(first, "Keep what's on screen")
         self._save_menu.insertSection(act, "Make the product")
         self.act_generate = act
@@ -2461,11 +2527,8 @@ class MapPlayerControls(QFrame):
                 self.combo_frames.blockSignals(True)
                 self.combo_frames.setCurrentIndex(i)
                 self.combo_frames.blockSignals(False)
-        if interval_ms is not None and self.btn_speed is not None:
-            best = min(range(len(self.speeds)),
-                       key=lambda k: abs(self.speeds[k][0] - int(interval_ms)))
-            self.speed_idx = best
-            self.btn_speed.setText(self.speeds[best][1])
+        if interval_ms is not None:
+            self._show_fps(self.fps_for_interval(interval_ms))
 
     def _step_prev(self):
         stride = self.stride
@@ -2479,11 +2542,51 @@ class MapPlayerControls(QFrame):
         nxt = min(self.scrubber.maximum(), cur + stride)
         self.sig_frame_changed.emit(nxt)
 
-    def _cycle_speed(self):
-        self.speed_idx = (self.speed_idx + 1) % len(self.speeds)
-        interval, label = self.speeds[self.speed_idx]
-        self.btn_speed.setText(label)
-        self.sig_speed_changed.emit(interval)
+    # -- how fast it plays --------------------------------------------------
+    # The same range and the same default the rail's band keeps, and the saved
+    # loop page after it: one setting with three faces, so a loop nudged to 6
+    # fps here reads 6 fps everywhere it is shown.
+    _MIN_FPS, _MAX_FPS, _DEFAULT_FPS = 1, 30, 10
+
+    @classmethod
+    def interval_for_fps(cls, fps):
+        """Milliseconds a frame is held at `fps`."""
+        n = max(cls._MIN_FPS, min(cls._MAX_FPS, int(fps)))
+        return max(20, int(round(1000.0 / n)))
+
+    @classmethod
+    def fps_for_interval(cls, interval_ms):
+        """...and back, for a bar being told what somebody else's dial says."""
+        ms = max(1, int(interval_ms))
+        return max(cls._MIN_FPS, min(cls._MAX_FPS, int(round(1000.0 / ms))))
+
+    @property
+    def fps(self):
+        return int(getattr(self, "_fps", self._DEFAULT_FPS))
+
+    def _show_fps(self, fps):
+        """The number, without telling anyone. For a bar catching up with a
+        dial that has already been applied elsewhere (set_loop_shape)."""
+        self._fps = max(self._MIN_FPS, min(self._MAX_FPS, int(fps)))
+        self.lbl_fps.setText("%d fps" % self._fps)
+
+    def set_fps(self, fps):
+        """Play at `fps`, and say so. Clamped, and silent about a nudge that
+        would run off either end -- the buttons are relative, and a reader
+        holding − at 1 fps should not be sending the same speed down the wire
+        thirty times."""
+        want = max(self._MIN_FPS, min(self._MAX_FPS, int(fps)))
+        if want == self.fps:
+            return
+        self._show_fps(want)
+        # BOTH, because they answer different questions. The interval is what
+        # the panel's own timer takes; the number is what an owner writes down
+        # and puts on its rail (see _MapImageryMixin._on_player_fps_changed).
+        self.sig_speed_changed.emit(self.interval_for_fps(want))
+        self.sig_fps_changed.emit(want)
+
+    def _nudge_fps(self, step):
+        self.set_fps(self.fps + int(step))
 
     def _toggle_mode(self):
         self.rocker_mode = not self.rocker_mode
@@ -3018,8 +3121,13 @@ class _BaseMapDialog(QDialog):
 
     # -- the owner's Generate, on the player's ⤓ menu -----------------------
     def enable_generate(self, callback, label="Generate the full product…",
-                        tip=""):
+                        tip="", anim_callback=None, anim_label="",
+                        anim_tip=""):
         """Hand this panel the render its owner would have put on the rail.
+
+        `anim_callback` is the same view as a LOOP -- a second item on the
+        menu, worded with what it will cost (see MapPlayerControls). An owner
+        with no animation to offer leaves it out and the menu keeps one.
 
         The panel does not know how to make a product -- that is a launcher
         job, spawned with the rail's own combos -- so all this does is put
@@ -3031,13 +3139,21 @@ class _BaseMapDialog(QDialog):
         if bar is None:
             return
         self.on_generate = callback
+        self.on_generate_anim = anim_callback
         if not getattr(self, "_generate_wired", False):
             bar.sig_generate_requested.connect(self._on_player_generate)
+            bar.sig_generate_anim_requested.connect(
+                self._on_player_generate_anim)
             self._generate_wired = True
-        bar.enable_generate(label, tip)
+        bar.enable_generate(label, tip, anim_label, anim_tip)
 
     def _on_player_generate(self):
         cb = getattr(self, "on_generate", None)
+        if callable(cb):
+            cb()
+
+    def _on_player_generate_anim(self):
+        cb = getattr(self, "on_generate_anim", None)
         if callable(cb):
             cb()
 
@@ -5340,7 +5456,7 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
                                  progress=None, reuse=(), keep_going=None,
-                                 hold=None):
+                                 hold=None, reuse_blended=False):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
 
     `hold` as fetch_map_imagery_loop takes it, applied after the blend -- and
@@ -5355,7 +5471,11 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
     stops comes back [] (see fetch_map_imagery_loop).
 
     `reuse` only applies to a single bird: a held composite frame may have
-    been blended out of the cache alone, with its mate missing.
+    been blended out of the cache alone, with its mate missing. Unless
+    `reuse_blended` says otherwise -- frames the caller took off its own
+    finished loop were blended by a live pass and are the frames this
+    function would draw, which is what makes a composite's five-minute
+    refresh cost one scan instead of the whole loop (see _bank_loop).
 
     A SLIDER fill bird is blended INTO EACH FRAME AS IT LANDS. It used to be
     fetched as a loop of its own after the primary's had finished, and that
@@ -5413,13 +5533,20 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
                                   num_frames=num_frames, cache_only=cache_only,
                                   progress=progress,
-                                  reuse=reuse if len(ids) == 1 else (),
+                                  reuse=(reuse if (len(ids) == 1
+                                                   or reuse_blended) else ()),
                                   finish=_finish if per_frame else None,
                                   keep_going=keep_going,
                                   hold=None if after else hold)
     if not base or not after:
         return base
-    h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
+    # THE FRAMES THAT STILL CARRY A RASTER. A held frame (`reuse`) has none:
+    # it was blended when it was drawn and is handed back as it stands, so
+    # there is nothing here to blend into and no shape to read off it.
+    raw = [fr for fr in base if hasattr(fr[0], "shape")]
+    if not raw:
+        return base
+    h, w = raw[-1][0].shape[:2]          # the grid the frames actually landed on
     best = _view_radius(ids[0], extent, w, h)
     for sat_id in per_frame:
         best = _merge_rad(best, _rad(sat_id, (h, w)))
@@ -5439,7 +5566,7 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
         # back from the newest of each pairs two frames that may be a scan cycle
         # apart -- which now shows, because the blend band is ground both birds
         # see well rather than only what the primary was blind to.
-        for fr in base:
+        for fr in raw:
             mate = _nearest_frame(other, fr[1])
             if mate is not None:
                 _blend_view_pair(fr[0], best, mate[0], rad)
@@ -6489,7 +6616,10 @@ class _MapImageryMixin:
 
         # Media player animation controls
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(250)    # default 4 fps (250 ms)
+        # The bar's own default, so the number on screen and the speed the
+        # frames actually go past at agree before anybody touches either.
+        self._anim_timer.setInterval(
+            MapPlayerControls.interval_for_fps(MapPlayerControls._DEFAULT_FPS))
         self._anim_timer.timeout.connect(self._anim_step)
         self._anim_frames = []               # list of (pairs, caption)
         self._anim_idx = 0
@@ -6502,6 +6632,7 @@ class _MapImageryMixin:
             bar.sig_play_toggled.connect(self._on_player_play_toggled)
             bar.sig_frame_changed.connect(self._on_player_frame_changed)
             bar.sig_speed_changed.connect(self._on_player_speed_changed)
+            bar.sig_fps_changed.connect(self._on_player_fps_changed)
             bar.sig_frames_count_changed.connect(self._on_player_frames_count_changed)
             bar.sig_stride_changed.connect(self._on_player_stride_changed)
             bar.sig_save_requested.connect(self._on_player_save_requested)
@@ -6587,6 +6718,54 @@ class _MapImageryMixin:
                 return None
             self._img_cache.move_to_end(key)
             return hit[0], hit[1], (hit[4] if len(hit) > 4 else None)
+
+    # -- the loop already on screen ----------------------------------------
+    # THE CHEAPEST FRAME IS THE ONE WE ARE ALREADY HOLDING.
+    #
+    # The five-minute tick exists to pick up ONE new scan. What it used to
+    # cost was the whole loop: the cache pass read all 48 slots back off
+    # disk, decoded them, warped them onto the panel's grid and built 48
+    # fresh QImages -- to hand 47 of them back looking exactly as they
+    # already did on screen. Measured on a 48-frame drilled-in sector that
+    # is tens of seconds of CPU and a second full set of images, every five
+    # minutes, for one frame's worth of new sky.
+    #
+    # So the finished frames are BANKED as they are drawn, and the next
+    # build starts from them: they go straight back up (no disk, no warp),
+    # and the live fetch is handed them as `reuse` so the only slot it goes
+    # out for is the one that is actually new. The radar map has kept its
+    # loop this way for a while -- see _mrms_loop's `prior`; this is the
+    # same bargain on the satellite side, where the frames are dearer.
+    #
+    # Keyed by everything that decides what a frame LOOKS like -- bird,
+    # product, extent, overlays, the raster the loop was warped onto and the
+    # panel it was drawn for. Anything else and the bank is dropped rather
+    # than adapted: a frame at the wrong zoom is not a saving.
+    def _bank_loop(self, key, frames):
+        """Keep `frames` ({slot: (reuse tuple, built frame)}) under `key`.
+
+        Called ON THE FETCH THREAD at the end of a build, like _cache_frame,
+        and holding the very objects the player is about to be handed -- so
+        the bank costs references, not pictures.
+        """
+        self._loop_bank = (key, frames) if frames else None
+
+    def _banked_loop(self, key):
+        """The banked frames for `key`, or {} -- and a bank for anything
+        else is DROPPED here rather than left to rot.
+
+        A build that reframes or changes product is exactly when the old
+        loop stops being worth holding, and it is also the moment its
+        replacement is about to be built: keeping both would double the
+        panel's peak for a set of frames nothing will ask for again.
+        """
+        bank = getattr(self, "_loop_bank", None)
+        if bank is None:
+            return {}
+        if bank[0] != key:
+            self._loop_bank = None
+            return {}
+        return bank[1]
 
     def _drape_cached(self, pairs, caption, bar=None):
         """Put a cached frame up now, superseding anything still in flight.
@@ -6754,6 +6933,28 @@ class _MapImageryMixin:
 
     def _on_player_speed_changed(self, interval_ms):
         self._anim_timer.setInterval(interval_ms)
+
+    def _on_player_fps_changed(self, fps):
+        """The bar's − / + moved. Tell whoever else is showing this setting.
+
+        The Satellite & Radar tab keeps the same speed on its rail and on the
+        globe (see WeatherLauncherApp._set_satrad_loop), and it is ONE setting
+        -- so a nudge on the player bar has to move all three and be written
+        down, or the rail would sit there reading 10 under a loop playing at
+        4. The owner hands the callback over when it embeds the panel; a
+        standalone picker has nobody to tell and does not set one.
+
+        It comes back through set_loop_shape, which only shows the number --
+        no signal, so this cannot feed itself.
+        """
+        cb = getattr(self, "loop_fps_cb", None)
+        if cb is None:
+            return
+        try:
+            cb(int(fps))
+        except Exception as e:                               # noqa: BLE001
+            print(f"[sector_map] loop speed not taken by the owner: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
 
     def _on_player_frames_count_changed(self, count):
         # Debounced like the product combo, and for the same reason only more
@@ -7937,6 +8138,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # and the still come in at the same size, so every frame the
             # player holds is on one grid.
             lw, lh = _loop_raster(out_w, out_h, n_frames)
+            # Everything that decides what a frame LOOKS like: `want` carries
+            # the bird, the product, the extent and the two overlays, and
+            # these carry the grid it was warped onto and the panel it was
+            # drawn for. NOT the frame count -- a loop that just got deeper
+            # keeps the frames it already had, and the fetch goes for the
+            # rest; a raster that moved with it fails the key on its own.
+            bank_key = (want, lw, lh, panel)
 
             def _wanted():
                 """Still the newest build of an open panel? Asked between
@@ -7993,8 +8201,38 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # back itself (a held slot, see fetch_map_imagery_loop's `reuse`)
             # is kept as it stands.
             built, warm_loop, seeded = {}, [], {}
-            warm = fetch_map_imagery_multi(ids, ext, lw, lh, product,
-                                           cache_only=True, keep_going=_wanted)
+            # ...AND THE BANK ANSWERS BEFORE THE CACHE DOES. The frames from
+            # the last build of this same view are already decoded, already
+            # warped and already on screen; the disk pass below would only
+            # spend tens of seconds making them again. So they go straight
+            # back into `built` and into the reuse list, and the pass that
+            # reads the cache is skipped entirely -- a refresh for one new
+            # scan now costs one frame. See _bank_loop.
+            #
+            # NOT `seeded`: a banked frame is not a stand-in for anything.
+            # It IS the live frame, drawn by the pass that fetched it, so
+            # the live loop must hand it back rather than draw over it.
+            bank = self._banked_loop(bank_key)
+            if len(bank) > 1:
+                for ts in sorted(bank):
+                    seed, made = bank[ts]
+                    built[ts] = made
+                    warm_loop.append(seed)
+                if _wanted():
+                    out = [built[k] for k in sorted(built)][-n_frames:]
+                    pairs, cap, strip = out[-1]
+                    out[-1] = (pairs, f"{cap}  ·  refreshing…", strip)
+                    self._emit_imagery(out, "", token)
+            # A banked frame is a FINISHED one -- its fill bird was fetched
+            # live and blended in when it was drawn -- so it may be reused on
+            # a composite, which a cache-pass seed may not (see
+            # fetch_map_imagery_loop_multi's `reuse_blended`). The two never
+            # mix: a bank deep enough to use skips the cache pass entirely.
+            blended = bool(warm_loop)
+            warm = (None if blended else
+                    fetch_map_imagery_multi(ids, ext, lw, lh, product,
+                                            cache_only=True,
+                                            keep_going=_wanted))
             if warm is not None:
                 if hit is None:
                     pairs, cap, strip = _frame(*warm)
@@ -8150,6 +8388,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
                                                     reuse=warm_loop,
+                                                    reuse_blended=blended,
                                                     keep_going=_wanted,
                                                     hold=_hold if plain else None)
             if not _wanted():
@@ -8178,20 +8417,40 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # bird, because a Meteosat fill bird is only blended IN PLACE
             # after the whole loop lands, while _qimage_from_array COPIES, so
             # a partial-pass picture would ship the primary's unblended limb.
-            frames_out = []
+            frames_out, bank_new = [], {}
             for f in raw_loop:
                 if isinstance(f[0], tuple):
-                    frames_out.append(f[0])
+                    made = f[0]
                 elif f[0] is None and f[1] in built:
-                    frames_out.append(built[f[1]])
+                    made = built[f[1]]
                 elif (plain and len(ids) == 1 and f[1] in built
                       and f[1] not in seeded):
-                    frames_out.append(built[f[1]])
+                    made = built[f[1]]
                 elif f[0] is not None:
-                    frames_out.append(_frame(*f, **ov))
+                    made = _frame(*f, **ov)
+                else:
+                    continue
+                frames_out.append(made)
+                # BANKED FOR THE NEXT BUILD, as the picture it finished as --
+                # overlays and all, which is right: a frame's MRMS sweep is
+                # the one nearest ITS time and its flashes fell in the window
+                # ending at it, and neither of those moves once the frame is
+                # no longer the newest.
+                #
+                # Except a fallback frame (f[3]: the product had not rendered
+                # that slot yet, so this is GeoColor wearing a note). Its slot
+                # may have the real channel by now, and fetch_map_imagery_loop
+                # will not reuse it either -- so it is not banked, and the next
+                # build goes and looks.
+                if not f[3]:
+                    bank_new[f[1]] = ((None, f[1], f[2], f[3]), made)
             if frames_out:
                 last = frames_out[-1]
                 self._cache_frame(want, last[0][0][1], last[1], last[2])
+            # Under the live token only: a build that has been superseded must
+            # not hand its older frames to the one that replaced it.
+            if _wanted():
+                self._bank_loop(bank_key, bank_new)
             return frames_out
 
         # Name the channel while it loads, not just the bird: with the product

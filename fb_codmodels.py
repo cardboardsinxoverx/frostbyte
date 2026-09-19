@@ -643,6 +643,22 @@ class ModelBrowser(QWidget):
 
     def _refresh_now(self):
         state = self.payload()
+        # ANALYSIS OR FORECAST IS A QT CONTROL NOW (the row above this panel;
+        # see the window's _mb_mode_shown), so the side has to be pushed to
+        # the window as well as to the page. Here and not in _pick_mode,
+        # because the side also moves from Browse's handoff (show_analysis)
+        # and from anything else that puts this page on a region's analysis.
+        # ...and only from THIS page. The Tropical Models page is this same
+        # class over the hurricane models, hosted by the same window, with no
+        # Analysis side and no row to light — its refreshes must not reach
+        # into the Products view and answer for a side it does not have.
+        fn = getattr(self._owner, "_mb_mode_shown", None)
+        if callable(fn) and getattr(self._owner, "model_browser", None) is self:
+            try:
+                fn(self._mode)
+            except Exception:                              # noqa: BLE001
+                logger.exception("model page: the mode row refused %r",
+                                 self._mode)
         if self._ensure_web() is not None:
             self._sync_web(state)
             self._ensure_proxies()
@@ -1391,6 +1407,8 @@ class ModelBrowser(QWidget):
         except (TypeError, ValueError):
             h = self._hour
         path = self._frames.get(h)
+        if path and self._save_full_size(h, path):
+            return
         if self._mode != "Forecast":
             # An analysis chart is a file of its own in the scratch, not a
             # frame of a loop: it is kept at its matching place in the output
@@ -1422,6 +1440,61 @@ class ModelBrowser(QWidget):
         except Exception as e:                                # noqa: BLE001
             self._say(f"⚠ Could not save {self._label(h)} — {e}")
         self.refresh()
+
+    def _save_full_size(self, h, path):
+        """A frame DRAWN FOR THE PANE is not the thing to keep (fb_pane: about
+        2000 px across, its type enlarged to be read at 630 px of height). The
+        hour is rendered again as the full-size product, into the output tree,
+        and the page says so while that takes its fifteen seconds. True when
+        this took the save; False for a frame that IS a product -- one made
+        before the pane look, or by an engine that does not draw it -- which
+        is copied the way it always was.
+
+        The Forecast still is the FAN'S OWN command for one hour, pinned to
+        the cycle the frame on screen came out of: what is saved has to be
+        what was being looked at, and 'Latest' may have moved since."""
+        import fb_model_web
+        owner = self._owner
+        full = getattr(owner, "_save_full", None)
+        if fb_model_web.look(path) != "pane" or not callable(full):
+            return False
+        forecast = self._mode == "Forecast"
+        what = self._label(h) if forecast else "the chart"
+        cmd = None
+        try:
+            if forecast:
+                spec, _why = self._spec()
+                still = getattr(owner, "_still_of_fan", None)
+                if spec and callable(still):
+                    run = (self._fan(spec) or {}).get("run") or ""
+                    cmd = still(spec, h, run)
+            else:
+                ana = getattr(owner, "_ana_spec", None)
+                cmd = (ana() or {}).get("command") if callable(ana) else None
+        except Exception:                                 # noqa: BLE001
+            logger.exception("model page: no full-size command for %s", what)
+        if not cmd:
+            return False
+
+        def done(dest, why):
+            if dest:
+                self._say(f"💾 Saved {what} at full size · "
+                          f"{os.path.dirname(dest)}")
+                pop = getattr(owner, "_open_product_popup", None)
+                if callable(pop):
+                    pop([dest], f"Model Frame ({what})" if forecast
+                        else "Analysis chart")
+            else:
+                self._say(f"⚠ Could not save {what} — {why}.")
+            self.refresh()
+
+        if full(cmd, done):
+            self._say(f"💾 Rendering {what} at full size to save it "
+                      f"(about 15 s)…")
+        else:
+            self._say("💾 Still rendering the last save — one at a time.")
+        self.refresh()
+        return True
 
     def _build_fan(self):
         """Ask the rota for the NEXT PIECE of this fan now, through the

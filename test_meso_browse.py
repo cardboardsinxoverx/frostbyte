@@ -178,15 +178,15 @@ def test_save_and_capture_name_the_globe_that_is_on_screen(conus,
     conus._mideast_btn.click()          # refused: no globe form (see above)
     kept = []
     monkeypatch.setattr(conus, "_keep_globe_preview", kept.append)
-    conus.saved_look.setCurrentIndex(conus.saved_look.findData("minimal"))
     conus._save_current()
     assert conus.capture_view()
     assert kept == ["300 mb Wind Speed", "300 mb Wind Speed — globe view"], kept
-    conus.saved_look.setCurrentIndex(conus.saved_look.findData("tv"))
-    conus._save_current()
-    assert conus._owner.spawned, "the broadcast save did not run"
-    assert conus._owner.spawned[-1][2] == "wind300", \
-        "Broadcast Save rendered a product nobody saw"
+    # And nothing else: the Saved-look dropdown that used to sit on this bar
+    # was removed (Evan, 2026-09-19) along with the launcher job it queued,
+    # so Save keeps the picture and never re-renders a broadcast copy.
+    assert not hasattr(conus, "saved_look")
+    assert conus._owner.spawned == [], \
+        "this view spawned a render job; broadcast belongs on Products"
 
 
 def test_chart_in_products_still_takes_the_product_the_status_offered(conus):
@@ -305,20 +305,26 @@ def test_a_rap_only_chart_still_builds_on_a_rap_sector():
     assert cmd[2:4] == ["--sector", "splains"]
 
 
-def test_broadcast_save_of_theta_e_on_global_says_why_and_spawns_nothing(
+def test_a_save_on_global_theta_e_keeps_the_globe_and_spawns_nothing(
         tmp_path):
+    """Theta-e is a RAP product with no GFS adapter, so the Save that used to
+    re-render it as a broadcast job had to refuse it in words. There is no
+    such Save any more (the dropdown came off this bar on 2026-09-19): the
+    globe on screen is what gets kept, and no engine is asked anything."""
     owner = _Owner({"thetae850": _page_file(tmp_path, "global_te850.html")})
     p = _panel(owner)
     assert p._region() == "Global"
     _button(p, "thetae850").click()
     assert p._showing_globe()
-    p.saved_look.setCurrentIndex(p.saved_look.findData("tv"))
     p._save_current()
     assert owner.spawned == [], \
         "a job us_weather_maps rejects at argparse was spawned"
+    # It took the keep-the-globe road (this stub has no web view behind the
+    # pane, so the keep itself can only get as far as saying so). What it
+    # must NOT say is the old engine refusal, which was the broadcast
+    # re-render declining a RAP product on a GFS frame.
     said = p.status.text()
-    assert said.startswith("⚠") and "RAP" in said, said
-    assert "Minimal saves the globe" in said, said
+    assert "RAP" not in said and "globe" in said.lower(), said
 
 
 def test_a_refused_chart_does_not_stall_the_queue():
@@ -366,8 +372,7 @@ class _RailOwner(_Owner):
 
 
 @pytest.mark.parametrize("switch,painted", [
-    ("boxology", "FB_BOX(true)"), ("roads", "FB_LAYER('roads', true)"),
-    ("temp_stamps", None)])
+    ("boxology", "FB_BOX(true)"), ("roads", "FB_LAYER('roads', true)")])
 def test_a_render_switch_repaints_the_globe_and_nothing_else(
         tmp_path, switch, painted):
     thick = _page_file(tmp_path, "global_thickness.html")
@@ -760,9 +765,8 @@ def test_a_save_names_the_preview_tab_it_lands_on():
     p._globe_captured(png, "300 mb Wind Speed")    # the page's own exporter answered
     said = p.status.text()
     assert said == "\U0001f4be Sent to the Preview tab — 300 mb Wind Speed", said
-    for tip in (p.save_btn.toolTip(), p.saved_look.toolTip()):
-        assert "product window" not in tip and "Preview tab" in tip
-    p.saved_look.setCurrentIndex(p.saved_look.findData("minimal"))
+    tip = p.save_btn.toolTip()
+    assert "product window" not in tip and "Preview tab" in tip
     p._save_current()                      # nothing on screen at all
     assert "Chart in Products" in p.status.text(), p.status.text()
 
@@ -783,13 +787,19 @@ def test_prefetch_is_hidden_where_no_click_can_reach_the_chart_queue():
     _kept.append(p)
     assert p.prefetch.isHidden(), \
         "Prefetch looks live in a host where no click reaches the chart queue"
-    assert not p.globe_auto.isHidden() and not p.temp_stamps.isHidden()
+    assert not p.globe_auto.isHidden() and not p.roads.isHidden()
     bare = _panel()
     assert not bare.prefetch.isHidden(), \
         "a host that still draws charts lost its Prefetch switch"
 
 
-def test_temps_says_what_it_changes_in_a_globe_panel():
-    tip = _panel().temp_stamps.toolTip()
-    assert "Broadcast" in tip and "globe" in tip.lower(), tip
-    assert "re-renders the chart from the model" not in tip
+def test_the_temps_switch_is_gone_from_a_globe_panel():
+    """It styled a chart, the globe draws no stamps, and after the Saved-look
+    dropdown left this bar there was no broadcast re-render for it to style
+    either -- a control with no reachable effect. Evan, 2026-09-19: "drop the
+    Temps switch from the rail." The stamps themselves stay ON for the charts
+    this panel does draw, which is what the switch opened on."""
+    p = _panel()
+    assert not hasattr(p, "temp_stamps")
+    argv, why = p.build_command("mslp")
+    assert why is None and "--temp-stamps" in argv, argv

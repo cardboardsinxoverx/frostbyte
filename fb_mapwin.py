@@ -83,7 +83,6 @@ category, because they are no longer what you are looking at.
 import logging
 import os
 import re
-import sys
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -350,14 +349,12 @@ REGIONS = OrderedDict([
 # rather than testing a string literal in three files.
 GLOBAL_REGION = "Global"
 
-# The two looks a SAVED chart can have: the broadcast banner/watermark plate
-# every saved product historically carried, or the slim minimal header the
-# in-app charts draw (fb_banner.LITE). (label, value) pairs — the value is the
-# config token and the FB_LITE decision, the label is what the combo shows.
-# frostbyte_gui carries a matching pair for the Products page's combo (it must
-# build even when this module fails to import); the two sync BY VALUE, so a
-# label edit there is cosmetic, not breaking.
-SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
+# NO SAVED_LOOKS TABLE HERE. This module used to carry a twin of
+# frostbyte_gui.SAVED_LOOKS for a dropdown on the globe bar; the dropdown was
+# removed on 2026-09-19 (this view saves minimal, always — see
+# MesoPanel._save_current) and the table went with it. The looks a saved
+# product can wear are a Products-page choice now, and frostbyte_gui owns the
+# only copy.
 
 # What the stitched view is built FROM: this suite's own regional products,
 # each drawn by the engine that owns it.
@@ -772,7 +769,6 @@ class MesoPanel(QWidget):
         self.sector.currentIndexChanged.connect(self._on_sector)
         self.prefetch.toggled.connect(self._on_prefetch_toggled)
         self.tabs.currentChanged.connect(self._on_category)
-        self.saved_look.currentIndexChanged.connect(self._on_saved_look)
 
         self._sync_region()
         self._select_default()
@@ -901,8 +897,8 @@ class MesoPanel(QWidget):
           · location — Region and Sector
           · Live layers — Isotherms, the four live globe overlays, and
             Boxology
-          · actions — build (Global / Chart / Last), file (Saved look +
-            Save), and the pane itself (Fit / Hide controls / Pop out)
+          · actions — build (Global / Chart / Last), file (Save), and the
+            pane itself (Fit / Hide controls / Pop out)
 
         The render/background switches (Temps, Roads, Prefetch, Auto) moved
         BELOW the parameter wall (_build_extras): they are
@@ -1009,49 +1005,30 @@ class MesoPanel(QWidget):
             "tab.")
         self.popout_btn.clicked.connect(self.toggle_popout)
 
-        # How 💾 Save styles what leaves the panel. The panel itself ALWAYS
-        # draws the minimal look on screen (fb_banner.LITE, via fb_figcapture);
-        # this only decides the file. Shared state with the Products page's
-        # dropdown -- the owner keeps the two combos in step by value (see
-        # SAVED_LOOKS), and persists the choice in settings.json. It shares a
-        # captioned line with the 💾 Save button it governs.
-        self.saved_look = QComboBox()
-        for _label, _val in SAVED_LOOKS:
-            self.saved_look.addItem(_label, _val)
-        _pref = getattr(self._owner, "saved_look", None)
-        _cur = _pref() if callable(_pref) else "minimal"
-        _i = self.saved_look.findData(_cur)
-        if _i >= 0:
-            self.saved_look.setCurrentIndex(_i)
-        self.saved_look.setToolTip(
-            "How 💾 Save styles the chart. The view on screen is always the "
-            "minimal look.\n"
-            "Minimal — save exactly what's on screen: slim header, no "
-            "broadcast plate or watermark. Instant (no re-render); lands on "
-            "the Preview tab.\n"
-            "Broadcast (TV) — re-render this chart as a normal launcher job "
-            "and file the full broadcast-banner product. Takes as long as a "
-            "fresh render.\n"
-            "The Products view's Generate buttons follow this same setting.")
-        # Wide enough for "Broadcast (TV)"; on a bar, not filling a rail line.
-        self.saved_look.setFixedWidth(136)
-
-        # This panel writes nothing to the output tree itself in Minimal (see
-        # the module docstring) -- Save hands the chart on screen to the
-        # Preview deck's scratch, exactly like a launcher run would, and the
-        # deck's own 💾 Save is what actually keeps it. One extra click, but it
-        # means Mesoanalysis never grows a second "where do files go" decision.
-        # In Broadcast (TV) the save IS a launcher run, and files like one.
+        # THIS PANEL HAS NO SAVED-LOOK PICKER. It used to carry a twin of the
+        # Products page's dropdown, sitting on the bar beside 💾 Save --
+        # Evan, 2026-09-19: "this drop down menu needs to be removed because
+        # it should always be set to minimal. The broadcast option belongs in
+        # the products tab with the regular charts." The view on screen is
+        # the minimal look (fb_banner.LITE, via fb_figcapture) and now so is
+        # everything that leaves here, whatever settings.json says: a
+        # broadcast copy is a Products-page Generate, which is where the
+        # dropdown lives (frostbyte_gui.SAVED_LOOKS, _make_saved_look_combo).
+        #
+        # This panel writes nothing to the output tree itself (see the module
+        # docstring) -- Save hands the chart on screen to the Preview deck's
+        # scratch, exactly like a launcher run would, and the deck's own 💾
+        # Save is what actually keeps it. One extra click, but it means
+        # Mesoanalysis never grows a second "where do files go" decision.
         self.save_btn = QPushButton("\U0001f4be Save")
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.setToolTip(
-            "Keep the chart on screen, styled per the Saved-look dropdown "
-            "beside this button.\n"
-            "Minimal sends what is on screen to the Preview tab, the same "
-            "way a launcher run does — press \U0001f4be Save there to keep it "
-            "in your output folder.\n"
-            "Broadcast (TV) re-renders it as a launcher job that files the "
-            "full broadcast product.")
+            "Keep exactly what is on screen — the minimal look, no broadcast "
+            "plate or watermark.\n"
+            "It goes to the Preview tab, the same way a launcher run does — "
+            "press \U0001f4be Save there to keep it in your output folder.\n"
+            "For the full broadcast product, Generate this chart on the "
+            "Products view.")
         self.save_btn.clicked.connect(self._save_current)
 
         # The 🧵 Stitch button lived here until 2026-08-29: 29 serial engine
@@ -1282,8 +1259,7 @@ class MesoPanel(QWidget):
         The same shape as that bar, then: switches from the left, the
         buttons after them, and at the far right the standard trio in the
         standard order — refresh it, keep it, enlarge it (ProductBar's
-        Now · Save · Enlarge; here ⟳ is "🌐 Refresh" and Save carries the
-        Saved-look combo that governs it).
+        Now · Save · Enlarge; here ⟳ is "🌐 Refresh").
 
         The left run WRAPS (fb_railform.flow_run): on a wide window it is
         one line, on a narrow one the buttons drop to a second, and either
@@ -1303,23 +1279,13 @@ class MesoPanel(QWidget):
             # QSS gives every QCheckBox a min-height of its own, and the
             # style re-applies that over a minimum set from code.
             sw.setStyleSheet("QCheckBox { min-height: 30px; }")
-        # The Saved-look picker closes the buttons line rather than sitting
-        # beside the 💾 Save it governs. The trio at the far right is RIGID —
-        # it has to hold that corner — so its width is this panel's minimum
-        # width, and with a caption and a combo in it that came to 935px
-        # against the 583 the panel asked for before there was a bar. As
-        # three buttons it is the Satellite globe's Now / Save / Enlarge,
+        # A captioned "Saved look" combo closed this line until 2026-09-19,
+        # when it was removed for good (see the constructor): this view saves
+        # minimal, full stop. The trio at the far right is RIGID — it has to
+        # hold that corner — so its width is this panel's minimum width, and
+        # as three buttons it is the Satellite globe's Now / Save / Enlarge,
         # like for like.
-        look = QWidget()
-        look.setObjectName("Row")
-        lk = QHBoxLayout(look)
-        lk.setContentsMargins(8, 0, 0, 0)
-        lk.setSpacing(6)
-        cap = QLabel("Saved look")
-        cap.setObjectName("Muted")
-        cap.setToolTip(self.saved_look.toolTip())
-        lk.addWidget(cap)
-        lk.addWidget(self.saved_look)
+        #
         # TWO LINES, always the same two: the switches, then the buttons.
         # Left to wrap where it liked, the run put "Hide controls" alone on
         # a second line at 1920 and somewhere else at every other width —
@@ -1330,7 +1296,7 @@ class MesoPanel(QWidget):
             [self.globe_iso, self.globe_sat, self.globe_radar,
              self.globe_nws, self.globe_sfc, self.boxology,
              self.chart_btn, self.globe_last_btn,
-             self.fit_btn, self.collapse_btn, look])
+             self.fit_btn, self.collapse_btn])
         run.layout().set_break_before(self.chart_btn)
         h.addWidget(run, 1)
         trio = QWidget()
@@ -1395,36 +1361,21 @@ class MesoPanel(QWidget):
         # the line above pays for. Same two-audience wiring Boxology has.
         self.roads.toggled.connect(lambda _on: self._push_globe_roads())
 
-        # Temps is ON by default for a reason particular to it: toggling it
-        # cannot restamp the chart on screen. The panel's only way to change
-        # a chart is to re-run the pipeline, so the switch is in the cache
-        # key and flipping it refetches RAP/HRRR/RTMA — a wait of about a
-        # minute to add numbers that are already drawn in the figure it is
-        # about to throw away. Opening CHECKED means the numbers are simply
-        # there and nobody pays that wait to get them. (The ENGINE default
-        # stays off: a saved PNG asks for them with --temp-stamps. This is a
-        # panel decision, not a suite one.)
+        # NO "Temps" SWITCH. It gated --temp-stamps on the chart this panel
+        # renders, and it was ON by default because toggling it cannot
+        # restamp the chart on screen -- the only way to change one is to
+        # re-run the pipeline, a minute of RAP/HRRR/RTMA to add numbers the
+        # figure it throws away had already drawn.
         #
-        # The GLOBE draws no temperature stamps, so in the app (where every
-        # click lands on the globe and no chart is drawn in this pane) what
-        # this switch styles is the chart a Broadcast (TV) Save renders
-        # (build_command). The tooltip says that rather than promising a
-        # re-render of a chart the reader is not looking at.
-        self.temp_stamps = QCheckBox("Temps")
-        self.temp_stamps.setChecked(True)
-        self.temp_stamps.setToolTip(
-            "Temperature products only (Surface Analysis, 850/700/500 mb "
-            "Temperature): print the value over the fill of a rendered "
-            "CHART, so a color can be read as a number without hunting for "
-            "the nearest isotherm. On the surface chart those are METAR "
-            "observations at their stations (each on a dot) with a lat/lon "
-            "lattice filling the gaps between them; upstairs it is the "
-            "lattice alone, in \u00b0C. Numbers that would land on a city, "
-            "an H/L or a jet star are dropped rather than moved.\n\n"
-            "The globe does not draw these: here the switch styles the chart "
-            "a Broadcast (TV) \U0001f4be Save renders. ON by default. Other "
-            "parameters ignore it.")
-        self.temp_stamps.toggled.connect(self._on_render_switch)
+        # The GLOBE draws no temperature stamps, so once the Saved-look
+        # dropdown and its broadcast re-render left this bar (2026-09-19)
+        # the switch reached nothing a person in the app could see: every
+        # click lands on the globe, and a Products Generate takes the
+        # engine's own default. Evan, the same day: "drop the Temps switch
+        # from the rail." The BEHAVIOR it chose is kept, pinned at what it
+        # opened on -- build_command still asks for the stamps on the four
+        # products that draw them -- so a chart this panel does render (a
+        # standalone or popped-out one) looks exactly as it did.
 
         # Auto is ON by default per the design: the globes are CONSTANTLY
         # built and drawn, not drawn on demand — a background subprocess
@@ -1445,10 +1396,9 @@ class MesoPanel(QWidget):
         og.setHorizontalSpacing(6)
         og.setVerticalSpacing(4)
         v.addLayout(og)
-        og.addWidget(self.temp_stamps, 0, 0)
-        og.addWidget(self.roads, 0, 1)
-        og.addWidget(self.globe_auto, 1, 0)
-        og.addWidget(self.prefetch, 1, 1)
+        og.addWidget(self.roads, 0, 0)
+        og.addWidget(self.globe_auto, 0, 1)
+        og.addWidget(self.prefetch, 1, 0)
         self.prefetch.setHidden(
             callable(getattr(self._owner, "_mapwin_in_products", None)))
         return strip
@@ -1874,7 +1824,7 @@ class MesoPanel(QWidget):
         # THE HIGHLIGHT FOLLOWS THE PICTURE. A product with no globe form
         # says so and the highlight stays on the globe that is still up.
         # Moving it anyway is how a capture of the 300 mb jet was filed as
-        # "Sfc-6 km Shear" and a Broadcast save rendered a shear chart
+        # "Sfc-6 km Shear" back when a Broadcast save rendered a shear chart
         # nobody had seen: Save, Capture, the rail and 🌐 Refresh all read
         # the checked button as "what is on screen".
         if not self._has_globe_form(btn):
@@ -1972,11 +1922,7 @@ class MesoPanel(QWidget):
                 # would miss the cache for all thirty parameters and refetch
                 # every one of them from the model. New members go on the END
                 # -- _pump and _label_for_key read this tuple positionally.
-                bool(self.boxology.isChecked()) and subcommand == "thickness",
-                # Scoped the same way, to the four products that draw a
-                # temperature fill -- see TEMP_STAMP_PARAMS.
-                bool(self.temp_stamps.isChecked())
-                and subcommand in TEMP_STAMP_PARAMS)
+                bool(self.boxology.isChecked()) and subcommand == "thickness")
 
     def _engine_for(self, subcommand):
         """The CATEGORIES engine column for `subcommand`: 'rap' or 'any'."""
@@ -1994,10 +1940,9 @@ class MesoPanel(QWidget):
         A RAP-only product on a GFS frame is refused HERE, in words. Its
         button stays enabled because the GLOBE builds it (_sync_buttons),
         but no GFS adapter has the subcommand: us_weather_maps.py and every
-        OCONUS script reject 'thetae850' at argparse. Every caller of this
-        -- the Broadcast save above all, which is a launcher job the user
-        only sees fail in the Jobs dock -- gets the refusal instead of a
-        job that dies on its first line."""
+        OCONUS script reject 'thetae850' at argparse. The render queue gets
+        the refusal, in words, on the status line, instead of a job that
+        dies on its first line."""
         if (self._engine_for(subcommand) == "rap"
                 and self._sector_engine() == "gfs"):
             label = next((b.text() for btns in self.buttons.values()
@@ -2045,8 +1990,11 @@ class MesoPanel(QWidget):
         if subcommand == "thickness" and self.boxology.isChecked():
             args.append("--boxology")
         # Same contract as --boxology: gated to the products that read it, so
-        # the other twenty-six argvs never carry a flag they ignore.
-        if subcommand in TEMP_STAMP_PARAMS and self.temp_stamps.isChecked():
+        # the other twenty-six argvs never carry a flag they ignore. Not a
+        # choice any more -- the switch that used to gate it came off the
+        # rail (see _build_extras); this is the ON it always opened on, and
+        # it is no longer in the cache key because nothing can change it.
+        if subcommand in TEMP_STAMP_PARAMS:
             args.append("--temp-stamps")
         script = self.script_for(script_key)
         if not script:
@@ -3905,31 +3853,22 @@ class MesoPanel(QWidget):
         if callable(menu):
             menu(lat, lon)
 
-    def _on_saved_look(self, _i):
-        """Report the pick to the owner, which syncs the Products page's twin
-        combo and persists the choice. A standalone panel (no owner hooks)
-        just keeps its local state -- the combo itself is the truth
-        _save_current reads either way."""
-        setter = getattr(self._owner, "set_saved_look", None)
-        if callable(setter):
-            setter(self.saved_look.currentData())
-
     def _save_current(self):
-        """Keep the chart on screen, styled per the Saved-look dropdown.
+        """Keep what is on screen, in the minimal look. Always.
 
-        MINIMAL hands the on-screen figure to the Preview deck's scratch.
-        Reuses the launcher's own keep-a-preview machinery via the owner,
-        the same way _on_map_click reuses its point-inspect menu -- so a
-        chart saved from here is indistinguishable downstream from one a
-        launcher run produced: same scratch, same deck, same Save button.
+        It hands the on-screen figure to the Preview deck's scratch, reusing
+        the launcher's own keep-a-preview machinery via the owner, the same
+        way _on_map_click reuses its point-inspect menu -- so a chart saved
+        from here is indistinguishable downstream from one a launcher run
+        produced: same scratch, same deck, same Save button.
 
-        BROADCAST (TV) queues the same chart as a launcher job instead. The
-        figure on screen is the LITE render and cannot be restyled after the
-        fact -- the plate, watermark and layout decisions all happen at draw
-        time -- so the honest broadcast copy is a fresh subprocess render,
-        which also files it exactly the way a Products-page Generate would.
-        `interactive=False` pins the run static: an explicit save must
-        produce a file even while Live-figures mode is on.
+        THERE IS NO BROADCAST BRANCH here any more. This button used to read
+        a Saved-look dropdown on the bar and, on "Broadcast (TV)", queue the
+        chart as a fresh launcher job instead -- the plate, watermark and
+        layout all happen at draw time, so an honest broadcast copy is a
+        re-render, not a restyle. That re-render is exactly a Products-page
+        Generate, which is where the choice belongs (Evan, 2026-09-19); the
+        dropdown came off this bar and this path went with it.
 
         THE GLOBE is this panel's main view, and an analysis click routes
         there instead of drawing a chart (_globe_click returns before
@@ -3938,43 +3877,11 @@ class MesoPanel(QWidget):
         dead in the mode the panel opens in. Save saves WHAT IS ON SCREEN:
         the globe when the globe is up, through the same _keep_globe its
         own chrome button uses, so either button leaves the same file and
-        the same "✓ Saved" state. Broadcast still re-renders the selected
-        product as a launcher job -- that path never needed the figure,
-        only the checked button, and the old early return killed it too.
-        Every remaining way out says why."""
+        the same "✓ Saved" state. Every remaining way out says why."""
         page = getattr(self._page_widget, "_fb_page", None)
         btn = self._checked()
         label = (btn.text() if btn is not None
                  else (page.title if page is not None else "this view"))
-        if self.saved_look.currentData() == "tv":
-            spawn = getattr(self._owner, "_spawn_job", None)
-            if callable(spawn):
-                if btn is None:
-                    self.status.setText("⚠ Pick a parameter first — the "
-                                        "broadcast save re-renders it.")
-                    return
-                if page is None and not self._showing_globe():
-                    # An EMPTY panel must not kick off a launcher job for a
-                    # product nobody has looked at. A globe counts as
-                    # looked at: the branch re-renders the checked button,
-                    # not the figure, so it never needed one.
-                    self.status.setText("⚠ Nothing on screen yet — click a "
-                                        "parameter first.")
-                    return
-                cmd, why = self.build_command(btn.subcommand)
-                if cmd is None:
-                    self.status.setText(
-                        f"⚠ {why}"
-                        + (" Minimal saves the globe on screen."
-                           if self._showing_globe() else ""))
-                    return
-                spawn([sys.executable] + cmd,
-                      output_image_name="DYNAMIC_CONUS", interactive=False)
-                self.status.setText(f"\U0001f4fa Rendering a broadcast copy "
-                                    f"of {label} — watch the Jobs dock.")
-                return
-            # No launcher to hand it to (standalone panel): fall through and
-            # save the minimal figure rather than silently doing nothing.
         if self._showing_globe():
             self._keep_globe_preview(label)
             return

@@ -25,7 +25,13 @@ import os
 import re
 import time
 
-INDEX_NAME = "_analysis.json"
+# ".pane" since 2026-09-19: the charts filed here are drawn for the page's
+# pane (fb_pane, FB_PANE=1 in the lane) -- 0.7 of the plate's inches, so the
+# town names can be read at 630 px of height. The 3600 px frames the older
+# "_analysis.json" names are a different picture under the same argv, and a
+# new file is how they stop answering for it without a word added to any key.
+# frostbyte_gui._fan_index_path does the same for the forecast fans.
+INDEX_NAME = "_analysis.pane.json"
 
 # How long a built chart answers for its product. The CONUS row reads the
 # hourly RAP and the surface obs; every other row reads GFS, whose analysis
@@ -74,9 +80,38 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #   slpprecip, cprecip, ceil, vis
 #              2026-09-19  the same two rules on forecast_maps' stamped MSLP
 #                          overlay, which all four draw
+#   forecast_maps.py:mslp
+#              2026-09-19b the CONUS surface FORECAST had no H/L at all, so the
+#                          entry above retired its frames for a chart that had
+#                          not changed; now it stamps, by the same rule
+#
+# A "script:subcommand" entry is ONE engine's chart and wins over the bare
+# subcommand for that engine. The bare word is every engine that answers to
+# it -- twelve of them answer to "mslp" -- and bumping it for a change to one
+# retires the other eleven's frames, which are already right, at up to an
+# hour and a half of rendering a fan.
 CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
+               "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19"}
+
+# ...AND THE CHANGE THAT IS NOT ONE CHART.
+#
+# Some of what a frame shows is not the product at all -- it is the frame
+# around it. The minimal header is drawn for every chart this rota and the fan
+# rota build, so a change to it lands on all of them at once, and there is no
+# subcommand to list. EPOCH_ALL is that: a mark every key carries, bumped when
+# the furniture changes rather than the data.
+#
+# It is the expensive one. A per-chart bump retires one product's frames; this
+# retires the whole catalog and every fan, which is the rest of a day of
+# rendering -- so it is for a change you can see on every chart, and Evan says
+# so (2026-09-19, of the forecast hour leaving the white title: "re render them
+# now").
+#
+#   2026-09-19 the forecast hour reads once, in the blue row (FHxxx), and no
+#              longer in the title beside it
+EPOCH_ALL = "2026-09-19"
 
 
 def refresh_s(region_key):
@@ -84,12 +119,22 @@ def refresh_s(region_key):
 
 
 def epoch(argv):
-    """['@<epoch>'] for a command whose chart has one (see CHART_EPOCH), else
-    []. ``argv`` is the whole command, interpreter first; the subcommand is
-    the first argument after the script."""
+    """The epoch marks a command's key carries: the one every chart carries
+    (EPOCH_ALL) and this chart's own, if it has one (see CHART_EPOCH).
+
+    ``argv`` is the whole command, interpreter first; the subcommand is the
+    first argument after the script. One engine's own entry
+    ("script.py:subcommand") wins over the subcommand's. A command too short
+    to name a script is not a chart and carries nothing."""
+    if len(argv) < 2:
+        return []
     sub = str(argv[2]) if len(argv) > 2 else ""
-    mark = CHART_EPOCH.get(sub)
-    return [f"@{mark}"] if mark else []
+    script = os.path.basename(str(argv[1]))
+    marks = [f"@all-{EPOCH_ALL}"] if EPOCH_ALL else []
+    mark = CHART_EPOCH.get(f"{script}:{sub}") or CHART_EPOCH.get(sub)
+    if mark:
+        marks.append(f"@{mark}")
+    return marks
 
 
 def key(command):

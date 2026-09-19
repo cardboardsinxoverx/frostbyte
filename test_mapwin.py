@@ -51,7 +51,7 @@ import pytest                                            # noqa: E402
 from PyQt6.QtCore import (Qt, QBuffer, QEvent,           # noqa: E402
                           QIODevice, QProcess, pyqtSignal)
 from PyQt6.QtGui import QColor, QPixmap                  # noqa: E402
-from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,  # noqa: E402
                              QLabel, QPushButton, QTabBar, QWidget)
 
 import fb_mapwin                                         # noqa: E402
@@ -1127,15 +1127,19 @@ def test_boxology_does_not_invalidate_every_other_parameter(win):
 
 
 # ---------------------------------------------------------------------------
-# Temps switch (temperature-fill products only -- see fb_temp_stamps)
+# Temperature stamps (temperature-fill products only -- see fb_temp_stamps)
+#
+# A "Temps" checkbox on the rail gated these until 2026-09-19. It was ON by
+# default, the globe never drew stamps, and once the broadcast Save went the
+# switch reached nothing in the app -- Evan: "drop the Temps switch from the
+# rail." What it opened on is what the argv carries now.
 # ---------------------------------------------------------------------------
 
-def test_temps_rides_only_on_the_temperature_argvs(win):
+def test_the_stamps_ride_only_on_the_temperature_argvs(win):
     """Same trap as Boxology: every script accepts --temp-stamps, so a blind
     append runs without error and is silently wrong. Four products fill with a
-    temperature -- the surface analysis and 850/700/500 -- and the switch is
-    a no-op on the other twenty-six."""
-    win.temp_stamps.setChecked(True)
+    temperature -- the surface analysis and 850/700/500 -- and the flag stays
+    off the other twenty-six argvs."""
     for sub in ("mslp", "temp850", "temp700", "temp500"):
         argv, _ = win.build_command(sub)
         assert "--temp-stamps" in argv, sub
@@ -1144,45 +1148,28 @@ def test_temps_rides_only_on_the_temperature_argvs(win):
         assert "--temp-stamps" not in argv, sub
 
 
-def test_temps_off_sends_no_flag_at_all(win):
-    win.temp_stamps.setChecked(False)
-    argv, _ = win.build_command("mslp")
-    assert "--temp-stamps" not in argv
+def test_the_rail_carries_no_temps_switch(win):
+    """Gone from the widget tree, not just hidden -- a hidden switch is one
+    a saved picker state can still restore."""
+    assert not hasattr(win, "temp_stamps")
+    assert not any(cb.text() == "Temps" for cb in win.findChildren(QCheckBox))
 
 
-def test_temps_opens_checked(win):
-    """The ONE switch in this row that defaults ON, and deliberately: flipping
-    it cannot restamp the chart on screen -- it is in the cache key, so the
-    panel re-runs the whole pipeline and refetches the model to add numbers
-    the figure it is discarding already had. Opening checked is what spares
-    anyone that wait. The ENGINE default stays off; this is a panel decision."""
-    assert win.temp_stamps.isChecked()
-    assert not win.boxology.isChecked()          # the row's other switch, off
-    argv, _ = win.build_command("mslp")
-    assert "--temp-stamps" in argv
+def test_the_stamps_are_no_longer_in_the_cache_key(win):
+    """Stamped and un-stamped WERE two different charts, so the switch had to
+    be in the key. Nothing can change them now, so a member for them would
+    be a constant -- and the members are read positionally."""
+    key = win.key_for("temp850")
+    assert len(key) == 5, key
+    assert key == win.key_for("temp850")
 
 
-def test_temps_is_in_the_cache_key_for_a_temperature_chart(win):
-    """Stamped and un-stamped are two different charts; a key that forgot the
-    switch would serve one for the other. Flipped OFF here because ON is now
-    the default -- setting it to what it already is proves nothing."""
-    before = win.key_for("temp850")
-    win.temp_stamps.setChecked(False)
-    assert win.key_for("temp850") != before
-
-
-def test_temps_does_not_invalidate_every_other_parameter(win):
-    before = win.key_for("sbcape")
-    win.temp_stamps.setChecked(False)
-    assert win.key_for("sbcape") == before
-
-
-def test_temps_and_boxology_are_independent_key_members(win):
-    """Both are scoped switches on the same tuple. If the second one had
-    overwritten the first's slot rather than appending, a thickness chart
-    would answer to the wrong flag."""
+def test_boxology_still_owns_its_own_key_member(win):
+    """The two scoped switches shared this tuple. With Temps' member gone,
+    Boxology's must still be the LAST one and still scoped to thickness."""
+    before = win.key_for("thickness")
     win.boxology.setChecked(True)
-    win.temp_stamps.setChecked(True)
+    assert win.key_for("thickness") != before
     thk, _ = win.build_command("thickness")
     mslp, _ = win.build_command("mslp")
     assert "--boxology" in thk and "--temp-stamps" not in thk
@@ -2243,39 +2230,37 @@ def save_win():
     return host, w
 
 
-def _pick_look(w, value):
-    w.saved_look.setCurrentIndex(w.saved_look.findData(value))
-
-
-def test_save_minimal_hands_the_figure_to_preview(save_win):
-    """Minimal is the on-screen figure, kept: instant, no re-render, and it
-    lands on the Preview deck exactly as before the dropdown existed."""
+def test_save_hands_the_figure_to_preview(save_win):
+    """The on-screen figure, kept: instant, no re-render, and it lands on
+    the Preview deck. The panel's ONLY save road now."""
     host, w = save_win
-    _pick_look(w, "minimal")
     w._save_current()
     assert host.kept and not host.spawned
 
 
-def test_save_broadcast_queues_a_launcher_job(save_win):
-    """Broadcast (TV) re-renders through the launcher: the same argv a click
-    would draw, python-prefixed, pinned static (interactive=False) so
-    Live-figures mode cannot swallow an explicit save, and filed under the
-    launcher's own DYNAMIC_CONUS resolution."""
+def test_the_strip_carries_no_saved_look_picker(save_win):
+    """Evan, 2026-09-19: "this drop down menu needs to be removed because it
+    should always be set to minimal. The broadcast option belongs in the
+    products tab with the regular charts." So the combo is gone from this
+    panel, the module's twin of the token table went with it, and no save
+    from here consults the owner's setting -- the owner below says "tv" and
+    the figure is still kept as-is."""
     host, w = save_win
-    _pick_look(w, "tv")
+    assert host.saved_look() == "tv"
+    assert not hasattr(w, "saved_look")
+    assert not hasattr(fb_mapwin, "SAVED_LOOKS")
+    assert not any(isinstance(c, QComboBox)
+                   and c not in (w.region, w.sector)
+                   for c in w.findChildren(QComboBox))
     w._save_current()
-    assert not host.kept
-    (command, out_name, interactive, _anim), = host.spawned
-    argv, why = w.build_command(w._checked().subcommand)
-    assert why is None
-    assert command == [sys.executable] + argv
-    assert interactive is False
-    assert out_name == "DYNAMIC_CONUS"
+    assert host.kept and not host.spawned
 
 
-def test_broadcast_save_without_a_chart_does_nothing(save_win):
+def test_no_save_from_this_panel_ever_spawns_a_render(save_win):
+    """The broadcast branch queued a launcher job for the checked button.
+    It is gone: an empty panel refuses in words, and a full one keeps
+    pixels. Nothing here starts an engine."""
     host, w = save_win
-    _pick_look(w, "tv")
     w._page_widget = None
     w._save_current()
     assert not host.spawned and not host.kept
@@ -2341,7 +2326,6 @@ def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
     go straight to the output folder -- that is the globe pane's own
     button, a different keep, and it keeps the interactive HTML."""
     host, w = save_win
-    _pick_look(w, "minimal")
     w._page_widget = None                  # no chart was ever drawn
     _globe_up(w)
     w._globe_web = _FakeWeb(_png_data_url())
@@ -2364,7 +2348,6 @@ def test_the_globe_capture_comes_from_the_page_not_the_widget(save_win):
     widget grab is only the fallback for an older globe on disk that has
     no exporter in it."""
     host, w = save_win
-    _pick_look(w, "minimal")
     w._page_widget = None
     _globe_up(w)
     white = QPixmap(40, 40)
@@ -2382,7 +2365,6 @@ def test_a_blank_capture_is_refused_rather_than_filed(save_win):
     pixmap full of one colour. Filing that as a chart is worse than not
     saving: it looks like a product and carries nothing."""
     host, w = save_win
-    _pick_look(w, "minimal")
     w._page_widget = None
     _globe_up(w)
     white = QPixmap(60, 40)
@@ -2432,76 +2414,93 @@ def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
     os.remove(path)
 
 
-def test_broadcast_save_still_re_renders_with_the_globe_up(save_win):
-    """The broadcast branch re-renders the CHECKED BUTTON as a launcher
-    job; it never read the figure at all. The old early return killed it
-    on the globe anyway."""
-    host, w = save_win
-    _pick_look(w, "tv")
-    w._page_widget = None
-    _globe_up(w)
-    w._save_current()
-    assert host.spawned, "broadcast save is still dead on the globe"
-    assert "broadcast copy" in w.status.text()
-
-
 def test_a_save_that_cannot_happen_says_why(save_win):
     """Rule: no silent no-op. Every way out of the save reports. An empty
-    panel is the one case that must still refuse -- a launcher job for a
-    product nobody has looked at is worse than nothing."""
+    panel is the one case that must still refuse -- there is nothing on
+    screen to keep."""
     host, w = save_win
     w._page_widget = None                  # nothing drawn, no globe either
-    for look in ("minimal", "tv"):
-        _pick_look(w, look)
-        w.status.setText("")
-        w._save_current()
-        assert w.status.text().startswith("⚠"), look
-        assert not host.spawned and not host.kept
+    w.status.setText("")
+    w._save_current()
+    assert w.status.text().startswith("⚠"), w.status.text()
+    assert not host.spawned and not host.kept
 
 
-def test_the_strip_combo_reports_and_reads_the_owner(save_win):
-    """The combo is the panel's local truth, but every change is reported to
-    the owner (which syncs the Products page's twin), and a fresh panel opens
-    on whatever the owner already holds."""
-    host, w = save_win
-    _pick_look(w, "minimal")
-    assert host.look == "minimal"
-    w2 = fb_mapwin.MesoPanel(
-        _SaveHost(look="minimal"),
-        frostbyte_gui.WeatherLauncherApp._mapwin_script, lambda *a: None)
-    assert w2.saved_look.currentData() == "minimal"
+def test_the_saved_look_is_one_choice_wherever_it_is_offered():
+    """ONE choice, offered beside the Generate buttons it governs -- on
+    Products, and since 2026-09-19 on the Tropical rail as well, because the
+    dropdown now governs the tropical and specialty engines too and one that
+    only exists on another tab is a feature nobody finds. Every copy is
+    registered, so setting it anywhere sets it everywhere.
 
-
-def test_the_two_views_share_one_saved_look_in_the_app():
-    """The real window: the Browse strip's combo and the Products page's are
-    one setting, synced by VALUE, and the FB_LITE env rides only on the
-    regional engines' commands -- a state map keeps its plate whatever the
-    dropdown says, and Broadcast means no extra env at all."""
+    The FB_LITE env still rides only on the commands whose header knows what
+    Minimal means -- a state map keeps its gel bar whatever the dropdown says,
+    and Broadcast means no extra env at all. The Browse strip carried a twin
+    combo until Evan had it removed (2026-09-19); nothing from that panel is
+    registered here."""
     w = owner()
-    assert len(w._saved_look_combos) >= 2
+    assert len(w._saved_look_combos) >= 2, \
+        "the Saved look is offered in fewer places than it governs"
+    meso = getattr(w, "_meso", None)
+    if meso is not None:
+        assert not any(meso.isAncestorOf(cb) for cb in w._saved_look_combos), \
+            "the Browse strip grew a Saved-look combo again"
     wm_cmd = [sys.executable, frostbyte_gui.SCRIPT_FILES["conus_maps"], "mslp"]
-    other_cmd = [sys.executable, frostbyte_gui.SCRIPT_FILES["skewt"], "KFFC"]
+    trop_cmd = [sys.executable, frostbyte_gui.SCRIPT_FILES["trop_wpac"], "WP24"]
     was = w.saved_look()
     try:
         w.set_saved_look("minimal")
         assert w.saved_look() == "minimal"
         assert all(cb.currentData() == "minimal"
                    for cb in w._saved_look_combos)
-        assert w._saved_look_env(wm_cmd) == {"FB_LITE": "1"}
-        assert w._saved_look_env(other_cmd) is None
+        # The look is no longer pinned onto the RENDER: the engine writes both
+        # from one run, so nothing rides on the child any more.
+        assert w._saved_look_env(wm_cmd) is None
+        assert w._saved_look_env(trop_cmd) is None
         w.set_saved_look("tv")
         assert all(cb.currentData() == "tv" for cb in w._saved_look_combos)
-        assert w._saved_look_env(wm_cmd) is None
     finally:
         w.set_saved_look(was)
 
 
-def test_the_saved_look_tokens_agree_across_modules():
-    """fb_mapwin.SAVED_LOOKS and frostbyte_gui.SAVED_LOOKS are deliberate
-    twins (the GUI must build the Products page even when fb_mapwin fails to
-    import). They sync BY VALUE, so the values must match exactly; labels are
-    display-only but drifting them apart would show two names for one thing."""
-    assert fb_mapwin.SAVED_LOOKS == frostbyte_gui.SAVED_LOOKS
+def test_the_saved_look_picks_which_file_is_opened(tmp_path):
+    """Both looks exist on disk now (Evan, 2026-09-19: "I'd like for both of
+    them to already exist and have the option of choosing"), so the dropdown
+    stopped deciding what gets MADE and started deciding what gets OPENED.
+
+    The plate keeps the name the product chose and the twin hangs off it, so
+    this is the one translation between "what the run reported" and "what the
+    reader is shown" -- and it falls back to the plate whenever there is no
+    twin, which is every product made before today."""
+    import fb_banner
+    w = owner()
+    plate = tmp_path / "WP242026_intensity_20260919_161853.png"
+    twin = tmp_path / ("WP242026_intensity_20260919_161853"
+                       + fb_banner.MIN_SUFFIX + ".png")
+    plate.write_bytes(b"x")
+    twin.write_bytes(b"x")
+    lonely = tmp_path / "WP242026_older_20260101_000000.png"
+    lonely.write_bytes(b"x")
+    was = w.saved_look()
+    try:
+        w.set_saved_look("minimal")
+        assert w.look_path(str(plate)) == str(twin)
+        assert w.look_path(str(twin)) == str(twin), "already the right look"
+        assert w.look_path(str(lonely)) == str(lonely), "no twin -> the plate"
+        w.set_saved_look("tv")
+        assert w.look_path(str(plate)) == str(plate)
+        assert w.look_path(str(twin)) == str(plate), "twin -> back to the plate"
+        assert w.look_path(str(lonely)) == str(lonely)
+    finally:
+        w.set_saved_look(was)
+
+
+def test_only_the_launcher_names_the_saved_looks():
+    """There is ONE table of looks now. fb_mapwin carried a deliberate twin
+    of it for the strip's combo; with the combo gone the twin would be a
+    second name for a thing only one view offers."""
+    assert not hasattr(fb_mapwin, "SAVED_LOOKS")
+    assert [v for _l, v in frostbyte_gui.SAVED_LOOKS] == ["tv", "minimal"]
 
 
 class _SwapWeb(_StubWeb):

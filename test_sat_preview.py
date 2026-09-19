@@ -258,10 +258,12 @@ def test_map_player_controls():
     assert not controls._playing
     assert controls.btn_play.text() == "▶"
 
-    # Cycle speed
-    initial_speed = controls.btn_speed.text()
-    controls.btn_speed.click()
-    assert controls.btn_speed.text() != initial_speed
+    # Nudge the speed
+    assert controls.lbl_fps.text() == "10 fps"
+    controls.btn_fps_down.click()
+    assert controls.fps == 9 and controls.lbl_fps.text() == "9 fps"
+    controls.btn_fps_up.click()
+    assert controls.fps == 10
 
     # Toggle rocker mode
     assert not controls.rocker_mode
@@ -2240,6 +2242,11 @@ class _SatMapStandIn:
     the fetch worker, which the test then runs where it likes."""
     _STALE_S = sector_map._MapImageryMixin._STALE_S
     _PARTIAL_EMIT_S = sector_map._MapImageryMixin._PARTIAL_EMIT_S
+    # The real ones: the loop bank is part of what _refresh_imagery
+    # builds now, and a stand-in that stubbed it out would be testing
+    # a worker the app does not run.
+    _bank_loop = sector_map._MapImageryMixin._bank_loop
+    _banked_loop = sector_map._MapImageryMixin._banked_loop
     _RADAR_OVERLAY_FRAMES = sector_map.SatSectorMapDialog._RADAR_OVERLAY_FRAMES
     _overlay_glm = False
     _overlay_radar = False

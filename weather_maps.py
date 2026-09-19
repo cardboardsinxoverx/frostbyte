@@ -21,6 +21,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_pane                # the look of a chart read INSIDE the Charts page
 import fb_softfail            # the ledger every soft catch below reports to
 # --- end FrostByte paths ---
 import re
@@ -235,14 +236,48 @@ def barb_rim_color(color):
 
 
 def barb_style(b, color='black', rim=BARB_RIM):
-    """Apply the contrast rim to a barb collection. Returns it; never raises."""
+    """Apply the contrast rim to a barb collection. Returns it; never raises.
+
+    In the pane look (fb_pane) it also THINS them, because this is the one
+    place every barb on every product passes through and the strides are
+    literals at a dozen call sites. A barb keeps its points there while the
+    plate loses 30% of its inches, so the same grid of them is twice the ink
+    per square inch: see _thin_barbs."""
     try:
         b.set_path_effects([pe.Stroke(linewidth=rim,
                                       foreground=barb_rim_color(color)),
                             pe.Normal()])
     except Exception:
         pass
+    if fb_pane.ON:
+        _thin_barbs(b)
     return b
+
+
+def _thin_barbs(b):
+    """Keep every other barb of a gridded collection, STAGGERED row to row (a
+    quincunx): half the barbs, which is what 0.7 of the inches in each
+    direction asks for, and no empty columns the way dropping whole rows or
+    columns leaves. Works off the collection's own x/y, so it needs no word
+    from the caller about strides; barbs that are not on a lattice (station
+    plots) come out about half as dense too, which is the same intent. Never
+    raises: a barb layer that cannot be thinned is drawn whole."""
+    try:
+        x = np.round(np.ma.filled(np.ma.asarray(b.x, dtype=float),
+                                  np.nan).ravel(), 4)
+        y = np.round(np.ma.filled(np.ma.asarray(b.y, dtype=float),
+                                  np.nan).ravel(), 4)
+        if x.size < 8 or x.size != np.ma.asarray(b.u).size:
+            return
+        xs, ys = np.unique(x[np.isfinite(x)]), np.unique(y[np.isfinite(y)])
+        if xs.size * ys.size <= 4 * x.size:          # a lattice: stagger it
+            keep = (np.searchsorted(xs, x) + np.searchsorted(ys, y)) % 2 == 0
+        else:       # projected or scattered points: every other one, in order
+            keep = np.arange(x.size) % 2 == 0
+        b.set_UVC(np.ma.masked_where(~keep, np.ma.asarray(b.u).ravel()),
+                  np.ma.masked_where(~keep, np.ma.asarray(b.v).ravel()))
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"pane look: barbs left whole ({e})")
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
 # Computed at import, CREATED at save time. Every lane that imports this
 # module (the globe rota, the storm globe, the overlays, the GUI itself) used
@@ -265,6 +300,11 @@ try:
     FIG_DPI = max(72, int(os.environ.get('FB_MAP_DPI', '200')))
 except ValueError:
     FIG_DPI = 200
+# The pane look (fb_pane, FB_PANE=1: the Charts page's lanes and nothing else)
+# draws the same plates on 0.7 of their inches, so type set in points is that
+# much larger against the map, and saves them about 2200 px across. A product
+# never sees either number.
+FIG_DPI = fb_pane.dpi(FIG_DPI)
 
 # ====================================================================
 # PAST-HOUR (ARCHIVE) ANALYSIS — COD-mesoanalysis-style time scrolling
@@ -534,6 +574,11 @@ def _flush_geo_sidecar(path):
         meta = {'image_w': int(W), 'image_h': int(H),
                 'axes_px': [round(float(v), 1) for v in axes_px],
                 'extent': g['extent'], 'proj': 'platecarree'}
+        if fb_pane.ON:
+            # What this frame IS, in its own words: the page's Save reads it
+            # and renders the hour again at full size instead of filing a
+            # picture that was drawn for a 630 px pane (fb_model_web.look).
+            meta['look'] = fb_pane.LOOK
         with open(path + '.geo.json', 'w') as f:
             json.dump(meta, f)
     except Exception:                                # noqa: BLE001
@@ -563,6 +608,16 @@ def _crop_sides(path, tol=12, pad_px=10, flush=True):
     output resolution (a raw pixel pad would tighten as dpi rises and change
     the aspect ratio of every cropped product)."""
     global _PENDING_GEO
+    if fb_pane.ON:
+        # The pane look is trimmed on all four sides and between its bands,
+        # whatever the header: it wears the lite one, which hangs from the
+        # map's own edges and has nothing out at the figure's to cut off.
+        _pane_trim(path)
+        if flush:
+            _flush_geo_sidecar(path)
+        else:
+            _PENDING_GEO = None
+        return
     if BANNER_THEME:
         # Banner mode: the product IS the figure. The banner bleeds to both
         # edges and anchors its emblem and chip to them, so trimming the sides
@@ -601,6 +656,74 @@ def _crop_sides(path, tol=12, pad_px=10, flush=True):
         _flush_geo_sidecar(path)
     else:
         _PENDING_GEO = None
+
+
+PANE_PAD_IN = 0.05       # matte left around the plate, and between its bands
+PANE_GAP_IN = 0.09       # a dead band at least this tall is closed up
+
+
+def _pane_trim(path, tol=14):
+    """Take the dead matte out of a pane-look frame: the margins on all four
+    sides, and every empty band between the header, the map, the key and the
+    colorbar, each closed up to PANE_PAD_IN.
+
+    WHY IT MATTERS HERE AND NOT ON A PRODUCT. The Charts page's pane is wide
+    and short, so a frame is fit by its HEIGHT: every dead row is map that was
+    not drawn. On the 18 x 11 plate a fifth of the height is matte and gaps;
+    closing them is worth 6% of map on a CONUS frame and costs nothing, since
+    rows holding ANY drawn pixel are kept as they are and only their spacing
+    changes. It is deterministic across a fan: the bands sit where the layout
+    put them, and the layout is the same for every hour of a product.
+
+    The flat lite matte is what makes a dead row findable (the corner pixel,
+    within `tol`). Under the broadcast look's textured background no row
+    matches and this is a no-op, which is the right failure. The pending
+    georeference is carried across the trim in BOTH axes, so the page's
+    cursor readout still lands on the map."""
+    global _PENDING_GEO
+    try:
+        from PIL import Image
+        im = Image.open(path).convert('RGB')
+        a = np.asarray(im)
+        H, W = a.shape[:2]
+        ink = np.abs(a.astype(np.int16) - a[2, 2].astype(np.int16)).max(axis=2) > tol
+        cols = np.where(ink.any(axis=0))[0]
+        if not cols.size:
+            return
+        pad = max(2, int(round(PANE_PAD_IN * FIG_DPI)))
+        min_gap = max(pad + 2, int(round(PANE_GAP_IN * FIG_DPI)))
+        left = max(int(cols[0]) - pad, 0)
+        right = min(int(cols[-1]) + 1 + pad, W)
+        dead = ~ink.any(axis=1)
+        keep = np.ones(H, dtype=bool)
+        i = 0
+        while i < H:
+            if not dead[i]:
+                i += 1
+                continue
+            j = i
+            while j < H and dead[j]:
+                j += 1
+            if j - i >= min_gap:
+                keep[i + pad // 2: j - (pad - pad // 2)] = False
+            i = j
+        if keep.all() and left <= 0 and right >= W:
+            return
+        out = a[keep][:, left:right]
+        Image.fromarray(out).save(path)
+        if _PENDING_GEO:
+            new_h, new_w = out.shape[:2]
+            gone_above = np.cumsum(~keep)            # rows removed at or above y
+
+            def _fy(fy):
+                y = (1.0 - fy) * H
+                yi = int(min(max(round(y), 0), H - 1))
+                return 1.0 - (y - gone_above[yi]) / new_h
+            fx0, fy0, fx1, fy1 = _PENDING_GEO['frac']
+            _PENDING_GEO['frac'] = [(fx0 * W - left) / new_w, _fy(fy0),
+                                    (fx1 * W - left) / new_w, _fy(fy1)]
+    except Exception as e:
+        logging.warning(f"Pane trim skipped for {os.path.basename(path)}: {e}")
 
 
 def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
@@ -2012,6 +2135,7 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         # is for the valid time. After the run, before the valid time: the
         # order you would say it in. An analysis carries none.
         _stamp = fb_banner.take_stamp()
+        _title = title
         if FORECAST_HOUR or FORECAST_F000:
             _fh = f"FH{int(FORECAST_HOUR):03d}"
             if FORECAST_MINUTE:
@@ -2020,9 +2144,16 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
                 _fh = (f"FH{int(FORECAST_MINUTE) // 60:02d}:"
                        f"{int(FORECAST_MINUTE) % 60:02d}")
             _stamp = f"{_stamp} \u00b7 {_fh}" if _stamp else _fh
+            # ...and only there: the title said it too ("CONUS Surface F108
+            # Forecast"), which is the same fact twice on one row, in the two
+            # places the eye goes (Evan, 2026-09-19: "i decided to put the
+            # forecast hour in the blue text part, can you remove it from the
+            # white text part of the title"). The plate keeps it -- see
+            # fb_banner.strip_forecast_hour.
+            _title = fb_banner.strip_forecast_hour(title)
         # badge_text is the word the old gel bar's badge carried; in this look
         # it is the second row of the blue type at the top right.
-        fb_banner.draw_banner(fig, title, date_str, 0.0, 1.0, top=1.0,
+        fb_banner.draw_banner(fig, _title, date_str, 0.0, 1.0, top=1.0,
                               stamp=_stamp, lite_brand=badge_text)
         _stash_geo(fig, ax)
         return
@@ -12519,7 +12650,7 @@ CB_TOP_FRAC = 0.12       # add_clean_colorbar's bar: y=0.095 + h=0.025
 UA_CB_TOP_FRAC = 0.105   # _cbar_rect_under_map's default: y=0.08 + h=0.025
 SFC_MAP_RECT = (0.08, 0.16, 0.86, 0.75)   # the surface/CAPE/dust plate
 UA_MAP_RECT = (0.06, 0.16, 0.88, 0.75)    # the upper-air / thickness plate
-SFC_FIG_IN = (18.0, 11.0)
+SFC_FIG_IN = fb_pane.plate(18.0, 11.0)   # 18 x 11 in; 0.7 of it in the pane look
 DUST_KEY_ROWS = 2        # the dust key carries sentence-length gate lines
 WWA_KEY_ROWS = 2         # ...and the hazard key, a dozen warning names
 
@@ -12530,9 +12661,17 @@ def key_band_in(rows=1):
     return KEY_PAD_IN + KEY_TITLE_IN + max(1, rows) * KEY_ROW_IN
 
 
-def key_plate(extent, rect=SFC_MAP_RECT, figsize=SFC_FIG_IN, rows=1,
-              floor_frac=CB_TOP_FRAC, floor_in=0.0):
+def key_plate(extent, rect=SFC_MAP_RECT, figsize=None, rows=1,
+              floor_frac=CB_TOP_FRAC, floor_in=0.0, pane=True):
     """(figsize, map_rect) for a plate whose key lives UNDER the map.
+
+    `figsize` is the PRODUCT's plate in inches (18 x 11 when not given; an
+    adapter's 17 x 11). In the pane look (fb_pane) it is laid out at 0.7 of
+    that, here, so every caller and every regional adapter gets the look
+    without knowing about it. `pane=False` is for the three charts whose
+    furniture is a table or a list measured in inches against the full plate
+    (the outlook's cities, the hazard and discussion lists): they keep the
+    product's plate in either look.
 
     The key needs its band plus the longitude labels' strip between the map and
     whatever is already parked at the bottom of the canvas — `floor_frac` for a
@@ -12551,6 +12690,10 @@ def key_plate(extent, rect=SFC_MAP_RECT, figsize=SFC_FIG_IN, rows=1,
     1:1 degree aspect and its clear air above; only the canvas gets taller, and
     the header rides up with it because it anchors to the map's drawn edge.
     """
+    if figsize is None:
+        figsize = SFC_FIG_IN if pane else (18.0, 11.0)
+    elif pane:
+        figsize = fb_pane.plate(*figsize)
     fig_w, fig_h = figsize
     x0, bottom_frac, w_frac, h_frac = rect
     box_w, box_h = w_frac * fig_w, h_frac * fig_h
@@ -12943,7 +13086,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
     matching generate_upper_air_map). Returns a PNG BytesIO buffer; the caller
     writes it with its own filename."""
     try:
-        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+        fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
         ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
@@ -14378,7 +14521,7 @@ def generate_pwat_map():
     pwat_mm, goes_scan = apply_goes_tpw_correction(grid_x, grid_y, pwat_mm, goes_obs)
     pwat_in = pwat_mm / 25.4
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
@@ -14475,7 +14618,7 @@ def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
         pw = _nan_gaussian(pw, smooth_sigma)
     pwat_in = pw / 25.4
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
@@ -15804,7 +15947,7 @@ def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
     cmap.set_over('#38095c')
     norm = mcolors.BoundaryNorm(_SMOKE_BOUNDS, cmap.N)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
@@ -17254,7 +17397,7 @@ def render_tropo_chart(grid_x, grid_y, field, valid_date, title, file_tag,
         fld = _nan_gaussian(fld, smooth_sigma)
     show = np.where(fld >= spec['mask'], fld, np.nan)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
@@ -17386,7 +17529,7 @@ def render_shear_chart(grid_x, grid_y, mag_kt, kind, valid_date, title,
         fld = _nan_gaussian(fld, smooth_sigma)
     show = np.where(fld >= spec['mask'], fld, np.nan)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
@@ -18389,7 +18532,7 @@ def render_param_chart(grid_x, grid_y, field, kind, valid_date, title,
     show = param_mask(fld, spec)
     below = spec.get('sense', 'above') == 'below'
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
@@ -18491,7 +18634,7 @@ def render_muli_chart(grid_x, grid_y, li, valid_date, title, file_tag,
         fld = _nan_gaussian(fld, smooth_sigma)
     show = np.where(fld <= 0.0, fld, np.nan)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
@@ -19556,7 +19699,8 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
         EXTENT, figsize=(18.0, 11.0 + table_h),
         rect=(0.08, (0.55 + table_h) / (11 + table_h),
               0.86, 9.46 / (11 + table_h)),
-        floor_frac=0.0, floor_in=(table_h + _CT_CAPTION_TOP_IN) if tbl else 0.0)
+        floor_frac=0.0, floor_in=(table_h + _CT_CAPTION_TOP_IN) if tbl else 0.0,
+        pane=False)
     fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -21905,7 +22049,7 @@ def generate_wwa_map(radar=False, kind='conv'):
     _fig_size, _map_rect = key_plate(
         EXTENT, rect=(0.08, 0.55 / 11.0, 0.86, 9.46 / 11.0),
         figsize=(18.0, 11.0), rows=WWA_KEY_ROWS,
-        floor_frac=0.0, floor_in=_panel_top_in)
+        floor_frac=0.0, floor_in=_panel_top_in, pane=False)
     fig_h = _fig_size[1]
 
     fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
@@ -22195,7 +22339,8 @@ def generate_md_map(radar=False):
     _panel_top_in = (_PANEL_BOT_IN + panel["height_in"]) if panel else 0.0
     _fig_size, _map_rect = key_plate(
         EXTENT, rect=(0.08, 0.55 / 11.0, 0.86, 9.46 / 11.0),
-        figsize=(18.0, 11.0), floor_frac=0.0, floor_in=_panel_top_in)
+        figsize=(18.0, 11.0), floor_frac=0.0, floor_in=_panel_top_in,
+        pane=False)
     fig_h = _fig_size[1]
 
     fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)

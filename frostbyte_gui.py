@@ -29,6 +29,13 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 
+# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
+# also installs its dual save, which belongs in the ENGINE children and not
+# here: the launcher's own figures are views, and 💾 Save re-renders at full
+# size in a lane whose child picks the setting up from the environment.
+import fb_banner
+fb_banner.set_both_looks(False)
+
 # Crash log, on-demand stack dumps, and a Ctrl-C that ends the app. FIRST,
 # ahead of every other import: a relaunched instance has no terminal to print
 # to (fb_relaunch detaches it), so until this runs every warning and traceback
@@ -2000,9 +2007,9 @@ TAB_HINTS = {
                     "and forward again to now, and its ▶ loops the last day's "
                     "built hours satellite-bar style. The forecast lives on the "
                     "Products view's Charts page. "
-                    "The view is always the minimal look; 💾 Save (and the Products "
-                    "view's Generate buttons) file a copy styled per the Saved-look "
-                    "dropdown — Broadcast (TV) or Minimal.",
+                    "The view is always the minimal look, and so is what its "
+                    "💾 Save keeps; the Products view's Generate buttons file "
+                    "Broadcast (TV) or Minimal per its Saved-look dropdown.",
     "Preview": "Preview — where every product a run makes lands: charts, live "
                "figures and animation loops, newest first. Page through them with "
                "‹ ›. ⧉ Enlarge takes the whole deck to its own window, and "
@@ -2580,26 +2587,49 @@ _SSTA_MODES = {"Anomaly": ("anom", "sst_anomaly"),
 # The two looks a SAVED regional/mesoanalysis product can have — (label,
 # value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The
 # value is what settings.json stores and what decides the FB_LITE env; the
-# label is display only. fb_mapwin.SAVED_LOOKS is the deliberate twin for the
-# Browse strip's combo (this module must build the Products page even when
-# fb_mapwin fails to import, so neither can own the constant for both); the
-# two sync BY VALUE, so a label edit is cosmetic, not breaking.
+# label is display only. THE ONLY COPY, and the only dropdown: Browse's strip
+# carried a twin of both until 2026-09-19 (that view saves minimal, always),
+# so the look a saved file wears is picked here, beside the Generate buttons
+# that honor it.
 SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
 
-# The engines whose SAVED files the dropdown governs: the wm family plus its
-# satellites — everything the Mesoanalysis tab (Browse or Products) launches.
-# Keyed by script basename so _saved_look_env can gate at the one place every
-# static run passes through instead of threading a flag into a dozen
-# on_run_* handlers. Products outside this set (state maps, tropical,
-# specialty) keep their broadcast plate whatever the dropdown says — it is a
-# regional-suite choice, not an app-wide theme.
+# The engines whose SAVED files the dropdown governs, keyed by script basename
+# so _saved_look_env can gate at the one place every static run passes through
+# instead of threading a flag into a dozen on_run_* handlers.
+#
+# It began as a regional-suite choice — the wm family plus its satellites, and
+# everything else kept its broadcast plate whatever the dropdown said. The
+# tropical and specialty products joined on 2026-09-19 (Evan, of the surface
+# forecast chart: "build a minimal option for these products too"). The state
+# maps are still out: they draw their own gel bar and have no minimal look to
+# offer, so listing them would make the dropdown lie.
+#
+# Engines the Saved-look dropdown governs: the ones whose header knows what
+# Minimal means. The map family got there first (draw_glass_map_header); the
+# specialty family joined it once fb_banner.draw_top_banner learned to draw the
+# same slim row instead of nothing at all, which is what the tropical products
+# were saving in the minimal look until 2026-09-19.
+#
+# Only ENTRY POINTS are listed. tc_impacts, tc_shear_closeup, tc_surge and
+# tropical_core are bundled into a parent run and read the FB_LITE their
+# parent's process was started with, so naming them here would say nothing.
 _MINIMAL_LOOK_SCRIPTS = frozenset(
     os.path.basename(SCRIPT_FILES[k]) for k in (
+        # the map family
         "conus_maps", "us_maps", "atl_maps", "epac_maps", "cpac_maps",
         "eu_maps", "mideast_maps", "wpac_maps", "au_maps",
         "arctic_maps", "arctic_fcst", "arctic_polar",
         "antarctica_maps", "antarctica_fcst", "antarctica_polar",
-        "fcst_maps", "severe14",
+        "fcst_maps", "severe14", "cfs_maps",
+        # the tropical/storm family
+        "trop_atl", "trop_epac", "trop_wpac",
+        "trop_outlook", "trop_outlook_epac", "trop_outlook_wpac",
+        "atl_shear", "epac_shear", "wpac_shear",
+        "atl_sst_currents", "epac_sst_currents", "wpac_sst_currents",
+        "tc_diag", "tc_ace", "tc_recon",
+        # the rest of the whole-figure specialty plots
+        "astro", "windrose", "airsigmet", "bathymetry", "gfswave_maps",
+        "fcst_meteogram", "obs_meteogram", "cfs_plume",
     ))
 
 # --- Utilities menus --------------------------------------------------------
@@ -2773,6 +2803,9 @@ FAN_DEFAULT_REFRESH_S = 6 * 3600
 # free. Finer than the default — 0-384 at an hour is 385 charts — is refused,
 # and the Output row's hint says so rather than going quiet.
 FAN_BUILD_DEADLINE_S = 3 * 3600
+# The page's Save renders ONE chart at full size (see _save_full). A thickness
+# frame is the slowest at about half a minute; ten is a hung engine.
+SAVE_FULL_DEADLINE_S = 10 * 60
 FAN_FAIL_COOLDOWN_S = 30 * 60
 # A piece that comes back on an OLDER model run than the hours already filed
 # is not a failure: its feed has not posted the newer run that far yet (HRRR's
@@ -5584,11 +5617,11 @@ def _blank_capture(pixmap):
     back a perfectly good pixmap full of one color, which would otherwise be
     saved and filed as a product.
 
-    A DELIBERATE TWIN of fb_mapwin.MesoPanel._blank, for the same reason
-    SAVED_LOOKS is twinned: this module has to build with fb_mapwin missing
-    (see setup_mesoanalysis_tab's fallback), so it cannot reach into it for
-    a guard that runs on the tropical globe's save path. Twelve lines and no
-    state — if one of the two changes, change both."""
+    A DELIBERATE TWIN of fb_mapwin.MesoPanel._blank: this module has to
+    build with fb_mapwin missing (see setup_mesoanalysis_tab's fallback), so
+    it cannot reach into it for a guard that runs on the tropical globe's
+    save path. Twelve lines and no state — if one of the two changes, change
+    both."""
     img = pixmap.toImage()
     if img.isNull():
         return True
@@ -5622,8 +5655,8 @@ class StormGlobeWindow(QWidget, PopsOut):
     📸 SCREENSHOT is the mesoanalysis globe's capture on this one:
     the view as it stands, as a picture, onto the Preview tab, where
     💾 Save files it. It is a screenshot and nothing else -- see the
-    note above `screenshot` for why the Saved-look dropdown that sits beside
-    the mesoanalysis twin has no meaning here.
+    note above `screenshot` for why re-rendering, the other half of the
+    Products view's Saved-look choice, has no meaning here.
 
     THE BUILD is a subprocess (fb_storm_globe), for the reason the globe
     auto-refresher is one: its own interpreter and its own engine, so a
@@ -6017,12 +6050,14 @@ class StormGlobeWindow(QWidget, PopsOut):
     # The mesoanalysis pane's globe capture, brought over whole: same page
     # exporter, same blankness guard, same preview-scratch-then-product-
     # window road (WeatherLauncherApp._keep_globe_capture is the one keeper
-    # both use). What it deliberately does NOT bring is the Saved-look
-    # dropdown beside it there. That dropdown chooses between saving the
-    # picture and RE-RENDERING the chart as a broadcast launcher job, and a
-    # live storm globe has no engine to re-run — its build is an HTML page,
-    # not a plate. So this is the one thing the button can honestly be, and
-    # it says so on its face: a screenshot.
+    # both use). What it deliberately does NOT bring is a Saved-look choice.
+    # That choice is between saving the picture and RE-RENDERING the chart as
+    # a broadcast launcher job, and a live storm globe has no engine to
+    # re-run — its build is an HTML page, not a plate. So this is the one
+    # thing the button can honestly be, and it says so on its face: a
+    # screenshot. (The mesoanalysis globe carried a twin of the dropdown
+    # beside its own 💾 Save until 2026-09-19; it saves minimal now, which is
+    # what this button has always done.)
 
     def _load_done(self, ok):
         # Whatever the outcome: the load is OVER, and a page that failed is
@@ -10552,8 +10587,16 @@ class ProductWindow(QWidget):
             self.stack.addWidget(self._widget_for(s))
         # Cap it, oldest first. Dropping from the front shifts every index, so
         # the slide we mean to land on is tracked as an offset from the end.
+        #
+        # The cap NEVER eats the batch it was just handed. It is there to stop
+        # the deck growing without bound across runs, not to decide which of
+        # one run's products the reader is allowed to see -- and a storm with
+        # sixteen products already made (Open N made) is exactly that ask.
+        # Dropping four of them silently is how the intensity guidance chart
+        # went missing from a sixteen-product Dujuan deck.
         from_end = len(self._slides) - first_new
-        while len(self._slides) > self.DECK_MAX:
+        keep = max(self.DECK_MAX, len(slides))
+        while len(self._slides) > keep:
             self._drop(0)
         self._rebuild_jump()
         self._goto(len(self._slides) - from_end)
@@ -14235,7 +14278,7 @@ class WeatherLauncherApp(QMainWindow):
         five, it is the same kind of thing and it belongs in the same place --
         and since the deck accumulates, a one-chart run no longer throws away
         the run before it."""
-        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        paths = [self.look_path(p) for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
         self._open_product_popup(paths, title)
@@ -15525,7 +15568,7 @@ class WeatherLauncherApp(QMainWindow):
         for _attr in ("_globe_auto_proc", "_globe_watch_proc",
                       "_globe_overlay_proc",
                       "_globe_frame_proc", "_fan_proc", "_ana_proc",
-                      "_satrad_boot_warm", "_nexrad_proc"):
+                      "_save_proc", "_satrad_boot_warm", "_nexrad_proc"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -15832,6 +15875,122 @@ class WeatherLauncherApp(QMainWindow):
         dest = os.path.join(dest_dir, name)
         shutil.copy2(src, dest)
         return dest
+
+    # ------------------------------------------------------------------
+    # SAVE, AT FULL SIZE. The Charts page's frames are drawn for its pane
+    # (fb_pane, FB_PANE=1 in both of its lanes): 0.7 of the plate's inches and
+    # about 2000 px across, so that ten-point town names can be read in a pane
+    # 630 px tall. That is the right picture to LOOK at and the wrong one to
+    # KEEP -- Evan, 2026-09-19, the same hour he asked for it: "i want to keep
+    # the big size for the rendered or saved product though. im not sure if
+    # that's possible without rerendering it via a python command". It is not,
+    # and so that is what 💾 does: the hour on screen is rendered again, as the
+    # 3600 px product in the Saved look, straight into the output tree.
+    #
+    # It costs a render (about fifteen seconds; the data is already on disk,
+    # fb_fcst_cache) where a copy cost nothing, and the page says so while it
+    # waits. A lane and not a job: nothing lands on the Preview tab and no
+    # card opens, because the reader asked to keep what they are looking at,
+    # not to go somewhere else. A press is never put to the lane budget
+    # (fb_limits: a click has nobody to ask again for it).
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _still_of_fan(spec, hour, run=""):
+        """The argv that draws ONE hour of the fan `spec` describes: the
+        fan's own command with its window swapped for the hour and the two
+        loop flags taken out, so the model the blend resolved to, the sector
+        and every overlay flag are the fan's, byte for byte. Pinned to `run`
+        (the cycle the fan's frames came out of) when the recipe says Latest:
+        the chart that is saved has to be the chart that was on screen, and a
+        newer cycle may have posted since. Only forecast_maps takes --run."""
+        cmd, out, i = [str(a) for a in (spec or {}).get("command") or []], [], 0
+        if len(cmd) < 3:
+            return None
+        while i < len(cmd):
+            a = cmd[i]
+            if a == "--animate":
+                i += 1
+            elif a == "--fps":
+                i += 2
+            elif a == "--fhr":
+                out += ["--fhr", str(int(hour))]
+                i += 2
+            else:
+                out.append(a)
+                i += 1
+        if (re.fullmatch(r"\d{10}", str(run or "")) and "--run" not in out
+                and os.path.basename(out[1]) == "forecast_maps.py"):
+            out += ["--run", str(run)]
+        return out
+
+    def _save_full(self, command, done):
+        """Render `command` at full size into the output tree, then call
+        ``done(path, why)``: the chart's path, or None and the reason. False
+        (and no call) when a save is already rendering."""
+        if getattr(self, "_save_proc", None) is not None:
+            return False
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._save_proc = proc
+        self._save_out = []
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc: self._save_read(p))
+        proc.finished.connect(
+            lambda code, _st, p=proc, cb=done: self._save_done(p, code, cb))
+        cmd = [str(a) for a in command]
+        # The product's own look and the product's own place. No FB_PANE, and
+        # no scratch: this is the one run on the page that is FOR the tree.
+        env = dict(self._saved_look_env(cmd) or {})
+        env["FROSTBYTE_OUTPUT"] = fb_paths.OUTPUT_DIR
+        _start_lane(proc, cmd[0], cmd[1:], env=env)
+
+        def _reap(p=proc):
+            if getattr(self, "_save_proc", None) is p:
+                logging.warning("save lane: exceeded %d min -- killing it",
+                                SAVE_FULL_DEADLINE_S // 60)
+                try:
+                    p.kill()
+                except RuntimeError:
+                    pass
+        QTimer.singleShot(SAVE_FULL_DEADLINE_S * 1000, _reap)
+        logging.info("save lane: rendering at full size: %s",
+                     " ".join(cmd[1:]))
+        return True
+
+    def _save_read(self, proc):
+        try:
+            chunk = bytes(proc.readAllStandardOutput()).decode("utf-8",
+                                                               "replace")
+        except RuntimeError:
+            return                       # the C++ half died first
+        self._save_out.extend(chunk.splitlines())
+        del self._save_out[:-400]
+
+    def _save_done(self, proc, code, done):
+        if proc is not getattr(self, "_save_proc", None):
+            return
+        lines = list(getattr(self, "_save_out", []))
+        self._save_proc = None
+        self._save_out = []
+        try:
+            proc.deleteLater()
+        except RuntimeError:
+            pass
+        # The engine's own account of what it wrote, last one standing (a
+        # chart with a companion file names the chart last).
+        saved = [m.group(1) for ln in lines
+                 for m in [re.search(r"Saved:\s*(\S.*?\.png)\s*$", ln)] if m]
+        path = next((p for p in reversed(saved) if os.path.isfile(p)), None)
+        why = ""
+        if path is None:
+            tail = [ln for ln in lines if ln.strip()][-1:] or [""]
+            why = (f"the render exited {code}" if code else
+                   "the render finished without naming a chart")
+            logging.warning("save lane: nothing saved (%s): %s", why, tail[0])
+        try:
+            done(path, why)
+        except Exception:                                 # noqa: BLE001
+            logging.exception("save lane: the page's answer failed")
 
     @staticmethod
     def _copy_loop_frames(paths, dest_dir):
@@ -16801,11 +16960,15 @@ class WeatherLauncherApp(QMainWindow):
                               out_root=self._job_out_root(),
                               extra_env=look_env)
         # A loop is filed in the fan index only when it drew the look the
-        # index holds: the rota's frames are always minimal (FB_LITE=1, see
-        # _fan_build), and the recipe key is argv, which says nothing about
-        # the look. A Broadcast loop filed under that key would be served to
-        # the model page, and to the next Minimal Generate, as if it were one.
-        fan_look = bool((look_env or {}).get("FB_LITE"))
+        # index holds, and since 2026-09-19 no loop a person runs does. The
+        # page's fans are the PANE look (fb_pane, FB_PANE=1 in _fan_build):
+        # 0.7 of the plate's inches, drawn to be read in a 630 px pane. A
+        # person's own loop is the 3600 px product in either Saved look, and
+        # the recipe key is argv, which says nothing about any of that. Filed
+        # under the fan's key it would reach the page as twelve frames of
+        # eight-pixel type among the readable ones. (It used to be filed when
+        # it was Minimal, which was then the same picture the rota made.)
+        fan_look = False
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -16877,10 +17040,12 @@ class WeatherLauncherApp(QMainWindow):
     # --- the Saved-look choice ---------------------------------------------
     # One setting, more than one combo — the same pattern as the Interactive
     # switches above, and for the same reason: the choice governs saves from
-    # BOTH Mesoanalysis views (Browse's 💾 and Products' Generate buttons),
-    # so a control that lived on only one of them would be a mode whose
-    # switch is on another page. What's on screen in Browse is always the
-    # minimal look; this only decides how a SAVED file is styled.
+    # ONLY the Products view's Generate buttons. It governed Browse's 💾 Save
+    # too, through a twin combo on that strip, until Evan had the twin taken
+    # out (2026-09-19): "it should always be set to minimal. The broadcast
+    # option belongs in the products tab with the regular charts." Browse
+    # draws minimal and now saves minimal; this decides how a GENERATED file
+    # is styled.
     def _make_saved_look_combo(self):
         cb = QComboBox()
         for label, val in SAVED_LOOKS:
@@ -16892,15 +17057,17 @@ class WeatherLauncherApp(QMainWindow):
             "How saved files from this tab are styled.\n"
             "Broadcast (TV) — the full broadcast banner, emblem, byline and "
             "watermark every saved product historically carried.\n"
-            "Minimal — the slim in-app header instead: title, valid time, a "
-            "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
-            "Applies to the regional engines this tab launches; state maps "
-            "and specialty products keep their own look. The in-app Global Analysis "
-            "view is always minimal regardless.\n"
-            "It governs RE-RENDERS, so it has no say over a capture of the "
-            "view itself — the Tropical tab's \U0001f4f8 Screenshot, and "
-            "this tab's own \U0001f4be Save on Minimal, keep the pixels "
-            "already on screen and never re-run an engine.")
+            "Minimal — the slim in-app header instead: title, run and valid "
+            "time, FROSTBYTE, a hairline, no plate or watermark (FB_LITE=1 on "
+            "the render).\n"
+            "Applies to the regional engines, the tropical and storm products "
+            "and the whole-figure specialty plots. State maps draw their own "
+            "gel bar and keep it. The Global Analysis view is always minimal "
+            "— on screen and in what its \U0001f4be Save keeps.\n"
+            "It governs RE-RENDERS, so it has no say over a capture of a view "
+            "itself — the Tropical tab's \U0001f4f8 Screenshot and Global "
+            "Analysis's \U0001f4be Save keep the pixels already on screen and "
+            "never re-run an engine.")
         cb.currentIndexChanged.connect(
             lambda _i, w=cb: self.set_saved_look(w.currentData()))
         cb.setProperty(self._UI_STATE_SKIP, True)   # saved_look is its memory
@@ -16913,8 +17080,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def set_saved_look(self, value):
         """Set the choice everywhere at once: state, every registered combo
-        (matched by item DATA, so fb_mapwin's twin labels can't drift it),
-        and settings.json."""
+        (matched by item DATA, not by label), and settings.json."""
         value = "minimal" if value == "minimal" else "tv"
         self._saved_look_pref = value
         for cb in self._saved_look_combos:
@@ -16929,18 +17095,41 @@ class WeatherLauncherApp(QMainWindow):
             pass
 
     def _saved_look_env(self, command):
-        """Extra child env for a static run, or None: FB_LITE=1 when the
-        Saved look is Minimal AND the command is one of the regional engines
-        the dropdown governs (see _MINIMAL_LOOK_SCRIPTS). Gated here — the
-        one place every static run passes through — rather than in a dozen
-        on_run_* handlers, so palette launches and reveal-and-run take the
-        same styling as a Generate click."""
-        if self.saved_look() != "minimal":
-            return None
-        script = command[1] if len(command) > 1 else ""
-        if os.path.basename(str(script)) in _MINIMAL_LOOK_SCRIPTS:
-            return {"FB_LITE": "1"}
+        """Extra child env for a static run, or None.
+
+        It used to put FB_LITE=1 on the child when the Saved look was Minimal,
+        which made the look a property of the RENDER: you got the one you had
+        picked and the other did not exist. Since 2026-09-19 an engine writes
+        BOTH from one run (fb_banner's dual save — the two looks differ by a
+        header, not by a datum, so the second costs a header swap and a
+        re-encode rather than another four minutes of fetching), and the
+        dropdown says which one to OPEN. So there is nothing to put on the
+        child any more.
+
+        Kept as the chokepoint rather than deleted: it is still the one place
+        every static run passes through, and FB_BOTH_LOOKS=0 belongs here if
+        the twin ever has to be turned off for a particular job."""
         return None
+
+    def look_path(self, path):
+        """`path` in the Saved look currently chosen, if that file is there.
+
+        The products name the broadcast plate and hang the minimal twin off it
+        (fb_banner.MIN_SUFFIX), so this is the one translation between "the
+        product the run reported" and "the picture to put in front of the
+        reader". Falls back to what it was handed whenever the twin is missing
+        -- an older product from before both looks existed, a state map that
+        has only ever had one, or a run that wrote its own."""
+        p = str(path or "")
+        if not p:
+            return path
+        stem, ext = os.path.splitext(p)
+        plate = stem[:-len(fb_banner.MIN_SUFFIX)] + ext \
+            if stem.endswith(fb_banner.MIN_SUFFIX) else p
+        if self.saved_look() != "minimal":
+            return plate if os.path.exists(plate) else path
+        twin = fb_banner.twin_path(plate)
+        return twin if twin and os.path.exists(twin) else path
 
     # --- the map window -----------------------------------------------
     # A second surface onto the same engines. The launcher cards produce files;
@@ -16955,9 +17144,9 @@ class WeatherLauncherApp(QMainWindow):
         inch of the window spent restating what the app already says. PRODUCTS
         is the launcher that used to be the Regional Maps tab: pickers,
         Generate, files. The two were separate tabs making two different-
-        looking products; now the LOOK of a saved file is the Saved-look
-        dropdown (Broadcast (TV) / Minimal) both views share, and the tab
-        split it used to encode is gone.
+        looking products; now Browse is minimal end to end and the LOOK of a
+        GENERATED file is the Saved-look dropdown (Broadcast (TV) / Minimal)
+        on Products, so the tab split it used to encode is gone.
 
         A first-class TAB rather than a button that opens a window, because a
         button on another tab's toolbar is a feature nobody finds. The Browse
@@ -17020,7 +17209,8 @@ class WeatherLauncherApp(QMainWindow):
                "The forecast is on the Products page's Charts page, and so "
                "is the flat chart of the same product — 🗺 Chart in "
                "Products arms it there. "
-               "💾 Save files a copy styled per the Saved-look dropdown. "
+               "💾 Save keeps exactly what is on screen, in the minimal "
+               "look — the broadcast plate is a Products Generate. "
                "Right-click the globe for the point's menu: explain the "
                "point, capture exactly this view, or render any launcher "
                "product that frames the spot.")
@@ -17035,10 +17225,10 @@ class WeatherLauncherApp(QMainWindow):
             self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
                                              self._mapwin_render)
             blay.addWidget(self._meso, 1)
-            # The strip's Saved-look combo joins the shared registry so it and
-            # the Products page's twin can never disagree (see set_saved_look).
-            self._saved_look_combos.append(self._meso.saved_look)
-            self._meso.saved_look.setProperty(self._UI_STATE_SKIP, True)
+            # NO Saved-look combo to register: the Browse strip carried a
+            # twin of the Products page's dropdown until 2026-09-19, when
+            # Evan had it removed -- that view always saves minimal, and the
+            # broadcast choice belongs on Products with the regular charts.
 
         # -- Products: the launcher, scroll-wrapped like a normal tab page --
         # (Its content can run past a short window; the Browse map cannot be
@@ -17463,7 +17653,11 @@ class WeatherLauncherApp(QMainWindow):
     # about to ask for.
 
     def _fan_index_path(self):
-        return os.path.join(PREVIEW_ROOT, "_fans.json")
+        # ".pane": the fans filed here are drawn for the page's pane (fb_pane,
+        # FB_PANE=1 in _fan_build). The 3600 px frames that "_fans.json" names
+        # are a different picture under the same recipe key; a new file is how
+        # they stop answering for it, for a pinned run as well as a Latest.
+        return os.path.join(PREVIEW_ROOT, "_fans.pane.json")
 
     def _fan_index(self):
         """recipe key -> {dir, built, fps}. A small index and not a glob of
@@ -18033,6 +18227,17 @@ class WeatherLauncherApp(QMainWindow):
         # 💾 Save on a frame still files it; the Saved-look dropdown governs
         # what a Generate writes, which is a different question.
         env["FB_LITE"] = "1"
+        # ...and DRAWN FOR THE PANE (fb_pane). A product is a poster, 18 inches
+        # across with ten-point town names; fit by height into a pane 630 px
+        # tall its map came out 842 px wide and those names under 8 px, by way
+        # of a JPEG shrunk twice (Evan, 2026-09-19: "its hard to read the town
+        # names"). The page's frames are laid out on 0.7 of the inches, the
+        # dead matte trimmed and the barbs halved, so the same type is half
+        # again as large against the map. Nobody's PRODUCT changes: only these
+        # lanes set this, and 💾 Save renders the hour again at full size
+        # (_save_full) because "i want to keep the big size for the rendered
+        # or saved product".
+        env["FB_PANE"] = "1"
         # ...and NO MP4: the page browses the frames, nothing plays a
         # per-piece video, and the encode was a minute of CPU and 20 MB of
         # disk beside every twelve frames (forecast_maps honors the flag).
@@ -18554,7 +18759,9 @@ class WeatherLauncherApp(QMainWindow):
         cmd = list(spec["command"])
         # The scratch, always, and the slim header: this chart is read on the
         # page, and 💾 there is what files one (see _fan_build on both).
-        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT, "FB_LITE": "1"}
+        # FB_PANE: drawn for the page's pane, like the fan lane's (_fan_build).
+        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT, "FB_LITE": "1",
+               "FB_PANE": "1"}
         _start_lane(proc, cmd[0], cmd[1:], env=env)
 
         def _reap(p=proc, sp=spec):
@@ -19510,7 +19717,13 @@ class WeatherLauncherApp(QMainWindow):
         # keyboard to press Keep on these, the scratch is swept on a timer,
         # and writing them where saved products live is what lets the next
         # launch SEE them and skip the work.
-        _start_lane(proc, job.argv[0], [str(a) for a in job.argv[1:]])
+        #
+        # It DOES take the Saved look, though. These land in the same folder,
+        # under the same names, as the ones you make by hand -- so a rota that
+        # ignored the dropdown would leave the storm's deck half broadcast and
+        # half minimal depending on which of the two got there first.
+        _start_lane(proc, job.argv[0], [str(a) for a in job.argv[1:]],
+                    env=self._saved_look_env(job.argv))
         self._trop_auto_say(f"building {job.label} · {len(jobs) - 1} to go")
         self._trop_auto_log(f"building {job.label}  [{job.key}] "
                             f"· {len(jobs) - 1} still queued")
@@ -20884,10 +21097,12 @@ class WeatherLauncherApp(QMainWindow):
         room for it here." It does — the region picker is a navigation aid you
         use for a second at a time, and the model page is the thing you read.
 
-        VISIBILITY-SWAPPED, not a third sub-tab: 🗺 and 📈 trade the two, the
-        same way the Satellite & Radar globe trades with its pickers. The
-        browser fronts, because reading a model run is what this half is now
-        for and the picker is one click away.
+        VISIBILITY-SWAPPED, not a third sub-tab: the picker and the page
+        trade places, the same way the Satellite & Radar globe trades with
+        its pickers. The page fronts, because reading a model run is what
+        this half is now for and the picker is one click away — 🗺 on the
+        chart itself, or M (see fb_codmodels.apply_event's "map"). A pick
+        there brings the page straight back, and so does Hide map.
 
         It owns no state — every control is a second view of the card beside
         it (see fb_codmodels), so the fan rota, the Generate button and this
@@ -20903,31 +21118,38 @@ class WeatherLauncherApp(QMainWindow):
         row = QHBoxLayout(swap)
         row.setContentsMargins(8, 4, 8, 4)
         row.setSpacing(6)
-        lab = QLabel("This half")
-        lab.setObjectName("Muted")
-        row.addWidget(lab)
-        # CHECKABLE, and wearing the parameter wall's style: which half you
-        # are looking at is a state, not an action, and a pair of flat buttons
-        # that never light up says nothing about where you are.
-        self._mb_map_btn = _btn("🗺 Region map", lambda: self._show_model_browser(False),
-                                width=126, kind="outline")
-        self._mb_page_btn = _btn("📈 Charts", lambda: self._show_model_browser(True),
-                                 width=120, kind="outline")
-        for _b in (self._mb_map_btn, self._mb_page_btn):
+        # THE HALF'S TOP-LEVEL CHOICE, which is no longer which of the two
+        # occupants is in front. Evan, 2026-09-19: the region picker opens
+        # from the chart now (🗺 there, or M), "so the button next to charts
+        # doesn't need to exist anymore being redundant... maybe Analysis and
+        # Forecast can be brought up to where the region map and charts tabs
+        # are now." They can, and they belong here: Analysis against Forecast
+        # is the widest split this half has, and it was sitting halfway down
+        # the page's own rail under the brand. One control, not two — the
+        # page's pair went with the 🗺 button (gui_web/model_page.html).
+        #
+        # CHECKABLE, and wearing the parameter wall's style: which side you
+        # are on is a state, not an action, and a pair of flat buttons that
+        # never light up says nothing about where you are.
+        self._mb_ana_btn = _btn("Analysis", lambda: self._pick_model_mode("Analysis"),
+                                width=110, kind="outline")
+        self._mb_fcst_btn = _btn("Forecast", lambda: self._pick_model_mode("Forecast"),
+                                 width=110, kind="outline")
+        for _b in (self._mb_ana_btn, self._mb_fcst_btn):
             _b.setObjectName("Param")
             _b.setCheckable(True)
-        self._mb_map_btn.setToolTip(
-            "The world region picker, in place of the Charts page — hover a "
-            "box for what that region carries, click one to put the Charts "
-            "page on that region and bring the page back.")
-        self._mb_page_btn.setToolTip(
-            "The Charts page, laid out after College of DuPage's "
+        self._mb_ana_btn.setToolTip(
+            "This region's analysis: the chart for the hour we are in, "
+            "rendered in the background and read here — no model, no run, no "
+            "hour grid. Generate renders it again now.")
+        self._mb_fcst_btn.setToolTip(
+            "The forecast fan, laid out after College of DuPage's "
             "NEXLAB page and drawn by this app's own engines: the models "
             "across the top, the parameters by level down the side, and the "
             "forecast hours as a grid. A lit hour is already built in the "
             "background — clicking it is instant.")
-        row.addWidget(self._mb_map_btn)
-        row.addWidget(self._mb_page_btn)
+        row.addWidget(self._mb_ana_btn)
+        row.addWidget(self._mb_fcst_btn)
         row.addStretch(1)
         host.layout().insertWidget(0, swap)
         # ONE PLACE TO PICK A PRODUCT. The launcher column beside this held a
@@ -20955,6 +21177,16 @@ class WeatherLauncherApp(QMainWindow):
             "the polar discs and the render overlays. Picking a product is "
             "this page's job either way.")
         row.addWidget(self._mb_rows_btn)
+        # THE WAY BACK, with no 📈 Charts button in this row to press: the
+        # region card's own toggle already does exactly that (see _toggle in
+        # _build_region_picker_panel), so it says so. A pick on the map comes
+        # back too — this is for a look that picked nothing.
+        tog = getattr(self, "_region_map_toggle", None)
+        if tog is not None:
+            tog.setToolTip(
+                "Back to the Charts page, leaving the region where it is. "
+                "Clicking a region box goes there and takes the page with it.")
+        self._name_region_map_toggle()
         # The picker's hint and the Products tab's tooltip were written for the
         # view before this page: a region click jumps "to the matching product
         # row below", and "the region map stays where it is". With the page
@@ -20978,8 +21210,9 @@ class WeatherLauncherApp(QMainWindow):
                      "already built in the background). Generate this hour "
                      "or Generate the loop + MP4, styled per the Saved-look "
                      "dropdown; every chart a run makes lands on the Preview "
-                     "tab. 🗺 Region map swaps the world picker into this "
-                     "half, and ⚙ Rows brings back the launcher rows for what "
+                     "tab. 🗺 on the chart (or M) swaps the world picker "
+                     "into this half, and ⚙ Rows brings back the launcher "
+                     "rows for what "
                      "the page does not carry: the CONUS archive scroll, the "
                      "polar discs and the render overlays. Global Analysis keeps the "
                      "globe.")
@@ -21023,7 +21256,7 @@ class WeatherLauncherApp(QMainWindow):
         # The page owns the keys (Space, arrows) and a QWebEngineView gets
         # them only while it has focus — which a click on these buttons
         # would take. They do not need it; the page does.
-        for _b in (self._mb_map_btn, self._mb_page_btn, self._mb_rows_btn):
+        for _b in (self._mb_ana_btn, self._mb_fcst_btn, self._mb_rows_btn):
             _b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # The range slider has no signal, only ONE callback attribute, and
         # the card already owns it (_update_fcst_hint). Chained, not
@@ -21057,6 +21290,44 @@ class WeatherLauncherApp(QMainWindow):
             split.setStretch(1, 1)
         self._mb_rows_btn.setChecked(show)
 
+    def _name_region_map_toggle(self):
+        """Name the region card's button for what it does HERE. With the page
+        built it is the way back to it, not a fold-away — and the naming is a
+        method rather than a line in the build because the fold-away branch
+        renames it as it goes (Hide map / Show map), and a host that grew a
+        page later would be left wearing that."""
+        tog = getattr(self, "_region_map_toggle", None)
+        if tog is not None and getattr(self, "model_browser", None) is not None:
+            tog.setText("📈 Charts")
+
+    def _pick_model_mode(self, name):
+        """Analysis or Forecast for the Charts page, pressed in the row above
+        it. The page is what the two sides are, so a press while the region
+        picker is in front means "show me that side", not "change a side
+        behind the map"."""
+        page = getattr(self, "model_browser", None)
+        if page is None:
+            return
+        self._show_model_browser(True)
+        page._pick_mode(name)
+        self._mb_mode_shown(name)
+
+    def _mb_mode_shown(self, mode):
+        """Light the side the Charts page is actually standing on.
+
+        Called by the page host on every refresh (fb_codmodels), because the
+        side moves without these buttons: Browse hands a region over to its
+        Analysis side (show_analysis), and the rota and the handoffs land
+        there too. A pair that only followed its own clicks would be lying
+        within one handoff."""
+        ana = getattr(self, "_mb_ana_btn", None)
+        fcst = getattr(self, "_mb_fcst_btn", None)
+        if ana is None or fcst is None:
+            return
+        on = str(mode) == "Analysis"
+        ana.setChecked(on)
+        fcst.setChecked(not on)
+
     def _show_model_browser(self, on):
         """Trade the two occupants of the Products view's right half."""
         panel = getattr(self, "model_browser", None)
@@ -21066,8 +21337,18 @@ class WeatherLauncherApp(QMainWindow):
         panel.setVisible(bool(on))
         if card is not None:
             card.setVisible(not on)
-        self._mb_page_btn.setChecked(bool(on))
-        self._mb_map_btn.setChecked(not on)
+        # WHICH ONE IS IN FRONT, kept as a flag rather than read back off a
+        # button: the 🗺/📈 pair that used to answer that is gone, and
+        # isVisible() is False for everything on a sub-tab that is not
+        # current, so the widgets cannot be asked either.
+        self._mb_on_page = bool(on)
+        # getattr, because this method is BORROWED: the stand-in hosts that
+        # prove Browse's handoff (test_mapwin_shipped) carry the real one
+        # unbound, and they have a model page and a region card and nothing
+        # else of this window.
+        name = getattr(self, "_name_region_map_toggle", None)
+        if callable(name):
+            name()
         if on:
             panel.refresh()
             focus = getattr(panel, "_focus_page", None)
@@ -21098,6 +21379,10 @@ class WeatherLauncherApp(QMainWindow):
         # _toggle is defined below the panel; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
+        # Held for _build_model_browser, which relabels it: with the page
+        # built this is not "hide", it is the way back to the page, and the
+        # row above no longer carries a 📈 Charts button of its own.
+        self._region_map_toggle = tog
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
@@ -21125,11 +21410,11 @@ class WeatherLauncherApp(QMainWindow):
         def _toggle():
             # WITH THE MODEL PAGE BUILT this card is one of the two things that
             # take turns in the right half (see _build_model_browser), and the
-            # host it would fold away also holds the model page, the 🗺/📈/⚙
-            # swap row and this button. The rows column is hidden there too,
-            # so hiding the host left an empty half and nothing on screen that
-            # could bring it back short of a restart. There, "Hide map" does
-            # what 📈 Model page does: the map goes and the page comes back.
+            # host it would fold away also holds the model page, the
+            # Analysis/Forecast row and this button. The rows column is hidden
+            # there too, so hiding the host left an empty half and nothing on
+            # screen that could bring it back short of a restart. There this
+            # button IS the way back to the page, and says so.
             if getattr(self, "model_browser", None) is not None:
                 self._show_model_browser(True)
                 return
@@ -21191,8 +21476,7 @@ class WeatherLauncherApp(QMainWindow):
         back — the launcher rows the flash below would point at are hidden
         behind it anyway."""
         page = getattr(self, "model_browser", None)
-        if page is not None and getattr(self, "_mb_map_btn", None) is not None \
-                and self._mb_map_btn.isChecked():
+        if page is not None and not getattr(self, "_mb_on_page", True):
             label = next((lab for lab, spec in self._MAPWIN_REGION_ROW.items()
                           if spec[0] == key), None)
             if label is not None:
@@ -22566,6 +22850,16 @@ class WeatherLauncherApp(QMainWindow):
             frames=int(getattr(self, "_satrad_loop_frames", 6)),
             stride=int(getattr(self, "_satrad_loop_stride", 1)),
             fps=int(getattr(self, "_satrad_loop_fps", 10)))
+        # ...and back the other way for the speed, which is the one of the
+        # three that also lives on the player bar (see MapPlayerControls:
+        # depth and interval describe the product, speed describes this
+        # playback, and a popped-out map takes its bar and leaves the rail
+        # behind). One setting either way round: a nudge on the bar writes
+        # settings.json, moves the rail's number and reaches the globe.
+        for attr in ("sat_map_panel", "radar_map_panel"):
+            panel = getattr(self, attr, None)
+            if panel is not None:
+                panel.loop_fps_cb = lambda n: self._set_satrad_loop(fps=n)
 
         # --- the globe, IN these two pages (Evan: "I want the globe added
         # to the satellite and radar tabs themselves") -------------------
@@ -22670,24 +22964,57 @@ class WeatherLauncherApp(QMainWindow):
     # the product (bird, sector, product, style); what it no longer has is
     # the trigger, which now sits on the picture it renders.
     #
-    # ONE label, because there is one thing it makes. It briefly had two --
-    # "the full product" and "the animation", following the rail's Animate
-    # switch -- which put a third way to ask for a movie on a menu that
-    # already had two. The switch is gone (see _build_satellite_card) and so
-    # is the second wording.
+    # TWO labels on the satellite side, because there are two things it
+    # makes. The choice briefly lived on a rail switch instead, with one
+    # wording here -- which meant the menu could not say which of the two it
+    # was about to spend, and a reader had to look at a control on the far
+    # side of the page to find out. They are two items now, each saying what
+    # it costs, and the animation's line carries the numbers the dials are
+    # actually set to.
     GENERATE_LABEL = "Generate the full product…"
     GENERATE_TIP = ("Render this view properly — the full plate or the plain "
                     "picture, per the Style box — and file it in the output "
                     "tree and on the Preview tab.")
+    GENERATE_ANIM_TIP = (
+        "The same view as a loop, rendered frame by frame at full "
+        "resolution — as deep as the rail's Number of Frames and at its "
+        "Animation Speed — filed with an MP4 beside the frames. It is the "
+        "expensive one: every frame is a render, not a tile fetch.")
+
+    def _generate_anim_label(self):
+        """What the animation item says, with the dials' own numbers in it.
+
+        Re-read on every wiring rather than fixed at build: the rail's bands
+        move, and a menu offering 6 frames while the rail reads 48 is the
+        same lie the two sets of loop dials used to tell (see
+        _build_loop_dials)."""
+        return ("Generate the animation — %d frames at %d fps…"
+                % (int(getattr(self, "_satrad_loop_frames", 6)),
+                   int(getattr(self, "_satrad_loop_fps", 10))))
 
     def _wire_map_generate(self):
-        """Hand each page's Generate to its map panel's ⤓ menu."""
-        for attr, cb in (("sat_map_panel", self.on_run_sat),
-                         ("radar_map_panel", self.on_run_radar)):
+        """Hand each page's Generate to its map panel's ⤓ menu.
+
+        Idempotent, and called again whenever the loop's dials move: the
+        satellite item's wording carries their numbers.
+        """
+        anim = self._generate_anim_label()
+        # Satellite only, for now: sat.py renders a loop from the CLI and
+        # always has (--frames/--fps). The radar page's product is a single
+        # mosaic, so its menu keeps the one item rather than growing a
+        # second that would have to be grayed out.
+        for attr, cb, anim_cb in (
+                ("sat_map_panel", self.on_run_sat, self.on_run_sat_anim),
+                ("radar_map_panel", self.on_run_radar, None)):
             panel = getattr(self, attr, None)
             if panel is None or not hasattr(panel, "enable_generate"):
                 continue
-            panel.enable_generate(cb, self.GENERATE_LABEL, self.GENERATE_TIP)
+            panel.enable_generate(
+                cb, self.GENERATE_LABEL, self.GENERATE_TIP,
+                anim_callback=anim_cb,
+                anim_label=(anim if anim_cb is not None else ""),
+                anim_tip=(self.GENERATE_ANIM_TIP if anim_cb is not None
+                          else ""))
 
     def satrad_generate(self):
         """Generate for whichever page is current — the globe's door to it.
@@ -24082,10 +24409,12 @@ class WeatherLauncherApp(QMainWindow):
         #
         # Two ways to ask for a movie, three dials feeding the slower one,
         # and since the quick save started carrying the graticule and the
-        # data bar the two come out looking the same. So Generate makes the
-        # still, the player makes the loop, and the dials that chose between
-        # them are gone. sat.py keeps --frames/--fps: the rotas and the CLI
-        # still render full-resolution loops, and nothing about them changed.
+        # data bar the two come out looking the same. So the SWITCH is gone:
+        # the choice is two items on the map's own ⤓ menu, each saying what
+        # it costs, and the depth and speed they render at are the rail's
+        # loop dials below -- the same two numbers the map is playing at.
+        # sat.py keeps --frames/--fps and nothing about the rotas or the CLI
+        # changed; the menu simply reaches them now.
 
         lay.addWidget(card)
 
@@ -24319,6 +24648,8 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(satrad_loop_fps=n)
             self._sync_loop_dials()
             self._push_loop_to_maps(fps=n)
+            # The animation item on the map's ⤓ menu quotes this number.
+            self._wire_map_generate()
             pane = getattr(self, "satrad_globe", None)
             if pane is not None:
                 pane.set_fps(n)
@@ -24331,6 +24662,7 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(satrad_loop_stride=int(stride))
         self._sync_loop_dials()
         self._push_loop_to_maps(frames=frames, stride=stride)
+        self._wire_map_generate()          # ...and this one quotes the depth
         pane = getattr(self, "satrad_globe", None)
         if pane is not None:
             # The ask first, the wake second. A page mid-loop has to hear
@@ -27056,6 +27388,18 @@ class WeatherLauncherApp(QMainWindow):
             # opened, and every animated Generate rendered a fan it had.
             warm = (self._fan_lookup(spec["key"])
                     if self.saved_look() == "minimal" else None)
+            # ...AND ONLY A FAN OF PRODUCTS. The rota's frames are drawn for
+            # the page's pane now (fb_pane): about 2000 px across with the
+            # type enlarged, which is not what a Generate makes and must not
+            # be handed back as if it were ("i want to keep the big size for
+            # the rendered or saved product", Evan, 2026-09-19). A frame says
+            # which it is in its own sidecar; one that does not say is the
+            # product it always was.
+            if warm:
+                import fb_model_web
+                if any(fb_model_web.look(p) == "pane"
+                       for p in warm["hours"].values()):
+                    warm = None
             # WHOLE, or not at all. A part-built fan is exactly right to
             # browse on the model page, where the missing squares are visible
             # and say so — and exactly wrong to hand to a player as "your
@@ -27220,6 +27564,24 @@ class WeatherLauncherApp(QMainWindow):
                 pass
 
     def on_run_sat(self):
+        """The still: this view, rendered properly, as one picture."""
+        self._run_sat_product(animate=False)
+
+    def on_run_sat_anim(self):
+        """...and the same view as a LOOP, at the rail's depth and speed.
+
+        Generate made the still and only the still for a while: the loop was
+        the player bar's own ⤓, off the frames already on screen, and the
+        rail's Animate switch that used to choose between them was one
+        control too many. What that left out is the thing the CLI could
+        always do and the desk actually wants -- a FULL-RESOLUTION loop, at
+        the frame rate the reader picked, filed like any other product. The
+        two are separate menu items now rather than a switch somewhere else,
+        so which one you are buying is in the words you click.
+        """
+        self._run_sat_product(animate=True)
+
+    def _run_sat_product(self, animate=False):
         region = self._current_region()
         product_raw = self.sat_product.currentText().split(" - ")[0]
         # EUMETSAT/SEVIRI needs a free Data Store key. The Meteosat floaters are
@@ -27252,23 +27614,41 @@ class WeatherLauncherApp(QMainWindow):
             if plat:
                 mw_args += ["--mw-platform", plat]
 
-        # Generate makes the STILL, and only the still: the loop is the
-        # player bar's ▶ Loop (GIF / MP4) now, off the frames already on
-        # screen. See _build_satellite_card for why one of the two had to go.
+        # THREE WAYS TO END UP WITH A MOVING PICTURE, and they are not
+        # rivals. The player bar's ⤓ keeps the frames already on screen, as
+        # a GIF or an MP4, for nothing -- that is the quick one. This is the
+        # other end: every frame rendered properly, at full resolution, the
+        # way the still below is. And the globe's ▶ Loop is neither; it is
+        # the live page playing.
         #
-        # It lands in <OUTPUT>/sat/<YYYYMMDD>/ -- the same dated folder the
-        # CLI's animation run-folders go to -- stamped so nothing overwrites,
-        # so the preview's "Folder" button opens the output tree rather than
-        # the cache. sat.py would otherwise drop its own stamped archive copy
-        # there too, hence --no-archive: this IS the archive.
+        # Either way it lands in <OUTPUT>/sat/<YYYYMMDD>/ -- the same dated
+        # folder the CLI's animation run-folders go to -- stamped so nothing
+        # overwrites, so the preview's "Folder" button opens the output tree
+        # rather than the cache. For a still, sat.py would otherwise drop its
+        # own stamped archive copy there too, hence --no-archive: this IS the
+        # archive. An animation writes its own run folder and needs no such
+        # word.
         safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_file = os.path.join(self._out_dir("sat"),
-                                   f"sat_{region}_{safe_prod}_{stamp}.jpg")
+        # An animation's "output" is a DIRECTORY of frames (sat.py renames
+        # them chronologically and prints the ANIM_* manifest the job card
+        # reads); a still is one file. Both land in the same dated folder.
+        output_file = os.path.join(
+            self._out_dir("sat"),
+            (f"anim_{region}_{safe_prod}_{stamp}" if animate else
+             f"sat_{region}_{safe_prod}_{stamp}.jpg"))
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
             cmd.append("true")      # positional 'glm' -- keep before any flags
-        cmd.append("--no-archive")
+        if animate:
+            # THE DIALS ON SCREEN DECIDE. Depth off the rail's band, speed
+            # off the − N fps + that the rail and the player bar share, so
+            # the file plays at the rate the loop was being watched at
+            # rather than at a default the reader then has to go and find.
+            cmd += ["--frames", str(max(2, int(self._satrad_loop_frames))),
+                    "--fps", str(max(1, int(self._satrad_loop_fps)))]
+        else:
+            cmd.append("--no-archive")
         cmd += slider_args + mw_args
         if self.radar_switch.isChecked():
             cmd.append("--radar")
@@ -27284,7 +27664,10 @@ class WeatherLauncherApp(QMainWindow):
             cmd += ["--storm", sid, "--basin", self._selected_basin()]
             if region != "tcweb_floater":
                 cmd += ["--source", self._selected_source()]
-        self._spawn_job(cmd, output_file)
+        if animate:
+            self._spawn_job(cmd, want_anim=True)
+        else:
+            self._spawn_job(cmd, output_file)
 
     # ----------------------------------------------------------------------
     # Settings + EUMETSAT credentials
@@ -32881,6 +33264,19 @@ class WeatherLauncherApp(QMainWindow):
         # just storm tracks); unsupported products fall back to static rendering.
         self.interactive_mode = self._make_interactive_switch("Interactive")
         r.addWidget(self.interactive_mode)
+        # ...and the Saved-look choice beside it, for the same reason: since
+        # 2026-09-19 it governs the tropical and specialty engines too, and a
+        # dropdown that only exists on the Mesoanalysis tab is a feature
+        # nobody finds from here. The same combo, not a second setting —
+        # _make_saved_look_combo registers every copy and set_saved_look
+        # syncs them, so this and the regional one always read alike.
+        # APPENDED after the switch: the saved-picker state file keys widgets
+        # by layout index, so everything already on this row keeps its slot.
+        _tl_lab = QLabel("Saved look")
+        _tl_lab.setToolTip("How saved files from this tab are styled — see "
+                           "the dropdown beside this label.")
+        r.addWidget(_tl_lab)
+        r.addWidget(self._make_saved_look_combo())
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Storm tracker",
                                self.on_run_tropical)
@@ -34611,6 +35007,12 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # A bare trailing date, which the handwritten discussions carry
         # instead of a full run stamp.
         tail = re.sub(r"_\d{8}$", "", tail)
+        # A minimal twin is the SAME product wearing the other look, not a
+        # product of its own. Folded here so "Open N made" counts sixteen
+        # things and not thirty-two, and so the look the reader picked is what
+        # decides which file they get (see look_path).
+        if tail.endswith(fb_banner.MIN_SUFFIX):
+            tail = tail[:-len(fb_banner.MIN_SUFFIX)]
         tail = re.sub(r"_{2,}", "_", tail).strip("_")
         low = tail.lower()
         for suffix, label in cls._STORM_PRODUCT_KINDS:
@@ -34712,7 +35114,14 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not made:
             return
         pretty = f"{name} ({sid})" if name and name != sid else sid
-        self._open_product_popup([r[2] for r in made], f"{pretty} — already made")
+        # ...in the Saved look that is chosen. Both exist on disk; the
+        # dropdown picks which one is put in front of the reader.
+        # OLDEST FIRST onto the deck. storm_products answers newest first,
+        # which is what the button's tooltip wants, but a deck reads in save
+        # order like every finished run's does -- and the cap, which drops
+        # from the front, has to be dropping the oldest and not the newest.
+        self._open_product_popup([self.look_path(r[2]) for r in reversed(made)],
+                                 f"{pretty} — already made")
 
     def _apply_active_storm(self, sid, name=""):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
