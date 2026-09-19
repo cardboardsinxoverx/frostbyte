@@ -560,6 +560,79 @@
            !!(Math.abs(Math.round(L.v / istep)) % istride);
   }
 
+  /* ---- ONE ROW ORDER INSIDE THE VIEWER ---------------------------------
+     A tile's extent is written from its GRID -- [gx[0,0], gx[0,-1],
+     gy[0,0], gy[-1,0]] -- so it says which way up the arrays are. The
+     upper-air and surface families come off ascending latitude axes and
+     write [south, north]. The whole thermodynamic and wind-shear stack
+     (CAPE, CIN, the lapse rates, every shear/SRH/SRW product, SCP, the
+     sig-tor pair, the tropopause) comes off GFS's native descending axis
+     and writes [north, south]: row 0 is the NORTH edge.
+
+     For three weeks this page believed the picture path did not care:
+     "an inverted pair makes drawImage's height negative, which flips the
+     tile and lands it right way up by accident". IT DOES NOT. Chromium
+     normalizes a negative destination rect (the spec defines it by its
+     four corners, which have no orientation) and draws the image exactly
+     as it is -- measured, red-over-blue in, red-over-blue out. So
+     paintField painted a north-first tile south-up, the world sheet laid
+     it down south-up, and every frame drawn off the sheet -- the whole
+     world-scale globe, and every drag, spin and wheel frame at any zoom --
+     showed those 36 products MIRRORED ABOUT THE EQUATOR, while the settled
+     zoomed frame (which reads values through tileRow, and tileRow does
+     know) showed them the right way up. Evan, three times: "it shows two
+     different things depending on the zoom". The Caribbean's effective
+     shear was being painted off the coast of Peru.
+
+     It survived because nothing in the suite looks at pixels: the node
+     stub records canvas calls and cannot see which way up an image landed.
+     (test_globe_renderers.py now asks a real engine.)
+
+     So a north-first tile is turned over ONCE, here, and nothing past this
+     door ever sees one: every per-node array is flipped row for row and
+     the extents are rewritten [south, north]. One convention inside the
+     viewer, and the dozen places that read e[2] as south and row 0 as the
+     southern edge -- paintField, the sheet, featherEdges (which was also
+     finding no tile beneath a north-first base, so the CONUS inset never
+     feathered on these products), the barb stride -- are right by
+     construction instead of each having to remember.
+
+     Fresh arrays only: decode() builds a new byte array on every call, so
+     flipping in place is safe, but the EXTENT belongs to the payload and
+     buildTiles runs again on an env switch -- swap it in place and the
+     second run would see an ascending extent over a freshly decoded
+     north-first array, and turn nothing. */
+  function flipRows(a, nx, ny) {
+    if (!a || a.length !== nx * ny) return;
+    var tmp = new Uint8Array(nx);
+    for (var r = 0, half = ny >> 1; r < half; r++) {
+      var top = r * nx, bot = (ny - 1 - r) * nx;
+      tmp.set(a.subarray(top, top + nx));
+      a.copyWithin(top, bot, bot + nx);
+      a.set(tmp, bot);
+    }
+  }
+  function southFirst(tt) {
+    var fe = tt.fex, shared = tt.ex === fe;
+    if (fe && fe[2] > fe[3]) {
+      if (tt.nx && tt.ny) {
+        var planes = [tt.spd, tt.u, tt.v, tt.fld];
+        for (var k = 0; k < planes.length; k++)
+          if (planes[k]) flipRows(planes[k].q, tt.nx, tt.ny);
+        /* the categorical layers ride the same grid, byte for byte */
+        flipRows(tt.box, tt.nx, tt.ny);
+        flipRows(tt.boxt, tt.nx, tt.ny);
+        flipRows(tt.pcp, tt.nx, tt.ny);
+      }
+      tt.fex = [fe[0], fe[1], fe[3], fe[2]];
+      if (shared) tt.ex = tt.fex;
+    }
+    /* a PICTURE's row 0 is its top whatever its extent says, so there is
+       nothing to turn -- only the box it is drawn into */
+    var e = tt.ex;
+    if (e && e[2] > e[3]) tt.ex = [e[0], e[1], e[3], e[2]];
+  }
+
   /* One entry per stitched product. D.tiles arrives biggest-area first, so
      painting in order lands a tight regional tile ON TOP of a broad one. */
   function buildTiles() {
@@ -640,6 +713,8 @@
                     over: hx2(t.pcp_meta.over || "#7A0F0F"),
                     alpha: t.pcp_meta.alpha == null ? 0.9 : t.pcp_meta.alpha};
       }
+      /* LAST, once every per-node layer is on the tile: see southFirst */
+      southFirst(T[T.length - 1]);
     }
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
@@ -826,15 +901,21 @@
      A tile's extent is written from its GRID: [gx[0,0], gx[0,-1],
      gy[0,0], gy[-1,0]]. Most engine grids ascend in latitude, so that is
      [south, north] — but the thermodynamic stack (CAPE, the composites)
-     comes off a descending axis and writes [north, south]. The drawing
-     path never noticed: an inverted pair makes drawImage's height
-     negative, which flips the tile and lands it right way up by accident.
-     The SAMPLERS did notice — `lat < e[2]` with e[2] = 90 rejects every
+     comes off a descending axis and writes [north, south].
+     The SAMPLERS noticed first — `lat < e[2]` with e[2] = 90 rejects every
      point on Earth, so MLCAPE's fill vanished the moment the settled
      frame started asking for values instead of blitting a picture, and
      the hover had been answering "no data" over the whole planet.
      So: south/north by min/max, and the row index counts from whichever
-     edge row 0 actually is. */
+     edge row 0 actually is.
+
+     These are the SECOND line now. buildTiles turns a north-first tile
+     over at the door (southFirst), so nothing built there reaches these
+     with e[2] > e[3]; they stay because they are right either way, and
+     because the note that used to sit here -- that the PICTURE path got
+     away with it, a negative drawImage height flipping the tile "right
+     way up by accident" -- was false, and cost three weeks. A browser
+     does not flip on a negative height. See southFirst. */
   function tileS(e) { return Math.min(e[2], e[3]); }
   function tileN(e) { return Math.max(e[2], e[3]); }
   function tileRow(tt, e, lat) {
@@ -877,6 +958,7 @@
   var FILL_ALPHA = 0.72;
   var RELIEF = null, RELIEF_EX = null, RELIEF_WAIT = false;
   var RELIEF_BUSY = false;   /* the gray array is being built; see reliefGray */
+  var RELIEF_DEAD = null;    /* the picture whose array could NOT be built */
   var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
   var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
   var RELIEF_SRC = null;     /* the meta.relief that picture is (or is being)
@@ -942,6 +1024,10 @@
      A draw must never block on a decode. */
   function reliefGray() {
     if (RELIEF !== null || RELIEF_BUSY || RELIEF_IMG === null) return;
+    /* a picture whose array could not be built is not asked again: the
+       build ends in a draw(), the draw asks for the ground, and a failure
+       that simply retried would be a redraw loop with no exit */
+    if (RELIEF_DEAD === RELIEF_IMG) return;
     RELIEF_BUSY = true;
     setTimeout(function () {
       var img = RELIEF_IMG, w = img.width, h = img.height;
@@ -960,7 +1046,10 @@
             g[o + k] = px[k * 4];
         }
         RELIEF = {g: g, w: w, h: h};
-      } catch (e) { /* no ground by value; the picture still blits */ }
+      } catch (e) {
+        /* no ground by value; the picture still blits */
+        RELIEF_DEAD = img;
+      }
       RELIEF_BUSY = false;
       draw();
     }, 0);
@@ -2991,8 +3080,11 @@
     var FM = (tt.fld && tt.fmeta && tt.fmeta.ramp
               && tt.fmeta.ramp.length) ? tt.fmeta : null;
     function frampc(v) { return rampF(FM, v); }
-    /* Row 0 of the GRID is the SOUTHERN edge (the engine builds it with an
-       ascending latitude axis), while row 0 of an ImageData is the TOP of the
+    /* Row 0 of the GRID is the SOUTHERN edge -- of every tile, because
+       buildTiles turns a north-first one over before it gets here (see
+       southFirst; the thermodynamic and shear families ship north-first,
+       and painting those bottom-up is what drew them mirrored about the
+       equator) -- while row 0 of an ImageData is the TOP of the
        picture. Reading bottom-up is what puts north at the top -- without it
        the field renders mirrored about the equator, which is not obviously
        wrong on a smooth chart: it just moves the jets into the wrong
@@ -3451,13 +3543,30 @@
      and only on a page whose sphere is actually drawn. */
   var COMP_PX = 4096;
   /* The screen resolution, in pixels per degree, at which a SETTLED frame
-     stops sampling the sheet and starts sampling the field. Four is a
-     full-pane world globe (1600x900 puts R near 400, so 2R/180 = 4.4), so
-     in practice every settled frame on a readable disc takes the value
-     path; a pane folded down to a strip still gets the cheap one. See
+     stops sampling the sheet and starts sampling the field. See
      drawOrthoField for why this is a floor rather than a comparison
-     against COMP_PX. */
-  var FINE_PPD = 4.0;
+     against COMP_PX.
+
+     It was 4.0, reasoned off a 1600x900 pane ("R near 400, so 2R/180 =
+     4.4 ... in practice every settled frame on a readable disc takes the
+     value path"). THE PANE EVAN ACTUALLY READS IS NOT THAT PANE. Docked
+     under the Mesoanalysis controls at 1080p the globe gets 1543x605, the
+     fitted disc is R = 0.46 * 605 = 278, and 2R/180 is 3.09 -- so the view
+     the page OPENS on, the one looked at more than any other, sat under
+     the floor and was the sheet's every time: the averaged picture the
+     floor was introduced to retire, without the thickness page's precip
+     and boxology (the sheet has never carried either), and -- until
+     southFirst -- mirrored about the equator for 36 products. One wheel
+     notch in, 4 px/deg went by and a different map appeared.
+
+     The floor is not about cost. The value path costs per PIXEL, so a
+     small disc is cheap by construction: measured in QtWebEngine at that
+     1543x605 pane, a settled world frame is 51 ms sampled against 32 off
+     the sheet, once per gesture. What is left for a floor to say is only
+     "this disc is too small to read": 1.5 px/deg is R = 135, a pane about
+     300 px tall. Everything bigger gets one renderer for every settled
+     frame, and the sheet keeps what it is good at -- motion. */
+  var FINE_PPD = 1.5;
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
@@ -3515,8 +3624,14 @@
          grid's thinning can drop the last quarter-degree row, and a bare
          half-degree ring at the disc's very centre reads as a hole in the
          data rather than as the sub-pixel it is */
-      var yTop = e[3] >= 88.5 ? 0 : (90 - e[3]) / 180 * c.height;
-      var yBot = e[2] <= -88.5 ? c.height : (90 - e[2]) / 180 * c.height;
+      /* north and south BY NAME. Every tile is south-first by the time it
+         gets here (southFirst), and every picture in t.cv has north at the
+         top -- so yBot > yTop, always, and no blit below may lean on a
+         negative height to turn anything over: a browser normalizes that
+         rect and draws the image as it is. */
+      var tN = tileN(e), tS = tileS(e);
+      var yTop = tN >= 88.5 ? 0 : (90 - tN) / 180 * c.height;
+      var yBot = tS <= -88.5 ? c.height : (90 - tS) / 180 * c.height;
       var xL = (e[0] + 180) / 360 * c.width;
       var wT = (e[1] - e[0]) / 360 * c.width;
       if (t.img) {
@@ -3536,12 +3651,30 @@
          sheet above, so only the tile's alpha is new there. */
       var fa2 = ((t.fmeta && t.fmeta.alpha != null) ? t.fmeta.alpha
                                                     : FILL_ALPHA) * LY.fillA;
-      /* the tile's box, north edge first. yBot < yTop on a
-         descending-latitude tile and drawImage's negative height is what
-         lands it right way up (see the grid-indexing note), so the box is
-         taken off the PAIR rather than off an assumption about which is
-         north -- the blits below keep the signed height. */
-      var dyA = Math.min(yTop, yBot), dyB = Math.max(yTop, yBot);
+      /* the tile's box, north edge first (yTop < yBot; see above) */
+      var dyA = yTop, dyB = yBot;
+      /* WHERE THE PICTURE GOES, which is not the box.
+         A data tile's picture is one pixel per grid NODE, and a node is a
+         point: column 0 sits ON e[0] and the last column ON e[1]. So it is
+         the pixel CENTRES that belong on the extent's edges, and the
+         picture itself reaches half a cell past them all round. Stretching
+         it edge to edge across the box instead -- which is what this did --
+         squeezes the field toward the tile's middle: nothing at the
+         centre, half a cell at the rim, 0.125 deg on the 0.25-deg world
+         tile out at the dateline. tileVal has always had it right (gx =
+         frac * (nx - 1)), so that squeeze was one more way the drag frame
+         and the settled frame disagreed: a dozen pixels of slide in the
+         fill, on release, at county zoom over Japan. The clip trims the
+         overhang back to the box, because past the extent the sampler
+         answers "no tile" and so must this.
+         The polar stretch is kept: a tile that effectively reaches a pole
+         still covers it (see yTop), by no more than it used to. */
+      var hx = t.nx > 1 ? 0.5 * wT / (t.nx - 1) : 0;
+      var yN = (90 - tN) / 180 * c.height, yS = (90 - tS) / 180 * c.height;
+      var hy = t.ny > 1 ? 0.5 * (yS - yN) / (t.ny - 1) : 0;
+      var ix = xL - hx, iw = wT + 2 * hx;
+      var iy = Math.min(yN - hy, yTop), iy1 = Math.max(yS + hy, yBot);
+      var ih = iy1 - iy;
       if (!laid || BARE_RELIEF) {
         /* the bottom of the stack: nothing under this tile but the page,
            so the ground goes down across its own rect and the tile lands
@@ -3550,7 +3683,7 @@
         g.beginPath(); g.rect(xL, dyA, wT, dyB - dyA); g.clip();
         if (!BARE_RELIEF) ground(g, 0, 0, xL, dyA, wT, dyB - dyA);
         g.globalAlpha = fa2;
-        g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+        g.drawImage(t.cv, ix, iy, iw, ih);
         g.globalAlpha = 1;
         g.restore();
         laid++;
@@ -3578,7 +3711,15 @@
       sc.width = dw2; sc.height = dh2;
       var sg = sc.getContext("2d");
       sg.imageSmoothingEnabled = true;
-      sg.drawImage(t.cv, xL - dx0, yTop - dy0, wT, yBot - yTop);
+      /* node-centred like the base tile above, and clipped to the tile's
+         own box: the scratch is that box rounded OUT, and the half-cell of
+         overhang must not land in the rounding */
+      sg.save();
+      sg.beginPath();
+      sg.rect(xL - dx0, dyA - dy0, wT, dyB - dyA);
+      sg.clip();
+      sg.drawImage(t.cv, ix - dx0, iy - dy0, iw, ih);
+      sg.restore();
       /* source-atop at 1 - fa: the ground lands only where the tile has
          alpha, weighted against the tile's COLOUR and not against its
          alpha, and the destination's alpha is left exactly as it was.
@@ -3609,6 +3750,42 @@
      what alpha a tile landed on it at (the ImageData is opaque to it) */
   var _compCv = null;
   window.FB_SHEET = function () { composite(); return _compCv; };
+  /* BOTH RENDERERS' ANSWER FOR ONE POINT OF GROUND.
+     This page draws every field twice -- the sheet above for the world
+     view and every frame of a drag, spin or wheel burst, fieldRGBA for the
+     settled frame -- and "the map changes when I zoom" has been three
+     separate bugs now, none of which a call recorder could see, because
+     all three were about what the PIXELS said. So the harness gets to ask
+     the question the reader is actually asking: at this lon/lat, what does
+     each of you paint? `sheet` is read off the composite with the very
+     index arithmetic drawOrthoField's cheap branch uses; `value` is
+     fieldRGBA, rounded to whole counts as a canvas would store it; `data`
+     is what the hover would say, so a test can tell "both wrong the same
+     way" from "both right". */
+  /* ...and WHICH of the two drew the last sphere frame, "value" or "sheet"
+     (null on a page that has not drawn one). The crossover is a judgement
+     about pane sizes, and the last one was made for a pane nobody was
+     reading -- so a test can now open the docked pane's own 1543x605 and
+     ask, instead of reasoning about it. */
+  var _lastPath = null;
+  window.FB_PATH = function () {
+    return {path: _lastPath, ppd: (2 * O.R) / 180, floor: FINE_PPD};
+  };
+  window.FB_TWO = function (lon, lat) {
+    lon = Number(lon); lat = Number(lat);
+    var px = composite().px, cw = px.width, chh = px.height, d = px.data;
+    var x = (((lon + 180) % 360 + 360) % 360) / 360 * cw | 0;
+    var y = (90 - lat) / 180 * chh | 0;
+    if (x >= cw) x = cw - 1;
+    if (y < 0) y = 0; else if (y >= chh) y = chh - 1;
+    var s = (y * cw + x) * 4;
+    var v = fieldRGBA(lon, lat), smp = sample(lon, lat);
+    return {sheet: [d[s], d[s + 1], d[s + 2], d[s + 3]],
+            value: v ? [Math.round(v[0]), Math.round(v[1]),
+                        Math.round(v[2]), Math.round(v[3])] : null,
+            data: smp ? (smp.fv === smp.fv ? smp.fv : smp.kt) : null,
+            tile: smp ? smp.name : null};
+  };
   var _discCv = document.createElement("canvas");
   /* the drag frame's per-pixel scratch, for the same no-garbage reason
      _ovS exists */
@@ -3765,6 +3942,26 @@
     var screenPPD = (2 * O.R) / 180;
     var fine = !anyPic && (T.length > 0 || BARE_RELIEF || !LY.fill)
                && step === 1 && screenPPD > FINE_PPD;
+    /* THE SHEET STANDS IN UNTIL THE GROUND CAN BE SAMPLED.
+       The value path reads terrain out of the gray ARRAY, which is built
+       on first use (reliefGray: ~130 ms for the 6144x3072 picture, off a
+       timer). With the floor where it was, that first use was a zoom-in
+       and the terrain-less frame it cost went by mid-gesture. With every
+       settled frame sampling, it would be the page's FIRST frame: fill on
+       bare background, then the ground popping in under it. The sheet
+       blits the relief PICTURE and needs no array, so it takes the frames
+       in between -- the picture still decoding, or decoded with its array
+       on the way -- and reliefGray's own redraw hands over to the sampler
+       the moment there is ground to sample. A payload with no relief at
+       all has nothing to wait for and samples at once, as it always has;
+       so does one whose array could not be built (RELIEF_DEAD), which
+       would otherwise wait here for good. */
+    if (fine && RELIEF === null && (RELIEF_WAIT ||
+        (RELIEF_IMG !== null && RELIEF_DEAD !== RELIEF_IMG))) {
+      reliefGray();
+      fine = false;
+    }
+    _lastPath = fine ? "value" : "sheet";
     var comp = fine ? null : composite();
     var ovOn = !!ovSheet();     /* one build per frame; see drawFlatField */
     /* The overlay's own quality gate, and NOT the same test as `fine`

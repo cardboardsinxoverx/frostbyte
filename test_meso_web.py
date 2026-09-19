@@ -682,13 +682,20 @@ def test_the_thickness_dress_rides_the_wire_and_the_viewer_wears_it():
 def test_a_north_first_grid_still_answers(monkeypatch):
     """A tile's extent is written from its grid, so a DESCENDING latitude
     axis (the thermodynamic stack: CAPE, the composites) writes
-    [north, south]. The drawing path never noticed — an inverted pair makes
-    drawImage's height negative, which flips the tile and lands it right
-    way up by accident — but `lat < e[2]` with e[2] = 90 rejects every point
+    [north, south]. `lat < e[2]` with e[2] = 90 rejects every point
     on Earth, so MLCAPE's fill vanished the moment the settled frame asked
     for VALUES instead of blitting a picture, and the hover had been
     answering nothing over the whole planet. The samplers take south/north
-    by min/max and count rows from whichever edge row 0 actually is."""
+    by min/max and count rows from whichever edge row 0 actually is.
+
+    This docstring used to add that the PICTURE path got away with it -- "an
+    inverted pair makes drawImage's height negative, which flips the tile
+    and lands it right way up by accident". It does not: a browser
+    normalizes a negative destination rect, and the world sheet drew all 36
+    north-first products mirrored about the equator until 2026-09-18. A
+    north-first tile is now turned over once, at the door (southFirst), and
+    what the pixels say is test_globe_renderers.py's business -- these are
+    the structural pins."""
     lats = np.linspace(90, -90, 19)          # DESCENDING, like the stack
     gx, gy = np.meshgrid(np.linspace(-180, 180, 37), lats)
     t = fb_meso_web.tile(gx, gy, None, None, field=np.full(gx.shape, 1500.0),
@@ -704,3 +711,62 @@ def test_a_north_first_grid_still_answers(monkeypatch):
         "the row index no longer flips for a north-first grid")
     assert "Math.min(T[e].ex[2], T[e].ex[3])" in js, (
         "the extent union can go upside-down again")
+    # the door: every tile is turned south-first as it is built, AFTER its
+    # per-node layers are attached, and on fresh extents (the payload's own
+    # array is read again when an env switch rebuilds the stack)
+    assert "function southFirst(" in js and "function flipRows(" in js
+    assert "southFirst(T[T.length - 1]);" in js, (
+        "tiles are no longer normalized at the door -- a north-first product "
+        "paints mirrored about the equator on the world sheet")
+    door = js[js.index("function southFirst("):js.index("function buildTiles(")]
+    for plane in ("tt.spd, tt.u, tt.v, tt.fld", "tt.box,", "tt.boxt,",
+                  "tt.pcp,"):
+        assert plane in door, "southFirst no longer turns %s over" % plane
+    assert "tt.fex = [fe[0], fe[1], fe[3], fe[2]]" in door, (
+        "the extent is being swapped in place: the payload's own array is "
+        "read again on an env switch, and the second build turns nothing")
+    # ...and no blit may lean on a negative height to flip anything
+    sheet = js[js.index("function composite()"):js.index("window.FB_SHEET")]
+    assert "var tN = tileN(e), tS = tileS(e);" in sheet
+    assert "Math.min(yTop, yBot)" not in sheet, (
+        "the sheet is treating yBot < yTop as a legitimate tile again")
+
+
+def test_settled_frames_share_one_renderer_and_the_sheet_is_node_centred():
+    """The other two ways the zoom changed the map, pinned structurally
+    (test_globe_renderers.py asks a real engine about all of it).
+
+    THE FLOOR. It was 4 px/deg, reasoned off a 1600x900 pane; the docked
+    Mesoanalysis pane is 1543x605, whose fitted globe is 3.09 px/deg, so
+    the view the page opens on was the world sheet's -- averaged, without
+    the thickness page's precip and boxology -- and one wheel notch in a
+    different renderer took over. The floor only says "too small to read"
+    now. The sheet stands in while the relief's gray array is built, so
+    lowering it does not open every page on a frame with no terrain, and a
+    picture whose array cannot be built is not retried into a redraw loop.
+
+    THE REGISTRATION. A tile's picture is a pixel per grid NODE; its pixel
+    centres belong on the extent's edges. Stretched edge to edge it sat up
+    to half a cell off the sampler, and the fill slid when a drag settled.
+    Only a rendered-chart tile (a picture with real edges) is still laid
+    box to box."""
+    js = _template()
+    m = re.search(r"var FINE_PPD = ([0-9.]+);", js)
+    assert m and float(m.group(1)) <= 2.0, (
+        "the value/sheet crossover is back above the docked pane's 3.09 "
+        "px/deg: the opening view is the averaged sheet again")
+    ortho = js[js.index("function drawOrthoField("):]
+    ortho = ortho[:ortho.index("var dragQuality")]
+    assert "RELIEF === null && (RELIEF_WAIT ||" in ortho and \
+        "RELIEF_DEAD !== RELIEF_IMG" in ortho, (
+            "nothing stands in for the sampler while the ground is built")
+    assert "if (RELIEF_DEAD === RELIEF_IMG) return;" in js and \
+        "RELIEF_DEAD = img;" in js, (
+            "a relief whose array cannot be built is retried on every draw")
+    sheet = js[js.index("function composite()"):js.index("window.FB_SHEET")]
+    assert "var hx = t.nx > 1 ? 0.5 * wT / (t.nx - 1) : 0;" in sheet
+    assert "g.drawImage(t.cv, ix, iy, iw, ih);" in sheet
+    assert "sg.drawImage(t.cv, ix - dx0, iy - dy0, iw, ih);" in sheet
+    assert sheet.count("drawImage(t.cv, xL") == 1, (
+        "a DATA tile is being stretched edge to edge across its box again "
+        "(only the rendered-chart branch may)")
