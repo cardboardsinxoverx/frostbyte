@@ -471,3 +471,53 @@ def test_the_gefs_mean_and_its_spread_files_ride_one_road(monkeypatch):
         assert fm.RUN_DT is not None and fm.RUN_DT.hour != 12
     finally:
         fm.MODEL, fm.RUN_DT = model, run
+
+
+def test_the_rrfs_ensemble_is_read_member_by_member_and_serves_only_ensembles(
+        monkeypatch):
+    """Five storm-scale runs are drawn together or not at all: the model is
+    ens_only, each member lives in its own folder (and its own cache key),
+    and its records are marked ENS=+n."""
+    import datetime as dt
+    import forecast_maps as fm
+    md = fm.MODELS["rrfsens"]
+    assert md["ens_only"] and md["members"] == (1, 2, 3, 4, 5) and md["cam"]
+    assert {"ensrefc", "ensuh", "ensqpf", "ensgust"} == fm._ENS_ONLY_CMDS
+    assert fm._ENS_ONLY_CMDS <= set(fm.COMMANDS)
+    urls = []
+
+    class R:
+        def __init__(self, text=None, content=b""):
+            self.text, self.content = text, content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=0, headers=None):
+        urls.append(url)
+        if url.endswith(".idx"):
+            return R(text="1:0:d=2026091912:REFC:entire atmosphere (considered "
+                          "as a single layer):9 hour fcst:ENS=+3\n")
+        return R(content=b"GRIB")
+
+    monkeypatch.setattr(fm.requests, "get", get)
+    monkeypatch.setattr(fm, "_IDX_TEXT", {})
+    model, run, mem = fm.MODEL, fm.RUN_DT, fm._IDX_MEMBER
+    try:
+        fm.MODEL = "rrfsens"
+        fm.RUN_DT = dt.datetime(2026, 9, 19, 12, tzinfo=dt.timezone.utc)
+        fm._IDX_MEMBER = 3
+        fm._nomads_idx_blob({"lev_entire_atmosphere": "on", "var_REFC": "on"}, 9)
+        assert all("/m003/rrfs.t12z.m003.2dfldnomads.3km.f009" in u for u in urls)
+        # a single-run model on the same road is untouched by the member slot
+        fm.MODEL = "rrfs"
+        del urls[:]
+        monkeypatch.setattr(fm, "_IDX_TEXT", {})
+        try:
+            fm._nomads_idx_blob({"lev_entire_atmosphere": "on",
+                                 "var_REFC": "on"}, 9)
+        except RuntimeError:
+            pass                       # ENS-marked record: not a plain field
+        assert urls and "/m00" not in urls[0]
+    finally:
+        fm.MODEL, fm.RUN_DT, fm._IDX_MEMBER = model, run, mem

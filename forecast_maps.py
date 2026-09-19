@@ -66,6 +66,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import matplotlib.lines as mlines
+import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -237,6 +238,25 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod/'
             'aigfs.{ymd}/{hh:02d}/model/atmos/grib2/',
         step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z and 18Z runs)'),
+    # THE RRFS ENSEMBLE: five 3 km members, F60, each in its own folder with
+    # every record marked ENS=+n. Five convection-allowing runs are not a
+    # thing to average -- a mean of five storms is a smear where no storm is
+    # -- so this entry serves the ENSEMBLE products only (ens_only: paintballs,
+    # QPF mean-and-max, max gust) and sends everything else to the RRFS.
+    'rrfsens': dict(
+        kind='nomads_filter', label='RRFS 3 km ensemble', max_fhr=60,
+        cycles=(0, 6, 12, 18), cam=True, ens=True, ens_only=True,
+        members=(1, 2, 3, 4, 5), idx_extra=r'^ENS=',
+        idx=dict(prs='m{mem:03d}/rrfs.t{hh:02d}z.m{mem:03d}.prslevnomads.3km.'
+                     'f{fhr:03d}.conus.grib2',
+                 sfc='m{mem:03d}/rrfs.t{hh:02d}z.m{mem:03d}.2dfldnomads.3km.'
+                     'f{fhr:03d}.conus.grib2'),
+        file_tpl='m001/rrfs.t{hh:02d}z.m001.2dfldnomads.3km.f{fhr:03d}.'
+                 'conus.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
+            'rrfsens.{ymd}/{hh:02d}/',
+        step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs), '
+                  'five members'),
     # ECMWF's MACHINE-LEARNED forecast (AIFS single), on the same open-data
     # portal and mirrors as the IFS, in the same files with a different
     # product folder -- so it is the IFS path with three numbers changed: four
@@ -1220,6 +1240,7 @@ _IDX_LEVEL_ALIASES = {
 _IDX_VAR_ALIASES = {'PRMSL': ('PRMSL', 'MSLMA', 'MSLET'),
                     'MSLMA': ('MSLMA', 'PRMSL', 'MSLET')}
 _IDX_GAP = 3_000_000       # wanted messages this close ride one request
+_IDX_MEMBER = 1            # which ensemble member the road reads ({mem})
 _IDX_TEXT = {}             # url -> parsed index, for the process
 
 
@@ -1280,7 +1301,8 @@ def _nomads_idx_blob(extra_params, fhr):
             levs = set(levels)
         if not levs or which not in files:
             continue
-        url = base + files[which].format(hh=RUN_DT.hour, fhr=int(fhr))
+        url = base + files[which].format(hh=RUN_DT.hour, fhr=int(fhr),
+                                         mem=_IDX_MEMBER)
         # PLAIN FIELDS ONLY unless asked ('_extra_re'): the NBM posts a
         # temperature, its ensemble spread and its percentiles all as TMP at
         # 2 m, and the decoder keys by name -- the last one in would win.
@@ -1325,7 +1347,9 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     md = _md()
     if md.get('idx'):
         ck = _fc_cache().key(MODEL, RUN_DT, 'grib',
-                             dict(extra_params, fhr=int(fhr), road='idx'),
+                             dict(extra_params, fhr=int(fhr), road='idx',
+                                  **({'mem': _IDX_MEMBER}
+                                     if md.get('members') else {})),
                              ext='grib2')
         hit = _fc_cache().lookup(ck, min_bytes=64)
         if hit is not None and hit.startswith(b'GRIB'):
@@ -5276,7 +5300,7 @@ _SPREAD = {
 
 def _run_spread(kind):
     md = _md()
-    if not md.get('ens'):
+    if not md.get('idx_alt', {}).get('spr'):
         logging.error(f"A mean-and-spread chart needs an ensemble, and the "
                       f"{md['label']} is one forecast. Switch the model to "
                       f"GEFS Ensemble.")
@@ -5315,6 +5339,162 @@ def _run_spread(kind):
                   src_line=f"{md['label']} \u00b7 31 members \u00b7 mean in white, "
                            f"spread filled \u00b7 max spread in frame "
                            f"{_frame_max(s2, la, lo):.1f}")
+
+
+# --- a convection-allowing ensemble: paintballs, not means -----------------
+_MEMBER_INK = ['#ff4d4d', '#ffb02e', '#41e4ff', '#5fd08a', '#c77dff',
+               '#f472b4', '#e7e04a']
+
+
+def _each_member(params, names, what, fhr=None):
+    """[(member, field2d, lat2d, lon2d)] for every member that answered."""
+    global _IDX_MEMBER
+    out, keep = [], _IDX_MEMBER
+    try:
+        for m in _md()['members']:
+            _IDX_MEMBER = m
+            got = _nam3k_field(params, names, fhr=fhr, what=f"{what}, member {m}")
+            if got is not None:
+                out.append((m, got[0], got[1], got[2]))
+    finally:
+        _IDX_MEMBER = keep
+    return out
+
+
+def _ens_cam_ok(name):
+    md = _md()
+    if md.get('members') and md.get('cam'):
+        return True
+    logging.error(f"{name} is drawn from the members of a convection-allowing "
+                  f"ensemble, and the {md['label']} is not one. Switch the "
+                  f"model to RRFS Ensemble.")
+    return False
+
+
+def _run_paintball(name, params, names, floor, unit, tag):
+    """Each member's area at or over `floor`, in its own ink, with a black
+    outline where at least three of five agree. The chart for the question a
+    storm-scale ensemble answers: not 'how strong on average' but 'do they
+    put it in the same place'."""
+    if not _ens_cam_ok(name):
+        return
+    mem = _each_member(params, names, name)
+    if len(mem) < 2:
+        logging.error(f"Fewer than two members answered for F{FHR:03d}; a "
+                      f"paintball of one run is just that run.")
+        return
+    fig, ax, tray = _open_chart()
+    count, handles = None, []
+    for k, (m, f, la, lo) in enumerate(mem):
+        hit = np.where(np.nan_to_num(f, nan=-1e9) >= floor, 1.0, 0.0)
+        ink = _MEMBER_INK[k % len(_MEMBER_INK)]
+        if hit.any():
+            ax.contourf(lo, la, hit, levels=[0.5, 1.5], colors=[ink],
+                        alpha=0.55, transform=ccrs.PlateCarree(), zorder=1.6)
+        handles.append(mpatches.Patch(color=ink, alpha=0.7, label=f"m{m:03d}"))
+        if count is None:
+            count, cla, clo = hit.copy(), la, lo
+        elif hit.shape == count.shape:
+            count += hit
+    need = (len(mem) + 1) // 2
+    if count is not None and (count >= need).any():
+        ax.contour(clo, cla, gaussian_filter(count, 1.0),
+                   levels=[need - 0.5], colors='black', linewidths=1.6,
+                   transform=ccrs.PlateCarree(), zorder=2.4)
+    handles.append(mlines.Line2D([], [], color='black', linewidth=1.6,
+                                 label=f"{need}+ of {len(mem)} agree"))
+    leg = ax.legend(handles=handles, loc='lower right', fontsize=9, ncol=2,
+                    framealpha=0.85, facecolor=wm.LAND_COLOR,
+                    edgecolor='black', labelcolor='white')
+    leg.set_zorder(12)
+    _finish_chart(fig, ax, tray, _title(f"{name} \u2265 {floor:g} {unit} \u2014 "
+                                        f"Member Paintball"),
+                  f"fcst_{MODEL}_{tag}_f{FHR:03d}",
+                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 each "
+                           f"member's footprint in its own ink")
+
+
+def run_ensrefc():
+    _run_paintball('Composite Reflectivity',
+                   {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                    'var_REFC': 'on'}, ('refc', 'refd'), 40.0, 'dBZ', 'ensrefc')
+
+
+def run_ensuh():
+    _run_paintball('2-5 km Updraft Helicity (past hour)',
+                   {'lev_5000-2000_m_above_ground': 'on', 'var_MXUPHL': 'on'},
+                   ('mxuphl', 'unknown'), 75.0, 'm\u00b2/s\u00b2', 'ensuh')
+
+
+def run_ensqpf():
+    """Run-total precipitation: the members' MEAN filled (the amount to
+    expect over an area) and the WETTEST member's 1 in and 3 in lines over it
+    (the amount one of them thinks is possible at a point)."""
+    if not _ens_cam_ok('Ensemble QPF'):
+        return
+    F = int(FHR)
+    if F <= 0:
+        logging.error("Nothing has accumulated at hour 0.")
+        return
+    mem = _each_member({'lev_surface': 'on', 'var_APCP': 'on',
+                        '_time_re': r'^0-\d+ (hour|day) acc'},
+                       ('tp', 'apcp'), 'precipitation run total')
+    mem = [x for x in mem if x[1].shape == mem[0][1].shape] if mem else []
+    if len(mem) < 2:
+        logging.error(f"Fewer than two members answered for F{F:03d}.")
+        return
+    stack = np.stack([np.clip(np.nan_to_num(x[1], nan=0.0), 0.0, None)
+                      for x in mem])
+    la, lo = mem[0][2], mem[0][3]
+    mean_in, max_in = stack.mean(axis=0) / 25.4, stack.max(axis=0) / 25.4
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_QPF_COLORS, _QPF_BOUNDS)
+    pf = ax.contourf(lo, la, np.ma.masked_less(mean_in, _QPF_BOUNDS[0]),
+                     levels=_QPF_BOUNDS, cmap=cmap, norm=norm, alpha=0.9,
+                     transform=ccrs.PlateCarree(), zorder=1.6, extend='max')
+    # ~20 km: the wettest member's AREA of an inch, not every 3 km cell of it
+    mx_s = gaussian_filter(max_in, 6.0)
+    for lev, ls in ((1.0, '--'), (3.0, '-')):
+        if (mx_s >= lev).any():
+            ax.contour(lo, la, mx_s, levels=[lev], colors='black',
+                       linewidths=1.5, linestyles=ls,
+                       transform=ccrs.PlateCarree(), zorder=2.4)
+    _glass_cbar(fig, ax, pf, 'Ensemble-Mean Precip Accumulation (in)',
+                ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
+    _finish_chart(fig, ax, tray,
+                  _title(f'Ensemble QPF: Mean & Wettest Member (F000\u2192F{F:03d})'),
+                  f"fcst_{MODEL}_ensqpf_f{F:03d}",
+                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 fill: "
+                           f"mean \u00b7 black: wettest member 1 in (dashed) "
+                           f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"")
+
+
+def run_ensgust():
+    """The strongest gust ANY member makes at each point."""
+    if not _ens_cam_ok('Ensemble max gust'):
+        return
+    mem = _each_member({'lev_surface': 'on', 'var_GUST': 'on'},
+                       ('gust', 'i10fg', 'fg10'), 'gust')
+    mem = [x for x in mem if x[1].shape == mem[0][1].shape] if mem else []
+    if len(mem) < 2:
+        logging.error(f"Fewer than two members answered for F{FHR:03d}.")
+        return
+    kt = np.nanmax(np.stack([x[1] for x in mem]), axis=0) * 1.94384
+    la, lo = mem[0][2], mem[0][3]
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_GUST_COLORS, _GUST_BOUNDS)
+    pf = ax.contourf(lo, la, np.ma.masked_less(kt, _GUST_BOUNDS[0]),
+                     levels=_GUST_BOUNDS, cmap=cmap, norm=norm, alpha=0.88,
+                     transform=ccrs.PlateCarree(), zorder=1.6, extend='max')
+    _glass_cbar(fig, ax, pf, 'Max Member 10 m Gust (kt)',
+                ticks=[15, 25, 35, 45, 58, 75, 90], extend='max')
+    _finish_chart(fig, ax, tray, _title('Max Gust of Any Member'),
+                  f"fcst_{MODEL}_ensgust_f{FHR:03d}",
+                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 max "
+                           f"{_frame_max(kt, la, lo):.0f} kt in frame")
+
+
+_ENS_ONLY_CMDS = {'ensrefc', 'ensuh', 'ensqpf', 'ensgust'}
 
 
 def run_spread500(): _run_spread('spread500')
@@ -6871,6 +7051,8 @@ COMMANDS = {
     'tmax24': run_tmax24, 'tmin24': run_tmin24, 'hgtchg500': run_hgtchg500,
     'spread500': run_spread500, 'spreadmslp': run_spreadmslp,
     'spreadt850': run_spreadt850,
+    'ensrefc': run_ensrefc, 'ensuh': run_ensuh, 'ensqpf': run_ensqpf,
+    'ensgust': run_ensgust,
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
@@ -7431,6 +7613,10 @@ def main(argv=None):
         ('tmax24', '2 m 24-h max temperature ending at F (gfs/nam/hrrr)'),
         ('tmin24', '2 m 24-h min temperature ending at F (gfs/nam/hrrr)'),
         ('hgtchg500', '500 hPa 12-h height change ending at F'),
+        ('ensrefc', 'Reflectivity >= 40 dBZ member paintball (rrfsens)'),
+        ('ensuh', '2-5 km updraft helicity >= 75 member paintball (rrfsens)'),
+        ('ensqpf', 'Ensemble-mean QPF with the wettest member (rrfsens)'),
+        ('ensgust', 'Max 10 m gust of any member (rrfsens)'),
         ('spread500', '500 hPa height ensemble mean + spread (gefs)'),
         ('spreadmslp', 'MSLP ensemble mean + spread (gefs)'),
         ('spreadt850', '850 hPa temperature ensemble mean + spread (gefs)'),
@@ -7494,6 +7680,14 @@ def main(argv=None):
     if MODEL not in MODELS:
         logging.error(f"Unknown model '{MODEL}'. Valid: {', '.join(MODELS)}")
         sys.exit(2)
+    if _md().get('ens_only') and args.command not in (_ENS_ONLY_CMDS
+                                                     | {'runs'}):
+        logging.error(f"The {_md()['label']} is five storm-scale runs, and "
+                      f"this suite draws them TOGETHER (the Ensemble group: "
+                      f"paintballs, QPF mean and max, max gust). For "
+                      f"'{args.command}' from one run, switch the model to "
+                      f"RRFS.")
+        sys.exit(1)
     if _md()['kind'] == 'ecmwf':
         # IFS or AIFS: the reader is told once, and keys its cache by it
         import fb_ecmwf_open

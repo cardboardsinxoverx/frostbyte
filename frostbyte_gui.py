@@ -21458,7 +21458,12 @@ class WeatherLauncherApp(QMainWindow):
                 # only -- every other model declines in words.
                 groups["Ensemble"] = ["500 mb Height Mean & Spread",
                                       "MSLP Mean & Spread",
-                                      "850 mb Temp Mean & Spread"]
+                                      "850 mb Temp Mean & Spread",
+                                      # the RRFS Ensemble's four
+                                      "Reflectivity Paintball (40 dBZ)",
+                                      "Updraft Helicity Paintball",
+                                      "QPF Mean & Wettest Member",
+                                      "Max Gust (Any Member)"]
                 # COD's winter menu (2026-09-19): the snowfall family is
                 # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
                 # F18); the last two are one stack's arithmetic and run on
@@ -21494,6 +21499,8 @@ class WeatherLauncherApp(QMainWindow):
                                 # NOAA's 3 km successor to the NAM nest,
                                 # beside it for as long as both run
                                 "RRFS": 60,
+                                # its five-member ensemble: Ensemble group only
+                                "RRFS Ensemble": 60,
                                 "ECMWF": 360,
                                 # DWD's global model on the triangular mesh
                                 "ICON": 180,
@@ -25865,6 +25872,10 @@ class WeatherLauncherApp(QMainWindow):
         "Total Snowfall (Kuchera)": "snktot",
         "Total Snowfall (Depth Change)": "snowchg", "Snow Depth": "snod",
         "Total Freezing Rain QPF": "fzra", "10 m Wind Gusts": "gust",
+        "Reflectivity Paintball (40 dBZ)": "ensrefc",
+        "Updraft Helicity Paintball": "ensuh",
+        "QPF Mean & Wettest Member": "ensqpf",
+        "Max Gust (Any Member)": "ensgust",
         "500 mb Height Mean & Spread": "spread500",
         "MSLP Mean & Spread": "spreadmslp",
         "850 mb Temp Mean & Spread": "spreadt850",
@@ -26357,7 +26368,8 @@ class WeatherLauncherApp(QMainWindow):
     # is the only copy of the rule now. The numbers are the MODEL'S (HRRR
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                       "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
+                       "HRRR": "hrrr", "RRFS": "rrfs",
+                       "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                        "ICON": "icon", "GEFS Ensemble": "gefs",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "NBM": "nbm"}
@@ -26527,7 +26539,8 @@ class WeatherLauncherApp(QMainWindow):
         critical dialog arriving some minutes later over whatever the reader
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                     "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
+                     "HRRR": "hrrr", "RRFS": "rrfs",
+                     "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                      "ICON": "icon",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
@@ -26921,6 +26934,11 @@ class WeatherLauncherApp(QMainWindow):
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
         "ECMWF": "ECMWF: 0–360 h (3-hrly to F144, 6-hrly after; 00/12Z runs)",
+        "RRFS Ensemble": ("RRFS Ensemble — five 3 km members, 0–60 h hourly "
+                          "(00/06/12/18Z). Drawn TOGETHER, from the Ensemble "
+                          "group: reflectivity and updraft-helicity "
+                          "paintballs, QPF mean with the wettest member, max "
+                          "gust. For single-run charts pick RRFS"),
         "RRFS": ("RRFS 3 km — NOAA's Rapid Refresh Forecast System, the "
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
