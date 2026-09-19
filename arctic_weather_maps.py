@@ -389,6 +389,9 @@ def fetch_gfs_upper(level):
         query.variables('Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
                         'v-component_of_wind_isobaric', 'Temperature_isobaric',
                         'Relative_humidity_isobaric')
+        # vertical velocity rides a side channel (see wm.UA_WANT_OMEGA)
+        if wm.UA_WANT_OMEGA and wm.OMEGA_VAR in set(getattr(ds, 'variables', []) or []):
+            query.variables(wm.OMEGA_VAR)
         query.vertical_level([level])
         _apply_fhr(query)
         data = _polite_get_data(ds, query, 'GFS NCSS')
@@ -434,7 +437,8 @@ def fetch_gfs_upper(level):
         lon2d, lat2d = _meshgrid_coords(lon, lat, np.asarray(hgt).shape)
         logging.info(f"GFS {int(level/100)} hPa fetched ({np.asarray(hgt).shape}).")
         return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
-                'u': u, 'v': v, 'temp': temp, 'rh': rh}
+                'u': u, 'v': v, 'temp': temp, 'rh': rh,
+                'omega': get_var(wm.OMEGA_VAR) if wm.UA_WANT_OMEGA else None}
     except Exception as e:
         logging.error(f"GFS upper-air fetch failed at {level} Pa: {e}")
         return None

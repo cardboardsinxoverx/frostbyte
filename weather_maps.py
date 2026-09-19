@@ -9771,6 +9771,30 @@ def fetch_goes_tpw(extent):
         logging.error(f"GOES TPW Fetch Failed: {e}")
         return None
 
+# --- VERTICAL VELOCITY rides beside the blend, not in it -------------------
+# COD's "Height, Vertical Velocity" rows (2026-09-19). The model's own omega,
+# not a kinematic one integrated off 25 km winds. blend_upper_air_models hands
+# back seven fields to forty callers and an eighth would touch them all, so
+# omega travels in a SIDE CHANNEL: a chart that wants it raises UA_WANT_OMEGA,
+# a fetcher that sees the flag (and whose feed posts the variable) adds
+# 'omega' (Pa/s) to its dict -- with 'omega_lat'/'omega_lon' when it comes off
+# a different mesh -- and the blend grids it into _UA_OMEGA. BASE MODEL ONLY:
+# the high-res tiers carry no omega here, and a vertical-motion field stitched
+# from two models' ascent is two forecasts, not a finer one.
+OMEGA_VAR = 'Vertical_velocity_pressure_isobaric'
+UA_WANT_OMEGA = False
+_UA_OMEGA = None
+
+
+def omega_display(omega_pa_s):
+    """Omega (Pa/s) as the chart and the globe both paint it: microbars per
+    second, lightly smoothed, and EMPTY under 2 either way -- most of any map
+    is air going nowhere, and a pale wash over all of it buries the terrain
+    and the few places that matter."""
+    ub = _nan_gaussian(np.asarray(omega_pa_s, dtype='float64') * 10.0, 1.0)
+    return np.where(np.abs(ub) < 2.0, np.nan, ub)
+
+
 def fetch_upper_air_model(level):
     logging.info(f"Fetching RAP isobaric data for {level} Pa"
                  + (f" ({ANALYSIS_DT:%d %b %HZ} archive)" if ANALYSIS_DT else "")
@@ -9783,6 +9807,8 @@ def fetch_upper_air_model(level):
         query.add_lonlat(True)
         query.variables('Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
                         'v-component_of_wind_isobaric', 'Temperature_isobaric', 'Relative_humidity_isobaric')
+        if UA_WANT_OMEGA and OMEGA_VAR in set(getattr(ds, 'variables', []) or []):
+            query.variables(OMEGA_VAR)
         query.vertical_level([level])
         _apply_analysis_time(query)
 
@@ -9808,7 +9834,8 @@ def fetch_upper_air_model(level):
             'u': get_var('u-component_of_wind_isobaric'),
             'v': get_var('v-component_of_wind_isobaric'),
             'temp': get_var('Temperature_isobaric'),
-            'rh': get_var('Relative_humidity_isobaric')
+            'rh': get_var('Relative_humidity_isobaric'),
+            'omega': get_var(OMEGA_VAR) if UA_WANT_OMEGA else None,
         }
         
         logging.info(f"✅ Successfully fetched RAP at {level} Pa")
@@ -11181,7 +11208,20 @@ def blend_upper_air_models(level, extent):
     # adapters keep the historical 'GFS' default.
     base_tag = 'RAP' if native else (globals().get('_UA_BASE_TAG') or 'GFS')
     logging.info(f"Fetching and processing {base_tag} upper-air data...")
-    base_i = _interp_upper_to_grid(fetch_upper_air_model(level), grid_x, grid_y)
+    global _UA_OMEGA
+    _UA_OMEGA = None
+    base_m = fetch_upper_air_model(level)
+    base_i = _interp_upper_to_grid(base_m, grid_x, grid_y)
+    if UA_WANT_OMEGA and base_i is not None and base_m.get('omega') is not None:
+        # the same gridder, every slot holding omega: one code path to the
+        # display mesh, whatever mesh the feed is on
+        _om = base_m['omega']
+        _r = _interp_upper_to_grid(
+            {'lat': base_m.get('omega_lat', base_m['lat']),
+             'lon': base_m.get('omega_lon', base_m['lon']),
+             'hgt': _om, 'temp': _om, 'u': _om, 'v': _om, 'rh': None},
+            grid_x, grid_y)
+        _UA_OMEGA = None if _r is None else _r[0]
     if base_i is None:
         logging.error(f"No valid {base_tag} upper-air data available")
         return None, None, None, None, None, None, None
@@ -11199,7 +11239,13 @@ def blend_upper_air_models(level, extent):
     # is bit-for-bit what it was; only a caller that asks for several (the
     # global adapter, via UA_EXTRA_TIERS) sees the loop do more than one pass.
     tiers = []
-    if native:
+    if UA_WANT_OMEGA:
+        # A vertical-velocity chart is its BASE model's, whole: the tiers
+        # carry no omega, and heights from one model under ascent from
+        # another is a chart of neither. The title then names the base.
+        logging.info(f"Vertical velocity is the {base_tag}'s own field — "
+                     f"no high-res tier on this chart.")
+    elif native:
         tiers.append((fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'))
     elif FORECAST_HOUR > 0 and not icon_forecast_tier():
         # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
@@ -16578,6 +16624,21 @@ PARAM_KINDS = {
                     label='0-3 km Energy Helicity Index', mask=0.5,
                     fmt='%.1f', cmap='get_srh_cmap', family='ehi',
                     key='ehi3', sense='above'),
+    # --- the dynamic tropopause (COD's 2PVU rows) -----------------------
+    'pv2pres': dict(levels=[100, 150, 200, 250, 300, 350, 400, 450, 500,
+                            550, 600, 700],
+                    label='2 PVU Surface Pressure (mb)', mask=None,
+                    fmt='%.0f', cmap='get_pvpres_cmap', family='pv',
+                    key='pv2_pres', sense='above',
+                    barbs=('pv2_u', 'pv2_v'),
+                    barb_note='wind on the 2 PVU surface'),
+    'pv2theta': dict(levels=[270, 280, 290, 300, 310, 320, 330, 340, 350,
+                             360, 370, 380, 390],
+                     label='2 PVU Surface Potential Temperature (K)',
+                     mask=None, fmt='%.0f', cmap='get_thetae_cmap',
+                     family='pv', key='pv2_theta', sense='above',
+                     barbs=('pv2_u', 'pv2_v'),
+                     barb_note='wind on the 2 PVU surface'),
     # --- the COD winter rows that are one stack's arithmetic -----------
     'colmaxt': dict(levels=[-30, -25, -20, -15, -10, -8, -6, -4, -2, -1, 0,
                             1, 2, 4, 6, 8, 10, 15, 20, 25, 30],
@@ -16636,6 +16697,103 @@ def compute_column_max_temp(p_lev, T_in, psfc, top_pa=50000.0):
     return tmax.reshape(ny, nx)
 
 
+def compute_dynamic_tropopause(p_lev, T_in, U_in, V_in, lat2d, lon2d,
+                               pvu=2.0):
+    """The 2 PVU surface off an isobaric stack: its pressure (hPa), its
+    potential temperature (K) and the wind on it (m/s).
+
+    Ertel PV on pressure levels, the full form --
+        PV = -g [ (f + zeta) dtheta/dp - dv/dp dtheta/dx + du/dp dtheta/dy ]
+    -- because the two tilting terms are largest exactly where this chart is
+    read, under a jet. Signed by hemisphere so 'stratospheric' is positive on
+    both sides of the equator. The surface is the FIRST crossing below `pvu`
+    coming DOWN from the top of the stack, which is the dynamic tropopause
+    itself and steps over a fold's lower sheet rather than reporting it.
+
+    ON THE STACK'S OWN MESH, with distances measured between its points: the
+    RAP's Lambert grid and its grid-relative winds are self-consistent there
+    (vorticity does not care which way 'x' points), and the GFS's lat/lon
+    mesh is the same arithmetic with dx shrinking poleward. Winds and theta
+    get a light horizontal smoothing first: PV is two derivatives deep, and at
+    13-25 km it is otherwise mostly grid noise.
+
+    NaN inside 10 degrees of the equator (f -> 0 and the surface runs off the
+    top of the atmosphere) and wherever the stack holds no crossing."""
+    p = np.asarray(p_lev, dtype='float64')
+    order = np.argsort(p)                               # top of the stack first
+    p = p[order]
+    T = np.asarray(T_in, dtype='float64')[order]
+    U = np.asarray(U_in, dtype='float64')[order]
+    V = np.asarray(V_in, dtype='float64')[order]
+    lat = np.asarray(lat2d, dtype='float64')
+    lon = np.asarray(lon2d, dtype='float64')
+    if lat.ndim == 1:
+        lon, lat = np.meshgrid(lon, lat)
+    keep = p >= 5000.0                                  # nothing above 50 hPa
+    p, T, U, V = p[keep], T[keep], U[keep], V[keep]
+    theta = T * (100000.0 / p[:, None, None]) ** 0.2854
+    sm = lambda a: np.stack([_nan_gaussian(l, 1.5) for l in a])   # noqa: E731
+    theta_s, U, V = sm(theta), sm(U), sm(V)
+
+    R = 6371000.0
+    latr, lonr = np.radians(lat), np.radians(lon)
+
+    def _dist(axis):
+        la0, la1 = np.roll(latr, 1, axis), np.roll(latr, -1, axis)
+        lo0, lo1 = np.roll(lonr, 1, axis), np.roll(lonr, -1, axis)
+        dlon = (lo1 - lo0 + np.pi) % (2 * np.pi) - np.pi
+        d = R * np.hypot((la1 - la0), dlon * np.cos(latr))
+        # which way the index runs: +1 when it runs east (axis 1) / north
+        sgn = np.sign(np.nanmedian(dlon if axis == 1 else (la1 - la0))) or 1.0
+        return np.maximum(d, 1.0) * sgn
+
+    dx2, dy2 = _dist(1), _dist(0)                       # centered: 2 cells wide
+
+    def ddx(a):
+        return (np.roll(a, -1, 2) - np.roll(a, 1, 2)) / dx2
+
+    def ddy(a):
+        return (np.roll(a, -1, 1) - np.roll(a, 1, 1)) / dy2
+
+    f = 2.0 * 7.2921e-5 * np.sin(latr)
+    hemi = np.where(lat >= 0.0, 1.0, -1.0)
+    dthdp = np.gradient(theta_s, p, axis=0)
+    dudp = np.gradient(U, p, axis=0)
+    dvdp = np.gradient(V, p, axis=0)
+    zeta = ddx(V) - ddy(U)
+    pv = -G * ((f[None] + zeta) * dthdp - dvdp * ddx(theta_s)
+               + dudp * ddy(theta_s)) * 1.0e6 * hemi[None]
+    # the rolled edges are garbage: one ring off every level
+    pv[:, [0, -1], :] = np.nan
+    pv[:, :, [0, -1]] = np.nan
+
+    strat = pv >= pvu
+    cross = strat[:-1] & ~strat[1:] & np.isfinite(pv[:-1]) & np.isfinite(pv[1:])
+    k = np.argmax(cross, axis=0)
+    found = cross.any(axis=0) & (np.abs(lat) >= 10.0)
+    ii, jj = np.indices(k.shape)
+    pv0, pv1 = pv[k, ii, jj], pv[k + 1, ii, jj]
+    w = np.clip((pv0 - pvu) / np.where(pv0 - pv1 == 0, 1.0, pv0 - pv1), 0, 1)
+
+    def at(a):
+        return np.where(found, a[k, ii, jj] + w * (a[k + 1, ii, jj]
+                                                   - a[k, ii, jj]), np.nan)
+
+    lnp = np.log(p)[:, None, None] * np.ones_like(pv)
+    return {'pv2_pres': np.exp(at(lnp)) / 100.0, 'pv2_theta': at(theta),
+            'pv2_u': at(U), 'pv2_v': at(V)}
+
+
+def get_pvpres_cmap():
+    """2 PVU pressure: the ramp runs DEEP toward high pressure, because a
+    tropopause at 500 mb is the stratospheric intrusion this chart is opened
+    to find and one at 150 mb is a quiet subtropical sky."""
+    anchors = [(0.00, '#f4efe1'), (0.25, '#cfe3c6'), (0.45, '#7fc4a8'),
+               (0.62, '#3f8fd0'), (0.80, '#5b3fae'), (1.00, '#2a1b5e')]
+    return LinearSegmentedColormap.from_list('frostbyte_pvpres', anchors,
+                                             N=256)
+
+
 def get_colmax_cmap():
     """Column max temperature: the surface analysis's ramp would bury the one
     line that matters, so this one is a diverging blue-white-red PINNED at
@@ -16655,7 +16813,8 @@ def get_kuchera_cmap():
 def param_needs(family):
     """(want_thermo, want_winds) for a PARAM_KINDS family -- asked by the
     chart and by the globe, so the two fetch the same stack."""
-    return (family != 'kine', family.startswith('kine') or family == 'ehi')
+    return (family != 'kine',
+            family.startswith('kine') or family in ('ehi', 'pv'))
 
 
 def param_mask(field, spec):
@@ -16918,6 +17077,13 @@ def _param_fields(kind, spec, prof, model_label='RAP Analysis'):
         out = compute_lapse_rates(prof['p'], prof['T'], prof['Z'],
                                   prof['psfc'])
         src = f'Computed: {model} isobaric temperatures and heights'
+    elif fam == 'pv':
+        if not _profile_reaches(prof, 15000.0, kind):
+            return None, None, None, None
+        out = compute_dynamic_tropopause(prof['p'], prof['T'], prof['U'],
+                                         prof['V'], prof['lat'], prof['lon'])
+        src = (f'Computed: Ertel PV on {model} pressure levels, first 2 PVU '
+               f'crossing from the top down · blank within 10° of the equator')
     elif fam == 'column':
         tmax = compute_column_max_temp(prof['p'], prof['T'], prof['psfc'])
         out = {'colmaxt': tmax - 273.15, 'kratio': kuchera_ratio(tmax)}
@@ -18298,6 +18464,12 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         elif variable == 'theta_e': data = compute_theta_e(temp, rh, level)
         elif variable == 'divergence': data = compute_divergence(u, v, grid_y, grid_x)
         elif variable == 'frontogenesis': data = frontogenesis_700hPa(temp, u, v, grid_y, grid_x, level_pa=level)
+        elif variable == 'vertical_velocity':
+            if _UA_OMEGA is None:
+                logging.error("This model's feed posts no vertical velocity at "
+                              f"{int(level / 100)} mb, so there is no chart of it.")
+                return None
+            data = omega_display(_UA_OMEGA)
         else: data = np.zeros_like(grid_x)
 
         # Which key this chart carries decides whether it reserves a band for
@@ -18973,8 +19145,13 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
     if run_date is None:
         run_date = analysis_stamp()
 
-    grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(level, EXTENT)
-    
+    global UA_WANT_OMEGA
+    UA_WANT_OMEGA = (variable == 'vertical_velocity')
+    try:
+        grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(level, EXTENT)
+    finally:
+        UA_WANT_OMEGA = False
+
     sat_ds, sat_var, wv_composite = None, None, None
     if wv_background:
         if SECTOR_KEY is not None:
@@ -19818,6 +19995,17 @@ def run_vort700():
 def run_vort850():
     run_upper_air_pipeline(85000, 'vorticity', 'seismic', 'RAP Analysis: 850-hPa Relative Vorticity and Heights', 'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
 
+# Vertical velocity: RdBu, so ASCENT (negative omega) is the red end -- the
+# half of this field anyone is looking for -- and subsidence the blue.
+def run_omega500():
+    run_upper_air_pipeline(50000, 'vertical_velocity', 'RdBu', 'RAP Analysis: 500-hPa Vertical Velocity and Heights', 'Vertical Velocity (μb/s, negative = ascent)', np.linspace(-30, 30, 31))
+
+def run_omega700():
+    run_upper_air_pipeline(70000, 'vertical_velocity', 'RdBu', 'RAP Analysis: 700-hPa Vertical Velocity and Heights', 'Vertical Velocity (μb/s, negative = ascent)', np.linspace(-30, 30, 31))
+
+def run_omega850():
+    run_upper_air_pipeline(85000, 'vertical_velocity', 'RdBu', 'RAP Analysis: 850-hPa Vertical Velocity and Heights', 'Vertical Velocity (μb/s, negative = ascent)', np.linspace(-30, 30, 31))
+
 def run_fronto850():
     run_upper_air_pipeline(85000, 'frontogenesis', 'RdBu_r', 'RAP Analysis: 850-hPa Frontogenesis and Heights', 'Frontogenesis (K/100km/3hr)', np.linspace(-8, 8, 41))
 
@@ -19918,6 +20106,8 @@ _PARAM_TITLES = {
     'shear500': 'Surface-500 mb Bulk Shear',
     'ehi1': '0-1 km Energy Helicity Index',
     'ehi3': '0-3 km Energy Helicity Index',
+    'pv2pres': '2 PVU Surface (Dynamic Tropopause) Pressure & Wind',
+    'pv2theta': '2 PVU Surface (Dynamic Tropopause) Theta & Wind',
     'colmaxt': 'Column Max Temperature (Sfc-500 mb)',
     'kratio': 'Kuchera Snow Ratio',
 }
@@ -19951,6 +20141,8 @@ def run_shear500(): _run_param('shear500')
 def run_ehi1(): _run_param('ehi1')
 def run_ehi3(): _run_param('ehi3')
 def run_colmaxt(): _run_param('colmaxt')
+def run_pv2pres(): _run_param('pv2pres')
+def run_pv2theta(): _run_param('pv2theta')
 def run_kratio(): _run_param('kratio')
 
 
@@ -21107,6 +21299,9 @@ def main(argv=None):
     subparsers.add_parser('vort700', parents=[sector_parent], help='700 hPa Relative Vorticity')
     subparsers.add_parser('vort850', parents=[sector_parent], help='850 hPa Relative Vorticity')
     subparsers.add_parser('fronto850', parents=[sector_parent], help='850 hPa Frontogenesis')
+    subparsers.add_parser('omega500', parents=[sector_parent], help='500 hPa Vertical Velocity (model omega)')
+    subparsers.add_parser('omega700', parents=[sector_parent], help='700 hPa Vertical Velocity (model omega)')
+    subparsers.add_parser('omega850', parents=[sector_parent], help='850 hPa Vertical Velocity (model omega)')
     subparsers.add_parser('divcon300', parents=[sector_parent], help='300 hPa Divergence/Convergence')
     subparsers.add_parser('thickness', parents=[sector_parent], help='MSLP & 1000-500 hPa Thickness')
     # AIR-MASS ORIGIN, the study chart: muted fill, 2 mb isobars, the bolus
@@ -21228,6 +21423,8 @@ def main(argv=None):
     subparsers.add_parser('shear500', parents=[sector_parent], help='Surface-500 mb bulk shear (speed fill + shear barbs)')
     subparsers.add_parser('ehi1', parents=[sector_parent], help='0-1 km energy helicity index (SBCAPE x SRH / 160000)')
     subparsers.add_parser('ehi3', parents=[sector_parent], help='0-3 km energy helicity index (SBCAPE x SRH / 160000)')
+    subparsers.add_parser('pv2pres', parents=[sector_parent], help='2 PVU (dynamic tropopause) pressure and wind')
+    subparsers.add_parser('pv2theta', parents=[sector_parent], help='2 PVU (dynamic tropopause) potential temperature and wind')
     subparsers.add_parser('colmaxt', parents=[sector_parent], help='Column max temperature, surface to 500 mb')
     subparsers.add_parser('kratio', parents=[sector_parent], help='Kuchera snow-to-liquid ratio')
     subparsers.add_parser('muli', parents=[sector_parent], help='Most-unstable Lifted Index with 850/500 hPa wind barbs')
@@ -21333,6 +21530,8 @@ def main(argv=None):
         'wind700': run_wind700, 'temp925': run_temp925,
         'tAdv700': run_tAdv700, 'vort700': run_vort700,
         'vort850': run_vort850, 'fronto850': run_fronto850,
+        'omega500': run_omega500, 'omega700': run_omega700,
+        'omega850': run_omega850,
         'mslp': run_mslp,
         'tempgrad': run_mslp,
         'divcon300': run_divcon300,
@@ -21363,6 +21562,7 @@ def main(argv=None):
         'sbcin': run_sbcin, 'sblcl': run_sblcl, 'sbli': run_sbli,
         'shear500': run_shear500, 'ehi1': run_ehi1, 'ehi3': run_ehi3,
         'colmaxt': run_colmaxt, 'kratio': run_kratio,
+        'pv2pres': run_pv2pres, 'pv2theta': run_pv2theta,
         'muli': run_muli,
         'scp': run_scp, 'scplm': run_scplm,
         'sigtor': run_sigtor, 'sigtorf': run_sigtorf,

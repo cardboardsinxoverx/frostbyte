@@ -21256,14 +21256,16 @@ class WeatherLauncherApp(QMainWindow):
             "850 mb Temperature", "850 mb Dewpoint", "850 mb Wind Speed",
             "850 mb Relative Humidity", "850 mb Moisture Advection",
             "850 mb Temp Advection", "850 mb Relative Vorticity",
-            "850 mb Frontogenesis",
+            "850 mb Frontogenesis", "850 mb Vertical Velocity",
             # 700 mb
             "700 mb Temperature", "700 mb Wind Speed",
             "700 mb Relative Humidity", "700 mb Temp Advection",
-            "700 mb Relative Vorticity", "700 mb Frontogenesis",
+            "700 mb Relative Vorticity", "700 mb Vertical Velocity",
+            "700 mb Frontogenesis",
             # 500 mb
             "500 mb Temperature", "500 mb Wind Speed",
-            "500 mb Relative Vorticity", "500 mb Water Vapor & Vorticity",
+            "500 mb Relative Vorticity", "500 mb Vertical Velocity",
+            "500 mb Water Vapor & Vorticity",
             "500 mb Relative Humidity",
             # 300 mb
             "300 mb Wind Speed", "300 mb Divergence/Convergence",
@@ -21276,6 +21278,9 @@ class WeatherLauncherApp(QMainWindow):
                            "925 mb Temp Advection", "925 mb Moisture Advection"]
         # Theta-E pair — CONUS engine only, same pair of scripts.
         THETAE_ITEMS = ["850 mb Theta-E", "700 mb Theta-E"]
+        # The dynamic tropopause (COD's 2PVU rows) -- the CONUS engines'
+        # chart, like the theta-e pair; Browse's globe builds it worldwide.
+        PV_ITEMS = ["2 PVU Pressure & Wind", "2 PVU Theta & Wind"]
         # CAPE suite runs everywhere (CONUS RAP / OCONUS GFS).
         CAPE_ITEMS = ["SB CAPE (Surface-Based)", "ML CAPE (Mixed-Layer)",
                       "MU CAPE (Most-Unstable)", "0-3 km CAPE (3CAPE)",
@@ -21374,7 +21379,7 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += THETAE_ITEMS + UPPER_925_ITEMS
+                upper += THETAE_ITEMS + UPPER_925_ITEMS + PV_ITEMS
                 # The thermodynamic ingredients join the buoyancy ladder;
                 # the shear and helicity half gets a group of its own
                 # rather than making one 35-deep combo out of the two.
@@ -21434,7 +21439,7 @@ class WeatherLauncherApp(QMainWindow):
             if region == "CONUS":
                 # (850 mb frontogenesis is in the shared ladder since
                 # 2026-09-19: every regional engine draws it now.)
-                upper += (THETAE_ITEMS + UPPER_925_ITEMS
+                upper += (THETAE_ITEMS + UPPER_925_ITEMS + PV_ITEMS
                           + ["500 mb Height Change (12 hr)"])
                 # The forecast side carries SPC's two pages too since
                 # 2026-09-19 (forecast_maps._fcst_param), split the way the
@@ -25633,6 +25638,9 @@ class WeatherLauncherApp(QMainWindow):
         "700 mb Temp Advection": "tAdv700",
         "700 mb Relative Vorticity": "vort700",
         "850 mb Relative Vorticity": "vort850",
+        "500 mb Vertical Velocity": "omega500",
+        "700 mb Vertical Velocity": "omega700",
+        "850 mb Vertical Velocity": "omega850",
         # 200 mb jet — available in every region now (CONUS RAP / OCONUS GFS).
         "200 mb Wind Speed": "wind200",
         # MIDEAST-only product — harmless here (other regions' menus never
@@ -25707,6 +25715,7 @@ class WeatherLauncherApp(QMainWindow):
         "0-1 km Energy Helicity Index": "ehi1",
         "0-3 km Energy Helicity Index": "ehi3",
         "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
+        "2 PVU Pressure & Wind": "pv2pres", "2 PVU Theta & Wind": "pv2theta",
         # MU Lifted Index + 850/500 mb winds (CONUS RAP / OCONUS GFS).
         "MU Lifted Index + Winds": "muli",
         # Supercell/sig-tornado composites (CONUS RAP / OCONUS GFS).
@@ -25767,6 +25776,9 @@ class WeatherLauncherApp(QMainWindow):
         "700 mb Temp Advection": "tAdv700",
         "700 mb Relative Vorticity": "vort700",
         "850 mb Relative Vorticity": "vort850",
+        "500 mb Vertical Velocity": "omega500",
+        "700 mb Vertical Velocity": "omega700",
+        "850 mb Vertical Velocity": "omega850",
         "850 mb Frontogenesis": "fronto850", "925 mb Wind Speed": "wind925",
         "925 mb Dewpoint": "dew925", "925 mb Temp Advection": "tAdv925",
         "925 mb Moisture Advection": "mAdv925",
@@ -25831,6 +25843,7 @@ class WeatherLauncherApp(QMainWindow):
         "2 m 24-h Min Temperature": "tmin24",
         "500 mb Height Change (12 hr)": "hgtchg500",
         "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
+        "2 PVU Pressure & Wind": "pv2pres", "2 PVU Theta & Wind": "pv2theta",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -26336,7 +26349,7 @@ class WeatherLauncherApp(QMainWindow):
         "esrh", "srh1", "srh3", "bunkers", "critang", "srw02", "srw46",
         "srw911", "mnwind", "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
         "thetaesfc", "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
-        "colmaxt", "kratio"})
+        "colmaxt", "kratio", "pv2pres", "pv2theta"})
 
     def _fcst_blend_base(self, lead, subcommand=None):
         """Which real model the blend resolves to at `lead` hours out.

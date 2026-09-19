@@ -969,10 +969,17 @@ def fetch_thredds_upper(level):
         logging.warning("    No RH, DPT, or Q at this level; using a flat 50% "
                         "placeholder (humidity products won't be meaningful).")
     logging.info(f"\u2705 {md['label']} {int(level/100)} hPa ready ({hgt.shape}).")
-    return {'lat': entry['lat2d'], 'lon': entry['lon2d'], 'hgt': hgt,
-            'u': sl('u-component_of_wind_isobaric'),
-            'v': sl('v-component_of_wind_isobaric'),
-            'temp': temp, 'rh': rh}
+    out = {'lat': entry['lat2d'], 'lon': entry['lon2d'], 'hgt': hgt,
+           'u': sl('u-component_of_wind_isobaric'),
+           'v': sl('v-component_of_wind_isobaric'),
+           'temp': temp, 'rh': rh}
+    if wm.UA_WANT_OMEGA:
+        # The vertical-velocity side channel (wm.UA_WANT_OMEGA): its own
+        # series and possibly its own mesh, so it names its own lat/lon.
+        om = _thredds_at_valid([wm.OMEGA_VAR], vlevel=float(level))
+        if om is not None:
+            out.update(omega=om[0], omega_lat=om[1], omega_lon=om[2])
+    return out
 
 
 # ---------------------- NOMADS grib filter (nam3k) -------------------
@@ -5753,6 +5760,23 @@ def run_vort700():
           'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
 
 
+def _run_omega(level):
+    if _md()['kind'] != 'thredds':
+        logging.error(f"The vertical-velocity chart reads the model's own "
+                      f"omega off the GFS, NAM or HRRR feed; the "
+                      f"{_md()['label']} path here carries none.")
+        return
+    _pipe(level, 'vertical_velocity', 'RdBu',
+          f'{level // 100}-hPa Vertical Velocity and Heights',
+          'Vertical Velocity (\u03bcb/s, negative = ascent)',
+          np.linspace(-30, 30, 31))
+
+
+def run_omega500(): _run_omega(50000)
+def run_omega700(): _run_omega(70000)
+def run_omega850(): _run_omega(85000)
+
+
 def run_vort850():
     _pipe(85000, 'vorticity', 'seismic',
           '850-hPa Relative Vorticity and Heights',
@@ -6053,6 +6077,8 @@ COMMANDS = {
     'fronto850': run_fronto850,
     'wind700': run_wind700, 'temp925': run_temp925,
     'tAdv700': run_tAdv700, 'vort700': run_vort700, 'vort850': run_vort850,
+    'omega500': run_omega500, 'omega700': run_omega700,
+    'omega850': run_omega850,
     'wind925': run_wind925,
     'dew925': run_dew925,
     'tAdv925': run_tAdv925,
@@ -6598,6 +6624,9 @@ def main(argv=None):
         ('tAdv700', '700 hPa temperature advection'),
         ('vort700', '700 hPa relative vorticity'),
         ('vort850', '850 hPa relative vorticity'),
+        ('omega500', '500 hPa vertical velocity (gfs/nam/hrrr)'),
+        ('omega700', '700 hPa vertical velocity (gfs/nam/hrrr)'),
+        ('omega850', '850 hPa vertical velocity (gfs/nam/hrrr)'),
         ('wind925', '925 hPa wind speed'),
         ('dew925', '925 hPa dewpoint'),
         ('tAdv925', '925 hPa temperature advection'),

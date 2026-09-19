@@ -19,7 +19,11 @@ def test_every_shared_row_matches_the_conus_wrappers():
     for sub, (level, variable, cmap, *_r) in px.UA_EXTRA.items():
         assert (f"run_upper_air_pipeline({level}, '{variable}', '{cmap}'"
                 in wsrc), sub
-        assert re.search(rf"_pipe\({level}, '{variable}', '{cmap}'", fsrc), sub
+        if variable == "vertical_velocity":    # one body, the level passed in
+            assert "_pipe(level, 'vertical_velocity', 'RdBu'" in fsrc
+        else:
+            assert re.search(rf"_pipe\({level}, '{variable}', '{cmap}'",
+                             fsrc), sub
         assert callable(getattr(wm, f"run_{sub}")), sub
         assert sub in fm.COMMANDS, sub
 
@@ -127,3 +131,31 @@ def test_ehi_and_the_500_mb_shear_come_off_the_same_stack():
     assert wm.param_needs("ehi") == (True, True)
     assert wm.param_needs("kine") == (False, True)
     assert wm.param_needs("column") == (True, False)
+
+
+def test_the_2pvu_surface_is_where_the_stratification_says():
+    """At rest, PV = -g f dtheta/dp. A troposphere at 5 K per 100 hPa under a
+    stratosphere at 60 K per 100 hPa, at 45 N, crosses 2 PVU in the layer under the kink at 250 mb
+    -- and nowhere inside 10 degrees of the equator."""
+    import weather_maps as wm
+    p = np.arange(1000, 49, -50, dtype="float64") * 100.0       # 1000..50 hPa
+    trop = 25000.0
+    theta = np.where(p >= trop, 300.0 + (100000.0 - p) / 10000.0 * 5.0,
+                     300.0 + 37.5 + (trop - p) / 10000.0 * 60.0)
+    T = theta * (p / 100000.0) ** 0.2854
+    ny, nx = 9, 11
+    T3 = np.repeat(T[:, None, None], ny, 1).repeat(nx, 2)
+    lat = np.linspace(41.0, 49.0, ny)[:, None] * np.ones((1, nx))
+    lon = np.linspace(-105.0, -95.0, nx)[None, :] * np.ones((ny, 1))
+    Z = np.zeros_like(T3)
+    out = wm.compute_dynamic_tropopause(p, T3, Z, Z, lat, lon)
+    mid = out["pv2_pres"][ny // 2, nx // 2]
+    # centered differences put the 250 mb level's gradient half in each
+    # regime, so the crossing falls in the layer just under the kink
+    assert 250.0 <= mid <= 300.0, mid
+    assert np.isnan(out["pv2_pres"][0, 0])                      # the rolled ring
+    eq = wm.compute_dynamic_tropopause(p, T3, Z, Z, lat * 0.1, lon)
+    assert np.isnan(eq["pv2_pres"]).all()
+    # the southern hemisphere reads the same surface, not a negative one
+    so = wm.compute_dynamic_tropopause(p, T3, Z, Z, -lat, lon)
+    assert so["pv2_pres"][ny // 2, nx // 2] == pytest.approx(mid, rel=1e-6)

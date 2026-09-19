@@ -109,6 +109,15 @@ UA_PRODUCTS = {
                   "Vorticity (10⁻⁵/s)", -20, 20),
     "fronto850": (85000, "frontogenesis", "RdBu_r",
                   "Frontogenesis (K/100km/3hr)", -8, 8),
+    # The model's own omega, off the engine's side channel (wm.UA_WANT_OMEGA);
+    # RdBu so ascent is the red end. World tile only: the regional tiers
+    # carry no omega, so these ship no insets.
+    "omega500":  (50000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
+    "omega700":  (70000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
+    "omega850":  (85000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
 }
 
 # The chart ladders' steps, for the colorbar ticks (arange(lo, hi, step)
@@ -123,6 +132,7 @@ UA_TICK_STEPS = {
     "divcon300": 1,
     "wind700": 10, "temp925": 3, "tAdv700": 0.25, "vort700": 1, "vort850": 1,
     "fronto850": 0.4,
+    "omega500": 5, "omega700": 5, "omega850": 5,
 }
 
 # The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
@@ -1017,6 +1027,11 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
         return temp - 273.15
     if variable == "theta_e":
         return wm.compute_theta_e(temp, rh, level_pa)
+    if variable == "vertical_velocity":
+        if wm._UA_OMEGA is None:
+            raise RuntimeError("this frame's model posts no vertical "
+                               "velocity at this level")
+        return wm.omega_display(wm._UA_OMEGA)
     if variable == "divergence":
         return wm.compute_divergence(u, v, grid_y, grid_x)
     if variable == "frontogenesis":
@@ -1653,7 +1668,11 @@ def build_product_tile(subcommand):
     try:
         _point_global(wm, us)
         when = _apply_time(wm, us)
-        grid_x, grid_y, hgt, u, v, temp, rh = _blend_upper(level_pa)
+        wm.UA_WANT_OMEGA = (variable == "vertical_velocity")
+        try:
+            grid_x, grid_y, hgt, u, v, temp, rh = _blend_upper(level_pa)
+        finally:
+            wm.UA_WANT_OMEGA = False
         if grid_x is None or u is None or v is None:
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
@@ -1682,7 +1701,8 @@ def build_product_tile(subcommand):
             iso=iso, iso_unit=iso_unit, iso_step=iso_step,
             swax=_trace_shortwaves(grid_x, grid_y, u, v, hgt, level_pa))
         # single-model frames ship no insets (see build_tile)
-        t["_insets"] = ([] if _single_model() else
+        t["_insets"] = ([] if (_single_model()
+                               or variable == "vertical_velocity") else
                         _inset_tiles(level_pa, variable=variable, fmeta=fm))
         return t
     finally:
@@ -2258,7 +2278,9 @@ PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
                   # the COD instability / shear rows, 2026-09-19
                   "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
                   # ...and the winter rows that are one stack's arithmetic
-                  "colmaxt", "kratio")
+                  "colmaxt", "kratio",
+                  # ...and the dynamic tropopause
+                  "pv2pres", "pv2theta")
 
 
 def _ladder_fmeta(spec, cm):
