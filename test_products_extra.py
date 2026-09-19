@@ -601,3 +601,31 @@ def test_wpc_qpf_takes_the_newest_issuance_of_each_kind(monkeypatch):
     assert wm._wpc_qpf_newest("p168m", 168) is None
     for sub in wm.WPC_QPF:
         assert sub in wm._CURRENT_ONLY and callable(getattr(wm, f"run_{sub}"))
+
+
+def test_wpc_winter_probabilities_are_wired_and_read_percent_either_way(
+        monkeypatch):
+    """Six current-only charts off WPC's 'latest' PWPF names. The grids were
+    all zero when this was written (September), so the one thing a picture
+    could not check is pinned here: a field posted as a FRACTION is drawn as
+    a percent, and a blank field still gets its chart and says why."""
+    import weather_maps as wm
+    for sub, (stem, end_h, _what, _day) in wm.WPC_WINTER.items():
+        assert sub in wm._CURRENT_ONLY and callable(getattr(wm, f"run_{sub}"))
+        assert end_h in (24, 48, 72) and stem.startswith(("psnow24", "picez24"))
+    seen = {}
+    lat, lon = np.mgrid[30:40:1.0, -100:-90:1.0]
+
+    def chart(lon_, lat_, field, bounds, colors, over, title, src, *rest):
+        seen.update(max=float(np.nanmax(field)), src=src, title=title)
+        return "x.png"
+
+    monkeypatch.setattr(wm, "_wpc_chart", chart)
+    monkeypatch.setattr(wm, "_wpc_grid",
+                        lambda url: (np.full(lat.shape, 0.6), lat, lon))
+    wm.generate_wpc_winter_map("wpcsnow2")
+    assert seen["max"] == pytest.approx(60.0) and "max 60%" in seen["src"]
+    monkeypatch.setattr(wm, "_wpc_grid",
+                        lambda url: (np.zeros(lat.shape), lat, lon))
+    wm.generate_wpc_winter_map("wpcice1")
+    assert "no chance of it" in seen["src"] and "Ice" in seen["title"]

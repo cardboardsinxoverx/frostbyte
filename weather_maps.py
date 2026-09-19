@@ -14440,29 +14440,20 @@ def _wpc_qpf_newest(prefix, end_h):
             f"{_WPC_QPF_DIR}{prefix}_{stamp}f{int(end_h):03d}.grb")
 
 
-def generate_wpc_qpf_map(which):
-    prefix, end_h, words = WPC_QPF[which]
-    logging.info(f"WPC QPF, {words}...")
+def _wpc_grid(url):
+    """One WPC 2.5 km GRIB -> (field2d, lat2d, lon2d signed), thinned to 5 km
+    (plenty under a CONUS-wide chart). Raises on a fetch or decode failure."""
     import tempfile
     path = None
     try:
-        got = _wpc_qpf_newest(prefix, end_h)
-        if got is None:
-            logging.error(f"WPC has no {words} QPF posted right now.")
-            return None
-        issued, url = got
         r = requests.get(url, timeout=120)
         r.raise_for_status()
         tf = tempfile.NamedTemporaryFile(suffix='.grb', delete=False)
         tf.write(r.content); tf.close(); path = tf.name
         msgs = _read_grib_msgs_small(path)
         if not msgs:
-            logging.error("The WPC QPF file would not decode.")
-            return None
-        mm, lat, lon = next(iter(msgs.values()))
-    except Exception as e:
-        logging.error(f"WPC QPF fetch failed: {e}")
-        return None
+            raise RuntimeError("the file would not decode")
+        v, lat, lon = next(iter(msgs.values()))
     finally:
         if path:
             try:
@@ -14470,17 +14461,22 @@ def generate_wpc_qpf_map(which):
             except OSError:
                 pass
     lon = np.where(np.asarray(lon) > 180.0, np.asarray(lon) - 360.0, lon)
-    inches = np.asarray(mm, dtype='float64') / 25.4
-    inches[~np.isfinite(inches) | (inches > 200.0)] = np.nan
-    s_ = 2                                     # 5 km under a CONUS-wide chart
-    inches, lat, lon = inches[::s_, ::s_], lat[::s_, ::s_], lon[::s_, ::s_]
+    s_ = 2
+    return (np.asarray(v, dtype='float64')[::s_, ::s_], lat[::s_, ::s_],
+            lon[::s_, ::s_])
+
+
+def _wpc_frame_max(field, lat, lon):
     w, e, so, no = EXTENT
     inside = (lon >= w) & (lon <= e) & (lat >= so) & (lat <= no)
-    mx = float(np.nanmax(np.where(inside, inches, np.nan))) if inside.any() else 0.0
-    ends = issued + timedelta(hours=end_h)
-    starts = ends - timedelta(hours={'p24m': 24, 'p120m': 120,
-                                     'p168m': 168}[prefix])
+    if not inside.any() or not np.isfinite(np.where(inside, field, np.nan)).any():
+        return 0.0
+    return float(np.nanmax(np.where(inside, field, np.nan)))
 
+
+def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
+               valid, file_tag, stamp):
+    """The WPC grids' shared chart: a banded fill over the house base map."""
     fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -14490,37 +14486,110 @@ def generate_wpc_qpf_map(which):
     gl.top_labels = False; gl.right_labels = False
     gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
     _tray = add_map_glass_tray(fig, ax)
-    cmap = mcolors.ListedColormap(_WPC_QPF_COLORS)
-    cmap.set_over('#a6a6a6')
-    norm = mcolors.BoundaryNorm(_WPC_QPF_BOUNDS, cmap.N)
-    cf = ax.contourf(lon, lat, np.ma.masked_less(np.nan_to_num(inches, nan=0.0),
-                                                 _WPC_QPF_BOUNDS[0]),
-                     levels=_WPC_QPF_BOUNDS, cmap=cmap, norm=norm, alpha=0.92,
-                     transform=ccrs.PlateCarree(), extend='max', zorder=1.6)
+    cmap = mcolors.ListedColormap(colors)
+    cmap.set_over(over)
+    norm = mcolors.BoundaryNorm(bounds, cmap.N)
+    shown = np.ma.masked_less(np.nan_to_num(field, nan=0.0), bounds[0])
+    if shown.count():
+        cf = ax.contourf(lon, lat, shown, levels=bounds, cmap=cmap, norm=norm,
+                         alpha=0.92, transform=ccrs.PlateCarree(),
+                         extend='max', zorder=1.6)
+    else:
+        # nothing reaches the first rung (a September snow chart): the bar is
+        # still owed, so the reader can see WHAT would have been drawn
+        cf = matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
+        cf.set_array([])
     reset_label_anchors()
     draw_major_cities(ax)
-    ax.text(0.008, 0.012,
-            f"WPC forecaster QPF \u00b7 issued {issued:%d %b %HZ} \u00b7 "
-            f"{starts:%a %d %b %HZ} \u2192 {ends:%a %d %b %HZ} \u00b7 "
-            f"max {mx:.2f}\" in frame",
-            transform=ax.transAxes, fontsize=8.5, color='white',
-            fontweight='bold', va='bottom', ha='left', zorder=10,
+    ax.text(0.008, 0.012, src, transform=ax.transAxes, fontsize=8.5,
+            color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
             path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
                           pe.Normal()],
             bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
                       boxstyle='round,pad=0.35', alpha=0.85))
-    draw_glass_map_header(fig, f"WPC Quantitative Precipitation Forecast: {words}",
-                          ends.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
-                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
-    add_clean_colorbar(fig, ax, cf, 'Forecast Precipitation (in)')
+    draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, cb_label)
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
-        f"{which}_{issued.strftime('%Y%m%d_%H%MZ')}.png"))
+        f"{file_tag}_{stamp.strftime('%Y%m%d_%H%MZ')}.png"))
     save_map_buf(buf, out_path)
     return out_path
+
+
+def generate_wpc_qpf_map(which):
+    prefix, end_h, words = WPC_QPF[which]
+    logging.info(f"WPC QPF, {words}...")
+    try:
+        got = _wpc_qpf_newest(prefix, end_h)
+        if got is None:
+            logging.error(f"WPC has no {words} QPF posted right now.")
+            return None
+        issued, url = got
+        mm, lat, lon = _wpc_grid(url)
+    except Exception as e:
+        logging.error(f"WPC QPF fetch failed: {e}")
+        return None
+    inches = mm / 25.4
+    inches[~np.isfinite(inches) | (inches > 200.0)] = np.nan
+    ends = issued + timedelta(hours=end_h)
+    starts = ends - timedelta(hours={'p24m': 24, 'p120m': 120,
+                                     'p168m': 168}[prefix])
+    return _wpc_chart(
+        lon, lat, inches, _WPC_QPF_BOUNDS, _WPC_QPF_COLORS, '#a6a6a6',
+        f"WPC Quantitative Precipitation Forecast: {words}",
+        f"WPC forecaster QPF \u00b7 issued {issued:%d %b %HZ} \u00b7 "
+        f"{starts:%a %d %b %HZ} \u2192 {ends:%a %d %b %HZ} \u00b7 "
+        f"max {_wpc_frame_max(inches, lat, lon):.2f}\" in frame",
+        'Forecast Precipitation (in)', ends, which, issued)
+
+
+# --- WPC winter: the PROBABILITY of a snowfall or an icing ---------------
+# WPC's probabilistic winter precipitation forecast (PWPF): the chance that a
+# 24-hour window brings at least so much snow, or so much freezing-rain ice.
+# Posted all year under 'latest' names, and blank all summer -- a blank chart
+# in September is the forecast, not a fault, and the source line says so.
+_WPC_PWPF_DIR = ('https://ftp.wpc.ncep.noaa.gov/pwpf/conus_2.5km/'
+                 '2.5kmpwpf_24hr/')
+WPC_WINTER = {
+    'wpcsnow1': ('psnow24_ge4', 24, 'Snow \u2265 4 in', 'Day 1'),
+    'wpcsnow2': ('psnow24_ge4', 48, 'Snow \u2265 4 in', 'Day 2'),
+    'wpcsnow3': ('psnow24_ge4', 72, 'Snow \u2265 4 in', 'Day 3'),
+    'wpcice1': ('picez24_ge.25', 24, 'Ice \u2265 0.25 in', 'Day 1'),
+    'wpcice2': ('picez24_ge.25', 48, 'Ice \u2265 0.25 in', 'Day 2'),
+    'wpcice3': ('picez24_ge.25', 72, 'Ice \u2265 0.25 in', 'Day 3'),
+}
+_WPC_PROB_BOUNDS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95]
+_WPC_PROB_COLORS = ['#dbe9f6', '#b9d6ee', '#8fbfe3', '#5fa3d6', '#3b83c4',
+                    '#3f5fb8', '#5b47ad', '#7e3aa6', '#a3349b', '#c73a86']
+
+
+def generate_wpc_winter_map(which):
+    stem, end_h, what, day = WPC_WINTER[which]
+    logging.info(f"WPC winter probability: {what}, {day}...")
+    url = f"{_WPC_PWPF_DIR}{stem}_latestf{end_h:03d}.grb"
+    try:
+        prob, lat, lon = _wpc_grid(url)
+    except Exception as e:
+        logging.error(f"WPC winter probability fetch failed: {e}")
+        return None
+    prob[~np.isfinite(prob) | (prob > 1000.0)] = np.nan
+    if np.nanmax(np.nan_to_num(prob, nan=0.0)) <= 1.0:
+        prob = prob * 100.0                  # a fraction, where a percent is meant
+    now = datetime.now(timezone.utc)
+    mx = _wpc_frame_max(prob, lat, lon)
+    return _wpc_chart(
+        lon, lat, prob, _WPC_PROB_BOUNDS, _WPC_PROB_COLORS, '#e0508a',
+        f"WPC Winter Probability: {what} in 24 h \u2014 {day}",
+        f"WPC probabilistic winter precipitation forecast \u00b7 24 h ending "
+        f"F{end_h:03d} of the latest issuance \u00b7 "
+        + (f"max {mx:.0f}% in frame" if mx >= 5.0 else
+           "no chance of it anywhere in frame"),
+        f"Probability of {what} (%)", now, which, now)
 
 
 # ====================================================================
@@ -21399,6 +21468,12 @@ def run_md(): generate_md_map(radar=_HAZARD_RADAR)
 def run_spc1(): generate_outlook_map('spc', 1)
 def run_spc2(): generate_outlook_map('spc', 2)
 def run_spc3(): generate_outlook_map('spc', 3)
+def run_wpcsnow1(): generate_wpc_winter_map('wpcsnow1')
+def run_wpcsnow2(): generate_wpc_winter_map('wpcsnow2')
+def run_wpcsnow3(): generate_wpc_winter_map('wpcsnow3')
+def run_wpcice1(): generate_wpc_winter_map('wpcice1')
+def run_wpcice2(): generate_wpc_winter_map('wpcice2')
+def run_wpcice3(): generate_wpc_winter_map('wpcice3')
 def run_wpcqpf1(): generate_wpc_qpf_map('wpcqpf1')
 def run_wpcqpf2(): generate_wpc_qpf_map('wpcqpf2')
 def run_wpcqpf3(): generate_wpc_qpf_map('wpcqpf3')
@@ -21504,7 +21579,9 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
                  'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa',
                  'wwanc', 'wwaadv', 'md',
-                 'wpcqpf1', 'wpcqpf2', 'wpcqpf3', 'wpcqpf5d', 'wpcqpf7d'}
+                 'wpcqpf1', 'wpcqpf2', 'wpcqpf3', 'wpcqpf5d', 'wpcqpf7d',
+                 'wpcsnow1', 'wpcsnow2', 'wpcsnow3',
+                 'wpcice1', 'wpcice2', 'wpcice3'}
 
 
 # ---------------------------------------------------------------------------
@@ -21728,6 +21805,9 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    for _q, (_stem, _end, _what, _day) in WPC_WINTER.items():
+        subparsers.add_parser(_q, parents=[sector_parent],
+                              help=f'WPC winter probability, {_what}, {_day}')
     subparsers.add_parser('ero1', parents=[outlook_parent], help='WPC Day 1 Excessive Rainfall Outlook')
     subparsers.add_parser('ero2', parents=[outlook_parent], help='WPC Day 2 Excessive Rainfall Outlook')
     subparsers.add_parser('ero3', parents=[outlook_parent], help='WPC Day 3 Excessive Rainfall Outlook')
@@ -21940,6 +22020,9 @@ def main(argv=None):
         'mueshear': run_mueshear, 'mleshear': run_mleshear,
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
+        'wpcsnow1': run_wpcsnow1, 'wpcsnow2': run_wpcsnow2,
+        'wpcsnow3': run_wpcsnow3, 'wpcice1': run_wpcice1,
+        'wpcice2': run_wpcice2, 'wpcice3': run_wpcice3,
         'wpcqpf1': run_wpcqpf1, 'wpcqpf2': run_wpcqpf2,
         'wpcqpf3': run_wpcqpf3, 'wpcqpf5d': run_wpcqpf5d,
         'wpcqpf7d': run_wpcqpf7d,

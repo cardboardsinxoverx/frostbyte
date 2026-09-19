@@ -21412,7 +21412,15 @@ class WeatherLauncherApp(QMainWindow):
                 # The analysis half of COD's winter menu: the two rows that
                 # are a state of the column rather than an accumulation.
                 groups["Winter Wx"] = ["Column Max Temp (Sfc-500 mb)",
-                                       "Kuchera Ratio"]
+                                       "Kuchera Ratio",
+                                       # WPC's probabilistic winter forecast
+                                       # (blank all summer: that IS the forecast)
+                                       "WPC Snow 4 in+ Probability (Day 1)",
+                                       "WPC Snow 4 in+ Probability (Day 2)",
+                                       "WPC Snow 4 in+ Probability (Day 3)",
+                                       "WPC Ice 0.25 in+ Probability (Day 1)",
+                                       "WPC Ice 0.25 in+ Probability (Day 2)",
+                                       "WPC Ice 0.25 in+ Probability (Day 3)"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -25775,6 +25783,12 @@ class WeatherLauncherApp(QMainWindow):
         "WPC Excessive Rain (Day 1)": "ero1",
         "WPC Excessive Rain (Day 2)": "ero2",
         "WPC Excessive Rain (Day 3)": "ero3",
+        "WPC Snow 4 in+ Probability (Day 1)": "wpcsnow1",
+        "WPC Snow 4 in+ Probability (Day 2)": "wpcsnow2",
+        "WPC Snow 4 in+ Probability (Day 3)": "wpcsnow3",
+        "WPC Ice 0.25 in+ Probability (Day 1)": "wpcice1",
+        "WPC Ice 0.25 in+ Probability (Day 2)": "wpcice2",
+        "WPC Ice 0.25 in+ Probability (Day 3)": "wpcice3",
         "WPC QPF (Day 1)": "wpcqpf1", "WPC QPF (Day 2)": "wpcqpf2",
         "WPC QPF (Day 3)": "wpcqpf3", "WPC QPF (Days 1-5)": "wpcqpf5d",
         "WPC QPF (Days 1-7)": "wpcqpf7d",
