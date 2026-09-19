@@ -3290,10 +3290,17 @@ def _draw_mslp_overlay(ax, mslp_got, hl=True):
         # whole fetched mesh, which runs a few degrees past the frame, so an
         # isobar the IMAGE cuts off can still close; one the mesh itself cuts
         # counts while it is compact.
+        # ...and over ground the sea-level reduction can be trusted on (the
+        # terrain guard, fb_pressure_centers.TERRAIN_SOFT_M); no DEM, no guard.
+        try:
+            import fb_boxology
+            elev = fb_boxology.sample_dem(lo, la)
+        except Exception:
+            elev = None
         closed = _hl.closed_isobar_filter(
             found, gaussian_filter(np.asarray(p, dtype='float64'), sigma=3.0),
             np.asarray(iso.levels, dtype=float), lo, la,
-            extent=None, cut_ok=True)
+            extent=None, cut_ok=True, elev_m=elev)
         logging.info(f"H/L markers: {len(closed)} of {len(found)} pressure "
                      f"extrema stand inside a closed isobar.")
         placed = []

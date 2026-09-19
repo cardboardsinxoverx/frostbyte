@@ -102,11 +102,44 @@ PEAK_TOL_HPA = 0.5
 # it.
 CUT_MAX_FRAC = 0.10
 
+# THE TERRAIN GUARD. Sea-level pressure over high ground is an extrapolation
+# through rock, and what it produces is centers locked to the terrain: a
+# closed ring that traces the range it sits on, real as a contour and
+# meaningless as a circulation. The closed-isobar rule passes every one of
+# them -- Guatemala's highlands, the Hindu Kush, the Ethiopian plateau and
+# Greenland's ice were all stamped H on the first charts it ran on -- so Evan
+# asked for a guard (2026-09-19).
+#
+# A flat cutoff cannot be it. Measured on a half-degree mean of the ground
+# under real stamps: Guatemala's bogus high stands at 1,541 m, and the
+# Oregon-Nevada high on the chart he approved the day before at 1,619; the
+# Great Basin, home of a classic and entirely real winter high, is at 1,900.
+# What separates them is SIZE. A terrain bump owns a ring the size of its
+# range and then the next isobar out belongs to something else; a real high
+# owns ring after ring, out to ten degrees across.
+#
+#   above TERRAIN_HARD_M            never stamped: Tibet, the Altiplano, the
+#                                   ice sheets, the spine of the Rockies and
+#                                   the Hindu Kush, where the plateau is as
+#                                   wide as any high and size proves nothing
+#   TERRAIN_SOFT_M .. HARD          stamped only when the LARGEST closed ring
+#                                   it still owns is TERRAIN_RING_DEG across
+#                                   (a true distance: cosine of latitude in)
+#   below TERRAIN_SOFT_M            untouched
+#
+# Lows as well as highs: the reduction is no better at one than the other.
+# The ground is read off a TERRAIN_SMOOTH_DEG mean, because a stamp's own
+# cell is a summit or a valley by luck (Guatemala's was 3,499 m).
+TERRAIN_SOFT_M = 1500.0
+TERRAIN_HARD_M = 2500.0
+TERRAIN_RING_DEG = 4.0
+TERRAIN_SMOOTH_DEG = 0.5
+
 
 def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
                          peak_tol=PEAK_TOL_HPA, min_ring_frac=MIN_RING_FRAC,
                          cut_ok=False, cut_max_frac=CUT_MAX_FRAC,
-                         span_deg=None):
+                         span_deg=None, elev_m=None):
     """The members of ``centers`` that stand inside a CLOSED drawn isobar.
 
     ``field`` is the pressure surface AS CONTOURED (smoothed the way the
@@ -128,7 +161,9 @@ def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
     count while it stays compact (see CUT_MAX_FRAC); such a survivor carries
     'cut': True. ``span_deg`` is the span of the IMAGE when that is not the
     box: the smallest ring that counts is sized to what a reader can see, so
-    a wide field must not raise it.
+    a wide field must not raise it. ``elev_m`` is the ground on the same
+    mesh, meters, and turns the terrain guard on (see TERRAIN_SOFT_M); None
+    -- offline, or a caller with no DEM -- simply skips it.
 
     Returns the survivors in their original order, each with 'closed' set to
     the level of the isobar that encloses it. Raises nothing the caller must
@@ -163,6 +198,18 @@ def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
                     / max(cell, 1e-9))
     cut_cells = float(cut_max_frac) * float(frame.sum())
     lat1, lon1 = gy[:, 0], gx[0, :]
+    ground = None
+    if elev_m is not None:
+        try:
+            e = np.asarray(elev_m, dtype=float)
+            if e.shape == f.shape:
+                d_lat = abs(float(np.nanmean(np.diff(gy[:, 0])))) or 0.25
+                ground = gaussian_filter(np.where(np.isfinite(e) & (e > 0), e, 0.0),
+                                         sigma=max(0.5, TERRAIN_SMOOTH_DEG / d_lat))
+        except Exception:
+            ground = None
+    # True area per cell, in square degrees of LATITUDE, for the ring's size.
+    cell_area = cell * np.cos(np.radians(np.clip(gy, -89.0, 89.0)))
     labeled = {}                       # (kind, level) -> (labels, slices)
 
     def _region(kind, level, j, i):
@@ -204,10 +251,34 @@ def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
                 if cut:
                     break              # a sliver on the border is evidence of nothing
                 continue               # too small to read as a ring; look outward
-            peak = f[box][region]
-            peak = float(peak.max() if kind == 'H' else peak.min())
+            vals = f[box][region]
+            peak = float(vals.max() if kind == 'H' else vals.min())
             if abs(peak - v) > peak_tol:
                 break                  # a shoulder of the center that owns this ring
+            if cut:
+                # The exception is for a center ON the chart whose isobars
+                # the image cuts. A high past the edge also leaves a compact
+                # sliver of ring in the corner, with pressure still rising
+                # where the data stops: its extreme is on the rim.
+                where = np.argmax(vals) if kind == 'H' else np.argmin(vals)
+                if not inner[box][region][where]:
+                    break
+            if ground is not None and ground[j, i] >= TERRAIN_SOFT_M:
+                if ground[j, i] >= TERRAIN_HARD_M:
+                    break
+                # The largest ring this center still owns, walking outward.
+                across, at = 0.0, list(ladder).index(level)
+                for outer in ladder[at:]:
+                    obox, oreg, _oc = _region(kind, outer, j, i)
+                    if oreg is None or (oreg & ~inner[obox]).any():
+                        break
+                    ovals = f[obox][oreg]
+                    opeak = float(ovals.max() if kind == 'H' else ovals.min())
+                    if abs(opeak - v) > peak_tol:
+                        break
+                    across = 2.0 * np.sqrt(float(cell_area[obox][oreg].sum()) / np.pi)
+                if across < TERRAIN_RING_DEG:
+                    break              # a ring the size of the range it sits on
             key = (kind, float(level), cid)
             rank = v if kind == 'H' else -v
             if key not in best or rank > best[key][0]:
@@ -217,6 +288,46 @@ def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
     keep = {n for _rank, n in best.values()}
     return [dict(c, closed=closed_at[n][0], cut=closed_at[n][1])
             for n, c in enumerate(centers) if n in keep]
+
+
+# How far in from the frame the hunt stops once the closed-isobar rule is on,
+# as a share of the keep-out the prominence rule uses. That keep-out (3 deg on
+# a CONUS-width chart) exists because a center near the edge "cannot be shown
+# to be closed"; the rule now shows exactly that, one way or the other, and
+# its cut-isobar exception is no use to a center the hunt never reaches.
+CLOSED_EDGE_SHARE = 0.35
+
+
+def drawn_isobars(ax, mslp_hpa):
+    """(contoured field, drawn levels) when THIS pressure field was contoured
+    on ``ax`` by the house isobar drawer, else None.
+
+    weather_maps.draw_isobars leaves a note on the axes (``_fb_isobars``):
+    what it was handed, what it contoured after smoothing, and the levels it
+    drew after extending the ladder. A chart that stamps its centers next gets
+    the closed-isobar rule with no change at its call site -- and a chart
+    that contoured HEIGHTS, or another pressure field, or drew nothing, does
+    not match and keeps the prominence rule alone. That is every state map:
+    a frame a few degrees across holds the flank of a system and no closed
+    isobar at all, which is what the prominence rule was built for.
+    """
+    note = getattr(ax, '_fb_isobars', None)
+    if not isinstance(note, dict):
+        return None
+    try:
+        field = np.asarray(note['field'], dtype=float)
+        levels = np.asarray(note['levels'], dtype=float)
+        p = np.asarray(mslp_hpa, dtype=float)
+        if field.shape != p.shape or levels.size == 0:
+            return None
+        if note.get('raw') is not mslp_hpa:
+            raw = np.asarray(note['raw'], dtype=float)
+            if raw.shape != p.shape or not np.allclose(
+                    raw[::7, ::7], p[::7, ::7], equal_nan=True):
+                return None
+        return field, levels
+    except Exception:
+        return None
 
 
 def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
@@ -263,6 +374,11 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
         sep_deg = sep_deg or _scaled(span, SEP_FRAC, SEP_MIN, SEP_MAX)
         if fontsize is None:
             fontsize = float(min(15.0, max(9.0, 4.5 + 0.15 * span)))
+        # The isobars this chart drew of this very field, if it drew any:
+        # then a center has to stand inside a closed one (see drawn_isobars).
+        drawn = drawn_isobars(ax, mslp_hpa)
+        if drawn is not None:
+            edge_deg = min(edge_deg, max(EDGE_MIN, CLOSED_EDGE_SHARE * edge_deg))
 
         lat1, lon1 = gy[:, 0], gx[0, :]
         d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
@@ -303,6 +419,9 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
                 cand.append({'kind': kind, 'lon': lon_v, 'lat': lat_v,
                              'val': v, 'prom': prom})
 
+        if drawn is not None and cand:
+            cand = _closed_only(cand, drawn, gx, gy, extent, d_deg, neigh_deg)
+
         cand.sort(key=lambda c: -c['prom'])
         kept = []
         for c in cand:
@@ -311,6 +430,21 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
                             c['lat'] - k['lat']) < sep_deg for k in kept):
                 continue
             kept.append(c)
+
+        if drawn is not None and kept:
+            # A center this near the edge is new (CLOSED_EDGE_SHARE): draw
+            # its two lines of type whole, just inside.
+            try:
+                ax.apply_aspect()
+                bb = ax.get_position()
+                fw, fh = ax.figure.get_size_inches()
+                pad_y = 1.25 * fontsize * (extent[3] - extent[2]) / max(bb.height * fh * 72.0, 1e-6)
+                pad_x = 1.6 * fontsize * (extent[1] - extent[0]) / max(bb.width * fw * 72.0, 1e-6)
+                for c in kept:
+                    c['lon'] = float(np.clip(c['lon'], extent[0] + pad_x, extent[1] - pad_x))
+                    c['lat'] = float(np.clip(c['lat'], extent[2] + pad_y, extent[3] - pad_y))
+            except Exception:
+                pass
 
         for c in kept:
             txt = c['kind'] + (f"\n{int(round(c['val']))}" if value else '')
@@ -342,11 +476,65 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
         if kept:
             print(f"• Pressure centers from the field: "
                   f"{sum(1 for c in kept if c['kind'] == 'H')} H, "
-                  f"{sum(1 for c in kept if c['kind'] == 'L')} L")
+                  f"{sum(1 for c in kept if c['kind'] == 'L')} L"
+                  + (" (each inside a closed isobar)" if drawn is not None else ""))
         return len(kept)
     except Exception as e:
         logging.warning(f"Pressure-center stamps skipped ({e})")
         return 0
+
+
+def _closed_only(cand, drawn, gx, gy, extent, d_deg, neigh_deg):
+    """``cand`` (mark_pressure_centers' prominent extrema) cut down to the
+    ones inside a closed drawn isobar, each moved onto the contoured
+    surface's own extremum.
+
+    THE MOVE COMES FIRST, and is most of the work. The hunt smooths to about
+    a degree so one low does not yield a dozen centers; the isobars are
+    contoured off a field smoothed a third as hard. So a candidate stands a
+    few cells off the drawn center -- far enough, around a tight low, to be
+    outside its innermost ring, and to read several millibars shallower than
+    the isobar it is supposed to be inside ("984" printed in a 980 ring).
+    Position and value both come off the surface the reader is looking at.
+    """
+    field, levels = drawn
+    half = max(2, int(round(0.5 * neigh_deg / d_deg)))
+    moved, seen = [], set()
+    for c in cand:
+        j = int(np.argmin(np.abs(gy[:, 0] - c['lat'])))
+        i = int(np.argmin(np.abs(gx[0, :] - c['lon'])))
+        j0, j1 = max(0, j - half), min(field.shape[0], j + half + 1)
+        i0, i1 = max(0, i - half), min(field.shape[1], i + half + 1)
+        win = field[j0:j1, i0:i1]
+        if not np.isfinite(win).any():
+            continue
+        k = np.nanargmax(win) if c['kind'] == 'H' else np.nanargmin(win)
+        dj, di = np.unravel_index(int(k), win.shape)
+        jj, ii = j0 + int(dj), i0 + int(di)
+        if (c['kind'], jj, ii) in seen:
+            continue
+        seen.add((c['kind'], jj, ii))
+        moved.append(dict(c, j=jj, i=ii, lon=float(gx[jj, ii]),
+                          lat=float(gy[jj, ii]), val=float(field[jj, ii])))
+    inside = [c for c in moved
+              if extent[0] <= c['lon'] <= extent[1] and extent[2] <= c['lat'] <= extent[3]]
+    elev = None
+    try:
+        import fb_boxology
+        elev = fb_boxology.sample_dem(gx, gy)
+    except Exception:
+        elev = None
+    whole = closed_isobar_filter(inside, field, levels, gx, gy,
+                                 extent=list(extent), elev_m=elev)
+    got = {(c['j'], c['i']) for c in whole}
+    rest = [c for c in inside if (c['j'], c['i']) not in got]
+    if rest:
+        whole += closed_isobar_filter(rest, field, levels, gx, gy,
+                                      extent=list(extent), cut_ok=True,
+                                      elev_m=elev)
+    logging.info(f"Pressure centers: {len(whole)} of {len(cand)} prominent "
+                 f"extrema stand inside a closed isobar.")
+    return whole
 
 
 def mark_pressure_centers_from_da(ax, da, extent=None, **kw):

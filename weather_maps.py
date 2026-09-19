@@ -11793,6 +11793,17 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
         label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
                                               foreground=casing_color), pe.Normal()])
         label.set_fontweight(label_weight)
+    # WHAT WAS DRAWN, left on the axes for the H/L stamper that usually runs
+    # next: the field as handed in (so it can tell this is the same one), the
+    # surface actually contoured, and the levels after the ladder was
+    # extended. It is how a center comes to be tested against the isobars the
+    # reader can see, at forty call sites, without one of them changing. See
+    # fb_pressure_centers.drawn_isobars. Freed with the figure.
+    try:
+        ax._fb_isobars = {'raw': grid_p, 'field': smoothed_p,
+                          'levels': np.asarray(cs.levels, dtype=float)}
+    except Exception:
+        pass
     return cs
 
 def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
@@ -19224,8 +19235,18 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                                    'lon': float(grid_x[y, x]),
                                    'lat': float(grid_y[y, x])})
             _levels = np.asarray(_iso.levels, dtype=float)
+            # The ground under each look, for the terrain guard (see
+            # fb_pressure_centers.TERRAIN_SOFT_M). This chart needs it more
+            # than most: its "MSLP" is the 1000 hPa height over eight, which
+            # over a plateau is a height that was never in the air. None --
+            # offline, first render -- skips the guard and nothing else.
+            import fb_boxology as _bxs
+            _elev = _bxs.sample_dem(grid_x, grid_y)
+            _elev_w = (_bxs.sample_dem(_wide[0], _wide[1])
+                       if _wide is not None else None)
             _closed = _fb_hl.closed_isobar_filter(
-                _found, ps, _levels, grid_x, grid_y, extent=list(EXTENT))
+                _found, ps, _levels, grid_x, grid_y, extent=list(EXTENT),
+                elev_m=_elev)
             _whole = {(c['j'], c['i']) for c in _closed}
             _rest = [c for c in _found if (c['j'], c['i']) not in _whole]
             if _rest and _wide is not None:
@@ -19238,14 +19259,14 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                     [{'kind': c['kind'], 'lon': c['lon'], 'lat': c['lat'],
                       'at': (c['j'], c['i'])} for c in _rest],
                     _pw, _levels, _wide[0], _wide[1], extent=None,
-                    span_deg=max(_fe - _fw, _fn - _fs))
+                    span_deg=max(_fe - _fw, _fn - _fs), elev_m=_elev_w)
                 _closed += [dict(c, j=c['at'][0], i=c['at'][1]) for c in _far]
                 _past = {c['at'] for c in _far}
                 _rest = [c for c in _rest if (c['j'], c['i']) not in _past]
             if _rest:
                 _closed += _fb_hl.closed_isobar_filter(
                     _rest, ps, _levels, grid_x, grid_y, extent=list(EXTENT),
-                    cut_ok=True)
+                    cut_ok=True, elev_m=_elev)
             # L before H again, as the hunt found them: the dedupe below
             # keeps whichever of a close pair it meets first.
             _closed.sort(key=lambda c: c['kind'] != 'L')
@@ -19300,9 +19321,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             try:
                 import fb_boxology as _bx
                 _cs = list(locals().get('_centers') or [])
+                _ew = locals().get('_elev_w')          # the stamps' copy, if they ran
                 _bo.draw_layers(
                     ax, _wide[0], _wide[1], _wide[2], _wide[3], list(EXTENT),
-                    hours=12.0, elev_m=_bx.sample_dem(_wide[0], _wide[1]),
+                    hours=12.0,
+                    elev_m=_ew if _ew is not None else _bx.sample_dem(_wide[0], _wide[1]),
                     hl_at=[(c['lon'], c['lat']) for c in _cs], centers=_cs,
                     iso_hpa=_iso_hpa)     # draw_isobars' interval, just above
                 _thk_key += _bo.layer_key_handles(True)

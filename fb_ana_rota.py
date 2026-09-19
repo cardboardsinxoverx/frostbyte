@@ -65,7 +65,15 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #   thickness  2026-09-19  the boxology boxes and the air-mass origin layers on
 #                          every region's analysis and at every forecast hour,
 #                          and H/L stamps only inside a closed isobar
-CHART_EPOCH = {"thickness": "2026-09-19"}
+#              2026-09-19b the terrain guard took the plateau highs off it
+#   mslp       2026-09-19  the surface chart's H/L stamps: closed isobar and
+#                          terrain guard (fb_pressure_centers)
+#   slpprecip, cprecip, ceil, vis
+#              2026-09-19  the same two rules on forecast_maps' stamped MSLP
+#                          overlay, which all four draw
+CHART_EPOCH = {"thickness": "2026-09-19b", "mslp": "2026-09-19",
+               "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
+               "ceil": "2026-09-19", "vis": "2026-09-19"}
 
 
 def refresh_s(region_key):

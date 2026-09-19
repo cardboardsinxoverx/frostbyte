@@ -379,3 +379,12 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
     assert G.fan_key(["/py", "/x/forecast_maps.py", "vort500", "--model", "gfs",
                       "--fhr", "0-36/3"]) == "forecast_maps.py vort500 --model gfs"
     assert R.epoch(["/py", "x.py"]) == [] and R.epoch([]) == []
+    # every chart whose H/L stamps changed that day is on the list: the surface
+    # chart, and the four forecast products that draw the stamped MSLP overlay
+    import inspect
+
+    import forecast_maps as fm
+    for sub in ("mslp", "slpprecip", "cprecip", "ceil", "vis"):
+        assert sub in R.CHART_EPOCH, sub
+    for run in (fm.run_slpprecip, fm.run_cprecip, fm.run_ceil, fm.run_vis):
+        assert "_draw_mslp_overlay(" in inspect.getsource(run)
