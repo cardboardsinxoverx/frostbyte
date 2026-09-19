@@ -1,0 +1,294 @@
+"""A fan piece opens on its data: the engine half (forecast_maps).
+
+Evan, 2026-09-19: "the products in the forecast tab of the charts section in
+mesoanalysis load VERY slow". Measured that morning, a GFS thickness piece
+(twelve hours) was 73 s and showed its first hour at 45 s: frame 0 sat alone
+in the parent for half a minute while UCAR cut three 12-hour windows, five
+cores idle behind it, and then the pool rendered eleven frames in under
+thirty seconds while the PARENT idled. None of those windows was kept, so the
+vorticity fan a minute later paid for the same 500 mb window again.
+
+What this pins, with no network and no fork:
+  * an isobaric NCSS reply is kept on disk and found again without a request,
+    but only when it COVERS what was asked (a cycle mid-post answers short);
+  * a feed that carries RH is not asked for the two fields that only rebuild
+    it;
+  * a series already on disk is found without opening UCAR's catalog;
+  * the engine says which hours it will try (ANIM_HOURS);
+  * the child that fetches the NEXT piece replays what frame 0 read -- the
+    THREDDS levels over the next window, ECMWF's messages at the same steps
+    RELATIVE to each hour -- and there is no child when there is no hint.
+test_fan_rota.py has the launcher's half (the hint, and what ANIM_HOURS is
+for); test_ecmwf_open.py the ECMWF fetcher.
+"""
+import json
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pytest
+
+import forecast_maps as fm
+
+RUN = datetime(2026, 9, 19, 0, tzinfo=timezone.utc)
+CORE = list(fm._ISO_CORE) + [fm._ISO_RH, fm._ISO_Q, fm._ISO_DPT]
+
+
+def _nc_bytes(hours, names):
+    """An NCSS-shaped reply: a time axis and a field per name."""
+    import netCDF4
+    ds = netCDF4.Dataset("reply.nc", mode="w", memory=4096)
+    ds.createDimension("time", len(hours))
+    ds.createDimension("y", 3)
+    ds.createDimension("x", 4)
+    tv = ds.createVariable("time", "f8", ("time",))
+    tv.units = "hours since 2026-09-19T00:00:00Z"
+    tv[:] = list(hours)
+    ds.createVariable("lat", "f4", ("y",))[:] = [30.0, 35.0, 40.0]
+    ds.createVariable("lon", "f4", ("x",))[:] = [-100.0, -95.0, -90.0, -85.0]
+    for n in names:
+        v = ds.createVariable(n, "f4", ("time", "y", "x"))
+        v[:] = np.ones((len(hours), 3, 4), dtype="f4")
+    return bytes(ds.close())
+
+
+class _Query:
+    def __init__(self):
+        self.asked = {}
+
+    def __getattr__(self, name):
+        def rec(*a, **k):
+            self.asked[name] = a or k
+            return self
+        return rec
+
+
+class FakeUCAR:
+    """TDSCatalog(url).datasets[0].subset() -> this. Counts what it costs."""
+    def __init__(self, variables, reply_hours):
+        self.variables = set(variables)
+        self.reply_hours = reply_hours
+        self.catalog_opens = 0
+        self.requests = []
+        self.datasets = [self]
+
+    def __call__(self, _url):
+        self.catalog_opens += 1
+        return self
+
+    def subset(self):
+        return self
+
+    def query(self):
+        return _Query()
+
+    def get_data_raw(self, q):
+        names = list(q.asked["variables"])
+        self.requests.append(names)
+        return _nc_bytes(self.reply_hours, names)
+
+
+@pytest.fixture
+def gfs(tmp_path, monkeypatch):
+    import fb_fcst_cache
+    monkeypatch.setattr(fb_fcst_cache, "CACHE_ROOT", str(tmp_path / "fc"))
+    monkeypatch.setattr(fb_fcst_cache, "DISABLED", False)
+    monkeypatch.setattr(fm, "MODEL", "gfs")
+    monkeypatch.setattr(fm, "RUN_DT", RUN)
+    monkeypatch.setattr(fm, "RUN_PIN", None)
+    monkeypatch.setattr(fm, "_PIN_CAT", None)
+    monkeypatch.setattr(fm, "VALID_DT", None)
+    monkeypatch.setattr(fm, "HOURS_SPAN", (RUN + timedelta(hours=36),
+                                           RUN + timedelta(hours=69)))
+    monkeypatch.setattr(fm, "_TR_CACHE", {})
+    monkeypatch.setattr(fm, "_S2D_CACHE", {})
+    monkeypatch.setattr(fm, "_DS_VARS", {})
+    monkeypatch.setattr(fm, "_throttle", lambda: None)
+
+    def ucar(variables=CORE[:5], reply_hours=range(36, 70, 3)):
+        u = FakeUCAR(variables, list(reply_hours))
+        monkeypatch.setattr(fm, "TDSCatalog", u)
+        return u
+    return ucar
+
+
+def test_an_isobaric_window_is_kept_and_found_without_a_request(gfs):
+    u = gfs()
+    data, used = fm._ncss_fetch(CORE, 50000, "range")
+    assert len(u.requests) == 1
+    # RH is on this feed, so the two fields that only rebuild it are not cut
+    assert fm._ISO_RH in used
+    assert fm._ISO_Q not in u.requests[0] and fm._ISO_DPT not in u.requests[0]
+    # ...the next process: no catalog, no request, the same fields
+    u2 = gfs()
+    data2, used2 = fm._ncss_fetch(CORE, 50000, "range")
+    assert (u2.catalog_opens, u2.requests) == (0, [])
+    assert sorted(used2) == sorted(used)
+    assert len(fm._ncss_times(data2)) == 12
+    # another level, another window: each its own entry
+    fm._ncss_fetch(CORE, 85000, "range")
+    assert len(u2.requests) == 1
+
+
+def test_a_feed_without_rh_still_gets_its_fallback(gfs):
+    u = gfs(variables=list(fm._ISO_CORE) + [fm._ISO_DPT])     # HRRR's feed
+    _data, used = fm._ncss_fetch(CORE, 50000, "range")
+    assert fm._ISO_DPT in used and fm._ISO_DPT in u.requests[0]
+
+
+def test_a_window_that_stops_short_is_not_kept(gfs):
+    """A cycle still posting answers a window with the hours it has. Kept,
+    that reply would pin every later fan to a run that stopped at F048."""
+    u = gfs(reply_hours=range(36, 49, 3))
+    fm._ncss_fetch(CORE, 50000, "range")
+    u2 = gfs()                                     # an hour later: all posted
+    data, _used = fm._ncss_fetch(CORE, 50000, "range")
+    assert len(u2.requests) == 1, "the short reply was served from disk"
+    assert len(fm._ncss_times(data)) == 12
+    assert len(u.requests) == 1
+
+
+def test_an_hour_is_only_kept_when_it_is_that_hour(gfs, monkeypatch):
+    monkeypatch.setattr(fm, "HOURS_SPAN", None)
+    want = RUN + timedelta(hours=60)
+    gfs(reply_hours=[54])                          # NCSS's nearest: not it
+    fm._ncss_fetch(CORE, 50000, want)
+    u2 = gfs(reply_hours=[60])
+    fm._ncss_fetch(CORE, 50000, want)
+    assert len(u2.requests) == 1, "the wrong hour was kept and served"
+    u3 = gfs(reply_hours=[60])
+    fm._ncss_fetch(CORE, 50000, want)
+    assert u3.requests == []
+
+
+def test_a_series_on_disk_is_found_without_opening_the_catalog(gfs):
+    """The series path opened UCAR's catalog and dataset description BEFORE
+    looking at its own disk cache -- two round trips, one second to twenty,
+    on a piece whose every reply was already cached."""
+    names = ["Pressure_reduced_to_MSL_msl"]
+    u = gfs(variables=CORE[:5] + names)
+    got = fm._thredds_series(names)
+    assert got is not None and got["var"] == names[0]
+    assert u.catalog_opens >= 1 and len(u.requests) == 1
+    # the next process
+    fm._S2D_CACHE.clear()
+    fm._DS_VARS.clear()
+    u2 = gfs(variables=CORE[:5] + names)
+    assert fm._thredds_series(names) is not None
+    assert (u2.catalog_opens, u2.requests) == (0, [])
+    # a name the kept list does not have is looked for on the live feed (a
+    # cycle still posting grows new variables), and then remembered
+    late = ["Total_precipitation_surface_Mixed_intervals_Accumulation"]
+    fm._S2D_CACHE.clear()
+    u3 = gfs(variables=CORE[:5] + names + late)
+    assert fm._thredds_series(late) is not None
+    assert u3.catalog_opens >= 1
+    assert late[0] in fm._ds_variables()
+
+
+def test_the_engine_says_which_hours_it_will_try():
+    import inspect
+    src = inspect.getsource(fm.main)
+    said = src.find('print("ANIM_HOURS "')
+    assert 0 <= said < src.find("made = wm.render_hours("), \
+        "the rota must hear the ladder before the first frame"
+
+
+# ---------------------------------------------------------------------------
+# the child that fetches the next piece
+# ---------------------------------------------------------------------------
+def test_no_hint_no_child(gfs, monkeypatch):
+    gfs()
+    monkeypatch.setattr(fm.os, "fork", lambda: pytest.fail("forked"))
+    fm._TR_CACHE[("gfs", 50000)] = {}
+    assert fm._start_next_piece_prefetch("", "thickness", 36) is None
+    fm._TR_CACHE.clear()                           # a hint, nothing to replay
+    assert fm._start_next_piece_prefetch("72-105/3", "thickness", 36) is None
+
+
+def test_the_child_asks_for_the_same_levels_over_the_next_window(gfs,
+                                                                monkeypatch):
+    gfs()
+    loaded, series = [], []
+    monkeypatch.setattr(fm, "_thredds_load",
+                        lambda lv: loaded.append((lv, fm.HOURS_SPAN)))
+    monkeypatch.setattr(
+        fm, "_thredds_series",
+        lambda names, need_bounds=False, stride=None, vlevel=None:
+        series.append((names, need_bounds, stride, vlevel, fm.HOURS_SPAN)))
+    nxt = (RUN + timedelta(hours=72), RUN + timedelta(hours=105))
+    fm._prefetch_child(list(range(72, 106, 3)), [50000, 100000],
+                       [("gfs", ("Pressure_reduced_to_MSL_msl",), 1, False,
+                         None)], [], 36)
+    assert loaded == [(50000, nxt), (100000, nxt)]
+    assert series == [(["Pressure_reduced_to_MSL_msl"], False, 1, None, nxt)]
+
+
+def test_the_child_replays_ecmwf_requests_relative_to_each_hour(monkeypatch):
+    """Frame 0 (F138) read its own step and, for the rain, the step BEFORE
+    it. Over the next piece that is each hour's own step and the one before
+    THAT on the model's ladder -- six hours back past F144, not three."""
+    import fb_ecmwf_open
+    asked = []
+    monkeypatch.setattr(fm, "MODEL", "ecmwf")
+    monkeypatch.setattr(fm, "RUN_DT", RUN)
+    monkeypatch.setattr(fb_ecmwf_open, "fetch",
+                        lambda run, fhr, sels: asked.append((fhr, sels)))
+    pl = [dict(param="gh", levtype="pl", levelist="500")]
+    tp = [dict(param="tp", levtype="sfc")]
+    fm._prefetch_child([144, 150, 156], [], [],
+                       [(138, pl), (138, tp), (135, tp)], 138)
+    def flat(pairs):
+        return sorted((f, json.dumps(s, sort_keys=True)) for f, s in pairs)
+    assert flat(asked) == flat([(144, pl), (144, tp), (141, tp),
+                                (150, pl), (150, tp), (144, tp),
+                                (156, pl), (156, tp), (150, tp)])
+
+
+def test_q_is_only_asked_for_when_the_level_has_no_rh(monkeypatch):
+    import fb_ecmwf_open
+    monkeypatch.setattr(fm, "RUN_DT", RUN)
+    ents = [dict(param="r", levtype="pl", levelist="500"),
+            dict(param="gh", levtype="pl", levelist="50")]
+    monkeypatch.setattr(fb_ecmwf_open, "index", lambda run, fhr: ents)
+    assert fm._ecmwf_level_has(60, "r", "500")
+    assert not fm._ecmwf_level_has(60, "r", "50")
+
+    def down(run, fhr):
+        raise RuntimeError("no index")
+    monkeypatch.setattr(fb_ecmwf_open, "index", down)
+    assert not fm._ecmwf_level_has(60, "r", "500"), \
+        "an unreadable index asks for the fallback too, as it always did"
+
+
+def test_the_forecast_cache_has_a_ceiling(tmp_path, monkeypatch):
+    """ECMWF's messages are the whole planet each, about a megabyte: 1.2 GB
+    for one thickness fan. Age alone (48 h) would let a few products over a
+    few cycles take tens of GB, so past a ceiling the least recently used
+    entries go -- but never what the last ten minutes touched, which is a fan
+    being built right now."""
+    import os
+    import time
+    import fb_fcst_cache as fc
+    monkeypatch.setattr(fc, "CACHE_ROOT", str(tmp_path / "fc"))
+    monkeypatch.setattr(fc, "DISABLED", False)
+    monkeypatch.setattr(fc, "_pruned", True)       # no sweep on store
+    monkeypatch.setattr(fc, "MAX_BYTES", 5000)
+    now = time.time()
+    keys = []
+    for i in range(8):                             # 8 x 1000 B, oldest first
+        k = fc.key("ecmwf", "2026091900", "msg", {"i": i}, "grib2")
+        assert fc.store(k, b"x" * 1000)
+        os.utime(fc.local_path(k), (now - 7200 + i * 60,) * 2)
+        keys.append(k)
+    fresh = fc.key("ecmwf", "2026091900", "msg", {"i": "now"}, "grib2")
+    assert fc.store(fresh, b"y" * 1000)            # touched just now
+    n, freed = fc.prune()
+    left = [k for k in keys if fc.lookup(k) is not None]
+    assert (n, freed) == (5, 5000), "back under 80% of the ceiling"
+    assert left == keys[5:], "the least recently used went first"
+    assert fc.lookup(fresh) is not None
+    # nothing old enough to spare: a build in flight is never cut into
+    monkeypatch.setattr(fc, "MAX_BYTES", 1000)
+    for k in keys[5:]:
+        os.utime(fc.local_path(k), None)
+    assert fc.prune() == (0, 0)

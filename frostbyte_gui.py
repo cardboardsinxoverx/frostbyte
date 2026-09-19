@@ -17525,7 +17525,7 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run="", frames=None):
+                      asked=None, run="", frames=None, tried=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
         hours already filed, so nothing was), or None (nothing of THIS piece
@@ -17614,13 +17614,37 @@ class WeatherLauncherApp(QMainWindow):
         # So a declined hour is stamped and asked for again once it is older
         # than the model's cadence, the same clock the hours themselves keep;
         # and a new cycle starts with no skips at all (_fan_on_run).
+        #
+        # DECLINED IS NOT THE SAME AS LOST. `tried` is the engine's own list
+        # of the hours it set out to render (ANIM_HOURS: the asked-for range
+        # snapped to the model's ladder). An asked-for hour that is not on it
+        # was declined, and is skipped as above. One that IS on it and did
+        # not come back was lost in the rendering -- a fetch that gave up, a
+        # worker that died -- and the model posts it perfectly well: it stays
+        # missing, so the next piece asks again. Once. A second loss files it
+        # with the declined ones, or an hour that can never render would be
+        # the F213 stall all over again. (No `tried`: an engine that does not
+        # say, judged the old way.)
         have = {int(x) for x in got}
         skip = {h: at for h, at in self._fan_skips(rec, now_, stale_s).items()
                 if int(h) not in have}
+        fails = {str(h): int(n) for h, n in (rec.get("fails") or {}).items()
+                 if str(h).isdigit() and int(h) not in have}
+        on_ladder = None if tried is None else {int(h) for h in tried}
         for h in (asked or []):
-            if int(h) not in have:
-                skip.setdefault(str(int(h)), now_)
+            h = int(h)
+            if h in have:
+                continue
+            if on_ladder is not None and h in on_ladder:
+                fails[str(h)] = fails.get(str(h), 0) + 1
+                if fails[str(h)] < 2:
+                    logging.info("fan index: F%03d of %s was tried and did "
+                                 "not land — it will be asked for once more",
+                                 h, key)
+                    continue
+            skip.setdefault(str(h), now_)
         idx[key] = {"run": str(run or ""), "hours": got, "skip": skip,
+                    "fails": fails,
                     "stamps": stamps, "built": now_, "fps": int(fps or 8)}
         # Drop frames the three-day preview sweep has already taken, and any
         # product left with none — the index cannot grow forever on the
@@ -17904,7 +17928,21 @@ class WeatherLauncherApp(QMainWindow):
             b = a + step                 # --animate needs a RANGE, not an hour
         # The WHOLE fan's lead, so the piece runs the model the fan names and
         # files under the fan's own key (see _fcst_anim_spec).
-        return self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
+        piece = self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
+        # ...and THE PIECE AFTER IT, named now, as the --fhr it will be asked
+        # with. The engine's parent process idles while its pool renders, and
+        # spends that fetching this window into the on-disk caches, so the
+        # next piece opens on its data instead of on half a minute of UCAR
+        # (forecast_maps._start_next_piece_prefetch). Only a hint: a fan that
+        # is re-aimed, or a piece that comes back short, just fetches as it
+        # always did.
+        after = missing[FAN_CHUNK:2 * FAN_CHUNK]
+        if piece is not None and after:
+            a2, b2 = after[0], after[-1]
+            if a2 == b2:
+                b2 = a2 + step
+            piece["next_fhr"] = f"{a2}-{b2}/{step}"
+        return piece
 
     def _fan_build(self, spec):
         """Run one fan in a background lane and file it when it lands.
@@ -17948,6 +17986,7 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_out = []
         self._fan_hours = []             # what the engine says it rendered
         self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
+        self._fan_tried = None           # ...and the hours it tried (ANIM_HOURS)
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._fan_read(p))
         proc.finished.connect(
@@ -17974,6 +18013,10 @@ class WeatherLauncherApp(QMainWindow):
         # _live_frame_move); _fan_read files each one and the page lights
         # its square then, not when the piece lands minutes later.
         env["FB_FRAMES_LIVE"] = "1"
+        # ...and THE NEXT PIECE'S WINDOW, which the engine fetches into the
+        # on-disk caches while this piece's pool renders (_fan_next_piece).
+        if spec.get("next_fhr"):
+            env["FB_FAN_NEXT"] = str(spec["next_fhr"])
         self._fan_live = {}
         _start_lane(proc, cmd[0], cmd[1:], env=env)
         self._fan_watchdog(proc, spec)
@@ -18028,6 +18071,13 @@ class WeatherLauncherApp(QMainWindow):
         m = re.search(r"^ANIM_RUN (\d{10})\s*$", chunk, re.M)
         if m:
             self._fan_run = m.group(1)
+        # ...and the hours it is going to TRY (ANIM_HOURS): what is left of
+        # the asked-for range once the engine has snapped it to the model's
+        # ladder. An hour outside this list was declined; one inside it that
+        # never lands was lost. _fan_register files the two differently.
+        m = re.search(r"^ANIM_HOURS ([\d,]+)\s*$", chunk, re.M)
+        if m:
+            self._fan_tried = [int(t) for t in m.group(1).split(",") if t]
         run = getattr(self, "_fan_run", "")
         landed = False
         for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
@@ -18103,11 +18153,13 @@ class WeatherLauncherApp(QMainWindow):
         run = getattr(self, "_fan_run", "") or next(
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
+        tried = getattr(self, "_fan_tried", None)
         self._fan_proc = None
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
         self._fan_run = ""
+        self._fan_tried = None
         self._fan_live = {}
         if proc is not None:
             try:
@@ -18162,7 +18214,7 @@ class WeatherLauncherApp(QMainWindow):
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
                                    asked=spec.get("hours"), run=run,
-                                   frames=announced)
+                                   frames=announced, tried=tried)
         if filed is None:
             # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
             # on an hour. Announcing "Pre-built" and going straight back for

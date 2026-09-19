@@ -14,8 +14,9 @@ driven by *forecast* fields from any of five freely available models:
   hrrr   HRRR 2.5 km         UCAR THREDDS NCSS      F000–F048 (F19+ only
                                                     on 00/06/12/18z runs)
   ecmwf  ECMWF IFS 0.25°     ECMWF open data        F000–F360 (3-hourly to
-         (the free open-data feed COD plots)        F144, then 6-hourly;
-                                                    00z/12z cycles)
+         (the free open-data feed COD plots;        F144, then 6-hourly;
+          read off its Google/AWS mirrors first,    00z/12z cycles)
+          the throttled portal last: fb_ecmwf_open)
 
 The rendering engine is weather_maps.py, untouched: this script only
 swaps wm.fetch_upper_air_model for a model-aware forecast fetcher (the
@@ -342,11 +343,11 @@ def _apply_run_pin(command=None, need_fhr=0):
     if md['kind'] == 'nomads_filter':
         url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'))
                + md['file_tpl'].format(hh=RUN_PIN.hour, fhr=0) + '.idx')
-    else:   # ecmwf
-        url = _ecmwf_index_url(_ecmwf_url(RUN_PIN, 0))
-    ok = _retry(lambda: requests.head(url, timeout=20,
-                                      allow_redirects=True).status_code,
-                'run-pin probe', tries=2) == 200
+        ok = _retry(lambda: requests.head(url, timeout=20,
+                                          allow_redirects=True).status_code,
+                    'run-pin probe', tries=2) == 200
+    else:   # ecmwf: any mirror, the throttled portal last
+        ok = _ecmwf_posted(RUN_PIN)
     if not ok:
         raise RuntimeError(f"{md['label']} {RUN_PIN:%Y-%m-%d %HZ} isn't "
                            f"reachable (not posted yet, or purged){hint}.")
@@ -402,6 +403,10 @@ def list_runs():
 
         def _probe_cand(item):
             run, u, fb = item
+            if md['kind'] == 'ecmwf':
+                # buckets first: six throttled HEADs at the portal is how a
+                # busy afternoon listed "no cycles found"
+                return run if _ecmwf_posted(run) else None
             targets = [u]
             if fb:
                 targets.append(fb)
@@ -650,13 +655,54 @@ def _ncss_fetch(varnames, level, time_sel):
     (HOURS_SPAN window), a datetime, or None (dataset default). Returns
     (netCDF data, [vars actually requested]) — vars missing from the dataset
     are dropped up front so one absent field can't 400 the whole request
-    (the HRRR isobaric-RH case)."""
+    (the HRRR isobaric-RH case).
+
+    KEPT ON DISK (fb_fcst_cache), like the surface series always were. These
+    windows were the one reply this suite threw away: UCAR takes 7-30 s to
+    cut one (measured 2026-09-19, GFS 12-hour windows), a thickness frame
+    needs three, and every product asks for the same variable group -- so the
+    500 mb window the thickness fan paid for was paid for again by the
+    vorticity fan a minute later, and frame 0 of every piece of every fan sat
+    half a minute on the server with five cores idle behind it. A reply is
+    only kept (and only believed) when it COVERS what was asked: a cycle
+    mid-post answers a window short, and the nearest hour instead of the
+    asked-for one."""
     md = _md()
+    st = int(md.get('stride', 1))
+    ck = None
+    if time_sel is not None:
+        ck = _fc_cache().key(
+            MODEL, RUN_DT, 'ncssiso',
+            {'cat': _active_catalog(), 'vars': sorted(varnames),
+             'level': level, 'stride': st, 'box': BOX,
+             'span': ([HOURS_SPAN[0], HOURS_SPAN[1]]
+                      if time_sel == 'range' else None),
+             'valid': None if time_sel == 'range' else time_sel},
+            ext='nc')
+    raw = _fc_cache().lookup(ck, min_bytes=1024)
+    if raw is not None:
+        try:
+            data = _ncss_open(raw)
+            if _ncss_covers(data, time_sel):
+                logging.info(f"    Reusing the cached {md['label']} "
+                             f"{int(level / 100)} hPa reply "
+                             f"({len(raw) / 1e6:.1f} MB).")
+                return data, [v for v in varnames if v in data.variables]
+            logging.info(f"    Cached {md['label']} {int(level / 100)} hPa "
+                         f"reply was written before the run finished "
+                         f"posting; downloading it again.")
+        except Exception as e:
+            logging.debug(f"fcst_cache: cached isobaric reply unreadable ({e}).")
 
     def go():
         ds = TDSCatalog(_active_catalog()).datasets[0].subset()
         avail = set(ds.variables)
         use = [v for v in varnames if v in avail]
+        if _ISO_RH in use:
+            # Q and DPT are read for one thing, rebuilding RH on a feed that
+            # has none (fetch_thredds_upper). A feed that carries RH was
+            # being asked to cut two more fields per level for nobody.
+            use = [v for v in use if v not in (_ISO_Q, _ISO_DPT)]
         if not use:
             return None, []
         query = ds.query()
@@ -665,16 +711,78 @@ def _ncss_fetch(varnames, level, time_sel):
         query.add_lonlat(True)
         query.variables(*use)
         query.vertical_level([level])
-        st = int(md.get('stride', 1))
         if st > 1:
             query.add_query_parameter(horizStride=st)
         if time_sel == 'range':
             query.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
         elif time_sel is not None:
             query.time(time_sel)
-        return ds.get_data(query), use
+        return ds.get_data_raw(query), use     # raw bytes, so they can be kept
 
-    return _retry(go, f"{md['label']} NCSS")
+    raw, use = _retry(go, f"{md['label']} NCSS")
+    if raw is None:
+        return None, []
+    data = _ncss_open(raw)
+    if _ncss_covers(data, time_sel):
+        _fc_cache().store(ck, raw, min_bytes=1024)
+    return data, use
+
+
+_DS_VARS = {}             # catalog URL -> the dataset's variable names
+
+
+def _ds_variables(fresh=False):
+    """The active dataset's variable names: memory, then disk, then UCAR
+    (``fresh`` goes straight to UCAR and keeps what it learns). See
+    _thredds_series for why the list is worth keeping."""
+    cat = _active_catalog()
+    if not fresh and cat in _DS_VARS:
+        return _DS_VARS[cat]
+    ck = _fc_cache().key(MODEL, RUN_DT, 'dsvars', {'cat': cat}, ext='json')
+    names = None
+    if not fresh:
+        raw = _fc_cache().lookup(ck, min_bytes=2)
+        if raw:
+            try:
+                names = set(json.loads(raw.decode('utf-8')))
+            except Exception:                                 # noqa: BLE001
+                names = None
+    if not names:
+        ds = _retry(lambda: TDSCatalog(cat).datasets[0].subset(),
+                    f"{_md()['label']} catalog")
+        names = set(ds.variables)
+        if names:
+            _fc_cache().store(ck, json.dumps(sorted(names)).encode('utf-8'),
+                              min_bytes=2)
+    _DS_VARS[cat] = names
+    return names
+
+
+def _ncss_open(raw):
+    """netCDF4 Dataset over an NCSS reply's bytes, left open for the caller
+    to read. On a build that cannot open HDF5 from memory the temp file is
+    unlinked at once (the open handle keeps it readable)."""
+    data, tmp = _open_nc_bytes(raw)
+    if tmp:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return data
+
+
+def _ncss_covers(data, time_sel):
+    """Does this isobaric reply hold what was asked of it? A window has to
+    reach its far end, an hour has to BE that hour (NCSS hands back the
+    nearest one it has, which for a cycle still posting is an earlier one)."""
+    if time_sel is None:
+        return False
+    times = _ncss_times(data)
+    if not times:
+        return False
+    if time_sel == 'range':
+        return times[-1] >= HOURS_SPAN[1] - timedelta(seconds=5400)
+    return min(abs((t - time_sel).total_seconds()) for t in times) <= 5400
 
 
 def _thredds_load(level):
@@ -1106,16 +1214,24 @@ def _ecmwf_resolve_run():
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
             if run > now - timedelta(hours=7):
                 continue
-            try:
-                r = requests.head(_ecmwf_index_url(_ecmwf_url(run, 0)), timeout=20,
-                                  allow_redirects=True)
-                if r.status_code == 200:
-                    RUN_DT = run
-                    logging.info(f"ECMWF IFS cycle: {run:%Y-%m-%d %HZ} (open data)")
-                    return
-            except Exception:
-                continue
-    raise RuntimeError("No recent ECMWF open-data cycle reachable at data.ecmwf.int.")
+            # Any mirror, buckets first (fb_ecmwf_open): the portal alone
+            # answers a busy fan with 429s, and a throttled probe here read
+            # as "no cycle reachable" for a run that was up everywhere.
+            if _ecmwf_posted(run):
+                RUN_DT = run
+                logging.info(f"ECMWF IFS cycle: {run:%Y-%m-%d %HZ} (open data)")
+                return
+    raise RuntimeError("No recent ECMWF open-data cycle reachable on any mirror.")
+
+
+def _ecmwf_posted(run):
+    """Is this cycle's step 0 up on ANY open-data mirror?"""
+    try:
+        import fb_ecmwf_open
+        return fb_ecmwf_open.posted(run)
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"ECMWF posting probe failed for {run:%Y%m%d%H}: {e}")
+        return False
 
 
 def _ecmwf_url(run, fhr):
@@ -1132,45 +1248,182 @@ def _ecmwf_index_url(url):
 
 
 def _ecmwf_fetch_grib(run, fhr, selectors):
-    """Byte-range fetch of individual GRIB messages using the open-data
-    .index sidecar (JSON lines with _offset/_length), concatenated into a
-    temp .grib2. ``selectors`` is a list of dicts matched against index
-    entries (param / levtype / levelist)."""
-    url = _ecmwf_url(run, fhr)
+    """The GRIB messages of step ``fhr`` that match ``selectors`` (dicts
+    matched against the open-data index: param / levtype / levelist),
+    concatenated into a temp .grib2 the caller unlinks.
 
-    def _get_idx():
-        r = requests.get(_ecmwf_index_url(url), timeout=60)
-        r.raise_for_status()
-        return r
-    idx = _retry(_get_idx, 'ECMWF index')
-    picks = []
-    for line in idx.text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        for sel in selectors:
-            if all(str(e.get(k, '')) == str(v) for k, v in sel.items()):
-                picks.append((int(e['_offset']), int(e['_length'])))
-                break
-    if not picks:
-        raise RuntimeError(f"No index entries matched {selectors} in "
-                           f"{_ecmwf_index_url(url)}")
-    blob = b''
-    for off, length in picks:
-        def _get_part(off=off, length=length):
-            r = requests.get(url, timeout=120,
-                             headers={'Range': f'bytes={off}-{off + length - 1}'})
-            r.raise_for_status()
-            return r.content
-        blob += _retry(_get_part, 'ECMWF byte-range')
+    The fetching is fb_ecmwf_open's: cloud mirrors before the throttled
+    portal, the ranges side by side on one kept-alive session, and every
+    message kept on disk for the cycle's life. This used to be one fresh
+    connection per message against data.ecmwf.int, each behind the 1.2 s
+    politeness gap -- about 25 a frame -- and with six frame workers at it the
+    portal answered 429 to most of them. A frame of an ECMWF fan was 96 s of
+    wall clock for 14 s of work (measured 2026-09-19); see that module."""
+    import fb_ecmwf_open
+
+    def _go():
+        return fb_ecmwf_open.fetch(run, fhr, selectors)
+    # One retry, and no politeness gap (it spaces requests to UCAR and
+    # NOMADS; a bucket needs none). _structural_400 still stops a step that
+    # is not posted from being asked for twice.
+    try:
+        blob = _go()
+    except Exception as e:
+        if _structural_400(str(e)):
+            raise
+        logging.warning(f"ECMWF fetch hiccup ({str(e)[:120]}); retrying in 3s...")
+        time.sleep(3)
+        blob = _go()
     tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
     tf.write(blob)
     tf.close()
     return tf.name
+
+
+def _ecmwf_level_has(fhr, param, lev):
+    """Does step ``fhr``'s index list ``param`` on pressure level ``lev``?
+    False when the index cannot be read (the caller then asks for the
+    fallback too, as it always used to)."""
+    try:
+        import fb_ecmwf_open
+        return any(str(e.get('param')) == param
+                   and str(e.get('levtype')) == 'pl'
+                   and str(e.get('levelist')) == str(lev)
+                   for e in fb_ecmwf_open.index(RUN_DT, fhr))
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def _ecmwf_ladder():
+    """Every step the oper open data posts (see _snap_ecmwf)."""
+    return list(range(0, 145, 3)) + list(range(150, 361, 6))
+
+
+# ---------------------- the next piece, fetched ahead ----------------
+# THE PARENT IS IDLE WHILE ITS POOL RENDERS. A fan is built a piece at a time
+# (frostbyte_gui's rota, twelve hours to a piece), and every piece began the
+# same way: frame 0 alone in the parent, waiting on the network -- half a
+# minute of UCAR cutting three 12-hour windows for a GFS thickness piece --
+# with the five other cores idle behind it; then eleven frames through the
+# pool in under thirty seconds while the PARENT idled. Measured 2026-09-19: a
+# GFS piece whose windows were already on disk took 39 s, not 73, and showed
+# its first hour at 17 s, not 45.
+#
+# So the rota says what the piece after this one will be (FB_FAN_NEXT, an
+# --fhr spec) and, once frame 0 has shown what this product reads, a forked
+# child asks for the same things over the next window: into the on-disk
+# caches and nowhere else (fb_fcst_cache for the THREDDS windows,
+# fb_ecmwf_open for ECMWF's messages). The next piece is a new process that
+# knows nothing of this; it just finds its replies on disk. A guess that is
+# wrong -- the rota re-aimed, a frame failed and the next window shifted --
+# costs one unused download and nothing else.
+_PREFETCH_PID = None
+
+
+def _start_next_piece_prefetch(next_spec, command, hour0):
+    """Fork the child that fetches the next piece's data. The pid, or None
+    when there is nothing to do (no hint, no fork, nothing replayable)."""
+    global _PREFETCH_PID
+    if not next_spec or not hasattr(os, 'fork') or _PREFETCH_PID:
+        return None
+    try:
+        hours2 = _preflight_hours(
+            _parse_fhr_spec(next_spec, MODELS[MODEL]['max_fhr']), command)
+    except Exception:                                         # noqa: BLE001
+        return None
+    levels = [lv for (m, lv) in _TR_CACHE if m == MODEL]
+    # need_bounds series carry no window in their key (the whole posted axis
+    # comes down once and is already on disk); the instantaneous ones do.
+    series = [k for k in _S2D_CACHE if k[0] == MODEL and not k[3]]
+    ec = []
+    if MODEL == 'ecmwf':
+        try:
+            import fb_ecmwf_open
+            ec = list(fb_ecmwf_open.REQUESTS)
+        except Exception:                                     # noqa: BLE001
+            ec = []
+    if not hours2 or not (levels or series or ec):
+        return None
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        pid = os.fork()
+    except OSError:
+        return None
+    if pid:
+        _PREFETCH_PID = pid
+        logging.info(f"Fetching the next piece's data (F{hours2[0]:03d}-"
+                     f"F{hours2[-1]:03d}) in the background while this one "
+                     f"renders.")
+        return pid
+    code = 0
+    try:                                  # ---- the child; never returns ----
+        wm._frame_worker_dies_with(os.getppid())
+        # Silent: the rota parses this process's output line by line.
+        logging.disable(logging.CRITICAL)
+        sys.stdout = open(os.devnull, 'w')
+        _prefetch_child(hours2, levels, series, ec, hour0)
+    except BaseException:                                     # noqa: BLE001
+        code = 1
+    finally:
+        os._exit(code)
+
+
+def _prefetch_child(hours2, levels, series, ec, hour0):
+    global HOURS_SPAN
+    if (levels or series) and len(hours2) > 1 and RUN_DT is not None:
+        HOURS_SPAN = (RUN_DT + timedelta(hours=hours2[0]),
+                      RUN_DT + timedelta(hours=hours2[-1]))
+        _TR_CACHE.clear()
+        _S2D_CACHE.clear()
+        for lv in levels:
+            try:
+                _thredds_load(lv)
+            except Exception:                                 # noqa: BLE001
+                pass
+        for (_m, varnames, st, _nb, vlevel) in series:
+            try:
+                _thredds_series(list(varnames), need_bounds=False,
+                                stride=st, vlevel=vlevel)
+            except Exception:                                 # noqa: BLE001
+                pass
+    if ec:
+        import fb_ecmwf_open
+        ladder = _ecmwf_ladder()
+        i0 = ladder.index(_snap_ecmwf(hour0))
+        # what frame 0 asked for, as steps RELATIVE to its own (the rain is
+        # differenced against the step before)
+        asks = {(ladder.index(f) - i0, json.dumps(sels, sort_keys=True))
+                for f, sels in ec if f in ladder}
+        for h in hours2:
+            i = ladder.index(_snap_ecmwf(h))
+            for d, sels in sorted(asks):
+                if 0 <= i + d < len(ladder):
+                    try:
+                        fb_ecmwf_open.fetch(RUN_DT, ladder[i + d],
+                                            json.loads(sels))
+                    except Exception:                         # noqa: BLE001
+                        pass
+
+
+def _finish_next_piece_prefetch(wait_s=25.0):
+    """Give the prefetch child a bounded while to finish what it is asking
+    for. Waiting costs the fan nothing: whatever is cut short here is what
+    the next piece would sit and fetch itself, first thing, with the pool
+    idle. Past the bound the child is left; it dies with this process."""
+    global _PREFETCH_PID
+    pid, _PREFETCH_PID = _PREFETCH_PID, None
+    if not pid:
+        return
+    end = time.time() + wait_s
+    while True:
+        try:
+            done, _st = os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            return
+        if done or time.time() >= end:
+            return
+        time.sleep(0.25)
 
 
 def _no_grib_messages(path):
@@ -1305,8 +1558,13 @@ def fetch_ecmwf_upper(level):
     logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{fhr:03d})...")
     path = None
     try:
-        sels = [dict(param=p, levtype='pl', levelist=lev)
-                for p in ('gh', 't', 'u', 'v', 'r', 'q')]
+        # q is the RH fallback and nothing else: it is asked for only when
+        # the index says this level has no 'r' (about a megabyte a level
+        # saved on a line where a thickness fan is 1.4 GB of messages).
+        want = ['gh', 't', 'u', 'v', 'r']
+        if not _ecmwf_level_has(fhr, 'r', lev):
+            want.append('q')
+        sels = [dict(param=p, levtype='pl', levelist=lev) for p in want]
         path = _ecmwf_fetch_grib(RUN_DT, fhr, sels)
         msgs = _read_grib_messages(path)
         if 'gh' not in msgs:
@@ -2523,13 +2781,26 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
     if rangemode and key in _S2D_CACHE:
         return _S2D_CACHE[key]
 
-    ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
-                f"{md['label']} catalog")
-    var = _find_var(set(ds.variables), varnames)
+    # WHICH spelling this feed uses, WITHOUT opening UCAR's catalog when it
+    # can be helped. This used to open the catalog and the dataset description
+    # first and look at its own disk cache second, so a series that was
+    # already on disk still cost two round trips to a server that takes
+    # anywhere from one second to twenty over them (measured 2026-09-19:
+    # twenty, on a piece whose every reply was cached). A name a run has
+    # carried it goes on carrying, so a kept list is believed when it HAS the
+    # variable and re-read when it does not (a cycle still posting grows new
+    # ones -- the accumulations are not there at F000).
+    var = _find_var(_ds_variables(), varnames)
+    if var is None:
+        var = _find_var(_ds_variables(fresh=True), varnames)
     if var is None:
         return None
+    _ds = []
 
     def go():
+        if not _ds:
+            _ds.append(TDSCatalog(_active_catalog()).datasets[0].subset())
+        ds = _ds[0]
         q = ds.query()
         q.lonlat_box(**box)
         q.accept('netcdf4')
@@ -6077,6 +6348,12 @@ def main(argv=None):
                                run=run_tag)
         if dst:
             live_moved[idx] = dst
+        if idx == 0 and names:
+            # Frame 0 has just shown what this product reads, and the pool
+            # is about to take over the rendering: the moment to start on
+            # the NEXT piece's data (see _start_next_piece_prefetch).
+            _start_next_piece_prefetch(os.environ.get("FB_FAN_NEXT", ""),
+                                       args.command, h)
 
     # THE CYCLE, said before the first frame (and so before the first
     # ANIM_FRAME line). The fan rota builds a 'Latest' fan a piece at a time,
@@ -6084,6 +6361,16 @@ def main(argv=None):
     # hour under the run it came out of, and never shows two runs as one fan.
     if animate and RUN_DT is not None:
         print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
+    # ...and THE HOURS IT WILL TRY, which is the model's own ladder over the
+    # asked-for range (_preflight_hours). The rota used to infer "the model
+    # does not post this hour" from any hour that was asked for and did not
+    # come back -- which is also what a frame that merely FAILED looks like.
+    # On 2026-09-19 a throttled ECMWF fan had ten posted hours (F003, F009,
+    # F012, ...) filed that way, and their squares would have stayed dark,
+    # under that caption, for six hours. With this line the rota can tell an
+    # hour the model declined from one the render lost.
+    if animate:
+        print("ANIM_HOURS " + ",".join(str(int(h)) for h in hours), flush=True)
 
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
                            on_frame=_live_frame if live else None)
@@ -6131,6 +6418,8 @@ def main(argv=None):
             os.rmdir(stage_dir)
         except OSError:
             pass
+        # every frame is already placed and announced; see the function
+        _finish_next_piece_prefetch()
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
             _finish_animation(frames_dir, frames, fps)

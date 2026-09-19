@@ -586,3 +586,105 @@ def test_a_pick_carries_every_piece_past_the_budget_too(card, tmp_path,
     assert not built and not G._fan_is_aimed(card, spec["key"])
     card._fan_pledged = {spec["key"]}
     assert G._fan_is_aimed(card, spec["key"])
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-19 — "the products in the forecast tab ... load VERY slow"
+# ---------------------------------------------------------------------------
+def test_a_piece_names_the_piece_after_it_and_the_lane_is_told(card,
+                                                               monkeypatch):
+    """Every piece of a fan opened the same way: frame 0 alone in the engine's
+    parent, waiting half a minute on UCAR for its windows, then eleven frames
+    through the pool while the PARENT idled. The rota now names the piece
+    after this one (the --fhr it will be asked with) and the lane carries it
+    as FB_FAN_NEXT, so the engine spends that idle time fetching it into the
+    on-disk caches (forecast_maps._start_next_piece_prefetch). Measured: a
+    GFS piece that opens on its data is 45 s with first light at 17 s, not
+    73 s and 45 s."""
+    card.fcst_rng.set_handles(0, 144)              # 25 hours at the 6 h step
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    piece = card._fan_next_piece(spec)
+    assert piece["hours"] == list(range(0, 67, 6))
+    assert piece["next_fhr"] == "72-138/6", piece.get("next_fhr")
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    card._fan_build(piece)
+    card._fan_proc = None
+    assert seen["env"].get("FB_FAN_NEXT") == "72-138/6"
+    # The hint is not part of the recipe: the key still names the PRODUCT.
+    assert "72-138" not in piece["key"] and "FB_FAN_NEXT" not in " ".join(
+        piece["command"])
+    # The last piece has nothing after it, and says nothing.
+    card.fcst_rng.set_handles(0, 24)
+    spec, _why = card._fcst_anim_spec()
+    last = card._fan_next_piece(spec)
+    assert "next_fhr" not in last
+    seen.clear()
+    card._fan_build(last)
+    card._fan_proc = None
+    assert "FB_FAN_NEXT" not in seen["env"]
+
+
+def test_a_lost_hour_is_asked_for_again_and_a_declined_one_is_not(card,
+                                                                  tmp_path):
+    """A throttled ECMWF fan, 2026-09-19: ten hours the model posts (F003,
+    F009, F012, ...) failed to render and were filed as hours "this model
+    does not post" -- dark squares under that caption for six hours. Any hour
+    asked for and not returned was read that way. The engine now says which
+    hours it set out to render (ANIM_HOURS), so an hour it DECLINED (off the
+    model's ladder) is skipped at once, as before, and an hour it TRIED and
+    lost is asked for again -- once; a second loss is skipped, or an hour
+    that can never render would stall the fan on one piece for ever."""
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 12)               # asked: 0 3 6 9 12
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [0, 3, 6, 9, 12]
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_a", 3)
+    landed = {0: str(d / "frame_000.png"), 6: str(d / "frame_002.png"),
+              12: str(d / "frame_004.png")}
+    for h, p in landed.items():                    # frame_<index>.png
+        if not os.path.exists(p):
+            os.replace(str(d / "frame_001.png"), p)
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 6, 9, 12]                # F003 declined, F009 tried
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert sorted(warm["hours"]) == [0, 6, 12]
+    assert warm["skip"] == {3}, \
+        "a declined hour is skipped; a lost one must be asked for again"
+    nxt = card._fan_next_piece(spec)
+    assert nxt is not None and nxt["hours"][0] == 9, \
+        "the hour the render lost was never asked for again"
+    # ...and lost a second time, it joins the skips: the fan is whole.
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [9, 12]
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"])["skip"] == {3, 9}
+    assert card._fan_next_piece(spec) is None
+    # An engine that does not say what it tried is judged the old way.
+    card.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")
+    spec2, _why = card._fcst_anim_spec()
+    assert spec2["key"] != spec["key"]
+    proc = _lane_ending(card, spec2, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_done(spec2, 0, proc)                 # no ANIM_HOURS heard
+    assert card._fan_lookup(spec2["key"])["skip"] == {3, 9}
+
+
+def test_the_lane_hears_the_hours_the_engine_tried(card):
+    class _P:
+        def __init__(self, text):
+            self._t = text.encode()
+
+        def readAllStandardOutput(self):
+            return self._t
+    spec, _why = card._fcst_anim_spec()
+    card._fan_spec, card._fan_out, card._fan_hours = spec, [], []
+    card._fan_live, card._fan_run, card._fan_tried = {}, "", None
+    card._fan_read(_P("ANIM_RUN 2026091900\nANIM_HOURS 144,150,156\n"))
+    assert card._fan_run == "2026091900"
+    assert card._fan_tried == [144, 150, 156]
