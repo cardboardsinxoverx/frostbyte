@@ -1194,9 +1194,13 @@ def test_the_radar_loop_time_matches_the_same_buckets(anchored, monkeypatch,
     monkeypatch.setattr(GO, "_mrms_sheets", lambda *a, **k: [])
     out = GO.radar(frames=3, frame_cache=str(tmp_path))
     assert len(out["frames"]) == 2
-    assert picked == [epochs[40] + 120, epochs[50] + 120], \
+    # SORTED, both: the buckets are built FRAME_WORKERS abreast, so the order
+    # they reach these stubs in is whichever thread wins. Asserted as a list,
+    # this failed twice on a loaded two-core runner ([50, 40]) and never on a
+    # desk. What is being checked is the pairing, not the race.
+    assert sorted(picked) == [epochs[40] + 120, epochs[50] + 120], \
         "a bucket took the wrong worldwide frame"
-    assert [w.minute for w in mrms_when] == [40, 50]
+    assert sorted(w.minute for w in mrms_when) == [40, 50]
 
 
 def test_an_mrms_file_too_far_from_its_bucket_is_left_out(monkeypatch):
