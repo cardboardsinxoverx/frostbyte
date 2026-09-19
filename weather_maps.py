@@ -9786,6 +9786,18 @@ UA_WANT_OMEGA = False
 _UA_OMEGA = None
 
 
+def anomaly_display(hgt, temp, normal, variable):
+    """The anomaly as the chart and the globe both paint it: dam for height,
+    degrees for temperature, and EMPTY where the departure is inside the
+    first rung (3 dam / 2 degrees) -- near-normal is most of most maps, and a
+    pale veil over all of it hides the terrain for nothing."""
+    if variable == 'height_anomaly':
+        a, floor = (np.asarray(hgt, dtype='float64') - normal) / 10.0, 3.0
+    else:
+        a, floor = np.asarray(temp, dtype='float64') - normal, 2.0
+    return np.where(np.abs(a) < floor, np.nan, a)
+
+
 def omega_display(omega_pa_s):
     """Omega (Pa/s) as the chart and the globe both paint it: microbars per
     second, lightly smoothed, and EMPTY under 2 either way -- most of any map
@@ -18464,6 +18476,19 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         elif variable == 'theta_e': data = compute_theta_e(temp, rh, level)
         elif variable == 'divergence': data = compute_divergence(u, v, grid_y, grid_x)
         elif variable == 'frontogenesis': data = frontogenesis_700hPa(temp, u, v, grid_y, grid_x, level_pa=level)
+        elif variable in ('height_anomaly', 'temp_anomaly'):
+            # The field minus what is normal for the date (fb_climo: NCEP/NCAR
+            # Reanalysis 1991-2020 daily means, fetched once and kept).
+            import fb_climo
+            _norm = fb_climo.normal_on_grid(
+                'hgt' if variable == 'height_anomaly' else 'air',
+                level / 100.0, run_date, grid_x, grid_y)
+            if _norm is None:
+                logging.error("No climatology to subtract (it is fetched once "
+                              "from NOAA PSL and that fetch failed), so there "
+                              "is no anomaly chart.")
+                return None
+            data = anomaly_display(hgt, temp, _norm, variable)
         elif variable == 'vertical_velocity':
             if _UA_OMEGA is None:
                 logging.error("This model's feed posts no vertical velocity at "
@@ -19995,6 +20020,13 @@ def run_vort700():
 def run_vort850():
     run_upper_air_pipeline(85000, 'vorticity', 'seismic', 'RAP Analysis: 850-hPa Relative Vorticity and Heights', 'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
 
+# Anomalies: the field minus the 1991-2020 normal for the date (fb_climo).
+def run_hgtanom500():
+    run_upper_air_pipeline(50000, 'height_anomaly', 'RdBu_r', 'RAP Analysis: 500-hPa Height Anomaly and Heights', 'Height Anomaly (dam, vs 1991-2020 daily mean)', np.arange(-30, 31, 3))
+
+def run_tanom850():
+    run_upper_air_pipeline(85000, 'temp_anomaly', 'RdBu_r', 'RAP Analysis: 850-hPa Temperature Anomaly and Heights', 'Temperature Anomaly (°C, vs 1991-2020 daily mean)', np.arange(-20, 21, 2))
+
 # Vertical velocity: RdBu, so ASCENT (negative omega) is the red end -- the
 # half of this field anyone is looking for -- and subsidence the blue.
 def run_omega500():
@@ -21299,6 +21331,8 @@ def main(argv=None):
     subparsers.add_parser('vort700', parents=[sector_parent], help='700 hPa Relative Vorticity')
     subparsers.add_parser('vort850', parents=[sector_parent], help='850 hPa Relative Vorticity')
     subparsers.add_parser('fronto850', parents=[sector_parent], help='850 hPa Frontogenesis')
+    subparsers.add_parser('hgtanom500', parents=[sector_parent], help='500 hPa Height Anomaly (vs 1991-2020 daily mean)')
+    subparsers.add_parser('tanom850', parents=[sector_parent], help='850 hPa Temperature Anomaly (vs 1991-2020 daily mean)')
     subparsers.add_parser('omega500', parents=[sector_parent], help='500 hPa Vertical Velocity (model omega)')
     subparsers.add_parser('omega700', parents=[sector_parent], help='700 hPa Vertical Velocity (model omega)')
     subparsers.add_parser('omega850', parents=[sector_parent], help='850 hPa Vertical Velocity (model omega)')
@@ -21532,6 +21566,7 @@ def main(argv=None):
         'vort850': run_vort850, 'fronto850': run_fronto850,
         'omega500': run_omega500, 'omega700': run_omega700,
         'omega850': run_omega850,
+        'hgtanom500': run_hgtanom500, 'tanom850': run_tanom850,
         'mslp': run_mslp,
         'tempgrad': run_mslp,
         'divcon300': run_divcon300,

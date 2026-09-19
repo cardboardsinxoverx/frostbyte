@@ -21257,6 +21257,7 @@ class WeatherLauncherApp(QMainWindow):
             "850 mb Relative Humidity", "850 mb Moisture Advection",
             "850 mb Temp Advection", "850 mb Relative Vorticity",
             "850 mb Frontogenesis", "850 mb Vertical Velocity",
+            "850 mb Temperature Anomaly",
             # 700 mb
             "700 mb Temperature", "700 mb Wind Speed",
             "700 mb Relative Humidity", "700 mb Temp Advection",
@@ -21265,6 +21266,7 @@ class WeatherLauncherApp(QMainWindow):
             # 500 mb
             "500 mb Temperature", "500 mb Wind Speed",
             "500 mb Relative Vorticity", "500 mb Vertical Velocity",
+            "500 mb Height Anomaly",
             "500 mb Water Vapor & Vorticity",
             "500 mb Relative Humidity",
             # 300 mb
@@ -25641,6 +25643,8 @@ class WeatherLauncherApp(QMainWindow):
         "500 mb Vertical Velocity": "omega500",
         "700 mb Vertical Velocity": "omega700",
         "850 mb Vertical Velocity": "omega850",
+        "500 mb Height Anomaly": "hgtanom500",
+        "850 mb Temperature Anomaly": "tanom850",
         # 200 mb jet — available in every region now (CONUS RAP / OCONUS GFS).
         "200 mb Wind Speed": "wind200",
         # MIDEAST-only product — harmless here (other regions' menus never
@@ -25779,6 +25783,8 @@ class WeatherLauncherApp(QMainWindow):
         "500 mb Vertical Velocity": "omega500",
         "700 mb Vertical Velocity": "omega700",
         "850 mb Vertical Velocity": "omega850",
+        "500 mb Height Anomaly": "hgtanom500",
+        "850 mb Temperature Anomaly": "tanom850",
         "850 mb Frontogenesis": "fronto850", "925 mb Wind Speed": "wind925",
         "925 mb Dewpoint": "dew925", "925 mb Temp Advection": "tAdv925",
         "925 mb Moisture Advection": "mAdv925",

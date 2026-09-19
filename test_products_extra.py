@@ -159,3 +159,31 @@ def test_the_2pvu_surface_is_where_the_stratification_says():
     # the southern hemisphere reads the same surface, not a negative one
     so = wm.compute_dynamic_tropopause(p, T3, Z, Z, -lat, lon)
     assert so["pv2_pres"][ny // 2, nx // 2] == pytest.approx(mid, rel=1e-6)
+
+
+def test_the_normal_for_the_date_is_read_off_the_cache_not_the_network(tmp_path,
+                                                                     monkeypatch):
+    """fb_climo serves a cached level with no network at all, reads 29 Feb as
+    the 28th, wraps the dateline, and anomaly_display blanks the near-normal
+    band."""
+    import datetime as dt
+    import fb_climo
+    import weather_maps as wm
+    monkeypatch.setattr(fb_climo, "_CACHE", str(tmp_path))
+    monkeypatch.setattr(fb_climo, "_mem", {})
+    lat = np.arange(90.0, -90.1, -2.5)
+    lon = np.arange(0.0, 360.0, 2.5)
+    ltm = (np.arange(365)[:, None, None] + 5000.0
+           + 0.0 * lat[None, :, None] + lon[None, None, :]).astype("float32")
+    np.savez_compressed(fb_climo._path("hgt", 500), lat=lat, lon=lon, ltm=ltm)
+    gx, gy = np.meshgrid([-1.25, 0.0, 10.0], [40.0, 45.0])
+    n = fb_climo.normal_on_grid("hgt", 500, dt.datetime(2026, 1, 1), gx, gy)
+    assert n[0, 1] == pytest.approx(5000.0) and n[0, 2] == pytest.approx(5010.0)
+    # -1.25 E sits between 357.5 and 360 (= 0): interpolated across the seam
+    assert n[0, 0] == pytest.approx((5357.5 + 5000.0) / 2.0)
+    assert fb_climo.day_index(dt.datetime(2028, 2, 29)) == \
+        fb_climo.day_index(dt.datetime(2028, 2, 28))
+    assert fb_climo.day_index(dt.datetime(2028, 12, 31)) == 364
+    a = wm.anomaly_display(np.array([5020.0, 5100.0]), None,
+                           np.array([5000.0, 5000.0]), "height_anomaly")
+    assert np.isnan(a[0]) and a[1] == pytest.approx(10.0)

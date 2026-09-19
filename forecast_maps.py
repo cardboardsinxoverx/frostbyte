@@ -5760,6 +5760,20 @@ def run_vort700():
           'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
 
 
+def run_hgtanom500():
+    _pipe(50000, 'height_anomaly', 'RdBu_r',
+          '500-hPa Height Anomaly and Heights',
+          'Height Anomaly (dam, vs 1991-2020 daily mean)',
+          np.arange(-30, 31, 3))
+
+
+def run_tanom850():
+    _pipe(85000, 'temp_anomaly', 'RdBu_r',
+          '850-hPa Temperature Anomaly and Heights',
+          'Temperature Anomaly (\u00b0C, vs 1991-2020 daily mean)',
+          np.arange(-20, 21, 2))
+
+
 def _run_omega(level):
     if _md()['kind'] != 'thredds':
         logging.error(f"The vertical-velocity chart reads the model's own "
@@ -6079,6 +6093,7 @@ COMMANDS = {
     'tAdv700': run_tAdv700, 'vort700': run_vort700, 'vort850': run_vort850,
     'omega500': run_omega500, 'omega700': run_omega700,
     'omega850': run_omega850,
+    'hgtanom500': run_hgtanom500, 'tanom850': run_tanom850,
     'wind925': run_wind925,
     'dew925': run_dew925,
     'tAdv925': run_tAdv925,
@@ -6624,6 +6639,8 @@ def main(argv=None):
         ('tAdv700', '700 hPa temperature advection'),
         ('vort700', '700 hPa relative vorticity'),
         ('vort850', '850 hPa relative vorticity'),
+        ('hgtanom500', '500 hPa height anomaly vs 1991-2020'),
+        ('tanom850', '850 hPa temperature anomaly vs 1991-2020'),
         ('omega500', '500 hPa vertical velocity (gfs/nam/hrrr)'),
         ('omega700', '700 hPa vertical velocity (gfs/nam/hrrr)'),
         ('omega850', '850 hPa vertical velocity (gfs/nam/hrrr)'),

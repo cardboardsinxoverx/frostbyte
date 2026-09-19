@@ -112,6 +112,11 @@ UA_PRODUCTS = {
     # The model's own omega, off the engine's side channel (wm.UA_WANT_OMEGA);
     # RdBu so ascent is the red end. World tile only: the regional tiers
     # carry no omega, so these ship no insets.
+    # The field minus the 1991-2020 normal for the date (fb_climo).
+    "hgtanom500": (50000, "height_anomaly", "RdBu_r",
+                   "Height Anomaly (dam vs 1991-2020)", -30, 30),
+    "tanom850":  (85000, "temp_anomaly", "RdBu_r",
+                  "Temperature Anomaly (°C vs 1991-2020)", -20, 20),
     "omega500":  (50000, "vertical_velocity", "RdBu",
                   "Vertical Velocity (μb/s, − = ascent)", -30, 30),
     "omega700":  (70000, "vertical_velocity", "RdBu",
@@ -133,6 +138,7 @@ UA_TICK_STEPS = {
     "wind700": 10, "temp925": 3, "tAdv700": 0.25, "vort700": 1, "vort850": 1,
     "fronto850": 0.4,
     "omega500": 5, "omega700": 5, "omega850": 5,
+    "hgtanom500": 6, "tanom850": 4,
 }
 
 # The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
@@ -1005,7 +1011,7 @@ def _meta_valid():
     return t.strftime("%d %b %Y %HZ")
 
 
-def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
+def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh, hgt=None):
     """The chart's own variable dispatch, function for function — every
     branch mirrors generate_upper_air_map's `variable ==` ladder and calls
     the same engine function (pinned by test_meso_global's tripwire)."""
@@ -1027,6 +1033,17 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
         return temp - 273.15
     if variable == "theta_e":
         return wm.compute_theta_e(temp, rh, level_pa)
+    if variable in ("height_anomaly", "temp_anomaly"):
+        import fb_climo
+        from datetime import datetime, timezone
+        when = _TIME_TARGET or datetime.now(timezone.utc)
+        norm = fb_climo.normal_on_grid(
+            "hgt" if variable == "height_anomaly" else "air",
+            level_pa / 100.0, when, grid_x, grid_y)
+        if norm is None or (variable == "height_anomaly" and hgt is None):
+            raise RuntimeError("no climatology to subtract (the one-time "
+                               "fetch from NOAA PSL failed)")
+        return wm.anomaly_display(hgt, temp, norm, variable)
     if variable == "vertical_velocity":
         if wm._UA_OMEGA is None:
             raise RuntimeError("this frame's model posts no vertical "
@@ -1118,7 +1135,7 @@ def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
                 fm = dict(fmeta or {})
             elif variable is not None:
                 fld = _derive(variable, level_pa, grid_x, grid_y,
-                              u, v, temp, rh)
+                              u, v, temp, rh, hgt=hgt)
                 fm = dict(fmeta or {})
             src = getattr(wm, "_UA_SOURCE_TAG", "") or "GFS"
             out.append(_tile(
@@ -1677,7 +1694,8 @@ def build_product_tile(subcommand):
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
                 "unavailable)")
-        fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh)
+        fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh,
+                      hgt=hgt)
         src = _ua_source(when)
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
