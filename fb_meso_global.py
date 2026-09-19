@@ -168,7 +168,9 @@ def supports(subcommand):
             or subcommand in SFC_EXTRA_PRODUCTS
             or subcommand in MISC_PRODUCTS
             or subcommand in SHEAR_PRODUCTS
-            or subcommand in PARAM_PRODUCTS)
+            or subcommand in PARAM_PRODUCTS
+            or subcommand in DUST_PRODUCTS
+            or subcommand in AQ_PRODUCTS)
 
 
 # ---------------------------------------------------------------------------
@@ -2207,8 +2209,11 @@ def emit_for(out_dir, subcommand):
                   "valid": _meta_valid()}))
     if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
                       + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS
-                      + SHEAR_PRODUCTS + PARAM_PRODUCTS):
+                      + SHEAR_PRODUCTS + PARAM_PRODUCTS + DUST_PRODUCTS
+                      + AQ_PRODUCTS):
         build = (build_thermo_tile if subcommand in THERMO_PRODUCTS else
+                 build_dust_tile if subcommand in DUST_PRODUCTS else
+                 build_aq_tile if subcommand in AQ_PRODUCTS else
                  build_composite_tile if subcommand in COMPOSITE_PRODUCTS
                  else build_shear_tile if subcommand in SHEAR_PRODUCTS
                  else build_param_tile if subcommand in PARAM_PRODUCTS
@@ -2270,6 +2275,28 @@ COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
                       "mueshear", "mleshear", "sbshear")
 SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh", "apptemp")
 MISC_PRODUCTS = ("pwat", "thickness")
+# NASA GEOS's dust TRACER (fb_geos): the one product here that is no model in
+# the rail's picker. It is keyed on the hour alone -- whichever of GFS or
+# ECMWF the page is on, the dust is GEOS's, and the tile's source line says
+# so. sub -> (fb_geos var, label, first rung (masked below), top of the ramp,
+# ticks).
+DUST_PRODUCTS = ("geosdust", "geosaod")
+_DUST_SPEC = {
+    "geosdust": ("dusmass", "Surface Dust (\u00b5g/m\u00b3)", 5.0, 500.0,
+                 [20, 50, 100, 200, 300, 400, 500]),
+    "geosaod": ("duexttau", "Dust Optical Depth", 0.05, 1.5,
+                [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]),
+}
+# NOAA's air-quality model (fb_aqm), the hour's PM2.5 and ozone. It is a
+# 5 km Lambert grid over North America and nothing else, so the WORLD tile is
+# shipped clear and the model rides as a 0.1 degree inset -- the same two-tile
+# shape the severe products use for their RAP half. sub -> (fb_aqm kind, top
+# of the viewer's linear ramp; anything past it wears the last color).
+AQ_PRODUCTS = ("aqpm", "aqo3")
+_AQ_SPEC = {"aqpm": ("pm25", 150.0), "aqo3": ("ozone", 120.0)}
+AQ_INSET_STEP = 0.1
+_DUST_RAMP = ("#f3ead2", "#e2c78a", "#d29d50", "#bb6c2e", "#96411d",
+              "#672315", "#3a110f")
 # AIR-MASS ORIGIN IS NOT ITS OWN GLOBE PRODUCT any more -- it is two layers on
 # the thickness page, switched in the viewer's own rack (_origin_layers). It
 # was a separate product for one afternoon, which bought two nearly identical
@@ -2881,6 +2908,129 @@ def build_sfc_extra_tile(sub):
             field=fld, fmeta=fm, step_deg=0.25)
     finally:
         _release_engine(wm)
+
+
+def dust_ramp(n=48):
+    """The chart's tan-to-umber scale as `n` stops for the viewer, which
+    paints LINEARLY from lo to hi. Dust is not linear -- most of a plume is
+    its faint end -- so the stops are taken at the SQUARE ROOT of the way
+    along: half the colors are spent on the first quarter of the range."""
+    from matplotlib.colors import LinearSegmentedColormap
+    cm = LinearSegmentedColormap.from_list("fb_dust", list(_DUST_RAMP), N=256)
+    return [[int(round(c * 255)) for c in cm(float(np.sqrt(t)))[:3]]
+            for t in np.linspace(0.0, 1.0, n)]
+
+
+def build_dust_tile(sub):
+    """GEOS dust over the whole planet at the page's hour: one OPeNDAP read
+    at every other node (0.5 x 0.625 degrees -- a dust plume is a synoptic
+    thing), resampled onto the 0.5 degree wire, clear below the first rung."""
+    from datetime import datetime, timezone
+    import fb_geos
+    var, label, floor, top, ticks = _DUST_SPEC[sub]
+    when = _TIME_TARGET or datetime.now(timezone.utc)
+    f = fb_geos.fetch(var, when, [-180.0, 180.0, -90.0, 90.0], stride=2,
+                      want_slp=False)
+    if f is None:
+        raise RuntimeError(
+            "NASA GEOS has no run on its server that reaches "
+            f"{when:%d %b %HZ} (it keeps about two weeks, and forecasts "
+            "240 hours from 00Z)")
+    gx, gy = _regular_mesh([-180.0, 180.0, -89.5, 89.5], 0.5)
+    # close the seam: GEOS's last column is 179.6875 E, the wire's is 180
+    lon = np.concatenate([f["lon2d"][0, :], [f["lon2d"][0, 0] + 360.0]])
+    vals = np.concatenate([f["vals"], f["vals"][:, :1]], axis=1)
+    sx, sy = np.meshgrid(lon, f["lat2d"][:, 0])
+    fld = _sample_regular(sx, sy, vals, gx, gy)
+    fld = np.where(np.isfinite(fld) & (fld >= floor), fld, np.nan)
+    fm = {"label": label, "lo": 0.0, "hi": float(top), "ramp": dust_ramp(),
+          "ticks": [float(t) for t in ticks]}
+    src = (f"{fb_geos.CREDIT} \u00b7 run {f['run']:%d %b %HZ} "
+           f"F{f['fhr']:03d} \u00b7 valid {f['valid']:%d %b %HZ}")
+    logging.info("global %s: field ready", sub)
+    return _tile(gx, gy, None, None, name=GLOBAL_TILE_NAME, source=src,
+                 field=fld, fmeta=fm, step_deg=0.5)
+
+
+def aq_ramp(pol, top, n=48):
+    """The EPA index's colors as the viewer's linear ramp: each stop wears
+    the color of the category its VALUE falls in, so the breakpoints land
+    where the index puts them rather than where an even ramp would."""
+    import fb_aqm
+    from matplotlib.colors import to_rgb
+    br = fb_aqm.AQI_BREAKS[pol]
+    out = []
+    for t in np.linspace(0.0, 1.0, n):
+        k = int(np.searchsorted(br, t * top, side="left"))
+        out.append([int(round(c * 255)) for c in to_rgb(fb_aqm.AQI_COLORS[k])])
+    return out
+
+
+def lambert_to_mesh(lon2d, lat2d, vals, step, reach=None):
+    """A curvilinear field onto the regular mesh a tile ships on: nearest
+    node, and NaN where no node is within `reach` degrees -- the mesh's
+    corners lie outside a Lambert domain and must stay clear."""
+    from scipy.spatial import cKDTree
+    lon2d, lat2d = np.asarray(lon2d), np.asarray(lat2d)
+    ext = [float(np.floor(lon2d.min())), float(np.ceil(lon2d.max())),
+           float(np.floor(lat2d.min())), float(np.ceil(lat2d.max()))]
+    gx, gy = _regular_mesh(ext, step)
+    coslat = np.cos(np.radians(lat2d))
+    tree = cKDTree(np.column_stack((lon2d.ravel() * coslat.ravel(),
+                                    lat2d.ravel())))
+    d, i = tree.query(np.column_stack((gx.ravel() * np.cos(np.radians(
+        gy.ravel())), gy.ravel())))
+    out = np.asarray(vals, dtype="float64").ravel()[i]
+    out[d > (reach if reach is not None else 1.5 * step)] = np.nan
+    return gx, gy, out.reshape(gx.shape)
+
+
+def build_aq_tile(sub):
+    from datetime import datetime, timedelta, timezone
+    import fb_aqm
+    kind, top = _AQ_SPEC[sub]
+    pol = fb_aqm.pollutant(kind)
+    when = _TIME_TARGET
+    if when is not None:
+        # the AQM's hour ENDS at its stamp; the page's hour is that stamp
+        when = when.replace(minute=0, second=0, microsecond=0)
+        if when <= datetime.now(timezone.utc) - timedelta(days=3):
+            raise RuntimeError("NOAA keeps about two days of its air-quality "
+                               "model online; this hour has left the server")
+    f = fb_aqm.hourly(kind, valid=when)
+    if f is None:
+        raise RuntimeError("NOAA's air-quality model has no posted run that "
+                           "reaches this hour (06Z and 12Z runs, 72 hours)")
+    # PM2.5 clears the lower half of Good, as the chart does. OZONE clears all
+    # of it: background ozone is 30-50 ppb everywhere, every hour, and on a
+    # globe (one opaque fill, no wash) that is a continent painted green.
+    good = fb_aqm.AQI_BREAKS[pol][0]
+    floor = good / 2.0 if pol == "pm25" else good
+    gx, gy, fld = lambert_to_mesh(f["lon2d"], f["lat2d"], f["vals"],
+                                  AQ_INSET_STEP)
+    fld = np.where(np.isfinite(fld) & (fld >= floor), fld, np.nan)
+    units = fb_aqm.KINDS[kind][2]
+    fm = {"label": f"{'PM2.5' if pol == 'pm25' else 'Ozone'} ({units})",
+          "lo": 0.0, "hi": float(top), "ramp": aq_ramp(pol, top),
+          "ticks": [0.0] + [float(b) for b in fb_aqm.AQI_BREAKS[pol]
+                            if b <= top],
+          "alpha": 0.8}
+    src = (f"{fb_aqm.CREDIT} \u00b7 run {f['run']:%d %b %HZ} "
+           f"F{f['fhr']:02d} \u00b7 the hour ending {f['valid']:%d %b %HZ} "
+           f"\u00b7 EPA index colors (an hour, not an AQI) \u00b7 North "
+           f"America only"
+           + ("" if pol == "pm25" else " \u00b7 Good air left clear"))
+    # The world tile carries the SAME field at the world's 0.5 degrees (clear
+    # everywhere the model is not): a tile with no finite node ships no
+    # fmeta, and the page would lose its title and its color bar with it.
+    wx, wy = _regular_mesh([-180.0, 180.0, -89.5, 89.5], 0.5)
+    world = _tile(wx, wy, None, None, name=GLOBAL_TILE_NAME, source=src,
+                  field=_sample_regular(gx, gy, fld, wx, wy), fmeta=fm,
+                  step_deg=0.5)
+    world["_insets"] = [_tile(gx, gy, None, None, name="AQM", source=src,
+                              field=fld, fmeta=fm, step_deg=AQ_INSET_STEP)]
+    logging.info("global %s: field ready", sub)
+    return world
 
 
 def build_pwat_tile():

@@ -1030,3 +1030,40 @@ def test_the_hodograph_lattice_is_square_and_inside_the_frame():
     dx = np.diff(xs[ci]).mean(); dy = np.diff(ys[ri]).mean()
     assert dx == pytest.approx(dy, abs=0.6)
     assert wm.HODO_HEIGHTS_M[0] == 0 and 6000 in wm.HODO_HEIGHTS_M
+
+
+# ---- dust and air quality on the globe -----------------------------------
+def test_the_globes_dust_and_air_quality_ramps_are_the_charts_words():
+    import fb_meso_global as g
+    import fb_aqm
+    for sub in g.DUST_PRODUCTS + g.AQ_PRODUCTS:
+        assert g.supports(sub), sub
+    ramp = g.dust_ramp(48)
+    assert len(ramp) == 48 and ramp[0] != ramp[-1]
+    # square-root spacing: the first quarter of the range has spent about
+    # half of the color scale
+    from matplotlib.colors import LinearSegmentedColormap
+    cm = LinearSegmentedColormap.from_list("d", list(g._DUST_RAMP), N=256)
+    at = lambda t: [int(round(c * 255)) for c in cm(t)[:3]]
+    far = lambda a, b: sum(abs(x - y) for x, y in zip(a, b))
+    assert far(ramp[12], at(0.5)) < far(ramp[12], at(0.25))
+    # each AQ stop wears the color of the category its VALUE falls in
+    from matplotlib.colors import to_rgb
+    rgb = lambda c: [int(round(v * 255)) for v in to_rgb(c)]
+    top = g._AQ_SPEC["aqpm"][1]
+    r = g.aq_ramp("pm25", top, 151)            # a stop per ug/m3
+    assert r[5] == rgb(fb_aqm.AQI_COLORS[0]) and r[20] == rgb(fb_aqm.AQI_COLORS[1])
+    assert r[50] == rgb(fb_aqm.AQI_COLORS[2]) and r[100] == rgb(fb_aqm.AQI_COLORS[3])
+    assert r[150] == rgb(fb_aqm.AQI_COLORS[4])
+
+
+def test_a_lambert_field_lands_on_a_mesh_with_its_corners_clear():
+    import fb_meso_global as g
+    # a rotated patch: a rectangle in (x, y) that is a diamond in lon/lat
+    a, b = np.meshgrid(np.linspace(-3, 3, 61), np.linspace(-3, 3, 61))
+    lon, lat = -100 + (a - b) * 0.7, 40 + (a + b) * 0.7
+    gx, gy, out = g.lambert_to_mesh(lon, lat, lat, 0.25)
+    mid = out[out.shape[0] // 2, out.shape[1] // 2]
+    assert mid == pytest.approx(40.0, abs=0.2)
+    assert np.isnan(out[0, 0]) and np.isnan(out[-1, -1])
+    assert gx.shape == gy.shape == out.shape

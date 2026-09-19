@@ -135,6 +135,12 @@ CATEGORIES = [
         ("Wind Chill / Heat Index",         "apptemp",   "any"),
         ("Precipitable Water (PWAT)",      "pwat",      "any"),
         ("1000-500 mb Thickness",          "thickness", "any"),
+        # NASA GEOS's dust tracer (global) and NOAA's air-quality model
+        # (North America): keyed on the hour, not on the rail's model.
+        ("Dust Concentration (NASA GEOS)", "geosdust",  "any"),
+        ("Dust Optical Depth (NASA GEOS)", "geosaod",   "any"),
+        ("PM2.5 Now (NOAA AQM)",           "aqpm",      "rap"),
+        ("Ozone Now (NOAA AQM)",           "aqo3",      "rap"),
         # NO AIR-MASS ORIGIN ROW. It is not a globe product any more -- it is
         # two switchable layers on the thickness page (fb_meso_global
         # ._origin_layers), so a row here would grey out the moment
