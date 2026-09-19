@@ -10015,11 +10015,12 @@ class AnimPlayer(QWidget):
 
 
 class _Slide:
-    """One thing the product window shows. Three kinds, one pager:
+    """One thing the product window shows. Four kinds, one pager:
 
         a live matplotlib Figure   an in-process render handed back
         a PNG on disk              the static subprocess wrote it
         a folder of frames         an --animate run's loop
+        a saved web page           the Live Sky, a globe (see is_web)
 
     These used to be spread over two windows and a tab -- the interactive
     viewer for figures, the preview window for files, the Preview tab's deck
@@ -10061,6 +10062,16 @@ class _Slide:
     @property
     def is_text(self):
         return self.text is not None
+
+    @property
+    def is_web(self):
+        """A saved interactive page -- the Live Sky, a globe, the space
+        dashboard. It reaches the deck as a path like a chart does, and the
+        deck handed it to the PNG loader: a name in the jump box over
+        "Preview failed". It is a document, so it gets a browser pane."""
+        return (self.fig is None and self.anim is None and self.text is None
+                and bool(self.path)
+                and str(self.path).lower().endswith((".html", ".htm")))
 
 
 class ProductWindow(QWidget):
@@ -10353,6 +10364,12 @@ class ProductWindow(QWidget):
             box.setObjectName("Terminal")    # half a tool -- selectable, mono
             box.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
             return box
+        if s.is_web and HAVE_WEBENGINE:
+            # Empty until _paint: only the slide on screen holds a document,
+            # and these run to 20 MB with the borders baked in.
+            view, page = make_web_view(menu=True)
+            view._fb_page = page         # the view's page needs a Python owner
+            return view
         w = PreviewLabel("")
         w.on_map_click = (lambda fx, fy, sl=s: self._on_map_click(sl, fx, fy))
         return w
@@ -10664,6 +10681,10 @@ class ProductWindow(QWidget):
             w.reset()                            # stop the timer, drop frames
         elif isinstance(w, PreviewLabel):
             w.clear_source("")
+        elif HAVE_WEBENGINE and isinstance(w, QWebEngineView):
+            # Let the page go: a sky left loaded behind the deck keeps its
+            # clock ticking and its renderer's memory.
+            w.setUrl(QUrl("about:blank"))
 
     def _paint(self, i):
         """Put slide `i`'s picture on its widget. Live pages are already drawn
@@ -10681,6 +10702,20 @@ class ProductWindow(QWidget):
             return
         if s.is_text:
             w.setPlainText(s.text or "")
+            return
+        if s.is_web:
+            if not os.path.isfile(s.path):
+                if isinstance(w, PreviewLabel):
+                    w.clear_source(f"Preview failed: {s.path}")
+                return
+            if isinstance(w, PreviewLabel):
+                # No WebEngine in this build: say where the page is rather
+                # than fail to read it as a picture.
+                w.clear_source("This product is an interactive page.\n"
+                               "📁 Folder shows it on disk — open it in a "
+                               f"browser.\n\n{s.path}")
+                return
+            w.setUrl(QUrl.fromLocalFile(os.path.abspath(s.path)))
             return
         pix = _load_pixmap(s.path) if s.path else None
         if pix is None:
@@ -10725,7 +10760,7 @@ class ProductWindow(QWidget):
         # scratch on the way in. It is the one AI feature the bundled local
         # model cannot serve (text-only), hence the explicit "vision" kind.
         self.explain_btn.setEnabled(
-            (s.live or (bool(s.path) and not s.is_anim
+            (s.live or (bool(s.path) and not s.is_anim and not s.is_web
                         and os.path.exists(s.path)))
             and fb_ai is not None and fb_ai.available("vision"))
         self.folder_btn.setEnabled(bool(s.path) and os.path.exists(s.path))
@@ -10837,7 +10872,7 @@ class ProductWindow(QWidget):
 
     def _explain(self):
         s = self._current()
-        if s is None or s.is_anim:
+        if s is None or s.is_anim or s.is_web:
             return
         path = s.path
         if s.live and not path:
@@ -10993,9 +11028,10 @@ class ProductWindow(QWidget):
             self.owner._flash_status(f"💾 Saved {os.path.basename(dest)}")
             return
         dest, _ = QFileDialog.getSaveFileName(
-            self, "Save this chart", os.path.join(
-                os.path.expanduser("~"), os.path.basename(path)),
-            "Images (*.png *.jpg *.gif);;All files (*)")
+            self, "Save this page" if s.is_web else "Save this chart",
+            os.path.join(os.path.expanduser("~"), os.path.basename(path)),
+            "Web pages (*.html);;All files (*)" if s.is_web
+            else "Images (*.png *.jpg *.gif);;All files (*)")
         if not dest:
             return
         try:
