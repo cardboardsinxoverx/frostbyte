@@ -33597,7 +33597,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
         self.snow_product = _combo(
             ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
-             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)"],
+             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)",
+             # appended, so saved picks of the four above keep their slots
+             "Snow & ice cover (IMS)"],
             "Snow depth (SNODAS)", width=210)
         r.addWidget(self.snow_product)
         self.snow_region = _combo(
@@ -35610,7 +35612,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         prod = {"Snow depth (SNODAS)": "snowdepth",
                 "Snow water equiv (SNODAS)": "swe",
                 "Snowfall — Kuchera (GFS)": "snowfall",
-                "Snowfall — 10:1 (GFS)": "snow10"}[self.snow_product.currentText()]
+                "Snowfall — 10:1 (GFS)": "snow10",
+                "Snow & ice cover (IMS)": "ims"}[self.snow_product.currentText()]
         region = {"CONUS": "conus", "Western U.S.": "west", "Rockies": "rockies",
                   "Sierra / California": "sierra", "Pacific NW / Cascades": "cascades",
                   "Upper Midwest / Great Lakes": "midwest", "Northeast": "northeast",

@@ -613,7 +613,131 @@ def render_snow10(region='conus', hours=72, output=None):
                             output or os.path.join(OUTPUT_DIR, f"snow_snow10_{region}.png"))
 
 
+# ===========================================================================
+# IMS SNOW AND ICE COVER  (the analysts' own map of where it is)
+# ===========================================================================
+# SNODAS is a model of how DEEP the snow is over the CONUS; the IMS is the
+# U.S. National Ice Center's daily analyst-drawn map of WHERE snow and ice ARE,
+# over the whole Northern Hemisphere at 4 km -- satellites, stations and a
+# person deciding. Five categories, of which two are drawn: snow on land, and
+# ice on the sea or a lake. It answers a different question (extent, not
+# depth), reaches every region here but the southern one, and is the field the
+# operational models themselves are given as their snow and ice mask.
+IMS_DIR = 'https://noaadata.apps.nsidc.org/NOAA/G02156/netcdf/4km/{y}/'
+IMS_FILE = 'ims{y}{doy:03d}_4km_v1.3.nc.gz'
+IMS_SNOW, IMS_ICE, IMS_LAND, IMS_WATER = 4, 3, 2, 1
+_IMS_GLOBE = ccrs.Globe(semimajor_axis=6378137.0, semiminor_axis=6356257.0)
+IMS_CRS = ccrs.NorthPolarStereo(central_longitude=-80.0,
+                                true_scale_latitude=60.0, globe=_IMS_GLOBE)
+
+
+def fetch_ims(max_back=6):
+    """The newest posted IMS day -> (categories int8 [y, x], x_m, y_m, day).
+    Half a megabyte gzipped; the day's file lands in the evening UTC."""
+    import netCDF4
+    import tempfile
+    now = datetime.now(timezone.utc)
+    last = None
+    for back in range(0, max_back + 1):
+        day = now - timedelta(days=back)
+        url = (IMS_DIR.format(y=day.year)
+               + IMS_FILE.format(y=day.year, doy=day.timetuple().tm_yday))
+        try:
+            r = requests.get(url, timeout=90)
+            if r.status_code != 200:
+                continue
+            raw = gzip.decompress(r.content)
+        except Exception as e:                                 # noqa: BLE001
+            last = e
+            continue
+        tf = tempfile.NamedTemporaryFile(suffix='.nc', delete=False)
+        tf.write(raw); tf.close()
+        try:
+            ds = netCDF4.Dataset(tf.name)
+            try:
+                v = ds.variables['IMS_Surface_Values']
+                v.set_auto_mask(False)
+                cat = np.asarray(v[0], dtype='int8')
+                x = np.asarray(ds.variables['x'][:], dtype='float64')
+                y = np.asarray(ds.variables['y'][:], dtype='float64')
+            finally:
+                ds.close()
+        finally:
+            os.unlink(tf.name)
+        return cat, x, y, day
+    raise RuntimeError(f"No IMS snow and ice file in the last {max_back} days"
+                       + (f" ({last})" if last else ""))
+
+
+def ims_window(cat, x, y, extent):
+    """The piece of the hemisphere grid that covers a lon/lat box -> (sub,
+    [x0, x1, y0, y1] in projected metres). The box's EDGE is projected, not
+    its corners: on a polar grid the corners of a lat/lon box are not the
+    extremes of it."""
+    w, e, so, no = extent
+    n = 60
+    lon = np.r_[np.linspace(w, e, n), np.full(n, e), np.linspace(e, w, n),
+                np.full(n, w)]
+    lat = np.r_[np.full(n, so), np.linspace(so, no, n), np.full(n, no),
+                np.linspace(no, so, n)]
+    pts = IMS_CRS.transform_points(ccrs.PlateCarree(), lon, lat)
+    xs, ys = pts[:, 0], pts[:, 1]
+    ok = np.isfinite(xs) & np.isfinite(ys)
+    if not ok.any():
+        raise ValueError("this box is outside the IMS's hemisphere")
+    # a box that reaches the pole side contains the pole's neighborhood too
+    x0, x1, y0, y1 = xs[ok].min(), xs[ok].max(), ys[ok].min(), ys[ok].max()
+    if no >= 89.0 or (e - w) >= 300.0:
+        x0, x1, y0, y1 = min(x0, -2e5), max(x1, 2e5), min(y0, -2e5), max(y1, 2e5)
+    i0, i1 = np.searchsorted(x, [x0, x1])
+    j0, j1 = np.searchsorted(y, [y0, y1])
+    i0, j0 = max(i0 - 2, 0), max(j0 - 2, 0)
+    i1, j1 = min(i1 + 2, x.size - 1), min(j1 + 2, y.size - 1)
+    half = 0.5 * float(x[1] - x[0])
+    return (cat[j0:j1 + 1, i0:i1 + 1],
+            [x[i0] - half, x[i1] + half, y[j0] - half, y[j1] + half])
+
+
+def render_ims(region='conus', output=None):
+    r = REGIONS[region]
+    extent = r['extent']
+    if extent[3] <= 0:
+        raise SystemExit("The IMS maps the Northern Hemisphere; this region "
+                         "is south of it.")
+    output = output or os.path.join(OUTPUT_DIR, f"snow_ims_{region}.png")
+    print("PROGRESS 0.2 fetching IMS", flush=True)
+    cat, x, y, day = fetch_ims()
+    sub, imx = ims_window(cat, x, y, extent)
+    fig, ax, geom = _base_map(extent, us_overlay=(r.get('src') != 'gfs'))
+    print("PROGRESS 0.85 rendering", flush=True)
+    cmap = mcolors.ListedColormap([(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0),
+                                   '#7fdcff', '#ffffff'])
+    ax.imshow(sub, extent=imx, origin='lower', transform=IMS_CRS, cmap=cmap,
+              norm=mcolors.BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5, 4.5], 5),
+              interpolation='nearest', zorder=3, alpha=0.92)
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    land = int(((sub == IMS_SNOW) | (sub == IMS_LAND)).sum())
+    water = int(((sub == IMS_ICE) | (sub == IMS_WATER)).sum())
+    snow_pc = 100.0 * int((sub == IMS_SNOW).sum()) / land if land else 0.0
+    ice_pc = 100.0 * int((sub == IMS_ICE).sum()) / water if water else 0.0
+    ax.legend(handles=[
+        Line2D([], [], marker='s', linestyle='', markersize=11,
+               markerfacecolor='#ffffff', markeredgecolor='black',
+               label='snow on land'),
+        Line2D([], [], marker='s', linestyle='', markersize=11,
+               markerfacecolor='#7fdcff', markeredgecolor='black',
+               label='sea or lake ice')],
+        loc='lower left', fontsize=9, framealpha=0.85, facecolor='#11161d',
+        edgecolor='black', labelcolor='white').set_zorder(12)
+    main = (f"IMS Snow and Ice Cover — {r['name']}\n"
+            f"U.S. National Ice Center analysis, 4 km  ·  valid {day:%d %b %Y}")
+    bits = [f"snow on {snow_pc:.1f}% of the land in frame",
+            f"ice on {ice_pc:.1f}% of the water", "src: USNIC IMS via NSIDC"]
+    return _finish(fig, ax, geom, main, bits, output)
+
+
 _PRODUCTS = {
+    'ims': render_ims,
     'snowdepth': render_snowdepth,
     'swe': render_swe,
     'snowfall': render_snowfall,

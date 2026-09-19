@@ -697,3 +697,29 @@ def test_flash_density_means_the_same_thing_at_every_latitude():
     assert fl == pytest.approx(10.0 / area * 100.0 / 0.5, rel=1e-6)
     empty, _a, _b = wm.glm_flash_density(np.array([]), np.array([]), ext, 30)
     assert float(empty.max()) == 0.0 and "glmdens" in wm._CURRENT_ONLY
+
+
+def test_the_ims_window_takes_the_boxs_edge_not_its_corners():
+    """On a polar grid the corners of a lat/lon box are not its extremes: the
+    southern edge bulges outward between them. ims_window projects the whole
+    edge, so the mid-longitude point of the southern edge is inside the piece
+    it cuts, and a box south of the equator is refused."""
+    import snow_maps as sm
+    import cartopy.crs as ccrs
+    x = np.arange(-12286000.0, 12286001.0, 4000.0)
+    y = x.copy()
+    cat = np.zeros((y.size, x.size), dtype="int8")
+    ext = [-125.0, -66.5, 24.5, 53.0]
+    sub, imx = sm.ims_window(cat, x, y, ext)
+    # the grid's own meridian (80 W) is where a southern edge reaches lowest
+    mid = sm.IMS_CRS.transform_point(-80.0, 24.5, ccrs.PlateCarree())
+    assert imx[0] <= mid[0] <= imx[1] and imx[2] <= mid[1] <= imx[3]
+    corners = [sm.IMS_CRS.transform_point(lo, 24.5, ccrs.PlateCarree())
+               for lo in (-125.0, -66.5)]
+    # ...and the corners alone would have cut it off: a parallel is a circle
+    # on this projection, so between two corners it dips BELOW both of them
+    assert mid[1] < min(c[1] for c in corners) - 100000.0
+    assert sub.shape[0] < y.size and sub.shape[1] < x.size
+    assert "ims" in sm._PRODUCTS and sm.IMS_SNOW == 4 and sm.IMS_ICE == 3
+    with pytest.raises(SystemExit):
+        sm.render_ims("australia")
