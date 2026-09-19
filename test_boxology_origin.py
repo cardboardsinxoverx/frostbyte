@@ -849,8 +849,8 @@ def _margin_box(window, value_p=0.0, value_thk=0.0):
 
 
 def test_the_charts_own_fields_rule_inside_the_frame_and_gfs_outside():
-    """Inside the frame a trail must ride the isobars that are DRAWN; the
-    margin is only what is past them, eased in over CHART_FEATHER_DEG."""
+    """Inside its own grid the chart's fields rule WHOLE, so a trail rides the
+    isobars that are DRAWN; far outside the margin is plain GFS."""
     from datetime import datetime, timezone
     draw = [-100.0, -16.0, 0.0, 50.0]
     asked = []
@@ -872,10 +872,49 @@ def test_the_charts_own_fields_rule_inside_the_frame_and_gfs_outside():
         return float(mslp[np.argmin(np.abs(lat2d[:, 0] - lat)),
                           np.argmin(np.abs(lon2d[0, :] - lon))])
     assert at(-60.0, 25.0) == pytest.approx(1020.0), "the chart's, deep inside"
-    assert at(-120.0, 60.0) == pytest.approx(1000.0), "the margin's, outside"
-    mid = at(-100.5 + 0.5 * bo.CHART_FEATHER_DEG, 25.0)
-    assert 1000.0 < mid < 1020.0, "a ramp across the seam, never a step"
+    assert at(-100.0, 25.0) == pytest.approx(1020.0), "and right up to its own edge"
+    far = bo.MARGIN_RELAX_DEG + 2.0
+    assert at(-100.5 - far, 25.0) == pytest.approx(1000.0), "the margin's, far outside"
     assert np.isfinite(mslp).all() and np.isfinite(thk).all()
+
+
+def test_a_disagreement_at_the_seam_is_never_a_cliff():
+    """THE EDGE LINES. Evan, 2026-09-19, at an ECMWF F288 frame: "there are
+    erroneous advection lines that appear at the edges of the map". ECMWF and
+    GFS differed by 27 hPa along the Canadian border, the two were ramped
+    together over two degrees, and a 22 hPa cliff is a 63 m/s geostrophic jet
+    along the seam: parcels near the edge rode it two thousand kilometres.
+    The margin is ANCHORED to the chart now, and the disagreement spent over
+    MARGIN_RELAX_DEG."""
+    from datetime import datetime, timezone
+
+    import fb_boxfcst as bf
+    gx, gy = np.meshgrid(np.arange(-125.5, -65.99, 0.1), np.arange(19.5, 50.51, 0.1))
+    chart = (gx, gy, np.full(gx.shape, 1025.0), np.full(gx.shape, 560.0))
+    lon2d, lat2d, mslp, thk = bo.wide_fields(
+        [-125.0, -66.5, 20.0, 50.0], chart,
+        valid=datetime(2026, 10, 1, 0, tzinfo=timezone.utc), fhr=288,
+        now=datetime(2026, 9, 19, 7, tzinfo=timezone.utc),
+        fetch=lambda window, flds, tag, **kw: _margin_box(window))   # GFS says 1000
+    # 25 hPa of disagreement, and no two neighbors more than half a millibar apart
+    assert float(np.abs(np.diff(mslp, axis=0)).max()) < 0.6
+    assert float(np.abs(np.diff(mslp, axis=1)).max()) < 0.6
+    # (the old ramp put all 20 dam across eight cells: 2.5 a cell)
+    assert float(np.abs(np.diff(thk, axis=0)).max()) < 0.6, \
+        "nor a cliff in the thickness to count boluses off"
+    # continuous AT the seam, and half spent half way out
+    j = int(np.argmin(np.abs(lat2d[:, 0] - 35.0)))
+    i_in = int(np.argmin(np.abs(lon2d[0] - (-125.0))))
+    assert mslp[j, i_in] == pytest.approx(1025.0)
+    assert mslp[j, i_in - 4] == pytest.approx(1025.0, abs=0.3), "one degree outside"
+    i_half = int(np.argmin(np.abs(lon2d[0] - (-125.5 - 0.5 * bo.MARGIN_RELAX_DEG))))
+    assert mslp[j, i_half] == pytest.approx(1012.5, abs=1.0)
+    # the wind the trails ride: nowhere near the seam is it a jet
+    u, v = bf.geostrophic_flow(lon2d, lat2d, mslp, bo.MSLP_SIGMA)
+    spd = np.hypot(np.ma.filled(u, 0.0), np.ma.filled(v, 0.0))
+    near = (lat2d > 45.0) & (lat2d < 56.0) & (lon2d > -125.0) & (lon2d < -66.5)
+    assert float(np.nanmax(spd[near])) < 15.0, \
+        "25 hPa over 20 degrees is a breeze; over two it was 60 m/s"
 
 
 def test_a_hole_in_the_chart_is_not_a_hole_in_the_wind():

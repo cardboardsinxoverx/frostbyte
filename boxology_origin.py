@@ -381,12 +381,30 @@ def _fetch_fields(fetch, window, cycle=None):
 # ---------------------------------------------------------------------------
 # THE UPWIND MARGIN FOR A CHART WHOSE OWN DATA STOPS AT ITS FRAME
 # ---------------------------------------------------------------------------
-# How far in from the chart grid's edge its own fields have fully taken over
-# from the margin's, degrees. Inside that the trails run on the fields the
-# chart DREW; across it they are eased onto the margin's, so a chart from
-# another model (or a blended analysis) meets the GFS margin on a ramp and not
-# on a step -- a step in MSLP is a geostrophic jet along the seam.
-CHART_FEATHER_DEG = 2.0
+# How far past the chart's own grid its DISAGREEMENT with the margin is
+# carried before the margin is plain GFS again, degrees.
+#
+# The chart's fields rule inside its grid, whole. Outside, the margin is GFS
+# plus what the chart and GFS disagreed by at the nearest point of the seam,
+# tapered to nothing over this distance. So the two meet with no step at all,
+# and what they disagree by is spent over two thousand kilometres.
+#
+# IT WAS A TWO-DEGREE RAMP INSIDE THE FRAME, and that drew the "erroneous
+# advection lines ... at the edges of the map" Evan reported (2026-09-19, an
+# ECMWF F288 CONUS frame). At day twelve ECMWF and GFS differed by 22-25 hPa
+# along the Canadian border, and a ramp that short made of it a cliff, 1025 to
+# 1003 hPa between 48 and 50.5 N. A cliff in MSLP is a geostrophic jet along
+# the seam -- 63 m/s at the 95th percentile against 27 in the interior -- and
+# every parcel arriving near that edge was swept two thousand kilometres
+# along it, with a bolus count read off the matching cliff in the thickness.
+# Invisible on a GFS chart, whose margin is the same run; present on every
+# other model's, and worse with lead.
+MARGIN_RELAX_DEG = 20.0
+# Along the seam the disagreement has the chart's own fine grain in it, and
+# carried straight outward that grain becomes stripes -- a wind of its own,
+# across them. It is smoothed to this scale, eased in over the same distance
+# so the field is still continuous AT the seam.
+MARGIN_GRAIN_DEG = 2.0
 
 # How many GFS cycles wide_fields() will walk back for the margin before it
 # gives up. Each step back is the SAME valid time off an older run (cycle - 6,
@@ -440,15 +458,19 @@ def _margin_runs(valid, fhr, newest, back=MARGIN_CYCLES_BACK):
     return out
 
 
-def _paste_chart(lon2d, lat2d, wide, chart_lon, chart_lat, chart_field,
-                 feather=CHART_FEATHER_DEG):
-    """``wide`` with the chart's own field laid over it inside the chart's
-    grid, eased in over ``feather`` degrees from that grid's edge.
+def _anchor_margin(lon2d, lat2d, wide, chart_lon, chart_lat, chart_field,
+                   relax=MARGIN_RELAX_DEG, grain=MARGIN_GRAIN_DEG, seam=None):
+    """``wide`` with the chart's own field inside the chart's grid, and the
+    margin ANCHORED to it outside: GFS plus the disagreement at the nearest
+    point of the seam, tapered to nothing over ``relax`` degrees.
 
     Where the chart has no value (or any neighbor of the sample has none) the
-    margin's stands: a hole in a blend must not become a hole in the wind.
+    margin's stands, and the seam runs around the hole: a hole in a blend
+    must not become a hole in the wind. ``seam``, a list, is handed the
+    largest disagreement found along the seam, for the log.
     """
     from scipy.interpolate import RegularGridInterpolator
+    from scipy.ndimage import binary_dilation, distance_transform_edt
 
     lon_c = np.asarray(chart_lon, dtype='float64')[0, :]
     lat_c = np.asarray(chart_lat, dtype='float64')[:, 0]
@@ -461,22 +483,41 @@ def _paste_chart(lon2d, lat2d, wide, chart_lon, chart_lat, chart_field,
     lon_w = np.mod(np.asarray(lon2d, dtype='float64') - lon_c[0], 360.0) \
         + lon_c[0]
     lat_w = np.asarray(lat2d, dtype='float64')
-    depth = np.minimum(np.minimum(lon_w - lon_c[0], lon_c[-1] - lon_w),
-                       np.minimum(lat_w - lat_c[0], lat_c[-1] - lat_w))
-    weight = np.clip(depth / max(float(feather), 1e-6), 0.0, 1.0)
-    inside = weight > 0.0
     out = np.array(wide, dtype='float64', copy=True)
-    if not inside.any():
+    box = ((lon_w >= lon_c[0]) & (lon_w <= lon_c[-1])
+           & (lat_w >= lat_c[0]) & (lat_w <= lat_c[-1]))
+    if not box.any():
         return out
     fin = np.isfinite(fld)
-    pts = np.column_stack([lat_w[inside], lon_w[inside]])
+    pts = np.column_stack([lat_w[box], lon_w[box]])
     val = RegularGridInterpolator((lat_c, lon_c), np.where(fin, fld, 0.0),
                                   bounds_error=False, fill_value=0.0)(pts)
     ok = RegularGridInterpolator((lat_c, lon_c), fin.astype('float64'),
                                  bounds_error=False, fill_value=0.0)(pts)
-    w = weight[inside] * (ok > 0.999)
-    out[inside] = w * val + (1.0 - w) * out[inside]
-    return out
+    inside = np.zeros(out.shape, dtype=bool)
+    inside[box] = ok > 0.999
+    if not inside.any():
+        return out
+    chart_on = np.zeros(out.shape, dtype='float64')
+    chart_on[box] = val
+    differ = np.where(inside, chart_on - out, 0.0)
+    if seam is not None:
+        rim = inside & binary_dilation(~inside)
+        seam.append(float(np.max(np.abs(differ[rim]))) if rim.any() else 0.0)
+
+    # Every outside node takes the disagreement at the NEAREST inside one...
+    cells, (jn, in_) = distance_transform_edt(~inside, return_indices=True)
+    step = abs(float(lat_w[1, 0] - lat_w[0, 0])) if lat_w.shape[0] > 1 else 0.25
+    away = cells * step                                   # degrees, near enough
+    carried = differ[jn, in_]
+    # ...with the seam's fine grain taken out of it, more with distance...
+    if grain and grain > 0:
+        smooth = gaussian_filter(carried, sigma=max(1.0, grain / step))
+        ease = np.clip(away / float(grain), 0.0, 1.0)
+        carried = (1.0 - ease) * carried + ease * smooth
+    # ...and tapered off, a half cosine: no step at the seam, none at the end.
+    taper = 0.5 * (1.0 + np.cos(np.pi * np.clip(away / float(relax), 0.0, 1.0)))
+    return np.where(inside, chart_on, out + carried * taper)
 
 
 def wide_fields(draw, chart=None, *, valid=None, fhr=0, pad=30.0,
@@ -497,10 +538,11 @@ def wide_fields(draw, chart=None, *, valid=None, fhr=0, pad=30.0,
     frame where the wide 0.1-degree blend cost the CONUS analysis minutes.
 
     THE TRAILS STILL FOLLOW THE ISOBARS THAT ARE DRAWN. ``chart`` is the
-    chart's own (grid_x, grid_y, mslp, thk); it is laid over the margin inside
-    its own grid (see _paste_chart), so a trail crossing the frame rides the
-    chart's field and only its far end, out past the frame, rides GFS's. For
-    a GFS chart the two are the same run and the seam is invisible; for an
+    chart's own (grid_x, grid_y, mslp, thk); it rules inside its own grid,
+    whole, and the margin is anchored to it at the seam (see _anchor_margin
+    and MARGIN_RELAX_DEG), so a trail crossing the frame rides the chart's
+    field and only its far end, out past the frame, rides GFS's. For a GFS
+    chart the two are the same run and there is nothing to anchor; for an
     ECMWF frame at day six they are not, and a trail computed off GFS alone
     would cut across ECMWF's drawn isobars -- on the one chart whose whole
     claim is that the isobars ARE the streamlines.
@@ -550,8 +592,14 @@ def wide_fields(draw, chart=None, *, valid=None, fhr=0, pad=30.0,
     lon2d, lat2d, mslp, thk = _fields(box)
     if chart is not None:
         gx, gy, c_mslp, c_thk = chart
-        mslp = _paste_chart(lon2d, lat2d, mslp, gx, gy, c_mslp)
-        thk = _paste_chart(lon2d, lat2d, thk, gx, gy, c_thk)
+        seam = []
+        mslp = _anchor_margin(lon2d, lat2d, mslp, gx, gy, c_mslp, seam=seam)
+        thk = _anchor_margin(lon2d, lat2d, thk, gx, gy, c_thk)
+        # Said, because it is the number that decides how much of an edge
+        # parcel's path is this chart's model and how much is GFS's guess.
+        log.info("boxology origin: chart and margin differ by up to %.1f hPa "
+                 "at the seam, relaxed over %.0f deg",
+                 seam[0] if seam else 0.0, MARGIN_RELAX_DEG)
     return lon2d, lat2d, mslp, thk
 
 

@@ -66,12 +66,15 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          every region's analysis and at every forecast hour,
 #                          and H/L stamps only inside a closed isobar
 #              2026-09-19b the terrain guard took the plateau highs off it
+#              2026-09-19c the upwind margin is anchored at the seam: no more
+#                          trails racing along the frame edge on a chart whose
+#                          model and GFS disagree there
 #   mslp       2026-09-19  the surface chart's H/L stamps: closed isobar and
 #                          terrain guard (fb_pressure_centers)
 #   slpprecip, cprecip, ceil, vis
 #              2026-09-19  the same two rules on forecast_maps' stamped MSLP
 #                          overlay, which all four draw
-CHART_EPOCH = {"thickness": "2026-09-19b", "mslp": "2026-09-19",
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19"}
 
