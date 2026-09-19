@@ -300,20 +300,23 @@ def test_the_thickness_chart_draws_the_origin_layers_through_one_renderer():
     assert '_bo.draw_layers(' in src and '_bo.layer_key_handles(' in src
     for drawn in ('LineCollection(', 'trajectories(', 'basin_airmasses('):
         assert drawn not in src, f"the thickness chart re-implements {drawn}"
-    # Wider than it draws, and only then; the frame itself never moves.
-    assert 'blend_upper_air_models(50000, _fetch)' in src
-    assert 'ORIGIN_PAD_DEG' in src
+    # Its own blend on its own frame -- which never moves -- and the margin
+    # past it from wide_fields, for EVERY caller (see the tests at the end).
+    assert 'blend_upper_air_models(50000, EXTENT)' in src
+    assert '_bo.wide_fields(' in src and 'pad=ORIGIN_PAD_DEG' in src
     assert 'EXTENT =' not in src
-    # The layers bring the boxes with them ("the colored boxes are gone").
-    assert '_boxes = bool(DRAW_BOXOLOGY) or _origin' in src
-    # Analysis only, and the caveat rides every render.
-    assert 'not FORECAST_HOUR' in src
+    # The layers bring the boxes with them ("the colored boxes are gone") --
+    # ASKED FOR, not drawn, so one failed margin costs a fan's frame its
+    # trails and not its boxes as well.
+    assert '_boxes = bool(DRAW_BOXOLOGY) or bool(DRAW_ORIGIN)' in src
+    # The caveat rides every render, and a forecast hour says whose transport.
     assert 'TRANSPORT, NOT A FORECAST' in src
+    assert "THE MODEL'S OWN TRANSPORT AT" in src and 'NOT A SECOND FORECAST' in src
 
 
 def test_origin_is_off_by_default_and_on_for_the_conus_analysis():
-    """The module default is what every adapter and forecast_maps inherit, and
-    none of them has been proven against the wide fetch. main() is CONUS."""
+    """The module default is what a bare import draws. main() is CONUS; the
+    other engines' mains are pinned further down."""
     import inspect
 
     import weather_maps as wm
@@ -761,3 +764,306 @@ def test_two_stamps_in_one_high_pressure_bubble_are_one_modifying_high():
     assert 'SAME_HIGH_MAX_FRAC * fspan' in src
     assert "ha['gold'] = hb['gold'] = True" in src
     assert 'same_high.append((ha, hb))' in src
+
+
+# --------------------------------------------------------------------------
+# Every region, every forecast hour (2026-09-19)
+# --------------------------------------------------------------------------
+# Evan, at a GFS F030 Atlantic thickness frame with none of it on: "i want the
+# boxology and air mass source logic to be included in the analysis and
+# forecast tabs under the products section of mesoanalysis".
+
+ENGINES = ("atl_weather_maps.py", "eu_weather_maps.py", "epac_weather_maps.py",
+           "cpac_weather_maps.py", "au_weather_maps.py",
+           "mideast_weather_maps.py", "antarctica_weather_maps.py",
+           "arctic_weather_maps.py", "us_weather_maps.py",
+           "weather_maps_wpac.py", "forecast_maps.py")
+
+
+@pytest.mark.parametrize("script", ENGINES)
+def test_every_engine_turns_the_layers_on_and_takes_no_origin(script):
+    """The module default stays off, so each main() has to say so -- AFTER its
+    region patch, whose reset_engine() puts the default back."""
+    import os
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), script),
+               encoding="utf-8").read()
+    assert "'--no-origin'" in src, f"{script} cannot turn the layers off"
+    on = "wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)"
+    assert src.count(on) == 1, script
+    if script != "forecast_maps.py":
+        # (the domain adapters hand their patch a domain code)
+        assert src.index("    # AFTER the region patch, not before") < src.index(on), \
+            f"{script} sets it before reset_engine() clears it"
+
+
+def test_a_forecast_frame_is_not_refused_any_more():
+    import inspect
+
+    import weather_maps as wm
+    src = inspect.getsource(wm.run_thickness_pipeline)
+    assert '_origin = bool(DRAW_ORIGIN)\n' in src
+    assert 'and not FORECAST_HOUR' not in src
+    # the margin is asked for at the frame's own hour, off its own run
+    assert 'fhr=int(FORECAST_HOUR or 0)' in src and 'valid=_valid' in src
+    # and a layer asked for and lost is in the ledger, not just the log
+    assert 'fb_softfail.note("air-mass origin layers"' in src
+
+
+def test_the_margin_is_asked_for_at_the_hour_the_chart_is_drawn_at():
+    from datetime import datetime, timezone
+    utc = timezone.utc
+    # An adapter's "analysis" is the newest run's step NEAREST THE CLOCK.
+    near = bo._nearest_posted_valid
+    assert near(datetime(2026, 9, 19, 6, 43, tzinfo=utc)) == datetime(2026, 9, 19, 6, tzinfo=utc)
+    assert near(datetime(2026, 9, 19, 7, 31, tzinfo=utc)) == datetime(2026, 9, 19, 9, tzinfo=utc)
+    assert near(datetime(2026, 9, 19, 23, 10, tzinfo=utc)) == datetime(2026, 9, 20, 0, tzinfo=utc)
+
+    newest = datetime(2026, 9, 19, 0, tzinfo=utc)
+    runs = bo._margin_runs
+    # a forecast frame: its OWN run first, then the same VALID TIME off older
+    # runs -- never the same hour of an older run
+    v = datetime(2026, 9, 20, 6, tzinfo=utc)
+    assert runs(v, 30, newest) == [
+        (datetime(2026, 9, 19, 0, tzinfo=utc), 30),
+        (datetime(2026, 9, 18, 18, tzinfo=utc), 36),
+        (datetime(2026, 9, 18, 12, tzinfo=utc), 42)]
+    # an analysis knows its valid time, not its run: never newer than posted
+    assert runs(datetime(2026, 9, 19, 6, tzinfo=utc), 0, newest)[0] == (newest, 6)
+    # a fan pinned to an older run keeps that run
+    assert runs(datetime(2026, 9, 19, 18, tzinfo=utc), 30, newest)[0] == (
+        datetime(2026, 9, 18, 12, tzinfo=utc), 30)
+    # HRRR's 13Z folds down to the GFS cycle under it, on the hourly ladder
+    assert runs(datetime(2026, 9, 18, 18, tzinfo=utc), 5, newest)[0] == (
+        datetime(2026, 9, 18, 12, tzinfo=utc), 6)
+    # past F120 the ladder is three-hourly: an off-rung hour is not asked for
+    far = runs(datetime(2026, 9, 24, 1, tzinfo=utc), 121, newest)
+    assert all(h <= bo.GFS_HOURLY_TO or h % 3 == 0 for _c, h in far)
+
+
+def _margin_box(window, value_p=0.0, value_thk=0.0):
+    lon = np.arange(window[0], window[1] + 1e-9, 0.25)
+    lat = np.arange(window[2], window[3] + 1e-9, 0.25)
+    shape = (lat.size, lon.size)
+    return {'lon': lon, 'lat': lat, 'cycle': None,
+            'z1000': np.full(shape, value_p), 'z500': np.full(shape, 5400.0 + value_thk)}
+
+
+def test_the_charts_own_fields_rule_inside_the_frame_and_gfs_outside():
+    """Inside the frame a trail must ride the isobars that are DRAWN; the
+    margin is only what is past them, eased in over CHART_FEATHER_DEG."""
+    from datetime import datetime, timezone
+    draw = [-100.0, -16.0, 0.0, 50.0]
+    asked = []
+
+    def fake(window, flds, tag, **kw):
+        asked.append((tuple(window), tag, kw))
+        return _margin_box(window)               # mslp 1000 everywhere
+
+    gx, gy = np.meshgrid(np.arange(-100.5, -15.49, 0.1), np.arange(-0.5, 50.51, 0.1))
+    chart = (gx, gy, np.full(gx.shape, 1020.0), np.full(gx.shape, 570.0))
+    lon2d, lat2d, mslp, thk = bo.wide_fields(
+        draw, chart, valid=datetime(2026, 9, 20, 6, tzinfo=timezone.utc),
+        fhr=30, now=datetime(2026, 9, 19, 7, tzinfo=timezone.utc), fetch=fake)
+    assert asked[0][0] == (-130.0, 14.0, -30.0, 80.0), "30 degrees each way"
+    assert asked[0][2]['fhr'] == 30 and asked[0][2]['cycles_back'] == 1
+    assert '-130_14_-30_80' in asked[0][1], "the window is IN the cache tag"
+
+    def at(lon, lat):
+        return float(mslp[np.argmin(np.abs(lat2d[:, 0] - lat)),
+                          np.argmin(np.abs(lon2d[0, :] - lon))])
+    assert at(-60.0, 25.0) == pytest.approx(1020.0), "the chart's, deep inside"
+    assert at(-120.0, 60.0) == pytest.approx(1000.0), "the margin's, outside"
+    mid = at(-100.5 + 0.5 * bo.CHART_FEATHER_DEG, 25.0)
+    assert 1000.0 < mid < 1020.0, "a ramp across the seam, never a step"
+    assert np.isfinite(mslp).all() and np.isfinite(thk).all()
+
+
+def test_a_hole_in_the_chart_is_not_a_hole_in_the_wind():
+    from datetime import datetime, timezone
+    gx, gy = np.meshgrid(np.arange(-100.5, -15.49, 0.1), np.arange(-0.5, 50.51, 0.1))
+    p = np.full(gx.shape, 1020.0)
+    p[(np.abs(gx + 60) < 3) & (np.abs(gy - 25) < 3)] = np.nan
+    _x, _y, mslp, _t = bo.wide_fields(
+        [-100.0, -16.0, 0.0, 50.0], (gx, gy, p, np.full(gx.shape, 570.0)),
+        valid=datetime(2026, 9, 20, 6, tzinfo=timezone.utc), fhr=30,
+        now=datetime(2026, 9, 19, 7, tzinfo=timezone.utc),
+        fetch=lambda window, flds, tag, **kw: _margin_box(window))
+    assert np.isfinite(mslp).all()
+
+
+def test_the_margin_walks_back_by_valid_time_and_gives_up_out_loud():
+    from datetime import datetime, timezone
+    tried = []
+
+    def first_two_missing(window, flds, tag, **kw):
+        tried.append((kw['cycle'].strftime('%d%H'), kw['fhr']))
+        return None if len(tried) < 3 else _margin_box(window)
+
+    bo.wide_fields([-100.0, -16.0, 0.0, 50.0], None,
+                   valid=datetime(2026, 9, 20, 6, tzinfo=timezone.utc), fhr=30,
+                   now=datetime(2026, 9, 19, 7, tzinfo=timezone.utc),
+                   fetch=first_two_missing)
+    assert tried == [('1900', 30), ('1818', 36), ('1812', 42)]
+    with pytest.raises(RuntimeError, match="upwind margin"):
+        bo.wide_fields([-100.0, -16.0, 0.0, 50.0], None,
+                       valid=datetime(2026, 9, 20, 6, tzinfo=timezone.utc),
+                       fhr=30, now=datetime(2026, 9, 19, 7, tzinfo=timezone.utc),
+                       fetch=lambda *a, **k: None)
+
+
+def test_a_walk_the_caller_runs_itself_is_not_an_error_per_step():
+    import inspect
+    src = inspect.getsource(gb.fetch)
+    assert 'quiet=False' in src and 'if quiet:' in src
+    assert 'quiet=True' in inspect.getsource(bo.wide_fields)
+
+
+# --------------------------------------------------------------------------
+# What he marked up on the first frames (2026-09-19)
+# --------------------------------------------------------------------------
+
+def _codes_and_stamps(centers, draw, mslp_fn, thk_fn, water_fn):
+    """Run draw_layers on a synthetic wide mesh; hand back what it labeled."""
+    import re
+
+    import cartopy.crs as ccrs
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    lon = np.arange(draw[0] - 30.0, draw[1] + 30.0 + 1e-9, 0.5)
+    lat = np.arange(max(5.0, draw[2] - 20.0), min(80.0, draw[3] + 25.0) + 1e-9, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    fig = plt.figure(figsize=(9, 6))
+    ax = fig.add_axes([0.05, 0.05, 0.9, 0.9], projection=ccrs.PlateCarree())
+    ax.set_extent(draw, crs=ccrs.PlateCarree())
+    try:
+        bo.draw_layers(ax, gx, gy, mslp_fn(gx, gy), thk_fn(gx, gy), draw,
+                       hours=12.0, elev_m=np.where(water_fn(gx, gy), -50.0, 200.0),
+                       hl_at=[(c['lon'], c['lat']) for c in centers],
+                       centers=centers)
+        code = re.compile(r'^[cm][APTE][kw]?$')
+        codes = [t for t in ax.texts if code.match(t.get_text() or '')]
+        ghosts = [t for t in ax.texts if t.get_text() == 'H']
+        return ([(t.get_text(), tuple(getattr(t, 'xy', t.get_position())),
+                  hasattr(t, 'xy')) for t in codes],
+                [tuple(t.get_position()) for t in ghosts])
+    finally:
+        plt.close(fig)
+
+
+def _two_high_pattern():
+    draw = [-100.0, -60.0, 25.0, 50.0]
+
+    def g(gx, gy, x0, y0, amp, r):
+        return amp * np.exp(-(((gx - x0) ** 2 + (gy - y0) ** 2) / (2.0 * r * r)))
+
+    def mslp(gx, gy):                     # one high ON the chart, one off it
+        return 1012.0 + g(gx, gy, -88.0, 38.0, 16.0, 7.0) + g(gx, gy, -40.0, 45.0, 22.0, 9.0)
+
+    def thk(gx, gy):
+        return 585.0 - 1.3 * (gy - 25.0) + 0.08 * (gx + 80.0)
+
+    def water(gx, gy):
+        return gx > -76.0
+    return draw, mslp, thk, water
+
+
+def test_a_code_never_stands_without_a_high():
+    """"a cT stamp with no high stamp", crossed out off Mauritania, and again
+    over Texas where a gold tie ran from it to Colorado's H. Every code drawn
+    is an annotation hung on a stamped H or on its own H-over-u."""
+    draw, mslp, thk, water = _two_high_pattern()
+    stamped = [{'kind': 'H', 'lon': -88.0, 'lat': 38.0}]
+    codes, ghosts = _codes_and_stamps(stamped, draw, mslp, thk, water)
+    assert codes, "the pattern drew no code at all; the test would pass empty"
+    anchors = [(-88.0, 38.0)] + ghosts
+    for text, xy, hung in codes:
+        assert hung, f"{text} is a bare label in the body of the air"
+        assert any(abs(xy[0] - ax_) < 1e-6 and abs(xy[1] - ay) < 1e-6
+                   for ax_, ay in anchors), f"{text} hangs on no H"
+
+
+def test_an_H_over_u_never_stands_beside_a_stamped_H():
+    """"i circled two that cant co exist next to each other like that": an
+    H 1025 mP and the H-over-u of the cP air streaming round its east side."""
+    draw, mslp, thk, water = _two_high_pattern()
+    fspan = max(draw[1] - draw[0], draw[3] - draw[2])
+    for lon in np.arange(-98.0, -61.0, 4.0):          # walk a real H across
+        stamped = [{'kind': 'H', 'lon': float(lon), 'lat': 38.0}]
+        _codes, ghosts = _codes_and_stamps(stamped, draw, mslp, thk, water)
+        for gx_, gy_ in ghosts:
+            d = np.hypot(gx_ - lon, gy_ - 38.0)
+            assert d >= bo.GHOST_CLEAR_FRAC * fspan - 1e-6, (lon, gx_, gy_)
+    for a in range(len(ghosts)):
+        for b in range(a + 1, len(ghosts)):
+            assert np.hypot(ghosts[a][0] - ghosts[b][0],
+                            ghosts[a][1] - ghosts[b][1]) \
+                >= bo.GHOST_CLEAR_FRAC * fspan - 1e-6
+
+
+def test_the_ties_cannot_web_a_basin_chart():
+    """The first Atlantic render tied five highs with six gold lines: the
+    reach was a fraction of an 84-degree frame, and every cT within it of
+    every mT is a complete graph."""
+    import inspect
+    src = inspect.getsource(bo.draw_layers)
+    # in degrees on a frame wider than CONUS, the fraction inside it
+    assert 'min(SAME_HIGH_MAX_FRAC * fspan, SAME_HIGH_MAX_DEG)' in src
+    assert 'min(TIE_MAX_FRAC * fspan, TIE_MAX_DEG)' in src
+    conus = 58.5
+    assert bo.SAME_HIGH_MAX_DEG >= bo.SAME_HIGH_MAX_FRAC * conus, \
+        "the CONUS chart must read exactly as it did"
+    assert bo.TIE_MAX_DEG >= bo.TIE_MAX_FRAC * conus
+    assert bo.SAME_HIGH_MAX_DEG < bo.SAME_HIGH_MAX_FRAC * 84.0
+    # and a stamp is the same high as at most ONE other: mutual nearest
+    assert 'nearest.get(b, (0.0, None))[1] == a' in src
+
+
+def test_the_thickness_chart_draws_shades_and_keys_on_two_millibars():
+    """"the interval for the isobars needs to be lowered to every 2 mb as
+    well" -- and fb_boxology shades what is DRAWN, so the boxes and the key
+    that sizes them move with the lines."""
+    import inspect
+
+    import fb_boxology as bx
+    import weather_maps as wm
+    assert wm.THICKNESS_ISOBAR_HPA == 2.0
+    src = inspect.getsource(wm.run_thickness_pipeline)
+    assert '_iso_hpa = thickness_isobar_hpa(EXTENT)' in src
+    assert 'np.arange(940, 1081, _iso_hpa)' in src
+    assert src.count('dp_hpa=_iso_hpa') == 2, "the shading AND its key"
+    # every regional and basin frame; the whole planet keeps the house 4, where
+    # 2 mb drew each Southern Ocean low as a solid black disc
+    assert wm.thickness_isobar_hpa([-100.0, -16.0, 0.0, 50.0]) == 2.0
+    assert wm.thickness_isobar_hpa([-170.0, -52.0, 7.0, 75.0]) == 2.0
+    assert wm.thickness_isobar_hpa([-180.0, 180.0, -85.0, 85.0]) == 4.0
+    four = [h.get_label() for h in bx.key_handles(n=2)]
+    two = [h.get_label() for h in bx.key_handles(n=2, dp_hpa=2.0)]
+    assert four != two and '~489 km' in four[0] and '~346 km' in two[0]
+    # the RATE a box delivers does not move: the quantum halves with the area
+    assert [l.split(', ')[1] for l in four] == [l.split(', ')[1] for l in two]
+
+
+def test_an_H_over_u_stands_where_the_isobars_wrap():
+    """"with highs that have an unknown stamp due to the high pressure being
+    cut off, try to put the high stamp in what appears to be the center
+    isobar circle anyways". The off-chart high here is due east, so the stamp
+    belongs against the east edge at the latitude the isobars close around --
+    not at the middle of its air mass -- with its code on the LEFT hip."""
+    draw, mslp, thk, water = _two_high_pattern()          # high at 40 W, 45 N
+    stamped = [{'kind': 'H', 'lon': -88.0, 'lat': 38.0}]
+    codes, ghosts = _codes_and_stamps(stamped, draw, mslp, thk, water)
+    assert len(ghosts) == 1
+    gx_, gy_ = ghosts[0]
+    fspan = max(draw[1] - draw[0], draw[3] - draw[2])
+    assert gx_ >= draw[1] - bo.AM_EDGE_FRAC * fspan - 1.0, \
+        f"the H stands at {gx_:.1f}, the middle of the air, not the edge the high is past"
+    assert abs(gy_ - 45.0) <= 4.0, "at the latitude the arcs center on"
+    # the highest pressure that air mass reaches on the chart
+    lon = np.arange(draw[0], draw[1] + 1e-9, 0.5)
+    lat = np.arange(draw[2], draw[3] + 1e-9, 0.5)
+    here = float(mslp(np.array([[gx_]]), np.array([[gy_]]))[0, 0])
+    mid = float(mslp(np.array([[-68.5]]), np.array([[43.0]]))[0, 0])
+    assert here > mid
+    import inspect
+    assert "ha='right' if east else 'left'" in inspect.getsource(bo.draw_layers)

@@ -67,6 +67,158 @@ def _scaled(span, frac, lo, hi):
     return float(min(max(span * frac, lo), hi))
 
 
+# ---------------------------------------------------------------------------
+# THE CLOSED-ISOBAR RULE
+# ---------------------------------------------------------------------------
+# Evan, 2026-09-19, at a tropical Atlantic thickness chart carrying fifteen
+# H and L stamps over a pressure field four millibars deep: "there should only
+# be a high or low stamp inside a closed contour line or isobar". That is the
+# hand analyst's rule, and it is the right one: a center is a closed
+# circulation, and what shows a circulation is closed on a chart is an isobar
+# that closes around it. A local extremum is only a bump -- the flat summer
+# tropics are full of them, and half of them are terrain showing through the
+# sea-level reduction.
+#
+# The smallest ring that counts, as a fraction of the frame's span. A peak a
+# tenth of a millibar over a drawn level is circled by a ring two cells
+# across, which nobody reading the chart would call an isobar; the test then
+# looks to the next level out instead of passing on a technicality.
+MIN_RING_FRAC = 0.012
+# How far below its contour's own extreme a center may sit and still own it.
+# A finder that smooths harder than the chart contours lands a cell or two
+# off the drawn peak; anything further down is a shoulder of someone else's
+# high, inside that high's isobar rather than its own.
+PEAK_TOL_HPA = 0.5
+# THE EXCEPTION, his too, an hour later, at a 1039 mb high over Quebec with
+# three isobars wrapped around it and no H, because every one of them left the
+# top of the frame: "make an exception if the isobars are cut off by the image".
+# A caller holding pressure data PAST the frame should simply test closure out
+# there (hand this function the wide field and no extent), which is an answer
+# rather than an exception. One that holds only its own frame passes
+# cut_ok=True, and a ring cut by the edge then counts while it is still
+# COMPACT -- no more than this fraction of the frame. That is what separates
+# a high sitting on the border from a bump in the flat tropics, whose
+# "enclosing isobar" is cut by the image too, after wandering across half of
+# it.
+CUT_MAX_FRAC = 0.10
+
+
+def closed_isobar_filter(centers, field, levels, grid_x, grid_y, extent=None,
+                         peak_tol=PEAK_TOL_HPA, min_ring_frac=MIN_RING_FRAC,
+                         cut_ok=False, cut_max_frac=CUT_MAX_FRAC,
+                         span_deg=None):
+    """The members of ``centers`` that stand inside a CLOSED drawn isobar.
+
+    ``field`` is the pressure surface AS CONTOURED (smoothed the way the
+    chart's isobars were) and ``levels`` the levels drawn, so the test is
+    made against the lines a reader can see. ``centers`` are dicts carrying
+    'kind' ('H' or 'L') and either grid indices 'j', 'i' or 'lon', 'lat'.
+
+    A high passes when the region at or above some drawn level, connected to
+    it, (1) lies wholly inside the frame -- a contour that runs off the chart
+    is not closed on it, and every contour outside that one runs off too --
+    (2) is big enough to be seen as a ring (MIN_RING_FRAC), and (3) has this
+    center as its peak: a shoulder inside a bigger high's isobar has no
+    isobar of its own. Lows mirror it. One stamp per closed contour, the most
+    extreme.
+
+    ``extent`` is the box a contour has to close inside: the chart's frame,
+    or None for the whole grid -- which is how a caller holding data past its
+    frame lets an isobar close out there. ``cut_ok`` lets a ring the box cuts
+    count while it stays compact (see CUT_MAX_FRAC); such a survivor carries
+    'cut': True. ``span_deg`` is the span of the IMAGE when that is not the
+    box: the smallest ring that counts is sized to what a reader can see, so
+    a wide field must not raise it.
+
+    Returns the survivors in their original order, each with 'closed' set to
+    the level of the isobar that encloses it. Raises nothing the caller must
+    handle beyond what numpy raises on a malformed grid; callers run it
+    inside their own soft catch.
+    """
+    from scipy.ndimage import binary_erosion, find_objects, label
+
+    f = np.asarray(field, dtype=float)
+    gx = np.asarray(grid_x, dtype=float)
+    gy = np.asarray(grid_y, dtype=float)
+    lv = np.unique(np.asarray(levels, dtype=float))
+    lv = lv[np.isfinite(lv)]
+    if not centers or lv.size == 0 or f.ndim != 2 or f.shape != gx.shape:
+        return []
+    if extent is None:
+        extent = [float(np.nanmin(gx)), float(np.nanmax(gx)),
+                  float(np.nanmin(gy)), float(np.nanmax(gy))]
+    frame = ((gx >= extent[0]) & (gx <= extent[1])
+             & (gy >= extent[2]) & (gy <= extent[3]))
+    fin = np.isfinite(f)
+    # One cell in from the frame, from the array's own edge, and from any
+    # hole in the data: a region reaching that ring has a contour that leaves
+    # the chart, or stops where the field does.
+    inner = binary_erosion(frame & fin, border_value=0)
+    span = float(span_deg) if span_deg else max(
+        float(extent[1]) - float(extent[0]),
+        float(extent[3]) - float(extent[2]))
+    cell = (abs(float(np.nanmean(np.diff(gy[:, 0]))))
+            * abs(float(np.nanmean(np.diff(gx[0, :])))))
+    min_cells = max(4.0, 0.25 * np.pi * (min_ring_frac * span) ** 2
+                    / max(cell, 1e-9))
+    cut_cells = float(cut_max_frac) * float(frame.sum())
+    lat1, lon1 = gy[:, 0], gx[0, :]
+    labeled = {}                       # (kind, level) -> (labels, slices)
+
+    def _region(kind, level, j, i):
+        key = (kind, float(level))
+        if key not in labeled:
+            lab, _n = label(fin & ((f >= level) if kind == 'H' else (f <= level)))
+            labeled[key] = (lab, find_objects(lab))
+        lab, boxes = labeled[key]
+        cid = int(lab[j, i])
+        if cid == 0:
+            return None, None, 0
+        box = boxes[cid - 1]
+        return box, lab[box] == cid, cid
+
+    best = {}                          # (kind, level, region) -> (value, n)
+    closed_at = {}
+    for n, c in enumerate(centers):
+        kind = str(c.get('kind'))
+        if kind not in ('H', 'L'):
+            continue
+        if 'j' in c and 'i' in c:
+            j, i = int(c['j']), int(c['i'])
+        else:
+            j = int(np.argmin(np.abs(lat1 - float(c['lat']))))
+            i = int(np.argmin(np.abs(lon1 - float(c['lon']))))
+        v = float(f[j, i])
+        if not np.isfinite(v):
+            continue
+        ladder = lv[lv < v - 1e-6][::-1] if kind == 'H' else lv[lv > v + 1e-6]
+        for level in ladder:           # innermost contour first
+            box, region, cid = _region(kind, level, j, i)
+            if region is None:
+                break
+            size = int(region.sum())
+            cut = bool((region & ~inner[box]).any())
+            if cut and not (cut_ok and size <= cut_cells):
+                break                  # runs off the chart; so does every outer one
+            if size < min_cells:
+                if cut:
+                    break              # a sliver on the border is evidence of nothing
+                continue               # too small to read as a ring; look outward
+            peak = f[box][region]
+            peak = float(peak.max() if kind == 'H' else peak.min())
+            if abs(peak - v) > peak_tol:
+                break                  # a shoulder of the center that owns this ring
+            key = (kind, float(level), cid)
+            rank = v if kind == 'H' else -v
+            if key not in best or rank > best[key][0]:
+                best[key] = (rank, n)
+            closed_at[n] = (float(level), cut)
+            break
+    keep = {n for _rank, n in best.values()}
+    return [dict(c, closed=closed_at[n][0], cut=closed_at[n][1])
+            for n, c in enumerate(centers) if n in keep]
+
+
 def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
                           neigh_deg=None, prom_hpa=None, prom_deg=None,
                           sep_deg=None, edge_deg=None, fontsize=None,
@@ -188,12 +340,12 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
             except Exception:
                 pass
         if kept:
-            print(f"• Pressure centres from the field: "
+            print(f"• Pressure centers from the field: "
                   f"{sum(1 for c in kept if c['kind'] == 'H')} H, "
                   f"{sum(1 for c in kept if c['kind'] == 'L')} L")
         return len(kept)
     except Exception as e:
-        logging.warning(f"Pressure-centre stamps skipped ({e})")
+        logging.warning(f"Pressure-center stamps skipped ({e})")
         return 0
 
 
@@ -229,7 +381,7 @@ def mark_pressure_centers_from_da(ax, da, extent=None, **kw):
             vals = vals / 100.0
         return mark_pressure_centers(ax, lons, lats, vals, extent=extent, **kw)
     except Exception as e:
-        logging.warning(f"Pressure-centre stamps skipped ({e})")
+        logging.warning(f"Pressure-center stamps skipped ({e})")
         return 0
 
 

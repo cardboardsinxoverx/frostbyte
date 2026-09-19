@@ -731,11 +731,17 @@ def shade_boxology(ax, lon2d, lat2d, mslp_hpa, thk_dam, *,
     return adv
 
 
-def key_handles(n=3, hatched=False):
+def key_handles(n=3, hatched=False, dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM):
     """Legend handles for the key band under the map: ``n`` chips per sign,
     sampled off the 8-band ladder from slack to knotted-tight, each labelled
     with the box size the threshold corresponds to at 50 deg so the reader can
     go back to counting boxes with a calibrated eye.
+
+    ``dp_hpa`` / ``dthk_dam`` are the intervals the CHART draws, the same pair
+    handed to shade_boxes: the rate bands do not move with them, but the box
+    that delivers a given rate does -- halve the isobar interval and the box
+    halves in area -- so a key sized for the house 4 mb ladder under a chart
+    drawn at 2 mb would send the reader off to count boxes of the wrong size.
 
     ``hatched`` matches the chip to shade_boxology's crosshatch; the default
     matches shade_boxes' solid fill, which is what the chart draws.
@@ -754,7 +760,7 @@ def key_handles(n=3, hatched=False):
 
     def chip(color, hatch, i, sign_label):
         lo, hi, alpha, dens = BANDS[i]
-        side = box_side_for_rate(lo)
+        side = box_side_for_rate(lo, dp_hpa=dp_hpa, dthk_dam=dthk_dam)
         end = labels.get(i, 'closing')
         rate = f'>{lo:.0f}' if not np.isfinite(hi) else f'{lo:.0f}-{hi:.0f}'
         # The chip has to be the swatch the map actually draws, at the alpha

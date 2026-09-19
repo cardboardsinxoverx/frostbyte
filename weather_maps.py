@@ -1038,15 +1038,43 @@ DRAW_BOXOLOGY = False
 # technique declines, drawn by boxology_origin.draw_layers. It was a chart of
 # its own for a day, which bought two nearly identical charts of one field
 # (Evan, 2026-09-18: "merge the thickness and air mass origin products" -- the
-# globe had merged the same way that morning). OFF here, because the module
-# default is what every adapter and forecast_maps inherit and none of them has
-# been proven against a 30-degree-wider fetch; main() turns it ON for the
-# CONUS analysis, and --no-origin turns it back off. Analysis only: a forecast
-# frame (FORECAST_HOUR > 0) never draws it.
+# globe had merged the same way that morning). OFF here, so a bare import
+# draws the classic chart; EVERY engine's main() turns it ON -- this one, the
+# regional adapters at analysis and at every forecast hour, and forecast_maps
+# (Evan, 2026-09-19: "included in the analysis and forecast tabs") -- and
+# each takes --no-origin to turn it back off. The upwind margin is
+# boxology_origin.wide_fields' for all of them: the chart's own blend inside
+# the frame, GFS on the edges (see run_thickness_pipeline).
 DRAW_ORIGIN = False
 # How far beyond the frame the origin layers need data, in degrees. 48 hours
 # of trajectory (the maritime/continental look-back) is the binding case.
 ORIGIN_PAD_DEG = 30.0
+# The thickness chart's isobar interval, mb: 2, where every other chart in the
+# suite draws the house 4 (Evan, 2026-09-19, once its H and L stamps had to
+# stand inside a closed isobar: "the interval for the isobars needs to be
+# lowered to every 2 mb as well, would make this a lot easier" -- at 4 mb a
+# summer high two millibars proud of its surroundings has no isobar to close
+# around it, and its air mass no H to ride). It is also the interval the
+# standalone origin chart already drew, for the trails' sake: the isobars are
+# the channels the air runs down, and halving the interval halves the channel.
+#
+# THE BOX SHADING AND ITS KEY ARE HANDED THE SAME NUMBER. fb_boxology cuts its
+# boxes against an isobar interval -- "shade what is drawn" -- so drawing 2 mb
+# over a 4 mb box grid would shade boxes that are not on the chart. The rate
+# in a box does not change: the quantum halves and the area halves with it.
+#
+# NOT ON THE WHOLE PLANET. A world frame is 360 degrees across the same 18
+# inches, and at 2 mb every Southern Ocean low drew as a solid black disc; a
+# frame wider than THICKNESS_ISOBAR_WIDE_DEG keeps the house 4. Only the
+# Global sector is that wide (the US overview is 118, the Atlantic 84).
+THICKNESS_ISOBAR_HPA = 2.0
+THICKNESS_ISOBAR_WIDE_DEG = 150.0
+
+
+def thickness_isobar_hpa(extent=None):
+    """The isobar interval the thickness chart draws, shades and keys on."""
+    w, e = (float(v) for v in (extent if extent is not None else EXTENT)[:2])
+    return 4.0 if (e - w) > THICKNESS_ISOBAR_WIDE_DEG else THICKNESS_ISOBAR_HPA
 
 # Master on/off for the gridded temperature stamps -- the value of the fill,
 # printed on a snapped lat/lon lattice (see fb_temp_stamps). Every product
@@ -1976,8 +2004,21 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
             fb_figcapture._reclaim_header_space(fig)
         except Exception as e:
             logging.warning(f"Lite header reclaim skipped: {e}")
+        # THE FORECAST HOUR RIDES THE BLUE ROW (Evan, 2026-09-19: "include the
+        # hour number of the model in the blue text up top too ... FHxxx", three
+        # digits because GFS and ECMWF run past F099). The title says it as
+        # well, but the title is the part that shrinks and ellipsizes on a
+        # narrow frame, and in a loop the blue row is where the eye already
+        # is for the valid time. After the run, before the valid time: the
+        # order you would say it in. An analysis carries none.
+        _stamp = fb_banner.take_stamp()
+        if FORECAST_HOUR or FORECAST_F000:
+            _fh = f"FH{int(FORECAST_HOUR):03d}"
+            _stamp = f"{_stamp} \u00b7 {_fh}" if _stamp else _fh
+        # badge_text is the word the old gel bar's badge carried; in this look
+        # it is the second row of the blue type at the top right.
         fb_banner.draw_banner(fig, title, date_str, 0.0, 1.0, top=1.0,
-                              stamp=fb_banner.take_stamp())
+                              stamp=_stamp, lite_brand=badge_text)
         _stash_geo(fig, ax)
         return
 
@@ -9973,6 +10014,12 @@ _ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
 # and a chart titled "GFS F096 Forecast" that is 97% ICON is simply mislabeled.
 # So the tier is analysis-only, and a forecast frame stays single-model.
 FORECAST_HOUR = 0
+# Whether hour 0 is itself a FORECAST frame. For a regional adapter it is not
+# -- its hour 0 is the analysis, titled as one -- but forecast_maps' hour 0 is
+# the run's own F000, one frame of a fan whose other frames all say which hour
+# they are, and it sets this. Read by the minimal header's FHxxx (see
+# draw_glass_map_header).
+FORECAST_F000 = False
 # One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
 # high-res SURFACE tier actually blended over GFS on the current render (global-
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
@@ -12159,6 +12206,23 @@ def draw_key_band(fig, ax, handles, title, *, handler_map=None, fontsize=9,
                      title=title)
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
+    # THE TITLE HAS TO FIT THE BAND TOO. The labels are fitted above; the title
+    # never was, and mode="expand" does nothing for it -- so a long one simply
+    # ran out past both ends of the frame it names. It went unnoticed while
+    # the long titles belonged to CONUS, the widest map there is; the
+    # thickness key on a squarer region (the Mideast's, at a forecast hour)
+    # overhung its band by a quarter. Shrinks only a title that overflows.
+    try:
+        _t = leg.get_title()
+        _r = fig.canvas.get_renderer()
+        _room = 0.97 * width * fig.bbox.width
+        for _ in range(8):
+            _w = _t.get_window_extent(renderer=_r).width
+            if _w <= _room or _t.get_fontsize() <= 6.0:
+                break
+            _t.set_fontsize(max(6.0, _t.get_fontsize() * max(0.7, _room / _w)))
+    except Exception:
+        pass
     # zorder 50: frosts the frame (cyan rim, translucent body) and lifts the key
     # clear of every in-map annotation and of the list panels drawn beside it.
     outline_legend(leg, zorder=50)
@@ -18853,6 +18917,10 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     and 570 (orange, warm-side airmass edge) — plus a small key, and the
     house white isobars (draw_isobars) on top. Called directly by the
     regional adapters' run_thickness() with their own title/file_tag/time."""
+    # The valid time the CALLER named, before the stamp below fills a blank in:
+    # a forecast frame and forecast_maps' F000 say exactly when their fields
+    # are valid, an adapter's analysis says nothing (see the margin, below).
+    _valid_named = run_date
     if run_date is None:
         run_date = analysis_stamp()
     if title is None:
@@ -18861,20 +18929,33 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     # THE AIR-MASS ORIGIN LAYERS NEED A WIDER BOX THAN THE FRAME: a 12-hour
     # trajectory reaches back ~1,300 km and the m/c prefix's 48-hour look-back
     # four times that, so data that stops at the frame withholds the whole
-    # upwind margin as "air came from off the chart". The blend takes its
-    # extent as an argument, so it is asked for the wide box and the chart's
-    # own layers are handed the frame's crop of it -- same grid spacing, so
-    # they draw what they always drew.
-    _origin = bool(DRAW_ORIGIN) and not FORECAST_HOUR
-    _fetch = list(EXTENT)
-    if _origin:
-        _w, _e, _s, _n = (float(v) for v in EXTENT)
-        _fetch = [max(-180.0, _w - ORIGIN_PAD_DEG), min(180.0, _e + ORIGIN_PAD_DEG),
-                  max(-89.0, _s - ORIGIN_PAD_DEG), min(89.0, _n + ORIGIN_PAD_DEG)]
-        logging.info(f"Thickness: blending {_fetch} to draw {list(EXTENT)} "
-                     f"(the air-mass trajectories need the upwind margin)...")
-    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, _fetch)
-    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, _fetch)
+    # upwind margin as "air came from off the chart".
+    #
+    # THIS CHART'S OWN BLEND INSIDE THE FRAME, GFS ON THE EDGES -- for every
+    # caller, the way the Global Analysis globe is composed (Evan, 2026-09-19:
+    # "over CONUS its NAM and RAP ... and GFS on the edges"; "the analysis
+    # charts should mimic what appears in the global analysis tab"). The blend
+    # below is asked for EXTENT and nothing more, so the classic layers draw
+    # what they always drew, and boxology_origin.wide_fields brings the
+    # margin: the GFS run valid at the same hour, with this chart's fields
+    # laid over it inside the frame so a trail still follows the isobars that
+    # are drawn.
+    #
+    # For a day the CONUS analysis widened its OWN blend instead, 30 degrees
+    # each way. That bought a wide grid of RAP where RAP has no data -- its
+    # domain stops over the eastern Pacific, which is the upwind margin -- at
+    # a 0.1-degree million-cell blend a render, and it was a road no other
+    # caller could take: every adapter and forecast_maps fetch a FIXED box
+    # around their own frame (their fetchers take a level, not an extent).
+    #
+    # A FORECAST FRAME DRAWS THEM TOO (Evan, 2026-09-19: "i want the boxology
+    # and air mass source logic to be included in the analysis and forecast
+    # tabs"). They were analysis-only for want of a margin, not on principle:
+    # the layers are a statement about a pair of plotted fields, and on a
+    # forecast hour those are the model's. The key band says whose.
+    _origin = bool(DRAW_ORIGIN)
+    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, EXTENT)
+    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, EXTENT)
     if grid_x is None or hgt500 is None or hgt1000 is None:
         logging.error("Thickness needs both the 500 mb and 1000 mb height "
                       "fields, and at least one of them didn't download.")
@@ -18886,12 +18967,21 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     if _origin:
         try:
             import boxology_origin as _bo
-            _wide = (grid_x, grid_y, mslp, thk)
-            # +0.5 is the margin blend_upper_air_models itself adds to an
-            # extent, so the crop is the grid a plain EXTENT blend returns.
-            _sub = _bo._crop(grid_x, grid_y, EXTENT, pad=0.5)
-            grid_x, grid_y, mslp, thk = (a[_sub] for a in _wide)
+            # WHEN the margin has to be valid. A forecast frame and
+            # forecast_maps' F000 named it. The native analysis is RAP's
+            # newest hour (or the --past hour), so the clock's. An adapter's
+            # analysis named nothing and gets None: its fields are the newest
+            # GFS run's step nearest the clock, which wide_fields works out.
+            _valid = _valid_named or ANALYSIS_DT
+            if _valid is None and fetch_upper_air_model is _NATIVE_UA_FETCH:
+                _valid = run_date
+            _wide = _bo.wide_fields(
+                list(EXTENT), (grid_x, grid_y, mslp, thk), valid=_valid,
+                fhr=int(FORECAST_HOUR or 0), pad=ORIGIN_PAD_DEG)
         except Exception as _e:
+            # Asked for and not drawn is a lost layer, not a quiet default:
+            # the ledger is how a fan with one bare frame in it gets noticed.
+            fb_softfail.note("air-mass origin layers", _e)
             logging.warning(f"Thickness: air-mass origin layers off ({_e}).")
             _origin, _wide = False, None
 
@@ -18921,9 +19011,14 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # The origin layers bring the boxes with them: the trails INTEGRATE
         # the boxes' rate, and the chart they came from always shaded them
         # (Evan, 2026-09-18, at the first merged render: "the colored boxes
-        # are gone").
-        _boxes = bool(DRAW_BOXOLOGY) or _origin
+        # are gone"). ASKED FOR, not drawn: the boxes need nothing but this
+        # chart's own grid, so a frame whose upwind margin did not arrive
+        # still shades them, and one bad fetch in a fan costs that hour its
+        # trails and codes rather than everything the product is for.
+        _boxes = bool(DRAW_BOXOLOGY) or bool(DRAW_ORIGIN)
         _key_rows = 1 + _boxes + bool(_origin)
+        # One interval for the lines, the boxes, their key and the trails.
+        _iso_hpa = thickness_isobar_hpa(EXTENT)
         _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT, rows=_key_rows)
         fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
         ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
@@ -18972,7 +19067,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 # taper, not the shading.
                 _boxology_adv = fb_boxology.shade_boxes(
                     ax, grid_x, grid_y, mslp, thk,
-                    elev_m=fb_boxology.sample_dem(grid_x, grid_y))
+                    elev_m=fb_boxology.sample_dem(grid_x, grid_y),
+                    dp_hpa=_iso_hpa)
             except Exception as _e:
                 logging.warning(f"Thickness: boxology shading skipped ({_e}).")
 
@@ -19054,12 +19150,14 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # forecaster reading it needs.
         if _boxes and _boxology_adv is not None:
             try:
-                _thk_key += fb_boxology.key_handles(n=2)
+                _thk_key += fb_boxology.key_handles(
+                    n=2, dp_hpa=_iso_hpa)
             except Exception as _e:
                 logging.warning(f"Thickness: boxology key skipped ({_e}).")
 
         # House white isobars over the top (draw_isobars smooths internally).
-        draw_isobars(ax, grid_x, grid_y, mslp, np.arange(940, 1081, 4), fmt='%d mb')
+        _iso = draw_isobars(ax, grid_x, grid_y, mslp,
+                            np.arange(940, 1081, _iso_hpa), fmt='%d mb')
         # NO mark_pressure_centers here: this pipeline has stamped its own H/L
         # since long before that helper existed (just below, with a window
         # sized in degrees rather than cells). Adding the shared one printed a
@@ -19067,35 +19165,130 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # forecast_maps carries a port of the block below for the same chart.
 
         # H/L pressure centers straight from the field: local extrema of the
-        # SAME smoothed surface draw_isobars contours, so the symbols always sit
-        # inside their own closed isobars. Field-derived (not WPC) so it works
-        # in every basin; dedupe keeps plateau ties from stacking symbols.
+        # SAME smoothed surface draw_isobars contours. Field-derived (not WPC)
+        # so it works in every basin; dedupe keeps plateau ties from stacking
+        # symbols.
+        #
+        # ONLY INSIDE A CLOSED ISOBAR (Evan, 2026-09-19: "there should only be
+        # a high or low stamp inside a closed contour line or isobar"). The
+        # comment that stood here claimed the symbols "always sit inside their
+        # own closed isobars", and nothing enforced it: an extremum of the
+        # contoured surface is a bump, and over a flat field -- the summer
+        # tropics, four millibars deep from Texas to Africa -- this stamped
+        # fifteen of them, several of them terrain showing through the
+        # sea-level reduction. The test is made on the levels draw_isobars
+        # actually drew (it extends the ladder past the band it is handed),
+        # BEFORE the dedupe, so a bump that fails it cannot shoulder out the
+        # real center standing next to it. The air-mass codes ride these
+        # stamps, so a bogus high was also a bogus air mass.
+        #
+        # AN ISOBAR THE IMAGE CUTS OFF STILL COUNTS (his exception, the same
+        # day, at a 1039 mb high over Quebec with three isobars around it and
+        # no H -- every one of them left the top of the frame -- and then at
+        # a low off Hatteras inside a 1018 loop the east edge cut: "make the
+        # same cut off contour line exception with low stamps too"). So there
+        # are three looks, each only at what the one before turned away:
+        #
+        #   1. this chart's own contoured surface inside its own frame, which
+        #      is the drawn isobars exactly and settles every center the
+        #      image holds whole;
+        #   2. the pressure this chart holds 30 degrees PAST its frame when
+        #      the origin layers are on, where a cut isobar closes or does
+        #      not -- the look that passes a broad high whose innermost ring
+        #      is a quarter of the chart;
+        #   3. the reader's own: a ring the frame cuts passes while it is
+        #      COMPACT (see fb_pressure_centers.CUT_MAX_FRAC). Needed even
+        #      with the wide field in hand, because past the frame that field
+        #      is the GFS run whatever model drew the chart, and at day five
+        #      GFS had no low where ECMWF put the one off Hatteras.
+        #
+        # The hunt now runs to the frame's edge -- it used to stop twelve
+        # cells short of the grid's, which is where that high stood -- and a
+        # stamp that close is drawn just inside, so the glyph is whole.
         try:
             from scipy.ndimage import minimum_filter, maximum_filter
             ps = gaussian_filter(mslp, sigma=3.0)
             nb = int(max(25, min(75, min(ps.shape) // 3)) // 2 * 2 + 1)
-            edge = 12
-            placed = []
-            _centers = []      # what the air-mass codes hang on / keep clear of
-            for flag, color, filt in (('L', '#FF4536', minimum_filter(ps, size=nb)),
-                                      ('H', '#2E7DFF', maximum_filter(ps, size=nb))):
+            edge = 2                   # the extremum filters pad at the rim
+            _fw, _fe, _fs, _fn = (float(v) for v in EXTENT)
+            _found = []
+            for flag, filt in (('L', minimum_filter(ps, size=nb)),
+                               ('H', maximum_filter(ps, size=nb))):
                 yy, xx = np.where(ps == filt)
                 for y, x in zip(yy, xx):
                     if not (edge <= y < ps.shape[0] - edge and edge <= x < ps.shape[1] - edge):
                         continue
-                    if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2 for py, px in placed):
-                        continue
-                    placed.append((y, x))
-                    _centers.append({'kind': flag, 'lon': float(grid_x[y, x]),
-                                     'lat': float(grid_y[y, x])})
-                    ax.text(grid_x[y, x], grid_y[y, x], flag, color=color, fontsize=26,
-                            fontweight='bold', ha='center', va='center', zorder=6,
-                            path_effects=TEXT_OUTLINE, transform=ccrs.PlateCarree(),
-                            clip_on=True)
-                    ax.text(grid_x[y, x], grid_y[y, x] - 0.8, f"{ps[y, x]:.0f}",
-                            color='white', fontsize=10, fontweight='bold', ha='center',
-                            va='top', zorder=6, path_effects=TEXT_OUTLINE,
-                            transform=ccrs.PlateCarree(), clip_on=True)
+                    if not (_fw <= grid_x[y, x] <= _fe and _fs <= grid_y[y, x] <= _fn):
+                        continue       # the stamp has to stand ON the chart
+                    _found.append({'kind': flag, 'j': int(y), 'i': int(x),
+                                   'lon': float(grid_x[y, x]),
+                                   'lat': float(grid_y[y, x])})
+            _levels = np.asarray(_iso.levels, dtype=float)
+            _closed = _fb_hl.closed_isobar_filter(
+                _found, ps, _levels, grid_x, grid_y, extent=list(EXTENT))
+            _whole = {(c['j'], c['i']) for c in _closed}
+            _rest = [c for c in _found if (c['j'], c['i']) not in _whole]
+            if _rest and _wide is not None:
+                # The wide field smoothed to the SCALE the chart contoured at
+                # (sigma 3 of this grid's cells), whatever its own mesh is.
+                _wcell = abs(float(_wide[1][1, 0] - _wide[1][0, 0])) or 0.25
+                _ccell = abs(float(grid_y[1, 0] - grid_y[0, 0])) or 0.1
+                _pw = _nan_gaussian(_wide[2], 3.0 * _ccell / _wcell)
+                _far = _fb_hl.closed_isobar_filter(
+                    [{'kind': c['kind'], 'lon': c['lon'], 'lat': c['lat'],
+                      'at': (c['j'], c['i'])} for c in _rest],
+                    _pw, _levels, _wide[0], _wide[1], extent=None,
+                    span_deg=max(_fe - _fw, _fn - _fs))
+                _closed += [dict(c, j=c['at'][0], i=c['at'][1]) for c in _far]
+                _past = {c['at'] for c in _far}
+                _rest = [c for c in _rest if (c['j'], c['i']) not in _past]
+            if _rest:
+                _closed += _fb_hl.closed_isobar_filter(
+                    _rest, ps, _levels, grid_x, grid_y, extent=list(EXTENT),
+                    cut_ok=True)
+            # L before H again, as the hunt found them: the dedupe below
+            # keeps whichever of a close pair it meets first.
+            _closed.sort(key=lambda c: c['kind'] != 'L')
+            logging.info(f"Thickness: {len(_closed)} of {len(_found)} pressure "
+                         f"extrema stand inside a closed isobar "
+                         f"({sum(1 for c in _closed if c['kind'] == 'H')} H, "
+                         f"{sum(1 for c in _closed if c['kind'] == 'L')} L).")
+            # Room for the glyph and the value under it, in degrees of THIS
+            # frame. The value used to hang a flat 0.8 degrees under its
+            # letter, which is 15 pt on the CONUS frame it was set on, half
+            # that on a basin chart (the number rode up into the glyph) and
+            # three times it on a city-scale sector, where "1025" floated an
+            # inch under its H and one ran into the barbs caption. So it
+            # hangs _VAL_PT points, which is 0.8 degrees on CONUS exactly.
+            _VAL_PT = 15.5
+            try:
+                ax.apply_aspect()
+                _bb = ax.get_position()
+                _fgw, _fgh = fig.get_size_inches()
+                _dy = (_fn - _fs) / max(_bb.height * _fgh * 72.0, 1e-6)
+                _dx = (_fe - _fw) / max(_bb.width * _fgw * 72.0, 1e-6)
+            except Exception:
+                _dy = _dx = 0.0
+            _drop = (_VAL_PT * _dy) or 0.8
+            placed = []
+            _centers = []      # what the air-mass codes hang on / keep clear of
+            for c in _closed:
+                flag, y, x = c['kind'], c['j'], c['i']
+                color = '#FF4536' if flag == 'L' else '#2E7DFF'
+                if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2 for py, px in placed):
+                    continue
+                placed.append((y, x))
+                sx = float(np.clip(c['lon'], _fw + 12.0 * _dx, _fe - 12.0 * _dx))
+                sy = float(np.clip(c['lat'], _fs + _drop + 14.0 * _dy, _fn - 12.0 * _dy))
+                _centers.append({'kind': flag, 'lon': sx, 'lat': sy})
+                ax.text(sx, sy, flag, color=color, fontsize=26,
+                        fontweight='bold', ha='center', va='center', zorder=6,
+                        path_effects=TEXT_OUTLINE, transform=ccrs.PlateCarree(),
+                        clip_on=True)
+                ax.text(sx, sy - _drop, f"{ps[y, x]:.0f}",
+                        color='white', fontsize=10, fontweight='bold', ha='center',
+                        va='top', zorder=6, path_effects=TEXT_OUTLINE,
+                        transform=ccrs.PlateCarree(), clip_on=True)
         except Exception as _e:
             logging.warning(f"Thickness: H/L markers skipped ({_e}).")
 
@@ -19111,7 +19304,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                     ax, _wide[0], _wide[1], _wide[2], _wide[3], list(EXTENT),
                     hours=12.0, elev_m=_bx.sample_dem(_wide[0], _wide[1]),
                     hl_at=[(c['lon'], c['lat']) for c in _cs], centers=_cs,
-                    iso_hpa=4.0)      # draw_isobars' interval, just above
+                    iso_hpa=_iso_hpa)     # draw_isobars' interval, just above
                 _thk_key += _bo.layer_key_handles(True)
                 _origin_drawn = True
             except Exception as _e:
@@ -19122,8 +19315,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         if u850 is not None and v850 is not None:
             skip = sector_barb_skip(24)
             uk, vk = np.asarray(u850) * 1.94384, np.asarray(v850) * 1.94384
-            # On the 850 blend's OWN grid: with the origin layers on, grid_x
-            # is a crop of a wider blend and need not match it cell for cell.
+            # On the 850 blend's OWN grid rather than grid_x: two blends of
+            # one extent agree today, and a chart must not hang on that.
             barb_style(ax.barbs(_g8x[::skip, ::skip], _g8y[::skip, ::skip],
                                 uk[::skip, ::skip], vk[::skip, ::skip],
                                 transform=ccrs.PlateCarree(), length=BARB_LEN,
@@ -19178,8 +19371,18 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         if _origin_drawn:
             # The caveat rides every render: this is the chart somebody would
             # otherwise read as a forecast (see boxology_origin's module doc).
-            _key_title += (' + Air-Mass Origin — TRANSPORT, NOT A FORECAST '
-                           '· 1 bolus = 6 dam')
+            # On a forecast HOUR it has a second half to say. The trails are
+            # read off the model's own isobars and thickness lines at that
+            # hour, so they diagnose the state the model already forecast --
+            # legitimate, hand-auditable on this very frame, and carrying
+            # nothing the model did not already have. "NOT A FORECAST" under a
+            # title reading "F030 Forecast" says neither half of that.
+            _key_title += (
+                " + Air-Mass Origin — THE MODEL'S OWN TRANSPORT AT "
+                f"F{int(FORECAST_HOUR):03d}, NOT A SECOND FORECAST "
+                "· 1 bolus = 6 dam" if FORECAST_HOUR else
+                ' + Air-Mass Origin — TRANSPORT, NOT A FORECAST '
+                '· 1 bolus = 6 dam')
         draw_key_band(fig, ax, _thk_key, _key_title, fontsize=9, rows=_key_rows)
 
         os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -20442,7 +20645,8 @@ _ENGINE_HOOKS = (
     'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS', 'DRAW_BOXOLOGY',
     'DRAW_ORIGIN',
     'DRAW_TEMP_STAMPS',
-    'POST_SAVE_HOOK', 'FORECAST_HOUR', '_ICON_BLEND', '_ICON_VALID_DT',
+    'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
+    '_ICON_VALID_DT',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
     'UA_EXTRA_TIERS',
 )

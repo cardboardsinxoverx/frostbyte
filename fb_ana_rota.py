@@ -45,19 +45,50 @@ NO_WALK_GROUPS = ("Severe 14-Day",)
 
 _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 
+# CHARTS WHOSE PICTURE CHANGED UNDER AN UNCHANGED COMMAND LINE.
+#
+# Both rotas key what they built on the command that built it, which is right
+# for as long as the command is the whole recipe. It stops being the whole
+# recipe the day an ENGINE changes what a subcommand draws: the argv is the
+# same, so the frames rendered before the change answer for the chart after
+# it. For the analysis side that is an hour or three of the old picture; for a
+# forecast fan it is until the model's next cycle, and for a fan pinned to one
+# run (--run in the recipe, kept for ever) it is for good. From the desk that
+# is a change that "did nothing".
+#
+# So a subcommand listed here carries its epoch in BOTH keys (key() below and
+# frostbyte_gui.fan_key), and bumping it retires every frame of that chart at
+# once: the old records are simply never looked up again and leave with the
+# preview sweep. It says nothing about the command and is never passed to an
+# engine.
+#
+#   thickness  2026-09-19  the boxology boxes and the air-mass origin layers on
+#                          every region's analysis and at every forecast hour,
+#                          and H/L stamps only inside a closed isobar
+CHART_EPOCH = {"thickness": "2026-09-19"}
+
 
 def refresh_s(region_key):
     return REFRESH_S.get(region_key, DEFAULT_REFRESH_S)
 
 
+def epoch(argv):
+    """['@<epoch>'] for a command whose chart has one (see CHART_EPOCH), else
+    []. ``argv`` is the whole command, interpreter first; the subcommand is
+    the first argument after the script."""
+    sub = str(argv[2]) if len(argv) > 2 else ""
+    mark = CHART_EPOCH.get(sub)
+    return [f"@{mark}"] if mark else []
+
+
 def key(command):
     """The chart a command describes: the script and every argument, without
     the interpreter in front (the dev tree and the installed app run the same
-    chart with different pythons)."""
+    chart with different pythons), and the chart's epoch when it has one."""
     argv = [str(a) for a in (command or [])]
     if len(argv) < 2:
         return ""
-    return " ".join([os.path.basename(argv[1])] + argv[2:])
+    return " ".join([os.path.basename(argv[1])] + argv[2:] + epoch(argv))
 
 
 def reported(log_text):

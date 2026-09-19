@@ -1692,7 +1692,7 @@ PLAIN_ENGLISH = {
     # ---- Surface ----
     "Surface Analysis (MSLP)": "The basic surface weather map: air pressure, highs and lows, and fronts right now.",
     "Surface Forecast (MSLP)": "The forecast surface map: where highs, lows and fronts are expected at a future hour.",
-    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator.",
+    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator — with the boxology's thermal advection and where each air mass came from.",
     "Precipitable Water (PWAT)": "Total moisture in the air column — high values mean muggy, humid air and heavy-rain or flooding potential.",
     "Surface 2 m Relative Humidity": "How humid the air is near the ground, as a percentage.",
     "Surface 2 m Dewpoint": "The near-ground dewpoint — how muggy or dry it feels; higher dewpoint = stickier air.",
@@ -9560,7 +9560,15 @@ def fan_key(command):
     The command itself is the recipe, rather than a hand-kept tuple beside it.
     A tuple is a second description of the same thing, and the day it forgets
     a flag the cache serves a fan of a DIFFERENT chart under the right label —
-    a failure with no symptom, since you still get a picture."""
+    a failure with no symptom, since you still get a picture.
+
+    ONE THING THE COMMAND CANNOT SAY is that the ENGINE changed what a
+    subcommand draws. The argv is the same the day after, so the frames
+    rendered the day before answer for a chart they are not — until the
+    model's next cycle, or for good on a fan pinned with --run. A chart that
+    has changed that way carries its epoch in the key (fb_ana_rota.CHART_EPOCH,
+    shared with the analysis rota's key), and its old frames are simply never
+    looked up again."""
     argv = [str(a) for a in (command or [])]
     if len(argv) < 2:
         return ""
@@ -9574,6 +9582,8 @@ def fan_key(command):
             continue
         out.append(argv[i])
         i += 1
+    if fb_ana_rota is not None:
+        out += fb_ana_rota.epoch(argv)
     return " ".join(out)
 
 
@@ -21872,15 +21882,17 @@ class WeatherLauncherApp(QMainWindow):
         # --boxology. See fb_boxology.py for the derivation.
         self.regional_boxology = _switch("Boxology (thermal advection)")
         self.regional_boxology.setToolTip(
-            "1000-500 mb Thickness charts in every region, and the CONUS "
-            "forecast MSLP/Thickness/Precip chart: fill the boxes the isobars "
-            "and the thickness lines cut the map into — red where the crossing "
-            "means warm advection, blue where it means cold, and deeper the "
-            "tighter the box. This is the classic hand-analysis 'boxology' "
-            "technique, computed exactly rather than eyeballed — see the "
-            "Theory guide for the derivation. On a forecast hour it reads the "
-            "MODEL's own advection, not an independent forecast. Ignored by "
-            "every other product.")
+            "The CONUS forecast MSLP/Thickness/Precip chart: fill the boxes "
+            "the isobars and the thickness lines cut the map into — red where "
+            "the crossing means warm advection, blue where it means cold, and "
+            "deeper the tighter the box. This is the classic hand-analysis "
+            "'boxology' technique, computed exactly rather than eyeballed — "
+            "see the Theory guide for the derivation. On a forecast hour it "
+            "reads the MODEL's own advection, not an independent forecast.\n\n"
+            "The 1000-500 mb Thickness chart needs no switch: in every region, "
+            "at analysis and at every forecast hour, it carries the boxes "
+            "together with the air-mass origin trails and codes that are read "
+            "off them. Ignored by every other product.")
         overlayrow.addWidget(self.regional_boxology)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out

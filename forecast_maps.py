@@ -3258,11 +3258,13 @@ def _draw_mslp_overlay(ax, mslp_got, hl=True):
     dcell = _cell_deg(la)
     extra = max(0.0, 0.35 / dcell - 3.0)   # draw_isobars adds its own sigma=3
     p = wm._nan_gaussian(mslp, extra) if extra > 0.5 else mslp
-    wm.draw_isobars(ax, lo, la, p, np.arange(940, 1064, 4), fmt='%d mb')
+    iso = wm.draw_isobars(ax, lo, la, p, np.arange(940, 1064, 4), fmt='%d mb')
     if not hl:
         return
     try:
         from scipy.ndimage import minimum_filter, maximum_filter
+
+        import fb_pressure_centers as _hl
         ps = gaussian_filter(np.nan_to_num(p, nan=np.nanmedian(p)),
                              sigma=max(2.0, 0.3 / dcell))
         # 7.5-deg extrema window == the engine thickness chart's 75-cell
@@ -3270,27 +3272,47 @@ def _draw_mslp_overlay(ax, mslp_got, hl=True):
         # summer pressure fields).
         nb = int(np.clip(round(7.5 / dcell), 15, 301)) // 2 * 2 + 1
         edge = max(3, int(1.2 / dcell))
-        placed = []
-        for flag, color, filt in (('L', '#FF4536', minimum_filter(ps, size=nb)),
-                                  ('H', '#2E7DFF', maximum_filter(ps, size=nb))):
+        found = []
+        for flag, filt in (('L', minimum_filter(ps, size=nb)),
+                           ('H', maximum_filter(ps, size=nb))):
             yy, xx = np.where(ps == filt)
             for y, x in zip(yy, xx):
                 if not (edge <= y < ps.shape[0] - edge
                         and edge <= x < ps.shape[1] - edge):
                     continue
-                if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2
-                       for py, px in placed):
-                    continue
-                placed.append((y, x))
-                ax.text(lo[y, x], la[y, x], flag, color=color, fontsize=26,
-                        fontweight='bold', ha='center', va='center', zorder=6,
-                        path_effects=wm.TEXT_OUTLINE,
-                        transform=ccrs.PlateCarree(), clip_on=True)
-                ax.text(lo[y, x], la[y, x] - 0.8, f"{ps[y, x]:.0f}",
-                        color='white', fontsize=10, fontweight='bold',
-                        ha='center', va='top', zorder=6,
-                        path_effects=wm.TEXT_OUTLINE,
-                        transform=ccrs.PlateCarree(), clip_on=True)
+                found.append({'kind': flag, 'j': int(y), 'i': int(x)})
+        # ONLY INSIDE A CLOSED ISOBAR, as on the engine's thickness chart (see
+        # fb_pressure_centers.closed_isobar_filter). Tested on the surface
+        # draw_isobars CONTOURED -- its own sigma=3 over p -- and not on the
+        # finder's harder-smoothed copy, so the ring that passes a stamp is a
+        # ring on the chart; before the dedupe, so a bump that fails cannot
+        # shoulder out the real center beside it. Closure is judged over the
+        # whole fetched mesh, which runs a few degrees past the frame, so an
+        # isobar the IMAGE cuts off can still close; one the mesh itself cuts
+        # counts while it is compact.
+        closed = _hl.closed_isobar_filter(
+            found, gaussian_filter(np.asarray(p, dtype='float64'), sigma=3.0),
+            np.asarray(iso.levels, dtype=float), lo, la,
+            extent=None, cut_ok=True)
+        logging.info(f"H/L markers: {len(closed)} of {len(found)} pressure "
+                     f"extrema stand inside a closed isobar.")
+        placed = []
+        for c in closed:
+            flag, y, x = c['kind'], c['j'], c['i']
+            color = '#FF4536' if flag == 'L' else '#2E7DFF'
+            if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2
+                   for py, px in placed):
+                continue
+            placed.append((y, x))
+            ax.text(lo[y, x], la[y, x], flag, color=color, fontsize=26,
+                    fontweight='bold', ha='center', va='center', zorder=6,
+                    path_effects=wm.TEXT_OUTLINE,
+                    transform=ccrs.PlateCarree(), clip_on=True)
+            ax.text(lo[y, x], la[y, x] - 0.8, f"{ps[y, x]:.0f}",
+                    color='white', fontsize=10, fontweight='bold',
+                    ha='center', va='top', zorder=6,
+                    path_effects=wm.TEXT_OUTLINE,
+                    transform=ccrs.PlateCarree(), clip_on=True)
     except Exception as e:
         logging.warning(f"H/L markers skipped ({e}).")
 
@@ -4967,6 +4989,10 @@ def run_thickness():
     off the model's precip cadence just drops the layer, never the chart."""
     _prev_precip = wm.fetch_precip_rate
     wm.fetch_precip_rate = _fcst_precip_rate
+    # The run behind the forecast, for the header's blue row: this chart goes
+    # straight into the engine's pipeline, so nothing else announces it, and
+    # its row read a valid time with no run to count the hour from.
+    _banner_run_stamp()
     try:
         wm.run_thickness_pipeline(
             title=_title('MSLP & 1000-500 hPa Thickness'),
@@ -5616,6 +5642,12 @@ def _child_overlay_flags(args):
         out += ['--roads']
     if getattr(wm, 'DRAW_BOXOLOGY', False):
         out += ['--boxology']
+    # The one NEGATIVE flag that is forwarded, because it is the one that is
+    # not a spelling of the default: a child starts with the origin layers ON
+    # (main() below), so dropping this would hand `all --no-origin` the
+    # layers it was told to leave off.
+    if not getattr(wm, 'DRAW_ORIGIN', False):
+        out += ['--no-origin']
     if getattr(wm, 'DRAW_TEMP_STAMPS', False):
         out += ['--temp-stamps']
     return out
@@ -5629,6 +5661,10 @@ def main(argv=None):
     # Atlantic run's cyan coastlines and GFS-for-RAP swap used to survive into
     # a CONUS forecast chart. See weather_maps.reset_engine.
     wm.reset_engine()
+    # Hour 0 here is the run's own F000 -- a forecast frame like the rest of
+    # its fan -- where a regional adapter's hour 0 is an analysis. The minimal
+    # header's FHxxx reads this (see weather_maps.FORECAST_F000).
+    wm.FORECAST_F000 = True
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
     # forecast_maps is run as a subprocess) rather than at module scope, so it
@@ -5690,9 +5726,20 @@ def main(argv=None):
                         help='thickness and slpprecip charts: shade the boxes '
                              'the isobars and thickness lines cut the map into '
                              '-- red warm, blue cold, deeper as a box '
-                             'tightens (OFF by default; ignored elsewhere). On '
+                             'tightens. thickness shades them anyway unless '
+                             '--no-origin, so this is slpprecip\'s switch; '
+                             'ignored elsewhere. On '
                              'a forecast hour this diagnoses the MODEL\'s own '
                              'advection, not an independent forecast.')
+    common.add_argument('--no-origin', action='store_true',
+                        help='thickness chart only: leave off the Air-Mass '
+                             'Origin layers (12 h boxology back-trajectories '
+                             'and Bergeron air-mass codes, with the boxes '
+                             'they integrate), which it carries by default '
+                             'at every forecast hour. They read the MODEL\'s '
+                             'own isobars and thickness lines, so they '
+                             'diagnose its forecast and add none of their '
+                             'own. Ignored by every other product.')
     common.add_argument('--temp-stamps', action='store_true',
                         help='temperature products only (surface analysis, '
                              '850/700/500 hPa temperature): print the value on '
@@ -5784,6 +5831,9 @@ def main(argv=None):
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
     wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    # The thickness chart carries AIR-MASS ORIGIN's layers at every forecast
+    # hour by default, as the analysis does (see weather_maps.DRAW_ORIGIN).
+    wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     MODEL = str(args.model).lower().strip()

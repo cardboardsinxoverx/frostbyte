@@ -354,3 +354,28 @@ def test_the_walk_is_the_whole_catalog_not_just_the_open_group(owner):
              for i in range(owner.eu_map_type.count())]
     assert "Far Chart" not in items and owner.moves == []
     assert owner.eu_map_type.currentText() == "300 mb Wind Speed"
+
+
+# ---------------------------------------------------------------------------
+# a chart whose PICTURE changed under an unchanged command line
+# ---------------------------------------------------------------------------
+def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
+    """2026-09-19: the thickness chart gained the boxes and the air-mass
+    origin layers in every region and at every forecast hour, with no change
+    to any argv. Frames rendered before that must stop answering for it --
+    for a fan pinned with --run they would have answered for ever."""
+    mark = "@" + R.CHART_EPOCH["thickness"]
+    ana = R.key(["/py", "/x/atl_weather_maps.py", "thickness"])
+    assert ana == "atl_weather_maps.py thickness " + mark
+    fan = G.fan_key(["/py", "/x/atl_weather_maps.py", "thickness",
+                     "--fhr", "0-36/3", "--animate", "--fps", "8"])
+    assert fan == "atl_weather_maps.py thickness " + mark
+    pinned = G.fan_key(["/py", "/x/forecast_maps.py", "thickness", "--model",
+                        "gfs", "--run", "2026091812", "--fhr", "0-36/3"])
+    assert pinned.endswith(mark) and "--run" in pinned.split(), \
+        "a pinned fan is still read as pinned (_fan_keep_s splits the key)"
+    # every other chart's key is exactly what it was
+    assert R.key(["/py", "/x/weather_maps.py", "wind300"]) == "weather_maps.py wind300"
+    assert G.fan_key(["/py", "/x/forecast_maps.py", "vort500", "--model", "gfs",
+                      "--fhr", "0-36/3"]) == "forecast_maps.py vort500 --model gfs"
+    assert R.epoch(["/py", "x.py"]) == [] and R.epoch([]) == []

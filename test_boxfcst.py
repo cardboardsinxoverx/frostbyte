@@ -572,7 +572,25 @@ def test_all_fanout_forwards_nothing_it_was_not_given(monkeypatch):
     monkeypatch.setattr(wm, 'SHOW_ROADS', False, raising=False)
     monkeypatch.setattr(wm, 'DRAW_BOXOLOGY', False, raising=False)
     monkeypatch.setattr(wm, 'DRAW_TEMP_STAMPS', False, raising=False)
+    # The origin layers are ON unless main() was told --no-origin, so ON is
+    # the state a parent that was given nothing is in.
+    monkeypatch.setattr(wm, 'DRAW_ORIGIN', True, raising=False)
     assert fm._child_overlay_flags(_Args(sector=None)) == []
+
+
+def test_all_fanout_carries_the_one_negative_flag_that_is_not_the_default(monkeypatch):
+    """--no-origin is not a spelling of the default the way --no-roads is: a
+    child starts with the air-mass origin layers ON (2026-09-19), so dropping
+    it would hand `all --no-origin` the layers it was told to leave off."""
+    import forecast_maps as fm
+    import weather_maps as wm
+
+    monkeypatch.setattr(fm, 'DRAW_FRONTS', False, raising=False)
+    monkeypatch.setattr(wm, 'SHOW_ROADS', False, raising=False)
+    monkeypatch.setattr(wm, 'DRAW_BOXOLOGY', False, raising=False)
+    monkeypatch.setattr(wm, 'DRAW_TEMP_STAMPS', False, raising=False)
+    monkeypatch.setattr(wm, 'DRAW_ORIGIN', False, raising=False)
+    assert fm._child_overlay_flags(_Args(sector=None)) == ['--no-origin']
 
 
 def test_every_overlay_flag_is_in_the_fanout_list():

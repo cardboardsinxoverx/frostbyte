@@ -658,3 +658,84 @@ def test_the_wheel_defers_its_draw_to_the_settle_timer(page):
         assert (ax.get_xlim()[1] - ax.get_xlim()[0]) < w0
     finally:
         canvas.draw_idle = orig
+
+
+# --- the minimal header's second row, and the forecast hour (2026-09-19) ---
+
+def test_the_lite_header_carries_the_brand_on_its_own_row_when_asked():
+    """Evan: "i want FROSTBYTE written in the light blue text at the top right
+    ... on a new row below the existing blue text. same text size, no bold",
+    and then "align FROSTBYTE text to the right side of the image"."""
+    for size in ((18, 12.3), (18, 6.0), (7, 5)):          # tall, short, small
+        fig = plt.figure(figsize=size)
+        ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+        rule = fb_banner.draw_lite_banner(
+            fig, "GFS F030 Forecast", "Sun 20 Sep 2026 0600Z", 0.0, 1.0,
+            stamp="GFS RUN 00Z", brand="FROSTBYTE")
+        fig.canvas.draw()
+        brand = [t for t in fig.texts if t.get_text() == "FROSTBYTE"]
+        when = [t for t in fig.texts if "GFS RUN 00Z" in t.get_text()]
+        assert len(brand) == 1 and len(when) == 1
+        brand, when = brand[0], when[0]
+        assert brand.get_fontsize() == pytest.approx(when.get_fontsize()), "same size"
+        assert brand.get_fontweight() in ("normal", 400), "no bold"
+        assert brand.get_color() == when.get_color(), "the same light blue"
+        assert brand.get_ha() == "right"
+        assert brand.get_position()[0] == pytest.approx(ax.get_position().x1), \
+            "flush with the right side of the image"
+        r = fig.canvas.get_renderer()
+        b, w = brand.get_window_extent(r), when.get_window_extent(r)
+        rule_y = fig.transFigure.transform((0, rule.get_ydata()[0]))[1]
+        assert b.y1 <= w.y0 + 1.0, f"{size}: not a row of its own below the first"
+        assert b.y0 >= rule_y, f"{size}: the second row runs into the rule"
+        assert w.y1 <= fig.bbox.height, f"{size}: the first row was pushed off the top"
+        plt.close(fig)
+
+
+def test_no_brand_is_asked_for_means_no_second_row():
+    fig = plt.figure(figsize=(18, 11))
+    fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    fb_banner.draw_lite_banner(fig, "Title", "sub", 0.0, 1.0, stamp="RAP RUN 12Z")
+    assert len(fig.texts) == 2
+    plt.close(fig)
+
+
+def _lite_header_stamp(monkeypatch, hour, f000=False):
+    import weather_maps as wm
+    seen = {}
+    monkeypatch.setattr(fb_banner, "LITE", True)
+    monkeypatch.setattr(wm, "FORECAST_HOUR", hour)
+    monkeypatch.setattr(wm, "FORECAST_F000", f000)
+    monkeypatch.setattr(fb_banner, "take_stamp", lambda: "GFS RUN 00Z")
+    monkeypatch.setattr(fb_banner, "draw_banner",
+                        lambda fig, title, sub, *a, **kw: seen.update(kw))
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    try:
+        wm.draw_glass_map_header(fig, "T", "20 September 2026 06:00Z",
+                                 x0=0.085, width=0.855, ax=ax)
+    finally:
+        plt.close(fig)
+    return seen
+
+
+def test_a_forecast_frame_says_its_hour_in_the_blue_row(monkeypatch):
+    """"include the hour number of the model in the blue text up top too" --
+    "FHxxx", three digits: GFS and ECMWF run past F099."""
+    seen = _lite_header_stamp(monkeypatch, 30)
+    assert seen["stamp"] == "GFS RUN 00Z · FH030"
+    assert seen["lite_brand"] == "FROSTBYTE"
+    assert _lite_header_stamp(monkeypatch, 120)["stamp"].endswith("FH120")
+
+
+def test_an_analysis_carries_no_forecast_hour(monkeypatch):
+    """"does the analysis need that FH stamp?" It does not. The one hour zero
+    that does is forecast_maps' F000, a frame of a fan like any other."""
+    assert _lite_header_stamp(monkeypatch, 0)["stamp"] == "GFS RUN 00Z"
+    assert _lite_header_stamp(monkeypatch, 0, f000=True)["stamp"].endswith("FH000")
+    import inspect
+
+    import forecast_maps as fm
+    import weather_maps as wm
+    assert "wm.FORECAST_F000 = True" in inspect.getsource(fm.main)
+    assert "FORECAST_F000" in wm._ENGINE_HOOKS and wm._ENGINE_DEFAULTS["FORECAST_F000"] is False

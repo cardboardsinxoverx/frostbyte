@@ -337,9 +337,14 @@ def _sweep(cache_tag):
 
 
 def fetch(extent, fields, cache_tag, fhr=0, timeout=90, cycles_back=5,
-          pad=PAD_DEG, source=None, cycle=None):
+          pad=PAD_DEG, source=None, cycle=None, quiet=False):
     """{'lon', 'lat', 'cycle', **fields} from the newest usable GFS run, or
     None.
+
+    `quiet` is for a caller that walks the cycles ITSELF (one fetch per cycle,
+    `cycles_back=1`, because its forecast hour changes with the cycle): coming
+    back empty is then a step of that caller's walk, not the end of one, and
+    it is said at INFO instead of as an error on every step.
 
     `cache_tag` must be unique per (basin window, field set): the cache keys on
     it and the cycle, NOT on the extent, so two callers sharing a tag would
@@ -443,6 +448,10 @@ def fetch(extent, fields, cache_tag, fhr=0, timeout=90, cycles_back=5,
         res.update(lon=lon, lat=lat, cycle=cyc)
         return res
 
+    if quiet:
+        log.info("%s box: nothing usable from %s f%03d.", source.name,
+                 newest.strftime("%Y%m%d%H"), fhr)
+        return None
     log.error("None of the last %d %s runs had the fields this chart needs; "
               "try again in a little while.", cycles_back, source.name)
     return None

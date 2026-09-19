@@ -57,7 +57,7 @@ import argparse
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
@@ -176,6 +176,15 @@ AM_EDGE_FRAC = 0.035
 # a length it cannot credibly exceed; the patches stay separately labelled
 # either way.
 TIE_MAX_FRAC = 0.30
+# ...and in DEGREES, whichever is shorter. Both this and SAME_HIGH_MAX_DEG
+# below are the CONUS frame's own values (0.30 and 0.45 of its 58.5 degrees),
+# because that is the frame the fractions were tuned on with Evan looking at
+# the result. A fraction is the right unit inside that frame and its sector
+# zooms, and the wrong one on a basin: "close enough to be one circulation" is
+# a distance, and 0.45 of the Atlantic's 84 degrees tied the Great Lakes' cP
+# to a high south of the Azores. The CONUS charts read the fraction exactly as
+# they did; only a frame wider than CONUS meets the cap.
+TIE_MAX_DEG = 17.6
 # The air-mass code rides its high's H stamp AT THE HIP: this many points to
 # the right of the stamp's center, clear of the widest H glyph the house
 # charts draw (26 pt on the thickness chart).
@@ -183,6 +192,14 @@ HIP_DX_PT = 17.0
 # Two off-chart highs closer than this are one high seen through two basins;
 # they share a single H-over-u stamp.
 GHOST_MERGE_DEG = 15.0
+# How much of the frame an H-over-u keeps clear of every stamped H and of
+# every other H-over-u. Evan, 2026-09-19, circling an H 1025 mP and the
+# H-over-u of the cP air streaming around its east side: "two that cant co
+# exist next to each other like that". Two H stamps a few degrees apart read
+# as two highs, and that was one high with its air modifying. The circled pair
+# stood 0.09 of the Atlantic frame apart; the Pacific H-over-u on the CONUS
+# chart he approved stands 0.16 from Oregon's H 1024, and keeps its place.
+GHOST_CLEAR_FRAC = 0.12
 # An H standing on a cell the classifier declined takes the nearest classified
 # cell's code, this far out at most; beyond it the H stays bare.
 HIP_REACH_DEG = 3.0
@@ -191,8 +208,10 @@ HIP_REACH_DEG = 3.0
 # outside a Siberian winter (the record is ~1084; 1060 keeps a bad grid point
 # from joining anything).
 HIGH_BUBBLE_HPA = (1013.25, 1060.0)
-# ...and how far apart they may stand, as a fraction of the frame's span.
+# ...and how far apart they may stand, as a fraction of the frame's span
+# (capped in degrees on a frame wider than CONUS; see TIE_MAX_DEG).
 SAME_HIGH_MAX_FRAC = 0.45
+SAME_HIGH_MAX_DEG = 26.4
 
 # The chart's own reading of the two plotted fields, matched to the house
 # thickness chart so the boxes here are the boxes there.
@@ -357,6 +376,183 @@ def _fetch_fields(fetch, window, cycle=None):
     log.info("boxology origin: GFS %s, grid %s",
              box['cycle'].strftime('%Y-%m-%d %HZ'), thk.shape)
     return lon2d, lat2d, mslp, thk, box['cycle'], box
+
+
+# ---------------------------------------------------------------------------
+# THE UPWIND MARGIN FOR A CHART WHOSE OWN DATA STOPS AT ITS FRAME
+# ---------------------------------------------------------------------------
+# How far in from the chart grid's edge its own fields have fully taken over
+# from the margin's, degrees. Inside that the trails run on the fields the
+# chart DREW; across it they are eased onto the margin's, so a chart from
+# another model (or a blended analysis) meets the GFS margin on a ramp and not
+# on a step -- a step in MSLP is a geostrophic jet along the seam.
+CHART_FEATHER_DEG = 2.0
+
+# How many GFS cycles wide_fields() will walk back for the margin before it
+# gives up. Each step back is the SAME valid time off an older run (cycle - 6,
+# hour + 6), never the same hour of an older run, which would be a field six
+# hours away from the chart it is the margin of.
+MARGIN_CYCLES_BACK = 3
+
+# The GFS ladder on the grib filter: hourly to here, three-hourly beyond, and
+# nothing past GFS_LAST_HOUR.
+GFS_HOURLY_TO = 120
+GFS_LAST_HOUR = 384
+
+
+def _nearest_posted_valid(now=None):
+    """The valid time an OCONUS adapter's "analysis" is actually drawn at.
+
+    Those charts ask THREDDS for the newest GFS run with no time at all, and
+    NCSS answers with the step NEAREST THE CLOCK -- F006 of the 00Z run at
+    06:40Z, not the 00Z analysis. The run's steps near the present are
+    three-hourly, so that is the nearest three-hourly synoptic time to now.
+    """
+    now = now or datetime.now(timezone.utc)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return day + timedelta(
+        hours=3 * int(round((now - day).total_seconds() / 10800.0)))
+
+
+def _margin_runs(valid, fhr, newest, back=MARGIN_CYCLES_BACK):
+    """[(cycle, forecast hour)] to ask GFS for a field valid at ``valid``,
+    best first.
+
+    The best is the chart's OWN run (``valid - fhr``) whenever that is a GFS
+    cycle the server can have: a forecast fan is one run, and a margin off a
+    newer run than the frame it surrounds would be two forecasts on one chart.
+    It is never newer than ``newest`` -- an analysis chart knows its valid
+    time but not which run drew it -- and a chart off an hourly-cycled model
+    (HRRR's 13Z) folds down to the GFS cycle under it.
+    """
+    start = min(valid - timedelta(hours=max(0, int(fhr or 0))), newest)
+    start = start.replace(hour=(start.hour // 6) * 6, minute=0, second=0,
+                          microsecond=0)
+    out = []
+    for k in range(max(1, int(back))):
+        cyc = start - timedelta(hours=6 * k)
+        hour = int(round((valid - cyc).total_seconds() / 3600.0))
+        if hour < 0 or hour > GFS_LAST_HOUR:
+            continue
+        if hour > GFS_HOURLY_TO and hour % 3:
+            continue
+        out.append((cyc, hour))
+    return out
+
+
+def _paste_chart(lon2d, lat2d, wide, chart_lon, chart_lat, chart_field,
+                 feather=CHART_FEATHER_DEG):
+    """``wide`` with the chart's own field laid over it inside the chart's
+    grid, eased in over ``feather`` degrees from that grid's edge.
+
+    Where the chart has no value (or any neighbor of the sample has none) the
+    margin's stands: a hole in a blend must not become a hole in the wind.
+    """
+    from scipy.interpolate import RegularGridInterpolator
+
+    lon_c = np.asarray(chart_lon, dtype='float64')[0, :]
+    lat_c = np.asarray(chart_lat, dtype='float64')[:, 0]
+    fld = np.asarray(np.ma.filled(np.ma.asarray(chart_field, dtype='float64'),
+                                  np.nan))
+    if lat_c.size > 1 and lat_c[0] > lat_c[-1]:
+        lat_c, fld = lat_c[::-1], fld[::-1]
+    # In the CHART's numbering: a blend pads its grid half a degree, so the
+    # west Pacific's runs to 180.5 while the margin's axis stops short of 180.
+    lon_w = np.mod(np.asarray(lon2d, dtype='float64') - lon_c[0], 360.0) \
+        + lon_c[0]
+    lat_w = np.asarray(lat2d, dtype='float64')
+    depth = np.minimum(np.minimum(lon_w - lon_c[0], lon_c[-1] - lon_w),
+                       np.minimum(lat_w - lat_c[0], lat_c[-1] - lat_w))
+    weight = np.clip(depth / max(float(feather), 1e-6), 0.0, 1.0)
+    inside = weight > 0.0
+    out = np.array(wide, dtype='float64', copy=True)
+    if not inside.any():
+        return out
+    fin = np.isfinite(fld)
+    pts = np.column_stack([lat_w[inside], lon_w[inside]])
+    val = RegularGridInterpolator((lat_c, lon_c), np.where(fin, fld, 0.0),
+                                  bounds_error=False, fill_value=0.0)(pts)
+    ok = RegularGridInterpolator((lat_c, lon_c), fin.astype('float64'),
+                                 bounds_error=False, fill_value=0.0)(pts)
+    w = weight[inside] * (ok > 0.999)
+    out[inside] = w * val + (1.0 - w) * out[inside]
+    return out
+
+
+def wide_fields(draw, chart=None, *, valid=None, fhr=0, pad=30.0,
+                now=None, fetch=None):
+    """(lon2d, lat2d, mslp, thk) on the WIDE box an engine chart's origin
+    layers need, for a chart whose own data stops at its frame.
+
+    WHO NEEDS THIS: every engine chart. A regional adapter and forecast_maps
+    fetch a FIXED box around their own frame (their fetchers take a level,
+    not an extent), so a wider blend there is a wide grid with nothing new in
+    it and every parcel near the upwind edge withheld as "air came from off
+    the chart"; and the CONUS analysis, which could widen its blend, was
+    widening it over ocean RAP does not cover. So a chart keeps its own blend
+    for everything it always drew, and the margin comes from here: the GFS
+    run valid at the same hour, on its native quarter-degree mesh -- the
+    chart's models inside the frame and GFS on the edges, which is how the
+    Global Analysis globe is composed, and why this costs a fan seconds a
+    frame where the wide 0.1-degree blend cost the CONUS analysis minutes.
+
+    THE TRAILS STILL FOLLOW THE ISOBARS THAT ARE DRAWN. ``chart`` is the
+    chart's own (grid_x, grid_y, mslp, thk); it is laid over the margin inside
+    its own grid (see _paste_chart), so a trail crossing the frame rides the
+    chart's field and only its far end, out past the frame, rides GFS's. For
+    a GFS chart the two are the same run and the seam is invisible; for an
+    ECMWF frame at day six they are not, and a trail computed off GFS alone
+    would cut across ECMWF's drawn isobars -- on the one chart whose whole
+    claim is that the isobars ARE the streamlines.
+
+    ``valid`` is the chart's valid time and ``fhr`` its forecast hour (so the
+    margin comes off the chart's own run when it can; see _margin_runs).
+    ``valid=None`` is an adapter's analysis, whose fields are the newest run's
+    step nearest the clock (see _nearest_posted_valid). ``fetch`` swaps
+    fb_gfsbox.fetch out, for tests.
+
+    Raises RuntimeError when no run has the margin; the caller drops the
+    layers and says why, and the chart goes out without them.
+    """
+    import fb_gfsbox as gb
+
+    w, e, s, n = (float(v) for v in draw)
+    window = (max(-180.0, w - pad), min(180.0, e + pad),
+              max(-85.0, s - pad), min(85.0, n + pad))
+    now = now or datetime.now(timezone.utc)
+    if valid is None:
+        valid = _nearest_posted_valid(now)
+    elif valid.tzinfo is None:
+        valid = valid.replace(tzinfo=timezone.utc)
+    valid = valid.replace(minute=0, second=0, microsecond=0)
+
+    flds = [gb.isobaric('z500', 'HGT', 'gh', 500),
+            gb.isobaric('z1000', 'HGT', 'gh', 1000)]
+    # The cache keys on the tag and not the extent (see fb_gfsbox.fetch), so
+    # the window is IN the tag: two regions must not hand each other's ocean.
+    tag = "thkmargin_" + "_".join(f"{v:.0f}" for v in window)
+    fetch = fetch or gb.fetch
+    box = None
+    for cyc, hour in _margin_runs(valid, fhr, gb.GFS.newest_cycle(now)):
+        box = fetch(window, flds, tag, fhr=hour, pad=0.0, cycle=cyc,
+                    cycles_back=1, quiet=True)
+        if box is not None:
+            log.info("boxology origin: upwind margin from GFS %s F%03d "
+                     "(valid %s), window %s",
+                     cyc.strftime('%Y-%m-%d %HZ'), hour,
+                     valid.strftime('%d %b %HZ'),
+                     [round(v, 1) for v in window])
+            break
+    if box is None:
+        raise RuntimeError(
+            f"no GFS run has the upwind margin valid {valid:%d %b %HZ} yet")
+
+    lon2d, lat2d, mslp, thk = _fields(box)
+    if chart is not None:
+        gx, gy, c_mslp, c_thk = chart
+        mslp = _paste_chart(lon2d, lat2d, mslp, gx, gy, c_mslp)
+        thk = _paste_chart(lon2d, lat2d, thk, gx, gy, c_thk)
+    return lon2d, lat2d, mslp, thk
 
 
 def classify_grid(lon2d, lat2d, mslp_hpa, thk_dam, water, *,
@@ -853,6 +1049,17 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
         # key promises -- same thermal letter, other prefix: cT and mT are one
         # air mass across a coast, cP and cT are two air masses -- and close
         # enough (SAME_HIGH_MAX_FRAC of the frame) to be one circulation.
+        #
+        # AND A STAMP IS THE SAME HIGH AS AT MOST ONE OTHER. The three guards
+        # were tuned on CONUS, where a chart holds two or three coded highs.
+        # A basin chart holds eight, half of them bumps in the flat tropical
+        # pressure field, and every cT within reach of every mT is a complete
+        # graph: the first Atlantic render tied five highs with six lines, the
+        # same web the guards exist to prevent, arrived at by having more
+        # highs rather than looser tests. So a pair is tied only when each is
+        # the OTHER's nearest qualifying partner. His Mississippi/Atlantic
+        # pair is that by construction; a third stamp that qualifies against
+        # one of them stays coded and untied.
         same_high = []
         if len(hip_labels) > 1:
             from scipy.ndimage import gaussian_filter as _gf, label as _lab
@@ -860,6 +1067,8 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
             p_s = _gf(np.where(fin, mslp, np.nanmean(mslp)), sigma=MSLP_SIGMA)
             lo_p, hi_p = HIGH_BUBBLE_HPA
             comp, _n = _lab(fin & (p_s >= lo_p) & (p_s <= hi_p))
+            reach2 = min(SAME_HIGH_MAX_FRAC * fspan, SAME_HIGH_MAX_DEG) ** 2
+            nearest = {}               # stamp -> (distance^2, its partner)
             for a in range(len(hip_labels)):
                 for b in range(a + 1, len(hip_labels)):
                     ha, hb = hip_labels[a], hip_labels[b]
@@ -869,13 +1078,20 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
                         continue
                     dx = ((ha['x'] - hb['x'] + 180.0) % 360.0 - 180.0) \
                         * np.cos(np.radians(0.5 * (ha['y'] + hb['y'])))
-                    if (dx ** 2 + (ha['y'] - hb['y']) ** 2
-                            > (SAME_HIGH_MAX_FRAC * fspan) ** 2):
+                    d2 = dx ** 2 + (ha['y'] - hb['y']) ** 2
+                    if d2 > reach2:
                         continue
                     ca = comp[ha['j'], ha['i']]
-                    if ca and ca == comp[hb['j'], hb['i']]:
-                        ha['gold'] = hb['gold'] = True
-                        same_high.append((ha, hb))
+                    if not (ca and ca == comp[hb['j'], hb['i']]):
+                        continue
+                    for me, other in ((a, b), (b, a)):
+                        if d2 < nearest.get(me, (np.inf, None))[0]:
+                            nearest[me] = (d2, other)
+            for a, (_d2, b) in sorted(nearest.items()):
+                if a < b and nearest.get(b, (0.0, None))[1] == a:
+                    ha, hb = hip_labels[a], hip_labels[b]
+                    ha['gold'] = hb['gold'] = True
+                    same_high.append((ha, hb))
         # annotation_clip=False on every annotate below, and it is load-
         # bearing: a clipped Annotation answers get_window_extent with a unit
         # box until the figure has been drawn once, so clear_city_labels
@@ -883,7 +1099,7 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
         # point annotated here is inside the frame by construction.
         _mpl_pc = pc._as_mpl_transform(ax)
         _stroke = [pe.withStroke(linewidth=3.4, foreground=CASE_COLOR)]
-        ghosts = []                    # peaks of off-chart highs already stamped
+        ghosts = []                    # (x, y, peak x, peak y) per H-over-u drawn
         mine = []                      # what a city name must not sit under
         am_at, am_xy = [], []
         # Hip labels first: their place is given, and the body labels that
@@ -902,33 +1118,94 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
                 color='#FFE9A8' if h['gold'] else 'white',
                 ha='right' if east else 'left', va='center', zorder=17.0,
                 annotation_clip=False, path_effects=_stroke))
+        # WHO GETS A LABEL AWAY FROM A STAMPED HIGH. Two rules, both Evan's,
+        # 2026-09-19, marked up on the first forecast frames.
+        #
+        # A CODE NEVER STANDS WITHOUT A HIGH ("a cT stamp with no high
+        # stamp", crossed out off Mauritania, and again over Texas where a
+        # gold tie ran from it to Colorado's H: a tie is not a high). It rides
+        # a stamped H's hip, or the H-over-u of a high that is off the chart,
+        # and there is no third way. A patch whose high is ON the chart with
+        # no isobar closed around it has no center to hang a code on and goes
+        # unlabeled; the census in the corner still counts it.
+        #
+        # AN H-OVER-u NEVER STANDS BESIDE ANOTHER H (GHOST_CLEAR_FRAC). Where
+        # one would, the patch is a flank of the high already stamped there
+        # and is left out like any other flank. That also replaces the old
+        # one-ghost-per-high rule where it was wrong: two patches of one
+        # off-chart high NEXT to each other are still one stamp, but the
+        # Azores high owns the Sargasso Sea's mT and the Saharan cT off
+        # Mauritania fifty degrees away, and the second of those was going
+        # out as a bare code.
+        tie_reach2 = min(TIE_MAX_FRAC * fspan, TIE_MAX_DEG) ** 2
+        clear2 = (GHOST_CLEAR_FRAC * fspan) ** 2
+        sep2 = (AM_SEP_FRAC * fspan) ** 2
+        stamped_h = [(hx, hy) for _p, hx, hy, _hj, _hi in highs]
+        am_xy.extend((id(r), hip[id(r)]) for r in masses if id(r) in hip)
+
+        # WHERE AN H-OVER-u STANDS: "in what appears to be the center isobar
+        # circle anyways" (Evan, 2026-09-19, of highs the image cuts off).
+        # It used to stand at the geometric middle of its air mass, which on
+        # a chart whose east edge cuts a Russian high put the H over Moscow
+        # while the isobars wrapped around a point ten degrees east of it.
+        # The center is off the chart, but which way is not in doubt: pressure
+        # only rises toward it, so the highest pressure this air mass reaches
+        # ON the chart is inside the innermost arc the reader can see.
+        #
+        # "This air mass" has to mean the part of the patch that DRAINS to
+        # that high. A patch is a connected run of one code and takes the
+        # basin most of it sits in, so Europe's cP ran from Brittany to the
+        # Urals under a Russian high off the east edge -- and the highest
+        # pressure anywhere in it was beside the Atlantic high's H over
+        # Cornwall, where the stamp was then refused for crowding. Within
+        # `ok` as well: inset from the frame, so the glyph lands whole, and
+        # clear of the hatching, so it stands on ground that is claimed.
+        _pfin = np.isfinite(mslp)
+        _psm = gaussian_filter(np.where(_pfin, mslp, np.nanmean(mslp)),
+                               sigma=MSLP_SIGMA)
+        _basins = am.anticyclone_basins(mslp, sigma=class_sigma)
+
+        def _spot(reg):
+            m = (np.asarray(reg['mask'], dtype=bool) & _pfin & ok
+                 & (_basins == reg['basin']))
+            if not m.any():
+                return (float(lon2d[reg['lat_i'], reg['lon_i']]),
+                        float(lat2d[reg['lat_i'], reg['lon_i']]))
+            j, i = np.unravel_index(int(np.argmax(np.where(m, _psm, -np.inf))),
+                                    m.shape)
+            return float(lon2d[j, i]), float(lat2d[j, i])
+
+        def _near(x, y, pts, d2):
+            return any((x - px) ** 2 + (y - py) ** 2 < d2 for px, py in pts)
+
         for reg in masses:
-            txt = reg['label'] + reg.get('kw', '')
-            color = '#FFE9A8' if reg.get('modifying') else 'white'
             if id(reg) in hip:
-                am_xy.append((id(reg), hip[id(reg)]))
                 continue
-            j, i = reg['lat_i'], reg['lon_i']
-            x, y = float(lon2d[j, i]), float(lat2d[j, i])
-            if any((x - px) ** 2 + (y - py) ** 2 < (AM_SEP_FRAC * fspan) ** 2
-                   for px, py in am_at):
-                continue
-            am_at.append((x, y))
-            am_xy.append((id(reg), (x, y)))
+            x, y = _spot(reg)
             pj, pi = np.unravel_index(int(reg['basin']), lon2d.shape)
             px_, py_ = float(lon2d[pj, pi]), float(lat2d[pj, pi])
-            ghost = (not _framed(px_, py_)
-                     and not any((px_ - gx) ** 2 + (py_ - gy) ** 2
-                                 < GHOST_MERGE_DEG ** 2 for gx, gy in ghosts))
-            if not ghost:
-                # cPk: prefix from history, letter from thickness, suffix
-                # from the ground underneath.
-                mine.append(ax.text(
-                    x, y, txt, fontsize=15.5, fontweight='bold',
-                    color=color, ha='center', va='center', zorder=17.0,
-                    transform=pc, path_effects=_stroke))
+            twin = any((px_ - qx) ** 2 + (py_ - qy) ** 2 < GHOST_MERGE_DEG ** 2
+                       and (x - gx) ** 2 + (y - gy) ** 2 <= tie_reach2
+                       for gx, gy, qx, qy in ghosts)
+            why = ("its high is on the chart with no isobar closed around it"
+                   if _framed(px_, py_) else
+                   "a second patch of a high already stamped" if twin else
+                   "too close to another code" if _near(x, y, am_at, sep2) else
+                   "it would stand beside a stamped H"
+                   if _near(x, y, stamped_h, clear2) else
+                   "it would stand beside another H-over-u"
+                   if _near(x, y, [g[:2] for g in ghosts], clear2) else "")
+            if why:
+                # Said, because a code that is NOT on the chart is the one
+                # somebody will ask about.
+                log.info("boxology origin: %s at %.1f, %.1f left unlabeled: %s",
+                         reg['label'], x, y, why)
                 continue
-            ghosts.append((px_, py_))
+            ghosts.append((x, y, px_, py_))
+            am_at.append((x, y))
+            am_xy.append((id(reg), (x, y)))
+            txt = reg['label'] + reg.get('kw', '')
+            color = '#FFE9A8' if reg.get('modifying') else 'white'
             mine.append(ax.text(
                 x, y, 'H', fontsize=20, fontweight='bold', color='#2E7DFF',
                 ha='center', va='center', zorder=17.0, transform=pc,
@@ -940,11 +1217,15 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
                         annotation_clip=False,
                         path_effects=[pe.withStroke(linewidth=2.6,
                                                     foreground=CASE_COLOR)]))
+            # Against the east edge more often than a stamped H ever is, now
+            # that it stands where the isobars wrap: the same LEFT hip there.
+            east = ((x - draw[0]) % 360.0) > (draw[1] - draw[0]) - 0.06 * fspan
             mine.append(ax.annotate(
                 txt, xy=(x, y), xycoords=_mpl_pc,
-                xytext=(HIP_DX_PT, 0), textcoords='offset points',
+                xytext=(-HIP_DX_PT if east else HIP_DX_PT, 0),
+                textcoords='offset points',
                 fontsize=15.5, fontweight='bold', color=color,
-                ha='left', va='center', zorder=17.0,
+                ha='right' if east else 'left', va='center', zorder=17.0,
                 annotation_clip=False, path_effects=_stroke))
         clear_city_labels(ax, mine, stamps=hl_at)
         # One high, two stamps: the tie. UNDER the stamps (the house H is
@@ -974,7 +1255,7 @@ def draw_layers(ax, lon2d, lat2d, mslp, thk, draw, *, hours=12.0, stride=None,
                     x0, y0 = drawn_at[id(got[a])]
                     x1, y1 = drawn_at[id(got[b])]
                     if ((x1 - x0) ** 2 + (y1 - y0) ** 2
-                            > (TIE_MAX_FRAC * fspan) ** 2):
+                            > min(TIE_MAX_FRAC * fspan, TIE_MAX_DEG) ** 2):
                         continue
                     ax.plot([x0, x1], [y0, y1], color='#FFE9A8', lw=1.3,
                             ls=(0, (5, 3)), alpha=0.85, zorder=16.5,

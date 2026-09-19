@@ -194,7 +194,7 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
 
 
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
-                     accent=BANNER_ACCENT, top=0.995):
+                     accent=BANNER_ACCENT, top=0.995, brand=None):
     """The on-screen header: a title, a valid time, and a hairline.
 
     The broadcast plate is right for a file that leaves the app -- it is what
@@ -211,6 +211,15 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     Aligned to the MAP's edges rather than the figure's where it can be, so the
     title starts where the data starts. A title flush to the figure edge while
     the map is inset by 6% reads as a mistake even when nobody can say why.
+
+    ``brand`` is a second row under the valid time, in the same accent type at
+    the same size, regular weight, flush with the map's right edge (Evan,
+    2026-09-19, of the charts the Charts page pre-builds in this look: "i want
+    FROSTBYTE written in the light blue text at the top right ... on a new row
+    below the existing blue text. same text size, no bold"). The plate that
+    used to say whose chart this is went with the broadcast look; a word is
+    what is left of it, and it costs no height -- the band under the first row
+    was empty. None draws nothing, which is every caller that does not ask.
     """
     fw = float(fig.get_figwidth()) or 1.0
     # One size that holds across an 18-inch product and a 6-inch inset, capped
@@ -237,10 +246,33 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
                            zorder=40)
     # Both are placed; now make sure they do not occupy the same inch.
     _fit_header_row(fig, t_title, t_right, x0, x1)
+    rule_y = y - LITE_BAND * 0.42
+    if (brand or "").strip():
+        # AFTER the fit, so "same size" means the size the first row ended up
+        # at and not the one it started with. The row goes one line under the
+        # first; on a short figure, where a line is more of the band than
+        # that, both rows ride up together until the second clears the rule
+        # -- and where even that is more than the band holds (two rows need
+        # about 2.4 lines of it), both shrink together, because the one thing
+        # asked of the second row is that it match the first.
+        fs_r = t_right.get_fontsize() if t_right is not None else fs * 0.86
+        fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
+        room = (min(float(top), 1.0) - rule_y) * fh_pt - 2.0
+        if t_right is not None and 2.44 * fs_r > room:
+            fs_r = max(6.0, room / 2.44)
+            t_right.set_fontsize(fs_r)
+        step, clear = 1.32 * fs_r / fh_pt, 0.62 * fs_r / fh_pt
+        y_brand = (y - step) if t_right is not None else y
+        lift = max(0.0, rule_y + clear - y_brand)
+        if lift and t_right is not None:
+            t_right.set_y(y + lift)
+        fig.text(x1, y_brand + lift, brand.strip(), color=accent,
+                 fontsize=fs_r, fontweight='normal', ha='right', va='center',
+                 zorder=40)
     # Hairline. Low alpha on purpose: it is there to separate the title from
     # the map, not to draw attention to itself.
     line = fig.add_artist(_mlines.Line2D(
-        [x0, x1], [y - LITE_BAND * 0.42, y - LITE_BAND * 0.42],
+        [x0, x1], [rule_y, rule_y],
         transform=fig.transFigure, color=accent, alpha=0.45, lw=0.9,
         zorder=40))
     return line
@@ -332,7 +364,7 @@ def _wrap_rows(fig, text, avail, sizes):
 def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 accent=BANNER_ACCENT, map_top=None, top=0.995,
                 byline="created by: Evan J. Lane", h_in=None, min_in=0.95,
-                inner_left=None, inner_right=None):
+                inner_left=None, inner_right=None, lite_brand=None):
     """Draw the broadcast banner spanning `left`..`right` (figure fractions),
     hanging from `top`.
 
@@ -351,6 +383,10 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 drawn text so a missing emblem can't blank the corner.
     map_top  -- top edge of the content below (a map's drawn y1). The banner
                 shrinks rather than overrunning it.
+    lite_brand
+             -- the MINIMAL look only: a word for draw_lite_banner's second
+                row (see its `brand`). The broadcast plate carries the emblem
+                and never reads this.
 
     h_in     -- banner height. Default: H_PER_WIDTH of the figure's WIDTH, so a
                 30-inch Skew-T canvas gets the same-looking banner as an 18-inch
@@ -361,7 +397,8 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     and the banner shrinks rather than overrunning `map_top`."""
     if lite():
         return draw_lite_banner(fig, title, sub_text, left, right,
-                                stamp=stamp, accent=accent, top=top)
+                                stamp=stamp, accent=accent, top=top,
+                                brand=lite_brand)
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)

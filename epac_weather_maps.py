@@ -1437,7 +1437,15 @@ def main(argv=None):
                         help='thickness chart only: shade the boxes the '
                              'isobars and thickness lines cut the map into '
                              '-- red warm, blue cold, deeper as a box '
-                             'tightens (OFF by default; ignored elsewhere)')
+                             'tightens. The thickness chart shades them '
+                             'anyway unless --no-origin; ignored elsewhere')
+    common.add_argument('--no-origin', action='store_true',
+                        help='thickness chart only: leave off the Air-Mass '
+                             'Origin layers (12 h boxology back-trajectories '
+                             'and Bergeron air-mass codes, with the boxes '
+                             'they integrate), which it carries by default '
+                             'at analysis and at every forecast hour; '
+                             'ignored by every other product')
     common.add_argument('--temp-stamps', action='store_true',
                         help='temperature products only (surface analysis, '
                              '850/700/500 hPa temperature): print the value on '
@@ -1527,6 +1535,10 @@ def main(argv=None):
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
     wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    # The thickness chart carries AIR-MASS ORIGIN's layers by default, here as
+    # on the CONUS analysis (see weather_maps.DRAW_ORIGIN). After the region
+    # patch for the roads' reason: reset_engine() puts it back to off.
+    wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))

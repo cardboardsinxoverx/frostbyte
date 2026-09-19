@@ -366,3 +366,40 @@ def test_a_wide_storm_frame_keeps_the_five_degree_rhythm():
     locs = mc.graticule_lon_locator(-189.0, -143.9).locs
     assert len(locs) == 9
     assert 175.0 in locs and -180.0 in locs and -145.0 in locs
+
+
+def test_a_key_bands_title_is_fitted_to_the_band():
+    """The labels were always fitted; the title never was, so a long one ran
+    out past both ends of the frame it names. Found on the Mideast thickness
+    key at a forecast hour (2026-09-19), a quarter wider than its band."""
+    import cartopy.crs as ccrs
+    import matplotlib.lines as mlines
+    import matplotlib.pyplot as plt
+
+    import weather_maps as wm
+    long_title = ("Thickness Reference Lines + Boxology (Thermal Advection) + "
+                  "Air-Mass Origin — THE MODEL'S OWN TRANSPORT AT F024, NOT A "
+                  "SECOND FORECAST · 1 bolus = 6 dam")
+    for rect in ((0.20, 0.30, 0.60, 0.60), (0.085, 0.30, 0.855, 0.60)):
+        fig = plt.figure(figsize=(18, 12))
+        ax = fig.add_axes(rect, projection=ccrs.PlateCarree())
+        ax.set_extent([22, 68, 8, 44] if rect[2] < 0.7 else [-125, -66.5, 20, 50],
+                      crs=ccrs.PlateCarree())
+        handles = [mlines.Line2D([], [], color='w', label=f"entry {n}")
+                   for n in range(6)]
+        leg = wm.draw_key_band(fig, ax, handles, long_title, rows=2)
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        ax.apply_aspect()
+        band = ax.get_position().width * fig.bbox.width
+        assert leg.get_title().get_window_extent(r).width <= band + 1.0, rect
+        assert leg.get_title().get_fontsize() >= 6.0
+        plt.close(fig)
+    # a title that fits is left exactly as it was set
+    fig = plt.figure(figsize=(18, 12))
+    ax = fig.add_axes((0.085, 0.30, 0.855, 0.60), projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66.5, 20, 50], crs=ccrs.PlateCarree())
+    short = wm.draw_key_band(fig, ax, handles, "Thickness Reference Lines", rows=1)
+    other = wm.draw_key_band(fig, ax, handles, "Key", rows=1)
+    assert short.get_title().get_fontsize() == other.get_title().get_fontsize()
+    plt.close(fig)
