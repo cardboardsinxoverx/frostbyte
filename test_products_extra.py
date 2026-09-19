@@ -777,3 +777,37 @@ def test_the_snowfall_analysis_takes_the_newest_file_and_last_months_on_the_firs
     assert len(sm.SEASON_LEVELS) == len(sm.SNOWFALL_LEVELS)       # one ramp
     with pytest.raises(SystemExit):
         sm.render_obsnow24("europe")
+
+
+def test_a_surface_tier_is_named_only_if_it_blended(monkeypatch):
+    """The surface title says what is on screen: 'GFS/RRFS Blend' when ICON
+    did not blend and the RRFS did, 'GFS/ICON/RRFS Blend' when both did, and
+    plain 'GFS' when a tier was asked for and had nothing for the frame."""
+    import weather_maps as wm
+    gy, gx = np.mgrid[18.0:23.0:0.1, -160.0:-154.0:0.1]
+    base = lambda v: np.full(gx.shape, float(v))                # noqa: E731
+    ty, tx = np.mgrid[19.0:22.0:0.05, -159.0:-155.0:0.05]
+    tier = {"lat": ty, "lon": tx, "temp_f": np.full(tx.shape, 50.0),
+            "dp_f": None, "u_kt": None, "v_kt": None,
+            "mslp_hpa": np.full(tx.shape, 1000.0)}
+    monkeypatch.setattr(wm, "blend_grid_res", lambda: 0.1)
+    monkeypatch.setattr(wm, "fetch_icon_surface", lambda ext: None)
+    monkeypatch.setattr(wm, "SFC_EXTRA_TIERS", ((lambda ext: tier, "RRFS"),))
+    out = wm.blend_icon_surface(gy, gx, base(80), base(70), base(5), base(5),
+                                base(1015), [-160, -154, 18, 23])
+    assert wm._SFC_SOURCE_TAG == "GFS/RRFS Blend"
+    t = out[2]
+    assert t[25, 30] == pytest.approx(50.0, abs=0.5)     # inside the tier
+    assert t[2, 2] == pytest.approx(80.0, abs=0.01)      # outside: the base
+    assert out[3][25, 30] == 70.0                        # a field it lacks stays
+    monkeypatch.setattr(wm, "fetch_icon_surface", lambda ext: tier)
+    monkeypatch.setattr(wm, "_ICON_BLEND", True)
+    wm.blend_icon_surface(gy, gx, base(80), base(70), base(5), base(5),
+                          base(1015), [-160, -154, 18, 23])
+    assert wm._SFC_SOURCE_TAG == "GFS/ICON/RRFS Blend"
+    monkeypatch.setattr(wm, "fetch_icon_surface", lambda ext: None)
+    monkeypatch.setattr(wm, "SFC_EXTRA_TIERS", ((lambda ext: None, "RRFS"),))
+    wm.blend_icon_surface(gy, gx, base(80), base(70), base(5), base(5),
+                          base(1015), [-160, -154, 18, 23])
+    assert wm._SFC_SOURCE_TAG == "GFS"
+    wm._SFC_SOURCE_TAG = "GFS"

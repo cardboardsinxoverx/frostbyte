@@ -1105,6 +1105,11 @@ def _apply_region_patches():
         # wide prcarib box is outside the Puerto Rico domain and stays GFS).
         (wm.fetch_rrfs_upper, 'RRFS/GFS'),
     ) if SECTOR_KEY in ('alaska', 'hawaii', 'prcarib') else ())
+    # ...and at the SURFACE, where a 3 km model earns the most: sea breezes,
+    # valley cold pools, the lee of the Koolau. Same three sectors.
+    wm.SFC_EXTRA_TIERS = ((
+        (wm.fetch_rrfs_surface, 'RRFS'),
+    ) if SECTOR_KEY in ('alaska', 'hawaii', 'prcarib') else ())
 
     # Thickness-chart precip layer: same GFS feed, forecast-hour aware.
     wm.fetch_precip_rate = lambda extent: wm._fetch_precip_rate_ncss(

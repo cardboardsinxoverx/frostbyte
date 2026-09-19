@@ -10113,6 +10113,95 @@ def _rrfs_resolve(dom, target_dt):
     return out
 
 
+_RRFS_SFC_FILE = 'rrfs.t{hh:02d}z.2dfld.{res}.f{fhr:03d}.{dom}.grib2'
+
+
+def fetch_rrfs_surface(extent):
+    """RRFS 2 m T/Td, 10 m wind and sea-level pressure for a frame over
+    Alaska, Hawaii or Puerto Rico, in fetch_icon_surface's dict (chart units,
+    2-D here rather than scattered; the blender ravels either). The surface
+    fields are NOT smoothed to synoptic scale the way the upper-air ones are:
+    a sea breeze, a valley cold pool and a lee-side warm spot are exactly what
+    a 3 km surface analysis is for. None on any miss."""
+    if not _RRFS_BLEND:
+        return None
+    if FORECAST_HOUR > 0 and not icon_forecast_tier():
+        return None                               # analysis-only, like ICON
+    dom = _rrfs_domain_for(extent)
+    if dom is None:
+        return None
+    target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+    run = _rrfs_resolve(dom, target)
+    if run is None:
+        return None
+    cyc, fhr = run
+    url = (_RRFS_PUB.format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
+           + _RRFS_SFC_FILE.format(hh=cyc.hour, res=_RRFS_DOMAINS[dom][0],
+                                   fhr=fhr, dom=dom))
+    logging.info(f"Fetching RRFS {dom.upper()} surface "
+                 f"({cyc:%Y-%m-%d %HZ} F{fhr:03d})...")
+    want = {('TMP', '2 m above ground'), ('DPT', '2 m above ground'),
+            ('UGRD', '10 m above ground'), ('VGRD', '10 m above ground'),
+            ('MSLET', 'mean sea level')}
+    import tempfile
+    path = None
+    try:
+        rows = []
+        for ln in requests.get(url + '.idx', timeout=60).text.splitlines():
+            part = ln.split(':')
+            if len(part) >= 6 and part[1].isdigit():
+                rows.append([part[3], part[4], int(part[1]), None])
+        for a_, b_ in zip(rows, rows[1:]):
+            a_[3] = b_[2]
+        blob = b''
+        for r_ in rows:
+            if (r_[0], r_[1]) in want:
+                rr = requests.get(url, timeout=180, headers={
+                    'Range': f"bytes={r_[2]}-{'' if r_[3] is None else r_[3] - 1}"})
+                rr.raise_for_status()
+                blob += rr.content
+        if not blob.startswith(b'GRIB'):
+            return None
+        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+        tf.write(blob); tf.close(); path = tf.name
+        msgs = _read_grib_msgs_small(path)
+        t = next((msgs[n] for n in ('2t', 't2m', 't') if n in msgs), None)
+        if t is None:
+            return None
+        s_ = _RRFS_THIN[dom][0]
+
+        def f(names, lo, hi):
+            m = next((msgs[n] for n in names if n in msgs), None)
+            if m is None:
+                return None
+            v = np.asarray(m[0], dtype='float64')[::s_, ::s_]
+            v[(v < lo) | (v > hi)] = np.nan
+            return v
+        t_k = f(('2t', 't2m', 't'), 150, 340)
+        td_k = f(('2d', 'd2m'), 150, 340)
+        u = f(('10u', 'u10', 'u'), -150, 150)
+        v = f(('10v', 'v10', 'v'), -150, 150)
+        p_ = f(('mslet', 'prmsl', 'msl'), 87000, 109000)
+        lat = np.asarray(t[1], dtype='float64')[::s_, ::s_]
+        lon = np.asarray(t[2], dtype='float64')[::s_, ::s_]
+        fb_banner.note_source(f"RRFS RUN {cyc:%H}Z")
+        return {'lat': lat, 'lon': np.where(lon > 180.0, lon - 360.0, lon),
+                'temp_f': (t_k - 273.15) * 9 / 5 + 32,
+                'dp_f': None if td_k is None else (td_k - 273.15) * 9 / 5 + 32,
+                'u_kt': None if u is None else u * 1.94384,
+                'v_kt': None if v is None else v * 1.94384,
+                'mslp_hpa': None if p_ is None else p_ / 100.0}
+    except Exception as e:
+        logging.warning(f"RRFS ({dom}) surface tier unavailable ({e}).")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 def fetch_rrfs_upper(level, extent):
     """RRFS isobaric fields at `level` Pa for a frame over Alaska, Hawaii or
     Puerto Rico, valid at the chart's hour, in fetch_upper_air_model's dict
@@ -10600,65 +10689,102 @@ def fetch_icon_surface(extent, run=None):
     }
 
 
-def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
-    """Blend the ICON high-res surface tier over an adapter's GFS surface grids,
-    feathered where ICON covers (so an ICON-EU domain edge fades to GFS). Same
-    (grid_y, grid_x, temp, dp, u, v, mslp) 7-tuple back; a no-op returning the
-    inputs unchanged when ICON is off / unavailable. The OCONUS adapters call
-    this from fetch_gfs_surface so mslp/surfrh/surfdew all get the tier."""
-    global _SFC_SOURCE_TAG
-    _SFC_SOURCE_TAG = 'GFS'   # reset each render; set to the blend tag only on success
-    if not _ICON_BLEND or g_temp is None:
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
-    icon = fetch_icon_surface(extent)
-    if not icon or icon.get('temp_f') is None:
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+# Surface tiers an adapter wants layered on AFTER the ICON one -- the surface
+# twin of UA_EXTRA_TIERS: [(fetch(extent) -> tier dict | None, source tag)].
+# us_weather_maps sets it to the RRFS for Alaska, Hawaii and Puerto Rico.
+SFC_EXTRA_TIERS = ()
+
+
+def _blend_surface_tier(tier, grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p):
+    """One high-res surface tier (scattered points in chart units: temp_f,
+    dp_f, u_kt, v_kt, mslp_hpa, lat, lon) mixed over the grids where it truly
+    has data, feathered at its edge. -> (the five grids, share of the frame at
+    full tier), or None when it cannot be blended (too few points, no hull,
+    nothing left after the edge is eroded)."""
     from scipy.spatial import Delaunay
     from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
     from scipy.ndimage import binary_erosion
-    lon, lat = icon['lon'], icon['lat']
-    valid = np.isfinite(lon) & np.isfinite(lat) & np.isfinite(icon['temp_f'])
+    lon, lat = np.ravel(tier['lon']), np.ravel(tier['lat'])
+    t_f = np.ravel(tier['temp_f'])
+    valid = np.isfinite(lon) & np.isfinite(lat) & np.isfinite(t_f)
     if valid.sum() < 50:
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+        return None
     pts = np.column_stack((lon[valid], lat[valid]))
     try:
         tri = Delaunay(pts)
     except Exception:
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+        return None
 
     def interp(field):
-        v = field[valid]
+        v = np.ravel(field)[valid]
         r = LinearNDInterpolator(tri, v)(grid_x, grid_y)
         cov = ~np.isnan(r)
         if np.any(~cov):
             r[~cov] = NearestNDInterpolator(pts, v)(grid_x[~cov], grid_y[~cov])
         return gaussian_filter(r, sigma=1.0), cov
 
-    it, cov = interp(icon['temp_f'])
+    it, cov = interp(t_f)
     res = blend_grid_res()
     er = binary_erosion(cov, iterations=max(2, int(round(0.4 / res))),
                         border_value=0)
     if not np.any(er):
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+        return None
     w = np.clip(gaussian_filter(er.astype(np.float32),
                                 sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
 
-    def mix(icon_field, gfs_field):
-        if icon_field is None or gfs_field is None:
-            return gfs_field
-        ig, _ = interp(icon_field)
-        return w * ig + (1.0 - w) * gfs_field
+    def mix(tier_field, base_field):
+        if tier_field is None or base_field is None:
+            return base_field
+        ig, _ = interp(tier_field)
+        return w * ig + (1.0 - w) * base_field
 
-    g_temp = w * it + (1.0 - w) * g_temp
-    g_dp = mix(icon['dp_f'], g_dp)
-    g_u = mix(icon['u_kt'], g_u)
-    g_v = mix(icon['v_kt'], g_v)
-    g_p = mix(icon['mslp_hpa'], g_p)
-    logging.info(f"Blended ICON surface over GFS "
-                 f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full ICON).")
-    # Flag the blend for the surface-title relabel — global-ICON boxes only;
-    # ICON-EU (EU) and CONUS keep their existing "(GFS)"/native labels.
-    _SFC_SOURCE_TAG = 'GFS/ICON Blend' if not _extent_in_icon_eu(extent) else 'GFS'
+    return ((w * it + (1.0 - w) * g_temp, mix(tier.get('dp_f'), g_dp),
+             mix(tier.get('u_kt'), g_u), mix(tier.get('v_kt'), g_v),
+             mix(tier.get('mslp_hpa'), g_p)),
+            float(np.mean(w > 0.5)))
+
+
+def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
+    """Blend the high-res surface tiers over an adapter's GFS surface grids:
+    ICON first (feathered where it covers, so an ICON-EU domain edge fades to
+    GFS), then whatever SFC_EXTRA_TIERS names, finest last. Same (grid_y,
+    grid_x, temp, dp, u, v, mslp) 7-tuple back; a no-op returning the inputs
+    unchanged when every tier is off / unavailable. The OCONUS adapters call
+    this from fetch_gfs_surface so mslp/surfrh/surfdew all get the tiers."""
+    global _SFC_SOURCE_TAG
+    _SFC_SOURCE_TAG = 'GFS'   # reset each render; set to the blend tag only on success
+    if g_temp is None:
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    icon = fetch_icon_surface(extent) if _ICON_BLEND else None
+    if icon and icon.get('temp_f') is not None:
+        got = _blend_surface_tier(icon, grid_y, grid_x, g_temp, g_dp, g_u,
+                                  g_v, g_p)
+        if got is not None:
+            (g_temp, g_dp, g_u, g_v, g_p), share = got
+            logging.info(f"Blended ICON surface over GFS "
+                         f"({100.0 * share:.0f}% of frame at full ICON).")
+            # Flag the blend for the surface-title relabel — global-ICON boxes
+            # only; ICON-EU (EU) and CONUS keep their "(GFS)"/native labels.
+            _SFC_SOURCE_TAG = ('GFS/ICON Blend'
+                               if not _extent_in_icon_eu(extent) else 'GFS')
+    for fetch, tag in (SFC_EXTRA_TIERS or ()):
+        try:
+            tier = fetch(extent)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning(f"{tag} surface tier unavailable ({e}).")
+            continue
+        if not tier or tier.get('temp_f') is None:
+            continue
+        got = _blend_surface_tier(tier, grid_y, grid_x, g_temp, g_dp, g_u,
+                                  g_v, g_p)
+        if got is not None:
+            (g_temp, g_dp, g_u, g_v, g_p), share = got
+            logging.info(f"Blended {tag} surface "
+                         f"({100.0 * share:.0f}% of frame at full tier).")
+            # the title names what is actually on screen: ICON only if ICON
+            # blended this render, then this tier
+            _SFC_SOURCE_TAG = (_SFC_SOURCE_TAG.replace(' Blend', '')
+                               + f'/{tag} Blend')
     return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
 
 
@@ -21703,7 +21829,7 @@ _ENGINE_HOOKS = (
     'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
     '_ICON_VALID_DT',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
-    'UA_EXTRA_TIERS',
+    'UA_EXTRA_TIERS', 'SFC_EXTRA_TIERS',
 )
 _ENGINE_DEFAULTS = {k: globals()[k] for k in _ENGINE_HOOKS if k in globals()}
 # Names in _ENGINE_HOOKS that this module does NOT define -- an adapter or the
