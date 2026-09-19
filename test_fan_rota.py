@@ -517,7 +517,7 @@ def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
                         lambda *a, **k: asked.append(k.get("who")) or True)
     card._fan_build = lambda spec: built.append(spec)
     spec, _why = card._fcst_anim_spec()
-    card._fan_seen = (spec["key"], 0.0)          # aimed: already settled
+    card._fan_seen = (spec["key"], 1.0)   # found by the rota, long settled
     W._fan_tick(card)
     assert asked == ["fan"] and len(built) == 1
     W._fan_tick(card, asked=True)
@@ -554,3 +554,35 @@ def test_one_build_press_carries_every_piece_past_the_budget_and_the_switch(
     W._fan_tick(card)
     assert not built and not card._fan_pledged, \
         "a whole fan kept its pledge"
+
+
+def test_a_pick_carries_every_piece_past_the_budget_too(card, tmp_path,
+                                                        monkeypatch):
+    """The installed 0.5.1, 2026-09-19, read off its own lane: piece 1 of a
+    PICKED fan landed at 01:43:45 and nothing followed until Evan pressed
+    ↻ Build 24 s later ("i still have to click the build button more than
+    once"); the piece after that, pledged by the press, started within two
+    seconds. A pick started its first piece as a click and left the rest to
+    the budget, which a busy machine refuses. _fan_aim's mark -- (key, 0.0)
+    -- now carries the fan as a pledge does, for as long as it stays the
+    product on screen and Pre-build is on."""
+    built = []
+    monkeypatch.setattr(G, "_may_start_lane", lambda *a, **k: False)   # full
+    card._fan_build = lambda spec: built.append(spec)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_seen = (spec["key"], 0.0)          # _fan_aim: a person's pick
+    W._fan_tick(card)                  # _fan_done's follow-on: asked=False
+    assert len(built) == 1, "a picked fan's next piece waited on the budget"
+    assert G._fan_is_aimed(card, spec["key"])
+    # found by the rota itself: the budget still has its say
+    built.clear()
+    card._fan_seen = (spec["key"], 1.0)
+    W._fan_tick(card)
+    assert not built and not G._fan_is_aimed(card, spec["key"])
+    # Pre-build off: a pick builds nothing; only a press pledges past it
+    card._fan_seen = (spec["key"], 0.0)
+    card.fan_prebuild_enabled = False
+    W._fan_tick(card)
+    assert not built and not G._fan_is_aimed(card, spec["key"])
+    card._fan_pledged = {spec["key"]}
+    assert G._fan_is_aimed(card, spec["key"])

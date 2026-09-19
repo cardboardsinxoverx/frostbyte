@@ -403,6 +403,15 @@ class ModelBrowser(QWidget):
             return "cooldown", (f"The last piece of this fan failed; the rota tries "
                                 f"again in {mins} min. "
                                 "↻ Build tries now.")
+        # CARRIED: a pick or a press is taking this fan to its last hour, and
+        # the lane is only empty because one piece has just landed and the
+        # next is a moment away. The page used to fall through to the budget
+        # line here -- "↻ Build does not wait" -- which is an invitation to
+        # press a button that had nothing left to do.
+        aimed = getattr(_gui(self._owner), "_fan_is_aimed", None)
+        if spec and callable(aimed) and aimed(owner, spec.get("key")):
+            return "queued", ("The next piece of this fan is starting — "
+                              "nothing to press.")
         try:
             import fb_limits
             if not fb_limits.may_start_lane():
@@ -528,6 +537,8 @@ class ModelBrowser(QWidget):
             building = f"building {n} hours…" if n else "building…"
         if self._mode == "Forecast":
             rota, rota_hint = self._rota(spec, hours, building)
+            if rota == "queued":
+                building = "next piece…"
         else:
             rota, rota_hint = self._analysis_status()
             building = rota_hint if rota in ("building", "queued") else ""

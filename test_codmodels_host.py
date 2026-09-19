@@ -243,6 +243,30 @@ def test_the_payload_says_what_the_rota_is_doing(host, tmp_path):
     assert mb.payload()["rota"] == "whole"
 
 
+def test_between_pieces_a_carried_fan_does_not_invite_a_press(host, monkeypatch):
+    """One piece has landed, the lane is empty for a second, hours are still
+    missing, and every background slot is taken. The page used to read that
+    as "Every background lane is busy ... ↻ Build does not wait" with the
+    button lit -- an invitation to press for a fan that a pick or a press was
+    already carrying (Evan, 2026-09-19: "i still have to click the build
+    button more than once")."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda *a, **k: False)
+    key = owner._fcst_anim_spec()[0]["key"]
+    owner._fan_seen = (key, 1.0)              # the rota's own find: it waits
+    st = mb.payload()
+    assert st["rota"] == "budget" and not st["building"]
+    owner._fan_seen = (key, 0.0)              # a pick
+    st = mb.payload()
+    assert st["rota"] == "queued" and st["building"] == "next piece…", st
+    assert "nothing to press" in st["rota_hint"]
+    owner._fan_seen = (key, 1.0)
+    owner._fan_pledged = {key}                # a press
+    assert mb.payload()["rota"] == "queued"
+    owner._fan_pledged = set()
+
+
 def test_build_goes_through_the_rotas_chunker_and_gates(host, tmp_path, monkeypatch):
     import fb_limits
     owner, mb = host

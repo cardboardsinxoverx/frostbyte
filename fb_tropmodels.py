@@ -510,7 +510,15 @@ class TropicalModelBrowser(ModelBrowser):
         may = getattr(mod, "_may_start_lane", None)
         # A pick is never put to the budget (frostbyte_gui._fan_tick has the
         # story); the background walk asks by name and takes its turn.
-        if not asked and callable(may) and not may(who="tropmodels"):
+        # ...and neither is any LATER piece of the product a pick aimed at:
+        # the pick used to cover one piece, the next went to the budget as a
+        # background tick, and a busy machine left the page waiting on a
+        # press (frostbyte_gui._fan_is_aimed has the trace). The catalog walk
+        # behind the product on screen still takes its turn.
+        aimed = (on and job["key"] == spec["key"]
+                 and tuple(self._seen) == (spec["key"], 0.0))
+        if not asked and not aimed and callable(may) \
+                and not may(who="tropmodels"):
             return
         self._build(job)
 

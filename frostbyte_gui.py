@@ -2665,6 +2665,20 @@ except OSError:
 PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
 
 
+def _fan_is_aimed(owner, key):
+    """Did a person point the fan rota at `key` -- a pick on the Charts page
+    or a ↻ Build press -- rather than the rota finding it on its own? Such a
+    fan is carried to its last hour without asking the lane budget, piece
+    after piece (see _fan_tick); the page reads the same answer so it never
+    invites a press it does not need (fb_codmodels._rota). Pre-build being
+    off still stops an aim: only a press pledges past the switch."""
+    if key in (getattr(owner, "_fan_pledged", None) or ()):
+        return True
+    seen = getattr(owner, "_fan_seen", None) or (None, None)
+    return (bool(getattr(owner, "fan_prebuild_enabled", False))
+            and seen[0] == key and seen[1] == 0.0)
+
+
 def _reload_reskinned_panes(root):
     """Reload every globe pane under `root` whose page on disk now carries a
     different viewer than the one the pane loaded -- the page was re-skinned
@@ -17817,6 +17831,19 @@ class WeatherLauncherApp(QMainWindow):
         # Settled? The recipe has to be the same one it was FAN_SETTLE_S ago.
         seen_key, seen_at = getattr(self, "_fan_seen", (None, 0.0))
         now = time.time()
+        # AN AIM COVERS THE WHOLE FAN, as a press does. Picking a product on
+        # the page starts its first piece as that click (_fan_aim), and the
+        # piece after it used to be a background tick again: on a busy machine
+        # the budget refused it, and the page -- lane empty, hours missing --
+        # said "↻ Build does not wait". Read off the installed 0.5.1's own
+        # lane, 2026-09-19: piece 1 of a picked fan landed at 01:43:45 and
+        # nothing followed until Evan pressed Build 24 s later; the piece
+        # after THAT, pledged by the press, started within two seconds. "i
+        # still have to click the build button more than once." The fan on
+        # screen is the one a person is waiting for, every piece of it. (0.0
+        # is _fan_aim's mark, and it stands until the pickers move.)
+        if _fan_is_aimed(self, key):
+            asked = True
         if key in pledged:
             self._fan_seen = (key, 0.0)  # a press is settled by definition
             seen_at = 0.0
