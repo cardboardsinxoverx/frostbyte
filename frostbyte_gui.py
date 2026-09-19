@@ -2556,7 +2556,9 @@ BOXOLOGY_CMDS = ("thickness", "slpprecip")
 _BASIN_SLUGS = {"Atlantic": "atl", "E. Pacific": "epac", "W. Pacific": "wpac"}
 _SSTA_MODES = {"Anomaly": ("anom", "sst_anomaly"),
                "7-day change": ("change", "ssta_7day_change"),
-               "vs. global mean": ("relative", "ssta_vs_global")}
+               "vs. global mean": ("relative", "ssta_vs_global"),
+               # not a departure: today's ocean itself, at JPL MUR's 1 km
+               "High-res SST (MUR 1 km)": ("mur", "sst_mur_1km")}
 
 # The two looks a SAVED regional/mesoanalysis product can have — (label,
 # value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The

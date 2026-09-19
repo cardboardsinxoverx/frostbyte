@@ -723,3 +723,20 @@ def test_the_ims_window_takes_the_boxs_edge_not_its_corners():
     assert "ims" in sm._PRODUCTS and sm.IMS_SNOW == 4 and sm.IMS_ICE == 3
     with pytest.raises(SystemExit):
         sm.render_ims("australia")
+
+
+def test_mur_asks_for_what_a_plate_can_show():
+    """A basin at 1 km is fifty million cells. The plate asks ERDDAP for every
+    Nth point, N from the frame's width, and the chart quotes it."""
+    import sst_anomaly as sa
+    import fb_tropchart as ft
+    assert sa.mur_stride((-100.0, 5.0, 5.0, 50.0)) == 6          # the Atlantic plate
+    assert sa.mur_stride((-98.0, -80.0, 18.0, 31.0)) == 1        # a Gulf-sized box
+    url = sa.mur_url((-100.0, 5.0, 5.0, 50.0), 6)
+    assert url.endswith("analysed_sst[(last)][(5.00):6:(50.00)]"
+                        "[(-100.00):6:(5.00)]")
+    assert sa.MODES["mur"]["stem"] == "sst_mur_1km"
+    for slug in ft.basin_choices():                 # every plate fits the cap
+        ext = ft.BASINS[ft.basin_slug(slug)]["extent"]
+        cols = (ext[1] - ext[0]) / 0.01 / sa.mur_stride(ext)
+        assert cols <= sa.MUR_MAX_COLS + 1
