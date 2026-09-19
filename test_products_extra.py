@@ -298,3 +298,57 @@ def test_aigfs_rides_the_idx_road_on_its_own_grid_and_cadence():
         assert fm._feed_step(30) == 1 and fm._accum_cadence() == 1
     finally:
         fm.MODEL = model
+
+
+def test_the_nbm_is_surface_only_and_its_siblings_stay_out(monkeypatch):
+    """The NBM posts every field with probability and percentile siblings
+    under the same name; the index road leaves them out unless asked. It has
+    no F000 and no pressure levels, and its windows are sums of 6-h buckets."""
+    import datetime as dt
+    import forecast_maps as fm
+    md = fm.MODELS["nbm"]
+    assert md["surface_only"] and md["first_fhr"] == 1 and md["wind_sd"]
+    assert set(md["idx"]) == {"sfc"}
+    idx = ("1:0:d=2026091912:TMP:2 m above ground:12 hour fcst:\n"
+           "2:100:d=2026091912:TMP:2 m above ground:12 hour fcst:ens std dev\n"
+           "3:200:d=2026091912:APCP:surface:6-12 hour acc fcst:\n"
+           "4:300:d=2026091912:APCP:surface:6-12 hour acc fcst:prob >0.254:"
+           "prob fcst 255/255\n"
+           "5:400:d=2026091912:APCP:surface:11-12 hour acc fcst:\n")
+    asked = []
+
+    class R:
+        def __init__(self, text=None, content=b""):
+            self.text, self.content = text, content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=0, headers=None):
+        if url.endswith(".idx"):
+            return R(text=idx)
+        asked.append(headers["Range"])
+        return R(content=b"GRIB")
+
+    monkeypatch.setattr(fm.requests, "get", get)
+    monkeypatch.setattr(fm, "_IDX_TEXT", {})
+    model, run = fm.MODEL, fm.RUN_DT
+    try:
+        fm.MODEL = "nbm"
+        fm.RUN_DT = dt.datetime(2026, 9, 19, 12, tzinfo=dt.timezone.utc)
+        fm._nomads_idx_blob({"lev_2_m_above_ground": "on", "var_TMP": "on"}, 12)
+        assert asked == ["bytes=0-99"]                  # not the std dev
+        del asked[:]
+        fm._nomads_idx_blob({"lev_surface": "on", "var_APCP": "on",
+                             "_time_re": r"^6-12 hour acc fcst$"}, 12)
+        assert asked == ["bytes=200-299"]               # not the probability,
+        del asked[:]                                    # not the 1-h bucket
+        fm._nomads_idx_blob({"lev_2_m_above_ground": "on", "var_TMP": "on",
+                             "_extra_re": "std dev"}, 12)
+        assert asked == ["bytes=100-199"]               # ...unless asked
+        assert [fm._feed_step(h) for h in (12, 36, 40, 192, 200)] == \
+            [1, 1, 3, 3, 6]
+        assert fm._nbm_accum("APCP", ("tp",), 6, 15, "rain") is None  # off-ladder
+        assert fm._level_ok(50000) is False
+    finally:
+        fm.MODEL, fm.RUN_DT = model, run

@@ -92,7 +92,7 @@ MODEL_GROUPS = (
     ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
     ("AI", ("ECMWF AIFS", "AIGFS")),
     ("Climate", ("CFS",)),
-    ("Blend", ("FrostByte Blend",)),
+    ("Blend", ("NBM", "FrostByte Blend")),
 )
 
 # The page's step choices — the card's own combo items, restated so the page

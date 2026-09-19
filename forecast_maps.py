@@ -183,6 +183,28 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
             'rrfs.{ymd}/{hh:02d}/',
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs)'),
+    # THE NATIONAL BLEND OF MODELS. Not a model: a statistically calibrated
+    # blend of dozens of them, posted as the NWS's own best guess at the
+    # SENSIBLE WEATHER -- temperature, moisture, wind and gusts, sky, ceiling
+    # and visibility, rain, snow (by its own blended snow ratio) and ice (the
+    # FRAM accretion model). So it is SURFACE ONLY: no pressure levels, no
+    # sea-level pressure, and every upper-air, parcel and shear chart refuses
+    # it in words. Read down the .idx road like the RRFS, with three quirks
+    # the table names: there is no F000 (first_fhr), wind is posted as speed
+    # and direction (wind_sd), and every field has probability and percentile
+    # siblings under the same name, which the road leaves out by default.
+    # Hourly to F36, 3-hourly to F192, 6-hourly to F264.
+    'nbm': dict(
+        kind='nomads_filter', label='NBM 2.5 km', max_fhr=264,
+        cycles=(0, 6, 12, 18), surface_only=True, first_fhr=1, wind_sd=True,
+        step_h=6,         # the ACCUMULATION cadence: its 6-hour buckets
+        gust_level='10_m_above_ground', tcdc_level='lev_surface',
+        idx=dict(sfc='blend.t{hh:02d}z.core.f{fhr:03d}.co.grib2'),
+        file_tpl='blend.t{hh:02d}z.core.f{fhr:03d}.co.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/blend/prod/'
+            'blend.{ymd}/{hh:02d}/core/',
+        step_note='every hour out to hour 36, every 3 hours to hour 192, '
+                  'then every 6 hours to hour 264 (surface fields only)'),
     # NOAA's MACHINE-LEARNED GFS (AIGFS: GraphCast trained on and started from
     # the GFS's own analysis), operational on NOMADS beside the RRFS and read
     # down the same .idx road. It posts GraphCast's thirteen levels and very
@@ -397,7 +419,8 @@ def _apply_run_pin(command=None, need_fhr=0):
     if md['kind'] == 'nomads_filter':
         url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'),
                                 hh=RUN_PIN.hour)
-               + md['file_tpl'].format(hh=RUN_PIN.hour, fhr=0) + '.idx')
+               + md['file_tpl'].format(hh=RUN_PIN.hour,
+                                       fhr=md.get('first_fhr', 0)) + '.idx')
         ok = _retry(lambda: requests.head(url, timeout=20,
                                           allow_redirects=True).status_code,
                     'run-pin probe', tries=2) == 200
@@ -449,7 +472,8 @@ def list_runs():
                     continue
                 if md['kind'] == 'nomads_filter':
                     url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
-                           + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+                           + md['file_tpl'].format(
+                               hh=hh, fhr=md.get('first_fhr', 0)) + '.idx')
                     fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
                 else:
                     url = _ecmwf_index_url(_ecmwf_url(run, 0))
@@ -1060,7 +1084,8 @@ def _nomads_resolve_run():
             if run > now - timedelta(hours=2):
                 continue
             url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
-                   + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+                   + md['file_tpl'].format(hh=hh, fhr=md.get('first_fhr', 0))
+                   + '.idx')
             try:
                 def go():
                     return requests.head(url, timeout=20, allow_redirects=True).status_code
@@ -1150,7 +1175,10 @@ _IDX_TEXT = {}             # url -> parsed index, for the process
 
 
 def _idx_entries(url):
-    """[(var, level, offset, length|None, time)] for one GRIB file's index."""
+    """[(var, level, offset, length|None, time, extra)] for one GRIB file's
+    index. `extra` is whatever follows the time column: empty for a plain
+    field, 'ens std dev' / '10% level' / 'prob >0.254:...' for the NBM's
+    statistical siblings of it."""
     if url in _IDX_TEXT:
         return _IDX_TEXT[url]
 
@@ -1163,7 +1191,8 @@ def _idx_entries(url):
     for ln in _retry(go, 'NOMADS index').splitlines():
         part = ln.split(':')
         if len(part) >= 6 and part[1].isdigit():
-            rows.append([part[3], part[4], int(part[1]), None, part[5]])
+            rows.append([part[3], part[4], int(part[1]), None, part[5],
+                         ':'.join(part[6:]).strip(':')])
     for a, b in zip(rows, rows[1:]):
         a[3] = b[2] - a[2]
     _IDX_TEXT[url] = [tuple(r) for r in rows]
@@ -1191,15 +1220,20 @@ def _nomads_idx_blob(extra_params, fhr):
     out = []
     for which, is_prs in (('prs', True), ('sfc', False)):
         levs = {l for l in levels if bool(re.fullmatch(r'\d+ mb', l)) == is_prs}
-        if not levs:
+        if not levs or which not in md['idx']:
             continue
         url = base + md['idx'][which].format(hh=RUN_DT.hour, fhr=int(fhr))
+        # PLAIN FIELDS ONLY unless asked ('_extra_re'): the NBM posts a
+        # temperature, its ensemble spread and its percentiles all as TMP at
+        # 2 m, and the decoder keys by name -- the last one in would win.
+        extra_re = extra_params.get('_extra_re')
         hits = [e for e in _idx_entries(url)
                 if e[0] in wanted and e[1] in levs
-                and (not time_re or re.search(time_re, e[4]))]
+                and (not time_re or re.search(time_re, e[4]))
+                and (re.search(extra_re, e[5]) if extra_re else not e[5])]
         # one request per run of neighbors
         spans = []
-        for _v, _l, off, ln, _t in sorted(hits, key=lambda e: e[2]):
+        for _v, _l, off, ln, _t, _x in sorted(hits, key=lambda e: e[2]):
             end = None if ln is None else off + ln
             if spans and spans[-1][1] is not None \
                     and off - spans[-1][1] <= _IDX_GAP:
@@ -1361,6 +1395,12 @@ def _nomads_surface(extent):
               'lev_mean_sea_level': 'on',
               'var_TMP': 'on', 'var_DPT': 'on', 'var_RH': 'on',
               'var_UGRD': 'on', 'var_VGRD': 'on', 'var_PRMSL': 'on'}
+    wind_sd = bool(_md().get('wind_sd'))
+    if wind_sd:
+        # the NBM: wind as SPEED and DIRECTION, and no pressure at all
+        params = {'lev_2_m_above_ground': 'on', 'lev_10_m_above_ground': 'on',
+                  'var_TMP': 'on', 'var_DPT': 'on', 'var_RH': 'on',
+                  'var_WIND': 'on', 'var_WDIR': 'on'}
     path = _nomads_grib(params, FHR)
     try:
         msgs = _read_grib_messages(path)
@@ -1381,9 +1421,18 @@ def _nomads_surface(extent):
         t_k, lat2d, lon2d = pick('2t', 't2m', 't')
         dp_k, _, _ = pick('2d', 'd2m')
         rh, _, _ = pick('2r', 'r2', 'r')
-        u_ms, _, _ = pick('10u', 'u10', 'u')
-        v_ms, _, _ = pick('10v', 'v10', 'v')
-        p_pa, _, _ = pick('prmsl', 'msl', 'mslet')
+        if wind_sd:
+            spd, _, _ = pick('10si', 'ws', 'wind')
+            wdir, _, _ = pick('10wdir', 'wdir')
+            u_ms = v_ms = None
+            if spd is not None and wdir is not None:
+                rad = np.radians(wdir)          # FROM which it blows
+                u_ms, v_ms = -spd * np.sin(rad), -spd * np.cos(rad)
+            p_pa = None
+        else:
+            u_ms, _, _ = pick('10u', 'u10', 'u')
+            v_ms, _, _ = pick('10v', 'v10', 'v')
+            p_pa, _, _ = pick('prmsl', 'msl', 'mslet')
         return dict(t_k=t_k, dp_k=dp_k, rh=rh, u_ms=u_ms, v_ms=v_ms, p_pa=p_pa,
                     lon2d=lon2d, lat2d=lat2d)
     finally:
@@ -1915,7 +1964,7 @@ def _surface_to_display(raw, extent):
     temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
     u_kt = u_ms * 1.94384
     v_kt = v_ms * 1.94384
-    mslp = p_pa / 100.0
+    mslp = None if p_pa is None else p_pa / 100.0     # the NBM posts none
 
     grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
     grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
@@ -1951,7 +2000,8 @@ def _surface_to_display(raw, extent):
         return res
 
     return (grid_y, grid_x, regrid(temp_f), regrid(dp_f),
-            regrid(u_kt), regrid(v_kt), regrid(mslp, 2.0), cover)
+            regrid(u_kt), regrid(v_kt),
+            None if mslp is None else regrid(mslp, 2.0), cover)
 
 
 def run_mslp():
@@ -1974,7 +2024,8 @@ def run_mslp():
         else:
             logging.error(f"Surface fetch failed: {msg}")
         return
-    if raw.get('t_k') is None or raw.get('p_pa') is None:
+    if raw.get('t_k') is None or (raw.get('p_pa') is None
+                                  and not md.get('surface_only')):
         logging.error("No surface data; aborting surface map.")
         return
     (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
@@ -2008,7 +2059,9 @@ def run_mslp():
                           cmap=temp_cmap, norm=norm, transform=ccrs.PlateCarree(),
                           extend='both', alpha=0.85, zorder=1.5)
 
-    wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4), fmt='%d mb')
+    if g_p is not None:                 # the NBM posts no pressure
+        wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4),
+                        fmt='%d mb')
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
     skip = 13
@@ -2019,7 +2072,7 @@ def run_mslp():
     wm.draw_major_cities(ax)
 
     fronts = (_overlay_synth_fronts(ax, extent, g_p, cover=g_cover)
-              if DRAW_FRONTS else [])
+              if DRAW_FRONTS and g_p is not None else [])
 
     # Gridded temperature values over the fill, opt-in (--temp-stamps / the
     # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
@@ -2051,7 +2104,7 @@ def run_mslp():
 
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
-    handles = [isobar_line]
+    handles = [isobar_line] if g_p is not None else []
     if fronts:
         FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
                         'warm': ('red', 'Warm Front (synth)'),
@@ -2068,7 +2121,8 @@ def run_mslp():
     # the run behind the forecast is the official clock that isn't shown yet.
     _banner_run_stamp()
     wm.draw_glass_map_header(
-        fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
+        fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 "
+             f"{'MSLP, ' if g_p is not None else ''}Temperature & Winds "
              f"({md['label']})",
         # "valid" LEADS the time rather than trailing it: the header expands
         # the stamp into weekday + Z + local clock (fb_valid_time), and a
@@ -3526,6 +3580,44 @@ def _hrrr_apcp_nomads(h0, h1):
     return np.clip(amt, 0.0, None), la, lo
 
 
+# ---------------------- the NBM's 6-hour buckets ----------------------
+# The NBM posts no run total. Rain (APCP), snow (ASNOW, by the blend's own
+# snow-to-liquid ratio) and ice (FICEAC, the FRAM accretion model) each come
+# as a 1-hour bucket and, at every hour that is a multiple of six, a 6-hour
+# one -- so any window on the 6-hour ladder is a sum of those, one small
+# message per file, each kept on disk once fetched.
+_NBM_BUCKETS = {}
+
+
+def _nbm_accum(var, names, h0, h1, what):
+    """Sum of the NBM's 6-h `var` buckets over (h0, h1] -> (field, lat2d,
+    lon2d) in the variable's own units, or None (reason logged)."""
+    h0, h1 = int(round(h0)), int(round(h1))
+    if h0 % 6 or h1 % 6 or h1 <= h0:
+        logging.error(f"The {_md()['label']} accumulates in 6-hour buckets, so "
+                      f"a window has to start and end on a multiple of 6 "
+                      f"(asked: F{h0:03d} to F{h1:03d}).")
+        return None
+    total = la = lo = None
+    for end in range(h0 + 6, h1 + 1, 6):
+        ck = (var, end)
+        if ck not in _NBM_BUCKETS:
+            got = _nam3k_field(
+                {'lev_surface': 'on', f'var_{var}': 'on',
+                 '_time_re': rf'^{end - 6}-{end} hour acc fcst$'},
+                names, fhr=end, what=f'{what} F{end - 6:03d}-F{end:03d}')
+            if got is not None:
+                got = (np.clip(np.nan_to_num(got[0], nan=0.0), 0.0, None),
+                       got[1], got[2])
+            _NBM_BUCKETS[ck] = got
+        got = _NBM_BUCKETS[ck]
+        if got is None:
+            return None
+        total = got[0].copy() if total is None else total + got[0]
+        la, lo = got[1], got[2]
+    return total, la, lo
+
+
 def fetch_accum_precip(kind, h0, h1):
     """Accumulated precip over (h0, h1] hours for the ACTIVE model, native
     grid. kind 'total'|'conv'. Returns (mm2d, lat2d, lon2d) or None (reason
@@ -3566,6 +3658,12 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
         cands = _ACPCP_CANDS if kind == 'conv' else _APCP_CANDS
         return _thredds_accum_window(cands, h0, h1)
+    if MODEL == 'nbm':
+        if kind == 'conv':
+            logging.error("The NBM blends total precipitation; it has no "
+                          "convective share to chart.")
+            return None
+        return _nbm_accum('APCP', ('tp', 'apcp'), h0, h1, 'precipitation')
     if md['kind'] == 'nomads_filter':
         c1 = _nam3k_cum(kind, h1)
         if c1 is None or isinstance(c1, str):   # failed fetch / empty window
@@ -3605,6 +3703,8 @@ def _fetch_mslp_hpa():
     """MSLP (hPa) at VALID_DT on the active model's native mesh, for the
     isobar/H-L overlays -> (mslp2d, lat2d, lon2d) or None."""
     md = _md()
+    if md.get('surface_only'):
+        return None                       # the NBM posts no pressure at all
     try:
         if _hrrr_off_thredds_span():
             # THREDDS stops at F18, so every HRRR product that runs past it
@@ -3657,6 +3757,27 @@ def _fetch_wind10():
                 return None
             return (_phys(gu[0], -125.0, 125.0), _phys(gv[0], -125.0, 125.0),
                     gu[1], gu[2])
+        if md['kind'] == 'nomads_filter' and md.get('wind_sd'):
+            # the NBM: speed and direction, turned into the u/v the arrows want
+            path = _nomads_grib({'lev_10_m_above_ground': 'on',
+                                 'var_WIND': 'on', 'var_WDIR': 'on'}, FHR)
+            try:
+                msgs = _read_grib_messages(path)
+                ms = next((msgs[n] for n in ('10si', 'ws') if n in msgs), None)
+                mdir = next((msgs[n] for n in ('10wdir', 'wdir') if n in msgs),
+                            None)
+                if ms is None or mdir is None:
+                    return None
+                spd, la, lo = _grib_subset(*ms, list(wm.EXTENT))
+                wd, _, _ = _grib_subset(*mdir, list(wm.EXTENT))
+                rad = np.radians(wd)
+                return (_phys(-spd * np.sin(rad), -125.0, 125.0),
+                        _phys(-spd * np.cos(rad), -125.0, 125.0), la, lo)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
         if md['kind'] == 'nomads_filter':
             path = _nomads_grib({'lev_10_m_above_ground': 'on',
                                  'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR)
@@ -4677,10 +4798,59 @@ _FROZEN = {'ten': ('Snowfall (10:1)', '10:1 ratio', 'sn'),
            'fzra': ('Freezing Rain QPF', 'as liquid', 'fzra')}
 
 
+def _run_frozen_nbm(kind, hours_back):
+    """The NBM's own snow and ice. It posts ONE snowfall, made with the
+    blend's own snow-to-liquid ratio, so it answers the plain snowfall rows
+    and declines the Kuchera ones rather than drawing the same field under
+    two names; its ice is the FRAM accretion model's flat-ice accumulation --
+    COD's 'Total Ice (FRAM est.)' -- on the freezing-rain row."""
+    if kind == 'kuchera':
+        logging.error("The NBM posts one snowfall, made with its own blended "
+                      "snow ratio — it is on the plain Snowfall rows. A "
+                      "Kuchera total needs a model's temperature column; use "
+                      "the GFS, NAM or HRRR for that.")
+        return
+    F = _snap_to_cadence()
+    h0 = 0 if hours_back is None else F - hours_back
+    if F <= 0 or h0 < 0:
+        logging.info(f"    F{F:03d} skipped — nothing to sum yet.")
+        return
+    var, names, what, to_mm = (
+        ('FICEAC', ('ficeac', 'unknown'), 'ice accumulation', 1.0)
+        if kind == 'fzra' else
+        ('ASNOW', ('asnow', 'unknown'), 'snowfall', 1000.0))    # m -> mm
+    got = _nbm_accum(var, names, h0, F, what)
+    if got is None:
+        return
+    mm, la, lo = got[0] * to_mm, got[1], got[2]
+    mx = _frame_max(mm, la, lo) / 25.4
+    span = f'{hours_back}-h' if hours_back else 'Total'
+    if kind == 'fzra':
+        _draw_inches(mm, la, lo, _FZRA_BOUNDS, _FZRA_COLORS,
+                     f'{span} Flat Ice Accumulation (in)',
+                     [0.01, 0.10, 0.25, 0.50, 1.0, 2.0],
+                     f'{span} Ice Accumulation (FRAM)',
+                     f"fcst_{MODEL}_fzratot_f{F:03d}",
+                     f"NBM · FRAM flat-ice accretion · F{h0:03d}→F{F:03d} · "
+                     f"max {mx:.2f}\"", smooth=False)
+    else:
+        _draw_inches(mm, la, lo, _SNOW_BOUNDS, _SNOW_COLORS,
+                     f'{span} Snowfall (in)',
+                     [1, 2, 4, 6, 8, 12, 18, 24, 36, 48],
+                     f'{span} Snowfall (NBM blended snow ratio)',
+                     (f"fcst_{MODEL}_sn{hours_back}_f{F:03d}" if hours_back
+                      else f"fcst_{MODEL}_sntot_f{F:03d}"),
+                     f"NBM · snowfall by the blend's own snow-to-liquid "
+                     f"ratio · F{h0:03d}→F{F:03d} · max {mx:.1f}\"",
+                     smooth=False)
+
+
 def _run_frozen(kind, hours_back=None):
     """One snowfall / freezing-rain chart: a rolling window ending at F
     (hours_back) or the run total (None)."""
     name, how, stem = _FROZEN[kind]
+    if MODEL == 'nbm':
+        return _run_frozen_nbm(kind, hours_back)
     if not _winter_feed_ok(name):
         return
     F = _snap_to_cadence()
@@ -4750,7 +4920,8 @@ def run_gust():
     elif md['kind'] == 'thredds':
         g = _thredds_at_valid(['Wind_speed_gust_surface'])
     elif md['kind'] == 'nomads_filter':
-        g = _nam3k_field({'lev_surface': 'on', 'var_GUST': 'on'},
+        g = _nam3k_field({'lev_' + md.get('gust_level', 'surface'): 'on',
+                          'var_GUST': 'on'},
                          ('gust', 'i10fg', 'fg10'), what='GUST')
     if g is None:
         logging.error(f"No surface gust field for the {md['label']} at "
@@ -4905,6 +5076,19 @@ def _snow_depth_at(h):
 
 def run_snod():
     """The model's own snow depth at F."""
+    if MODEL == 'nbm':
+        got = _nam3k_field({'lev_surface': 'on', 'var_SNOD': 'on'},
+                           ('sde', 'snod'), what='snow depth')
+        if got is None:
+            return
+        d, la, lo = got
+        _draw_inches(np.nan_to_num(d, nan=0.0) * 1000.0, la, lo,
+                     _DEPTH_BOUNDS, _DEPTH_COLORS, 'Snow Depth (in)',
+                     [1, 2, 4, 6, 12, 24, 48, 96], 'Snow Depth',
+                     f"fcst_{MODEL}_snod_f{FHR:03d}",
+                     f"NBM · blended snow depth · max "
+                     f"{_frame_max(d, la, lo) * 39.3701:.1f}\"", smooth=False)
+        return
     if not _winter_feed_ok('Snow depth'):
         return
     entry, d = _snow_depth_at(FHR)
@@ -4976,7 +5160,8 @@ def run_clouds():
             # single lev spelling — the plain 'lev_entire_atmosphere' 500s
             # the nest filter (see run_pwat)
             got = _nam3k_field(
-                {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                {md.get('tcdc_level', 'lev_entire_atmosphere_'
+                        '(considered_as_a_single_layer)'): 'on',
                  'var_TCDC': 'on'},
                 ('tcc', 'tcdc'), what='TCDC')
             if got is None:
@@ -5518,6 +5703,21 @@ def _nomads_ceiling_agl():
     return ceil_hft, la, lo
 
 
+def _nbm_ceiling():
+    """The NBM's ceiling is posted ALREADY above ground (CEIL, metres), so
+    there is no terrain to subtract; a sky with no ceiling comes as a very
+    large number. -> (hundreds of feet AGL, lat2d, lon2d) or None."""
+    got = _nam3k_field({'lev_cloud_ceiling': 'on', 'var_CEIL': 'on'},
+                       ('ceil',), what='cloud ceiling')
+    if got is None:
+        return None
+    m, la, lo = got
+    m = np.asarray(m, dtype='float64')
+    hft = np.clip(m / wm._CEIL_M_PER_FT / 100.0, 0.0, wm._CEIL_MAX_HFT)
+    hft[~np.isfinite(m)] = wm._CEIL_MAX_HFT
+    return hft, la, lo
+
+
 def run_ceil():
     """Cloud ceiling & flight category FORECAST — the other half of the flight
     category at F{FHR}, sharing wm.render_ceil_chart (and therefore the ladder,
@@ -5537,7 +5737,7 @@ def run_ceil():
 
     No ob assimilation: there are no observations at a future valid time."""
     md = _md()
-    if MODEL not in ('hrrr', 'gfs', 'nam3k'):
+    if MODEL not in ('hrrr', 'gfs', 'nam3k', 'nbm'):
         logging.error(f"{md['label']} doesn't publish a cloud-ceiling field, so "
                       f"there's no ceiling chart from this model — switch the "
                       f"model to HRRR or the NAM 3 km nest (both resolve low "
@@ -5545,7 +5745,12 @@ def run_ceil():
         return
     logging.info(f"CONUS cloud ceiling forecast ({md['label']}, F{FHR:03d})...")
     try:
-        if MODEL == 'nam3k' or (MODEL == 'hrrr' and _hrrr_off_thredds_span()):
+        if MODEL == 'nbm':
+            got = _nbm_ceiling()
+            if got is None:
+                return
+            ceil_hft, la, lo = got
+        elif MODEL == 'nam3k' or (MODEL == 'hrrr' and _hrrr_off_thredds_span()):
             got = _nomads_ceiling_agl()
             if got is None:
                 return
@@ -5587,7 +5792,9 @@ def run_ceil():
         _draw_wind_vectors(ax, wind_got)
 
     arrows = wind_got is not None
-    src = (f"{md['label']} · cloud ceiling (MSL reduced to AGL) · F{FHR:03d} · "
+    src = (f"{md['label']} · cloud ceiling "
+           f"({'posted above ground' if MODEL == 'nbm' else 'MSL reduced to AGL'})"
+           f" · F{FHR:03d} · "
            f"model diagnostic, no obs"
            + ("  ·  white: MSLP" if mslp_got else "")
            + ("  ·  arrows: 10 m wind (longer = stronger)" if arrows else ""))
@@ -5696,6 +5903,11 @@ def _level_ok(*levels):
     otherwise silently substitutes the NEAREST level it has -- a 300 mb request
     against HRRR's 1000-500 hPa feed would quietly plot 500 mb data under a
     300 mb title)."""
+    if _md().get('surface_only'):
+        logging.error(f"The {_md()['label']} is a blend of SURFACE weather — "
+                      f"it has no pressure levels, so there is no upper-air "
+                      f"chart from it. Pick one of the models it blends.")
+        return False
     lv = _md().get('plevels')
     if not lv:
         return True
@@ -6650,6 +6862,8 @@ def _feed_step(h):
         return 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
+    if MODEL == 'nbm':
+        return 1 if h <= 36 else 3 if h <= 192 else 6
     return int(_md().get('step_h') or 1)  # aigfs 6; hrrr / nam3k / rrfs hourly
 
 
