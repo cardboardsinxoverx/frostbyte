@@ -910,3 +910,24 @@ def test_every_regional_engine_answers_for_geos_dust():
         == "NASA GEOS — Europe: Dust"
     for sub, (_v, bounds, _l) in wm.GEOS_DUST.items():
         assert len(wm._GEOS_DUST_COLORS) >= len(bounds) - 1
+
+
+# ---- HRRR sub-hourly (wrfsubh) -------------------------------------------
+def test_an_hours_four_quarter_hours_are_read_off_the_subhourly_index():
+    """The wrfsubh index lists each variable once per 15-minute state, mixed
+    with averaged and accumulated records that say 'min ave fcst' / 'min acc
+    fcst'; only the instantaneous states are panels, in time order, each with
+    the byte range up to the next record."""
+    import forecast_maps as fm
+    idx = "\n".join([
+        "1:0:d=2026091918:REFC:entire atmosphere:75 min fcst:",
+        "2:100:d=2026091918:GUST:surface:75 min fcst:",
+        "3:250:d=2026091918:WIND:10 m above ground:70-75 min ave fcst:",
+        "4:300:d=2026091918:REFC:entire atmosphere:90 min fcst:",
+        "5:420:d=2026091918:GUST:surface:90 min fcst:",
+    ])
+    assert fm.subh_records(idx, ":REFC:entire atmosphere:") == [
+        (75, 0, 99), (90, 300, 419)]
+    assert fm.subh_records(idx, ":GUST:surface:") == [(75, 100, 249),
+                                                      (90, 420, None)]
+    assert set(fm._SUBH) == {"refc15", "gust15"} <= set(fm.COMMANDS)

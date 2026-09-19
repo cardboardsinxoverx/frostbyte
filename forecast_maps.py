@@ -4892,6 +4892,8 @@ def _unsupported_products():
         skip |= {'refc', 'simsat'}
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
+    if MODEL != 'hrrr' or not 1 <= FHR <= 18:
+        skip |= set(_SUBH)
     if FHR > 72:                 # the air-quality model's whole run
         skip |= {'pm25', 'ozone'}
     if FHR > 240:                # ...and GEOS's
@@ -5956,6 +5958,159 @@ def run_refc():
                 ticks=_DBZ_BOUNDS[::2], extend='max')
     _finish_chart(fig, ax, tray, _title('Simulated Composite Reflectivity'),
                   f"fcst_{MODEL}_refc_f{FHR:03d}", src_line=src)
+
+
+
+# ---------------- HRRR at 15 minutes (the wrfsubh files) -------------------
+# FOUR PANELS TO THE HOUR. Everything in this suite steps by the hour: the
+# --fhr ladder, the fan rota's pieces, the page's time rail. The HRRR also
+# posts a file per hour holding that hour's four 15-minute states, and a
+# squall line crosses a county between two hourly frames. Rather than teach
+# the whole ladder about minutes, the hour's frame carries its four states
+# side by side, :15 :30 :45 :00, so stepping the loop an hour still shows
+# every quarter hour -- a line's motion reads left to right, top to bottom.
+_HRRR_PUB = ('https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/'
+             'hrrr.{ymd}/conus/hrrr.t{hh:02d}z.wrfsubhf{fhr:02d}.grib2')
+_SUBH = {
+    # sub -> (idx record, physical range, what, bar label)
+    'refc15': (':REFC:entire atmosphere:', (-35.0, 90.0),
+               'Simulated Composite Reflectivity',
+               'Simulated Composite Reflectivity (dBZ)'),
+    'gust15': (':GUST:surface:', (0.0, 150.0), 'Surface Wind Gust',
+               'Wind Gust (kt)'),
+}
+
+
+def subh_records(idx_text, record):
+    """[(minute, offset, end or None)] for one variable's instantaneous
+    states in a wrfsubh index, in time order."""
+    lines = [ln.split(':') for ln in idx_text.splitlines() if ln.strip()]
+    out = []
+    for n, parts in enumerate(lines):
+        ln = ':'.join(parts)
+        m = re.search(r':(\d+) min fcst:', ln)
+        if record not in ln or not m:
+            continue
+        end = int(lines[n + 1][1]) - 1 if n + 1 < len(lines) else None
+        out.append((int(m.group(1)), int(parts[1]), end))
+    return sorted(out)
+
+
+def _run_subh(sub):
+    record, (lo_ok, hi_ok), what, cb_label = _SUBH[sub]
+    if MODEL != 'hrrr':
+        logging.error("The 15-minute charts come from the HRRR's sub-hourly "
+                      "files \u2014 switch the model to HRRR.")
+        return
+    if not 1 <= FHR <= 18 or RUN_DT is None:
+        logging.error("The HRRR's 15-minute output runs from hour 1 to hour "
+                      "18: each hour's frame holds the four quarter hours "
+                      "that END at it.")
+        return
+    import requests
+    import tempfile
+    url = _HRRR_PUB.format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour,
+                           fhr=FHR)
+    hdr = {'User-Agent': 'FrostByte/1.0'}
+    try:
+        r = requests.get(url + '.idx', headers=hdr, timeout=40)
+        r.raise_for_status()
+        recs = subh_records(r.text, record)[-4:]
+        if len(recs) < 4:
+            logging.error(f"HRRR sub-hourly F{FHR:02d} carries {len(recs)} "
+                          f"states of {record.strip(':')}; four were expected.")
+            return
+        panels = []
+        for minute, a, b in recs:
+            rng = f"bytes={a}-{b}" if b is not None else f"bytes={a}-"
+            g = requests.get(url, headers={**hdr, 'Range': rng}, timeout=120)
+            g.raise_for_status()
+            with tempfile.NamedTemporaryFile(suffix='.grib2',
+                                             delete=False) as tf:
+                tf.write(g.content)
+            try:
+                msgs = _read_grib_messages(tf.name)
+            finally:
+                os.unlink(tf.name)
+            if not msgs:
+                raise ValueError(f"+{minute} min did not decode")
+            vals, la, lo = _grib_subset(*next(iter(msgs.values())),
+                                        list(wm.EXTENT))
+            vals = _phys(vals, lo_ok, hi_ok)
+            if sub == 'gust15':
+                vals = vals * 1.94384
+            panels.append((minute, vals, la, lo))
+    except Exception as e:
+        logging.error(f"HRRR sub-hourly fetch failed: {e}")
+        return
+
+    fig = plt.figure(figsize=wm.SFC_FIG_IN, facecolor=wm.FIG_BG_COLOR)
+    x0, y0, w, h = 0.08, 0.16, 0.86, 0.75
+    frame = fig.add_axes([x0, y0, w, h])
+    frame.set_axis_off()
+    tray = wm.add_map_glass_tray(fig, frame)
+    if sub == 'refc15':
+        cmap, norm = _listed_cmap(_DBZ_COLORS, _DBZ_BOUNDS)
+        floor, ticks = _DBZ_BOUNDS[0], _DBZ_BOUNDS[::2]
+    else:
+        bounds = [15, 20, 25, 30, 35, 40, 45, 50, 58, 65, 75, 90]
+        cmap, norm = _listed_cmap(
+            ['#9fd3e6', '#5fb4d8', '#4aa86a', '#9acb4f', '#e6d94a', '#f2b33d',
+             '#ee8a35', '#e2552c', '#c22a2a', '#a01c9c', '#5f1a96'], bounds)
+        floor, ticks = bounds[0], bounds
+    gap, pm = 0.012, None
+    pw, ph = (w - gap) / 2.0, (h - gap) / 2.0
+    for k, (minute, vals, la, lo) in enumerate(panels):
+        col, row = k % 2, k // 2
+        ax = fig.add_axes([x0 + col * (pw + gap), y0 + (1 - row) * (ph + gap),
+                           pw, ph], projection=ccrs.PlateCarree())
+        ax.set_extent(wm.EXTENT, crs=ccrs.PlateCarree())
+        wm.draw_geo_cyan(ax)
+        pm = ax.pcolormesh(lo, la, np.ma.masked_invalid(
+                               np.ma.masked_less(vals, floor)),
+                           cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                           zorder=1.6, shading='auto')
+        when = RUN_DT + timedelta(minutes=minute)
+        ax.text(0.012, 0.965, f"{when:%H:%MZ}  (+{minute} min)",
+                transform=ax.transAxes, fontsize=13, fontweight='bold',
+                color='white', va='top', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.6, foreground='black'),
+                              pe.Normal()])
+    # the source note rides the bottom-left PANEL: the frame axes lie under
+    # the four maps, and anything written on them is covered
+    note_ax = fig.axes[-2]
+    note_ax.text(0.012, 0.02,
+                 f"HRRR sub-hourly (wrfsubh) \u00b7 run {RUN_DT:%d %b %HZ} "
+                 f"\u00b7 the four quarter hours ending F{FHR:02d}",
+                 transform=note_ax.transAxes, fontsize=8.5, color='white',
+                 fontweight='bold', va='bottom', ha='left', zorder=12,
+                 path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                               pe.Normal()],
+                 bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
+                           boxstyle='round,pad=0.35', alpha=0.85))
+    _glass_cbar(fig, frame, pm, cb_label, ticks=ticks, extend='max')
+    valid = VALID_DT or datetime.now(timezone.utc)
+    _banner_run_stamp()
+    wm.draw_glass_map_header(fig, _title(f'{what}, Every 15 Minutes'),
+                             valid.strftime('%d %B %Y %H:%MZ'),
+                             x0=x0, width=w, tray=tray,
+                             badge_text="FROSTBYTE", ax=frame)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', dpi=wm.FIG_DPI,
+                facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(wm.OUTPUT_DIR, wm.sector_filename(
+        f"fcst_hrrr_{sub}_f{FHR:03d}_{valid.strftime('%Y%m%d_%H%MZ')}.png"))
+    wm.save_map_buf(buf, out_path)
+    return out_path
+
+
+def run_refc15(): _run_subh('refc15')
+def run_gust15(): _run_subh('gust15')
 
 
 def run_simsat():
@@ -7350,6 +7505,7 @@ COMMANDS = {
     'haboob': run_haboob,
     'smoke': run_smoke,
     'smokecol': run_smokecol,
+    'refc15': run_refc15, 'gust15': run_gust15,
     'pm25': run_pm25, 'ozone': run_ozone,
     'geosdust': run_geosdust, 'geosaod': run_geosaod,
     'sbcape': run_sbcape, 'mlcape': run_mlcape,
@@ -7927,6 +8083,8 @@ def main(argv=None):
         ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
         ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),
         ('smokecol', 'HRRR-Smoke vertically integrated smoke (COLMD; hrrr only)'),
+        ('refc15', 'HRRR 15-minute simulated reflectivity, four panels to the hour (hrrr only, F01-F18)'),
+        ('gust15', 'HRRR 15-minute surface gusts, four panels to the hour (hrrr only, F01-F18)'),
         ('pm25', "NOAA air-quality model hourly PM2.5, by the frame's valid time (any model; 72 h)"),
         ('ozone', "NOAA air-quality model hourly ozone, by the frame's valid time (any model; 72 h)"),
         ('geosdust', "NASA GEOS dust tracer: surface concentration, by the frame's valid time (any model; 240 h)"),

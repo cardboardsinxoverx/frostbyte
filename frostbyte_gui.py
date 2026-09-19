@@ -1707,6 +1707,8 @@ PLAIN_ENGLISH = {
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
     "PM2.5 Now (NOAA AQM)": "Fine particles in the air this hour (smoke, haze, soot), from NOAA's air-quality model, in the EPA index's colors.",
     "Ozone Now (NOAA AQM)": "Ground-level ozone this hour from NOAA's air-quality model, in the EPA index's colors.",
+    "15-min Reflectivity (HRRR)": "The HRRR's simulated radar every 15 minutes: each hour's frame shows its four quarter hours side by side, so a storm line's motion can be followed between the hourly charts. HRRR only, hours 1-18.",
+    "15-min Wind Gusts (HRRR)": "The HRRR's surface gusts every 15 minutes, four panels to the hour \u2014 when a gust front arrives, to the quarter hour. HRRR only, hours 1-18.",
     "Hourly PM2.5 (NOAA AQM)": "Forecast fine particles hour by hour, out to 72 hours, whichever model the row is on.",
     "Hourly Ozone (NOAA AQM)": "Forecast ground-level ozone hour by hour, out to 72 hours, whichever model the row is on.",
     # ---- Upper air ----
@@ -21487,7 +21489,10 @@ class WeatherLauncherApp(QMainWindow):
                             "Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
-                groups["Precip & Clouds"] = list(PRECIP_ITEMS)
+                # ...and the HRRR's sub-hourly files, four quarter hours to
+                # the frame (forecast_maps._run_subh): HRRR only, F01-F18.
+                groups["Precip & Clouds"] = list(PRECIP_ITEMS) + [
+                    "15-min Reflectivity (HRRR)", "15-min Wind Gusts (HRRR)"]
                 # Mean drawn as lines, spread filled under it. GEFS Ensemble
                 # only -- every other model declines in words.
                 groups["Ensemble"] = ["500 mb Height Mean & Spread",
@@ -25877,6 +25882,8 @@ class WeatherLauncherApp(QMainWindow):
         "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
         "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
         "Hourly PM2.5 (NOAA AQM)": "pm25", "Hourly Ozone (NOAA AQM)": "ozone",
+        "15-min Reflectivity (HRRR)": "refc15",
+        "15-min Wind Gusts (HRRR)": "gust15",
         "Surface Visibility & Fog": "vis",
         "Cloud Ceiling & Flight Category": "ceil",
         "Precipitable Water (PWAT)": "pwat",
