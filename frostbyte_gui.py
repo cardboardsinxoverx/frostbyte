@@ -17599,7 +17599,12 @@ class WeatherLauncherApp(QMainWindow):
         This lane still runs one child at a time, so a click costs at most
         one render over the budget.
         """
-        if not getattr(self, "fan_prebuild_enabled", False) and not asked:
+        # A PLEDGE is a ↻ Build press, and it covers the WHOLE fan (see
+        # fb_codmodels._build_fan): every piece of a pledged fan starts as the
+        # click it came from, until the fan is whole.
+        pledged = getattr(self, "_fan_pledged", None) or set()
+        if (not getattr(self, "fan_prebuild_enabled", False) and not asked
+                and not pledged):
             return
         if getattr(self, "_fan_proc", None) is not None:
             return
@@ -17619,10 +17624,17 @@ class WeatherLauncherApp(QMainWindow):
         if spec is None:
             return
         key = spec["key"]
+        if key in pledged:
+            asked = True
+        elif not getattr(self, "fan_prebuild_enabled", False) and not asked:
+            return                       # off, and nobody pressed for THIS fan
         # Settled? The recipe has to be the same one it was FAN_SETTLE_S ago.
         seen_key, seen_at = getattr(self, "_fan_seen", (None, 0.0))
         now = time.time()
-        if seen_key != key:
+        if key in pledged:
+            self._fan_seen = (key, 0.0)  # a press is settled by definition
+            seen_at = 0.0
+        elif seen_key != key:
             self._fan_seen = (key, now)
             return
         # seen_at 0.0 is an AIM — a deliberate click, already settled by
@@ -17630,12 +17642,14 @@ class WeatherLauncherApp(QMainWindow):
         if seen_at and now - seen_at < FAN_SETTLE_S:
             return
         if spec["frames"] > FAN_MAX_FRAMES:
+            pledged.discard(key)
             return
         cool = getattr(self, "_fan_fail", {})
         if now < cool.get(key, (0, 0.0))[1]:
             return
         piece = self._fan_next_piece(spec)
         if piece is None:
+            pledged.discard(key)         # whole: the press is answered
             return                       # every hour of it is already built
         if not asked and not _may_start_lane(who="fan"):
             return
@@ -17911,6 +17925,9 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_tick(asked=aimed_away)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
+            # A ↻ Build pledge ends at a failure: it would otherwise walk the
+            # cooldown ladder past the budget for good, with the switch off.
+            (getattr(self, "_fan_pledged", None) or set()).discard(spec["key"])
             n = cool.get(spec["key"], (0, 0.0))[0] + 1
             cool[spec["key"]] = (n, time.time() + FAN_FAIL_COOLDOWN_S * n)
             logging.warning("fan rota: %s failed (exit %s) — cooling down "
@@ -17927,6 +17944,7 @@ class WeatherLauncherApp(QMainWindow):
             # the next piece handed back this same piece, because none of its
             # hours were filed — the same render, every lap, forever. It is a
             # failure as far as the rota is concerned, and cools down like one.
+            (getattr(self, "_fan_pledged", None) or set()).discard(spec["key"])
             n = cool.get(spec["key"], (0, 0.0))[0] + 1
             cool[spec["key"]] = (n, time.time() + FAN_FAIL_COOLDOWN_S * n)
             logging.warning("fan rota: %s rendered, but none of its frames "
@@ -28348,6 +28366,8 @@ class WeatherLauncherApp(QMainWindow):
         anyway would be the app deciding it knew better."""
         on = bool(on)
         self.fan_prebuild_enabled = on
+        if not on:
+            self._fan_pledged = set()    # OFF ends a ↻ Build's pledge too
         page = getattr(self, "model_browser", None)
         if page is not None:
             page.refresh()               # its settings show this switch

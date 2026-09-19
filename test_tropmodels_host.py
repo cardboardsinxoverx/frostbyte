@@ -201,6 +201,22 @@ def test_a_pick_is_built_when_every_background_slot_is_taken(host, monkeypatch):
     assert len(jobs) == 1, "a pick was refused by the background budget"
 
 
+def test_one_build_press_is_the_whole_window(host, tmp_path, monkeypatch):
+    """↻ Build pledges the product: the piece after the pressed one is
+    started by _done's plain tick, which a full budget (or Auto-update off)
+    used to refuse -- a press per piece."""
+    jobs = _arm(host, monkeypatch)
+    monkeypatch.setattr(G, "_may_start_lane", lambda *a, **k: False)
+    host._owner.trop_models_prebuild = False
+    host.apply_event({"kind": "build"})
+    assert host._pledged
+    host.tick()                                   # the follow-on: asked=False
+    assert len(jobs) == 1, "a pressed product's next piece waited on the budget"
+    _land(host, tmp_path, "2026091806", fb_tm_rota.ladder(0, 126, 6))
+    host.tick()
+    assert len(jobs) == 1 and not host._pledged, "a whole window kept its pledge"
+
+
 def test_the_childs_lines_are_filed_as_they_arrive(host, tmp_path):
     spec, _ = host._spec()
     host._job = dict(spec, run_token="latest", hours=[0, 6], got=set(), run_said="")

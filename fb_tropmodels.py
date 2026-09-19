@@ -65,6 +65,7 @@ class TropicalModelBrowser(ModelBrowser):
         self._job = None
         self._buf = ""
         self._fails = {}
+        self._pledged = set()            # keys a ↻ Build press promised whole
         self._seen = (None, 0.0)
         self.stage.setText("Pick a storm, a model and a product.")
         self.sig_cycles.connect(self._cycles_ready)
@@ -220,8 +221,9 @@ class TropicalModelBrowser(ModelBrowser):
         if building:
             return "building", "The rota is on this product — the squares light as the hours land."
         if not self.enabled():
-            return "off", ("Auto-update is off: ↻ Build renders the next hours "
-                           "now; the switch in ⚙ turns the background rota on.")
+            return "off", ("Auto-update is off: one press of ↻ Build renders "
+                           "every missing hour; the switch in ⚙ turns the "
+                           "background rota on.")
         if self._proc is not None:
             return "busy", (f"The rota is on {(self._job or {}).get('label') or 'another product'}; "
                             "it comes to this one next.")
@@ -310,6 +312,12 @@ class TropicalModelBrowser(ModelBrowser):
                 self._hour = h
             return
         elif kind == "build":
+            # ONE PRESS IS THE WHOLE WINDOW: the pledge makes every later
+            # piece of this product a click too (see tick), the same promise
+            # fb_codmodels._build_fan makes on the Charts page.
+            spec, _why = self._spec()
+            if spec is not None:
+                self._pledged.add(spec["key"])
             self._aim(force=True)
         elif kind == "generate":
             self._generate(str(ev.get("what") or ""), ev.get("hour"))
@@ -324,6 +332,8 @@ class TropicalModelBrowser(ModelBrowser):
     def set_enabled(self, on):
         owner = self._owner
         owner.trop_models_prebuild = bool(on)
+        if not on:
+            self._pledged.clear()
         upd = getattr(owner, "_update_config", None)
         if callable(upd):
             try:
@@ -445,7 +455,7 @@ class TropicalModelBrowser(ModelBrowser):
         settled recipe, the cooldown, and the budget asked last and by name.
         A storm nobody is warning on any more is not built unasked."""
         on = self.enabled()
-        if (not on and not asked) or self._proc is not None:
+        if (not on and not asked and not self._pledged) or self._proc is not None:
             return
         if os.environ.get("PYTEST_CURRENT_TEST") and not getattr(self, "_test_lane", False):
             return
@@ -457,6 +467,14 @@ class TropicalModelBrowser(ModelBrowser):
         except RuntimeError:
             return
         if spec is None or not spec["hours"]:
+            return
+        # A ↻ Build press covers the whole product: each of its pieces starts
+        # as that click — past the switch, the settle and the budget.
+        pledged = spec["key"] in self._pledged
+        clicked = asked
+        if pledged:
+            asked = True
+        elif not on and not asked:
             return
         now = time.time()
         if not asked:
@@ -479,6 +497,13 @@ class TropicalModelBrowser(ModelBrowser):
             if piece:
                 job = dict(c, run_token=piece[0], hours=piece[1])
                 break
+        if pledged and (job is None or job["key"] != spec["key"]):
+            # Whole, or waiting on a run NOMADS has not posted: the press is
+            # answered, and what is left is the background rota's.
+            self._pledged.discard(spec["key"])
+            asked = clicked
+            if job is not None and not on and not asked:
+                return
         if job is None:
             return
         mod = _gui(owner)
@@ -600,6 +625,7 @@ class TropicalModelBrowser(ModelBrowser):
                 logger.info("tropical models rota: %s — %d hour(s) landed",
                             job["label"], len(job["got"]))
             elif code != 0 or not job["run_said"]:
+                self._pledged.discard(job["key"])    # a press ends at a failure
                 wait = fb_tm_rota.cooldown(self._fails, job["key"])
                 logger.warning("tropical models rota: %s made nothing (exit %s%s) — "
                                "cooling down %d min", job["label"], code,

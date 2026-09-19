@@ -309,7 +309,11 @@ def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
     owner._fan_proc = owner._fan_spec = None
     mb.apply_event({"kind": "build"})
     st = mb.payload()["status"]
-    assert st.startswith("building F000–F048") and "follow" not in st and "again" in st, st
+    # One press is the whole fan now (the pledge _fan_tick reads), switch on
+    # or off -- so "the rest follow" is what the rota WILL do, and "press
+    # again" is a thing nobody is asked for any more.
+    assert "follow piece by piece" in st and "again" not in st, st
+    assert owner._fan_pledged, "the press did not pledge the fan to the rota"
     owner.fan_prebuild_enabled = True
     mb.apply_event({"kind": "build"})
     assert "follow piece by piece" in mb.payload()["status"]

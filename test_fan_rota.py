@@ -528,3 +528,29 @@ def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
     _whole_fan(card, tmp_path)
     W._fan_tick(card)
     assert not built and not asked, "a tick with nothing to build took a turn"
+
+
+# ---------------------------------------------------------------------------
+# one press of ↻ Build is the whole fan
+# ---------------------------------------------------------------------------
+def test_one_build_press_carries_every_piece_past_the_budget_and_the_switch(
+        card, tmp_path, monkeypatch):
+    """↻ Build pledges the fan (fb_codmodels._build_fan -> _fan_pledged). The
+    piece AFTER the pressed one is started by _fan_done's plain tick, and as
+    a background tick it was refused by a full lane budget (or by Auto-update
+    being off): a 129-hour GFS fan took a press per twelve hours."""
+    built = []
+    monkeypatch.setattr(G, "_may_start_lane", lambda *a, **k: False)   # full
+    card._fan_build = lambda spec: built.append(spec)
+    card.fan_prebuild_enabled = False
+    spec, _why = card._fcst_anim_spec()
+    W._fan_tick(card)
+    assert not built, "off and unpressed, yet it built"
+    card._fan_pledged = {spec["key"]}
+    W._fan_tick(card)                  # the follow-on tick: asked=False
+    assert len(built) == 1, "a pledged fan's next piece waited on the budget"
+    built.clear()
+    _whole_fan(card, tmp_path)
+    W._fan_tick(card)
+    assert not built and not card._fan_pledged, \
+        "a whole fan kept its pledge"
