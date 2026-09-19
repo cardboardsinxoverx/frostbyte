@@ -197,6 +197,27 @@ MODELS = {
         latency_h=4,
         step_note='every hour out to hour 78, then every 3 hours to hour 180 '
                   '(00Z and 12Z runs)'),
+    # CANADA'S MODELS, off the MSC Datamart (open, no key): one GRIB per
+    # variable per level per hour, named for what it holds --
+    #   <date>/WXO-DD/model_gdps/15km/HH/hhh/<date>THHZ_MSC_GDPS_<Var>_<Level>_
+    #   LatLon0.15_PThhhH.grib2
+    # -- which is DWD's ICON layout in other words, so the 'msc' kind is the
+    # 'icon' kind's shape (a named run, single-field fetches) without the
+    # gridding step, because these come on a regular (GDPS) or rotated (RDPS)
+    # lat/lon grid. The GDPS is global at 0.15 degrees to F240; the RDPS is
+    # North America at 10 km to F84. The 2.5 km HRDPS is left out on purpose:
+    # its grid is Canada and the northern tier, and a CONUS chart that is
+    # blank south of Kansas is not a CONUS chart.
+    'gdps': dict(
+        kind='msc', label='GDPS 15 km (Canada)', max_fhr=240, cycles=(0, 12),
+        latency_h=5, step_h=3, omega=True,
+        msc=dict(path='model_gdps/15km', sys='GDPS', grid='LatLon0.15'),
+        step_note='every 3 hours out to hour 240 (00Z and 12Z runs)'),
+    'rdps': dict(
+        kind='msc', label='RDPS 10 km (Canada)', max_fhr=84,
+        cycles=(0, 6, 12, 18), latency_h=4, step_h=3, omega=True,
+        msc=dict(path='model_rdps/10km', sys='RDPS', grid='RLatLon0.09'),
+        step_note='every 3 hours out to hour 84 (00Z, 06Z, 12Z and 18Z runs)'),
     # THE NATIONAL BLEND OF MODELS. Not a model: a statistically calibrated
     # blend of dozens of them, posted as the NWS's own best guess at the
     # SENSIBLE WEATHER -- temperature, moisture, wind and gusts, sky, ceiling
@@ -564,6 +585,8 @@ def list_runs():
             run, u, fb = item
             if md['kind'] == 'icon':
                 return run if _icon_posted(run) else None
+            if md['kind'] == 'msc':
+                return run if _msc_posted(run) else None
             if md['kind'] == 'ecmwf':
                 # buckets first: six throttled HEADs at the portal is how a
                 # busy afternoon listed "no cycles found"
@@ -1636,6 +1659,140 @@ def _icon_mesh(var_dir, var_up, fhr=None, res=0.125):
     return out
 
 
+# ---------------------- MSC Datamart (GDPS / RDPS) ---------------------
+_MSC_ROOT = 'https://dd.weather.gc.ca/'
+_MSC_FIELDS = {}          # (var, level, fhr) -> (field2d, lat2d, lon2d) | None
+
+
+def _msc_url(var, level, fhr, run=None):
+    run = run or RUN_DT
+    m = _md()['msc']
+    return (f"{_MSC_ROOT}{run:%Y%m%d}/WXO-DD/{m['path']}/{run:%H}/{int(fhr):03d}/"
+            f"{run:%Y%m%d}T{run:%H}Z_MSC_{m['sys']}_{var}_{level}_{m['grid']}_"
+            f"PT{int(fhr):03d}H.grib2")
+
+
+def _msc_posted(run, fhr=0):
+    try:
+        return requests.head(
+            _msc_url('GeopotentialHeight', 'IsbL-0500', fhr, run=run),
+            timeout=15, allow_redirects=True).status_code == 200
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _msc_resolve_run(need_fhr=0):
+    """Newest cycle whose file for the hour being drawn is up (the Datamart
+    fills a run in hour by hour, like the GEFS mean)."""
+    global RUN_DT
+    md = _md()
+    step = int(md.get('step_h') or 1)
+    probe = min(int(need_fhr or 0) // step * step, md['max_fhr'])
+    now = datetime.now(timezone.utc)
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(md['cycles'], reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=md.get('latency_h', 4)):
+                continue
+            if _msc_posted(run, probe):
+                RUN_DT = run
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} "
+                             f"(MSC Datamart)")
+                return
+    raise RuntimeError(f"No recent {md['label']} cycle reachable on the MSC "
+                       f"Datamart.")
+
+
+def _msc_field(var, level, fhr=None, quiet=False):
+    """One Datamart field, cropped to the fetch box -> (field2d, lat2d,
+    lon2d) or None. Kept for the process and on disk: a run's files never
+    change once posted."""
+    fhr = int(FHR if fhr is None else fhr)
+    ck = (var, level, fhr)
+    if ck in _MSC_FIELDS:
+        return _MSC_FIELDS[ck]
+    url = _msc_url(var, level, fhr)
+    key = _fc_cache().key(MODEL, RUN_DT, 'grib',
+                          {'var': var, 'level': level, 'fhr': fhr},
+                          ext='grib2')
+    blob = _fc_cache().lookup(key, min_bytes=64)
+    out = None
+    try:
+        if blob is None or not blob.startswith(b'GRIB'):
+            def go():
+                r = requests.get(url, timeout=120)
+                if r.status_code == 404:
+                    return None
+                r.raise_for_status()
+                return r.content
+            blob = _retry(go, 'MSC Datamart')
+            if blob:
+                _fc_cache().store(key, blob, min_bytes=64)
+        if blob and blob.startswith(b'GRIB'):
+            tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+            tf.write(blob); tf.close()
+            try:
+                msgs = _read_grib_messages(tf.name)
+            finally:
+                os.unlink(tf.name)
+            if msgs:
+                out = _grib_subset(*next(iter(msgs.values())),
+                                   [BOX['west'], BOX['east'], BOX['south'],
+                                    BOX['north']])
+        elif not quiet:
+            logging.error(f"The {_md()['label']} posted no {var} at {level} "
+                          f"for F{fhr:03d}.")
+    except Exception as e:                                     # noqa: BLE001
+        logging.error(f"{_md()['label']} {var} {level} F{fhr:03d} failed: {e}")
+    _MSC_FIELDS[ck] = out
+    return out
+
+
+def fetch_msc_upper(level):
+    """GDPS / RDPS isobaric fields of this run at F{FHR}, in the engine's dict
+    -- five small files, and a sixth (omega) when a chart raises the flag."""
+    md = _md()
+    lev = f"IsbL-{int(level / 100):04d}"
+    logging.info(f"Fetching {md['label']} isobaric data for {level} Pa "
+                 f"(F{FHR:03d})...")
+    gh = _msc_field('GeopotentialHeight', lev)
+    if gh is None:
+        return None
+    hgt, lat2d, lon2d = gh
+
+    def f(var, lo, hi):
+        got = _msc_field(var, lev, quiet=True)
+        return None if got is None or got[0].shape != hgt.shape \
+            else _phys(got[0], lo, hi)
+    rh = f('RelativeHumidity', 0.0, 105.0)
+    if rh is None:
+        rh = np.full_like(hgt, 50.0)
+        logging.warning("    No RH at this level; using a flat 50% placeholder.")
+    out = {'lat': lat2d, 'lon': lon2d, 'hgt': _phys(hgt, -800.0, 35000.0),
+           'u': f('WindU', -175.0, 175.0), 'v': f('WindV', -175.0, 175.0),
+           'temp': f('AirTemp', 150.0, 340.0), 'rh': rh}
+    if wm.UA_WANT_OMEGA:
+        out['omega'] = f('VerticalVelocity', -50.0, 50.0)
+    logging.info(f"\u2705 {md['label']} {int(level / 100)} hPa fetched "
+                 f"({hgt.shape}).")
+    return out
+
+
+def _msc_surface(extent):
+    t = _msc_field('AirTemp', 'AGL-2m')
+    if t is None:
+        return dict(t_k=None, dp_k=None, rh=None, u_ms=None, v_ms=None,
+                    p_pa=None, lon2d=None, lat2d=None)
+
+    def f(var, level):
+        got = _msc_field(var, level, quiet=True)
+        return None if got is None or got[0].shape != t[0].shape else got[0]
+    return dict(t_k=t[0], dp_k=f('DewPoint', 'AGL-2m'), rh=None,
+                u_ms=f('WindU', 'AGL-10m'), v_ms=f('WindV', 'AGL-10m'),
+                p_pa=f('Pressure', 'MSL'), lon2d=t[2], lat2d=t[1])
+
+
 # ---------------------- ECMWF open data ------------------------------
 def _ecmwf_resolve_run():
     """Find the newest 00z/12z IFS oper cycle whose open-data files exist.
@@ -2210,7 +2367,8 @@ def run_mslp():
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
-               'icon': _icon_surface}[md['kind']](extent)
+               'icon': _icon_surface,
+               'msc': _msc_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -2364,7 +2522,8 @@ def _fcst_surface_fields(product_label):
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
-               'icon': _icon_surface}[md['kind']](extent)
+               'icon': _icon_surface,
+               'msc': _msc_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -3854,6 +4013,18 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
         cands = _ACPCP_CANDS if kind == 'conv' else _APCP_CANDS
         return _thredds_accum_window(cands, h0, h1)
+    if md['kind'] == 'msc':
+        var = 'ConvectivePrecip-Accum' if kind == 'conv' else 'Precip-Accum'
+        g1 = _msc_field(var, 'Sfc', fhr=int(round(h1)))
+        if g1 is None:
+            return None
+        amt = np.asarray(g1[0], dtype='float64')      # kg m-2 since the run began
+        if h0 > _BND_TOL:
+            g0 = _msc_field(var, 'Sfc', fhr=int(round(h0)))
+            if g0 is None or g0[0].shape != amt.shape:
+                return None
+            amt = amt - g0[0]
+        return np.clip(amt, 0.0, None), g1[1], g1[2]
     if md['kind'] == 'icon':
         if kind == 'conv':
             logging.error("ICON's convective precipitation is posted as "
@@ -3917,6 +4088,10 @@ def _fetch_mslp_hpa():
     md = _md()
     if md.get('surface_only'):
         return None                       # the NBM posts no pressure at all
+    if md['kind'] == 'msc':
+        g = _msc_field('Pressure', 'MSL')
+        return None if g is None else (_phys(g[0] / 100.0, 870.0, 1090.0),
+                                       g[1], g[2])
     if md['kind'] == 'icon':
         g = _icon_mesh('pmsl', 'PMSL')
         return None if g is None else (_phys(g[0] / 100.0, 870.0, 1090.0),
@@ -3956,6 +4131,12 @@ def _fetch_wind10():
     the vector overlays -> (u, v, lat2d, lon2d) or None. Model stride is fine
     here — the arrows get decimated far below it anyway."""
     md = _md()
+    if md['kind'] == 'msc':
+        gu, gv = _msc_field('WindU', 'AGL-10m'), _msc_field('WindV', 'AGL-10m')
+        if gu is None or gv is None:
+            return None
+        return (_phys(gu[0], -125.0, 125.0), _phys(gv[0], -125.0, 125.0),
+                gu[1], gu[2])
     if md['kind'] == 'icon':
         gu = _icon_mesh('u_10m', 'U_10M')
         gv = _icon_mesh('v_10m', 'V_10M')
@@ -4475,7 +4656,8 @@ def _fetch_ptype():
         raw = {'thredds': _thredds_surface,
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
-               'icon': _icon_surface}.get(md['kind'], lambda _e: None)(extent)
+               'icon': _icon_surface,
+               'msc': _msc_surface}.get(md['kind'], lambda _e: None)(extent)
         if raw and raw.get('t_k') is not None:
             t_k = np.asarray(raw['t_k'])
             temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
@@ -5139,7 +5321,9 @@ def run_gust():
     data post no gust this suite reads, and say so."""
     md = _md()
     g = None
-    if md['kind'] == 'icon':
+    if md['kind'] == 'msc':
+        g = _msc_field('WindGust', 'AGL-10m')
+    elif md['kind'] == 'icon':
         g = _icon_mesh('vmax_10m', 'VMAX_10M')     # max gust since the last post
     elif _hrrr_off_thredds_span():
         g = _hrrr_wrfsfc(('gust',))['gust']
@@ -5544,6 +5728,18 @@ def _snow_depth_at(h):
 
 def run_snod():
     """The model's own snow depth at F."""
+    if _md()['kind'] == 'msc':
+        got = _msc_field('SnowDepth', 'Sfc')
+        if got is None:
+            return
+        d = np.nan_to_num(got[0], nan=0.0)
+        _draw_inches(d * 1000.0, got[1], got[2], _DEPTH_BOUNDS, _DEPTH_COLORS,
+                     'Snow Depth (in)', [1, 2, 4, 6, 12, 24, 48, 96],
+                     'Snow Depth', f"fcst_{MODEL}_snod_f{FHR:03d}",
+                     f"{_md()['label']} \u00b7 model snow depth \u00b7 max "
+                     f"{_frame_max(d, got[1], got[2]) * 39.3701:.1f}\"",
+                     smooth=False)
+        return
     if _md()['kind'] == 'icon':
         got = _icon_mesh('h_snow', 'H_SNOW')
         if got is None:
@@ -5644,6 +5840,11 @@ def run_clouds():
                         '(considered_as_a_single_layer)'): 'on',
                  'var_TCDC': 'on'},
                 ('tcc', 'tcdc'), what='TCDC')
+            if got is None:
+                return
+            tc, la, lo = got
+        elif md['kind'] == 'msc':
+            got = _msc_field('TotalCloudCover', 'Sfc')
             if got is None:
                 return
             tc, la, lo = got
@@ -6309,6 +6510,11 @@ def run_vis():
     HRRR reaches past the THREDDS feed's F18 wall through the same wrfsfc
     side door the reflectivity and smoke products use."""
     md = _md()
+    if md['kind'] == 'msc':
+        logging.error(f"The {md['label']} files this suite reads carry no "
+                      f"surface visibility — switch the model to HRRR (best "
+                      f"for fog), RRFS, NAM 3 km, NAM, GFS or NBM.")
+        return
     if md['kind'] == 'icon':
         logging.error("ICON's open data posts no surface visibility, so "
                       "there's no fog chart from it — switch the model to "
@@ -6699,7 +6905,7 @@ def run_tanom850():
 
 
 def _run_omega(level):
-    if _md()['kind'] != 'thredds' and not _md().get('omega'):
+    if _md()['kind'] not in ('thredds',) and not _md().get('omega'):
         logging.error(f"The vertical-velocity chart reads the model's own "
                       f"omega off the GFS, NAM or HRRR feed; the "
                       f"{_md()['label']} path here carries none.")
@@ -6760,6 +6966,11 @@ def run_pwat():
     md = _md()
     logging.info(f"CONUS PWAT forecast ({md['label']}, F{FHR:03d})...")
     kind = md['kind']
+    if kind == 'msc':
+        logging.error(f"The {md['label']} files on the Datamart carry no "
+                      f"column water vapor, so there is no PWAT chart from "
+                      f"it — switch the model to GFS, ICON or ECMWF.")
+        return
     if kind == 'icon':
         got = _icon_mesh('tqv', 'TQV')         # column water vapor, kg m-2
         if got is None:
@@ -7271,6 +7482,7 @@ def _apply_model_patches():
         'nomads_filter': fetch_nomads_upper,
         'ecmwf': fetch_ecmwf_upper,
         'icon': fetch_icon_upper_fcst,
+        'msc': fetch_msc_upper,
     }[_md()['kind']]
     # Models with no usable isobaric feed -- the HRRR's THREDDS subset is
     # five levels deep, the NAM nest has no THREDDS collection at all -- read
@@ -7313,6 +7525,8 @@ def _resolve_run(command=None, need_fhr=0):
         _thredds_resolve_run(command, need_fhr)
     elif kind == 'icon':
         _icon_resolve_run()
+    elif kind == 'msc':
+        _msc_resolve_run(need_fhr)
     elif kind == 'nomads_filter':
         _nomads_resolve_run(need_fhr)
     else:

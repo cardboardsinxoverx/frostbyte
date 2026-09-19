@@ -21517,6 +21517,8 @@ class WeatherLauncherApp(QMainWindow):
                                 "ECMWF": 360,
                                 # DWD's global model on the triangular mesh
                                 "ICON": 180,
+                                # Canada's global and regional models
+                                "GDPS": 240, "RDPS": 84,
                                 # the 31-member mean (NOMADS geavg/gespr)
                                 "GEFS Ensemble": 384,
                                 # ECMWF's machine-learned forecast, off the
@@ -26394,7 +26396,8 @@ class WeatherLauncherApp(QMainWindow):
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs",
                        "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
-                       "ICON": "icon", "GEFS Ensemble": "gefs",
+                       "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                       "GEFS Ensemble": "gefs",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "AIGEFS": "aigefs", "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
@@ -26565,7 +26568,7 @@ class WeatherLauncherApp(QMainWindow):
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "RRFS": "rrfs",
                      "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
-                     "ICON": "icon",
+                     "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
@@ -26973,6 +26976,12 @@ class WeatherLauncherApp(QMainWindow):
                           "run by construction; pair it with the Ensemble "
                           "group's mean-and-spread charts, which show where "
                           "the members disagree. No parcel products"),
+        "GDPS": ("GDPS — Canada's global model, 15 km: 0–240 h, 3-hrly "
+                 "(00/12Z runs). Upper air with vertical velocity, surface, "
+                 "precip, gusts, sky, snow depth; no PWAT, visibility or "
+                 "parcel products"),
+        "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
+                 "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
         "ICON": ("ICON — DWD's global model on its 13 km triangular mesh: "
                  "0–180 h, hourly to F78 then 3-hrly (00/12Z runs). Upper "
                  "air, surface, precip, gusts, sky, PWAT, snow depth; no "

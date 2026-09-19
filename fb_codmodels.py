@@ -88,8 +88,8 @@ RAIL_W = 250
 # Labels are the Products card's own, so a click here is a click there.
 MODEL_GROUPS = (
     ("Short Range", ("HRRR", "RRFS", "RRFS Ensemble", "NAM 3km")),
-    ("Medium Range", ("NAM",)),
-    ("Long Range", ("GFS", "ECMWF", "ICON", "GEFS Ensemble")),
+    ("Medium Range", ("NAM", "RDPS")),
+    ("Long Range", ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble")),
     ("AI", ("ECMWF AIFS", "AIGFS", "AIGEFS")),
     ("Climate", ("CFS",)),
     ("Blend", ("NBM", "FrostByte Blend")),

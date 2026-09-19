@@ -629,3 +629,48 @@ def test_wpc_winter_probabilities_are_wired_and_read_percent_either_way(
                         lambda url: (np.zeros(lat.shape), lat, lon))
     wm.generate_wpc_winter_map("wpcice1")
     assert "no chance of it" in seen["src"] and "Ice" in seen["title"]
+
+
+def test_the_canadian_models_are_named_files_on_a_dated_path(monkeypatch):
+    """MSC's Datamart posts one GRIB per variable per level per hour under a
+    dated path. The URL is the whole contract, so it is pinned; "latest" asks
+    about the hour being drawn; and precipitation windows difference the run
+    total."""
+    import datetime as dt
+    import forecast_maps as fm
+    run = dt.datetime(2026, 9, 19, 12, tzinfo=dt.timezone.utc)
+    keep = (fm.MODEL, fm.RUN_DT, fm.FHR)
+    heads = []
+    try:
+        fm.MODEL, fm.RUN_DT, fm.FHR = "gdps", run, 48
+        assert fm._msc_url("GeopotentialHeight", "IsbL-0500", 48) == (
+            "https://dd.weather.gc.ca/20260919/WXO-DD/model_gdps/15km/12/048/"
+            "20260919T12Z_MSC_GDPS_GeopotentialHeight_IsbL-0500_LatLon0.15_"
+            "PT048H.grib2")
+        fm.MODEL = "rdps"
+        assert "model_rdps/10km/12/006/" in fm._msc_url("AirTemp", "AGL-2m", 6)
+        assert fm._msc_url("AirTemp", "AGL-2m", 6).endswith(
+            "_MSC_RDPS_AirTemp_AGL-2m_RLatLon0.09_PT006H.grib2")
+        assert fm.MODELS["rdps"]["kind"] == fm.MODELS["gdps"]["kind"] == "msc"
+
+        class R:
+            status_code = 200
+
+        def head(url, timeout=0, allow_redirects=True):
+            heads.append(url)
+            return R()
+
+        monkeypatch.setattr(fm.requests, "head", head)
+        fm.RUN_DT = None
+        fm._msc_resolve_run(need_fhr=50)
+        assert "PT048H" in heads[0]                # snapped to the 3-h ladder
+        fm.MODEL, fm.RUN_DT = "gdps", run
+        gy, gx = np.mgrid[30:32:0.5, -100:-98:0.5]
+        fm._MSC_FIELDS.clear()
+        fm._MSC_FIELDS[("Precip-Accum", "Sfc", 48)] = (np.full(gx.shape, 40.0), gy, gx)
+        fm._MSC_FIELDS[("Precip-Accum", "Sfc", 24)] = (np.full(gx.shape, 15.0), gy, gx)
+        amt, _a, _b = fm.fetch_accum_precip("total", 24, 48)
+        assert float(amt.min()) == float(amt.max()) == 25.0
+    finally:
+        fm.MODEL, fm.RUN_DT, fm.FHR = keep
+        fm._MSC_FIELDS.clear()

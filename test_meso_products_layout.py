@@ -385,8 +385,8 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
     of it -- but it is not what you read any more."""
     _products(win)
     assert list(win.fcst_model_rows) == list(win._FCST_MODEL_MAX)
-    assert len(win.fcst_model_rows) == 14, \
-        "all fourteen: two blends, RRFS + ensemble, ICON, GEFS, three AI"
+    assert len(win.fcst_model_rows) == 16, \
+        "all sixteen: two blends, RRFS + ensemble, ICON, GDPS, RDPS, GEFS, 3 AI"
     assert not win.fcst_model.isVisible(), \
         "the old dropdown is still on the row beside its own replacement"
 
@@ -1078,8 +1078,8 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
     assert st["built"] == {} and st["skip"] == []
     assert st["mode"] == "Forecast" and st["region"] == "United States"
     assert [m["name"] for m in st["models"]] == \
-        ["HRRR", "RRFS", "RRFS Ensemble", "NAM 3km", "NAM", "GFS", "ECMWF", "ICON",
-         "GEFS Ensemble", "ECMWF AIFS",
+        ["HRRR", "RRFS", "RRFS Ensemble", "NAM 3km", "NAM", "RDPS", "GFS",
+         "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "ECMWF AIFS",
          "AIGFS", "AIGEFS", "NBM", "FrostByte Blend"]
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
     assert st["window"] == [0, 48] and st["step"] == "6"
