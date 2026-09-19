@@ -129,6 +129,26 @@ def _state_key(spec, mode, region, product, sector=""):
     return f"{mode}:{region}:{product}"
 
 
+def _still_argv(spec, hour, run=""):
+    """ONE frame of the fan `spec` describes, as argv: the fan's own command
+    with its window swapped for the frame and the loop flags taken out. The
+    launcher's _still_of_fan does this and pins the cycle too; this is the
+    floor under it for a host that has none."""
+    cmd, out, i = [str(a) for a in (spec or {}).get("command") or []], [], 0
+    while i < len(cmd):
+        if cmd[i] == "--animate":
+            i += 1
+        elif cmd[i] == "--fps":
+            i += 2
+        elif cmd[i] == "--fhr":
+            out += ["--fhr", str(int(hour))]
+            i += 2
+        else:
+            out.append(cmd[i])
+            i += 1
+    return out if len(out) >= 3 else None
+
+
 class ModelBrowser(QWidget):
     """The host. `owner` is the launcher window; every hook it reaches for is
     guarded, so a host without the Products card degrades to an empty page
@@ -205,6 +225,15 @@ class ModelBrowser(QWidget):
         self._poll.timeout.connect(self._poll_events)
 
     # -- reading the card -------------------------------------------------
+    def _unit(self):
+        """'h' or 'min': what this page's frame numbers count."""
+        spec, _why = self._spec()
+        return str((spec or {}).get("unit") or "h")
+
+    def _label(self, h):
+        import fb_model_web
+        return fb_model_web.frame_label(h, self._unit())
+
     def _spec(self):
         """(recipe, why-not): the Products card's current fan recipe, or None
         and the sentence that says why the card cannot make one. One source
@@ -560,6 +589,9 @@ class ModelBrowser(QWidget):
             "catalog": self._catalog(), "group": group, "product": product,
             "hours": hours, "built": built, "skip": sorted(self._skip),
             "step": (step_cb.currentText() if step_cb is not None else "6"),
+            # what the numbers in hours/built/skip COUNT: "h", or "min" for
+            # a sub-hourly fan (the page labels a frame +2:15, not F135)
+            "unit": str((spec or {}).get("unit") or "h"),
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
             "geo": geo_,
             "run_stamp": run_stamp,
@@ -1220,6 +1252,21 @@ class ModelBrowser(QWidget):
             anim = getattr(owner, "fcst_anim", None)
             if what == "fan" and anim is not None:
                 anim.setChecked(True)
+            elif what == "still" and self._unit() == "min":
+                # A quarter-hour frame is not something the card's F-hr box
+                # can ask for (it counts hours): the still is the FAN'S OWN
+                # command for that one minute, as 💾 Save's is.
+                spec, _why = self._spec()
+                mk = getattr(owner, "_still_of_fan", None) or _still_argv
+                spawn = getattr(owner, "_spawn_job", None)
+                try:
+                    h = int(hour if hour is not None else self._hour)
+                    cmd = mk(spec, h, (self._fan(spec) or {}).get("run") or "")
+                except Exception:                         # noqa: BLE001
+                    cmd = None
+                if cmd and callable(spawn):
+                    spawn(cmd, output_image_name="DYNAMIC_CONUS")
+                return
             elif what == "still" and still is not None:
                 still.setChecked(True)
                 try:
@@ -1366,14 +1413,14 @@ class ModelBrowser(QWidget):
             self.refresh()
             return
         try:
-            dest = keep(path, f"F{h:03d}")
-            self._say(f"💾 Saved F{h:03d} · {os.path.dirname(dest)}")
+            dest = keep(path, self._label(h).replace(":", "h").lstrip("+"))
+            self._say(f"💾 Saved {self._label(h)} · {os.path.dirname(dest)}")
             if dest and os.path.exists(dest):
                 pop = getattr(self._owner, "_open_product_popup", None)
                 if callable(pop):
-                    pop([dest], f"Model Frame (F{h:03d})")
+                    pop([dest], f"Model Frame ({self._label(h)})")
         except Exception as e:                                # noqa: BLE001
-            self._say(f"⚠ Could not save F{h:03d} — {e}")
+            self._say(f"⚠ Could not save {self._label(h)} — {e}")
         self.refresh()
 
     def _build_fan(self):

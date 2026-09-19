@@ -303,6 +303,17 @@ def has_proxy(png_path):
         return False
 
 
+def frame_label(h, unit="h"):
+    """What a fan's frame is CALLED: 'F024' for an hour, '+2:15' for a frame
+    of a sub-hourly fan, whose number counts minutes (forecast_maps
+    --fhr-unit min). One spelling for the host's status line, the saved
+    file's tag and -- mirrored in model_page.html's frameLabel -- the rail."""
+    h = int(h)
+    if unit == "min":
+        return f"+{h // 60}:{h % 60:02d}"
+    return f"F{h:03d}"
+
+
 def frame_url(png_path):
     """The file:// URL the page should draw for this frame — the proxy when
     it is ready, the full PNG until then (heavy, but a chart; the page's

@@ -2164,3 +2164,67 @@ def test_no_boxology_product_can_reach_a_disc_engine(win):
     assert not clash, (
         f"{clash} is both a boxology product and a POLAR subcommand; the disc "
         "engines do not accept --boxology and would abort on it")
+
+
+# ---------------------------------------------------------------------------
+# The HRRR's 15-minute charts: a fan whose numbers are MINUTES
+# ---------------------------------------------------------------------------
+def test_a_fifteen_minute_fan_counts_minutes_and_says_so(fan):
+    """Evan, 2026-09-19: "add real 15-minute steps to the Charts page's time
+    rail". The recipe's hours are minutes, its unit is declared, the flag is
+    in the argv (and so in the key: it can never answer for an hourly fan),
+    and a piece past the last quarter hour reaches BACK for its range."""
+    win, _built = fan
+    import frostbyte_gui as _G
+    win.fcst_model.setCurrentText("HRRR")
+    win.fcst_map_group.setCurrentText("Precip & Clouds")
+    win.fcst_map_type.setCurrentText("15-min Reflectivity (HRRR)")
+    _window(win, 0, 6)          # the slider snaps to its 6-hour step
+    spec, why = win._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["unit"] == "min" and spec["step"] == 15
+    assert spec["hours"] == list(range(15, 361, 15))
+    cmd = spec["command"]
+    assert cmd[cmd.index("--fhr-unit") + 1] == "min"
+    assert cmd[cmd.index("--fhr") + 1] == "15-360/15"
+    assert "--fhr-unit min" in spec["key"]
+    assert spec["lead"] == 6, "the blend is resolved against HOURS"
+    assert "+0:15" in spec["label"] and "+6:00" in spec["label"]
+    # a piece hands its own window back, already in minutes
+    piece, _ = win._fcst_anim_spec(a=75, b=120, lead=spec["lead"])
+    assert piece["hours"] == [75, 90, 105, 120] and piece["key"] == spec["key"]
+    last, _ = win._fcst_anim_spec(a=1080, b=1095, lead=18)
+    assert last["hours"] == [1065, 1080]
+    # the still of a minute frame is the fan's own command for that minute
+    import fb_codmodels
+    for mk in (getattr(win, "_still_of_fan", None), fb_codmodels._still_argv):
+        if mk is None:          # the launcher's own arrives with the pane look
+            continue
+        still = mk(spec, 135, "2026091920")
+        assert still[still.index("--fhr") + 1] == "135"
+        assert "--fhr-unit" in still and "--animate" not in still
+    # ...and an hourly product on the same card is untouched
+    win.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
+    hourly, _ = win._fcst_anim_spec()
+    assert hourly["unit"] == "h" and "--fhr-unit" not in hourly["command"]
+    assert _G.SUBH_FAN_CMDS == {"refc15", "gust15"}
+
+
+def test_the_page_is_told_a_minute_fans_unit_and_its_built_minutes(page, fan,
+                                                                  tmp_path):
+    """The index, the lookup and the payload all carry the minutes as the
+    integers they are; the only new word on the wire is the unit."""
+    win, mb = page
+    win.fcst_model.setCurrentText("HRRR")
+    win.fcst_map_group.setCurrentText("Precip & Clouds")
+    win.fcst_map_type.setCurrentText("15-min Wind Gusts (HRRR)")
+    _window(win, 0, 6)
+    spec = _build_fan(win, tmp_path, 5, name="anim_minutes")
+    _settle(win)
+    st = mb.payload()
+    assert st["unit"] == "min"
+    assert st["hours"] == list(range(15, 361, 15))
+    assert sorted(int(h) for h in st["built"]) == [15, 30, 45, 60, 75]
+    assert mb._label(135) == "+2:15"
+    win.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
+    assert mb.payload()["unit"] == "h"

@@ -1096,3 +1096,21 @@ def test_every_regional_engine_sums_snow_under_the_conus_names():
         set(px.SNOW_EXTRA) <= set(fm.COMMANDS)
     assert {s for s, _ in px.parser_entries()} >= set(px.SNOW_EXTRA)
     assert {r for r, *_ in px.SNOW_EXTRA.values()} == {"ten", "kuchera"}
+
+
+# ---- HRRR 15-minute steps: a fan whose numbers are minutes -----------------
+def test_the_minute_ladder_is_the_quarter_hours_the_files_hold():
+    import forecast_maps as fm
+    assert fm.subh_minutes([0, 15, 20, 44, 1080, 1095]) == [15, 45, 1080]
+    assert fm.subh_minutes(range(15, 61, 15)) == [15, 30, 45, 60]
+    # f03 holds +2:15 .. +3:00
+    assert [fm.subh_file_hour(m) for m in (15, 60, 75, 135, 180, 1080)] == \
+        [1, 1, 2, 3, 3, 18]
+    assert fm.FHR_UNIT == "h" and fm.SUB_MIN is None, "hourly is the default"
+
+
+def test_a_frame_is_called_by_its_unit():
+    import fb_model_web
+    assert fb_model_web.frame_label(24) == "F024"
+    assert fb_model_web.frame_label(135, "min") == "+2:15"
+    assert fb_model_web.frame_label(60, "min") == "+1:00"

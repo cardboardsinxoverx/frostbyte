@@ -1235,3 +1235,39 @@ def test_a_host_may_rename_the_furniture_and_the_charts_page_is_untouched(page, 
     assert a["tip"].startswith("On demand")
     assert a["quiet"] and a["cap"] == "On demand · broadcast version"
     assert a["decoded"] == [0, 6, 12, 18], "light PNGs get the whole decode window"
+
+
+# ---------------------------------------------------------------------------
+# A sub-hourly fan: the numbers are MINUTES, and only the words change
+# ---------------------------------------------------------------------------
+def test_a_minute_fan_is_named_by_the_clock_and_steps_like_any_other(page, tmp_path):
+    """The HRRR's 15-minute charts (S.unit === "min"). The frame numbers stay
+    integers, so the grid ids, the built map and the stepping are untouched;
+    the rail, the cells and the sentences read +H:MM instead of Fxxx."""
+    mins = list(range(15, 181, 15))
+    st = _state(key="fan:forecast_maps.py refc15 --model hrrr --fhr-unit min",
+                unit="min", model="HRRR", hours=mins, skip=[], step="15",
+                built={str(m): f"file:///fan/frame_{i:03d}.web.jpg"
+                       for i, m in enumerate(mins[:6])},
+                window=[0, 3], max_hour=18)
+    got = _run(page, """
+      W.FB_SET(NEXT); flush();
+      E('fh75').dispatch('click', {});
+      const a = S();
+      W.FB_STEP(1);
+      const b = S();
+      console.log(JSON.stringify({
+        cell15: E('fh15').textContent, cell75: E('fh75').textContent,
+        cell120: E('fh120').textContent, tip120: E('fh120').title,
+        hourA: a.hour, hourB: b.hour, handle: r.el('slider').textContent,
+        gen: r.el('genhour').textContent, count: r.el('hourcount').textContent,
+        ev: events().filter(e => e.kind === 'hour').map(e => e.value)}));
+    """, tmp_path, next_state=st)
+    assert got["cell15"] == "0:15" and got["cell75"] == "1:15"
+    assert got["cell120"] == "2:00"
+    assert got["tip120"].startswith("+2:00"), got["tip120"]
+    assert got["hourA"] == 75 and got["hourB"] == 90, "a step is the next FRAME"
+    assert got["handle"] == "1:30"
+    assert got["gen"] == "Generate +1:30 as a file"
+    assert got["count"] == "6 of 12 frames built · filling in"
+    assert got["ev"][-1] == 90, "Qt hears the frame's own number, in minutes"

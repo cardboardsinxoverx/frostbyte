@@ -2786,6 +2786,15 @@ FAN_BEHIND_WAIT_S = 10 * 60
 # then flipping to whole. It is also the unit the deadline and the failure
 # cooldown apply to, which is why they can stay short.
 FAN_CHUNK = 12
+# forecast_maps' sub-hourly charts (its _SUBH). As a FAN they step by the
+# quarter hour: the recipe's numbers count MINUTES and say so ("unit": "min",
+# and --fhr-unit min in the argv, which puts it in the fan key -- the minute
+# fan can never answer for an hourly one). Module scope, not class: the
+# stand-in hosts in test_codmodels_host / test_fan_rota borrow
+# _fcst_anim_spec, and a class attribute would not come with it.
+SUBH_FAN_CMDS = frozenset({"refc15", "gust15"})
+SUBH_STEP_MIN = 15
+SUBH_LAST_H = 18
 # ...and the ceiling on the whole fan, which is now a different question from
 # how much one run costs. 200 covers every posted ladder this app offers
 # (GFS's 129 at 3 h is the long one); past that the range is not a fan, it is
@@ -26957,18 +26966,44 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             return None, f"Script not found: {script}"
         lo, hi = self.fcst_rng.get()
-        a = lo if a is None else int(a)
-        b = hi if b is None else int(b)
+        by_min = region == "CONUS" and subcommand in SUBH_FAN_CMDS
+        if by_min:
+            # The window is still picked in HOURS (the slider's unit); the
+            # fan inside it is every quarter hour the HRRR posts, +0:15 to
+            # +18:00. A PIECE hands its own a/b back, already in minutes;
+            # `lead` stays in hours, because it is what the blend is
+            # resolved against.
+            if lead is None:
+                lead = max(1, min(int(hi), SUBH_LAST_H))
+            a = max(SUBH_STEP_MIN, int(lo) * 60) if a is None else int(a)
+            b = min(int(hi), SUBH_LAST_H) * 60 if b is None else int(b)
+            step = SUBH_STEP_MIN
+        else:
+            a = lo if a is None else int(a)
+            b = hi if b is None else int(b)
+        if by_min and b > SUBH_LAST_H * 60:
+            # a one-frame piece is asked for as a RANGE (a, a + step); past
+            # the last quarter hour that range has to reach BACK instead
+            b = SUBH_LAST_H * 60
+            a = min(a, b - step)
         if b <= a:
             return None, ("Drag the range handles apart to pick an "
-                          "animation window.")
-        try:
-            step = max(1, int(self.fcst_step.currentText() or 6))
-        except (TypeError, ValueError):
-            step = 6
+                          "animation window."
+                          + (" The 15-minute frames run from +0:15 to "
+                             "+18:00." if by_min else ""))
+        if not by_min:
+            try:
+                step = max(1, int(self.fcst_step.currentText() or 6))
+            except (TypeError, ValueError):
+                step = 6
         lead = b if lead is None else int(lead)
         args = ([subcommand] + self._fcst_region_args(region, lead)
+                + (["--fhr-unit", "min"] if by_min else [])
                 + ["--fhr", f"{a}-{b}/{step}"])
+        if by_min and "hrrr" not in args:
+            return None, ("The 15-minute frames are the HRRR's \u2014 set the "
+                          "model to HRRR (or the Blend, which is the HRRR "
+                          "this close in).")
         if (region == "CONUS" and subcommand == "mslp"
                 and self.fcst_fronts.isChecked()):
             args.append("--fronts")
@@ -26984,8 +27019,10 @@ class WeatherLauncherApp(QMainWindow):
                 "step": step,
                 "lead": lead,
                 "fps": fps,
+                "unit": "min" if by_min else "h",
                 "label": f"{self.fcst_map_type.currentText()} — {region} "
-                         f"F{a:03d}–F{b:03d}"}, None
+                         + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
+                            if by_min else f"F{a:03d}–F{b:03d}")}, None
 
     def on_run_fcst(self):
         region = self.fcst_region.currentText()

@@ -2014,6 +2014,11 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         _stamp = fb_banner.take_stamp()
         if FORECAST_HOUR or FORECAST_F000:
             _fh = f"FH{int(FORECAST_HOUR):03d}"
+            if FORECAST_MINUTE:
+                # a sub-hourly frame (forecast_maps --fhr-unit min): the hour
+                # alone would name four frames
+                _fh = (f"FH{int(FORECAST_MINUTE) // 60:02d}:"
+                       f"{int(FORECAST_MINUTE) % 60:02d}")
             _stamp = f"{_stamp} \u00b7 {_fh}" if _stamp else _fh
         # badge_text is the word the old gel bar's badge carried; in this look
         # it is the second row of the blue type at the top right.
@@ -10326,6 +10331,9 @@ FORECAST_HOUR = 0
 # they are, and it sets this. Read by the minimal header's FHxxx (see
 # draw_glass_map_header).
 FORECAST_F000 = False
+# Minutes into the run, on a sub-hourly frame (0 = not one). Set beside
+# FORECAST_HOUR by forecast_maps' minute runs; read by the minimal header.
+FORECAST_MINUTE = 0
 # One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
 # high-res SURFACE tier actually blended over GFS on the current render (global-
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes

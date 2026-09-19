@@ -6068,6 +6068,33 @@ _SUBH = {
 }
 
 
+# ...AND, SINCE THE SAME DAY, THE REAL THING: a fan whose frames are MINUTES.
+# Evan, asked which he wanted: "add real 15-minute steps to the Charts page's
+# time rail". The number a frame is known by stays an INTEGER all the way
+# through -- the rota sorts it, keys its index with it, and hands it back
+# after --fhr, and none of that cares what it counts -- and the run declares
+# its unit: --fhr-unit min. Only the few places that MEAN hours ask
+# (FHR_UNIT): the valid time, the file a frame is read from, the ladder it is
+# snapped to. The four-panel frame above is still what an hourly --fhr draws.
+FHR_UNIT = 'h'            # 'h' | 'min': what the integers after --fhr count
+SUB_MIN = None            # the minute being drawn, on a 'min' run
+SUBH_STEP_MIN = 15
+SUBH_LAST_MIN = 18 * 60
+
+
+def subh_minutes(asked):
+    """Asked-for minutes -> the ones the sub-hourly files hold: the quarter
+    hours from +15 to +18 h. (Minute 0 is the analysis; it is in no wrfsubh
+    record and the hourly chart draws it.)"""
+    got = {int(round(m / float(SUBH_STEP_MIN))) * SUBH_STEP_MIN for m in asked}
+    return sorted(m for m in got if SUBH_STEP_MIN <= m <= SUBH_LAST_MIN)
+
+
+def subh_file_hour(minute):
+    """The wrfsubh file a minute lives in: f03 holds +2:15 to +3:00."""
+    return (int(minute) + 59) // 60
+
+
 def subh_records(idx_text, record):
     """[(minute, offset, end or None)] for one variable's instantaneous
     states in a wrfsubh index, in time order."""
@@ -6094,6 +6121,8 @@ def _run_subh(sub):
                       "18: each hour's frame holds the four quarter hours "
                       "that END at it.")
         return
+    if SUB_MIN is not None:
+        return _run_subh_minute(sub)
     import requests
     import tempfile
     url = _HRRR_PUB.format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour,
@@ -6194,6 +6223,68 @@ def _run_subh(sub):
         f"fcst_hrrr_{sub}_f{FHR:03d}_{valid.strftime('%Y%m%d_%H%MZ')}.png"))
     wm.save_map_buf(buf, out_path)
     return out_path
+
+
+def _subh_style(sub):
+    if sub == 'refc15':
+        cmap, norm = _listed_cmap(_DBZ_COLORS, _DBZ_BOUNDS)
+        return cmap, norm, _DBZ_BOUNDS[0], _DBZ_BOUNDS[::2]
+    bounds = [15, 20, 25, 30, 35, 40, 45, 50, 58, 65, 75, 90]
+    cmap, norm = _listed_cmap(
+        ['#9fd3e6', '#5fb4d8', '#4aa86a', '#9acb4f', '#e6d94a', '#f2b33d',
+         '#ee8a35', '#e2552c', '#c22a2a', '#a01c9c', '#5f1a96'], bounds)
+    return cmap, norm, bounds[0], bounds
+
+
+def _run_subh_minute(sub):
+    """ONE quarter hour as one full-size frame (a --fhr-unit min run)."""
+    record, (lo_ok, hi_ok), what, cb_label = _SUBH[sub]
+    import requests
+    import tempfile
+    url = _HRRR_PUB.format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour,
+                           fhr=FHR)
+    hdr = {'User-Agent': 'FrostByte/1.0'}
+    try:
+        r = requests.get(url + '.idx', headers=hdr, timeout=40)
+        r.raise_for_status()
+        rec = next((t for t in subh_records(r.text, record)
+                    if t[0] == SUB_MIN), None)
+        if rec is None:
+            logging.error(f"HRRR sub-hourly F{FHR:02d} holds no "
+                          f"{record.strip(':')} at +{SUB_MIN} min.")
+            return
+        _m, a, b = rec
+        g = requests.get(url, headers={**hdr, 'Range': (
+            f"bytes={a}-{b}" if b is not None else f"bytes={a}-")},
+            timeout=120)
+        g.raise_for_status()
+        with tempfile.NamedTemporaryFile(suffix='.grib2', delete=False) as tf:
+            tf.write(g.content)
+        try:
+            msgs = _read_grib_messages(tf.name)
+        finally:
+            os.unlink(tf.name)
+        vals, la, lo = _grib_subset(*next(iter(msgs.values())),
+                                    list(wm.EXTENT))
+    except Exception as e:
+        logging.error(f"HRRR sub-hourly fetch failed: {e}")
+        return
+    vals = _phys(vals, lo_ok, hi_ok)
+    if sub == 'gust15':
+        vals = vals * 1.94384
+    cmap, norm, floor, ticks = _subh_style(sub)
+    fig, ax, tray = _open_chart()
+    pm = ax.pcolormesh(lo, la, np.ma.masked_invalid(
+                           np.ma.masked_less(vals, floor)),
+                       cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                       zorder=1.6, shading='auto')
+    _glass_cbar(fig, ax, pm, cb_label, ticks=ticks, extend='max')
+    _finish_chart(fig, ax, tray,
+                  _title(f"{what}, +{SUB_MIN // 60}:{SUB_MIN % 60:02d}"),
+                  f"fcst_hrrr_{sub}_m{SUB_MIN:04d}",
+                  src_line=f"HRRR sub-hourly (wrfsubh) \u00b7 run "
+                           f"{RUN_DT:%d %b %HZ} \u00b7 +{SUB_MIN} min, the "
+                           f"model's state at that quarter hour")
 
 
 def run_refc15(): _run_subh('refc15')
@@ -8026,6 +8117,11 @@ def main(argv=None):
                         help="forecast hour(s): '24', '0,24,48', or "
                              "'0-120/24' (range step defaults to 6). "
                              "Clamped to the model's max hour.")
+    common.add_argument('--fhr-unit', dest='fhr_unit', default='h',
+                        choices=('h', 'min'),
+                        help="what the numbers after --fhr count. 'min' is "
+                             "for the HRRR's 15-minute charts (refc15, "
+                             "gust15): --fhr 15-180/15 is twelve frames.")
     common.add_argument('--run', default='latest', metavar='YYYYMMDDHH',
                         help="pin a specific model cycle instead of the "
                              "newest one (e.g. 2026071518; hourly cycles "
@@ -8261,18 +8357,30 @@ def main(argv=None):
             logging.error(f"--run needs a date and hour like 2026072812 (got '{run_spec}').")
             sys.exit(2)
 
-    hours = _parse_fhr_spec(args.fhr, MODELS[MODEL]['max_fhr'])
+    global FHR_UNIT
+    FHR_UNIT = str(getattr(args, 'fhr_unit', 'h') or 'h')
+    by_minute = FHR_UNIT == 'min'
+    if by_minute and (args.command not in _SUBH or MODEL != 'hrrr'):
+        logging.error("--fhr-unit min is for the HRRR's 15-minute charts "
+                      f"({', '.join(sorted(_SUBH))}, --model hrrr): they are "
+                      "the only fields here posted between the hours.")
+        sys.exit(2)
+    hours = _parse_fhr_spec(args.fhr, SUBH_LAST_MIN if by_minute
+                            else MODELS[MODEL]['max_fhr'])
     _apply_model_patches()
     try:
         # The command decides which feed 'latest' is resolved against, and the
         # furthest hour asked for decides how much of that cycle has to be on
         # the wire before it counts as posted.
-        _resolve_run(args.command, max(hours) if hours else 0)
+        _resolve_run(args.command,
+                     (subh_file_hour(max(hours)) if by_minute else max(hours))
+                     if hours else 0)
     except Exception as e:
         logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)
 
-    hours = _preflight_hours(hours, args.command)
+    hours = (subh_minutes(hours) if by_minute
+             else _preflight_hours(hours, args.command))
     if not hours:
         _explain_no_hours(args.command)
         sys.exit(1)
@@ -8437,7 +8545,14 @@ def main(argv=None):
     def _set_hour(h):
         """Per-frame state, installed by the renderer in whichever process
         draws the frame (this one, or a forked worker)."""
-        global FHR, VALID_DT
+        global FHR, VALID_DT, SUB_MIN
+        if FHR_UNIT == 'min':
+            # h counts MINUTES: the file is the hour it ends in, the valid
+            # time is to the minute, and the header says both
+            SUB_MIN, FHR = int(h), subh_file_hour(h)
+            VALID_DT = (RUN_DT + timedelta(minutes=int(h))) if RUN_DT else None
+            wm.FORECAST_HOUR, wm.FORECAST_MINUTE = FHR, int(h)
+            return
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
         wm.FORECAST_HOUR = h    # analysis-only ICON tier stays out (see wm)
@@ -8449,6 +8564,10 @@ def main(argv=None):
                 else wm.OUTPUT_DIR)
 
     def _valid_label(h):
+        if FHR_UNIT == 'min':
+            v = (RUN_DT + timedelta(minutes=int(h))) if RUN_DT else None
+            return (f"{_md()['label']} +{int(h) // 60}:{int(h) % 60:02d}, "
+                    f"valid {v:%a %d %b %H:%MZ}") if v else None
         v = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
         return f"{_md()['label']}, valid {v:%a %d %b %HZ}" if v else None
 

@@ -386,6 +386,20 @@ var STORE_KEY = "fb.modelpage";
 
 function $(id) { return document.getElementById(id); }
 function pad3(h) { h = Number(h) || 0; return (h < 100 ? (h < 10 ? "00" : "0") : "") + h; }
+/* WHAT A FRAME IS CALLED. A fan's numbers are hours -- or, for a sub-hourly
+   fan (S.unit === "min": the HRRR's 15-minute charts), MINUTES. They stay
+   integers either way, so the grid ids, the built map and the stepping never
+   notice; only the words do. cellText is the short form the rail and a grid
+   cell wear ("024" / "2:15"), frameLabel the one a sentence uses ("F024" /
+   "+2:15") -- fb_model_web.frame_label spells the same thing host-side. */
+function byMinute() { return S.unit === "min"; }
+function cellText(h) {
+  h = Number(h) || 0;
+  if (!byMinute()) return pad3(h);
+  var m = h % 60;
+  return Math.floor(h / 60) + ":" + (m < 10 ? "0" : "") + m;
+}
+function frameLabel(h) { return byMinute() ? "+" + cellText(h) : "F" + pad3(h); }
 function emit(ev) { EVQ.push(ev); }
 function mk(tag, id, cls, text) {
   var e = document.createElement(tag);
@@ -544,7 +558,7 @@ function ensure(h) {
     f.err = true;
     f.img = null;
     var td = (EL.__hourcells || {})[h];
-    if (td) { td.classList.add("err"); td.title = "F" + pad3(h) + " — could not be read"; }
+    if (td) { td.classList.add("err"); td.title = frameLabel(h) + " — could not be read"; }
     if (cur === h) draw();                 // say so, instead of the last picture
     paintProgress();
   };
@@ -610,7 +624,7 @@ var unreadable = null;
 function sayUnreadable(h) {
   var em = $("emptyMsg");
   unreadable = h;
-  em.textContent = "F" + pad3(h) + " could not be read.\n\nIts file is missing or unreadable " +
+  em.textContent = frameLabel(h) + " could not be read.\n\nIts file is missing or unreadable " +
       "(the preview scratch may have been cleared); the grid catches up on the next refresh.";
   em.classList.add("show");
 }
@@ -747,7 +761,7 @@ function show(h, why) {
 }
 function syncHourUI() {
   var bh = builtHours();
-  var lab = cur == null ? "---" : pad3(cur);
+  var lab = cur == null ? "---" : cellText(cur);
   $("slider").textContent = lab;
   placeSlider();
   var tds = EL.__hourcells || {};
@@ -766,7 +780,7 @@ function syncHourUI() {
 function genHourLabel(gh, lab) {
   var tip = (S.labels || {}).genhour || "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
   gh.disabled = false;
-  if (cur != null) { gh.textContent = "Generate F" + lab + " as a file"; gh.title = tip; return; }
+  if (cur != null) { gh.textContent = "Generate " + frameLabel(cur) + " as a file"; gh.title = tip; return; }
   var hrs = String((S.output || {}).fhr || "").split(",").map(function (t) { return t.trim(); })
       .filter(function (t) { return /^\d+$/.test(t); });
   if (hrs.length === 1) {
@@ -1141,10 +1155,10 @@ function buildGrid() {
     if (isSkip(h)) cls += " omit";
     else if (!isBuilt(h)) cls += " unavailable";
     if (h === cur) cls += " selected";
-    var td = mk("td", "fh" + h, cls, pad3(h));
-    td.title = isSkip(h) ? "F" + pad3(h) + " — this model does not post it"
-             : isBuilt(h) ? "F" + pad3(h)
-             : "F" + pad3(h) + " — not built yet; ↻ Build renders it";
+    var td = mk("td", "fh" + h, cls, cellText(h));
+    td.title = isSkip(h) ? frameLabel(h) + " — this model does not post it"
+             : isBuilt(h) ? frameLabel(h)
+             : frameLabel(h) + " — not built yet; ↻ Build renders it";
     td.addEventListener("click", function () {
       if (!isBuilt(h)) return;
       stopLoop();
@@ -1156,8 +1170,8 @@ function buildGrid() {
   host.appendChild(table);
   var n = builtHours().length, skip = (S.skip || []).length, total = hs.length - skip;
   $("hourcount").textContent = !hs.length ? "" :
-      (n === 0 ? "0 of " + total + " hours built" :
-       n + " of " + total + " hours built" + (n < total ? " · filling in" : ""))
+      (n === 0 ? "0 of " + total + (byMinute() ? " frames built" : " hours built") :
+       n + " of " + total + (byMinute() ? " frames built" : " hours built") + (n < total ? " · filling in" : ""))
       + (skip ? " · " + skip + " not posted" : "");
   var bb = $("buildbtn");
   bb.classList.toggle("needed", n < total && !S.building && S.rota !== "off");
@@ -1401,7 +1415,7 @@ function onKey(ev) {
 function saveHour() {
   if (cur == null) { flashStatus("Nothing on screen to save."); return; }
   emit({kind: "save", hour: cur});
-  flashStatus(S.mode === "Forecast" ? "Saving F" + pad3(cur) + " to the output folder…"
+  flashStatus(S.mode === "Forecast" ? "Saving " + frameLabel(cur) + " to the output folder…"
                                     : "Saving this chart to the output folder…");
 }
 function wire() {
