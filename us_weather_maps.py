@@ -1098,7 +1098,13 @@ def _apply_region_patches():
         (lambda lvl, _ext: wm.fetch_icon_upper(lvl, list(wm._ICON_EU_BOX)),
          'ICON-EU/GFS'),
         (wm.fetch_nam3k_upper, 'NAM 3 km/GFS'),
-    ) if SECTOR_KEY == GLOBAL_SECTOR else ())
+    ) if SECTOR_KEY == GLOBAL_SECTOR else (
+        # Alaska, Hawaii and Puerto Rico: the RRFS posts a 3 km / 2.5 km grid
+        # over each, so these sectors are no longer "GFS and nothing finer".
+        # It declines by itself where its grid does not reach (most of the
+        # wide prcarib box is outside the Puerto Rico domain and stays GFS).
+        (wm.fetch_rrfs_upper, 'RRFS/GFS'),
+    ) if SECTOR_KEY in ('alaska', 'hawaii', 'prcarib') else ())
 
     # Thickness-chart precip layer: same GFS feed, forecast-hour aware.
     wm.fetch_precip_rate = lambda extent: wm._fetch_precip_rate_ncss(

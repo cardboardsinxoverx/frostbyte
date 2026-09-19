@@ -535,3 +535,45 @@ def test_aigefs_is_a_table_row_made_of_two_others():
     assert e["idx_alt"]["spr"]["extra"] == g["idx_alt"]["spr"]["extra"]
     assert e["idx"]["prs"] != e["idx"]["sfc"]        # two files here, not one
     assert ".spr." in e["idx_alt"]["spr"]["sfc"] and "ens_only" not in e
+
+
+def test_the_rrfs_tier_reaches_alaska_hawaii_and_puerto_rico(monkeypatch):
+    """us_weather_maps' three outlying sectors are no longer "GFS and nothing
+    finer": the RRFS posts a grid over each. The tier picks the domain the
+    frame overlaps, finds the newest hourly run landing on the chart's hour,
+    asks for one level's five fields as a byte range, and says nothing at all
+    for a frame it does not reach."""
+    import datetime as dt
+    import us_weather_maps as us
+    import weather_maps as wm
+    assert wm._rrfs_domain_for(list(us.US_SECTORS["alaska"][1])) == "ak"
+    assert wm._rrfs_domain_for(list(us.US_SECTORS["hawaii"][1])) == "hi"
+    assert wm._rrfs_domain_for(list(us.US_SECTORS["prcarib"][1])) == "pr"
+    assert wm._rrfs_domain_for([0.0, 40.0, 35.0, 70.0]) is None       # Europe
+    assert wm.fetch_rrfs_upper(50000, [0.0, 40.0, 35.0, 70.0]) is None
+    heads = []
+
+    class R:
+        status_code = 200
+
+    def head(url, timeout=0, allow_redirects=True):
+        heads.append(url)
+        r = R()
+        r.status_code = 200 if ".t13z." in url else 404    # 14Z, 15Z not up yet
+        return r
+
+    monkeypatch.setattr(wm.requests, "head", head)
+    monkeypatch.setattr(wm, "_rrfs_run_cache", {})
+    real = wm.datetime
+
+    class Clock(real):
+        @classmethod
+        def now(cls, tz=None):
+            return real(2026, 9, 19, 16, 20, tzinfo=dt.timezone.utc)
+
+    monkeypatch.setattr(wm, "datetime", Clock)
+    run = wm._rrfs_resolve("hi", real(2026, 9, 19, 16, tzinfo=dt.timezone.utc))
+    assert run == (real(2026, 9, 19, 13, tzinfo=dt.timezone.utc), 3)
+    assert "prslev.2p5km.f003.hi.grib2.idx" in heads[-1]
+    assert "prslev.3km." in wm._RRFS_FILE.format(hh=13, res="3km", fhr=3,
+                                                  dom="ak")

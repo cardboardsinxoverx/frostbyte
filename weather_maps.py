@@ -10042,6 +10042,152 @@ def fetch_nam3k_upper(level, extent):
                 pass
 
 
+# --- RRFS high-res tier for Alaska, Hawaii and Puerto Rico ----------------
+# us_weather_maps draws those three sectors off the GFS because nothing finer
+# reached them ("Nothing finer than 0.25 deg covers Hawaii on THREDDS"). The
+# RRFS does: NCEP posts it on an Alaska grid (3 km) and Hawaii and Puerto Rico
+# grids (2.5 km) beside the CONUS one, hourly, as whole-domain GRIB with .idx
+# sidecars. So it is a TIER here, layered over the base through UA_EXTRA_TIERS
+# the way the NAM nest is layered into the world chart: mixed only where it
+# truly has data, seam feathered, and declined in words when it does not reach.
+# Byte ranges off the index (no filter CGI exists for it); the same road
+# forecast_maps reads the CONUS RRFS down, kept here in miniature so the
+# engine does not import the forecast program.
+_RRFS_PUB = ('https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
+             'rrfs.{ymd}/{hh:02d}/')
+_RRFS_FILE = 'rrfs.t{hh:02d}z.prslev.{res}.f{fhr:03d}.{dom}.grib2'
+# domain -> (grid spacing in the file name, rough lon/lat footprint)
+_RRFS_DOMAINS = {'ak': ('3km', (-180.0, -125.0, 48.0, 75.0)),
+                 'hi': ('2p5km', (-163.5, -152.0, 16.0, 25.0)),
+                 'pr': ('2p5km', (-70.5, -62.0, 15.0, 21.0))}
+# Every how-many points are kept, and the grid's own spacing in km. Alaska's
+# grid is over four million points: at every other one the triangulation alone
+# took two minutes, and 9 km is still finer than anything else that reaches it
+# (ICON is 13). The island grids are small enough to keep at 5 km.
+_RRFS_THIN = {'ak': (3, 3.0), 'hi': (2, 2.5), 'pr': (2, 2.5)}
+_RRFS_SMOOTH_KM = 24.0        # upper-air fields are read at synoptic scale
+_RRFS_MAX_FHR = 18            # every hourly cycle reaches this far
+_RRFS_BLEND = True
+_rrfs_run_cache = {}
+
+
+def _rrfs_domain_for(extent):
+    """The RRFS outlying domain a frame overlaps most, or None."""
+    best, area = None, 0.0
+    for dom, (_res, (w, e, s_, n)) in _RRFS_DOMAINS.items():
+        ow = min(e, extent[1]) - max(w, extent[0])
+        oh = min(n, extent[3]) - max(s_, extent[2])
+        if ow > 0 and oh > 0 and ow * oh > area:
+            best, area = dom, ow * oh
+    return best
+
+
+def _rrfs_resolve(dom, target_dt):
+    """(cycle, fhr) of the newest RRFS run whose file lands on target_dt."""
+    key = target_dt.replace(minute=0, second=0, microsecond=0)
+    if key.tzinfo is None:
+        key = key.replace(tzinfo=timezone.utc)
+    ck = (dom, key)
+    if ck in _rrfs_run_cache:
+        return _rrfs_run_cache[ck]
+    res = _RRFS_DOMAINS[dom][0]
+    start = min(key, datetime.now(timezone.utc).replace(
+        minute=0, second=0, microsecond=0))
+    out = None
+    for back in range(1, 13):                  # a cycle posts ~1-2 h after its hour
+        cyc = start - timedelta(hours=back)
+        fhr = int(round((key - cyc).total_seconds() / 3600.0))
+        if not (0 <= fhr <= _RRFS_MAX_FHR):
+            continue
+        url = (_RRFS_PUB.format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
+               + _RRFS_FILE.format(hh=cyc.hour, res=res, fhr=fhr, dom=dom)
+               + '.idx')
+        try:
+            if requests.head(url, timeout=10,
+                             allow_redirects=True).status_code == 200:
+                out = (cyc, fhr)
+                break
+        except Exception:
+            continue
+    _rrfs_run_cache[ck] = out
+    return out
+
+
+def fetch_rrfs_upper(level, extent):
+    """RRFS isobaric fields at `level` Pa for a frame over Alaska, Hawaii or
+    Puerto Rico, valid at the chart's hour, in fetch_upper_air_model's dict
+    (2-D lat/lon). None on any miss, and the caller keeps its base."""
+    if not _RRFS_BLEND:
+        return None
+    dom = _rrfs_domain_for(extent)
+    if dom is None:
+        return None
+    target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+    run = _rrfs_resolve(dom, target)
+    if run is None:
+        logging.info(f"RRFS ({dom}): no run lands on this hour; no 3 km tier.")
+        return None
+    cyc, fhr = run
+    mb = int(level / 100)
+    url = (_RRFS_PUB.format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
+           + _RRFS_FILE.format(hh=cyc.hour, res=_RRFS_DOMAINS[dom][0],
+                               fhr=fhr, dom=dom))
+    logging.info(f"Fetching RRFS {dom.upper()} {mb} hPa "
+                 f"({cyc:%Y-%m-%d %HZ} F{fhr:03d})...")
+    import tempfile
+    path = None
+    try:
+        rows = []
+        for ln in requests.get(url + '.idx', timeout=60).text.splitlines():
+            part = ln.split(':')
+            if len(part) >= 6 and part[1].isdigit():
+                rows.append([part[3], part[4], int(part[1]), None])
+        for a_, b_ in zip(rows, rows[1:]):
+            a_[3] = b_[2]
+        want = [r for r in rows if r[1] == f'{mb} mb'
+                and r[0] in ('HGT', 'TMP', 'RH', 'UGRD', 'VGRD')]
+        if len(want) < 4:
+            logging.info(f"RRFS ({dom}): no {mb} mb level in this file.")
+            return None
+        lo_, hi_ = min(r[2] for r in want), max(
+            (r[3] or 0) for r in want) or None
+        r = requests.get(url, timeout=180, headers={
+            'Range': f"bytes={lo_}-{'' if hi_ is None else hi_ - 1}"})
+        r.raise_for_status()
+        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+        tf.write(r.content); tf.close(); path = tf.name
+        msgs = _read_grib_msgs_small(path)
+        if 'gh' not in msgs:
+            return None
+        s_, km = _RRFS_THIN[dom]
+        sigma = _RRFS_SMOOTH_KM / (km * s_)
+
+        def fld(name, lo, hi):
+            if name not in msgs:
+                return None
+            v = np.asarray(msgs[name][0], dtype='float64')
+            v[(v < lo) | (v > hi)] = np.nan
+            # smooth at full resolution FIRST, then thin: thinning first
+            # aliases the 3 km detail into the points that are kept
+            return _nan_gaussian(v, sigma * s_)[::s_, ::s_]
+        lat = np.asarray(msgs['gh'][1], dtype='float64')[::s_, ::s_]
+        lon = np.asarray(msgs['gh'][2], dtype='float64')[::s_, ::s_]
+        lon = np.where(lon > 180.0, lon - 360.0, lon)
+        fb_banner.note_source(f"RRFS RUN {cyc:%H}Z")
+        return {'lat': lat, 'lon': lon, 'hgt': fld('gh', -800, 35000),
+                'u': fld('u', -175, 175), 'v': fld('v', -175, 175),
+                'temp': fld('t', 150, 340), 'rh': fld('r', 0, 105)}
+    except Exception as e:
+        logging.warning(f"RRFS ({dom}) tier unavailable ({e}); base model only.")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 # --- ICON (DWD) high-res tier for the OCONUS adapters ---------------------
 # The OCONUS adapters are GFS-only (0.25 deg ~25 km). ICON blends a higher-res
 # tier over that GFS base:
