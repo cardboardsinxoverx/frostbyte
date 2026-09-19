@@ -223,7 +223,7 @@ _TIME_TARGET = None       # aware target hour, or None = live (path untouched)
 _TIME_LEAD_H = 0          # hours ahead of NOW; 0 = the observed/archive side
 _TIME_HOURLY = None       # off-grid target's (cycle_dt, fhr) on NOMADS
 _TIME_MODEL = "blend"     # "blend" | "gfs" | "ecmwf" — see the block above
-_TIME_ECMWF = None        # ecmwf pick's (run_dt, fhr) on data.ecmwf.int
+_TIME_ECMWF = None        # ecmwf pick's (run_dt, fhr) in ECMWF's open data
 _EC_CONSENSUS = None      # blend-forecast consensus (run_dt, fhr) | False
 _EC_USED = False          # did the LAST blend actually mix ECMWF in?
 
@@ -237,11 +237,11 @@ _GFS_HOURLY_PUB = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/"
 _GFS_HOURLY_FILE = "gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}"
 _GFS_HOURLY_CYCLES = (0, 6, 12, 18)
 
-# ECMWF IFS open data (CC-BY-4.0): forecast_maps' own endpoints, restated
-# here because that module's URL builders read ITS model registry through a
-# process global this subprocess never sets. Byte-range fetch off the
-# .index sidecar — the whole global message costs ~1-2 MB, no filter CGI.
-_EC_BASE = "https://data.ecmwf.int/forecasts"
+# ECMWF IFS open data (CC-BY-4.0). The endpoints and the fetching are
+# fb_ecmwf_open's (the cloud mirrors before the throttled portal, one
+# kept-alive session, every message kept on disk); what stays here is the
+# posting grid the resolver walks. Byte-range fetch off the .index sidecar —
+# the whole global message costs ~1-2 MB, no filter CGI.
 _EC_CYCLES = (0, 12)
 _EC_STEP_H = 3            # posting grid to +144...
 _EC_COARSE_H = 6          # ...then this to +360
@@ -493,18 +493,27 @@ def _fetch_gfs_pwat_hourly(_extent):
 
 # ---------------------------------------------------------------------------
 # ECMWF IFS open data — the picker's second model, and the blend's forecast
-# consensus partner. forecast_maps' byte-range idiom (its URL builders read
-# that module's process globals, so the mechanics are restated here), the
-# engine's own small-GRIB decode, the hourly road's fold.
-def _ec_url(run, fhr):
-    return (f"{_EC_BASE}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/oper/"
-            f"{run:%Y%m%d%H}0000-{int(fhr)}h-oper-fc.grib2")
-
-
-def _ec_index_url(run, fhr):
-    """The open-data index sidecar REPLACES the '.grib2' suffix —
-    forecast_maps learned the other spelling 404s (2026-07-15)."""
-    return _ec_url(run, fhr)[: -len(".grib2")] + ".index"
+# consensus partner. The fetching is fb_ecmwf_open's, the module forecast_maps
+# reads the same files through: this used to be that module's OLD idiom
+# restated — the index, then one fresh connection per message, all of it
+# against data.ecmwf.int, nothing kept — which was measured there at 96 s of
+# wall clock for 14 s of work (2026-09-19; the portal throttles by address).
+# Here it is the engine's own small-GRIB decode and the hourly road's fold.
+def _ec_step_posted(run, fhr):
+    """Is step `fhr` of cycle `run` up on ANY open-data mirror? Asked of the
+    step's OWN index, not the cycle's step 0 (fb_ecmwf_open.posted): a cycle
+    posts its hours in order, and one that has started is not one that has
+    reached this lead — the resolver below has to walk on to the cycle
+    before it, as it always did. The index read here is kept (memory, then
+    disk), so the fetch that follows does not ask for it again. False on any
+    failure: an unreachable step is not a posted one."""
+    try:
+        import fb_ecmwf_open
+        return bool(fb_ecmwf_open.index(run, fhr))
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug("ECMWF posting probe: %s F%03d is not up (%s)",
+                      f"{run:%Y%m%d%H}", int(fhr), e)
+        return False
 
 
 def _resolve_ecmwf(target):
@@ -513,7 +522,6 @@ def _resolve_ecmwf(target):
     on the 3-hourly grid (6-hourly past +144), probed by the .index
     sidecar. None when no posted cycle lands there — the callers refuse in
     words rather than snap, exactly the hourly road's rule."""
-    import requests
     from datetime import datetime, timedelta, timezone
     key = target.replace(minute=0, second=0, microsecond=0)
     if key.tzinfo is None:
@@ -531,57 +539,28 @@ def _resolve_ecmwf(target):
                 continue
             if fhr > _EC_FINE_MAX_FHR and fhr % _EC_COARSE_H:
                 continue
-            try:
-                if requests.head(_ec_index_url(run, fhr), timeout=20,
-                                 allow_redirects=True).status_code == 200:
-                    return run, fhr
-            except Exception:                                  # noqa: BLE001
-                continue
+            if _ec_step_posted(run, fhr):
+                return run, fhr
     return None
 
 
 def _ec_msgs(run_fhr, selectors):
     """Selected messages of one open-data file, decoded and folded:
-    match `selectors` (param/levtype/levelist dicts) against the .index
-    sidecar, byte-range only those messages (~1-2 MB each, global 0.25°),
-    read with the engine's own small-GRIB reader, fold 0..360 onto the
-    blend's −180..180 run. None on any failure — callers degrade or
-    refuse, never guess."""
-    import json
+    `selectors` (param/levtype/levelist dicts) are matched against the
+    step's .index and only those messages come down (~1-2 MB each, global
+    0.25°) — fb_ecmwf_open's work, in index order, each one checked whole
+    and kept on disk — then read with the engine's own small-GRIB reader
+    and folded 0..360 onto the blend's −180..180 run. None on any failure,
+    a selector list the index does not answer included — callers degrade
+    or refuse, never guess."""
     import os
     import tempfile
-    import requests
     import weather_maps as wm
     run, fhr = run_fhr
-    url = _ec_url(run, fhr)
     path = None
     try:
-        idx = requests.get(_ec_index_url(run, fhr), timeout=60)
-        idx.raise_for_status()
-        picks = []
-        for line in idx.text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            for sel in selectors:
-                if all(str(e.get(k, "")) == str(v) for k, v in sel.items()):
-                    picks.append((int(e["_offset"]), int(e["_length"])))
-                    break
-        if not picks:
-            logging.warning("ECMWF open data: nothing in the index matched "
-                            "%s", selectors)
-            return None
-        blob = b""
-        for off, length in picks:
-            r = requests.get(url, timeout=180,
-                             headers={"Range":
-                                      f"bytes={off}-{off + length - 1}"})
-            r.raise_for_status()
-            blob += r.content
+        import fb_ecmwf_open
+        blob = fb_ecmwf_open.fetch(run, fhr, selectors)
         tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
         tf.write(blob)
         tf.close()
@@ -700,7 +679,8 @@ def _fetch_ecmwf_pwat_browse(_extent):
 def _ec_consensus_run():
     """The consensus partner's landing cycle, resolved once per build and
     remembered — including the answer 'no' (False), so a five-level
-    thickness build does not probe data.ecmwf.int five times to hear it."""
+    thickness build does not probe the open-data mirrors five times to
+    hear it."""
     global _EC_CONSENSUS
     if _EC_CONSENSUS is None:
         r = None
