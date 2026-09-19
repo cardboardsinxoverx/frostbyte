@@ -23275,24 +23275,9 @@ class WeatherLauncherApp(QMainWindow):
                     "Norfolk Island": "himawari_norfolk", "Coral Sea Is.": "himawari_coral_sea",
                 },
             },
-            "Himawari-9 (SLIDER)": {
-                "pos": "0.0°, 140.7°E", "prods": slider_sector_prods,
-                "sectors": {
-                    "Full Disk": "hs_fulldisk", "Storm Floater": "himawari_floater",
-                    "Northern Hemisphere": "hs_himawari_nh", "Southern Hemisphere": "hs_himawari_sh",
-                    "W. Pacific": "hs_himawari_wpac", "Japan": "hs_himawari_japan",
-                    "Philippines": "hs_himawari_philippines",
-                    "SE Asia (Indochina/Bangladesh)": "hs_himawari_seasia",
-                    "Indonesia": "hs_himawari_indonesia", "China / Mongolia": "hs_himawari_china",
-                    "Australia": "hs_himawari_australia", "New Zealand": "hs_himawari_nz",
-                    "Australia — WA": "hs_himawari_au_wa", "Australia — NT": "hs_himawari_au_nt",
-                    "Australia — SA": "hs_himawari_au_sa", "Australia — QLD": "hs_himawari_au_qld",
-                    "Australia — NSW": "hs_himawari_au_nsw", "Australia — VIC": "hs_himawari_au_vic",
-                    "Australia — TAS": "hs_himawari_au_tas", "Christmas Island": "hs_himawari_christmas_i",
-                    "Cocos (Keeling) Is.": "hs_himawari_cocos", "Ashmore & Cartier": "hs_himawari_ashmore",
-                    "Norfolk Island": "hs_himawari_norfolk", "Coral Sea Is.": "hs_himawari_coral_sea",
-                },
-            },
+            # No second "Himawari-9 (SLIDER)" bird: two Himawaris in the Bird
+            # menu read as a trick question. The raw-band bird above is the one;
+            # sat.py still renders the hs_* SLIDER sectors from its CLI.
             "Meteosat 0° (SEVIRI)": {
                 "pos": "0.0°, 0.0°", "prods": eum_prods,
                 "sectors": {
