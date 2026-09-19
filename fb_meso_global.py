@@ -2301,7 +2301,11 @@ PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
                   # ...and the winter rows that are one stack's arithmetic
                   "colmaxt", "kratio",
                   # ...and the dynamic tropopause
-                  "pv2pres", "pv2theta")
+                  "pv2pres", "pv2theta",
+                  # COD's two glyph charts. The globe can carry their FILLS
+                  # (SBCAPE, 0-6 km shear) and no glyphs, so they are listed
+                  # here for the engine's sake and are not on Browse's menu.
+                  "crossover", "hodomap")
 
 
 def _ladder_fmeta(spec, cm):
