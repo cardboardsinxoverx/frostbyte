@@ -27011,8 +27011,14 @@ class WeatherLauncherApp(QMainWindow):
             # carries no look: with Saved look on Broadcast, a Generate was
             # answered with plate-less, watermark-less frames and no MP4. So
             # a Broadcast Generate renders, as the dropdown says it does.
+            #
+            # Asked of the LOOK, not of _saved_look_env: that used to mean the
+            # same thing (every fan script took FB_LITE on Minimal), and
+            # stopped meaning it the day a run began writing both looks and
+            # the env went away -- a gate reading its truthiness then never
+            # opened, and every animated Generate rendered a fan it had.
             warm = (self._fan_lookup(spec["key"])
-                    if self._saved_look_env(spec["command"]) else None)
+                    if self.saved_look() == "minimal" else None)
             # WHOLE, or not at all. A part-built fan is exactly right to
             # browse on the model page, where the missing squares are visible
             # and say so — and exactly wrong to hand to a player as "your
