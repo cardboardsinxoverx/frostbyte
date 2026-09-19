@@ -47,6 +47,17 @@ import fb_meso_web
 RAMP = [[0, 0, 255], [255, 0, 0]]
 LO, HI = 20.0, 80.0
 
+# The thickness page's two CATEGORICAL layers, with the metas
+# fb_meso_global.build_thickness_tile ships: the precip-rate wash (a band
+# index per node, 0 dry, 1..7 the ladder, 8 the over colour, one alpha) and
+# boxology (a signed band per node, alpha deepening with the band).
+PCP_META = {"levels": [0.2, 0.5, 1, 2, 4, 8, 16, 32],
+            "colors": ["#9BE29B", "#4FCB4F", "#1FA81F", "#F7F754",
+                       "#F7B32B", "#EE5A2A", "#C21F1F"],
+            "over": "#7A0F0F", "alpha": 0.9}
+BOX_META = {"warm": "#FF4536", "cold": "#2E7DFF",
+            "alpha": [0.22, 0.31, 0.4, 0.49, 0.58, 0.67, 0.75, 0.82]}
+
 
 def _fmeta():
     # alpha 1.0: the fixture page carries no relief, so an opaque fill is
@@ -55,17 +66,27 @@ def _fmeta():
             "ramp": RAMP, "alpha": 1.0}
 
 
-def _world(order, field_of):
+def _world(order, field_of, fmeta=None, lons=None, pcp_of=None, box_of=None,
+           step=1.0):
     """A 1-degree world tile whose rows run `order` ("north" = descending
     latitude, the thermodynamic stack; "south" = ascending, the upper-air
     families). `field_of(gx, gy)` is written in GEOGRAPHY, so the same
-    weather comes out whichever way up the array is."""
+    weather comes out whichever way up the array is -- and so are `pcp_of`
+    and `box_of`, the thickness page's two categorical layers. `lons` and
+    `step` are for the dateline tests, whose whole subject is a longitude
+    axis that is not -180..180 at one degree."""
     lats = np.linspace(90, -90, 181) if order == "north" \
         else np.linspace(-90, 90, 181)
-    gx, gy = np.meshgrid(np.linspace(-180, 180, 361), lats)
+    gx, gy = np.meshgrid(np.linspace(-180, 180, 361) if lons is None
+                         else lons, lats)
+    layers = {}
+    if pcp_of is not None:
+        layers.update(pcp=pcp_of(gx, gy), pcp_meta=PCP_META)
+    if box_of is not None:
+        layers.update(box=box_of(gx, gy), box_meta=BOX_META)
     t = fb_meso_web.tile(gx, gy, None, None, name="Global",
-                         field=field_of(gx, gy), fmeta=_fmeta(),
-                         step_deg=1.0)
+                         field=field_of(gx, gy), fmeta=fmeta or _fmeta(),
+                         step_deg=step, **layers)
     assert (t["extent"][2] > t["extent"][3]) == (order == "north"), (
         "the fixture no longer reproduces a %s-first tile" % order)
     return t
@@ -323,3 +344,199 @@ def test_the_docked_pane_opens_on_the_value_sampler(tmp_path):
             % (road, bare))
     assert _near(bare["sheet"], bare["value"], 12), bare
 
+
+# ---- the thickness page's categorical layers, on BOTH roads ---------------
+# fieldRGBA has always composited the precip-rate wash and (behind the
+# Boxology switch) the advection boxes over the ground-blended fill. The world
+# sheet never carried either, so on the thickness globe the weather itself --
+# "where it is actually raining" -- went out the moment a drag started and
+# came back on release. Same complaint as every test above, one more layer.
+
+def _thickness_fmeta():
+    """The thickness chart's own 0.60 fill alpha. Over a relief that makes
+    the ORDER the layers go down in a number: fill*fa + ground*(1-fa), THEN
+    the boxes, THEN the rain. Rain blended into the fill before the ground
+    went under it would be 28 counts redder than this."""
+    return dict(_fmeta(), label="1000-500 mb Thickness (dam)", alpha=0.6)
+
+
+def _block(gx, gy, w, e, s, n):
+    return (gx >= w) & (gx <= e) & (gy >= s) & (gy <= n)
+
+
+def _flat50(gx, gy):
+    return np.full(gx.shape, 50.0)          # ramp(50): purple, R == B
+
+
+def _rain(gx, gy):
+    """Band 3 (green) over Australia's longitudes, SOUTH of the equator only
+    so a mirrored layer is a miss; the over colour in the South Atlantic;
+    band 1 inside the warm box below, to pin which of the two lands last."""
+    p = np.zeros(gx.shape, dtype="uint8")
+    p[_block(gx, gy, 100, 140, -40, -10)] = 3
+    p[_block(gx, gy, -40, -10, -40, -10)] = 8
+    p[_block(gx, gy, -90, -70, 30, 40)] = 1
+    return p
+
+
+def _boxes(gx, gy):
+    b = np.zeros(gx.shape, dtype="int16")
+    b[_block(gx, gy, -100, -60, 20, 50)] = 3        # warm, alpha 0.40
+    b[_block(gx, gy, 20, 60, 20, 50)] = -5          # cold, alpha 0.58
+    return b
+
+
+def _rainy(px):
+    return bool(px) and px[1] > px[0] + 60 and px[1] > px[2] + 60
+
+
+@pytest.mark.parametrize("order", ["south", "north"])
+def test_the_sheet_carries_the_precip_wash(tmp_path, order):
+    """Inside a rain band both roads paint the band, the same colour; outside
+    it neither does. Both row orders: the layer rides the tile's grid byte for
+    byte, so southFirst turns it over with the field, and a sheet that laid a
+    north-first tile's rain down unturned would put Australia's weather over
+    Japan."""
+    tile = _world(order, _flat50, fmeta=_thickness_fmeta(), pcp_of=_rain)
+    wet, dry, over, mirror = _two(
+        tmp_path, [tile],
+        [(120.0, -25.0), (60.0, -25.0), (-25.0, -25.0), (120.0, 25.0)],
+        meta=_gray_relief())
+    assert _rainy(wet["value"]), (
+        "the fixture's rain is not on the VALUE road: %r" % (wet,))
+    assert _rainy(wet["sheet"]), (
+        "the WORLD SHEET has no precip wash (%s-first tile): every drag "
+        "frame of the thickness globe loses the rain: %r" % (order, wet))
+    assert _near(wet["sheet"], wet["value"], 12), (
+        "the rain is on both roads and not the same colour -- the layers "
+        "went down in a different order: %r" % (wet,))
+    for name, g in (("dry", dry), ("mirror", mirror)):
+        assert not _rainy(g["sheet"]) and not _rainy(g["value"]), (name, g)
+        assert _near(g["sheet"], g["value"], 12), (name, g)
+    # band n+1 is the OVER colour, not an index off the end of the ladder
+    for road in ("sheet", "value"):
+        px = over[road]
+        assert px[0] > px[1] + 60 and px[0] > px[2] + 60, (road, over)
+    assert _near(over["sheet"], over["value"], 12), over
+
+
+def test_the_sheet_carries_boxology_when_the_switch_is_on(tmp_path):
+    """Boxology is the chart's opt-in: off until FB_BOX(true), and the sheet
+    has to follow the switch BOTH ways -- it is built once and kept, so a
+    switch that does not invalidate it leaves the drag frame showing the
+    state the page opened in. Where a box and a rain band overlap the box
+    goes down first and the rain over it (the chart's zorder), which at these
+    alphas is 57 counts of green apart from the other order."""
+    tile = _world("south", _flat50, fmeta=_thickness_fmeta(),
+                  pcp_of=_rain, box_of=_boxes)
+    warm_pt, cold_pt, both_pt = (-80.0, 25.0), (40.0, 35.0), (-80.0, 35.0)
+    off, _on, warm, cold, both, wet, _off, again = _two(
+        tmp_path, [tile],
+        [warm_pt, "(FB_BOX(true), 1)", warm_pt, cold_pt, both_pt,
+         (120.0, -25.0), "(FB_BOX(false), 1)", warm_pt],
+        meta=_gray_relief())
+    for road in ("sheet", "value"):
+        px = off[road]
+        assert abs(px[0] - px[2]) <= 12, (
+            "boxology is drawn on the %s road with the switch OFF: %r"
+            % (road, off))
+    assert warm["value"][0] > warm["value"][2] + 40, warm
+    assert cold["value"][2] > cold["value"][0] + 40, cold
+    for name, g in (("warm box", warm), ("cold box", cold),
+                    ("rain over a warm box", both), ("rain", wet)):
+        assert _near(g["sheet"], g["value"], 12), (
+            "%s: the world sheet and the sampler disagree with the "
+            "Boxology switch ON: %r" % (name, g))
+    assert _near(again["sheet"], off["sheet"], 4) \
+        and _near(again["value"], off["value"], 4), (
+        "switching Boxology back OFF left the boxes on a road: %r -> %r"
+        % (off, again))
+
+
+def test_an_insets_rain_lands_inside_its_feather(tmp_path):
+    """An inset over a base is laid through its own scratch so its feathered
+    edge survives (see composite). Its categorical layers go into that SAME
+    scratch, after the ground: at the core the two roads agree, and in the
+    feather band the rain thins with the tile it belongs to instead of
+    pasting a hard green rectangle back over the handoff."""
+    base = _world("south", lambda gx, gy: np.full(gx.shape, 30.0),
+                  fmeta=_thickness_fmeta())
+    lon = np.arange(-125.0, -66.0 + 0.5, 0.5)
+    lat = np.arange(24.0, 50.0 + 0.5, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    inset = fb_meso_web.tile(gx, gy, None, None, name="CONUS",
+                             field=np.full(gx.shape, 70.0),
+                             fmeta=_thickness_fmeta(), step_deg=0.5,
+                             pcp=np.full(gx.shape, 3, dtype="uint8"),
+                             pcp_meta=PCP_META)
+    core, seam = _two(tmp_path, [base, inset],
+                      [(-100.0, 37.0), (-124.7, 37.0)], meta=_gray_relief())
+    assert core["tile"] == "CONUS", core
+    assert _rainy(core["value"]) and _rainy(core["sheet"]), (
+        "the inset's rain is missing from a road: %r" % (core,))
+    assert _near(core["sheet"], core["value"], 12), core
+    # 0.3 of 1.5 degrees in: four parts base to one part inset on the sheet
+    assert not _rainy(seam["sheet"]) and seam["sheet"][2] > seam["sheet"][1], (
+        "the inset's rain runs hard to its edge on the world sheet, over "
+        "the feather: %r" % (seam,))
+
+
+# ---- the dateline ----------------------------------------------------------
+
+def test_a_periodic_grid_closes_at_the_dateline(tmp_path):
+    """The thermodynamic stack ships GFS's own longitudes folded to
+    -179.75..180.0: every meridian ONCE, so the grid is periodic and the cell
+    between its last column (180) and its first (-179.75) belongs to nobody.
+    Both renderers left it bare -- a quarter-degree seam of background from
+    pole to pole on 36 products. Here at 1 degree (-179..180), with 30 kt in
+    the 180 column and 70 in the -179 one, so covering the strip is not
+    enough: it has to be the interpolation ACROSS the seam, blue at -180
+    turning red by -179, on both roads, and the hover has to answer there."""
+    def seam(gx, gy):
+        return np.where(gx >= 179.5, 30.0, np.where(gx <= -178.5, 70.0, 50.0))
+
+    tile = _world("north", seam, lons=np.arange(-179.0, 180.5, 1.0))
+    assert tile["extent"][:2] == [-179.0, 180.0], tile["extent"]
+    asks = [(-179.75, 10.0), (-179.5, 10.0), (-179.25, 10.0), (179.5, 10.0)]
+    got = _two(tmp_path, [tile], asks)
+    for (lo, la), g in zip(asks, got):
+        assert g["data"] is not None, (
+            "the hover has no answer at %.2f: %r" % (lo, g))
+        for road in ("sheet", "value"):
+            assert _filled(g[road]), (
+                "the %s road is BARE at %.2f, inside a grid that covers "
+                "every meridian: %r" % (road, lo, g))
+        assert _near(g["sheet"], g["value"], 30), (lo, g)
+    for road in ("sheet", "value"):
+        reds = [g[road][0] for g in got[:3]]
+        assert reds == sorted(reds) and reds[-1] - reds[0] > 50, (
+            "the %s road fills the seam but does not interpolate across "
+            "it: %r" % (road, reds))
+
+
+def test_a_grid_with_no_dateline_column_is_closed_across_it(tmp_path):
+    """The storm globe's dust tile: -179.75 .. 179.75, a whole planet with NO
+    column on the 180th meridian, so the seam is TWO cells wide and there is
+    no far column to copy. The pad is the tile's own row read round the seam
+    -- here the blend of its two edge columns -- so the strip is covered on
+    BOTH sides of the dateline and the field runs straight across it: 40 kt
+    in the last column, 60 in the first, rising eastward through the seam on
+    both roads."""
+    def seam(gx, gy):
+        return np.where(gx >= 179.6, 40.0, np.where(gx <= -179.6, 60.0, 50.0))
+
+    tile = _world("south", seam, lons=np.arange(-179.75, 180.0, 0.25),
+                  step=0.25)
+    assert tile["extent"][:2] == [-179.75, 179.75], tile["extent"]
+    assert tile["shape"][1] == 1439, tile["shape"]
+    asks = [(179.85, 10.0), (179.97, 10.0), (-179.97, 10.0), (-179.85, 10.0)]
+    got = _two(tmp_path, [tile], asks)
+    for (lo, la), g in zip(asks, got):
+        assert g["data"] is not None, (lo, g)
+        for road in ("sheet", "value"):
+            assert _filled(g[road]), (
+                "the %s road is BARE at %.2f: %r" % (road, lo, g))
+        assert _near(g["sheet"], g["value"], 30), (lo, g)
+    for road in ("sheet", "value"):
+        reds = [g[road][0] for g in got]
+        assert reds == sorted(reds) and reds[-1] - reds[0] > 25, (road, reds)

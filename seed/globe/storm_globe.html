@@ -1199,6 +1199,102 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     if (e && e[2] > e[3]) tt.ex = [e[0], e[1], e[3], e[2]];
   }
 
+  /* ---- ...and a WHOLE PLANET is closed, at the same door --------------
+     The families southFirst exists for come off GFS's own longitudes folded
+     to -179.75 .. 180.0: every meridian exactly ONCE. That is a whole
+     planet of data in a tile that does not reach round it -- the cell
+     between the last column (180) and the first (-179.75) belongs to
+     neither edge, so tileHas answered "no tile" across it and the sheet's
+     box stopped a quarter-degree short: a seam of bare background from pole
+     to pole down the dateline, on both renderers, on 36 products. The storm
+     globe had the same seam on the other side and wider (its environment
+     grids stop at 179.5; SST is cell-centred, an eighth of a degree short
+     at both ends; dust has no 180 column at all). The upper-air and surface
+     families never showed it, because the engine pads their mesh past the
+     seam (-180.5 .. 180.25) before it gets here -- so that is what this
+     does for the rest: the grid is carried on at its own spacing until it
+     is past +-180, on whichever side stops short.
+
+     A pad column is the tile's own row read ROUND THE SEAM: where the grid
+     is exactly periodic -- one more column would land on the first one's
+     meridian, the GFS case -- that is the far edge's column, byte for
+     byte; otherwise it is the two columns either side of that longitude,
+     blended the way bilinVal blends (0 is no data and drops out), or the
+     nearer one where the bytes are categories. With them in place the
+     seam cell interpolates like every other cell -- in tileVal, in the
+     NEAREST reads of the categorical layers, in the hover and on the sheet
+     -- without any of them having to know that longitude wraps.
+
+     Which tiles: the ones that ARE the planet, short only by half a degree
+     or by one of their own cells. A tile that merely reaches near the
+     dateline has real edges and keeps them.
+
+     Fresh arrays and a fresh extent, for southFirst's reason. */
+  function seamPad(a, nx, ny, pads, pw, cat) {
+    var nn = nx + pads.length, out = new Uint8Array(nn * ny), r, k;
+    for (r = 0; r < ny; r++)
+      out.set(a.subarray(r * nx, (r + 1) * nx), r * nn + pw);
+    for (k = 0; k < pads.length; k++) {
+      var P = pads[k], f = P.f;
+      for (r = 0; r < ny; r++) {
+        var b0 = a[r * nx + P.c0], b1 = a[r * nx + P.c1];
+        if (cat) { out[r * nn + P.dst] = f < 0.5 ? b0 : b1; continue; }
+        var w0 = b0 ? 1 - f : 0, w1 = b1 ? f : 0, w = w0 + w1;
+        out[r * nn + P.dst] = w < 0.5 ? 0
+                              : Math.round((b0 * w0 + b1 * w1) / w);
+      }
+    }
+    return out;
+  }
+  function wrapSeam(tt) {
+    var fe = tt.fex, nx = tt.nx, ny = tt.ny, k;
+    if (!fe || !(nx > 2) || !ny) return;
+    var span = fe[1] - fe[0], gap = 360 - span, dx = span / (nx - 1);
+    if (!(gap > 1e-6) || !(dx > 0)) return;       /* closed already */
+    if (!(gap <= 0.5 + 1e-6 || gap <= 1.05 * dx)) return;
+    /* the viewer asks in -180 .. 180; a grid folded any other way is not
+       one this can close */
+    if (fe[0] < -180 - 1e-6 || fe[1] > 180 + 1e-6) return;
+    var planes = [tt.spd, tt.u, tt.v, tt.fld];
+    var cats = ["box", "boxt", "pcp"];
+    /* all of them or none: one array left at the old width under the new
+       nx would be read a column out, every row */
+    for (k = 0; k < planes.length; k++)
+      if (planes[k] && planes[k].q.length !== nx * ny) return;
+    for (k = 0; k < cats.length; k++)
+      if (tt[cats[k]] && tt[cats[k]].length !== nx * ny) return;
+    var pw = Math.max(0, Math.ceil((fe[0] + 180) / dx - 1e-6));
+    var pe = Math.max(0, Math.ceil((180 - fe[1]) / dx - 1e-6));
+    var pads = [];
+    /* the periodic row, read `deg` east of column 0 */
+    function from(deg, dst) {
+      var c0, c1, f;
+      deg = ((deg % 360) + 360) % 360;
+      if (deg <= span) {
+        c0 = Math.min(nx - 2, Math.floor(deg / dx)); c1 = c0 + 1;
+        f = deg / dx - c0;
+      } else { c0 = nx - 1; c1 = 0; f = (deg - span) / gap; }
+      if (f < 1e-6) f = 0; else if (f > 1 - 1e-6) f = 1;   /* a copy */
+      pads.push({dst: dst, c0: c0, c1: c1, f: f});
+    }
+    for (k = 1; k <= pw; k++) from(360 - k * dx, pw - k);
+    for (k = 1; k <= pe; k++) from(k * dx - gap, pw + nx - 1 + k);
+    for (k = 0; k < planes.length; k++)
+      if (planes[k]) {
+        planes[k].q = seamPad(planes[k].q, nx, ny, pads, pw, false);
+        planes[k].w = nx + pads.length;
+      }
+    for (k = 0; k < cats.length; k++)
+      if (tt[cats[k]]) tt[cats[k]] = seamPad(tt[cats[k]], nx, ny, pads, pw,
+                                             true);
+    var shared = tt.ex === fe;
+    tt.nx = nx + pads.length;
+    tt.fex = [fe[0] - pw * dx, fe[1] + pe * dx, fe[2], fe[3]];
+    /* a PICTURE tile keeps its box, shared extent or not: only its numbers
+       can be closed, and a wider box would stretch the chart to fill it */
+    if (shared && !tt.img) tt.ex = tt.fex;
+  }
+
   /* One entry per stitched product. D.tiles arrives biggest-area first, so
      painting in order lands a tight regional tile ON TOP of a broad one. */
   function buildTiles() {
@@ -1240,6 +1336,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                  globes) has its step inferred from the values instead. */
               isos: t.iso_step || isoStep(t.iso),
               box: null, boxm: null, boxt: null, pcp: null, pcpm: null,
+              /* the categorical layers as a picture, for the world sheet,
+                 and the Boxology state it was painted for: see paintCats */
+              kv: null, kvBox: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
         var tb = T[T.length - 1];
@@ -1281,6 +1380,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       }
       /* LAST, once every per-node layer is on the tile: see southFirst */
       southFirst(T[T.length - 1]);
+      wrapSeam(T[T.length - 1]);
     }
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
@@ -2043,12 +2143,16 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      paints the equatorial disc it had already drawn into the polar frame.
      COMPn and OV.built are the two ways the PICTURES can move under a
      still camera: a tile finishing its decode rebuilds the composite
-     sheet, and a fresh bundle is a fresh sky. */
+     sheet, and a fresh bundle is a fresh sky. FB_BOX_ON is the one switch
+     that lives outside LY: the boxes are painted INTO the disc by either
+     renderer, so a disc cached with them off is the wrong picture once
+     they are on. */
   function viewSig() {
     return [mode, O.clon, O.clat, O.R, P.lon0, P.nrim, P.srim, W, H,
             LY.sat ? 1 : 0, LY.radar ? 1 : 0,
             ovAlpha("sat"), ovAlpha("radar"),
             LY.fill ? 1 : 0, LY.fillA, LY.env, COMPn,
+            FB_BOX_ON ? 1 : 0,
             BARE_RELIEF ? 1 : 0, TH ? TH.bg : "",
             (OV && OV.built) || ""].join("|");
   }
@@ -3668,6 +3772,82 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     g.putImageData(img, 0, 0);
     tt.cv = c2; tt.ready = true;
   }
+  /* THE CATEGORICAL LAYERS, as the tile's SECOND picture.
+     fieldRGBA puts two more things over the ground-blended fill on the
+     thickness page: the advection boxes, when the Boxology switch is on,
+     and over them the precip-rate wash -- "where the weather actually is".
+     The picture above carries neither, so the sheet never did: on the one
+     globe whose whole point is where it is raining, the rain went out the
+     moment a drag started and came back on release.
+
+     They cannot go into the picture above. That one lands on the sheet at
+     the chart's FILL alpha with the ground showing through it, and these
+     are composited AFTER the ground, each at its own alpha: fill*fa +
+     ground*(1-fa), THEN the box at its band's alpha, THEN the rain at
+     pcpm.alpha. So they get a canvas of their own, blitted after the tile
+     (see composite). Box-then-rain is folded into one RGBA pixel here --
+     source-over is associative, so one blit of the pair lands exactly what
+     two blits in that order would, and a straight colour with the summed
+     alpha is what putImageData wants.
+
+     One pixel per NODE, row for row with the picture above, and blitted
+     UNSMOOTHED: these are band indices, the sampler reads them NEAREST
+     ("a blurred band edge is a blurred threshold"), and a nearest blit of
+     a node-centred picture hands each node the same half cell either side
+     that Math.round gives it over there. A node the fill has no value at
+     paints nothing, because fieldRGBA never reaches these layers from a
+     tile that had no value to give.
+
+     Built on demand and kept per Boxology state -- the rain is always
+     wanted, the boxes only while the switch is on -- so FB_BOX has
+     nothing to rebuild, only a sheet to throw away. Null when the tile
+     has nothing of the kind to draw, which is every page but two. */
+  function paintCats(tt) {
+    var wantBox = !!(FB_BOX_ON && tt.box && tt.boxm);
+    if (tt.kvBox === wantBox) return tt.kv;
+    tt.kvBox = wantBox; tt.kv = null;
+    var rain = (tt.pcp && tt.pcpm) ? tt.pcp : null;
+    var arr = tt.fld || tt.spd;
+    if (!tt.nx || !tt.ny || !arr || !(wantBox || rain)) return null;
+    var c2 = document.createElement("canvas");
+    c2.width = tt.nx; c2.height = tt.ny;
+    var g = c2.getContext("2d"), img = g.createImageData(tt.nx, tt.ny);
+    var d = img.data, bm = tt.boxm, pm = tt.pcpm, any = false;
+    var r, j, s, dst, a, cr, cg, cb;
+    for (r = 0; r < tt.ny; r++) {
+      for (j = 0; j < tt.nx; j++) {
+        s = (tt.ny - 1 - r) * tt.nx + j;     /* north at the top: paintField */
+        if (!arr.q[s]) continue;             /* 0 is the no-data byte */
+        a = cr = cg = cb = 0;
+        if (wantBox) {
+          var bnd = tt.box[s] - 8;
+          if (bnd) {
+            var bc = bnd > 0 ? bm.warm : bm.cold;
+            a = bm.alpha[Math.min(Math.abs(bnd), bm.alpha.length) - 1] || 0;
+            cr = bc[0] * a; cg = bc[1] * a; cb = bc[2] * a;
+          }
+        }
+        if (rain && rain[s]) {
+          var pc = rain[s] > pm.colors.length ? pm.over
+                                              : pm.colors[rain[s] - 1];
+          var pa = pm.alpha;
+          cr = cr * (1 - pa) + pc[0] * pa;
+          cg = cg * (1 - pa) + pc[1] * pa;
+          cb = cb * (1 - pa) + pc[2] * pa;
+          a = a * (1 - pa) + pa;
+        }
+        if (!(a > 0)) continue;
+        dst = (r * tt.nx + j) * 4;
+        d[dst] = cr / a; d[dst + 1] = cg / a; d[dst + 2] = cb / a;
+        d[dst + 3] = a * 255;
+        any = true;
+      }
+    }
+    if (!any) return null;
+    g.putImageData(img, 0, 0);
+    tt.kv = c2;
+    return c2;
+  }
   function loadTiles(seq) {
     var pending = 0;
     for (var pi = 0; pi < T.length; pi++) {
@@ -4121,9 +4301,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      the page OPENS on, the one looked at more than any other, sat under
      the floor and was the sheet's every time: the averaged picture the
      floor was introduced to retire, without the thickness page's precip
-     and boxology (the sheet has never carried either), and -- until
-     southFirst -- mirrored about the equator for 36 products. One wheel
-     notch in, 4 px/deg went by and a different map appeared.
+     and boxology (the sheet carried neither then; see paintCats), and --
+     until southFirst -- mirrored about the equator for 36 products. One
+     wheel notch in, 4 px/deg went by and a different map appeared.
 
      The floor is not about cost. The value path costs per PIXEL, so a
      small disc is cheap by construction: measured in QtWebEngine at that
@@ -4136,7 +4316,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
-    var fillSig = LY.fill + ":" + LY.fillA;
+    /* ...and the Boxology switch: the boxes are ON the sheet now (see
+       paintCats), so a sheet built with them off is the wrong sheet */
+    var fillSig = LY.fill + ":" + LY.fillA + ":" + (FB_BOX_ON ? 1 : 0);
     if (COMP && n === COMPn && COMPfill === fillSig) return COMP;
     COMPfill = fillSig;
     var c = document.createElement("canvas");
@@ -4241,6 +4423,24 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       var ix = xL - hx, iw = wT + 2 * hx;
       var iy = Math.min(yN - hy, yTop), iy1 = Math.max(yS + hy, yBot);
       var ih = iy1 - iy;
+      /* THE RAIN AND THE BOXES, where the tile carries them: its second
+         picture (paintCats), laid AFTER the tile and the ground so the
+         order is fieldRGBA's -- fill*fa + ground*(1-fa), then the box,
+         then the rain, each at its own alpha, none of them at the fill's.
+         Node for node the same picture as t.cv and clipped to the same
+         box; unsmoothed, because a band is a category and the sampler reads
+         it NEAREST.
+         But NOT t.cv's rect. That one keeps the polar stretch (iy, ih): a
+         tile reaching 88.5 is pulled on to the pole, which slides every
+         row by up to half a cell -- nothing the eye finds in a smooth fill,
+         and a whole sheet pixel of band edge in a NEAREST picture. On the
+         real thickness tile one rain pixel in five came out a row off the
+         settled frame's, along the top and bottom of every cell. This rect
+         is the node-centred one exactly, so a sheet pixel reads the node
+         Math.round gives the sampler for the same ground; the sliver it
+         leaves at the pole is past where the sphere ever samples (89.45). */
+      var kv = paintCats(t);
+      var ky = yN - hy, kh = yS - yN + 2 * hy;
       if (!laid || BARE_RELIEF) {
         /* the bottom of the stack: nothing under this tile but the page,
            so the ground goes down across its own rect and the tile lands
@@ -4251,7 +4451,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
         g.globalAlpha = fa2;
         g.drawImage(t.cv, ix, iy, iw, ih);
         g.globalAlpha = 1;
-        g.restore();
+        if (kv) {
+          g.imageSmoothingEnabled = false;
+          g.drawImage(kv, ix, ky, iw, kh);
+        }
+        g.restore();               /* the clip, and the smoothing with it */
         laid++;
         continue;
       }
@@ -4303,6 +4507,19 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       sg.globalAlpha = 1 - fa2;
       sg.drawImage(gc, 0, 0);
       sg.globalAlpha = 1;
+      /* ...and the rain and the boxes into the SAME scratch, the same way
+         and for the same reason: source-atop mixes them into the colour
+         at their own alpha and leaves the tile's alpha alone, so they are
+         feathered by the tile they belong to. Laid straight onto the
+         sheet instead they would run hard to the inset's edge, a green
+         rectangle pasted back over the handoff the feather exists to
+         hide. No clip needed: outside the tile the scratch has no alpha
+         for source-atop to land on. */
+      if (kv) {
+        sg.imageSmoothingEnabled = false;
+        sg.drawImage(kv, ix - dx0, ky - dy0, iw, kh);
+        sg.imageSmoothingEnabled = true;
+      }
       sg.globalCompositeOperation = "source-over";
       g.drawImage(sc, dx0, dy0);
       laid++;
@@ -11405,6 +11622,10 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     on = !!on;
     if (on === FB_BOX_ON) return;
     FB_BOX_ON = on;
+    /* the sheet is painted per Boxology state: the boxes ride it now, and
+       the tiles' own categorical pictures follow the switch by themselves
+       (paintCats) */
+    COMP = null; COMPn = -1;
     draw();
   };
   /* ---- the live overlays, from outside the page ------------------------
