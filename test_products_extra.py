@@ -931,3 +931,27 @@ def test_an_hours_four_quarter_hours_are_read_off_the_subhourly_index():
     assert fm.subh_records(idx, ":GUST:surface:") == [(75, 100, 249),
                                                       (90, 420, None)]
     assert set(fm._SUBH) == {"refc15", "gust15"} <= set(fm.COMMANDS)
+
+
+# ---- Canada's ensemble (GEPS) ---------------------------------------------
+def test_the_geps_wears_the_datamarts_old_names_and_is_averaged_here():
+    """The GEPS folder still spells its files the old way, all members in
+    one file -- so the URL is translated and the mean is ours to take."""
+    import forecast_maps as fm
+    from datetime import datetime, timezone
+    md = fm.MODELS["geps"]
+    assert md["kind"] == "msc" and md["ens"] and md["n_members"] == 21
+    assert fm._msc_geps_level("IsbL-0500") == "ISBL_0500"
+    assert fm._msc_geps_level("AGL-2m") == "TGL_2m"
+    assert fm._msc_geps_level("Sfc") == "SFC_0"
+    assert fm._msc_geps_level("MSL") == "MSL_0"
+    keep = fm.MODEL
+    try:
+        fm.MODEL = "geps"
+        url = fm._msc_url("GeopotentialHeight", "IsbL-0500", 24,
+                          run=datetime(2026, 9, 19, 12, tzinfo=timezone.utc))
+    finally:
+        fm.MODEL = keep
+    assert url.endswith("/ensemble/geps/grib2/raw/12/024/CMC_geps-raw_HGT_"
+                        "ISBL_0500_latlon0p5x0p5_2026091912_P024_allmbrs.grib2")
+    assert all("msc" in sp for sp in fm._SPREAD.values())

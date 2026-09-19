@@ -218,6 +218,19 @@ MODELS = {
         cycles=(0, 6, 12, 18), latency_h=4, step_h=3, omega=True,
         msc=dict(path='model_rdps/10km', sys='RDPS', grid='RLatLon0.09'),
         step_note='every 3 hours out to hour 84 (00Z, 06Z, 12Z and 18Z runs)'),
+    # CANADA'S ENSEMBLE (GEPS: 20 perturbed members and a control, 0.5 deg).
+    # The Datamart posts no mean and no spread for it -- it posts the MEMBERS,
+    # all of them in one file per field -- so both are computed here
+    # (_msc_members). Its files still wear the Datamart's OLD names
+    # (HGT_ISBL_0500, not GeopotentialHeight_IsbL-0500): 'style' picks the
+    # spelling, _MSC_GEPS_NAMES the words. Posted 3-hourly to F192 and
+    # 6-hourly after; drawn 6-hourly throughout.
+    'geps': dict(
+        kind='msc', label='GEPS 0.5\u00b0 ensemble mean (Canada)', max_fhr=384,
+        cycles=(0, 12), latency_h=6, step_h=6, ens=True, n_members=21,
+        msc=dict(path='ensemble/geps/grib2/raw', style='geps'),
+        step_note='every 6 hours out to hour 384 (00Z and 12Z runs), '
+                  '21 members'),
     # THE NATIONAL BLEND OF MODELS. Not a model: a statistically calibrated
     # blend of dozens of them, posted as the NWS's own best guess at the
     # SENSIBLE WEATHER -- temperature, moisture, wind and gusts, sky, ceiling
@@ -1664,9 +1677,32 @@ _MSC_ROOT = 'https://dd.weather.gc.ca/'
 _MSC_FIELDS = {}          # (var, level, fhr) -> (field2d, lat2d, lon2d) | None
 
 
+_MSC_SPREAD = {}          # same key -> member std dev (GEPS only)
+# the new Datamart words -> the ones the GEPS files still use
+_MSC_GEPS_NAMES = {'GeopotentialHeight': 'HGT', 'AirTemp': 'TMP',
+                   'RelativeHumidity': 'RH', 'WindU': 'UGRD', 'WindV': 'VGRD',
+                   'VerticalVelocity': 'VVEL', 'Pressure': 'PRMSL',
+                   'Precip-Accum': 'APCP', 'SnowDepth': 'SNOD',
+                   'TotalCloudCover': 'TCDC'}
+
+
+def _msc_geps_level(level):
+    """'IsbL-0500' -> 'ISBL_0500', 'AGL-2m' -> 'TGL_2m', 'Sfc' -> 'SFC_0'."""
+    if level.startswith('IsbL-'):
+        return 'ISBL_' + level[5:]
+    if level.startswith('AGL-'):
+        return 'TGL_' + level[4:]
+    return {'Sfc': 'SFC_0', 'MSL': 'MSL_0'}.get(level, level)
+
+
 def _msc_url(var, level, fhr, run=None):
     run = run or RUN_DT
     m = _md()['msc']
+    if m.get('style') == 'geps':
+        return (f"{_MSC_ROOT}{run:%Y%m%d}/WXO-DD/{m['path']}/{run:%H}/"
+                f"{int(fhr):03d}/CMC_geps-raw_{_MSC_GEPS_NAMES.get(var, var)}_"
+                f"{_msc_geps_level(level)}_latlon0p5x0p5_{run:%Y%m%d%H}_"
+                f"P{int(fhr):03d}_allmbrs.grib2")
     return (f"{_MSC_ROOT}{run:%Y%m%d}/WXO-DD/{m['path']}/{run:%H}/{int(fhr):03d}/"
             f"{run:%Y%m%d}T{run:%H}Z_MSC_{m['sys']}_{var}_{level}_{m['grid']}_"
             f"PT{int(fhr):03d}H.grib2")
@@ -1704,6 +1740,35 @@ def _msc_resolve_run(need_fhr=0):
                        f"Datamart.")
 
 
+def _msc_members(path):
+    """Every message of an all-members file -> (mean, std, lat2d, lon2d).
+    _read_grib_messages keys by shortName, and twenty-one members share one:
+    it would hand back the last member and call it the field."""
+    import eccodes as ec
+    stack, la, lo = [], None, None
+    with open(path, 'rb') as f:
+        while True:
+            gid = ec.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            try:
+                ni, nj = ec.codes_get(gid, 'Ni'), ec.codes_get(gid, 'Nj')
+                v = np.asarray(ec.codes_get_array(gid, 'values'),
+                               dtype='float64').reshape(nj, ni)
+                v[np.abs(v) > 1e15] = np.nan
+                if la is None:
+                    la = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
+                    lo = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
+                if v.shape == la.shape:
+                    stack.append(v)
+            finally:
+                ec.codes_release(gid)
+    if len(stack) < 2:
+        return None
+    a = np.stack(stack)
+    return a.mean(axis=0), a.std(axis=0, ddof=1), la, lo, len(stack)
+
+
 def _msc_field(var, level, fhr=None, quiet=False):
     """One Datamart field, cropped to the fetch box -> (field2d, lat2d,
     lon2d) or None. Kept for the process and on disk: a run's files never
@@ -1732,14 +1797,21 @@ def _msc_field(var, level, fhr=None, quiet=False):
         if blob and blob.startswith(b'GRIB'):
             tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
             tf.write(blob); tf.close()
+            box = [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
             try:
-                msgs = _read_grib_messages(tf.name)
+                if _md()['msc'].get('style') == 'geps':
+                    got = _msc_members(tf.name)
+                    msgs = None
+                    if got is not None:
+                        mean, std, la_, lo_, _n = got
+                        out = _grib_subset(mean, la_, lo_, box)
+                        _MSC_SPREAD[ck] = _grib_subset(std, la_, lo_, box)
+                else:
+                    msgs = _read_grib_messages(tf.name)
             finally:
                 os.unlink(tf.name)
             if msgs:
-                out = _grib_subset(*next(iter(msgs.values())),
-                                   [BOX['west'], BOX['east'], BOX['south'],
-                                    BOX['north']])
+                out = _grib_subset(*next(iter(msgs.values())), box)
         elif not quiet:
             logging.error(f"The {_md()['label']} posted no {var} at {level} "
                           f"for F{fhr:03d}.")
@@ -1788,7 +1860,10 @@ def _msc_surface(extent):
     def f(var, level):
         got = _msc_field(var, level, quiet=True)
         return None if got is None or got[0].shape != t[0].shape else got[0]
-    return dict(t_k=t[0], dp_k=f('DewPoint', 'AGL-2m'), rh=None,
+    dp = f('DewPoint', 'AGL-2m')
+    # the GEPS posts 2 m humidity as RH and no dewpoint
+    rh = f('RelativeHumidity', 'AGL-2m') if dp is None else None
+    return dict(t_k=t[0], dp_k=dp, rh=rh,
                 u_ms=f('WindU', 'AGL-10m'), v_ms=f('WindV', 'AGL-10m'),
                 p_pa=f('Pressure', 'MSL'), lon2d=t[2], lat2d=t[1])
 
@@ -5489,12 +5564,14 @@ def run_hgtchg500():
 # same trough over a bright fill is thirty-one opinions.
 _SPREAD = {
     'spread500': dict(lev='500_mb', var='HGT', names=('gh',), scale=1.0,
+                      msc=('GeopotentialHeight', 'IsbL-0500'),
                       mean=lambda a: a / 10.0,
                       lines=np.arange(480, 606, 6), fmt='%d',
                       levels=[5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120],
                       label='500 mb Height Spread (m, 1 std dev)',
                       title='500-hPa Height: Ensemble Mean (dam) & Spread'),
     'spreadmslp': dict(lev='mean_sea_level', var='PRMSL',
+                       msc=('Pressure', 'MSL'),
                        names=('prmsl', 'msl'), scale=0.01,
                        mean=lambda a: a / 100.0,
                        lines=np.arange(940, 1064, 4), fmt='%d',
@@ -5502,6 +5579,7 @@ _SPREAD = {
                        label='MSLP Spread (mb, 1 std dev)',
                        title='MSLP: Ensemble Mean (mb) & Spread'),
     'spreadt850': dict(lev='850_mb', var='TMP', names=('t',), scale=1.0,
+                       msc=('AirTemp', 'IsbL-0850'),
                        mean=lambda a: a - 273.15,
                        lines=np.arange(-40, 41, 4), fmt='%d',
                        levels=[0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8],
@@ -5512,16 +5590,24 @@ _SPREAD = {
 
 def _run_spread(kind):
     md = _md()
-    if not md.get('idx_alt', {}).get('spr'):
+    geps = md.get('msc', {}).get('style') == 'geps'
+    if not geps and not md.get('idx_alt', {}).get('spr'):
         logging.error(f"A mean-and-spread chart needs an ensemble, and the "
                       f"{md['label']} is one forecast. Switch the model to "
                       f"GEFS Ensemble.")
         return
     sp = _SPREAD[kind]
-    req = {f"lev_{sp['lev']}": 'on', f"var_{sp['var']}": 'on'}
-    mean = _nam3k_field(req, sp['names'], what=f"{sp['var']} ensemble mean")
-    spr = _nam3k_field(dict(req, _file='spr'), sp['names'],
-                       what=f"{sp['var']} ensemble spread")
+    if geps:
+        # the members' own mean and std dev, off one all-members file
+        var, lev = sp['msc']
+        mean = _msc_field(var, lev)
+        spr = _MSC_SPREAD.get((var, lev, int(FHR)))
+    else:
+        req = {f"lev_{sp['lev']}": 'on', f"var_{sp['var']}": 'on'}
+        mean = _nam3k_field(req, sp['names'],
+                            what=f"{sp['var']} ensemble mean")
+        spr = _nam3k_field(dict(req, _file='spr'), sp['names'],
+                           what=f"{sp['var']} ensemble spread")
     if mean is None or spr is None:
         return
     m2, la, lo = mean
@@ -5558,7 +5644,8 @@ def _run_spread(kind):
     _glass_cbar(fig, ax, pf, sp['label'], extend='max')
     _finish_chart(fig, ax, tray, _title(sp['title']),
                   f"fcst_{MODEL}_{kind}_f{FHR:03d}",
-                  src_line=f"{md['label']} \u00b7 31 members \u00b7 mean as lines, "
+                  src_line=f"{md['label']} \u00b7 {md.get('n_members', 31)} "
+                           f"members \u00b7 mean as lines, "
                            f"spread filled \u00b7 max spread in frame "
                            f"{_frame_max(s2, la, lo):.1f}")
 

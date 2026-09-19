@@ -21551,6 +21551,9 @@ class WeatherLauncherApp(QMainWindow):
                                 "GDPS": 240, "RDPS": 84,
                                 # the 31-member mean (NOMADS geavg/gespr)
                                 "GEFS Ensemble": 384,
+                                # Canada's 21 members, mean and spread worked
+                                # out here from the all-members files
+                                "GEPS Ensemble": 384,
                                 # ECMWF's machine-learned forecast, off the
                                 # same open-data portal (forecast_maps 'aifs')
                                 "ECMWF AIFS": 360,
@@ -26439,7 +26442,7 @@ class WeatherLauncherApp(QMainWindow):
                        "HRRR": "hrrr", "RRFS": "rrfs",
                        "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
-                       "GEFS Ensemble": "gefs",
+                       "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "AIGEFS": "aigefs", "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
@@ -26613,7 +26616,8 @@ class WeatherLauncherApp(QMainWindow):
                      "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
-                     "GEFS Ensemble": "gefs", "CFS": "cfs"}
+                     "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
+                     "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
         page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
@@ -27034,6 +27038,11 @@ class WeatherLauncherApp(QMainWindow):
                 "ceiling, visibility, precip totals, snowfall (its own snow "
                 "ratio), FRAM ice, snow depth. Hourly to F36, 3-hrly to "
                 "F192, 6-hrly to F264. No upper air, no pressure"),
+        "GEPS Ensemble": ("GEPS — Canada's 21-member ensemble as its MEAN: "
+                          "0–384 h, 6-hrly (00/12Z runs). Works with the "
+                          "Ensemble group's mean-and-spread charts, to lay "
+                          "beside the GEFS's. No gusts, visibility or "
+                          "parcel products"),
         "AIGEFS": ("AIGEFS — NOAA's machine-learned ENSEMBLE (31 GraphCast "
                    "members) as its mean: 0–384 h, 6-hrly. Works with the "
                    "Ensemble group's mean-and-spread charts, to lay beside "
