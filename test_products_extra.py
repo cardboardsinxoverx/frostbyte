@@ -277,3 +277,24 @@ def test_the_idx_road_turns_filter_switches_into_byte_ranges(monkeypatch):
             fm._nomads_idx_blob({"lev_surface": "on", "var_NOPE": "on"}, 6)
     finally:
         fm.MODEL, fm.RUN_DT = model, run
+
+
+def test_aigfs_rides_the_idx_road_on_its_own_grid_and_cadence():
+    """The AIGFS is the second model down the index road. What it changes is
+    in its table row, and each has bitten once: a quarter-degree grid must
+    not be strided like a 3 km one (its surface chart was a lattice of
+    diamonds), it steps by six hours, and it has q where others have RH."""
+    import forecast_maps as fm
+    md = fm.MODELS["aigfs"]
+    assert md["kind"] == "nomads_filter" and set(md["idx"]) == {"prs", "sfc"}
+    assert md["ua_stride"] == 1 and md["step_h"] == 6 and md["q_not_rh"]
+    assert 50000 in md["plevels"] and 95000 not in md["plevels"]
+    assert "cam" not in md and fm.MODELS["rrfs"]["cam"] is True
+    model = fm.MODEL
+    try:
+        fm.MODEL = "aigfs"
+        assert fm._feed_step(30) == 6 and fm._accum_cadence() == 6
+        fm.MODEL = "rrfs"
+        assert fm._feed_step(30) == 1 and fm._accum_cadence() == 1
+    finally:
+        fm.MODEL = model

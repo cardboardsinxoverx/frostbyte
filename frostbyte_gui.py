@@ -21492,7 +21492,9 @@ class WeatherLauncherApp(QMainWindow):
                                 "ECMWF": 360,
                                 # ECMWF's machine-learned forecast, off the
                                 # same open-data portal (forecast_maps 'aifs')
-                                "ECMWF AIFS": 360}
+                                "ECMWF AIFS": 360,
+                                # ...and NOAA's, GraphCast off the GFS analysis
+                                "AIGFS": 384}
 
         def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
@@ -26342,7 +26344,7 @@ class WeatherLauncherApp(QMainWindow):
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
-                       "ECMWF AIFS": "aifs"}
+                       "ECMWF AIFS": "aifs", "AIGFS": "aigfs"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
     _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
@@ -26510,7 +26512,7 @@ class WeatherLauncherApp(QMainWindow):
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
-                     "ECMWF AIFS": "aifs",
+                     "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
         page = getattr(self, "model_browser", None)
@@ -26906,6 +26908,11 @@ class WeatherLauncherApp(QMainWindow):
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
                  "reflectivity and gusts; no parcel or shear products yet"),
+        "AIGFS": ("AIGFS — NOAA's machine-learned GFS (GraphCast from the GFS "
+                  "analysis): 0–384 h, 6-hrly, four runs a day. Upper air "
+                  "on 13 levels, vertical velocity, MSLP/temperature/wind "
+                  "and precip; no humidity at the surface, no clouds, no "
+                  "parcel products"),
         "ECMWF AIFS": ("ECMWF AIFS — the machine-learned forecast: 0–360 h, "
                        "6-hrly, four runs a day. Same 0.25° grid as the IFS; "
                        "no parcel, shear or visibility products"),

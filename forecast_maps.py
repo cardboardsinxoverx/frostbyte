@@ -183,6 +183,25 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
             'rrfs.{ymd}/{hh:02d}/',
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs)'),
+    # NOAA's MACHINE-LEARNED GFS (AIGFS: GraphCast trained on and started from
+    # the GFS's own analysis), operational on NOMADS beside the RRFS and read
+    # down the same .idx road. It posts GraphCast's thirteen levels and very
+    # little else: no humidity but q aloft (RH is derived), no 2 m moisture at
+    # all, no clouds, no precipitation type. Same 0.25 degree grid as the GFS
+    # it learned from -- a different KIND of forecast to lay beside it, like
+    # the AIFS beside the IFS.
+    'aigfs': dict(
+        kind='nomads_filter', label='AIGFS 0.25\u00b0 (AI)', max_fhr=384,
+        cycles=(0, 6, 12, 18), step_h=6, ua_stride=1, q_not_rh=True,
+        omega=True,
+        plevels=(100000, 92500, 85000, 70000, 60000, 50000, 40000, 30000,
+                 25000, 20000, 15000, 10000, 5000),
+        idx=dict(prs='aigfs.t{hh:02d}z.pres.f{fhr:03d}.grib2',
+                 sfc='aigfs.t{hh:02d}z.sfc.f{fhr:03d}.grib2'),
+        file_tpl='aigfs.t{hh:02d}z.pres.f{fhr:03d}.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod/'
+            'aigfs.{ymd}/{hh:02d}/model/atmos/grib2/',
+        step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z and 18Z runs)'),
     # ECMWF's MACHINE-LEARNED forecast (AIFS single), on the same open-data
     # portal and mirrors as the IFS, in the same files with a different
     # product folder -- so it is the IFS path with three numbers changed: four
@@ -1277,13 +1296,19 @@ def fetch_nomads_upper(level):
         params = {f'lev_{int(level / 100)}_mb': 'on',
                   'var_HGT': 'on', 'var_TMP': 'on', 'var_UGRD': 'on',
                   'var_VGRD': 'on', 'var_RH': 'on'}
+        if md.get('q_not_rh'):
+            params['var_SPFH'] = 'on'        # no RH on this feed; q instead
+        want_omega = bool(wm.UA_WANT_OMEGA and md.get('omega'))
+        if want_omega:
+            params['var_VVEL'] = 'on'        # the side channel (wm.UA_WANT_OMEGA)
         path = _nomads_grib(params, FHR)
         msgs = _read_grib_messages(path)
         if 'gh' not in msgs:
             logging.error(f"{md['label']} reply missing geopotential height.")
             return None
         extent = [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
-        s = 2
+        s = int(md.get('ua_stride', 2))      # 2 for the 3 km models; 1 for a
+                                             # quarter-degree one
 
         def sub(name):
             if name not in msgs:
@@ -1299,6 +1324,10 @@ def fetch_nomads_upper(level):
         u = _phys(sub('u'), -175.0, 175.0)
         v = _phys(sub('v'), -175.0, 175.0)
         hgt = _phys(hgt, -800.0, 35000.0)
+        if rh is None and 'q' in msgs and temp is not None:
+            rh = _rh_from_q(sub('q'), temp, level / 100.0)
+            logging.info("    RH derived from specific humidity (no RH on "
+                         "this feed).")
         if rh is None:
             rh = np.full_like(hgt, 50.0)
             logging.warning("    Nest reply had no RH; using flat 50% placeholder.")
@@ -1312,7 +1341,9 @@ def fetch_nomads_upper(level):
                                    for a in (hgt, temp, rh, u, v))
         logging.info(f"\u2705 {md['label']} {int(level/100)} hPa fetched ({hgt.shape}).")
         return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
-                'u': u, 'v': v, 'temp': temp, 'rh': rh}
+                'u': u, 'v': v, 'temp': temp, 'rh': rh,
+                'omega': (_phys(sub('w'), -50.0, 50.0) if want_omega
+                          else None)}
     except Exception as e:
         logging.error(f"{md['label']} fetch failed at {level} Pa: {e}")
         return None
@@ -1334,11 +1365,17 @@ def _nomads_surface(extent):
     try:
         msgs = _read_grib_messages(path)
 
+        # Every third point of a 3 km grid is 9 km, under a 0.1 degree chart.
+        # Every third point of a QUARTER-DEGREE one (the AIGFS) is 0.75
+        # degrees, wider than the coverage radius _surface_to_display allows
+        # a source point: its first surface chart was a lattice of diamonds.
+        k = 3 if _md().get('ua_stride', 2) > 1 else 1
+
         def pick(*names):
             for nm in names:
                 if nm in msgs:
                     v, la, lo = _grib_subset(*msgs[nm], extent)
-                    return v[::3, ::3], la[::3, ::3], lo[::3, ::3]
+                    return v[::k, ::k], la[::k, ::k], lo[::k, ::k]
             return None, None, None
 
         t_k, lat2d, lon2d = pick('2t', 't2m', 't')
@@ -2088,6 +2125,16 @@ def _fcst_surface_fields(product_label):
         return None
     if raw.get('t_k') is None:
         logging.error(f"No surface data; aborting surface {product_label} map.")
+        return None
+    if raw.get('dp_k') is None and raw.get('rh') is None:
+        # Every caller of THIS function charts 2 m moisture (dewpoint, RH, the
+        # heat index). _surface_to_display stands a flat 60 % in for a missing
+        # field so the MSLP chart, which draws none of it, can still be made;
+        # here that placeholder would BE the chart.
+        logging.error(f"The {md['label']} posts no 2 m dewpoint or humidity, "
+                      f"so there is no surface {product_label} chart from it "
+                      f"— its temperature, pressure and wind are on the "
+                      f"surface forecast (MSLP) chart.")
         return None
     (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
      g_cover) = _surface_to_display(raw, extent)
@@ -5950,7 +5997,7 @@ def run_tanom850():
 
 
 def _run_omega(level):
-    if _md()['kind'] != 'thredds':
+    if _md()['kind'] != 'thredds' and not _md().get('omega'):
         logging.error(f"The vertical-velocity chart reads the model's own "
                       f"omega off the GFS, NAM or HRRR feed; the "
                       f"{_md()['label']} path here carries none.")
@@ -6603,7 +6650,7 @@ def _feed_step(h):
         return 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
-    return 1                              # hrrr / nam3k: hourly
+    return int(_md().get('step_h') or 1)  # aigfs 6; hrrr / nam3k / rrfs hourly
 
 
 def _preflight_hours(hours, command):
