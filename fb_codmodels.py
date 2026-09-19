@@ -109,15 +109,21 @@ PROXY_RETRY_S = 30
 # sector: the card's combo attribute, by the card's own region code.
 _DOMAIN_COMBOS = {"AU": "fcst_au_domain", "ANTARCTICA": "fcst_ant_domain",
                   "ARCTIC": "fcst_arc_domain"}
+# The same picker on the ANALYSIS rows, by the row's key — the launcher's own
+# table (_ANALYSIS_DOMAIN_ROW) where the window has one.
+_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain", "arctic": "arc_domain",
+                           "antarctica": "ant_domain"}
 
 
-def _state_key(spec, mode, region, product):
+def _state_key(spec, mode, region, product, sector=""):
     """What the page treats as ITS OWN identity: the fan key on the Forecast
     side (fan_key: engine + product + model + run + sector, never the hour
     window — a wider window is the same fan with more squares), and the
-    region + product on the Analysis side, which has no fan."""
+    region + sector + product on the Analysis side, which has no fan."""
     if mode == "Forecast" and spec:
         return "fan:" + str(spec.get("key") or "")
+    if sector:
+        return f"{mode}:{region}:{sector}:{product}"
     return f"{mode}:{region}:{product}"
 
 
@@ -329,11 +335,23 @@ class ModelBrowser(QWidget):
     def _sector_combo(self):
         """(combo, caption) for the region's second picker: CONUS's SPC
         sector, or the domain combo of a region that has domains; None
-        where there is nothing to choose."""
+        where there is nothing to choose.
+
+        BOTH SIDES. The Analysis side once offered none, while its chart was
+        still drawn from the analysis row's own sector combo — out of sight
+        in the launcher column, and restored from the saved pickers. So the
+        page said "United States" over a Southeast chart and had no control
+        that could change it (Evan, 2026-09-18). The combo the row's Generate
+        reads is the one the page shows."""
         owner = self._owner
+        key, _code, fcst = self._region_spec()
         if self._mode != "Forecast":
-            return None, ""
-        _key, _code, fcst = self._region_spec()
+            if key == "conus":
+                return getattr(owner, "conus_sector", None), "Sector"
+            table = (getattr(owner, "_ANALYSIS_DOMAIN_ROW", None)
+                     or _ANALYSIS_DOMAIN_COMBOS)
+            name = table.get(key)
+            return (getattr(owner, name, None) if name else None), "Domain"
         if fcst == "CONUS":
             return getattr(owner, "fcst_sector", None), "Sector"
         name = _DOMAIN_COMBOS.get(fcst)
@@ -354,8 +372,8 @@ class ModelBrowser(QWidget):
         says instead of sitting orange for no visible reason."""
         owner = self._owner
         if not getattr(owner, "fan_prebuild_enabled", False):
-            return "off", ("Pre-build is off: ↻ Build renders this fan's "
-                           "next piece now; the switch in ⚙ turns the "
+            return "off", ("Pre-build is off: one press of ↻ Build renders "
+                           "this whole fan; the switch in ⚙ turns the "
                            "background rota on.")
         if building:
             return "building", "The rota is on this fan — the squares light as the hours land."
@@ -385,13 +403,22 @@ class ModelBrowser(QWidget):
             return "cooldown", (f"The last piece of this fan failed; the rota tries "
                                 f"again in {mins} min. "
                                 "↻ Build tries now.")
+        # CARRIED: a pick or a press is taking this fan to its last hour, and
+        # the lane is only empty because one piece has just landed and the
+        # next is a moment away. The page used to fall through to the budget
+        # line here -- "↻ Build does not wait" -- which is an invitation to
+        # press a button that had nothing left to do.
+        aimed = getattr(_gui(self._owner), "_fan_is_aimed", None)
+        if spec and callable(aimed) and aimed(owner, spec.get("key")):
+            return "queued", ("The next piece of this fan is starting — "
+                              "nothing to press.")
         try:
             import fb_limits
             if not fb_limits.may_start_lane():
-                return "budget", "Every background lane is busy; the rota waits its turn."
+                return "budget", "Every background lane is busy; the rota waits its turn. ↻ Build does not wait."
         except Exception:                                     # noqa: BLE001
             pass
-        return "idle", "The rota builds the missing hours in the background; ↻ Build starts the next piece now."
+        return "idle", "The rota builds the missing hours in the background; ↻ Build starts now and carries on to the last hour."
 
     def _find_analysis_frames(self):
         """The chart the analysis rota built for the product and region on
@@ -510,6 +537,8 @@ class ModelBrowser(QWidget):
             building = f"building {n} hours…" if n else "building…"
         if self._mode == "Forecast":
             rota, rota_hint = self._rota(spec, hours, building)
+            if rota == "queued":
+                building = "next piece…"
         else:
             rota, rota_hint = self._analysis_status()
             building = rota_hint if rota in ("building", "queued") else ""
@@ -518,7 +547,8 @@ class ModelBrowser(QWidget):
         still = getattr(owner, "fcst_still", None)
         fhr = getattr(owner, "fcst_fhr", None)
         state = {
-            "key": _state_key(spec, self._mode, self._region_label, product),
+            "key": _state_key(spec, self._mode, self._region_label, product,
+                              sector),
             "mode": self._mode,
             "regions": [{"label": lab, "code": sp[2]} for lab, sp in self._regions()],
             "region": self._region_label,
@@ -1159,9 +1189,12 @@ class ModelBrowser(QWidget):
         if cb is None or value is None:
             return
         cb.setCurrentText(str(value))
-        self._aim()
         if self._mode == "Analysis":
+            # the analysis row's own combo: no fan changed, so the fan rota
+            # is not re-aimed (that kills a piece in flight)
             self._auto_generate_analysis()
+        else:
+            self._aim()
         self.refresh()
 
     def _generate(self, what="", hour=None):
@@ -1347,13 +1380,28 @@ class ModelBrowser(QWidget):
         first cut handed _fan_build the whole window, which at a 1-hour step
         is 385 charts landing all at once hours later: the dark-grid failure
         the pieces exist to end. Pressing this while the same fan is already
-        building is a sentence, not a second render."""
+        building is a sentence, not a second render.
+
+        ONE PRESS IS THE WHOLE FAN. The press PLEDGES this fan to the rota
+        (_fan_pledged, read by _fan_tick): every following piece starts as
+        the click this one was — not asked of the lane budget, not stopped by
+        Auto-update being off — until the fan is whole. It used to cover one
+        piece; the next went back to the budget as a background tick, which
+        on a busy machine is refused for minutes, so a 129-hour GFS fan took
+        a press per twelve hours. Evan, 2026-09-18: "should only have to be
+        pressed once. i have to press it like 6 times"."""
         owner = self._owner
         spec, why = self._spec()
         if spec is None:
             self._say(f"⚠ {why}" if why else "⚠ Nothing to build.")
             self.refresh()
             return
+        cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
+        if int(spec.get("frames") or 0) <= cap:
+            pledged = getattr(owner, "_fan_pledged", None)
+            if pledged is None:
+                pledged = owner._fan_pledged = set()
+            pledged.add(spec["key"])
         busy = getattr(owner, "_fan_spec", None)
         if getattr(owner, "_fan_proc", None) is not None:
             if busy and busy.get("key") == spec["key"]:
@@ -1368,7 +1416,6 @@ class ModelBrowser(QWidget):
             self._say("starting on this product…")
             self.refresh()
             return
-        cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if int(spec.get("frames") or 0) > cap:
             self._say(f"⚠ {spec.get('frames')} charts is over the {cap} the "
                       f"rota will take — narrow the window in ⚙.")
@@ -1399,17 +1446,10 @@ class ModelBrowser(QWidget):
         self._aim()
         if getattr(owner, "_fan_proc", None) is None:
             build(piece)
-        if getattr(owner, "fan_prebuild_enabled", False):
-            self._say(f"building {piece.get('frames', '?')} hours in the "
-                      f"background — the rest follow piece by piece…")
-        else:
-            # Auto-update off: the rota's tick declines the next piece just as
-            # its aim declined this one, so nothing follows on its own.
-            hrs = sorted(int(h) for h in (piece.get("hours") or []))
-            span = (f"F{hrs[0]:03d}–F{hrs[-1]:03d}" if hrs
-                    else f"{piece.get('frames', '?')} hours")
-            self._say(f"building {span} — Auto-update is off, so press "
-                      "↻ Build again for the next piece.")
+        # Auto-update on or off, the rest follow: the pledge above carries
+        # every later piece through the tick as this press.
+        self._say(f"building {piece.get('frames', '?')} hours in the "
+                  f"background — the rest follow piece by piece…")
         self.refresh()
 
     # -- the proxies --------------------------------------------------------

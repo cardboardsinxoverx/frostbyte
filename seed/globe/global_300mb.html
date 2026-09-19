@@ -1126,6 +1126,175 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
            !!(Math.abs(Math.round(L.v / istep)) % istride);
   }
 
+  /* ---- ONE ROW ORDER INSIDE THE VIEWER ---------------------------------
+     A tile's extent is written from its GRID -- [gx[0,0], gx[0,-1],
+     gy[0,0], gy[-1,0]] -- so it says which way up the arrays are. The
+     upper-air and surface families come off ascending latitude axes and
+     write [south, north]. The whole thermodynamic and wind-shear stack
+     (CAPE, CIN, the lapse rates, every shear/SRH/SRW product, SCP, the
+     sig-tor pair, the tropopause) comes off GFS's native descending axis
+     and writes [north, south]: row 0 is the NORTH edge.
+
+     For three weeks this page believed the picture path did not care:
+     "an inverted pair makes drawImage's height negative, which flips the
+     tile and lands it right way up by accident". IT DOES NOT. Chromium
+     normalizes a negative destination rect (the spec defines it by its
+     four corners, which have no orientation) and draws the image exactly
+     as it is -- measured, red-over-blue in, red-over-blue out. So
+     paintField painted a north-first tile south-up, the world sheet laid
+     it down south-up, and every frame drawn off the sheet -- the whole
+     world-scale globe, and every drag, spin and wheel frame at any zoom --
+     showed those 36 products MIRRORED ABOUT THE EQUATOR, while the settled
+     zoomed frame (which reads values through tileRow, and tileRow does
+     know) showed them the right way up. Evan, three times: "it shows two
+     different things depending on the zoom". The Caribbean's effective
+     shear was being painted off the coast of Peru.
+
+     It survived because nothing in the suite looks at pixels: the node
+     stub records canvas calls and cannot see which way up an image landed.
+     (test_globe_renderers.py now asks a real engine.)
+
+     So a north-first tile is turned over ONCE, here, and nothing past this
+     door ever sees one: every per-node array is flipped row for row and
+     the extents are rewritten [south, north]. One convention inside the
+     viewer, and the dozen places that read e[2] as south and row 0 as the
+     southern edge -- paintField, the sheet, featherEdges (which was also
+     finding no tile beneath a north-first base, so the CONUS inset never
+     feathered on these products), the barb stride -- are right by
+     construction instead of each having to remember.
+
+     Fresh arrays only: decode() builds a new byte array on every call, so
+     flipping in place is safe, but the EXTENT belongs to the payload and
+     buildTiles runs again on an env switch -- swap it in place and the
+     second run would see an ascending extent over a freshly decoded
+     north-first array, and turn nothing. */
+  function flipRows(a, nx, ny) {
+    if (!a || a.length !== nx * ny) return;
+    var tmp = new Uint8Array(nx);
+    for (var r = 0, half = ny >> 1; r < half; r++) {
+      var top = r * nx, bot = (ny - 1 - r) * nx;
+      tmp.set(a.subarray(top, top + nx));
+      a.copyWithin(top, bot, bot + nx);
+      a.set(tmp, bot);
+    }
+  }
+  function southFirst(tt) {
+    var fe = tt.fex, shared = tt.ex === fe;
+    if (fe && fe[2] > fe[3]) {
+      if (tt.nx && tt.ny) {
+        var planes = [tt.spd, tt.u, tt.v, tt.fld];
+        for (var k = 0; k < planes.length; k++)
+          if (planes[k]) flipRows(planes[k].q, tt.nx, tt.ny);
+        /* the categorical layers ride the same grid, byte for byte */
+        flipRows(tt.box, tt.nx, tt.ny);
+        flipRows(tt.boxt, tt.nx, tt.ny);
+        flipRows(tt.pcp, tt.nx, tt.ny);
+      }
+      tt.fex = [fe[0], fe[1], fe[3], fe[2]];
+      if (shared) tt.ex = tt.fex;
+    }
+    /* a PICTURE's row 0 is its top whatever its extent says, so there is
+       nothing to turn -- only the box it is drawn into */
+    var e = tt.ex;
+    if (e && e[2] > e[3]) tt.ex = [e[0], e[1], e[3], e[2]];
+  }
+
+  /* ---- ...and a WHOLE PLANET is closed, at the same door --------------
+     The families southFirst exists for come off GFS's own longitudes folded
+     to -179.75 .. 180.0: every meridian exactly ONCE. That is a whole
+     planet of data in a tile that does not reach round it -- the cell
+     between the last column (180) and the first (-179.75) belongs to
+     neither edge, so tileHas answered "no tile" across it and the sheet's
+     box stopped a quarter-degree short: a seam of bare background from pole
+     to pole down the dateline, on both renderers, on 36 products. The storm
+     globe had the same seam on the other side and wider (its environment
+     grids stop at 179.5; SST is cell-centred, an eighth of a degree short
+     at both ends; dust has no 180 column at all). The upper-air and surface
+     families never showed it, because the engine pads their mesh past the
+     seam (-180.5 .. 180.25) before it gets here -- so that is what this
+     does for the rest: the grid is carried on at its own spacing until it
+     is past +-180, on whichever side stops short.
+
+     A pad column is the tile's own row read ROUND THE SEAM: where the grid
+     is exactly periodic -- one more column would land on the first one's
+     meridian, the GFS case -- that is the far edge's column, byte for
+     byte; otherwise it is the two columns either side of that longitude,
+     blended the way bilinVal blends (0 is no data and drops out), or the
+     nearer one where the bytes are categories. With them in place the
+     seam cell interpolates like every other cell -- in tileVal, in the
+     NEAREST reads of the categorical layers, in the hover and on the sheet
+     -- without any of them having to know that longitude wraps.
+
+     Which tiles: the ones that ARE the planet, short only by half a degree
+     or by one of their own cells. A tile that merely reaches near the
+     dateline has real edges and keeps them.
+
+     Fresh arrays and a fresh extent, for southFirst's reason. */
+  function seamPad(a, nx, ny, pads, pw, cat) {
+    var nn = nx + pads.length, out = new Uint8Array(nn * ny), r, k;
+    for (r = 0; r < ny; r++)
+      out.set(a.subarray(r * nx, (r + 1) * nx), r * nn + pw);
+    for (k = 0; k < pads.length; k++) {
+      var P = pads[k], f = P.f;
+      for (r = 0; r < ny; r++) {
+        var b0 = a[r * nx + P.c0], b1 = a[r * nx + P.c1];
+        if (cat) { out[r * nn + P.dst] = f < 0.5 ? b0 : b1; continue; }
+        var w0 = b0 ? 1 - f : 0, w1 = b1 ? f : 0, w = w0 + w1;
+        out[r * nn + P.dst] = w < 0.5 ? 0
+                              : Math.round((b0 * w0 + b1 * w1) / w);
+      }
+    }
+    return out;
+  }
+  function wrapSeam(tt) {
+    var fe = tt.fex, nx = tt.nx, ny = tt.ny, k;
+    if (!fe || !(nx > 2) || !ny) return;
+    var span = fe[1] - fe[0], gap = 360 - span, dx = span / (nx - 1);
+    if (!(gap > 1e-6) || !(dx > 0)) return;       /* closed already */
+    if (!(gap <= 0.5 + 1e-6 || gap <= 1.05 * dx)) return;
+    /* the viewer asks in -180 .. 180; a grid folded any other way is not
+       one this can close */
+    if (fe[0] < -180 - 1e-6 || fe[1] > 180 + 1e-6) return;
+    var planes = [tt.spd, tt.u, tt.v, tt.fld];
+    var cats = ["box", "boxt", "pcp"];
+    /* all of them or none: one array left at the old width under the new
+       nx would be read a column out, every row */
+    for (k = 0; k < planes.length; k++)
+      if (planes[k] && planes[k].q.length !== nx * ny) return;
+    for (k = 0; k < cats.length; k++)
+      if (tt[cats[k]] && tt[cats[k]].length !== nx * ny) return;
+    var pw = Math.max(0, Math.ceil((fe[0] + 180) / dx - 1e-6));
+    var pe = Math.max(0, Math.ceil((180 - fe[1]) / dx - 1e-6));
+    var pads = [];
+    /* the periodic row, read `deg` east of column 0 */
+    function from(deg, dst) {
+      var c0, c1, f;
+      deg = ((deg % 360) + 360) % 360;
+      if (deg <= span) {
+        c0 = Math.min(nx - 2, Math.floor(deg / dx)); c1 = c0 + 1;
+        f = deg / dx - c0;
+      } else { c0 = nx - 1; c1 = 0; f = (deg - span) / gap; }
+      if (f < 1e-6) f = 0; else if (f > 1 - 1e-6) f = 1;   /* a copy */
+      pads.push({dst: dst, c0: c0, c1: c1, f: f});
+    }
+    for (k = 1; k <= pw; k++) from(360 - k * dx, pw - k);
+    for (k = 1; k <= pe; k++) from(k * dx - gap, pw + nx - 1 + k);
+    for (k = 0; k < planes.length; k++)
+      if (planes[k]) {
+        planes[k].q = seamPad(planes[k].q, nx, ny, pads, pw, false);
+        planes[k].w = nx + pads.length;
+      }
+    for (k = 0; k < cats.length; k++)
+      if (tt[cats[k]]) tt[cats[k]] = seamPad(tt[cats[k]], nx, ny, pads, pw,
+                                             true);
+    var shared = tt.ex === fe;
+    tt.nx = nx + pads.length;
+    tt.fex = [fe[0] - pw * dx, fe[1] + pe * dx, fe[2], fe[3]];
+    /* a PICTURE tile keeps its box, shared extent or not: only its numbers
+       can be closed, and a wider box would stretch the chart to fill it */
+    if (shared && !tt.img) tt.ex = tt.fex;
+  }
+
   /* One entry per stitched product. D.tiles arrives biggest-area first, so
      painting in order lands a tight regional tile ON TOP of a broad one. */
   function buildTiles() {
@@ -1167,6 +1336,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                  globes) has its step inferred from the values instead. */
               isos: t.iso_step || isoStep(t.iso),
               box: null, boxm: null, boxt: null, pcp: null, pcpm: null,
+              /* the categorical layers as a picture, for the world sheet,
+                 and the Boxology state it was painted for: see paintCats */
+              kv: null, kvBox: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
         var tb = T[T.length - 1];
@@ -1206,6 +1378,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                     over: hx2(t.pcp_meta.over || "#7A0F0F"),
                     alpha: t.pcp_meta.alpha == null ? 0.9 : t.pcp_meta.alpha};
       }
+      /* LAST, once every per-node layer is on the tile: see southFirst */
+      southFirst(T[T.length - 1]);
+      wrapSeam(T[T.length - 1]);
     }
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
@@ -1392,15 +1567,21 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      A tile's extent is written from its GRID: [gx[0,0], gx[0,-1],
      gy[0,0], gy[-1,0]]. Most engine grids ascend in latitude, so that is
      [south, north] — but the thermodynamic stack (CAPE, the composites)
-     comes off a descending axis and writes [north, south]. The drawing
-     path never noticed: an inverted pair makes drawImage's height
-     negative, which flips the tile and lands it right way up by accident.
-     The SAMPLERS did notice — `lat < e[2]` with e[2] = 90 rejects every
+     comes off a descending axis and writes [north, south].
+     The SAMPLERS noticed first — `lat < e[2]` with e[2] = 90 rejects every
      point on Earth, so MLCAPE's fill vanished the moment the settled
      frame started asking for values instead of blitting a picture, and
      the hover had been answering "no data" over the whole planet.
      So: south/north by min/max, and the row index counts from whichever
-     edge row 0 actually is. */
+     edge row 0 actually is.
+
+     These are the SECOND line now. buildTiles turns a north-first tile
+     over at the door (southFirst), so nothing built there reaches these
+     with e[2] > e[3]; they stay because they are right either way, and
+     because the note that used to sit here -- that the PICTURE path got
+     away with it, a negative drawImage height flipping the tile "right
+     way up by accident" -- was false, and cost three weeks. A browser
+     does not flip on a negative height. See southFirst. */
   function tileS(e) { return Math.min(e[2], e[3]); }
   function tileN(e) { return Math.max(e[2], e[3]); }
   function tileRow(tt, e, lat) {
@@ -1443,6 +1624,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   var FILL_ALPHA = 0.72;
   var RELIEF = null, RELIEF_EX = null, RELIEF_WAIT = false;
   var RELIEF_BUSY = false;   /* the gray array is being built; see reliefGray */
+  var RELIEF_DEAD = null;    /* the picture whose array could NOT be built */
   var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
   var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
   var RELIEF_SRC = null;     /* the meta.relief that picture is (or is being)
@@ -1508,6 +1690,10 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      A draw must never block on a decode. */
   function reliefGray() {
     if (RELIEF !== null || RELIEF_BUSY || RELIEF_IMG === null) return;
+    /* a picture whose array could not be built is not asked again: the
+       build ends in a draw(), the draw asks for the ground, and a failure
+       that simply retried would be a redraw loop with no exit */
+    if (RELIEF_DEAD === RELIEF_IMG) return;
     RELIEF_BUSY = true;
     setTimeout(function () {
       var img = RELIEF_IMG, w = img.width, h = img.height;
@@ -1526,7 +1712,10 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
             g[o + k] = px[k * 4];
         }
         RELIEF = {g: g, w: w, h: h};
-      } catch (e) { /* no ground by value; the picture still blits */ }
+      } catch (e) {
+        /* no ground by value; the picture still blits */
+        RELIEF_DEAD = img;
+      }
       RELIEF_BUSY = false;
       draw();
     }, 0);
@@ -1954,12 +2143,16 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      paints the equatorial disc it had already drawn into the polar frame.
      COMPn and OV.built are the two ways the PICTURES can move under a
      still camera: a tile finishing its decode rebuilds the composite
-     sheet, and a fresh bundle is a fresh sky. */
+     sheet, and a fresh bundle is a fresh sky. FB_BOX_ON is the one switch
+     that lives outside LY: the boxes are painted INTO the disc by either
+     renderer, so a disc cached with them off is the wrong picture once
+     they are on. */
   function viewSig() {
     return [mode, O.clon, O.clat, O.R, P.lon0, P.nrim, P.srim, W, H,
             LY.sat ? 1 : 0, LY.radar ? 1 : 0,
             ovAlpha("sat"), ovAlpha("radar"),
             LY.fill ? 1 : 0, LY.fillA, LY.env, COMPn,
+            FB_BOX_ON ? 1 : 0,
             BARE_RELIEF ? 1 : 0, TH ? TH.bg : "",
             (OV && OV.built) || ""].join("|");
   }
@@ -3557,8 +3750,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var FM = (tt.fld && tt.fmeta && tt.fmeta.ramp
               && tt.fmeta.ramp.length) ? tt.fmeta : null;
     function frampc(v) { return rampF(FM, v); }
-    /* Row 0 of the GRID is the SOUTHERN edge (the engine builds it with an
-       ascending latitude axis), while row 0 of an ImageData is the TOP of the
+    /* Row 0 of the GRID is the SOUTHERN edge -- of every tile, because
+       buildTiles turns a north-first one over before it gets here (see
+       southFirst; the thermodynamic and shear families ship north-first,
+       and painting those bottom-up is what drew them mirrored about the
+       equator) -- while row 0 of an ImageData is the TOP of the
        picture. Reading bottom-up is what puts north at the top -- without it
        the field renders mirrored about the equator, which is not obviously
        wrong on a smooth chart: it just moves the jets into the wrong
@@ -3575,6 +3771,82 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     }
     g.putImageData(img, 0, 0);
     tt.cv = c2; tt.ready = true;
+  }
+  /* THE CATEGORICAL LAYERS, as the tile's SECOND picture.
+     fieldRGBA puts two more things over the ground-blended fill on the
+     thickness page: the advection boxes, when the Boxology switch is on,
+     and over them the precip-rate wash -- "where the weather actually is".
+     The picture above carries neither, so the sheet never did: on the one
+     globe whose whole point is where it is raining, the rain went out the
+     moment a drag started and came back on release.
+
+     They cannot go into the picture above. That one lands on the sheet at
+     the chart's FILL alpha with the ground showing through it, and these
+     are composited AFTER the ground, each at its own alpha: fill*fa +
+     ground*(1-fa), THEN the box at its band's alpha, THEN the rain at
+     pcpm.alpha. So they get a canvas of their own, blitted after the tile
+     (see composite). Box-then-rain is folded into one RGBA pixel here --
+     source-over is associative, so one blit of the pair lands exactly what
+     two blits in that order would, and a straight colour with the summed
+     alpha is what putImageData wants.
+
+     One pixel per NODE, row for row with the picture above, and blitted
+     UNSMOOTHED: these are band indices, the sampler reads them NEAREST
+     ("a blurred band edge is a blurred threshold"), and a nearest blit of
+     a node-centred picture hands each node the same half cell either side
+     that Math.round gives it over there. A node the fill has no value at
+     paints nothing, because fieldRGBA never reaches these layers from a
+     tile that had no value to give.
+
+     Built on demand and kept per Boxology state -- the rain is always
+     wanted, the boxes only while the switch is on -- so FB_BOX has
+     nothing to rebuild, only a sheet to throw away. Null when the tile
+     has nothing of the kind to draw, which is every page but two. */
+  function paintCats(tt) {
+    var wantBox = !!(FB_BOX_ON && tt.box && tt.boxm);
+    if (tt.kvBox === wantBox) return tt.kv;
+    tt.kvBox = wantBox; tt.kv = null;
+    var rain = (tt.pcp && tt.pcpm) ? tt.pcp : null;
+    var arr = tt.fld || tt.spd;
+    if (!tt.nx || !tt.ny || !arr || !(wantBox || rain)) return null;
+    var c2 = document.createElement("canvas");
+    c2.width = tt.nx; c2.height = tt.ny;
+    var g = c2.getContext("2d"), img = g.createImageData(tt.nx, tt.ny);
+    var d = img.data, bm = tt.boxm, pm = tt.pcpm, any = false;
+    var r, j, s, dst, a, cr, cg, cb;
+    for (r = 0; r < tt.ny; r++) {
+      for (j = 0; j < tt.nx; j++) {
+        s = (tt.ny - 1 - r) * tt.nx + j;     /* north at the top: paintField */
+        if (!arr.q[s]) continue;             /* 0 is the no-data byte */
+        a = cr = cg = cb = 0;
+        if (wantBox) {
+          var bnd = tt.box[s] - 8;
+          if (bnd) {
+            var bc = bnd > 0 ? bm.warm : bm.cold;
+            a = bm.alpha[Math.min(Math.abs(bnd), bm.alpha.length) - 1] || 0;
+            cr = bc[0] * a; cg = bc[1] * a; cb = bc[2] * a;
+          }
+        }
+        if (rain && rain[s]) {
+          var pc = rain[s] > pm.colors.length ? pm.over
+                                              : pm.colors[rain[s] - 1];
+          var pa = pm.alpha;
+          cr = cr * (1 - pa) + pc[0] * pa;
+          cg = cg * (1 - pa) + pc[1] * pa;
+          cb = cb * (1 - pa) + pc[2] * pa;
+          a = a * (1 - pa) + pa;
+        }
+        if (!(a > 0)) continue;
+        dst = (r * tt.nx + j) * 4;
+        d[dst] = cr / a; d[dst + 1] = cg / a; d[dst + 2] = cb / a;
+        d[dst + 3] = a * 255;
+        any = true;
+      }
+    }
+    if (!any) return null;
+    g.putImageData(img, 0, 0);
+    tt.kv = c2;
+    return c2;
   }
   function loadTiles(seq) {
     var pending = 0;
@@ -4017,17 +4289,36 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      and only on a page whose sphere is actually drawn. */
   var COMP_PX = 4096;
   /* The screen resolution, in pixels per degree, at which a SETTLED frame
-     stops sampling the sheet and starts sampling the field. Four is a
-     full-pane world globe (1600x900 puts R near 400, so 2R/180 = 4.4), so
-     in practice every settled frame on a readable disc takes the value
-     path; a pane folded down to a strip still gets the cheap one. See
+     stops sampling the sheet and starts sampling the field. See
      drawOrthoField for why this is a floor rather than a comparison
-     against COMP_PX. */
-  var FINE_PPD = 4.0;
+     against COMP_PX.
+
+     It was 4.0, reasoned off a 1600x900 pane ("R near 400, so 2R/180 =
+     4.4 ... in practice every settled frame on a readable disc takes the
+     value path"). THE PANE EVAN ACTUALLY READS IS NOT THAT PANE. Docked
+     under the Mesoanalysis controls at 1080p the globe gets 1543x605, the
+     fitted disc is R = 0.46 * 605 = 278, and 2R/180 is 3.09 -- so the view
+     the page OPENS on, the one looked at more than any other, sat under
+     the floor and was the sheet's every time: the averaged picture the
+     floor was introduced to retire, without the thickness page's precip
+     and boxology (the sheet carried neither then; see paintCats), and --
+     until southFirst -- mirrored about the equator for 36 products. One
+     wheel notch in, 4 px/deg went by and a different map appeared.
+
+     The floor is not about cost. The value path costs per PIXEL, so a
+     small disc is cheap by construction: measured in QtWebEngine at that
+     1543x605 pane, a settled world frame is 51 ms sampled against 32 off
+     the sheet, once per gesture. What is left for a floor to say is only
+     "this disc is too small to read": 1.5 px/deg is R = 135, a pane about
+     300 px tall. Everything bigger gets one renderer for every settled
+     frame, and the sheet keeps what it is good at -- motion. */
+  var FINE_PPD = 1.5;
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
-    var fillSig = LY.fill + ":" + LY.fillA;
+    /* ...and the Boxology switch: the boxes are ON the sheet now (see
+       paintCats), so a sheet built with them off is the wrong sheet */
+    var fillSig = LY.fill + ":" + LY.fillA + ":" + (FB_BOX_ON ? 1 : 0);
     if (COMP && n === COMPn && COMPfill === fillSig) return COMP;
     COMPfill = fillSig;
     var c = document.createElement("canvas");
@@ -4081,8 +4372,14 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
          grid's thinning can drop the last quarter-degree row, and a bare
          half-degree ring at the disc's very centre reads as a hole in the
          data rather than as the sub-pixel it is */
-      var yTop = e[3] >= 88.5 ? 0 : (90 - e[3]) / 180 * c.height;
-      var yBot = e[2] <= -88.5 ? c.height : (90 - e[2]) / 180 * c.height;
+      /* north and south BY NAME. Every tile is south-first by the time it
+         gets here (southFirst), and every picture in t.cv has north at the
+         top -- so yBot > yTop, always, and no blit below may lean on a
+         negative height to turn anything over: a browser normalizes that
+         rect and draws the image as it is. */
+      var tN = tileN(e), tS = tileS(e);
+      var yTop = tN >= 88.5 ? 0 : (90 - tN) / 180 * c.height;
+      var yBot = tS <= -88.5 ? c.height : (90 - tS) / 180 * c.height;
       var xL = (e[0] + 180) / 360 * c.width;
       var wT = (e[1] - e[0]) / 360 * c.width;
       if (t.img) {
@@ -4102,12 +4399,48 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
          sheet above, so only the tile's alpha is new there. */
       var fa2 = ((t.fmeta && t.fmeta.alpha != null) ? t.fmeta.alpha
                                                     : FILL_ALPHA) * LY.fillA;
-      /* the tile's box, north edge first. yBot < yTop on a
-         descending-latitude tile and drawImage's negative height is what
-         lands it right way up (see the grid-indexing note), so the box is
-         taken off the PAIR rather than off an assumption about which is
-         north -- the blits below keep the signed height. */
-      var dyA = Math.min(yTop, yBot), dyB = Math.max(yTop, yBot);
+      /* the tile's box, north edge first (yTop < yBot; see above) */
+      var dyA = yTop, dyB = yBot;
+      /* WHERE THE PICTURE GOES, which is not the box.
+         A data tile's picture is one pixel per grid NODE, and a node is a
+         point: column 0 sits ON e[0] and the last column ON e[1]. So it is
+         the pixel CENTRES that belong on the extent's edges, and the
+         picture itself reaches half a cell past them all round. Stretching
+         it edge to edge across the box instead -- which is what this did --
+         squeezes the field toward the tile's middle: nothing at the
+         centre, half a cell at the rim, 0.125 deg on the 0.25-deg world
+         tile out at the dateline. tileVal has always had it right (gx =
+         frac * (nx - 1)), so that squeeze was one more way the drag frame
+         and the settled frame disagreed: a dozen pixels of slide in the
+         fill, on release, at county zoom over Japan. The clip trims the
+         overhang back to the box, because past the extent the sampler
+         answers "no tile" and so must this.
+         The polar stretch is kept: a tile that effectively reaches a pole
+         still covers it (see yTop), by no more than it used to. */
+      var hx = t.nx > 1 ? 0.5 * wT / (t.nx - 1) : 0;
+      var yN = (90 - tN) / 180 * c.height, yS = (90 - tS) / 180 * c.height;
+      var hy = t.ny > 1 ? 0.5 * (yS - yN) / (t.ny - 1) : 0;
+      var ix = xL - hx, iw = wT + 2 * hx;
+      var iy = Math.min(yN - hy, yTop), iy1 = Math.max(yS + hy, yBot);
+      var ih = iy1 - iy;
+      /* THE RAIN AND THE BOXES, where the tile carries them: its second
+         picture (paintCats), laid AFTER the tile and the ground so the
+         order is fieldRGBA's -- fill*fa + ground*(1-fa), then the box,
+         then the rain, each at its own alpha, none of them at the fill's.
+         Node for node the same picture as t.cv and clipped to the same
+         box; unsmoothed, because a band is a category and the sampler reads
+         it NEAREST.
+         But NOT t.cv's rect. That one keeps the polar stretch (iy, ih): a
+         tile reaching 88.5 is pulled on to the pole, which slides every
+         row by up to half a cell -- nothing the eye finds in a smooth fill,
+         and a whole sheet pixel of band edge in a NEAREST picture. On the
+         real thickness tile one rain pixel in five came out a row off the
+         settled frame's, along the top and bottom of every cell. This rect
+         is the node-centred one exactly, so a sheet pixel reads the node
+         Math.round gives the sampler for the same ground; the sliver it
+         leaves at the pole is past where the sphere ever samples (89.45). */
+      var kv = paintCats(t);
+      var ky = yN - hy, kh = yS - yN + 2 * hy;
       if (!laid || BARE_RELIEF) {
         /* the bottom of the stack: nothing under this tile but the page,
            so the ground goes down across its own rect and the tile lands
@@ -4116,9 +4449,13 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
         g.beginPath(); g.rect(xL, dyA, wT, dyB - dyA); g.clip();
         if (!BARE_RELIEF) ground(g, 0, 0, xL, dyA, wT, dyB - dyA);
         g.globalAlpha = fa2;
-        g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+        g.drawImage(t.cv, ix, iy, iw, ih);
         g.globalAlpha = 1;
-        g.restore();
+        if (kv) {
+          g.imageSmoothingEnabled = false;
+          g.drawImage(kv, ix, ky, iw, kh);
+        }
+        g.restore();               /* the clip, and the smoothing with it */
         laid++;
         continue;
       }
@@ -4144,7 +4481,15 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       sc.width = dw2; sc.height = dh2;
       var sg = sc.getContext("2d");
       sg.imageSmoothingEnabled = true;
-      sg.drawImage(t.cv, xL - dx0, yTop - dy0, wT, yBot - yTop);
+      /* node-centred like the base tile above, and clipped to the tile's
+         own box: the scratch is that box rounded OUT, and the half-cell of
+         overhang must not land in the rounding */
+      sg.save();
+      sg.beginPath();
+      sg.rect(xL - dx0, dyA - dy0, wT, dyB - dyA);
+      sg.clip();
+      sg.drawImage(t.cv, ix - dx0, iy - dy0, iw, ih);
+      sg.restore();
       /* source-atop at 1 - fa: the ground lands only where the tile has
          alpha, weighted against the tile's COLOUR and not against its
          alpha, and the destination's alpha is left exactly as it was.
@@ -4162,6 +4507,19 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       sg.globalAlpha = 1 - fa2;
       sg.drawImage(gc, 0, 0);
       sg.globalAlpha = 1;
+      /* ...and the rain and the boxes into the SAME scratch, the same way
+         and for the same reason: source-atop mixes them into the colour
+         at their own alpha and leaves the tile's alpha alone, so they are
+         feathered by the tile they belong to. Laid straight onto the
+         sheet instead they would run hard to the inset's edge, a green
+         rectangle pasted back over the handoff the feather exists to
+         hide. No clip needed: outside the tile the scratch has no alpha
+         for source-atop to land on. */
+      if (kv) {
+        sg.imageSmoothingEnabled = false;
+        sg.drawImage(kv, ix - dx0, ky - dy0, iw, kh);
+        sg.imageSmoothingEnabled = true;
+      }
       sg.globalCompositeOperation = "source-over";
       g.drawImage(sc, dx0, dy0);
       laid++;
@@ -4175,6 +4533,42 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      what alpha a tile landed on it at (the ImageData is opaque to it) */
   var _compCv = null;
   window.FB_SHEET = function () { composite(); return _compCv; };
+  /* BOTH RENDERERS' ANSWER FOR ONE POINT OF GROUND.
+     This page draws every field twice -- the sheet above for the world
+     view and every frame of a drag, spin or wheel burst, fieldRGBA for the
+     settled frame -- and "the map changes when I zoom" has been three
+     separate bugs now, none of which a call recorder could see, because
+     all three were about what the PIXELS said. So the harness gets to ask
+     the question the reader is actually asking: at this lon/lat, what does
+     each of you paint? `sheet` is read off the composite with the very
+     index arithmetic drawOrthoField's cheap branch uses; `value` is
+     fieldRGBA, rounded to whole counts as a canvas would store it; `data`
+     is what the hover would say, so a test can tell "both wrong the same
+     way" from "both right". */
+  /* ...and WHICH of the two drew the last sphere frame, "value" or "sheet"
+     (null on a page that has not drawn one). The crossover is a judgement
+     about pane sizes, and the last one was made for a pane nobody was
+     reading -- so a test can now open the docked pane's own 1543x605 and
+     ask, instead of reasoning about it. */
+  var _lastPath = null;
+  window.FB_PATH = function () {
+    return {path: _lastPath, ppd: (2 * O.R) / 180, floor: FINE_PPD};
+  };
+  window.FB_TWO = function (lon, lat) {
+    lon = Number(lon); lat = Number(lat);
+    var px = composite().px, cw = px.width, chh = px.height, d = px.data;
+    var x = (((lon + 180) % 360 + 360) % 360) / 360 * cw | 0;
+    var y = (90 - lat) / 180 * chh | 0;
+    if (x >= cw) x = cw - 1;
+    if (y < 0) y = 0; else if (y >= chh) y = chh - 1;
+    var s = (y * cw + x) * 4;
+    var v = fieldRGBA(lon, lat), smp = sample(lon, lat);
+    return {sheet: [d[s], d[s + 1], d[s + 2], d[s + 3]],
+            value: v ? [Math.round(v[0]), Math.round(v[1]),
+                        Math.round(v[2]), Math.round(v[3])] : null,
+            data: smp ? (smp.fv === smp.fv ? smp.fv : smp.kt) : null,
+            tile: smp ? smp.name : null};
+  };
   var _discCv = document.createElement("canvas");
   /* the drag frame's per-pixel scratch, for the same no-garbage reason
      _ovS exists */
@@ -4331,6 +4725,26 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var screenPPD = (2 * O.R) / 180;
     var fine = !anyPic && (T.length > 0 || BARE_RELIEF || !LY.fill)
                && step === 1 && screenPPD > FINE_PPD;
+    /* THE SHEET STANDS IN UNTIL THE GROUND CAN BE SAMPLED.
+       The value path reads terrain out of the gray ARRAY, which is built
+       on first use (reliefGray: ~130 ms for the 6144x3072 picture, off a
+       timer). With the floor where it was, that first use was a zoom-in
+       and the terrain-less frame it cost went by mid-gesture. With every
+       settled frame sampling, it would be the page's FIRST frame: fill on
+       bare background, then the ground popping in under it. The sheet
+       blits the relief PICTURE and needs no array, so it takes the frames
+       in between -- the picture still decoding, or decoded with its array
+       on the way -- and reliefGray's own redraw hands over to the sampler
+       the moment there is ground to sample. A payload with no relief at
+       all has nothing to wait for and samples at once, as it always has;
+       so does one whose array could not be built (RELIEF_DEAD), which
+       would otherwise wait here for good. */
+    if (fine && RELIEF === null && (RELIEF_WAIT ||
+        (RELIEF_IMG !== null && RELIEF_DEAD !== RELIEF_IMG))) {
+      reliefGray();
+      fine = false;
+    }
+    _lastPath = fine ? "value" : "sheet";
     var comp = fine ? null : composite();
     var ovOn = !!ovSheet();     /* one build per frame; see drawFlatField */
     /* The overlay's own quality gate, and NOT the same test as `fine`
@@ -9125,8 +9539,16 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   }
 
   /* The translucent corner mark the imagery pages wear, COD-style --
-     bottom left, ABOVE whatever bottom plate is up, part of the canvas so
-     an export keeps it. */
+     bottom RIGHT, ABOVE whatever bottom plate is up, part of the canvas so
+     an export keeps it.
+
+     It was bottom left, which is where this page puts its legends: the
+     colorbar's plate starts 6 px from the left edge and stands 84 px tall,
+     so on any field with a fill the mark was drawn and then papered over
+     (Evan, 2026-09-18: "buried under a legend"). Nothing of the page's own
+     lives in the bottom-right corner -- the overlay keys hang off the
+     right edge but are centred on it -- so that is where a mark can be
+     read. */
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     ctx.save();
@@ -9139,7 +9561,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var sy = (r0.height ? cv.height / r0.height : 1);
     var px = Math.max(11, Math.round(15 * sy));
     ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
-    ctx.textAlign = "left";
+    ctx.textAlign = "right";
     ctx.textBaseline = "alphabetic";
     ctx.shadowColor = "rgba(0,0,0,.8)";
     ctx.shadowBlur = 3;
@@ -9152,7 +9574,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
        one. Floored at the text height so a pane too short to hold both
        still shows the mark rather than drawing it off the top. */
     var y = H - bottomChromePx() - Math.round(px * 1.5);
-    ctx.fillText("FrostByte", Math.round(px * 0.9), Math.max(px, y));
+    ctx.fillText("FrostByte", W - Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
 
@@ -11200,6 +11622,10 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     on = !!on;
     if (on === FB_BOX_ON) return;
     FB_BOX_ON = on;
+    /* the sheet is painted per Boxology state: the boxes ride it now, and
+       the tiles' own categorical pictures follow the switch by themselves
+       (paintCats) */
+    COMP = null; COMPn = -1;
     draw();
   };
   /* ---- the live overlays, from outside the page ------------------------

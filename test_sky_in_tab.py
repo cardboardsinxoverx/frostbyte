@@ -489,10 +489,18 @@ def test_two_saves_the_same_day_do_not_overwrite_each_other(win, tmp_path,
         panel._kept.discard("globe")
         panel._kind = "globe"
         panel._keep_clicked()
-    kept = {p.name: p.read_text() for p in (out / "space" / "20260917").iterdir()}
+    landed = sorted(p.name for p in (out / "space" / "20260917").iterdir())
+    kept = {p.name: p.read_text()
+            for p in (out / "space" / "20260917").glob("*.html")}
     assert sorted(kept.values()) == ["<html>evening</html>",
                                      "<html>morning</html>"], kept
     assert "space_astro_globe_0300Z.html" in kept, kept
+    # THE PICTURE IS THE PRODUCT, and the page rides beside it under the same
+    # stem: the deck shows what was on screen, not a second live sky to pan.
+    assert landed == ["space_astro_globe_0300Z.html",
+                      "space_astro_globe_0300Z.png",
+                      "space_astro_globe_1800Z.html",
+                      "space_astro_globe_1800Z.png"], landed
     # and nothing is left behind in the scratch but the build itself
     assert [p.name for p in day.iterdir()] == ["space_astro_globe.html"]
 
@@ -539,7 +547,9 @@ def test_a_failed_build_leaves_save_on_the_page_on_screen(win, tmp_path,
     monkeypatch.setattr(win, "_keep_preview",
                         lambda p: seen.append(p) or "/tmp/x.html", raising=False)
     panel._keep_clicked()
-    assert seen == [sky_path], seen
+    # the capture of the page ON SCREEN, named for it (the page itself rides
+    # along as the sidecar of the same stem)
+    assert seen == [os.path.splitext(sky_path)[0] + ".png"], seen
     # and the same for a build that never starts
     panel._kept.discard("sky")
     panel._kind = "swx"

@@ -1069,6 +1069,9 @@ function frameDone(hadBad) {
     return most;
   }
 
+  /* BOTTOM RIGHT. It was bottom left, under the "looking SSW 198° ..."
+     plate, which is a DOM element over the canvas and so always won. The
+     right-hand corner of the sky has nothing of the page's own in it. */
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     ctx.save();
@@ -1077,13 +1080,13 @@ function frameDone(hadBad) {
     var sy = (r0.height ? skycv.height / r0.height : 1);
     var px = Math.max(11, Math.round(15 * sy));
     ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
-    ctx.textAlign = "left";
+    ctx.textAlign = "right";
     ctx.textBaseline = "alphabetic";
     ctx.shadowColor = "rgba(0,0,0,.8)";
     ctx.shadowBlur = 3;
     ctx.fillStyle = "#dff4fb";
     var y = H2 - bottomChromePx() - Math.round(px * 1.5);
-    ctx.fillText("FrostByte", Math.round(px * 0.9), Math.max(px, y));
+    ctx.fillText("FrostByte", W - Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
 

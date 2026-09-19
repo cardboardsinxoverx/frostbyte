@@ -60,7 +60,7 @@ from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
                           pyqtSignal)
 from PyQt6.QtGui import (QAction, QBrush, QColor, QImage, QPainter, QPen,
                         QPixmap, QFont, QFontMetricsF, QCursor, QPainterPath,
-                        QPolygonF)
+                        QPolygonF, QTransform)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
@@ -978,6 +978,130 @@ class MesoFootprintItem(QGraphicsPolygonItem):
         return (f"{self.label} (live)   —   center {abs(clat):.2f}°"
                 f"{'S' if clat < 0 else 'N'} {abs(clon):.2f}°"
                 f"{'W' if clon < 0 else 'E'}   ·   valid {self.valid}")
+
+
+def storm_floater_key(key):
+    """Is `key` a tropical storm-floater sector (not a GOES meso floater)?"""
+    return isinstance(key, str) and key.endswith("floater")
+
+
+def storm_matches(storm, arg):
+    """Does a typed/picked storm argument ('WP242026', '24W', 'dujuan') name
+    this located system? The card's storm box is free text, so this is as
+    forgiving as sat.resolve_wpac_storm's exact tiers and no more."""
+    a = str(arg or "").strip().upper()
+    return bool(a) and a in (str(storm.get("id", "")).upper(),
+                             str(storm.get("desig", "")).upper(),
+                             str(storm.get("name", "")).upper())
+
+
+class StormFootprintItem(QGraphicsRectItem):
+    """Where a storm floater would point right now: the +/- box the render
+    crops to, centered on the dead-reckoned best-track fix. One per active
+    system on the map, so aiming the floater is pointing at the storm.
+
+    Amber like the meso footprints (this one moves too), but a plain lat/lon
+    rectangle with the center marked -- a floater box is cut in lat/lon, not
+    scanned off-nadir. `key` is '<floater sector>@<ATCF id>': several storms
+    share the one floater sector, and the map needs to tell their boxes apart.
+    `sector_key` is the sector the pick actually selects."""
+
+    def __init__(self, sector_key, storm, title, rect, center_pos, owner,
+                 box=None, on_top=True):
+        super().__init__(rect)
+        self.sector_key, self.storm, self.owner = sector_key, storm, owner
+        self.key = f"{sector_key}@{storm['id']}"
+        self.label = title
+        self.extent = list(box) if box and len(box) == 4 else None
+        self.selected = False
+        # On the index nothing smaller is drawn, and the storm has to beat the
+        # region tile it sits on. Inside a region it takes its place in the
+        # smallest-on-top stack like any other box, or a 15-degree footprint
+        # would bury every island sector under it.
+        area = max(1e-6, float(rect.width()) * float(rect.height()))
+        if self.extent:
+            area = max(1e-6, (self.extent[1] - self.extent[0])
+                       * (self.extent[3] - self.extent[2]))
+        self.setZValue(4.1e6 if on_top else 1e6 / area)
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(self.readout_text())
+        p = QColor(PAL["amber"]); p.setAlpha(230)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.8)
+        self._pen_idle.setCosmetic(True)
+        self._pen_idle.setStyle(Qt.PenStyle.DashLine)
+        self._pen_hot = QPen(QColor(PAL["amber_hi"])); self._pen_hot.setWidthF(2.8)
+        self._pen_hot.setCosmetic(True)
+        self._pen_sel = QPen(QColor(PAL["amber_hi"])); self._pen_sel.setWidthF(2.2)
+        self._pen_sel.setCosmetic(True)
+        c = QColor(PAL["amber"]); c.setAlpha(30)
+        self._brush_idle = QBrush(c)
+        h = QColor(PAL["amber_hi"]); h.setAlpha(80)
+        self._brush_hot = QBrush(h)
+        # constant-size center mark and name tag
+        self._dot = QGraphicsEllipseItem(-3.5, -3.5, 7, 7, self)
+        self._dot.setFlag(
+            QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self._dot.setPos(center_pos)
+        self._dot.setPen(QPen(QColor("#000000")))
+        vmax = storm.get("vmax")
+        wind = f" · {int(round(vmax))} kt" if vmax else ""
+        self._tag = QGraphicsSimpleTextItem(f"{storm.get('name', '')}{wind}",
+                                            self)
+        self._tag.setFlag(
+            QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        f = QFont(); f.setPointSizeF(8.0); f.setBold(True); self._tag.setFont(f)
+        self._tag.setPos(rect.topLeft())
+        # Above the box, not across its top edge: the tag is screen-sized, so
+        # the lift is in pixels and rides the item's own transform.
+        self._tag.setTransform(QTransform.fromTranslate(0.0, -15.0))
+        self._hot = False
+        self._restyle()
+
+    def _restyle(self):
+        hot = self._hot
+        self.setPen(self._pen_hot if hot else
+                    self._pen_sel if self.selected else self._pen_idle)
+        self.setBrush(self._brush_hot if hot else self._brush_idle)
+        ink = QBrush(QColor(PAL["amber_hi"] if (hot or self.selected)
+                            else PAL["amber"]))
+        self._tag.setBrush(ink)
+        self._dot.setBrush(ink)
+
+    def set_hot(self, hot):
+        self._hot = bool(hot)
+        self._restyle()
+
+    def set_selected(self, on):
+        self.selected = bool(on)
+        self._restyle()
+
+    def hoverEnterEvent(self, ev):
+        self.set_hot(True); self.owner.on_hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self.set_hot(False); self.owner.on_hover(None)
+        super().hoverLeaveEvent(ev)
+
+    def activate(self, scene_pos=None):
+        """A click landed here — see SectorBoxItem.activate for why a press
+        is no longer a click."""
+        self.owner.on_pick_storm(self.key)
+
+    def readout_text(self):
+        st = self.storm
+        lat, lon = float(st["lat"]), float(st.get("lon180", st["lon"]))
+        vmax = st.get("vmax")
+        bits = [f"{self.label}",
+                f"center {abs(lat):.1f}°{'S' if lat < 0 else 'N'} "
+                f"{abs(lon):.1f}°{'W' if lon < 0 else 'E'}"]
+        if vmax:
+            bits.append(f"{int(round(vmax))} kt")
+        if st.get("valid"):
+            dr = st.get("dr_h") or 0
+            bits.append(f"{st['valid']} fix" + (f" +{dr:g} h" if dr else ""))
+        return "   ·   ".join(bits)
 
 
 class _MesoSignals(QObject):
@@ -2719,7 +2843,8 @@ class _BaseMapDialog(QDialog):
     # underneath and their markers ARE the content -- hiding those would leave
     # an empty map with nothing to aim at.
     hover_boxes = False
-    _HOVER_HIDEABLE = (SectorBoxItem, RegionBoxItem, MesoFootprintItem)
+    _HOVER_HIDEABLE = (SectorBoxItem, RegionBoxItem, MesoFootprintItem,
+                       StormFootprintItem)
 
     def _hover_boxes_invalidate(self):
         """The scene gained items; re-decide visibility once it has settled.
@@ -2821,7 +2946,7 @@ class _BaseMapDialog(QDialog):
     def _box_item(self, key):
         """The map box for `key`, or None (side-list-only sectors have none).
         A 'region:<name>' key resolves to that region's tile on the index."""
-        want, cls = key, SectorBoxItem
+        want, cls = key, (SectorBoxItem, StormFootprintItem)
         if isinstance(key, str) and key.startswith("region:"):
             want, cls = key[7:], RegionBoxItem
         for item in self.scene.items():
@@ -7320,12 +7445,34 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._drawn_keys = set()      # sector boxes actually on the map now
         self._regions, self._loose = OrderedDict(), {}
         self._meso_data, self._meso_at, self._meso_bird = None, 0.0, None
+        # Storm floaters: located worldwide in one read, so one answer serves
+        # every bird until it goes stale.
+        self._storm_sig = _MesoSignals()
+        self._storm_sig.ready.connect(self._on_storms_ready)
+        self._storm_inflight = False
+        self._storm_data, self._storm_at = None, 0.0
+        self._storm_floater = None    # (sector key, label) this bird carries
+        self._storm_boxes = {}        # '<sector>@<id>' -> (box, storm, title)
+        self._storm_sel = None        # the storm the card is aimed at
+        self.picked_storm = None
         self._install_caption()
         self._rebuild()
 
     def on_pick(self, key, label):
         self.picked_bird = self.bird_combo.currentText()
         super().on_pick(key, label)
+
+    def on_pick_storm(self, key):
+        """A storm footprint (or its row) was clicked: pick the floater SECTOR,
+        and carry the storm along so the card can aim at it. picked_key stays
+        the real sector key -- a caller that knows nothing about storms still
+        gets a sector it can render."""
+        hit = getattr(self, "_storm_boxes", {}).get(key)
+        if not hit or not self._storm_floater:
+            return
+        self.picked_storm = dict(hit[1])
+        self._storm_sel = hit[1]["id"]
+        self.on_pick(*self._storm_floater)
 
     @classmethod
     def _index_extent(cls, bird, geo):
@@ -7365,6 +7512,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         info = self.satellites.get(bird, {})
         self.pos_lbl.setText(f"⌖ {info.get('pos', '')}")
         self._meso_live_boxes = {}   # region -> (box, valid) once located
+        self._storm_boxes = {}
+        self._storm_row_widgets = []     # _clear_side below takes the rows
+        self._storm_floater = next(
+            ((key, label) for label, key in info.get("sectors", {}).items()
+             if storm_floater_key(key)), None)
         # Cancel superseded panels FIRST: a cold-cache basemap render still in
         # flight for the old bird must not paint into the fresh scene (the
         # embedded panel rebuilds on bird switches for the app's whole life).
@@ -7398,8 +7550,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # box — see enter_zoom), so the bird's own sector list is what decides:
         # dropping it here would bounce every product change on a drilled-in
         # meso straight back out to the region.
+        # ...and a STORM's frame is keyed '<floater sector>@<storm>', so it is
+        # the sector half that has to be on this bird.
         if self._zoom is not None and self._zoom[0] not in geo \
-                and self._zoom[0] not in {k for k, _ in side}:
+                and self._zoom[0].split("@")[0] not in {k for k, _ in side}:
             self._zoom = None
 
         boxes = {}
@@ -7429,7 +7583,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # own: this page is the one that shows it, which is what the panel
             # asks _drawn_keys (see SatSectorMapPanel.show_sector).
             self._drawn_keys = set(boxes) | (
-                {self._zoom[0]} if self._zoom is not None else set())
+                {self._zoom[0], self._zoom[0].split("@")[0]}
+                if self._zoom is not None else set())
             if not self._region and self._zoom is None:
                 for name, members in self._regions.items():
                     rext = region_extent(members, pad=0.0)
@@ -7484,6 +7639,15 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 self._draw_meso_boxes(bird)
             else:
                 self._start_meso_fetch(bird)
+        # Storm footprints ride the index AND the region views: a typhoon in
+        # the middle of the W. Pacific page is the thing you came to aim at.
+        if self._storm_floater and self._geo_panel is not None \
+                and self._zoom is None:
+            if (self._storm_data is not None and time.monotonic()
+                    - self._storm_at <= self._STALE_S):
+                self._draw_storm_boxes()
+            else:
+                self._start_storm_fetch()
 
         self._start_bird_preview(bird)
         # Last, so the fetch it stands in for has already named itself in the
@@ -7529,6 +7693,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         geo = getattr(self, "_all_geo", {})
         if key in geo:
             box, lbl = list(geo[key][1]), label or geo[key][0]
+        elif key in getattr(self, "_storm_boxes", {}):
+            hit = self._storm_boxes[key]
+            box, lbl = list(hit[0]), label or hit[2]
         else:
             live = getattr(self, "_meso_live_boxes", {}).get(key)
             if not live:
@@ -8118,6 +8285,162 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # already zoomed/panned during the fetch.
         if drew and getattr(self.view, "_fitted", False):
             self.view.fit_all()
+
+
+    # -- live storm-floater positions (b-decks, fetched off-thread) --------
+    def _start_storm_fetch(self):
+        if self._storm_inflight:
+            return
+        self._storm_inflight = True
+        key = self._storm_floater[0] if self._storm_floater else None
+        btn = self._side_buttons.get(key)
+        if btn is not None:
+            btn.setText(btn._full_label + "  · locating storms…")
+        import threading
+
+        def _work():
+            try:
+                import sat
+                data = sat.live_storm_sectors()
+            except Exception as e:          # network/import failure -> silent
+                data = {"_error": str(e)}
+            if self._alive:
+                self._storm_sig.ready.emit("", data)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_storms_ready(self, _tag, data):
+        if not self._alive:
+            return
+        self._storm_inflight = False
+        self._storm_error = (data.get("_error", "unreachable")
+                             if isinstance(data, dict) else "")
+        if self._storm_error:               # nothing to draw; next rebuild retries
+            self._storm_data, self._storm_at = None, 0.0
+        else:
+            self._storm_data, self._storm_at = list(data or []), time.monotonic()
+        cb = getattr(self, "storms_located_cb", None)
+        if callable(cb):
+            try:
+                cb(not self._storm_error)
+            except Exception:
+                pass
+        if self._storm_floater and self._geo_panel is not None \
+                and self._zoom is None:
+            self._draw_storm_boxes()     # with no data: clears, recaptions
+
+    def storms_in_view(self):
+        """(storm, lon) for every located system whose CENTER is on the map
+        now, `lon` shifted into the panel's own frame -- Himawari's runs
+        80..200, so a storm at 170W is 190 here."""
+        panel = self._geo_panel
+        if panel is None:
+            return []
+        pe, out = panel.extent, []
+        for st in (self._storm_data or []):
+            lat = float(st["lat"])
+            for lon in (st["lon180"], st["lon180"] + 360.0,
+                        st["lon180"] - 360.0):
+                if pe[0] <= lon <= pe[1] and pe[2] <= lat <= pe[3]:
+                    out.append((st, lon))
+                    break
+        return out
+
+    def _draw_storm_boxes(self):
+        """One footprint and one list row per storm on this map."""
+        if not self._storm_floater or self._geo_panel is None:
+            return
+        panel = self._geo_panel
+        skey, slabel = self._storm_floater
+        for it in list(self.scene.items()):      # a refetch redraws in place
+            if isinstance(it, StormFootprintItem):
+                self.scene.removeItem(it)
+        self._clear_storm_rows()
+        self._storm_boxes = {}
+        seen = self.storms_in_view()
+        btn = self._side_buttons.get(skey)
+        if btn is not None:
+            n = len(seen)
+            btn.setText(btn._full_label + (
+                "  · (storm list unreachable)"
+                if getattr(self, "_storm_error", "") else
+                f"  · {n} storm{'s' if n != 1 else ''} on this map" if n
+                else "  · (no active storms here)"))
+        rows = []
+        for st, lon in seen:
+            lat = float(st["lat"])
+            half = (st["box"][1] - st["box"][0]) / 2.0
+            box = [lon - half, lon + half, lat - half, lat + half]
+            desig = st.get("desig") or ""
+            name = st.get("name") or st["id"]
+            title = (name if not desig or name.upper() == desig.upper()
+                     else f"{name} ({desig})") + " floater"
+            item = StormFootprintItem(skey, st, title, panel.rect_for(box),
+                                      panel.pos_for(lon, lat), self, box=box,
+                                      on_top=not self._region)
+            self._storm_boxes[item.key] = (box, st, title)
+            self.scene.addItem(item)
+            rows.append((item.key, title))
+        self._add_storm_rows(rows)
+        # Born hidden unless the cursor is already on this map, like every
+        # other piece of aiming furniture.
+        refresh = getattr(self, "_hover_boxes_refresh", None)
+        if callable(refresh):
+            refresh()
+        self._rehighlight()
+
+    def _clear_storm_rows(self):
+        for w in getattr(self, "_storm_row_widgets", []):
+            try:
+                self.side_box.removeWidget(w)
+                w.hide()                 # see _clear_side: a merely-removed
+                w.setParent(None)        # child keeps painting until deleted
+                w.deleteLater()
+            except RuntimeError:
+                pass                     # already gone with a rebuilt list
+        for k in [k for k in self._side_buttons if "@" in k]:
+            self._side_buttons.pop(k, None)
+        self._storm_row_widgets = []
+
+    def _add_storm_rows(self, rows):
+        """'ACTIVE STORMS' rows, slotted in above the list's trailing stretch
+        (the fetch lands after _rebuild has finished the list)."""
+        self._storm_row_widgets = []
+        if not rows:
+            return
+        at = max(0, self.side_box.count() - 1)
+        h = QLabel("ACTIVE STORMS")
+        h.setStyleSheet(f"color:{PAL['muted']}; font-weight:bold; "
+                        f"font-size:11px; margin-top:4px;")
+        self.side_box.insertWidget(at, h)
+        self._storm_row_widgets.append(h)
+        for i, (key, title) in enumerate(rows, 1):
+            b = SideButton(key, title, self)
+            b.setText(b.fontMetrics().elidedText(
+                title, Qt.TextElideMode.ElideRight,
+                getattr(self, "_side_elide_px", 186)))
+            b.clicked.connect(lambda _c, k=key: self.on_pick_storm(k))
+            self.side_box.insertWidget(at + i, b)
+            self._side_buttons[key] = b
+            self._storm_row_widgets.append(b)
+
+    def set_storm(self, arg):
+        """The storm the card is aimed at ('WP242026', '24W', a name, or
+        None): its footprint and row wear the selection."""
+        self._storm_sel = str(arg).strip() if arg else None
+        self._rehighlight()
+
+    def _highlight(self, key):
+        super()._highlight(key)
+        sel = getattr(self, "_storm_sel", None)
+        on_floater = storm_floater_key(key)
+        for k, (_box, st, _t) in getattr(self, "_storm_boxes", {}).items():
+            hit = bool(on_floater and sel and storm_matches(st, sel))
+            item = self._box_item(k)
+            if item is not None:
+                item.set_selected(hit)
+            if hit:
+                self._mark_side_selected(k, keep=True)
 
 
 # ---------------------------------------------------------------------------
@@ -9493,12 +9816,16 @@ class _EmbeddedMixin:
         info = {"key": self.picked_key, "label": self.picked_label,
                 "extent": self.picked_extent,
                 "bird": getattr(self, "picked_bird", None),
+                # satellite only: the storm a floater pick is aimed at
+                "storm": getattr(self, "picked_storm", None),
                 # radar only: which renderer reaches a custom box (see
                 # RadarMapDialog.on_pick_custom)
                 "world": bool(getattr(self, "picked_world", False))}
         self.picked_key = self.picked_label = self.picked_extent = None
         if hasattr(self, "picked_bird"):
             self.picked_bird = None
+        if hasattr(self, "picked_storm"):
+            self.picked_storm = None
         if hasattr(self, "picked_world"):
             self.picked_world = False
         if not info["key"]:
@@ -9520,6 +9847,14 @@ class _EmbeddedMixin:
         # what the Generate-on-pick checkbox chose between; Generate lives on
         # this panel's own player bar now, so a click on the map is only ever
         # about where you want to be looking.
+        if info["storm"]:
+            # The frame to drill into is that storm's box, which the map keys
+            # '<sector>@<storm>' (StormFootprintItem); the label names the
+            # storm rather than the sector every storm shares.
+            zkey = f"{info['key']}@{info['storm']['id']}"
+            hit = getattr(self, "_storm_boxes", {}).get(zkey)
+            self._zoom_to_pick(zkey, None, hit[2] if hit else None)
+            return
         self._zoom_to_pick(info["key"], info["extent"], info["label"])
 
     def reject(self):
@@ -9585,7 +9920,7 @@ class _EmbeddedMixin:
     # The way back out is the one that was already there: ← , which the crumb
     # row shows for a drilled-in frame however it was entered.
     _HOVER_PREVIEW_MS = 450
-    _HOVER_DRILLABLE = (SectorBoxItem, MesoFootprintItem)
+    _HOVER_DRILLABLE = (SectorBoxItem, MesoFootprintItem, StormFootprintItem)
     # A region tile is deliberately NOT in that list. Opening a region is a
     # navigation act with a menu behind it -- the index exists to be read -- and
     # a cursor resting on the map while its owner reads the side list would
@@ -9739,7 +10074,8 @@ class _EmbeddedMixin:
         want = key if key and not key.startswith("__") else None
         if want:
             for item in self.scene.items():
-                if (isinstance(item, (SectorBoxItem, MesoFootprintItem))
+                if (isinstance(item, (SectorBoxItem, MesoFootprintItem,
+                                      StormFootprintItem))
                         and getattr(item, "key", None) == want):
                     return item.sceneBoundingRect()
         box = list(extent[:4]) if extent else self._pick_box(key)
@@ -9854,7 +10190,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         return changed
 
     def sync(self, bird=None, product=None, key=None, label=None,
-             glm=None, radar=None):
+             glm=None, radar=None, storm=None):
         """The whole card state in one call — bird, product, sector, overlays.
 
         One entry point rather than three setters because a bird switch
@@ -9872,6 +10208,8 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             # bird or sector change is one deliberate act, a product change can
             # be fifteen on the way to the one you wanted.
             self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
+        # Before show_sector: its highlight and caption both read the storm.
+        self._storm_sel = str(storm).strip() if storm else None
         self.show_sector(key, label)
 
     def show_sector(self, key, label):
@@ -9937,6 +10275,8 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             # when you went in.
             mb = getattr(self, "_meso_live_boxes", {}).get(zkey)
             when = f" · footprint valid {mb[1]}" if mb else ""
+            if "@" in zkey:
+                when = self._storm_when(zkey.split("@", 1)[1])
             return (f"{zlabel}{when} — drilled in: the loop is fetched at this "
                     f"sector's own extent. ← steps back out.")
         if not key or self.extents.get(key) is not None:
@@ -9944,7 +10284,42 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         mb = getattr(self, "_meso_live_boxes", {}).get(key)
         if mb:
             return f"{label} · live meso footprint valid {mb[1]}"
+        if storm_floater_key(key) and getattr(self, "_storm_floater", None):
+            return self._storm_note(label)
         return f"{label} selected — no fixed box on this map; Generate renders it."
+
+    def _storm_when(self, sid):
+        """' · 18:00Z fix +2.4 h' for a located storm, '' when unknown."""
+        for st in (getattr(self, "_storm_data", None) or []):
+            if st["id"] == sid and st.get("valid"):
+                dr = st.get("dr_h") or 0
+                return (f" · box on the {st['valid']} fix"
+                        + (f", run forward {dr:g} h" if dr else ""))
+        return ""
+
+    def _storm_note(self, label):
+        """Caption for the storm-floater sector: which storm it is aimed at,
+        or how to aim it. The footprints only come up under the cursor, so
+        this line is what says they are there at all."""
+        if getattr(self, "_storm_error", "") \
+                and not getattr(self, "_storm_inflight", False):
+            return (f"{label} — the active-storm list could not be reached, "
+                    f"so no storm boxes are drawn; pick the storm on the rail.")
+        if getattr(self, "_storm_inflight", False) \
+                or getattr(self, "_storm_data", None) is None:
+            return f"{label} — locating active storms…"
+        sel = getattr(self, "_storm_sel", None)
+        for _box, st, title in getattr(self, "_storm_boxes", {}).values():
+            if sel and storm_matches(st, sel):
+                return (f"{title}{self._storm_when(st['id'])} — click its box "
+                        f"to drill in; Generate renders it.")
+        n = len(getattr(self, "_storm_boxes", {}))
+        if n:
+            return (f"{label} — {n} active storm{'s' if n != 1 else ''} on "
+                    f"this map: move the cursor over the map and click a "
+                    f"storm's box to aim the floater at it.")
+        return (f"{label} — no active storm on this map right now "
+                f"(step ← out to the whole disk if you are inside a region).")
 
     def _show_selected(self):
         self._refresh_imagery(force=True)
@@ -9979,7 +10354,8 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         it's wherever the meso is scanning right now)."""
         box = self.extents.get(key)
         if box is None:
-            live = getattr(self, "_meso_live_boxes", {}).get(key)
+            live = (getattr(self, "_meso_live_boxes", {}).get(key)
+                    or getattr(self, "_storm_boxes", {}).get(key))
             box = live[0] if live else None
         return list(box) if box else None
 
@@ -9992,6 +10368,24 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
     def _start_meso_fetch(self, bird):
         self._gate("meso",
                    lambda: SatSectorMapDialog._start_meso_fetch(self, bird))
+
+    def _start_storm_fetch(self):
+        self._gate("storm",
+                   lambda: SatSectorMapDialog._start_storm_fetch(self))
+
+    def _draw_storm_boxes(self):
+        # The footprints land after the map is up (or come back with a
+        # rebuild); the floater sector's caption counts them, so say it again.
+        SatSectorMapDialog._draw_storm_boxes(self)
+        sel = getattr(self, "_sel", None)
+        if sel and storm_floater_key(sel[0]) and self._zoom is None:
+            self._set_caption(note=self._sel_note(*sel))
+
+    def set_storm(self, arg):
+        SatSectorMapDialog.set_storm(self, arg)
+        sel = getattr(self, "_sel", None)
+        if sel and storm_floater_key(sel[0]) and self._zoom is None:
+            self._set_caption(note=self._sel_note(*sel))
 
     def _on_meso_ready(self, tagged, data):
         # The live footprints land after the map is up; refresh the caption in

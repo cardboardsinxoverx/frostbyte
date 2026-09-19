@@ -243,6 +243,30 @@ def test_the_payload_says_what_the_rota_is_doing(host, tmp_path):
     assert mb.payload()["rota"] == "whole"
 
 
+def test_between_pieces_a_carried_fan_does_not_invite_a_press(host, monkeypatch):
+    """One piece has landed, the lane is empty for a second, hours are still
+    missing, and every background slot is taken. The page used to read that
+    as "Every background lane is busy ... ↻ Build does not wait" with the
+    button lit -- an invitation to press for a fan that a pick or a press was
+    already carrying (Evan, 2026-09-19: "i still have to click the build
+    button more than once")."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda *a, **k: False)
+    key = owner._fcst_anim_spec()[0]["key"]
+    owner._fan_seen = (key, 1.0)              # the rota's own find: it waits
+    st = mb.payload()
+    assert st["rota"] == "budget" and not st["building"]
+    owner._fan_seen = (key, 0.0)              # a pick
+    st = mb.payload()
+    assert st["rota"] == "queued" and st["building"] == "next piece…", st
+    assert "nothing to press" in st["rota_hint"]
+    owner._fan_seen = (key, 1.0)
+    owner._fan_pledged = {key}                # a press
+    assert mb.payload()["rota"] == "queued"
+    owner._fan_pledged = set()
+
+
 def test_build_goes_through_the_rotas_chunker_and_gates(host, tmp_path, monkeypatch):
     import fb_limits
     owner, mb = host
@@ -309,7 +333,11 @@ def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
     owner._fan_proc = owner._fan_spec = None
     mb.apply_event({"kind": "build"})
     st = mb.payload()["status"]
-    assert st.startswith("building F000–F048") and "follow" not in st and "again" in st, st
+    # One press is the whole fan now (the pledge _fan_tick reads), switch on
+    # or off -- so "the rest follow" is what the rota WILL do, and "press
+    # again" is a thing nobody is asked for any more.
+    assert "follow piece by piece" in st and "again" not in st, st
+    assert owner._fan_pledged, "the press did not pledge the fan to the rota"
     owner.fan_prebuild_enabled = True
     mb.apply_event({"kind": "build"})
     assert "follow piece by piece" in mb.payload()["status"]
@@ -931,6 +959,35 @@ def test_regions_with_domains_offer_them_as_the_second_picker(host):
     assert mb.payload()["sector"] == "Tasmania"
     mb.apply_event({"kind": "region", "value": "Global"})
     assert mb.payload()["sectors"] == []
+
+
+def test_the_analysis_side_shows_the_sector_its_chart_is_drawn_from(host):
+    """The analysis row's sector combo is out of sight and restored from the
+    saved pickers; the page once offered no Sector on this side, so "United
+    States" stood over a Southeast chart with nothing to change it."""
+    owner, mb = host
+    owner.conus_sector = QComboBox(owner)
+    owner.conus_sector.addItems(["CONUS", "NW", "SE"])
+    owner.conus_sector.setCurrentText("SE")         # as the saved pickers left it
+    owner.au_domain = QComboBox(owner)
+    owner.au_domain.addItems(["AU", "SY"])
+    aimed = []
+    owner._ana_aim = lambda force=False: aimed.append(owner.conus_sector.currentText())
+    mb.apply_event({"kind": "mode", "value": "Analysis"})
+    st = mb.payload()
+    assert st["sector_label"] == "Sector" and st["sector"] == "SE"
+    assert [s["label"] for s in st["sectors"]] == ["CONUS", "NW", "SE"]
+    key_se, aims = st["key"], owner.aims
+    mb.apply_event({"kind": "sector", "value": "CONUS"})
+    assert owner.conus_sector.currentText() == "CONUS"
+    assert owner.fcst_sector.currentText() == "CONUS", "the forecast card's is its own"
+    assert aimed[-1] == "CONUS", "the analysis rota renders the sector picked"
+    assert owner.aims == aims, "no fan changed: the fan rota is not re-aimed"
+    assert mb.payload()["key"] != key_se, "another sector is another chart"
+    mb.apply_event({"kind": "region", "value": "Australia"})
+    st = mb.payload()
+    assert st["sector_label"] == "Domain"
+    assert [s["label"] for s in st["sectors"]] == ["AU", "SY"]
 
 
 def test_fronts_and_the_prebuild_switch_are_the_cards(host):

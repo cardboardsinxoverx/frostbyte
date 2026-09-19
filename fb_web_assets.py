@@ -707,10 +707,9 @@ def _stamp_title(html, payload):
         lambda _m: "<title>FrostByte — " + safe + "</title>", html, count=1)
 
 
-def bake(template_path, out_path, payload, placeholder, assets=None):
-    """Write `template_path` to `out_path` with the core assets and `payload`
-    substituted in. `assets` is an optional {token: text} of extra inlines
-    (the coastline, say). Returns out_path."""
+def _shell(template_path, placeholder, assets=None):
+    """The template with every asset inlined and only the payload still to
+    come, as (before, after) around the placeholder."""
     with open(template_path, "r", encoding="utf-8") as fh:
         html = fh.read()
 
@@ -726,10 +725,11 @@ def bake(template_path, out_path, payload, placeholder, assets=None):
 
     if placeholder not in html:
         raise ValueError(f"{template_path} has no {placeholder} placeholder")
-    html = html.replace(placeholder, payload_json(payload))
-    html = _stamp_title(html, payload)
+    before, _sep, after = html.partition(placeholder)
+    return before, after
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+def _write_aside(out_path, html):
     # Written aside and renamed into place. A globe page is ~20 MB, and a
     # build killed mid-write (app close, the build watchdog, an OOM kill) used
     # to leave a truncated page carrying the newest mtime -- the one Browse
@@ -746,4 +746,65 @@ def bake(template_path, out_path, payload, placeholder, assets=None):
         except OSError:
             pass
         raise
+
+
+def reskin(page_path, shell):
+    """Give a page that is ALREADY BAKED the viewer this build ships, keeping
+    its payload. True when the page was rewritten, False when it was already
+    current or is not a page of this family.
+
+    WHY THIS EXISTS. A baked page is the viewer and the data in one file, so
+    every page in the cache goes on drawing the way the build that baked it
+    drew. In the dev tree a viewer edit is patched into the cached pages by
+    hand and nobody notices; an installed app that has just been upgraded has
+    a cache full of the OLD build's viewer, and shows it until each page
+    happens to be rebuilt. 0.5.1 moved the FrostByte mark out from under the
+    colorbar and the installed app went on drawing it under the colorbar
+    (Evan, 2026-09-19: "im getting sick of the installed app behaving
+    differently").
+
+    `shell` is _shell()'s (before, after), worked out once for a whole sweep:
+    the inlined map data costs seconds to serialize and is the same for every
+    page. The payload is carried across as the text it already is, never
+    parsed, and the page keeps its <title> (stamped from its payload) and its
+    mtime -- the freshness brakes read mtime, and a re-skinned page holds
+    data exactly as old as it was a moment ago.
+
+    A page a builder replaces while this is reading it is left alone: the
+    builder's copy is newer in both senses."""
+    before, after = shell
+    tag = before[before.rindex("<script"):]
+    st = os.stat(page_path)
+    with open(page_path, "r", encoding="utf-8") as fh:
+        old = fh.read()
+    i = old.find(tag)
+    if i < 0:
+        return False
+    i += len(tag)
+    j = old.find("</script>", i)
+    if j < 0:
+        return False
+    html = before + old[i:j] + after
+    title = _TITLE_RE.search(old)
+    if title:
+        html = _TITLE_RE.sub(lambda _m: title.group(0), html, count=1)
+    if html == old:
+        return False
+    now = os.stat(page_path)
+    if (now.st_mtime_ns, now.st_size) != (st.st_mtime_ns, st.st_size):
+        return False
+    _write_aside(page_path, html)
+    os.utime(page_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return True
+
+
+def bake(template_path, out_path, payload, placeholder, assets=None):
+    """Write `template_path` to `out_path` with the core assets and `payload`
+    substituted in. `assets` is an optional {token: text} of extra inlines
+    (the coastline, say). Returns out_path."""
+    before, after = _shell(template_path, placeholder, assets)
+    html = _stamp_title(before + payload_json(payload) + after, payload)
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    _write_aside(out_path, html)
     return out_path

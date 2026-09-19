@@ -52,6 +52,7 @@ shows the whole diurnal circle close. Scrubbing detaches from the wall clock
 entirely and puts the sky under your finger.
 """
 
+import atexit
 import os
 import threading
 import time
@@ -970,6 +971,32 @@ def background_key(frame, tolerance_deg, view_key=None):
             view_key if view_key is not None else round(frame['view'], 4))
 
 
+# How long a closing window waits for the frame in flight, and the render
+# threads that outlasted it (see LiveSkyWindow._stop_renderer). Module scope:
+# the list has to outlive the window that started the thread.
+STOP_WAIT_MS = 3000
+_LINGERING = []
+
+
+def _forget(r):
+    if r in _LINGERING:
+        _LINGERING.remove(r)
+
+
+def drain_renderers(ms=20000):
+    """Wait for render threads a closed window left finishing their frame.
+
+    Runs at interpreter exit: a thread still drawing when Python tears the
+    module down is the same abort the window's close path now avoids.
+    """
+    for r in list(_LINGERING):
+        r.wait(ms)
+        _forget(r)
+
+
+atexit.register(drain_renderers)
+
+
 class _Renderer(QThread):
     """Owns the figure, draws frames, emits pixels.
 
@@ -1464,10 +1491,26 @@ class LiveSkyWindow(QDialog):
         self._renderer.start()
 
     def _stop_renderer(self):
-        if self._renderer is not None:
-            self._renderer.stop()
-            self._renderer.wait(3000)
-            self._renderer = None
+        r, self._renderer = self._renderer, None
+        if r is None:
+            return
+        r.stop()
+        if r.wait(STOP_WAIT_MS):
+            return
+        # Still inside a frame: a cold background on a slow machine outlasts
+        # any wait worth freezing a closing window for. The thread used to be
+        # dropped here regardless, and Qt aborts the whole process when a
+        # running QThread is destroyed ("QThread: Destroyed while thread is
+        # still running", exit 134). It cannot be interrupted mid-draw, so it is
+        # cut loose from the window instead and kept alive until it returns.
+        for sig in (r.sig_frame, r.sig_selected, r.sig_error):
+            try:
+                sig.disconnect()
+            except TypeError:
+                pass
+        r.setParent(None)
+        _LINGERING.append(r)
+        r.finished.connect(lambda r=r: _forget(r))
 
     def closeEvent(self, ev):
         self._stop_renderer()

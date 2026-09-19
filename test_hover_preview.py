@@ -16,7 +16,8 @@ from PyQt6.QtCore import QPoint
 from PyQt6.QtWidgets import QApplication
 
 import sector_map
-from sector_map import SectorBoxItem, MesoFootprintItem
+from sector_map import (SectorBoxItem, MesoFootprintItem,
+                        StormFootprintItem)
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
@@ -170,7 +171,8 @@ def test_a_region_tile_is_not_a_drill_target(sat):
     """Opening a region is navigation with a menu behind it. A cursor resting
     on the index while its owner reads the side list must not walk into one."""
     assert sector_map.RegionBoxItem not in sat._HOVER_DRILLABLE
-    assert set(sat._HOVER_DRILLABLE) == {SectorBoxItem, MesoFootprintItem}
+    assert set(sat._HOVER_DRILLABLE) == {SectorBoxItem, MesoFootprintItem,
+                                         StormFootprintItem}
 
 
 # --- a preview is not a pick ----------------------------------------------

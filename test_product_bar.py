@@ -1236,3 +1236,53 @@ def test_reopening_the_last_products_brings_a_loop_back_as_a_loop(tmp_path):
     kinds = [t.is_anim for t in app_.deck.slides]
     assert kinds == [False, True]
     assert app_.deck.slides[1].anim["paths"] == tuple(frames)
+
+
+# ---------------------------------------------------------------------------
+# A saved web page in the deck
+# ---------------------------------------------------------------------------
+class _DeckOwner(QWidget):
+    """As much launcher as a bare ProductWindow asks of its owner."""
+    _last_product_batch = None
+
+    def _is_preview_path(self, p):
+        return False
+
+    def _preview_paths(self, ps):
+        return []
+
+    def _forget_popup(self, w):
+        pass
+
+
+def test_a_saved_page_is_shown_as_a_page_not_read_as_a_picture(tmp_path):
+    """💾 Save on the Live Sky routes its kept .html to the deck like any
+    product. The deck had three kinds of slide and a page was none of them,
+    so it fell through to the PNG loader: the name in the jump box over
+    "Preview failed: …live_sky_KVPC….html" (Evan, 2026-09-18). A page is a
+    document -- it gets a browser pane, loaded only while it is the slide
+    on screen, and Explain (which reads a picture) stands down."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this build")
+    page = tmp_path / "live_sky_KVPC_0136Z.html"
+    page.write_text("<!doctype html><title>sky</title><body>sky</body>")
+    s = G._Slide(path=str(page))
+    assert s.is_web and not (s.live or s.is_anim or s.is_text)
+    assert not G._Slide(path=str(tmp_path / "chart.png")).is_web
+
+    owner = _DeckOwner()
+    win = G.ProductWindow(owner, "", [])
+    try:
+        win.add_slides([s], "Live Sky")
+        w = win.stack.currentWidget()
+        assert isinstance(w, G.QWebEngineView), type(w).__name__
+        assert w.url().toLocalFile() == str(page)
+        assert not win.explain_btn.isEnabled()
+        assert win.folder_btn.isEnabled()
+        # Paging away lets the document go; paging back brings it home.
+        win.add_text("hello", "words")
+        assert w.url().toString() == "about:blank"
+        win._goto(0)
+        assert w.url().toLocalFile() == str(page)
+    finally:
+        win.close()

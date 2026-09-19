@@ -1545,3 +1545,49 @@ def test_a_comma_separated_lat_lon_is_accepted():
         if getattr(app_win, "_live_sky", None) is not None:
             app_win._live_sky.close()
         _settle(400)
+
+
+# ---------------------------------------------------------------------------
+# Closing the window while a frame is still being drawn
+# ---------------------------------------------------------------------------
+def test_a_renderer_still_drawing_at_close_is_kept_alive_not_destroyed(monkeypatch):
+    """CI, 2026-09-18: all 94 tests passed and the process then died with
+    "QThread: Destroyed while thread is still running" (exit 134), twice. The
+    close path waited three seconds and dropped the thread either way; on a
+    two-core runner a cold background outlasts that. A thread that has not
+    returned is parked at module scope until it does."""
+    import threading
+    import types
+    from PyQt6.QtCore import QThread, pyqtSignal
+
+    release = threading.Event()
+
+    class Slow(QThread):
+        sig_frame = pyqtSignal()
+        sig_selected = pyqtSignal()
+        sig_error = pyqtSignal()
+
+        def stop(self):
+            pass
+
+        def run(self):
+            release.wait(10)
+
+    monkeypatch.setattr(L, "STOP_WAIT_MS", 50)
+    r = Slow()
+    r.start()
+    host = types.SimpleNamespace(_renderer=r)
+    L.LiveSkyWindow._stop_renderer(host)
+    assert host._renderer is None
+    assert r in L._LINGERING and r.isRunning()
+    release.set()
+    L.drain_renderers(5000)
+    assert not r.isRunning() and r not in L._LINGERING
+
+    # and the ordinary close, a thread that stops in time, parks nothing
+    quick = Slow()
+    quick.start()
+    host = types.SimpleNamespace(_renderer=quick)
+    monkeypatch.setattr(L, "STOP_WAIT_MS", 5000)
+    L.LiveSkyWindow._stop_renderer(host)
+    assert L._LINGERING == []
