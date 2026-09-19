@@ -416,6 +416,11 @@ class _Capturer(_Owner):
         self.shots.append((pixmap, label, where, product))
         if self._boom:
             raise RuntimeError(self._boom)
+        # The real keeper docks what it filed, and it is the ONLY thing that
+        # docks it -- a window that routed as well put the one screenshot on
+        # the deck twice. The stub keeps that shape so the count can be read.
+        if self._dst:
+            self._route_preview_batch([self._dst], f"{label} — {where}")
         return self._dst
 
     def _route_preview_batch(self, paths, label=None):
@@ -465,7 +470,12 @@ def test_the_storm_globe_save_captures_the_page_and_says_where(scratch, press):
         assert where == "0900Z", "the advisory time is what dates the picture"
         assert product == "globe", \
             "the capture belongs beside the page it is a picture of"
-        assert owner.routed and owner.routed[0][0] == [kept]
+        # ONE slide on the deck. The keeper docks the capture itself, so the
+        # window must not dock it a second time: it used to, and every press
+        # of Save left a pair of identical screenshots on the Preview tab.
+        assert len(owner.routed) == 1, \
+            f"the screenshot reached the deck {len(owner.routed)} times"
+        assert owner.routed[0][0] == [kept]
         assert any("Preview tab" in t for t in _said(win)), _said(win)
         # A screenshot can be taken again -- the button is not a one-shot.
         assert win._bar.save.isEnabled()

@@ -4915,12 +4915,13 @@ class PopsOut:
         # product="globe": the interactive page this is a picture OF is
         # already filed under globe/<YYYYMMDD>/, and the capture belongs
         # beside it rather than in the mesoanalysis tree.
+        # The keeper DOCKS it too (_keep_globe_capture ends in
+        # _route_preview_batch, captioned "<label> — <where>"), so there is
+        # nothing to route from here: a second call put the one screenshot
+        # on the deck twice, once with the advisory time and once without.
         path = keep(pm, label, where, product="globe")
         if path:
             self._set_status(f"📸 sent to the Preview tab — {label}")
-            route = getattr(self._owner, "_route_preview_batch", None)
-            if callable(route):
-                route([path], label)
         else:
             self._set_status("could not save the screenshot")
 
