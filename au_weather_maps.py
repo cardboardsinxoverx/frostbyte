@@ -58,6 +58,8 @@ don't collide with the CONUS/WPac PNGs.
 """
 
 import os
+
+import fb_products_extra
 import re
 import sys
 import shutil
@@ -1418,6 +1420,35 @@ def run_surfdew():
             f"au_{DOMAIN_CODE.lower()}_surfdew{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
 
 
+def run_apptemp():
+    """Wind chill / heat index: this engine's own surface fields (2 m T, Td,
+    10 m wind) through wm.apparent_temperature_f, on the surface dewpoint
+    chart's scaffolding. Forecast-aware."""
+    logging.info(f"AU/NZ wind chill / heat index (GFS, {DOMAIN_NAME}"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    run_date = _stamp_date()
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = fetch_gfs_surface(AUNZ_EXTENT)
+    if g_dp is None:
+        logging.error("No GFS surface data; aborting wind chill / heat index map.")
+        return
+
+    # Fold real surface obs (NDBC buoys over water + METARs over land) into
+    # the analysis GFS grids IN PLACE before contouring — masked, no station
+    # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
+    # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
+    if FHR <= 0:
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=AUNZ_EXTENT)
+
+    title = (f"{DOMAIN_NAME} Surface Analysis — Wind Chill / Heat Index (GFS)" if FHR <= 0
+             else f"{DOMAIN_NAME} Surface F{FHR:03d} Forecast — Wind Chill / Heat Index (GFS)")
+    buf = wm.render_apparent_temp(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                     run_date, title)
+    if buf:
+        wm.save_map_buf(buf, os.path.join(
+            wm.OUTPUT_DIR,
+            f"au_{DOMAIN_CODE.lower()}_apptemp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+
+
 def run_pwat():
     """GFS total precipitable water over AU/NZ (analysis at FHR 0, the
     forecast valid time otherwise), rendered with the CONUS PWAT styling via
@@ -1458,6 +1489,7 @@ COMMANDS = {
     'mslp': run_mslp,
     'surfrh': run_surfrh,
     'surfdew': run_surfdew,
+    'apptemp': run_apptemp,
     'sbcape': run_sbcape, 'mlcape': run_mlcape, 'mucape': run_mucape,
     'ncape': run_ncape, 'dcape': run_dcape, 'cape3': run_cape3,
     'tropo': run_tropo,
@@ -1469,6 +1501,11 @@ COMMANDS = {
     'pwat': run_pwat,
     'thickness': run_thickness,
 }
+
+# The COD-menu rows every regional engine shares (fb_products_extra): the
+# 700 mb wind and temperature advection, 925 mb temperature, 700/850 mb
+# vorticity, 850 mb frontogenesis. One table, so ten engines cannot drift.
+fb_products_extra.register(COMMANDS, _pipe, 'GFS Analysis \u2014 {dom}: ')
 
 
 def main(argv=None):
@@ -1529,6 +1566,7 @@ def main(argv=None):
         ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
+        ('apptemp', 'Wind chill / heat index (GFS)'),
         ('wind300', '300 hPa wind + jet axes'),
         ('wind200', '200 hPa wind + jet axes'),
         ('wind500', '500 hPa wind speed'),
@@ -1566,7 +1604,7 @@ def main(argv=None):
         ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (computed)'),
         ('pwat', 'Total precipitable water (GFS column)'),
         ('all', 'Generate every product above'),
-    ]:
+    ] + fb_products_extra.parser_entries():
         sub.add_parser(name, help=help_text, parents=[common])
 
     # argv is None on the command line and a list from the GUI's

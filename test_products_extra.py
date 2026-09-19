@@ -1,0 +1,129 @@
+"""The COD-menu products added 2026-09-19: the tables that must agree, and the
+arithmetic behind the new fields. No network, no display."""
+import inspect
+import re
+
+import numpy as np
+import pytest
+
+import fb_products_extra as px
+
+
+def test_every_shared_row_matches_the_conus_wrappers():
+    """fb_products_extra serves the ten regional engines; weather_maps and
+    forecast_maps keep literal wrappers. Three copies of a (level, variable,
+    cmap) triple are three things to drift, so this pins them."""
+    import weather_maps as wm
+    import forecast_maps as fm
+    wsrc, fsrc = inspect.getsource(wm), inspect.getsource(fm)
+    for sub, (level, variable, cmap, *_r) in px.UA_EXTRA.items():
+        assert (f"run_upper_air_pipeline({level}, '{variable}', '{cmap}'"
+                in wsrc), sub
+        assert re.search(rf"_pipe\({level}, '{variable}', '{cmap}'", fsrc), sub
+        assert callable(getattr(wm, f"run_{sub}")), sub
+        assert sub in fm.COMMANDS, sub
+
+
+def test_register_leaves_an_engines_own_wrapper_alone():
+    calls = []
+    own = lambda: None                                          # noqa: E731
+    cmds = px.register({"wind700": own},
+                       lambda *a: calls.append(a), "GFS Analysis — X: ")
+    assert cmds["wind700"] is own
+    cmds["temp925"]()
+    level, variable, cmap, title = calls[0][:4]
+    assert (level, variable, cmap) == (92500, "temperature", "RdYlBu_r")
+    assert title.startswith("GFS Analysis — X: 925-hPa")
+    assert ("wind700", px.UA_EXTRA["wind700"][6]) not in \
+        px.parser_entries(have=("wind700",))
+
+
+def test_the_globe_and_the_menus_carry_every_new_row():
+    import fb_meso_global as g
+    for sub in list(px.UA_EXTRA) + ["apptemp", "sbcin", "sblcl", "sbli",
+                                    "shear500", "ehi1", "ehi3", "colmaxt",
+                                    "kratio"]:
+        assert g.supports(sub), sub
+    for sub, (level, variable, cmap, *_r) in px.UA_EXTRA.items():
+        assert g.UA_PRODUCTS[sub][:3] == (level, variable, cmap), sub
+        assert sub in g.UA_TICK_STEPS, sub
+
+
+def test_apparent_temperature_is_the_nws_pair():
+    import weather_maps as wm
+    f = wm.apparent_temperature_f
+    # NWS wind chill chart: 0 °F at 15 mph is -19 °F
+    kt15 = 15.0 / 1.15078
+    assert f([0.0], [-10.0], [kt15], [0.0])[0] == pytest.approx(-19.4, abs=0.6)
+    # NWS heat index chart: 90 °F at 70 % RH is 105-106 °F
+    td = 79.0                                  # ~70 % RH at 90 °F
+    assert f([90.0], [td], [5.0], [0.0])[0] == pytest.approx(105.5, abs=2.5)
+    # between the regimes it is the air temperature, and calm cold is too
+    assert f([65.0], [50.0], [10.0], [0.0])[0] == 65.0
+    assert f([20.0], [10.0], [1.0], [0.0])[0] == 20.0
+    assert np.isnan(f([np.nan], [1.0], [1.0], [1.0])[0])
+
+
+def test_kuchera_ratio_pivots_at_minus_two():
+    import weather_maps as wm
+    r = wm.kuchera_ratio([271.16, 261.16, 273.16, 290.0, 200.0, np.nan])
+    assert r[0] == pytest.approx(12.0)
+    assert r[1] == pytest.approx(22.0)         # a point per degree colder
+    assert r[2] == pytest.approx(8.0)          # two per degree warmer
+    assert r[3] == 0.0 and r[4] == 30.0 and np.isnan(r[5])
+
+
+def test_column_max_ignores_below_ground_and_above_500():
+    import weather_maps as wm
+    p = np.array([100000.0, 85000.0, 70000.0, 50000.0, 30000.0])
+    T = np.array([300.0, 270.0, 272.0, 250.0, 310.0]).reshape(5, 1, 1)
+    # ground at 900 hPa: the 1000 hPa level is fiction, 300 hPa is too high
+    out = wm.compute_column_max_temp(p, T, np.array([[90000.0]]))
+    assert out[0, 0] == 272.0
+
+
+def _stack():
+    p = np.array([1000, 925, 850, 700, 500, 400, 300, 250, 200],
+                 dtype="float64") * 100.0
+    T = np.array([299, 294, 289, 279, 258, 245, 229, 220, 214],
+                 dtype="float64").reshape(-1, 1, 1)
+    RH = np.array([80, 80, 70, 50, 40, 30, 30, 20, 10],
+                  dtype="float64").reshape(-1, 1, 1)
+    Z = np.array([100, 780, 1500, 3100, 5750, 7400, 9500, 10800, 12200],
+                 dtype="float64").reshape(-1, 1, 1)
+    U = np.array([2, 6, 10, 15, 22, 27, 33, 36, 38],
+                 dtype="float64").reshape(-1, 1, 1)
+    V = np.array([6, 8, 8, 5, 3, 2, 0, 0, 0],
+                 dtype="float64").reshape(-1, 1, 1)
+    return p, T, RH, Z, U, V, np.array([[101000.0]])
+
+
+def test_the_surface_parcel_rows_are_one_parcel():
+    import weather_maps as wm
+    p, T, RH, Z, U, V, ps = _stack()
+    out = wm.compute_parcel_fields(p, T, RH, Z, ps)
+    assert out["sbcape"][0, 0] > 500.0
+    assert out["sbli"][0, 0] < 0.0             # buoyant at 500 mb
+    assert 200.0 < out["sblcl_agl"][0, 0] < 1500.0
+    assert out["sbcin"][0, 0] <= 0.0
+    # the surface parcel here IS the most unstable one, so the two LIs agree
+    assert out["sbli"][0, 0] == pytest.approx(
+        wm.compute_mu_li(p, T, RH, ps)[0, 0], abs=1e-6)
+
+
+def test_ehi_and_the_500_mb_shear_come_off_the_same_stack():
+    import weather_maps as wm
+    p, T, RH, Z, U, V, ps = _stack()
+    prof = dict(p=p, T=T, RH=RH, Z=Z, U=U, V=V, psfc=ps,
+                lat=np.array([[35.0]]), lon=np.array([[-97.0]]))
+    kin = wm.compute_kinematics(p, U, V, Z, ps, lat=prof["lat"])
+    assert kin["shr500"][0, 0] == pytest.approx(
+        np.hypot(22 - 2, 3 - 6) * wm.MS_TO_KT)
+    fld, _du, _dv, _src = wm._param_fields("ehi3", wm.param_spec("ehi3"),
+                                           prof, "GFS 0.25")
+    par = wm.compute_parcel_fields(p, T, RH, Z, ps)
+    assert fld[0, 0] == pytest.approx(
+        par["sbcape"][0, 0] * max(kin["srh3"][0, 0], 0.0) / 160000.0)
+    assert wm.param_needs("ehi") == (True, True)
+    assert wm.param_needs("kine") == (False, True)
+    assert wm.param_needs("column") == (True, False)

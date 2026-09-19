@@ -10006,6 +10006,22 @@ _ICON_GLOBAL_CYCLES = (0, 6, 12, 18)
 _ICON_EU_CYCLES = (0, 3, 6, 9, 12, 15, 18, 21)
 _ICON_MAX_FHR = 180
 _ICON_BLEND = True
+
+
+def icon_forecast_tier():
+    """May the ICON tier ride a FORECAST frame? Off unless FB_ICON_FORECAST=1.
+
+    The tier was analysis-only because a chart titled "GFS F096" that is ICON
+    wherever ICON reaches is mislabeled. Evan, 2026-09-19, deciding what the
+    OCONUS FrostByte Blend should BE: ICON as the high-resolution tier over
+    the GFS (Europe = GFS + ICON-EU, India = GFS + ICON), not an average of the
+    two -- an average of two deterministic runs smears every low, jet and
+    front the feature layers are drawn from. So the capability is here, and it
+    is OPT-IN: a page that says GFS stays GFS, and whoever asks for the blend
+    sets the switch and gets a title that names ICON (the _UA_SOURCE_TAG /
+    _SFC_SOURCE_TAG swap the analysis charts already make). An environment
+    switch, like FB_PANE, so ten engines and the launcher need no new flag."""
+    return os.environ.get('FB_ICON_FORECAST', '').strip() == '1'
 _ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
 # Forecast hour of the frame being rendered; the adapters set it per frame and
 # analysis renders leave it 0. The ICON tier is an ANALYSIS device: at F000 both
@@ -10130,8 +10146,14 @@ def _icon_resolve(model, target_dt):
     cycles = _ICON_EU_CYCLES if model == 'icon-eu' else _ICON_GLOBAL_CYCLES
     result = None
     base = key[1]
+    # Walk back from the valid hour OR FROM NOW, whichever is earlier. From
+    # the valid hour alone, a forecast target (now + 96 h) only ever tried
+    # cycles that have not run yet, found nothing, and the frame went GFS-only
+    # -- invisible while the tier was analysis-only, where target <= now.
+    start = min(base, datetime.now(timezone.utc).replace(
+        minute=0, second=0, microsecond=0))
     for back_h in range(0, 30):
-        cyc = base - timedelta(hours=back_h)
+        cyc = start - timedelta(hours=back_h)
         if cyc.hour not in cycles:
             continue
         fhr = int(round((base - cyc).total_seconds() / 3600.0))
@@ -10153,7 +10175,7 @@ def fetch_icon_upper(level_pa, extent):
     time, as scattered points in the fetch_upper_air_model dict shape. Uses
     ICON-EU (6.5 km) when the extent sits inside the Europe box, else the
     pole-safe ICON global (13 km). None on any failure (caller keeps GFS)."""
-    if not _ICON_BLEND or FORECAST_HOUR > 0:      # analysis-only tier
+    if not _ICON_BLEND or (FORECAST_HOUR > 0 and not icon_forecast_tier()):
         return None
     # A tier that has to be thinned below the base it is meant to REFINE is
     # not a refinement, so a global frame declines this one BEFORE paying for
@@ -10266,7 +10288,7 @@ def fetch_icon_surface(extent):
     chart time, as scattered points already in the adapter surface units
     (degF, knots, hPa). ICON-EU (6.5 km) over Europe, pole-safe ICON global
     (13 km) elsewhere. None on any failure so the caller keeps its GFS grids."""
-    if not _ICON_BLEND or FORECAST_HOUR > 0:      # analysis-only tier
+    if not _ICON_BLEND or (FORECAST_HOUR > 0 and not icon_forecast_tier()):
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -11179,7 +11201,7 @@ def blend_upper_air_models(level, extent):
     tiers = []
     if native:
         tiers.append((fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'))
-    elif FORECAST_HOUR > 0:
+    elif FORECAST_HOUR > 0 and not icon_forecast_tier():
         # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
         # quiet: "why is this frame not blended" should be answerable from
         # the log, and this is also most of a forecast frame's runtime back.
@@ -11198,6 +11220,19 @@ def blend_upper_air_models(level, extent):
     for tier, tier_tag in tiers:
         tier_i = _interp_upper_to_grid(tier, grid_x, grid_y) if tier else None
         if tier_i is None:
+            if (FORECAST_HOUR > 0 and icon_forecast_tier()
+                    and tier_tag.startswith('ICON')):
+                # THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL (Evan,
+                # 2026-09-19). ICON-EU stops at F120 and ICON at F180; past
+                # that there is no ICON, and a frame that quietly went
+                # GFS-only would be a different forecast under the blend's
+                # name, and a jump in the middle of a loop. No frame instead.
+                logging.error(
+                    f"F{FORECAST_HOUR:03d}: no {tier_tag.split('/')[0]} "
+                    f"forecast reaches this hour (ICON-EU runs to hour 120, "
+                    f"ICON to hour 180), and the blend goes only as far as "
+                    f"its shortest model. Pick an earlier hour, or the GFS.")
+                return None, None, None, None, None, None, None
             continue
         nh, nu, nv, nt, nr, cov = tier_i
         # Erode the tier coverage inward to drop its noisy edge ring, then
@@ -12621,6 +12656,57 @@ def render_surface_dewpoint(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp, run_
         norm=mcolors.Normalize(vmin=-20.0, vmax=85.0), cb_label=cb_label,
         extend='both', dewpoint_contours=True)
 
+def apparent_temperature_f(temp_f, dp_f, u_kt, v_kt):
+    """What the air feels like (°F), the NWS way: WIND CHILL where it is cold
+    and moving (T <= 50 °F, wind > 3 mph -- the 2001 JAG/TI formula), the
+    HEAT INDEX where it is hot (Rothfusz's regression with the NWS's two
+    adjustments, used once the simple Steadman estimate averages 80 °F with
+    the air temperature), and the AIR TEMPERATURE itself everywhere between.
+    One field, so a chart crossing a front shows both regimes on one ramp."""
+    T = np.asarray(temp_f, dtype='float64')
+    rh = np.clip(rh_from_temp_dewpoint(T, np.asarray(dp_f, dtype='float64')),
+                 0.0, 100.0)
+    mph = np.hypot(np.asarray(u_kt, dtype='float64'),
+                   np.asarray(v_kt, dtype='float64')) * 1.15078
+    out = T.copy()
+    with np.errstate(invalid='ignore'):
+        v16 = np.power(np.maximum(mph, 0.0), 0.16)
+        wc = 35.74 + 0.6215 * T - 35.75 * v16 + 0.4275 * T * v16
+        cold = (T <= 50.0) & (mph > 3.0)
+        out = np.where(cold, np.minimum(wc, T), out)
+        simple = 0.5 * (T + 61.0 + (T - 68.0) * 1.2 + rh * 0.094)
+        hi = (-42.379 + 2.04901523 * T + 10.14333127 * rh
+              - 0.22475541 * T * rh - 6.83783e-3 * T * T
+              - 5.481717e-2 * rh * rh + 1.22874e-3 * T * T * rh
+              + 8.5282e-4 * T * rh * rh - 1.99e-6 * T * T * rh * rh)
+        dry = (rh < 13.0) & (T >= 80.0) & (T <= 112.0)
+        hi = np.where(dry, hi - ((13.0 - rh) / 4.0)
+                      * np.sqrt(np.maximum(17.0 - np.abs(T - 95.0), 0.0)
+                                / 17.0), hi)
+        wet = (rh > 85.0) & (T >= 80.0) & (T <= 87.0)
+        hi = np.where(wet, hi + ((rh - 85.0) / 10.0) * ((87.0 - T) / 5.0), hi)
+        hot = 0.5 * (simple + T) >= 80.0
+        out = np.where(hot, np.maximum(hi, T), out)
+    return np.where(np.isfinite(T), out, np.nan)
+
+
+def render_apparent_temp(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp,
+                         run_date, title,
+                         cb_label='Wind Chill / Heat Index (°F)'):
+    """Shared wind chill / heat index renderer (COD's "2 m AGL Wind Chill/Heat
+    Index" row). The surface analysis's own temperature ramp and span, so the
+    two charts side by side show how far the feel departs from the air;
+    same signature as render_surface_dewpoint, so every caller's run_apptemp
+    is its run_surfdew bar the title."""
+    return _render_surface_fill(
+        grid_x, grid_y,
+        apparent_temperature_f(temp_f, dp_f, u_kt, v_kt),
+        u_kt, v_kt, mslp, run_date, title,
+        cmap=get_ga_temp_cmap(), levels=np.arange(-40, 121, 2.0),
+        norm=mcolors.Normalize(vmin=-40.0, vmax=120.0), cb_label=cb_label,
+        extend='both')
+
+
 def generate_surface_rh_map():
     """CONUS surface 2 m relative-humidity analysis. Reuses the exact
     RAP/HRRR/RTMA blend the MSLP surface analysis uses, then renders RH derived
@@ -12704,6 +12790,47 @@ def generate_surface_dewpoint_map():
             except Exception as _e:
                 logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
         logging.info(f"✅ Surface Dewpoint Map Saved: {out_path}")
+        print(f"✅ Saved: {out_path}", flush=True)
+    return buf, run_date
+
+def generate_apparent_temp_map():
+    """CONUS wind chill / heat index analysis: the surface analysis's own
+    RAP/HRRR/RTMA blend and obs assimilation, run through
+    apparent_temperature_f. Honors --sector / --past. Returns (buf, run_date)."""
+    logging.info("Starting Wind Chill / Heat Index Generator...")
+    run_date = analysis_stamp()
+
+    rap_data = fetch_rap_full(EXTENT)
+    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    rtma_data = fetch_rtma_sfc(EXTENT)
+    gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
+
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
+        rap_data, hrrr_data, rtma_data, EXTENT, gfs_data=gfs_data)
+    del rap_data, hrrr_data, rtma_data, gfs_data   # dead post-blend; free before render
+    if g_temp is None or g_dp is None:
+        logging.error("Apparent-temperature map aborted: blend produced no "
+                      "temperature/dewpoint field.")
+        return None, run_date
+
+    # Same buoy + METAR assimilation as the MSLP surface analysis.
+    ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+
+    buf = render_apparent_temp(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                  run_date, 'CONUS Wind Chill / Heat Index')
+    if buf:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_path = os.path.join(
+            OUTPUT_DIR, sector_filename(f"apptemp_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+        with open(out_path, 'wb') as f:
+            f.write(buf.getbuffer())
+        fb_softfail.attach(out_path)   # not saved through save_map_buf
+        if callable(POST_SAVE_HOOK):
+            try:
+                POST_SAVE_HOOK(out_path)
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+        logging.info(f"✅ Wind Chill / Heat Index Map Saved: {out_path}")
         print(f"✅ Saved: {out_path}", flush=True)
     return buf, run_date
 
@@ -14931,10 +15058,28 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
     # inversion the extrapolation would invent a surface parcel several
     # degrees warmer than the model's own and hand back SBCAPE that isn't
     # there. The source line on the chart says which parcel this is.
-    sbcape, sbcin, _n, _l, _e2 = _ascent(T[k_low, cols], r[k_low, cols],
-                                         P[k_low, cols], z_low)
+    T_sb, r_sb, p_sb = T[k_low, cols], r[k_low, cols], P[k_low, cols]
+    tvp_sb, zlcl_sb = _lift_parcel(T_sb, r_sb, p_sb, z_low, P, T)
+    sbcape, sbcin, _n, _l, _e2 = _parcel_areas(Zm, Tv_env, tvp_sb, zlcl_sb)
     out['sbcape'] = sbcape.reshape(ny, nx)
     out['sbcin'] = sbcin.reshape(ny, nx)
+    # The same parcel's cloud base and its lifted index (2026-09-19, the
+    # COD instability menu): the LCL is the one _lift_parcel already found,
+    # and the LI is compute_mu_li's construction -- plain T at 500 hPa, moist
+    # above the LCL -- with this parcel in place of the most-unstable one.
+    out['sblcl_agl'] = np.maximum(zlcl_sb - z_low, 0.0).reshape(ny, nx)
+    k500 = int(np.argmin(np.abs(p - 50000.0)))
+    if abs(float(p[k500]) - 50000.0) <= 1500.0:
+        Td_sb = _dewpoint_from_r_K(p_sb, r_sb, T_cap=T_sb)
+        Tlcl_sb = _tlcl_K(T_sb, Td_sb)
+        p_lcl_sb = p_sb * (Tlcl_sb / T_sb) ** (1.0 / 0.2854)
+        p500 = np.full(N, p[k500])
+        Tp_wet = _pseudo_T(_theta_e_K(T_sb, p_sb, r_sb, Tlcl_sb), p500,
+                           T[k500])
+        Tp_dry = T_sb * (p[k500] / p_sb) ** 0.2854
+        Tp = np.where(p_lcl_sb >= p[k500], Tp_wet, Tp_dry)
+        out['sbli'] = np.where(p_sb > 52000.0, T[k500] - Tp,
+                               np.nan).reshape(ny, nx)
 
     # --- ML parcel: mean theta & r of the lowest 100 hPa -----------------
     in_ml = above & (P >= ps[None, :] - 10000.0)
@@ -16406,6 +16551,43 @@ PARAM_KINDS = {
                     label='ML CIN (J/kg)', mask=-25.0, fmt='%.0f',
                     cmap='get_cin_cmap', family='parcel', key='mlcin',
                     sense='below'),
+    # --- the COD instability / shear rows (2026-09-19) ------------------
+    'sbcin':   dict(levels=[-400, -300, -200, -150, -100, -75, -50, -25],
+                    label='SB CIN (J/kg)', mask=-25.0, fmt='%.0f',
+                    cmap='get_cin_cmap', family='parcel', key='sbcin',
+                    sense='below'),
+    'sblcl':   dict(levels=[250, 500, 750, 1000, 1250, 1500, 2000, 2500, 3000],
+                    label='SB LCL Height (m AGL)', mask=3000.0, fmt='%.0f',
+                    cmap='get_lcl_cmap', family='parcel', key='sblcl_agl',
+                    sense='below'),
+    'sbli':    dict(levels=[-12, -10, -8, -6, -5, -4, -3, -2, -1, 0],
+                    label='Surface-Based Lifted Index (°C)', mask=0.0,
+                    fmt='%.0f', cmap='get_li_cmap', family='parcel',
+                    key='sbli', sense='below'),
+    'shear500': dict(levels=[20, 30, 40, 50, 60, 70, 80, 90, 100],
+                     label='Surface-500 mb Bulk Shear (kt)', mask=20.0,
+                     fmt='%.0f', cmap='get_shear_cmap', family='kine',
+                     key='shr500', sense='above',
+                     barbs=('shr500_u', 'shr500_v'),
+                     barb_note='surface-500 mb shear vector'),
+    'ehi1':    dict(levels=[0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8],
+                    label='0-1 km Energy Helicity Index', mask=0.5,
+                    fmt='%.1f', cmap='get_srh_cmap', family='ehi',
+                    key='ehi1', sense='above'),
+    'ehi3':    dict(levels=[0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8],
+                    label='0-3 km Energy Helicity Index', mask=0.5,
+                    fmt='%.1f', cmap='get_srh_cmap', family='ehi',
+                    key='ehi3', sense='above'),
+    # --- the COD winter rows that are one stack's arithmetic -----------
+    'colmaxt': dict(levels=[-30, -25, -20, -15, -10, -8, -6, -4, -2, -1, 0,
+                            1, 2, 4, 6, 8, 10, 15, 20, 25, 30],
+                    label='Column Max Temperature, Sfc-500 mb (°C)',
+                    mask=None, fmt='%.0f', cmap='get_colmax_cmap',
+                    family='column', key='colmaxt', sense='above'),
+    'kratio':  dict(levels=[1, 4, 6, 8, 10, 12, 14, 16, 18, 20, 25, 30],
+                    label='Kuchera Snow Ratio (:1)', mask=1.0, fmt='%.0f',
+                    cmap='get_kuchera_cmap', family='column', key='kratio',
+                    sense='above'),
     'thetaesfc': dict(levels=[280, 290, 300, 310, 320, 325, 330, 335,
                               340, 345, 350, 355, 360],
                       label='Surface Theta-E (K)', mask=280.0, fmt='%.0f',
@@ -16421,6 +16603,59 @@ def param_spec(kind):
     spec = dict(PARAM_KINDS[kind])
     spec['cmap_fn'] = globals()[spec['cmap']]
     return spec
+
+
+def kuchera_ratio(tmax_k):
+    """Kuchera's snow-to-liquid ratio from the warmest temperature in the
+    lowest 500 hPa (K): 12:1 at 271.16 K, climbing a point per degree colder
+    and falling TWO per degree warmer -- a warm nose costs more than cold air
+    buys. Floored at 0 (rain) and capped at 30:1, past which the method is
+    extrapolating beyond anything it was fitted to. Shared by the Kuchera
+    Ratio chart and forecast_maps' Kuchera snowfall, so the two agree."""
+    t = np.asarray(tmax_k, dtype='float64')
+    ratio = np.where(t > 271.16, 12.0 + 2.0 * (271.16 - t),
+                     12.0 + (271.16 - t))
+    return np.where(np.isfinite(t), np.clip(ratio, 0.0, 30.0), np.nan)
+
+
+def compute_column_max_temp(p_lev, T_in, psfc, top_pa=50000.0):
+    """The warmest temperature (K) between the ground and `top_pa`: the max
+    over the above-ground isobaric levels at or below that pressure height.
+    The lowest above-ground level stands in for the 2 m air (the stack
+    carries no 2 m field; at 25 hPa spacing it is within ~200 m of it)."""
+    nlev = len(p_lev)
+    ny, nx = np.asarray(psfc).shape
+    p = np.asarray(p_lev, dtype='float64')
+    T = np.asarray(T_in, dtype='float64').reshape(nlev, ny * nx)
+    ps = np.asarray(psfc, dtype='float64').reshape(-1)
+    ok = ((p[:, None] <= ps[None, :] + 100.0)
+          & (p[:, None] >= float(top_pa) - 1.0))
+    with np.errstate(invalid='ignore'):
+        tmax = np.nanmax(np.where(ok, T, np.nan), axis=0) \
+            if ok.any() else np.full(ps.size, np.nan)
+    return tmax.reshape(ny, nx)
+
+
+def get_colmax_cmap():
+    """Column max temperature: the surface analysis's ramp would bury the one
+    line that matters, so this one is a diverging blue-white-red PINNED at
+    0 °C -- snow survives the fall on the blue side of white."""
+    return matplotlib.colormaps['RdBu_r']
+
+
+def get_kuchera_cmap():
+    """Kuchera ratio, dry-and-fluffy end deep: pale where the ratio is a wet
+    8:1, deepening through the 12:1 climatological middle to violet at 20+."""
+    anchors = [(0.00, '#e8f1f7'), (0.30, '#9ecae1'), (0.55, '#4292c6'),
+               (0.75, '#2a4fa8'), (1.00, '#6a2c91')]
+    return LinearSegmentedColormap.from_list('frostbyte_kuchera', anchors,
+                                             N=256)
+
+
+def param_needs(family):
+    """(want_thermo, want_winds) for a PARAM_KINDS family -- asked by the
+    chart and by the globe, so the two fetch the same stack."""
+    return (family != 'kine', family.startswith('kine') or family == 'ehi')
 
 
 def param_mask(field, spec):
@@ -16541,6 +16776,17 @@ def compute_kinematics(p_lev, U_in, V_in, Z_in, psfc, lat=None,
     mnw_v = np.where(sw_p > 0, sv_p / np.maximum(sw_p, 1e-6), np.nan)
     out['mnw_u'], out['mnw_v'] = mnw_u, mnw_v
     out['mnwind'] = np.hypot(mnw_u, mnw_v) * MS_TO_KT
+
+    # --- Surface-500 mb bulk shear (COD's row; the pressure-topped cousin
+    # of the 0-6 km ladder). NaN where the ground is within 100 hPa of the
+    # top: a "layer" that thin is not deep-layer shear.
+    k5 = int(np.argmin(np.abs(p - 50000.0)))
+    if abs(float(p[k5]) - 50000.0) <= 1500.0:
+        deep = ps >= 60000.0
+        s5u = np.where(deep, U[k5] - u_sfc, np.nan)
+        s5v = np.where(deep, V[k5] - v_sfc, np.nan)
+        out['shr500_u'], out['shr500_v'] = s5u, s5v
+        out['shr500'] = np.hypot(s5u, s5v) * MS_TO_KT
     return {k: np.asarray(v, dtype='float64').reshape(ny, nx)
             for k, v in out.items()}
 
@@ -16631,15 +16877,15 @@ def generate_param_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
     fam = spec['family']
     valid = valid_dt or analysis_stamp()
     stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    _thermo, _winds = param_needs(fam)
     prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
                                stride=stride,
-                               want_thermo=(fam != 'kine'),
-                               want_winds=fam.startswith('kine'))
+                               want_thermo=_thermo, want_winds=_winds)
     if not prof:
         return None
     # the effective layer and the parcel scan both hunt an EL, and an EL
     # search that stops at 500 mb finds one that isn't there
-    if fam in ('kine_eff', 'parcel') and not _profile_reaches(prof, 30000.0,
+    if fam in ('kine_eff', 'parcel', 'ehi') and not _profile_reaches(prof, 30000.0,
                                                               kind):
         return None
     fld, du, dv, src = _param_fields(kind, spec, prof, model_label)
@@ -16672,12 +16918,32 @@ def _param_fields(kind, spec, prof, model_label='RAP Analysis'):
         out = compute_lapse_rates(prof['p'], prof['T'], prof['Z'],
                                   prof['psfc'])
         src = f'Computed: {model} isobaric temperatures and heights'
+    elif fam == 'column':
+        tmax = compute_column_max_temp(prof['p'], prof['T'], prof['psfc'])
+        out = {'colmaxt': tmax - 273.15, 'kratio': kuchera_ratio(tmax)}
+        src = (f'Computed: warmest above-ground level, ground to 500 mb '
+               f'({model} isobaric temperatures)'
+               + ('' if key == 'colmaxt' else
+                  ' → Kuchera ratio, 12:1 at -2 °C'))
+    elif fam == 'ehi':
+        # EHI = CAPE x SRH / 160,000 (Hart & Korotky 1991; Davies 1993),
+        # with the surface-based parcel and the helicity about the Bunkers
+        # right-mover, cyclonic-positive -- so it reads the same in both
+        # hemispheres. Negative helicity is no rotation potential: zero.
+        kin = compute_kinematics(prof['p'], prof['U'], prof['V'], prof['Z'],
+                                 prof['psfc'], lat=prof['lat'])
+        par = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                    prof['Z'], prof['psfc'])
+        out = {f'ehi{d}': par['sbcape'] * np.maximum(kin[f'srh{d}'], 0.0)
+               / 160000.0 for d in (1, 3)}
+        src = (f'Computed: SBCAPE x SRH / 160,000, helicity about the '
+               f'Bunkers right-mover ({model} profiles)')
     else:
         out = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
                                     prof['Z'], prof['psfc'])
-        src = (f'Computed: 100-hPa mixed-layer parcel ({model} profiles)'
-               if key != 'thetae_sfc' else
-               f'Computed: lowest above-ground level ({model} profiles)')
+        src = (f'Computed: lowest above-ground level ({model} profiles)'
+               if key in ('thetae_sfc', 'sbcin', 'sblcl_agl', 'sbli') else
+               f'Computed: 100-hPa mixed-layer parcel ({model} profiles)')
     if key not in out:
         logging.error(f"{kind}: the engine returned no '{key}' field.")
         return None, None, None, None
@@ -16721,7 +16987,8 @@ def render_param_chart(grid_x, grid_y, field, kind, valid_date, title,
 
     cf = ax.contourf(grid_x, grid_y, show, levels=spec['levels'],
                      cmap=spec['cmap_fn'](), transform=ccrs.PlateCarree(),
-                     extend=('min' if below else 'max'), alpha=0.85,
+                     extend=('both' if spec.get('mask') is None
+                             else 'min' if below else 'max'), alpha=0.85,
                      zorder=1.5)
     ax.contour(grid_x, grid_y, show, levels=spec['levels'][::2],
                colors='black', linewidths=0.6, alpha=0.5,
@@ -19530,6 +19797,30 @@ def run_tAdv925():
 def run_mAdv925():
     run_upper_air_pipeline(92500, 'moisture_advection', 'BrBG', 'RAP Analysis: 925-hPa Moisture Advection and Heights', 'Moisture Advection (g/kg/hr)', np.arange(-4, 4.01, 0.25))
 
+# --- the rest of the COD upper-air menu (2026-09-19). Evan laid NEXLAB's model
+# menus beside ours and these were the single-level rows we did not carry:
+# the 700 mb wind and temperature advection, the 925 mb temperature, vorticity
+# below 500 mb, and (on the analysis side) the 850 mb frontogenesis the
+# forecast engine already drew. Same fills and ladders as their neighbors one
+# level away, so a stack of them reads as one family.
+def run_wind700():
+    run_upper_air_pipeline(70000, 'wind_speed', 'YlOrBr', 'RAP Analysis: 700-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
+
+def run_temp925():
+    run_upper_air_pipeline(92500, 'temperature', 'RdYlBu_r', 'RAP Analysis: 925-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-24, 37, 3))
+
+def run_tAdv700():
+    run_upper_air_pipeline(70000, 'temp_advection', 'RdBu_r', 'RAP Analysis: 700-hPa Temperature Advection and Heights', 'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+def run_vort700():
+    run_upper_air_pipeline(70000, 'vorticity', 'seismic', 'RAP Analysis: 700-hPa Relative Vorticity and Heights', 'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
+
+def run_vort850():
+    run_upper_air_pipeline(85000, 'vorticity', 'seismic', 'RAP Analysis: 850-hPa Relative Vorticity and Heights', 'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
+
+def run_fronto850():
+    run_upper_air_pipeline(85000, 'frontogenesis', 'RdBu_r', 'RAP Analysis: 850-hPa Frontogenesis and Heights', 'Frontogenesis (K/100km/3hr)', np.linspace(-8, 8, 41))
+
 def run_divcon300():
     run_upper_air_pipeline(30000, 'divergence', 'RdBu_r', 'RAP Analysis: 300-hPa Divergence and Heights', 'Divergence ($10^{-5}$ s$^{-1}$)', np.linspace(-15, 15, 31))
 
@@ -19544,6 +19835,9 @@ def run_surfrh():
 
 def run_surfdew():
     generate_surface_dewpoint_map()
+
+def run_apptemp():
+    generate_apparent_temp_map()
 
 # --- CAPE suite (CONUS RAP analysis + --sector) ---------------------
 def run_sbcape():
@@ -19618,6 +19912,14 @@ _PARAM_TITLES = {
     'mllcl': 'Mixed-Layer LCL Height',
     'mlcin': 'Mixed-Layer CIN',
     'thetaesfc': 'Surface Theta-E',
+    'sbcin': 'Surface-Based CIN',
+    'sblcl': 'Surface-Based LCL Height',
+    'sbli': 'Surface-Based Lifted Index',
+    'shear500': 'Surface-500 mb Bulk Shear',
+    'ehi1': '0-1 km Energy Helicity Index',
+    'ehi3': '0-3 km Energy Helicity Index',
+    'colmaxt': 'Column Max Temperature (Sfc-500 mb)',
+    'kratio': 'Kuchera Snow Ratio',
 }
 
 
@@ -19642,6 +19944,14 @@ def run_mixr(): _run_param('mixr')
 def run_mllcl(): _run_param('mllcl')
 def run_mlcin(): _run_param('mlcin')
 def run_thetaesfc(): _run_param('thetaesfc')
+def run_sbcin(): _run_param('sbcin')
+def run_sblcl(): _run_param('sblcl')
+def run_sbli(): _run_param('sbli')
+def run_shear500(): _run_param('shear500')
+def run_ehi1(): _run_param('ehi1')
+def run_ehi3(): _run_param('ehi3')
+def run_colmaxt(): _run_param('colmaxt')
+def run_kratio(): _run_param('kratio')
 
 
 def run_muli():
@@ -20791,6 +21101,12 @@ def main(argv=None):
     subparsers.add_parser('dew925', parents=[sector_parent], help='925 hPa Dewpoint')
     subparsers.add_parser('tAdv925', parents=[sector_parent], help='925 hPa Temperature Advection')
     subparsers.add_parser('mAdv925', parents=[sector_parent], help='925 hPa Moisture Advection')
+    subparsers.add_parser('wind700', parents=[sector_parent], help='700 hPa Wind Speed')
+    subparsers.add_parser('temp925', parents=[sector_parent], help='925 hPa Temperature')
+    subparsers.add_parser('tAdv700', parents=[sector_parent], help='700 hPa Temperature Advection')
+    subparsers.add_parser('vort700', parents=[sector_parent], help='700 hPa Relative Vorticity')
+    subparsers.add_parser('vort850', parents=[sector_parent], help='850 hPa Relative Vorticity')
+    subparsers.add_parser('fronto850', parents=[sector_parent], help='850 hPa Frontogenesis')
     subparsers.add_parser('divcon300', parents=[sector_parent], help='300 hPa Divergence/Convergence')
     subparsers.add_parser('thickness', parents=[sector_parent], help='MSLP & 1000-500 hPa Thickness')
     # AIR-MASS ORIGIN, the study chart: muted fill, 2 mb isobars, the bolus
@@ -20804,7 +21120,8 @@ def main(argv=None):
     # --no-buoys / --no-metars opt out the same way (buoy station plots stay
     # an mslp/tempgrad-only extra).
     for _name, _help in (('surfrh', 'Surface 2 m Relative Humidity (RAP/HRRR/RTMA blend)'),
-                         ('surfdew', 'Surface 2 m Dewpoint (RAP/HRRR/RTMA blend)')):
+                         ('surfdew', 'Surface 2 m Dewpoint (RAP/HRRR/RTMA blend)'),
+                         ('apptemp', 'Wind chill / heat index (RAP/HRRR/RTMA blend)')):
         _p = subparsers.add_parser(_name, parents=[sector_parent], help=_help)
         _p.add_argument('--no-buoys', action='store_true',
                         help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
@@ -20905,6 +21222,14 @@ def main(argv=None):
     subparsers.add_parser('mllcl', parents=[sector_parent], help='Mixed-layer LCL height (AGL)')
     subparsers.add_parser('mlcin', parents=[sector_parent], help='Mixed-layer CIN')
     subparsers.add_parser('thetaesfc', parents=[sector_parent], help='Surface theta-e (lowest above-ground level)')
+    subparsers.add_parser('sbcin', parents=[sector_parent], help='Surface-based CIN')
+    subparsers.add_parser('sblcl', parents=[sector_parent], help='Surface-based LCL height (AGL)')
+    subparsers.add_parser('sbli', parents=[sector_parent], help='Surface-based lifted index')
+    subparsers.add_parser('shear500', parents=[sector_parent], help='Surface-500 mb bulk shear (speed fill + shear barbs)')
+    subparsers.add_parser('ehi1', parents=[sector_parent], help='0-1 km energy helicity index (SBCAPE x SRH / 160000)')
+    subparsers.add_parser('ehi3', parents=[sector_parent], help='0-3 km energy helicity index (SBCAPE x SRH / 160000)')
+    subparsers.add_parser('colmaxt', parents=[sector_parent], help='Column max temperature, surface to 500 mb')
+    subparsers.add_parser('kratio', parents=[sector_parent], help='Kuchera snow-to-liquid ratio')
     subparsers.add_parser('muli', parents=[sector_parent], help='Most-unstable Lifted Index with 850/500 hPa wind barbs')
     subparsers.add_parser('scp', parents=[sector_parent], help='Supercell Composite, Bunkers right-mover (effective layer)')
     subparsers.add_parser('scplm', parents=[sector_parent], help='Supercell Composite, Bunkers left-mover (effective layer)')
@@ -21005,6 +21330,9 @@ def main(argv=None):
         'dew925': run_dew925,
         'tAdv925': run_tAdv925,
         'mAdv925': run_mAdv925,
+        'wind700': run_wind700, 'temp925': run_temp925,
+        'tAdv700': run_tAdv700, 'vort700': run_vort700,
+        'vort850': run_vort850, 'fronto850': run_fronto850,
         'mslp': run_mslp,
         'tempgrad': run_mslp,
         'divcon300': run_divcon300,
@@ -21013,6 +21341,7 @@ def main(argv=None):
         'pwat': run_pwat,
         'surfrh': run_surfrh,
         'surfdew': run_surfdew,
+        'apptemp': run_apptemp,
         'vis': run_vis,
         'ceil': run_ceil,
         'dust': run_dust,
@@ -21031,6 +21360,9 @@ def main(argv=None):
         'lr75': run_lr75, 'lr85': run_lr85, 'lr3': run_lr3,
         'mixr': run_mixr, 'mllcl': run_mllcl, 'mlcin': run_mlcin,
         'thetaesfc': run_thetaesfc,
+        'sbcin': run_sbcin, 'sblcl': run_sblcl, 'sbli': run_sbli,
+        'shear500': run_shear500, 'ehi1': run_ehi1, 'ehi3': run_ehi3,
+        'colmaxt': run_colmaxt, 'kratio': run_kratio,
         'muli': run_muli,
         'scp': run_scp, 'scplm': run_scplm,
         'sigtor': run_sigtor, 'sigtorf': run_sigtorf,

@@ -1984,6 +1984,18 @@ def run_surfdew():
     _fcst_save_surface(buf, 'surfdew', run_date)
 
 
+def run_apptemp():
+    """CONUS WIND CHILL / HEAT INDEX FORECAST: the model's 2 m T, Td and 10 m
+    wind through wm.apparent_temperature_f, on the MSLP surface path."""
+    fields = _fcst_surface_fields('apparent temperature')
+    if fields is None:
+        return
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, run_date = fields
+    buf = wm.render_apparent_temp(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                     run_date, _title('Wind Chill / Heat Index'))
+    _fcst_save_surface(buf, 'apptemp', run_date)
+
+
 # ====================================================================
 # 3b. SYNTHESIZED SURFACE FRONTS  (all models, any forecast hour)
 # ====================================================================
@@ -3035,6 +3047,8 @@ _HRRR_SFC_REQ = {
              ('10v', 'v10', 'v')),
     'vis':  ({'lev_surface': 'on', 'var_VIS': 'on'},
              ('vis', 'visib')),
+    'gust': ({'lev_surface': 'on', 'var_GUST': 'on'},
+             ('gust', 'i10fg', 'fg10')),
 }
 _HRRR_SFC_CACHE = {}   # ONE hour's fields; reset when the frame moves on
 
@@ -3859,9 +3873,13 @@ def _fetch_ptype():
             if got['csnow'] is None: return None
             return (got['csnow'][0], got['cice'][0], got['cfrzr'][0], got['csnow'][1], got['csnow'][2])
         if md['kind'] == 'thredds':
-            sn = _thredds_at_valid(['Categorical_snow_surface', 'csnow'])
-            ic = _thredds_at_valid(['Categorical_ice_pellets_surface', 'cice'])
-            fz = _thredds_at_valid(['Categorical_freezing_rain_surface', 'cfrzr'])
+            # Both spellings: the HRRR feed writes these lower-case, the GFS
+            # and NAM feeds capitalize them, and with only the first the two
+            # bigger models fell through to the 2 m temperature guess below.
+            sn = _thredds_at_valid(_CSNOW_CANDS + ['csnow'])
+            ic = _thredds_at_valid(['Categorical_Ice_Pellets_surface',
+                                    'Categorical_ice_pellets_surface', 'cice'])
+            fz = _thredds_at_valid(_CFRZR_CANDS + ['cfrzr'])
             if sn is None: return None
             return (sn[0], ic[0] if ic else np.zeros_like(sn[0]), fz[0] if fz else np.zeros_like(sn[0]), sn[1], sn[2])
         if md['kind'] == 'nomads_filter':
@@ -4076,7 +4094,15 @@ def _cycle_max_fhr():
 # instead of counting them as failures).
 _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
                  'p12': (12, '12-h accumulation'),
-                 'p24': (24, '24-h accumulation')}
+                 'p24': (24, '24-h accumulation'),
+                 'sn6': (6, '6-h snowfall'), 'sn12': (12, '12-h snowfall'),
+                 'sn24': (24, '24-h snowfall'),
+                 'snk6': (6, '6-h Kuchera snowfall'),
+                 'snk12': (12, '12-h Kuchera snowfall'),
+                 'snk24': (24, '24-h Kuchera snowfall'),
+                 'tmax24': (24, '24-h max temperature'),
+                 'tmin24': (24, '24-h min temperature'),
+                 'hgtchg500': (12, '12-h height change')}
 
 
 # Products computed off the full isobaric T/RH profile stack — gated by
@@ -4085,6 +4111,9 @@ _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
 _PROFILE_CMDS = {'ncape', 'dcape', 'cape3', 'tropo', 'eshear', 'shear6',
                  'shear8', 'muli', 'scp', 'scplm', 'sigtor', 'sigtorf',
                  'mueshear', 'mleshear', 'sbshear'}
+# ...and the rest of SPC's two pages (wm.PARAM_KINDS), on the forecast side
+# since 2026-09-19: every one of them is arithmetic over the same stack.
+_PROFILE_CMDS |= set(wm.PARAM_KINDS)
 
 
 def _unsupported_products():
@@ -4133,6 +4162,15 @@ def _explain_window_floor(hours_back, menu_name):
     else:
         reach = (f"So the earliest forecast hour with enough of the run "
                  f"behind it is hour {hours_back}.")
+    if not menu_name.endswith('accumulation'):
+        # The snowfall windows, the 24-h temperature extremes and the 12-h
+        # height change have the same floor for a plainer reason -- the run
+        # has to have LIVED the window -- and none of the rain advice below
+        # (MRMS QPE, ptotal) is advice about them.
+        logging.error(
+            f"The {menu_name} chart covers the {hours_back} hours ending at "
+            f"each frame, all of it inside this run. {reach}")
+        return
     logging.error(
         f"{menu_name} adds up the rain this run itself forecasts over the "
         f"{hours_back} hours ending at each frame. Every run starts with its "
@@ -4237,6 +4275,445 @@ def run_ptotal():
     _finish_chart(fig, ax, tray,
                   _title(f'Total Precip Accumulation (F000→F{F:03d})'),
                   f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src)
+
+
+# ====================================================================
+# WINTER WEATHER (2026-09-19) -- the COD winter menu
+# ====================================================================
+# Evan's Winter Wx group held two charts (MSLP/thickness/precip and 850 mb
+# frontogenesis); NEXLAB's holds the snowfall family. All of it is the model's
+# own fields and one piece of arithmetic:
+#
+#   snowfall, 10:1      every precip bucket the model TYPED AS SNOW at the
+#                       bucket's end, times ten
+#   snowfall, Kuchera   the same buckets, each times Kuchera's ratio for the
+#                       warmest air between the ground and 700 mb at that hour
+#                       (wm.kuchera_ratio -- the Kuchera Ratio chart's own
+#                       function, so the two cannot disagree). 700 and not 500:
+#                       the warm nose that melts snow lives below 700 mb, and
+#                       each level is a whole-run series to download.
+#   freezing rain QPF   the buckets typed as freezing rain, as liquid
+#   depth change        the model's own snow depth now minus at F000, gains only
+#   snow depth          the model's own field
+#
+# BUCKET BY BUCKET, never "total precip x the type at the end": a storm that
+# starts as rain and ends as snow is the case a snowfall chart exists for.
+#
+# THREDDS MODELS ONLY (GFS, NAM 12 km, HRRR to F18): each ingredient is one
+# whole-run series off the range cache, so a fan of 129 hours costs the same
+# downloads as one frame. The NAM nest and the HRRR past F18 come out of
+# per-hour GRIB files -- a hundred fetches a frame -- and ECMWF open data
+# types no precipitation; each says so in words instead of drawing a guess.
+_CSNOW_CANDS = ['Categorical_Snow_surface', 'Categorical_snow_surface']
+_CFRZR_CANDS = ['Categorical_Freezing_Rain_surface',
+                'Categorical_freezing_rain_surface']
+_SNOD_CANDS = ['Snow_depth_surface']
+_T2M_CANDS = ['Temperature_height_above_ground']
+_KUCHERA_LEVELS = (92500, 85000, 70000)
+
+_SNOW_BOUNDS = [0.1, 1, 2, 3, 4, 6, 8, 10, 12, 15, 18, 24, 30, 36, 48]
+_SNOW_COLORS = ['#d6e9f8', '#a9d0f0', '#6fb0e6', '#3d8bd6', '#1f5fbf',
+                '#1b3f9c', '#5a3fb0', '#8a3fc0', '#b83fbf', '#d94fa0',
+                '#ea6f8a', '#f39a7c', '#f7c48a', '#fbe6b0']
+_FZRA_BOUNDS = [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 1.0, 1.5, 2.0]
+_FZRA_COLORS = ['#f6d5ee', '#eeaadf', '#e37fcd', '#d155b8', '#b4399f',
+                '#8f2787', '#6a1a6b', '#47104c']
+_DEPTH_BOUNDS = [0.5, 1, 2, 4, 6, 9, 12, 18, 24, 36, 48, 72, 96, 120]
+_DEPTH_COLORS = ['#e3eef7', '#c4dcef', '#9cc4e4', '#6fa8d8', '#478bc9',
+                 '#2f6db5', '#25529b', '#3c3f9e', '#5d3aa6', '#8238ad',
+                 '#a83fae', '#c9559f', '#e0788f']
+
+
+def _winter_feed_ok(what):
+    md = _md()
+    if md['kind'] != 'thredds' or MODEL in ('gefs', 'cfs'):
+        logging.error(f"{what} is summed from every precipitation bucket of "
+                      f"the run and the type the model gave each one, which "
+                      f"this suite reads for the GFS, the NAM and the HRRR. "
+                      f"Switch the model to one of those.")
+        return False
+    if _hrrr_off_thredds_span():
+        logging.error(f"{what} on the HRRR stops at hour 18 here: past that "
+                      f"the run exists only as one file per hour, and a "
+                      f"snowfall total would be a hundred downloads a chart. "
+                      f"Use the GFS or the NAM for the longer range.")
+        return False
+    return True
+
+
+def _series_at(entry, h):
+    """The record of an all-times series valid at run hour `h`, or None."""
+    if entry is None or not entry['times'] or RUN_DT is None:
+        return None
+    want = RUN_DT + timedelta(hours=float(h))
+    diffs = [abs((t - want).total_seconds()) for t in entry['times']]
+    i = int(np.argmin(diffs))
+    if diffs[i] > 5400:
+        return None
+    return np.asarray(entry['fields'][i], dtype='float64')
+
+
+def _kuchera_tmax(h, shape):
+    """Warmest air (K) from 2 m up to 700 mb at run hour `h`, below-ground
+    levels left out, or None when the feed cannot say."""
+    t2 = _series_at(_thredds_series(_T2M_CANDS, need_bounds=True, vlevel=2.0),
+                    h)
+    ps = _series_at(_thredds_series(['Pressure_surface'], need_bounds=True),
+                    h)
+    if t2 is None or t2.shape != shape:
+        return None
+    tmax = t2.copy()
+    for lev in _KUCHERA_LEVELS:
+        tl = _series_at(_thredds_series(['Temperature_isobaric'],
+                                        need_bounds=True, vlevel=float(lev)),
+                        h)
+        if tl is None or tl.shape != shape:
+            continue
+        if ps is not None and ps.shape == shape:
+            tl = np.where(ps >= lev, tl, np.nan)
+        tmax = np.fmax(tmax, tl)
+    return tmax
+
+
+def fetch_accum_frozen(kind, h0, h1):
+    """Frozen accumulation over (h0, h1] for the active THREDDS model.
+    kind 'ten' | 'kuchera' -> snow depth in mm; 'fzra' -> liquid mm.
+    Returns (mm2d, lat2d, lon2d) or None (reason already logged)."""
+    step = _accum_cadence()
+    cat = _thredds_series(_CFRZR_CANDS if kind == 'fzra' else _CSNOW_CANDS,
+                          need_bounds=True)
+    if cat is None:
+        logging.error(f"The {_md()['label']} feed carries no precipitation-"
+                      f"type field, so its precipitation cannot be sorted "
+                      f"into snow and not-snow.")
+        return None
+    total, la, lo, h = None, None, None, float(h0)
+    while h < h1 - _BND_TOL:
+        e = min(h + step, float(h1))
+        got = _thredds_accum_window(_APCP_CANDS, h, e)
+        if got is None:
+            return None
+        mm, la, lo = got
+        typed = _series_at(cat, e)
+        if typed is None or typed.shape != mm.shape:
+            logging.error(f"No precipitation type at hour {e:g} to sort the "
+                          f"(F{h:g}, F{e:g}] bucket with.")
+            return None
+        amt = np.where(typed >= 0.5, mm, 0.0)
+        if kind == 'ten':
+            amt = amt * 10.0
+        elif kind == 'kuchera':
+            tmax = _kuchera_tmax(e, mm.shape)
+            if tmax is None:
+                logging.error(f"No temperature column at hour {e:g} for the "
+                              f"Kuchera ratio.")
+                return None
+            amt = amt * np.nan_to_num(wm.kuchera_ratio(tmax), nan=10.0)
+        total = amt if total is None else total + amt
+        h = e
+    if total is None:
+        logging.error("Empty accumulation window requested.")
+        return None
+    return total, la, lo
+
+
+def _frame_max(field, la, lo):
+    """The field's maximum INSIDE the chart's frame. The fetch box carries a
+    margin, and a stamp reading 37 in of snow depth off a Canadian icefield
+    north of a frame that shows none is a number about somewhere else."""
+    w, e, s_, n = wm.EXTENT
+    f = np.nan_to_num(np.asarray(field, dtype='float64'), nan=0.0)
+    inside = ((np.asarray(lo) >= w) & (np.asarray(lo) <= e)
+              & (np.asarray(la) >= s_) & (np.asarray(la) <= n))
+    return float(f[inside].max()) if inside.any() else 0.0
+
+
+def _draw_inches(mm, la, lo, bounds, colors, cb_label, ticks, title, tag,
+                 src, smooth=True):
+    fig, ax, tray = _open_chart()
+    if smooth:
+        mm, la, lo = _smooth_for_display(mm, la, lo)
+    inches = np.ma.masked_less(np.asarray(mm, dtype='float64') / 25.4,
+                               bounds[0])
+    cmap, norm = _listed_cmap(colors, bounds)
+    pf = ax.contourf(lo, la, inches, levels=bounds, cmap=cmap, norm=norm,
+                     transform=ccrs.PlateCarree(), alpha=0.92, zorder=1.6,
+                     extend='max')
+    _glass_cbar(fig, ax, pf, cb_label, ticks=ticks, extend='max')
+    _finish_chart(fig, ax, tray, _title(title), tag, src_line=src)
+
+
+_FROZEN = {'ten': ('Snowfall (10:1)', '10:1 ratio', 'sn'),
+           'kuchera': ('Snowfall (Kuchera)', 'Kuchera ratio', 'snk'),
+           'fzra': ('Freezing Rain QPF', 'as liquid', 'fzra')}
+
+
+def _run_frozen(kind, hours_back=None):
+    """One snowfall / freezing-rain chart: a rolling window ending at F
+    (hours_back) or the run total (None)."""
+    name, how, stem = _FROZEN[kind]
+    if not _winter_feed_ok(name):
+        return
+    F = _snap_to_cadence()
+    h0 = 0 if hours_back is None else F - hours_back
+    if F <= 0 or h0 < 0:
+        logging.info(f"    F{F:03d} skipped — "
+                     + (f"{hours_back}-h window needs F ≥ {hours_back:03d}."
+                        if hours_back else
+                        "nothing has accumulated yet at hour 0."))
+        return
+    logging.info(f"CONUS {name} forecast ({_md()['label']}, "
+                 f"F{h0:03d}→F{F:03d})...")
+    got = fetch_accum_frozen(kind, h0, F)
+    if got is None:
+        return
+    mm, la, lo = got
+    mx = _frame_max(mm, la, lo) / 25.4
+    span = f'{hours_back}-h' if hours_back else 'Total'
+    tag = (f"fcst_{MODEL}_{stem}{hours_back}_f{F:03d}" if hours_back else
+           f"fcst_{MODEL}_{stem}tot_f{F:03d}")
+    src = (f"{_md()['label']} · F{h0:03d}→F{F:03d} · precip typed "
+           f"{'freezing rain' if kind == 'fzra' else 'snow'} bucket by "
+           f"bucket, {how} · max {mx:.2f}\"")
+    if kind == 'fzra':
+        _draw_inches(mm, la, lo, _FZRA_BOUNDS, _FZRA_COLORS,
+                     f'{span} Freezing Rain (in, liquid)',
+                     [0.01, 0.10, 0.25, 0.50, 1.0, 2.0],
+                     f'{span} Freezing Rain QPF', tag, src)
+    else:
+        _draw_inches(mm, la, lo, _SNOW_BOUNDS, _SNOW_COLORS,
+                     f'{span} {name} (in)', [1, 2, 4, 6, 8, 12, 18, 24, 36, 48],
+                     f'{span} {name}', tag, src)
+
+
+def run_sn6(): _run_frozen('ten', 6)
+def run_sn12(): _run_frozen('ten', 12)
+def run_sn24(): _run_frozen('ten', 24)
+def run_sntot(): _run_frozen('ten')
+def run_snk6(): _run_frozen('kuchera', 6)
+def run_snk12(): _run_frozen('kuchera', 12)
+def run_snk24(): _run_frozen('kuchera', 24)
+def run_snktot(): _run_frozen('kuchera')
+def run_fzra(): _run_frozen('fzra')
+
+
+_GUST_BOUNDS = [15, 20, 25, 30, 35, 40, 45, 50, 58, 65, 75, 90]
+_GUST_COLORS = ['#cfe8f3', '#9fd3e6', '#6fbf9f', '#a8d65f', '#e8e04a',
+                '#f5b83d', '#f08a2e', '#e3552a', '#c4262e', '#9c1f6b',
+                '#6a1b9a']
+
+
+def run_gust():
+    """10 m wind gusts (kt), COD's surface row: the model's own surface gust
+    with its 10 m wind vectors and isobars. 58 kt is on the ladder because it
+    is the severe criterion.
+
+    EVERY MODEL THE FROSTBYTE BLEND CAN RESOLVE TO (Evan, 2026-09-19: the GFS
+    fill is blocks at CONUS scale, run it on the blend): the HRRR off THREDDS
+    to F18 and out of its wrfsfc files past that -- so a pinned synoptic run
+    carries the blend's near half to F48 at 3 km -- the NAM nest through the
+    grib filter, the GFS beyond. The NAM 12 km NOAAPort feed and ECMWF open
+    data post no gust this suite reads, and say so."""
+    md = _md()
+    g = None
+    if _hrrr_off_thredds_span():
+        g = _hrrr_wrfsfc(('gust',))['gust']
+    elif md['kind'] == 'thredds':
+        g = _thredds_at_valid(['Wind_speed_gust_surface'])
+    elif md['kind'] == 'nomads_filter':
+        g = _nam3k_field({'lev_surface': 'on', 'var_GUST': 'on'},
+                         ('gust', 'i10fg', 'fg10'), what='GUST')
+    if g is None:
+        logging.error(f"No surface gust field for the {md['label']} at "
+                      f"F{FHR:03d}. The gust chart runs on the FrostByte "
+                      f"Blend, the HRRR, the NAM 3 km and the GFS.")
+        return
+    kt = np.asarray(g[0], dtype='float64') * 1.94384
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_GUST_COLORS, _GUST_BOUNDS)
+    # the accumulation charts' anti-blocking; the stamp below reads the RAW max
+    kt_s, la_s, lo_s = _smooth_for_display(kt, g[1], g[2])
+    pf = ax.contourf(lo_s, la_s, np.ma.masked_less(kt_s, _GUST_BOUNDS[0]),
+                     levels=_GUST_BOUNDS, cmap=cmap, norm=norm,
+                     transform=ccrs.PlateCarree(), alpha=0.88, zorder=1.6,
+                     extend='max')
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+    _draw_wind_vectors(ax, _fetch_wind10())
+    _glass_cbar(fig, ax, pf, '10 m Wind Gust (kt)',
+                ticks=[15, 25, 35, 45, 58, 75, 90], extend='max')
+    _finish_chart(fig, ax, tray, _title('10 m Wind Gusts'),
+                  f"fcst_{MODEL}_gust_f{FHR:03d}",
+                  src_line=f"{_md()['label']} · surface gust · max "
+                           f"{_frame_max(kt, g[1], g[2]):.0f} kt in frame")
+
+
+# --- 24-h max / min temperature, 12-h height change (COD rows) -------------
+_TMAX_CANDS = ['Maximum_temperature_height_above_ground_Mixed_intervals_Maximum',
+               'Maximum_temperature_height_above_ground_6_Hour_Maximum',
+               'Maximum_temperature_height_above_ground']
+_TMIN_CANDS = ['Minimum_temperature_height_above_ground_Mixed_intervals_Minimum',
+               'Minimum_temperature_height_above_ground_6_Hour_Minimum',
+               'Minimum_temperature_height_above_ground']
+
+
+def _window_extreme(which, h0, h1):
+    """The 2 m temperature extreme (K) over (h0, h1] -> (field, lat, lon,
+    how) or None. The model's own interval maxima/minima where the feed posts
+    them with bounds that tile the window (they see every time step);
+    otherwise the extreme of the posted 2 m temperatures inside it, which can
+    only miss a peak between two posts and says so on the chart."""
+    fn = np.fmax if which == 'max' else np.fmin
+    ent = _thredds_series(_TMAX_CANDS if which == 'max' else _TMIN_CANDS,
+                          need_bounds=True, vlevel=2.0)
+    if ent is not None and ent['bounds']:
+        recs = sorted((s_, e_, i) for i, (s_, e_) in enumerate(ent['bounds'])
+                      if s_ >= h0 - _BND_TOL and e_ <= h1 + _BND_TOL
+                      and e_ > s_)
+        out, cur = None, float(h0)
+        for s_, e_, i in recs:
+            if s_ > cur + _BND_TOL:
+                out = None                       # a hole: the window is not tiled
+                break
+            f = np.asarray(ent['fields'][i], dtype='float64')
+            out = f if out is None else fn(out, f)
+            cur = max(cur, e_)
+        if out is not None and cur >= h1 - _BND_TOL:
+            return out, ent['lat2d'], ent['lon2d'], "model interval extremes"
+    t2 = _thredds_series(_T2M_CANDS, need_bounds=True, vlevel=2.0)
+    if t2 is None or RUN_DT is None:
+        return None
+    out, n = None, 0
+    for t, f in zip(t2['times'], t2['fields']):
+        h = (t - RUN_DT).total_seconds() / 3600.0
+        if h0 - _BND_TOL <= h <= h1 + _BND_TOL:
+            f = np.asarray(f, dtype='float64')
+            out = f if out is None else fn(out, f)
+            n += 1
+    if out is None or n < 3:
+        return None
+    return out, t2['lat2d'], t2['lon2d'], f"{which} of {n} posted 2 m temperatures"
+
+
+def _run_t24(which):
+    name = '24-h Max Temperature' if which == 'max' else '24-h Min Temperature'
+    if not _winter_feed_ok(name):
+        return
+    if FHR < 24:
+        logging.info(f"    F{FHR:03d} skipped — a 24-h window needs F ≥ 024.")
+        return
+    got = _window_extreme(which, FHR - 24, FHR)
+    if got is None:
+        logging.error(f"No 2 m temperature record covers F{FHR - 24:03d}→"
+                      f"F{FHR:03d} on the {_md()['label']} feed.")
+        return
+    k, la, lo, how = got
+    tf = (k - 273.15) * 9.0 / 5.0 + 32.0
+    fig, ax, tray = _open_chart()
+    tf_s, la_s, lo_s = _smooth_for_display(tf, la, lo)
+    pf = ax.contourf(lo_s, la_s, tf_s, levels=np.arange(-40, 121, 2.0),
+                     cmap=wm.get_ga_temp_cmap(),
+                     norm=mcolors.Normalize(vmin=-40.0, vmax=120.0),
+                     transform=ccrs.PlateCarree(), alpha=0.88, zorder=1.6,
+                     extend='both')
+    _glass_cbar(fig, ax, pf, f'2 m Temperature, 24-h {which.title()} (°F)',
+                ticks=list(range(-40, 121, 20)), extend='both')
+    _finish_chart(fig, ax, tray, _title(f'2 m {name} (F{FHR - 24:03d}→F{FHR:03d})'),
+                  f"fcst_{MODEL}_t{which}24_f{FHR:03d}",
+                  src_line=f"{_md()['label']} · {how}")
+
+
+def run_tmax24(): _run_t24('max')
+def run_tmin24(): _run_t24('min')
+
+
+def run_hgtchg500():
+    """500 mb height change over the 12 h ending at F (dam), with the heights
+    at F drawn over it: falls ahead of a trough, rises behind it."""
+    if not _winter_feed_ok('The 12-h height change') or not _level_ok(50000):
+        return
+    if FHR < 12:
+        logging.info(f"    F{FHR:03d} skipped — a 12-h change needs F ≥ 012.")
+        return
+    ent = _thredds_series(['Geopotential_height_isobaric'], need_bounds=True,
+                          vlevel=50000.0)
+    z1, z0 = _series_at(ent, FHR), _series_at(ent, FHR - 12)
+    if z1 is None or z0 is None:
+        logging.error(f"No 500 mb height at F{FHR - 12:03d} and F{FHR:03d} on "
+                      f"the {_md()['label']} feed.")
+        return
+    la, lo = ent['lat2d'], ent['lon2d']
+    d_s, la_s, lo_s = _smooth_for_display((z1 - z0) / 10.0, la, lo)
+    z_s, _a, _b = _smooth_for_display(z1 / 10.0, la, lo)
+    fig, ax, tray = _open_chart()
+    lv = np.arange(-24, 24.1, 2.0)
+    # under 2 dam either way is no change: masked, so the terrain shows there
+    # (dropping the rung alone would fill -2..+2 as one white band)
+    d_s = np.ma.masked_inside(d_s, -2.0, 2.0)
+    pf = ax.contourf(lo_s, la_s, d_s, levels=lv, cmap='RdBu_r',
+                     norm=mcolors.Normalize(vmin=-24, vmax=24),
+                     transform=ccrs.PlateCarree(), alpha=0.85, zorder=1.6,
+                     extend='both')
+    cs = ax.contour(lo_s, la_s, z_s, levels=np.arange(480, 606, 6),
+                    colors='white', linewidths=1.3,
+                    transform=ccrs.PlateCarree(), zorder=2.2)
+    ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
+    _glass_cbar(fig, ax, pf, '500 mb Height Change, 12 h (dam)',
+                ticks=list(range(-24, 25, 6)), extend='both')
+    _finish_chart(fig, ax, tray,
+                  _title(f'500-hPa 12-h Height Change (F{FHR - 12:03d}→F{FHR:03d})'),
+                  f"fcst_{MODEL}_hgtchg500_f{FHR:03d}",
+                  src_line=f"{_md()['label']} · heights at F{FHR:03d} in white, "
+                           f"6 dam")
+
+
+def _snow_depth_at(h):
+    if _md()['kind'] != 'thredds' or MODEL in ('gefs', 'cfs') \
+            or _hrrr_off_thredds_span():
+        return None, None
+    entry = _thredds_series(_SNOD_CANDS, need_bounds=True)
+    return entry, _series_at(entry, h)
+
+
+def run_snod():
+    """The model's own snow depth at F."""
+    if not _winter_feed_ok('Snow depth'):
+        return
+    entry, d = _snow_depth_at(FHR)
+    if d is None:
+        logging.error(f"No snow-depth field at F{FHR:03d} on this feed.")
+        return
+    mx = _frame_max(d, entry['lat2d'], entry['lon2d']) * 39.3701
+    _draw_inches(d * 1000.0, entry['lat2d'], entry['lon2d'], _DEPTH_BOUNDS,
+                 _DEPTH_COLORS, 'Snow Depth (in)',
+                 [1, 2, 4, 6, 12, 24, 48, 96], 'Snow Depth',
+                 f"fcst_{MODEL}_snod_f{FHR:03d}",
+                 f"{_md()['label']} · model snow depth · max {mx:.1f}\"",
+                 smooth=False)
+
+
+def run_snowchg():
+    """Total snowfall as the model's snow depth GAINED since F000 -- COD's
+    'Depth Pos. Change'. Settling and melt make it a floor, not a total."""
+    if not _winter_feed_ok('Snow depth change'):
+        return
+    if FHR <= 0:
+        logging.info("    F000 skipped — no depth has changed at hour 0.")
+        return
+    entry, d1 = _snow_depth_at(FHR)
+    _e0, d0 = _snow_depth_at(0)
+    if d1 is None or d0 is None:
+        logging.error(f"No snow-depth field at F000 and F{FHR:03d} on this "
+                      f"feed.")
+        return
+    gain = np.clip(d1 - d0, 0.0, None)
+    mx = _frame_max(gain, entry['lat2d'], entry['lon2d']) * 39.3701
+    _draw_inches(gain * 1000.0, entry['lat2d'], entry['lon2d'], _SNOW_BOUNDS,
+                 _SNOW_COLORS, 'Snow Depth Gained Since F000 (in)',
+                 [1, 2, 4, 6, 8, 12, 18, 24, 36, 48],
+                 f'Total Snowfall, Depth Change (F000→F{FHR:03d})',
+                 f"fcst_{MODEL}_snowchg_f{FHR:03d}",
+                 f"{_md()['label']} · snow depth at F{FHR:03d} minus F000, "
+                 f"gains only · max {mx:.1f}\"", smooth=False)
 
 
 def run_clouds():
@@ -5251,6 +5728,37 @@ def run_mAdv925():
           'Moisture Advection (g/kg/hr)', np.arange(-4, 4.01, 0.25))
 
 
+# --- the rest of the COD upper-air menu (2026-09-19; see weather_maps' block
+# of the same name). Literal triples, like every wrapper here, so they can be
+# read against the analysis side's.
+def run_wind700():
+    _pipe(70000, 'wind_speed', 'YlOrBr', '700-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 121, 10))
+
+
+def run_temp925():
+    _pipe(92500, 'temperature', 'RdYlBu_r', '925-hPa Temperature and Heights',
+          'Temperature (\u00b0C)', np.arange(-24, 37, 3))
+
+
+def run_tAdv700():
+    _pipe(70000, 'temp_advection', 'RdBu_r',
+          '700-hPa Temperature Advection and Heights',
+          'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+
+def run_vort700():
+    _pipe(70000, 'vorticity', 'seismic',
+          '700-hPa Relative Vorticity and Heights',
+          'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
+
+
+def run_vort850():
+    _pipe(85000, 'vorticity', 'seismic',
+          '850-hPa Relative Vorticity and Heights',
+          'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41))
+
+
 def run_fronto850():
     _pipe(85000, 'frontogenesis', 'RdBu_r', '850-hPa Frontogenesis and Heights',
           'Frontogenesis (K/100km/3hr)', np.linspace(-8, 8, 41))
@@ -5498,6 +6006,29 @@ def run_mleshear(): _fcst_capeshear('mleshear', 'ML CAPE & Effective Bulk Shear'
 def run_sbshear(): _fcst_capeshear('sbshear', 'SBCAPE & Sfc-6 km Bulk Shear')
 
 
+def _fcst_param(kind):
+    """One wm.PARAM_KINDS product at the forecast hour: helicity, storm
+    motion, the storm-relative winds, lapse rates, the parcel ingredients
+    and the COD instability rows (SB CIN/LCL/LI, sfc-500 mb shear, EHI).
+    The analysis side has carried them since 2026-09-17; nothing about them
+    is analysis-only -- generate_param_map takes a catalog and a valid time
+    like the shear ladder does, and the 3 km models hand it their pressure-
+    level stack the same way."""
+    if not _profile_ok(kind):
+        return
+    wm.generate_param_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
+                          title=_title(wm._PARAM_TITLES[kind]),
+                          file_tag=f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                          model_label=_md()['label'])
+
+
+def _param_runner(kind):
+    def run():
+        _fcst_param(kind)
+    run.__name__ = f"run_{kind}"
+    return run
+
+
 COMMANDS = {
     'wind300': run_wind300,
     'wind200': run_wind200,
@@ -5520,6 +6051,8 @@ COMMANDS = {
     'mAdv850': run_mAdv850,
     'tAdv850': run_tAdv850,
     'fronto850': run_fronto850,
+    'wind700': run_wind700, 'temp925': run_temp925,
+    'tAdv700': run_tAdv700, 'vort700': run_vort700, 'vort850': run_vort850,
     'wind925': run_wind925,
     'dew925': run_dew925,
     'tAdv925': run_tAdv925,
@@ -5528,6 +6061,7 @@ COMMANDS = {
     'mslp': run_mslp,
     'surfrh': run_surfrh,
     'surfdew': run_surfdew,
+    'apptemp': run_apptemp,
     'thickness': run_thickness,
     'pwat': run_pwat,
     'slpprecip': run_slpprecip,
@@ -5535,6 +6069,12 @@ COMMANDS = {
     'ptotal': run_ptotal,
     'p6': run_p6, 'p12': run_p12, 'p24': run_p24,
     'clouds': run_clouds,
+    'sn6': run_sn6, 'sn12': run_sn12, 'sn24': run_sn24, 'sntot': run_sntot,
+    'snk6': run_snk6, 'snk12': run_snk12, 'snk24': run_snk24,
+    'snktot': run_snktot, 'fzra': run_fzra,
+    'snod': run_snod, 'snowchg': run_snowchg,
+    'gust': run_gust,
+    'tmax24': run_tmax24, 'tmin24': run_tmin24, 'hgtchg500': run_hgtchg500,
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
@@ -5556,6 +6096,7 @@ COMMANDS = {
     'mueshear': run_mueshear, 'mleshear': run_mleshear,
     'sbshear': run_sbshear,
 }
+COMMANDS.update({_k: _param_runner(_k) for _k in wm.PARAM_KINDS})
 
 
 def _find_ffmpeg():
@@ -5774,7 +6315,7 @@ def _resolve_run(command=None, need_fhr=0):
 # cycle). Everything else on hrrr is THREDDS-fed and stops at F18.
 _HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol', 'refc',
                      'slpprecip', 'ptotal', 'p6', 'p12', 'p24', 'vis',
-                     'ceil'}
+                     'ceil', 'gust'}
 
 # ...and the subset of those that touch NO THREDDS data at any hour, so they
 # can be drawn from a cycle UCAR hasn't relayed yet (_hrrr_nomads_latest).
@@ -6029,6 +6570,7 @@ def main(argv=None):
         ('mslp', 'Surface MSLP / temperature / winds forecast'),
         ('surfrh', 'Surface 2 m relative humidity'),
         ('surfdew', 'Surface 2 m dewpoint'),
+        ('apptemp', 'Wind chill / heat index'),
         ('wind300', '300 hPa wind + jet axes'),
         ('wind200', '200 hPa wind + jet axes'),
         ('wind500', '500 hPa wind speed'),
@@ -6051,6 +6593,11 @@ def main(argv=None):
         ('mAdv850', '850 hPa moisture advection'),
         ('tAdv850', '850 hPa temperature advection'),
         ('fronto850', '850 hPa frontogenesis'),
+        ('wind700', '700 hPa wind speed'),
+        ('temp925', '925 hPa temperature'),
+        ('tAdv700', '700 hPa temperature advection'),
+        ('vort700', '700 hPa relative vorticity'),
+        ('vort850', '850 hPa relative vorticity'),
         ('wind925', '925 hPa wind speed'),
         ('dew925', '925 hPa dewpoint'),
         ('tAdv925', '925 hPa temperature advection'),
@@ -6060,6 +6607,21 @@ def main(argv=None):
         ('slpprecip', 'MSLP, 1000-500 thickness & latest-step precip'),
         ('cprecip', 'Convective precip & MSLP (gfs/nam/nam3k only)'),
         ('ptotal', 'Total precip accumulation, F000 to F'),
+        ('sn6', '6-h snowfall, 10:1 (gfs/nam/hrrr)'),
+        ('sn12', '12-h snowfall, 10:1 (gfs/nam/hrrr)'),
+        ('sn24', '24-h snowfall, 10:1 (gfs/nam/hrrr)'),
+        ('sntot', 'Total snowfall, 10:1, F000 to F (gfs/nam/hrrr)'),
+        ('snk6', '6-h snowfall, Kuchera ratio (gfs/nam/hrrr)'),
+        ('snk12', '12-h snowfall, Kuchera ratio (gfs/nam/hrrr)'),
+        ('snk24', '24-h snowfall, Kuchera ratio (gfs/nam/hrrr)'),
+        ('snktot', 'Total snowfall, Kuchera ratio, F000 to F'),
+        ('fzra', 'Total freezing rain QPF, F000 to F (gfs/nam/hrrr)'),
+        ('snod', 'Snow depth (gfs/nam/hrrr)'),
+        ('gust', '10 m wind gusts (gfs/hrrr/nam3k)'),
+        ('tmax24', '2 m 24-h max temperature ending at F (gfs/nam/hrrr)'),
+        ('tmin24', '2 m 24-h min temperature ending at F (gfs/nam/hrrr)'),
+        ('hgtchg500', '500 hPa 12-h height change ending at F'),
+        ('snowchg', 'Total snowfall as snow-depth gain since F000'),
         ('p6', '6-h precip accumulation ending at F'),
         ('p12', '12-h precip accumulation ending at F'),
         ('p24', '24-h precip accumulation ending at F'),
@@ -6095,7 +6657,8 @@ def main(argv=None):
         ('mleshear', 'ML CAPE + effective bulk shear barbs (gfs/nam/hrrr/nam3k)'),
         ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (gfs/nam/hrrr/nam3k)'),
         ('all', 'Generate every product above'),
-    ]:
+    ] + [(_k, wm._PARAM_TITLES[_k] + ' (gfs/nam/hrrr/nam3k)')
+         for _k in wm.PARAM_KINDS]:
         sub.add_parser(name, help=help_text, parents=[common])
 
     # argv is None on the command line and a list from the GUI's

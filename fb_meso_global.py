@@ -96,6 +96,19 @@ UA_PRODUCTS = {
                   "Temperature Advection (K/hr)", -3, 3),
     "divcon300": (30000, "divergence", "RdBu_r",
                   "Divergence (10⁻⁵/s)", -15, 15),
+    # The COD-menu rows (2026-09-19): same fills as their neighbors a level
+    # away, so the stack reads as one family.
+    "wind700":   (70000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "temp925":   (92500, "temperature", "RdYlBu_r",
+                  "Temperature (°C)", -24, 36),
+    "tAdv700":   (70000, "temp_advection", "RdBu_r",
+                  "Temperature Advection (K/hr)", -3, 3),
+    "vort700":   (70000, "vorticity", "seismic",
+                  "Vorticity (10⁻⁵/s)", -20, 20),
+    "vort850":   (85000, "vorticity", "seismic",
+                  "Vorticity (10⁻⁵/s)", -20, 20),
+    "fronto850": (85000, "frontogenesis", "RdBu_r",
+                  "Frontogenesis (K/100km/3hr)", -8, 8),
 }
 
 # The chart ladders' steps, for the colorbar ticks (arange(lo, hi, step)
@@ -108,6 +121,8 @@ UA_TICK_STEPS = {
     "fronto700": 0.3, "dew850": 2, "dew925": 2,
     "mAdv850": 0.2, "mAdv925": 0.25, "tAdv850": 0.25, "tAdv925": 0.25,
     "divcon300": 1,
+    "wind700": 10, "temp925": 3, "tAdv700": 0.25, "vort700": 1, "vort850": 1,
+    "fronto850": 0.4,
 }
 
 # The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
@@ -2212,7 +2227,7 @@ THERMO_PRODUCTS = ("sbcape", "mlcape", "mucape", "ncape", "dcape", "cape3",
                    "muli", "tropo")
 COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
                       "mueshear", "mleshear", "sbshear")
-SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh")
+SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh", "apptemp")
 MISC_PRODUCTS = ("pwat", "thickness")
 # AIR-MASS ORIGIN IS NOT ITS OWN GLOBE PRODUCT any more -- it is two layers on
 # the thickness page, switched in the viewer's own rack (_origin_layers). It
@@ -2239,7 +2254,11 @@ SHEAR_PRODUCTS = ("eshear", "shear1", "shear3", "shear6", "shear8")
 PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
                   "srw02", "srw46", "srw911", "mnwind",
                   "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
-                  "thetaesfc")
+                  "thetaesfc",
+                  # the COD instability / shear rows, 2026-09-19
+                  "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
+                  # ...and the winter rows that are one stack's arithmetic
+                  "colmaxt", "kratio")
 
 
 def _ladder_fmeta(spec, cm):
@@ -2425,9 +2444,9 @@ def _severe_field(wm, sub, ext, catalog, layers_only=False):
 
     else:                                    # PARAM_PRODUCTS
         fam = spec["family"]
+        _thermo, _winds = wm.param_needs(fam)
         prof = _severe_stack(wm, ext, catalog, stride,
-                             thermo=(fam != "kine"),
-                             winds=fam.startswith("kine"))
+                             thermo=_thermo, winds=_winds)
         gx, gy = prof["lon"], prof["lat"]
         fld, du, dv, _src = wm._param_fields(sub, spec, prof, "GFS")
         if fld is None:
@@ -2785,6 +2804,16 @@ def build_sfc_extra_tile(sub):
                   "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                            for t in np.linspace(0.0, 1.0, 48)],
                   "ticks": [float(t) for t in range(-20, 86, 10)]}
+        elif sub == "apptemp":
+            # Wind chill / heat index: the chart's own function over the
+            # same blend, on the surface analysis's temperature ramp.
+            fld = wm.apparent_temperature_f(g_temp, g_dp, g_u, g_v)
+            cm = wm.get_ga_temp_cmap()
+            fm = {"label": "Wind Chill / Heat Index (°F)", "lo": -40.0,
+                  "hi": 120.0,
+                  "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                           for t in np.linspace(0.0, 1.0, 48)],
+                  "ticks": [float(t) for t in range(-40, 121, 20)]}
         else:
             fld = wm.rh_from_temp_dewpoint(g_temp, g_dp)
             fm = {"label": "2 m Relative Humidity (%)", "lo": 0.0,

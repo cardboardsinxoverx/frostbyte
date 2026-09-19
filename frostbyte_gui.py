@@ -21241,7 +21241,7 @@ class WeatherLauncherApp(QMainWindow):
         # subcommand.
         SFC_ITEMS = ["Surface Analysis (MSLP)", "1000-500 mb Thickness",
                      "Precipitable Water (PWAT)", "Surface 2 m Relative Humidity",
-                     "Surface 2 m Dewpoint"]
+                     "Surface 2 m Dewpoint", "Wind Chill / Heat Index"]
         # RH ladder (925→300) is available in every region — analysis (RAP),
         # forecast (all models), and every OCONUS GFS adapter — so it lives in
         # the shared list, unlike the CONUS-only 925 wind/dew suite below.
@@ -21251,14 +21251,16 @@ class WeatherLauncherApp(QMainWindow):
         # by the builders below and folded back into the ladder by _by_level().
         UPPER_ITEMS = [
             # 925 mb
-            "925 mb Relative Humidity",
+            "925 mb Temperature", "925 mb Relative Humidity",
             # 850 mb
             "850 mb Temperature", "850 mb Dewpoint", "850 mb Wind Speed",
             "850 mb Relative Humidity", "850 mb Moisture Advection",
-            "850 mb Temp Advection",
+            "850 mb Temp Advection", "850 mb Relative Vorticity",
+            "850 mb Frontogenesis",
             # 700 mb
-            "700 mb Temperature", "700 mb Relative Humidity",
-            "700 mb Frontogenesis",
+            "700 mb Temperature", "700 mb Wind Speed",
+            "700 mb Relative Humidity", "700 mb Temp Advection",
+            "700 mb Relative Vorticity", "700 mb Frontogenesis",
             # 500 mb
             "500 mb Temperature", "500 mb Wind Speed",
             "500 mb Relative Vorticity", "500 mb Water Vapor & Vorticity",
@@ -21282,7 +21284,7 @@ class WeatherLauncherApp(QMainWindow):
         # carry it (yet).
         SHEAR_ITEMS = ["Effective Bulk Shear", "Sfc-1 km Bulk Shear",
                        "Sfc-3 km Bulk Shear", "Sfc-6 km Bulk Shear",
-                       "Sfc-8 km Bulk Shear"]
+                       "Sfc-8 km Bulk Shear", "Sfc-500 mb Bulk Shear"]
         # The rest of SPC's Wind Shear page (weather_maps' PARAM_KINDS) and
         # the rest of its Thermodynamics page. Same CONUS-engine caveat as
         # SHEAR_ITEMS: the charts are weather_maps.py's, while Browse's
@@ -21293,8 +21295,11 @@ class WeatherLauncherApp(QMainWindow):
                       "0-2 km Storm-Relative Wind",
                       "4-6 km Storm-Relative Wind",
                       "9-11 km Storm-Relative Wind",
-                      "850-300 mb Mean Wind"]
-        THERMO_EXTRA_ITEMS = ["ML CIN", "Surface Theta-E",
+                      "850-300 mb Mean Wind",
+                      "0-1 km Energy Helicity Index",
+                      "0-3 km Energy Helicity Index"]
+        THERMO_EXTRA_ITEMS = ["ML CIN", "SB CIN", "SB Lifted Index",
+                              "SB LCL Height", "Surface Theta-E",
                               "100 mb Mean Mixing Ratio", "ML LCL Height",
                               "700-500 mb Lapse Rate",
                               "850-500 mb Lapse Rate",
@@ -21392,6 +21397,10 @@ class WeatherLauncherApp(QMainWindow):
                                            "Advisories",
                                            "Mesoscale Discussions (SPC + WPC)"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
+                # The analysis half of COD's winter menu: the two rows that
+                # are a state of the column rather than an accumulation.
+                groups["Winter Wx"] = ["Column Max Temp (Sfc-500 mb)",
+                                       "Kuchera Ratio"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -21423,16 +21432,35 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += (["850 mb Frontogenesis"] + THETAE_ITEMS
-                          + UPPER_925_ITEMS)
-                severe += SHEAR_ITEMS
-                surface += ["Dust / Blowing Dust", "Haboob Potential",
+                # (850 mb frontogenesis is in the shared ladder since
+                # 2026-09-19: every regional engine draws it now.)
+                upper += (THETAE_ITEMS + UPPER_925_ITEMS
+                          + ["500 mb Height Change (12 hr)"])
+                # The forecast side carries SPC's two pages too since
+                # 2026-09-19 (forecast_maps._fcst_param), split the way the
+                # analysis row splits them.
+                severe += THERMO_EXTRA_ITEMS
+                groups["Wind Shear"] = SHEAR_ITEMS + KINE_ITEMS
+                surface += ["10 m Wind Gusts", "2 m 24-h Max Temperature",
+                            "2 m 24-h Min Temperature",
+                            "Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
                 groups["Precip & Clouds"] = list(PRECIP_ITEMS)
+                # COD's winter menu (2026-09-19): the snowfall family is
+                # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
+                # F18); the last two are one stack's arithmetic and run on
+                # every model with a profile.
                 groups["Winter Wx"] = [
                     "MSLP / Thickness / Precip",
                     "850 mb Frontogenesis",
+                    "6-h Snowfall (10:1)", "12-h Snowfall (10:1)",
+                    "24-h Snowfall (10:1)", "Total Snowfall (10:1)",
+                    "6-h Snowfall (Kuchera)", "12-h Snowfall (Kuchera)",
+                    "24-h Snowfall (Kuchera)", "Total Snowfall (Kuchera)",
+                    "Total Snowfall (Depth Change)", "Snow Depth",
+                    "Total Freezing Rain QPF",
+                    "Column Max Temp (Sfc-500 mb)", "Kuchera Ratio",
                 ]
                 groups["Aviation Wx"] = [
                     "Surface Visibility & Fog",
@@ -25597,6 +25625,14 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
         "850 mb Wind Speed": "wind850", "850 mb Dewpoint": "dew850",
         "850 mb Moisture Advection": "mAdv850", "850 mb Temp Advection": "tAdv850",
+        "850 mb Frontogenesis": "fronto850",
+        # The COD-menu rows added 2026-09-19 (every region, analysis and
+        # forecast: weather_maps / forecast_maps wrappers, fb_products_extra
+        # for the regional engines).
+        "700 mb Wind Speed": "wind700", "925 mb Temperature": "temp925",
+        "700 mb Temp Advection": "tAdv700",
+        "700 mb Relative Vorticity": "vort700",
+        "850 mb Relative Vorticity": "vort850",
         # 200 mb jet — available in every region now (CONUS RAP / OCONUS GFS).
         "200 mb Wind Speed": "wind200",
         # MIDEAST-only product — harmless here (other regions' menus never
@@ -25626,6 +25662,7 @@ class WeatherLauncherApp(QMainWindow):
         # OCONUS GFS). Both derive from the same blended 2 m T/Td.
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
+        "Wind Chill / Heat Index": "apptemp",
         # NWS outlook charts (weather_maps.py; CONUS + --sector zooms).
         # CAPE suite (CONUS = RAP + computed; OCONUS adapters = GFS).
         "SB CAPE (Surface-Based)": "sbcape",
@@ -25664,6 +25701,12 @@ class WeatherLauncherApp(QMainWindow):
         "700-500 mb Lapse Rate": "lr75",
         "850-500 mb Lapse Rate": "lr85",
         "0-3 km Lapse Rate": "lr3",
+        # The COD instability / shear rows (2026-09-19).
+        "SB CIN": "sbcin", "SB Lifted Index": "sbli",
+        "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "0-1 km Energy Helicity Index": "ehi1",
+        "0-3 km Energy Helicity Index": "ehi3",
+        "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
         # MU Lifted Index + 850/500 mb winds (CONUS RAP / OCONUS GFS).
         "MU Lifted Index + Winds": "muli",
         # Supercell/sig-tornado composites (CONUS RAP / OCONUS GFS).
@@ -25717,6 +25760,13 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
         "850 mb Wind Speed": "wind850", "850 mb Dewpoint": "dew850",
         "850 mb Moisture Advection": "mAdv850", "850 mb Temp Advection": "tAdv850",
+        # The COD-menu rows added 2026-09-19 (every region, analysis and
+        # forecast: weather_maps / forecast_maps wrappers, fb_products_extra
+        # for the regional engines).
+        "700 mb Wind Speed": "wind700", "925 mb Temperature": "temp925",
+        "700 mb Temp Advection": "tAdv700",
+        "700 mb Relative Vorticity": "vort700",
+        "850 mb Relative Vorticity": "vort850",
         "850 mb Frontogenesis": "fronto850", "925 mb Wind Speed": "wind925",
         "925 mb Dewpoint": "dew925", "925 mb Temp Advection": "tAdv925",
         "925 mb Moisture Advection": "mAdv925",
@@ -25728,6 +25778,7 @@ class WeatherLauncherApp(QMainWindow):
         "Precipitable Water (PWAT)": "pwat",
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
+        "Wind Chill / Heat Index": "apptemp",
         "SB CAPE (Surface-Based)": "sbcape", "ML CAPE (Mixed-Layer)": "mlcape",
         "MU CAPE (Most-Unstable)": "mucape", "0-3 km CAPE (3CAPE)": "cape3",
         "Normalized CAPE": "ncape",
@@ -25736,6 +25787,23 @@ class WeatherLauncherApp(QMainWindow):
         "Effective Bulk Shear": "eshear", "Sfc-1 km Bulk Shear": "shear1",
         "Sfc-3 km Bulk Shear": "shear3", "Sfc-6 km Bulk Shear": "shear6",
         "Sfc-8 km Bulk Shear": "shear8",
+        # SPC's two pages on the forecast side (forecast_maps._fcst_param).
+        "Effective SRH": "esrh",
+        "0-1 km Storm-Relative Helicity": "srh1",
+        "0-3 km Storm-Relative Helicity": "srh3",
+        "Bunkers Storm Motion": "bunkers", "Critical Angle": "critang",
+        "0-2 km Storm-Relative Wind": "srw02",
+        "4-6 km Storm-Relative Wind": "srw46",
+        "9-11 km Storm-Relative Wind": "srw911",
+        "850-300 mb Mean Wind": "mnwind",
+        "ML CIN": "mlcin", "Surface Theta-E": "thetaesfc",
+        "100 mb Mean Mixing Ratio": "mixr", "ML LCL Height": "mllcl",
+        "700-500 mb Lapse Rate": "lr75", "850-500 mb Lapse Rate": "lr85",
+        "0-3 km Lapse Rate": "lr3",
+        "SB CIN": "sbcin", "SB Lifted Index": "sbli",
+        "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "0-1 km Energy Helicity Index": "ehi1",
+        "0-3 km Energy Helicity Index": "ehi3",
         "MU Lifted Index + Winds": "muli",
         "Supercell Composite (RM)": "scp", "Supercell Composite (LM)": "scplm",
         "Sig Tornado (Eff Layer)": "sigtor", "Sig Tornado (Fixed Layer)": "sigtorf",
@@ -25751,6 +25819,18 @@ class WeatherLauncherApp(QMainWindow):
         "Simulated Reflectivity (HRRR/NAM3k)": "refc",
         "Simulated IR Satellite (HRRR/NAM3k)": "simsat",
         "Simulated Mid-Level WV (HRRR)": "simwv",
+        # The winter menu (forecast_maps' WINTER WEATHER block).
+        "6-h Snowfall (10:1)": "sn6", "12-h Snowfall (10:1)": "sn12",
+        "24-h Snowfall (10:1)": "sn24", "Total Snowfall (10:1)": "sntot",
+        "6-h Snowfall (Kuchera)": "snk6", "12-h Snowfall (Kuchera)": "snk12",
+        "24-h Snowfall (Kuchera)": "snk24",
+        "Total Snowfall (Kuchera)": "snktot",
+        "Total Snowfall (Depth Change)": "snowchg", "Snow Depth": "snod",
+        "Total Freezing Rain QPF": "fzra", "10 m Wind Gusts": "gust",
+        "2 m 24-h Max Temperature": "tmax24",
+        "2 m 24-h Min Temperature": "tmin24",
+        "500 mb Height Change (12 hr)": "hgtchg500",
+        "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -26247,10 +26327,16 @@ class WeatherLauncherApp(QMainWindow):
     # test_fan_rota pins the two copies together.
     _HRRR_OFF_THREDDS = frozenset({
         "simsat", "simwv", "smoke", "smokecol", "refc", "slpprecip",
-        "ptotal", "p6", "p12", "p24", "vis", "ceil",
+        "ptotal", "p6", "p12", "p24", "vis", "ceil", "gust",
         "ncape", "dcape", "cape3", "tropo", "eshear", "shear6", "shear8",
         "muli", "scp", "scplm", "sigtor", "sigtorf", "mueshear", "mleshear",
-        "sbshear", "shear1", "shear3"})
+        "sbshear", "shear1", "shear3",
+        # wm.PARAM_KINDS, on the forecast side since 2026-09-19: all of it
+        # reads the wrfprs profile stack, so all of it reaches F48.
+        "esrh", "srh1", "srh3", "bunkers", "critang", "srw02", "srw46",
+        "srw911", "mnwind", "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
+        "thetaesfc", "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
+        "colmaxt", "kratio"})
 
     def _fcst_blend_base(self, lead, subcommand=None):
         """Which real model the blend resolves to at `lead` hours out.
