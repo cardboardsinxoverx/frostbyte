@@ -811,3 +811,51 @@ def test_a_surface_tier_is_named_only_if_it_blended(monkeypatch):
                           base(1015), [-160, -154, 18, 23])
     assert wm._SFC_SOURCE_TAG == "GFS"
     wm._SFC_SOURCE_TAG = "GFS"
+
+
+# ---- NOAA's air-quality model (fb_aqm) -----------------------------------
+def test_the_aqm_is_walked_by_its_own_message_lengths():
+    """The AQM posts no .idx, so the index is read off each GRIB2 message's
+    section 0 -- and a file whose lengths do not add up to its size (still
+    being written) is refused rather than half-read."""
+    import struct
+    import fb_aqm
+
+    def msg(n):
+        return b"GRIB" + b"\x00\x00\x00\x02" + struct.pack(">Q", n) \
+            + b"\x00" * (n - 16)
+    blob = msg(40) + msg(100) + msg(64)
+    get = lambda u, a, b: blob[a:b + 1]
+    assert fb_aqm.walk("u", get=get, head=lambda u: len(blob)) == [
+        (0, 40), (40, 100), (140, 64)]
+    assert fb_aqm.walk("u", get=get, head=lambda u: len(blob) - 10) is None
+    assert fb_aqm.walk("u", get=get, head=lambda u: None) is None
+
+
+def test_the_aqm_run_picked_is_one_that_reaches_the_hour(monkeypatch):
+    import fb_aqm
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 19, 19, 0, tzinfo=timezone.utc)
+    runs = fb_aqm.candidate_runs(now)
+    assert [r.hour for r in runs[:3]] == [12, 6, 12] and runs[0].day == 19
+    monkeypatch.setattr(fb_aqm, "message_index", lambda k, r, g=227: [(0, 1)])
+    # the run's own hour is not in it (hour 1 ENDS an hour after the run)
+    run, _ = fb_aqm.resolve_run("pm25", need=runs[0], now=now)
+    assert run == runs[1]
+    far = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
+    assert fb_aqm.resolve_run("pm25", need=far, now=now) == (None, None)
+
+
+def test_the_air_quality_ladder_is_the_epa_index():
+    """Category tops are the AQI's own breakpoints, every category's top is a
+    bound, and Good is a wash so the map survives a clean day."""
+    import fb_aqm
+    import weather_maps as wm
+    for pol in ("pm25", "ozone"):
+        bounds, colors, over = wm._aq_ladder(pol)
+        assert set(fb_aqm.AQI_BREAKS[pol]) <= set(bounds)
+        assert len(colors) == len(bounds) - 1 == 9
+        assert colors[0][3] < 0.5 and over == fb_aqm.AQI_COLORS[5]
+    assert set(wm.AQ_CHARTS) <= wm._CURRENT_ONLY
+    import forecast_maps as fm
+    assert {"pm25", "ozone"} <= set(fm.COMMANDS)

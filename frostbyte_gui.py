@@ -1703,6 +1703,10 @@ PLAIN_ENGLISH = {
     "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
     "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
+    "PM2.5 Now (NOAA AQM)": "Fine particles in the air this hour (smoke, haze, soot), from NOAA's air-quality model, in the EPA index's colors.",
+    "Ozone Now (NOAA AQM)": "Ground-level ozone this hour from NOAA's air-quality model, in the EPA index's colors.",
+    "Hourly PM2.5 (NOAA AQM)": "Forecast fine particles hour by hour, out to 72 hours, whichever model the row is on.",
+    "Hourly Ozone (NOAA AQM)": "Forecast ground-level ozone hour by hour, out to 72 hours, whichever model the row is on.",
     # ---- Upper air ----
     "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
     "925 mb Wind Speed": "Wind speed low in the atmosphere (about 2,500 ft up).",
@@ -21412,6 +21416,13 @@ class WeatherLauncherApp(QMainWindow):
                                            "Mesoscale Discussions (SPC + WPC)",
                                            # GLM counted, not dotted
                                            "Lightning Flash Density (GLM, 30 min)"]
+                # NOAA's air-quality model (fb_aqm): the hour under way,
+                # then the three days the EPA's index is forecast for.
+                groups["Air Quality"] = [
+                    "PM2.5 Now (NOAA AQM)", "Ozone Now (NOAA AQM)",
+                    "24-h PM2.5 Day 1", "24-h PM2.5 Day 2",
+                    "24-h PM2.5 Day 3", "Max 8-h Ozone Day 1",
+                    "Max 8-h Ozone Day 2", "Max 8-h Ozone Day 3"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
                 # The analysis half of COD's winter menu: the two rows that
                 # are a state of the column rather than an accumulation.
@@ -21500,6 +21511,10 @@ class WeatherLauncherApp(QMainWindow):
                     "Surface Visibility & Fog",
                     "Cloud Ceiling & Flight Category",
                 ]
+                # Keyed on the frame's valid time, not the model in the row:
+                # the AQM is its own 72-hour run (forecast_maps._fcst_aq).
+                groups["Air Quality"] = ["Hourly PM2.5 (NOAA AQM)",
+                                         "Hourly Ozone (NOAA AQM)"]
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -25815,6 +25830,10 @@ class WeatherLauncherApp(QMainWindow):
         "Advisories": "wwaadv",
         "Mesoscale Discussions (SPC + WPC)": "md",
         "Lightning Flash Density (GLM, 30 min)": "glmdens",
+        "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
+        "24-h PM2.5 Day 1": "aqpmd1", "24-h PM2.5 Day 2": "aqpmd2",
+        "24-h PM2.5 Day 3": "aqpmd3", "Max 8-h Ozone Day 1": "aqo3d1",
+        "Max 8-h Ozone Day 2": "aqo3d2", "Max 8-h Ozone Day 3": "aqo3d3",
     }
 
     # Forecast-catalog labels -> forecast_maps subcommand. A CLASS constant
@@ -25849,6 +25868,7 @@ class WeatherLauncherApp(QMainWindow):
         "200 mb Wind Speed": "wind200", "Dust / Shamal Potential": "dust",
         "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
         "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+        "Hourly PM2.5 (NOAA AQM)": "pm25", "Hourly Ozone (NOAA AQM)": "ozone",
         "Surface Visibility & Fog": "vis",
         "Cloud Ceiling & Flight Category": "ceil",
         "Precipitable Water (PWAT)": "pwat",

@@ -4892,6 +4892,8 @@ def _unsupported_products():
         skip |= {'refc', 'simsat'}
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
+    if FHR > 72:                 # the air-quality model's whole run
+        skip |= {'pm25', 'ozone'}
     if MODEL == 'hrrr' or _md()['kind'] == 'ecmwf':
         skip |= {'cprecip'}
     if _md()['kind'] == 'ecmwf':
@@ -6325,6 +6327,35 @@ def _fcst_smoke(kind):
                  f"(NOMADS wrfsfc) · F{FHR:03d}")
 
 
+
+# ---------------- Air quality (NOAA's AQM) --------------------------------
+# NOT ONE OF THE MODELS IN THE ROW. The air-quality model is its own run (06Z
+# and 12Z, 72 hours, PM2.5 and ozone and nothing else), so it is not a model a
+# suite of fifty charts can be switched to. These two charts are keyed on the
+# frame's VALID TIME instead: whatever model the row is on, the hour on screen
+# is the hour drawn, from the newest AQM run that reaches it -- and past its
+# 72 hours the chart declines in words.
+def _fcst_aq(kind):
+    import fb_aqm
+    valid = VALID_DT or datetime.now(timezone.utc)
+    if valid.minute or valid.second:
+        valid = valid.replace(minute=0, second=0, microsecond=0)
+    f = fb_aqm.hourly(kind, valid=valid)
+    if f is None:
+        return
+    what = fb_aqm.KINDS[kind][3]
+    src = (f"{fb_aqm.CREDIT} · AQM run {f['run']:%d %b %HZ} F{f['fhr']:02d} "
+           f"· the hour ending {f['valid']:%HZ} · an hour in the daily "
+           f"index's colors, not an AQI")
+    wm.render_aq_chart(f, f"NOAA Air Quality Model Forecast \u2014 CONUS: "
+                          f"{what}", src,
+                       f"fcst_aqm_{kind}_f{FHR:03d}", f['valid'], f['valid'])
+
+
+def run_pm25(): _fcst_aq('pm25')
+def run_ozone(): _fcst_aq('ozone')
+
+
 # --- Ceiling off the NOMADS grib filter (HRRR wrfsfc / NAM 3 km nest) -----
 # THE TWO-REQUEST TRICK. A ceiling has to be reduced from the file's MSL
 # geopotential height to height above ground, so the fetch needs BOTH
@@ -7305,6 +7336,7 @@ COMMANDS = {
     'haboob': run_haboob,
     'smoke': run_smoke,
     'smokecol': run_smokecol,
+    'pm25': run_pm25, 'ozone': run_ozone,
     'sbcape': run_sbcape, 'mlcape': run_mlcape,
     'mucape': run_mucape, 'ncape': run_ncape, 'dcape': run_dcape,
     'cape3': run_cape3,
@@ -7880,6 +7912,8 @@ def main(argv=None):
         ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
         ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),
         ('smokecol', 'HRRR-Smoke vertically integrated smoke (COLMD; hrrr only)'),
+        ('pm25', "NOAA air-quality model hourly PM2.5, by the frame's valid time (any model; 72 h)"),
+        ('ozone', "NOAA air-quality model hourly ozone, by the frame's valid time (any model; 72 h)"),
         ('runs', "List the model's available cycles (for the GUI run picker)"),
         ('sbcape', 'Surface-based CAPE & CIN'),
         ('mlcape', 'Mixed-layer CAPE & CIN'),

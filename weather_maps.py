@@ -14734,6 +14734,135 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     return out_path
 
 
+
+# ---------------- Air quality: NOAA's AQM in the EPA index's colors --------
+def _aq_ladder(pol):
+    """(bounds, colors, over) for a pollutant: the AQI's own breakpoints, each
+    category in two shades (its lower half lighter) so a gradient inside
+    Moderate can still be read. Good is a wash, not a paint (and its lower
+    half is clear): on most days most of the country is Good, and a chart
+    that is solid green from coast to coast has no map left under it."""
+    import fb_aqm
+    br = fb_aqm.AQI_BREAKS[pol]
+    col = fb_aqm.AQI_COLORS
+
+    def light(c):
+        r, g, b = mcolors.to_rgb(c)
+        return (r + (1 - r) * 0.45, g + (1 - g) * 0.45, b + (1 - b) * 0.45)
+    bounds, colors = [br[0] / 2.0, br[0]], [mcolors.to_rgb(col[0]) + (0.30,)]
+    for k in range(1, 5):
+        bounds += [round((br[k - 1] + br[k]) / 2.0, 1), br[k]]
+        colors += [light(col[k]) + (0.88,), mcolors.to_rgb(col[k]) + (0.88,)]
+    return bounds, colors, col[5]
+
+
+def render_aq_chart(f, title, src, file_tag, valid, stamp):
+    """PM2.5 or ozone off fb_aqm, native Lambert mesh, AQI colors, the
+    category names written on the bar."""
+    import fb_aqm
+    pol = fb_aqm.pollutant(f['kind'])
+    bounds, colors, over = _aq_ladder(pol)
+    cmap = mcolors.ListedColormap(colors)
+    cmap.set_under((0, 0, 0, 0)); cmap.set_bad((0, 0, 0, 0))
+    cmap.set_over(over)
+    norm = mcolors.BoundaryNorm(bounds, cmap.N)
+
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    draw_geo_cyan(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+    pm = ax.pcolormesh(f['lon2d'], f['lat2d'],
+                       np.ma.masked_invalid(np.ma.masked_less(f['vals'],
+                                                              bounds[0])),
+                       cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                       zorder=1.6, shading='auto')
+    reset_label_anchors()
+    draw_major_cities(ax)
+    ax.text(0.008, 0.012, src, transform=ax.transAxes, fontsize=8.5,
+            color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                          pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.35', alpha=0.85))
+    draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    try:
+        ax.apply_aspect()
+    except Exception:
+        pass
+    pos = ax.get_position()
+    cax = fig.add_axes([pos.x0 + 0.004, 0.095, pos.width - 0.008, 0.025])
+    cb = fig.colorbar(pm, cax=cax, orientation='horizontal', extend='max',
+                      extendfrac=0.012, spacing='uniform')
+    units = fb_aqm.KINDS[f['kind']][2]
+    cb.set_label(f"{'PM2.5' if pol == 'pm25' else 'Ozone'} ({units}) in the "
+                 f"EPA index's colors  ·  past the bar: Hazardous",
+                 fontsize=13, fontweight='bold', color=GLASS_ACCENT,
+                 labelpad=10, path_effects=TEXT_OUTLINE)
+    cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+    cb.set_ticks(bounds)
+    cb.ax.set_xticklabels([f'{t:g}' for t in bounds])
+    cb.ax.tick_params(axis='x', length=0, colors='white')
+    for tl in cb.ax.get_xticklabels():
+        tl.set_fontsize(10); tl.set_fontweight('bold'); tl.set_color('white')
+        tl.set_path_effects(TEXT_OUTLINE)
+    # the names, over the bins they own: Good has one bin, the rest two
+    nb = float(len(colors))
+    for name, a, b in (('Good', 0, 1), ('Moderate', 1, 3),
+                       ('Sensitive Groups', 3, 5), ('Unhealthy', 5, 7),
+                       ('Very Unhealthy', 7, 9)):
+        cb.ax.text((a + b) / 2.0 / nb, 0.5, name, transform=cb.ax.transAxes,
+                   ha='center', va='center', fontsize=9.5, fontweight='bold',
+                   color='black' if 1 <= a < 5 else 'white', zorder=5)
+    glassify_colorbar(fig, cb)
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{stamp.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+# sub -> (fb_aqm kind, day or None for "the hour now")
+AQ_CHARTS = {'aqpm': ('pm25', None), 'aqo3': ('ozone', None),
+             'aqpmd1': ('pm25day', 1), 'aqpmd2': ('pm25day', 2),
+             'aqpmd3': ('pm25day', 3), 'aqo3d1': ('o3max8', 1),
+             'aqo3d2': ('o3max8', 2), 'aqo3d3': ('o3max8', 3)}
+
+
+def generate_aq_map(which):
+    """The air-quality row: the hour under way, and the three days the index
+    itself is forecast for."""
+    import fb_aqm
+    kind, day = AQ_CHARTS[which]
+    what = fb_aqm.KINDS[kind][3]
+    if day is None:
+        f = fb_aqm.hourly(kind)
+        if f is None:
+            return None
+        title = f"NOAA Air Quality Model: {what}"
+        src = (f"{fb_aqm.CREDIT} · run {f['run']:%d %b %HZ} F{f['fhr']:02d} "
+               f"· the hour ending {f['valid']:%HZ} · an hour in the daily "
+               f"index's colors, not an AQI")
+        return render_aq_chart(f, title, src, which, f['valid'], f['valid'])
+    f = fb_aqm.daily(kind, day)
+    if f is None:
+        return None
+    span = (f"{f['start']:%d %b %HZ} to {f['end']:%d %b %HZ}" if f['start']
+            else f"to {f['end']:%d %b %HZ}")
+    title = f"NOAA Air Quality Model: {what}, Day {day}"
+    src = f"{fb_aqm.CREDIT} · run {f['run']:%d %b %HZ} · {span}"
+    return render_aq_chart(f, title, src, which, f['end'], f['end'])
+
+
 def generate_wpc_qpf_map(which):
     prefix, end_h, words = WPC_QPF[which]
     logging.info(f"WPC QPF, {words}...")
@@ -21688,6 +21817,14 @@ def run_wpcsnow3(): generate_wpc_winter_map('wpcsnow3')
 def run_wpcice1(): generate_wpc_winter_map('wpcice1')
 def run_wpcice2(): generate_wpc_winter_map('wpcice2')
 def run_wpcice3(): generate_wpc_winter_map('wpcice3')
+def run_aqpm(): generate_aq_map('aqpm')
+def run_aqo3(): generate_aq_map('aqo3')
+def run_aqpmd1(): generate_aq_map('aqpmd1')
+def run_aqpmd2(): generate_aq_map('aqpmd2')
+def run_aqpmd3(): generate_aq_map('aqpmd3')
+def run_aqo3d1(): generate_aq_map('aqo3d1')
+def run_aqo3d2(): generate_aq_map('aqo3d2')
+def run_aqo3d3(): generate_aq_map('aqo3d3')
 def run_wpcqpf1(): generate_wpc_qpf_map('wpcqpf1')
 def run_wpcqpf2(): generate_wpc_qpf_map('wpcqpf2')
 def run_wpcqpf3(): generate_wpc_qpf_map('wpcqpf3')
@@ -21795,7 +21932,9 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wwanc', 'wwaadv', 'md',
                  'wpcqpf1', 'wpcqpf2', 'wpcqpf3', 'wpcqpf5d', 'wpcqpf7d',
                  'wpcsnow1', 'wpcsnow2', 'wpcsnow3',
-                 'wpcice1', 'wpcice2', 'wpcice3', 'glmdens'}
+                 'wpcice1', 'wpcice2', 'wpcice3', 'glmdens',
+                 'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
+                 'aqo3d1', 'aqo3d2', 'aqo3d3'}
 
 
 # ---------------------------------------------------------------------------
@@ -22019,6 +22158,9 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    for _q in AQ_CHARTS:
+        subparsers.add_parser(_q, parents=[sector_parent],
+                              help="NOAA air-quality model: PM2.5 / ozone in the EPA index's colors")
     subparsers.add_parser('glmdens', parents=[sector_parent],
                           help='GLM lightning flash density, last 30 minutes (both GOES birds)')
     for _q, (_stem, _end, _what, _day) in WPC_WINTER.items():
@@ -22237,6 +22379,9 @@ def main(argv=None):
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
         'glmdens': run_glmdens,
+        'aqpm': run_aqpm, 'aqo3': run_aqo3,
+        'aqpmd1': run_aqpmd1, 'aqpmd2': run_aqpmd2, 'aqpmd3': run_aqpmd3,
+        'aqo3d1': run_aqo3d1, 'aqo3d2': run_aqo3d2, 'aqo3d3': run_aqo3d3,
         'wpcsnow1': run_wpcsnow1, 'wpcsnow2': run_wpcsnow2,
         'wpcsnow3': run_wpcsnow3, 'wpcice1': run_wpcice1,
         'wpcice2': run_wpcice2, 'wpcice3': run_wpcice3,
