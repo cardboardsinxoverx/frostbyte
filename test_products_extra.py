@@ -740,3 +740,40 @@ def test_mur_asks_for_what_a_plate_can_show():
         ext = ft.BASINS[ft.basin_slug(slug)]["extent"]
         cols = (ext[1] - ext[0]) / 0.01 / sa.mur_stride(ext)
         assert cols <= sa.MUR_MAX_COLS + 1
+
+
+def test_the_snowfall_analysis_takes_the_newest_file_and_last_months_on_the_first(
+        monkeypatch):
+    """NOHRSC files by month. The newest analysis of a kind is the one that
+    ENDS latest -- and on the first of a month the new folder is empty, so the
+    previous month's is read instead of reporting that nothing was posted."""
+    import snow_maps as sm
+    asked = []
+    this_month = sm.datetime.now(sm.timezone.utc).strftime("%Y%m")
+
+    class R:
+        def __init__(self, status, text="", content=b""):
+            self.status_code, self.text, self.content = status, text, content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=0):
+        asked.append(url)
+        if url.endswith("/"):
+            if f"/{this_month}/" in url:
+                return R(200, "<html>nothing yet</html>")
+            return R(200, '<a href="sfav2_CONUS_72h_2026083100.nc">'
+                          '<a href="sfav2_CONUS_72h_2026083112.nc">'
+                          '<a href="sfav2_CONUS_72h_2026083112_grid184.nc">')
+        raise RuntimeError("stop at the data request")
+
+    monkeypatch.setattr(sm.requests, "get", get)
+    with pytest.raises(RuntimeError, match="stop at the data request"):
+        sm.fetch_nsa("obsnow72")
+    assert asked[-1].endswith("sfav2_CONUS_72h_2026083112.nc")   # not the 00Z,
+    assert f"/{this_month}/" not in asked[-1]                     # not grid184
+    assert set(sm.NSA_KINDS) <= set(sm._PRODUCTS)
+    assert len(sm.SEASON_LEVELS) == len(sm.SNOWFALL_LEVELS)       # one ramp
+    with pytest.raises(SystemExit):
+        sm.render_obsnow24("europe")

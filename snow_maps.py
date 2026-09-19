@@ -736,7 +736,137 @@ def render_ims(region='conus', output=None):
     return _finish(fig, ax, geom, main, bits, output)
 
 
+# ===========================================================================
+# NOHRSC OBSERVED SNOWFALL  (what actually fell)
+# ===========================================================================
+# SNODAS says how deep the pack is, the GFS says what may come, the IMS says
+# where snow lies. None of them says what FELL -- and NOHRSC's National
+# Snowfall Analysis does: observer and station reports (CoCoRaHS, COOP, NWS
+# spotters) analyzed onto a 0.04 degree CONUS grid over the last 24, 48 and
+# 72 hours, and summed since the first of October for the season. The chart to
+# verify a forecast against, and -- for the season -- the one that answers
+# "how has this winter been" with a number.
+NSA_DIR = 'https://www.nohrsc.noaa.gov/snowfall_v2/data/{ym}/'
+# product -> (what to look for in the month's listing, words)
+NSA_KINDS = {
+    'obsnow24': (r'sfav2_CONUS_24h_(\d{10})\.nc', 'Last 24 Hours'),
+    'obsnow72': (r'sfav2_CONUS_72h_(\d{10})\.nc', 'Last 72 Hours'),
+    'obsnowseason': (r'sfav2_CONUS_(\d{10})_to_(\d{10})\.nc',
+                     'Season to Date'),
+}
+SEASON_LEVELS = [1, 6, 12, 24, 36, 48, 72, 96, 144, 200, 300, 400, 600, 900]
+
+
+def fetch_nsa(kind):
+    """The newest analysis of this kind -> (inches [lat, lon], lat1d, lon1d,
+    start datetime | None, end datetime). This month's folder, then last
+    month's: on the first of a month the new folder is still empty."""
+    import re as _re
+    import tempfile
+    import netCDF4
+    pat, _words = NSA_KINDS[kind]
+    now = datetime.now(timezone.utc)
+    months = [now, now.replace(day=1) - timedelta(days=1)]
+    for m in months:
+        base = NSA_DIR.format(ym=m.strftime('%Y%m'))
+        try:
+            r = requests.get(base, timeout=60)
+            if r.status_code != 200:
+                continue
+        except Exception:                                      # noqa: BLE001
+            continue
+        hits = sorted({h if isinstance(h, tuple) else (h,)
+                       for h in _re.findall(pat, r.text)}, key=lambda t: t[-1])
+        if not hits:
+            continue
+        stamps = hits[-1]                      # newest by its END time
+        fname = (f"sfav2_CONUS_{stamps[0]}_to_{stamps[1]}.nc"
+                 if len(stamps) == 2 else
+                 f"sfav2_CONUS_{kind[6:]}h_{stamps[0]}.nc")
+        rr = requests.get(base + fname, timeout=180)
+        rr.raise_for_status()
+        tf = tempfile.NamedTemporaryFile(suffix='.nc', delete=False)
+        tf.write(rr.content); tf.close()
+        try:
+            ds = netCDF4.Dataset(tf.name)
+            try:
+                d = np.ma.filled(ds.variables['Data'][:].astype('float64'),
+                                 np.nan)
+                lat = np.asarray(ds.variables['lat'][:], dtype='float64')
+                lon = np.asarray(ds.variables['lon'][:], dtype='float64')
+            finally:
+                ds.close()
+        finally:
+            os.unlink(tf.name)
+        d[d < 0] = np.nan
+        to_dt = lambda t: datetime.strptime(t, '%Y%m%d%H').replace(  # noqa: E731
+            tzinfo=timezone.utc)
+        return (d * 39.3701, lat, lon,
+                to_dt(stamps[0]) if len(stamps) == 2 else None,
+                to_dt(stamps[-1]))
+    raise RuntimeError("NOHRSC posted no snowfall analysis this month or last.")
+
+
+def _render_nsa(kind, region, output):
+    r = REGIONS[region]
+    if r.get('src') == 'gfs':
+        raise SystemExit("The National Snowfall Analysis covers the CONUS; "
+                         "pick one of the U.S. regions.")
+    extent = r['extent']
+    words = NSA_KINDS[kind][1]
+    print("PROGRESS 0.2 fetching NOHRSC snowfall analysis", flush=True)
+    inches, lat, lon, start, end = fetch_nsa(kind)
+    season = kind == 'obsnowseason'
+    levels = SEASON_LEVELS if season else SNOWFALL_LEVELS
+    # one ramp for both ladders: the season's fourteen rungs take the same
+    # fourteen colors the 72-hour chart's do
+    cmap, norm = _snow_cmap(levels, SNOWFALL_COLORS)
+    fig, ax, geom = _base_map(extent, us_overlay=True)
+    print("PROGRESS 0.85 rendering", flush=True)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    inside = ((lon2d >= extent[0]) & (lon2d <= extent[1])
+              & (lat2d >= extent[2]) & (lat2d <= extent[3]))
+    field = np.where(inches >= levels[0], inches, np.nan)
+    mesh = ax.pcolormesh(lon, lat, field, cmap=cmap, norm=norm,
+                         transform=ccrs.PlateCarree(), zorder=3,
+                         shading='nearest')
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    ticks = list(levels)
+    _glass_cbar(fig, geom, mesh, 0.12, 0.76, 'Observed snowfall (in)',
+                ticks=ticks, ticklabels=[f"{t:g}" for t in ticks], extend='max')
+    in_frame = np.where(inside, inches, np.nan)
+    mx = float(np.nanmax(in_frame)) if np.isfinite(in_frame).any() else 0.0
+    cover = (100.0 * float((in_frame >= levels[0]).sum())
+             / max(int(np.isfinite(in_frame).sum()), 1))
+    span = (f"{start:%d %b %Y} \u2192 {end:%d %b %Y %HZ}" if start is not None
+            else f"ending {end:%a %d %b %Y %HZ}")
+    main = (f"Observed Snowfall, {words} \u2014 {r['name']}\n"
+            f"NOAA NOHRSC National Snowfall Analysis  \u00b7  {span}")
+    bits = [(f"max {mx:.0f} in" if season else f"max {mx:.1f} in"),
+            f"{levels[0]:g} in or more over {cover:.1f}% of the area",
+            "src: NOAA NOHRSC"]
+    return _finish(fig, ax, geom, main, bits, output)
+
+
+def render_obsnow24(region='conus', output=None):
+    return _render_nsa('obsnow24', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnow24_{region}.png"))
+
+
+def render_obsnow72(region='conus', output=None):
+    return _render_nsa('obsnow72', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnow72_{region}.png"))
+
+
+def render_obsnowseason(region='conus', output=None):
+    return _render_nsa('obsnowseason', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnowseason_{region}.png"))
+
+
 _PRODUCTS = {
+    'obsnow24': render_obsnow24,
+    'obsnow72': render_obsnow72,
+    'obsnowseason': render_obsnowseason,
     'ims': render_ims,
     'snowdepth': render_snowdepth,
     'swe': render_swe,
