@@ -165,7 +165,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF,
                           QEvent, QThread, QProcess, pyqtSignal, pyqtSlot,
-                          QUrl, QDate, QByteArray)
+                          QUrl, QDate, QByteArray, QEventLoop)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -6276,21 +6276,35 @@ class SpaceViewPanel(QWidget, PopsOut):
 
     # -- keeping one ------------------------------------------------------
     def _keep_clicked(self):
-        """Promote the page on screen out of the scratch and into the tree."""
+        """Promote the page on screen out of the scratch and into the tree --
+        AS THE PICTURE ON SCREEN, with the page riding along beside it.
+
+        What the reader saves is the sky as they aimed it: the dome swung
+        round to Scorpius, the moon's card open. The page alone cannot say
+        that -- it reopens at its own default aim, and on the Preview deck it
+        was a second live sky to pan about where a product was expected
+        (Evan: "it's still in a format where I can pan the view around").
+        So the pane is captured, the capture is the product the deck shows,
+        and _keep_preview carries the .html of the same stem beside it as
+        the interactive copy -- the same pairing a Skew-T has. The page by
+        itself is only the fallback for a pane that will not grab.
+        """
         rec = self._built.get(self._kind)
         path = rec and rec.get("path")
         named = self._named_for_keeping(self._kind, rec) if path else None
+        shot = self._shot_beside(named or path) if path else None
         try:
-            kept = keep_to_output(self._owner, named or path,
+            kept = keep_to_output(self._owner, shot or named or path,
                                   self.status.setText)
         finally:
-            # the named twin was only ever the vehicle; the page on screen
-            # is still the build's own file
-            if named and named != path:
-                try:
-                    os.remove(named)
-                except OSError:
-                    pass
+            # the named twin and the capture were only ever the vehicle; the
+            # page on screen is still the build's own file
+            for tmp in (named if named != path else None, shot):
+                if tmp:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
         if kept is None:
             return
         route = getattr(self._owner, "_route_preview_batch", None)
@@ -6300,6 +6314,113 @@ class SpaceViewPanel(QWidget, PopsOut):
             route([kept], title)
         self._kept.add(self._kind)
         self._sync_keep()
+
+    # THE COLUMN, UNROLLED. The right-hand column scrolls inside itself (the
+    # selection card and the Up-now list under a globe and the upstream
+    # panel), so a capture of the pane as it stands cuts the list off wherever
+    # the dock happened to. begin() pins the observer globe at the size it has,
+    # lifts the narrow layout's cap, and answers how many pixels of column are
+    # out of sight; end() undoes it. Said from here rather than from the
+    # template, because a page is baked when it is built and the one on screen
+    # may be older than this code.
+    _CAPTURE_BEGIN = """(function(){
+      var p = document.getElementById('earthpane') ||
+              document.getElementById('side');
+      if (!p) return 0;
+      var e = document.getElementById('earthwrap'),
+          c = document.getElementById('card');
+      if (e) e.style.flex = '0 0 ' + e.clientHeight + 'px';
+      p.style.maxHeight = 'none';
+      var need = p.scrollHeight - p.clientHeight;
+      if (c) need += c.scrollHeight - c.clientHeight;
+      return Math.max(0, Math.ceil(need));
+    })()"""
+    _CAPTURE_END = """(function(){
+      var p = document.getElementById('earthpane') ||
+              document.getElementById('side'),
+          e = document.getElementById('earthwrap');
+      if (e) e.style.flex = '';
+      if (p) p.style.maxHeight = '';
+    })()"""
+    CAPTURE_GROW_MAX = 2400       # a runaway answer must not ask for a mile
+
+    def _wait_ms(self, ms, until=None):
+        """Let the event loop run for up to `ms`, or until `until()` is true.
+        The capture is a few round trips to the page and Save has always
+        answered before it returned, so it waits here rather than growing a
+        callback chain every caller would have to learn."""
+        loop = QEventLoop(self)
+        tick = QTimer(self)
+        tick.setInterval(15)
+        left = [ms]
+
+        def _step():
+            left[0] -= 15
+            if left[0] <= 0 or (until is not None and until()):
+                loop.quit()
+        tick.timeout.connect(_step)
+        tick.start()
+        loop.exec()
+        tick.stop()
+        tick.deleteLater()
+
+    def _grab_whole(self):
+        """The pane as a picture, WITH THE WHOLE RIGHT-HAND COLUMN in it.
+
+        The sky is kept as it is aimed. The view is made taller by exactly
+        what the column was hiding -- the sky shows that much more above and
+        below the same aim, at the same scale -- captured, and handed back to
+        its layout. No overflow, no resize: the pane is grabbed as it stands.
+        """
+        view = self._view
+        page = view.page()
+        got = []
+        page.runJavaScript(self._CAPTURE_BEGIN, lambda r: got.append(r))
+        self._wait_ms(1500, until=lambda: bool(got))
+        try:
+            need = int(got[0]) if got and got[0] else 0
+        except (TypeError, ValueError):
+            need = 0
+        need = min(need, self.CAPTURE_GROW_MAX)
+        size = view.size()
+        try:
+            if need > 0:
+                view.resize(size.width(), size.height() + need)
+                # Chromium lays out and paints the new size on its own
+                # clock; a grab before it has is the old picture stretched.
+                self._wait_ms(700)
+                if view.height() != size.height() + need:
+                    # a layout pass took the height back mid-wait
+                    view.resize(size.width(), size.height() + need)
+                    self._wait_ms(700)
+            return view.grab()
+        finally:
+            page.runJavaScript(self._CAPTURE_END)
+            if need > 0:
+                view.resize(size)
+                lay = self.layout()
+                if lay is not None:
+                    lay.invalidate()
+                    lay.activate()
+
+    def _shot_beside(self, page_path):
+        """The pane as it stands, written beside `page_path` under the same
+        stem -- which is what makes the page its sidecar. None if the view
+        has nothing to give (not laid out yet, or Qt cannot encode it)."""
+        if getattr(self, "_capturing", False):
+            return None
+        self._capturing = True
+        try:
+            pix = self._grab_whole()
+            if pix.isNull() or pix.width() < 64 or pix.height() < 64:
+                return None
+            shot = os.path.splitext(page_path)[0] + ".png"
+            return shot if pix.save(shot) else None
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("space view: could not capture the pane (%s)", e)
+            return None
+        finally:
+            self._capturing = False
 
     def _named_for_keeping(self, kind, rec):
         """A twin of the built page in the scratch, named for what it is OF,
