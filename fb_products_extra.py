@@ -76,6 +76,46 @@ UA_EXTRA = {
 }
 
 
+# NASA GEOS's dust tracer (fb_geos) is GLOBAL, so every regional engine gets
+# it -- and it is nobody's upper-air pipeline. The engine's own frame, hour
+# and title habits are read off the module its _pipe lives in (every adapter
+# carries FHR, VALID_DT, _fx_title and _fhr_tag under those names; the frame
+# is wm.EXTENT, which each sets before it draws).
+GEOS_EXTRA = {
+    'geosdust': ('Surface Dust Concentration',
+                 'NASA GEOS dust tracer: surface dust concentration'),
+    'geosaod': ('Dust Optical Depth',
+                'NASA GEOS dust tracer: dust optical depth'),
+}
+
+
+def geos_title(fx_title, prefix, tail):
+    """'GFS Analysis — Mideast: ' -> 'NASA GEOS — Mideast: ...'; at a
+    forecast hour the engine's own 'GFS F024 Forecast' becomes 'NASA GEOS
+    Forecast' -- the F-number it carries is the GFS run's, and this chart is
+    drawn for the VALID TIME from a run of its own (named in the source
+    note)."""
+    import re
+    t = fx_title(prefix + tail)
+    t = re.sub(r'^GFS F\d+ Forecast', 'NASA GEOS Forecast', t)
+    return re.sub(r'^GFS Analysis', 'NASA GEOS', t)
+
+
+def _geos_runner(pipe, prefix, sub):
+    def run():
+        import re
+        import weather_maps as wm
+        g = pipe.__globals__
+        title = geos_title(g['_fx_title'], prefix, GEOS_EXTRA[sub][0])
+        m = re.search(r'\u2014 ([^:]+):', title)
+        slug = re.sub(r'[^a-z0-9]+', '', (m.group(1) if m else 'region').lower())
+        fhr = int(g.get('FHR') or 0)
+        valid = g.get('VALID_DT') if fhr > 0 else None
+        wm.geos_dust_chart(sub, title, f"{sub}_{slug}{g['_fhr_tag']()}",
+                           valid=valid)
+    return run
+
+
 def _runner(pipe, prefix, spec):
     level, variable, cmap, tail, cb_label, levels, _help = spec
 
@@ -93,11 +133,16 @@ def register(commands, pipe, prefix):
     for sub, spec in UA_EXTRA.items():
         if sub not in commands:
             commands[sub] = _runner(pipe, prefix, spec)
+    for sub in GEOS_EXTRA:
+        if sub not in commands:
+            commands[sub] = _geos_runner(pipe, prefix, sub)
     return commands
 
 
 def parser_entries(have=()):
     """[(subcommand, help)] for the engine's subparser loop, less any it
     names itself."""
-    return [(sub, spec[6]) for sub, spec in UA_EXTRA.items()
-            if sub not in set(have)]
+    return ([(sub, spec[6]) for sub, spec in UA_EXTRA.items()
+             if sub not in set(have)]
+            + [(sub, spec[1]) for sub, spec in GEOS_EXTRA.items()
+               if sub not in set(have)])

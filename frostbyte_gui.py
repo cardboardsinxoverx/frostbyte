@@ -1703,6 +1703,8 @@ PLAIN_ENGLISH = {
     "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
     "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
+    "Dust Concentration (NASA GEOS)": "Dust actually in the air near the ground, from NASA's GEOS model, which carries dust as a tracer \u2014 where the plume IS, not where one could lift.",
+    "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
     "PM2.5 Now (NOAA AQM)": "Fine particles in the air this hour (smoke, haze, soot), from NOAA's air-quality model, in the EPA index's colors.",
     "Ozone Now (NOAA AQM)": "Ground-level ozone this hour from NOAA's air-quality model, in the EPA index's colors.",
     "Hourly PM2.5 (NOAA AQM)": "Forecast fine particles hour by hour, out to 72 hours, whichever model the row is on.",
@@ -21248,6 +21250,10 @@ class WeatherLauncherApp(QMainWindow):
         SFC_ITEMS = ["Surface Analysis (MSLP)", "1000-500 mb Thickness",
                      "Precipitable Water (PWAT)", "Surface 2 m Relative Humidity",
                      "Surface 2 m Dewpoint", "Wind Chill / Heat Index"]
+        # NASA GEOS's dust TRACER (fb_geos): global, so every region's row
+        # and every model's -- it is keyed on the valid time, not the model.
+        GEOS_ITEMS = ["Dust Concentration (NASA GEOS)",
+                      "Dust Optical Depth (NASA GEOS)"]
         # RH ladder (925→300) is available in every region — analysis (RAP),
         # forecast (all models), and every OCONUS GFS adapter — so it lives in
         # the shared list, unlike the CONUS-only 925 wind/dew suite below.
@@ -21382,7 +21388,7 @@ class WeatherLauncherApp(QMainWindow):
 
         def _analysis_groups(region):
             """Grouped analysis catalog for one region row."""
-            surface = list(SFC_ITEMS)
+            surface = list(SFC_ITEMS) + GEOS_ITEMS
             upper = list(UPPER_ITEMS)
             # MU LI + composites run everywhere (CONUS RAP / OCONUS GFS).
             severe = (list(CAPE_ITEMS) + ["MU Lifted Index + Winds"]
@@ -21453,7 +21459,7 @@ class WeatherLauncherApp(QMainWindow):
                                     if not p.split()[0].isdigit()],
                         "Upper Air": [p for p in polar
                                       if p.split()[0].isdigit()]}
-            surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:]
+            surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:] + GEOS_ITEMS
             upper = list(UPPER_ITEMS)
             # MU LI + composites: CONUS gfs/nam/hrrr/nam3k via
             # forecast_maps.py (the 3 km models read their profile stack from
@@ -25738,6 +25744,8 @@ class WeatherLauncherApp(QMainWindow):
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
         "Wind Chill / Heat Index": "apptemp",
+        "Dust Concentration (NASA GEOS)": "geosdust",
+        "Dust Optical Depth (NASA GEOS)": "geosaod",
         # NWS outlook charts (weather_maps.py; CONUS + --sector zooms).
         # CAPE suite (CONUS = RAP + computed; OCONUS adapters = GFS).
         "SB CAPE (Surface-Based)": "sbcape",
@@ -25875,6 +25883,8 @@ class WeatherLauncherApp(QMainWindow):
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
         "Wind Chill / Heat Index": "apptemp",
+        "Dust Concentration (NASA GEOS)": "geosdust",
+        "Dust Optical Depth (NASA GEOS)": "geosaod",
         "SB CAPE (Surface-Based)": "sbcape", "ML CAPE (Mixed-Layer)": "mlcape",
         "MU CAPE (Most-Unstable)": "mucape", "0-3 km CAPE (3CAPE)": "cape3",
         "Normalized CAPE": "ncape",

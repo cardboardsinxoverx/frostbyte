@@ -14863,6 +14863,107 @@ def generate_aq_map(which):
     return render_aq_chart(f, title, src, which, f['end'], f['end'])
 
 
+
+# ---------------- NASA GEOS dust: the tracer, not the potential ------------
+GEOS_DUST = {
+    # sub -> (fb_geos var, bounds, bar label)
+    'geosdust': ('dusmass',
+                 [5, 10, 20, 40, 60, 80, 100, 150, 200, 300, 500, 750, 1000,
+                  2000],
+                 'Surface Dust Concentration (\u00b5g/m\u00b3)'),
+    'geosaod': ('duexttau',
+                [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0,
+                 3.0],
+                'Dust Optical Depth (550 nm)'),
+}
+_GEOS_DUST_COLORS = ['#f3ead2', '#ead9ae', '#e2c78a', '#dab36a', '#d29d50',
+                     '#c8853c', '#bb6c2e', '#aa5524', '#96411d', '#7f3018',
+                     '#672315', '#4f1912', '#3a110f']
+
+
+def render_geos_dust(f, sub, title, src, file_tag, stamp, extent=None):
+    """GEOS's dust over whatever frame the calling engine has set (EXTENT):
+    banded fill, clear below the first rung, the model's own isobars under it
+    so the plume can be read against the flow that carries it."""
+    _var, bounds, cb_label = GEOS_DUST[sub]
+    ext = list(extent or EXTENT)
+    colors = _GEOS_DUST_COLORS[:len(bounds) - 1]
+    cmap = mcolors.ListedColormap(colors)
+    cmap.set_under((0, 0, 0, 0)); cmap.set_bad((0, 0, 0, 0))
+    cmap.set_over('#230a0a')
+    norm = mcolors.BoundaryNorm(bounds, cmap.N)
+    fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(ext, crs=ccrs.PlateCarree())
+    draw_geo_cyan(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+    shown = np.ma.masked_less(np.nan_to_num(f['vals'], nan=0.0), bounds[0])
+    if shown.count():
+        cf = ax.contourf(f['lon2d'], f['lat2d'], shown, levels=bounds,
+                         cmap=cmap, norm=norm, alpha=0.9, extend='max',
+                         transform=ccrs.PlateCarree(), zorder=1.6)
+    else:
+        cf = matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
+        cf.set_array([])
+    if f.get('slp') is not None and np.isfinite(f['slp']).any():
+        p = _nan_gaussian(f['slp'], 1.5)
+        cs = ax.contour(f['lon2d'], f['lat2d'], p,
+                        levels=np.arange(900, 1080, 4), colors='white',
+                        linewidths=0.9, alpha=0.75,
+                        transform=ccrs.PlateCarree(), zorder=2.2)
+        try:
+            ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
+        except Exception:
+            pass
+    reset_label_anchors()
+    draw_major_cities(ax)
+    ax.text(0.008, 0.012, src, transform=ax.transAxes, fontsize=8.5,
+            color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                          pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.35', alpha=0.85))
+    draw_glass_map_header(fig, title, stamp.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, cb_label)
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{stamp.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def geos_dust_chart(sub, title, file_tag, valid=None, extent=None):
+    """Fetch and draw: shared by this engine, forecast_maps and the ten
+    regional adapters (fb_products_extra). `valid` None = the hour now."""
+    import fb_geos
+    when = valid or datetime.now(timezone.utc)
+    f = fb_geos.fetch(GEOS_DUST[sub][0], when, list(extent or EXTENT))
+    if f is None:
+        return None
+    src = (f"{fb_geos.CREDIT} \u00b7 run {f['run']:%d %b %HZ} "
+           f"F{f['fhr']:03d} \u00b7 isobars: GEOS MSLP, 4 hPa")
+    return render_geos_dust(f, sub, title, src, file_tag, f['valid'],
+                            extent=extent)
+
+
+def run_geosdust():
+    geos_dust_chart('geosdust', 'NASA GEOS: Surface Dust Concentration',
+                    'geosdust')
+
+
+def run_geosaod():
+    geos_dust_chart('geosaod', 'NASA GEOS: Dust Optical Depth', 'geosaod')
+
+
 def generate_wpc_qpf_map(which):
     prefix, end_h, words = WPC_QPF[which]
     logging.info(f"WPC QPF, {words}...")
@@ -21934,7 +22035,7 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wpcsnow1', 'wpcsnow2', 'wpcsnow3',
                  'wpcice1', 'wpcice2', 'wpcice3', 'glmdens',
                  'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
-                 'aqo3d1', 'aqo3d2', 'aqo3d3'}
+                 'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod'}
 
 
 # ---------------------------------------------------------------------------
@@ -22158,6 +22259,9 @@ def main(argv=None):
     for _q, (_pfx, _end, _words) in WPC_QPF.items():
         subparsers.add_parser(_q, parents=[sector_parent],
                               help=f'WPC forecaster QPF, {_words}')
+    for _q in GEOS_DUST:
+        subparsers.add_parser(_q, parents=[sector_parent],
+                              help='NASA GEOS dust tracer (surface concentration / optical depth)')
     for _q in AQ_CHARTS:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help="NOAA air-quality model: PM2.5 / ozone in the EPA index's colors")
@@ -22379,6 +22483,7 @@ def main(argv=None):
         'sbshear': run_sbshear,
         'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
         'glmdens': run_glmdens,
+        'geosdust': run_geosdust, 'geosaod': run_geosaod,
         'aqpm': run_aqpm, 'aqo3': run_aqo3,
         'aqpmd1': run_aqpmd1, 'aqpmd2': run_aqpmd2, 'aqpmd3': run_aqpmd3,
         'aqo3d1': run_aqo3d1, 'aqo3d2': run_aqo3d2, 'aqo3d3': run_aqo3d3,

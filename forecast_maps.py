@@ -4894,6 +4894,8 @@ def _unsupported_products():
         skip |= {'simwv', 'smoke', 'smokecol'}
     if FHR > 72:                 # the air-quality model's whole run
         skip |= {'pm25', 'ozone'}
+    if FHR > 240:                # ...and GEOS's
+        skip |= {'geosdust', 'geosaod'}
     if MODEL == 'hrrr' or _md()['kind'] == 'ecmwf':
         skip |= {'cprecip'}
     if _md()['kind'] == 'ecmwf':
@@ -6356,6 +6358,18 @@ def run_pm25(): _fcst_aq('pm25')
 def run_ozone(): _fcst_aq('ozone')
 
 
+# NASA GEOS's dust tracer, the same way: the frame's valid time, from the
+# newest GEOS run that reaches it (fb_geos; 240 hours on the 00Z run).
+def _fcst_geos(sub, what):
+    wm.geos_dust_chart(sub, f"NASA GEOS Forecast \u2014 CONUS: {what}",
+                       f"fcst_geos_{sub}_f{FHR:03d}",
+                       valid=VALID_DT or datetime.now(timezone.utc))
+
+
+def run_geosdust(): _fcst_geos('geosdust', 'Surface Dust Concentration')
+def run_geosaod(): _fcst_geos('geosaod', 'Dust Optical Depth')
+
+
 # --- Ceiling off the NOMADS grib filter (HRRR wrfsfc / NAM 3 km nest) -----
 # THE TWO-REQUEST TRICK. A ceiling has to be reduced from the file's MSL
 # geopotential height to height above ground, so the fetch needs BOTH
@@ -7337,6 +7351,7 @@ COMMANDS = {
     'smoke': run_smoke,
     'smokecol': run_smokecol,
     'pm25': run_pm25, 'ozone': run_ozone,
+    'geosdust': run_geosdust, 'geosaod': run_geosaod,
     'sbcape': run_sbcape, 'mlcape': run_mlcape,
     'mucape': run_mucape, 'ncape': run_ncape, 'dcape': run_dcape,
     'cape3': run_cape3,
@@ -7914,6 +7929,8 @@ def main(argv=None):
         ('smokecol', 'HRRR-Smoke vertically integrated smoke (COLMD; hrrr only)'),
         ('pm25', "NOAA air-quality model hourly PM2.5, by the frame's valid time (any model; 72 h)"),
         ('ozone', "NOAA air-quality model hourly ozone, by the frame's valid time (any model; 72 h)"),
+        ('geosdust', "NASA GEOS dust tracer: surface concentration, by the frame's valid time (any model; 240 h)"),
+        ('geosaod', "NASA GEOS dust tracer: optical depth, by the frame's valid time (any model; 240 h)"),
         ('runs', "List the model's available cycles (for the GUI run picker)"),
         ('sbcape', 'Surface-based CAPE & CIN'),
         ('mlcape', 'Mixed-layer CAPE & CIN'),

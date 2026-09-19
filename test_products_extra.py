@@ -859,3 +859,54 @@ def test_the_air_quality_ladder_is_the_epa_index():
     assert set(wm.AQ_CHARTS) <= wm._CURRENT_ONLY
     import forecast_maps as fm
     assert {"pm25", "ozone"} <= set(fm.COMMANDS)
+
+
+# ---- NASA GEOS dust (fb_geos) --------------------------------------------
+def test_the_geos_run_that_answers_is_the_newest_that_reaches_the_hour():
+    """06Z and 18Z stop at 30 hours, 12Z at 120, 00Z at 240: day 3 is never
+    the newest run's to give, and no run answers for an hour before itself."""
+    import fb_geos
+    from datetime import datetime, timezone
+    names = ["20260919_06", "20260919_00", "20260918_18", "20260918_12"]
+    at = lambda d, h: datetime(2026, 9, d, h, tzinfo=timezone.utc)
+    assert fb_geos.pick_runs(at(19, 19), names)[0] == "20260919_06"
+    assert fb_geos.pick_runs(at(22, 12), names) == ["20260919_00",
+                                                    "20260918_12"]
+    assert fb_geos.pick_runs(at(27, 0), names) == ["20260919_00"]
+    assert fb_geos.pick_runs(at(30, 0), names) == []
+    assert fb_geos.parse_grads_time('"22z18sep2026"') == at(18, 22)
+    assert fb_geos.parse_grads_time("00:30z1jan2027").year == 2027
+
+
+def test_a_geos_box_across_the_antimeridian_is_two_slices_one_mesh():
+    import fb_geos
+    (one,), (j0, j1) = fb_geos.box_index([25, 65, 10, 45])
+    assert one[2] == 0.0 and -180 + fb_geos.DLON * one[0] == pytest.approx(25, abs=0.2)
+    assert -90 + fb_geos.DLAT * j0 == 10 and -90 + fb_geos.DLAT * j1 == 45
+    a, b = fb_geos.box_index([100, 200, 0, 60])[0]
+    assert a[1] == fb_geos.NLON - 1 and b[0] == 0 and b[2] - a[2] == 360.0
+    east_end = -180 + fb_geos.DLON * b[1] + b[2]
+    assert east_end == pytest.approx(200, abs=0.2)
+    txt = "dusmass, [1][2][3]\n[0][0], 1, 2, 3\n[0][1], 4, 1.0E15, 6\n\ntime, [1]\n7\n"
+    got = fb_geos.parse_ascii(txt, 2, 3)
+    assert got.shape == (2, 3) and np.isnan(got[1, 1]) and got[1, 2] == 6
+    assert fb_geos.parse_ascii(txt, 3, 3) is None
+
+
+def test_every_regional_engine_answers_for_geos_dust():
+    """One table (fb_products_extra.GEOS_EXTRA), so the ten adapters cannot
+    drift; the title drops the GFS run's F-number, which is not this chart's."""
+    import mideast_weather_maps as me
+    import weather_maps as wm
+    import forecast_maps as fm
+    assert {"geosdust", "geosaod"} <= set(me.COMMANDS)
+    assert {"geosdust", "geosaod"} <= set(fm.COMMANDS)
+    assert set(wm.GEOS_DUST) == set(px.GEOS_EXTRA) <= wm._CURRENT_ONLY
+    assert {s for s, _ in px.parser_entries()} >= set(px.GEOS_EXTRA)
+    fx = lambda t: t.replace("GFS Analysis", "GFS F024 Forecast")
+    assert px.geos_title(fx, "GFS Analysis — Mideast: ", "Dust") == \
+        "NASA GEOS Forecast — Mideast: Dust"
+    assert px.geos_title(lambda t: t, "GFS Analysis — Europe: ", "Dust") \
+        == "NASA GEOS — Europe: Dust"
+    for sub, (_v, bounds, _l) in wm.GEOS_DUST.items():
+        assert len(wm._GEOS_DUST_COLORS) >= len(bounds) - 1
