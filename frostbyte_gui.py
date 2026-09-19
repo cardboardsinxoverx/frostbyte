@@ -21485,7 +21485,11 @@ class WeatherLauncherApp(QMainWindow):
         # the browser's charts were always based on — HRRR near, GFS far.
         self._FCST_MODEL_MAX = {self._FCST_BLEND_LABEL: 384,
                                 "GFS": 384, "NAM": 84, "NAM 3km": 60,
-                                "HRRR": 48, "ECMWF": 360,
+                                "HRRR": 48,
+                                # NOAA's 3 km successor to the NAM nest,
+                                # beside it for as long as both run
+                                "RRFS": 60,
+                                "ECMWF": 360,
                                 # ECMWF's machine-learned forecast, off the
                                 # same open-data portal (forecast_maps 'aifs')
                                 "ECMWF AIFS": 360}
@@ -26337,7 +26341,7 @@ class WeatherLauncherApp(QMainWindow):
     # is the only copy of the rule now. The numbers are the MODEL'S (HRRR
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                       "HRRR": "hrrr", "ECMWF": "ecmwf",
+                       "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
                        "ECMWF AIFS": "aifs"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
@@ -26505,7 +26509,7 @@ class WeatherLauncherApp(QMainWindow):
         critical dialog arriving some minutes later over whatever the reader
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                     "HRRR": "hrrr", "ECMWF": "ecmwf",
+                     "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
                      "ECMWF AIFS": "aifs",
                      "GEFS Ensemble": "gefs", "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
@@ -26898,6 +26902,10 @@ class WeatherLauncherApp(QMainWindow):
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
         "ECMWF": "ECMWF: 0–360 h (3-hrly to F144, 6-hrly after; 00/12Z runs)",
+        "RRFS": ("RRFS 3 km — NOAA's Rapid Refresh Forecast System, the "
+                 "successor to the NAM nest: 0–60 h hourly on the "
+                 "00/06/12/18Z runs. Upper air, surface, precip, "
+                 "reflectivity and gusts; no parcel or shear products yet"),
         "ECMWF AIFS": ("ECMWF AIFS — the machine-learned forecast: 0–360 h, "
                        "6-hrly, four runs a day. Same 0.25° grid as the IFS; "
                        "no parcel, shear or visibility products"),

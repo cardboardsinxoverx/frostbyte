@@ -215,3 +215,65 @@ def test_aifs_is_the_ifs_path_with_its_own_folder_cadence_and_units():
     finally:
         eo.set_product(was)
         fm.MODEL = model
+
+
+def test_the_idx_road_turns_filter_switches_into_byte_ranges(monkeypatch):
+    """The RRFS has no grib-filter CGI. The same 'lev_*/var_*' request is
+    answered from the .idx sidecar: pressure levels out of one file, the rest
+    out of the other, neighbors in one range, MSLP by whichever name the model
+    posts, and APCP's run total told from its bucket by the time column."""
+    import datetime as dt
+    import forecast_maps as fm
+    prs = ("1:0:d=2026091912:HGT:500 mb:6 hour fcst:\n"
+           "2:1000:d=2026091912:TMP:500 mb:6 hour fcst:\n"
+           "3:2000:d=2026091912:HGT:700 mb:6 hour fcst:\n"
+           "4:9000000:d=2026091912:UGRD:500 mb:6 hour fcst:\n"
+           "5:9001000:d=2026091912:VGRD:500 mb:6 hour fcst:\n")
+    sfc = ("1:0:d=2026091912:MSLET:mean sea level:6 hour fcst:\n"
+           "2:500:d=2026091912:APCP:surface:5-6 hour acc fcst:\n"
+           "3:900:d=2026091912:APCP:surface:0-6 hour acc fcst:\n"
+           "4:1500:d=2026091912:REFC:entire atmosphere (considered as a "
+           "single layer):6 hour fcst:\n")
+    asked = []
+
+    class R:
+        def __init__(self, text=None, content=b""):
+            self.text, self.content = text, content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=0, headers=None):
+        if url.endswith(".idx"):
+            return R(text=prs if "prslev" in url else sfc)
+        asked.append(("prs" if "prslev" in url else "sfc", headers["Range"]))
+        return R(content=b"GRIB" + headers["Range"].encode())
+
+    monkeypatch.setattr(fm.requests, "get", get)
+    monkeypatch.setattr(fm, "_IDX_TEXT", {})
+    model, run = fm.MODEL, fm.RUN_DT
+    try:
+        fm.MODEL = "rrfs"
+        fm.RUN_DT = dt.datetime(2026, 9, 19, 12, tzinfo=dt.timezone.utc)
+        fm._nomads_idx_blob({"lev_500_mb": "on", "var_HGT": "on",
+                             "var_TMP": "on", "var_UGRD": "on",
+                             "var_VGRD": "on"}, 6)
+        # HGT+TMP ride one range (700 mb HGT is not asked for and not
+        # bridged: the next wanted message is 9 MB away); U+V ride another,
+        # open-ended because V is the file's last message
+        assert asked == [("prs", "bytes=0-1999"), ("prs", "bytes=9000000-")]
+        del asked[:]
+        fm._nomads_idx_blob({"lev_mean_sea_level": "on", "var_PRMSL": "on"}, 6)
+        assert asked == [("sfc", "bytes=0-499")]            # MSLET answers PRMSL
+        del asked[:]
+        fm._nomads_idx_blob({"lev_surface": "on", "var_APCP": "on",
+                             "_time_re": r"^0-\d+ (hour|day) acc"}, 6)
+        assert asked == [("sfc", "bytes=900-1499")]         # the total, not the bucket
+        del asked[:]
+        fm._nomads_idx_blob({"lev_entire_atmosphere": "on",
+                             "var_REFC": "on"}, 6)
+        assert asked == [("sfc", "bytes=1500-")]            # the short level name
+        with pytest.raises(RuntimeError):
+            fm._nomads_idx_blob({"lev_surface": "on", "var_NOPE": "on"}, 6)
+    finally:
+        fm.MODEL, fm.RUN_DT = model, run

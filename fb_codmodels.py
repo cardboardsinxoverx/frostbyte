@@ -87,7 +87,7 @@ RAIL_W = 250
 # because that is the first thing you choose between. (heading, [model label]).
 # Labels are the Products card's own, so a click here is a click there.
 MODEL_GROUPS = (
-    ("Short Range", ("HRRR", "NAM 3km")),
+    ("Short Range", ("HRRR", "RRFS", "NAM 3km")),
     ("Medium Range", ("NAM",)),
     ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
     ("AI", ("ECMWF AIFS",)),

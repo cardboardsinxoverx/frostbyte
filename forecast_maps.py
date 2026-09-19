@@ -162,6 +162,27 @@ MODELS = {
         base='https://data.ecmwf.int/forecasts',
         step_note='every 3 hours out to hour 144, then every 6 hours out to '
                   'hour 360 (00Z and 12Z runs only)'),
+    # THE RAPID REFRESH FORECAST SYSTEM, NOAA's 3 km successor to the NAM nest
+    # (and, in time, to the rest of the regional family). Operational on
+    # NOMADS since v1.0, as whole-domain GRIB files with .idx sidecars and NO
+    # grib-filter CGI -- so it is the NAM nest's 'nomads_filter' kind with a
+    # different ROAD to the same messages: `idx` names the two files a
+    # request is split across, and _nomads_grib_blob reads byte ranges out of
+    # them instead of asking a CGI to crop (see _nomads_idx_blob). Everything
+    # built on that one function -- upper air, surface, precip buckets,
+    # reflectivity, gusts -- follows without knowing which road it took.
+    # Hourly cycles exist to F18; the four synoptic ones reach F60 and are
+    # the ones offered, as with the nest.
+    'rrfs': dict(
+        kind='nomads_filter', label='RRFS 3 km', max_fhr=60,
+        cycles=(0, 6, 12, 18), cam=True,
+        ua_sigma=4.0,     # cells of the stride-2 (6 km) upper-air mesh
+        idx=dict(prs='rrfs.t{hh:02d}z.prslev.3km.f{fhr:03d}.conus.grib2',
+                 sfc='rrfs.t{hh:02d}z.2dfld.3km.f{fhr:03d}.conus.grib2'),
+        file_tpl='rrfs.t{hh:02d}z.prslev.3km.f{fhr:03d}.conus.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
+            'rrfs.{ymd}/{hh:02d}/',
+        step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs)'),
     # ECMWF's MACHINE-LEARNED forecast (AIFS single), on the same open-data
     # portal and mirrors as the IFS, in the same files with a different
     # product folder -- so it is the IFS path with three numbers changed: four
@@ -355,7 +376,8 @@ def _apply_run_pin(command=None, need_fhr=0):
                            f"{'/'.join(f'{c:02d}Z' for c in md['cycles'])}; "
                            f"{RUN_PIN:%HZ} isn't a cycle{hint}.")
     if md['kind'] == 'nomads_filter':
-        url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'))
+        url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'),
+                                hh=RUN_PIN.hour)
                + md['file_tpl'].format(hh=RUN_PIN.hour, fhr=0) + '.idx')
         ok = _retry(lambda: requests.head(url, timeout=20,
                                           allow_redirects=True).status_code,
@@ -407,7 +429,7 @@ def list_runs():
                 if run > now:
                     continue
                 if md['kind'] == 'nomads_filter':
-                    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+                    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
                            + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
                     fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
                 else:
@@ -1018,19 +1040,18 @@ def _nomads_resolve_run():
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
             if run > now - timedelta(hours=2):
                 continue
-            url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+            url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
                    + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
             try:
                 def go():
                     return requests.head(url, timeout=20, allow_redirects=True).status_code
                 if _retry(go, 'NOMADS probe', tries=2) == 200:
                     RUN_DT = run
-                    logging.info(f"NAM nest cycle: {run:%Y-%m-%d %HZ} (NOMADS grib filter)")
+                    logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} (NOMADS)")
                     return
             except Exception:
                 continue
-    raise RuntimeError("No recent NAM CONUS-nest cycle reachable on NOMADS "
-                       "(grib filter).")
+    raise RuntimeError(f"No recent {md['label']} cycle reachable on NOMADS.")
 
 
 _FC_CACHE_MOD = None
@@ -1091,6 +1112,96 @@ def _cached_series_ok(times):
     return times[-1] >= need - timedelta(seconds=5400)
 
 
+# ---------------------- the .idx road (RRFS) --------------------------
+# A filter request is a set of 'lev_*' and 'var_*' switches. The same request
+# against a model with no filter CGI is answered from the file's .idx sidecar:
+# one line a message (number:offset:date:VAR:level:time:), so the switches
+# become a match on VAR and level, and the matches become byte ranges.
+_IDX_LEVEL_ALIASES = {
+    'entire atmosphere': 'entire atmosphere (considered as a single layer)',
+    'entire atmosphere \\(considered as a single layer\\)':
+        'entire atmosphere (considered as a single layer)',
+}
+# MSLP goes by three names across NCEP's models; a request for one is a
+# request for whichever this model posts (the RRFS posts MSLET).
+_IDX_VAR_ALIASES = {'PRMSL': ('PRMSL', 'MSLMA', 'MSLET'),
+                    'MSLMA': ('MSLMA', 'PRMSL', 'MSLET')}
+_IDX_GAP = 3_000_000       # wanted messages this close ride one request
+_IDX_TEXT = {}             # url -> parsed index, for the process
+
+
+def _idx_entries(url):
+    """[(var, level, offset, length|None, time)] for one GRIB file's index."""
+    if url in _IDX_TEXT:
+        return _IDX_TEXT[url]
+
+    def go():
+        r = requests.get(url + '.idx', timeout=60)
+        r.raise_for_status()
+        return r.text
+
+    rows = []
+    for ln in _retry(go, 'NOMADS index').splitlines():
+        part = ln.split(':')
+        if len(part) >= 6 and part[1].isdigit():
+            rows.append([part[3], part[4], int(part[1]), None, part[5]])
+    for a, b in zip(rows, rows[1:]):
+        a[3] = b[2] - a[2]
+    _IDX_TEXT[url] = [tuple(r) for r in rows]
+    return _IDX_TEXT[url]
+
+
+def _nomads_idx_blob(extra_params, fhr):
+    """The messages a filter request names, by byte range -> raw GRIB bytes.
+    Whole-domain messages: nothing crops them server-side, so _grib_subset
+    does it after the decode, as it does for the ECMWF files."""
+    md = _md()
+    levels, wanted = set(), set()
+    for k, v in extra_params.items():
+        if v != 'on':
+            continue
+        if k.startswith('lev_'):
+            lev = k[4:].replace('_', ' ')
+            levels.add(_IDX_LEVEL_ALIASES.get(lev, lev))
+        elif k.startswith('var_'):
+            wanted.update(_IDX_VAR_ALIASES.get(k[4:], (k[4:],)))
+    # '_time_re' narrows by the index's time column, for the one case a
+    # variable and a level are not enough: APCP's bucket vs its run total.
+    time_re = extra_params.get('_time_re')
+    base = md['pub'].format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour)
+    out = []
+    for which, is_prs in (('prs', True), ('sfc', False)):
+        levs = {l for l in levels if bool(re.fullmatch(r'\d+ mb', l)) == is_prs}
+        if not levs:
+            continue
+        url = base + md['idx'][which].format(hh=RUN_DT.hour, fhr=int(fhr))
+        hits = [e for e in _idx_entries(url)
+                if e[0] in wanted and e[1] in levs
+                and (not time_re or re.search(time_re, e[4]))]
+        # one request per run of neighbors
+        spans = []
+        for _v, _l, off, ln, _t in sorted(hits, key=lambda e: e[2]):
+            end = None if ln is None else off + ln
+            if spans and spans[-1][1] is not None \
+                    and off - spans[-1][1] <= _IDX_GAP:
+                spans[-1][1] = end
+            else:
+                spans.append([off, end])
+        for off, end in spans:
+            def go(off=off, end=end):
+                r = requests.get(url, timeout=180, headers={
+                    'Range': f"bytes={off}-{'' if end is None else end - 1}"})
+                r.raise_for_status()
+                return r.content
+            out.append(_retry(go, 'NOMADS byte range'))
+    blob = b''.join(out)
+    if not blob.startswith(b'GRIB'):
+        raise RuntimeError(f"{md['label']}: the index for F{int(fhr):03d} "
+                           f"lists none of {sorted(wanted)} at "
+                           f"{sorted(levels)}.")
+    return blob
+
+
 def _nomads_grib_blob(extra_params, fhr, box=None):
     """Server-side-subset GRIB2 from the NOMADS filter CGI -> raw bytes.
 
@@ -1100,6 +1211,18 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     190. `box` overrides the standard CONUS window for callers that know the
     map area up front — worth doing when the request is 26 levels deep."""
     md = _md()
+    if md.get('idx'):
+        ck = _fc_cache().key(MODEL, RUN_DT, 'grib',
+                             dict(extra_params, fhr=int(fhr), road='idx'),
+                             ext='grib2')
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
+                         f"({len(hit) / 1e6:.1f} MB).")
+            return hit
+        blob = _nomads_idx_blob(extra_params, fhr)
+        _fc_cache().store(ck, blob, min_bytes=64)
+        return blob
     box = box or BOX
     params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
               'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
@@ -1179,6 +1302,14 @@ def fetch_nomads_upper(level):
         if rh is None:
             rh = np.full_like(hgt, 50.0)
             logging.warning("    Nest reply had no RH; using flat 50% placeholder.")
+        sig = md.get('ua_sigma')
+        if sig:
+            # An UPPER-AIR chart is read at synoptic scale, and 3 km winds at
+            # 500 mb are convective noise at that scale: vorticity off them is
+            # a hundred maxima and no trough. Smoothed to ~25 km here, where
+            # the model is known, so every product downstream agrees.
+            hgt, temp, rh, u, v = (None if a is None else wm._nan_gaussian(a, sig)
+                                   for a in (hgt, temp, rh, u, v))
         logging.info(f"\u2705 {md['label']} {int(level/100)} hPa fetched ({hgt.shape}).")
         return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
                 'u': u, 'v': v, 'temp': temp, 'rh': rh}
@@ -1215,7 +1346,7 @@ def _nomads_surface(extent):
         rh, _, _ = pick('2r', 'r2', 'r')
         u_ms, _, _ = pick('10u', 'u10', 'u')
         v_ms, _, _ = pick('10v', 'v10', 'v')
-        p_pa, _, _ = pick('prmsl', 'msl')
+        p_pa, _, _ = pick('prmsl', 'msl', 'mslet')
         return dict(t_k=t_k, dp_k=dp_k, rh=rh, u_ms=u_ms, v_ms=v_ms, p_pa=p_pa,
                     lon2d=lon2d, lat2d=lat2d)
     finally:
@@ -3159,6 +3290,29 @@ def _nam3k_cum(kind, h):
     failed boundary fetch. kind 'total'|'conv' (conv = APCP - NCPCP; the
     nest carries no ACPCP)."""
     h = int(h)
+    if h <= 0:
+        return 'ZERO'
+    if _md().get('idx'):
+        # The RRFS posts its RUN TOTAL beside the hourly bucket in every file
+        # ("0-12 hour acc fcst" next to "11-12 hour acc fcst"), so hour h is
+        # one message, not a walk -- and walking its files as if they were
+        # the nest's 3-hour buckets summed totals on top of totals (the first
+        # chart read 27.7 inches in twelve hours).
+        if kind == 'conv':
+            logging.error(f"The {_md()['label']} is convection-allowing: all "
+                          f"of its precipitation is explicit, so there is no "
+                          f"convective share to chart.")
+            return None
+        ck = ('cum', h)
+        if ck not in _N3K_CACHE:
+            got = _nam3k_field({'lev_surface': 'on', 'var_APCP': 'on',
+                                '_time_re': r'^0-\d+ (hour|day) acc'},
+                               ('tp', 'apcp'), fhr=h, what='APCP run total')
+            if got is not None:
+                got = (np.clip(np.nan_to_num(got[0], nan=0.0), 0.0, None),
+                       got[1], got[2])
+            _N3K_CACHE[ck] = got
+        return _N3K_CACHE[ck]
     hours = list(range(3, (h // 3) * 3 + 1, 3))
     if h % 3:
         hours.append(h)
@@ -3220,7 +3374,7 @@ def _accum_cadence():
         return 3            # to F384; see the feed notes above the QPF family
     if MODEL == 'nam':
         return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
-    if MODEL in ('hrrr', 'nam3k'):
+    if MODEL in ('hrrr', 'nam3k', 'rrfs'):
         return 1
     return _md().get('step_h') or (6 if FHR > 144 else 3)   # aifs / ecmwf
 
@@ -3421,7 +3575,7 @@ def _fetch_mslp_hpa():
             return _phys(p / 100.0, 870.0, 1090.0), la, lo
         if md['kind'] == 'nomads_filter':
             got = _nam3k_field({'lev_mean_sea_level': 'on', 'var_PRMSL': 'on'},
-                               ('prmsl', 'msl'), what='PRMSL')
+                               ('prmsl', 'msl', 'mslet'), what='PRMSL')
             if got is None:
                 return None
             return _phys(got[0] / 100.0, 870.0, 1090.0), got[1], got[2]
@@ -4160,7 +4314,7 @@ def _unsupported_products():
         # No NCSS layer CAPE and no profile stack -> nothing to build the
         # CAPE family or the shallow shear layers out of.
         skip |= {'sbcape', 'mlcape', 'mucape', 'shear1', 'shear3'}
-    if MODEL not in ('hrrr', 'nam3k'):
+    if not (MODEL in ('hrrr', 'nam3k') or _md().get('cam')):
         skip |= {'refc', 'simsat'}
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
@@ -4825,7 +4979,7 @@ def run_clouds():
 
 def _need_cam(product):
     """Gate the convection-allowing-model imagery to hrrr/nam3k, loudly."""
-    if MODEL in ('hrrr', 'nam3k'):
+    if MODEL in ('hrrr', 'nam3k') or _md().get('cam'):
         return True
     logging.error(f"{product} is a convection-allowing-model product — run it "
                   f"with --model hrrr or --model nam3k. ({_md()['label']} "
@@ -5059,7 +5213,7 @@ def _dust_fields(want_refc):
                 got = pick('2r', 'r2', 'r')
                 if got:
                     parts['rh2m'] = (_phys(got[0], 0.0, 105.0), got[1], got[2])
-                got = pick('prmsl', 'msl')
+                got = pick('prmsl', 'msl', 'mslet')
                 if got:
                     parts['mslp'] = (_phys(got[0] / 100.0, 870.0, 1090.0),
                                      got[1], got[2])
@@ -5939,6 +6093,34 @@ def run_pwat():
                          src_line=f"{md['label']} column PWAT · F{FHR:03d}")
 
 
+# The RRFS posts the three classic parcels' CAPE and CIN as fields of its own
+# (computed on the model's native levels, which no reconstruction off a
+# pressure-level stack can better), so those three charts need no stack.
+_IDX_CAPE_LAYER = {'sbcape': ('surface', 'surface-based parcel'),
+                   'mlcape': ('90-0 mb above ground', '90-0 mb mixed layer'),
+                   'mucape': ('255-0 mb above ground',
+                              'most unstable, lowest 255 mb')}
+
+
+def _fcst_cape_native(kind, prod_title):
+    layer, words = _IDX_CAPE_LAYER[kind]
+    lev = 'lev_' + layer.replace(' ', '_')
+    cape = _nam3k_field({lev: 'on', 'var_CAPE': 'on'}, ('cape',), what='CAPE')
+    if cape is None:
+        return
+    cin = _nam3k_field({lev: 'on', 'var_CIN': 'on'}, ('cin',), what='CIN')
+    fld, la, lo = cape
+    s_ = 2                                   # 6 km is plenty under a 0.1° chart
+    wm.render_cape_chart(lo[::s_, ::s_], la[::s_, ::s_],
+                         _phys(fld, 0.0, 12000.0)[::s_, ::s_], kind,
+                         VALID_DT or datetime.now(timezone.utc),
+                         _title(prod_title),
+                         f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                         cin=(None if cin is None
+                              else _phys(cin[0], -2000.0, 0.0)[::s_, ::s_]),
+                         src_line=f"{_md()['label']} native {words}")
+
+
 def _fcst_cape(kind, prod_title):
     """CAPE-family forecast via wm.generate_cape_map.
 
@@ -5950,6 +6132,8 @@ def _fcst_cape(kind, prod_title):
     always need that stack: GFS and NAM read it off THREDDS, the 3 km models
     off NCEP's own pressure-level files. ECMWF open data has neither."""
     md = _md()
+    if kind in _IDX_CAPE_LAYER and md.get('idx'):
+        return _fcst_cape_native(kind, prod_title)
     if kind in ('ncape', 'dcape', 'cape3'):
         if not _profile_ok(kind):
             return
