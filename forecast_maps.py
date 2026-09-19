@@ -251,10 +251,35 @@ MODELS = {
         cycles=(0, 6, 12, 18),
         base='https://data.ecmwf.int/forecasts',
         step_note='every 6 hours out to hour 360 (00Z, 06Z, 12Z and 18Z runs)'),
+    # THE GEFS, AS ITS MEAN. UCAR's Global_1p0deg_Ensemble collection this
+    # entry used to read is gone (404 on every catalog under grib/NCEP/GEFS,
+    # found 2026-09-19), so "GEFS Ensemble" drew nothing. NCEP posts the 31
+    # members' MEAN (geavg) and STANDARD DEVIATION (gespr) as ready-made
+    # 0.5 degree files with .idx sidecars, so the mean rides the .idx road as a
+    # model like any other -- `idx_extra` because every record in those files
+    # is marked 'ens mean', which the road otherwise takes for a statistical
+    # sibling and leaves out -- and the spread files feed the mean-and-spread
+    # charts (`idx_alt`, run_spread*). A mean is SMOOTHER than any member by
+    # construction and gets smoother with lead: that is what it is for, and
+    # why the spread chart exists beside it.
     'gefs': dict(
-        kind='thredds', label='GEFS 0.5\u00b0 Ensemble', max_fhr=384, stride=6,
-        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GEFS/Global_1p0deg_Ensemble/member/latest.xml',
-        step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z, 18Z cycles)'),
+        kind='nomads_filter', label='GEFS 0.5\u00b0 ensemble mean',
+        max_fhr=384, cycles=(0, 6, 12, 18), ens=True, ua_stride=1,
+        step_h=6, bucket6=True,
+        plevels=(100000, 92500, 85000, 70000, 50000, 30000, 25000, 20000,
+                 10000, 5000, 1000),
+        idx=dict(prs='geavg.t{hh:02d}z.pgrb2a.0p50.f{fhr:03d}',
+                 sfc='geavg.t{hh:02d}z.pgrb2a.0p50.f{fhr:03d}'),
+        idx_extra=r'^ens mean$',
+        idx_alt=dict(spr=dict(
+            prs='gespr.t{hh:02d}z.pgrb2a.0p50.f{fhr:03d}',
+            sfc='gespr.t{hh:02d}z.pgrb2a.0p50.f{fhr:03d}',
+            extra=r'^ens std dev$')),
+        file_tpl='geavg.t{hh:02d}z.pgrb2a.0p50.f{fhr:03d}',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/gens/prod/'
+            'gefs.{ymd}/{hh:02d}/atmos/pgrb2ap5/',
+        step_note='every 3 hours out to hour 240, then every 6 hours to hour '
+                  '384 (00Z, 06Z, 12Z and 18Z runs)'),
     'cfs': dict(
         kind='thredds', label='CFS v2 Climate', max_fhr=720, stride=6,
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/CFS/Global_0.5deg/latest.xml',
@@ -1087,10 +1112,20 @@ def fetch_thredds_upper(level):
 NOMADS_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/'
 
 
-def _nomads_resolve_run():
-    """Newest nest cycle whose f00 file is posted (probe the tiny .idx)."""
+def _nomads_resolve_run(need_fhr=0):
+    """Newest cycle whose file FOR THE HOUR BEING ASKED is posted (probe the
+    tiny .idx). The first hour used to stand for the whole run, which is true
+    of a model that lands all at once and false of one that posts for two
+    hours: the GEFS mean's F000 is up long before its F108, and "latest"
+    picked a cycle that could not answer the chart. Only models read down the
+    .idx road are asked about the far hour; the filter models keep the probe
+    they have always had."""
     global RUN_DT
     md = _md()
+    probe = md.get('first_fhr', 0)
+    if md.get('idx') and need_fhr:
+        step = max(1, _feed_step(int(need_fhr)))
+        probe = max(probe, min(int(need_fhr) // step * step, md['max_fhr']))
     now = datetime.now(timezone.utc)
     for back in range(0, 2):
         day = now - timedelta(days=back)
@@ -1099,8 +1134,7 @@ def _nomads_resolve_run():
             if run > now - timedelta(hours=2):
                 continue
             url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
-                   + md['file_tpl'].format(hh=hh, fhr=md.get('first_fhr', 0))
-                   + '.idx')
+                   + md['file_tpl'].format(hh=hh, fhr=probe) + '.idx')
             try:
                 def go():
                     return requests.head(url, timeout=20, allow_redirects=True).status_code
@@ -1231,17 +1265,27 @@ def _nomads_idx_blob(extra_params, fhr):
     # '_time_re' narrows by the index's time column, for the one case a
     # variable and a level are not enough: APCP's bucket vs its run total.
     time_re = extra_params.get('_time_re')
+    # '_file' names an alternate file set of the same model (the GEFS's
+    # spread files beside its mean files), with its own record marking.
+    alt = md.get('idx_alt', {}).get(extra_params.get('_file')) or {}
+    files = alt or md['idx']
     base = md['pub'].format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour)
     out = []
     for which, is_prs in (('prs', True), ('sfc', False)):
         levs = {l for l in levels if bool(re.fullmatch(r'\d+ mb', l)) == is_prs}
-        if not levs or which not in md['idx']:
+        if files.get('prs') == files.get('sfc'):
+            # one file holds both (the GEFS): ask it once, for everything
+            if which == 'sfc':
+                continue
+            levs = set(levels)
+        if not levs or which not in files:
             continue
-        url = base + md['idx'][which].format(hh=RUN_DT.hour, fhr=int(fhr))
+        url = base + files[which].format(hh=RUN_DT.hour, fhr=int(fhr))
         # PLAIN FIELDS ONLY unless asked ('_extra_re'): the NBM posts a
         # temperature, its ensemble spread and its percentiles all as TMP at
         # 2 m, and the decoder keys by name -- the last one in would win.
-        extra_re = extra_params.get('_extra_re')
+        extra_re = (extra_params.get('_extra_re') or alt.get('extra')
+                    or md.get('idx_extra'))
         hits = [e for e in _idx_entries(url)
                 if e[0] in wanted and e[1] in levs
                 and (not time_re or re.search(time_re, e[4]))
@@ -3780,10 +3824,10 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
             amt = amt - g0[0]
         return np.clip(amt, 0.0, None), g1[1], g1[2]
-    if MODEL == 'nbm':
+    if md.get('bucket6') or MODEL == 'nbm':
         if kind == 'conv':
-            logging.error("The NBM blends total precipitation; it has no "
-                          "convective share to chart.")
+            logging.error(f"The {md['label']} posts total precipitation "
+                          f"only; it has no convective share to chart.")
             return None
         return _nbm_accum('APCP', ('tp', 'apcp'), h0, h1, 'precipitation')
     if md['kind'] == 'nomads_filter':
@@ -5200,6 +5244,82 @@ def run_hgtchg500():
                   f"fcst_{MODEL}_hgtchg500_f{FHR:03d}",
                   src_line=f"{_md()['label']} · heights at F{FHR:03d} in white, "
                            f"6 dam")
+
+
+# --- ensemble mean AND spread ---------------------------------------------
+# The chart an ensemble is FOR: the mean drawn as lines (where the members
+# agree the pattern is), the spread filled under it (how much they disagree,
+# and where). A tight mean over a quiet fill is a forecast to lean on; the
+# same trough over a bright fill is thirty-one opinions.
+_SPREAD = {
+    'spread500': dict(lev='500_mb', var='HGT', names=('gh',), scale=1.0,
+                      mean=lambda a: a / 10.0,
+                      lines=np.arange(480, 606, 6), fmt='%d',
+                      levels=[5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120],
+                      label='500 mb Height Spread (m, 1 std dev)',
+                      title='500-hPa Height: Ensemble Mean (dam) & Spread'),
+    'spreadmslp': dict(lev='mean_sea_level', var='PRMSL',
+                       names=('prmsl', 'msl'), scale=0.01,
+                       mean=lambda a: a / 100.0,
+                       lines=np.arange(940, 1064, 4), fmt='%d',
+                       levels=[0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12],
+                       label='MSLP Spread (mb, 1 std dev)',
+                       title='MSLP: Ensemble Mean (mb) & Spread'),
+    'spreadt850': dict(lev='850_mb', var='TMP', names=('t',), scale=1.0,
+                       mean=lambda a: a - 273.15,
+                       lines=np.arange(-40, 41, 4), fmt='%d',
+                       levels=[0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8],
+                       label='850 mb Temperature Spread (\u00b0C, 1 std dev)',
+                       title='850-hPa Temperature: Ensemble Mean (\u00b0C) & Spread'),
+}
+
+
+def _run_spread(kind):
+    md = _md()
+    if not md.get('ens'):
+        logging.error(f"A mean-and-spread chart needs an ensemble, and the "
+                      f"{md['label']} is one forecast. Switch the model to "
+                      f"GEFS Ensemble.")
+        return
+    sp = _SPREAD[kind]
+    req = {f"lev_{sp['lev']}": 'on', f"var_{sp['var']}": 'on'}
+    mean = _nam3k_field(req, sp['names'], what=f"{sp['var']} ensemble mean")
+    spr = _nam3k_field(dict(req, _file='spr'), sp['names'],
+                       what=f"{sp['var']} ensemble spread")
+    if mean is None or spr is None:
+        return
+    m2, la, lo = mean
+    s2 = np.asarray(spr[0], dtype='float64') * sp['scale']
+    fig, ax, tray = _open_chart()
+    s_s, la_s, lo_s = _smooth_for_display(s2, la, lo, sigma_cells=0.6)
+    m_s, _a, _b = _smooth_for_display(sp['mean'](np.asarray(m2, 'float64')),
+                                      la, lo, sigma_cells=0.6)
+    pf = ax.contourf(lo_s, la_s, np.ma.masked_less(s_s, sp['levels'][0]),
+                     levels=sp['levels'], cmap='YlOrRd', extend='max',
+                     transform=ccrs.PlateCarree(), alpha=0.85, zorder=1.6)
+    cs = ax.contour(lo_s, la_s, m_s, levels=sp['lines'], colors='white',
+                    linewidths=1.5, transform=ccrs.PlateCarree(), zorder=2.2)
+    # cased in black: a white line over a pale-yellow fill is no line at all
+    _case = [pe.Stroke(linewidth=3.2, foreground='black'), pe.Normal()]
+    if hasattr(cs, 'set_path_effects'):
+        cs.set_path_effects(_case)
+    for c in getattr(cs, 'collections', []) or []:
+        c.set_path_effects(_case)
+    for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=9, inline=True) or []:
+        t.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'),
+                            pe.Normal()])
+        t.set_color('white')
+    _glass_cbar(fig, ax, pf, sp['label'], extend='max')
+    _finish_chart(fig, ax, tray, _title(sp['title']),
+                  f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                  src_line=f"{md['label']} \u00b7 31 members \u00b7 mean in white, "
+                           f"spread filled \u00b7 max spread in frame "
+                           f"{_frame_max(s2, la, lo):.1f}")
+
+
+def run_spread500(): _run_spread('spread500')
+def run_spreadmslp(): _run_spread('spreadmslp')
+def run_spreadt850(): _run_spread('spreadt850')
 
 
 def _snow_depth_at(h):
@@ -6749,6 +6869,8 @@ COMMANDS = {
     'snod': run_snod, 'snowchg': run_snowchg,
     'gust': run_gust,
     'tmax24': run_tmax24, 'tmin24': run_tmin24, 'hgtchg500': run_hgtchg500,
+    'spread500': run_spread500, 'spreadmslp': run_spreadmslp,
+    'spreadt850': run_spreadt850,
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
@@ -6978,7 +7100,7 @@ def _resolve_run(command=None, need_fhr=0):
     elif kind == 'icon':
         _icon_resolve_run()
     elif kind == 'nomads_filter':
-        _nomads_resolve_run()
+        _nomads_resolve_run(need_fhr)
     else:
         _ecmwf_resolve_run()
     if RUN_DT is not None:
@@ -7038,6 +7160,8 @@ def _feed_step(h):
         return 1 if h <= 36 else 3 if h <= 192 else 6
     if MODEL == 'icon':
         return 1 if h <= 78 else 3
+    if MODEL == 'gefs':
+        return 3 if h <= 240 else 6
     return int(_md().get('step_h') or 1)  # aigfs 6; hrrr / nam3k / rrfs hourly
 
 
@@ -7307,6 +7431,9 @@ def main(argv=None):
         ('tmax24', '2 m 24-h max temperature ending at F (gfs/nam/hrrr)'),
         ('tmin24', '2 m 24-h min temperature ending at F (gfs/nam/hrrr)'),
         ('hgtchg500', '500 hPa 12-h height change ending at F'),
+        ('spread500', '500 hPa height ensemble mean + spread (gefs)'),
+        ('spreadmslp', 'MSLP ensemble mean + spread (gefs)'),
+        ('spreadt850', '850 hPa temperature ensemble mean + spread (gefs)'),
         ('snowchg', 'Total snowfall as snow-depth gain since F000'),
         ('p6', '6-h precip accumulation ending at F'),
         ('p12', '12-h precip accumulation ending at F'),

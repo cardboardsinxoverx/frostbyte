@@ -411,3 +411,63 @@ def test_an_anomaly_is_taken_at_the_normals_scale():
     broad = np.full((81, 81), 280.0) + 10.0
     out = wm.anomaly_display(None, broad, 280.0, "temp_anomaly", grid_res=0.25)
     assert out[40, 40] == pytest.approx(10.0, abs=0.01)
+
+
+def test_the_gefs_mean_and_its_spread_files_ride_one_road(monkeypatch):
+    """Every record in the GEFS mean files is marked 'ens mean', which the
+    index road would otherwise drop as a statistical sibling; the spread
+    charts ask the SAME request of the gespr files; one file holds pressure
+    and surface levels, so it is asked once; and "latest" is judged by the
+    hour being drawn, because the mean posts for two hours."""
+    import datetime as dt
+    import forecast_maps as fm
+    md = fm.MODELS["gefs"]
+    assert md["kind"] == "nomads_filter" and md["ens"] and md["bucket6"]
+    avg = ("1:0:d=2026091906:HGT:500 mb:24 hour fcst:ens mean\n"
+           "2:500:d=2026091906:PRMSL:mean sea level:24 hour fcst:ens mean\n")
+    spr = ("1:0:d=2026091906:HGT:500 mb:24 hour fcst:ens std dev\n"
+           "2:700:d=2026091906:PRMSL:mean sea level:24 hour fcst:ens std dev\n")
+    asked, heads = [], []
+
+    class R:
+        status_code = 200
+
+        def __init__(self, text=None, content=b""):
+            self.text, self.content = text, content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=0, headers=None):
+        if url.endswith(".idx"):
+            return R(text=spr if "gespr" in url else avg)
+        asked.append(("spr" if "gespr" in url else "avg", headers["Range"]))
+        return R(content=b"GRIB")
+
+    def head(url, timeout=0, allow_redirects=True):
+        heads.append(url)
+        r = R()
+        r.status_code = 404 if "t12z" in url else 200      # 12Z still posting
+        return r
+
+    monkeypatch.setattr(fm.requests, "get", get)
+    monkeypatch.setattr(fm.requests, "head", head)
+    monkeypatch.setattr(fm, "_IDX_TEXT", {})
+    model, run = fm.MODEL, fm.RUN_DT
+    try:
+        fm.MODEL = "gefs"
+        fm.RUN_DT = dt.datetime(2026, 9, 19, 6, tzinfo=dt.timezone.utc)
+        fm._nomads_idx_blob({"lev_500_mb": "on", "lev_mean_sea_level": "on",
+                             "var_HGT": "on", "var_PRMSL": "on"}, 24)
+        assert asked == [("avg", "bytes=0-")]        # one file, one request
+        del asked[:]
+        fm._nomads_idx_blob({"lev_500_mb": "on", "var_HGT": "on",
+                             "_file": "spr"}, 24)
+        assert asked == [("spr", "bytes=0-699")]
+        assert [fm._feed_step(h) for h in (120, 240, 246)] == [3, 3, 6]
+        fm.RUN_DT = None
+        fm._nomads_resolve_run(need_fhr=168)
+        assert heads and all("f168" in u for u in heads)   # the far hour asked
+        assert fm.RUN_DT is not None and fm.RUN_DT.hour != 12
+    finally:
+        fm.MODEL, fm.RUN_DT = model, run

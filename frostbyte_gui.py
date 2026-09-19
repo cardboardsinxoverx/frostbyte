@@ -21454,6 +21454,11 @@ class WeatherLauncherApp(QMainWindow):
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
                 groups["Precip & Clouds"] = list(PRECIP_ITEMS)
+                # Mean drawn as lines, spread filled under it. GEFS Ensemble
+                # only -- every other model declines in words.
+                groups["Ensemble"] = ["500 mb Height Mean & Spread",
+                                      "MSLP Mean & Spread",
+                                      "850 mb Temp Mean & Spread"]
                 # COD's winter menu (2026-09-19): the snowfall family is
                 # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
                 # F18); the last two are one stack's arithmetic and run on
@@ -21492,6 +21497,8 @@ class WeatherLauncherApp(QMainWindow):
                                 "ECMWF": 360,
                                 # DWD's global model on the triangular mesh
                                 "ICON": 180,
+                                # the 31-member mean (NOMADS geavg/gespr)
+                                "GEFS Ensemble": 384,
                                 # ECMWF's machine-learned forecast, off the
                                 # same open-data portal (forecast_maps 'aifs')
                                 "ECMWF AIFS": 360,
@@ -25858,6 +25865,9 @@ class WeatherLauncherApp(QMainWindow):
         "Total Snowfall (Kuchera)": "snktot",
         "Total Snowfall (Depth Change)": "snowchg", "Snow Depth": "snod",
         "Total Freezing Rain QPF": "fzra", "10 m Wind Gusts": "gust",
+        "500 mb Height Mean & Spread": "spread500",
+        "MSLP Mean & Spread": "spreadmslp",
+        "850 mb Temp Mean & Spread": "spreadt850",
         "2 m 24-h Max Temperature": "tmax24",
         "2 m 24-h Min Temperature": "tmin24",
         "500 mb Height Change (12 hr)": "hgtchg500",
@@ -26348,7 +26358,7 @@ class WeatherLauncherApp(QMainWindow):
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs", "ECMWF": "ecmwf",
-                       "ICON": "icon",
+                       "ICON": "icon", "GEFS Ensemble": "gefs",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
@@ -26915,6 +26925,11 @@ class WeatherLauncherApp(QMainWindow):
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
                  "reflectivity and gusts; no parcel or shear products yet"),
+        "GEFS Ensemble": ("GEFS — the 31-member ensemble's MEAN: 0–384 h, "
+                          "3-hrly to F240 then 6-hrly. Smoother than any one "
+                          "run by construction; pair it with the Ensemble "
+                          "group's mean-and-spread charts, which show where "
+                          "the members disagree. No parcel products"),
         "ICON": ("ICON — DWD's global model on its 13 km triangular mesh: "
                  "0–180 h, hourly to F78 then 3-hrly (00/12Z runs). Upper "
                  "air, surface, precip, gusts, sky, PWAT, snow depth; no "
