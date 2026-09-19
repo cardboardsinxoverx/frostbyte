@@ -1699,6 +1699,8 @@ PLAIN_ENGLISH = {
     "Dust / Blowing Dust": "Where blowing dust or dust storms are likely.",
     "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
     "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
+    "SBCAPE & Sfc/500 mb Crossover": "Instability with the surface wind (white) and the 500 mb wind (cyan) on top of it; hatched where the upper wind crosses the surface wind at 45-135\u00b0 \u2014 turning with height over unstable air.",
+    "Hodograph Map": "A small hodograph (surface to 9 km) at every lattice point over the 0-6 km shear: red 0-3 km, green 3-6, gold 6-9, ring at 40 kt, dot at the Bunkers right-mover.",
     "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
     "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
     "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
@@ -21312,7 +21314,9 @@ class WeatherLauncherApp(QMainWindow):
         # carry it (yet).
         SHEAR_ITEMS = ["Effective Bulk Shear", "Sfc-1 km Bulk Shear",
                        "Sfc-3 km Bulk Shear", "Sfc-6 km Bulk Shear",
-                       "Sfc-8 km Bulk Shear", "Sfc-500 mb Bulk Shear"]
+                       "Sfc-8 km Bulk Shear", "Sfc-500 mb Bulk Shear",
+                       # COD's two glyph charts (wm.PARAM_KINDS xover / hodo)
+                       "SBCAPE & Sfc/500 mb Crossover", "Hodograph Map"]
         # The rest of SPC's Wind Shear page (weather_maps' PARAM_KINDS) and
         # the rest of its Thermodynamics page. Same CONUS-engine caveat as
         # SHEAR_ITEMS: the charts are weather_maps.py's, while Browse's
@@ -25814,6 +25818,8 @@ class WeatherLauncherApp(QMainWindow):
         # The COD instability / shear rows (2026-09-19).
         "SB CIN": "sbcin", "SB Lifted Index": "sbli",
         "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "SBCAPE & Sfc/500 mb Crossover": "crossover",
+        "Hodograph Map": "hodomap",
         "0-1 km Energy Helicity Index": "ehi1",
         "0-3 km Energy Helicity Index": "ehi3",
         "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
@@ -25946,6 +25952,8 @@ class WeatherLauncherApp(QMainWindow):
         "0-3 km Lapse Rate": "lr3",
         "SB CIN": "sbcin", "SB Lifted Index": "sbli",
         "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "SBCAPE & Sfc/500 mb Crossover": "crossover",
+        "Hodograph Map": "hodomap",
         "0-1 km Energy Helicity Index": "ehi1",
         "0-3 km Energy Helicity Index": "ehi3",
         "MU Lifted Index + Winds": "muli",
@@ -26493,7 +26501,7 @@ class WeatherLauncherApp(QMainWindow):
         "esrh", "srh1", "srh3", "bunkers", "critang", "srw02", "srw46",
         "srw911", "mnwind", "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
         "thetaesfc", "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
-        "colmaxt", "kratio", "pv2pres", "pv2theta"})
+        "colmaxt", "kratio", "pv2pres", "pv2theta", "crossover", "hodomap"})
 
     def _fcst_blend_base(self, lead, subcommand=None):
         """Which real model the blend resolves to at `lead` hours out.

@@ -17641,6 +17641,23 @@ PARAM_KINDS = {
                     label='0-3 km Energy Helicity Index', mask=0.5,
                     fmt='%.1f', cmap='get_srh_cmap', family='ehi',
                     key='ehi3', sense='above'),
+    # --- COD's last two instability rows: glyph charts, not fields ----
+    # Crossover: SBCAPE under the surface wind (white) and the 500 mb wind
+    # (cyan), hatched where the upper wind veers 45-135 degrees from a real
+    # surface wind under real flow aloft. Hodograph map: the 0-6 km shear
+    # under a lattice of small hodographs, surface to 9 km.
+    'crossover': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500,
+                              3000, 4000, 5000, 6000, 7000],
+                      label='SBCAPE (J/kg)', mask=100.0, fmt='%.0f',
+                      cmap='get_cape_cmap', family='xover', key='sbcape',
+                      sense='above', barbs=('sfc_u', 'sfc_v'),
+                      barb_note='white surface, cyan 500 mb; hatched: 500 mb '
+                                'veers 45-135\u00b0 off a 10+ kt surface wind '
+                                'under 25+ kt'),
+    'hodomap': dict(levels=[20, 30, 40, 50, 60, 70, 80, 90, 100],
+                    label='Surface-6 km Bulk Shear (kt)', mask=20.0,
+                    fmt='%.0f', cmap='get_shear_cmap', family='hodo',
+                    key='shr6', sense='above'),
     # --- the dynamic tropopause (COD's 2PVU rows) -----------------------
     'pv2pres': dict(levels=[100, 150, 200, 250, 300, 350, 400, 450, 500,
                             550, 600, 700],
@@ -17831,8 +17848,9 @@ def get_kuchera_cmap():
 def param_needs(family):
     """(want_thermo, want_winds) for a PARAM_KINDS family -- asked by the
     chart and by the globe, so the two fetch the same stack."""
-    return (family != 'kine',
-            family.startswith('kine') or family in ('ehi', 'pv'))
+    return (family not in ('kine', 'hodo'),
+            family.startswith('kine') or family in ('ehi', 'pv', 'xover',
+                                                    'hodo'))
 
 
 def param_mask(field, spec):
@@ -17964,8 +17982,35 @@ def compute_kinematics(p_lev, U_in, V_in, Z_in, psfc, lat=None,
         s5v = np.where(deep, V[k5] - v_sfc, np.nan)
         out['shr500_u'], out['shr500_v'] = s5u, s5v
         out['shr500'] = np.hypot(s5u, s5v) * MS_TO_KT
+        # The two winds themselves, and the CROSSOVER between them (Miller
+        # 1972): how far the 500 mb wind is turned from the surface wind,
+        # signed so that VEERING with height is positive in both hemispheres.
+        u5w = np.where(deep, U[k5], np.nan)
+        v5w = np.where(deep, V[k5], np.nan)
+        out['sfc_u'], out['sfc_v'] = u_sfc, v_sfc
+        out['u500'], out['v500'] = u5w, v5w
+        out['xover'] = hemi * crossover_angle(u_sfc, v_sfc, u5w, v5w)
     return {k: np.asarray(v, dtype='float64').reshape(ny, nx)
             for k, v in out.items()}
+
+
+def crossover_angle(u_lo, v_lo, u_hi, v_hi):
+    """Degrees the upper wind is turned CLOCKWISE from the lower one
+    (-180..180): positive is veering with height in the Northern
+    Hemisphere. NaN where either wind is calm enough to have no direction."""
+    u_lo, v_lo, u_hi, v_hi = (np.asarray(a, dtype='float64')
+                              for a in (u_lo, v_lo, u_hi, v_hi))
+    cross = u_lo * v_hi - v_lo * u_hi          # > 0: upper is to the LEFT
+    dot = u_lo * u_hi + v_lo * v_hi
+    ang = -np.degrees(np.arctan2(cross, dot))
+    calm = (np.hypot(u_lo, v_lo) < 1.0) | (np.hypot(u_hi, v_hi) < 1.0)
+    return np.where(calm, np.nan, ang)
+
+
+# What a PARAM chart draws BESIDES its fill and its one barb set, left here
+# by _param_fields for render_param_chart (the globe takes the fill only, so
+# the shared 4-tuple stays as it is). Keyed by kind; consumed on draw.
+_PARAM_EXTRA = {}
 
 
 def compute_lapse_rates(p_lev, T_in, Z_in, psfc):
@@ -18102,6 +18147,27 @@ def _param_fields(kind, spec, prof, model_label='RAP Analysis'):
                                          prof['V'], prof['lat'], prof['lon'])
         src = (f'Computed: Ertel PV on {model} pressure levels, first 2 PVU '
                f'crossing from the top down · blank within 10° of the equator')
+    elif fam == 'xover':
+        kin = compute_kinematics(prof['p'], prof['U'], prof['V'], prof['Z'],
+                                 prof['psfc'], lat=prof['lat'])
+        par = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                    prof['Z'], prof['psfc'])
+        if 'xover' not in kin:
+            logging.error("crossover: the stack carries no 500 mb level.")
+            return None, None, None, None
+        out = {'sbcape': par['sbcape'], 'sfc_u': kin['sfc_u'],
+               'sfc_v': kin['sfc_v']}
+        _PARAM_EXTRA[kind] = dict(u500=kin['u500'] * MS_TO_KT,
+                                  v500=kin['v500'] * MS_TO_KT,
+                                  sfc_kt=np.hypot(kin['sfc_u'], kin['sfc_v'])
+                                  * MS_TO_KT, xover=kin['xover'])
+        src = (f'Computed: surface-based parcel; lowest above-ground and '
+               f'500 mb winds ({model} profiles)')
+    elif fam == 'hodo':
+        out = {'shr6': hodograph_lattice(kind, prof)}
+        src = (f'Hodographs: surface to 9 km AGL, ring = 40 kt, red 0-3 km, '
+               f'green 3-6, gold 6-9, dot = Bunkers right-mover ({model} '
+               f'isobaric winds)')
     elif fam == 'column':
         tmax = compute_column_max_temp(prof['p'], prof['T'], prof['psfc'])
         out = {'colmaxt': tmax - 273.15, 'kratio': kuchera_ratio(tmax)}
@@ -18139,6 +18205,122 @@ def _param_fields(kind, spec, prof, model_label='RAP Analysis'):
             du = np.asarray(out[bu], dtype='float64') * MS_TO_KT
             dv = np.asarray(out[bv], dtype='float64') * MS_TO_KT
     return fld, du, dv, src
+
+
+HODO_HEIGHTS_M = (0, 500, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 7000,
+                  8000, 9000)
+HODO_BANDS = ((0, 3000, '#ff5a4d'), (3000, 6000, '#5fd08a'),
+              (6000, 9000, '#ffd24a'))
+HODO_RING_KT = 40.0
+
+
+def hodograph_lattice(kind, prof):
+    """The winds a hodograph map needs, left in _PARAM_EXTRA, and the 0-6 km
+    bulk shear (kt) that is drawn under them. Every column is interpolated
+    (it is one vectorized pass a height); the DRAWING picks its lattice."""
+    ny, nx = np.asarray(prof['psfc']).shape
+    p, ps, (U, V, Zm) = _sorted_stack(prof['p'], prof['psfc'], prof['U'],
+                                      prof['V'], prof['Z'])
+    cols = np.arange(ps.size)
+    k_low = np.argmax(np.isfinite(Zm), axis=0)
+    z_sfc = Zm[k_low, cols]
+    top = np.nanmax(Zm, axis=0)
+    uu, vv = [], []
+    for h in HODO_HEIGHTS_M:
+        if h == 0:
+            u, v = U[k_low, cols], V[k_low, cols]
+        else:
+            u, v = _interp_uv_at_z(z_sfc + float(h), Zm, U, V)
+            # _interp clamps a target above the stack to the top level: a
+            # hodograph that stops is honest, one that repeats a point is not
+            u = np.where(z_sfc + h <= top, u, np.nan)
+            v = np.where(z_sfc + h <= top, v, np.nan)
+        uu.append(u.reshape(ny, nx) * MS_TO_KT)
+        vv.append(v.reshape(ny, nx) * MS_TO_KT)
+    uu, vv = np.stack(uu), np.stack(vv)
+    kin = compute_kinematics(prof['p'], prof['U'], prof['V'], prof['Z'],
+                             prof['psfc'], lat=prof['lat'])
+    _PARAM_EXTRA[kind] = dict(u=uu, v=vv, rm_u=kin['rm_u'] * MS_TO_KT,
+                              rm_v=kin['rm_v'] * MS_TO_KT)
+    k6 = HODO_HEIGHTS_M.index(6000)
+    return np.hypot(uu[k6] - uu[0], vv[k6] - vv[0])
+
+
+def lattice_indices(grid_x, grid_y, extent, across=12):
+    """(rows, cols, cell) of a roughly square lattice with about `across`
+    points along the frame's width, kept a half cell inside the frame."""
+    w, e, s_, n = extent
+    step = (e - w) / float(across)
+    xs = np.asarray(grid_x)[0, :]
+    ys = np.asarray(grid_y)[:, 0]
+    want_x = np.arange(w + step / 2.0, e, step)
+    want_y = np.arange(s_ + step / 2.0, n, step)
+    ci = sorted({int(np.argmin(np.abs(xs - x))) for x in want_x})
+    ri = sorted({int(np.argmin(np.abs(ys - y))) for y in want_y})
+    return ri, ci, step
+
+
+def _draw_param_extra(ax, kind, grid_x, grid_y):
+    """The glyphs a PARAM chart carries besides its fill (see _PARAM_EXTRA)."""
+    ex = _PARAM_EXTRA.pop(kind, None)
+    if not ex:
+        return
+    from matplotlib.collections import LineCollection
+    if 'xover' in ex:
+        dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
+        skip = max(1, int(round((EXTENT[1] - EXTENT[0]) / 20.0
+                                / max(dx, 1e-6))))
+        off = skip // 2          # interleaved with the surface barbs
+        barb_style(ax.barbs(grid_x[off::skip, off::skip],
+                            grid_y[off::skip, off::skip],
+                            np.ma.masked_invalid(ex['u500'][off::skip, off::skip]),
+                            np.ma.masked_invalid(ex['v500'][off::skip, off::skip]),
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color=LI_BARB_850, linewidth=BARB_LW, zorder=2.6),
+                   LI_BARB_850)
+        hit = ((ex['xover'] >= 45.0) & (ex['xover'] <= 135.0)
+               & (ex['sfc_kt'] >= 10.0)
+               & (np.hypot(ex['u500'], ex['v500']) >= 25.0))
+        if np.any(hit):
+            ax.contourf(grid_x, grid_y, _nan_gaussian(hit.astype('float64'),
+                                                      1.0),
+                        levels=[0.5, 1.5], colors='none', hatches=['///'],
+                        transform=ccrs.PlateCarree(), zorder=2.1)
+        return
+    ri, ci, step = lattice_indices(grid_x, grid_y, EXTENT)
+    scale = 0.45 * step / 50.0                    # 50 kt reaches 0.45 cell
+    segs, colors, rings, rm_x, rm_y = [], [], [], [], []
+    th = np.linspace(0.0, 2.0 * np.pi, 49)
+    for r in ri:
+        for c in ci:
+            x0, y0 = float(grid_x[r, c]), float(grid_y[r, c])
+            u, v = ex['u'][:, r, c], ex['v'][:, r, c]
+            if not (np.isfinite(u[0]) and np.isfinite(v[0])):
+                continue
+            rings.append(np.column_stack([
+                x0 + HODO_RING_KT * scale * np.cos(th),
+                y0 + HODO_RING_KT * scale * np.sin(th)]))
+            for lo, hi, col in HODO_BANDS:
+                ks = [k for k, h in enumerate(HODO_HEIGHTS_M)
+                      if lo <= h <= hi and np.isfinite(u[k])
+                      and np.isfinite(v[k])]
+                if len(ks) >= 2:
+                    segs.append(np.column_stack([x0 + u[ks] * scale,
+                                                 y0 + v[ks] * scale]))
+                    colors.append(col)
+            if np.isfinite(ex['rm_u'][r, c]):
+                rm_x.append(x0 + ex['rm_u'][r, c] * scale)
+                rm_y.append(y0 + ex['rm_v'][r, c] * scale)
+    tr = ccrs.PlateCarree()
+    ax.add_collection(LineCollection(rings, colors='white', linewidths=0.6,
+                                     alpha=0.45, transform=tr, zorder=2.4))
+    ax.add_collection(LineCollection(segs, colors='black', linewidths=3.8,
+                                     alpha=0.8, transform=tr, zorder=2.5))
+    ax.add_collection(LineCollection(segs, colors=colors, linewidths=2.2,
+                                     transform=tr, zorder=2.6))
+    if rm_x:
+        ax.scatter(rm_x, rm_y, s=14, c='white', edgecolors='black',
+                   linewidths=0.6, transform=tr, zorder=2.7)
 
 
 def render_param_chart(grid_x, grid_y, field, kind, valid_date, title,
@@ -18188,6 +18370,8 @@ def render_param_chart(grid_x, grid_y, field, kind, valid_date, title,
                             transform=ccrs.PlateCarree(), length=BARB_LEN,
                             color='white', linewidth=BARB_LW, zorder=2.5),
                    'white')
+
+    _draw_param_extra(ax, kind, grid_x, grid_y)
 
     reset_label_anchors()
     draw_major_cities(ax)
@@ -21144,6 +21328,8 @@ _PARAM_TITLES = {
     'sblcl': 'Surface-Based LCL Height',
     'sbli': 'Surface-Based Lifted Index',
     'shear500': 'Surface-500 mb Bulk Shear',
+    'crossover': 'SBCAPE & Surface / 500 mb Wind Crossover',
+    'hodomap': 'Hodograph Map & Surface-6 km Shear',
     'ehi1': '0-1 km Energy Helicity Index',
     'ehi3': '0-3 km Energy Helicity Index',
     'pv2pres': '2 PVU Surface (Dynamic Tropopause) Pressure & Wind',
@@ -21178,6 +21364,8 @@ def run_sbcin(): _run_param('sbcin')
 def run_sblcl(): _run_param('sblcl')
 def run_sbli(): _run_param('sbli')
 def run_shear500(): _run_param('shear500')
+def run_crossover(): _run_param('crossover')
+def run_hodomap(): _run_param('hodomap')
 def run_ehi1(): _run_param('ehi1')
 def run_ehi3(): _run_param('ehi3')
 def run_colmaxt(): _run_param('colmaxt')
@@ -22519,6 +22707,8 @@ def main(argv=None):
     subparsers.add_parser('sblcl', parents=[sector_parent], help='Surface-based LCL height (AGL)')
     subparsers.add_parser('sbli', parents=[sector_parent], help='Surface-based lifted index')
     subparsers.add_parser('shear500', parents=[sector_parent], help='Surface-500 mb bulk shear (speed fill + shear barbs)')
+    subparsers.add_parser('crossover', parents=[sector_parent], help='SBCAPE with surface and 500 mb winds; hatched where they cross 45-135 degrees')
+    subparsers.add_parser('hodomap', parents=[sector_parent], help='Lattice of surface-9 km hodographs over the surface-6 km shear')
     subparsers.add_parser('ehi1', parents=[sector_parent], help='0-1 km energy helicity index (SBCAPE x SRH / 160000)')
     subparsers.add_parser('ehi3', parents=[sector_parent], help='0-3 km energy helicity index (SBCAPE x SRH / 160000)')
     subparsers.add_parser('pv2pres', parents=[sector_parent], help='2 PVU (dynamic tropopause) pressure and wind')
@@ -22660,6 +22850,7 @@ def main(argv=None):
         'thetaesfc': run_thetaesfc,
         'sbcin': run_sbcin, 'sblcl': run_sblcl, 'sbli': run_sbli,
         'shear500': run_shear500, 'ehi1': run_ehi1, 'ehi3': run_ehi3,
+        'crossover': run_crossover, 'hodomap': run_hodomap,
         'colmaxt': run_colmaxt, 'kratio': run_kratio,
         'pv2pres': run_pv2pres, 'pv2theta': run_pv2theta,
         'muli': run_muli,

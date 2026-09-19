@@ -1000,3 +1000,33 @@ def test_wssi_impacts_are_ranked_least_first_so_the_worst_draws_on_top():
     assert wm.wssi_class("") is None and wm.wssi_class(None) is None
     assert set(wm.WSSI_CHARTS) == {"wssi1", "wssi2", "wssi3", "wssi13"}
     assert set(wm.WSSI_CHARTS) <= wm._CURRENT_ONLY
+
+
+# ---- COD's two glyph charts: crossover and the hodograph map ---------------
+def test_the_crossover_angle_is_veering_positive_and_blind_to_calm():
+    import weather_maps as wm
+    # south wind below (v > 0), west wind above (u > 0): veered 90 degrees
+    assert wm.crossover_angle(0.0, 10.0, 10.0, 0.0) == pytest.approx(90.0)
+    # ...and an east wind above is BACKED 90
+    assert wm.crossover_angle(0.0, 10.0, -10.0, 0.0) == pytest.approx(-90.0)
+    assert wm.crossover_angle(5.0, 5.0, 10.0, 10.0) == pytest.approx(0.0)
+    assert np.isnan(wm.crossover_angle(0.0, 0.2, 10.0, 0.0))
+    assert wm.param_needs("xover") == (True, True)
+    assert wm.param_needs("hodo") == (False, True)
+    for kind in ("crossover", "hodomap"):
+        assert kind in wm.PARAM_KINDS and kind in wm._PARAM_TITLES
+        assert callable(getattr(wm, f"run_{kind}"))
+
+
+def test_the_hodograph_lattice_is_square_and_inside_the_frame():
+    import weather_maps as wm
+    xs = np.arange(-126.0, -66.0, 0.5)
+    ys = np.arange(20.0, 51.0, 0.5)
+    gx, gy = np.meshgrid(xs, ys)
+    ri, ci, step = wm.lattice_indices(gx, gy, [-125, -67, 21, 50], across=12)
+    assert step == pytest.approx(58 / 12.0) and len(ci) == 12
+    assert xs[ci[0]] - (-125) == pytest.approx(step / 2, abs=0.5)
+    assert all(21 < ys[r] < 50 for r in ri) and all(-125 < xs[c] < -67 for c in ci)
+    dx = np.diff(xs[ci]).mean(); dy = np.diff(ys[ri]).mean()
+    assert dx == pytest.approx(dy, abs=0.6)
+    assert wm.HODO_HEIGHTS_M[0] == 0 and 6000 in wm.HODO_HEIGHTS_M
