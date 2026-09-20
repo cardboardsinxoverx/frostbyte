@@ -1621,6 +1621,49 @@ def test_the_rota_stops_asking_for_hours_the_model_will_not_post(fan, tmp_path):
         "the rota went back for hours the model had already declined"
 
 
+def test_the_first_piece_is_short_and_the_ones_after_it_are_not(fan, tmp_path):
+    """A piece costs about 5.6 s that is not a frame — a new interpreter, the
+    engine's imports, the catalog, frame 0 alone in the parent — against
+    ~15 s for a GFS twelve. Six of those in a 65-hour fan is a fifth of the fan
+    spent starting up, so only the FIRST piece is twelve hours: that is the
+    one being waited for, on a grid with nothing in it yet. The rest are
+    FAN_CHUNK_LATER, and the frames inside a piece still land one at a time
+    (ANIM_FRAME), so a longer piece is not a longer dark spell."""
+    win, built = fan
+    try:
+        win.fcst_region.setCurrentText("CONUS")
+        win.fcst_step.setCurrentText("1")
+        _window(win, 0, 120)
+        spec, why = win._fcst_anim_spec()
+        assert spec is not None, why
+        first = win._fan_next_piece(spec)
+        assert first["hours"] == list(range(0, _G.FAN_CHUNK))
+        # ...and the hint names the window the NEXT run will really ask for,
+        # or the engine prefetches half of it.
+        assert first["next_fhr"] == (
+            f"{_G.FAN_CHUNK}-{_G.FAN_CHUNK + _G.FAN_CHUNK_LATER - 1}/1")
+
+        d = tmp_path / "preview" / "forecast_maps" / "20260916" / "anim_chunk"
+        d.mkdir(parents=True)
+        from PyQt6.QtGui import QImage
+        for i in range(len(first["hours"])):
+            img = QImage(8, 6, QImage.Format.Format_RGB32)
+            img.fill(0x101010)
+            assert img.save(str(d / f"frame_{i:03d}.png"))
+        win._fan_register(first["key"], str(d), 8, command=first["command"],
+                          hours=first["hours"], asked=first["hours"])
+
+        nxt = win._fan_next_piece(spec)
+        assert _G.FAN_CHUNK_LATER > _G.FAN_CHUNK
+        assert nxt["hours"] == list(
+            range(_G.FAN_CHUNK, _G.FAN_CHUNK + _G.FAN_CHUNK_LATER)), \
+            "a piece after the first is still paying the startup every " \
+            "twelve hours"
+    finally:
+        win.fcst_step.setCurrentText("6")
+        _window(win, 0, 24)
+
+
 def test_a_blend_fan_is_built_in_pieces_of_the_model_the_fan_names(fan,
                                                                    tmp_path):
     """The Blend is resolved against a window's far end, and a piece used to

@@ -1087,47 +1087,163 @@ def _ncss_get_raw(varnames, level, time_sel, pace=True):
     return _retry(go, f"{md['label']} NCSS", pace=pace)
 
 
-def _ncss_prefetch(groups, level, time_sel):
+def _ncss_prefetch(groups, level, time_sel, ahead=()):
     """Pull pending isobaric groups side by side. Parse stays in _ncss_fetch
-    on this thread (netCDF4 is not safe across threads)."""
-    todo = []
-    for g in groups:
-        if not g:
-            continue
-        k = _ncss_raw_key(g, level, time_sel)
-        if k in _NCSS_RAW:
-            continue
-        raw = _fc_cache().lookup(_ncss_iso_key(g, level, time_sel), min_bytes=1024)
-        if raw is not None:
-            continue
-        todo.append(g)
+    on this thread (netCDF4 is not safe across threads).
+
+    ``ahead`` is the OTHER levels this product is about to want (see
+    _levels_ahead): their groups join the same pool, behind this level's, so
+    a thickness frame waits out one window instead of two in a row. Nothing
+    is left running when this returns -- the engine forks (frame workers, the
+    next-piece child) and a download thread alive across a fork is a child
+    holding a lock no thread of its own will ever release."""
+    todo, seen = [], set()
+    for lv in [level] + [v for v in ahead if v != level]:
+        for g in (groups if lv == level else _iso_request_groups(lv)[0]):
+            if not g:
+                continue
+            k = _ncss_raw_key(g, lv, time_sel)
+            if k in _NCSS_RAW or k in seen:
+                continue
+            raw = _fc_cache().lookup(_ncss_iso_key(g, lv, time_sel),
+                                     min_bytes=1024)
+            if raw is not None:
+                continue
+            seen.add(k)
+            todo.append((lv, g))
     if not todo:
         return
     n = _ncss_parallel()
     md = _md()
     if n > 1 and len(todo) > 1:
+        lvs = sorted({lv for lv, _g in todo})
+        where = " + ".join(f"{int(v / 100)}" for v in lvs) + " hPa"
         logging.info(f"    {md['label']}: downloading {len(todo)} "
-                     f"{int(level / 100)} hPa windows side by side.")
+                     f"{where} windows side by side.")
 
-    def one(g):
+    def one(job):
+        lv, g = job
         try:
-            return g, _ncss_get_raw(g, level, time_sel, pace=False), None
+            return job, _ncss_get_raw(g, lv, time_sel, pace=False), None
         except Exception as e:                                 # noqa: BLE001
-            return g, None, e
+            return job, None, e
 
     if n <= 1 or len(todo) == 1:
-        got = [one(g) for g in todo]
+        got = [one(j) for j in todo]
     else:
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(n, len(todo))) as ex:
             got = list(ex.map(one, todo))
-    for g, pair, err in got:
+    for (lv, g), pair, err in got:
         if pair is not None and pair[0]:
-            _NCSS_RAW[_ncss_raw_key(g, level, time_sel)] = pair
+            _NCSS_RAW[_ncss_raw_key(g, lv, time_sel)] = pair
         elif err is not None and 'different vertical levels' not in str(err):
             # Leave it for _ncss_fetch to retry with pacing; a structural
             # 400 is what the caller splits on.
             pass
+
+
+# ------------------------- the levels a product reads ----------------
+# A MULTI-LEVEL PRODUCT ASKED FOR ITS LEVELS ONE AFTER THE OTHER. Thickness
+# reads 500, then 1000, then 850; the lapse rates 700 and 500; and UCAR takes
+# 4-18 s to cut one window. So frame 0 of a cold piece waited out the first
+# window, rendered nothing, waited out the second, rendered nothing -- while
+# _ncss_prefetch was already pulling one level's variable GROUPS side by side.
+# Measured 2026-09-20: a cold GFS thickness piece showed its first frame at
+# 25.0 s and, with the three windows asked for together, at 17.3 s.
+#
+# WHICH LEVELS a product reads is not tabulated here. That is a property of
+# weather_maps' pipelines, a module away, and a table would go stale the first
+# time one of them grew a layer. It is LEARNED: the levels a run loads are
+# written to a small memo (fb_ncss_cache's, the same one that remembers which
+# cycle is newest) under this model and this product, and the next run of that
+# product asks for all of them at the first level it wants.
+#
+# THE MEMO IS REPLACED, NOT ADDED TO. A union would remember a level the
+# pipeline stopped reading for as long as the cache lives; the last run's own
+# set self-corrects in one run. A killed lane records what it got to, which
+# under-guesses the next run -- never over-guesses it.
+_LEVELS_TTL_S = 14 * 86400      # the level set is code, not weather
+_LEVELS_AHEAD_MAX = 3           # windows a guess may put in flight
+_LEVELS_MEMO = None             # what the last run read: read once per process
+_LEVELS_SEEN = []               # ...and what THIS one has
+_LEVELS_ASKED = False           # the hint is spent on the first level
+
+
+def _levels_memo_name():
+    """The memo this product's levels are remembered under, or None when
+    nothing says which product is being drawn (an import, a bare test)."""
+    return f"fcst-levels:{_model_tag()}:{COMMAND}" if COMMAND else None
+
+
+def _levels_known():
+    """The levels the last run of this product read, or []."""
+    global _LEVELS_MEMO
+    if _LEVELS_MEMO is None:
+        _LEVELS_MEMO = []
+        name = _levels_memo_name()
+        if name:
+            try:
+                import fb_ncss_cache as _nc
+                got = _nc.memo_get(name, _LEVELS_TTL_S)
+                if isinstance(got, list):
+                    _LEVELS_MEMO = sorted({int(v) for v in got})
+            except Exception:                                 # noqa: BLE001
+                pass
+    return list(_LEVELS_MEMO)
+
+
+def _levels_seed(levels):
+    """Say what this process is going to read, for a process that already
+    knows (the next-piece child replays frame 0's levels). Beats the memo."""
+    global _LEVELS_MEMO, _LEVELS_ASKED
+    _LEVELS_MEMO = sorted({int(v) for v in levels})
+    _LEVELS_ASKED = False
+
+
+def _levels_learn(level):
+    """Remember that this product reads ``level``. Written only when the run
+    has read something the memo does not already say, so the common case --
+    every chart of a single-level product -- writes nothing.
+
+    THE PROCESS'S OWN COPY MOVES WITH THE MEMO. It did not, and the memo of
+    a two-level product ended up holding ONE level (live, 2026-09-20): the
+    first level wrote [1000], the second compared its [500, 1000] against the
+    copy read at startup -- which still said [500, 1000] -- and called it
+    already written. Every run then guessed one level short, and the run
+    after it repaired the memo, forever."""
+    level = int(level)
+    if level in _LEVELS_SEEN:
+        return
+    _LEVELS_SEEN.append(level)
+    name = _levels_memo_name()
+    if not name:
+        return
+    global _LEVELS_MEMO
+    mine = sorted(_LEVELS_SEEN)
+    if mine == _levels_known():
+        return
+    try:
+        import fb_ncss_cache as _nc
+        _nc.memo_put(name, mine)
+        _LEVELS_MEMO = mine
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _levels_ahead(level):
+    """The other levels to pull alongside the one being asked for now.
+
+    Once per process: after the first level, whatever is left was either
+    fetched with it or is already in hand. A level this process has already
+    loaded, or one the memo does not know, is not asked for."""
+    global _LEVELS_ASKED
+    if _LEVELS_ASKED or os.environ.get('FB_LEVEL_PREFETCH') == '0':
+        return []
+    _LEVELS_ASKED = True
+    out = [lv for lv in _levels_known()
+           if lv != level and (MODEL, lv) not in _TR_CACHE]
+    return out[:_LEVELS_AHEAD_MAX]
 
 
 def _iso_request_groups(level):
@@ -1308,7 +1424,7 @@ def _thredds_load(level):
     if md.get('rh_own_levels'):
         logging.info(f"    {md['label']}: humidity sits on its own "
                      f"vertical-level set; downloading it separately.")
-    _ncss_prefetch(groups, level, time_sel)
+    _ncss_prefetch(groups, level, time_sel, ahead=_levels_ahead(level))
     queue = list(groups)
     while queue:
         group = queue.pop(0)
@@ -1394,6 +1510,7 @@ def _thredds_load(level):
 
     if not fields or lat2d is None:
         return None
+    _levels_learn(level)
     entry = {'times': times or [], 'fields': fields,
              'lat2d': lat2d, 'lon2d': lon2d}
     if rangemode:
@@ -2262,8 +2379,9 @@ def _ecmwf_ladder():
 
 # ---------------------- the next piece, fetched ahead ----------------
 # THE PARENT IS IDLE WHILE ITS POOL RENDERS. A fan is built a piece at a time
-# (frostbyte_gui's rota, twelve hours to a piece), and every piece began the
-# same way: frame 0 alone in the parent, waiting on the network -- half a
+# (frostbyte_gui's rota, twelve hours to the first piece and two dozen to
+# every one after it), and every piece began the same way: frame 0 alone in
+# the parent, waiting on the network -- half a
 # minute of UCAR cutting three 12-hour windows for a GFS thickness piece --
 # with the five other cores idle behind it; then eleven frames through the
 # pool in under thirty seconds while the PARENT idled. Measured 2026-09-19: a
@@ -2337,6 +2455,10 @@ def _prefetch_child(hours2, levels, series, ec, hour0):
                       RUN_DT + timedelta(hours=hours2[-1]))
         _TR_CACHE.clear()
         _S2D_CACHE.clear()
+        # This child KNOWS the levels -- frame 0 read them. Said up front,
+        # they come down side by side instead of one window at a time.
+        if levels:
+            _levels_seed(levels)
         for lv in levels:
             try:
                 _thredds_load(lv)
@@ -8492,7 +8614,7 @@ def _live_frame_move(frames_dir, idx, hour, out_dir, names, run=None):
 
     The fan rota's lane sets FB_FRAMES_LIVE, and the GUI's model page lights
     that hour's square as soon as the line arrives instead of when the whole
-    twelve-hour piece lands minutes later — the difference between a grid
+    piece lands minutes later — the difference between a grid
     you can start reading and a dark one (College of DuPage's fills as its
     server finishes each hour). Numbered by the hour's INDEX in the range,
     which is what the end-of-run move numbers by too when every hour yields
@@ -8535,7 +8657,7 @@ def _finish_animation(frames_dir, frames, fps):
     if os.environ.get("FB_NO_MP4"):
         # The fan rota's lane: its frames are browsed on the model page and
         # nothing plays a per-piece MP4, so the minute of libx264 at
-        # 3600x2304 (and the 20 MB beside every twelve frames) is spent on
+        # 3600x2304 (and the 20 MB beside every dozen frames) is spent on
         # nothing. A person's own Generate keeps the encode.
         print("ANIM_MP4_NOTE skipped (FB_NO_MP4)", flush=True)
     elif not exe:

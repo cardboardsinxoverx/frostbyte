@@ -101,6 +101,7 @@ class FakeUCAR:
         self.reply_hours = reply_hours
         self.catalog_opens = 0
         self.requests = []
+        self.at = []                 # the level each request cut, in order
         self.datasets = [self]
 
     def __call__(self, _url):
@@ -116,6 +117,8 @@ class FakeUCAR:
     def get_data_raw(self, q):
         names = list(q.asked["variables"])
         self.requests.append(names)
+        lv = q.asked.get("vertical_level")
+        self.at.append(int(lv[0][0]) if lv else None)
         return _reply_token(self.reply_hours, names)
 
 
@@ -137,6 +140,12 @@ def gfs(tmp_path, monkeypatch):
     monkeypatch.setattr(fm, "_NCSS_RAW", {})
     monkeypatch.setattr(fm, "_open_nc_bytes", _open_token)
     monkeypatch.setattr(fm, "_throttle", lambda: None)
+    # what this product is known to read, and what it has read (_levels_*)
+    monkeypatch.setattr(fm, "COMMAND", "thickness")
+    monkeypatch.setattr(fm, "_LEVELS_MEMO", None)
+    monkeypatch.setattr(fm, "_LEVELS_SEEN", [])
+    monkeypatch.setattr(fm, "_LEVELS_ASKED", False)
+    monkeypatch.delenv("FB_LEVEL_PREFETCH", raising=False)
 
     def ucar(variables=CORE[:5], reply_hours=range(36, 70, 3)):
         u = FakeUCAR(variables, list(reply_hours))
@@ -264,6 +273,155 @@ def test_nam_does_not_ask_humidity_with_the_core(gfs, monkeypatch):
     assert fm._ISO_RH in entry["fields"]
     # two groups, not one doomed ask plus seven singles
     assert len(u.requests) == 2, u.requests
+
+
+# ---------------------------------------------------------------------------
+# a multi-level product's levels, side by side
+# ---------------------------------------------------------------------------
+def test_a_products_levels_come_down_together(gfs):
+    """Thickness reads 1000 and 500. It used to wait out one window, render
+    nothing, then wait out the other -- 7-30 s each at UCAR. Told what it
+    read last time, it asks for both at the first level it wants."""
+    u = gfs()
+    fm._LEVELS_MEMO = [50000, 100000]              # what the last run read
+    entry = fm._thredds_load(100000)
+    assert entry is not None
+    assert sorted(u.at) == [50000, 100000], u.at
+    # ...and the second level is then in hand: no request, no catalog
+    before = (len(u.requests), u.catalog_opens)
+    entry2 = fm._thredds_load(50000)
+    assert entry2 is not None
+    assert (len(u.requests), u.catalog_opens) == before, \
+        "the level the prefetch pulled was downloaded again"
+
+
+def test_the_hint_is_spent_on_the_first_level_only(gfs):
+    """One shot per process. After the first level, whatever is left came
+    with it or is already in hand -- asking again would re-ask for a window
+    another level is at that moment downloading."""
+    u = gfs()
+    fm._LEVELS_MEMO = [50000, 70000, 100000]
+    fm._thredds_load(100000)
+    n = len(u.requests)
+    fm._TR_CACHE.clear()                           # a level wanted afresh
+    fm._NCSS_RAW.clear()
+    fm._thredds_load(85000)                        # not in the memo at all
+    assert [lv for lv in u.at[n:]] == [85000], u.at[n:]
+
+
+def test_the_old_road_is_one_level_at_a_time(gfs):
+    """FB_LEVEL_PREFETCH=0."""
+    u = gfs()
+    fm._LEVELS_MEMO = [50000, 100000]
+    import os
+    os.environ["FB_LEVEL_PREFETCH"] = "0"
+    try:
+        fm._thredds_load(100000)
+    finally:
+        del os.environ["FB_LEVEL_PREFETCH"]
+    assert u.at == [100000], u.at
+
+
+def test_a_guess_never_asks_for_a_level_already_in_hand(gfs):
+    u = gfs()
+    fm._thredds_load(50000)                        # nothing learned yet
+    assert u.at == [50000]
+    fm._LEVELS_ASKED = False                       # a fresh run, same process
+    fm._LEVELS_MEMO = [50000, 100000]
+    fm._thredds_load(100000)
+    assert sorted(u.at) == [50000, 100000], \
+        "the level already in _TR_CACHE was fetched a second time"
+
+
+def test_nam_splits_humidity_off_every_level_it_pulls_ahead(gfs, monkeypatch):
+    """The two roads meet: a model whose humidity sits on its own level set,
+    and a product that wants two levels. Four windows, no mixed request."""
+    monkeypatch.setattr(fm, "MODEL", "nam")
+    monkeypatch.setattr(fm, "HOURS_SPAN", (RUN, RUN + timedelta(hours=12)))
+    mixed = []
+
+    class StrictNAM(FakeUCAR):
+        def get_data_raw(self, q):
+            names = list(q.asked["variables"])
+            if ("Geopotential_height_isobaric" in names
+                    and fm._ISO_RH in names):
+                mixed.append(names)
+                raise RuntimeError("different vertical levels")
+            return super().get_data_raw(q)
+
+    u = StrictNAM(set(CORE), list(range(0, 13)))
+    monkeypatch.setattr(fm, "TDSCatalog", u)
+    fm._LEVELS_MEMO = [50000, 100000]
+    assert fm._thredds_load(100000) is not None
+    assert mixed == [], mixed
+    assert sorted(u.at) == [50000, 50000, 100000, 100000], u.at
+
+
+# ---------------------------------------------------------------------------
+# ...learned, not tabulated
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def memo(gfs, monkeypatch):
+    """The same stand-in UCAR, with the small on-disk memo turned on."""
+    import fb_ncss_cache as nc
+    monkeypatch.setattr(nc, "FORCE_IN_TESTS", True)
+    return gfs
+
+
+def test_what_a_product_reads_is_learned_from_the_run(memo, monkeypatch):
+    import fb_ncss_cache as nc
+    u = memo()
+    fm._thredds_load(100000)
+    fm._thredds_load(50000)
+    assert sorted(u.at) == [50000, 100000], "nothing to learn from"
+    assert nc.memo_get(fm._levels_memo_name(), fm._LEVELS_TTL_S) == \
+        [50000, 100000], "the memo was left holding half the product"
+    # the next process of the same product, same model
+    monkeypatch.setattr(fm, "_LEVELS_MEMO", None)
+    monkeypatch.setattr(fm, "_LEVELS_SEEN", [])
+    monkeypatch.setattr(fm, "_LEVELS_ASKED", False)
+    monkeypatch.setattr(fm, "_TR_CACHE", {})
+    assert fm._levels_known() == [50000, 100000]
+    assert fm._levels_ahead(100000) == [50000]
+    # ...and another product has learned nothing from this one
+    monkeypatch.setattr(fm, "COMMAND", "vort500")
+    monkeypatch.setattr(fm, "_LEVELS_MEMO", None)
+    assert fm._levels_known() == []
+
+
+def test_the_levels_are_learned_when_they_come_down_together(memo):
+    """The write that got this wrong live (2026-09-20). With the hint in
+    hand the second level is in memory already, so the two learns land in
+    the same millisecond -- and the memo has to end up holding both."""
+    import fb_ncss_cache as nc
+    nc.memo_put(fm._levels_memo_name(), [50000, 100000])
+    u = memo()
+    fm._thredds_load(100000)                       # pulls 500 alongside it
+    fm._thredds_load(50000)
+    assert sorted(u.at) == [50000, 100000]
+    assert nc.memo_get(fm._levels_memo_name(), fm._LEVELS_TTL_S) == \
+        [50000, 100000], \
+        "a run that read two levels taught the next one to expect one"
+
+
+def test_a_level_a_product_stopped_reading_is_forgotten(memo, monkeypatch):
+    """The memo is REPLACED by what the run read. A union would go on asking
+    for a window the pipeline dropped for as long as the cache lives."""
+    import fb_ncss_cache as nc
+    nc.memo_put(fm._levels_memo_name(), [50000, 100000])
+    memo()
+    assert fm._levels_known() == [50000, 100000]
+    fm._thredds_load(50000)                        # this run reads one level
+    monkeypatch.setattr(fm, "_LEVELS_MEMO", None)
+    assert fm._levels_known() == [50000]
+
+
+def test_the_child_says_the_levels_it_is_about_to_read(gfs, monkeypatch):
+    """The next-piece child does not need the memo: frame 0 told it."""
+    gfs()
+    monkeypatch.setattr(fm, "_thredds_load", lambda lv: None)
+    fm._prefetch_child(list(range(72, 106, 3)), [50000, 100000], [], [], 36)
+    assert fm._LEVELS_MEMO == [50000, 100000]
 
 
 def test_the_engine_says_which_hours_it_will_try():

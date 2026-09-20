@@ -100,10 +100,11 @@ MODEL_GROUPS = (
 # can offer them before the card is asked.
 STEPS = ("1", "3", "6", "12", "24")
 
-# How many frames one proxy lane takes: a landed piece is FAN_CHUNK (12)
-# hours, and a lane per piece keeps the proxies a minute behind the frames
-# rather than an afternoon. A batch that fails is tried once more, after a
-# pause, and then left as PNG frames — the page can draw those too.
+# How many frames one proxy lane takes: a landed piece is a dozen hours and
+# then two dozen (frostbyte_gui's FAN_CHUNK / FAN_CHUNK_LATER), so a piece is
+# one lane or two — which keeps the proxies a minute behind the frames rather
+# than an afternoon. A batch that fails is tried once more, after a pause, and
+# then left as PNG frames — the page can draw those too.
 PROXY_BATCH = 16
 PROXY_RETRY_S = 30
 

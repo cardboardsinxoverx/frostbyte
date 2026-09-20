@@ -30,7 +30,7 @@ Forecast GFS 12-block 21.5 → 14.7 s.
 | Surface blend ~7 s CPU, every surface-family chart | Each analysis chart is a new process. RAP/RTMA/RRFS bytes were cached; the Delaunay + LinearND interpolator was not. Identical inputs, same hour, same sector. | Disk-cache the blended grids (`ana-sfcblend` npz), same `fetch_once` inflight-wait as RRFS. Kill switch `FB_SFC_BLEND_CACHE=0`. |
 | Adapter `_polite_get_data` sleeps 1.2 s even on a cache hit | Copied into every regional adapter. CachedNCSS is already behind `latest_dataset`. | Left for a later pass (many files; other sessions may be in them). |
 | Globe still calls `fetch_hrrr_sfc` | Same stride trick as RTMA. | Out of this Charts-tab pass unless it is cheap and isolated. |
-| FAN_CHUNK stays 12 | Launcher edit + 5 GB launcher-tier suite. | Do not touch. |
+| FAN_CHUNK stays 12 | Launcher edit + 5 GB launcher-tier suite. | Was "do not touch"; Evan asked for it on 2026-09-20 and it is done (idea 5 below). |
 
 ## This session (2026-09-20, Grok)
 
@@ -224,17 +224,12 @@ changed under it today (several times): check mtimes per request.
    right where its data is wanted, then read the cache. Cold wait becomes the
    max, not the sum: ~52 -> ~38 s surface, ~34 -> ~20 s upper-air. The four
    surface pipelines repeat the same four fetch lines; one helper serves all.
-4. **First forecast block: levels side by side.** Grok's `_ncss_prefetch`
-   already downloads a level's groups in parallel; a multi-level product
-   (thickness 1000+500, lapse rates 700+500, shear) still asks level by
-   level. Learn the levels instead of tabulating them: write
-   `{product: [levels]}` to a small memo when a product finishes, and on the
-   next run prefetch every known level's groups at the first `_thredds_load`.
-   Saves (levels - 1) x 7-30 s on a cold first block.
-5. **Later fan blocks of 24.** Block overhead is now ~5.6 s of ~15 s; 24-frame
-   blocks after the first would take ~20% off a long fan. Launcher edit
-   (`_fan_next_piece`), needs an app restart and the 5 GB launcher-tier suite
-   (`test_meso_products_layout` pins `FAN_CHUNK`).
+4. ~~**First forecast block: levels side by side.**~~ DONE, see below: a
+   cold thickness piece shows its first frame at 17.3 s instead of 25.0 s.
+   The memo turned out to be the right road, and thickness reads THREE
+   levels (500, 850, 1000), not the two guessed here.
+5. ~~**Later fan blocks of 24.**~~ DONE, see below. The first piece stays
+   twelve hours -- that is the one being waited for.
 6. Small ones: inflight-wait on the blend cache (two charts missing together
    both compute); the adapters' 1.2 s polite sleep on a cache hit; HRRR
    `horizStride` for the globe; `_pane_trim` re-encodes the PNG savefig just
@@ -356,6 +351,96 @@ again leaked nothing between them.
 - Nothing starts a parent at app launch. The first chart of a session pays the
   old price and starts one for the rest.
 
+### DONE (Claude, 2026-09-20, later the same day): ideas 4 and 5
+
+Evan: "1. Multi-level forecast products ... 2. Later fan blocks of 24 frames."
+
+#### 4. A product's levels come down together
+
+`_ncss_prefetch` grew an `ahead=` argument: the OTHER levels this product is
+about to want join the same pool, behind the one it is asking for now, so one
+`_thredds_load` pays for every window the product needs. Which levels those
+are is LEARNED, not tabulated -- `_levels_learn` writes them to
+`fcst-levels:<model>:<product>` in fb_ncss_cache's memo, `_levels_ahead`
+spends the hint on the first level of the process and never again. The memo
+is REPLACED by what a run read, never added to, so a level a pipeline stops
+reading is forgotten in one run rather than asked for until the cache ages
+out. `FB_LEVEL_PREFETCH=0` is the old road.
+
+The next-piece child (idea 3's neighbor) does not need the memo: frame 0 told
+it which levels it read, so `_prefetch_child` seeds them (`_levels_seed`) and
+its windows come down together too.
+
+**Does UCAR actually cut two windows at once?** Measured before trusting it:
+the same two cold GFS 12-hour windows (1000 and 500 hPa, ~2.5 MB each) asked
+for on two threads or one after the other, six pairs alternating over half an
+hour --
+
+    side by side   7.6  7.7  7.7  11.9  13.0  17.8   mean 10.9 s
+    one at a time  8.1  13.4 13.9 17.4  19.7  23.3   mean 16.0 s
+
+Yes: wall becomes the longest leg rather than the sum. A request costs about
+what it costs alone while the server is loaded (7-17 s); when the server is
+FAST (4 s a window) two at once cost ~7.5 s each, so the win narrows to
+nothing there -- but it never reversed in any sample.
+
+**End to end**, `thickness --model gfs --fhr N-N+11/3 --animate` under
+`timed.py`, two adjacent cold windows of the same pinned cycle, lane
+conditions. Thickness reads three levels, and it read them 500, then 1000,
+then 850, each after the last:
+
+    one at a time  windows at 1.8-4.7, 5.2-9.5, 13.0-19.5 s
+                   first frame 25.0 s, four-frame piece 33.8 s wall / 27.8 cpu
+    side by side   "downloading 3 500 + 850 + 1000 hPa windows side by side"
+                   all three in by 12.5 s (the 2nd and 3rd take 0.02 s each)
+                   first frame 17.3 s, four-frame piece 27.8 s wall / 28.3 cpu
+
+**7.7 s off the first frame of a cold piece, and the CPU is unchanged** --
+the difference is all waiting. Every cold piece pays this, not only the
+first: each piece is a new process with its own window.
+
+**A bug the mocks could not show, found by running it.** The memo of a
+two-level product ended up holding ONE level. `_levels_learn` compared what
+the run had read against the copy of the memo read at startup, which the
+first write did not move, so the second level's write looked like a no-op:
+every run then guessed one level short and the run after it repaired the
+memo, forever. The process's own copy now moves with the memo.
+**Rule: a cache read once per process and written more than once has to
+update the copy it compares against.** Pinned by
+`test_the_levels_are_learned_when_they_come_down_together` (which fails
+without the fix).
+
+#### 5. A fan piece is twelve hours, then twenty-four
+
+`FAN_CHUNK_LATER = 24` beside `FAN_CHUNK`, and `_fan_next_piece` picks which:
+twelve while the grid is empty, twenty-four once it has something in it. The
+first piece is the one a person is waiting for; every piece after it is
+filling in a grid they can already read, and the frames inside a piece are
+filed AS THEY LAND (`ANIM_FRAME`, `_fan_register_live`), so a longer piece is
+not a longer dark spell -- only half as many startups. At ~5.6 s of startup
+against ~15 s of frames, a 65-hour fan goes from six of them to three.
+
+`FB_FAN_NEXT` had to move with it: the hint names the window the NEXT run
+will be asked for, and the next run is a later piece by definition, so the
+hint is now `FAN_CHUNK_LATER` long. The two are worked out by different
+slices of the same list (`missing[:chunk]` and `missing[chunk:...]`), which
+is exactly the pair that drifts -- `test_the_hint_is_the_window_the_next_piece_asks_for`
+lands a piece and reads the next one's `--fhr` back off the rota rather than
+pinning a string.
+
+**This one needs an app restart**: it is a launcher change, and the running
+app holds the old numbers.
+
+Nothing else keys off the piece length. `fb_codmodels.PROXY_BATCH` (16) makes
+a 24-frame piece two proxy lanes instead of one, which is what it is for;
+`FAN_BUILD_DEADLINE_S` is three hours, against ~16 minutes for a 24-frame
+piece.
+
+**Files:** `forecast_maps.py`, `frostbyte_gui.py`, `fb_codmodels.py`,
+`test_fan_prefetch.py` (+9 = 22), `test_fan_rota.py` (+1 = 37),
+`test_meso_products_layout.py` (+1 = 81). Left uncommitted: other sessions
+have hunks in `frostbyte_gui.py` and a staged `test_vis.py`.
+
 ## Measuring tools
 
 `scripts/chart_speed/`, each with its usage in its docstring:
@@ -375,10 +460,15 @@ unless the launcher itself changed (it did not).
 ```bash
 cd /mnt/fast/frostbyte_project
 .venv-1/bin/python3 -m pytest -o addopts="" -rfE \
-  test_fan_prefetch.py test_sfc_blend_cache.py test_ncss_cache.py test_geoclip.py
-# 13 + 5 + 11 + 12 = 41 passed after the review pass. Also green, one module
-# per process under MemoryMax=8G: test_sfc_analysis (93), test_products_extra
-# (48), test_meso_global (97), test_check_scripts (13), test_pane_look (11).
+  test_fan_prefetch.py test_sfc_blend_cache.py test_ncss_cache.py test_geoclip.py \
+  test_parallel_fetch.py test_ua_interp_cache.py test_gfs_hour_ladder.py
+# 22 + 5 + 11 + 12 + 12 + 8 + 4 = 74. Also green, one module per process under
+# MemoryMax=8G (and XDG_CONFIG_HOME at a scratch dir, or a GUI suite restores
+# Evan's own pickers): test_meso_products_layout (81), test_fan_rota (37),
+# test_codmodels_host (43), test_ana_rota (30), test_products_extra (48),
+# test_boxfcst (31), test_fan_live_frames + test_anim_frame_sidecars (10),
+# test_sfc_analysis (93), test_meso_global (97), test_check_scripts (13),
+# test_pane_look (11).
 ```
 
 The warm render process, which has no GUI side at all:
@@ -402,6 +492,19 @@ Lane-level (nice 10, real network; do not launch a second GUI):
 - Forecast NAM 12 km, any upper-air product, first hour of a cold 12-h piece
 - Analysis surface family: mslp then temp then dewpoint on the same sector/hour
   (second and third should skip "Blending Unified Surface Models")
+- A multi-level product twice, over two cold windows of one pinned cycle: the
+  second says "downloading 3 500 + 850 + 1000 hPa windows side by side" and
+  shows its first frame ~8 s sooner. What it learned in between:
+
+```bash
+.venv-1/bin/python3 -c "import fb_fcst_cache as fc,glob,json,os;\
+print([json.load(open(p))for p in glob.glob(os.path.join(fc.CACHE_ROOT,\
+'ana-latest','*.json'))if'fcst-levels'in open(p).read()])"
+```
+
+- The fan rota, after an app RESTART: piece 1 of an empty fan is twelve hours,
+  piece 2 onward twenty-four (the lane's `--fhr`, and `FB_FAN_NEXT` on the
+  piece before it, say the same window)
 
 ## Kill switches
 
@@ -414,5 +517,6 @@ Lane-level (nice 10, real network; do not launch a second GUI):
 | `FB_WARM_MAX=N` | 2 | warm parents allowed alive at once, all keys |
 | `FB_WARM_LOG=1` | off | the parent says what it takes, declines and kills |
 | `FB_NCSS_PARALLEL=1` | 3 | serial NCSS downloads (groups still split) |
+| `FB_LEVEL_PREFETCH=0` | on | a multi-level product asks level by level again |
 | `FB_GEOCLIP=0` | on | Claude's base-map cache off |
 | `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |

@@ -2845,6 +2845,20 @@ FAN_BEHIND_WAIT_S = 10 * 60
 # then flipping to whole. It is also the unit the deadline and the failure
 # cooldown apply to, which is why they can stay short.
 FAN_CHUNK = 12
+# ...AND TWICE THAT ONCE THE GRID HAS SOMETHING IN IT. A piece costs about
+# 5.6 s that is not a frame (a new interpreter, the engine's imports, the
+# catalog, frame 0 alone in the parent while its pool waits, the manifest at
+# the end) against ~15 s for a GFS twelve (measured 2026-09-20, after the
+# fetch work in MESO_CHART_SPEED.md). Paying that six times for a 65-hour fan
+# is ~20% of the fan spent starting up.
+#
+# THE FIRST PIECE STAYS SHORT because that one is being waited for: the grid
+# is dark until its hours land, and twelve of them land in a quarter of a
+# minute. Every piece after it is filling in a grid the reader can already
+# use — and the frames inside a piece are filed AS THEY LAND (ANIM_FRAME,
+# _fan_register_live), so a longer piece does not mean a longer dark spell,
+# only fewer startups.
+FAN_CHUNK_LATER = 24
 # forecast_maps' sub-hourly charts (its _SUBH). As a FAN they step by the
 # quarter hour: the recipe's numbers count MINUTES and say so ("unit": "min",
 # and --fhr-unit min in the argv, which puts it in the fan key -- the minute
@@ -18655,8 +18669,10 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_build(piece)
 
     def _fan_next_piece(self, spec):
-        """The next run to make: up to FAN_CHUNK hours the fan is still
-        missing, oldest first, as a spec of its own. None when it is whole.
+        """The next run to make: the hours the fan is still missing, oldest
+        first, a piece at a time, as a spec of its own. None when it is
+        whole. FAN_CHUNK hours while the grid is empty, FAN_CHUNK_LATER
+        once it has something in it.
 
         OLDEST FIRST because that is where a person starts reading a run —
         F000 is the analysis they are checking the model against, and a grid
@@ -18671,7 +18687,11 @@ class WeatherLauncherApp(QMainWindow):
                    if h not in warm["hours"] and h not in skip]
         if not missing:
             return None
-        want = missing[:FAN_CHUNK]
+        # The first piece of an empty grid is short (it is the one being
+        # waited for); after that, longer pieces to pay the per-run startup
+        # half as often. See FAN_CHUNK_LATER.
+        chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
+        want = missing[:chunk]
         a, b = want[0], want[-1]
         step = spec.get("step", 1)
         if a == b:
@@ -18685,8 +18705,11 @@ class WeatherLauncherApp(QMainWindow):
         # next piece opens on its data instead of on half a minute of UCAR
         # (forecast_maps._start_next_piece_prefetch). Only a hint: a fan that
         # is re-aimed, or a piece that comes back short, just fetches as it
-        # always did.
-        after = missing[FAN_CHUNK:2 * FAN_CHUNK]
+        # always did. That piece is a later one by definition, so it is
+        # FAN_CHUNK_LATER long whatever this one was — the hint has to name
+        # the window the next run will actually ask for, or it prefetches
+        # half of it.
+        after = missing[chunk:chunk + FAN_CHUNK_LATER]
         if piece is not None and after:
             a2, b2 = after[0], after[-1]
             if a2 == b2:

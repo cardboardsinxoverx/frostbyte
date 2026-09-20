@@ -652,6 +652,31 @@ def test_a_pick_carries_every_piece_past_the_budget_too(card, tmp_path,
 # ---------------------------------------------------------------------------
 # 2026-09-19 — "the products in the forecast tab ... load VERY slow"
 # ---------------------------------------------------------------------------
+def test_the_hint_is_the_window_the_next_piece_asks_for(card, tmp_path):
+    """FB_FAN_NEXT is a PROMISE: the engine spends frame 0's idle minute
+    pulling that window into the on-disk caches, and a window nobody then
+    asks for is a download for nothing. So the hint is read back off the
+    rota — land the first piece, ask for the next one, and the --fhr it
+    carries is the one the piece before it named. The two are worked out by
+    different slices (missing[:chunk] and missing[chunk:...]), which is
+    exactly the pair that drifts when the piece length changes."""
+    card.fcst_rng.set_handles(0, 144)              # 25 hours at the 6 h step
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    piece = card._fan_next_piece(spec)
+    assert piece["next_fhr"], "no hint to check"
+    d = _frames(tmp_path, "anim_hint", len(piece["hours"]))
+    card._fan_register(piece["key"], str(d), 8, command=piece["command"],
+                       hours=piece["hours"], asked=piece["hours"])
+    after = card._fan_next_piece(spec)
+    assert after is not None, "the rota thought a part-built fan was whole"
+    cmd = after["command"]
+    assert cmd[cmd.index("--fhr") + 1] == piece["next_fhr"], \
+        f"the engine prefetched {piece['next_fhr']} and was then asked for " \
+        f"{cmd[cmd.index('--fhr') + 1]}"
+    assert len(after["hours"]) == len(spec["hours"]) - len(piece["hours"])
+
+
 def test_a_piece_names_the_piece_after_it_and_the_lane_is_told(card,
                                                                monkeypatch):
     """Every piece of a fan opened the same way: frame 0 alone in the engine's
@@ -667,7 +692,10 @@ def test_a_piece_names_the_piece_after_it_and_the_lane_is_told(card,
     assert spec is not None, why
     piece = card._fan_next_piece(spec)
     assert piece["hours"] == list(range(0, 67, 6))
-    assert piece["next_fhr"] == "72-138/6", piece.get("next_fhr")
+    # ...the rest of the fan: a piece after the first is FAN_CHUNK_LATER
+    # hours, and the hint has to name what that run will really ask for
+    # (test_the_hint_is_the_window_the_next_piece_asks_for).
+    assert piece["next_fhr"] == "72-144/6", piece.get("next_fhr")
     seen = {}
     monkeypatch.setattr(
         G, "_start_lane",
@@ -675,9 +703,9 @@ def test_a_piece_names_the_piece_after_it_and_the_lane_is_told(card,
             env=dict(env or {})))
     card._fan_build(piece)
     card._fan_proc = None
-    assert seen["env"].get("FB_FAN_NEXT") == "72-138/6"
+    assert seen["env"].get("FB_FAN_NEXT") == "72-144/6"
     # The hint is not part of the recipe: the key still names the PRODUCT.
-    assert "72-138" not in piece["key"] and "FB_FAN_NEXT" not in " ".join(
+    assert "72-144" not in piece["key"] and "FB_FAN_NEXT" not in " ".join(
         piece["command"])
     # The last piece has nothing after it, and says nothing.
     card.fcst_rng.set_handles(0, 24)
