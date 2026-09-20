@@ -2954,22 +2954,76 @@ LAYER_CAPE_CMDS = frozenset({"sbcape", "mlcape", "mucape", "shear1", "shear3"})
 CAM_IMAGERY_CMDS = frozenset({"refc", "simsat"})
 # ...and three fields that exist in the HRRR's files and nowhere else.
 HRRR_FIELD_CMDS = frozenset({"simwv", "smoke", "smokecol"})
+# ...and the flight-category pair, which is not one family but two separate
+# fields a model either posts or does not -- so they are two one-command sets
+# rather than a third family, and a model can lack one and have the other (the
+# NAM 12 km and the RRFS both draw the fog chart and neither draws the
+# ceiling). Held apart here so MODEL_CANNOT can say which of the two it means.
+#
+# A CLOUD CEILING is the rarer of the two: four models on this row have a road
+# to one (forecast_maps._CEIL_MODELS). A SURFACE VISIBILITY most of them post;
+# the ones that do not are the foreign globals, the AI models and the GEFS
+# mean (forecast_maps._VIS_NO_KINDS / _VIS_NO_MODELS, checked against the live
+# indexes 2026-09-20).
+CEIL_CMDS = frozenset({"ceil"})
+VIS_CMDS = frozenset({"vis"})
+# ...and the convective share of the rain, which is a third one-command set
+# for the same reason: a model either posts a convective-precipitation record
+# of its own or it does not, and the ones that do not are not one family but
+# three (the models that RESOLVE their convection and so have no share to
+# separate, the feeds that post none at all, and ICON, which posts it in
+# pieces this suite does not read). Its gap lived inside
+# forecast_maps.fetch_accum_precip's dispatch until 2026-09-20 and so reached
+# this table for only two of the eight models it applies to -- and one of
+# those two was wrong: it refused the ECMWF AIFS along with the IFS, on a
+# per-KIND test, when the AIFS is the one ECMWF entry that posts a 'cp'.
+CPRECIP_CMDS = frozenset({"cprecip"})
+# ...and the SURFACE GUST, with the two dust charts that stand on it. Two
+# sets, not one, because the answer really is different for four models: the
+# dust charts collect their own gust and the THREDDS road falls back to the
+# sustained 10 m wind when a feed posts none, so the NAM 12 km draws both
+# dust charts and no gust chart; and the ICON, GDPS and RDPS draw the gust
+# chart while the dust charts have no road to the rest of their set on those
+# feeds. Checked against the live feeds 2026-09-20
+# (forecast_maps._NO_GUST_MODELS / _GUST_NO_KINDS / _DUST_NO_KINDS, and
+# _gust_gap / _dust_gap, which are the engine's own answer).
+GUST_CMDS = frozenset({"gust"})
+DUST_CMDS = frozenset({"dust", "haboob"})
 
 MODEL_CANNOT = {
     "GFS": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS,
-    "NAM": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS,
+    # the NAM's THREDDS collection carries a visibility but no ceiling, and
+    # no wind gust either -- 59 variables and not one of them a gust. The
+    # dust charts stay lit: theirs is the road that can fall back to the
+    # sustained 10 m wind, and does, with the thresholds scaled.
+    "NAM": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS | CEIL_CMDS | GUST_CMDS,
     "NAM 3km": HRRR_FIELD_CMDS,
-    # the HRRR's own convective-precip record is not in the files this suite
-    # reads for it
-    "HRRR": frozenset({"cprecip"}),
-    # a CAM with no synthetic satellite in its files, and no profile stack
+    # the HRRR resolves its convection, so there is no convective share of
+    # its rain to draw (and no ACPCP in its files)
+    "HRRR": CPRECIP_CMDS,
+    # a CAM with no synthetic satellite in its files, and no profile stack.
+    # The ceiling is the one gap here that is OURS: see GAP_WHY_PAIR.
     "RRFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
-             | frozenset({"simsat"})),
-    "RRFS Ensemble": PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS,
+             | frozenset({"simsat"}) | CEIL_CMDS | CPRECIP_CMDS),
+    "RRFS Ensemble": (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
+                      | CEIL_CMDS | CPRECIP_CMDS),
+    # The IFS posts a 10 m gust (10fg), and since 2026-09-20 the gust chart
+    # has the same road to it the dust chart always had, so the gust is not
+    # on this set. What it still loses of that family is the haboob, whose
+    # gate wants a reflectivity ECMWF's open data has none of (GAP_WHY_PAIR).
     "ECMWF": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
-              | HRRR_FIELD_CMDS | frozenset({"cprecip", "haboob"})),
+              | HRRR_FIELD_CMDS | CEIL_CMDS | VIS_CMDS | CPRECIP_CMDS
+              | frozenset({"haboob"})),
+    # ...where the AIFS posts NO 10fg at all (checked 2026-09-20), so both
+    # dust charts go with the gust chart: their road here has no fallback.
+    # CPRECIP_CMDS is NOT here, and that is the one row where the two ECMWF
+    # entries part company: the AIFS posts a 'cp' at every step it posts a
+    # 'tp', where the IFS posts none at all. The refusal used to ask the KIND
+    # and so turned the machine-learned run away for the physical model's
+    # gap (forecast_maps._cprecip_gap, which asks the model now).
     "ECMWF AIFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
-                   | HRRR_FIELD_CMDS | frozenset({"cprecip", "haboob"})),
+                   | HRRR_FIELD_CMDS | CEIL_CMDS | VIS_CMDS
+                   | GUST_CMDS | DUST_CMDS),
 }
 # The globals: a 0.25-0.5 degree grid with no profile stack in this suite and
 # no resolved convection. One set, eight models.
@@ -2977,14 +3031,76 @@ for _m in ("ICON", "GDPS", "RDPS", "GEFS Ensemble", "GEPS Ensemble",
            "AIGFS", "AIGEFS", "NBM"):
     MODEL_CANNOT[_m] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
                         | HRRR_FIELD_CMDS)
+# ...and the flight-category pair on top of that, for all of them BUT THE NBM
+# -- which is the one entry on this row built to post sensible surface
+# weather, and posts both a visibility and an already-AGL ceiling.
+for _m in ("ICON", "GDPS", "RDPS", "GEFS Ensemble", "GEPS Ensemble",
+           "AIGFS", "AIGEFS"):
+    MODEL_CANNOT[_m] |= CEIL_CMDS | VIS_CMDS
+# ...and the convective share, which splits this row differently again: the
+# two Canadian deterministic runs post a ConvectivePrecip-Accum of their own
+# and draw the chart, and every other model on it does not. Checked against
+# the live indexes and the Datamart listings, 2026-09-20 -- the GEFS mean's
+# pgrb2a, the two NOAA AI models' surface files and the NBM core carry APCP
+# and nothing convective; the GEPS raw members split rain into ARAIN/ASNOW/
+# AFRAIN/AICEP with no ACPCP; ICON posts its convective half as separate rain
+# and snow parts this suite does not read.
+# (forecast_maps._cprecip_gap is the engine's own answer to all of this.)
+for _m in ("ICON", "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
+           "NBM"):
+    MODEL_CANNOT[_m] |= CPRECIP_CMDS
+# ...and the surface gust, which splits it a third way. Four of these models
+# post no gust at any level -- the GEFS mean's pgrb2a has UGRD/VGRD and no
+# GUST, both NOAA AI models post six surface fields with no gust among them,
+# and the Datamart's raw GEPS posts WIND (the sustained speed) at four
+# heights and no gust at any of them -- so they lose the gust chart and,
+# their road having no fallback, both dust charts with it.
+for _m in ("GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS"):
+    MODEL_CANNOT[_m] |= GUST_CMDS | DUST_CMDS
+# The other three DO post a gust and draw the gust chart. What they lose is
+# the dust pair, and that gap is OURS: the dust charts want a gust, a 2 m
+# humidity and a sea-level pressure off one feed, and the collector has no
+# road to that set on the ICON or the Datamart (see GAP_WHY_PAIR). Until
+# 2026-09-20 it silently asked ECMWF for them instead and drew IFS fields
+# under these models' names.
+for _m in ("ICON", "GDPS", "RDPS"):
+    MODEL_CANNOT[_m] |= DUST_CMDS
 del _m
+
+# THE SEASONAL MODEL, which ends up with the shortest gap list of any global
+# on this row -- not what a 1 degree model looks like from the outside. Three
+# of its gaps are one absence: neither of the CFS's two files carries a wind
+# gust at any level (checked against the live indexes, 2026-09-20), so the
+# gust chart and the two dust charts -- whose gate IS the gust -- have nothing
+# to read.
+#
+# THE PARCEL AND SHEAR FAMILY IS NOT AMONG THEM, which is the surprise. Every
+# other global here is refused it for want of the run's temperature and
+# humidity profile; the CFS's own pressure file carries 37 levels to 1 mb with
+# RH on all of them -- a deeper ladder than the GFS's -- and since 2026-09-20
+# it is read down the road the 3 km models use (forecast_maps `prs_profile`,
+# fb_prs_profile). Its own CAPE and CIN records come with it, so the layer
+# CAPE charts are here too. Read them for what they are: a parcel lifted
+# through a seasonal model at 1 degree is a pattern, not a storm.
+#
+# CPRECIP IS NOT AMONG THEM EITHER: the CFS is the one model here that posts
+# ACPCP in 6-hour buckets rather than as a run total, and since 2026-09-20 the
+# engine's bucket walk has a convective variant to read them with
+# (forecast_maps._bucket6_road / _nbm_accum), so the convective chart draws on
+# the seasonal model when it draws nowhere else on this row.
+MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
+                       | CEIL_CMDS | VIS_CMDS | GUST_CMDS | DUST_CMDS)
 
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
                     "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
-                    "ECMWF AIFS", "RRFS Ensemble")
+                    "ECMWF AIFS", "RRFS Ensemble",
+                    # last: it reaches furthest of anything here and resolves
+                    # least, so it is the model to offer once the others have
+                    # run out rather than the one to reach for first.
+                    "CFS")
 
 # ...and how to say it: a whole sentence per family, first one that owns the
 # subcommand wins. The models that CAN draw it are read back off MODEL_CANNOT
@@ -3000,12 +3116,23 @@ GAP_WHY = (
     (HRRR_FIELD_CMDS,
      "{product} is a field of the HRRR's own files, and the {model} is not "
      "the HRRR."),
-    (frozenset({"cprecip"}),
+    (CPRECIP_CMDS,
      "{product} is the model's separate convective-precipitation record, "
-     "which the {model}'s files here do not carry."),
-    (frozenset({"haboob"}),
-     "{product} is built from surface fields the {model} does not post "
-     "here."),
+     "which the {model}'s files here do not carry — they post the total "
+     "and nothing convective beside it."),
+    (GUST_CMDS,
+     "{product} is the model's own 10 m wind gust, and there is none in the "
+     "{model} files this suite reads."),
+    (DUST_CMDS,
+     "{product} is gated on the run's own surface gust lofting the dust, "
+     "and there is none in the {model} files this suite reads — only the "
+     "THREDDS feeds can stand the sustained 10 m wind in for one."),
+    (CEIL_CMDS,
+     "{product} is drawn off the run's own cloud-ceiling field, and there is "
+     "none in the {model} data this suite reads."),
+    (VIS_CMDS,
+     "{product} is drawn off the run's own surface-visibility field, and "
+     "there is none in the {model} data this suite reads."),
 )
 GAP_WHY_DEFAULT = "{product} is not a chart the {model} has a road to here."
 # ...and the one gap that is about a PARTICULAR model rather than a family.
@@ -3018,7 +3145,87 @@ GAP_WHY_PAIR = {
         "{product} is a synthetic brightness temperature, and the RRFS "
         "CONUS files carry none at any level — it resolves its storms, it "
         "just has no satellite in it.",
+    # ...and the one gap on this row that is OURS rather than the model's.
+    # The RRFS files carry both CEIL and HGT at cloud ceiling (checked against
+    # the live .idx, 2026-09-20); what is missing is the fetch on the engine
+    # side (forecast_maps._CEIL_NO_ROAD, the same gap _BLEND_NO_RRFS names).
+    # The family sentence above would say the field does not exist, which
+    # about a 3 km model that resolves low stratus would simply be untrue.
+    ("ceil", "RRFS"):
+        "{product} needs a cloud ceiling, and the RRFS files carry one — "
+        "this suite has no road to it yet, so the gap is ours and not the "
+        "model's.",
+    # The RRFS Ensemble has the same gap and never reaches this table: five
+    # storm-scale runs are refused for every non-ensemble product first, in
+    # a sentence of their own.
+
+    # ...and the CFS's four. Three are one absence -- no wind gust in either
+    # of its files -- said once each in the words of the chart that was
+    # picked, because "not a chart the CFS has a road to" tells nobody why.
+    ("gust", "CFS"):
+        "{product} is the model's own surface gust, and neither of the "
+        "CFS files carries one at any level.",
+    ("dust", "CFS"):
+        "{product} is gated on the surface gust lofting the dust, and "
+        "neither of the CFS files carries a gust at any level.",
+    # There is no fourth. The convective share WAS refused here for a gap of
+    # ours -- the CFS posts ACPCP in 6-hour buckets rather than as a run
+    # total, and the bucket walk had no convective variant -- and the honest
+    # answer to that was to write the variant rather than the sentence, so
+    # cprecip draws on the CFS and is not in its set above.
+    #
+    # THE CONVECTIVE SHARE, for the two models the family sentence would
+    # misdescribe. A convection-allowing model does not "not carry" ACPCP the
+    # way a coarse global does not: it has no parameterized convection to
+    # record, because it resolves the storms instead. That is a fact about the
+    # model worth saying, and it points somewhere useful.
+    ("cprecip", "HRRR"):
+        "{product} is the parameterized half of a model's rain, and the HRRR "
+        "resolves its convection instead — all of its precipitation is "
+        "explicit, so there is no share to separate out. Its total QPF and "
+        "its simulated reflectivity answer the same question.",
+    ("cprecip", "RRFS"):
+        "{product} is the parameterized half of a model's rain, and the RRFS "
+        "resolves its convection at 3 km — all of its precipitation is "
+        "explicit, so there is no share to separate out. Its total QPF and "
+        "its simulated reflectivity answer the same question.",
+    # ...and ICON, which DOES parameterize its convection and posts the
+    # result -- as separate rain and snow parts, which this suite does not
+    # read. "Does not carry" would be untrue about it.
+    ("cprecip", "ICON"):
+        "{product} is the model's convective precipitation, and ICON's open "
+        "data posts that as separate rain and snow parts this suite does not "
+        "read — the gap is ours as much as the feed's. Its total precip "
+        "charts all draw.",
+    # THE ECMWF'S HABOOB is the one haboob gap that is not about the gust:
+    # the IFS posts 10fg and its plain dust chart draws. What it has none of
+    # is a reflectivity for the storm-proximity gate, which is what
+    # forecast_maps.run_haboob has always said.
+    ("haboob", "ECMWF"):
+        "{product} confines the dust gate to the neighborhood of simulated "
+        "storms, and ECMWF's open data carries no reflectivity to find them "
+        "with — the plain dust chart on the ECMWF draws.",
+    # There is no ECMWF GUST sentence any more. It said the IFS carries a
+    # 10 m gust the gust chart had no road to; _gust_field has an ECMWF
+    # branch since 2026-09-20, so the pair draws and there is nothing to
+    # refuse. The AIFS's gust gap is the model's own and needs no sentence:
+    # it posts no 10fg at all.
 }
+# ...and the same shape for the three feeds whose DUST gap is ours. All three
+# draw the gust chart, so "there is no gust in it" would be false about them:
+# what the dust charts need is the gust, a 2 m humidity and a sea-level
+# pressure off ONE feed, and forecast_maps._dust_fields has no road to that
+# set on the ICON or the MSC Datamart (_DUST_NO_KINDS). Until 2026-09-20 it
+# asked ECMWF for them instead and drew IFS fields under these names.
+_DUST_OURS = ("{product} is gated on the run's own surface gust, and the "
+              "{model} posts one — the gust chart from it draws. What this "
+              "suite has no road to on that feed is the rest of the set the "
+              "dust charts need beside it, so the gap is ours and not the "
+              "model's.")
+for _m in ("ICON", "GDPS", "RDPS"):
+    for _c in DUST_CMDS:
+        GAP_WHY_PAIR[(_c, _m)] = _DUST_OURS
+del _m, _c
 
 
 def model_can_draw(subcommand, model):
@@ -13889,17 +14096,37 @@ class WeatherLauncherApp(QMainWindow):
         self._build_preview_tab()
 
         # --- Jobs dock -------------------------------------------------------
-        # Its controls belong to the ribbon's last group; the dock itself sits
-        # under the tabs. (The Interactive toggle lives in the Storm Tracker
-        # row, built later in setup_specialty_plots_tab.)
-        self._jobs_toggle = QPushButton()
-        self._jobs_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._jobs_toggle.setStyleSheet(self._jobs_toggle_style(C("cyan")))
-        self._jobs_toggle.clicked.connect(self._toggle_jobs_dock)
+        # The dock sits under the tabs, with its own header above it and a
+        # copy of its controls in the ribbon's last group. (The Interactive
+        # toggle lives in the Storm Tracker row, built later in
+        # setup_specialty_plots_tab.)
+        # The dock answers to two toggles that say the same thing: the one in
+        # the ribbon, and one on the dock's OWN header at the bottom of the
+        # window. The header went away when these controls moved up to the
+        # ribbon, and Evan, 2026-09-20, looking at the bottom of the window
+        # where the jobs are: "put the minimize button back for the jobs
+        # section at the bottom." A panel you fold is folded from its own
+        # edge; hunting to the far corner of the ribbon to shut the thing you
+        # are looking at is the long way round.
+        self._jobs_toggles = []
+        self._jobs_toggle = self._make_jobs_toggle()
         clear_btn = _btn("Clear finished", self._clear_finished_jobs,
                          width=None, kind="ghost")
         self._ribbon_jobs_slot.addWidget(
             _ribbon_group([self._jobs_toggle, clear_btn], "Jobs"))
+
+        # The dock's header. It stays on screen while the dock is folded --
+        # it is the only way back -- and leaves with the last job card, so an
+        # idle window carries no empty bar.
+        self._jobs_bar = QWidget()
+        jb = QHBoxLayout(self._jobs_bar)
+        jb.setContentsMargins(PAD_S, 0, PAD_S, 0)
+        jb.setSpacing(PAD_S)
+        jb.addWidget(self._make_jobs_toggle())
+        jb.addStretch(1)
+        jb.addWidget(_btn("Clear finished", self._clear_finished_jobs,
+                          width=None, kind="ghost"))
+        outer.addWidget(self._jobs_bar)
 
         self._jobs_scroll = QScrollArea()
         self._jobs_scroll.setWidgetResizable(True)
@@ -15890,6 +16117,17 @@ class WeatherLauncherApp(QMainWindow):
         box.setDetailedText(raw)
         box.exec()
 
+    def _make_jobs_toggle(self):
+        """One more button that folds the Jobs dock, registered so the text
+        and the flash reach every copy. The ribbon has one; the dock's own
+        header has the other."""
+        b = QPushButton()
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(self._jobs_toggle_style(C("cyan")))
+        b.clicked.connect(self._toggle_jobs_dock)
+        self._jobs_toggles.append(b)
+        return b
+
     @staticmethod
     def _jobs_toggle_style(color):
         return ("QPushButton { background:transparent; border:none; padding:0 2px; "
@@ -15908,8 +16146,9 @@ class WeatherLauncherApp(QMainWindow):
         pay for it. Now an empty dock takes no height at all and the first job
         spawns it back in; the manual toggle (Ctrl+J) still forces it shut over
         the top of that, which is what a user who does not want it expects."""
-        self._jobs_scroll.setVisible(bool(self._job_cards)
-                                     and not self._jobs_collapsed)
+        have = bool(self._job_cards)
+        self._jobs_scroll.setVisible(have and not self._jobs_collapsed)
+        self._jobs_bar.setVisible(have)
 
     def _set_jobs_collapsed(self, collapsed, save=True):
         """Hide/show the job-card scroller; the preview pane absorbs the
@@ -15917,9 +16156,10 @@ class WeatherLauncherApp(QMainWindow):
         self._jobs_collapsed = bool(collapsed)
         self._apply_jobs_visibility()
         self._update_jobs_toggle_text()
-        self._jobs_toggle.setToolTip(
-            "Expand the Jobs panel" if self._jobs_collapsed else
-            "Collapse the Jobs panel — the preview gets the space")
+        tip = ("Expand the Jobs panel" if self._jobs_collapsed else
+               "Collapse the Jobs panel — the preview gets the space")
+        for b in self._jobs_toggles:
+            b.setToolTip(tip)
         if save:
             try:
                 self._update_config(jobs_collapsed=self._jobs_collapsed)
@@ -15936,7 +16176,8 @@ class WeatherLauncherApp(QMainWindow):
                 color = base
             else:
                 color = bright if n % 2 else base
-            self._jobs_toggle.setStyleSheet(self._jobs_toggle_style(color))
+            for b in self._jobs_toggles:
+                b.setStyleSheet(self._jobs_toggle_style(color))
             if n > 0 and self._jobs_collapsed:
                 QTimer.singleShot(350, lambda: _tick(n - 1))
 
@@ -15958,11 +16199,13 @@ class WeatherLauncherApp(QMainWindow):
         running = sum(1 for c in self._job_cards if not getattr(c, "done", False))
         chev = "▸" if self._jobs_collapsed else "▾"
         if not n:
-            self._jobs_toggle.setText(f"{chev} Jobs")
+            text = f"{chev} Jobs"
         elif running:
-            self._jobs_toggle.setText(f"{chev} Jobs · {running} running")
+            text = f"{chev} Jobs · {running} running"
         else:
-            self._jobs_toggle.setText(f"{chev} Jobs · {n}")
+            text = f"{chev} Jobs · {n}"
+        for b in self._jobs_toggles:
+            b.setText(text)
 
     def _make_job_card(self, title, closable=True):
         card = JobCard(title, closable=closable)
@@ -22625,7 +22868,11 @@ class WeatherLauncherApp(QMainWindow):
                                 # ...and its 31-member ensemble, as the mean
                                 "AIGEFS": 384,
                                 # the NWS's National Blend: surface weather only
-                                "NBM": 264}
+                                "NBM": 264,
+                                # the seasonal model at its 6-hourly
+                                # resolution -- by far the longest reach on
+                                # the row, and the coarsest grid on it
+                                "CFS": 720}
 
         def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
@@ -27588,7 +27835,7 @@ class WeatherLauncherApp(QMainWindow):
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
-                       "AIGEFS": "aigefs", "NBM": "nbm"}
+                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     # THE CONUS BLEND'S HIGH-RES RUNG IS THE RRFS. Evan, 2026-09-19: "the
     # RRFS was supposed to replace the HRRR and NAM since those are being
@@ -28705,6 +28952,14 @@ class WeatherLauncherApp(QMainWindow):
                  "parcel products"),
         "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
                  "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
+        "CFS": ("CFS v2 — NCEP's SEASONAL model at its 6-hourly resolution: "
+                "0–720 h, further than anything else on this row and on a "
+                "1° grid, which is the trade. Upper air on 37 levels, "
+                "surface, precip and snow. No gust, dust, visibility or "
+                "ceiling — its files carry none — and no parcel products. "
+                "For the monthly means, the anomalies against CFSv2's own "
+                "hindcast climatology and the Niño-3.4 plume, use the "
+                "Climate tab: those are a different suite, not this row"),
         "ICON": ("ICON — DWD's global model on its 13 km triangular mesh: "
                  "0–180 h, hourly to F78 then 3-hrly (00/12Z runs). Upper "
                  "air, surface, precip, gusts, sky, PWAT, snow depth; no "

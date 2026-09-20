@@ -470,10 +470,54 @@ MODELS = {
             'gefs.{ymd}/{hh:02d}/atmos/pgrb2ap5/',
         step_note='every 3 hours out to hour 240, then every 6 hours to hour '
                   '384 (00Z, 06Z, 12Z and 18Z runs)'),
+    # NCEP's CLIMATE FORECAST SYSTEM v2 at its 6-hourly resolution. UCAR
+    # retired its CFS collection exactly as it retired the GEFS's -- every
+    # catalog under grib/NCEP/CFS answers 404 and the IDD forecast-model list
+    # carries no CFS at all (checked 2026-09-20) -- so this model drew nothing
+    # at all until it was moved here, onto NCEP's own files down the .idx road
+    # the rest of the NOMADS family already rides.
+    #
+    # THE FILE NAMES ARE THE UNUSUAL PART, and the reason _nomads_path_args
+    # exists: every other model here names a file by its cycle and forecast
+    # HOUR, the CFS by its cycle and the VALID TIME, with the member in the
+    # directory rather than in the file name.
+    #
+    # TWO FILES, which is the shape the road already expects: `pgbf` is the
+    # pressure file (37 isobaric levels of HGT/TMP/UGRD/VGRD/RH, and MSLP,
+    # APCP, CAPE/CIN, PWAT and helicity with them) and `flxf` the surface and
+    # flux file (2 m temperature, 10 m wind, PRATE, cloud). `idx_probe_both`
+    # is what routes a record between them: the CFS keeps its MSLP, its
+    # accumulation buckets and its precipitation types in the PRESSURE file
+    # under the same 'surface' and 'mean sea level' names the flux file uses
+    # for other fields, so the level alone cannot say which file to open.
+    #
+    # MEMBER 01 is the one that runs the full nine months -- the other three
+    # members of a cycle stop earlier -- so it is the member the road reads.
+    # 720 hours is a month, which is as far as a 6-hourly synoptic chart is
+    # worth drawing from a seasonal model. The SEASONAL products (monthly
+    # means, anomalies against CFSv2's own hindcast climatology, the Nino-3.4
+    # plume) are a separate suite and always were: cfs_common.py with
+    # cfs_maps.py and cfs_plume.py, behind the Climate tab.
     'cfs': dict(
-        kind='thredds', label='CFS v2 Climate', max_fhr=720, stride=6,
-        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/CFS/Global_0.5deg/latest.xml',
-        step_note='every 6 hours out to hour 720 (00Z, 06Z, 12Z, 18Z cycles)'),
+        kind='nomads_filter', label='CFS v2 1° (seasonal)', max_fhr=720,
+        cycles=(0, 6, 12, 18), step_h=6, ua_stride=1,
+        # No run total: rain arrives as one 6-hour bucket per file
+        # ('18-24 hour acc fcst'), which is the GEFS's and the NBM's shape.
+        bucket6=True,
+        # THE PARCEL FAMILY, off its own pressure file. The 3 km models needed
+        # fb_prs_profile because their FEEDS were thin; the CFS needs it
+        # because its ladder lives in a GRIB file rather than on THREDDS --
+        # and that ladder is 37 levels deep with RH on all of them, more than
+        # the GFS carries. Its own CAPE and CIN records ride along, so the
+        # layer-CAPE charts come back with the parcel ones.
+        prs_profile=True,
+        idx=dict(prs='6hrly_grib_{mem:02d}/pgbf{valid}.{mem:02d}.{init}.grb2',
+                 sfc='6hrly_grib_{mem:02d}/flxf{valid}.{mem:02d}.{init}.grb2'),
+        idx_probe_both=True,
+        file_tpl='6hrly_grib_{mem:02d}/pgbf{valid}.{mem:02d}.{init}.grb2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/cfs/prod/'
+            'cfs.{ymd}/{hh:02d}/',
+        step_note='every 6 hours out to hour 720 (00Z, 06Z, 12Z and 18Z runs)'),
 }
 
 # --- Run state (set in main) ----------------------------------------
@@ -675,10 +719,9 @@ def _apply_run_pin(command=None, need_fhr=0):
                            f"{'/'.join(f'{c:02d}Z' for c in md['cycles'])}; "
                            f"{RUN_PIN:%HZ} isn't a cycle{hint}.")
     if md['kind'] == 'nomads_filter':
-        url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'),
-                                hh=RUN_PIN.hour)
-               + md['file_tpl'].format(hh=RUN_PIN.hour,
-                                       fhr=md.get('first_fhr', 0)) + '.idx')
+        _pin_args = _nomads_path_args(RUN_PIN, md.get('first_fhr', 0))
+        url = (md['pub'].format(**_pin_args)
+               + md['file_tpl'].format(**_pin_args) + '.idx')
         ok = _retry(lambda: requests.head(url, timeout=20,
                                           allow_redirects=True).status_code,
                     'run-pin probe', tries=2) == 200
@@ -729,9 +772,9 @@ def list_runs():
                 if run > now:
                     continue
                 if md['kind'] == 'nomads_filter':
-                    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
-                           + md['file_tpl'].format(
-                               hh=hh, fhr=md.get('first_fhr', 0)) + '.idx')
+                    _a = _nomads_path_args(run, md.get('first_fhr', 0))
+                    url = (md['pub'].format(**_a)
+                           + md['file_tpl'].format(**_a) + '.idx')
                     fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
                 else:
                     url = _ecmwf_index_url(_ecmwf_url(run, 0))
@@ -1621,8 +1664,9 @@ def _nomads_resolve_run(need_fhr=0):
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
             if run > now - timedelta(hours=2):
                 continue
-            url = (md['pub'].format(ymd=run.strftime('%Y%m%d'), hh=hh)
-                   + md['file_tpl'].format(hh=hh, fhr=probe) + '.idx')
+            args = _nomads_path_args(run, probe)
+            url = (md['pub'].format(**args)
+                   + md['file_tpl'].format(**args) + '.idx')
             try:
                 def go():
                     return requests.head(url, timeout=20, allow_redirects=True).status_code
@@ -1712,6 +1756,28 @@ _IDX_MEMBER = 1            # which ensemble member the road reads ({mem})
 _IDX_TEXT = {}             # url -> parsed index, for the process
 
 
+def _nomads_path_args(run_dt, fhr, mem=None):
+    """Every name a NOMADS path template may ask for, for one (cycle, hour).
+
+    Nearly every model here names its files by the CYCLE and the forecast
+    HOUR, which is what {ymd}, {hh} and {fhr} are. The CFS names its by the
+    cycle and the VALID TIME instead, with the member in the directory rather
+    than the file --
+
+        cfs.{ymd}/{hh}/6hrly_grib_{mem}/pgbf{valid}.{mem}.{init}.grb2
+
+    -- so {init}, {valid} and {mem} are here too. str.format ignores the names
+    a template does not mention, so every other model's entry means exactly
+    what it meant before this existed."""
+    if run_dt is None:
+        run_dt = RUN_DT
+    valid = run_dt + timedelta(hours=int(fhr))
+    return dict(ymd=run_dt.strftime('%Y%m%d'), hh=run_dt.hour, fhr=int(fhr),
+                mem=_IDX_MEMBER if mem is None else int(mem),
+                init=run_dt.strftime('%Y%m%d%H'),
+                valid=valid.strftime('%Y%m%d%H'))
+
+
 def _idx_entries(url):
     """[(var, level, offset, length|None, time, extra)] for one GRIB file's
     index. `extra` is whatever follows the time column: empty for a plain
@@ -1758,10 +1824,24 @@ def _nomads_idx_blob(extra_params, fhr):
     # spread files beside its mean files), with its own record marking.
     alt = md.get('idx_alt', {}).get(extra_params.get('_file')) or {}
     files = alt or md['idx']
-    base = md['pub'].format(ymd=RUN_DT.strftime('%Y%m%d'), hh=RUN_DT.hour)
+    args = _nomads_path_args(RUN_DT, fhr)
+    base = md['pub'].format(**args)
+    # WHICH OF THE TWO FILES HOLDS A RECORD. Normally the level says it: an
+    # isobaric level is in the pressure file and everything else is in the
+    # surface one. The CFS breaks that rule -- it keeps its MSLP, its
+    # accumulation buckets and its precipitation types in the PRESSURE file,
+    # at the same 'surface' and 'mean sea level' names the flux file uses for
+    # other fields -- so `idx_probe_both` asks each file's own index instead.
+    # The pressure file is asked first and `seen` keeps the surface pass from
+    # asking again, so the one record both files carry (CRAIN at the surface)
+    # is downloaded once, from the file that also has the rest of the set.
+    probe_both = bool(md.get('idx_probe_both'))
+    seen = set()
     out = []
     for which, is_prs in (('prs', True), ('sfc', False)):
-        levs = {l for l in levels if bool(re.fullmatch(r'\d+ mb', l)) == is_prs}
+        levs = (set(levels) if probe_both else
+                {l for l in levels
+                 if bool(re.fullmatch(r'\d+ mb', l)) == is_prs})
         if files.get('prs') == files.get('sfc'):
             # one file holds both (the GEFS): ask it once, for everything
             if which == 'sfc':
@@ -1769,8 +1849,7 @@ def _nomads_idx_blob(extra_params, fhr):
             levs = set(levels)
         if not levs or which not in files:
             continue
-        url = base + files[which].format(hh=RUN_DT.hour, fhr=int(fhr),
-                                         mem=_IDX_MEMBER)
+        url = base + files[which].format(**args)
         # PLAIN FIELDS ONLY unless asked ('_extra_re'): the NBM posts a
         # temperature, its ensemble spread and its percentiles all as TMP at
         # 2 m, and the decoder keys by name -- the last one in would win.
@@ -1778,8 +1857,10 @@ def _nomads_idx_blob(extra_params, fhr):
                     or md.get('idx_extra'))
         hits = [e for e in _idx_entries(url)
                 if e[0] in wanted and e[1] in levs
+                and (e[0], e[1]) not in seen
                 and (not time_re or re.search(time_re, e[4]))
                 and (re.search(extra_re, e[5]) if extra_re else not e[5])]
+        seen |= {(e[0], e[1]) for e in hits}
         # one request per run of neighbors
         spans = []
         for _v, _l, off, ln, _t, _x in sorted(hits, key=lambda e: e[2]):
@@ -1970,8 +2051,33 @@ def _nomads_surface(extent):
             return None, None, None
 
         t_k, lat2d, lon2d = pick('2t', 't2m', 't')
-        dp_k, _, _ = pick('2d', 'd2m')
-        rh, _, _ = pick('2r', 'r2', 'r')
+
+        def aligned(*names):
+            """A field on the SAME mesh as the 2 m temperature above.
+
+            One model's two files need not share a grid: the CFS keeps its
+            MSLP in the pressure file, which is a regular 1 degree lat/lon,
+            and its 2 m and 10 m fields in the flux file, which is the
+            Gaussian T126 mesh. They arrive here as (31, 59) and (32, 63),
+            and every caller downstream broadcasts them against each other --
+            'operands could not be broadcast together' was the whole surface
+            suite on this model. The odd one out is interpolated onto the
+            reference instead. Where the grids already agree, which is every
+            other model here, the field is handed back untouched."""
+            v, la, lo = pick(*names)
+            if v is None or lat2d is None or v.shape == lat2d.shape:
+                return v
+            ok = np.isfinite(v)
+            if not ok.any():
+                return None
+            logging.info(f"    {names[0]} is on the {v.shape} mesh, not the "
+                         f"{lat2d.shape} one this chart is built on; "
+                         f"interpolating it across.")
+            return griddata(np.column_stack((lo[ok], la[ok])), v[ok],
+                            (lon2d, lat2d), method='linear')
+
+        dp_k = aligned('2d', 'd2m')
+        rh = aligned('2r', 'r2', 'r')
         if wind_sd:
             spd, _, _ = pick('10si', 'ws', 'wind')
             wdir, _, _ = pick('10wdir', 'wdir')
@@ -1981,9 +2087,9 @@ def _nomads_surface(extent):
                 u_ms, v_ms = -spd * np.sin(rad), -spd * np.cos(rad)
             p_pa = None
         else:
-            u_ms, _, _ = pick('10u', 'u10', 'u')
-            v_ms, _, _ = pick('10v', 'v10', 'v')
-            p_pa, _, _ = pick('prmsl', 'msl', 'mslet')
+            u_ms = aligned('10u', 'u10', 'u')
+            v_ms = aligned('10v', 'v10', 'v')
+            p_pa = aligned('prmsl', 'msl', 'mslet')
         return dict(t_k=t_k, dp_k=dp_k, rh=rh, u_ms=u_ms, v_ms=v_ms, p_pa=p_pa,
                     lon2d=lon2d, lat2d=lat2d)
     finally:
@@ -2543,6 +2649,17 @@ def _read_grib_messages(path):
     except ImportError:
         ec = None
     if ec is not None:
+        # MULTI-FIELD MESSAGES. NCEP packs a wind PAIR into a single GRIB2
+        # message with two fields in it, and both records then share one byte
+        # offset in the .idx -- which is what the CFS's index looks like at
+        # every isobaric level (UGRD and VGRD at the same offset, the first of
+        # them computed as zero bytes long). eccodes hands back only the FIRST
+        # field of such a message unless this is on, so the reply decoded as a
+        # u with no v beside it and every upper-air chart died one step later
+        # on a None. It is a global eccodes setting, it is idempotent, and for
+        # the single-field messages every other model posts it changes
+        # nothing: strictly more of the file is read than before.
+        ec.codes_grib_multi_support_on()
         with open(path, 'rb') as f:
             while True:
                 gid = ec.codes_grib_new_from_file(f)
@@ -2853,8 +2970,26 @@ def _surface_to_display(raw, extent):
         np.asarray(t_k, dtype='float64').ravel())
     tree = cKDTree(pts[okpts])
     dist, _ = tree.query(np.column_stack((grid_x.ravel(), grid_y.ravel())), k=1)
-    cover = (dist <= 0.4).reshape(grid_x.shape)
-    cover = binary_erosion(cover, iterations=2, border_value=0)
+    # THE RADIUS HAS TO CLEAR THE SOURCE GRID'S OWN SPACING. A fixed 0.4 deg
+    # is wider than every model this started with (the quarter-degree globals
+    # and the kilometer-scale CAMs), but on a grid spaced 1 deg -- the CFS --
+    # the farthest a display cell can sit from its nearest source point is
+    # 0.71 deg, so two thirds of the frame fell outside the mask and the
+    # surface chart came out as a lattice of discs with gaps between them and
+    # no continuous field for the isobars to follow. Half the diagonal of the
+    # source mesh is the distance that has to be reachable; 0.75 of the
+    # spacing clears it with a margin, and the 0.4 floor keeps every finer
+    # model exactly where it was.
+    if okpts.sum() > 1:
+        near, _ = tree.query(pts[okpts], k=2)
+        step = float(np.median(near[:, 1]))
+    else:
+        step = 0.25
+    cover = (dist <= max(0.4, step * 0.75)).reshape(grid_x.shape)
+    # ...and the erosion is in 0.1 deg display cells, so on a coarse source
+    # it must not eat more than the mask just gained.
+    cover = binary_erosion(cover, iterations=2 if step <= 0.5 else 1,
+                           border_value=0)
 
     def regrid(field, sigma=1.0):
         vals = np.asarray(field, dtype='float64').ravel()
@@ -4682,12 +4817,10 @@ def _nam3k_cum(kind, h):
         # ("0-12 hour acc fcst" next to "11-12 hour acc fcst"), so hour h is
         # one message, not a walk -- and walking its files as if they were
         # the nest's 3-hour buckets summed totals on top of totals (the first
-        # chart read 27.7 inches in twelve hours).
-        if kind == 'conv':
-            logging.error(f"The {_md()['label']} is convection-allowing: all "
-                          f"of its precipitation is explicit, so there is no "
-                          f"convective share to chart.")
-            return None
+        # chart read 27.7 inches in twelve hours). Only the TOTAL comes down
+        # this road: every model on it either resolves its convection or
+        # posts no ACPCP, and _cprecip_gap() turns a 'conv' request away
+        # before fetch_accum_precip ever calls this.
         ck = ('cum', h)
         if ck not in _N3K_CACHE:
             got = _nam3k_field({'lev_surface': 'on', 'var_APCP': 'on',
@@ -4873,6 +5006,17 @@ def _hrrr_apcp_nomads(h0, h1):
 _NBM_BUCKETS = {}
 
 
+def _bucket6_road():
+    """True when the active model's precipitation comes down _nbm_accum's
+    6-hour bucket walk rather than a run total.
+
+    ONE expression, read by the dispatch in fetch_accum_precip and by nothing
+    else that could disagree with it: the `bucket6` trait, plus the NBM, which
+    has the shape without the flag (it posts no run total at all, so every one
+    of its products is already on this road)."""
+    return bool(_md().get('bucket6')) or MODEL == 'nbm'
+
+
 def _nbm_accum(var, names, h0, h1, what):
     """Sum of the NBM's 6-h `var` buckets over (h0, h1] -> (field, lat2d,
     lon2d) in the variable's own units, or None (reason logged)."""
@@ -4913,14 +5057,14 @@ def fetch_accum_precip(kind, h0, h1):
         logging.error("Empty accumulation window requested.")
         return None
     if kind == 'conv':
-        if MODEL == 'hrrr':
-            logging.error("HRRR is convection-allowing — ALL its precip is "
-                          "explicit, so there is no ACPCP field. Use "
-                          "slpprecip/ptotal for QPF or refc for the storms.")
-            return None
-        if _md()['kind'] == 'ecmwf':
-            logging.error("ECMWF open data does not include convective "
-                          "precipitation (no 'cp' in the index).")
+        # ONE gate for every road below (see _cprecip_gap): the models that
+        # resolve their convection, the feeds that post no convective record
+        # and the ones that post it in pieces this suite does not read. It is
+        # the same function _unsupported_products() asks, so the refusal and
+        # the launcher's table cannot drift apart.
+        gap = _cprecip_gap()
+        if gap:
+            logging.error(gap)
             return None
     if md['kind'] == 'thredds':
         # UCAR's NOAAPort HRRR subset stops at F18 on EVERY cycle AND is
@@ -4956,11 +5100,6 @@ def fetch_accum_precip(kind, h0, h1):
             amt = amt - g0[0]
         return np.clip(amt, 0.0, None), g1[1], g1[2]
     if md['kind'] == 'icon':
-        if kind == 'conv':
-            logging.error("ICON's convective precipitation is posted as "
-                          "separate rain and snow parts this suite does not "
-                          "read; the total is on the precip charts.")
-            return None
         g1 = _icon_mesh('tot_prec', 'TOT_PREC', fhr=int(round(h1)))
         if g1 is None:
             return None
@@ -4971,11 +5110,16 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
             amt = amt - g0[0]
         return np.clip(amt, 0.0, None), g1[1], g1[2]
-    if md.get('bucket6') or MODEL == 'nbm':
+    if _bucket6_road():
+        # The bucket walk is a VARIABLE and a set of 6-hour windows, so the
+        # convective share rides it wherever the model posts one: the CFS
+        # keeps ACPCP beside APCP in the same pressure file, in the same
+        # '0-6 hour acc fcst' shape (checked against the live .idx,
+        # 2026-09-20). The bucket-6 models that post no ACPCP at all never
+        # reach this line -- _cprecip_gap() turned them away above.
         if kind == 'conv':
-            logging.error(f"The {md['label']} posts total precipitation "
-                          f"only; it has no convective share to chart.")
-            return None
+            return _nbm_accum('ACPCP', ('acpcp',), h0, h1,
+                              'convective precipitation')
         return _nbm_accum('APCP', ('tp', 'apcp'), h0, h1, 'precipitation')
     if md['kind'] == 'nomads_filter':
         c1 = _nam3k_cum(kind, h1)
@@ -4989,7 +5133,13 @@ def fetch_accum_precip(kind, h0, h1):
             if not isinstance(c0, str):          # 'ZERO' -> nothing to subtract
                 amt = amt - c0[0]
         return np.clip(amt, 0.0, None), la, lo
-    # ecmwf: tp is metres accumulated from F0 at every posted step
+    # ecmwf: tp is metres accumulated from F0 at every posted step, and the
+    # CONVECTIVE share is the same shape under another name. The AIFS posts
+    # 'cp' at every step it posts 'tp' (F006 through F360, checked against the
+    # live index 2026-09-20), running from F0 and never above the total; the
+    # IFS posts no cp at all, and _cprecip_gap() turned it away before this
+    # line, so there is nothing to branch on here but the parameter's name.
+    param = 'cp' if kind == 'conv' else 'tp'
     f1, f0 = _snap_ecmwf(h1), _snap_ecmwf(h0)
     if abs(f1 - h1) > _BND_TOL or abs(f0 - h0) > _BND_TOL:
         logging.error(f"The ECMWF only posts a forecast every 3 hours out to "
@@ -4997,18 +5147,21 @@ def fetch_accum_precip(kind, h0, h1):
                       f"covering hour {h0:g} to hour {h1:g} can't be built "
                       f"from it.")
         return None
-    got1 = _ecmwf_sfc_field('tp', f1)
+    got1 = _ecmwf_sfc_field(param, f1)
     if got1 is None:
         return None
     amt, la, lo = np.asarray(got1[0], dtype='float64'), got1[1], got1[2]
     if f0 > 0:
-        got0 = _ecmwf_sfc_field('tp', f0)
+        got0 = _ecmwf_sfc_field(param, f0)
         if got0 is None:
             return None
         amt = amt - got0[0]
     # The IFS posts tp in METRES; the AIFS posts the same parameter in
     # kg m-2, which is millimetres already (its first chart here read a
-    # 72-hour maximum of 3,433 inches). The model table says which.
+    # 72-hour maximum of 3,433 inches). The model table says which, and the
+    # AIFS's cp is in the same units as its tp -- measured 2026-09-20, a
+    # 24-hour convective window peaking at 22 mm, about two thirds of the
+    # total, where meters would have read as thousands of inches.
     return np.clip(amt * _md().get('tp_to_mm', 1000.0), 0.0, None), la, lo
 
 
@@ -5737,9 +5890,14 @@ def run_slpprecip():
 
 def run_cprecip():
     """Convective (parameterized) precipitation over the latest step + MSLP.
-    gfs/nam ride ACPCP; nam3k derives it as APCP - NCPCP (the nest posts
-    large-scale precip, not ACPCP). hrrr/ecmwf fail cleanly — HRRR resolves
-    its convection (no ACPCP exists), ECMWF open data doesn't ship cp."""
+
+    gfs/nam ride ACPCP off the THREDDS relay; gdps/rdps their Datamart
+    ConvectivePrecip-Accum; the CFS its 6-hour ACPCP buckets; and nam3k
+    derives the share as APCP - NCPCP (the nest posts large-scale precip, not
+    ACPCP). Every model that has no convective share to give is turned away
+    in words by _cprecip_gap(), which is the same answer the launcher's
+    MODEL_CANNOT mirrors — so the pair is refused before a lane is spent on
+    it rather than after."""
     F = _snap_to_cadence()
     step = _accum_cadence()
     logging.info(f"CONUS convective-precip forecast ({_md()['label']}, F{F:03d})...")
@@ -5758,9 +5916,16 @@ def run_cprecip():
                      transform=ccrs.PlateCarree(), extend='max', alpha=0.92,
                      zorder=1.6)
     _draw_mslp_overlay(ax, _fetch_mslp_hpa())
+    # WHICH RECORD THIS CAME OFF, by name. The roads do not agree on one:
+    # the nest has no ACPCP and the share is derived, the Datamart spells it
+    # out in words, and ECMWF's AIFS calls it 'cp'. A source line that says
+    # ACPCP for all of them is wrong about three of the five.
+    record = (" (APCP - NCPCP)" if MODEL == 'nam3k' else
+              " (cp)" if _md()['kind'] == 'ecmwf' else
+              " (ConvectivePrecip-Accum)" if _md()['kind'] == 'msc' else
+              " (ACPCP)")
     src = (f"{_label()} · convective share of "
-           f"F{F - step:03d}→F{F:03d} precip"
-           + (" (APCP - NCPCP)" if MODEL == 'nam3k' else " (ACPCP)"))
+           f"F{F - step:03d}→F{F:03d} precip" + record)
     _glass_cbar(fig, ax, pf, f'{step}-h Convective Precip (in)',
                 ticks=_PR_LEVELS, extend='max')
     _finish_chart(fig, ax, tray, _title(f'Convective Precip ({step}-h) & MSLP'),
@@ -5804,6 +5969,257 @@ _PROFILE_CMDS = {'ncape', 'dcape', 'cape3', 'tropo', 'eshear', 'shear6',
 _PROFILE_CMDS |= set(wm.PARAM_KINDS)
 
 
+# --- the gates that are also the gap table ----------------------------------
+# run_ceil and run_vis each carried their own hand-written model list INSIDE
+# the run function, so neither gap was in the table below -- and a gap that is
+# not in the table is one the launcher cannot see. It offered both products on
+# every model, a background lane spent a slot on the pair, the engine said its
+# polite sentence, exited 0 and filed nothing, and the chart never appeared.
+#
+# So the gate and the table are now the same function: _ceil_gap() / _vis_gap()
+# / _cprecip_gap() return the refusal SENTENCE or None, the product prints it
+# and returns, and _unsupported_products() tests it for truth. They cannot
+# drift, because there is only one of each. (frostbyte_gui.MODEL_CANNOT is the
+# launcher's copy of the table -- it does not import this engine -- and
+# test_fan_rota.test_the_model_gaps_are_the_engines_own pins the two together.)
+
+# THE CEILING ROAD, by model: the THREDDS relay's cloud-ceiling height (gfs,
+# hrrr through F18), the NOMADS two-request reduction (nam3k, hrrr past F18)
+# and the NBM's own already-AGL CEIL. Adding a model here admits it to the
+# product and stops the launcher refusing it, in one edit.
+_CEIL_MODELS = ('hrrr', 'gfs', 'nam3k', 'nbm')
+# ...and the models whose FILES carry a ceiling this engine has no road to yet,
+# which is a different sentence from "there is none". The RRFS posts both
+# CEIL and HGT at cloud ceiling (checked against the live .idx, 2026-09-20);
+# what is missing is the fetch, the same gap _BLEND_NO_RRFS names.
+_CEIL_NO_ROAD = frozenset({'rrfs', 'rrfsens'})
+
+# THE VISIBILITY ROAD. Every model the suite reads diagnoses a surface
+# visibility except two kinds of exception: the feeds that post no such field
+# at all (Canada's Datamart, DWD's ICON, ECMWF's open data -- IFS and AIFS),
+# and three .idx models whose files simply have no VIS record in them
+# (checked against the live indexes, 2026-09-20: the GEFS mean, AIGFS and
+# AIGEFS post no visibility at any level). The last three used to fall THROUGH
+# to the generic surface request and fail on a missing field rather than
+# refuse, which is the noisier half of the same bug.
+_VIS_NO_KINDS = frozenset({'msc', 'icon', 'ecmwf'})
+_VIS_NO_MODELS = frozenset({'gefs', 'aigfs', 'aigefs', 'cfs'})
+# The models to offer instead, in one place so the sentences cannot disagree
+# about them (the launcher reads its own list back off MODEL_CANNOT).
+_VIS_ALTS = 'HRRR (best for fog), RRFS, NAM 3 km, NAM, GFS or NBM'
+_CEIL_ALTS = ('HRRR or the NAM 3 km nest (both resolve low stratus), GFS '
+              'or the NBM')
+
+
+def _ceil_gap():
+    """Why the active model has no cloud-ceiling chart, or None.
+
+    Both halves of the refusal: the gate run_ceil opens with, and the entry
+    _unsupported_products() makes for the launcher to mirror."""
+    if MODEL in _CEIL_MODELS:
+        return None
+    if MODEL in _CEIL_NO_ROAD:
+        # Not "it has no ceiling" -- it has one, and saying otherwise would be
+        # a lie about a model that resolves low stratus better than any of the
+        # four that are admitted.
+        return (f"The {_md()['label']} files carry a cloud ceiling, but this "
+                f"suite has no road to it yet — the ceiling chart comes from "
+                f"{_CEIL_ALTS}.")
+    return (f"There's no cloud ceiling in the files this suite reads for the "
+            f"{_md()['label']}, so there's no ceiling chart from this model — "
+            f"switch the model to {_CEIL_ALTS}.")
+
+
+def _vis_gap():
+    """Why the active model has no surface-visibility chart, or None. The
+    gate run_vis opens with, and the entry _unsupported_products() makes."""
+    md = _md()
+    if md['kind'] == 'msc':
+        return (f"The {md['label']} files this suite reads carry no surface "
+                f"visibility — switch the model to {_VIS_ALTS}.")
+    if md['kind'] == 'icon':
+        return (f"ICON's open data posts no surface visibility, so there's no "
+                f"fog chart from it — switch the model to {_VIS_ALTS}.")
+    if md['kind'] == 'ecmwf':
+        return (f"ECMWF's open-data set doesn't include a surface visibility "
+                f"field, so there's no fog chart from the {md['label']} — "
+                f"switch the model to {_VIS_ALTS}.")
+    if MODEL in _VIS_NO_MODELS:
+        return (f"The {md['label']} files have no visibility record in them "
+                f"at any level, so there's no fog chart from this model — "
+                f"switch the model to {_VIS_ALTS}.")
+    return None
+
+
+# THE CONVECTIVE SHARE. run_cprecip draws the PARAMETERIZED half of a model's
+# rain, and fetch_accum_precip carried the whole question scattered down its
+# own dispatch: a sentence for the HRRR, one for ECMWF, one inside the ICON
+# branch, one inside the bucket-6 branch and one more down in _nam3k_cum. Only
+# the first two were in the table, so the launcher offered the convective
+# chart on the ICON, the RRFS, the AI models, the GEFS and GEPS means and the
+# NBM, spent a lane on each, and filed nothing -- the ceiling bug again, five
+# times over. All five sentences are this one function now.
+#
+# THE MODELS THAT RESOLVE THEIR CONVECTION have no convective share at all:
+# every millimeter they make is explicit. The NAM 3 km nest is a CAM too and
+# is deliberately NOT one of them -- it posts NCPCP, and APCP - NCPCP is an
+# honest convective share, which is what run_cprecip's source line says.
+def _cprecip_cam():
+    """True when the active model resolves its own convection (hrrr, rrfs,
+    rrfsens) -- the same `cam` trait the reflectivity gate reads."""
+    return MODEL == 'hrrr' or bool(_md().get('cam'))
+
+
+# ...and the models whose files simply carry NO convective record at any
+# level, which is a different sentence from "it resolves its convection".
+# Checked against the live indexes, 2026-09-20: the GEFS mean's pgrb2a, both
+# NOAA AI models' surface files and the NBM core carry APCP and nothing
+# convective, and Canada's GEPS raw members split their rain into ARAIN /
+# ASNOW / AFRAIN / AICEP with no ACPCP beside them.
+#
+# NOTE WHICH CONDITION THIS IS NOT. `bucket6` looks like the right question --
+# the refusal used to live in that branch -- but it is the wrong one at both
+# ends: the CFS is a bucket-6 model that DOES post ACPCP (same file, same
+# '0-6 hour acc fcst' shape), and the AIGFS and GEPS are not bucket-6 models
+# and post none. So the honest condition is the record, model by model, the
+# way _VIS_NO_MODELS is; and the bucket walk got a convective variant instead
+# of a refusal, which is what makes the CFS chart draw.
+_CPRECIP_NO_RECORD = frozenset({'gefs', 'aigefs', 'aigfs', 'geps', 'nbm'})
+# The models to offer instead, in one place so the sentences cannot disagree.
+_CPRECIP_ALTS = 'the GFS, NAM 3 km, NAM, GDPS, RDPS, the ECMWF AIFS or the CFS'
+
+
+def _cprecip_gap():
+    """Why the active model has no convective-precipitation chart, or None.
+
+    The gate fetch_accum_precip opens a 'conv' request with, and the entry
+    _unsupported_products() makes for the launcher to mirror."""
+    md = _md()
+    if _cprecip_cam():
+        return (f"The {md['label']} is convection-allowing \u2014 ALL of its "
+                f"precipitation is explicit, so there is no convective share "
+                f"to separate out. Use slpprecip/ptotal for the QPF, or refc "
+                f"for the storms themselves.")
+    if MODEL == 'ecmwf':
+        # THE MODEL, NOT THE KIND. The two ECMWF entries differ here and
+        # nowhere else in this function: the IFS open data posts no 'cp' at
+        # any step, and the AIFS beside it posts one at every step it posts a
+        # 'tp' (checked against the live indexes, 2026-09-20). Asking the kind
+        # refused the machine-learned run for the physical model's gap.
+        return (f"ECMWF's open-data set doesn't include convective "
+                f"precipitation (there is no 'cp' in the index), so there's "
+                f"no convective chart from the {md['label']} \u2014 switch the "
+                f"model to {_CPRECIP_ALTS}.")
+    if md['kind'] == 'icon':
+        return (f"ICON posts its convective precipitation as separate rain "
+                f"and snow parts this suite does not read \u2014 the total is "
+                f"on the precip charts, and for the convective share switch "
+                f"the model to {_CPRECIP_ALTS}.")
+    if MODEL in _CPRECIP_NO_RECORD:
+        return (f"The {md['label']} files carry no convective-precipitation "
+                f"record at any level, only the total \u2014 switch the model "
+                f"to {_CPRECIP_ALTS}.")
+    return None
+
+
+# THE SURFACE GUST, and the two dust charts that gate on it. run_gust's
+# model list was hand-written INSIDE the run function -- "the gust chart runs
+# on the FrostByte Blend, the HRRR, the NAM 3 km and the GFS" -- so it was in
+# neither table, and the launcher offered the chart on every model on the row.
+# The sentence had gone stale in both directions: it named four models where
+# eight can draw the chart, and it left out the RRFS, which is the blend's own
+# high-res rung.
+#
+# THE MODELS WHOSE FILES CARRY NO SURFACE GUST AT ALL. Checked against the
+# live feeds 2026-09-20, not against that sentence:
+#   nam     the NAM 12 km NOAAPort subset UCAR relays carries 59 variables
+#           and no gust among them (the full NAM has one; this subset does
+#           not, which is also why _dust_fields falls back on this feed)
+#   gefs    the ens-mean pgrb2a files: UGRD and VGRD at 10 m, no GUST record
+#   aigfs   GraphCast posts six surface fields and a gust is not one of them
+#   aigefs  the same six, as the ensemble mean
+#   geps    the Datamart's raw GEPS posts WIND -- the SUSTAINED speed -- at
+#           10, 40, 80 and 120 m, and no gust at any of them
+#   cfs     no gust at any level in either of its two files
+#   aifs    ECMWF's machine-learned run posts no 10fg, where the IFS does
+_NO_GUST_MODELS = frozenset({'nam', 'gefs', 'aigfs', 'aigefs', 'geps',
+                             'cfs', 'aifs'})
+# ...and the reach of the COLLECTOR, which is a different sentence: the field
+# is in the files and this suite has no road to it -- the gap _CEIL_NO_ROAD
+# names for the RRFS ceiling. EMPTY since 2026-09-20: the ECMWF was the one
+# name on it, and _gust_field has an IFS branch now (the same 10fg fetch
+# _dust_fields was already making on that very model), so the gap it stood
+# for is gone rather than described. The AIFS keeps its refusal, but off
+# _NO_GUST_MODELS above, where it belongs: that one is the model's.
+_GUST_NO_KINDS = frozenset()
+# ...and _dust_fields, which collects its OWN gust rather than calling
+# _gust_field, has a road on three kinds only (thredds, nomads_filter,
+# ecmwf). On the ICON and the Datamart every request fell past them into the
+# ECMWF branch, so a GDPS dust chart downloaded IFS fields and drew them
+# under Canada's name -- a wrong chart, which is worse than no chart. That
+# branch is named now, and these two kinds are refused here.
+_DUST_NO_KINDS = frozenset({'icon', 'msc'})
+# The models to offer instead, in one place so the sentences cannot disagree
+# about them (the launcher reads its own list back off MODEL_CANNOT).
+_GUST_ALTS = ("the FrostByte Blend, the HRRR, the RRFS, the NAM 3 km, the "
+              "GFS, the NBM, the ECMWF IFS, ICON or Canada's GDPS/RDPS")
+_DUST_ALTS = ('the FrostByte Blend, the HRRR, the RRFS, the NAM 3 km, the '
+              'NAM, the GFS, the NBM or the ECMWF IFS')
+# ...and the haboob's own list, which is the dust one WITHOUT the IFS: the
+# storm-proximity gate needs a reflectivity and ECMWF's open data has none,
+# which is the refusal run_haboob has always opened with.
+_HABOOB_ALTS = ('the FrostByte Blend, the HRRR, the RRFS, the NAM 3 km, the '
+                'NAM, the GFS or the NBM')
+
+
+def _gust_gap():
+    """Why the active model has no 10 m wind-gust chart, or None. The gate
+    run_gust opens with, and the entry _unsupported_products() makes for the
+    launcher to mirror."""
+    md = _md()
+    if MODEL in _NO_GUST_MODELS:
+        return (f"There's no surface wind gust in the files this suite reads "
+                f"for the {md['label']}, so there's no gust chart from this "
+                f"model — switch the model to {_GUST_ALTS}.")
+    if md['kind'] in _GUST_NO_KINDS:
+        # Nothing is on that set today. It stays as the shape a road-side gap
+        # takes when there is one, so the next model that has the field and
+        # not the fetch is one name rather than a new sentence.
+        return (f"The {md['label']} carries a 10 m wind gust and this suite "
+                f"has no road to it yet — switch the model to {_GUST_ALTS}.")
+    return None
+
+
+def _dust_gap(haboob=False):
+    """Why the active model has no dust or haboob chart, or None.
+
+    A DIFFERENT question from _gust_gap, because _dust_fields collects its
+    own gust: on the THREDDS road a feed that posts none falls back to the
+    sustained 10 m wind with the thresholds scaled -- which is what keeps
+    the NAM 12 km on both dust charts -- and on every other road there is no
+    fallback at all, so 'gust' not in parts is the end of the chart.
+
+    `haboob` only picks which models the sentence offers instead: the IFS
+    draws the plain dust chart and not the haboob one. What is refused is
+    the same for both, because both stand on the same gust."""
+    md = _md()
+    alts = _HABOOB_ALTS if haboob else _DUST_ALTS
+    if md['kind'] == 'thredds':
+        return None           # the sustained 10 m wind stands in for a gust
+    if MODEL in _NO_GUST_MODELS:
+        return (f"The dust charts are gated on the run's own surface gust, "
+                f"and there is none in the {md['label']} files this suite "
+                f"reads — only the THREDDS feeds can fall back to the "
+                f"sustained 10 m wind. Switch the model to {alts}.")
+    if md['kind'] in _DUST_NO_KINDS:
+        return (f"The {md['label']} draws the gust chart, but the dust "
+                f"charts need the gust, a 2 m humidity and a sea-level "
+                f"pressure off one feed, and this suite has no road to that "
+                f"set on this one yet — the gap is ours, not the "
+                f"model's. Switch the model to {alts}.")
+    return None
+
+
 def _unsupported_products():
     """Product names 'all' should SKIP for the active model — the by-design
     gaps every per-product gate would otherwise report as failures (profile
@@ -5829,6 +6245,15 @@ def _unsupported_products():
         # index for a field that is not there and report a failure for a gap
         # that is by design, which is exactly what this function is for.
         skip |= {'simsat'}
+    # The CFS's own gust gap -- the seasonal model is the opposite shape to
+    # the CAMs, a 37-level isobaric ladder over a THIN surface, and neither
+    # of its files carries a wind gust at any level -- is no longer written
+    # out here: it is one name in _NO_GUST_MODELS, and the gust and dust
+    # gates below read it. Its visibility and ceiling come off _vis_gap and
+    # _ceil_gap the same way, and cprecip off _cprecip_gap, which now lets
+    # the chart draw: the CFS files do carry ACPCP, in the same 6-hour
+    # buckets as their APCP, and the bucket walk has a convective variant to
+    # read them with.
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
     if MODEL != 'hrrr' or not 1 <= FHR <= 18:
@@ -5837,10 +6262,21 @@ def _unsupported_products():
         skip |= {'pm25', 'ozone'}
     if FHR > 240:                # ...and GEOS's
         skip |= {'geosdust', 'geosaod'}
-    if MODEL == 'hrrr' or _md()['kind'] == 'ecmwf':
-        skip |= {'cprecip'}
     if _md()['kind'] == 'ecmwf':
         skip |= {'haboob'}
+    # The products whose gap is decided by the very gate the product opens
+    # with (see the block above) rather than by a second copy of its model
+    # list. The dust pair shares one gate: both charts stand on the gust.
+    if _ceil_gap():
+        skip |= {'ceil'}
+    if _vis_gap():
+        skip |= {'vis'}
+    if _cprecip_gap():
+        skip |= {'cprecip'}
+    if _gust_gap():
+        skip |= {'gust'}
+    if _dust_gap():
+        skip |= {'dust', 'haboob'}
     for name, (need, _menu) in _WINDOW_FLOOR.items():
         if FHR < need or need > _cycle_max_fhr():
             skip.add(name)
@@ -6263,9 +6699,16 @@ def run_gust():
     fill is blocks at CONUS scale, run it on the blend): the HRRR off THREDDS
     to F18 and out of its wrfsfc files past that -- so a pinned synoptic run
     carries the blend's near half to F48 at 3 km -- the NAM nest through the
-    grib filter, the GFS beyond. The NAM 12 km NOAAPort feed and ECMWF open
-    data post no gust this suite reads, and say so."""
+    grib filter, the GFS beyond.
+
+    WHICH MODELS ARE REFUSED is not written out here any more: it is
+    _gust_gap(), the one function _unsupported_products() reads too, so the
+    launcher can refuse the pair before it spends a lane on it."""
     md = _md()
+    gap = _gust_gap()
+    if gap:
+        logging.error(gap)
+        return
 
     def _gust_field():
         """This model's surface gust, whichever road it is on."""
@@ -6282,13 +6725,38 @@ def run_gust():
             return _nam3k_field({'lev_' + m.get('gust_level', 'surface'): 'on',
                                  'var_GUST': 'on'},
                                 ('gust', 'i10fg', 'fg10'), what='GUST')
+        if m['kind'] == 'ecmwf':
+            # The IFS open data posts a 10 m gust (10fg) on levtype sfc, and
+            # this is the same one-selector fetch _dust_fields already makes
+            # on this model. The AIFS shares the kind and posts no 10fg at
+            # any step (checked 2026-09-20), so it is turned away here as
+            # well as at the gate -- asking for a field that is not there
+            # would be a failure where the honest answer is a gap.
+            if MODEL in _NO_GUST_MODELS:
+                return None
+            path = _ecmwf_fetch_grib(RUN_DT, _snap_ecmwf(FHR),
+                                     [dict(param='10fg', levtype='sfc')])
+            try:
+                msgs = _read_grib_messages(path)
+                got = next((msgs[n] for n in ('10fg', 'fg10', 'gust')
+                            if n in msgs), None)
+                if got is None:
+                    return None
+                # m/s out, like every other branch: run_gust scales to knots.
+                return _grib_subset(*got, list(wm.EXTENT))
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
         return None
 
     g = tiered_2d(_gust_field)
     if g is None:
-        logging.error(f"No surface gust field for the {md['label']} at "
-                      f"F{FHR:03d}. The gust chart runs on the FrostByte "
-                      f"Blend, the HRRR, the NAM 3 km and the GFS.")
+        # Past the gate, so this model HAS a road to a gust: the field did
+        # not come down. Not a gap -- a fetch that failed at this hour.
+        logging.error(f"The {md['label']} has a surface gust this suite "
+                      f"reads, but none came down for F{FHR:03d}.")
         return
     kt = np.asarray(g[0], dtype='float64') * 1.94384
     fig, ax, tray = _open_chart()
@@ -7257,8 +7725,14 @@ def _dust_fields(want_refc):
       nam   NO gust -> sustained 10 m wind, thresholds scaled (flagged on map)
       hrrr  gust + REFC, NO 2 m RH -> derived from 2 m T/Td, no soil
       nam3k GUST/RH/SOILW/REFC/PRMSL, one grib-filter fetch
-      ecmwf 10fg gust, RH from 2t/2d; no soil, no reflectivity
-    Missing soil -> the renderer's land-mask gate takes over."""
+      ecmwf 10fg gust, RH from 2t/2d; no soil, no reflectivity (the IFS
+            only: the AIFS posts no 10fg, checked 2026-09-20)
+    Missing soil -> the renderer's land-mask gate takes over.
+
+    THREE KINDS AND NO MORE. There is no branch here for the ICON or the
+    Datamart models, and no fallback for a nomads_filter model that posts no
+    gust -- _dust_gap() is where that is said, and nothing reaches this
+    function without a road."""
     md = _md()
     kind = md['kind']
     parts = {}      # name -> (field, lat2d, lon2d)
@@ -7361,7 +7835,12 @@ def _dust_fields(want_refc):
                     os.unlink(path)
                 except OSError:
                     pass
-        else:   # ecmwf
+        elif kind == 'ecmwf':
+            # NAMED, not an else. Every kind without a branch of its own --
+            # the ICON and the Datamart models -- used to land here and
+            # download IFS fields for a run that is not the IFS, then draw
+            # them under the other model's name. _dust_gap() turns those
+            # away above; this branch now answers only for what it is.
             fhr = _snap_ecmwf(FHR)
             sels = [dict(param=p, levtype='sfc')
                     for p in ('10fg', 'msl', '2t', '2d', '10u', '10v')]
@@ -7441,7 +7920,11 @@ def _dust_fields(want_refc):
 def run_dust():
     """Dust / blowing-dust potential at F{FHR} — the CONUS port of the
     Mideast shamal chart on every forecast backend (see _dust_fields for
-    what each feed can gate on)."""
+    what each feed can gate on, and _dust_gap for which feeds cannot)."""
+    gap = _dust_gap()
+    if gap:
+        logging.error(gap)
+        return
     logging.info(f"CONUS dust potential forecast ({_md()['label']}, F{FHR:03d})...")
     f = _dust_fields(want_refc=False)
     if f is None:
@@ -7456,11 +7939,23 @@ def run_dust():
 def run_haboob():
     """Haboob (thunderstorm-outflow dust) potential at F{FHR}: the dust gate
     confined to ~80 km of >=35 dBZ simulated cells. Needs a reflectivity
-    field, so gfs/nam/hrrr/nam3k; ECMWF open data has none -> clean error."""
+    field, so gfs/nam/hrrr/nam3k; ECMWF open data has none -> clean error.
+
+    Everything the plain dust chart cannot do, it cannot do either: one
+    gate, _dust_gap, and the reflectivity is the extra it asks for."""
+    gap = _dust_gap(haboob=True)
+    if gap:
+        logging.error(gap)
+        return
     if _md()['kind'] == 'ecmwf':
-        logging.error("ECMWF open data carries no reflectivity (or convective "
-                      "precip) for the storm-proximity gate — haboob runs on "
-                      "gfs/nam/hrrr/nam3k; the plain dust product works on ECMWF.")
+        # The one haboob gap that is not about the gust, so it is not in
+        # _dust_gap: the IFS draws the plain dust chart and has nothing to
+        # find the storms with. The model list is _HABOOB_ALTS' so the two
+        # sentences cannot come to disagree about who can draw this.
+        logging.error(f"ECMWF open data carries no reflectivity (or "
+                      f"convective precip) for the storm-proximity gate — "
+                      f"the haboob chart runs on {_HABOOB_ALTS}; the plain "
+                      f"dust chart works on the ECMWF.")
         return
     logging.info(f"CONUS haboob potential forecast ({_md()['label']}, F{FHR:03d})...")
     f = _dust_fields(want_refc=True)
@@ -7663,25 +8158,28 @@ def run_ceil():
     category at F{FHR}, sharing wm.render_ceil_chart (and therefore the ladder,
     palette and key band) with the CONUS analysis.
 
-    EVERY MODEL BUT NAM 12 km AND ECMWF, which publish no ceiling anywhere.
+    THE FOUR MODELS WITH A CEILING ROAD (_CEIL_MODELS, hoisted to module scope
+    so the launcher's mirror of this gap reads the same list the gate does).
     GFS and HRRR-through-F18 read the field off the THREDDS relay; HRRR past
     F18 and the NAM 3 km nest read it off the NOMADS grib filter with the
     two-request fetch above, which is what lets the ceiling chart reach the
-    same F048 the visibility product does.
+    same F048 the visibility product does; the NBM posts its own, already AGL.
+
+    Every other model is turned away, for one of two reasons the refusal keeps
+    apart: most of them have no cloud ceiling in the data this suite reads
+    (the NAM 12 km's THREDDS collection and ECMWF's open data both genuinely
+    publish none), while the RRFS posts a ceiling this engine has no road to
+    yet. Saying the second is the first would be a lie about the model.
 
     Every path reduces the model's MSL geopotential height to height above
     ground before drawing (see the ceiling section in weather_maps.py). The
     analysis chart skips that step entirely — RTMA's ceiling is already AGL.
 
-    No ob assimilation: there are no observations at a future valid time.
-
     No ob assimilation: there are no observations at a future valid time."""
     md = _md()
-    if MODEL not in ('hrrr', 'gfs', 'nam3k', 'nbm'):
-        logging.error(f"{md['label']} doesn't publish a cloud-ceiling field, so "
-                      f"there's no ceiling chart from this model — switch the "
-                      f"model to HRRR or the NAM 3 km nest (both resolve low "
-                      f"stratus) or GFS.")
+    gap = _ceil_gap()
+    if gap:
+        logging.error(gap)
         return
     logging.info(f"CONUS cloud ceiling forecast ({md['label']}, F{FHR:03d})...")
     try:
@@ -7753,9 +8251,13 @@ def run_vis():
     F{FHR}, sharing wm.render_vis_chart (and therefore the exact ladder,
     palette and key band) with the CONUS analysis.
 
-    Every model here except ECMWF diagnoses a surface visibility field.
-    ECMWF's open-data set carries no visibility parameter at all, so that
-    backend is turned away with a note rather than silently drawing nothing.
+    Most of the models here diagnose a surface visibility field. The ones that
+    do not are _VIS_NO_KINDS and _VIS_NO_MODELS, hoisted to module scope with
+    their reasons so the launcher's mirror of this gap reads the same list the
+    gate does: Canada's Datamart, DWD's ICON and ECMWF's open data post no such
+    parameter, and the GEFS mean, AIGFS and AIGEFS have no VIS record in their
+    files. Each is turned away with a note rather than left to fail on a
+    missing field halfway through the fetch.
 
     NO OB ASSIMILATION, unlike the analysis: there are no observations at a
     future valid time. What the chart shows is the model's own diagnostic,
@@ -7764,21 +8266,9 @@ def run_vis():
     HRRR reaches past the THREDDS feed's F18 wall through the same wrfsfc
     side door the reflectivity and smoke products use."""
     md = _md()
-    if md['kind'] == 'msc':
-        logging.error(f"The {md['label']} files this suite reads carry no "
-                      f"surface visibility — switch the model to HRRR (best "
-                      f"for fog), RRFS, NAM 3 km, NAM, GFS or NBM.")
-        return
-    if md['kind'] == 'icon':
-        logging.error("ICON's open data posts no surface visibility, so "
-                      "there's no fog chart from it — switch the model to "
-                      "HRRR (best for fog), RRFS, NAM 3 km, NAM, GFS or NBM.")
-        return
-    if md['kind'] == 'ecmwf':
-        logging.error("ECMWF's open-data set doesn't include a surface "
-                      "visibility field, so there's no fog chart from this "
-                      "model — switch the model to HRRR (best for fog), "
-                      "NAM 3 km, NAM or GFS.")
+    gap = _vis_gap()
+    if gap:
+        logging.error(gap)
         return
     logging.info(f"CONUS surface visibility forecast ({md['label']}, F{FHR:03d})...")
     try:
@@ -9181,7 +9671,7 @@ def main(argv=None):
         ('divcon300', '300 hPa divergence/convergence'),
         ('pwat', 'Total precipitable water (entire column)'),
         ('slpprecip', 'MSLP, 1000-500 thickness & latest-step precip'),
-        ('cprecip', 'Convective precip & MSLP (gfs/nam/nam3k only)'),
+        ('cprecip', 'Convective precip & MSLP (models that parameterize convection)'),
         ('ptotal', 'Total precip accumulation, F000 to F'),
         ('sn6', '6-h snowfall, 10:1 (gfs/nam/hrrr)'),
         ('sn12', '12-h snowfall, 10:1 (gfs/nam/hrrr)'),
@@ -9212,8 +9702,10 @@ def main(argv=None):
         ('refc', 'Simulated composite reflectivity + 10 m wind (hrrr/nam3k only)'),
         ('simsat', 'Simulated IR satellite (hrrr/nam3k only)'),
         ('simwv', 'Simulated mid-level water vapor (hrrr only)'),
-        ('vis', 'Surface visibility & flight category / fog (not ecmwf)'),
-        ('ceil', 'Cloud ceiling & flight category (not nam/ecmwf)'),
+        ('vis', 'Surface visibility & flight category / fog (not the Canadian '
+                'or ICON models, ECMWF, the AI models or the GEFS mean)'),
+        ('ceil', 'Cloud ceiling & flight category ('
+                 + '/'.join(_CEIL_MODELS) + ' only)'),
         ('dust', 'Dust / blowing-dust potential (gust + dryness gates)'),
         ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
         ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),

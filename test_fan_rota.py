@@ -1173,7 +1173,29 @@ def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
             ("Simulated Reflectivity (HRRR/NAM3k)", "refc", "GFS"),
             ("Near-Surface Smoke (HRRR)", "smoke", "NAM 3km"),
             ("SB CAPE (Surface-Based)", "sbcape", "ECMWF"),
-            ("Supercell Composite (RM)", "scp", "ICON")):
+            ("Supercell Composite (RM)", "scp", "ICON"),
+            # ...and the flight-category pair, whose gaps lived INSIDE the two
+            # run functions until 2026-09-20 and so were in neither table: the
+            # launcher offered both on every model, a lane was spent, the
+            # engine said its sentence and filed nothing.
+            ("Cloud Ceiling & Flight Category", "ceil", "ECMWF"),
+            ("Surface Visibility & Fog", "vis", "GDPS"),
+            # ...and the surface gust, whose model list lived inside
+            # run_gust's own body the same way ("the gust chart runs on the
+            # FrostByte Blend, the HRRR, the NAM 3 km and the GFS") until
+            # 2026-09-20. Seven models on this row post no gust at all.
+            ("10 m Wind Gusts", "gust", "AIGFS"),
+            # ...and the two charts that stand on that gust, which are NOT
+            # the same question: the dust collector falls back to the
+            # sustained 10 m wind on the THREDDS road, so the NAM 12 km
+            # draws both of these and no gust chart.
+            ("Dust / Blowing Dust", "dust", "GEFS Ensemble"),
+            ("Haboob Potential", "haboob", "AIGEFS"),
+            # ...and the convective share of the rain, whose five separate
+            # refusals were scattered down fetch_accum_precip's own dispatch
+            # until 2026-09-20 and reached this table for only two of the
+            # eight models they applied to.
+            ("Convective Precip & MSLP", "cprecip", "NBM")):
         assert W._FCST_CMD[product] == sub
         _ens_card(card, product, model)
         spec, why = card._fcst_anim_spec()
@@ -1186,6 +1208,86 @@ def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
         for m in named:
             assert sub not in G.MODEL_CANNOT.get(m, ()), \
                 f"{why!r} offers {m}, which cannot draw {sub} either"
+
+    # THE CEILING ON THE RRFS IS OUR GAP, NOT THE MODEL'S. Its files carry
+    # both CEIL and HGT at cloud ceiling; the engine has no road to them yet
+    # (forecast_maps._CEIL_NO_ROAD). The family sentence would say the field
+    # does not exist, which about a 3 km model that resolves low stratus
+    # better than anything else on the row is simply false — so this pair has
+    # a sentence of its own, and it must not claim the RRFS has no ceiling.
+    _ens_card(card, "Cloud Ceiling & Flight Category", "RRFS")
+    why = card._fcst_anim_spec()[1]
+    assert "carry one" in why, why
+    assert "no cloud ceiling in" not in why, why
+
+    # THE IFS'S GUST WAS OURS TOO, and is not a refusal any more: _gust_field
+    # got an ECMWF branch on 2026-09-20 — the same 10fg fetch _dust_fields was
+    # already making on this very model — so the pair draws and the sentence
+    # that described the gap went with it. What is left to check is that the
+    # launcher agrees the chart is offered at all.
+    assert "gust" not in G.MODEL_CANNOT.get("ECMWF", ())
+    assert ("gust", "ECMWF") not in G.GAP_WHY_PAIR
+    # ...and the dust pair on the three feeds that DO post a gust and draw
+    # the gust chart. Until 2026-09-20 _dust_fields had no branch for either
+    # of them and every request fell into the ECMWF one below, so a GDPS dust
+    # chart drew IFS fields under Canada's name.
+    for _m in ("ICON", "GDPS", "RDPS"):
+        _ens_card(card, "Dust / Blowing Dust", _m)
+        why = card._fcst_anim_spec()[1]
+        assert "posts one" in why and "gap is ours" in why, why
+
+    # THE CONVECTIVE SHARE SPLITS THREE WAYS, and the family sentence -- "the
+    # model's files here do not carry it" -- is true of only one of them.
+    # A convection-allowing model has no parameterized convection to record,
+    # which is a fact about the model and not an absence in its files...
+    for _m in ("HRRR", "RRFS"):
+        _ens_card(card, "Convective Precip & MSLP", _m)
+        why = card._fcst_anim_spec()[1]
+        assert "resolves its convection" in why, why
+        assert "do not carry" not in why, why
+    # ...and ICON DOES parameterize its convection and post the result, in
+    # separate rain and snow parts this suite does not read, so that gap is
+    # ours as much as the feed's.
+    _ens_card(card, "Convective Precip & MSLP", "ICON")
+    why = card._fcst_anim_spec()[1]
+    assert "gap is ours" in why, why
+    assert "do not carry" not in why, why
+    # ...and the CFS is the model that came OFF this list the day the rest
+    # went on it. It posts ACPCP in 6-hour buckets rather than as a run
+    # total, which was a gap in the engine's bucket walk and not in the
+    # files, so the walk got a convective variant and the chart draws.
+    _ens_card(card, "Convective Precip & MSLP", "CFS")
+    assert card._fcst_anim_spec()[0] is not None
+
+    # ...and the NAM 12 km is the other half of that split: no gust chart,
+    # both dust charts, because its road is the one with a fallback.
+    _ens_card(card, "10 m Wind Gusts", "NAM")
+    assert card._fcst_anim_spec()[0] is None
+    for product in ("Dust / Blowing Dust", "Haboob Potential"):
+        _ens_card(card, product, "NAM")
+        spec, why = card._fcst_anim_spec()
+        assert spec is not None, f"{product} on the NAM: {why}"
+
+    # THE TWO ECMWF ENTRIES PART COMPANY ON THE CONVECTIVE SHARE, and this
+    # is the one pair in the table where the KIND is the wrong question: the
+    # IFS open data posts no 'cp' at any step and the AIFS posts one at every
+    # step it posts a 'tp' (checked against the live indexes 2026-09-20). The
+    # refusal asked the kind, so the machine-learned run was turned away for
+    # the physical model's gap — offered, a lane spent, nothing filed.
+    _ens_card(card, "Convective Precip & MSLP", "ECMWF")
+    assert card._fcst_anim_spec()[0] is None
+    _ens_card(card, "Convective Precip & MSLP", "ECMWF AIFS")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, f"the AIFS posts cp and must draw it: {why}"
+    assert "cprecip" in spec["command"] and "aifs" in spec["command"]
+    # ...and the engine's own sentence for the IFS points at the AIFS beside
+    # it rather than leaving the pair of them refused together.
+    import forecast_maps as F
+    F.MODEL = "ecmwf"
+    assert "AIFS" in F._cprecip_gap(), F._cprecip_gap()
+    F.MODEL = "aifs"
+    assert F._cprecip_gap() is None
+    F.MODEL = "gfs"          # the engine's MODEL is global; put it back
 
     # ...and the model row outside CONUS is not this row at all: the OCONUS
     # adapters take no --model and carry their own menu.
