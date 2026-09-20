@@ -8129,10 +8129,17 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 self._add_side_header("SECTORS")
                 for key, (label, _box) in self._loose.items():
                     self._add_side_button(key, label)
-        if side and not self._region:
-            self._add_side_header("FULL DISK / FLOATERS")
-            for key, label in side:
-                self._add_side_button(key, label)
+        if side:
+            # A REGION view takes the floater rows only. The whole-disk and
+            # hemisphere entries stay on the index, where they read as a level
+            # up rather than a sideways step out of the page you are on.
+            rows = side if not self._region else [
+                (k, l) for k, l in side if "floater" in k or "meso" in k]
+            if rows:
+                self._add_side_header("FULL DISK / FLOATERS" if not self._region
+                                      else "FLOATERS")
+                for key, label in rows:
+                    self._add_side_button(key, label)
         self._set_side_visible(bool(geo or side))
         self.side_box.addStretch(1)
         self._update_crumb(bird)
@@ -8142,8 +8149,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # have not moved in those few seconds, so re-locate only what's stale.
         meso_fresh = (time.monotonic() - getattr(self, "_meso_at", 0.0)
                       <= self._STALE_S and self._meso_bird == bird)
+        # The floaters ride the index AND the region views, for the same reason
+        # the storm footprints below do: a mesoscale sector parked over the
+        # Plains is exactly what you opened the Plains page to aim at, and
+        # making you back out to the index to find it is the long way round.
+        # _draw_meso_boxes already declines to draw one that falls outside the
+        # panel, so a meso over the Pacific costs a Canada page nothing.
         if self._meso_labels and self._geo_panel is not None \
-                and not self._region and self._zoom is None:
+                and self._zoom is None:
             if meso_fresh:
                 self._draw_meso_boxes(bird)
             else:
@@ -8812,6 +8825,17 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         data = getattr(self, "_meso_data", None)
         if data is None or self._geo_panel is None:
             return
+        # Clear whatever was drawn last. A rebuild has already emptied the
+        # scene, so this is a no-op on that path -- but a second locate without
+        # one (a refresh while the same page is up) would otherwise leave the
+        # old footprint sitting beside the new one, which is the one thing a
+        # box saying where a sector is scanning must never do.
+        for old_item in [it for it in self.scene.items()
+                         if isinstance(it, MesoFootprintItem)]:
+            try:
+                self.scene.removeItem(old_item)
+            except RuntimeError:
+                pass
         panel = self._geo_panel
         pe = panel.extent
         drew = False

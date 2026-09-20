@@ -279,3 +279,68 @@ def test_the_standalone_pickers_do_not():
     a preview to move."""
     assert not hasattr(sector_map.SatSectorMapDialog, "hover_preview")
     assert hasattr(sector_map.SatSectorMapPanel, "hover_preview")
+
+
+# --- the floaters on a region page ---------------------------------------
+_MESO_SATS = {"GOES-East (test)": {"pos": "", "prods": {2: "Red Visible"},
+              "sectors": {
+                  "CONUS": "conus", "Florida": "florida", "Texas": "texas",
+                  "Canada (National)": "ca_e_national",
+                  "Canada: Ontario": "ca_e_ontario",
+                  "Canada: Quebec": "ca_e_quebec",
+                  "Full Disk": "goes_east_fd",
+                  "Mesoscale Floater 1": "east_meso1",
+                  "Mesoscale Floater 2": "east_meso2",
+              }}}
+
+
+def _located(lat, lon, half=4.0):
+    return {"available": True, "center": (lat, lon), "valid": "18:00Z",
+            "sat_id": "19", "box": [lon - half, lon + half,
+                                    lat - half, lat + half],
+            "corners": [(lon - half, lat - half), (lon + half, lat - half),
+                        (lon + half, lat + half), (lon - half, lat + half)]}
+
+
+def test_the_meso_floaters_ride_the_region_views_too():
+    """A mesoscale sector parked over the Plains is exactly what you opened the
+    Plains page to aim at, so the floater rows and their live footprints follow
+    you into a region the way the storm footprints already do. The whole-disk
+    row does not: from inside a region that reads as a sideways step, and it is
+    still one click up on the index.
+
+    Reported as "my mesoscale floater logic is gone" (2026-09-20) -- it was on
+    the index the whole time, one level above where the looking was happening."""
+    p = _quiet(sector_map.SatSectorMapPanel(None, _MESO_SATS, "GOES-East (test)"))
+    _kept.append(p)
+    p.show()
+    app.processEvents()
+    assert p._region is None                     # two regions: opens on the index
+    assert {"east_meso1", "east_meso2", "goes_east_fd"} <= set(p._side_buttons)
+
+    p._on_meso_ready("GOES-East (test)",
+                     {"meso1": _located(37.3, -86.7),
+                      "meso2": _located(37.0, -98.9)})
+    app.processEvents()
+    boxed = lambda: {it.key for it in p.scene.items()
+                     if isinstance(it, MesoFootprintItem)}
+    assert boxed() == {"east_meso1", "east_meso2"}
+    # The row carries where it is pointed right now, not just its name.
+    assert "37.3N 86.7W (18:00Z)" in p._side_buttons["east_meso1"].text()
+
+    p.enter_region("CONUS")
+    app.processEvents()
+    assert p._region == "CONUS"
+    assert boxed() == {"east_meso1", "east_meso2"}          # still on the map
+    assert {"east_meso1", "east_meso2"} <= set(p._side_buttons)
+    assert "goes_east_fd" not in p._side_buttons            # ...but not the disk
+    assert "37.3N 86.7W (18:00Z)" in p._side_buttons["east_meso1"].text()
+
+    # A floater scanning somewhere this page cannot see keeps its row and loses
+    # its box -- the row is how you aim at it, the box is only the preview.
+    p._on_meso_ready("GOES-East (test)",
+                     {"meso1": _located(37.3, -86.7),
+                      "meso2": _located(-20.0, -40.0)})
+    app.processEvents()
+    assert boxed() == {"east_meso1"}
+    assert "east_meso2" in p._side_buttons
