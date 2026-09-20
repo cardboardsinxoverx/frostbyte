@@ -117,6 +117,22 @@ MODELS = {
                  "hrrr.{ymd}/conus/{fn}")),
     'nam3k': dict(
         label='NAM 3 km nest', source='grib_filter', km=3),
+    # THE SEASONAL MODEL, which is here for the opposite reason to the two
+    # above. They were kept out of the parcel products by a thin FEED over a
+    # fine model; the CFS is a coarse model whose own pressure file is deep --
+    # 37 levels to 1 mb with RH on every one of them, a fuller ladder than the
+    # GFS's. It reads down the same NOMADS .idx road forecast_maps already
+    # built for it (`source='grib_filter'` means the caller hands the
+    # downloader in, which is what routes this through _nomads_idx_blob and so
+    # through the CFS's own file naming), and its surface pressure arrives on
+    # the flux file's Gaussian mesh, which _decode and fetch_profile handle.
+    #
+    # `thin=False` because the striding above exists to stop a 3 km mesh
+    # burying the parcel engine in columns. At 1 degree the CFS is already
+    # coarser than the ~12 km those products are read at, and thinning it
+    # further would leave a handful of columns across the country.
+    'cfs': dict(
+        label='CFS v2', source='grib_filter', km=111, thin=False),
 }
 
 _HTTP_TIMEOUT = 240
@@ -387,9 +403,24 @@ def _decode(path, extent, stride, geo):
     """Decode a multi-message GRIB2 file into {(shortName, level): 2-D array},
     cropped and strided. `geo` is a dict used to build (and then reuse) the
     lat/lon grid and crop slices -- pulling eccodes' full latitudes/longitudes
-    arrays for all 130 messages would cost far more than the decode itself."""
+    arrays for all 130 messages would cost far more than the decode itself.
+
+    ONE BLOB CAN HOLD TWO GRIDS. The CAMs this module was written for keep
+    everything on one mesh, but the CFS does not: its isobaric ladder is in
+    the pressure file on a regular 1 degree grid while its surface pressure
+    is in the flux file on the Gaussian one, and both arrive in the same
+    request. So the meshes are kept per SHAPE; the profile's own is the one
+    the ISOBARIC messages are on (never merely the first message seen), and
+    anything that came on another is listed in geo['alt'] for the caller to
+    move across."""
     import eccodes as ec
+    # NCEP packs a wind PAIR into a single GRIB2 message with two fields in
+    # it. Without this, eccodes hands back the U and silently drops the V,
+    # and every shear product built on this stack works from a half-read
+    # file. It is a global eccodes setting and idempotent.
+    ec.codes_grib_multi_support_on()
     out = {}
+    meshes = geo.setdefault('mesh', {})
     with open(path, 'rb') as f:
         while True:
             gid = ec.codes_grib_new_from_file(f)
@@ -400,16 +431,29 @@ def _decode(path, extent, stride, geo):
                 lev = int(ec.codes_get(gid, 'level'))
                 tol = ec.codes_get(gid, 'typeOfLevel')
                 ni, nj = ec.codes_get(gid, 'Ni'), ec.codes_get(gid, 'Nj')
-                if 'rows' not in geo:
+                shape = (nj, ni)
+                m = meshes.get(shape)
+                if m is None:
                     lat = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
                     lon = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
                     lon = np.where(lon > 180.0, lon - 360.0, lon)
                     rows, cols = _crop_box(lat, lon, extent)
-                    geo['rows'], geo['cols'] = rows, cols
-                    geo['lat'] = np.ascontiguousarray(lat[rows, cols][::stride, ::stride])
-                    geo['lon'] = np.ascontiguousarray(lon[rows, cols][::stride, ::stride])
+                    m = meshes[shape] = {
+                        'rows': rows, 'cols': cols,
+                        'lat': np.ascontiguousarray(
+                            lat[rows, cols][::stride, ::stride]),
+                        'lon': np.ascontiguousarray(
+                            lon[rows, cols][::stride, ::stride])}
+                if tol == 'isobaricInhPa' and 'primary' not in geo:
+                    geo['primary'] = shape
+                    geo['lat'], geo['lon'] = m['lat'], m['lon']
+                elif 'lat' not in geo:
+                    # nothing isobaric has been seen yet; stand this one up so
+                    # a caller always has a mesh, and let an isobaric message
+                    # take over if one arrives (the branch above).
+                    geo['lat'], geo['lon'] = m['lat'], m['lon']
                 vals = ec.codes_get_array(gid, 'values').reshape(nj, ni)
-                vals = np.asarray(vals[geo['rows'], geo['cols']][::stride, ::stride],
+                vals = np.asarray(vals[m['rows'], m['cols']][::stride, ::stride],
                                   dtype='float32')
                 # GRIB bitmap-missing cells come back as the message's
                 # missingValue (9999, ~1e20); np.isfinite() says those are
@@ -421,7 +465,9 @@ def _decode(path, extent, stride, geo):
                 except Exception:
                     pass
                 vals[np.abs(vals) > 1e15] = np.nan
-                out[(sn, lev if tol == 'isobaricInhPa' else -1)] = vals
+                key = (sn, lev if tol == 'isobaricInhPa' else -1)
+                out[key] = vals
+                geo.setdefault('alt', {})[key] = shape
             finally:
                 ec.codes_release(gid)
     return out
@@ -453,7 +499,7 @@ def fetch_profile(model, run_dt, fhr, extent, stride=1, want_thermo=True,
         return None
     keys = ['Z'] + (['T', 'RH'] if want_thermo else []) \
                  + (['U', 'V'] if want_winds else [])
-    step = max(1, int(stride) * STRIDE_MULT)
+    step = max(1, int(stride) * STRIDE_MULT) if md.get('thin', True) else 1
     urls = _sources(model, run_dt, fhr) if md['source'] == 'byte_range' else []
     index_cache = {}
     logging.info(f"Fetching the {md['label']}'s full-depth profile "
@@ -532,6 +578,27 @@ def fetch_profile(model, run_dt, fhr, extent, stride=1, want_thermo=True,
                       f"surface pressure, so terrain can't be honored; "
                       f"switch the model to GFS or NAM.")
         return None
+    # ...and if it came on the OTHER grid -- the CFS keeps its ladder in the
+    # pressure file and its surface pressure in the flux file, which is the
+    # Gaussian mesh -- put it on the profile's own before anything compares a
+    # level against it. Both are smooth fields at this resolution, so the
+    # interpolation costs nothing that matters.
+    src = (geo.get('alt') or {}).get(('sp', -1))
+    if src is not None and src != geo.get('primary'):
+        from scipy.interpolate import griddata
+        m = geo['mesh'][src]
+        ok = np.isfinite(psfc)
+        if not ok.any():
+            logging.error(f"The {md['label']} surface pressure came back "
+                          f"empty, so terrain can't be honored.")
+            return None
+        logging.info(f"    surface pressure is on this model's {psfc.shape} "
+                     f"mesh, not the ladder's {geo['lat'].shape}; "
+                     f"interpolating it across.")
+        psfc = np.asarray(
+            griddata(np.column_stack((m['lon'][ok], m['lat'][ok])), psfc[ok],
+                     (geo['lon'], geo['lat']), method='linear'),
+            dtype='float32')
 
     out = {'p': np.asarray([p * 100.0 for p in have], dtype='float64'),
            'T': stack('T') if want_thermo else None,

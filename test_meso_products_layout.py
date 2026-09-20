@@ -411,8 +411,11 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
     of it -- but it is not what you read any more."""
     _products(win)
     assert list(win.fcst_model_rows) == list(win._FCST_MODEL_MAX)
-    assert len(win.fcst_model_rows) == 17, \
-        "all seventeen: two blends, RRFS + ensemble, ICON, GDPS, RDPS, GEFS, GEPS, 3 AI"
+    assert len(win.fcst_model_rows) == 18, \
+        ("all eighteen: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, ECMWF, "
+         "ICON, GDPS, RDPS, GEFS, GEPS, 3 AI, NBM, and the CFS, which joined "
+         "the row on 2026-09-20 when it was moved off UCAR's retired "
+         "collection onto NOMADS")
     assert not win.fcst_model.isVisible(), \
         "the old dropdown is still on the row beside its own replacement"
 
@@ -1168,10 +1171,14 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
     assert st["hours"] == [0, 6, 12, 18, 24, 30, 36, 42, 48]
     assert st["built"] == {} and st["skip"] == []
     assert st["mode"] == "Forecast" and st["region"] == "United States"
+    # fb_codmodels.MODEL_GROUPS' order, group by group. The Climate group had
+    # been written and stood empty: CFS was filtered out of the page by
+    # `name not in known` for as long as the card's own row had no CFS in it,
+    # which it gained on 2026-09-20.
     assert [m["name"] for m in st["models"]] == \
         ["HRRR", "RRFS", "RRFS Ensemble", "NAM 3km", "NAM", "RDPS", "GFS",
          "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "GEPS Ensemble",
-         "ECMWF AIFS", "AIGFS", "AIGEFS", "NBM", "FrostByte Blend"]
+         "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS", "NBM", "FrostByte Blend"]
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
     assert st["window"] == [0, 48] and st["step"] == "6"
     assert [s["label"] for s in st["sectors"]][:2] == \
