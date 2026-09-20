@@ -1160,8 +1160,12 @@ def test_the_rack_opens_on_a_mesoanalysis_page(page):
       console.log(JSON.stringify({before: before, after: rack()}));
     """)
     assert "fill" in got["before"] and "roads" in got["before"]
-    assert got["after"] == ["fill", "roads", "cities", "sat", "radar", "wwa",
-                            "spcww", "disc", "otlk"]
+    # `flow` is the animated-wind layer (2026-09-20), in the MAP group with
+    # the other decisions about what is drawn over the ground. It is here
+    # because this fixture's tile carries u/v; a page without wind has no
+    # such row at all, which test_globe_flow.py pins from the other side.
+    assert got["after"] == ["fill", "roads", "cities", "flow",
+                            "sat", "radar", "wwa", "spcww", "disc", "otlk"]
 
 
 def test_the_fill_has_a_weight_and_it_lives_under_its_switch(page):

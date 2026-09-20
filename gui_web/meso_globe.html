@@ -296,8 +296,44 @@
      painted, because two of them ship and painting both would stack an SST
      map under a shear map and call the result neither. */
   var SG = null, GT = null, JT = null;
+
+  /* ---- the damage-reports payload --------------------------------------
+     The THIRD kind of page this viewer draws (fb_damage_globe): every NWS
+     storm report and damage survey in a window, instead of an analyzed
+     field or a set of live systems. Inert everywhere else -- RP stays null,
+     the reports rack never builds, and not one line of the field path or
+     the tropical path changes.
+
+     RPHAZ is the hazard table, and it arrives IN THE PAYLOAD rather than
+     living here: fb_lsr owns which families exist, what each is called and
+     what color it draws in, and a copy in this file is a copy that goes out
+     of step the first time a family is added. */
+  var RP = null, TK = null, RPHAZ = [], RPMAG = {}, RPEF = {};
+  /* the report under the cursor, for the readout and its ring */
+  var RPHIT = null;
   var LY = {env: "sst", sun: true, iso: true, storms: true, invest: true,
             hist: true,
+            /* THE REPORT LAYERS, one switch per hazard family. Flat keys
+               (rp_<family>) rather than a nested object because the rack's
+               check rows read a single LY key, and a second machinery for
+               one page is a second machinery to keep working.
+
+               SEVERE ON, the rest off. A convective day carries four
+               hundred rain-gauge reports and three tornadoes; a page that
+               opened with all of them would bury the three under the four
+               hundred, which is the exact opposite of what the map is for.
+               The rest are one click away and the rack says how many are
+               behind each. */
+            rp_torn: true, rp_wind: true, rp_hail: true,
+            rp_flood: false, rp_rain: false, rp_winter: false,
+            rp_nonconv: false, rp_other: false,
+            /* ...and what a report LOOKS like. `rpmag` sizes the dot by
+               magnitude, `rpsig` rings SPC's significant-severe ones,
+               `rpsurvey` adds the damage-survey points under the live
+               reports (off: a single outbreak is a thousand rated
+               structures and they are the footnote, not the subject), and
+               `rptrack` draws the rated tornado paths over everything. */
+            rpmag: true, rpsig: true, rpsurvey: false, rptrack: true,
             fcst: true, cone: true, r34: true, det: false, ens: false,
             cons: false, radii: false, fradii: false,
             /* what a forecast dot says beside it, and which thresholds the
@@ -317,6 +353,11 @@
                layer's setting is not a second layer), so it only appears
                while the trails are drawn. */
             trails: false, aml: false, bolus: true,
+            /* ANIMATED FLOW, off by default and deliberately so: every
+               other layer here is drawn once per camera, and this one runs
+               a requestAnimationFrame loop for as long as it is ticked.
+               A reader turns it on; nothing turns it on for them. */
+            flow: false,
             /* the HAND surface analysis (OV.sfc): the coded fronts and
                troughs, TAFB's tropical wave axes, the ITCZ / monsoon
                trough, the analyzed H/L centers, and the live systems in
@@ -4003,6 +4044,15 @@
             data: smp ? (smp.fv === smp.fv ? smp.fv : smp.kt) : null,
             tile: smp ? smp.name : null};
   };
+  /* THE READOUT, from outside the page. FB_TWO asks what the two
+     renderers PAINT at a point; this asks what the page would SAY there,
+     which is the same answer the hover gives and the barbs are drawn
+     from. Its first caller is the animated-wind layer's test, holding
+     FB_FLOW_UV against it: two readings of the wind at one spot that must
+     not be allowed to drift apart. */
+  window.FB_SAMPLE = function (lon, lat) {
+    return sample(Number(lon), Number(lat));
+  };
   var _discCv = document.createElement("canvas");
   /* the drag frame's per-pixel scratch, for the same no-garbage reason
      _ovS exists */
@@ -5681,6 +5731,219 @@
     ctx.restore();
   }
 
+  /* ---- storm reports and damage surveys --------------------------------
+     A report is a point with a PARAGRAPH attached -- somebody stood there
+     and typed what they saw -- so the dot's whole job is to be findable and
+     clickable, and the readout does the talking. That shapes every decision
+     below: the dot is small enough that a squall line reads as a line
+     rather than as a smear, big enough to hit with a mouse, and the only
+     things allowed to change its size are the two that change what it
+     MEANS (how big the hail was, and whether it cleared SPC's significant
+     threshold).
+
+     Drawn quiet-family-first so a tornado report lands ON TOP of the wind
+     and hail reports that share its storm. A tornado under a hail dot is
+     the one mistake this layer cannot make. */
+
+  /* The base dot radius for the camera as it stands. A fixed pixel size is
+     wrong at both ends: 7 px dots at world zoom merge the whole country
+     into one blob, and 2 px dots at county zoom are unhittable. */
+  function rpRadius(vspan) {
+    return Math.max(1.8, Math.min(8, 1.8 + 110 / Math.max(vspan, 4)));
+  }
+
+  /* ...and this report's, with its magnitude in it. Below the family's
+     severe criterion every report draws at the base size: a 0.88 in stone
+     and a 0.75 in stone differ by nothing an eye should be asked to read.
+     The growth is CAPPED so one four-inch stone cannot draw a circle over
+     the county it fell in. */
+  function rpDotR(r, base) {
+    if (!LY.rpmag || r.m == null) return base;
+    var spec = RPMAG[r.k];
+    if (!spec || r.m <= spec.floor) return base;
+    var over = (r.m - spec.floor) / Math.max(spec.big - spec.floor, 1e-6);
+    return base * (1 + 0.55 * Math.min(over, 2.2));
+  }
+
+  function rpOn(kind) { return !!LY["rp_" + kind]; }
+
+  function rpColor(kind) {
+    for (var i = 0; i < RPHAZ.length; i++)
+      if (RPHAZ[i].key === kind) return RPHAZ[i].color;
+    /* A NEUTRAL GRAY, and deliberately not any family's own color. The
+       fallback is for a payload whose hazard table does not mention this
+       kind -- a page baked before a family was added -- and answering it
+       with "other"'s purple would make this function a second, stale copy
+       of a table that rides the wire precisely so there is only one. Gray
+       says "the page does not know what this is", which is the truth. */
+    return "#9AA3B4";
+  }
+
+  function rpLabel(kind) {
+    for (var i = 0; i < RPHAZ.length; i++)
+      if (RPHAZ[i].key === kind) return RPHAZ[i].label;
+    return kind;
+  }
+
+  /* Every report this camera and these switches would draw, in paint
+     order. One walk, shared by the drawer and the hit test, so the thing
+     under the cursor is by construction the thing on the screen. */
+  function rpVisible() {
+    if (!RP) return [];
+    var out = [], i, r;
+    for (i = 0; i < RP.length; i++) {
+      r = RP[i];
+      if (!rpOn(r.k)) continue;
+      if (r.survey && !LY.rpsurvey) continue;
+      out.push(r);
+    }
+    /* quiet first, tornado last: the paint order IS the priority order,
+       and the hit test walks it backwards so the top dot wins the click */
+    out.sort(function (a, b) {
+      var ra = a.survey ? -1 : rpRank(a.k), rb = b.survey ? -1 : rpRank(b.k);
+      return rb - ra;
+    });
+    return out;
+  }
+
+  function rpRank(kind) {
+    for (var i = 0; i < RPHAZ.length; i++)
+      if (RPHAZ[i].key === kind) return RPHAZ[i].rank == null ? 99
+                                                             : RPHAZ[i].rank;
+    return 99;
+  }
+
+  function drawReports(vspan) {
+    if (!RP && !TK) return;
+    var base = rpRadius(vspan), i, p;
+
+    /* THE RATED TRACKS, under the reports. A surveyed path is the
+       CONCLUSION a week of survey work reached; the reports along it are
+       what was called in on the night. Both belong on the map and the
+       conclusion belongs underneath, because the path is continuous and
+       would otherwise draw across every dot it explains. */
+    if (LY.rptrack && TK) {
+      for (i = 0; i < TK.length; i++) {
+        var tk = TK[i], pts = tk.pts || [], any = false;
+        ctx.beginPath();
+        for (var j = 0; j < pts.length; j++) {
+          p = PT(pts[j][0], pts[j][1]);
+          if (!p[2]) { any = false; continue; }   /* around the limb */
+          if (!any) { ctx.moveTo(p[0], p[1]); any = true; }
+          else ctx.lineTo(p[0], p[1]);
+        }
+        /* a casing under the line: EF0 is a pale green and a pale green on
+           a pale field is a line nobody sees */
+        ctx.lineCap = "round"; ctx.lineJoin = "round";
+        ctx.lineWidth = Math.max(3.2, base * 1.5);
+        ctx.strokeStyle = "rgba(0,0,0,.75)"; ctx.stroke();
+        ctx.lineWidth = Math.max(1.8, base * 0.9);
+        ctx.strokeStyle = RPEF[tk.ef] || RPEF.EFU || "#9AA3B4";
+        ctx.stroke();
+      }
+    }
+
+    var vis = rpVisible();
+    for (i = 0; i < vis.length; i++) {
+      var r = vis[i];
+      p = PT(r.x, r.y);
+      if (!p[2]) continue;
+      var rad = r.survey ? Math.max(1.2, base * 0.5) : rpDotR(r, base);
+      /* THE COLOR GOES ON BEFORE THE ARC. A browser does not care -- fill()
+         is what reads fillStyle -- but the headless recorder stamps every op
+         with the context as it stood when the op was made, so setting it
+         first is what lets a test find a report dot by its hazard color
+         instead of guessing which circle on the page it was. */
+      ctx.fillStyle = r.survey
+        ? (RPEF[r.ef] || "rgba(154,163,180,.55)")
+        : rpColor(r.k);
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], rad, 0, 6.283185307179586);
+      /* a SURVEY point draws faint: it is one rated structure, and a
+         thousand of them are the texture of a damage path rather than a
+         thousand separate facts */
+      if (r.survey) {
+        ctx.globalAlpha = 0.55;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      ctx.fill();
+      if (rad > 2.4) {
+        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = "rgba(11,13,18,.85)";
+        ctx.stroke();
+      }
+      /* SPC's significant severe: a white ring, not a bigger dot. At world
+         zoom a size ramp cannot separate a 2 in stone from a 1.25 in one,
+         and the 2 in stone is the story. */
+      if (LY.rpsig && r.sig) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rad + Math.max(2.2, base * 0.7), 0,
+                6.283185307179586);
+        ctx.lineWidth = Math.max(1.1, base * 0.28);
+        ctx.strokeStyle = "rgba(255,255,255,.92)";
+        ctx.stroke();
+      }
+    }
+
+    /* the one under the cursor, armed */
+    if (RPHIT) {
+      p = PT(RPHIT.x, RPHIT.y);
+      if (p[2]) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rpDotR(RPHIT, base) + base * 1.5, 0,
+                6.283185307179586);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "rgba(255,255,255,.95)";
+        ctx.stroke();
+      }
+    }
+  }
+
+  /* The report under (px, py), or null. Walks the paint order BACKWARDS so
+     the dot drawn last -- the one actually on top -- is the one the cursor
+     is pointing at. */
+  function reportAt(px, py) {
+    var vis = rpVisible(), base = rpRadius(spanNow());
+    for (var i = vis.length - 1; i >= 0; i--) {
+      var r = vis[i], p = PT(r.x, r.y);
+      if (!p[2]) continue;
+      var rad = Math.max(5, (r.survey ? base * 0.5 : rpDotR(r, base)) + 3);
+      var dx = p[0] - px, dy = p[1] - py;
+      if (dx * dx + dy * dy <= rad * rad) return r;
+    }
+    return null;
+  }
+
+  /* What the readout says about one report. The remark is the whole point
+     of this page, so it is not truncated here -- the HUD's own styling
+     wraps it, and a survey narrative that runs to four lines is four lines
+     worth reading. */
+  function reportLine(r) {
+    var bits = [];
+    bits.push((r.tt || rpLabel(r.k)).toUpperCase());
+    if (r.m != null) bits.push(r.m + (r.u ? " " + r.u : ""));
+    if (r.ef) bits.push(r.ef);
+    var where = [];
+    if (r.p) where.push(r.p);
+    if (r.c) where.push(r.c + " Co");
+    if (r.s) where.push(r.s);
+    if (where.length) bits.push(where.join(", "));
+    /* "2026-03-11T22:14Z" -> "2214Z 03-11". slice(11, 16) takes the HH:MM
+       and NOT the Z the payload already carries -- taking the tail and
+       appending one gave every report a "2214ZZ". */
+    if (r.t) bits.push(r.t.slice(11, 16).replace(":", "") + "Z " +
+                       r.t.slice(5, 10));
+    if (r.w) bits.push(r.w);
+    if (r.o) bits.push(r.o);
+    if (r.sig) bits.push("SIGNIFICANT");
+    if (r.dea) bits.push(r.dea + " killed");
+    if (r.inj) bits.push(r.inj + " injured");
+    var line = bits.join("  ·  ");
+    return r.d ? line + "\n" + r.d : line;
+  }
+
   function drawStorms(vspan) {
     if (!SG) return;
     var i, j, st, p;
@@ -6898,6 +7161,13 @@
                    "\u00b7 print the bolus count", nTrl]);
       if (nAml)
         rows.push(["check", "aml", null, "Air-mass codes (cP / mT)", nAml]);
+      /* ANIMATED FLOW -- only where a tile actually carries u/v, which is
+         the same test the barbs make. An absent switch where there is no
+         wind, not a dead one. */
+      var nFlow = flowTiles();
+      if (nFlow)
+        rows.push(["check", "flow", null,
+                   "\u2248 Animated wind", nFlow]);
       /* only where an instrument has actually pushed boxes: a page nobody
          handed a sector set has no switch, not a dead one */
       if (SEC && SEC.boxes && SEC.boxes.length)
@@ -7004,10 +7274,44 @@
     return rows;
   }
 
+  /* The reports page's own rack: one row per hazard family that the
+     payload actually carries, then how a report is drawn.
+
+     Built FROM RPHAZ rather than from a list here, so a family added in
+     fb_lsr appears with its label, its color and its count without a
+     second edit in this file. A family with no reports in the window is
+     left out entirely -- a switch for a hazard that did not happen is a
+     switch that can only ever do nothing. */
+  function reportRows() {
+    var rows = [["grp", "Reports"]], i, h, n = 0;
+    for (i = 0; i < RPHAZ.length; i++) {
+      h = RPHAZ[i];
+      if (!h.n) continue;
+      rows.push(["check", "rp_" + h.key, null, h.label, h.n]);
+      n += h.n;
+    }
+    if (!n) rows.push(["note", null, null, "no reports in this window"]);
+    rows.push(["grp", "How they draw"]);
+    rows.push(["check", "rpmag", null, "Size by magnitude", 1]);
+    rows.push(["check", "rpsig", null, "Ring significant severe",
+               (D.meta && D.meta.counts) ? D.meta.counts.sig : 1]);
+    var nTk = TK ? TK.length : 0;
+    var nSv = (D.meta && D.meta.counts) ? D.meta.counts.surveys : 0;
+    if (nTk || nSv) {
+      rows.push(["grp", "Damage surveys"]);
+      rows.push(["check", "rptrack", null, "Rated tornado tracks", nTk]);
+      rows.push(["check", "rpsurvey", null, "Survey points", nSv]);
+    }
+    return rows;
+  }
+
   function buildRack() {
     var el = document.getElementById("lay");
     if (!SG) {
-      renderRack(overlayRows());
+      /* a reports payload keeps the overlay rows -- satellite, radar and
+         the warnings are exactly what a reader wants UNDER these dots --
+         and puts its own groups above them */
+      renderRack(RP ? reportRows().concat(overlayRows()) : overlayRows());
       return;
     }
     /* The environment menu, in the order the BUILDER declares (layer_rank)
@@ -7135,6 +7439,15 @@
     for (i = 0; i < rows.length; i++) {
       var r = rows[i];
       if (r[0] === "grp") { html.push('<div class="grp">' + hEsc(r[1]) + "</div>"); continue; }
+      /* A SENTENCE, not a switch. "Nothing was reported" and "you have not
+         ticked anything" are different facts, and a rack that can only show
+         switches can only show the second one. Same reason a layer that was
+         asked for and came back empty gets a dead row rather than no row. */
+      if (r[0] === "note") {
+        html.push('<div class="grp" style="opacity:.62;font-weight:400">' +
+                  hEsc(r[3]) + "</div>");
+        continue;
+      }
       /* ESCAPED, labels and values both: the environment rows carry the
          payload's own layer_label / iso_label and layer keys, and this
          rack is built as markup */
@@ -7279,6 +7592,7 @@
       /* the Isotherms row belongs to the field that is up: SST has them,
          shear does not, so the rack is REBUILT here rather than resynced */
       buildRack();
+      flowSync();        /* the new environment may or may not carry wind */
       draw();
       return;
     }
@@ -7363,6 +7677,9 @@
       loopArm();
     }
     if (key === "sectors" && !LY.sectors) SEC_HOVER = null;
+    /* the only layer whose switch starts or stops a frame loop rather than
+       changing what the next draw() puts down */
+    if (key === "flow") flowSync();
     if (key === "sat" || key === "radar" || key === "wwa" ||
         key === "spcww" || key === "disc" || key === "otlk" ||
         key === "roads" || key === "fill" || key === "loop" ||
@@ -7529,6 +7846,13 @@
      than the screen can resolve and costs a sixteenth of the inversions. */
   var NIGHT_STEP = 4;
   function drawNight() {
+    /* NOT INTO THE FLOW LAYER'S MASK. flowMask borrows drawInk to learn
+       where the line work and the labels are, and the night wash is not
+       line work -- it is a translucent sheet over the whole dark half of
+       the planet. Masked against, it would erase every streak on the
+       night side; blitted, it would wash that half twice. The wash the
+       reader sees is the one draw() already put on #cv. */
+    if (FLOW_INKING) return;
     if (!LY.sun || !SUN) return;
     var sub = sunAt(SUN_T);
     if (!sub) return;
@@ -8045,9 +8369,17 @@
        tier drawn UNDER the one coarser than it. Same Natural Earth cache
        (and, for counties, the same Census/metpy one) the charts draw
        borders from. */
-    if (typeof COUNTIES !== "undefined" && vspan < 11)
+    /* Counties come in EARLIER, and darker, on a page with no field. Every
+       US storm report is filed against a county by name -- "Bar Co, MS" is
+       what the readout says -- so on the reports globe the county mesh is
+       the thing that makes the readout locatable rather than texture over
+       an analysis. On a field page it stays where it was. */
+    var bareCty = !T.length && !(OV && (LY.sat || LY.radar));
+    if (typeof COUNTIES !== "undefined" && vspan < (bareCty ? 20 : 11))
       strokeLines("COUNTIES", COUNTIES,
-                  TH ? hexA(TH.accent, 0.16) : "rgba(140,180,215,.16)", 0.5);
+                  TH ? hexA(TH.accent, bareCty ? 0.34 : 0.16)
+                     : "rgba(140,180,215," + (bareCty ? ".32" : ".16") + ")",
+                  bareCty ? 0.7 : 0.5);
     /* STATES AND PROVINCES AT EVERY ZOOM, faint where the frame is wide.
        They used to appear only inside 70 degrees, on the argument that an
        admin-1 mesh across a hemisphere is texture rather than geography.
@@ -8069,16 +8401,46 @@
        two-thirds the ink a solid line does at the same weight, and the
        widest frames still sit back: states must read as states without
        competing with the isobars over them. */
+    /* HOW MUCH INK A BORDER NEEDS DEPENDS ON WHAT IS UNDER IT, and until
+       the reports page there was only ever one answer. Every other payload
+       paints a field over the ground -- isotachs, SST, an outlook -- and
+       these weights were tuned against that: a boundary has to be legible
+       without competing with the analysis it crosses, so it sits back.
+
+       A page with NO field is the other case. The reports globe and the
+       storm globe over land leave the bare terrain showing, and the
+       terrain is a pale hillshade: a 1.2 px cyan line at 0.38 alpha over
+       pale gray is a line that is technically drawn and practically not
+       there (Evan, looking at the reports globe: "add state and provincial
+       boundaries" -- they were already on it). So when nothing is painted
+       over the ground the political tiers take the ink the field would
+       otherwise have been competing for.
+
+       Keyed on what is actually PAINTED rather than on a page type: a
+       reports payload that grows a field later, or a storm payload with
+       its ocean switched off, each gets the right answer without either
+       one having to say which it is.
+
+       A RASTER OVERLAY COUNTS AS A FIELD. The Satellite & Radar globe
+       ships no tiles at all -- its picture is the imagery bundle -- so a
+       test on tiles alone would have re-weighted every border on that page
+       for a change that was never about it. Satellite imagery is exactly
+       the busy ground these weights were tuned against. */
+    var bareGround = !T.length && !(OV && (LY.sat || LY.radar));
     if (typeof BORDERS1 !== "undefined") {
-      var b1a = vspan < 70 ? 0.38 : vspan < 160 ? 0.28 : 0.22;
+      var b1a = bareGround ? (vspan < 70 ? 0.85 : 0.70)
+                           : (vspan < 70 ? 0.38 : vspan < 160 ? 0.28 : 0.22);
       strokeLines("BORDERS1", BORDERS1,
                   TH ? hexA(TH.accent, b1a)
                      : "rgba(140,180,215," + b1a.toFixed(2) + ")",
-                  vspan < 70 ? 1.2 : 0.9, [6, 3, 1.5, 3]);
+                  (vspan < 70 ? 1.2 : 0.9) * (bareGround ? 1.5 : 1),
+                  [6, 3, 1.5, 3]);
     }
     if (typeof BORDERS0 !== "undefined")
       strokeLines("BORDERS0", BORDERS0,
-                  TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.45)", 0.9);
+                  TH ? hexA(TH.accent, bareGround ? 0.95 : 0.55)
+                     : "rgba(140,180,215," + (bareGround ? ".85" : ".45") + ")",
+                  bareGround ? 1.5 : 0.9);
     ctx.lineWidth = 1;
 
     /* roads — the major net (Natural Earth's Major Highway / Beltway /
@@ -8860,6 +9222,10 @@
        page the systems ARE the subject and nothing may be drawn across
        them. Inert on a mesoanalysis payload. */
     drawStorms(vspan);
+    /* what actually happened on the ground, over every field and every
+       contour and for the same reason the tropical layer is: on a reports
+       page the reports ARE the subject. Inert on every other payload. */
+    drawReports(vspan);
     /* the world's cities, last of the labels: they take whatever room the
        warnings, the sectors and the systems left (one occupancy list) */
     drawCities(vspan);
@@ -9331,6 +9697,418 @@
     ctx.restore();
   }
 
+  /* ================= ANIMATED FLOW =====================================
+     The wind, moving. Motes released into the u/v grid the barbs are
+     drawn from, each one advected a step at a time and stroked between
+     where it was and where it is, over a buffer that fades instead of
+     clearing -- the fade is what turns a step into a streak, and the
+     streaks are the picture.
+
+     IT IS THE SAME DATA AS THE BARBS. flowUV walks the tile stack in the
+     same precedence sample() does, so a mote over CONUS is carried by the
+     CONUS product and not by the basin underneath it, and what it draws
+     agrees with the barb and the hover readout at the same point. It is
+     bilinear (bilinVal) rather than nearest-node, because a nearest-node
+     advection makes every mote in a cell travel in exactly the same
+     direction and the field comes out as corduroy.
+
+     IT IS NOT REAL TIME, AND ITS SPEED IS SET IN PIXELS. Real time is
+     invisible -- a 30 kt wind crosses about a hundredth of a pixel per
+     frame at globe zoom -- so the motion is scaled. The scale is SCREEN
+     pixels per second per m/s (FLOW_SPEED), divided back into degrees
+     through the same px/deg the barbs are strided by, which means a
+     streak is the same length at any zoom and on either projection. It
+     stays uniform across the map, so the LENGTH of a streak is honestly
+     proportional to the wind speed everywhere on it -- which is the one
+     thing this layer has to get right. A time multiplier was the first
+     try and it is the wrong parameter: it holds degrees constant, so the
+     field crawls at world zoom and tears past when you zoom in.
+
+     WHY IT IS ITS OWN CANVAS. draw() repaints the globe from the camera
+     and the tile stack; a fading trail buffer cannot live in a surface
+     something else clears. So the layer owns a second canvas over #cv
+     (under all the chrome, which sits at z-index 5 and up), and its rAF
+     loop touches nothing the page already draws. When the switch is off
+     the canvas is gone and the loop is not scheduled -- an off layer
+     costs exactly nothing, which is the point: this is the one layer here
+     that runs a frame loop of its own.
+
+     CAMERA CHANGES CLEAR IT. A trail is a path across the GROUND; the
+     moment the globe turns, every streak on the buffer is a path across a
+     camera that no longer exists. The loop watches the projection's own
+     numbers and wipes on any change rather than hooking into the page's
+     drag handlers, which keeps the whole layer to this one block.
+
+     IT HOLDS A BUDGET. Same rule as the boot window's field: it measures
+     what a frame costs it and sheds motes until it fits, so a globe page
+     already carrying 20 MB of borders does not drop to a slideshow
+     because somebody ticked a box. */
+  var FLOW = null;              /* the layer's state, or null while off */
+  var FLOW_SPEED = 4.2;         /* screen px per second, per m/s of wind */
+  var FLOW_LIFE = 3.2;          /* how long a mote runs before it is reborn */
+  var FLOW_BUDGET_MS = 9.0;     /* what one frame of it may cost */
+  var FLOW_MIN = 300, FLOW_MAX = 5200;
+
+  /* The wind at a point, in m/s, from the same tiles and the same
+     precedence the readout uses. Null where no tile in the stack has
+     wind there -- a mote that lands on one is retired, not becalmed. */
+  function flowUV(lon, lat) {
+    for (var si = T.length - 1; si >= 0; si--) {
+      var tt = T[si], e = tt.fex;
+      if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
+      if (!tileHas(e, lon, lat)) continue;
+      var gx = (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1);
+      var gy = tileRow(tt, e, lat);
+      var u = bilinVal(tt.u, tt.nx, tt.ny, gx, gy);
+      if (!(u === u)) continue;
+      var v = bilinVal(tt.v, tt.nx, tt.ny, gx, gy);
+      if (!(v === v)) continue;
+      return [u, v];
+    }
+    return null;
+  }
+
+  /* How many tiles in the stack carry wind at all. The rack row exists
+     only where there is something to animate -- an absent switch, not a
+     dead one, the rule the sector switch keeps. */
+  function flowTiles() {
+    var n = 0;
+    for (var i = 0; i < T.length; i++)
+      if (T[i].nx && T[i].ny && T[i].u && T[i].v) n++;
+    return n;
+  }
+
+  /* Where a new mote goes. Rejection-sampled against the projection
+     itself rather than against a lat/lon box: on a sphere half the planet
+     is behind the camera and on a polar disc most of the square is
+     outside the rim, so seeding by geography alone puts most of the field
+     where it can never be seen. */
+  function flowSeed(p) {
+    for (var tries = 0; tries < 12; tries++) {
+      var lon, lat;
+      if (mode === "flat") {
+        lon = view.lon0 + Math.random() * (view.lon1 - view.lon0);
+        lat = view.lat0 + Math.random() * (view.lat1 - view.lat0);
+      } else {
+        /* uniform on the sphere, so the poles are not oversampled */
+        lat = Math.asin(2 * Math.random() - 1) / DEG;
+        lon = -180 + Math.random() * 360;
+      }
+      var q = PT(lon, lat);
+      if (!q[2]) continue;
+      if (q[0] < 0 || q[0] > W || q[1] < 0 || q[1] > H) continue;
+      p[0] = lon; p[1] = lat;
+      p[2] = Math.random() * FLOW_LIFE;     /* staggered, or they all die together */
+      p[3] = q[0]; p[4] = q[1];
+      p[5] = 1;                             /* 0 while it has no screen point */
+      return;
+    }
+    p[5] = 0;
+  }
+
+  function flowStart() {
+    if (FLOW) return;
+    var el = document.createElement("canvas");
+    el.id = "flowcv";
+    el.style.cssText = "position:absolute;left:0;top:0;width:100%;" +
+                       "height:100%;pointer-events:none;z-index:1;";
+    var wrap = document.getElementById("wrap");
+    if (!wrap) return;
+    wrap.insertBefore(el, cv.nextSibling);
+    FLOW = {el: el, g: el.getContext("2d"), P: [], n: 0,
+            last: 0, ms: 0, raf: 0, cam: "", wipe: true,
+            /* the line-work mask, and which camera it was drawn for */
+            ink: null, inkCam: "", camAt: 0};
+    flowResize();
+    FLOW.raf = requestAnimationFrame(flowFrame);
+  }
+
+  /* WHAT THE ANIMATION MUST NOT COVER (Evan, 2026-09-20). The line work
+     is how a reader locates what the field is telling them -- the
+     coastlines, the graticule and its numbers, the labels, the color bar,
+     the keys, the watermark -- and this page's own stated order puts all
+     of it over the fill. A layer drawn on top of #cv would invert that.
+
+     So the streaks are CUT to it. drawInk already knows how to render the
+     whole line-work pass into a canvas of its own (that is how the loop
+     player caches it), and the three plates that draw after it take the
+     same retargeted ctx. Rendered once per settled camera, that canvas is
+     a mask: one destination-out blit a frame erases every streak pixel
+     that falls under something the reader has to read.
+
+     MASK RATHER THAN RE-BLIT, because some of what is in there is
+     translucent -- a watch polygon, an outlook fill -- and painting those
+     a second time over the streaks would darken them where this layer
+     happens to be on.
+
+     ONCE PER SETTLED CAMERA, because it is the ~60 ms pass the loop's
+     whole cache exists to avoid paying twice. While the camera is moving
+     there is no mask and the layer does not stroke at all: a trail is a
+     path across ground that is sliding under it anyway. */
+  var FLOW_INKING = false;
+
+  function flowMask() {
+    var c = FLOW.ink || (FLOW.ink = document.createElement("canvas"));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    var hold = ctx;
+    FLOW_INKING = true;
+    try {
+      drawInk(c);                  /* retargets ctx, clears c, restores ctx */
+      ctx = c.getContext("2d");
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      drawSketchOver();            /* the analyst's pencil is read over all */
+      drawColorbar();
+      drawOvKeys();
+      drawWatermark();
+      ctx = hold;
+      FLOW.inkCam = FLOW.cam;
+    } catch (e) {
+      ctx = hold;
+      FLOW.inkCam = "";            /* no mask: the layer holds off stroking */
+    }
+    FLOW_INKING = false;
+  }
+
+  function flowStop() {
+    if (!FLOW) return;
+    if (FLOW.raf) cancelAnimationFrame(FLOW.raf);
+    if (FLOW.el && FLOW.el.parentNode) FLOW.el.parentNode.removeChild(FLOW.el);
+    FLOW = null;
+  }
+
+  function flowResize() {
+    if (!FLOW) return;
+    FLOW.el.width = cv.width;
+    FLOW.el.height = cv.height;
+    /* One mote per ~1100 device pixels, which holds the density steady
+       from a docked pane to a maximized window. */
+    var want = Math.round(cv.width * cv.height / 1100);
+    FLOW.n = Math.max(FLOW_MIN, Math.min(FLOW_MAX, want));
+    FLOW.P = [];
+    for (var i = 0; i < FLOW.n; i++) {
+      var p = [0, 0, 0, 0, 0, 0];   /* lon, lat, age, px, py, alive */
+      flowSeed(p);
+      FLOW.P.push(p);
+    }
+    FLOW.wipe = true;
+  }
+
+  /* The camera as a string. Cheaper than tracking every handler that can
+     move it, and it cannot go stale. */
+  function flowCam() {
+    return mode + "|" + W + "x" + H + "|" +
+           (mode === "flat"
+              ? view.lon0.toFixed(3) + "," + view.lon1.toFixed(3) + "," +
+                view.lat0.toFixed(3) + "," + view.lat1.toFixed(3)
+              : O.clon.toFixed(3) + "," + O.clat.toFixed(3) + "," +
+                O.R.toFixed(2) + "," + P.lon0.toFixed(3));
+  }
+
+  function flowFrame(ts) {
+    if (!FLOW) return;
+    FLOW.raf = requestAnimationFrame(flowFrame);
+    var t0 = (typeof performance !== "undefined" && performance.now)
+               ? performance.now() : Date.now();
+    if (!FLOW.last) FLOW.last = ts || t0;
+    var dt = ((ts || t0) - FLOW.last) / 1000;
+    FLOW.last = ts || t0;
+    if (!(dt > 0)) return;
+    if (dt > 0.1) dt = 0.1;             /* a stall is one step, not a jump */
+
+    /* A LOOP LAP OWNS THE MAP. #cv is being repainted from cached frames
+       on its own clock; a second animation over it is two clocks on one
+       map, and the streaks would be laid over hours they were not drawn
+       from. The layer holds its breath and comes back wiped. */
+    if (LOOP && LOOP.timer) { FLOW.wipe = true; return; }
+
+    /* This loop runs BETWEEN draws, so it cannot inherit the camera trig
+       draw() sets up: it takes its own. Four trig calls. */
+    W = cv.width; H = cv.height;
+    syncProj();
+
+    if (FLOW.el.width !== cv.width || FLOW.el.height !== cv.height) {
+      flowResize();
+    }
+    var cam = flowCam();
+    if (cam !== FLOW.cam) {
+      FLOW.cam = cam;
+      FLOW.wipe = true;
+      FLOW.camAt = t0;
+      FLOW.inkCam = "";
+    }
+    /* A camera that is still moving gets a wiped, empty layer and nothing
+       else: the mask for it does not exist yet, and streaks laid down
+       without one are streaks over the labels. Settled is 180 ms without
+       a change -- just PAST the page's own 140 ms fine-redraw debounce, so
+       the mask is taken from the settled frame's geometry rather than from
+       the coarse one drawn mid-drag. */
+    if (FLOW.inkCam !== FLOW.cam) {
+      FLOW.g.setTransform(1, 0, 0, 1, 0, 0);
+      FLOW.g.clearRect(0, 0, FLOW.el.width, FLOW.el.height);
+      FLOW.wipe = false;
+      if (t0 - (FLOW.camAt || 0) < 180) return;
+      flowMask();
+      if (FLOW.inkCam !== FLOW.cam) return;
+      /* the motes were seeded against the old camera */
+      for (var si = 0; si < FLOW.P.length; si++) flowSeed(FLOW.P[si]);
+      FLOW.wipe = true;
+    }
+
+    var g = FLOW.g;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    if (FLOW.wipe) {
+      g.clearRect(0, 0, FLOW.el.width, FLOW.el.height);
+      FLOW.wipe = false;
+    } else {
+      /* fade toward transparent: multiply what is there by its own alpha,
+         so the globe under this canvas keeps showing through */
+      g.globalCompositeOperation = "destination-in";
+      g.fillStyle = "rgba(0,0,0,0.92)";
+      g.fillRect(0, 0, FLOW.el.width, FLOW.el.height);
+    }
+    g.globalCompositeOperation = "source-over";
+    g.lineCap = "butt";
+
+    /* m/s -> screen px -> degrees on the ground. pxDeg is the same
+       number drawBarbs strides by, so the two layers are measuring the
+       map the same way. */
+    var pxDeg = (mode !== "flat") ? O.R * DEG
+                                  : W / Math.max(1e-6, view.lon1 - view.lon0);
+    var degPerPx = 1 / Math.max(pxDeg, 1e-6);
+    var step = dt * FLOW_SPEED * degPerPx;
+    var P4 = FLOW.P, nP = P4.length, seg = [[], [], [], []];
+    for (var i = 0; i < nP; i++) {
+      var p = P4[i];
+      p[2] += dt;
+      if (p[2] > FLOW_LIFE) { flowSeed(p); continue; }
+      if (!p[5]) { flowSeed(p); continue; }
+      var uv = flowUV(p[0], p[1]);
+      if (!uv) { flowSeed(p); continue; }
+      var cosl = Math.cos(p[1] * DEG);
+      if (cosl < 0.05) cosl = 0.05;           /* the pole is not a wall */
+      var lon = p[0] + uv[0] * step / cosl;
+      var lat = p[1] + uv[1] * step;
+      if (lat > 89.5 || lat < -89.5) { flowSeed(p); continue; }
+      if (lon > 180) lon -= 360; else if (lon < -180) lon += 360;
+      var q = PT(lon, lat);
+      var ox = p[3], oy = p[4], vis = p[5];
+      p[0] = lon; p[1] = lat; p[3] = q[0]; p[4] = q[1]; p[5] = q[2] ? 1 : 0;
+      if (!q[2] || !vis) continue;
+      /* a wrap at the dateline, or a point that swung around the limb,
+         would otherwise be drawn as a line clean across the globe */
+      var dx = q[0] - ox, dy = q[1] - oy;
+      if (dx * dx + dy * dy > 4096) continue;
+      var sp = Math.hypot(uv[0], uv[1]);
+      var b = sp < 8 ? 0 : sp < 18 ? 1 : sp < 32 ? 2 : 3;
+      seg[b].push(ox, oy, q[0], q[1]);
+    }
+
+    /* Four speed lanes, two strokes each: the pen changes eight times a
+       frame instead of once a mote, and faster air is brighter and
+       thicker -- the streak's LENGTH is already the speed, so the ink only
+       has to make the fast ones read first.
+
+       CASED, the way this page cases its labels and its jet axes. The
+       fill under this layer runs from near-black terrain to a saturated
+       magenta isotach, and a single pale stroke disappears into the bright
+       end of that -- which on a wind chart is exactly where the reader is
+       looking. A dark casing under a pale line reads on both. */
+    var lit = TH ? "20,26,34" : "228,244,255";
+    var cas = TH ? "255,255,255" : "4,10,18";
+    var alpha = [0.26, 0.38, 0.52, 0.70], wid = [0.9, 1.1, 1.4, 1.8];
+    var pass, b2, j, sg;
+    for (pass = 0; pass < 2; pass++) {
+      for (b2 = 0; b2 < 4; b2++) {
+        sg = seg[b2];
+        if (!sg.length) continue;
+        g.strokeStyle = "rgba(" + (pass ? lit : cas) + "," +
+                        (pass ? alpha[b2] : alpha[b2] * 0.62) + ")";
+        g.lineWidth = wid[b2] + (pass ? 0 : 1.5);
+        g.beginPath();
+        for (j = 0; j < sg.length; j += 4) {
+          g.moveTo(sg[j], sg[j + 1]);
+          g.lineTo(sg[j + 2], sg[j + 3]);
+        }
+        g.stroke();
+      }
+    }
+
+    /* UNDER THE LINE WORK. Everything the reader reads the map BY was
+       rendered into FLOW.ink for this camera; one destination-out blit
+       takes the streaks out from under all of it at once. */
+    if (FLOW.ink) {
+      g.globalCompositeOperation = "destination-out";
+      g.drawImage(FLOW.ink, 0, 0);
+      g.globalCompositeOperation = "source-over";
+    }
+
+    var t1 = (typeof performance !== "undefined" && performance.now)
+               ? performance.now() : Date.now();
+    FLOW.ms = FLOW.ms ? FLOW.ms * 0.85 + (t1 - t0) * 0.15 : (t1 - t0);
+    flowRetune();
+  }
+
+  /* Hold the layer to its frame budget by changing how many motes there
+     are, clamped at each end so a slow machine stops at a thin field
+     rather than at an empty one. */
+  function flowRetune() {
+    if (!FLOW) return;
+    var n = FLOW.P.length;
+    if (FLOW.ms > FLOW_BUDGET_MS && n > FLOW_MIN) {
+      FLOW.P.length = Math.max(FLOW_MIN, n - Math.max(1, Math.round(n * 0.12)));
+      FLOW.ms = FLOW_BUDGET_MS * 0.9;
+    } else if (FLOW.ms < FLOW_BUDGET_MS * 0.5 && n < FLOW.n) {
+      var add = Math.min(Math.max(1, Math.round(n * 0.08)), FLOW.n - n);
+      for (var i = 0; i < add; i++) {
+        var p = [0, 0, 0, 0, 0, 0];
+        flowSeed(p);
+        FLOW.P.push(p);
+      }
+      FLOW.ms = FLOW_BUDGET_MS * 0.9;
+    }
+  }
+
+  /* The switch, and the one place that decides whether the layer exists:
+     it is ticked, the page has a tile with wind on it, and this build has
+     a requestAnimationFrame to schedule on. (fb_headless.js has one, but
+     it queues callbacks for the harness to drain rather than running a
+     clock -- which is harmless here, because nothing under the harness
+     ticks the row.) A loop lap is handled the other way, inside
+     flowFrame: it is a pause, not a teardown. */
+  function flowSync() {
+    if (LY.flow && flowTiles() && typeof requestAnimationFrame === "function")
+      flowStart();
+    else
+      flowStop();
+  }
+
+  /* The layer from outside the page, for the same reason FB_LAYER is
+     exported: the headless harness has no pointer to tick a rack row with,
+     and everything above this line lives in the page's closure. FB_LAYER
+     ("flow", true) is still the switch -- these only ANSWER.
+
+     FB_FLOW_UV is the one worth pinning: it is what the animation is
+     actually carried by, so a test can hold it against sample() at the
+     same point and catch the day the two stop agreeing. */
+  window.FB_FLOW = function () {
+    if (!FLOW) return {on: false, tiles: flowTiles(), speed: FLOW_SPEED};
+    return {on: true, tiles: flowTiles(), speed: FLOW_SPEED,
+            n: FLOW.P.length, want: FLOW.n,
+            masked: FLOW.inkCam === FLOW.cam && !!FLOW.ink,
+            ms: Math.round(FLOW.ms * 100) / 100,
+            w: FLOW.el.width, h: FLOW.el.height, cam: FLOW.cam,
+            /* how many motes have a screen point this frame -- on a globe
+               most of the field is behind the camera, and a layer drawing
+               nothing looks the same as one that is off */
+            vis: (function () {
+              var k = 0;
+              for (var i = 0; i < FLOW.P.length; i++) if (FLOW.P[i][5]) k++;
+              return k;
+            })()};
+  };
+  window.FB_FLOW_UV = function (lon, lat) { return flowUV(lon, lat); };
+
+
   /* ---- readout: the numbers come from the ARRAY, not from pixels ------ */
   function sample(lon, lat) {
     /* Walk the tiles SMALLEST first, so a point inside CONUS is answered by
@@ -9537,6 +10315,15 @@
       if (hit !== PICK) { PICK = hit; draw(); }
       cv.style.cursor = hit ? "pointer" : "crosshair";
       if (hit) { hud.textContent = stormLine(hit); return; }
+    }
+    /* ...and a REPORT under the cursor answers first for the same reason:
+       on this page the question is what that dot says, and the ground
+       under it is the background to the answer rather than the answer. */
+    if (RP) {
+      var rh = reportAt(px, py);
+      if (rh !== RPHIT) { RPHIT = rh; draw(); }
+      cv.style.cursor = rh ? "pointer" : "crosshair";
+      if (rh) { hud.textContent = reportLine(rh); return; }
     }
     var ll = invPT(px, py);
     if (!ll) {
@@ -10878,6 +11665,19 @@
     SG = D.storms || null;
     GT = D.gtwo || null;
     JT = D.jtwc || null;
+    /* the reports half, or null on every other page. The hazard table, the
+       magnitude ladders and the EF colors all ride the payload: fb_lsr owns
+       them, and a copy kept here would go out of step the first time a
+       family or a rating was added there. */
+    RP = D.reports || null;
+    TK = D.tracks || null;
+    RPHAZ = (D.meta && D.meta.hazards) || [];
+    RPMAG = (D.meta && D.meta.mag_units) || {};
+    RPEF = (D.meta && D.meta.ef_colors) || {};
+    /* RPHIT points into the OUTGOING payload. Kept across a swap it can
+       never match again, so the armed ring would simply stop appearing
+       until the pointer moved -- the same trap PICK is cleared for. */
+    RPHIT = null;
     /* PICK points at an object from the OUTGOING payload; kept across a
        swap it can never match again, so the armed ring would just stop
        appearing until the pointer moved. */
@@ -11013,6 +11813,9 @@
     reliefReady();     /* decodes once; redraws itself when it lands */
     setKeys();
     buildRack();
+    /* A swap can bring wind in or take it away, and the layer must not be
+       left running a loop over a payload that has none. */
+    flowSync();
     gcardRender();     /* an open card follows its areas into the new data */
     if (first) {
       FB.fit(cv); view = fitted(EX);
