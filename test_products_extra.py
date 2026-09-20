@@ -1,12 +1,19 @@
 """The COD-menu products added 2026-09-19: the tables that must agree, and the
 arithmetic behind the new fields. No network, no display."""
+import datetime as dt
 import inspect
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import fb_products_extra as px
+
+
+def _no_psl(*_a, **_k):
+    raise AssertionError("the shipped normals were skipped and NOAA PSL "
+                         "asked for a level the app carries")
 
 
 def test_every_shared_row_matches_the_conus_wrappers():
@@ -192,6 +199,46 @@ def test_the_normal_for_the_date_is_read_off_the_cache_not_the_network(tmp_path,
     a = wm.anomaly_display(np.array([5020.0, 5100.0]), None,
                            np.array([5000.0, 5000.0]), "height_anomaly")
     assert np.isnan(a[0]) and a[1] == pytest.approx(10.0)
+
+
+def test_the_levels_the_products_draw_ship_with_the_app():
+    """500 mb heights and 850 mb temperatures are baked into catalogs/ by
+    scripts/bake_climo_normals.py, so a fresh install can draw an anomaly on
+    a day NOAA PSL is having a bad one — 2026-09-20, when every
+    psl.noaa.gov/thredds path answered 503 for hours and took both anomaly
+    products with it. Cache pointed at nothing, the fetch fused shut: the
+    normals still arrive, and what arrives is the atmosphere."""
+    import os
+    import fb_climo
+    for var, lev in (("hgt", 500), ("air", 850)):
+        if not os.path.exists(os.path.join(fb_climo._SHIPPED,
+                                           fb_climo._stem(var, lev))):
+            pytest.skip(f"catalogs/{fb_climo._stem(var, lev)} not baked")
+
+    with mock.patch.object(fb_climo, "_CACHE", os.devnull), \
+            mock.patch.object(fb_climo, "_mem", {}), \
+            mock.patch.object(fb_climo, "_fetch", _no_psl):
+        hgt = fb_climo._load("hgt", 500)
+        air = fb_climo._load("air", 850)
+        assert fb_climo.available("hgt", 500)
+
+    for c in (hgt, air):
+        assert c["ltm"].shape == (365, 73, 144)
+        assert c["lat"][0] == 90.0 and c["lon"][0] == 0.0
+        assert np.isfinite(c["ltm"]).all()
+    # 500 mb heights in meters, 850 mb temperatures in kelvin -- a bake that
+    # quietly shipped dam or Celsius would pass every shape check above
+    assert 4500.0 < float(hgt["ltm"].min()) and \
+        float(hgt["ltm"].max()) < 6100.0
+    assert 200.0 < float(air["ltm"].min()) and float(air["ltm"].max()) < 320.0
+    # ...and the year is the right way round: July is warmer than January
+    # north of the equator, which no transposed or rolled axis survives.
+    nh = slice(0, 36)                      # 90N .. 2.5N, the file's own order
+    jan = float(air["ltm"][fb_climo.day_index(dt.datetime(2026, 1, 15)),
+                           nh].mean())
+    jul = float(air["ltm"][fb_climo.day_index(dt.datetime(2026, 7, 15)),
+                           nh].mean())
+    assert jul - jan > 5.0, (jan, jul)
 
 
 def test_aifs_is_the_ifs_path_with_its_own_folder_cadence_and_units():
