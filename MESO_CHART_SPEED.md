@@ -174,19 +174,10 @@ Test: `test_a_marker_whose_maker_was_killed_is_not_waited_on`.
    of the input arrays (sha1 of 8 MB is ~10 ms), not samples. Only when
    `FORECAST_HOUR == 0`: a forecast frame is rendered once and its entry
    would never be read. Expect 6.2 -> ~3.8 s.
-2. **A warm render process (fork-per-chart "zygote").** What is left of a
-   small chart is mostly not the chart: interpreter + imports 1.3 s, first
-   draw building county/state paths ~1 s, fonts. `sbcape` is 4.1 s and well
-   over half of it is that. A parent that has imported the engine once and
-   forks a child per chart gives every chart warm imports and warm path
-   caches with full state isolation (the child exits). It is the structural
-   answer to "COD already has it": ~2.5 s off every one of the rota's ~127
-   charts an hour, and a clicked unbuilt chart in ~1.5-4 s. Needs: a handoff
-   at the very top of `weather_maps.py` (before the heavy imports), the
-   client's stdout passed to the child so the lane's parser is unchanged, the
-   child killed when the client dies (re-aim kills the client), exit on any
-   source mtime change (or a stale zygote runs OLD code after an update), an
-   idle timeout, and ~700 MB resident. Its own session; do not bolt it on.
+2. ~~**A warm render process (fork-per-chart "zygote").**~~ DONE, see above:
+   `fb_warm.py`, `sbcape --sector se` 3.6 -> 1.6 s on the rota's ~127 charts
+   an hour, both roads byte-identical. It came in at 206 MB, not the ~700 MB
+   guessed here, and the saving is 2.0 s rather than 2.5 s.
 ### DONE (Claude, 2026-09-20, third commit of the day on this): idea 3
 
 **Cold inputs fetched side by side** -- `wm._prefetch_start` / `_prefetch_join`
@@ -249,79 +240,121 @@ changed under it today (several times): check mtimes per request.
    `horizStride` for the globe; `_pane_trim` re-encodes the PNG savefig just
    encoded (~0.3 s a frame; save the intermediate at compress_level 1).
 
-## START HERE for idea 2 (the warm render process) -- handoff, 2026-09-20
+### DONE (Claude, 2026-09-20, own session): idea 2, the warm render process
 
-Evan wants this next, in its own session. Nothing of it exists yet.
+`fb_warm.py`, plus a fourteen-line hook at the top of `weather_maps.py` and
+`test_warm_render.py` (20). No launcher change: `fb_limits.start_lane`,
+`_ana_aim`'s `proc.kill()`, the watchdogs and the cross-lane budget are all
+untouched, because the process the launcher starts is still the process that
+holds the lane's pipe and still exits with the chart's code. It just does not
+do the rendering.
 
-**Why it is the biggest lever left.** Measured on a warm `sbcape` (SE sector,
-lane conditions) with `scripts/chart_speed/`: 3.3-3.5 s total, of which
-~1.0 s is imports (`weather_maps` 0.83 s + `sat` 0.15 s; a bare
-`import weather_maps, sat` is 1.34 s wall) and ~0.9 s is the FIRST draw
-building the county paths (a second draw of the same figure is 0.2 s). So
-about 2 s of a 3.5 s chart is not the chart. The rota renders ~127 of these an
-hour, each a new Python process.
+**What it is.** A parent imports the engine once and FORKS a child per chart.
+The client sends argv, cwd, the environment and its own scheduling priority
+over a unix socket in the cache dir, passes stdin/stdout/stderr by SCM_RIGHTS
+so the chart writes down the lane's own pipe, and waits for the exit code. The
+parent never renders anything itself -- it only pre-warms the base map (below)
+-- so every child is forked from the same clean post-import state and none of
+the engine's globals had to be made re-entrant.
 
-**The shape.** A parent that has imported the engine once and FORKS a child
-per chart: the child gets warm imports and warm caches for free and full state
-isolation for free (it exits), so none of `weather_maps`' globals (`EXTENT`,
-`ANALYSIS_DT`, `FORECAST_HOUR`, fb_banner's source list, fb_softfail's ledger)
-need to be made re-entrant. `render_hours` already forks frame workers off a
-warm parent this way, so fork-after-import is proven safe in this engine.
-Pre-warming the county/state paths in the parent for the sector being walked
-is what turns the 0.9 s into ~0.
+**Measured, `sbcape --sector se`, lane conditions:**
 
-**Facts a new session would otherwise rediscover:**
-- Lanes are spawned by `frostbyte_gui._ana_build` / `_fan_build` through
-  `fb_limits.start_lane(proc, program, args, env=...)`: a QProcess running
-  `python weather_maps.py <args>` with `FROSTBYTE_OUTPUT=<preview scratch>`,
-  `FB_LITE=1`, `FB_PANE=1` (the fan lane adds `FB_NO_MP4`, `FB_FRAMES_LIVE`,
-  `FB_FAN_NEXT`). BLAS/OpenMP are pinned BY ENV and the child is reniced to 10
-  on `started`, BY PID -- a forked grandchild would not be reniced by the
-  launcher, so the warm parent must nice itself, and it must have been started
-  with the pins (OpenBLAS reads them at load).
-- The launcher reads the lane's MERGED stdout: `fb_ana_rota.reported()` wants
-  the `✅ Saved: <path>` lines, `_fan_read` wants `ANIM_RUN` / `ANIM_HOURS` /
-  `ANIM_FRAME`. The child's output has to reach that same pipe unchanged.
-- The launcher KILLS lanes routinely: `_ana_aim` / `_fan_aim` on every pick of
-  another product (`proc.kill()`), the watchdogs, the Pre-build switch, and
-  closeEvent. Whatever is forked must die when the process the launcher
-  started dies. See the `.fetching` marker bug above for what forgetting this
-  costs, and memory note "the app that will not die".
-- `frostbyte_gui.py` usually has other sessions' uncommitted hunks in it. The
-  least invasive design needs NO launcher change: the handoff goes at the very
-  top of `weather_maps.py`, before the heavy imports (they start at line 11;
-  `if __name__ == "__main__":` is at the bottom, ~line 24114): if a warm
-  parent is listening (a unix socket under the cache dir), send it argv + env
-  + cwd, pass stdout/stderr by SCM_RIGHTS, wait for the exit code, exit with
-  it; if none is listening, start one detached and render normally THIS time.
-  The client stays the process the launcher owns, so kill/watchdog/budget
-  accounting are untouched; the parent watches the client's socket and kills
-  the child when it closes.
-- STALE CODE is the failure with no symptom: a warm parent started before an
-  edit (or an app update) would go on rendering with the old engine. It must
-  check the mtimes of the engine files on every request and exit when any
-  changed. Also an idle timeout (~10 min) and one parent per (interpreter,
-  engine script).
-- Memory: ~700 MB resident for the parent. This machine has had RAM incidents
-  (memory notes "GUI lane resource ceilings", "capped GUI runs"): run proofs
-  under `systemd-run --user --scope -p MemoryMax=...`, never a second GUI.
-- Adapters (`eu_weather_maps.py` and friends) and `forecast_maps.py` import
-  `weather_maps` and patch its fetchers; start with `weather_maps.py` alone
-  (the CONUS analysis rota is the 127-chart case) and leave the rest on the
-  normal path until it is proven.
-- Tests must not leave a parent running or talk to a real one: gate the
-  handoff off under `PYTEST_CURRENT_TEST` and behind `FB_WARM_RENDER=0`.
+    cold process, as it was                3.6 s   (0.99 s of it imports)
+    warm parent, base map not yet warmed   2.4 s
+    warm parent, sector pre-warmed         1.5-1.6 s
 
-**How to prove it:** same chart through both roads, pixel-compared below the
-header (the header carries a clock; analysis `mslp` also ingests live obs, so
-control with a same-mode back-to-back run first), plus `timed.py` wall/CPU,
-plus a kill test: start a chart, SIGKILL the client, confirm the child is gone
-within a second and no `.fetching` marker or half-written PNG is left.
+So **3.6 -> 1.6 s, 2.0 s off every chart**, about 56%. `cpu 0.2s` against
+`wall 1.6s` in `timed.py` is the giveaway that the work happened elsewhere.
+The rota renders ~127 charts an hour.
 
-**Measuring tools now in the repo** (`scripts/chart_speed/`, each with usage
-in its docstring): `timed.py` (lane conditions, wall vs CPU -- look at this
-FIRST), `sampler.py` (where the wall time goes, network waits included),
-`feat_time.py` (each base-map layer's draw and every full-figure draw).
+Where the 2.0 s comes from, measured with `scripts/chart_speed/feat_time.py`
+on two charts in one process: imports 0.99 s, and the first draw 1.11 s
+against 0.30 s for the second -- of which `us_counties` alone is 0.89 s
+against 0.12 s. Those paths are cached against the IDENTITY of the geometry
+objects fb_geoclip hands back, which is why a second chart in the same process
+gets them free and a child forked from an import-only parent does not.
+
+**Pre-warming.** After forking a chart, the parent draws THAT sector's base map
+into a throwaway figure (`prewarm`): `_draw_geo_features` on a bare
+PlateCarree axes, terrain off, figure closed. It fills only pure caches
+(`_COUNTY_FEATURES`, `fb_geoclip._FEATURES` and each `KeptFeature._memo`,
+cartopy's geometry-to-path cache, matplotlib's fonts). Everything a base-map
+draw could otherwise reach -- `_PENDING_GEO`, `EXTENT`, fb_softfail's ledger,
+fb_banner's `_SOURCES`/`_SOURCE_USES`/`_STAMP` -- is snapshotted and put back,
+contents included, lists in place. A warm-up CHART in the parent would have
+been the same trap as a cache that skips the fetch which signs the header:
+one chart's sources on every header the parent ever served.
+
+**Correctness.** Same chart down both roads, rendered inside the same minute:
+**byte-identical**, whole frame, header included -- `sbcape se`, `wind500 ne`,
+`mslp se` (surface blend, live obs and WPC fronts), `vort500 splains`. Across
+a minute boundary the only difference is the valid-time stamp in the header
+(`1618Z · 1218 EDT` vs `1617Z · 1217 EDT`, ~440 px); below the header, 0 of
+~2.3 M pixels, always. A parent that had served `ne`, then `se`, then `ne`
+again leaked nothing between them.
+
+**Two bugs it had, both found by running it rather than by reading it:**
+
+1. **Every chart the parent served was filed under `output/fb_warm/`.** It
+   rendered, it was correct, it was where nobody looks.
+   `weather_maps.OUTPUT_DIR` is `fb_paths.output_dir(create=False)` at MODULE
+   level, and that names the folder from `__main__.__file__` -- which in the
+   parent is fb_warm. Fixed by taking the engine's identity (`sys.argv`,
+   `__main__.__file__`) BEFORE importing it, so every import-time constant is
+   right and the children inherit it. Pinned by
+   `test_the_chart_is_named_after_the_engine_not_the_parent`.
+   **Rule for anything that imports an engine to run it: a script's name is
+   read at import, not at save.**
+2. **`print` does not follow a dup2.** dup2'ing the client's descriptors onto
+   0/1/2 is not enough on its own: `print` writes to the OBJECT `sys.stdout`,
+   and a parent started under anything that replaced it would send every
+   status line somewhere else -- the lane would see an empty pipe and the rota
+   would book a failure. `_become_stdio` rebinds `sys.stdout`/`sys.stderr` onto
+   the descriptors and repoints any logging handler still holding the old one.
+
+**Kept safe:**
+
+- **Stale code.** The parent stamps the mtime and size of the engine and of
+  every FrostByte module it has imported, re-reads them before every job, and
+  on any change stops being findable, finishes the charts already forked, and
+  exits. The client reads the refusal as "nobody took it" and renders the
+  chart itself, with the code on disk. Proven by editing `fb_warm.py` under a
+  running parent mid-session.
+- **A killed lane.** The parent watches the client's socket; end-of-file means
+  the launcher killed the lane, and the chart is SIGKILLed. Measured: the
+  chart was gone **52 ms** after the client was killed, with no half-written
+  PNG and no `.fetching` marker left. It composes with idea 3: a COLD chart
+  forked three fetch children of its own inside the parent's child, and
+  killing the lane took all four, parent still healthy, no orphans. The other
+  direction is `_frame_worker_dies_with`, the frame pool's own helper: if the
+  parent dies, its charts go with it.
+- **The environment is part of the parent's identity**, with the interpreter
+  and the engine. Modules read the environment AS THEY IMPORT -- `fb_paths`
+  fixes OUTPUT_DIR when it loads -- and a forked child cannot undo that. A
+  lane whose environment differs anywhere that could matter gets its own
+  parent rather than a wrong one. Over-signing costs one cold render;
+  under-signing would file charts into the user's real output folder.
+- **Memory.** 206 MB imported, 247 MB with five sectors warm, ~8 MB a sector
+  after that; the ceiling is SPC's eleven sectors plus CONUS. At most two
+  parents alive at once across all keys (`FB_WARM_MAX`), and a client past the
+  ceiling just renders its own chart. A parent exits after 10 min idle, or 3
+  min if it never served anything (a chart typed at a shell should not leave
+  200 MB sitting there). Dead parents' sockets are swept by the next client.
+- **Tests.** Off under pytest and behind `FB_WARM_RENDER=0`; the suite runs
+  its own parent over a stub engine in a scratch folder. Verified the suite
+  leaves no parent running and never touches the real cache dir.
+
+**Left undone, deliberately:**
+
+- Only `weather_maps.py` run as `__main__` hands off. `forecast_maps.py` and
+  the regional adapters import weather_maps and patch its fetchers; they stay
+  on the normal path until this is proven in daily use. The fan lane is
+  therefore untouched.
+- The pre-warm runs on the accept loop, so a request landing during one waits
+  for it (~1 s, once per sector). The rota is serial per lane, so in practice
+  the next request arrives after the current chart.
+- Nothing starts a parent at app launch. The first chart of a session pays the
+  old price and starts one for the rest.
 
 ## How to verify in the running app
 
@@ -337,6 +370,22 @@ cd /mnt/fast/frostbyte_project
 # (48), test_meso_global (97), test_check_scripts (13), test_pane_look (11).
 ```
 
+The warm render process, which has no GUI side at all:
+
+```bash
+.venv-1/bin/python3 -m pytest -o addopts="" -rfE test_warm_render.py   # 20
+# by hand: the parent is started by the first chart and is not needed to
+# READ one, so just run the same chart twice in one shell and watch the wall
+# time fall. `timed.py`'s `cpu` is the tell -- it drops to ~0.2 s, because
+# the work is no longer in this process's tree.
+FROSTBYTE_OUTPUT=/tmp/x FB_LITE=1 FB_PANE=1 FB_WARM_LOG=1 \
+  .venv-1/bin/python3 scripts/chart_speed/timed.py \
+  .venv-1/bin/python3 weather_maps.py sbcape --sector se --no-roads
+# the parent for the CURRENT environment, if there is one:
+.venv-1/bin/python3 -c "import fb_warm,os;print(open(fb_warm._lock_path(\
+  fb_warm.identity(os.path.abspath('weather_maps.py')))).read())"
+```
+
 Lane-level (nice 10, real network; do not launch a second GUI):
 
 - Forecast NAM 12 km, any upper-air product, first hour of a cold 12-h piece
@@ -350,6 +399,9 @@ Lane-level (nice 10, real network; do not launch a second GUI):
 | `FB_SFC_BLEND_CACHE=0` | on | old blend every chart |
 | `FB_UA_INTERP_CACHE=0` | on | upper-air gridder runs every chart |
 | `FB_PARALLEL_FETCH=0` | on | cold inputs fetched one after another |
+| `FB_WARM_RENDER=0` | on | no warm parent; every chart is its own process |
+| `FB_WARM_MAX=N` | 2 | warm parents allowed alive at once, all keys |
+| `FB_WARM_LOG=1` | off | the parent says what it takes, declines and kills |
 | `FB_NCSS_PARALLEL=1` | 3 | serial NCSS downloads (groups still split) |
 | `FB_GEOCLIP=0` | on | Claude's base-map cache off |
 | `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |

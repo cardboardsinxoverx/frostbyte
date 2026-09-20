@@ -24,6 +24,20 @@ import fb_paths
 import fb_pane                # the look of a chart read INSIDE the Charts page
 import fb_softfail            # the ledger every soft catch below reports to
 # --- end FrostByte paths ---
+
+# --- the warm render process (see fb_warm.py) ------------------------------
+# Almost none of what a lane spends on a small chart is the chart: the imports
+# below are ~1.0 s, and the first draw another ~1.0 s building county and state
+# paths, out of a 3.4 s `sbcape --sector se` (2026-09-20). A parent that has
+# already paid both renders the same command line in ~1.1 s. If one is
+# listening for this interpreter, this engine and this environment, hand it the
+# job and exit with its result; if none is, this returns at once and the chart
+# renders here exactly as it always has. Before the heavy imports, because
+# skipping them is the point.
+if __name__ == "__main__":
+    import fb_warm
+    fb_warm.handoff()
+# --- end warm render process ---
 import re
 import collections
 import shutil
