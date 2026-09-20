@@ -356,6 +356,17 @@ again leaked nothing between them.
 - Nothing starts a parent at app launch. The first chart of a session pays the
   old price and starts one for the rest.
 
+## Measuring tools
+
+`scripts/chart_speed/`, each with its usage in its docstring:
+
+| Tool | What it answers |
+|---|---|
+| `timed.py` | What a chart costs under lane conditions, **wall against CPU** — look at this FIRST: 139 s of wall and 29 s of CPU is a chart asleep on a socket, and a profiler would have sent you optimizing matplotlib |
+| `sampler.py` | Where the wall time goes, by the deepest function of ours, network waits included |
+| `feat_time.py` | Each base-map layer's draw, and every full-figure draw |
+| `pixcmp.py` | Two charts compared, whole frame and below the header — how a change that is only meant to make a chart faster is proved not to have changed it |
+
 ## How to verify in the running app
 
 Engine edits are picked up by the next lane process; no relaunch needed
