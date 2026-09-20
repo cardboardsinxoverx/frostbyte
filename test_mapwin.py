@@ -2453,12 +2453,15 @@ def test_the_saved_look_is_one_choice_wherever_it_is_offered():
         assert w.saved_look() == "minimal"
         assert all(cb.currentData() == "minimal"
                    for cb in w._saved_look_combos)
-        # The look is no longer pinned onto the RENDER: the engine writes both
-        # from one run, so nothing rides on the child any more.
-        assert w._saved_look_env(wm_cmd) is None
-        assert w._saved_look_env(trop_cmd) is None
+        # The look IS the render again (2026-09-20). For a day the engine
+        # wrote both from one run and the dropdown chose which opened, which
+        # answered "make me the minimal one" by making both.
+        assert w._saved_look_env(wm_cmd) == {"FB_LITE": "1"}
+        assert w._saved_look_env(trop_cmd) == {"FB_LITE": "1"}
         w.set_saved_look("tv")
         assert all(cb.currentData() == "tv" for cb in w._saved_look_combos)
+        assert w._saved_look_env(wm_cmd) is None, \
+            "the broadcast plate is the engine's own default"
     finally:
         w.set_saved_look(was)
 

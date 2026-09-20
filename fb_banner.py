@@ -777,9 +777,21 @@ def _draw_top_lite(fig, title, sub, *, stamp=None, accent=BANNER_ACCENT):
 # drew rather than what this did to it.
 MIN_SUFFIX = '_min'
 
-# Off inside fb_figcapture: an in-app render is a view, not a deliverable, and
-# writes no file to have a twin of.
-_BOTH = _os.environ.get('FB_BOTH_LOOKS', '1') not in ('0', 'false', 'False')
+# OFF by default since 2026-09-20. For a day, a run wrote both looks and the
+# dropdown picked which was OPENED -- which meant every product cost twice the
+# disk, a product made before the twin existed still opened in the look you did
+# not ask for, and "make me the minimal one" was answered by making both and
+# choosing afterwards. Evan: "whats up with this twin crap when it should only
+# be making what I'm requesting, the minimal version."
+#
+# So the look is a property of the RENDER again: the GUI puts FB_LITE=1 on the
+# child when the Saved look is Minimal (_saved_look_env) and the product comes
+# out minimal, under its own name, alone. FB_BOTH_LOOKS=1 still turns the twin
+# machinery on for anything that genuinely wants both from one fetch.
+#
+# Also off inside fb_figcapture: an in-app render is a view, not a deliverable,
+# and writes no file to have a twin of.
+_BOTH = _os.environ.get('FB_BOTH_LOOKS', '') in ('1', 'true', 'True')
 
 
 def both_looks():
@@ -820,7 +832,7 @@ def _added_since(fig, before):
             list(fig.axes[n_ax:]))
 
 
-def note_look(fig, before, draw_lite, draw_plate, extra=None):
+def note_look(fig, before, draw_lite, draw_plate):
     """Record how to redraw this figure's header in either look.
 
     `before` is a _counts() reading from just before the header was drawn; the
@@ -830,24 +842,17 @@ def note_look(fig, before, draw_lite, draw_plate, extra=None):
     -- a header nobody recorded simply does not get a twin, which is the right
     answer for one this module does not own.
 
-    `extra` is for what the diff cannot see: anything the look put somewhere
-    other than the figure's own lists -- inside an axes, or in a piece of
-    figure state. The map family's anti-tamper background and ghost watermark
-    are both (the texture is an axes, but its facecolor change and its
-    once-per-figure guard are not artists at all), and they belong to the
-    look, not to the picture: a file that leaves the app wears them, and the
-    minimal look is the chart as the app itself draws it. Anything with a
-    .remove() does; see weather_maps._Undo for the state ones."""
+    Only the HEADER. The other thing the two looks disagree about -- the
+    anti-tamper texture and the ghost watermark -- is drawn by the products
+    rather than by a header, in a hundred places, so it registers itself where
+    it is drawn and _wear toggles it (fb_watermark.set_visible)."""
     if not before:
         # mark() declines under FB_BANNER_THEME=0, which asks for the legacy
         # header on purpose. With nothing to lift, a swap would stack a second
         # header on the first -- so that figure gets no twin.
         return
     try:
-        owned = _added_since(fig, before)
-        if extra:
-            owned = owned + (list(extra),)
-        fig._fb_look = (owned, draw_lite, draw_plate)
+        fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
     except Exception:
         pass
 
@@ -872,6 +877,17 @@ def _wear(fig, want_lite):
     was, LITE = LITE, bool(want_lite)
     try:
         _lift(fig, owned)
+        # The anti-tamper furniture is part of the look too, and it is drawn
+        # by the PRODUCTS rather than by a header, all over the family -- so
+        # it is toggled here, where every swap passes, instead of being
+        # recorded at a hundred call sites. Before the redraw, because a look
+        # that reclaims the header's band has to be able to SEE past the
+        # texture axes to do it (fb_watermark.set_visible).
+        try:
+            import fb_watermark as _fb_wm
+            _fb_wm.set_visible(fig, not want_lite)
+        except Exception:
+            pass
         before = _counts(fig)
         fig._fb_look = None
         (draw_lite if want_lite else draw_plate)(fig)

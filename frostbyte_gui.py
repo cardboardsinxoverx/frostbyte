@@ -17103,18 +17103,25 @@ class WeatherLauncherApp(QMainWindow):
     def _saved_look_env(self, command):
         """Extra child env for a static run, or None.
 
-        It used to put FB_LITE=1 on the child when the Saved look was Minimal,
-        which made the look a property of the RENDER: you got the one you had
-        picked and the other did not exist. Since 2026-09-19 an engine writes
-        BOTH from one run (fb_banner's dual save — the two looks differ by a
-        header, not by a datum, so the second costs a header swap and a
-        re-encode rather than another four minutes of fetching), and the
-        dropdown says which one to OPEN. So there is nothing to put on the
-        child any more.
+        FB_LITE=1 when the Saved look is Minimal, which makes the look a
+        property of the RENDER: the product comes out in the look you picked,
+        under its own name, and the other one does not exist.
 
-        Kept as the chokepoint rather than deleted: it is still the one place
-        every static run passes through, and FB_BOTH_LOOKS=0 belongs here if
-        the twin ever has to be turned off for a particular job."""
+        For a day (2026-09-19) this returned None and an engine wrote BOTH
+        looks from one run, with the dropdown choosing which was opened. It
+        cost twice the disk for every product, it left anything made before
+        the twin existed opening in the look you did not ask for — and it
+        answered "make me the minimal one" by making both and choosing
+        afterwards. Evan, 2026-09-20: "whats up with this twin crap when it
+        should only be making what I'm requesting, the minimal version". The
+        broadcast plate is what you get by asking for it.
+
+        The one place every static run passes through, which is why the rota
+        lanes ask it too: a background build that ignored the dropdown would
+        leave a storm's deck half broadcast and half minimal depending on
+        which of the two got there first."""
+        if self.saved_look() == "minimal":
+            return {"FB_LITE": "1"}
         return None
 
     def look_path(self, path):
@@ -35417,8 +35424,11 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not made:
             return
         pretty = f"{name} ({sid})" if name and name != sid else sid
-        # ...in the Saved look that is chosen. Both exist on disk; the
-        # dropdown picks which one is put in front of the reader.
+        # A product made under Minimal IS the minimal one, under its own name
+        # (_saved_look_env), so the deck shows what the rota made. look_path
+        # is still asked, for the day in 2026-09-19..20 when a run wrote a
+        # twin as well and a `_min` file may be sitting beside the plate.
+        #
         # OLDEST FIRST onto the deck. storm_products answers newest first,
         # which is what the button's tooltip wants, but a deck reads in save
         # order like every finished run's does -- and the cap, which drops

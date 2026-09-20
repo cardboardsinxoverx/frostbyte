@@ -50,6 +50,50 @@ def lite():
     return bool(LITE)
 
 
+def _remember(fig, *artists):
+    """Keep what this module drew on `fig`, so a look swap can take it off.
+
+    The anti-tamper furniture belongs to the LOOK, not to the picture: its
+    whole job is to protect a file that leaves the app, and the minimal look
+    is the chart as the app itself draws it. Every product that watermarks
+    goes through here, so one register covers the family with no per-product
+    wiring."""
+    if fig is None:
+        return
+    try:
+        got = getattr(fig, '_fb_tamper', None)
+        if got is None:
+            got = fig._fb_tamper = []
+        got.extend(a for a in artists if a is not None)
+    except Exception:
+        pass
+
+
+def set_visible(fig, on):
+    """Show or hide everything this module drew on `fig`. Returns the count.
+
+    HIDDEN, not removed. The texture is an axes carrying a gradient image and
+    forty-odd micro-text artists, and the ghost is an image anchored in the
+    map; rebuilding either would mean keeping the arguments nobody kept.
+
+    Hiding does a second thing removal would not. A hidden axes is invisible
+    to fb_figcapture._reclaim_header_space, and the texture axes spans the
+    whole figure -- so while it was visible it WAS "the largest axes", and the
+    reclaim moved it (nowhere, it already filled the frame) instead of the
+    map. That is why a minimal twin of a whole-figure product came out with a
+    bald band where the broadcast plate's bar had been: the band was there to
+    be reclaimed and the thing that reclaims it was looking at the wrong
+    axes."""
+    n = 0
+    for a in list(getattr(fig, '_fb_tamper', ()) or ()):
+        try:
+            a.set_visible(bool(on))
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
 def _load_rgba(path):
     import numpy as np
     from PIL import Image
@@ -188,6 +232,7 @@ def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
                               fontsize=11, fontweight='bold', color='white',
                               alpha=micro_alpha, zorder=-99, clip_on=True)
         # let the texture bleed through the data panels too
+        _remember(fig, bgax)
         if panels is not None:
             if panels == 'auto':
                 panels = [a for a in fig.axes
@@ -264,6 +309,7 @@ def draw_map_watermark(ax, frac=0.10, pad_frac=0.25, corner='bl', alpha=None,
             xy, xycoords=ax.transAxes, box_alignment=(cx, cy),
             frameon=False, pad=0, zorder=zorder)
         ax.add_artist(box)
+        _remember(getattr(ax, 'figure', None), box)
         return box
     except Exception:
         return None

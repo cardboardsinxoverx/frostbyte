@@ -1590,20 +1590,20 @@ def test_the_stamp_writer_never_raises_on_a_bad_path():
     assert T.write_advisory_stamp("/nonexistent/nope", "EP122026", "29") is None
 
 
-def test_the_rota_pins_no_look_on_its_lane(win):
+def test_the_rota_builds_in_the_look_the_dropdown_asks_for(win):
     """The rota's products land in the SAME folder, under the same names, as
     the ones you make by hand -- so they have to come out the same way.
 
-    Since both looks are written from one run, that means the lane pins
-    NEITHER: no FB_LITE either way, and the engine writes the plate and its
-    twin. A lane that pinned one would leave a storm's deck half broadcast and
-    half minimal depending on which got there first."""
-    for look in ("minimal", "tv"):
+    That means the lane takes the Saved look: FB_LITE on Minimal, nothing on
+    Broadcast. A lane that ignored the dropdown would leave a storm's deck
+    half broadcast and half minimal depending on which got there first --
+    which is what "Open N made" shows you."""
+    for look, want in (("minimal", "1"), ("tv", "")):
         win._trop_auto_plan = lambda **k: [_job()]
         win._look = look
         win._trop_auto_tick()
         proc = win._trop_auto_proc
         assert proc.args, "nothing was launched"
-        assert proc.env.value("FB_LITE") == "", f"{look}: the lane pinned a look"
-        assert proc.env.value("FB_BOTH_LOOKS") in ("", "1"), "the twin was turned off"
+        assert proc.env.value("FB_LITE") == want, \
+            f"{look}: the lane built in the wrong look"
         win._trop_auto_done(_job().key, 0)

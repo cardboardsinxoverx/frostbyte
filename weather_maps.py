@@ -2189,6 +2189,11 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # the second draw would find the slot empty and the twin would come out
     # with no run chip on it.
     stamp = fb_banner.take_stamp()
+    # The map's anti-tamper furniture, once. It belongs to the LOOK -- the
+    # minimal one carries none of it -- but it is the look SWAP that takes it
+    # off and puts it back (fb_watermark.set_visible, from fb_banner._wear),
+    # so it is drawn here rather than inside the per-look draw.
+    _draw_tamper_furniture(fig, ax)
     out = _draw_map_look(fig, title, date_str, x0, width, badge_text, accent,
                          ax, stamp)
     # Capture this map's georeference (click-inspect + GIS export) while the
@@ -2234,7 +2239,6 @@ def _draw_map_look(fig, title, date_str, x0, width, badge_text, accent, ax,
             map_top = pos.y1                # drawn top edge — caps a stacked bar's growth
         except Exception as e:
             logging.warning(f"Header ax-alignment failed, using x0/width: {e}")
-    _extra = _draw_tamper_furniture(fig, ax)
 
     def _again(f, _t=title, _d=date_str, _x=x0, _w=width, _b=badge_text,
                _a=accent, _ax=ax, _s=stamp):
@@ -2244,66 +2248,37 @@ def _draw_map_look(fig, title, date_str, x0, width, badge_text, accent, ax,
         return _draw_map_header(fig, title, date_str, x0, width, badge_text,
                                 accent, ax, stamp, map_top)
     finally:
-        fb_banner.note_look(fig, _mark, _again, _again, extra=_extra)
-
-
-class _Undo:
-    """An 'artist' whose removal is a state restore.
-
-    fb_banner lifts a look by calling .remove() on everything it owns, and the
-    anti-tamper background owns something that is not an artist: the
-    once-per-figure guard that stops it being drawn twice, which has to come
-    off with it or the look can never be put back on."""
-
-    def __init__(self, undo):
-        self._undo = undo
-
-    def remove(self):
-        self._undo()
+        fb_banner.note_look(fig, _mark, _again, _again)
 
 
 def _draw_tamper_furniture(fig, ax):
-    """The anti-tamper texture and the ghost watermark, if this look wears
-    them. Returns what has to come off again for the other look.
+    """The anti-tamper texture and the ghost watermark for this map.
 
-    They are part of the LOOK, not of the picture. Their whole job is to
+    They are part of the LOOK, not of the picture: their whole job is to
     protect a file that LEAVES the app (fb_watermark), and the minimal look is
     the chart as the app itself draws it -- Evan, 2026-09-20: "it shouldnt
-    have the anti tamper background on the minimal version". The header is the
-    one chokepoint every wm-family product (CONUS + sectors, forecast_maps,
-    the regional adapters, cross_section) passes through with the map axes in
-    hand, so stamping here covers them all without touching each save site."""
+    have the anti tamper background on the minimal version". Drawn once, here,
+    because the header is the one chokepoint every wm-family product (CONUS +
+    sectors, forecast_maps, the regional adapters, cross_section) passes
+    through with the map axes in hand; it is the look SWAP that hides them
+    again for the twin (fb_watermark.set_visible, called from
+    fb_banner._wear).
+
+    The FACECOLOR the texture retones to its own dark vignette edge stays
+    retoned in both looks, deliberately: it is near enough to the app's own
+    background to be the right frame for the minimal one too, and the
+    alternative is a twin framed in the bare FIG_BG_COLOR grey."""
     if ax is None or fb_banner.lite():
-        return []
+        return
     try:
         import fb_watermark
-    except Exception:                                # noqa: BLE001
-        return []
-    if fb_watermark.lite():
-        return []
-    extra = []
-    try:
-        done = getattr(fig, '_fb_dynbg_done', False)
-        bgax = fb_watermark.draw_dynamic_background(fig, panels=None)
-        if bgax is not None:
-            # The FACECOLOR it retoned stays retoned, deliberately. It is the
-            # dark edge of the texture's own vignette, near enough to the
-            # app's own background to be the right frame for the minimal look
-            # too -- and the alternative is a twin framed in the bare
-            # FIG_BG_COLOR grey, or worse, white on white where a product
-            # never set one.
-            def _undo(f=fig, _done=done):
-                f._fb_dynbg_done = _done
-            extra += [bgax, _Undo(_undo)]
+        if fb_watermark.lite():
+            return
+        # draw_map_watermark paints the background itself, once per figure,
+        # so the ghost is the only call here.
+        fb_watermark.draw_map_watermark(ax)
     except Exception:                                # noqa: BLE001
         pass
-    try:
-        ghost = fb_watermark.draw_map_watermark(ax)
-        if ghost is not None:
-            extra.append(ghost)
-    except Exception:                                # noqa: BLE001
-        pass
-    return extra
 
 
 def _draw_map_header(fig, title, date_str, x0, width, badge_text, accent, ax,

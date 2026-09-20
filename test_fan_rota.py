@@ -851,10 +851,12 @@ def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
     assert seen["args"] == cmd[1:]
     assert "FB_PANE" not in seen["env"], "the saved chart would be the pane look"
     assert seen["env"]["FROSTBYTE_OUTPUT"] == fb_paths.OUTPUT_DIR
-    # The look is NOT a property of the render any more. Since 2026-09-19 one
-    # run writes BOTH looks and the dropdown says which one is opened (see
-    # _saved_look_env and look_path), so nothing about it rides on the child.
-    assert "FB_LITE" not in seen["env"], "the look was baked into the render"
+    # The look IS a property of the render (2026-09-20): Save makes the one
+    # the dropdown asks for and nothing else. For a day a run wrote both and
+    # the dropdown chose which was opened, which is how a Save on Minimal came
+    # back as a broadcast plate whenever the twin was not there yet.
+    assert seen["env"].get("FB_LITE") == "1", \
+        "Save on Minimal rendered the broadcast plate"
     # one at a time
     assert card._save_full(cmd, lambda *a: got.append(a)) is False
     out = tmp_path / "fcst_gfs_mslp_f012.png"

@@ -36,6 +36,24 @@ import weather_maps as wm                                        # noqa: E402
 ACCENT = (0, 191, 255)          # fb_banner.GLASS_ACCENT, the plate's cyan
 
 
+@pytest.fixture(autouse=True)
+def both_looks_on():
+    """FB_BOTH_LOOKS, which is OFF by default since 2026-09-20.
+
+    A run makes the look that was asked for and nothing else -- the GUI puts
+    FB_LITE on the child for Minimal (Evan: "it should only be making what
+    I'm requesting"). The machinery below is what the flag turns on for a job
+    that genuinely wants both looks out of one fetch, and it is covered here
+    so it still works the day something asks."""
+    was = fb_banner._BOTH
+    fb_banner._BOTH = True
+    fb_banner.install_dual_save()
+    try:
+        yield
+    finally:
+        fb_banner._BOTH = was
+
+
 @pytest.fixture
 def chart(tmp_path):
     """A real map figure, laid out the way the products lay theirs out, with
