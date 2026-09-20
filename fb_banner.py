@@ -1278,6 +1278,14 @@ def set_stamp(text):
     _STAMP = (str(text).strip() or None) if text else None
 
 
+def stamp_pending():
+    """True when a product has already set an explicit stamp for the NEXT
+    banner. The engine's generic run stamp checks this before filling the slot:
+    a center's own clock ('ISSUED 19Z') outranks the cycle a frame came out
+    of, and the two would not fit on one chip anyway."""
+    return _STAMP is not None
+
+
 def note_source(label):
     """Record one dataset this figure is drawn from ('METAR', 'NDBC BUOY',
     'GOES-19 CH9 WV', 'WPC FRONTS', 'HRRR RUN 12Z').

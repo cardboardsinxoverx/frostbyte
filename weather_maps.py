@@ -2157,6 +2157,27 @@ def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7,
         return None
 
 
+def _note_run_stamp():
+    """Fill the banner's pending stamp with the cycle behind this frame.
+
+    Goes in as the STAMP rather than being pasted onto the row, so it reaches
+    both looks from one place -- the broadcast plate's chip and the minimal
+    look's blue row -- and so take_stamp's own de-dup drops the auto-captured
+    'GFS RUN 06Z' that would otherwise say the same thing twice beside it.
+
+    Never over a stamp a product set itself: that one names an issuing
+    center's clock, which outranks the model cycle."""
+    if RUN_STAMP_HOOK is None or fb_banner.stamp_pending():
+        return
+    try:
+        text = RUN_STAMP_HOOK()
+    except Exception as e:                           # noqa: BLE001
+        logging.warning(f"Run stamp hook failed: {e}")
+        return
+    if text:
+        fb_banner.set_stamp(text)
+
+
 def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text="FROSTBYTE", accent=GLASS_ACCENT, ax=None):
     title = sector_title(title)   # --sector localizes every map's title in one place
     # Relabel an OCONUS surface chart's trailing "(GFS)" when the ICON surface
@@ -2197,6 +2218,7 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # place a figure enters the header once. Taken inside the look instead,
     # the second draw would find the slot empty and the twin would come out
     # with no run chip on it.
+    _note_run_stamp()
     stamp = fb_banner.take_stamp()
     # The map's anti-tamper furniture, once. It belongs to the LOOK -- the
     # minimal one carries none of it -- but it is the look SWAP that takes it
@@ -10732,6 +10754,20 @@ FORECAST_F000 = False
 # Minutes into the run, on a sub-hourly frame (0 = not one). Set beside
 # FORECAST_HOUR by forecast_maps' minute runs; read by the minimal header.
 FORECAST_MINUTE = 0
+# WHICH CYCLE DREW THIS FRAME -- a callable returning 'GFS INIT 06Z', or None.
+# The valid time is on every chart already; the run behind it was not, so a
+# 195-hour forecast said when it is FOR and never when it was MADE (Evan,
+# 2026-09-20: "the hour of the model run (00z, etc) needs to be included with
+# the blue text"). Only the surface MSLP product asked for the stamp by hand,
+# so the other eighty forecasts opened with 'FH195 · <valid>'.
+#
+# A HOOK rather than a value because the cycle is resolved lazily, inside the
+# fetch: at the moment a frame's hour is set, the engine does not know it yet,
+# and by the moment its header draws it always does. Installed from an engine's
+# main() -- never at module scope -- so merely importing forecast_maps for its
+# tables cannot stamp a run on someone else's analysis chart; reset_engine()
+# takes it back off.
+RUN_STAMP_HOOK = None
 # One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
 # high-res SURFACE tier actually blended over GFS on the current render (global-
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
@@ -15711,7 +15747,11 @@ def render_geos_dust(f, sub, title, src, file_tag, stamp, extent=None):
         try:
             ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
         except Exception:
-            pass
+            # The isobars themselves drew -- only their numbers are missing,
+            # and this chart carries them for the SHAPE of the flow that moves
+            # the plume rather than for the values. Cosmetic, but on the
+            # ledger: a silent `pass` is how a layer goes missing for good.
+            fb_softfail.note_cosmetic_current('contour labels (slp contours)')
     reset_label_anchors()
     draw_major_cities(ax)
     ax.text(0.008, 0.012, src, transform=ax.transAxes, fontsize=8.5,
@@ -23061,7 +23101,7 @@ _ENGINE_HOOKS = (
     'DRAW_ORIGIN',
     'DRAW_TEMP_STAMPS',
     'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
-    '_ICON_VALID_DT',
+    '_ICON_VALID_DT', 'RUN_STAMP_HOOK',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
     'UA_EXTRA_TIERS', 'SFC_EXTRA_TIERS',
 )

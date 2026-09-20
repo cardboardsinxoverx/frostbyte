@@ -487,12 +487,24 @@ _PIN_CAT = None    # resolved per-run THREDDS catalog URL when RUN_PIN is set
 HRRR_NOMADS_RUN = False   # active HRRR cycle is one THREDDS doesn't carry yet
 
 
-def _banner_run_stamp():
-    """Announce this chart's model INIT cycle for the broadcast banner's chip.
+def _run_stamp_text():
+    """This chart's model INIT cycle, as the header says it — 'GFS INIT 12Z'.
+
     A forecast's sub-bar shows the VALID time, so the run is the official clock
-    that isn't on the chart yet — 'GFS INIT 12Z'."""
-    if RUN_DT is not None:
-        wm.set_banner_stamp(f"{MODEL.upper()} INIT {RUN_DT:%H}Z")
+    that isn't on the chart yet. None until a fetcher has resolved a cycle, and
+    read at DRAW time (wm.RUN_STAMP_HOOK, installed in main) because that is
+    the first moment every frame has one."""
+    return f"{MODEL.upper()} INIT {RUN_DT:%H}Z" if RUN_DT is not None else None
+
+
+def _banner_run_stamp():
+    """Announce the INIT cycle for the broadcast banner's chip by hand.
+
+    The hook in main() does this for every product now; this stays for the one
+    caller that always did it explicitly, and both go through the same text."""
+    text = _run_stamp_text()
+    if text:
+        wm.set_banner_stamp(text)
 
 _DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
 
@@ -8744,6 +8756,13 @@ def main(argv=None):
     # its fan -- where a regional adapter's hour 0 is an analysis. The minimal
     # header's FHxxx reads this (see weather_maps.FORECAST_F000).
     wm.FORECAST_F000 = True
+    # ...and every product of this run says WHICH CYCLE it came out of, beside
+    # the hour and the valid time, instead of the one product that remembered
+    # to stamp it (see weather_maps.RUN_STAMP_HOOK). Installed here in main()
+    # for the same reason DRAW_US_ROADS is: a module that merely imports us for
+    # the model tables must not end up stamping a CONUS forecast run on its own
+    # analysis charts.
+    wm.RUN_STAMP_HOOK = _run_stamp_text
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
     # forecast_maps is run as a subprocess) rather than at module scope, so it

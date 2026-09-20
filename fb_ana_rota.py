@@ -120,8 +120,23 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
 #                                 this they would answer for the new chart
 #                                 for ever -- and on a --run-pinned fan,
 #                                 literally for ever.
+#   forecast_maps.py 2026-09-20  every forecast product now says WHICH RUN
+#                                 drew it -- 'GFS INIT 00Z' ahead of the hour
+#                                 and the valid time, on the blue row and on
+#                                 the plate's chip. Only the surface chart
+#                                 carried it before, so every other frame on
+#                                 disk says when it is FOR and never when it
+#                                 was MADE. Furniture, not data -- but
+#                                 furniture on ONE engine's catalog, which is
+#                                 what this table is for rather than EPOCH_ALL.
+#   arctic/antarctica_forecast_maps.py
+#                    2026-09-20  the same stamp, on the two polar drivers that
+#                                 run fm's products without going through
+#                                 fm.main().
 SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
-                "forecast_maps.py": "2026-09-19-blend"}
+                "forecast_maps.py": "2026-09-20-runstamp",
+                "arctic_forecast_maps.py": "2026-09-20-runstamp",
+                "antarctica_forecast_maps.py": "2026-09-20-runstamp"}
 
 # ...AND THE CHANGE THAT IS NOT ONE CHART.
 #
