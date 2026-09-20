@@ -1177,6 +1177,44 @@ def _databar_line(ident, valid, res=None):
     return "".join(out)
 
 
+# --- the FrostByte mark, for the panels ------------------------------------
+# The rendered products stamp it through sat._frost_title_header; the live
+# panels had nothing, so a frame saved off the map -- a PNG, or every frame of
+# a GIF or an MP4 -- left the building unsigned. It is scene furniture here
+# rather than pixels burned into the drape, for the same three reasons the
+# data bar is: it stays crisp at any zoom, it is not baked into the frames the
+# animation scrubs, and _render_panel draws the scene, so it rides every save
+# without a call site of its own.
+_WM_PIXMAP = {}
+
+
+def _watermark_pixmap():
+    """The ghosted FrostByte emblem as a QPixmap, or None.
+
+    fb_watermark owns the art and the ghosting (it is the same asset the
+    products stamp, so the live map and the file it renders cannot end up
+    wearing two different marks). Built once; QPixmap needs the GUI thread,
+    and every caller here is on it."""
+    if "pm" in _WM_PIXMAP:
+        return _WM_PIXMAP["pm"]
+    pm = None
+    try:
+        import numpy as _np
+        from fb_watermark import resolve_watermark
+        arr = resolve_watermark()
+        if arr is not None:
+            a = _np.ascontiguousarray(_np.asarray(arr, dtype=_np.uint8))
+            h, w = a.shape[:2]
+            img = QImage(a.data, w, h, 4 * w,
+                         QImage.Format.Format_RGBA8888).copy()
+            pm = QPixmap.fromImage(img)
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[sector_map] watermark unavailable "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+    _WM_PIXMAP["pm"] = pm
+    return pm
+
+
 def _res_note(extent, cols):
     """'2.0 km' for a panel drape, or None.
 
@@ -1216,6 +1254,8 @@ class MapPanel:
         # data bar (set_databar): the strip along the map's foot
         self._bar_items = None
         self._bar_line = ""
+        # the FrostByte mark, bottom-right above the bar (set_databar)
+        self._wm_item = None
         # graticule labels (_lay_graticule): the degrees around the margin
         self._grat_items = None
         # Set True when a rebuild supersedes this panel: an in-flight async
@@ -1450,6 +1490,12 @@ class MapPanel:
             # every time the panel is re-laid out.
             self._bar_line = line
             self._place_databar()
+            # THE MARK RIDES WITH THE BAR. Both are the furniture that makes a
+            # frame legible once it has left the app -- what this is, when it
+            # is good for, and who made it -- and hooking the mark here is
+            # what gets it onto every sector of every bird (and the radar and
+            # gauge maps) without a call site each.
+            self._ensure_watermark()
             self._lay_graticule()       # the bottom row of degrees moves up
         except RuntimeError:                    # scene.clear() got there first
             self._bar_items = None
@@ -1461,6 +1507,7 @@ class MapPanel:
                 self.scene.removeItem(it)
             except RuntimeError:
                 pass
+        self.clear_watermark()
         self._lay_graticule()
 
     def _build_databar(self):
@@ -1512,6 +1559,75 @@ class MapPanel:
         br = text.boundingRect()
         text.setPos(self.x0 + (self.width - br.width()) / 2.0,
                     top + (self._BAR_H - br.height()) / 2.0)
+
+    # -- the FrostByte mark ------------------------------------------------
+    # BOTTOM RIGHT, the corner the simple-look render puts it in (see
+    # sat._frost_title_header): the bottom left is where the provider
+    # attribution and the GLM strike-time stamps land, and the live map and
+    # the file it renders must not disagree about where the mark is.
+    _WM_FRAC = 0.10         # of the panel's height
+    _WM_MIN_PX = 16.0       # a region tile is small; the mark still shows
+    _WM_MAX_PX = 140.0      # ...and a full disk is big; it stays a mark
+    _WM_PAD_FRAC = 0.25     # padding, in units of the mark's own height
+
+    def _ensure_watermark(self):
+        """Put (or move) the mark in this panel's bottom-right corner."""
+        if self._cancelled:
+            return
+        if self._wm_item is None:
+            pm = _watermark_pixmap()
+            if pm is None or pm.isNull():
+                return
+            item = self.scene.addPixmap(pm)
+            # The bar's tier: over the imagery and the geography, under the
+            # sector boxes -- the boxes are what the user is aiming with and
+            # nothing may cover them.
+            item.setZValue(-8.8e7)
+            item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            self._wm_item = item
+        self._place_watermark()
+
+    def _place_watermark(self):
+        item = self._wm_item
+        if item is None:
+            return
+        pm = item.pixmap()
+        src_h = max(1.0, float(pm.height()))
+        h = min(self._WM_MAX_PX,
+                max(self._WM_MIN_PX, self.height * self._WM_FRAC))
+        scale = h / src_h
+        item.setScale(scale)
+        w = pm.width() * scale
+        pad = self._WM_PAD_FRAC * h
+        # Above the bar when there is one: the strip lands in the same corner,
+        # and the mark was standing in it up to its ankles.
+        floor = self._BAR_H if self._bar_items is not None else 0.0
+        item.setPos(self.x0 + self.width - pad - w,
+                    self.y0 + self.height - floor - pad - h)
+
+    def _wm_rect(self):
+        """The scene box the mark occupies, or None. The graticule steps
+        around it: a number set half under the emblem is a number nobody can
+        read, and every latitude is labelled on BOTH margins, so dropping the
+        copy that collides loses nothing."""
+        item = self._wm_item
+        if item is None:
+            return None
+        try:
+            pm = item.pixmap()
+            sc = item.scale()
+            pos = item.pos()
+            return QRectF(pos.x(), pos.y(), pm.width() * sc, pm.height() * sc)
+        except RuntimeError:
+            return None
+
+    def clear_watermark(self):
+        item, self._wm_item = self._wm_item, None
+        if item is not None:
+            try:
+                self.scene.removeItem(item)
+            except RuntimeError:
+                pass
 
     def _ensure_lines(self):
         """Put the coastlines back ON TOP of the imagery (cached transparent
@@ -1657,19 +1773,31 @@ class MapPanel:
             if y - half >= top + band and y + half <= bot - band:
                 rows.append((y, _lat_label(v)))
 
+        wm = self._wm_rect()
+
+        def _clear(x, baseline, w):
+            """True unless this number would be set over the mark."""
+            if wm is None:
+                return True
+            return not wm.intersects(
+                QRectF(x, baseline - fm.ascent(), w, fm.height()))
+
         grid, text = QPainterPath(), QPainterPath()
         for x, w, label in cols:
             grid.moveTo(x, top + band)
             grid.lineTo(x, bot - band)
             text.addText(x - w / 2, top + pad + fm.ascent(), f, label)
-            text.addText(x - w / 2, bot - pad - fm.descent(), f, label)
+            base = bot - pad - fm.descent()
+            if _clear(x - w / 2, base, w):
+                text.addText(x - w / 2, base, f, label)
         for y, label in rows:
             grid.moveTo(left + gutter, y)
             grid.lineTo(right - gutter, y)
             base = y + (fm.ascent() - fm.descent()) / 2
+            w = fm.horizontalAdvance(label)
             text.addText(left + pad, base, f, label)
-            text.addText(right - pad - fm.horizontalAdvance(label), base,
-                         f, label)
+            if _clear(right - pad - w, base, w):
+                text.addText(right - pad - w, base, f, label)
 
         if text.isEmpty() and self._grat_items is None:
             return
