@@ -6515,6 +6515,23 @@ def _frame_age_note(ts_str, stale_h=3.0):
 _MRMS_OVERLAY_PRODUCT = "MergedReflectivityQCComposite"
 GLM_PANEL_WINDOW_S = 300.0        # matches sat.GLM_WINDOW_SEC
 GLM_PANEL_BIN_S = 5.0             # matches sat.GLM_AGE_BIN_SEC
+# LIGHTNING IS A LOOP'S WORTH, NOT A FRAME'S. The flashes used to be one
+# windowed pull ending at the NEWEST frame, handed to every frame in the loop
+# -- and paint_glm_on_image draws only what fell in the window ending at the
+# frame it is drawing, which for every frame but the last is empty. So a
+# 48-frame animation played four hours of cloud with lightning on the final
+# picture and nowhere else.
+#
+# The whole loop is fetched now. GLM granules are 20 s each, so full coverage
+# of a deep loop is hundreds of them (measured 2026-09-20: about 3.4 granules
+# a second off the anonymous S3 mirror, and more threads do not move it), and
+# this is the budget that keeps that bounded: the per-frame window shrinks as
+# the loop deepens, down to a floor, so EVERY frame carries its own flashes
+# rather than the newest few carrying all of them.
+GLM_PANEL_MIN_WINDOW_S = 60.0     # never sample less than this per frame
+GLM_PANEL_GRANULES = 200          # granules a whole loop may spend
+_GLM_GRANULE_S = 20.0             # one L2 LCFA granule's coverage
+_GLM_LOAD_WORKERS = 12
 # purple = earliest in the window, red = mid, yellow = newest
 _GLM_STOPS = ((0.0, (0x8B, 0x00, 0xFF)),
               (0.5, (0xFF, 0x20, 0x20)),
@@ -6597,6 +6614,137 @@ def fetch_glm_flashes(bird, end_dt, window_s=GLM_PANEL_WINDOW_S):
         return None
 
 
+def glm_window_for(times, window_s=GLM_PANEL_WINDOW_S,
+                   budget=GLM_PANEL_GRANULES):
+    """The per-frame flash window a loop of `times` can afford to fetch.
+
+    A dozen frames get the full 300 s the products draw; past that the window
+    narrows so the granule count stays near the budget, and it stops narrowing
+    at GLM_PANEL_MIN_WINDOW_S -- a minute of strikes on every frame beats five
+    minutes on one. The number is in the caption, so what a frame is showing
+    is never guesswork."""
+    n = max(1, len(times or ()))
+    per = max(1.0, float(budget) / n)          # granules this frame may spend
+    return float(max(GLM_PANEL_MIN_WINDOW_S,
+                     min(float(window_s), per * _GLM_GRANULE_S)))
+
+
+def _glm_granule_start(url):
+    """The scan start a GLM granule's filename carries, or None."""
+    import datetime as _dt
+    import re as _re
+    m = _re.search(r"_s(\d{13})\d?_", os.path.basename(str(url)))
+    if not m:
+        return None
+    try:
+        return _dt.datetime.strptime(m.group(1), "%Y%j%H%M%S").replace(
+            tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _load_glm_granules(urls, extent=None, keep_going=None):
+    """Open GLM granules in parallel and keep EVERY flash in them.
+
+    sat.load_glm_flashes filters to one window as it reads, which is right for
+    a single rendered frame and wrong for a loop: the loop wants one pool the
+    frames then each take their own window out of (see paint_glm_on_image).
+    Cropped to `extent` as it goes -- a full-disk granule is mostly flashes
+    this map cannot show, and dropping them here keeps the pool small enough
+    to hand to every frame."""
+    import numpy as _np
+    if not urls:
+        return None
+    try:
+        import s3fs
+        import xarray as _xr
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[sector_map] GLM unavailable ({type(e).__name__}: {e})",
+              file=sys.stderr)
+        return None
+    fs = s3fs.S3FileSystem(anon=True)
+    box = [float(v) for v in extent[:4]] if extent else None
+
+    def _one(url):
+        if _cancelled(keep_going):
+            return None
+        try:
+            with fs.open(str(url)[5:], "rb") as fh:
+                g = _xr.open_dataset(fh, engine="h5netcdf")
+                lo = _np.asarray(g["flash_lon"].values, dtype=float)
+                la = _np.asarray(g["flash_lat"].values, dtype=float)
+                tt = _np.asarray(
+                    g["flash_time_offset_of_first_event"].values)
+                if "flash_quality_flag" in g:
+                    try:
+                        good = _np.asarray(g["flash_quality_flag"].values) == 0
+                        lo, la, tt = lo[good], la[good], tt[good]
+                    except Exception:                        # noqa: BLE001
+                        pass
+                g.close()
+        except Exception as e:                               # noqa: BLE001
+            print(f"[sector_map] GLM granule skipped "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            return None
+        keep = _np.isfinite(lo) & _np.isfinite(la)
+        if box is not None:
+            keep &= ((lo >= box[0]) & (lo <= box[1])
+                     & (la >= box[2]) & (la <= box[3]))
+        if not _np.any(keep):
+            return None
+        return lo[keep], la[keep], tt[keep]
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(
+            max_workers=min(_GLM_LOAD_WORKERS, len(urls))) as pool:
+        got = [g for g in pool.map(_one, urls) if g is not None]
+    if not got or _cancelled(keep_going):
+        return None
+    return {"lon": _np.concatenate([g[0] for g in got]),
+            "lat": _np.concatenate([g[1] for g in got]),
+            "time": _np.concatenate([g[2] for g in got]).astype(
+                "datetime64[ns]")}
+
+
+def fetch_glm_flashes_loop(bird, times, extent=None,
+                           window_s=GLM_PANEL_WINDOW_S,
+                           budget=GLM_PANEL_GRANULES, keep_going=None):
+    """Flashes for EVERY frame of a loop. Returns (flashes, per-frame window).
+
+    One listing and one parallel read covering the whole span, rather than a
+    pull per frame: adjacent windows share granules, and the S3 listing is the
+    same two or three hour directories however many frames ask for them.
+    """
+    when = sorted(t for t in (times or ()) if t is not None)
+    win = glm_window_for(when, window_s, budget)
+    name = _glm_bird_name(bird)
+    if name is None or not when:
+        return None, win
+    span = (when[-1] - when[0]).total_seconds() + win
+    try:
+        import sat as _sat
+        urls = _sat.get_glm_files_window(name, when[-1], span)
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[sector_map] GLM unavailable ({type(e).__name__}: {e})",
+              file=sys.stderr)
+        return None, win
+    # ONLY THE GRANULES A FRAME WILL ACTUALLY DRAW FROM. A loop stepping five
+    # minutes with a one-minute window touches a fifth of the span; reading
+    # the gaps would be four times the download for flashes no frame shows.
+    slots, lead = [], win + _GLM_GRANULE_S
+    for t in when:
+        slots.append((t.timestamp() - lead, t.timestamp()))
+    wanted = []
+    for u in urls:
+        s = _glm_granule_start(u)
+        if s is None:
+            continue
+        ss = s.timestamp()
+        if any(a <= ss <= b for a, b in slots):
+            wanted.append(u)
+    return _load_glm_granules(wanted, extent, keep_going), win
+
+
 def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
     """Draw the flashes that fell in [end_dt - window, end_dt] onto `img`.
 
@@ -6649,8 +6797,13 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
         return 0
 
 
-def fetch_mrms_overlay(extent, out_w, out_h, n_frames=1):
+def fetch_mrms_overlay(extent, out_w, out_h, n_frames=1, times=None):
     """MRMS reflectivity over `extent` as [(datetime, (H,W,4) uint8), ...].
+
+    `times` are the frame times the sweeps are for: the mosaics publish every
+    two minutes, so asking for the newest dozen reaches back twenty-four
+    minutes, and a satellite loop that spans four hours then wears the same
+    recent echoes on every frame in it (see radar_mrms.mrms_files_near).
 
     The same grids radar_mrms draws the rendered radar products from and the
     same grids the Radar panel's own map is built on -- read once here and
@@ -6670,7 +6823,8 @@ def fetch_mrms_overlay(extent, out_w, out_h, n_frames=1):
         if domain is None:
             return []                     # off the mosaics
         grids = _rm.panel_frames(list(extent), n_frames=max(1, int(n_frames)),
-                                 product=_MRMS_OVERLAY_PRODUCT, domain=domain)
+                                 product=_MRMS_OVERLAY_PRODUCT, domain=domain,
+                                 times=times)
         out = []
         for lon_c, lat_c, rgba, ts in grids or []:
             arr = resample_rgba_to_extent(rgba, lon_c, lat_c, list(extent),
@@ -8380,12 +8534,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
-        def _frame(arr, ts, source, no_prod, radar=(), glm=None):
+        def _frame(arr, ts, source, no_prod, radar=(), glm=None,
+                   glm_window=GLM_PANEL_WINDOW_S):
             """One fetched frame -> ([(panel, QImage)], caption, data bar).
 
             `radar` and `glm` are the overlay sets for the whole loop; each
             frame takes the radar sweep nearest ITS time and the flashes that
-            fell in the window ending at it (see the overlay helpers).
+            fell in `glm_window` ending at it (see the overlay helpers).
 
             The bar is built here rather than parsed back out of the caption:
             the caption grows notes ("night side", "+ 12 GLM flashes", "loading
@@ -8402,9 +8557,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 cap += "  \u00b7  + MRMS reflectivity"
             img = _qimage_from_array(arr)
             if glm:
-                n = paint_glm_on_image(img, glm, ext, when)
+                n = paint_glm_on_image(img, glm, ext, when,
+                                       window_s=glm_window)
                 cap += (f"  \u00b7  + {n} GLM flash{'es' if n != 1 else ''} "
-                        f"({int(GLM_PANEL_WINDOW_S)}s)" if n else
+                        f"({int(glm_window)}s)" if n else
                         "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
@@ -8415,31 +8571,55 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     (f"{bird} \u00b7 {source}", ts,
                      _res_note(ext, arr.shape[1])))
 
-        def _overlays(loop):
+        def _overlays(loop, grid=None, keep_going=None, need=None):
             """The overlay sets for a loop, fetched ONCE and handed to every
             frame in it.
 
-            The radar side is a handful of MRMS grids the frames then match
-            themselves against by time. The flashes are one windowed pull
-            ending at the NEWEST frame: frames older than that window come back
-            without lightning rather than wearing somebody else's, because a
-            flash drawn at a time it did not happen is worse than no flash.
+            `need` is the frames that are actually going to be DRAWN -- on a
+            refresh most of a loop comes back from the bank with its overlays
+            already on it, and re-reading four hours of lightning to decorate
+            frames that are finished would cost a minute every few minutes for
+            nothing. The window is still taken off the whole loop, so one
+            animation samples one span from end to end however many of its
+            frames a given build happens to redraw.
+
+            BOTH SIDES COVER THE WHOLE LOOP, which they did not before. The
+            echoes were the newest dozen MRMS sweeps -- twenty-four minutes of
+            them under four hours of cloud -- and the flashes were a single
+            300 s window ending at the newest frame, which is why lightning
+            appeared on the last picture and nowhere else. Now the sweeps are
+            chosen nearest the frames' own times and the flashes are fetched
+            across the span, so each frame still draws only what fell in the
+            window ending at IT (a flash drawn at a time it did not happen is
+            worse than no flash) -- but every frame has one.
             """
-            got = {"radar": (), "glm": None}
-            if radar_on:
+            frames = list(loop or ()) if need is None else list(need)
+            got = {"radar": (), "glm": None,
+                   "glm_window": GLM_PANEL_WINDOW_S}
+            when = [t for t in (_ts_to_dt(f[1]) for f in frames)
+                    if t is not None]
+            span = [t for t in (_ts_to_dt(f[1]) for f in loop or ())
+                    if t is not None] or when
+            got["glm_window"] = glm_window_for(span)
+            if radar_on and when:
                 # On the grid the frames LANDED on: _alpha_over skips an
                 # overlay whose shape is not the frame's, and a clamped or
-                # budgeted loop is smaller than the panel.
-                oh, ow = (loop[-1][0].shape[:2]
-                          if loop and hasattr(loop[-1][0], "shape")
-                          else (out_h, out_w))
+                # budgeted loop is smaller than the panel. `grid` is that
+                # shape from the caller -- a loop whose newest slot was held
+                # (its raster already dropped) has none to read, and falling
+                # back to the PANEL's size there silently dropped the echoes
+                # off every frame of a refresh.
+                shaped = [f[0].shape[:2] for f in frames
+                          if hasattr(f[0], "shape")]
+                oh, ow = (shaped[-1] if shaped else
+                          (grid or (out_h, out_w)))
                 got["radar"] = tuple(fetch_mrms_overlay(
                     ext, ow, oh,
-                    min(len(loop), self._RADAR_OVERLAY_FRAMES)))
-            if glm_on:
-                newest = _ts_to_dt(loop[-1][1]) if loop else None
-                if newest is not None:
-                    got["glm"] = fetch_glm_flashes(bird, newest)
+                    min(len(when), self._RADAR_OVERLAY_FRAMES), times=when))
+            if glm_on and when:
+                got["glm"], got["glm_window"] = fetch_glm_flashes_loop(
+                    bird, when, extent=ext, window_s=got["glm_window"],
+                    keep_going=keep_going)
             return got
 
         def _work(token):
@@ -8708,8 +8888,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 # error the map has just disproved.
                 if hit is not None or first is None:
                     return ([], "Live imagery unavailable right now.")
-                return [_frame(*first, **_overlays([first]))]
-            ov = _overlays(raw_loop)
+                return [_frame(*first, **_overlays([first], (lh, lw),
+                                                    _wanted))]
             # REUSE ONLY WHAT IS STILL TRUE.
             #
             # A frame that came back as its picture (`_hold`) was made from
@@ -8727,19 +8907,29 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # bird, because a Meteosat fill bird is only blended IN PLACE
             # after the whole loop lands, while _qimage_from_array COPIES, so
             # a partial-pass picture would ship the primary's unblended limb.
-            frames_out, bank_new = [], {}
+            # Decided BEFORE the overlays are fetched, not after: a frame
+            # that is already finished needs no sweep and no flashes, and on a
+            # refresh that is almost the whole loop (see _overlays' `need`).
+            plan, todo = [], []
             for f in raw_loop:
                 if isinstance(f[0], tuple):
-                    made = f[0]
+                    plan.append((f, f[0]))
                 elif f[0] is None and f[1] in built:
-                    made = built[f[1]]
+                    plan.append((f, built[f[1]]))
                 elif (plain and len(ids) == 1 and f[1] in built
                       and f[1] not in seeded):
-                    made = built[f[1]]
+                    plan.append((f, built[f[1]]))
                 elif f[0] is not None:
+                    plan.append((f, None))
+                    todo.append(f)
+            ov = (_overlays(raw_loop, (lh, lw), _wanted, need=todo)
+                  if todo else {})
+            if not _wanted():
+                return None     # the overlays are network; the build moved on
+            frames_out, bank_new = [], {}
+            for f, made in plan:
+                if made is None:
                     made = _frame(*f, **ov)
-                else:
-                    continue
                 frames_out.append(made)
                 # BANKED FOR THE NEXT BUILD, as the picture it finished as --
                 # overlays and all, which is right: a frame's MRMS sweep is

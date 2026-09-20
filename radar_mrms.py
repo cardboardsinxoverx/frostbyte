@@ -574,6 +574,51 @@ def recent_mrms_files(product, n, domain=""):
     return [(base + nm, nm) for nm in names]
 
 
+def mrms_files_near(product, times, domain="", limit=None):
+    """The listed scans closest to each of `times`, as (url, filename),
+    oldest -> newest and deduplicated.
+
+    `times` are aware UTC datetimes -- typically a satellite loop's frame
+    times. This is the other way of asking for a loop's worth of echoes, and
+    for anything deeper than the last half hour it is the right one: the
+    mosaics publish every two minutes, so `recent_mrms_files(n)` reaches back
+    2n minutes and no further. A 48-frame ABI loop spans four HOURS, and
+    decorating it with the dozen newest sweeps hands every frame but the last
+    few an echo field from long after the cloud tops under it -- which reads,
+    frame to frame, as radar that is not moving.
+
+    `limit` caps how many distinct scans come back (each one is a download and
+    a ~98 MB decode, see panel_frames). The requested times are thinned EVENLY
+    across their own span rather than trimmed from the old end, so a capped
+    loop still carries echoes from end to end, just at a coarser step.
+    """
+    want = sorted(t for t in (times or ()) if t is not None)
+    if not want:
+        return []
+    if limit and len(want) > int(limit):
+        n = max(1, int(limit))
+        step = (len(want) - 1) / float(max(1, n - 1)) if n > 1 else 0.0
+        want = [want[int(round(i * step))] for i in range(n)] if n > 1 else [want[-1]]
+    base = _product_base(product, domain)
+    r = requests.get(base, timeout=25)
+    r.raise_for_status()
+    names = sorted(set(re.findall(
+        rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz', r.text)))
+    if not names:
+        raise RuntimeError(f"No MRMS files found at {base}")
+    stamped = [(nm, _parse_valid_time(nm)) for nm in names]
+    stamped = [(nm, ts) for nm, ts in stamped if ts is not None]
+    if not stamped:
+        return [(base + nm, nm) for nm in names[-(limit or len(names)):]]
+    picked = []
+    for when in want:
+        nm = min(stamped, key=lambda p: abs((p[1] - when).total_seconds()))[0]
+        if nm not in picked:
+            picked.append(nm)
+    picked.sort()
+    return [(base + nm, nm) for nm in picked]
+
+
 def nearest_mrms_url(product, when, domain=""):
     """Return (url, filename) of the MRMS file whose valid time is closest to
     `when` (tz-aware UTC). Used to time-match a radar overlay to each satellite
@@ -1030,7 +1075,7 @@ def _panel_cache_put(key, lon_c, lat_c, rgba, ts):
 
 def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
                  product=DEFAULT_PRODUCT, domain=None, workers=4,
-                 on_frame=None, keep_going=None):
+                 on_frame=None, keep_going=None, times=None):
     """Recent MRMS scans over `extent`, oldest -> newest, as a list of
     (lon_centres, lat_centres, rgba, ts_str).
 
@@ -1041,6 +1086,11 @@ def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
     scan is a 98 MB float array while it is being cropped, so four decodes at
     once is 400 MB of transient churn inside the GUI process to save about two
     seconds -- the network is the part worth overlapping, and it is.
+
+    `times` (aware UTC datetimes) asks for the scans nearest those moments
+    instead of the newest `n_frames`, capped at `n_frames` distinct scans --
+    how a caller time-matches a loop of its own that reaches further back than
+    2 * n_frames minutes (see mrms_files_near).
 
     `on_frame(lon, lat, rgba, ts)` is called with the NEWEST scan as soon as it
     is decoded, before the rest of the loop is built, so a caller can paint a
@@ -1056,7 +1106,11 @@ def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
     n_frames = max(1, int(n_frames))
     ext = tuple(round(float(v), 3) for v in extent[:4])
 
-    files = recent_mrms_files(product, n_frames, domain)      # oldest -> newest
+    # `times` asks for the scans that MATCH a caller's own frames (a satellite
+    # loop reaching hours back); without it, the n most recent. See
+    # mrms_files_near for why the difference matters past half an hour.
+    files = (mrms_files_near(product, times, domain, limit=n_frames) if times
+             else recent_mrms_files(product, n_frames, domain))   # oldest -> newest
     if not files:
         raise RuntimeError(f"No MRMS {product} files listed for '{domain or 'CONUS'}'.")
 

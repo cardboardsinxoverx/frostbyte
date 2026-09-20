@@ -826,7 +826,10 @@ def save_bare_image(ax, title_top, title_bottom, out_path, required=False,
         key_h = _bare_rgb_key(ax, floor=h)
         xlocs, ylocs = _bare_graticule(ax)
         _bare_edge_labels(ax, xlocs, ylocs, floor=h + key_h + 0.02)
-        _bare_scale(ax, floor=h + key_h)
+        # The scale runs up the same edge the watermark now stands in, so it
+        # starts above the emblem rather than through it.
+        _bare_scale(ax, floor=max(h + key_h,
+                                  h + getattr(ax, "_fb_watermark_band", 0.0)))
         fig.canvas.draw()               # settle the narrowed box before cropping
         from matplotlib.transforms import Bbox
         fw, fh = fig.get_size_inches()
@@ -870,7 +873,11 @@ def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
     try:
         from fb_watermark import draw_map_watermark
         if draw_map_watermark:
-            draw_map_watermark(ax)
+            # The same corner rule the header stamps by (see
+            # _frost_title_header) -- this is the fallback for a product that
+            # never went through it, and the two must not disagree about which
+            # corner the mark is in.
+            draw_map_watermark(ax, corner=('br' if simple_style() else 'bl'))
     except Exception:
         pass
 
@@ -1003,13 +1010,25 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # stands 10% of the axes tall on 2.5% of padding, and the bar is deeper than
     # that padding -- so the mark was being cut off at the ankles. pad_frac is
     # in units of the emblem's own height, hence the divide.
+    #
+    # BOTTOM RIGHT IN THE SIMPLE LOOK. That picture IS the product -- it is the
+    # one that travels -- and its bottom left is the busiest corner it has: the
+    # provider attribution sits there (a licence term, not decoration) and the
+    # GLM strike-time stamps land there too. The right is clear below the
+    # colour scale, which _bare_scale then starts above so the two never share
+    # the corner. The plate keeps the mark on the left, where its own furniture
+    # leaves room.
     try:
         from fb_watermark import draw_map_watermark
         _wm_frac = 0.10
+        _wm_corner = 'br' if simple_style() else 'bl'
         # Kept on the axes: save_bare_image draws the strip after this and has
         # to lift the emblem off it, and by then this is the only handle on it.
         ax._fb_watermark = draw_map_watermark(
-            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac)
+            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac,
+            corner=_wm_corner)
+        # What the emblem takes out of the right edge, for the scale to clear.
+        ax._fb_watermark_band = (_wm_frac * 1.25 if _wm_corner == 'br' else 0.0)
     except Exception:
         pass
 

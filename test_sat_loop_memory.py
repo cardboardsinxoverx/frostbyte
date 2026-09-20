@@ -200,6 +200,56 @@ def test_a_refresh_keeps_the_frames_already_on_screen(monkeypatch):
             == [f[0][0][1] for f in drapes[0][1][1:]])
 
 
+def test_a_refresh_only_reads_lightning_for_the_scan_it_fetched(monkeypatch):
+    """Lightning covers the whole loop now — the flashes used to be one 300 s
+    pull ending at the newest frame, which is why an animation wore them on
+    its last picture and nowhere else. Covering four hours is hundreds of GLM
+    granules, so the five-minute tick must not pay for it twice: a banked
+    frame already has its own flashes drawn on, and only the new scan is
+    fetched for.
+    """
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    m._overlay_glm = True
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+    slots = list(_STAMPS)
+    asked = []
+
+    def _glm(bird, times, extent=None, window_s=None, budget=None,
+             keep_going=None):
+        asked.append(list(times))
+        return None, sector_map.GLM_PANEL_WINDOW_S
+
+    monkeypatch.setattr(sector_map, "fetch_glm_flashes_loop", _glm)
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        held = {f[1]: f for f in reuse or ()}
+        out = []
+        for ts in slots[-num_frames:]:
+            if ts in held:
+                out.append(held[ts])
+                continue
+            out.append((np.full((h, w, 4), 40 + slots.index(ts), np.uint8),
+                        ts, "GeoColor", None))
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert len(asked[0]) == 4, "the first build reads the whole loop"
+
+    slots = _STAMPS[1:] + ["2026-09-16 12:40 UTC"]
+    del asked[:]
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert len(asked) == 1 and len(asked[0]) == 1, asked
+    assert asked[0][0] == sector_map._ts_to_dt("2026-09-16 12:40 UTC")
+
+
 def test_a_composite_may_reuse_its_own_finished_frames(monkeypatch):
     """A cache-pass seed is not reusable on a composite: it may have been
     blended out of the disk cache alone, with its fill bird's mate missing.
@@ -550,10 +600,14 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     m = _SatMapStandIn("goes-19", ext, 400, 300, frames=frames)
     m._overlay_radar = True
     fake = _FakeSlider(monkeypatch)
-    asked = []
+    asked, asked_times = [], []
 
-    def _mrms(extent, ow, oh, n_frames=1):
+    def _mrms(extent, ow, oh, n_frames=1, times=None):
         asked.append((ow, oh))
+        # The sweeps are asked for the loop's OWN frame times now -- the
+        # newest dozen reach back twenty-four minutes, which under a loop
+        # this deep is the same echoes on every frame.
+        asked_times.append(list(times or ()))
         echo = np.zeros((oh, ow, 4), np.uint8)
         echo[..., 0], echo[..., 3] = 250, 255
         return [(sector_map._ts_to_dt(_stamp(_SLOTS_10[0])), echo)]
@@ -566,6 +620,7 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     assert (lw, lh) != (400, 300) and lw * lh * 4 * frames <= 4 << 20
     assert set(fake.sizes) == {(lw, lh)}
     assert asked == [(lw, lh)]
+    assert len(asked_times[0]) == frames, "the sweeps did not cover the loop"
     assert len(out) == frames
     drawn = sector_map._qimage_to_array(out[-1][0][0][1])
     assert drawn.shape[:2] == (lh, lw)

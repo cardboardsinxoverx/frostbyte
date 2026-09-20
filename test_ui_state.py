@@ -429,6 +429,10 @@ _RAIL_ANIMATION = ("6979e6b removed the rail's Animate / Frames / FPS row: "
                    "Generate makes the still, the player makes the loop")
 _GENERATE_ON_PICK = ("6979e6b removed Generate-on-pick from the map panels: "
                      "Generate is one press on the map itself")
+_SAT_SOURCE = ("the rail's Source picker is gone: a geostationary floater is "
+               "drawn from SLIDER tiles, always -- the RAMMB passthrough the "
+               "other two settings chose could carry neither GLM nor the "
+               "simple look (see _selected_source)")
 _POLAR_SECTORS = ("the plate-carree Arctic and Antarctic sectors are gone "
                   "(2026-09-20): a pole is the round circumpolar chart, so "
                   "both polar regions lost their domain pickers, the box-map "
@@ -442,6 +446,7 @@ RETIRED_040 = {
         "@fcst_ant_domain": _POLAR_SECTORS,
     },
     "Satellite & Radar": {
+        "@sat_source": _SAT_SOURCE,
         "@sat_animate_switch": _RAIL_ANIMATION,
         "@sat_frames": _RAIL_ANIMATION,
         "@sat_fps": _RAIL_ANIMATION,

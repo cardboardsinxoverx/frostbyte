@@ -24424,19 +24424,18 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
-        self._SAT_STYLE_LABELS = {"Broadcast (TV)": "tv", "Simple": "simple"}
-        self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
-        f2.addWidget(QLabel("Source"))
-        self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
-        self.sat_source.setEnabled(False)
-        f2.addWidget(self.sat_source)
+        # NO SOURCE PICKER, AND NO STYLE PICKER. Both used to sit here and
+        # both are decided now -- see _selected_source and
+        # _selected_sat_style for what they settled on and why.
         self.glm_switch = _switch("GLM Lightning", width=110)
         self.glm_switch.setToolTip(
             "Overlay GOES Geostationary Lightning Mapper flashes (age-colored). "
-            "Available on the GOES sectors, and on the GOES storm floaters for the "
-            "raw IR/WV/Dvorak/RGB products (any source) plus GeoColor when "
-            "Source = FrostByte. RAMMB TC Real-Time frames and Himawari/Meteosat "
-            "floaters can't carry GLM.")
+            "Available on the GOES sectors and on the GOES storm floaters. "
+            "Himawari and Meteosat carry no Lightning Mapper, so their floaters "
+            "can't show flashes.\n\n"
+            "On the live map every frame of the loop wears its own flashes — "
+            "the ones that fell in the window ending at that frame — and the "
+            "caption says how long that window is.")
         f2.addWidget(self.glm_switch)
         self.radar_switch = _switch("Radar", width=80)
         self.radar_switch.setToolTip(
@@ -24444,31 +24443,6 @@ class WeatherLauncherApp(QMainWindow):
             "CONUS, meso sectors, and the regional crops — Southeast, Florida, "
             "Texas, etc.). Time-matched per frame in animations.")
         f2.addWidget(self.radar_switch)
-        # Which picture Generate writes. Borrows the Mesoanalysis tab's wording
-        # for the same distinction (SAVED_LOOKS' "Broadcast (TV)"), because a
-        # forecaster who has met one of these dropdowns has met both: the
-        # broadcast plate, or the picture on its own.
-        #
-        # Added at the END of the row. Saved picker state keys an
-        # attribute-bound widget by its NAME (@sat_style), so this one is safe
-        # wherever it sits -- but the handful that are bound to no attribute
-        # still fall back to a positional path, and inserting mid-row would
-        # renumber their neighbours out from under last session's snapshot.
-        f2.addWidget(QLabel("Style"))
-        self.sat_style = _combo(list(self._SAT_STYLE_LABELS.keys()),
-                                "Broadcast (TV)", width=140)
-        self.sat_style.setToolTip(
-            "How the saved satellite product is drawn.\n"
-            "Broadcast (TV) — the full plate: banner and emblem over the map, "
-            "color scale under it. The plain picture is saved beside it as "
-            "<name>_plain either way.\n"
-            "Simple — the plain picture IS the product: imagery, a thin "
-            "graticule, a slim scale up the right edge and the data bar along "
-            "the foot, the way a COD/NEXLAB frame reads. An animation saved "
-            "this way encodes a plain loop.\n"
-            "Microwave (tcweb) and RAMMB passthrough frames keep the plate — "
-            "there is no plain version of a borrowed picture.")
-        f2.addWidget(self.sat_style)
         f2.addStretch(1)
 
         # Row 2b: microwave-only controls. These used to ride along on row 2, which
@@ -24545,9 +24519,8 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_bird.currentTextChanged.connect(lambda _t: self._on_sat_change())
         self.sat_sector.currentTextChanged.connect(lambda _t: self._on_sector_change())
         self.sat_basin.currentTextChanged.connect(lambda _t: self._on_basin_change())
-        # Source (FrostByte/RAMMB) and product both gate whether a GOES floater can
-        # carry GLM, so re-evaluate the toggle when either changes.
-        self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # The product gates whether a floater can carry GLM, so re-evaluate the
+        # toggle when it changes.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         # The two overlay switches drive the live map as well as the render.
         # Debounced inside the panel like a product change: a switch is one
@@ -25399,7 +25372,6 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.setEnabled(is_floater)
         self.sat_storm_btn.setEnabled(is_floater)
         self.sat_overpass_btn.setEnabled(is_floater)
-        self.sat_source.setEnabled(is_geo_floater)   # RAMMB/SLIDER source; unused by tcweb
         self._sync_storm_picker_visibility(selected_region)
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
@@ -25969,21 +25941,17 @@ class WeatherLauncherApp(QMainWindow):
 
     def _sync_glm_enabled(self, region=None):
         """Enable the GLM Lightning toggle only where flashes can actually render.
-        Full GOES sectors carry GLM on any band (plot_goes overlays it). On the GOES
-        storm floaters it's available on every band EXCEPT the RAMMB TC Real-Time
-        frame, which is a flat pre-rendered passthrough: the raw IR/WV/Dvorak/RGB
-        products float through plot_goes (ABI full-disk crop) and take GLM on any
-        source, while the GeoColor product only carries it on the FrostByte SLIDER
-        engine (source = FrostByte). Himawari/Meteosat have no GLM instrument at
-        all, so their floaters never qualify. Called on region/source/product change."""
+        Full GOES sectors carry GLM on any band (plot_goes overlays it), and so do
+        the GOES storm floaters: the raw IR/WV/Dvorak/RGB products float through
+        plot_goes (ABI full-disk crop) and GeoColor is drawn from SLIDER tiles,
+        which is now the only way a floater is drawn at all (see _selected_source
+        -- the RAMMB passthrough that could not carry flashes is no longer on
+        offer). Himawari/Meteosat have no GLM instrument, so their floaters never
+        qualify. Called on region/product change."""
         if region is None:
             region = self._current_region()
-        ok = region in self.glm_capable_regions
-        if not ok and region in self._GOES_FLOATER_REGIONS:
-            prod = self.sat_product.currentText().split(" - ")[0].strip()
-            # GeoColor (2) rides the RAMMB/SLIDER engine -> needs FrostByte (SLIDER)
-            # so it isn't the flat RAMMB frame; the raw bands ignore the source.
-            ok = True if prod != "2" else (self._selected_source() == "slider")
+        ok = (region in self.glm_capable_regions
+              or region in self._GOES_FLOATER_REGIONS)
         if not ok:
             self.glm_switch.setChecked(False)
         self.glm_switch.setEnabled(ok)
@@ -26021,8 +25989,15 @@ class WeatherLauncherApp(QMainWindow):
         dlg.exec()
 
     def _selected_sat_style(self):
-        """The Style dropdown as sat.py's --style value ("tv" | "simple")."""
-        return self._SAT_STYLE_LABELS.get(self.sat_style.currentText(), "tv")
+        """sat.py's --style value. Always "simple" -- there is no picker.
+
+        The plate and the plain picture were a dropdown on this row, defaulting
+        to the plate. Simple is what the tab is FOR: imagery, a thin graticule,
+        a slim scale up the right edge, the data bar along the foot and the
+        FrostByte watermark in the corner -- the way a COD/NEXLAB frame reads.
+        The broadcast plate is still what the engines can draw; it is just not
+        what a Generate from this rail asks for any more."""
+        return "simple"
 
     def _sync_storm_picker_visibility(self, region=None):
         """Basin / storm / ⟳ Storms are on the rail only when the map cannot
@@ -26136,7 +26111,17 @@ class WeatherLauncherApp(QMainWindow):
         return self._BASIN_LABELS.get(self.sat_basin.currentText(), "wpac")
 
     def _selected_source(self):
-        return self._SAT_SOURCE_LABELS.get(self.sat_source.currentText(), "auto")
+        """Which engine draws a geostationary floater: always FrostByte's own.
+
+        There was a picker for this -- Auto / TC Real-Time / FrostByte -- and
+        it is gone. 'Auto' and 'TC Real-Time' both hand back RAMMB's
+        pre-rendered storm-centered frame, which is a borrowed picture: it
+        cannot carry GLM (there is nothing to draw flashes onto but a JPEG),
+        it cannot be drawn in the simple style (there is no plain version of
+        somebody else's plate), and it is not the look the rest of the tab
+        has. Rendering the floater here from SLIDER tiles gives all three, so
+        that is what the floater is."""
+        return "slider"
 
     def _on_basin_change(self):
         self._storm_map = {}
@@ -28222,8 +28207,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd += slider_args + mw_args
         if self.radar_switch.isChecked():
             cmd.append("--radar")
-        if self._selected_sat_style() != "tv":
-            cmd += ["--style", self._selected_sat_style()]
+        cmd += ["--style", self._selected_sat_style()]
         if region in self.storm_floater_regions:
             sid = self._selected_storm_arg()
             if not sid:

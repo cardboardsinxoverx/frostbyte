@@ -116,26 +116,23 @@ def _flow(width, *widths):
     return host, lay
 
 
-def test_the_style_picker_reaches_the_render():
-    """The rail's Style dropdown is the whole switch: TV renders the plate the
-    tab has always written, Simple renders the plain picture as the product.
-    It has to arrive at sat.py as --style. (It used to have to ride the
-    animation path too, so a loop did not come out as a dozen banners
-    flashing past; the rail makes stills only now — the loop is the map
-    player's ▶ Loop, which draws what is on screen and needs no flag.)"""
+def test_the_render_is_the_simple_picture_every_time():
+    """The rail had a Style dropdown — TV's plate or the plain picture — and
+    it is gone: the plain picture IS the satellite product now, so --style
+    simple rides every Generate rather than being asked for.
+
+    (It used to have to ride the animation path too, so a loop did not come
+    out as a dozen banners flashing past; the rail makes stills only now — the
+    loop is the map player's ▶ Loop, which draws what is on screen and needs
+    no flag.)"""
     win = window()
-    assert [win.sat_style.itemText(i) for i in range(win.sat_style.count())] \
-        == ["Broadcast (TV)", "Simple"]
+    assert not hasattr(win, "sat_style"), "the Style picker came back"
+    assert win._selected_sat_style() == "simple"
 
     launched = []
     real_spawn = win._spawn_job
     win._spawn_job = lambda cmd, *a, **k: launched.append([str(c) for c in cmd])
     try:
-        win.sat_style.setCurrentText("Broadcast (TV)")
-        win.on_run_sat()
-        assert "--style" not in launched[-1]     # the default says nothing
-
-        win.sat_style.setCurrentText("Simple")
         win.on_run_sat()
         cmd = launched[-1]
         assert cmd[cmd.index("--style") + 1] == "simple"
@@ -144,7 +141,16 @@ def test_the_style_picker_reaches_the_render():
         assert "--frames" not in cmd and "--fps" not in cmd
     finally:
         win._spawn_job = real_spawn
-        win.sat_style.setCurrentText("Broadcast (TV)")
+
+
+def test_a_floater_is_drawn_from_our_own_tiles():
+    """The Source picker is gone too. Auto and TC Real-Time both handed back
+    RAMMB's pre-rendered frame, which can carry neither GLM (there is nothing
+    to draw flashes onto but a JPEG) nor the simple look (there is no plain
+    version of somebody else's plate)."""
+    win = window()
+    assert not hasattr(win, "sat_source"), "the Source picker came back"
+    assert win._selected_source() == "slider"
 
 
 def test_a_row_that_does_not_fit_wraps_instead_of_squeezing():
