@@ -406,15 +406,45 @@ def test_the_rtma_ceiling_needs_no_terrain_reduction():
 
 
 # --- the two-request forecast fetch --------------------------------------
-def test_the_forecast_ceiling_reaches_every_model_that_has_one():
-    """NAM 12 km and ECMWF genuinely publish no ceiling; the other three do.
-    Gating on a stale list is how a working model gets locked out — which is
-    exactly what happened to the NAM 3 km nest on the first pass."""
-    import inspect
+def test_the_forecast_ceiling_reaches_every_model_that_has_one(monkeypatch):
+    """NAM 12 km and ECMWF genuinely publish no ceiling; HRRR, GFS, the NAM
+    3 km nest and the NBM each have a working road to one. Gating on a stale
+    list is how a working model gets locked out — which is exactly what
+    happened to the NAM 3 km nest on the first pass.
+
+    ASKED OF THE GATE, NOT OF ITS SOURCE TEXT. This used to match one exact
+    tuple literal, so the day the NBM joined the list it failed over a gate
+    that still admitted all three models it named. A model is admitted if
+    run_ceil gets as far as one of its fetch roads and turned away if it never
+    does, so a model added later changes neither answer."""
     import forecast_maps as fm
-    src = inspect.getsource(fm.run_ceil)
-    assert "('hrrr', 'gfs', 'nam3k')" in src, \
-        "the ceiling gate no longer admits hrrr/gfs/nam3k"
+    reached = []
+
+    def _road(name):
+        def _stub(*_a, **_k):
+            reached.append(name)
+            return None          # nothing came back, so run_ceil stops here
+        return _stub
+
+    for name in ('_nbm_ceiling', '_nomads_ceiling_agl', '_thredds_at_valid'):
+        monkeypatch.setattr(fm, name, _road(name))
+    monkeypatch.setattr(fm, 'FHR', 6)       # the NBM posts no F000
+
+    def _roads(model):
+        del reached[:]
+        monkeypatch.setattr(fm, 'MODEL', model)
+        fm.run_ceil()
+        return list(reached)
+
+    for model in ('hrrr', 'gfs', 'nam3k', 'nbm'):
+        assert _roads(model), f"the ceiling gate no longer admits {model}"
+    # The NBM's ceiling is posted ALREADY above ground. On either of the other
+    # two roads it would have terrain subtracted from it a second time.
+    assert _roads('nbm') == ['_nbm_ceiling']
+    # ...and a gate that admits everything is not a gate.
+    for model in ('nam', 'ecmwf'):
+        assert not _roads(model), \
+            f"{model} publishes no ceiling, and the gate let it through"
 
 
 def test_hrrr_ceiling_is_allowed_past_the_thredds_wall():
