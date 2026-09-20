@@ -1205,13 +1205,50 @@ logging.basicConfig(level=logging.INFO,
 # Resolve relative to this file/bundle, not the (unknown) working directory.
 INTERSTATES_SHP = resource_path('shapefiles', 'tl_2023_us_primaryroads.shp')
 
-# --- Pre-load Shapefiles (Optimization) ---
-try:
-    _road_reader = shpreader.Reader(INTERSTATES_SHP)
-    GLOBAL_ROAD_GEOMS = list(_road_reader.geometries())
-except Exception as e:
-    logging.warning(f"Could not load interstate shapefile: {e}")
-    GLOBAL_ROAD_GEOMS = []
+# --- Road shapefiles, read WHEN A ROAD IS FIRST DRAWN ---
+# These two lists used to be filled here, at import: 17,000 interstate
+# segments and the 56,000 records of Natural Earth's world roads, 1.5 s in
+# every process that imports this module. weather_maps imports it for the city
+# list, so that was 1.5 s of every analysis chart and of the first frame of
+# every block of a forecast fan -- and the Charts page renders all of them
+# with --no-roads (measured 2026-09-20: a 9.4 s forecast frame, 1.6 s of it
+# here). They are still lists and still these names; they fill themselves the
+# first time anything asks what is in them.
+class _LazyGeoms(list):
+    """A list that reads its shapefile the first time it is looked at."""
+
+    def __init__(self, loader, what):
+        super().__init__()
+        self._loader, self._what, self._loaded = loader, what, False
+
+    def _load(self):
+        if not self._loaded:
+            self._loaded = True
+            try:
+                super().extend(self._loader())
+            except Exception as e:
+                logging.warning(f"Could not load {self._what}: {e}")
+
+    def __bool__(self):
+        self._load()
+        return super().__len__() > 0
+
+    def __len__(self):
+        self._load()
+        return super().__len__()
+
+    def __iter__(self):
+        self._load()
+        return super().__iter__()
+
+    def __getitem__(self, i):
+        self._load()
+        return super().__getitem__(i)
+
+
+GLOBAL_ROAD_GEOMS = _LazyGeoms(
+    lambda: list(shpreader.Reader(INTERSTATES_SHP).geometries()),
+    "interstate shapefile")
 
 # --- International major-road overlay (Natural Earth 10m) -------------------
 # The TIGER file above is US-only, so on the international satellite sectors
@@ -1221,17 +1258,15 @@ except Exception as e:
 # Beltway / expressway) -- the interstate equivalent -- cached once as
 # (geometry, bounds) tuples so each view is a cheap bbox filter, not a re-read.
 INTL_ROADS_SHP = resource_path('shapefiles', 'ne_10m_roads.shp')
-try:
-    GLOBAL_MAJOR_ROAD_GEOMS = [
+GLOBAL_MAJOR_ROAD_GEOMS = _LazyGeoms(
+    lambda: [
         (r.geometry, r.geometry.bounds)
         for r in shpreader.Reader(INTL_ROADS_SHP).records()
         if r.geometry is not None
         and (r.attributes.get('type') in ('Major Highway', 'Beltway')
              or r.attributes.get('expressway') == 1)
-    ]
-except Exception as e:
-    logging.warning(f"Could not load international roads shapefile: {e}")
-    GLOBAL_MAJOR_ROAD_GEOMS = []
+    ],
+    "international roads shapefile")
 
 
 def draw_major_roads_intl(ax, bounds=None, white_lw=0.5, black_lw=1.0, max_span=120.0):

@@ -367,6 +367,20 @@ def _drop_last_model():
     _LAST_MODEL_SOURCE = None
 
 
+def _latest_run(latest_xml_url):
+    """datasets[0] of a THREDDS latest.xml, through fb_ncss_cache: which run
+    is newest is believed for a few minutes, and the NCSS client it hands
+    back keeps its replies on disk. Every chart used to open the catalog,
+    open the dataset and have the same box cut again -- the 127 charts of an
+    hour's rota, one RTMA box (66 s at UCAR, measured 2026-09-20) apiece.
+    The plain catalog when that module is missing or switched off."""
+    try:
+        import fb_ncss_cache
+        return fb_ncss_cache.latest_dataset(latest_xml_url)
+    except ImportError:
+        return TDSCatalog(latest_xml_url).datasets[0]
+
+
 def _tds_subset(latest_xml_url):
     """NCSS handle honoring ANALYSIS_DT: datasets[0] of latest.xml (the
     newest run) when live; the collection's 'Best ... Time Series' dataset
@@ -377,7 +391,7 @@ def _tds_subset(latest_xml_url):
     # nothing, and its except-block must not drop the PREVIOUS tier's label.
     _LAST_MODEL_SOURCE = None
     if ANALYSIS_DT is None:
-        ds = TDSCatalog(latest_xml_url).datasets[0]
+        ds = _latest_run(latest_xml_url)
         # Note the model run for the broadcast banner's chip. The dataset name
         # carries the cycle (RAP_CONUS_13km_20260728_2100.grib2). EVERY tier
         # registers: a blended chart is drawn from all of them and the chip
@@ -466,7 +480,7 @@ def latest_dataset(catalog_url):
     with no official time at all."""
     global _LAST_MODEL_SOURCE
     _LAST_MODEL_SOURCE = None          # see _tds_subset
-    ds = TDSCatalog(catalog_url).datasets[0]
+    ds = _latest_run(catalog_url)
     _note_model(catalog_url, ds_name=str(ds))
     return ds
 
@@ -536,6 +550,9 @@ POST_SAVE_HOOK = None    # -> _crop_sides after its definition below
 _PENDING_GEO = None
 
 
+_STASH_FULL_DRAW = os.environ.get('FB_STASH_FULL_DRAW', '').strip() == '1'
+
+
 def _stash_geo(fig, ax=None):
     """Capture the drawn-map corner fractions + extent for the current map into
     the module-level pending slot. PlateCarree axes only (linear px<->lon/lat);
@@ -555,7 +572,16 @@ def _stash_geo(fig, ax=None):
                 return
             ax = max(geo, key=lambda a: a.get_position().width * a.get_position().height)
         west, east, south, north = ax.get_extent(ccrs.PlateCarree())
-        fig.canvas.draw()                            # finalize aspect/transform
+        # The map's box is only final once the equal-aspect letterboxing has
+        # been applied. That used to be had by DRAWING THE WHOLE FIGURE here
+        # -- every fill, contour and barb, half a second of each forecast
+        # frame's four -- for two pairs of numbers. apply_aspect() is the step
+        # of a draw that moves the box. FB_STASH_FULL_DRAW=1 is the old way,
+        # kept for an A/B.
+        if _STASH_FULL_DRAW:
+            fig.canvas.draw()
+        else:
+            ax.apply_aspect()
         inv = fig.transFigure.inverted()
         nw = inv.transform(ax.transData.transform((west, north)))   # figure frac
         se = inv.transform(ax.transData.transform((east, south)))
@@ -1350,7 +1376,19 @@ def _county_feature(scale):
     if scale not in _COUNTY_FEATURES:
         try:
             from metpy.plots import USCOUNTIES
-            _COUNTY_FEATURES[scale] = USCOUNTIES.with_scale(scale)
+            feat = USCOUNTIES.with_scale(scale)
+            # KEPT (fb_geoclip): MetPy reads the county shapefile again on
+            # every draw and hands cartopy new objects each time, so the
+            # projected paths were never reused -- 6.7 s of a 17.8 s sector
+            # chart (2026-09-20), its largest single cost. Whole shapes, not
+            # cut: the dashes stay where they were.
+            try:
+                import fb_geoclip
+                feat = fb_geoclip.kept(feat, 'us_counties', scale,
+                                       category=None)
+            except Exception:
+                pass
+            _COUNTY_FEATURES[scale] = feat
         except Exception as _e:
             logging.warning(f"County boundaries unavailable ({_e}); skipping.")
             _COUNTY_FEATURES[scale] = None
@@ -1519,8 +1557,27 @@ def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
       coast_lw / coast_halo_lw   same pair for the coastline (the surface
                    analyses run these heavier -- see draw_geo_cyan)."""
     _feat = (lambda f: f.with_scale(res)) if res else (lambda f: f)
-    ax.add_feature(_feat(cfeature.OCEAN), facecolor=OCEAN_COLOR, zorder=0)
-    ax.add_feature(_feat(cfeature.LAND), facecolor=LAND_COLOR, zorder=0)
+    # THE TWO FILLS ARE CUT TO THE FRAME AND KEPT (fb_geoclip). Under a sector
+    # chart the 10 m land is all of North America -- 436,000 vertices, and the
+    # ocean 103,000 more -- read and handed to matplotlib in every process:
+    # 2.4 s of a warm chart (2026-09-20) to fill a rectangle of it, 0.03 s
+    # cut. The line layers below are left as cartopy reads them: cutting a
+    # dotted line moves its dots.
+    try:
+        import fb_geoclip
+        _ocean, _land = fb_geoclip.fill('ocean', res), fb_geoclip.fill('land', res)
+        # ...and the line layers are KEPT WHOLE: the shapes that touch the
+        # frame, off disk, instead of 4,600 state and province polygons read
+        # out of the shapefile in every process to keep forty (1.4 s).
+        _plain = _feat
+
+        def _feat(f, _plain=_plain):
+            f = _plain(f)
+            return fb_geoclip.kept(f, f.name, f.scale, category=f.category)
+    except Exception:
+        _ocean, _land = _feat(cfeature.OCEAN), _feat(cfeature.LAND)
+    ax.add_feature(_ocean, facecolor=OCEAN_COLOR, zorder=0)
+    ax.add_feature(_land, facecolor=LAND_COLOR, zorder=0)
     # ETOPO hillshade over land, zorder 1.75: above EVERY data fill — the
     # surface analyses run their contourf at an explicit 1.5, which is level
     # with fb_topo's old default and, being added later, painted straight
@@ -9704,6 +9761,9 @@ def fetch_hrrr_sfc(extent):
         _drop_last_model()
         return None
 
+RTMA_STRIDE = 3           # the thinning every reader of the RTMA box applies
+
+
 def fetch_rtma_sfc(extent):
     logging.info("Fetching RTMA 2.5km Surface Analysis...")
     try:
@@ -9737,6 +9797,14 @@ def fetch_rtma_sfc(extent):
         
         valid_vars = [v for v in [t_var, dp_var, u_var, v_var, sfc_p_var, orog_var] if v]
         query.variables(*valid_vars)
+        # EVERY THIRD POINT, CUT BY THE SERVER. Every reader of this dict
+        # thins it to [::3, ::3] before use (blend_surface_models), so the
+        # full 2.5 km box was 30 MB and 66-108 s of UCAR (2026-09-20) to keep
+        # a ninth of it. horizStride counts from the box's own first row and
+        # column, so these are the SAME points the local thinning kept --
+        # checked point for point against the unstrided reply. '_stride'
+        # tells add_to_blend the thinning is already done.
+        query.add_query_parameter(horizStride=RTMA_STRIDE)
         _apply_analysis_time(query)
         data = ncss.get_data(query)
         
@@ -9760,7 +9828,8 @@ def fetch_rtma_sfc(extent):
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': (dp_k - 273.15) * 9/5 + 32,
             'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
-            'pressure': calculated_mslp
+            'pressure': calculated_mslp,
+            '_stride': RTMA_STRIDE,
         }
     except Exception as e:
         logging.error(f"RTMA Fetch Failed: {e}")
@@ -10441,6 +10510,21 @@ def _rrfs_resolve(dom, target_dt):
     ck = (dom, key)
     if ck in _rrfs_run_cache:
         return _rrfs_run_cache[ck]
+    # ...and ON DISK for ten minutes: the answer is up to a dozen HEADs at
+    # NOMADS, one after another, and every chart of the hour asked them all
+    # again. Only a run that was FOUND is remembered -- "nothing yet" has to
+    # be asked again, since the next minute may post one.
+    memo_name = f"rrfs-run:{dom}:{key:%Y%m%d%H}"
+    try:
+        import fb_ncss_cache
+        hit = fb_ncss_cache.memo_get(memo_name, 600.0)
+        if hit:
+            out = (datetime.strptime(hit[0], '%Y%m%d%H').replace(
+                tzinfo=timezone.utc), int(hit[1]))
+            _rrfs_run_cache[ck] = out
+            return out
+    except Exception:
+        fb_ncss_cache = None
     res = _RRFS_DOMAINS[dom][0]
     start = min(key, datetime.now(timezone.utc).replace(
         minute=0, second=0, microsecond=0))
@@ -10461,7 +10545,81 @@ def _rrfs_resolve(dom, target_dt):
         except Exception:
             continue
     _rrfs_run_cache[ck] = out
+    if out is not None and fb_ncss_cache is not None:
+        try:
+            fb_ncss_cache.memo_put(memo_name, [out[0].strftime('%Y%m%d%H'),
+                                               out[1]])
+        except Exception:
+            pass
     return out
+
+
+def _rrfs_messages(url, want):
+    """The GRIB messages of one RRFS file that `want(var, level)` names, as
+    one blob in file order -- each message its OWN byte range, side by side.
+
+    NOMADS meters every connection at about a quarter of a megabyte a second
+    (measured 2026-09-20: one 10.6 MB range, 39 s). The five fields of a level
+    were read as ONE range from the first to the last of them, which also
+    brought down the dewpoint, specific humidity and vertical velocity lying
+    between -- twice the bytes on one metered pipe. Five ranges at once are
+    five pipes and only the bytes that are wanted: the same level in 6 s."""
+    rows = []
+    for ln in requests.get(url + '.idx', timeout=60).text.splitlines():
+        part = ln.split(':')
+        if len(part) >= 6 and part[1].isdigit():
+            rows.append([part[3], part[4], int(part[1]), None])
+    for a_, b_ in zip(rows, rows[1:]):
+        a_[3] = b_[2]
+    hits = [r for r in rows if want(r[0], r[1])]
+    if not hits:
+        return b'', 0
+
+    def one(r_):
+        rr = requests.get(url, timeout=180, headers={
+            'Range': f"bytes={r_[2]}-{'' if r_[3] is None else r_[3] - 1}"})
+        rr.raise_for_status()
+        return rr.content
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(hits), 6)) as ex:
+        parts = list(ex.map(one, hits))
+    return b''.join(parts), len(hits)
+
+
+def _rrfs_kept(kind, dom, cyc, fhr, parts, fields, build):
+    """A dict of RRFS arrays for one posted file, from disk or from `build()`.
+
+    Keyed by the CYCLE and the hour of it, so what is kept is a posted file's
+    own numbers and never goes stale; what is kept is the WORKED field
+    (decoded, smoothed at 3 km, thinned), so a hit saves the download and the
+    seconds of arithmetic after it. A second process wanting the same level
+    waits for the first one's download (fb_ncss_cache.fetch_once)."""
+    try:
+        import fb_ncss_cache as nc
+        k = nc.arrays_key('ana-rrfs', cyc, kind,
+                          dict(parts, dom=dom, fhr=int(fhr)))
+    except Exception:
+        nc, k = None, None
+    if k is None:
+        return build()
+    made = []
+
+    def download():
+        d = build()
+        made.append(d)
+        return nc.arrays_pack(d) if d else b''
+
+    raw, hit = nc.fetch_once(k, download, what=f"RRFS {kind} field")
+    if not hit:
+        return made[0] if made else None
+    try:
+        d = nc.arrays_unpack(raw, fields)
+    except Exception:
+        return build()
+    logging.info(f"    Reusing the RRFS {dom.upper()} {kind} fields already "
+                 f"on disk ({cyc:%HZ} F{int(fhr):03d}).")
+    return d
 
 
 _RRFS_SFC_FILE = 'rrfs.t{hh:02d}z.2dfld.{res}.f{fhr:03d}.{dom}.grib2'
@@ -10494,63 +10652,60 @@ def fetch_rrfs_surface(extent, dom=None):
     want = {('TMP', '2 m above ground'), ('DPT', '2 m above ground'),
             ('UGRD', '10 m above ground'), ('VGRD', '10 m above ground'),
             ('MSLET', 'mean sea level')}
-    import tempfile
-    path = None
-    try:
-        rows = []
-        for ln in requests.get(url + '.idx', timeout=60).text.splitlines():
-            part = ln.split(':')
-            if len(part) >= 6 and part[1].isdigit():
-                rows.append([part[3], part[4], int(part[1]), None])
-        for a_, b_ in zip(rows, rows[1:]):
-            a_[3] = b_[2]
-        blob = b''
-        for r_ in rows:
-            if (r_[0], r_[1]) in want:
-                rr = requests.get(url, timeout=180, headers={
-                    'Range': f"bytes={r_[2]}-{'' if r_[3] is None else r_[3] - 1}"})
-                rr.raise_for_status()
-                blob += rr.content
-        if not blob.startswith(b'GRIB'):
-            return None
-        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
-        tf.write(blob); tf.close(); path = tf.name
-        msgs = _read_grib_msgs_small(path)
-        t = next((msgs[n] for n in ('2t', 't2m', 't') if n in msgs), None)
-        if t is None:
-            return None
-        s_ = _RRFS_THIN[dom][0]
+    s_ = _RRFS_THIN[dom][0]
 
-        def f(names, lo, hi):
-            m = next((msgs[n] for n in names if n in msgs), None)
-            if m is None:
+    def build():
+        import tempfile
+        path = None
+        try:
+            blob, _n = _rrfs_messages(url, lambda v_, l_: (v_, l_) in want)
+            if not blob.startswith(b'GRIB'):
                 return None
-            v = np.asarray(m[0], dtype='float64')[::s_, ::s_]
-            v[(v < lo) | (v > hi)] = np.nan
-            return v
-        t_k = f(('2t', 't2m', 't'), 150, 340)
-        td_k = f(('2d', 'd2m'), 150, 340)
-        u = f(('10u', 'u10', 'u'), -150, 150)
-        v = f(('10v', 'v10', 'v'), -150, 150)
-        p_ = f(('mslet', 'prmsl', 'msl'), 87000, 109000)
-        lat = np.asarray(t[1], dtype='float64')[::s_, ::s_]
-        lon = np.asarray(t[2], dtype='float64')[::s_, ::s_]
+            tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+            tf.write(blob); tf.close(); path = tf.name
+            msgs = _read_grib_msgs_small(path)
+            t = next((msgs[n] for n in ('2t', 't2m', 't') if n in msgs), None)
+            if t is None:
+                return None
+
+            def f(names, lo, hi):
+                m = next((msgs[n] for n in names if n in msgs), None)
+                if m is None:
+                    return None
+                v = np.asarray(m[0], dtype='float64')[::s_, ::s_]
+                v[(v < lo) | (v > hi)] = np.nan
+                return v
+            t_k = f(('2t', 't2m', 't'), 150, 340)
+            td_k = f(('2d', 'd2m'), 150, 340)
+            u = f(('10u', 'u10', 'u'), -150, 150)
+            v = f(('10v', 'v10', 'v'), -150, 150)
+            p_ = f(('mslet', 'prmsl', 'msl'), 87000, 109000)
+            lat = np.asarray(t[1], dtype='float64')[::s_, ::s_]
+            lon = np.asarray(t[2], dtype='float64')[::s_, ::s_]
+            return {'lat': lat, 'lon': np.where(lon > 180.0, lon - 360.0, lon),
+                    'temp_f': (t_k - 273.15) * 9 / 5 + 32,
+                    'dp_f': None if td_k is None else (td_k - 273.15) * 9 / 5 + 32,
+                    'u_kt': None if u is None else u * 1.94384,
+                    'v_kt': None if v is None else v * 1.94384,
+                    'mslp_hpa': None if p_ is None else p_ / 100.0}
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    try:
+        d = _rrfs_kept('surface', dom, cyc, fhr, {'thin': s_},
+                       ('lat', 'lon', 'temp_f', 'dp_f', 'u_kt', 'v_kt',
+                        'mslp_hpa'), build)
+        if not d or d.get('temp_f') is None:
+            return None
         fb_banner.note_source(f"RRFS RUN {cyc:%H}Z")
-        return {'lat': lat, 'lon': np.where(lon > 180.0, lon - 360.0, lon),
-                'temp_f': (t_k - 273.15) * 9 / 5 + 32,
-                'dp_f': None if td_k is None else (td_k - 273.15) * 9 / 5 + 32,
-                'u_kt': None if u is None else u * 1.94384,
-                'v_kt': None if v is None else v * 1.94384,
-                'mslp_hpa': None if p_ is None else p_ / 100.0}
+        return d
     except Exception as e:
         logging.warning(f"RRFS ({dom}) surface tier unavailable ({e}).")
         return None
-    finally:
-        if path:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
 
 
 def fetch_rrfs_upper(level, extent, dom=None):
@@ -10575,58 +10730,57 @@ def fetch_rrfs_upper(level, extent, dom=None):
                                fhr=fhr, dom=dom))
     logging.info(f"Fetching RRFS {dom.upper()} {mb} hPa "
                  f"({cyc:%Y-%m-%d %HZ} F{fhr:03d})...")
-    import tempfile
-    path = None
-    try:
-        rows = []
-        for ln in requests.get(url + '.idx', timeout=60).text.splitlines():
-            part = ln.split(':')
-            if len(part) >= 6 and part[1].isdigit():
-                rows.append([part[3], part[4], int(part[1]), None])
-        for a_, b_ in zip(rows, rows[1:]):
-            a_[3] = b_[2]
-        want = [r for r in rows if r[1] == f'{mb} mb'
-                and r[0] in ('HGT', 'TMP', 'RH', 'UGRD', 'VGRD')]
-        if len(want) < 4:
-            logging.info(f"RRFS ({dom}): no {mb} mb level in this file.")
-            return None
-        lo_, hi_ = min(r[2] for r in want), max(
-            (r[3] or 0) for r in want) or None
-        r = requests.get(url, timeout=180, headers={
-            'Range': f"bytes={lo_}-{'' if hi_ is None else hi_ - 1}"})
-        r.raise_for_status()
-        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
-        tf.write(r.content); tf.close(); path = tf.name
-        msgs = _read_grib_msgs_small(path)
-        if 'gh' not in msgs:
-            return None
-        s_, km = _RRFS_THIN[dom]
-        sigma = _RRFS_SMOOTH_KM / (km * s_)
+    s_, km = _RRFS_THIN[dom]
+    sigma = _RRFS_SMOOTH_KM / (km * s_)
 
-        def fld(name, lo, hi):
-            if name not in msgs:
+    def build():
+        import tempfile
+        path = None
+        try:
+            blob, n = _rrfs_messages(
+                url, lambda v_, l_: l_ == f'{mb} mb'
+                and v_ in ('HGT', 'TMP', 'RH', 'UGRD', 'VGRD'))
+            if n < 4:
+                logging.info(f"RRFS ({dom}): no {mb} mb level in this file.")
                 return None
-            v = np.asarray(msgs[name][0], dtype='float64')
-            v[(v < lo) | (v > hi)] = np.nan
-            # smooth at full resolution FIRST, then thin: thinning first
-            # aliases the 3 km detail into the points that are kept
-            return _nan_gaussian(v, sigma * s_)[::s_, ::s_]
-        lat = np.asarray(msgs['gh'][1], dtype='float64')[::s_, ::s_]
-        lon = np.asarray(msgs['gh'][2], dtype='float64')[::s_, ::s_]
-        lon = np.where(lon > 180.0, lon - 360.0, lon)
+            tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+            tf.write(blob); tf.close(); path = tf.name
+            msgs = _read_grib_msgs_small(path)
+            if 'gh' not in msgs:
+                return None
+
+            def fld(name, lo, hi):
+                if name not in msgs:
+                    return None
+                v = np.asarray(msgs[name][0], dtype='float64')
+                v[(v < lo) | (v > hi)] = np.nan
+                # smooth at full resolution FIRST, then thin: thinning first
+                # aliases the 3 km detail into the points that are kept
+                return _nan_gaussian(v, sigma * s_)[::s_, ::s_]
+            lat = np.asarray(msgs['gh'][1], dtype='float64')[::s_, ::s_]
+            lon = np.asarray(msgs['gh'][2], dtype='float64')[::s_, ::s_]
+            lon = np.where(lon > 180.0, lon - 360.0, lon)
+            return {'lat': lat, 'lon': lon, 'hgt': fld('gh', -800, 35000),
+                    'u': fld('u', -175, 175), 'v': fld('v', -175, 175),
+                    'temp': fld('t', 150, 340), 'rh': fld('r', 0, 105)}
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    try:
+        d = _rrfs_kept('upper', dom, cyc, fhr,
+                       {'mb': mb, 'thin': s_, 'smooth_km': _RRFS_SMOOTH_KM},
+                       ('lat', 'lon', 'hgt', 'u', 'v', 'temp', 'rh'), build)
+        if not d or d.get('hgt') is None:
+            return None
         fb_banner.note_source(f"RRFS RUN {cyc:%H}Z")
-        return {'lat': lat, 'lon': lon, 'hgt': fld('gh', -800, 35000),
-                'u': fld('u', -175, 175), 'v': fld('v', -175, 175),
-                'temp': fld('t', 150, 340), 'rh': fld('r', 0, 105)}
+        return d
     except Exception as e:
         logging.warning(f"RRFS ({dom}) tier unavailable ({e}); base model only.")
         return None
-    finally:
-        if path:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
 
 
 def fetch_rrfs_conus_upper(level, extent):
@@ -11440,6 +11594,9 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
         temperature-based test says 'RAP covers Mexico, skip it' and the
         dewpoint chart keeps the blank it was supposed to lose."""
         if not data_dict: return
+        # A source the SERVER already thinned (fetch_rtma_sfc) is not thinned
+        # a second time: `step` is the spacing wanted against the native grid.
+        step = max(1, step // int(data_dict.get('_stride', 1) or 1))
 
         lon = data_dict['lon'][::step, ::step].flatten()
         lat = data_dict['lat'][::step, ::step].flatten()

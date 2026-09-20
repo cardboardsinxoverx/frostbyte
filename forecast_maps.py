@@ -953,8 +953,29 @@ def _thredds_resolve_run(command=None, need_fhr=0):
                 return
     try:
         def go():
-            cat = TDSCatalog(_md()['cat'])
-            return getattr(cat.datasets[0], 'name', '') or ''
+            # WHICH RUN IS NEWEST is believed for two and a half minutes
+            # (fb_ncss_cache's memo, shared with the analysis engines). A fan
+            # is built a block at a time, a block every twenty seconds or so,
+            # and each block is a new process that opened UCAR's catalog to
+            # learn what the block before it had just learned: 1.5 s of a
+            # 9 s first frame (2026-09-20). A cycle that posts meanwhile is
+            # noticed that much later, which the rota's own check absorbs.
+            url = _md()['cat']
+            try:
+                import fb_ncss_cache as _nc
+                hit = _nc.memo_get('fcst-latest:' + url, 150.0)
+                if hit:
+                    return str(hit)
+            except Exception:
+                _nc = None
+            cat = TDSCatalog(url)
+            name = getattr(cat.datasets[0], 'name', '') or ''
+            if name and _nc is not None:
+                try:
+                    _nc.memo_put('fcst-latest:' + url, name)
+                except Exception:
+                    pass
+            return name
         name = _retry(go, f"{_md()['label']} catalog")
         m = _DSNAME_RE.search(name)
         if m:

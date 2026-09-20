@@ -62,7 +62,27 @@ try:
 except ValueError:
     MAX_BYTES = int(8e9)
 PRUNE_TO = 0.8
+# ...and SHORT LIVES for the analysis engines' entries (fb_ncss_cache), whose
+# top folders all start "ana-". A forecast cycle is replayed for two days; an
+# ANALYSIS is of the present hour and of no use once the hour has gone, and
+# the globe's whole-planet replies run to 368 MB apiece (2026-09-20). An entry
+# is never consulted outside its own hour, so two is already generous.
+# Hours, by folder-name prefix.
+SHORT_LIVED = {"ana-": 2.0}
 _pruned = False           # once-per-process opportunistic sweep
+
+
+def _cutoff_for(root, now, cutoff):
+    """The age cutoff for entries under `root`: the tree's own, or a short
+    life where the top folder's name asks for one."""
+    try:
+        top = os.path.relpath(root, CACHE_ROOT).split(os.sep)[0]
+    except ValueError:
+        return cutoff
+    for prefix, hours in SHORT_LIVED.items():
+        if top.startswith(prefix):
+            return max(cutoff, now - hours * 3600.0)
+    return cutoff
 
 
 def key(model, run, kind, parts, ext="bin"):
@@ -138,12 +158,13 @@ def prune(max_age_hours=MAX_AGE_HOURS):
     n = freed = 0
     kept = []                                       # (mtime, size, path)
     for root, _dirs, files in os.walk(CACHE_ROOT, topdown=False):
+        cut = _cutoff_for(root, now, cutoff)
         for fn in files:
             f = os.path.join(root, fn)
             try:
                 st = os.stat(f)
                 stale = (st.st_mtime < (now - 3600.0) if ".part-" in fn
-                         else st.st_mtime < cutoff)
+                         else st.st_mtime < cut)
                 if stale:
                     os.remove(f)
                     n += 1
