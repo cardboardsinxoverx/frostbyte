@@ -37,8 +37,10 @@ import os
 import sys
 import time
 
-from PyQt6.QtCore import Qt, QEventLoop, QSize, QTimer, QT_VERSION_STR
-from PyQt6.QtGui import QCursor, QIcon, QPixmap
+from PyQt6.QtCore import (Qt, QEvent, QEventLoop, QPointF, QRectF, QSize,
+                          QTimer, QT_VERSION_STR)
+from PyQt6.QtGui import (QColor, QCursor, QIcon, QLinearGradient, QPainter,
+                         QPainterPath, QPen, QPixmap)
 from PyQt6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                              QProgressBar, QVBoxLayout, QWidget)
 
@@ -129,6 +131,137 @@ def _quit_requested():
         return False
 
 
+class _BootCard(QFrame):
+    """The card the boot window is made of, and the field behind its contents.
+
+    It paints its own fill and border rather than taking them from the window's
+    style sheet, because the particle field has to land between the two: over
+    the surface color, under the 2 px accent edge, and clipped to the same
+    rounded rect so the corners stay round. One code path either way -- with no
+    field (fb_boot_field missing, or FB_BOOT_FIELD=0) the card paints exactly
+    what the style sheet used to.
+
+    The bottom third carries a scrim. The status line, the bar and the runtime
+    line all sit down there, and a field running loose behind small text is the
+    difference between atmosphere and noise.
+    """
+
+    _RADIUS = 10.0
+    _BORDER = 2.0
+
+    def __init__(self, fill, border):
+        super().__init__()
+        self.setObjectName("BootCard")
+        self._fill = QColor(fill)
+        self._border = QColor(border)
+        self._driver = None
+        self.setMouseTracking(True)
+
+    def start_field(self, cyan, accent):
+        """Attach the field, if this build has one. Safe to call twice."""
+        if self._driver is not None:
+            return
+        try:
+            import fb_boot_field
+        except Exception:
+            return             # a backdrop is never a reason to lose the boot
+        self._driver = fb_boot_field.attach(self, cyan=cyan, accent=accent)
+
+    def stop_field(self):
+        if self._driver is not None:
+            try:
+                self._driver.stop()
+            except Exception:
+                pass
+            self._driver = None
+
+    def watch_children(self):
+        """Let the cursor stir the field over the labels too.
+
+        The labels cover most of the card, so tracking only the card itself
+        would mean the field ignores the pointer everywhere it actually is.
+        """
+        for child in self.findChildren(QLabel):
+            child.setMouseTracking(True)
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if self._driver is not None and ev.type() == QEvent.Type.MouseMove:
+            try:
+                pos = self.mapFromGlobal(obj.mapToGlobal(ev.position().toPoint()))
+                self._driver.field.stir(pos.x(), pos.y())
+            except Exception:
+                pass
+        return False
+
+    # -- the field's own events -------------------------------------------
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._driver is not None:
+            try:
+                self._driver.field.resize(self.width(), self.height(),
+                                          self.devicePixelRatioF())
+            except Exception:
+                pass
+
+    def mouseMoveEvent(self, ev):
+        if self._driver is not None:
+            p = ev.position()
+            self._driver.field.stir(p.x(), p.y())
+        super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        if self._driver is not None:
+            self._driver.field.release()
+        super().leaveEvent(ev)
+
+    def _scrim(self, pr, rect, clear_at, solid_at, alpha):
+        """Fill `rect` with the card's own color, transparent at `clear_at` and
+        `alpha` at `solid_at` -- the field dimmed back down wherever text has
+        to be read over it."""
+        grad = QLinearGradient(clear_at[0], clear_at[1], solid_at[0], solid_at[1])
+        c0 = QColor(self._fill)
+        c0.setAlpha(0)
+        c1 = QColor(self._fill)
+        c1.setAlpha(alpha)
+        grad.setColorAt(0.0, c0)
+        grad.setColorAt(1.0, c1)
+        pr.fillRect(rect, grad)
+
+    def paintEvent(self, ev):
+        pr = QPainter(self)
+        pr.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(self._BORDER / 2.0, self._BORDER / 2.0,
+                                         -self._BORDER / 2.0, -self._BORDER / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, self._RADIUS, self._RADIUS)
+
+        pr.fillPath(path, self._fill)
+        if self._driver is not None:
+            img = self._driver.field.image()
+            if img is not None:
+                pr.save()
+                pr.setClipPath(path)
+                pr.drawImage(QPointF(0.0, 0.0), img)
+                # Two scrims of the card's own fill, painted back over the
+                # field: one up the bottom edge, under the status line, bar and
+                # runtime line, and one in from the left edge, behind the
+                # emblem and the title. What is left is the open middle and
+                # right of the card, which is where the field belongs.
+                w, h = float(self.width()), float(self.height())
+                self._scrim(pr, QRectF(0.0, h * 0.42, w, h * 0.58),
+                            (0.0, h * 0.42), (0.0, h), 214)
+                self._scrim(pr, QRectF(0.0, 0.0, w * 0.46, h),
+                            (w * 0.46, 0.0), (0.0, 0.0), 190)
+                pr.restore()
+
+        pen = QPen(self._border)
+        pen.setWidthF(self._BORDER)
+        pr.setPen(pen)
+        pr.drawPath(path)
+        pr.end()
+
+
 class BootWindow(QWidget):
     """The loading box: emblem, title, status line, bar.
 
@@ -152,10 +285,11 @@ class BootWindow(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        # The card carries the border and the fill; the window itself is only
-        # a frame for it, which keeps the rounded edge off the WM's title bar.
-        card = QFrame()
-        card.setObjectName("BootCard")
+        # The card carries the border, the fill and the particle field; the
+        # window itself is only a frame for it, which keeps the rounded edge
+        # off the WM's title bar.
+        card = _BootCard(_C('surface'), _C('accent'))
+        self._card = card
         outer.addWidget(card)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(22, 20, 22, 18)
@@ -174,11 +308,25 @@ class BootWindow(QWidget):
 
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        title = QLabel("FrostByte")
-        title.setObjectName("BootTitle")
+        # The app's own wordmark, not a second one. The header bar in the
+        # running launcher is two labels -- FROST in the text color, BYTE in
+        # the brand cyan, bold on 2 px of tracking -- and the boot box now
+        # spells it the same way, at the size this window has room for. A
+        # single cyan "FrostByte" was the only place in the product where the
+        # mark was set differently from itself.
+        mark = QHBoxLayout()
+        mark.setContentsMargins(0, 0, 0, 0)
+        mark.setSpacing(0)
+        m1 = QLabel("FROST")
+        m1.setObjectName("BootWordmark")
+        m2 = QLabel("BYTE")
+        m2.setObjectName("BootWordmarkSub")
+        mark.addWidget(m1)
+        mark.addWidget(m2)
+        mark.addStretch(1)
         tagline = QLabel("Weather analysis workbench")
         tagline.setObjectName("BootTagline")
-        titles.addWidget(title)
+        titles.addLayout(mark)
         titles.addWidget(tagline)
         titles.addStretch(1)
         head.addLayout(titles, 1)
@@ -211,11 +359,17 @@ class BootWindow(QWidget):
         self.setStyleSheet(f"""
         QWidget {{ background-color: {_C('bg')}; color: {_C('text')};
                    font-family: "Segoe UI", "DejaVu Sans", sans-serif; }}
-        QFrame#BootCard {{ background-color: {_C('surface')};
-                           border: 2px solid {_C('accent')}; border-radius: 10px; }}
+        /* The card paints its own fill, field and border -- see _BootCard.
+           It is declared transparent here so nothing auto-fills the rounded
+           corners behind it; the window's own bg shows through there. */
+        QFrame#BootCard {{ background: transparent; border: none; }}
         QLabel {{ background: transparent; }}
-        QLabel#BootTitle {{ font-size: 26px; font-weight: bold;
-                            color: {_C('cyan')}; letter-spacing: 1px; }}
+        /* Same split and the same tracking as QLabel#Wordmark /
+           QLabel#WordmarkSub in frostbyte_gui's header bar. */
+        QLabel#BootWordmark {{ font-size: 26px; font-weight: bold;
+                               color: {_C('text')}; letter-spacing: 2px; }}
+        QLabel#BootWordmarkSub {{ font-size: 26px; font-weight: bold;
+                                  color: {_C('cyan')}; letter-spacing: 2px; }}
         QLabel#BootTagline {{ font-size: 12px; color: {_C('text_muted')}; }}
         QFrame#BootRule {{ background-color: {_C('cyan')}; border: none;
                            border-radius: 1px; }}
@@ -249,7 +403,18 @@ class BootWindow(QWidget):
         stage boundary."""
         if not self._closing:
             self.cancelled = True
+        self._card.stop_field()
         super().closeEvent(ev)
+
+    def start_field(self):
+        """Light the backdrop. Called once the window is mapped and painted,
+        so the first frame a user sees is the plain card and the field arrives
+        into it rather than with it."""
+        try:
+            self._card.start_field(_C('cyan'), _C('accent'))
+            self._card.watch_children()
+        except Exception:
+            pass
 
     # -- driven by Boot ----------------------------------------------------
     def set_stage(self, text, detail=None):
@@ -422,6 +587,9 @@ def begin(argv=None):
         # box can sit unpainted through the first blocking import.
         for _ in range(2):
             app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 40)
+        # After the box is up, never before: the field's first resize wants the
+        # card's real size, and the boot must not wait on a backdrop.
+        win.start_field()
         return Boot(app, win)
     except Exception as e:
         print(f"[FrostByte] boot window unavailable: {e}", file=sys.stderr)
