@@ -1013,6 +1013,145 @@ def _frame_worker_dies_with(parent_pid):
                      daemon=True).start()
 
 
+# --- cold inputs, fetched side by side -------------------------------------
+# With every download kept (fb_ncss_cache), the wait that is left is the FIRST
+# chart of an hour, or of a sector nobody has opened: a surface chart asks for
+# the RAP, then the RTMA, then the GFS fringe, then the RRFS, one after
+# another -- 7 + 30 + 6 + 22 s on 2026-09-20, from three different servers
+# that would each have answered at once. That is the chart the reader is
+# sitting in front of when they are "in a hurry".
+#
+# Threads are out: every fetcher parses netCDF or GRIB, and neither library is
+# thread-safe (it is how test_fan_prefetch came to bus-error). A FORKED CHILD
+# is safe, and this engine already works that way (the frame pool,
+# forecast_maps' next-piece prefetch): the child runs the real fetcher, which
+# leaves its reply in the disk cache, and exits; the parent joins it at the
+# top of that same fetcher and finds the reply there. Nothing is passed back,
+# so nothing about the fetchers changes -- the banner, the log lines and the
+# failure paths are the parent's own, as they always were.
+#
+#   * only what is likely COLD is forked: a child that finishes its fetch
+#     leaves a hint for the hour, and a hinted job is not forked again (a warm
+#     chart would otherwise wait on a child re-parsing what it could read
+#     itself in 50 ms);
+#   * analysis, live, native fetchers only (a patched fetcher is forecast_maps'
+#     or an adapter's, and an archive hour is not kept on disk);
+#   * a child dies with its parent (_frame_worker_dies_with): the Charts page
+#     kills lanes on every pick;
+#   * FB_PARALLEL_FETCH=0 is the old way; off wherever the cache is off.
+_PREFETCH_KIDS = {}           # job name -> pid of the child fetching it now
+_PREFETCH_JOIN_S = 240.0      # a child slower than this is killed, not awaited
+
+
+def _prefetch_enabled():
+    if not hasattr(os, 'fork') or ANALYSIS_DT is not None or FORECAST_HOUR != 0:
+        return False
+    if os.environ.get('FB_PARALLEL_FETCH', '1').strip().lower() in (
+            '0', 'off', 'no', 'false'):
+        return False
+    try:
+        import fb_ncss_cache
+        return fb_ncss_cache.enabled()
+    except Exception:
+        return False
+
+
+def _prefetch_start(jobs):
+    """Fork a child for each (name, hint, fn, args) that is likely cold.
+    Returns the names started. `hint` is what identifies the job's data for
+    the hour: the box for a fetch that is cut to it, the level for one that
+    is not."""
+    if not _prefetch_enabled():
+        return []
+    import fb_ncss_cache as nc
+    bucket = nc.hour_bucket()
+    started = []
+    for name, hint, fn, args in jobs:
+        if name in _PREFETCH_KIDS:
+            continue
+        memo = f"prefetched:{name}:{hint}:{bucket}"
+        if nc.memo_get(memo, 7200.0):
+            continue
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            pid = os.fork()
+        except OSError:
+            continue
+        if pid:
+            _PREFETCH_KIDS[name] = pid
+            started.append(name)
+            continue
+        code = 1
+        try:                              # ---- the child; never returns ----
+            _frame_worker_dies_with(os.getppid())
+            # Silent: the rota parses this process's output line by line.
+            logging.disable(logging.CRITICAL)
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
+            sys.stdout = open(os.devnull, 'w')
+            _PREFETCH_KIDS.clear()        # the child joins nobody
+            if fn(*args) is not None:
+                nc.memo_put(memo, 1)
+                code = 0
+        except BaseException:                                 # noqa: BLE001
+            code = 1
+        finally:
+            os._exit(code)
+    return started
+
+
+def _prefetch_join(name):
+    """Wait for the child fetching `name`, if there is one. The caller then
+    fetches as it always did, and finds the reply on disk (or, where the child
+    failed, asks the server itself)."""
+    pid = _PREFETCH_KIDS.pop(name, None)
+    if not pid:
+        return
+    import signal
+    import time as _time
+    t0 = _time.time()
+    while True:
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            return                        # reaped elsewhere, or never ours
+        if done:
+            return
+        if _time.time() - t0 > _PREFETCH_JOIN_S:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            return
+        _time.sleep(0.05)
+
+
+def _box_hint(extent):
+    return ','.join(f"{float(v):.2f}" for v in extent)
+
+
+def _prefetch_surface_inputs(extent, gfs=True):
+    """The surface pipelines' first line: start the RTMA, the GFS fringe and
+    the RRFS surface coming while the caller fetches the RAP itself."""
+    if (fetch_rap_full, fetch_rtma_sfc, fetch_gfs_sfc) != _NATIVE_SFC_FETCH:
+        return []
+    box = _box_hint(extent)
+    jobs = [('rtma_sfc', box, fetch_rtma_sfc, (extent,))]
+    if gfs:
+        jobs.append(('gfs_sfc', box, fetch_gfs_sfc, (extent,)))
+    if _RRFS_BLEND:
+        jobs.append(('rrfs_sfc', 'conus', fetch_rrfs_conus_sfc, (extent,)))
+    started = _prefetch_start(jobs)
+    if started:
+        logging.info("Nothing on disk for this hour yet: fetching "
+                     f"{len(started)} of the surface inputs side by side "
+                     "with the RAP.")
+    return started
+
+
 def _render_frame_job(job):
     """(index, hour, out_dir, capture) -> (index, hour, [png names], log, lost).
 
@@ -9822,6 +9961,7 @@ RTMA_STRIDE = 3           # the thinning every reader of the RTMA box applies
 
 
 def fetch_rtma_sfc(extent):
+    _prefetch_join('rtma_sfc')      # a child may have it coming (_prefetch_start)
     logging.info("Fetching RTMA 2.5km Surface Analysis...")
     try:
         buffer = 8.0
@@ -9964,6 +10104,7 @@ def fetch_gfs_sfc(extent, buffer=8.0):
     An archive frame is unchanged: --past already pinned the Best series to
     its own hour, which was always the right idea -- it simply never applied
     to the live page."""
+    _prefetch_join('gfs_sfc')
     valid_dt = ANALYSIS_DT
     logging.info("Fetching GFS 0.25 surface fields (fringe tier beyond the "
                  "CONUS models)...")
@@ -10693,6 +10834,7 @@ def fetch_rrfs_surface(extent, dom=None):
         return None
     if FORECAST_HOUR > 0 and not icon_forecast_tier():
         return None                               # analysis-only, like ICON
+    _prefetch_join('rrfs_sfc')
     dom = dom or _rrfs_domain_for(extent)
     if dom is None:
         return None
@@ -10772,6 +10914,7 @@ def fetch_rrfs_upper(level, extent, dom=None):
     miss, and the caller keeps its base."""
     if not _RRFS_BLEND:
         return None
+    _prefetch_join('rrfs_upper')
     dom = dom or _rrfs_domain_for(extent)
     if dom is None:
         return None
@@ -11595,6 +11738,12 @@ def feather_tier_2d(base, tier, extent, res=None, erode_deg=0.4,
     w = np.where(np.isfinite(t_g), w, 0.0)
     return (np.where(w > 0.0, w * np.nan_to_num(t_g) + (1.0 - w) * b_g, b_g),
             grid_y, grid_x, float(np.mean(w > 0.5)))
+
+
+# The CONUS surface fetchers as this module defines them. forecast_maps and
+# the adapters patch these names; _prefetch_surface_inputs forks only for the
+# real ones (see _NATIVE_UA_FETCH for the upper-air twin of this).
+_NATIVE_SFC_FETCH = (fetch_rap_full, fetch_rtma_sfc, fetch_gfs_sfc)
 
 
 def _sfc_blend_fp(data_dict):
@@ -12594,6 +12743,13 @@ def blend_upper_air_models(level, extent):
     logging.info(f"Fetching and processing {base_tag} upper-air data...")
     global _UA_OMEGA
     _UA_OMEGA = None
+    if native and _RRFS_BLEND and not UA_WANT_OMEGA:
+        # the 3 km tier this chart will ask for next, coming from NOMADS
+        # while the RAP comes from UCAR (see _prefetch_start)
+        if _prefetch_start([('rrfs_upper', f"conus:{int(level)}",
+                             fetch_rrfs_conus_upper, (level, extent))]):
+            logging.info("Nothing on disk for this level yet: fetching the "
+                         "RRFS tier side by side with the RAP.")
     base_m = fetch_upper_air_model(level)
     base_i = _interp_upper_to_grid(base_m, grid_x, grid_y)
     if UA_WANT_OMEGA and base_i is not None and base_m.get('omega') is not None:
@@ -13791,6 +13947,7 @@ def generate_mslp_temp_map():
     logging.info("Starting Clean 2mb Surface Analysis Generator...")
     run_date = analysis_stamp()
     
+    _prefetch_surface_inputs(EXTENT)      # RTMA / GFS / RRFS beside the RAP
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
@@ -14171,6 +14328,7 @@ def generate_surface_rh_map():
     logging.info("Starting Surface 2 m Relative Humidity Generator...")
     run_date = analysis_stamp()
 
+    _prefetch_surface_inputs(EXTENT)      # RTMA / GFS / RRFS beside the RAP
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
@@ -14214,6 +14372,7 @@ def generate_surface_dewpoint_map():
     logging.info("Starting Surface 2 m Dewpoint Generator...")
     run_date = analysis_stamp()
 
+    _prefetch_surface_inputs(EXTENT)      # RTMA / GFS / RRFS beside the RAP
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
@@ -14256,6 +14415,7 @@ def generate_apparent_temp_map():
     logging.info("Starting Wind Chill / Heat Index Generator...")
     run_date = analysis_stamp()
 
+    _prefetch_surface_inputs(EXTENT)      # RTMA / GFS / RRFS beside the RAP
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
@@ -14848,6 +15008,7 @@ def generate_vis_map():
     # on this chart are the same ones the surface analysis draws.
     g_u = g_v = g_p = None
     try:
+        _prefetch_surface_inputs(EXTENT, gfs=False)
         rap_data = fetch_rap_full(EXTENT)
         hrrr_data = None                  # 3 km rung: blend_surface_models' RRFS
         rtma_data = fetch_rtma_sfc(EXTENT)
@@ -15364,6 +15525,7 @@ def generate_ceil_map():
 
     g_u = g_v = g_p = None
     try:
+        _prefetch_surface_inputs(EXTENT, gfs=False)
         rap_data = fetch_rap_full(EXTENT)
         hrrr_data = None                  # 3 km rung: blend_surface_models' RRFS
         rtma_data = fetch_rtma_sfc(EXTENT)

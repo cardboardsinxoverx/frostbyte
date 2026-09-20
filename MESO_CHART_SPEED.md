@@ -187,7 +187,44 @@ Test: `test_a_marker_whose_maker_was_killed_is_not_waited_on`.
    child killed when the client dies (re-aim kills the client), exit on any
    source mtime change (or a stale zygote runs OLD code after an update), an
    idle timeout, and ~700 MB resident. Its own session; do not bolt it on.
-3. **Cold hour: fetch the independent inputs side by side.** The first
+### DONE (Claude, 2026-09-20, third commit of the day on this): idea 3
+
+**Cold inputs fetched side by side** -- `wm._prefetch_start` / `_prefetch_join`
+/ `_prefetch_surface_inputs`. A FORKED child per input runs the real fetcher,
+which leaves its reply in the disk cache; the parent joins the child on the
+first line of that same fetcher and reads the reply from disk. Nothing is
+passed back, so the banner, the log lines and the failure paths stay the
+parent's own. Surface pipelines (six of them) fork RTMA + GFS fringe + RRFS
+surface while the parent fetches the RAP; `blend_upper_air_models` forks the
+RRFS level while the parent fetches the RAP level.
+
+Measured cold on sectors nobody had opened, roles swapped to cancel the
+sector, UCAR FAST that afternoon (RTMA 3 s; it was 30 s in the morning):
+
+    surface "inputs + blend done":  serial 23.8 / 25.0 / 25.2 s
+                                    side by side 16.2 / 16.9 / 18.3 s
+    upper air, two cold levels:     24.9 -> 21.8 s
+
+The gain is bounded by the SHORTER leg, so it is ~7-8 s on a fast-server day
+and would have been ~35 s on the morning's numbers (7 + 30 + 6 + 22 s in a row
+against the longest of them). Warm charts are unchanged (CPU 5.7 s both ways):
+a child that finishes leaves a hint for the hour and a hinted job is not
+forked again. A chart made through the forked path is pixel-identical to the
+plain one (0 of 2,534,543). SIGKILL the parent mid-fetch: all three children
+gone within 1.5 s, no marker left, the next chart of that sector did not wait.
+Analysis + live + native fetchers only; `FB_PARALLEL_FETCH=0` is the old way.
+Tests: `test_parallel_fetch.py` (12, real forks).
+
+**For the thread building the warm render process (idea 2):** these children
+call `_frame_worker_dies_with(os.getppid())`, so they die with whichever
+process forked them -- inside a warm parent's per-chart child that is the
+chart child, which is right. They `os._exit`, so they never run the parent's
+atexit handlers or flush its buffers. They write nothing to fd 1/2 (dup2'd to
+/dev/null) -- if the warm design passes the client's stdout by SCM_RIGHTS,
+that still holds. And a warm parent must notice that `weather_maps.py`
+changed under it today (several times): check mtimes per request.
+
+3. ~~**Cold hour: fetch the independent inputs side by side.**~~ DONE, see above. The first
    surface chart of an hour still pays RAP + RTMA + GFS + RRFS one after
    another (~35 s of waiting; RTMA alone ~30 s of UCAR cutting the box).
    Threads are out (the fetchers parse netCDF), but a FORKED child per fetcher
@@ -312,6 +349,7 @@ Lane-level (nice 10, real network; do not launch a second GUI):
 |---|---|---|
 | `FB_SFC_BLEND_CACHE=0` | on | old blend every chart |
 | `FB_UA_INTERP_CACHE=0` | on | upper-air gridder runs every chart |
+| `FB_PARALLEL_FETCH=0` | on | cold inputs fetched one after another |
 | `FB_NCSS_PARALLEL=1` | 3 | serial NCSS downloads (groups still split) |
 | `FB_GEOCLIP=0` | on | Claude's base-map cache off |
 | `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |
