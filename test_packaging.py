@@ -109,12 +109,23 @@ DEV_ONLY_FILES = {
     "conftest.py", "pytest.ini", "ruff.toml", "cmp.json",
     "collect_fbyt_verify.sh", "collect_severe_verify.sh",
     "watch_adeck.sh", "watch_wpac.sh",
-    # Reading material that is not a reading guide: a paper on another subject
-    # that sits in the RGB guides folder. No lookup in the app can reach it
-    # (the viewer only ever asks for <base>_guide.pdf), and it rode into every
-    # installer. Kept in the checkout, left out of the archive.
-    "GUIDES/RGB sat guides/Flutoprazepam.pdf",
+    # THE RULE THAT CATCHES THESE (0.5.3): _guide_pdf resolves
+    # <base>_guide.pdf for a base the Guides tab registers, and nothing else,
+    # so any other PDF under GUIDES/ is unreachable from the app and ships
+    # regardless. One is an AMS journal article that is not ours to
+    # redistribute; the rest are internal or source-less. See .gitattributes
+    # for the file-by-file why.
+    "GUIDES/apme-jamc-d-17-0334.1.pdf",
+    "GUIDES/frostbyte_gui_review.md.pdf",
+    "GUIDES/FBYT_MODEL_NOTES.md.pdf",
+    "GUIDES/astro_math.pdf",
 }
+
+# The CIRA/NOAA quick guides FrostByte's own RGB and band sheets are written
+# from and credit. They are the writing sources, not app content: no button
+# reaches them either, and they were 19 MB -- a third of the PDF payload -- of
+# both installers.
+_CIRA_SOURCES = ("ABIQuickGuide_", "QuickGuide_", "Simple_Water_Vapor_RGB")
 
 # Files the installed app opens by name at runtime that no import can reveal.
 SHIPPED_NON_PYTHON = {
@@ -128,6 +139,8 @@ def _dev_only(path):
             or fnmatch.fnmatch(os.path.basename(path), "test_*.py")
             or path.startswith("packaging/wheels/")
             or path.startswith("GUIDES/.restyled-v2-backup/")
+            or (path.startswith("GUIDES/RGB sat guides/")
+                and os.path.basename(path).startswith(_CIRA_SOURCES))
             # The boxology preprint's release: manuscript, figures, per-run
             # results, the typhoon track. Nothing the app runs opens it.
             or path.startswith("docs/boxology/"))
@@ -187,22 +200,42 @@ def test_nothing_the_app_runs_is_left_out():
 # --- what ships inside the guides folder --------------------------------------
 
 GUIDE_DIR = "GUIDES/RGB sat guides"
-# What a PDF in there is allowed to be: one of FrostByte's own reading guides,
-# which the Guides tab opens as <base>_guide.pdf, or one of the CIRA/NOAA quick
-# guides those were written from and credit -- which ship as the source they
-# name.
-GUIDE_NAMES = ("*_guide.pdf", "*QuickGuide*.pdf", "*_RGB.pdf")
+# What a PDF in there is allowed to be, since 0.5.3: one of FrostByte's own
+# reading guides, which the Guides tab opens as <base>_guide.pdf. The CIRA/NOAA
+# quick guides those were written from used to ship beside them as the source
+# they credit; they are the writing sources, and no button in the app could
+# ever open one, so they are export-ignored now (see .gitattributes).
+GUIDE_NAMES = ("*_guide.pdf",)
+
+
+def _rgb_guide_bases():
+    """The RGB reading-guide bases the Guides tab registers, read off the GUI's
+    own table -- so the floor below is what the app promises, not a number."""
+    src = open(os.path.join(HERE, "frostbyte_gui.py"),
+               encoding="utf-8", errors="replace").read()
+    block = re.search(r"^RGB_GUIDES = \[(.*?)^\]", src, re.S | re.M)
+    assert block, "RGB_GUIDES is not where the packaging test expects it"
+    return set(re.findall(r'\(\s*"([a-z]+)"', block.group(1)))
 
 
 def test_the_guides_folder_ships_guides_only():
     """The folder goes to every install, and the viewer only ever asks for
     <base>_guide.pdf -- so anything else in it reaches no reader and ships
     anyway. A quarter of a megabyte of somebody's own reading was in both
-    installers this way."""
+    installers this way, and 19 MB of CIRA source sheets beside it.
+
+    The floor is the GUI's own RGB_GUIDES table rather than a count: an
+    export-ignore rule that reaches past the sources it means to catch takes a
+    guide the Guides tab offers out of the installer, and nothing on the dev
+    box -- where every file is present -- would notice."""
     tracked, ignored = _tracked_and_ignored()
     shipped = [p for p in tracked
                if p.startswith(GUIDE_DIR + "/") and p not in ignored]
-    assert len(shipped) > 10, f"the guides barely ship at all: {shipped}"
+    missing = sorted(b for b in _rgb_guide_bases()
+                     if f"{GUIDE_DIR}/{b}_guide.pdf" not in shipped)
+    assert not missing, (
+        f"the Guides tab offers {missing} and the installer would not carry "
+        f"the sheet(s): an export-ignore rule is reaching too far")
     odd = sorted(p for p in shipped
                  if not any(fnmatch.fnmatch(os.path.basename(p), pat)
                             for pat in GUIDE_NAMES))

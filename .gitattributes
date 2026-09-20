@@ -40,16 +40,36 @@ collect_severe_verify.sh export-ignore
 watch_adeck.sh export-ignore
 watch_wpac.sh export-ignore
 
-# Reading material that is not a reading GUIDE. GUIDES/RGB sat guides/ ships
-# to every install: FrostByte's own seven <base>_guide.pdf sheets, which the
-# Guides tab opens, and the CIRA/NOAA quick guides they were written from,
-# which are the source they credit. A PDF in there on another subject entirely
-# reaches nobody through the app (the viewer only ever asks for
-# <base>_guide.pdf) and rides into every .deb and .exe. It stays in the
-# checkout; it just stops shipping. test_packaging.py holds the rule.
-# (The pattern is quoted because the folder name has spaces in it; without
-# the quotes git reads the rest of the line as attribute names.)
-"GUIDES/RGB sat guides/Flutoprazepam.pdf" export-ignore
+# The CIRA/NOAA quick guides themselves (0.5.3). These are the SOURCES
+# FrostByte's own seven RGB sheets and sixteen band sheets are written from,
+# and they are credited on every one of those sheets -- but the app cannot
+# open them: the viewer resolves <base>_guide.pdf and nothing else, so no
+# button in the Guides tab reaches an ABIQuickGuide_*. Nineteen files, 19 MB,
+# a third of the PDF payload of both installers, that a user can only find by
+# browsing the install directory. They stay in the checkout as the writing
+# sources they are.
+"GUIDES/RGB sat guides/ABIQuickGuide_*.pdf" export-ignore
+"GUIDES/RGB sat guides/QuickGuide_*.pdf" export-ignore
+"GUIDES/RGB sat guides/Simple_Water_Vapor_RGB.pdf" export-ignore
+
+# Reading material in GUIDES/ that the app cannot open either (0.5.3), found
+# by the same rule: a PDF that is not <base>_guide.pdf for a registered base
+# reaches nobody, and ships anyway.
+#
+#   apme-jamc-d-17-0334.1.pdf   Huang (2018), J. Appl. Meteor. Climatol. --
+#     the saturation-vapor-pressure formula weather_maps uses. Using the
+#     formula is ours to do; redistributing the AMS's paper in an installer
+#     is not.
+#   frostbyte_gui_review.md.pdf A code review of a 1,589-line Tkinter
+#     frostbyte_gui.py. That app has not existed since PyQt6.
+#   FBYT_MODEL_NOTES.md.pdf     A markdown file run through a renderer that
+#     kept the line numbers and the ## marks as body text.
+#   astro_math.pdf              A companion to astro.py with no source in the
+#     repo -- the exact thing 0.4.0 deleted the old root PDFs for.
+GUIDES/apme-jamc-d-17-0334.1.pdf export-ignore
+GUIDES/frostbyte_gui_review.md.pdf export-ignore
+GUIDES/FBYT_MODEL_NOTES.md.pdf export-ignore
+GUIDES/astro_math.pdf export-ignore
 
 # The boxology preprint: manuscript, figures, per-run results and the typhoon
 # track (12 MB). It is the paper's release, not something the app opens --

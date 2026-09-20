@@ -14297,6 +14297,15 @@ class WeatherLauncherApp(QMainWindow):
             # radiowx and bathy are typeset from docs/guides/*.tex in the
             # user-guide style; make_styled_guides.py rebuilds both and
             # installs the PDF + page PNGs into GUIDES/ itself.
+            if base in ("windrose", "hodograph_comparison"):
+                # No builder regenerates these two (see the cards that offer
+                # them); their pages are rendered from the PDF and tracked, so
+                # missing images mean a broken install, not an unbuilt guide.
+                self._info("Guide pages missing",
+                           f"The page images for this guide are missing from "
+                           f"{GUIDES_DIR}.\n\nThe PDF is still there — use "
+                           f"Open PDF, or reinstall to restore the pages.")
+                return
             builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
                        else "make_band_guides.py" if base.startswith("band")
                        else "make_rgb_guides.py")
@@ -30173,6 +30182,50 @@ class WeatherLauncherApp(QMainWindow):
         tb.setMinimumHeight(38)
         tv.addWidget(tb)
         lay.addWidget(tcard)
+
+        # --- Wind rose and hodograph-comparison notes (2026-07) -------------
+        # TWO PAGES EACH, NOT FOUR, and A4 portrait rather than the landscape
+        # sheets every other guide here is: they were written in July straight
+        # to PDF (their HTML drafts are still beside them in GUIDES/) and no
+        # builder in the tree regenerates them. They had no button until 0.5.3,
+        # which meant they shipped to every install and no reader could open
+        # one. Registered here as they are -- GuideDialog skips the pages that
+        # do not exist -- rather than left unreachable for another release.
+        wcard = QFrame(); wcard.setObjectName("Card")
+        wv = QVBoxLayout(wcard)
+        wv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        wv.addWidget(_section_header(
+            "Wind Rose Reading Guide",
+            "How to read the stacked wind rose — petals, the speed bins "
+            "stacked along them, calm percentage at the center, and what a "
+            "prevailing direction does and does not tell you about crosswind."))
+        wb = _btn("🧭  Wind Rose (petals · speed bins · calms)",
+                  lambda _=False: self._show_guide("windrose", "Wind Rose"),
+                  kind="outline")
+        wb.setToolTip("Two-page reference: reading the diagram, and the "
+                      "seasonal and crosswind questions it answers.")
+        wb.setMinimumHeight(38)
+        wv.addWidget(wb)
+        lay.addWidget(wcard)
+
+        hcard = QFrame(); hcard.setObjectName("Card")
+        hv = QVBoxLayout(hcard)
+        hv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        hv.addWidget(_section_header(
+            "Hodograph Comparison Note",
+            "Why a FrostByte hodograph and the same sounding drawn elsewhere "
+            "can disagree — the storm-motion estimator, the layers each tool "
+            "averages over, and which differences are method rather than "
+            "error."))
+        hb = _btn("🌀  Hodograph Differences (FrostByte vs other plotters)",
+                  lambda _=False: self._show_guide("hodograph_comparison",
+                                                   "Hodograph Comparison"),
+                  kind="outline")
+        hb.setToolTip("Two-page technical note: where the numbers come from "
+                      "and why two correct plots can differ.")
+        hb.setMinimumHeight(38)
+        hv.addWidget(hb)
+        lay.addWidget(hcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):
