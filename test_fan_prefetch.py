@@ -22,12 +22,43 @@ test_fan_rota.py has the launcher's half (the hint, and what ANIM_HOURS is
 for); test_ecmwf_open.py the ECMWF fetcher.
 """
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
 
 import forecast_maps as fm
+
+# netCDF4 IS NOT THREAD-SAFE, AND NEITHER IS THIS FILE ALLOWED TO PRETEND.
+# forecast_maps downloads isobaric windows on worker threads and parses them
+# on the main one (_ncss_prefetch). A stand-in server that BUILT its netCDF
+# reply inside get_data_raw was building it on those workers: a lock around
+# the build serialized the workers against each other, but not against the
+# main thread's own netCDF work or a Dataset being garbage-collected there,
+# and the file took the whole pytest run down with a bus error about one run
+# in seven (2026-09-20). So the stand-in answers with a TOKEN -- what was
+# asked, as plain bytes -- and the token becomes a Dataset only where the
+# engine parses it, which _open_token insists is the main thread. That is the
+# engine's own rule, now held by a test rather than by a comment.
+_TOKEN = b"FAKE-NCSS:"
+_REAL_OPEN = fm._open_nc_bytes
+
+
+def _reply_token(hours, names):
+    body = json.dumps({"hours": list(hours), "names": list(names)}).encode()
+    return _TOKEN + body + b" " * 2048       # past the cache's min_bytes
+
+
+def _open_token(raw):
+    assert threading.current_thread() is threading.main_thread(), \
+        "a netCDF reply was parsed off the main thread"
+    raw = bytes(raw)
+    if not raw.startswith(_TOKEN):
+        return _REAL_OPEN(raw)
+    spec = json.loads(raw[len(_TOKEN):])
+    return _REAL_OPEN(_nc_bytes(spec["hours"], spec["names"]))
+
 
 RUN = datetime(2026, 9, 19, 0, tzinfo=timezone.utc)
 CORE = list(fm._ISO_CORE) + [fm._ISO_RH, fm._ISO_Q, fm._ISO_DPT]
@@ -36,6 +67,7 @@ CORE = list(fm._ISO_CORE) + [fm._ISO_RH, fm._ISO_Q, fm._ISO_DPT]
 def _nc_bytes(hours, names):
     """An NCSS-shaped reply: a time axis and a field per name."""
     import netCDF4
+    assert threading.current_thread() is threading.main_thread()
     ds = netCDF4.Dataset("reply.nc", mode="w", memory=4096)
     ds.createDimension("time", len(hours))
     ds.createDimension("y", 3)
@@ -84,7 +116,7 @@ class FakeUCAR:
     def get_data_raw(self, q):
         names = list(q.asked["variables"])
         self.requests.append(names)
-        return _nc_bytes(self.reply_hours, names)
+        return _reply_token(self.reply_hours, names)
 
 
 @pytest.fixture
@@ -102,6 +134,8 @@ def gfs(tmp_path, monkeypatch):
     monkeypatch.setattr(fm, "_TR_CACHE", {})
     monkeypatch.setattr(fm, "_S2D_CACHE", {})
     monkeypatch.setattr(fm, "_DS_VARS", {})
+    monkeypatch.setattr(fm, "_NCSS_RAW", {})
+    monkeypatch.setattr(fm, "_open_nc_bytes", _open_token)
     monkeypatch.setattr(fm, "_throttle", lambda: None)
 
     def ucar(variables=CORE[:5], reply_hours=range(36, 70, 3)):
@@ -183,6 +217,53 @@ def test_a_series_on_disk_is_found_without_opening_the_catalog(gfs):
     assert fm._thredds_series(late) is not None
     assert u3.catalog_opens >= 1
     assert late[0] in fm._ds_variables()
+
+
+def test_gfs_is_still_one_isobaric_group(gfs):
+    """An extra round trip for humidity on the GFS would be a regression."""
+    gfs()
+    groups, hgt_here, hgt_lv = fm._iso_request_groups(50000)
+    assert hgt_lv is None and hgt_here is True
+    assert len(groups) == 1
+    assert fm._ISO_RH in groups[0] and "Geopotential_height_isobaric" in groups[0]
+
+
+def test_nam_does_not_ask_humidity_with_the_core(gfs, monkeypatch):
+    """NAM RH sits on its own vertical-level set. The mixed request 400s,
+    and waiting for that was the ~80 s cold window."""
+    monkeypatch.setattr(fm, "MODEL", "nam")
+    groups, _here, _lv = fm._iso_request_groups(50000)
+    assert fm.MODELS["nam"]["rh_own_levels"] is True
+    assert len(groups) == 2
+    core, rh = groups
+    assert "Geopotential_height_isobaric" in core
+    assert fm._ISO_RH not in core
+    assert fm._ISO_RH in rh
+    assert "Geopotential_height_isobaric" not in rh
+
+    mixed = []
+
+    class StrictNAM(FakeUCAR):
+        def get_data_raw(self, q):
+            names = list(q.asked["variables"])
+            has_z = "Geopotential_height_isobaric" in names
+            has_rh = fm._ISO_RH in names
+            if has_z and has_rh:
+                mixed.append(names)
+                raise RuntimeError("different vertical levels")
+            return super().get_data_raw(q)
+
+    u = StrictNAM(set(CORE), list(range(0, 13)))
+    monkeypatch.setattr(fm, "TDSCatalog", u)
+    monkeypatch.setattr(fm, "HOURS_SPAN", (RUN, RUN + timedelta(hours=12)))
+    monkeypatch.setattr(fm, "_TR_CACHE", {})
+    entry = fm._thredds_load(50000)
+    assert mixed == [], mixed
+    assert entry is not None
+    assert "Geopotential_height_isobaric" in entry["fields"]
+    assert fm._ISO_RH in entry["fields"]
+    # two groups, not one doomed ask plus seven singles
+    assert len(u.requests) == 2, u.requests
 
 
 def test_the_engine_says_which_hours_it_will_try():

@@ -189,6 +189,7 @@ MODELS = {
     'nam': dict(
         kind='thredds', label='NAM 12 km', max_fhr=84, stride=1, range_cache=True,
         profile=True,     # T/Z/u/v to 100 hPa; RH on its own set to 300 hPa
+        rh_own_levels=True,   # mixed NCSS request is a guaranteed 400; split up front
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/NAM/CONUS_12km/latest.xml',
         step_note='every hour out to hour 36, then every 3 hours out to '
                   'hour 84 (humidity is stored on a different set of levels, '
@@ -898,11 +899,12 @@ def _structural_400(msg):
             or 'is not present' in msg)
 
 
-def _retry(fn, what, tries=3):
+def _retry(fn, what, tries=3, pace=True):
     last = None
     for k in range(tries):
         try:
-            _throttle()
+            if pace:
+                _throttle()
             return fn()
         except Exception as e:
             last = e
@@ -1014,49 +1016,48 @@ def _ncss_times(data):
     return []
 
 
-def _ncss_fetch(varnames, level, time_sel):
-    """One NCSS request for ``varnames`` at ``level``. time_sel is 'range'
-    (HOURS_SPAN window), a datetime, or None (dataset default). Returns
-    (netCDF data, [vars actually requested]) — vars missing from the dataset
-    are dropped up front so one absent field can't 400 the whole request
-    (the HRRR isobaric-RH case).
-
-    KEPT ON DISK (fb_fcst_cache), like the surface series always were. These
-    windows were the one reply this suite threw away: UCAR takes 7-30 s to
-    cut one (measured 2026-09-19, GFS 12-hour windows), a thickness frame
-    needs three, and every product asks for the same variable group -- so the
-    500 mb window the thickness fan paid for was paid for again by the
-    vorticity fan a minute later, and frame 0 of every piece of every fan sat
-    half a minute on the server with five cores idle behind it. A reply is
-    only kept (and only believed) when it COVERS what was asked: a cycle
-    mid-post answers a window short, and the nearest hour instead of the
-    asked-for one."""
+def _ncss_iso_key(varnames, level, time_sel):
+    """Disk key for one isobaric NCSS reply. Identical to the 2026-09-19
+    key: a GFS window already on disk must still be found."""
+    if time_sel is None:
+        return None
     md = _md()
     st = int(md.get('stride', 1))
-    ck = None
-    if time_sel is not None:
-        ck = _fc_cache().key(
-            _model_tag(), RUN_DT, 'ncssiso',
-            {'cat': _active_catalog(), 'vars': sorted(varnames),
-             'level': level, 'stride': st, 'box': BOX,
-             'span': ([HOURS_SPAN[0], HOURS_SPAN[1]]
-                      if time_sel == 'range' else None),
-             'valid': None if time_sel == 'range' else time_sel},
-            ext='nc')
-    raw = _fc_cache().lookup(ck, min_bytes=1024)
-    if raw is not None:
-        try:
-            data = _ncss_open(raw)
-            if _ncss_covers(data, time_sel):
-                logging.info(f"    Reusing the cached {md['label']} "
-                             f"{int(level / 100)} hPa reply "
-                             f"({len(raw) / 1e6:.1f} MB).")
-                return data, [v for v in varnames if v in data.variables]
-            logging.info(f"    Cached {md['label']} {int(level / 100)} hPa "
-                         f"reply was written before the run finished "
-                         f"posting; downloading it again.")
-        except Exception as e:
-            logging.debug(f"fcst_cache: cached isobaric reply unreadable ({e}).")
+    return _fc_cache().key(
+        _model_tag(), RUN_DT, 'ncssiso',
+        {'cat': _active_catalog(), 'vars': sorted(varnames),
+         'level': level, 'stride': st, 'box': BOX,
+         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]]
+                  if time_sel == 'range' else None),
+         'valid': None if time_sel == 'range' else time_sel},
+        ext='nc')
+
+
+def _ncss_parallel():
+    """How many NCSS windows to download at once. UCAR will serve three
+    (measured 2026-09-19: 18.5 s -> 11.6 s). netCDF parse is not thread-safe,
+    so only the socket lives on the worker. FB_NCSS_PARALLEL=1 is serial."""
+    try:
+        n = int(os.environ.get("FB_NCSS_PARALLEL", "3"))
+    except ValueError:
+        n = 3
+    return max(1, min(n, 3))
+
+
+# Bytes a prefetch worker already pulled, keyed so _ncss_fetch can parse them
+# on the main thread. Popped on use so a later miss cannot serve a stale pull.
+_NCSS_RAW = {}
+
+
+def _ncss_raw_key(varnames, level, time_sel):
+    span = (HOURS_SPAN if time_sel == 'range' else time_sel)
+    return (tuple(varnames), level, span)
+
+
+def _ncss_get_raw(varnames, level, time_sel, pace=True):
+    """One NCSS isobaric request -> (raw bytes, names actually asked)."""
+    md = _md()
+    st = int(md.get('stride', 1))
 
     def go():
         ds = TDSCatalog(_active_catalog()).datasets[0].subset()
@@ -1083,7 +1084,142 @@ def _ncss_fetch(varnames, level, time_sel):
             query.time(time_sel)
         return ds.get_data_raw(query), use     # raw bytes, so they can be kept
 
-    raw, use = _retry(go, f"{md['label']} NCSS")
+    return _retry(go, f"{md['label']} NCSS", pace=pace)
+
+
+def _ncss_prefetch(groups, level, time_sel):
+    """Pull pending isobaric groups side by side. Parse stays in _ncss_fetch
+    on this thread (netCDF4 is not safe across threads)."""
+    todo = []
+    for g in groups:
+        if not g:
+            continue
+        k = _ncss_raw_key(g, level, time_sel)
+        if k in _NCSS_RAW:
+            continue
+        raw = _fc_cache().lookup(_ncss_iso_key(g, level, time_sel), min_bytes=1024)
+        if raw is not None:
+            continue
+        todo.append(g)
+    if not todo:
+        return
+    n = _ncss_parallel()
+    md = _md()
+    if n > 1 and len(todo) > 1:
+        logging.info(f"    {md['label']}: downloading {len(todo)} "
+                     f"{int(level / 100)} hPa windows side by side.")
+
+    def one(g):
+        try:
+            return g, _ncss_get_raw(g, level, time_sel, pace=False), None
+        except Exception as e:                                 # noqa: BLE001
+            return g, None, e
+
+    if n <= 1 or len(todo) == 1:
+        got = [one(g) for g in todo]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(n, len(todo))) as ex:
+            got = list(ex.map(one, todo))
+    for g, pair, err in got:
+        if pair is not None and pair[0]:
+            _NCSS_RAW[_ncss_raw_key(g, level, time_sel)] = pair
+        elif err is not None and 'different vertical levels' not in str(err):
+            # Leave it for _ncss_fetch to retry with pacing; a structural
+            # 400 is what the caller splits on.
+            pass
+
+
+def _iso_request_groups(level):
+    """NCSS variable groups for one isobaric level.
+
+    NAM keeps Relative_humidity_isobaric on a different vertical-level set
+    than height/wind/temp. A mixed request is a guaranteed 'different
+    vertical levels' 400, and waiting for it was the cold NAM window
+    (~80 s, 2026-09-20): the doomed combined ask, then one request per
+    variable. Split humidity off up front. HRRR's HGT sits on its own
+    set too (hgt_plevels); that split was already here.
+
+    GFS still goes as one group — an extra round trip for nothing."""
+    md = _md()
+    _Z = 'Geopotential_height_isobaric'
+    rh_group = [_ISO_RH, _ISO_Q, _ISO_DPT]
+    hgt_lv = md.get('hgt_plevels')
+    hgt_here = (not hgt_lv) or (level in hgt_lv)
+    split_rh = bool(md.get('rh_own_levels'))
+    groups = []
+    if hgt_lv:
+        if hgt_here:
+            groups.append([_Z])
+        rest = [v for v in _ISO_CORE if v != _Z]
+        if not split_rh:
+            rest = rest + rh_group
+        if rest:
+            groups.append(rest)
+        if split_rh:
+            groups.append(list(rh_group))
+    elif split_rh:
+        groups.append(list(_ISO_CORE))
+        groups.append(list(rh_group))
+    else:
+        groups.append(list(_ISO_CORE) + rh_group)
+    return groups, hgt_here, hgt_lv
+
+
+def _ncss_fetch(varnames, level, time_sel):
+    """One NCSS request for ``varnames`` at ``level``. time_sel is 'range'
+    (HOURS_SPAN window), a datetime, or None (dataset default). Returns
+    (netCDF data, [vars actually requested]) — vars missing from the dataset
+    are dropped up front so one absent field can't 400 the whole request
+    (the HRRR isobaric-RH case).
+
+    KEPT ON DISK (fb_fcst_cache), like the surface series always were. These
+    windows were the one reply this suite threw away: UCAR takes 7-30 s to
+    cut one (measured 2026-09-19, GFS 12-hour windows), a thickness frame
+    needs three, and every product asks for the same variable group -- so the
+    500 mb window the thickness fan paid for was paid for again by the
+    vorticity fan a minute later, and frame 0 of every piece of every fan sat
+    half a minute on the server with five cores idle behind it. A reply is
+    only kept (and only believed) when it COVERS what was asked: a cycle
+    mid-post answers a window short, and the nearest hour instead of the
+    asked-for one."""
+    md = _md()
+    ck = _ncss_iso_key(varnames, level, time_sel)
+    pulled = _NCSS_RAW.pop(_ncss_raw_key(varnames, level, time_sel), None)
+    cached = None if pulled else _fc_cache().lookup(ck, min_bytes=1024)
+    raw = pulled[0] if pulled else cached
+    if raw is not None:
+        try:
+            data = _ncss_open(raw)
+            if _ncss_covers(data, time_sel):
+                used = (pulled[1] if pulled
+                        else [v for v in varnames if v in data.variables])
+                if pulled:
+                    _fc_cache().store(ck, raw, min_bytes=1024)
+                else:
+                    logging.info(f"    Reusing the cached {md['label']} "
+                                 f"{int(level / 100)} hPa reply "
+                                 f"({len(raw) / 1e6:.1f} MB).")
+                return data, used
+            if not pulled:
+                # (a reply the prefetch pulled a moment ago is not "cached",
+                # and is not downloaded again: see below)
+                logging.info(f"    Cached {md['label']} {int(level / 100)} hPa "
+                             f"reply was written before the run finished "
+                             f"posting; downloading it again.")
+        except Exception as e:
+            logging.debug(f"fcst_cache: cached isobaric reply unreadable ({e}).")
+
+    if pulled:
+        # Prefetch just pulled these bytes; asking again cannot grow the window.
+        raw, use = pulled
+        if raw is None:
+            return None, []
+        data = _ncss_open(raw)
+        if _ncss_covers(data, time_sel):
+            _fc_cache().store(ck, raw, min_bytes=1024)
+        return data, use
+    raw, use = _ncss_get_raw(varnames, level, time_sel)
     if raw is None:
         return None, []
     data = _ncss_open(raw)
@@ -1168,19 +1304,12 @@ def _thredds_load(level):
 
     fields, times, lat2d, lon2d = {}, None, None, None
     _Z = 'Geopotential_height_isobaric'
-    hgt_lv = md.get('hgt_plevels')          # HGT's own level set, when it differs
-    hgt_here = (not hgt_lv) or (level in hgt_lv)
-    rest = [v for v in _ISO_CORE if v != _Z] + [_ISO_RH, _ISO_Q, _ISO_DPT]
-    if hgt_lv:
-        # HGT sits on its own vertical-level set on this feed, so a mixed
-        # request is a guaranteed 'different vertical levels' 400 — split up
-        # front instead of burning the doomed request at every level. When
-        # HGT doesn't exist at this level at all, don't ask: NCSS would
-        # silently substitute the nearest level it has (850 hPa heights
-        # under a 925 title); the bracket interpolation below fills it in.
-        queue = ([[_Z]] if hgt_here else []) + [rest]
-    else:
-        queue = [_ISO_CORE + [_ISO_RH, _ISO_Q, _ISO_DPT]]
+    groups, hgt_here, hgt_lv = _iso_request_groups(level)
+    if md.get('rh_own_levels'):
+        logging.info(f"    {md['label']}: humidity sits on its own "
+                     f"vertical-level set; downloading it separately.")
+    _ncss_prefetch(groups, level, time_sel)
+    queue = list(groups)
     while queue:
         group = queue.pop(0)
         try:

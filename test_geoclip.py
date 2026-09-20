@@ -218,3 +218,51 @@ def test_road_lists_are_read_when_first_looked_at():
     assert not broken and list(broken) == []
     assert isinstance(sat.GLOBAL_ROAD_GEOMS, sat._LazyGeoms)
     assert isinstance(sat.GLOBAL_MAJOR_ROAD_GEOMS, sat._LazyGeoms)
+
+
+def test_wpc_chart_layers_are_asked_for_once_and_side_by_side(tmp_path,
+                                                              monkeypatch):
+    """Fronts read six layers of WPC's chart service and the pressure centers
+    four, three of them the same: ten requests one after another, 5.5 s of an
+    11 s surface chart (2026-09-20)."""
+    import fb_fcst_cache
+    import fb_ncss_cache as nc
+    import weather_maps as wm
+    monkeypatch.setattr(fb_fcst_cache, "CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(fb_fcst_cache, "DISABLED", False)
+    monkeypatch.setattr(nc, "FORCE_IN_TESTS", True)
+    monkeypatch.setattr(wm, "_WPC_LAYERS", {})
+    asked, down = [], {4}
+
+    class R:
+        def __init__(self, layer):
+            self.status_code = 503 if layer in down else 200
+            self._layer = layer
+
+        def json(self):
+            return {"features": [{"layer": self._layer}]}
+
+    def get(url, timeout=0):
+        layer = int(url.split("/MapServer/")[1].split("/")[0])
+        asked.append(layer)
+        return R(layer)
+
+    monkeypatch.setattr(wm.requests, "get", get)
+    fronts = wm._wpc_chart_layers([1, 2, 3, 4, 5, 6], also=(0,))
+    assert sorted(asked) == [0, 1, 2, 3, 4, 5, 6]
+    assert fronts[1] == (200, {"features": [{"layer": 1}]})
+    assert fronts[4] == (503, None)               # said, not hidden
+    centers = wm._wpc_chart_layers([0, 1, 2, 3])
+    assert sorted(asked) == [0, 1, 2, 3, 4, 5, 6], "a layer was asked for twice"
+    assert centers[0][0] == 200 and centers[3][1] == {"features": [{"layer": 3}]}
+
+    # a failure is not remembered: whoever comes next asks again
+    down.clear()
+    assert wm._wpc_chart_layers([4])[4] == (200, {"features": [{"layer": 4}]})
+    assert asked.count(4) == 2
+
+    # ...and the next chart's process finds the good replies on disk
+    monkeypatch.setattr(wm, "_WPC_LAYERS", {})
+    del asked[:]
+    again = wm._wpc_chart_layers([1, 2, 3, 4, 5, 6], also=(0,))
+    assert asked == [] and again[6][0] == 200

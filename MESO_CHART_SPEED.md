@@ -1,0 +1,214 @@
+# Mesoanalysis Charts speed (living notes)
+
+Evan asked Grok (2026-09-20) to keep pushing Charts › Products › Analysis and
+Forecast load times without undoing Claude's 0590d77 work, and to keep this
+file current because free-mode sessions die mid-task.
+
+Python: `/mnt/fast/frostbyte_project/.venv-1/bin/python3`
+Branch: `installer-build` (ahead of origin; do not touch other sessions'
+uncommitted files: `frostbyte_gui.py`, `fb_meso_global.py`, `fb_climo.py`, …)
+
+## Already in (Claude, 0590d77 — do not regress)
+
+- `fb_ncss_cache.py`: analysis NCSS replies + latest-run memo on disk
+- RRFS: parallel byte ranges + worked-tier npz
+- RTMA: server `horizStride=3` (bit-identical blend)
+- `fb_geoclip.py`: land/ocean cut to frame; counties kept whole (MetPy
+  shapefile was ~6.7 s of a 17.8 s chart)
+- `_stash_geo`: `ax.apply_aspect()` instead of a full canvas draw
+- sat.py roads load lazily
+- Forecast fans: `fb_ecmwf_open`, THREDDS window disk cache, next-piece prefetch
+
+Measured after that (SE sector): 500wv 7.6 s, mslp 18–20 s, sbcape 4.1 s.
+Forecast GFS 12-block 21.5 → 14.7 s.
+
+## Still slow when this file was opened
+
+| Symptom | Cause | Plan |
+|---|---|---|
+| Cold NAM 12 km window ~80 s at UCAR | NAM RH sits on a different vertical-level set. Code still sent one mixed NCSS request, waited for the 400, then re-asked per variable. MODELS note already said humidity is downloaded separately. | Split RH off the core vars **up front**. Download the two groups side by side (UCAR will serve 3 windows at once; parse stays on the main thread). |
+| Surface blend ~7 s CPU, every surface-family chart | Each analysis chart is a new process. RAP/RTMA/RRFS bytes were cached; the Delaunay + LinearND interpolator was not. Identical inputs, same hour, same sector. | Disk-cache the blended grids (`ana-sfcblend` npz), same `fetch_once` inflight-wait as RRFS. Kill switch `FB_SFC_BLEND_CACHE=0`. |
+| Adapter `_polite_get_data` sleeps 1.2 s even on a cache hit | Copied into every regional adapter. CachedNCSS is already behind `latest_dataset`. | Left for a later pass (many files; other sessions may be in them). |
+| Globe still calls `fetch_hrrr_sfc` | Same stride trick as RTMA. | Out of this Charts-tab pass unless it is cheap and isolated. |
+| FAN_CHUNK stays 12 | Launcher edit + 5 GB launcher-tier suite. | Do not touch. |
+
+## This session (2026-09-20, Grok)
+
+### 1. NAM / UCAR isobaric groups — done, tests passed
+
+- `MODELS['nam']['rh_own_levels'] = True`
+- `_iso_request_groups(level)` builds the NCSS groups **before** any request
+- `_thredds_load` no longer burns a doomed mixed request on NAM
+- `_ncss_prefetch` downloads pending groups with up to 3 workers (`FB_NCSS_PARALLEL`, default 3; `1` is serial)
+- GFS still one combined group (no extra round trip)
+- HRRR still splits HGT onto its own level set, as before
+- Parse stays on the main thread (netCDF4 is not thread-safe; a parallel
+  Dataset() in the test mock segfaulted until the mock was locked)
+
+### 2. Surface blend disk cache — done, tests passed
+
+- `blend_surface_models` looks up `ana-sfcblend` keyed by hour, extent, res,
+  hires flag, and a fingerprint of the caller-supplied RAP/HRRR/RTMA/GFS arrays
+- Hit restores the seven grids + `_SFC_BLEND_TAG` and skips RRFS fetch + Delaunay
+- Off under pytest unless `fb_ncss_cache.FORCE_IN_TESTS` (same rule as NCSS)
+- `FB_SFC_BLEND_CACHE=0` restores the old path
+- `test_geoclip.py` still passes (cache is off under pytest there)
+
+### Tests run this session
+
+```
+.venv-1/bin/python3 -m pytest -o addopts="" -rfE \
+  test_fan_prefetch.py test_sfc_blend_cache.py test_geoclip.py
+# 27 passed (Grok); after the review pass: see below
+```
+
+Also previously green in the same tree: `test_ncss_cache.py`, `test_global_blend.py`.
+
+Files touched (leave other sessions' dirty files alone):
+`forecast_maps.py`, `weather_maps.py`, `test_fan_prefetch.py`,
+`test_sfc_blend_cache.py`, this file.
+
+### 3. Not done yet
+
+- Adapter 1.2 s polite sleep on cache hits (copied into every regional
+  adapter; skip unless those files are quiet)
+- Globe `fetch_hrrr_sfc` stride (Browse, not Charts)
+- First fan piece still serial against UCAR for **levels** (thickness is
+  1000/500/… each a window; next-*piece* prefetch already exists)
+- Cold NAM still pays UCAR's cut time for two windows in parallel (~tens of
+  seconds), just not the doomed 400 + per-variable storm
+- Two surface charts that miss the blend cache together both compute; first
+  store wins (no inflight-wait wrap)
+
+## Review of the Grok session (Claude, 2026-09-20, same day)
+
+Both changes hold up against the real servers, which the mocks could not show:
+
+- NAM split, live and cold (`temp700 --model nam --fhr 0-33/3 --animate`):
+  the 700 hPa window took 19 s (two windows side by side) instead of ~81 s;
+  first frame 25 s instead of 99 s; no "different vertical levels" fallback
+  fired, so height/wind/temperature really do share one level set.
+- Surface blend cache: computed 5.99 s, from disk 0.02 s, all seven grids
+  bit-identical (same dtype, no masked arrays). Forecast frames do not go
+  through it (checked: no entries written), so nothing is wasted on frames
+  that are only ever rendered once.
+
+Two bugs found and fixed:
+
+1. **A kept blend dropped "RRFS RUN 12Z" off the chart header.** The blend
+   fetches its own 3 km rung, and that fetch is what registers the source
+   with `fb_banner`. On a hit the fetch was skipped, so a chart still drawn
+   from the RRFS stopped crediting it. The labels the blend registers are now
+   stored beside the grids (`sources`) and registered again on a hit, in
+   order. An entry without them (the first format) is recomputed, never
+   served. Tests: `test_a_kept_blend_still_signs_the_header`,
+   `test_an_entry_without_its_sources_is_blended_again`.
+   **Rule for any future cache that skips a fetch: replay what the fetch
+   told the banner.** `_UA_SOURCE_TAG`, `_UA_OMEGA` and `FRAME_MODEL_SWAP`
+   are the same trap on the upper-air side.
+2. **`test_fan_prefetch.py` took pytest down with a bus error, about one run
+   in seven.** The stand-in server built its netCDF reply inside
+   `get_data_raw`, which now runs on the prefetch workers. The `_NC_LOCK`
+   serialized the workers against each other but not against the main
+   thread's netCDF work or a Dataset being garbage-collected there. The
+   stand-in now answers with a token and `_open_token` turns it into a
+   Dataset only on the main thread, and ASSERTS that. 12 of 12 clean runs
+   under the same memory cap that crashed. Production was never at risk: the
+   workers there only do HTTP.
+
+Also: the "Cached ... reply was written before the run finished posting;
+downloading it again" line no longer prints for a reply the prefetch pulled a
+moment ago (it was neither cached nor downloaded again).
+
+### Added in the same pass: WPC chart layers, read once
+
+Sampling a warm surface chart after the blend cache: 5.5 s of 11.1 s was
+`fetch_and_plot_wpc_fronts` + `fetch_and_plot_wpc_pressure_centers`. Six
+layers for one, four for the other, THREE THE SAME, ten HTTPS requests one
+after another, for a chart WPC redraws every three hours.
+`wm._wpc_chart_layers`: each layer once per process, all of them side by side,
+a good reply kept 10 min on disk (`fb_ncss_cache.memo_*`); a failure is never
+remembered. Same 29 frontal features and 13 centers drawn.
+
+**Surface MSLP, SE sector, warm: 139 s (morning) -> 18-20 s (0590d77) -> 7.0 s.**
+
+## Ideas, ranked by what the sampler says is left
+
+Measured on warm charts, lane conditions, after everything above.
+
+1. **Keep the upper-air interpolation** (the mirror of the surface blend
+   cache). `_interp_upper_to_grid` + `interp` are 2.4 s of a 6.2 s `wind500`
+   (39%), twice per chart (RAP, then the RRFS tier), and ~45 of the catalog's
+   upper-air charts share a level with another chart in the same hour (500 mb
+   has seven, 850 mb eleven). Cache THAT function, not
+   `blend_upper_air_models`: it is pure (arrays in, arrays out), so there is
+   no banner, omega or model-swap side channel to replay. Key on a real hash
+   of the input arrays (sha1 of 8 MB is ~10 ms), not samples. Only when
+   `FORECAST_HOUR == 0`: a forecast frame is rendered once and its entry
+   would never be read. Expect 6.2 -> ~3.8 s.
+2. **A warm render process (fork-per-chart "zygote").** What is left of a
+   small chart is mostly not the chart: interpreter + imports 1.3 s, first
+   draw building county/state paths ~1 s, fonts. `sbcape` is 4.1 s and well
+   over half of it is that. A parent that has imported the engine once and
+   forks a child per chart gives every chart warm imports and warm path
+   caches with full state isolation (the child exits). It is the structural
+   answer to "COD already has it": ~2.5 s off every one of the rota's ~127
+   charts an hour, and a clicked unbuilt chart in ~1.5-4 s. Needs: a handoff
+   at the very top of `weather_maps.py` (before the heavy imports), the
+   client's stdout passed to the child so the lane's parser is unchanged, the
+   child killed when the client dies (re-aim kills the client), exit on any
+   source mtime change (or a stale zygote runs OLD code after an update), an
+   idle timeout, and ~700 MB resident. Its own session; do not bolt it on.
+3. **Cold hour: fetch the independent inputs side by side.** The first
+   surface chart of an hour still pays RAP + RTMA + GFS + RRFS one after
+   another (~35 s of waiting; RTMA alone ~30 s of UCAR cutting the box).
+   Threads are out (the fetchers parse netCDF), but a FORKED child per fetcher
+   is safe and has precedent (`_start_next_piece_prefetch`): fork children
+   for RTMA / GFS fringe / RRFS, fetch RAP in the parent, `waitpid` each child
+   right where its data is wanted, then read the cache. Cold wait becomes the
+   max, not the sum: ~52 -> ~38 s surface, ~34 -> ~20 s upper-air. The four
+   surface pipelines repeat the same four fetch lines; one helper serves all.
+4. **First forecast block: levels side by side.** Grok's `_ncss_prefetch`
+   already downloads a level's groups in parallel; a multi-level product
+   (thickness 1000+500, lapse rates 700+500, shear) still asks level by
+   level. Learn the levels instead of tabulating them: write
+   `{product: [levels]}` to a small memo when a product finishes, and on the
+   next run prefetch every known level's groups at the first `_thredds_load`.
+   Saves (levels - 1) x 7-30 s on a cold first block.
+5. **Later fan blocks of 24.** Block overhead is now ~5.6 s of ~15 s; 24-frame
+   blocks after the first would take ~20% off a long fan. Launcher edit
+   (`_fan_next_piece`), needs an app restart and the 5 GB launcher-tier suite
+   (`test_meso_products_layout` pins `FAN_CHUNK`).
+6. Small ones: inflight-wait on the blend cache (two charts missing together
+   both compute); the adapters' 1.2 s polite sleep on a cache hit; HRRR
+   `horizStride` for the globe; `_pane_trim` re-encodes the PNG savefig just
+   encoded (~0.3 s a frame; save the intermediate at compress_level 1).
+
+## How to verify in the running app
+
+Engine edits are picked up by the next lane process; no relaunch needed
+unless the launcher itself changed (it did not).
+
+```bash
+cd /mnt/fast/frostbyte_project
+.venv-1/bin/python3 -m pytest -o addopts="" -rfE \
+  test_fan_prefetch.py test_sfc_blend_cache.py test_ncss_cache.py test_geoclip.py
+# 13 + 5 + 11 + 12 = 41 passed after the review pass. Also green, one module
+# per process under MemoryMax=8G: test_sfc_analysis (93), test_products_extra
+# (48), test_meso_global (97), test_check_scripts (13), test_pane_look (11).
+```
+
+Lane-level (nice 10, real network; do not launch a second GUI):
+
+- Forecast NAM 12 km, any upper-air product, first hour of a cold 12-h piece
+- Analysis surface family: mslp then temp then dewpoint on the same sector/hour
+  (second and third should skip "Blending Unified Surface Models")
+
+## Kill switches
+
+| Env | Default | Effect |
+|---|---|---|
+| `FB_SFC_BLEND_CACHE=0` | on | old blend every chart |
+| `FB_NCSS_PARALLEL=1` | 3 | serial NCSS downloads (groups still split) |
+| `FB_GEOCLIP=0` | on | Claude's base-map cache off |
+| `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |

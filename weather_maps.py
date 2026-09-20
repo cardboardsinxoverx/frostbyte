@@ -5733,6 +5733,68 @@ def frontogenesis_700hPa(T, u, v, lat, lon, level_pa=70000, smooth_sigma=1.0):
         return None
 
 # front stuff
+_WPC_CHART_URL = ("https://mapservices.weather.noaa.gov/vector/rest/services/"
+                  "outlooks/natl_fcst_wx_chart/MapServer")
+_WPC_LAYER_TTL_S = 600.0      # WPC reissues the chart every three hours
+_WPC_LAYERS = {}              # layer id -> (status, geojson dict | None)
+
+
+def _wpc_chart_layers(layer_ids, also=()):
+    """{layer id: (HTTP status, GeoJSON | None)} for WPC's national forecast
+    chart service.
+
+    The fronts and the pressure centers are the same service read twice: six
+    layers for one, four for the other, THREE OF THEM THE SAME, ten requests
+    one after another at half a second each -- 5.5 s of an 11 s surface
+    chart (2026-09-20), for a chart WPC redraws every three hours. So a
+    layer is asked for once in a process; every layer either caller will
+    want (`also`) is asked for in the same breath, side by side; and a good
+    reply is kept on disk for ten minutes (fb_ncss_cache's memo), where the
+    next surface chart finds it. Only a 200 with JSON in it is kept: a
+    failure is asked again by whoever comes next. Status 0 is no reply."""
+    want = [i for i in dict.fromkeys(list(layer_ids) + list(also))
+            if i not in _WPC_LAYERS]
+    try:
+        import fb_ncss_cache as _nc
+    except Exception:
+        _nc = None
+    ask = []
+    for i in want:
+        hit = _nc.memo_get(f"wpc-chart-layer:{i}", _WPC_LAYER_TTL_S) \
+            if _nc is not None else None
+        if isinstance(hit, dict):
+            _WPC_LAYERS[i] = (200, hit)
+        else:
+            ask.append(i)
+
+    def one(i):
+        try:
+            r = requests.get(f"{_WPC_CHART_URL}/{i}/query?where=1%3D1"
+                             f"&outFields=*&f=geojson&outSR=4326", timeout=5)
+            if r.status_code != 200:
+                return i, (r.status_code, None)
+            return i, (200, r.json())
+        except Exception:
+            return i, (0, None)
+
+    failed = {}                                # ...and is not remembered
+    if ask:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(ask), 6)) as ex:
+            for i, got in ex.map(one, ask):
+                if got[1] is None:
+                    failed[i] = got
+                    continue
+                _WPC_LAYERS[i] = got
+                if _nc is not None:
+                    try:
+                        _nc.memo_put(f"wpc-chart-layer:{i}", got[1])
+                    except Exception:
+                        pass
+    return {i: _WPC_LAYERS.get(i) or failed.get(i) or (0, None)
+            for i in layer_ids}
+
+
 def fetch_and_plot_wpc_fronts(ax, extent):
     """
     Fetches WPC Fronts via ArcGIS API and plots them on the given axes.
@@ -5753,23 +5815,20 @@ def fetch_and_plot_wpc_fronts(ax, extent):
     logging.info("Fetching WPC Fronts (ArcGIS Source)...")
     print("\n--- FETCHING FRONTS (ARCGIS API) ---")
     
-    base_url = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer"
-    
     # We scan layers 1 through 6 to catch Highs, Lows, Fronts, and Troughs.
+    # (...and 0 rides along: the pressure centers want it a moment later.)
     layers_to_scan = [1, 2, 3, 4, 5, 6] 
     all_gdfs = []
+    replies = _wpc_chart_layers(layers_to_scan, also=(0,))
     
     for layer_id in layers_to_scan:
         try:
             print(f"• Scanning Layer {layer_id}...", end=" ", flush=True)
-            query_url = f"{base_url}/{layer_id}/query?where=1%3D1&outFields=*&f=geojson&outSR=4326"
-            
-            r = requests.get(query_url, timeout=5)
-            if r.status_code != 200:
-                print(f"HTTP {r.status_code}. ❌")
+            status, data = replies[layer_id]
+            if data is None:
+                print(f"HTTP {status}. ❌" if status else "Error. ⚠️")
                 continue
                 
-            data = r.json()
             if 'features' in data and data['features']:
                 gdf_layer = gpd.GeoDataFrame.from_features(data['features'])
                 if not gdf_layer.empty:
@@ -6028,18 +6087,16 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     # --- AI BRAIN RESIZING ADJUSTMENTS ---
     ICON_ZOOM = 0.065  # Dropped from 0.15 (much better proportion for CONUS)
 
-    base_url = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer"
     layers_to_scan = [0, 1, 2, 3] 
     all_gdfs = []
+    replies = _wpc_chart_layers(layers_to_scan)
     
     for layer_id in layers_to_scan:
         try:
             print(f"• Scanning Layer {layer_id}...", end=" ", flush=True)
-            query_url = f"{base_url}/{layer_id}/query?where=1%3D1&outFields=*&f=geojson&outSR=4326"
-            r = requests.get(query_url, timeout=5)
+            status, data = replies[layer_id]
             
-            if r.status_code == 200:
-                data = r.json()
+            if data is not None:
                 if 'features' in data and data['features']:
                     gdf_layer = gpd.GeoDataFrame.from_features(data['features'])
                     points = gdf_layer[gdf_layer.geometry.type.isin(['Point', 'MultiPoint'])]
@@ -6052,7 +6109,7 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
                 else:
                     print("Empty. ⚪")
             else:
-                print(f"HTTP {r.status_code}. ❌")
+                print(f"HTTP {status}. ❌" if status else "Timeout/Error. ⚠️")
         except Exception:
             print("Timeout/Error. ⚠️")
             continue
@@ -11540,6 +11597,140 @@ def feather_tier_2d(base, tier, extent, res=None, erode_deg=0.4,
             grid_y, grid_x, float(np.mean(w > 0.5)))
 
 
+def _sfc_blend_fp(data_dict):
+    """A short identity for one blend input: shape + a couple of samples.
+    Two charts in the same hour with the same RAP/RTMA box share a key;
+    a thinned box vs a native one does not."""
+    if not data_dict:
+        return None
+    lon = data_dict.get('lon')
+    if lon is None:
+        return 'nolong'
+    a = np.ma.getdata(np.asarray(lon))
+    t = data_dict.get('temp')
+    tm = 0.0
+    if t is not None:
+        try:
+            tm = float(np.nanmean(np.ma.getdata(np.asarray(t))))
+        except (TypeError, ValueError):
+            tm = 0.0
+    n = int(a.size)
+    return (tuple(int(x) for x in a.shape),
+            round(float(a.flat[0]), 4) if n else 0.0,
+            round(float(a.flat[min(n - 1, 17)]), 4) if n else 0.0,
+            round(tm, 3),
+            int(data_dict.get('_stride', 1) or 1))
+
+
+def _sfc_blend_enabled():
+    if os.environ.get("FB_SFC_BLEND_CACHE", "1").strip().lower() in (
+            "0", "off", "no", "false"):
+        return False
+    try:
+        import fb_ncss_cache as nc
+        return nc.enabled()
+    except Exception:
+        return False
+
+
+_SFC_BLEND_FIELDS = ('grid_y', 'grid_x', 'g_temp', 'g_dp', 'g_u', 'g_v', 'g_p',
+                     'tag', 'sources')
+
+
+def _sfc_blend_key(rap_data, hrrr_data, rtma_data, extent, gfs_data, hires):
+    if not _sfc_blend_enabled():
+        return None, None
+    try:
+        import fb_ncss_cache as nc
+        stamp = analysis_stamp()
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        hour = stamp.replace(minute=0, second=0, microsecond=0)
+        ext = [round(float(x), 4) for x in extent]
+        k = nc.arrays_key(
+            'ana-sfcblend', hour, 'blend',
+            {'ext': ext, 'res': float(blend_grid_res()),
+             'hires': bool(hires and _RRFS_BLEND),
+             'rap': _sfc_blend_fp(rap_data),
+             'hrrr': _sfc_blend_fp(hrrr_data),
+             'rtma': _sfc_blend_fp(rtma_data),
+             'gfs': _sfc_blend_fp(gfs_data)})
+        return nc, k
+    except Exception:
+        return None, None
+
+
+def _sfc_blend_load(rap_data, hrrr_data, rtma_data, extent, gfs_data, hires):
+    """The seven blended grids + tag, if a chart this hour already made them.
+
+    Lookup only — never publish an empty entry on a miss (that would pin
+    every later chart to a failed blend). Two processes that miss together
+    both compute; the first store wins."""
+    nc, k = _sfc_blend_key(rap_data, hrrr_data, rtma_data, extent, gfs_data,
+                           hires)
+    if k is None:
+        return None
+    try:
+        import fb_fcst_cache as fc
+        raw = fc.lookup(k, min_bytes=64)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        d = nc.arrays_unpack(raw, _SFC_BLEND_FIELDS)
+    except Exception:
+        return None
+    tag = d.get('tag')
+    if tag is not None:
+        try:
+            tag = str(np.asarray(tag).reshape(-1)[0])
+        except Exception:
+            tag = str(tag)
+    else:
+        tag = _SFC_BLEND_TAG
+    # THE HEADER STILL NAMES WHAT DREW THE FIELD. The blend fetches its own
+    # 3 km rung (the RRFS, or the HRRR on an hour the RRFS has nothing for),
+    # and that fetch is what puts 'RRFS RUN 12Z' on the chart's source line.
+    # A kept blend skips the fetch, and the first version of this cache
+    # dropped the RRFS off the header of a chart still drawn from it
+    # (2026-09-20). The labels the blend registered are kept beside the grids
+    # and registered again here, in their order. An entry written before
+    # they were kept has none: it is recomputed, never shown unsigned.
+    if d.get('sources') is None:
+        return None
+    try:
+        for label in str(np.asarray(d['sources']).reshape(-1)[0]).split('\n'):
+            if label:
+                fb_banner.note_source(label)
+    except Exception:
+        return None
+    logging.info("    Reusing the surface blend already on disk "
+                 f"({tag}).")
+    return (d['grid_y'], d['grid_x'], d['g_temp'], d['g_dp'],
+            d['g_u'], d['g_v'], d['g_p'], tag)
+
+
+def _sfc_blend_store(rap_data, hrrr_data, rtma_data, extent, gfs_data, hires,
+                     grids, tag, sources=()):
+    nc, k = _sfc_blend_key(rap_data, hrrr_data, rtma_data, extent, gfs_data,
+                           hires)
+    if k is None or not grids or grids[0] is None:
+        return
+    payload = {}
+    for name, arr in zip(_SFC_BLEND_FIELDS[:-2], grids):
+        if arr is not None:
+            payload[name] = np.asarray(arr)
+    payload['tag'] = np.asarray(tag)
+    # the source labels the blend itself registered (see _sfc_blend_load)
+    payload['sources'] = np.asarray('\n'.join(sources))
+    try:
+        import fb_fcst_cache as fc
+        fc.store(k, nc.arrays_pack(payload), min_bytes=64)
+    except Exception:
+        pass
+
+
 def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
                          hires=True):
     """Unified surface analysis grid from the CONUS models, with GFS filling
@@ -11565,6 +11756,12 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
     global _SFC_BLEND_TAG
     from scipy.spatial import Delaunay, cKDTree
     from scipy.interpolate import LinearNDInterpolator
+    kept = _sfc_blend_load(rap_data, hrrr_data, rtma_data, extent, gfs_data,
+                           hires)
+    if kept is not None:
+        _SFC_BLEND_TAG = kept[-1]
+        return kept[:-1]
+    _src_before = list(fb_banner._SOURCES)
     logging.info("Blending Unified Surface Models (KDTree Spatial Masking)...")
 
     res = blend_grid_res()
@@ -11800,7 +11997,12 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
             g_u, g_v = interp_group(cloud_w, [(vals_u, 1.0, True),
                                               (vals_v, 1.0, True)])
 
-        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+        out = (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p)
+        _sfc_blend_store(rap_data, hrrr_data, rtma_data, extent, gfs_data,
+                         hires, out, _SFC_BLEND_TAG,
+                         sources=[x for x in fb_banner._SOURCES
+                                  if x not in _src_before])
+        return out
     except Exception as e:
         logging.error(f"Blending failed: {e}")
         return None, None, None, None, None, None, None
