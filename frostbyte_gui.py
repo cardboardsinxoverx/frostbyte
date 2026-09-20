@@ -218,6 +218,28 @@ try:
     import fb_diag
 except Exception:
     fb_diag = None
+# The error journal the bundle above is made of. Imported here with the rest
+# and INSTALLED as the first thing __main__ does, so a failure during startup
+# is in the journal too. Optional in the same sense as its neighbors: with it
+# missing, every record() call site is a no-op through _journal().
+try:
+    import fb_errlog
+except Exception:
+    fb_errlog = None
+
+
+def _journal(where, message, detail="", level="ERROR"):
+    """File one thing that went wrong, if the journal is there to take it.
+
+    A free function rather than a method: half the callers (the excepthook,
+    a worker, a module-level helper) have no window to hang it off, and an
+    error report must never depend on which of them noticed."""
+    if fb_errlog is None:
+        return
+    try:
+        fb_errlog.record(where, message, detail=detail, level=level)
+    except Exception:                                   # noqa: BLE001
+        pass                          # a journal is never worth a second error
 # Restarting into a build that landed underneath us. Guarded like the rest —
 # without it the Settings card's Restart button disables itself and says why,
 # which is the same shape as every other optional feature here.
@@ -2827,6 +2849,228 @@ FAN_CHUNK = 12
 SUBH_FAN_CMDS = frozenset({"refc15", "gust15"})
 SUBH_STEP_MIN = 15
 SUBH_LAST_H = 18
+
+# THE ENSEMBLE GROUP IS NOT A MENU EVERY MODEL CAN ANSWER. Two families, two
+# different ensembles, and neither one is drawable from a single run:
+#
+#   * mean-and-spread needs a model that posts a SPREAD file beside its mean
+#     (forecast_maps' idx_alt['spr'], or the GEPS's all-members file) -- the
+#     GEFS, the AIGEFS and the GEPS, and nothing else;
+#   * the paintballs need the MEMBERS of a convection-allowing ensemble,
+#     which in this app is the RRFS Ensemble alone.
+#
+# ...and the RRFS Ensemble answers ONLY those four: it is five storm-scale
+# runs drawn TOGETHER, and the engine exits rather than hand one of them back
+# as if it were a forecast.
+#
+# WHY THE RULE IS MIRRORED HERE. The engine already refuses all three cases,
+# but it refuses two of them as a log line and a soft return: the process
+# exits 0, the fan files no frames, and the page goes back to "No hour of this
+# fan is built yet" with the button ready to do the whole thing again. Evan,
+# 2026-09-20, on 500 mb Height Mean & Spread with GFS in the model row: "this
+# product wont build. its not saying whats wrong either or even letting me
+# know it wont build, the build button just resets" -- and again on Updraft
+# Helicity Paintball. So the combination is refused HERE, before a lane is
+# spent on it, in the place the reader is already looking: the recipe comes
+# back (None, why), which is what the page prints in its empty pane and what
+# the build button says back (fb_codmodels._build_fan).
+#
+# Module scope rather than class attributes, like SUBH_FAN_CMDS above and for
+# exactly the same reason -- the stand-in hosts in test_codmodels_host /
+# test_fan_rota borrow _fcst_anim_spec, and a class attribute would not come
+# with it.
+# ...and the products whose FRAME IS A WINDOW ending at it. A run's rain
+# ledger, its snowfall, its 24-hour temperature extremes and its 12-hour
+# height change all start with nothing behind them at F000 (what already fell
+# is in the observations, not in the model), so the earliest hour any of them
+# can exist at is the width of its own window.
+#
+# forecast_maps._WINDOW_FLOOR is the original; this mirrors it (the launcher
+# does not import the engine, as above) and test_fan_rota pins the two
+# together. WHAT IT FIXES: the fan's hours came straight off the range
+# slider, so a 0-384 window of 24-h Max Temperature asked for F000 first --
+# and the rota builds oldest-first, so the whole first piece was hours the
+# engine can only decline. It rendered nothing, exited 0, filed nothing, and
+# the page went dark and offered the press again. Evan, 2026-09-20: "2m 24-h
+# Max Temperature failed to build too" / "same with 2m 24-h min temp". The
+# fan now STARTS at the floor, which is where the chart starts existing.
+WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
+                "sn6": 6, "sn12": 12, "sn24": 24,
+                "snk6": 6, "snk12": 12, "snk24": 24,
+                "tmax24": 24, "tmin24": 24, "hgtchg500": 12}
+
+# --- and what a model simply has no road to --------------------------------
+# forecast_maps._unsupported_products() is where this is decided, off the
+# model's own traits in its MODELS entry: a profile stack or a feed that
+# carries the troposphere, convection resolved or parameterized, the HRRR's
+# own fields. The engine uses it to tell a by-design gap from a failure when
+# it renders 'all'; asked for ONE of those products it says so and returns,
+# which in a background lane is a chart that never appears.
+#
+# So the same table lives here, as the families the engine reasons in, and
+# test_fan_rota pins every model's set against the engine's own answer -- a
+# copy that drifts would refuse a chart that draws, which is worse than the
+# silence it replaces. The FrostByte Blend is absent on purpose: it already
+# resolves to the HRRR for exactly this list (_BLEND_HRRR_ONLY) and to the
+# RRFS alone for the simulated radar (_BLEND_TIER_ALONE), so there is nothing
+# it cannot draw.
+#
+# THE PARCEL AND SHEAR FAMILY -- every chart worked out by lifting a parcel
+# or integrating the wind through the column, which needs the run's whole
+# temperature and humidity profile (forecast_maps._PROFILE_CMDS, which is
+# weather_maps.PARAM_KINDS and the composites over it).
+PARCEL_CMDS = frozenset({
+    "bunkers", "cape3", "colmaxt", "critang", "crossover", "dcape",
+    "ehi1", "ehi3", "eshear", "esrh", "hodomap", "kratio", "lr3",
+    "lr75", "lr85", "mixr", "mlcin", "mleshear", "mllcl", "mnwind",
+    "mueshear", "muli", "ncape", "pv2pres", "pv2theta", "sbcin",
+    "sblcl", "sbli", "sbshear", "scp", "scplm", "shear500",
+    "shear6", "shear8", "sigtor", "sigtorf", "srh1", "srh3",
+    "srw02", "srw46", "srw911", "thetaesfc", "tropo"})
+# ...the three CAPEs and the two shallow shear layers, which come off a
+# THREDDS feed's own layer records where there is no profile stack.
+LAYER_CAPE_CMDS = frozenset({"sbcape", "mlcape", "mucape", "shear1", "shear3"})
+# ...what a convection-allowing model's own storms look like. A model that
+# parameterizes its convection has no honest version of either.
+CAM_IMAGERY_CMDS = frozenset({"refc", "simsat"})
+# ...and three fields that exist in the HRRR's files and nowhere else.
+HRRR_FIELD_CMDS = frozenset({"simwv", "smoke", "smokecol"})
+
+MODEL_CANNOT = {
+    "GFS": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS,
+    "NAM": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS,
+    "NAM 3km": HRRR_FIELD_CMDS,
+    # the HRRR's own convective-precip record is not in the files this suite
+    # reads for it
+    "HRRR": frozenset({"cprecip"}),
+    # a CAM with no synthetic satellite in its files, and no profile stack
+    "RRFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
+             | frozenset({"simsat"})),
+    "RRFS Ensemble": PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS,
+    "ECMWF": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+              | HRRR_FIELD_CMDS | frozenset({"cprecip", "haboob"})),
+    "ECMWF AIFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                   | HRRR_FIELD_CMDS | frozenset({"cprecip", "haboob"})),
+}
+# The globals: a 0.25-0.5 degree grid with no profile stack in this suite and
+# no resolved convection. One set, eight models.
+for _m in ("ICON", "GDPS", "RDPS", "GEFS Ensemble", "GEPS Ensemble",
+           "AIGFS", "AIGEFS", "NBM"):
+    MODEL_CANNOT[_m] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                        | HRRR_FIELD_CMDS)
+del _m
+
+# The order the refusal below offers models in: the blend first, because it
+# is the one entry that never has a gap, then the rest as the row lists them.
+FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
+                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
+                    "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
+                    "ECMWF AIFS", "RRFS Ensemble")
+
+# ...and how to say it: a whole sentence per family, first one that owns the
+# subcommand wins. The models that CAN draw it are read back off MODEL_CANNOT
+# itself, so the advice can never name a model that has since lost the road.
+GAP_WHY = (
+    (PARCEL_CMDS | LAYER_CAPE_CMDS,
+     "{product} is worked out by lifting a parcel through the run's own "
+     "temperature and humidity profile, which the {model} does not carry "
+     "here."),
+    (CAM_IMAGERY_CMDS,
+     "{product} is what a convection-allowing model's storms look like, and "
+     "the {model} parameterizes its convection rather than resolving it."),
+    (HRRR_FIELD_CMDS,
+     "{product} is a field of the HRRR's own files, and the {model} is not "
+     "the HRRR."),
+    (frozenset({"cprecip"}),
+     "{product} is the model's separate convective-precipitation record, "
+     "which the {model}'s files here do not carry."),
+    (frozenset({"haboob"}),
+     "{product} is built from surface fields the {model} does not post "
+     "here."),
+)
+GAP_WHY_DEFAULT = "{product} is not a chart the {model} has a road to here."
+# ...and the one gap that is about a PARTICULAR model rather than a family.
+# The RRFS is a convection-allowing model -- it draws the simulated radar --
+# so the sentence above would be a lie about it: its CONUS files simply carry
+# no synthetic brightness temperature at any level (checked against the live
+# .idx, 2026-09-19; see forecast_maps._unsupported_products).
+GAP_WHY_PAIR = {
+    ("simsat", "RRFS"):
+        "{product} is a synthetic brightness temperature, and the RRFS "
+        "CONUS files carry none at any level — it resolves its storms, it "
+        "just has no satellite in it.",
+}
+
+
+def model_can_draw(subcommand, model):
+    """May `subcommand` be asked of `model` at all? The predicate behind both
+    halves of the refusal below — which models it offers, and whether there
+    is anything to refuse — so the two can never disagree."""
+    if subcommand in ENS_SPREAD_CMDS:
+        return model in ENS_SPREAD_MODELS
+    if subcommand in ENS_CAM_CMDS:
+        return model == ENS_CAM_MODEL
+    if model == ENS_CAM_MODEL:
+        return False                 # five runs drawn together, or nothing
+    return subcommand not in MODEL_CANNOT.get(model, ())
+
+ENS_SPREAD_CMDS = frozenset({"spread500", "spreadmslp", "spreadt850"})
+ENS_CAM_CMDS = frozenset({"ensrefc", "ensuh", "ensqpf", "ensgust"})
+# The model row's own labels: the three ensembles that post a spread, and the
+# one convection-allowing ensemble.
+ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS")
+ENS_CAM_MODEL = "RRFS Ensemble"
+
+
+def _name_list(names):
+    """['A', 'B', 'C'] -> 'A, B or C' -- a model list as a sentence."""
+    names = [str(n) for n in names]
+    if len(names) < 2:
+        return names[0] if names else ""
+    return ", ".join(names[:-1]) + " or " + names[-1]
+
+
+def model_product_gap(product, subcommand, model, region="CONUS"):
+    """Why `model` cannot draw `subcommand` -- one sentence, or None.
+
+    `product` is the row's own label, so the answer names the chart that was
+    picked rather than the engine's subcommand. `model` is the model row's
+    label, the blend included: the blend is one deterministic run feathered
+    over another, so it has no more spread and no more members than either of
+    them has on its own.
+
+    CONUS only, and that is not a shortcut: the model row means something
+    only where forecast_maps is the engine. The OCONUS adapters take no
+    --model at all, draw a menu of their own, and have their own ideas about
+    what a GFS frame can carry."""
+    if region != "CONUS":
+        return None
+    if subcommand in ENS_SPREAD_CMDS and model not in ENS_SPREAD_MODELS:
+        return (f"{product} is an ensemble chart — the members' mean "
+                f"drawn over how far apart they are. The {model} is one "
+                f"forecast and posts no spread to fill under it. Set the "
+                f"model to {_name_list(ENS_SPREAD_MODELS)}.")
+    if subcommand in ENS_CAM_CMDS and model != ENS_CAM_MODEL:
+        return (f"{product} paints every member's own footprint, so it needs "
+                f"the members of a convection-allowing ensemble. The {model} "
+                f"is not one. Set the model to {ENS_CAM_MODEL}.")
+    if model == ENS_CAM_MODEL and subcommand not in ENS_CAM_CMDS:
+        return (f"The {ENS_CAM_MODEL} is five storm-scale runs, and this "
+                f"suite draws them together — the Ensemble group's two "
+                f"paintballs, the QPF mean with its wettest member, and the "
+                f"max gust. For {product} from one run, set the model to "
+                f"RRFS.")
+    if model_can_draw(subcommand, model):
+        return None
+    can = [m for m in FCST_MODEL_ORDER if model_can_draw(subcommand, m)]
+    why = GAP_WHY_PAIR.get((subcommand, model)) or next(
+        (clause for names, clause in GAP_WHY if subcommand in names),
+        GAP_WHY_DEFAULT)
+    return (why.format(product=product, model=model)
+            + f" Set the model to {_name_list(can[:4])}"
+            + ("." if len(can) <= 4 else ", or another the row leaves lit."))
+
+
 # ...and the ceiling on the whole fan, which is now a different question from
 # how much one run costs. 200 covers every posted ladder this app offers
 # (GFS's 129 at 3 h is the long one); past that the range is not a fan, it is
@@ -4095,6 +4339,14 @@ def install_qt_excepthook():
             sys.__excepthook__(exc_type, exc, tb)
             return
         _tb.print_exception(exc_type, exc, tb)
+        # ...and into the journal, with the traceback. The terminal is where
+        # this used to end: "the full details are in the terminal" is true and
+        # useless to someone reporting it a day later (see fb_errlog).
+        if fb_errlog is not None:
+            try:
+                fb_errlog.note_exception(exc_type, exc, tb, where="slot")
+            except Exception:                        # noqa: BLE001
+                pass
         try:
             from PyQt6.QtWidgets import QApplication as _QA, QMessageBox as _QMB
             if _QA.instance() is None:
@@ -15412,6 +15664,20 @@ class WeatherLauncherApp(QMainWindow):
         """Bank a successful run's duration for its product key (newest 5)."""
         self._refresh_status()
         self._update_jobs_toggle_text()   # "2 running" -> "3" as they land
+        if not ok:
+            # THE LOG OF A FAILED JOB, KEPT. fb_diag could only ever bundle
+            # the cards still on screen, and the dock drops the oldest once
+            # there are too many (_job_max) — so the run someone is reporting
+            # was routinely the one that had already scrolled off.
+            try:
+                title = (card.title_label.text()
+                         if hasattr(card, "title_label")
+                         else str(getattr(card, "_dur_key", "job")))
+                text = card.log.toPlainText() if hasattr(card, "log") else ""
+            except Exception:                            # noqa: BLE001
+                title, text = "job", ""
+            _journal(f"job: {title}", "the job failed",
+                     detail="\n".join(str(text).splitlines()[-60:]))
         t0 = getattr(card, "_dur_t0", None)
         key = getattr(card, "_dur_key", None)
         if not ok or t0 is None or key is None or getattr(card, "_dur_saved", False):
@@ -18448,6 +18714,52 @@ class WeatherLauncherApp(QMainWindow):
             logging.warning("fan rota: could not file F%03d (%s)", hour, e)
         return True
 
+    @staticmethod
+    def _fan_complaint(lines):
+        """The engine's own last complaint out of a piece's narration, or "".
+
+        forecast_maps logs "<date> <time> ERROR <sentence>", and its refusals
+        are written to be read by a person ("...Switch the model to GEFS
+        Ensemble."). So when a piece rendered nothing, the honest thing to
+        put in front of the reader is the engine's sentence rather than a
+        shrug of our own."""
+        for ln in reversed(list(lines or [])):
+            m = re.match(r"^\S+ \S+ (?:ERROR|CRITICAL) (.+)$", ln.strip())
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        return ""
+
+    def _fan_say_failed(self, page, spec, lines, code, aimed_away):
+        """Tell the page a piece came back with nothing, and WHY.
+
+        A failed piece used to be a log line and a cooldown: on screen the
+        squares stayed dark, the button went back to ↻ Build, and pressing
+        it again bought another silent cooling-off — "its not saying whats
+        wrong either or even letting me know it wont build, the build button
+        just resets" (Evan, 2026-09-20). Only for the fan that is ON SCREEN:
+        a rota piece for some other product failing is not news anyone asked
+        for, and the page speaks for the product it is showing.
+
+        THE JOURNAL IS NOT SELECTIVE, though: it takes every piece that came
+        back with nothing, whichever product the reader has since moved on to
+        (fb_errlog). Who is looking decides what goes on SCREEN; it does not
+        decide what a bug report is allowed to contain."""
+        said = self._fan_complaint(lines)
+        _journal(f"fan: {spec['label']}",
+                 said or f"the piece came back with no chart (exit {code})",
+                 detail="\n".join(list(lines)[-40:]), level="WARNING")
+        if page is None or aimed_away:
+            return
+        say = getattr(page, "_say", None)
+        if not callable(say):
+            return
+        try:
+            say("⚠ " + (said or f"{spec['label']} came back with no chart "
+                                f"(exit {code}) — see the log."))
+            page.refresh()
+        except RuntimeError:
+            pass                                 # the page went down under it
+
     def _fan_watchdog(self, proc, spec):
         """Kill a fan lane that has hung. The kill's own finished signal books
         the failure the way a crash does — see _globe_build_watchdog, which
@@ -18538,6 +18850,7 @@ class WeatherLauncherApp(QMainWindow):
             logging.warning("fan rota: %s failed (exit %s) — cooling down "
                             "%d min (failure #%d)", spec["label"], code,
                             FAN_FAIL_COOLDOWN_S * n // 60, n)
+            self._fan_say_failed(page, spec, lines, code, aimed_away)
             return
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
@@ -18556,6 +18869,7 @@ class WeatherLauncherApp(QMainWindow):
                             "could be matched to an hour — cooling down %d "
                             "min (failure #%d)", spec["label"],
                             FAN_FAIL_COOLDOWN_S * n // 60, n)
+            self._fan_say_failed(page, spec, lines, code, aimed_away)
             return
         if filed == "behind":
             # The piece drew an OLDER cycle than the hours already filed —
@@ -20404,6 +20718,10 @@ class WeatherLauncherApp(QMainWindow):
             # and had none to give. Nobody pressed anything, so no dialog.
             logging.info("analysis rota: a row has no command — %s", msg)
             return
+        # Every refusal a person actually SEES is journalled. These are the
+        # ones that never reached logging, because showing a dialog was
+        # already telling someone — which it was, for about four seconds.
+        _journal("dialog", str(msg), level="ERROR")
         QMessageBox.critical(self, title, str(msg))
 
     def _info(self, title, msg):
@@ -27563,9 +27881,11 @@ class WeatherLauncherApp(QMainWindow):
     # that many hours of its OWN rain (a run's precip bucket starts at zero
     # at F000 — past rainfall is observations' job, e.g. the Radar card's
     # MRMS QPE). The hint warns about this before Generate is ever clicked.
-    _FCST_MIN_FHR = {"6-h Precip Accumulation": 6,
-                     "12-h Precip Accumulation": 12,
-                     "24-h Precip Accumulation": 24}
+    # (The floor itself is WINDOW_FLOOR, at module scope and keyed by the
+    # engine's subcommand -- this hint used to carry a list of its own, which
+    # named the three precip windows and never learned about the snowfall
+    # family, the 24-hour temperature extremes or the height change that
+    # joined them later.)
 
     def _update_fcst_hint(self):
         """Live '→ what Generate will do' readout: the valid time for a
@@ -27579,7 +27899,7 @@ class WeatherLauncherApp(QMainWindow):
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                 if hasattr(self, "fcst_run") else None
             run = datetime.strptime(stamp, "%Y%m%d%H") if stamp else None
-            need = self._FCST_MIN_FHR.get(self.fcst_map_type.currentText()) \
+            need = WINDOW_FLOOR.get(self._fcst_subcommand_now()) \
                 if hasattr(self, "fcst_map_type") else None
             if self.fcst_still.isChecked():
                 hrs = [int(t) for t in self.fcst_fhr.text().split(",")
@@ -27592,8 +27912,8 @@ class WeatherLauncherApp(QMainWindow):
                 else:
                     txt = ""
                 if need and hrs and max(hrs) < need:
-                    txt += (f"  ⚠ {need}-h accum = this run's own rain; "
-                            f"first frame F{need:03d}")
+                    txt += (f"  ⚠ a {need}-h window has to fit inside the "
+                            f"run; first frame F{need:03d}")
                 hi = self._fcst_effective_max()
                 if hrs and max(hrs) > hi:
                     txt += f"  ⚠ this run tops out at F{hi:03d}"
@@ -27614,8 +27934,8 @@ class WeatherLauncherApp(QMainWindow):
                 if n >= 2:
                     txt += " to scrub"
                 if need and b < need:
-                    txt += (f"  ⚠ {need}-h accum = this run's own rain; "
-                            f"frames start F{need:03d}")
+                    txt += (f"  ⚠ a {need}-h window has to fit inside the "
+                            f"run; frames start F{need:03d}")
                 # A rota that is switched on and silently declining is worse
                 # than one that is off: nothing on screen would say why.
                 if (n > FAN_MAX_FRAMES
@@ -27822,6 +28142,14 @@ class WeatherLauncherApp(QMainWindow):
         polar = self._fcst_is_polar(region)
         if not (script and os.path.exists(script)):
             return None, f"Script not found: {script}"
+        # A PRODUCT THIS MODEL CANNOT DRAW IS NOT A RECIPE. Said here rather
+        # than left to the engine because the engine's refusal is a log line
+        # in a background lane: the fan would render nothing, exit 0 and
+        # leave the page inviting the same press again (model_product_gap).
+        gap = model_product_gap(self.fcst_map_type.currentText(), subcommand,
+                                self._fcst_model_for(region), region)
+        if gap:
+            return None, gap
         lo, hi = self.fcst_rng.get()
         by_min = region == "CONUS" and subcommand in SUBH_FAN_CMDS
         if by_min:
@@ -27853,6 +28181,21 @@ class WeatherLauncherApp(QMainWindow):
                 step = max(1, int(self.fcst_step.currentText() or 6))
             except (TypeError, ValueError):
                 step = 6
+        # THE FIRST HOUR THE CHART EXISTS AT. A window product's frame covers
+        # the N hours ending at it, all of them inside this run, so F000 is
+        # not an early frame of it -- it is no frame at all (see
+        # WINDOW_FLOOR). The fan starts at the floor rather than asking for
+        # hours the engine can only decline; a window that ends before the
+        # floor is not a fan of anything, and says so.
+        floor = WINDOW_FLOOR.get(subcommand, 0) if not by_min else 0
+        if floor:
+            if b < floor:
+                return None, (
+                    f"{self.fcst_map_type.currentText()} covers the {floor} "
+                    f"hours ending at each frame, all of them inside this "
+                    f"run — which starts with nothing behind it at F000. "
+                    f"Drag the window out past F{floor:03d}.")
+            a = max(a, floor)
         lead = b if lead is None else int(lead)
         args = ([subcommand] + self._fcst_region_args(region, lead)
                 + (["--fhr-unit", "min"] if by_min else [])
@@ -27888,6 +28231,13 @@ class WeatherLauncherApp(QMainWindow):
         polar = self._fcst_is_polar(region)
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
+            return
+        # Before the still/animation fork, because a still of an ensemble
+        # chart drawn from one run is the same empty answer as a fan of them.
+        gap = model_product_gap(self.fcst_map_type.currentText(), subcommand,
+                                self._fcst_model_for(region), region)
+        if gap:
+            self._error(gap)
             return
 
         if self.fcst_anim.isChecked():
@@ -30561,6 +30911,12 @@ class WeatherLauncherApp(QMainWindow):
         if not path.lower().endswith(".zip"):
             path += ".zip"
         logs = self._collect_job_logs()
+        n_err = 0
+        if fb_errlog is not None:
+            try:
+                n_err = len(fb_errlog.entries())
+            except Exception:                             # noqa: BLE001
+                n_err = 0
         try:
             fb_diag.write_bundle(
                 path, job_logs=logs,
@@ -30571,9 +30927,11 @@ class WeatherLauncherApp(QMainWindow):
         self._info(
             "Diagnostics saved",
             f"Saved to:\n{path}\n\nIt contains your version and system details, "
-            f"your settings with every API key redacted, and {len(logs)} job "
-            f"log(s). Nothing was sent anywhere — open it and look before you "
-            f"pass it on.")
+            f"your settings with every API key redacted, {n_err} recorded "
+            f"error(s) and warning(s) — errors.log, which is the part worth "
+            f"reading — and {len(logs)} job log(s) from the cards still open. "
+            f"Nothing was sent anywhere; open it and look before you pass it "
+            f"on.")
 
     def _export_weather_school(self):
         """Write the one-file copy of the course wherever the user wants it."""
@@ -38428,6 +38786,16 @@ def _run_queued_restart():
 
 
 if __name__ == "__main__":
+    # THE JOURNAL FIRST, before anything that can fail. From here on every
+    # WARNING-or-worse logging record, every unhandled exception on any
+    # thread, and Qt's own critical messages are filed under the config
+    # directory and ride out in the next diagnostics bundle (fb_errlog).
+    # The terminal still shows exactly what it always did.
+    if fb_errlog is not None:
+        try:
+            fb_errlog.install()
+        except Exception as _el:                              # noqa: BLE001
+            print(f"error journal unavailable: {_el}", file=sys.stderr)
     missing = [f for k, f in SCRIPT_FILES.items() if not os.path.exists(f)]
     if missing:
         print("Warning: Missing scripts, GUI may fail for these:")

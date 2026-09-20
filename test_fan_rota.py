@@ -58,7 +58,8 @@ class Card(QWidget):
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
                "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
-               "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
+               "_fan_done", "_fan_complaint", "_fan_say_failed",
+               "_fan_serve", "_job_out_root", "_saved_look_env",
                "saved_look", "_FAN_SERVED_MP4_NOTE"):
         if _n in W.__dict__:
             locals()[_n] = W.__dict__[_n]
@@ -914,3 +915,191 @@ def test_the_blends_rrfs_rung_is_only_what_the_engine_will_draw_on_it(card):
         "the two sides disagree about which products are the tier alone"
     assert card._fcst_blend_argv(48, "refc") == ("rrfs", False)
     assert "_need_cam(" in inspect.getsource(fm2.run_refc)
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "this product wont build. its not saying whats wrong either or
+# even letting me know it wont build, the build button just resets": the
+# Ensemble group asked for on a model that has no ensemble in it
+# ---------------------------------------------------------------------------
+def _ens_card(card, product, model):
+    """Put the card on one Ensemble-group product and one model."""
+    if card.fcst_map_type.findText(product) < 0:
+        card.fcst_map_type.addItem(product)
+    if card.fcst_model.findText(model) < 0:
+        card.fcst_model.addItem(model)
+    card.fcst_map_type.setCurrentText(product)
+    card.fcst_model.setCurrentText(model)
+
+
+def test_an_ensemble_chart_on_a_single_run_is_refused_in_words(card):
+    """500 mb Height Mean & Spread with GFS in the model row rendered
+    NOTHING: forecast_maps says "a mean-and-spread chart needs an ensemble"
+    and returns, so the piece exited 0, filed no frames, and the page went
+    back to "No hour of this fan is built yet" with ↻ Build ready to do it
+    again. The pair is refused before a lane is spent on it, and the refusal
+    names the models that CAN draw it — it is what fb_codmodels prints in the
+    empty pane (state["why"]) and what ↻ Build says back."""
+    for product, sub in (("500 mb Height Mean & Spread", "spread500"),
+                         ("MSLP Mean & Spread", "spreadmslp"),
+                         ("850 mb Temp Mean & Spread", "spreadt850")):
+        assert W._FCST_CMD[product] == sub
+        for model in ("GFS", "ECMWF", "FrostByte Blend", "HRRR",
+                      "RRFS Ensemble"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is None, f"{product} on {model} should not be a recipe"
+            assert "GEFS Ensemble" in why and product in why, why
+        # ...and the three that post a spread beside their mean do build it.
+        for model in ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is not None, f"{product} on {model}: {why}"
+            assert sub in spec["command"]
+
+
+def test_a_paintball_needs_the_members_of_a_storm_scale_ensemble(card):
+    """Updraft Helicity Paintball on anything but the RRFS Ensemble was the
+    same silence (Evan, 2026-09-20). Each member's footprint in its own ink
+    is not a chart one run can be asked for."""
+    for product, sub in (("Reflectivity Paintball (40 dBZ)", "ensrefc"),
+                         ("Updraft Helicity Paintball", "ensuh"),
+                         ("QPF Mean & Wettest Member", "ensqpf"),
+                         ("Max Gust (Any Member)", "ensgust")):
+        assert W._FCST_CMD[product] == sub
+        for model in ("GFS", "HRRR", "FrostByte Blend", "GEFS Ensemble"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is None, f"{product} on {model} should not be a recipe"
+            assert "RRFS Ensemble" in why and product in why, why
+        _ens_card(card, product, "RRFS Ensemble")
+        spec, why = card._fcst_anim_spec()
+        assert spec is not None, f"{product} on the RRFS Ensemble: {why}"
+        assert sub in spec["command"]
+        assert "rrfsens" in spec["command"]
+
+
+def test_the_storm_scale_ensemble_draws_its_four_and_nothing_else(card):
+    """--model rrfsens on an ordinary product is the one case the engine
+    already exits on (exit 1), which cost a lane and a cooldown per press.
+    Refused here too, and the refusal points at the single-run RRFS."""
+    _ens_card(card, "500 mb Relative Vorticity", "RRFS Ensemble")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None
+    assert "set the model to RRFS." in why, why
+
+
+def test_generate_refuses_the_same_pair_the_fan_does(card):
+    """The card's own Generate does not go through the recipe when it is
+    making a still, so the gate sits above the still/animation fork: one
+    frame of an ensemble chart off one run is the same empty answer as a fan
+    of them."""
+    _ens_card(card, "Updraft Helicity Paintball", "GFS")
+    card.fcst_still.setChecked(True)
+    card.fcst_anim.setChecked(False)
+    card.errors = []
+    card.spawned = []
+    card.on_run_fcst()
+    assert not card.spawned, "a still was started for a model with no members"
+    assert card.errors and "RRFS Ensemble" in card.errors[-1], card.errors
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "2m 24-h Max Temperature failed to build too": a fan that asks
+# for hours its product cannot exist at
+# ---------------------------------------------------------------------------
+def test_a_window_product_starts_at_the_hour_it_first_exists(card):
+    """A 24-h max-temperature frame covers the day ending at it, all of it
+    inside this run — so F000 is not an early frame of it, it is no frame.
+    The fan's hours came straight off the range slider, and the rota builds
+    OLDEST FIRST: a 0–384 window asked for F000…F021 as its first piece,
+    every hour of which the engine declines. The piece rendered nothing,
+    exited 0, filed nothing, and the page went dark with ↻ Build ready to do
+    it again. The window now starts at the floor."""
+    if card.fcst_map_type.findText("2 m 24-h Max Temperature") < 0:
+        card.fcst_map_type.addItem("2 m 24-h Max Temperature")
+    card.fcst_map_type.setCurrentText("2 m 24-h Max Temperature")
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 48)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [24, 30, 36, 42, 48]
+    assert spec["command"][spec["command"].index("--fhr") + 1] == "24-48/6"
+
+    # ...and a window that ENDS before the floor is not a fan of anything.
+    card.fcst_rng.set_handles(0, 12)
+    spec, why = card._fcst_anim_spec()
+    assert spec is None
+    assert "F024" in why and "24 hours ending at each frame" in why, why
+
+    # An ordinary product is untouched: its F000 is a chart.
+    card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    card.fcst_rng.set_handles(0, 48)
+    assert card._fcst_anim_spec()[0]["hours"][0] == 0
+
+
+def test_the_window_floors_are_the_engines_own(card):
+    """One table, mirrored — forecast_maps._WINDOW_FLOOR is where a window
+    product's first hour is decided, and a copy that drifts is a fan of hours
+    the engine declines (or, worse, a chart refused that would have drawn)."""
+    import forecast_maps as F
+    assert G.WINDOW_FLOOR == {k: need for k, (need, _menu)
+                              in F._WINDOW_FLOOR.items()}
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "i'll keep poking around for failures": every by-design gap
+# between a model and a product, said rather than rendered into nothing
+# ---------------------------------------------------------------------------
+def test_the_model_gaps_are_the_engines_own(card):
+    """forecast_maps._unsupported_products() decides what a model has no road
+    to, off that model's own traits; MODEL_CANNOT mirrors it so the launcher
+    can refuse the pair before it spends a lane on it. A copy that drifted
+    would refuse a chart that draws — worse than the silence it replaces — so
+    every model's set is checked against the engine's own answer.
+
+    The hour-dependent skips are not in the mirror and are not checked here:
+    the sub-hourly fans have their own gate (SUBH_FAN_CMDS), the window
+    products have theirs (WINDOW_FLOOR), and the air-quality horizons are a
+    property of a FRAME, not of the pair."""
+    import forecast_maps as F
+    by_hour = (set(F._SUBH) | {"pm25", "ozone", "geosdust", "geosaod"}
+               | set(F._WINDOW_FLOOR))
+    for label, arg in W._FCST_MODEL_ARG.items():
+        F.MODEL, F.FHR = arg, 24
+        theirs = {c for c in F._unsupported_products()
+                  if c in F.COMMANDS} - by_hour
+        assert G.MODEL_CANNOT.get(label, frozenset()) == theirs, label
+    # The blend is the one entry with no gap: it already resolves to the HRRR
+    # for this whole list and to the RRFS alone for the simulated radar.
+    assert not G.MODEL_CANNOT.get(G.WeatherLauncherApp._FCST_BLEND_LABEL)
+
+
+def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
+    """Simulated radar on the GFS, smoke on anything but the HRRR, SBCAPE on
+    the ECMWF: all of them rendered nothing and said nothing. Each is now a
+    sentence that names what the chart needs and which models have it — and
+    every model the sentence offers really can draw it."""
+    for product, sub, model in (
+            ("Simulated Reflectivity (HRRR/NAM3k)", "refc", "GFS"),
+            ("Near-Surface Smoke (HRRR)", "smoke", "NAM 3km"),
+            ("SB CAPE (Surface-Based)", "sbcape", "ECMWF"),
+            ("Supercell Composite (RM)", "scp", "ICON")):
+        assert W._FCST_CMD[product] == sub
+        _ens_card(card, product, model)
+        spec, why = card._fcst_anim_spec()
+        assert spec is None, f"{product} on {model} should not be a recipe"
+        assert product in why and model in why, why
+        offered = why.split("Set the model to ", 1)[1].rstrip(".")
+        named = [m.strip() for m in offered.replace(" or ", ", ").split(",")
+                 if m.strip() in G.FCST_MODEL_ORDER]
+        assert named, why
+        for m in named:
+            assert sub not in G.MODEL_CANNOT.get(m, ()), \
+                f"{why!r} offers {m}, which cannot draw {sub} either"
+
+    # ...and the model row outside CONUS is not this row at all: the OCONUS
+    # adapters take no --model and carry their own menu.
+    card.fcst_region.setCurrentText("ATL")
+    _ens_card(card, "Supercell Composite (RM)", "GFS")
+    assert card._fcst_anim_spec()[0] is not None

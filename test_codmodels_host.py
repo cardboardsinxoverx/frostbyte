@@ -1388,3 +1388,56 @@ def test_a_frame_that_is_a_product_is_still_copied(host, tmp_path):
     owner._open_product_popup = lambda *a: None
     mb._save_hour(12)
     assert not rendered and "Saved F012" in mb._status
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "its not saying whats wrong either or even letting me know it
+# wont build": the model row dims what cannot draw the picked product
+# ---------------------------------------------------------------------------
+def _ens_row(owner, product):
+    owner._FCST_MODEL_MAX = dict(owner._FCST_MODEL_MAX,
+                                 **{"GEFS Ensemble": 384, "GEPS Ensemble": 384,
+                                    "AIGEFS": 384, "RRFS Ensemble": 60})
+    if owner.fcst_map_type.findText(product) < 0:
+        owner.fcst_map_type.addItem(product)
+    owner.fcst_map_type.setCurrentText(product)
+
+
+def test_the_model_row_dims_what_cannot_draw_this_product(host):
+    """The Ensemble group is two different ensembles' work. Picking a
+    mean-and-spread chart leaves the three ensembles that post a spread
+    pressable and dims the rest; picking a paintball leaves the RRFS
+    Ensemble. A dimmed button carries the reason in its own tip, so the
+    answer is on screen before anything is pressed."""
+    owner, mb = host
+    _ens_row(owner, "500 mb Height Mean & Spread")
+    live = {m["name"]: m for m in mb._models() if not m["off"]}
+    assert set(live) == {"GEFS Ensemble", "GEPS Ensemble", "AIGEFS"}
+    off = {m["name"]: m for m in mb._models() if m["off"]}
+    assert "GEFS Ensemble" in off["GFS"]["tip"], off["GFS"]["tip"]
+
+    _ens_row(owner, "Updraft Helicity Paintball")
+    live = {m["name"]: m for m in mb._models() if not m["off"]}
+    assert set(live) == {"RRFS Ensemble"}
+
+    # ...and the storm-scale ensemble is the one dimmed on an ordinary chart:
+    # five runs drawn together is not a forecast to ask one product of.
+    owner.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    off = {m["name"] for m in mb._models() if m["off"]}
+    assert off == {"RRFS Ensemble"}
+
+    # The same row answers for every other by-design gap, not only the
+    # ensembles: simulated radar is a convection-allowing model's picture.
+    _ens_row(owner, "Simulated Reflectivity (HRRR/NAM3k)")
+    dim = {m["name"]: m for m in mb._models() if m["off"]}
+    assert "GFS" in dim and "convection" in dim["GFS"]["tip"], dim.get("GFS")
+    assert not any(m["off"] for m in mb._models() if m["name"] == "HRRR")
+
+
+def test_the_analysis_side_keeps_every_model(host):
+    """_models is shared with the Analysis side, which has no forecast
+    product to judge a model against — every button stays as it was."""
+    owner, mb = host
+    _ens_row(owner, "500 mb Height Mean & Spread")
+    mb._mode = "Analysis"
+    assert not any(m["off"] for m in mb._models())

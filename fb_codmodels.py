@@ -345,6 +345,37 @@ class ModelBrowser(QWidget):
                             else "CONUS")
             except Exception:                                 # noqa: BLE001
                 usable = None
+        # ...and which of them can draw THIS PRODUCT, which is a separate
+        # question from which can draw this region. The Ensemble group is two
+        # different ensembles' work: a mean-and-spread chart comes from the
+        # GEFS, the GEPS or the AIGEFS, the paintballs from the RRFS
+        # Ensemble, and the RRFS Ensemble draws nothing but those four
+        # (frostbyte_gui.model_product_gap). Dimming the rest is the same rule
+        # this row already keeps for the OCONUS adapters -- a button you can
+        # press that the engine will ignore is a lie -- and it puts the
+        # answer on screen before anything is pressed, which is the half of
+        # Evan's 2026-09-20 report the refusal does not cover: "its not
+        # saying whats wrong either or even letting me know it wont build".
+        # The refused model also says WHY, in its own tip.
+        gap = None
+        if self._mode == "Forecast":
+            fn = getattr(_gui(owner), "model_product_gap", None)
+            sub = getattr(owner, "_fcst_subcommand_now", None)
+            cb = getattr(owner, "fcst_map_type", None)
+            region_cb = getattr(owner, "fcst_region", None)
+            if callable(fn) and callable(sub) and cb is not None:
+                try:
+                    product, subcommand = cb.currentText(), sub()
+                    code = (region_cb.currentText()
+                            if region_cb is not None else "CONUS")
+                    if subcommand:
+                        # No subcommand is no opinion: a row that cannot say
+                        # what it would run must not dim the model that runs
+                        # it (see _fcst_subcommand_now, which answers None).
+                        gap = (lambda m:                       # noqa: E731
+                               fn(product, subcommand, m, code))
+                except Exception:                             # noqa: BLE001
+                    gap = None
         out = []
         for group, names in MODEL_GROUPS:
             for name in names:
@@ -353,12 +384,13 @@ class ModelBrowser(QWidget):
                 note = notes.get(name, "")
                 if isinstance(note, (tuple, list)):
                     note = " ".join(str(x) for x in note)
+                why = gap(name) if gap is not None else None
                 out.append({"group": group, "name": name,
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
-                            "off": bool(usable is not None
-                                        and name not in usable),
-                            "tip": str(note)})
+                            "off": bool((usable is not None
+                                         and name not in usable) or why),
+                            "tip": str(why or note)})
         return out
 
     def _runs(self):
@@ -1540,6 +1572,15 @@ class ModelBrowser(QWidget):
         owner = self._owner
         spec, why = self._spec()
         if spec is None:
+            # A press that could not become a build. Journalled as well as
+            # said, because "I pressed Build and nothing happened" is the
+            # report this refusal exists to answer (fb_errlog).
+            try:
+                import fb_errlog
+                fb_errlog.record("charts: ↻ Build",
+                                 why or "nothing to build", level="REFUSED")
+            except Exception:                             # noqa: BLE001
+                pass
             self._say(f"⚠ {why}" if why else "⚠ Nothing to build.")
             self.refresh()
             return
