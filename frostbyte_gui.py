@@ -2550,6 +2550,11 @@ SCRIPT_FILES = {
     "cfs_plume": "cfs_plume.py",
     "hydro_maps": "hydro_maps.py",
     "snow_maps": "snow_maps.py",
+    # What actually happened: NWS local storm reports, SPC's filtered
+    # convective-day set and the damage surveys, as plates. The globe half
+    # of the same data is fb_damage_globe, which the tab hosts rather than
+    # spawns as a job.
+    "damage_reports": "damage_reports.py",
     "gis_export": "gis_export.py",
     "auto_briefing": "auto_briefing.py",
     "locator": "locator_map.py",
@@ -5978,6 +5983,36 @@ class StormGlobeWindow(QWidget, PopsOut):
     Qt is listening is still there when it arrives.
     """
 
+    # ---- WHAT MAKES THIS PAGE THIS PAGE ---------------------------------
+    # Everything below the seams is about a BAKED GLOBE and not about
+    # storms: opening a cached build, swapping a payload into a live
+    # viewer without moving the camera, refusing a payload from a viewer
+    # of a different vintage, reloading after a renderer crash, taking a
+    # screenshot of the view as it stands. The damage-reports globe
+    # (DamageGlobePanel) needs all of it and none of the tropical half, so
+    # the storm-specific facts are these six names and a subclass says its
+    # own.
+    #
+    # Seamed rather than copied deliberately. The payload-swap guard below
+    # is the kind of thing that is got right once, after a real failure
+    # (see _swap_payload's note), and a second copy of it is a second copy
+    # that will not have the guard the day it matters.
+    GLOBE_MODULE = "fb_storm_globe"     # the builder, imported by name
+    GLOBE_DIR = "globe"                 # its folder under the preview root
+    PAGE_NAME = "storm_globe.html"      # what it writes, and the shipped seed
+    SAY_PREFIX = "storm globe: "        # the builder's own status lines
+    WINDOW_TITLE = "FrostByte — Tropical Systems"
+    POP_TITLE = "The storm globe"
+
+    def build_args(self, out_dir):
+        """The argv tail for one build. A subclass whose builder takes a
+        window or a source says so here."""
+        return [out_dir]
+
+    def fresh_s(self):
+        """How long a build on disk stays worth reusing."""
+        return STORM_GLOBE_FRESH_S
+
     picked = pyqtSignal(str, str)          # ATCF id, storm name
     # A click on open water: the basin rows and the wave/bathymetry rows both
     # aim at it. The picker this globe replaced answered these with basin
@@ -5992,7 +6027,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._path = None
         self._proc = None
         self._stage = ""
-        self.setWindowTitle("FrostByte — Tropical Systems")
+        self.setWindowTitle(self.WINDOW_TITLE)
         # Where it came from when it is popped out: (layout, index, stretch),
         # or None while it is living in the tab. Same shape as MesoPanel's,
         # and for the same reason — the page, the camera and the build in
@@ -6079,7 +6114,7 @@ class StormGlobeWindow(QWidget, PopsOut):
     # a rebuild costs a subprocess and a 18 MB page. Straight from MesoPanel,
     # which does the same trip for the mesoanalysis pane.
     def _pop_title(self):
-        return "The storm globe"
+        return self.POP_TITLE
 
     def _sync_keep(self):
         """A REBUILD IS A NEW DOCUMENT: the file on disk has been overwritten
@@ -6097,7 +6132,7 @@ class StormGlobeWindow(QWidget, PopsOut):
             bar.set_saved(kept, bool(path))
 
     def out_dir(self):
-        return os.path.join(PREVIEW_ROOT, "globe",
+        return os.path.join(PREVIEW_ROOT, self.GLOBE_DIR,
                             datetime.now(timezone.utc).strftime("%Y%m%d"))
 
     def existing(self):
@@ -6105,9 +6140,10 @@ class StormGlobeWindow(QWidget, PopsOut):
         is the difference between a map that is up before you let go of the
         mouse and one that makes you wait for two feeds and a grib."""
         import glob
-        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "storm_globe.html"),
-                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
-                             "storm_globe.html")]
+        pats = [os.path.join(PREVIEW_ROOT, self.GLOBE_DIR, "*",
+                             self.PAGE_NAME),
+                os.path.join(fb_paths.OUTPUT_DIR, self.GLOBE_DIR, "*",
+                             self.PAGE_NAME)]
         found = [f for pat in pats for f in glob.glob(pat)]
         if found:
             return max(found, key=os.path.getmtime)
@@ -6115,7 +6151,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         # carries its own build time in its header and the panel says on the
         # status line that it is the sample, because stale storm positions
         # must not read as live ones.
-        return seed_globe("storm_globe.html")
+        return seed_globe(self.PAGE_NAME)
 
     def rebuild(self, force=False):
         """Start (or restart) the two-stage build.
@@ -6134,13 +6170,14 @@ class StormGlobeWindow(QWidget, PopsOut):
             except OSError:
                 age = 1e12
             self.show_page(cur)
-            if age < STORM_GLOBE_FRESH_S:
+            if age < self.fresh_s():
                 self._set_status(
                     f"{self._age_text(age)} old — Refresh to re-ask the feeds")
                 return
         elif cur:
             self.show_page(cur)
-        script = os.path.abspath(fb_storm_globe.__file__)
+        script = os.path.abspath(
+            importlib.import_module(self.GLOBE_MODULE).__file__)
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(self._on_output)
@@ -6149,7 +6186,8 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._buf = ""
         self._bar.now.setEnabled(False)
         self._set_status("asking who is alive…")
-        _start_lane(proc, sys.executable, [script, self.out_dir()])
+        _start_lane(proc, sys.executable,
+                    [script] + list(self.build_args(self.out_dir())))
 
     def _on_output(self):
         """Read the builder's narration.
@@ -6189,8 +6227,8 @@ class StormGlobeWindow(QWidget, PopsOut):
                     self._set_status(
                         "systems are up — building the ocean fields…"
                         if tag == "GLOBE_READY" else "up to date")
-            elif line.startswith("storm globe: "):
-                self._set_status(line[len("storm globe: "):])
+            elif line.startswith(self.SAY_PREFIX):
+                self._set_status(line[len(self.SAY_PREFIX):])
 
     def _on_finished(self, code, _status):
         proc, self._proc = self._proc, None
@@ -6206,7 +6244,7 @@ class StormGlobeWindow(QWidget, PopsOut):
             self._set_status("the rebuild failed — showing the last good map"
                              if self._path else
                              "could not reach the storm feeds")
-            logging.warning("storm globe: build failed (exit %s)", code)
+            logging.warning("%sbuild failed (exit %s)", self.SAY_PREFIX, code)
         elif self._path:
             self._set_status("up to date")
 
@@ -6578,6 +6616,177 @@ class StormGlobeWindow(QWidget, PopsOut):
             except Exception:                                 # noqa: BLE001
                 pass
         super().closeEvent(ev)
+
+
+# How stale a damage-reports globe may get before arriving at the tab
+# rebuilds it. The LSR feed is continuous -- an office files a report minutes
+# after the phone call -- so this is much shorter than the storm globe's
+# advisory-cycle wait. Long enough that flicking between sub-tabs does not
+# start a build each time.
+DAMAGE_GLOBE_FRESH_S = 12 * 60
+
+
+# THE DAMAGE-REPORT BOXES, mirrored from damage_reports.REGIONS.
+#
+# Mirrored rather than imported because importing the engine to fill a combo
+# would pull cartopy, matplotlib and weather_maps into the launcher's startup
+# for the sake of fourteen strings. Same call MODEL_CANNOT and WINDOW_FLOOR
+# make against forecast_maps, and the same safety net: test_damage_reports
+# pins this list against the engine's own table, so a sector added there and
+# forgotten here fails a test instead of going quietly missing from the
+# picker.
+#
+# In the order the picker offers them: the country, SPC's eleven mesoscale
+# sectors in SPC's order, then the boxes outside CONUS.
+DAMAGE_REGIONS = (
+    ("conus", "CONUS"),
+    ("nw", "Pacific Northwest"), ("sw", "Southwest"), ("gb", "Great Basin"),
+    ("nplains", "Northern Plains"), ("cplains", "Central Plains"),
+    ("splains", "Southern Plains"), ("mw", "Midwest"),
+    ("gl", "Great Lakes"), ("ne", "Northeast"), ("ec", "East Central"),
+    ("se", "Southeast"),
+    ("alaska", "Alaska"), ("hawaii", "Hawaii"),
+    ("prcarib", "Puerto Rico & the Virgin Islands"),
+    ("guam", "Guam & the Marianas"), ("samoa", "American Samoa"),
+    ("us", "United States"),
+    ("canada", "Canada"), ("onqc", "Ontario & Quebec"),
+    ("prairies", "Prairies"), ("namer", "North America"),
+)
+
+
+def _damage_region_labels():
+    return [label for _key, label in DAMAGE_REGIONS]
+
+
+def _damage_region_key(label):
+    for key, lab in DAMAGE_REGIONS:
+        if lab == label:
+            return key
+    return "conus"
+
+
+class DamageGlobePanel(StormGlobeWindow):
+    """The Damage Reports tab's map: every storm report on the globe.
+
+    THE TAB'S MAP IS ONE OF ITS OWN PRODUCTS, the way Tropical's is the
+    storm globe and Space & Astro's is the sky. The rail beside it makes
+    PNG plates of the same reports (damage_reports.py); this is the half
+    you interrogate — hover a dot and the office's own words come back.
+
+    A SUBCLASS AND NOT A COPY. Everything this needs from the storm globe
+    is about a BAKED PAGE rather than about storms: open the cached build
+    so the tab is not a black rectangle, swap a second-stage payload into
+    the live viewer without moving the camera, refuse a payload baked by a
+    viewer of a different vintage, reload after a renderer crash, screenshot
+    the view as it stands. Each of those was got right once, after a real
+    failure; a second copy is a copy that will be missing the guard on the
+    day it matters. So the storm globe grew six class-level seams and this
+    fills them in.
+
+    WHAT IT ASKS FOR is the reader's own window and source, which the rail's
+    pickers set and `set_window` pushes down. A change to either starts a
+    build rather than filtering what is on screen: the window is what the
+    FEED is asked for, not a view of something already fetched.
+    """
+
+    GLOBE_MODULE = "fb_damage_globe"
+    GLOBE_DIR = "damage"
+    PAGE_NAME = "damage_globe.html"
+    SAY_PREFIX = "damage globe: "
+    WINDOW_TITLE = "FrostByte — Storm Reports & Damage Surveys"
+    POP_TITLE = "The damage-reports globe"
+
+    def __init__(self, parent=None, size=(1420, 900)):
+        # What the build is asked for. Set before the base constructor runs
+        # anything that could reach build_args.
+        self._hours = 24
+        self._day = ""            # YYYYMMDD, or "" for a rolling window
+        self._source = "lsr"
+        self._surveys = True
+        # ASKED FOR SOMETHING THE PAGE ON SCREEN IS NOT. Set when the
+        # pickers move and cleared when a build starts, so a change made
+        # while the reader is on another sub-tab is honored when they come
+        # back rather than being silently dropped -- which is what happened
+        # before, because the immediate rebuild is gated on the panel being
+        # visible and an off-screen panel is not.
+        self._stale_window = False
+        super().__init__(parent, size)
+        self._bar.now.setToolTip(
+            "Re-ask the report feed and the damage surveys. Offices file "
+            "local storm reports continuously, so this is worth a click "
+            "during an event and rarely between them.")
+
+    def set_window(self, hours=None, day=None, source=None, surveys=None):
+        """Point the globe at a different window, source or day.
+
+        Returns True when something actually changed, which is the caller's
+        cue to rebuild — a picker that fires on every repaint must not start
+        a subprocess each time.
+        """
+        before = (self._hours, self._day, self._source, self._surveys)
+        if hours is not None:
+            self._hours = int(hours)
+        if day is not None:
+            self._day = str(day or "")
+        if source is not None:
+            self._source = str(source)
+        if surveys is not None:
+            self._surveys = bool(surveys)
+        changed = before != (self._hours, self._day, self._source,
+                             self._surveys)
+        self._stale_window = self._stale_window or changed
+        return changed
+
+    def rebuild(self, force=False):
+        # The page about to be built is the one the pickers describe, so
+        # whatever they asked for is no longer outstanding. Cleared on the
+        # way IN rather than on completion: a build that fails leaves the
+        # last good map up (see the base class), and asking for the same
+        # failing window again on every visit to the tab would be a
+        # subprocess per visit.
+        self._stale_window = False
+        return super().rebuild(force=force)
+
+    def build_args(self, out_dir):
+        args = [out_dir, "--source", self._source]
+        # A DAY WINS OVER A WINDOW. They are two ways of asking and the
+        # builder takes both, so sending both would let its argument order
+        # decide which the reader meant.
+        if self._day:
+            args += ["--day", self._day]
+        else:
+            args += ["--hours", str(self._hours)]
+        if not self._surveys:
+            args.append("--no-surveys")
+        return args
+
+    def fresh_s(self):
+        # A FIXED day never changes again -- the reports are filed, the
+        # surveys settle within weeks -- so a build of one stays good for
+        # the session. A rolling window is being added to while you look
+        # at it.
+        return 6 * 3600 if self._day else DAMAGE_GLOBE_FRESH_S
+
+    @staticmethod
+    def _page_has_env(path):
+        """Does this build carry the SURVEY half, or is it stage one?
+
+        The storm globe asks the same question of its environment fields
+        and answers it by reading the file rather than by remembering which
+        line announced the page — so a page reopened from disk is
+        classified the same way a freshly built one is. Same here, with
+        "has it any rated tracks" in place of "has it any field layers".
+        """
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                body = fh.read()
+        except OSError:
+            return False
+        # "[{" and not just the key: meta.counts carries a "tracks" NUMBER
+        # too, and a page with zero of them would otherwise read as
+        # complete. Both spacings, because the payload's separators are the
+        # serializer's business and not this test's.
+        return '"tracks": [{' in body or '"tracks":[{' in body
 
 
 class SpaceViewPanel(QWidget, PopsOut):
@@ -14955,6 +15164,8 @@ class WeatherLauncherApp(QMainWindow):
             ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
             ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
+            ("Storm Reports (Damage)", "Specialty Plots", "damage_product", "on_run_damage"),
+            ("Damage Survey Tracks", "Specialty Plots", "damage_product", "on_run_damage"),
             ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
             ("Live Sky (animated dome)", "Specialty Plots", "astro_loc", "on_run_live_sky"),
             # The Space & Astro tab's own three pages (SpaceViewPanel). They end
@@ -33554,7 +33765,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
         globe = (self._tropical_globe_host(name) or self._space_sky_host(name)
-                 or self._hydro_map_host(name))
+                 or self._hydro_map_host(name)
+                 or self._damage_globe_host(name))
         # the VIEW: the picker is parented beside the map, never over the
         # Generate bar under it
         host = self._specialty_rail_hosts.get(name)
@@ -33974,7 +34186,7 @@ class WeatherLauncherApp(QMainWindow):
         # rows and several of them are wide; it wants its own pass.
         self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
                                      "Space & Astro", "Climate",
-                                     "Hydrology", "Snow")
+                                     "Hydrology", "Snow", "Damage Reports")
         # TWO REGISTRIES, and the difference matters.
         #
         #   _specialty_rail_hosts  where the map and the web pages get
@@ -34008,8 +34220,14 @@ class WeatherLauncherApp(QMainWindow):
         # streamflow map ("flood"), the same map picking a gauge ("gauge"),
         # or the interactive bathymetry page ("bathy"). See _set_hydro_view.
         self._hydro_view = "flood"
+        # DAMAGE REPORTS LAST, which is where the question belongs. Every
+        # other tab here is a forecast or an analysis -- what may happen,
+        # what the atmosphere is doing. This one is the only product in the
+        # app that answers what DID happen, and it reads as the end of that
+        # sequence rather than the middle of it.
         for name in ("Tropical", "Aviation", "Meteograms",
-                     "Space & Astro", "Climate", "Hydrology", "Snow"):
+                     "Space & Astro", "Climate", "Hydrology", "Snow",
+                     "Damage Reports"):
             sp = QWidget()
             if name in self._specialty_rail_tabs:
                 if name == "Tropical" and fb_tropmodels is not None:
@@ -35189,6 +35407,102 @@ class WeatherLauncherApp(QMainWindow):
         self._register_run_row("Snow", r.parentWidget(), "Snow depth / SWE",
                                self.on_run_snow)
         self._specialty_named_rows["snow"] = r.parentWidget()
+
+        # --- Damage Reports: what actually happened (damage_reports.py) ---
+        #
+        # ONE picker block for the whole tab, not one per product. The four
+        # plates and the globe are five views of the SAME question -- which
+        # reports, over what window, where -- so asking it five times would
+        # be five chances for them to disagree about what is on screen. The
+        # pickers drive the globe too: a change to the source, the window or
+        # the day is a change to what the FEED is asked for, not a filter on
+        # something already fetched, so it starts a build (see
+        # _damage_sync_globe).
+        dmg = sub_pages["Damage Reports"]
+        r = _hrow(dmg, flow=True)
+        r.addWidget(_bold("Storm Reports & Damage"))
+        self.damage_source = _combo(
+            ["Local storm reports (live)", "SPC filtered (convective day)",
+             "Damage surveys (NWS)", "Damage surveys (Canada / NTP)"],
+            "Local storm reports (live)", width=228)
+        self.damage_source.setToolTip(
+            "LOCAL STORM REPORTS — every NWS office, every report type, on "
+            "the map minutes after it is filed. Preliminary by construction.\n"
+            "SPC FILTERED — tornado, hail and wind only, on the 12Z "
+            "convective day, CONUS. De-duplicated, and the set SPC verifies "
+            "its own outlooks against.\n"
+            "DAMAGE SURVEYS (NWS) — the toolkit: a meteorologist stood at "
+            "that point days later and rated what the wind did. EF ratings, "
+            "damage indicators, injuries and deaths.\n"
+            "DAMAGE SURVEYS (CANADA) — the Northern Tornadoes Project's "
+            "verified events: rated tornado points, their damage "
+            "centrelines, and the downbursts surveyed alongside them. The "
+            "only non-US feed of this kind that is open rather than "
+            "licensed.")
+        r.addWidget(self.damage_source)
+        r.addWidget(QLabel("window:"))
+        self.damage_window = _combo(
+            ["Past 6 h", "Past 12 h", "Past 24 h", "Past 48 h", "Past 7 days",
+             "Past 30 days"], "Past 24 h", width=110)
+        r.addWidget(self.damage_window)
+        self.damage_day = _entry("Day YYYYMMDD (opt)", width=160)
+        self.damage_day.setToolTip(
+            "One SPC convective day — 12Z on this date to 12Z the next. "
+            "Overrides the window. Leave it blank for a rolling window "
+            "ending now.\n"
+            "The convective day is why an overnight outbreak on the 12th is "
+            "asked for as the 11th.")
+        r.addWidget(self.damage_day)
+        self._wire_date_entry(self.damage_day, "%Y%m%d")
+        r.addWidget(self._date_btn(self.damage_day, "%Y%m%d"))
+        r.addStretch(1)
+        self._specialty_named_rows["damage"] = r.parentWidget()
+
+        r = _hrow(dmg, flow=True)
+        r.addWidget(QLabel("hazards:"))
+        self.damage_hazards = _combo(
+            ["Severe (tornado / wind / hail)", "All report types",
+             "Tornado only", "Wind only", "Hail only", "Flooding",
+             "Snow & ice", "Heavy rain"],
+            "Severe (tornado / wind / hail)", width=228)
+        r.addWidget(self.damage_hazards)
+        r.addWidget(QLabel("region:"))
+        # The region list comes off the ENGINE rather than being retyped
+        # here: same rule the model/product gates follow, so a sector added
+        # to damage_reports.REGIONS cannot go missing from the picker and a
+        # picker entry cannot name a box the engine would decline.
+        self.damage_region = _combo(_damage_region_labels(), "CONUS",
+                                    width=228)
+        r.addWidget(self.damage_region)
+        r.addWidget(QLabel("product:"))
+        self.damage_product = _combo(
+            ["Report map", "Report density", "Damage tracks (EF-rated)",
+             "Timeline & counts"], "Report map", width=190)
+        self.damage_product.setToolTip(
+            "REPORT MAP — a dot per report, colored by hazard, sized by "
+            "magnitude, ringed where it is significant severe.\n"
+            "REPORT DENSITY — how many reports fell within 25 statute miles "
+            "of each point, SPC's own verification radius. A dot map cannot "
+            "tell a squall line from scattered storms; this can.\n"
+            "DAMAGE TRACKS — the surveyed tornado paths, colored by EF "
+            "rating, over the survey points that earned it.\n"
+            "TIMELINE & COUNTS — reports by hour through the window, stacked "
+            "by hazard, with the states or offices that carried them.")
+        r.addWidget(self.damage_product)
+        gl = QLabel("the globe follows these pickers · the plate is Generate")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Damage Reports", r.parentWidget(),
+                               "Storm report plate", self.on_run_damage)
+
+        # The pickers that change WHAT IS FETCHED re-aim the globe. The ones
+        # that only change a PLATE (region, product, hazards) do not: the
+        # globe is spun to wherever the reader put it and re-framing it
+        # because they picked a sector for a PNG would take the map away
+        # from them.
+        for _w in (self.damage_source, self.damage_window):
+            _w.currentIndexChanged.connect(self._damage_sync_globe)
+        self.damage_day.editingFinished.connect(self._damage_sync_globe)
 
         # EVERY TAB THAT REGISTERED ROWS GETS ITS BAR, built here rather
         # than at the end of each tab's own block: the rows are added in
@@ -37209,6 +37523,153 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if prod in ("snowfall", "snow10"):
             cmd += ["--hours", self.snow_hours.currentText().split()[0]]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    # ------------------------------------------------------------------
+    # Damage Reports
+    # ------------------------------------------------------------------
+    _DAMAGE_SOURCE = {"Local storm reports (live)": "lsr",
+                      "SPC filtered (convective day)": "spc",
+                      "Damage surveys (NWS)": "dat",
+                      "Damage surveys (Canada / NTP)": "ntp"}
+    _DAMAGE_HAZARDS = {"Severe (tornado / wind / hail)": "severe",
+                       "All report types": "all",
+                       "Tornado only": "torn", "Wind only": "wind",
+                       "Hail only": "hail", "Flooding": "flood",
+                       "Snow & ice": "winter", "Heavy rain": "rain"}
+    _DAMAGE_PRODUCT = {"Report map": "reports", "Report density": "density",
+                       "Damage tracks (EF-rated)": "tracks",
+                       "Timeline & counts": "timeline"}
+
+    def _damage_window(self):
+        """(flag, value) for the window pickers — what the engine and the
+        globe are both asked for.
+
+        A DAY WINS over the rolling window, because it is the more specific
+        of the two ways to ask and typing one is a deliberate act. Returned
+        as the flag pair rather than as hours so the caller does not have to
+        know that "Past 7 days" is --days and "Past 24 h" is --hours; the
+        two are different windows, not different units (see
+        damage_reports.resolve_window).
+        """
+        day = (self.damage_day.text() or "").strip()
+        if day:
+            return ("--day", day)
+        text = self.damage_window.currentText()
+        n = "".join(ch for ch in text if ch.isdigit()) or "24"
+        return ("--days" if "day" in text.lower() else "--hours", n)
+
+    def on_run_damage(self):
+        """One plate of whatever the pickers are pointed at."""
+        script = SCRIPT_FILES.get("damage_reports")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        product = self._DAMAGE_PRODUCT[self.damage_product.currentText()]
+        region = _damage_region_key(self.damage_region.currentText())
+        source = self._DAMAGE_SOURCE[self.damage_source.currentText()]
+        flag, value = self._damage_window()
+        out = os.path.join(self._out_dir("damage_reports"),
+                           f"damage_{product}_{region}.png")
+        cmd = [sys.executable, script, product, out,
+               "--region", region, "--source", source,
+               "--hazards", self._DAMAGE_HAZARDS[
+                   self.damage_hazards.currentText()],
+               flag, value]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def _damage_sync_globe(self, *_a):
+        """Re-aim the globe at whatever the pickers now say, and rebuild if
+        that actually changed something.
+
+        Guarded on the web-view gate for the reason every other panel here
+        is: these signals fire while the launcher is still being built (the
+        saved pickers are restored into them), and starting a subprocess and
+        a 20 MB page from a session restore is not what restoring a picker
+        should cost. The globe reads the pickers itself when the tab is
+        first opened, so nothing is lost by ignoring them until then.
+        """
+        if not getattr(self, "_damage_globe_ready", False):
+            return
+        panel = getattr(self, "_damage_globe", None)
+        if panel is None:
+            return
+        if panel.set_window(**self._damage_globe_kw()) and panel.isVisible():
+            panel.rebuild(force=True)
+
+    def _damage_globe_kw(self):
+        """The globe's build arguments, read off the pickers."""
+        flag, value = self._damage_window()
+        source = self._DAMAGE_SOURCE[self.damage_source.currentText()]
+        # The globe's REPORT half always reads a report feed. Picking a
+        # survey source on the rail says which surveys the plate should
+        # draw; it does not mean the globe should stop showing what was
+        # reported, because the globe draws both at once and the surveys
+        # are its second stage either way.
+        kw = {"source": "lsr" if source in ("dat", "ntp") else source,
+              "day": value if flag == "--day" else "",
+              # THE SURVEYS ARE THE SLOW HALF and the reader asked for them
+              # by picking that source. On the other two they are still
+              # built -- a tornado report with its rated track under it is
+              # the pair worth looking at -- but a plain hours window keeps
+              # the second stage off when it could only ever be empty.
+              "surveys": True}
+        if flag == "--hours":
+            kw["hours"] = int(value)
+        elif flag == "--days":
+            kw["hours"] = int(value) * 24
+        return kw
+
+    def _damage_globe_host(self, name):
+        """Put the damage-reports globe in its tab, built on first arrival.
+
+        The fourth sub-tab whose map wants to BE one of its own products
+        (Tropical's is the storm globe, Space & Astro's is the sky,
+        Hydrology's is the river map), and it follows their shape exactly.
+
+        Lazily, and behind the same gate: nothing may build a QWebEngineView
+        while the launcher is still constructing, and no GUI test that
+        merely stands a launcher up should pay for a 20 MB page and a web
+        process it never looks at.
+
+        Returns True when the globe owns this tab's map host, so the caller
+        knows not to send the shared picker into it as well.
+        """
+        if name != "Damage Reports" or not HAVE_WEBENGINE:
+            return False
+        if not getattr(self, "_globe_tab_ready", False):
+            return False
+        host = self._specialty_rail_hosts.get("Damage Reports")
+        if host is None:
+            return False
+        panel = getattr(self, "_damage_globe", None)
+        if panel is None:
+            panel = self._damage_globe = DamageGlobePanel(self)
+            # The pickers are authoritative from the first build, so the
+            # page that comes up is the one the rail says it is -- rather
+            # than a default window the reader then has to correct.
+            panel.set_window(**self._damage_globe_kw())
+            self._damage_globe_ready = True
+        if panel.popped_out:
+            return True
+        fresh_host = panel.parentWidget() is not host
+        if fresh_host:
+            host.layout().addWidget(panel, 1)
+            panel.show()
+            # MADE, HOSTED, LAID OUT, and only then handed its page:
+            # Chromium does not finish a load for a view with no geometry,
+            # which is the trap the storm globe documents at length.
+            QApplication.processEvents()
+        # ...and a window asked for while this tab was not on screen is
+        # honored HERE, on the way back to it. _damage_sync_globe can only
+        # rebuild a visible panel, so without this a picker moved from
+        # another sub-tab would leave the globe showing a window nobody
+        # asked for, with nothing on screen saying so.
+        if fresh_host or panel._stale_window:
+            try:
+                panel.rebuild(force=panel._stale_window and not fresh_host)
+            except Exception as e:                        # noqa: BLE001
+                logging.warning("damage globe build skipped: %s", e)
+        return True
 
     def on_run_astro(self):
         loc = self.astro_loc.text().strip()

@@ -415,4 +415,7 @@ CHIP_TIPS = {
     "Hydrology": "NWM/NWPS river flood status · streamflow · single-gauge "
                  "hydrographs · seabed bathymetry",
     "Snow": "SNODAS depth / SWE analysis · GFS Kuchera & 10:1 snowfall",
+    "Damage Reports": "what actually happened · local storm reports · SPC's "
+                      "filtered set · NWS damage surveys and rated tornado "
+                      "tracks",
 }
