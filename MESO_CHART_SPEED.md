@@ -212,6 +212,80 @@ Test: `test_a_marker_whose_maker_was_killed_is_not_waited_on`.
    `horizStride` for the globe; `_pane_trim` re-encodes the PNG savefig just
    encoded (~0.3 s a frame; save the intermediate at compress_level 1).
 
+## START HERE for idea 2 (the warm render process) -- handoff, 2026-09-20
+
+Evan wants this next, in its own session. Nothing of it exists yet.
+
+**Why it is the biggest lever left.** Measured on a warm `sbcape` (SE sector,
+lane conditions) with `scripts/chart_speed/`: 3.3-3.5 s total, of which
+~1.0 s is imports (`weather_maps` 0.83 s + `sat` 0.15 s; a bare
+`import weather_maps, sat` is 1.34 s wall) and ~0.9 s is the FIRST draw
+building the county paths (a second draw of the same figure is 0.2 s). So
+about 2 s of a 3.5 s chart is not the chart. The rota renders ~127 of these an
+hour, each a new Python process.
+
+**The shape.** A parent that has imported the engine once and FORKS a child
+per chart: the child gets warm imports and warm caches for free and full state
+isolation for free (it exits), so none of `weather_maps`' globals (`EXTENT`,
+`ANALYSIS_DT`, `FORECAST_HOUR`, fb_banner's source list, fb_softfail's ledger)
+need to be made re-entrant. `render_hours` already forks frame workers off a
+warm parent this way, so fork-after-import is proven safe in this engine.
+Pre-warming the county/state paths in the parent for the sector being walked
+is what turns the 0.9 s into ~0.
+
+**Facts a new session would otherwise rediscover:**
+- Lanes are spawned by `frostbyte_gui._ana_build` / `_fan_build` through
+  `fb_limits.start_lane(proc, program, args, env=...)`: a QProcess running
+  `python weather_maps.py <args>` with `FROSTBYTE_OUTPUT=<preview scratch>`,
+  `FB_LITE=1`, `FB_PANE=1` (the fan lane adds `FB_NO_MP4`, `FB_FRAMES_LIVE`,
+  `FB_FAN_NEXT`). BLAS/OpenMP are pinned BY ENV and the child is reniced to 10
+  on `started`, BY PID -- a forked grandchild would not be reniced by the
+  launcher, so the warm parent must nice itself, and it must have been started
+  with the pins (OpenBLAS reads them at load).
+- The launcher reads the lane's MERGED stdout: `fb_ana_rota.reported()` wants
+  the `✅ Saved: <path>` lines, `_fan_read` wants `ANIM_RUN` / `ANIM_HOURS` /
+  `ANIM_FRAME`. The child's output has to reach that same pipe unchanged.
+- The launcher KILLS lanes routinely: `_ana_aim` / `_fan_aim` on every pick of
+  another product (`proc.kill()`), the watchdogs, the Pre-build switch, and
+  closeEvent. Whatever is forked must die when the process the launcher
+  started dies. See the `.fetching` marker bug above for what forgetting this
+  costs, and memory note "the app that will not die".
+- `frostbyte_gui.py` usually has other sessions' uncommitted hunks in it. The
+  least invasive design needs NO launcher change: the handoff goes at the very
+  top of `weather_maps.py`, before the heavy imports (they start at line 11;
+  `if __name__ == "__main__":` is at the bottom, ~line 24114): if a warm
+  parent is listening (a unix socket under the cache dir), send it argv + env
+  + cwd, pass stdout/stderr by SCM_RIGHTS, wait for the exit code, exit with
+  it; if none is listening, start one detached and render normally THIS time.
+  The client stays the process the launcher owns, so kill/watchdog/budget
+  accounting are untouched; the parent watches the client's socket and kills
+  the child when it closes.
+- STALE CODE is the failure with no symptom: a warm parent started before an
+  edit (or an app update) would go on rendering with the old engine. It must
+  check the mtimes of the engine files on every request and exit when any
+  changed. Also an idle timeout (~10 min) and one parent per (interpreter,
+  engine script).
+- Memory: ~700 MB resident for the parent. This machine has had RAM incidents
+  (memory notes "GUI lane resource ceilings", "capped GUI runs"): run proofs
+  under `systemd-run --user --scope -p MemoryMax=...`, never a second GUI.
+- Adapters (`eu_weather_maps.py` and friends) and `forecast_maps.py` import
+  `weather_maps` and patch its fetchers; start with `weather_maps.py` alone
+  (the CONUS analysis rota is the 127-chart case) and leave the rest on the
+  normal path until it is proven.
+- Tests must not leave a parent running or talk to a real one: gate the
+  handoff off under `PYTEST_CURRENT_TEST` and behind `FB_WARM_RENDER=0`.
+
+**How to prove it:** same chart through both roads, pixel-compared below the
+header (the header carries a clock; analysis `mslp` also ingests live obs, so
+control with a same-mode back-to-back run first), plus `timed.py` wall/CPU,
+plus a kill test: start a chart, SIGKILL the client, confirm the child is gone
+within a second and no `.fetching` marker or half-written PNG is left.
+
+**Measuring tools now in the repo** (`scripts/chart_speed/`, each with usage
+in its docstring): `timed.py` (lane conditions, wall vs CPU -- look at this
+FIRST), `sampler.py` (where the wall time goes, network waits included),
+`feat_time.py` (each base-map layer's draw and every full-figure draw).
+
 ## How to verify in the running app
 
 Engine edits are picked up by the next lane process; no relaunch needed
