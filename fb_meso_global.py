@@ -2085,7 +2085,7 @@ def _sfc_fringe(wm, ext, solo):
 
 def build_sfc_tile():
     """The surface analysis on the globe, the way the CONUS chart builds it:
-    RAP + HRRR + RTMA blended with GFS filling every ring beyond them
+    RAP + RRFS + RTMA blended with GFS filling every ring beyond them
     (blend_surface_models — the chart's own call, on the global extent), the
     measured obs folded INTO the grids by ingest_surface_obs exactly as the
     chart folds them, then shipped as: the GA temperature fill, 2-mb
@@ -2113,7 +2113,8 @@ def build_sfc_tile():
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
-            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
+                                    hires=not solo)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_p is None:
             raise RuntimeError(
@@ -2133,8 +2134,8 @@ def build_sfc_tile():
         v_ms = np.asarray(g_v, dtype="float64") / KT
         src = (f"{_model_sfc_base()} · no observations folded in"
                if solo else
-               f"RAP · HRRR · RTMA blended, {fringe} beyond · NDBC + METAR "
-               "assimilated") + when
+               f"{wm._SFC_BLEND_TAG} blended, {fringe} beyond · NDBC + "
+               "METAR assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
         fm = {"label": "2 m Temperature (°F)",
@@ -2169,7 +2170,7 @@ def build_sfc_tile():
                 t["_insets"] = [_tile(
                     gx2, gy2, np.asarray(u2, dtype="float64") / KT,
                     np.asarray(v2, dtype="float64") / KT,
-                    name="CONUS", source="RAP · HRRR · RTMA",
+                    name="CONUS", source=wm._SFC_BLEND_TAG,
                     field=t2, fmeta=fm, step_deg=0.1)]
         except Exception as e:                                 # noqa: BLE001
             logging.warning("surface CONUS inset skipped (%s)", e)
@@ -2863,7 +2864,8 @@ def build_sfc_extra_tile(sub):
         hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
-        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
+                                    hires=not solo)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_dp is None:
             raise RuntimeError(
@@ -2902,7 +2904,7 @@ def build_sfc_extra_tile(sub):
             name=GLOBAL_TILE_NAME,
             source=(f"{_model_sfc_base()} · no observations folded in"
                     if solo else
-                    f"RAP · HRRR · RTMA blended, {fringe} beyond · obs "
+                    f"{wm._SFC_BLEND_TAG} blended, {fringe} beyond · obs "
                     "assimilated") + when,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
             field=fld, fmeta=fm, step_deg=0.25)

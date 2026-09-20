@@ -881,7 +881,7 @@ def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
     monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 70.0), np.full(gx.shape, 70.0),
              np.zeros(gx.shape), np.zeros(gx.shape),
              np.full(gx.shape, 1013.0)))
@@ -1005,7 +1005,7 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
                         lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.full(gx.shape, 10.0 * KT), np.zeros_like(gx),
              np.full(gx.shape, 1013.0) - 30.0 * np.exp(
@@ -1082,7 +1082,7 @@ def test_the_surface_source_line_names_the_fringe_that_arrived(monkeypatch):
                         lambda e, buffer=0.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.zeros_like(gx), np.zeros_like(gx),
              np.full(gx.shape, 1013.0)))
@@ -1903,7 +1903,7 @@ def test_a_forecast_surface_frame_has_no_trio_and_no_obs(
         lambda *a, **k: called.__setitem__("gfs", called["gfs"] + 1))
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
         (gy, gx, flat, flat - 10.0, flat * 0.0, flat * 0.0, flat + 953.0))
     monkeypatch.setattr(
         wm, "ingest_surface_obs",
@@ -2630,7 +2630,7 @@ def test_the_source_line_names_the_hour_that_filled_the_ring(monkeypatch):
     monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: fringe)
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.zeros_like(gx), np.zeros_like(gx),
              np.full(gx.shape, 1013.0)))

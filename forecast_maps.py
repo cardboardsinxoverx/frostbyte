@@ -59,6 +59,7 @@ import argparse
 import tempfile
 from datetime import datetime, timedelta, timezone
 import concurrent.futures
+import functools
 
 import numpy as np
 import matplotlib
@@ -70,6 +71,7 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
+import contextlib
 import requests
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
@@ -2459,6 +2461,8 @@ def run_mslp():
         return
     (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
      g_cover) = _surface_to_display(raw, extent)
+    (g_temp, g_dp, g_u, g_v, g_p) = blend_surface_over(
+        extent, (g_temp, g_dp, g_u, g_v, g_p))
     run_date = VALID_DT or datetime.now(timezone.utc)
 
     # Room under the map for the surface key, same band the analysis plate
@@ -2564,7 +2568,7 @@ def run_mslp():
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 "
              f"{'MSLP, ' if g_p is not None else ''}Temperature & Winds "
-             f"({md['label']})",
+             f"({_label()})",
         # "valid" LEADS the time rather than trailing it: the header expands
         # the stamp into weekday + Z + local clock (fb_valid_time), and a
         # qualifier tacked on the far end of that would sit three fields away
@@ -2635,6 +2639,8 @@ def _fcst_surface_fields(product_label):
         return None
     (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
      g_cover) = _surface_to_display(raw, extent)
+    (g_temp, g_dp, g_u, g_v, g_p) = blend_surface_over(
+        extent, (g_temp, g_dp, g_u, g_v, g_p))
     run_date = VALID_DT or datetime.now(timezone.utc)
     return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, run_date
 
@@ -3809,6 +3815,394 @@ def _hrrr_off_thredds_span():
     return end > int(_md().get('thredds_max_fhr', _md()['max_fhr']))
 
 
+# ====================================================================
+#  THE FROSTBYTE BLEND  --  a global base with a 3 km tier laid over it
+# ====================================================================
+# Every other chart this engine draws is ONE model, whole, and the header
+# says so. The blend is the exception, and it had to be built rather than
+# chosen: "FrostByte Blend" on CONUS used to mean nothing more than picking
+# the finest model whose horizon covered the window, so an F048 frame was the
+# RRFS alone -- 3 km everywhere it reaches and a hard Lambert domain edge with
+# extrapolation streaks hanging off it where it does not. Evan, 2026-09-19,
+# pointing at that seam over the western Atlantic: "so what blend is the
+# frostbyte blend for the forecast section over CONUS? this just says its the
+# RRFS".
+#
+# So it is a COMPOSITE now, the same shape the analysis side and the OCONUS
+# adapters already had: the GFS underneath the whole frame, the RRFS 3 km
+# feathered over it wherever the RRFS truly has data (wm.feather_tier_2d),
+# and the horizon of the pair is the RRFS's F060 -- the blend goes only as
+# far as its shortest model.
+#
+# HOW A TIER FETCH WORKS. Every field road in this module reads the module's
+# own MODEL / RUN_DT / FHR, so the tier is fetched by RUNNING THE SAME ROAD
+# AGAIN with those three swapped (_as_tier) to the RRFS cycle whose forecast
+# hour lands on the SAME VALID_DT. Nothing else learns a second model: the
+# base fetcher, the units, the display regrid and the plot are one code path
+# that happens to be called twice.
+BLEND = False           # --blend: draw this frame as the FrostByte Blend
+COMMAND = None          # the product being drawn; main() sets it
+_TIER_DEPTH = 0         # > 0 while a tier fetch is in flight (no recursion)
+
+# The tier is the RRFS. What it cannot build keeps the single model it always
+# had -- the parcel and shear family (no profile stack on the RRFS), the
+# HRRR's own smoke and synthetic-satellite fields, the sub-hourly fans, and
+# vis/ceil, whose fields ARE in the RRFS file but which this engine has no
+# RRFS road to yet. On those the blend is the HRRR, whole, and the header
+# names it; frostbyte_gui._BLEND_HRRR_ONLY is the same list on the other side.
+_BLEND_NO_RRFS = frozenset(
+    {'simsat', 'simwv', 'smoke', 'smokecol', 'vis', 'ceil',
+     'sbcape', 'mlcape', 'mucape', 'shear1', 'shear3'})
+# ...and the products that are a DIFFERENT model outright (air quality, dust),
+# where "blend" can only mean the plain base.
+_BLEND_FOREIGN = frozenset({'pm25', 'ozone', 'geosdust', 'geosaod', 'dust'})
+# ...and the products where there is nothing to lay the tier OVER, because the
+# base has no honest version of the field. The GFS parameterizes its
+# convection, so its reflectivity is a smooth smear whatever the feed says --
+# _need_cam refuses it outright. A composite of a real 3 km storm field and a
+# parameterized one would be worse than either: the blend is the tier alone
+# here, and blank past its domain, which is the truth about where a
+# convection-allowing model has something to say.
+_BLEND_TIER_ALONE = frozenset({'refc'})
+BLEND_TIER_MODEL = 'rrfs'
+BLEND_TIER_MAX_FHR = 60
+
+
+def blend_tier():
+    """The model riding over the base on THIS chart, or None.
+
+    None during a tier fetch, so a road that calls another road cannot start
+    a second tier inside the first."""
+    if not BLEND or _TIER_DEPTH:
+        return None
+    cmd = COMMAND
+    if cmd in _BLEND_NO_RRFS or cmd in _BLEND_FOREIGN or cmd in _SUBH:
+        return None
+    if MODEL == BLEND_TIER_MODEL:
+        return None                   # already the tier; nothing to lay over
+    return BLEND_TIER_MODEL
+
+
+_tier_run_cache = {}
+
+
+def _tier_run_for(model, valid_dt):
+    """(cycle, fhr) of the newest `model` run whose posted forecast hour
+    lands ON valid_dt, or None.
+
+    Walks back from min(valid, now) -- from the valid hour alone a forecast
+    target only ever tries cycles that have not run yet -- and probes the
+    tiny .idx rather than trusting the clock, because a cycle's far hours
+    post for an hour or more after its near ones."""
+    key = (model, valid_dt.replace(minute=0, second=0, microsecond=0))
+    if key in _tier_run_cache:
+        return _tier_run_cache[key]
+    md = MODELS[model]
+    now = datetime.now(timezone.utc)
+    start = min(key[1], now.replace(minute=0, second=0, microsecond=0))
+    cycles = md.get('cycles', tuple(range(24)))
+    tpl = (md.get('idx') or {}).get('prs') or md.get('file_tpl')
+    out = None
+    for back in range(0, 30):
+        cyc = start - timedelta(hours=back)
+        if cyc.hour not in cycles:
+            continue
+        if cyc > now - timedelta(hours=md.get('latency_h', 2)):
+            continue
+        fhr = int(round((key[1] - cyc).total_seconds() / 3600.0))
+        if not (0 <= fhr <= min(md['max_fhr'], BLEND_TIER_MAX_FHR)):
+            continue
+        url = (md['pub'].format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
+               + tpl.format(hh=cyc.hour, fhr=fhr) + '.idx')
+        try:
+            if requests.head(url, timeout=20,
+                             allow_redirects=True).status_code == 200:
+                out = (cyc, fhr)
+                break
+        except Exception:
+            continue
+    _tier_run_cache[key] = out
+    if out is None:
+        logging.info(f"Blend: no {md['label']} run reaches "
+                     f"{key[1]:%Y-%m-%d %HZ}; this frame is the base alone.")
+    else:
+        logging.info(f"Blend tier: {md['label']} {out[0]:%Y-%m-%d %HZ} "
+                     f"F{out[1]:03d}, valid {key[1]:%Y-%m-%d %HZ}.")
+    return out
+
+
+@contextlib.contextmanager
+def _as_tier(model):
+    """Run the enclosed fetch AS `model`, on its own cycle, at the same valid
+    time. Restores every global on the way out, including after a throw --
+    half a swap left behind would title the next chart with the tier's name."""
+    global MODEL, RUN_DT, FHR, _TIER_DEPTH, HRRR_NOMADS_RUN
+    run = _tier_run_for(model, VALID_DT) if VALID_DT is not None else None
+    if run is None:
+        yield False
+        return
+    save = (MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN)
+    MODEL, RUN_DT, FHR = model, run[0], run[1]
+    HRRR_NOMADS_RUN = False
+    _TIER_DEPTH += 1
+    try:
+        yield True
+    finally:
+        MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN = save
+        _TIER_DEPTH -= 1
+
+
+def tiered_2d(fetch, *a, **k):
+    """`fetch` -> (field2d, lat2d, lon2d), run as the blend.
+
+    The base's answer with the tier's feathered over it, on one display mesh
+    (wm.feather_tier_2d). Not blending -- the switch off, this product has no
+    tier, no RRFS run reaches the hour, the tier throws -- gives the base's
+    own answer back untouched, on its own native mesh, so every caller reads
+    one shape and a blend that cannot be made is a chart rather than a hole."""
+    base = fetch(*a, **k)
+    tier_model = blend_tier()
+    if base is None or base[0] is None or tier_model is None:
+        return base
+    tier = None
+    with _as_tier(tier_model) as on:
+        if on:
+            try:
+                tier = fetch(*a, **k)
+            except Exception as e:                            # noqa: BLE001
+                logging.warning(f"Blend: the {tier_model.upper()} tier is "
+                                f"unavailable for this field ({e}); the base "
+                                f"carries it.")
+    if tier is None or tier[0] is None:
+        return base
+    f, gy, gx, share = wm.feather_tier_2d(base, tier, list(wm.EXTENT), res=0.1)
+    if f is None:
+        return base
+    logging.info(f"Blend: {MODELS[tier_model]['label']} over "
+                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
+                 f"tier).")
+    _note_blend(share)
+    return f, gy, gx
+
+
+def tiered_accum(fetch, kind, h0, h1):
+    """An ACCUMULATION window, blended. Same idea as tiered_2d, except the
+    window has to be re-expressed in the TIER's forecast hours: a GFS F048
+    six-hour bucket is (42, 48) of the GFS run and some other pair entirely
+    of the RRFS cycle that happens to be valid at the same time. The shift
+    is the difference between the two runs' hours for this frame, which is
+    what _as_tier has just worked out."""
+    base = fetch(kind, h0, h1)
+    tier_model = blend_tier()
+    if base is None or base[0] is None or tier_model is None:
+        return base
+    base_fhr, tier = FHR, None
+    with _as_tier(tier_model) as on:
+        if on:
+            shift = FHR - base_fhr
+            lo, hi = float(h0) + shift, float(h1) + shift
+            if lo < -_BND_TOL:
+                logging.info(f"Blend: this window reaches back before the "
+                             f"{MODELS[tier_model]['label']} run began; the "
+                             f"base carries it.")
+            else:
+                try:
+                    tier = fetch(kind, max(0.0, lo), hi)
+                except Exception as e:                        # noqa: BLE001
+                    logging.warning(f"Blend: no {tier_model.upper()} "
+                                    f"accumulation for this window ({e}).")
+    return _over_base(base, tier, tier_model)
+
+
+def _over_base(base, tier, tier_model):
+    """The shared tail of tiered_2d / tiered_accum: feather, log, and fall
+    back to the base whenever the tier did not arrive."""
+    if tier is None or tier[0] is None:
+        logging.info(f"Blend: no {MODELS[tier_model]['label']} field for this "
+                     f"frame; the {_md()['label']} carries it alone.")
+        return base
+    f, gy, gx, share = wm.feather_tier_2d(base, tier, list(wm.EXTENT), res=0.1)
+    if f is None:
+        return base
+    logging.info(f"Blend: {MODELS[tier_model]['label']} over "
+                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
+                 f"tier).")
+    _note_blend(share)
+    return f, gy, gx
+
+
+def blend_surface_over(extent, grids):
+    """The blend's SURFACE road: (temp_f, dp_f, u_kt, v_kt, mslp) with the
+    tier's laid over them.
+
+    The tier goes through the SAME per-kind fetch and the SAME display
+    regrid the base just used, so the two land on one 0.1 deg mesh and the
+    blend is arithmetic rather than another interpolation.
+    _surface_to_display hands back its own coverage mask, which is eroded a
+    few more cells and blurred into the seam's weight -- the domain edge of a
+    3 km model is a hard line with extrapolation streaks on it, and this is
+    where they stop being drawn."""
+    tier_model = blend_tier()
+    if tier_model is None:
+        return grids
+    got = None
+    with _as_tier(tier_model) as on:
+        if on:
+            try:
+                traw = {'thredds': _thredds_surface,
+                        'nomads_filter': _nomads_surface,
+                        'ecmwf': _ecmwf_surface,
+                        'icon': _icon_surface,
+                        'msc': _msc_surface}[_md()['kind']](extent)
+                if traw and traw.get('t_k') is not None:
+                    got = _surface_to_display(traw, extent)
+            except Exception as e:                            # noqa: BLE001
+                logging.warning(f"Blend: the {tier_model.upper()} surface is "
+                                f"unavailable for this hour ({e}); the base "
+                                f"carries it.")
+    if got is None:
+        logging.info(f"Blend: no {MODELS[tier_model]['label']} surface this "
+                     f"frame; the {_md()['label']} carries it alone.")
+        return grids
+    from scipy.ndimage import binary_erosion
+    cover = got[7]
+    er = binary_erosion(np.asarray(cover, dtype=bool), iterations=4,
+                        border_value=0)
+    if not np.any(er):
+        return grids
+    w = np.clip(gaussian_filter(er.astype('float32'), sigma=2.5), 0.0, 1.0)
+    out = []
+    for base_f, tier_f in zip(grids, got[2:7]):
+        if base_f is None or tier_f is None:
+            out.append(base_f)
+            continue
+        t = np.asarray(tier_f, dtype='float64')
+        b = np.asarray(base_f, dtype='float64')
+        # WHERE THE TIER IS NOT, THE BASE IS -- said with np.where, not with
+        # arithmetic. _surface_to_display NaNs everything outside its
+        # model's coverage on purpose, and a weighted sum does not care that
+        # the weight is zero: 0.0 * nan is nan, so mixing straight punched
+        # the RRFS domain's shape out of the GFS underneath it and the chart
+        # came back masked to the tier -- exactly the hole the blend exists
+        # to fill.
+        ww = np.where(np.isfinite(t), w, 0.0)
+        out.append(np.where(ww > 0.0,
+                            ww * np.nan_to_num(t) + (1.0 - ww) * b, b))
+    share = float(np.mean(w > 0.5))
+    logging.info(f"Blend: {MODELS[tier_model]['label']} surface over "
+                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
+                 f"tier).")
+    _note_blend(share)
+    return tuple(out)
+
+
+def tierable(fn):
+    """Mark a (field2d, lat2d, lon2d) fetcher as one the blend rides.
+
+    A DECORATOR rather than a wrapper at every call site: _fetch_mslp_hpa
+    alone is read by nine products, and a road blended at eight of them is
+    worse than one blended at none -- the isobars on a 3 km fill would be the
+    global's, and only on some charts. tiered_2d is handed the UNdecorated
+    function, so the tier fetch cannot re-enter this."""
+    @functools.wraps(fn)
+    def go(*a, **k):
+        return tiered_2d(fn, *a, **k)
+    go.base = fn
+    return go
+
+
+def tierable_accum(fn):
+    """...and the same for an accumulation fetcher, whose window has to be
+    moved into the tier's own forecast hours (see tiered_accum)."""
+    @functools.wraps(fn)
+    def go(kind, h0, h1):
+        return tiered_accum(fn, kind, h0, h1)
+    go.base = fn
+    return go
+
+
+def tiered_wind(fn):
+    """The 10 m wind pair, blended on ONE seam.
+
+    u and v are feathered with the same weight, which is what keeps the
+    direction honest across the seam: mixed independently they can disagree
+    and turn the barbs through a band of nonsense a degree wide."""
+    @functools.wraps(fn)
+    def go(*a, **k):
+        base = fn(*a, **k)
+        tier_model = blend_tier()
+        if base is None or base[0] is None or tier_model is None:
+            return base
+        tier = None
+        with _as_tier(tier_model) as on:
+            if on:
+                try:
+                    tier = fn(*a, **k)
+                except Exception as e:                        # noqa: BLE001
+                    logging.warning(f"Blend: no {tier_model.upper()} 10 m "
+                                    f"wind this hour ({e}).")
+        if tier is None or tier[0] is None:
+            return base
+        ext = list(wm.EXTENT)
+        fu, gy, gx, share = wm.feather_tier_2d(
+            (base[0], base[2], base[3]), (tier[0], tier[2], tier[3]), ext, res=0.1)
+        fv, _, _, _ = wm.feather_tier_2d(
+            (base[1], base[2], base[3]), (tier[1], tier[2], tier[3]), ext, res=0.1)
+        if fu is None or fv is None:
+            return base
+        logging.info(f"Blend: {MODELS[tier_model]['label']} 10 m wind over "
+                     f"{_md()['label']} ({100.0 * share:.0f}% at full tier).")
+        _note_blend(share)
+        return fu, fv, gy, gx
+    go.base = fn
+    return go
+
+
+_BLEND_SHARE = None       # the last frame's tier share, for the header
+
+
+def _note_blend(share):
+    global _BLEND_SHARE
+    _BLEND_SHARE = max(_BLEND_SHARE or 0.0, float(share))
+    # ...and tell the header what this frame really is, for the products
+    # that built their title BEFORE fetching anything (run_thickness hands
+    # wm.run_thickness_pipeline a finished string and only then blends). The
+    # header is the last thing drawn, so a swap left there is always applied
+    # after the data is in. See weather_maps.FRAME_MODEL_SWAP.
+    pair = blend_label()
+    if pair:
+        wm.FRAME_MODEL_SWAP = (_md()['label'], pair)
+
+
+def _reset_blend_share():
+    """A new frame has not blended anything yet. Without this the hour that
+    followed a blended one would inherit its title, and a fan whose late
+    hours ran past the tier would be titled as the blend the whole way."""
+    global _BLEND_SHARE
+    _BLEND_SHARE = None
+    wm.FRAME_MODEL_SWAP = None
+
+
+def blend_label():
+    """What to call the model on a blended frame, or None when this frame is
+    the base alone -- in which case it is titled as the base, which is what
+    it is.
+
+    Two ways a frame can have blended, because there are two roads: this
+    module's own 2-D tiers (_note_blend), and wm.blend_upper_air_models
+    laying UA_EXTRA_TIERS over the base, which reports through its own tag.
+    A source line built after an upper-air fetch has to see the second one
+    too, or the ~40 charts that go through _pipe would name the base."""
+    if not BLEND:
+        return None
+    if _BLEND_SHARE:
+        return f"{MODELS[BLEND_TIER_MODEL]['label']}/{MODELS['gfs']['label']}"
+    ua = getattr(wm, '_UA_SOURCE_TAG', '') or ''
+    if '/' in ua and ua.rsplit('/', 1)[-1] == _md()['label']:
+        return ua
+    return None
+
+
 def _nam3k_bucket(kind, fhr):
     """The nest's native precip bucket ENDING at ``fhr`` (mm since the last
     3-hourly reset). kind 'apcp'|'ncpcp'. Cached per hour — cumulative sums
@@ -4061,6 +4455,7 @@ def _nbm_accum(var, names, h0, h1, what):
     return total, la, lo
 
 
+@tierable_accum
 def fetch_accum_precip(kind, h0, h1):
     """Accumulated precip over (h0, h1] hours for the ACTIVE model, native
     grid. kind 'total'|'conv'. Returns (mm2d, lat2d, lon2d) or None (reason
@@ -4170,6 +4565,7 @@ def fetch_accum_precip(kind, h0, h1):
     return np.clip(amt * _md().get('tp_to_mm', 1000.0), 0.0, None), la, lo
 
 
+@tierable
 def _fetch_mslp_hpa():
     """MSLP (hPa) at VALID_DT on the active model's native mesh, for the
     isobar/H-L overlays -> (mslp2d, lat2d, lon2d) or None."""
@@ -4214,6 +4610,7 @@ def _fetch_mslp_hpa():
         return None
 
 
+@tiered_wind
 def _fetch_wind10():
     """10 m u/v (m/s) at VALID_DT on the active model's native-ish mesh for
     the vector overlays -> (u, v, lat2d, lon2d) or None. Model stride is fine
@@ -4848,7 +5245,7 @@ def run_slpprecip():
 
     _overlay_thickness_lines(ax)
     _draw_mslp_overlay(ax, mslp)
-    src = (f"{_md()['label']} · fill: F{max(F - step, 0):03d}→F{F:03d} "
+    src = (f"{_label()} · fill: F{max(F - step, 0):03d}→F{F:03d} "
            f"precip · dashed: 1000-500 thickness (dam) · white: MSLP")
     if _BOXOLOGY_DREW:
         # Said out loud, and said as a diagnosis of THIS MODEL's forecast --
@@ -4914,7 +5311,7 @@ def run_cprecip():
                      transform=ccrs.PlateCarree(), extend='max', alpha=0.92,
                      zorder=1.6)
     _draw_mslp_overlay(ax, _fetch_mslp_hpa())
-    src = (f"{_md()['label']} · convective share of "
+    src = (f"{_label()} · convective share of "
            f"F{F - step:03d}→F{F:03d} precip"
            + (" (APCP - NCPCP)" if MODEL == 'nam3k' else " (ACPCP)"))
     _glass_cbar(fig, ax, pf, f'{step}-h Convective Precip (in)',
@@ -4978,6 +5375,13 @@ def _unsupported_products():
         skip |= {'sbcape', 'mlcape', 'mucape', 'shear1', 'shear3'}
     if not (MODEL in ('hrrr', 'nam3k') or _md().get('cam')):
         skip |= {'refc', 'simsat'}
+    if MODEL == 'rrfs':
+        # A `cam` with no synthetic satellite in it. The RRFS CONUS files
+        # carry REFC (so refc stays), and no BRTMP or SBT1xx at any level --
+        # checked against the live .idx, 2026-09-19. run_simsat would ask the
+        # index for a field that is not there and report a failure for a gap
+        # that is by design, which is exactly what this function is for.
+        skip |= {'simsat'}
     if MODEL != 'hrrr':
         skip |= {'simwv', 'smoke', 'smokecol'}
     if MODEL != 'hrrr' or not 1 <= FHR <= 18:
@@ -5054,7 +5458,7 @@ def _run_accum_window(hours_back, tag, menu_name):
     pf = ax.contourf(lo_s, la_s, inches, levels=_QPF_BOUNDS, cmap=cmap,
                      norm=norm, transform=ccrs.PlateCarree(), alpha=0.92,
                      zorder=1.6, extend='max')
-    src = (f"{_md()['label']} · F{F - hours_back:03d}→F{F:03d} "
+    src = (f"{_label()} · F{F - hours_back:03d}→F{F:03d} "
            f"accumulation · max {mx:.2f}\"")
     _glass_cbar(fig, ax, pf, f'{hours_back}-h Precip Accumulation (in)',
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
@@ -5119,7 +5523,7 @@ def run_ptotal():
     pf = ax.contourf(lo_s, la_s, inches, levels=_QPF_BOUNDS, cmap=cmap,
                      norm=norm, transform=ccrs.PlateCarree(), alpha=0.92,
                      zorder=1.6, extend='max')
-    src = f"{_md()['label']} · F000→F{F:03d} run total · max {mx:.2f}\""
+    src = f"{_label()} · F000→F{F:03d} run total · max {mx:.2f}\""
     _glass_cbar(fig, ax, pf, 'Total Precip Accumulation (in)',
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
     _finish_chart(fig, ax, tray,
@@ -5225,6 +5629,7 @@ def _kuchera_tmax(h, shape):
     return tmax
 
 
+@tierable_accum
 def fetch_accum_frozen(kind, h0, h1):
     """Frozen accumulation over (h0, h1] for the active THREDDS model.
     kind 'ten' | 'kuchera' -> snow depth in mm; 'fzra' -> liquid mm.
@@ -5371,7 +5776,7 @@ def _run_frozen(kind, hours_back=None):
     span = f'{hours_back}-h' if hours_back else 'Total'
     tag = (f"fcst_{MODEL}_{stem}{hours_back}_f{F:03d}" if hours_back else
            f"fcst_{MODEL}_{stem}tot_f{F:03d}")
-    src = (f"{_md()['label']} · F{h0:03d}→F{F:03d} · precip typed "
+    src = (f"{_label()} · F{h0:03d}→F{F:03d} · precip typed "
            f"{'freezing rain' if kind == 'fzra' else 'snow'} bucket by "
            f"bucket, {how} · max {mx:.2f}\"")
     if kind == 'fzra':
@@ -5414,19 +5819,25 @@ def run_gust():
     grib filter, the GFS beyond. The NAM 12 km NOAAPort feed and ECMWF open
     data post no gust this suite reads, and say so."""
     md = _md()
-    g = None
-    if md['kind'] == 'msc':
-        g = _msc_field('WindGust', 'AGL-10m')
-    elif md['kind'] == 'icon':
-        g = _icon_mesh('vmax_10m', 'VMAX_10M')     # max gust since the last post
-    elif _hrrr_off_thredds_span():
-        g = _hrrr_wrfsfc(('gust',))['gust']
-    elif md['kind'] == 'thredds':
-        g = _thredds_at_valid(['Wind_speed_gust_surface'])
-    elif md['kind'] == 'nomads_filter':
-        g = _nam3k_field({'lev_' + md.get('gust_level', 'surface'): 'on',
-                          'var_GUST': 'on'},
-                         ('gust', 'i10fg', 'fg10'), what='GUST')
+
+    def _gust_field():
+        """This model's surface gust, whichever road it is on."""
+        m = _md()
+        if m['kind'] == 'msc':
+            return _msc_field('WindGust', 'AGL-10m')
+        if m['kind'] == 'icon':
+            return _icon_mesh('vmax_10m', 'VMAX_10M')   # since the last post
+        if _hrrr_off_thredds_span():
+            return _hrrr_wrfsfc(('gust',))['gust']
+        if m['kind'] == 'thredds':
+            return _thredds_at_valid(['Wind_speed_gust_surface'])
+        if m['kind'] == 'nomads_filter':
+            return _nam3k_field({'lev_' + m.get('gust_level', 'surface'): 'on',
+                                 'var_GUST': 'on'},
+                                ('gust', 'i10fg', 'fg10'), what='GUST')
+        return None
+
+    g = tiered_2d(_gust_field)
     if g is None:
         logging.error(f"No surface gust field for the {md['label']} at "
                       f"F{FHR:03d}. The gust chart runs on the FrostByte "
@@ -5447,7 +5858,7 @@ def run_gust():
                 ticks=[15, 25, 35, 45, 58, 75, 90], extend='max')
     _finish_chart(fig, ax, tray, _title('10 m Wind Gusts'),
                   f"fcst_{MODEL}_gust_f{FHR:03d}",
-                  src_line=f"{_md()['label']} · surface gust · max "
+                  src_line=f"{_label()} · surface gust · max "
                            f"{_frame_max(kt, g[1], g[2]):.0f} kt in frame")
 
 
@@ -5523,7 +5934,7 @@ def _run_t24(which):
                 ticks=list(range(-40, 121, 20)), extend='both')
     _finish_chart(fig, ax, tray, _title(f'2 m {name} (F{FHR - 24:03d}→F{FHR:03d})'),
                   f"fcst_{MODEL}_t{which}24_f{FHR:03d}",
-                  src_line=f"{_md()['label']} · {how}")
+                  src_line=f"{_label()} · {how}")
 
 
 def run_tmax24(): _run_t24('max')
@@ -5566,7 +5977,7 @@ def run_hgtchg500():
     _finish_chart(fig, ax, tray,
                   _title(f'500-hPa 12-h Height Change (F{FHR - 12:03d}→F{FHR:03d})'),
                   f"fcst_{MODEL}_hgtchg500_f{FHR:03d}",
-                  src_line=f"{_md()['label']} · heights at F{FHR:03d} in white, "
+                  src_line=f"{_label()} · heights at F{FHR:03d} in white, "
                            f"6 dam")
 
 
@@ -5732,7 +6143,7 @@ def _run_paintball(name, params, names, floor, unit, tag):
     _finish_chart(fig, ax, tray, _title(f"{name} \u2265 {floor:g} {unit} \u2014 "
                                         f"Member Paintball"),
                   f"fcst_{MODEL}_{tag}_f{FHR:03d}",
-                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 each "
+                  src_line=f"{_label()} \u00b7 {len(mem)} members \u00b7 each "
                            f"member's footprint in its own ink")
 
 
@@ -5786,7 +6197,7 @@ def run_ensqpf():
     _finish_chart(fig, ax, tray,
                   _title(f'Ensemble QPF: Mean & Wettest Member (F000\u2192F{F:03d})'),
                   f"fcst_{MODEL}_ensqpf_f{F:03d}",
-                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 fill: "
+                  src_line=f"{_label()} \u00b7 {len(mem)} members \u00b7 fill: "
                            f"mean \u00b7 black: wettest member 1 in (dashed) "
                            f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"")
 
@@ -5812,7 +6223,7 @@ def run_ensgust():
                 ticks=[15, 25, 35, 45, 58, 75, 90], extend='max')
     _finish_chart(fig, ax, tray, _title('Max Gust of Any Member'),
                   f"fcst_{MODEL}_ensgust_f{FHR:03d}",
-                  src_line=f"{_md()['label']} \u00b7 {len(mem)} members \u00b7 max "
+                  src_line=f"{_label()} \u00b7 {len(mem)} members \u00b7 max "
                            f"{_frame_max(kt, la, lo):.0f} kt in frame")
 
 
@@ -6020,22 +6431,26 @@ def run_refc():
     if not _need_cam('Simulated reflectivity'):
         return
     logging.info(f"CONUS simulated reflectivity ({_md()['label']}, F{FHR:03d})...")
-    try:
+
+    def _refc_field():
+        """This model's REFC, whichever road it is on. Called twice under
+        the blend -- once as the base, once as the tier."""
         if MODEL == 'hrrr':
             if _hrrr_off_thredds_span():
                 # Past F18 the NOAAPort feed has nothing; the wrfsfc file
                 # does, at native 2.5 km. One request per frame carries the
                 # fill AND both overlays (see _hrrr_wrfsfc).
-                got = _hrrr_wrfsfc(('refc', 'mslp', 'u', 'v'))['refc']
-            else:
-                got = _thredds_at_valid(_REFC_CANDS, hi_res=True)
-        else:
-            # single lev spelling — the plain 'lev_entire_atmosphere' 500s
-            # the nest filter (see run_pwat)
-            got = _nam3k_field(
-                {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
-                 'var_REFC': 'on'},
-                ('refc', 'refd'), what='REFC')
+                return _hrrr_wrfsfc(('refc', 'mslp', 'u', 'v'))['refc']
+            return _thredds_at_valid(_REFC_CANDS, hi_res=True)
+        # single lev spelling — the plain 'lev_entire_atmosphere' 500s
+        # the nest filter (see run_pwat)
+        return _nam3k_field(
+            {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+             'var_REFC': 'on'},
+            ('refc', 'refd'), what='REFC')
+
+    try:
+        got = tiered_2d(_refc_field)
     except Exception as e:
         logging.error(f"REFC fetch failed: {e}{_beyond_run_hint(str(e))}")
         return
@@ -6051,7 +6466,7 @@ def run_refc():
                        zorder=1.6, shading='auto')
     _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
     arrows = _draw_wind_vectors(ax, _fetch_wind10())
-    src = (f"{_md()['label']} · simulated composite reflectivity "
+    src = (f"{_label()} · simulated composite reflectivity "
            f"(entire column max) · white: MSLP"
            + (" · arrows: 10 m wind (longer = stronger)" if arrows else ""))
     _glass_cbar(fig, ax, pm, 'Simulated Composite Reflectivity (dBZ)',
@@ -6339,7 +6754,7 @@ def run_simsat():
     # Imagery swallows the base map; relay coast/state lines in FrostByte
     # cyan over a dark halo (the sat.py treatment) so geography stays legible.
     _relay_sat_geo(ax)
-    src = f"{_md()['label']} · {chan}"
+    src = f"{_label()} · {chan}"
     _glass_cbar(fig, ax, pm, 'Simulated Brightness Temperature (°C)',
                 ticks=ticks, extend='neither')
     _finish_chart(fig, ax, tray, _title('Simulated IR Satellite'),
@@ -6377,7 +6792,7 @@ def run_simwv():
                        norm=norm, transform=ccrs.PlateCarree(), zorder=1.6,
                        shading='auto')
     _relay_sat_geo(ax)
-    src = (f"{_md()['label']} · SBT123 (GOES-East ~6.5 µm synthetic WV Tb, "
+    src = (f"{_label()} · SBT123 (GOES-East ~6.5 µm synthetic WV Tb, "
            f"NOMADS wrfsfc)")
     _glass_cbar(fig, ax, pm, 'Simulated WV Brightness Temperature (°C)',
                 ticks=ticks, ticklabels=labels, extend='neither')
@@ -6587,7 +7002,7 @@ def run_dust():
     wm.render_dust_chart(f, 'dust', _title('Dust / Blowing-Dust Potential'),
                          f"fcst_{MODEL}_dust_f{FHR:03d}",
                          VALID_DT or datetime.now(timezone.utc),
-                         src_note=f"{_md()['label']} · gust + 2 m RH · {soil_note}")
+                         src_note=f"{_label()} · gust + 2 m RH · {soil_note}")
 
 
 def run_haboob():
@@ -6607,7 +7022,7 @@ def run_haboob():
     wm.render_dust_chart(f, 'haboob', _title('Haboob (Outflow Dust) Potential'),
                          f"fcst_{MODEL}_haboob_f{FHR:03d}",
                          VALID_DT or datetime.now(timezone.utc),
-                         src_note=f"{_md()['label']} · gust + REFC proximity "
+                         src_note=f"{_label()} · gust + REFC proximity "
                                   f"+ 2 m RH · {soil_note}")
 
 
@@ -7052,8 +7467,26 @@ def _beyond_run_hint(msg):
     return ""
 
 
+def _label():
+    """The model name for a chart's FURNITURE -- its title, its source line.
+
+    The blended pair when this frame really blended, the active model when it
+    did not. Every "what made this picture" string reads this rather than
+    _md()['label'] directly, so a blend cannot end up labelled as its base on
+    the one product whose source line was written before the blend existed."""
+    return blend_label() or _md()['label']
+
+
 def _title(product):
-    return f"{_md()['label']} F{FHR:03d} Forecast \u2014 CONUS: {product}"
+    """The chart's title, naming THE MODEL THAT IS ON SCREEN.
+
+    On a blended frame that is the pair, tier first -- "RRFS 3 km/GFS 0.25°"
+    -- which is the same form wm stamps into the upper-air titles, and the
+    same promise: the header chip names what you are looking at, never
+    "consensus" and never the base alone when it is not. A frame the tier
+    could not reach is titled as the base, because that is what it is."""
+    return (f"{blend_label() or _md()['label']} F{FHR:03d} Forecast "
+            f"\u2014 CONUS: {product}")
 
 
 def _pipe(level, variable, cmap, product, cb_label, levels=None,
@@ -7480,7 +7913,7 @@ def _fcst_cape_native(kind, prod_title):
                          f"fcst_{MODEL}_{kind}_f{FHR:03d}",
                          cin=(None if cin is None
                               else _phys(cin[0], -2000.0, 0.0)[::s_, ::s_]),
-                         src_line=f"{_md()['label']} native {words}")
+                         src_line=f"{_label()} native {words}")
 
 
 def _fcst_cape(kind, prod_title):
@@ -7867,6 +8300,26 @@ def fetch_prs_profile_stack(extent, catalog=None, valid_dt=None, stride=2,
                                         cache_tag=_prs_cache_tag(box) if filt else '')
 
 
+def _blend_upper_tier(level, _extent):
+    """The blend's 3 km UPPER-AIR tier: this engine's own nomads_filter
+    fetcher, run as the RRFS on the cycle whose hour lands on VALID_DT.
+
+    Handed to wm.UA_EXTRA_TIERS, so the laying-over and the feathering are
+    wm.blend_upper_air_models' -- the same code that puts the NAM nest inside
+    a world chart and ICON-EU over Europe. Nothing here knows how to blend;
+    it knows how to fetch the tier."""
+    with _as_tier(BLEND_TIER_MODEL) as on:
+        if not on:
+            return None
+        try:
+            return fetch_nomads_upper(level)
+        except Exception as e:                                # noqa: BLE001
+            logging.warning(f"Blend: no {MODELS[BLEND_TIER_MODEL]['label']} "
+                            f"{int(level / 100)} mb for this hour ({e}); the "
+                            f"base carries this level.")
+            return None
+
+
 def _apply_model_patches():
     """Aim the wm engine's data source at the active forecast model.
     Everything else (CONUS extent, cities, interstates, styling) stays at
@@ -7893,6 +8346,16 @@ def _apply_model_patches():
         # engine on the pressure-level stack instead.
         wm.fetch_cape_layers = lambda *a, **k: None
     wm._UA_BASE_TAG = _md()['label']    # log/source lines name the real model
+    # THE BLEND'S UPPER-AIR TIER. One entry, and wm does the rest: the tier is
+    # interpolated to the display mesh, its coverage eroded inward to drop the
+    # domain's edge ring, and the seam feathered into the base -- which is the
+    # whole reason the blend exists rather than "pick the RRFS". The tag names
+    # what is on screen, and wm swaps it into the title where the base model's
+    # name was.
+    wm.UA_EXTRA_TIERS = ((
+        (_blend_upper_tier,
+         f"{MODELS[BLEND_TIER_MODEL]['label']}/{_md()['label']}"),
+    ) if blend_tier() else ())
     # Forecast charts are SINGLE-model by contract (the header says so).
     # Because fetch_upper_air_model is no longer the engine's native RAP
     # fetch, blend_upper_air_models would otherwise take its OCONUS-adapter
@@ -8096,6 +8559,12 @@ def _child_overlay_flags(args):
         out += ['--no-origin']
     if getattr(wm, 'DRAW_TEMP_STAMPS', False):
         out += ['--temp-stamps']
+    # THE BLEND IS A FLAG LIKE ANY OTHER HERE. Dropped, an `all --blend` run
+    # would draw its whole catalog off the bare base and call it the blend --
+    # right with --jobs 1 and silently wrong without it, which is the exact
+    # bug test_boxfcst was written for.
+    if BLEND:
+        out += ['--blend']
     return out
 
 
@@ -8126,6 +8595,15 @@ def main(argv=None):
                         help="forecast model: " + ", ".join(
                             f"{k} ({v['label']}, to F{v['max_fhr']:03d})"
                             for k, v in MODELS.items()))
+    common.add_argument('--blend', action='store_true',
+                        help="draw the FrostByte Blend: the base model with "
+                             "the RRFS 3 km laid over it wherever it reaches "
+                             "and feathered at its domain edge, instead of "
+                             "one model alone. Use with --model gfs. The "
+                             "blend goes only as far as the RRFS does (hour "
+                             "60); past that, and for the products the RRFS "
+                             "cannot build, the frame is the base and the "
+                             "title says so.")
     common.add_argument('--fhr', default='24', metavar='SPEC',
                         help="forecast hour(s): '24', '0,24,48', or "
                              "'0-120/24' (range step defaults to 6). "
@@ -8327,7 +8805,21 @@ def main(argv=None):
     wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
+    global BLEND, COMMAND
+    COMMAND = args.command
+    BLEND = bool(getattr(args, 'blend', False))
     MODEL = str(args.model).lower().strip()
+    if BLEND and COMMAND in _BLEND_TIER_ALONE and MODEL != BLEND_TIER_MODEL:
+        logging.info(f"Blend: the {MODELS[MODEL]['label']} has no honest "
+                     f"'{COMMAND}' to lay the tier over, so this product is "
+                     f"the {MODELS[BLEND_TIER_MODEL]['label']} alone.")
+        MODEL, BLEND = BLEND_TIER_MODEL, False
+    if BLEND and MODEL == BLEND_TIER_MODEL:
+        # --model rrfs --blend is a contradiction: the tier cannot be laid
+        # over itself. Read as "the blend", which is what was meant.
+        logging.info("--blend with --model rrfs: the RRFS is the blend's "
+                     "TIER, so the base is the GFS.")
+        MODEL = 'gfs'
     if MODEL not in MODELS:
         logging.error(f"Unknown model '{MODEL}'. Valid: {', '.join(MODELS)}")
         sys.exit(2)
@@ -8378,8 +8870,14 @@ def main(argv=None):
                       f"({', '.join(sorted(_SUBH))}, --model hrrr): they are "
                       "the only fields here posted between the hours.")
         sys.exit(2)
+    # THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL (Evan, 2026-09-19).
+    # The base would happily run to hour 384; past the tier's horizon the
+    # frames would be the base alone, under the blend's name, and a loop
+    # would step off 3 km detail onto 25 km in the middle of itself.
+    _max_fhr = (min(MODELS[MODEL]['max_fhr'], BLEND_TIER_MAX_FHR)
+                if BLEND and blend_tier() else MODELS[MODEL]['max_fhr'])
     hours = _parse_fhr_spec(args.fhr, SUBH_LAST_MIN if by_minute
-                            else MODELS[MODEL]['max_fhr'])
+                            else _max_fhr)
     _apply_model_patches()
     try:
         # The command decides which feed 'latest' is resolved against, and the
@@ -8569,6 +9067,7 @@ def main(argv=None):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
         wm.FORECAST_HOUR = h    # analysis-only ICON tier stays out (see wm)
+        _reset_blend_share()    # this frame's tier share is this frame's
 
     def _out_for(i):
         # Frames render CONCURRENTLY, so each needs its own staging dir --

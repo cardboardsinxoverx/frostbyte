@@ -434,13 +434,30 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
 
 
 def test_the_blend_resolves_to_a_model_the_engine_knows(win):
-    """forecast_maps.py knows five models. "FrostByte Blend" is a RULE for
-    choosing one by lead, and it has to become a real --model in argv or the
-    engine hears a name it cannot run."""
-    assert win._fcst_blend_base(0) == "hrrr"
-    assert win._fcst_blend_base(18) == "hrrr", "HRRR posts F018 off every cycle"
-    assert win._fcst_blend_base(300) == "gfs", "past every HRRR horizon"
-    assert win._FCST_MODEL_MAX[win._FCST_BLEND_LABEL] == 384
+    """forecast_maps.py knows a menu of models. "FrostByte Blend" is a RULE
+    for choosing one, and it has to become a real --model in argv or the
+    engine hears a name it cannot run. On CONUS the rung is the RRFS since
+    2026-09-19 — the HRRR only for what the RRFS has no field for."""
+    assert win._fcst_blend_argv(0) == ("gfs", True), "the GFS, with the tier on"
+    assert win._fcst_blend_argv(60) == ("gfs", True), "the RRFS reaches F060"
+    assert win._fcst_blend_argv(0, "simsat") == ("hrrr", False), \
+        "no synthetic Tb on the RRFS: the HRRR, whole"
+    assert win._fcst_blend_argv(0, "scp") == ("hrrr", False), \
+        "no profile stack on the RRFS: the HRRR, whole"
+    assert win._fcst_blend_argv(300) == ("gfs", False), \
+        "past every tier: the base alone, and no --blend to claim otherwise"
+    # ...and the slider cannot ASK for hour 300 under the blend's name: the
+    # blend goes only as far as its shortest model (Evan, 2026-09-19)
+    assert win._FCST_MODEL_MAX[win._FCST_BLEND_LABEL] == win._RRFS_BLEND_MAX
+    win.fcst_model.setCurrentText(win._FCST_BLEND_LABEL)
+    win.fcst_region.setCurrentText("CONUS")
+    assert win._fcst_effective_max() == 60
+    win.fcst_region.setCurrentText("EU")
+    assert win._fcst_effective_max() == 120, "ICON-EU stops at F120"
+    win.fcst_region.setCurrentText("ATL")
+    assert win._fcst_effective_max() == 180, "ICON global stops at F180"
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_model.setCurrentText("GFS")
 
 
 def test_browse_arms_this_page_on_what_it_is_looking_at(win):
@@ -1280,7 +1297,11 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
     st = mb.payload()
     assert st["region"] == "Europe"
     assert st["sectors"] == [], "SPC sectors are CONUS's alone"
-    assert st["model_enabled"] is False, "OCONUS forecasts are GFS only"
+    # The row is no longer all-or-nothing out here: GFS and the blend (the
+    # ICON tier over the GFS frame) are live, every other model is dim.
+    live = {m["name"] for m in st["models"] if not m.get("off")}
+    assert live == {"GFS", win._FCST_BLEND_LABEL}, live
+    assert any(m.get("off") for m in st["models"]), "nothing dim outside CONUS"
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("EU"))
     mb.apply_event({"kind": "region", "value": "Atlantis"})     # unknown: ignored
     assert win.fcst_region.currentText() == "EU"

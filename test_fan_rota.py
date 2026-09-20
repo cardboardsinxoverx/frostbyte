@@ -43,6 +43,12 @@ class Card(QWidget):
     for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_FCST_MODEL_ARG",
                "_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_FCST_OCONUS_MODELS", "_RRFS_BLEND_MAX", "_BLEND_HRRR_ONLY",
+               "_FCST_BLEND_BASE", "_fcst_blend_argv", "_BLEND_TIER_ALONE",
+               "_FCST_BLEND_EU_MAX", "_FCST_BLEND_OCONUS_MAX",
+               "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
+               "_fcst_blend_reach", "_fcst_subcommand_now",
+               "_fcst_run_is_synoptic",
                "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
                "_HRRR_LATENCY_H", "_CONUS_SECTORS", "_fcst_is_polar",
                "_fcst_script_cmd",
@@ -338,44 +344,65 @@ def clock(monkeypatch):
     return _At
 
 
-def test_the_blend_does_not_follow_the_clock_past_hrrrs_thredds_horizon(
-        card, clock):
+def test_the_blend_does_not_follow_the_clock(card, clock):
     """At 02/08/14/20Z the blend sent leads 19-48 to HRRR for EVERY product.
     forecast_maps drops HRRR past F018 for anything on the THREDDS feed, so a
     500 mb vorticity F036 failed at 02Z and worked at 03Z, and a 0-36 fan's
     recipe key flipped between --model gfs and --model hrrr with the clock,
-    orphaning the fan that was built."""
+    orphaning the fan that was built.
+
+    The blend is a COMPOSITE now (2026-09-19): --model gfs --blend, the
+    engine laying the RRFS 3 km over the GFS and feathering the seam. The
+    RRFS is offered on the 00/06/12/18Z cycles only and all four reach F060,
+    so F036 is the blend at every hour of the day -- and the guarantee this
+    test was written for is the one still being made: one recipe is one
+    command, all day, whatever the wall clock says."""
     card.fcst_model.setCurrentText("FrostByte Blend")
     card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
     card.fcst_rng.set_handles(0, 36)
     keys = set()
     for hour in range(24):
         clock.hour_now = hour
-        assert card._fcst_blend_base(36) == "gfs", \
-            f"vort500 F036 went to HRRR at {hour:02d}Z"
+        assert card._fcst_blend_argv(36) == ("gfs", True), \
+            f"vort500 F036 moved with the clock at {hour:02d}Z"
         spec, _why = card._fcst_anim_spec()
         keys.add(spec["key"])
+        assert "--blend" in spec["command"]
         card.fcst_fhr.setText("36")
         card.fcst_still.setChecked(True)
         card.on_run_fcst()
         assert _model(card.spawned[-1][0]) == "gfs"
+        assert "--blend" in card.spawned[-1][0]
     assert len(keys) == 1, f"one recipe, {len(keys)} keys over a day: {keys}"
-    assert card._fcst_blend_base(18) == "hrrr"
-    assert card._fcst_blend_base(49) == "gfs"
+    # ...and it goes exactly as far as the RRFS does. Past that the rule
+    # still answers (a window can arrive from a preset or a settings file),
+    # and the slider is capped so the pickers themselves cannot ask.
+    assert card._fcst_blend_reach("CONUS", "vort500") == 60
+    assert card._fcst_blend_argv(60) == ("gfs", True)
+    assert card._fcst_blend_argv(61) == ("gfs", False), "past the tier"
 
 
-def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
-    """HRRR serves F019-F048 for the NCEP-file products, and only off a
-    pinned 00/06/12/18Z run. 'Latest' resolves to the newest HRRR cycle,
-    usually an hourly one that stops at F018."""
+def test_the_blend_keeps_the_hrrr_for_what_the_rrfs_cannot_draw(card):
+    """The RRFS replaced the HRRR as the blend's 3 km rung, but not for the
+    products it has no field for: the parcel and shear family (no profile
+    stack on the RRFS in forecast_maps' table) and the simulated satellite
+    (no BRTMP/SBT in the RRFS CONUS files at all). Those keep the HRRR --
+    and with it the HRRR's two horizons: F018 off the THREDDS feed, F048 out
+    of the NOMADS files and only off a pinned 00/06/12/18Z run, because
+    'Latest' resolves to the newest cycle, usually an hourly one."""
     card.fcst_model.setCurrentText("FrostByte Blend")
+    assert "simsat" in card._BLEND_HRRR_ONLY
+    assert "eshear" in card._BLEND_HRRR_ONLY and "scp" in card._BLEND_HRRR_ONLY
+    assert "refc" not in card._BLEND_HRRR_ONLY, "the RRFS does carry REFC"
     assert card._fcst_blend_base(36, "simsat") == "gfs", "Latest is not a synoptic run"
+    assert card._fcst_blend_reach("CONUS", "simsat") == 18
     card._fcst_run_stamps = {"17 Sep 12Z": "2026091712",
                              "17 Sep 13Z": "2026091713"}
     card.fcst_run.addItems(list(card._fcst_run_stamps))
     card.fcst_run.setCurrentText("17 Sep 12Z")
     assert card._fcst_blend_base(36, "simsat") == "hrrr"
-    assert card._fcst_blend_base(36, "vort500") == "gfs"
+    assert card._fcst_blend_reach("CONUS", "simsat") == 48
+    assert card._fcst_blend_argv(36, "vort500") == ("gfs", True)
     card.fcst_run.setCurrentText("17 Sep 13Z")
     assert card._fcst_blend_base(36, "simsat") == "gfs"
     # read off the card when the caller does not name the product
@@ -383,6 +410,33 @@ def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
     card.fcst_map_type.addItem("Simulated IR Satellite (HRRR/NAM3k)")
     card.fcst_map_type.setCurrentText("Simulated IR Satellite (HRRR/NAM3k)")
     assert card._fcst_blend_base(36) == "hrrr"
+
+
+def test_the_blend_outside_conus_is_the_icon_tier_and_rides_the_argv(card):
+    """An OCONUS adapter takes no --model and never will, so the blend out
+    there is the ICON tier switched on over the same GFS frame. It has to be
+    IN THE RECIPE: the rota keys a built fan on its argv, and an environment
+    switch is invisible to that -- a blend frame and a plain GFS frame of the
+    same product and hour would file under one key and answer for each other.
+
+    And it goes only as far as its tier: ICON-EU to F120 in Europe, ICON to
+    F180 everywhere else, which is what the hour slider is capped at."""
+    card.fcst_region.setCurrentText("ATL")
+    card.fcst_model.setCurrentText("GFS")
+    assert "--blend" not in card._fcst_region_args("ATL", 24)
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    args = card._fcst_region_args("ATL", 24)
+    assert "--blend" in args
+    assert "--model" not in args, "the adapters take no model"
+    assert card._fcst_blend_reach("ATL") == 180
+    assert card._fcst_blend_reach("EU") == 120
+    # ...and the two keys differ, which is the whole point of the flag
+    card.fcst_rng.set_handles(0, 24)
+    card.fcst_anim.setChecked(True)
+    blended = card._fcst_anim_spec()[0]["key"]
+    card.fcst_model.setCurrentText("GFS")
+    plain = card._fcst_anim_spec()[0]["key"]
+    assert blended != plain and "--blend" in blended.split()
 
 
 def test_the_blends_off_thredds_list_is_the_engines():
@@ -823,3 +877,36 @@ def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
     # ...and the lane is one the app tears down when it closes
     import inspect
     assert '"_save_proc"' in inspect.getsource(W.closeEvent)
+
+
+def test_the_blends_rrfs_rung_is_only_what_the_engine_will_draw_on_it(card):
+    """The blend picking a rung the engine refuses is not a wrong-looking
+    chart, it is NO chart. So this list is checked against forecast_maps
+    itself rather than against a memory of it: whatever the engine skips for
+    --model rrfs, the blend must not send there."""
+    import forecast_maps as fm
+    engine_skips = set(fm._PROFILE_CMDS) | {"sbcape", "mlcape", "mucape",
+                                            "shear1", "shear3", "simwv",
+                                            "smoke", "smokecol", "simsat"}
+    missing = engine_skips - set(card._BLEND_HRRR_ONLY)
+    assert not missing, f"the blend would hand the RRFS: {sorted(missing)}"
+    # ...and run_ceil's gate is a list of model names; the blend may only
+    # send it a model that is on it.
+    import inspect
+    gate = inspect.getsource(fm.run_ceil)
+    assert "'rrfs'" not in gate.split("logging.error")[0], \
+        "run_ceil learned the RRFS — take 'ceil' out of _BLEND_HRRR_ONLY"
+    assert "ceil" in card._BLEND_HRRR_ONLY and "vis" in card._BLEND_HRRR_ONLY
+    # what IS left on the RRFS is the app's own answer for it: upper air,
+    # surface, precip, reflectivity, gusts
+    for sub in ("vort500", "mslp", "ptotal", "p6", "gust", "thickness"):
+        assert sub not in card._BLEND_HRRR_ONLY, sub
+        assert card._fcst_blend_argv(48, sub) == ("gfs", True), sub
+    # ...except where the base has no honest field to lay the tier over. The
+    # GFS parameterizes its convection, so the engine refuses reflectivity on
+    # it outright and the blend draws that product as the RRFS alone.
+    import forecast_maps as fm2
+    assert card._BLEND_TIER_ALONE == fm2._BLEND_TIER_ALONE, \
+        "the two sides disagree about which products are the tier alone"
+    assert card._fcst_blend_argv(48, "refc") == ("rrfs", False)
+    assert "_need_cam(" in inspect.getsource(fm2.run_refc)

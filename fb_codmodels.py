@@ -317,10 +317,28 @@ class ModelBrowser(QWidget):
                 getattr(owner, spec[2], None))
 
     def _models(self):
-        """The model menu: COD's groups, with the card's horizon notes."""
+        """The model menu: COD's groups, with the card's horizon notes, and
+        which of them THIS region can actually be drawn with.
+
+        `off` is per model rather than one flag for the whole row, because the
+        row is no longer all-or-nothing outside CONUS. The OCONUS adapters
+        still take no --model — but "FrostByte Blend" out there is not a
+        model, it is the ICON tier switched on over the same GFS frame, so
+        two buttons stay live and the other fifteen go dim. A button you can
+        press that the engine will ignore is a lie; a whole row you cannot
+        press when two of its choices work is a different one."""
         owner = self._owner
         known = getattr(owner, "_FCST_MODEL_MAX", None) or {}
         notes = getattr(owner, "_FCST_MODEL_NOTES", None) or {}
+        usable = None
+        fn = getattr(owner, "_fcst_models_for", None)
+        if callable(fn):
+            region_cb = getattr(owner, "fcst_region", None)
+            try:
+                usable = fn(region_cb.currentText() if region_cb is not None
+                            else "CONUS")
+            except Exception:                                 # noqa: BLE001
+                usable = None
         out = []
         for group, names in MODEL_GROUPS:
             for name in names:
@@ -332,6 +350,8 @@ class ModelBrowser(QWidget):
                 out.append({"group": group, "name": name,
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
+                            "off": bool(usable is not None
+                                        and name not in usable),
                             "tip": str(note)})
         return out
 
@@ -543,6 +563,8 @@ class ModelBrowser(QWidget):
         group = _g.currentText() if _g is not None else ""
         model_cb = getattr(owner, "fcst_model", None)
         model = model_cb.currentText() if model_cb is not None else ""
+        # The row responds as long as ANY model on it does; which ones is
+        # each entry's own `off` (see _models).
         model_on = bool(model_cb.isEnabled()) if model_cb is not None else True
         run_cb = getattr(owner, "fcst_run", None)
         stamps = getattr(owner, "_fcst_run_stamps", None) or {}

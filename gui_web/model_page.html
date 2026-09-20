@@ -931,12 +931,15 @@ function buildModels() {
   order.forEach(function (g) {
     p.appendChild(mk("h1", null, null, g));
     groups[g].forEach(function (m) {
+      /* dim PER MODEL: outside CONUS only GFS and the blend are live, and
+         the rest of the menu has to look like what it is. */
+      var mOff = (m.off === true) || (S.model_enabled === false);
       var it = mk("div", "model-" + m.name, "item" + (m.name === S.model ? " selected" : "")
-                  + (S.model_enabled === false ? " off" : ""), m.name);
+                  + (mOff ? " off" : ""), m.name);
       if (m.note) { it.appendChild(mk("span", null, "note", m.note)); }
       it.title = m.tip || "";
       it.addEventListener("click", function () {
-        if (S.model_enabled === false) return;
+        if (mOff) return;
         emit({kind: "model", value: m.name});
       });
       p.appendChild(it);
@@ -948,7 +951,7 @@ function buildModels() {
   (S.models || []).forEach(function (m) {
     var b = mk("button", "qm-" + m.name, m.name === S.model ? "selected" : "");
     b.appendChild(mk("span", null, null, m.name));
-    b.disabled = (S.model_enabled === false);
+    b.disabled = (m.off === true) || (S.model_enabled === false);
     b.title = m.tip || "";
     b.addEventListener("click", function () { emit({kind: "model", value: m.name}); });
     qm.appendChild(b);

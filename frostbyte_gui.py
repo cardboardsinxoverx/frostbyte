@@ -21881,7 +21881,7 @@ class WeatherLauncherApp(QMainWindow):
         # posts across the top of the page; this is that menu (see the MODEL
         # row below), and FrostByte Blend belongs on it because it is what
         # the browser's charts were always based on — HRRR near, GFS far.
-        self._FCST_MODEL_MAX = {self._FCST_BLEND_LABEL: 384,
+        self._FCST_MODEL_MAX = {self._FCST_BLEND_LABEL: self._RRFS_BLEND_MAX,
                                 "GFS": 384, "NAM": 84, "NAM 3km": 60,
                                 "HRRR": 48,
                                 # NOAA's 3 km successor to the NAM nest,
@@ -22656,7 +22656,8 @@ class WeatherLauncherApp(QMainWindow):
         # Run picks change the reachable horizon (hourly HRRR = F18), so the
         # run combo refreshes the slider cap + note, not just the hint.
         self.fcst_run.currentTextChanged.connect(lambda _t: self._refresh_fcst_caps())
-        self.fcst_map_type.currentTextChanged.connect(lambda _t: self._update_fcst_hint())
+        self.fcst_map_type.currentTextChanged.connect(
+            lambda _t: self._refresh_fcst_caps())
         self.fcst_rng.changed = self._update_fcst_hint
         self.fcst_region.currentTextChanged.connect(self._on_fcst_region_change)
         self.fcst_model.currentTextChanged.connect(self._on_fcst_model_change)
@@ -26852,7 +26853,39 @@ class WeatherLauncherApp(QMainWindow):
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "AIGEFS": "aigefs", "NBM": "nbm"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
-    _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
+    # THE CONUS BLEND'S HIGH-RES RUNG IS THE RRFS. Evan, 2026-09-19: "the
+    # RRFS was supposed to replace the HRRR and NAM since those are being
+    # phased out soon". It is the better rung on its own merits too --
+    # forecast_maps offers it on the 00/06/12/18Z cycles only, and those all
+    # reach F060, so the blend goes three times as far as the HRRR did
+    # without anyone having to pin a run through the refresh button.
+    #
+    # _FCST_BLEND_FAR is what the rule answers when NOTHING high-res reaches
+    # the window. It should now be unreachable from the pickers -- the hour
+    # slider is capped at the blend's own horizon (_fcst_blend_reach), which
+    # is what "the blend goes only as far as its shortest model" means on
+    # this side -- and it is kept as the answer for a window that arrives
+    # from somewhere else anyway (a preset, a restored settings file, a
+    # hand-built recipe), because a mislabeled chart beats no chart.
+    # THE BLEND IS A COMPOSITE, NOT A PICK (2026-09-19, second pass). Evan,
+    # on an F048 frame titled "RRFS 3 km Forecast" with the RRFS domain edge
+    # scarring the western Atlantic: "so what blend is the frostbyte blend
+    # for the forecast section over CONUS? this just says its the RRFS".
+    #
+    # So CONUS argv is `--model gfs --blend`: the GFS underneath the whole
+    # frame and the RRFS 3 km feathered over it wherever it reaches
+    # (forecast_maps.tiered_2d / wm.feather_tier_2d), the same shape the
+    # analysis side and the OCONUS adapters already had. WHICH model rides
+    # over the base is the engine's business; this side names the base and
+    # asks for the blend.
+    _FCST_BLEND_BASE = "gfs"          # what the blend is built on
+    _FCST_BLEND_NEAR = "rrfs"         # ...and what the engine rides over it
+    _FCST_BLEND_FAR = "gfs"           # past every tier: the base, alone
+    _RRFS_BLEND_MAX = 60
+    # What the model row offers outside CONUS. The adapters take no --model
+    # and never will; the blend is not one, it is the ICON tier switched on
+    # over the same GFS frame (--blend).
+    _FCST_OCONUS_MODELS = ("GFS", _FCST_BLEND_LABEL)
     _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
     # The HRRR products forecast_maps reads off NCEP's own files rather than
     # the THREDDS feed, which stops at F18 on EVERY cycle. Only these reach
@@ -26873,50 +26906,236 @@ class WeatherLauncherApp(QMainWindow):
         "thetaesfc", "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
         "colmaxt", "kratio", "pv2pres", "pv2theta", "crossover", "hodomap"})
 
-    def _fcst_blend_base(self, lead, subcommand=None):
-        """Which real model the blend resolves to at `lead` hours out.
+    # ...and the products the RRFS CANNOT draw, which are therefore the only
+    # ones the blend still sends to the HRRR.
+    #
+    # forecast_maps' MODELS['rrfs'] carries neither `profile` nor
+    # `prs_profile`, so _unsupported_products skips the whole parcel/shear
+    # family on it (_PROFILE_CMDS + wm.PARAM_KINDS), plus the NCSS layer CAPE
+    # and the two shallow shear layers that are built from the same stack.
+    # simwv / smoke / smokecol are HRRR fields outright, and the 15-minute
+    # fans are the HRRR's sub-hourly files.
+    #
+    # WHAT THE RRFS SERVES is the app's own answer, in _FCST_MODEL_NOTES:
+    # "upper air, surface, precip, reflectivity and gusts". So the rung is
+    # the RRFS for those and the ordinary charts, and stays the HRRR for
+    # everything else in this set:
+    #
+    #   * the parcel and shear family -- forecast_maps' MODELS['rrfs'] has
+    #     neither `profile` nor `prs_profile`, so _unsupported_products skips
+    #     all of it, plus the NCSS layer CAPE and the shallow shear layers;
+    #   * simwv / smoke / smokecol, which are HRRR fields outright, and the
+    #     15-minute fans, which are the HRRR's sub-hourly files;
+    #   * simsat -- forecast_maps calls the RRFS a `cam` and so WOULD let it
+    #     draw the simulated satellite, but the RRFS CONUS files carry no
+    #     synthetic brightness temperature at all (checked against the live
+    #     .idx, 2026-09-19: the 2dfld file has REFC, VIS, CEIL, GUST, APCP
+    #     and MASSDEN, and no BRTMP or SBT1xx of any kind);
+    #   * vis and ceil -- the fields ARE in that file, but the engine has no
+    #     RRFS road to them yet (run_ceil admits hrrr/gfs/nam3k/nbm by name,
+    #     and run_vis falls through to a THREDDS catalog the RRFS has none
+    #     of). A chart the engine will refuse is not a rung; when those two
+    #     learn the RRFS they come off this list.
+    #
+    # Mirrored here rather than imported, like _HRRR_OFF_THREDDS above and
+    # for the same reason: the launcher does not import the engine. Picking
+    # the wrong rung here is not a wrong-looking chart, it is NO chart -- the
+    # engine declines a product its model cannot build.
+    _BLEND_HRRR_ONLY = (
+        (_HRRR_OFF_THREDDS - {"refc", "slpprecip", "ptotal",
+                              "p6", "p12", "p24", "gust"})
+        | {"sbcape", "mlcape", "mucape"} | SUBH_FAN_CMDS)
 
-        For an ANIMATION the lead handed in is the window's FAR end, not its
-        near one: every frame in the range has to exist, and a range that
-        reaches past HRRR's horizon is a GFS range even where its first frames
-        could have been HRRR.
+    # ...and the products the blend draws as the TIER ALONE, because the base
+    # has no honest version of the field to lay it over. Simulated
+    # reflectivity is the whole list: the GFS parameterizes its convection,
+    # so the engine refuses it there outright (_need_cam), and a composite of
+    # a real 3 km storm field with a parameterized smear would be worse than
+    # either. Blank past the RRFS domain is the truth about where a
+    # convection-allowing model has something to say.
+    _BLEND_TIER_ALONE = frozenset({"refc"})
 
-        PAST F018 ONLY WHERE THE ENGINE CAN SERVE IT. This used to send
-        leads 19-48 to HRRR whenever the wall clock put the newest HRRR cycle
-        on a synoptic hour: one hour in six, for every product. forecast_maps
-        cuts HRRR at F018 for anything on the THREDDS feed, so an F036
-        vorticity chart failed ("Pick a forecast hour of 18 or less") at 02Z
-        and worked at 03Z as GFS, and a fan's recipe key flipped between
-        --model gfs and --model hrrr on the same clock, orphaning the built
-        fan. 'Latest' is no better past F018 even for the products that can
-        go further: the engine resolves it to the newest HRRR cycle, which is
-        usually an hourly one that stops at F018. So HRRR past F018 is the
-        answer only when the product is one of _HRRR_OFF_THREDDS AND a
-        00/06/12/18Z run is pinned. None of that reads the clock, so one
-        recipe is one model for as long as its pickers hold still.
+    # THE BLEND, REGION BY REGION. What "FrostByte Blend" resolves to is not
+    # one rule with a CONUS special case; it is a different high-resolution
+    # model in each part of the world, and the only thing they share is the
+    # shape: the finest model that covers the frame, over a global base,
+    # going no further than that fine model goes.
+    #
+    #   CONUS   -> GFS + RRFS 3 km (the HRRR alone for what the RRFS
+    #              cannot draw, since there is nothing to lay over anything)
+    #   EU      -> GFS + ICON-EU 6.5 km, DWD's regular-grid European model
+    #   OCONUS  -> GFS + ICON 13 km global, on its icosahedral mesh
+    #
+    # The two ICON tiers are blended INSIDE each frame by the engine (the
+    # --blend flag below; weather_maps.icon_forecast_tier), so an OCONUS
+    # blend frame is a GFS chart with ICON laid over it wherever ICON
+    # reaches, feathered at the seam -- not an average of the two. Evan
+    # decided that on 2026-09-19: an average of two deterministic runs smears
+    # every low, jet and front the feature layers are drawn from.
+    #
+    # The hours are each tier's own: ICON-EU stops at F120, ICON at F180.
+    _FCST_BLEND_OCONUS_MAX = 180        # ICON global
+    _FCST_BLEND_EU_MAX = 120            # ICON-EU
 
-        `subcommand` is the product; None reads it off the card."""
-        lead = 0 if lead is None else int(lead)
-        if lead <= self._HRRR_HOURLY_MAX:
-            return self._FCST_BLEND_NEAR
-        if lead > self._HRRR_SYNOPTIC_MAX:
-            return self._FCST_BLEND_FAR
+    def _fcst_models_for(self, region):
+        """The model names `region` may actually be drawn with.
+
+        None means ALL of them: CONUS is a multi-model engine, and the menu
+        it can honor is the menu. Elsewhere it is GFS, plus the blend where
+        there is a tier to lay over it.
+
+        None rather than the menu itself because the menu (_FCST_MODEL_MAX)
+        is built with the widgets, and this is borrowed by the stand-in
+        hosts that pin the recipe (test_fan_rota, test_codmodels_host); a
+        helper of theirs that reaches for an instance attribute they have no
+        reason to own breaks a test about something else entirely."""
+        if region == "CONUS":
+            return None
+        return (self._FCST_OCONUS_MODELS if self._fcst_blend_region(region)
+                else ("GFS",))
+
+    def _fcst_model_for(self, region=None):
+        """The model the pickers really mean for `region` — the pick itself
+        where the region can honor it, GFS where it cannot."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        picked = (self.fcst_model.currentText()
+                  if hasattr(self, "fcst_model") else "GFS")
+        usable = self._fcst_models_for(region)
+        return picked if (usable is None or picked in usable) else "GFS"
+
+    def _fcst_blend_note(self, region, hi):
+        """The horizon line under the slider, in the blend's own words —
+        which model is on screen out here, and how far it goes."""
+        if region == "CONUS":
+            sub = self._fcst_subcommand_now(region)
+            if sub in self._BLEND_HRRR_ONLY:
+                return (f"Blend: HRRR 2.5 km — 0–{hi} h"
+                        + ("" if hi > self._HRRR_HOURLY_MAX else
+                           " (pin a 00/06/12/18Z run via ⟳ for 48 h; the "
+                           "RRFS cannot draw this product)"))
+            return (f"Blend: RRFS 3 km over the GFS, feathered at its "
+                    f"domain edge — 0–{hi} h, which is as far as the "
+                    f"RRFS goes. Past that, pick GFS or ECMWF")
+        tier = "ICON-EU 6.5 km" if region == "EU" else "ICON 13 km"
+        return (f"Blend: {tier} over GFS, feathered at its edge — "
+                f"0–{hi} h, which is as far as the {tier.split()[0]} "
+                f"goes. Past that, pick GFS")
+
+    def _fcst_blend_region(self, region=None):
+        """May `region` be drawn as the blend at all?
+
+        Everywhere the engine has a high-res tier to lay over the base: CONUS
+        (the RRFS, as a model) and every OCONUS adapter (ICON / ICON-EU, as a
+        tier inside the frame). The two circumpolar DISC engines are left out
+        -- they are a different program with a different projection and no
+        tier of their own -- so on a polar region the blend is offered for
+        the SECTOR maps and not for POLAR."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        return not self._fcst_is_polar(region)
+
+    def _fcst_blend_reach(self, region=None, subcommand=None):
+        """How far the blend goes in `region` — its cap on the hour slider.
+
+        THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL (Evan, 2026-09-19).
+        A window that reached past the high-res model would be a fan whose
+        late frames are a global under the blend's name, and — worse — a
+        visible jump mid-loop from 3 km detail to 25 km. So the horizon is
+        the tier's, and a longer forecast is a different button (GFS, ECMWF)
+        rather than the same button quietly meaning something else."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        if region != "CONUS":
+            return (self._FCST_BLEND_EU_MAX if region == "EU"
+                    else self._FCST_BLEND_OCONUS_MAX)
         if subcommand is None:
-            try:
+            subcommand = self._fcst_subcommand_now(region)
+        if subcommand not in self._BLEND_HRRR_ONLY:
+            return self._RRFS_BLEND_MAX
+        # The HRRR rung, and its own two horizons: F018 off the THREDDS feed
+        # on any cycle, F048 out of the NOMADS wrfsfc files but only for the
+        # products that read them AND only on a pinned 00/06/12/18Z run.
+        return (self._HRRR_SYNOPTIC_MAX
+                if (self._fcst_run_is_synoptic()
+                    and subcommand in self._HRRR_OFF_THREDDS)
+                else self._HRRR_HOURLY_MAX)
+
+    def _fcst_subcommand_now(self, region=None):
+        """The engine product the cards currently name, or None."""
+        try:
+            if region is None:
                 region = (self.fcst_region.currentText()
                           if hasattr(self, "fcst_region") else "CONUS")
-                subcommand = self._fcst_script_cmd(region)[1]
-            except Exception:                                 # noqa: BLE001
-                subcommand = None
+            return self._fcst_script_cmd(region)[1]
+        except Exception:                                     # noqa: BLE001
+            return None
+
+    def _fcst_run_is_synoptic(self):
+        """Is a 00/06/12/18Z cycle PINNED? 'Latest' is not: the engine
+        resolves it to the newest posted cycle, which for the HRRR is usually
+        an hourly one that stops at F018."""
         stamp = (self._fcst_run_stamps.get(self.fcst_run.currentText())
                  if hasattr(self, "fcst_run") else None)
         try:
-            synoptic = bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
+            return bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
         except ValueError:
-            synoptic = False
-        if synoptic and subcommand in self._HRRR_OFF_THREDDS:
-            return self._FCST_BLEND_NEAR
-        return self._FCST_BLEND_FAR
+            return False
+
+    def _fcst_blend_base(self, lead, subcommand=None):
+        """Which real model the CONUS blend resolves to at `lead` hours out.
+
+        The rung is the RRFS unless the product is one the RRFS cannot build
+        (_BLEND_HRRR_ONLY — the parcel and shear family, the HRRR's own smoke
+        and water-vapor fields, the 15-minute fans), and then it is the HRRR,
+        which is what those charts have always been.
+
+        For an ANIMATION the lead handed in is the window's FAR end, not its
+        near one: every frame in the range has to exist, and one recipe is one
+        model. The slider is capped at _fcst_blend_reach so that far end sits
+        inside the rung's horizon by construction; a window that arrives from
+        outside the pickers and overshoots it still gets an answer, and that
+        answer is the global, because a chart is better than an error.
+
+        None of this reads the wall clock. HRRR past F018 is the answer only
+        when the product reads NOMADS wrfsfc files AND a 00/06/12/18Z run is
+        pinned — 'Latest' resolves to the newest posted cycle, usually an
+        hourly one that stops at F018 — so a fan's recipe key does not flip
+        between --model gfs and --model hrrr on the hour and orphan a fan
+        that is already on disk. The RRFS rung needs none of that: the engine
+        offers it on the four synoptic cycles only, and all four reach F060.
+
+        `subcommand` is the product; None reads it off the card."""
+        return self._fcst_blend_argv(lead, subcommand)[0]
+
+    def _fcst_blend_argv(self, lead, subcommand=None):
+        """The CONUS blend as argv: (--model NAME, does it take --blend?).
+
+        Two shapes, because the engine has two roads. Where the RRFS can be
+        fetched the blend is a COMPOSITE — the GFS asked for with --blend,
+        and the engine lays the 3 km over it and feathers the seam. Where it
+        cannot (_BLEND_HRRR_ONLY: the parcel and shear family, the HRRR's own
+        smoke and synthetic satellite, vis/ceil, the 15-minute fans) there is
+        nothing to lay over anything, so the blend is the HRRR whole — which
+        is what those charts have always been — and the title says HRRR.
+
+        Past the tier's reach it is the base alone. The hour slider is capped
+        at _fcst_blend_reach so the pickers cannot ask for that; a window
+        that arrives from a preset or a settings file still gets a chart."""
+        lead = 0 if lead is None else int(lead)
+        if subcommand is None:
+            subcommand = self._fcst_subcommand_now()
+        beyond = lead > self._fcst_blend_reach("CONUS", subcommand)
+        if subcommand in self._BLEND_HRRR_ONLY:
+            return (self._FCST_BLEND_FAR, False) if beyond else ("hrrr", False)
+        if subcommand in self._BLEND_TIER_ALONE:
+            return ((self._FCST_BLEND_FAR, False) if beyond
+                    else (self._FCST_BLEND_NEAR, False))
+        return ((self._FCST_BLEND_FAR, False) if beyond
+                else (self._FCST_BLEND_BASE, True))
 
     _FCST_REGION_SCRIPT = {
         "CONUS": "fcst_maps", "ATL": "atl_maps", "EU": "eu_maps",
@@ -27024,7 +27243,19 @@ class WeatherLauncherApp(QMainWindow):
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                      "CFS": "cfs"}
-        model = model_map.get(self.fcst_model.currentText(), "gfs")
+        picked = self.fcst_model.currentText()
+        if picked == self._FCST_BLEND_LABEL:
+            # ⟳ LISTS THE RUNG'S CYCLES, not the GFS this used to fall
+            # through to. Pinning a cycle is how the HRRR rung reaches F048,
+            # and an RRFS fan is pinned to an RRFS cycle -- a GFS stamp under
+            # the blend's name would be a run the chart was never drawn from.
+            try:
+                lead = int(self.fcst_rng.get()[1])
+            except Exception:                                 # noqa: BLE001
+                lead = 0
+            model = self._fcst_blend_base(lead)
+        else:
+            model = model_map.get(picked, "gfs")
         page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
         if not (script_name and os.path.exists(script_name)):
@@ -27207,9 +27438,15 @@ class WeatherLauncherApp(QMainWindow):
     def _on_fcst_region_change(self, region):
         is_conus = (region == "CONUS")
         is_au = (region == "AU")
-        # Model choice is CONUS-only; OCONUS forecasts are GFS-only.
-        self.fcst_model.setEnabled(is_conus)
-        if not is_conus:
+        # THE MODEL ROW OUTSIDE CONUS used to be flatly disabled and forced
+        # to GFS, because the OCONUS adapters take no --model. They still do
+        # not -- but the blend out here is not a model, it is the ICON tier
+        # laid over the same GFS frame, so two buttons stay live: GFS, and
+        # FrostByte Blend. Everything else is still dead, because a row you
+        # can press that the engine will ignore is a lie.
+        self.fcst_model.setEnabled(True)
+        _usable = self._fcst_models_for(region)
+        if _usable is not None and self.fcst_model.currentText() not in _usable:
             self.fcst_model.setCurrentText("GFS")
         self._sync_fcst_model_rows()
         # Run picker rides forecast_maps.py's --run: CONUS-only, like --model.
@@ -27267,14 +27504,27 @@ class WeatherLauncherApp(QMainWindow):
         must never have, since it has no symptom: you get a picture, it is
         just not the picture the pickers describe."""
         extra = []
-        picked = self.fcst_model.currentText()
+        picked = self._fcst_model_for(region)
+        if region != "CONUS" and picked == self._FCST_BLEND_LABEL:
+            # A REAL FLAG, not an environment variable. weather_maps reads
+            # FB_ICON_FORECAST too, but a fan's identity is its argv
+            # (fan_key) and so is an analysis frame's, and an env switch is
+            # invisible to both: a blend frame and a pure-GFS frame of the
+            # same product and hour would file under one key and answer for
+            # each other. --blend is in the recipe, so they cannot.
+            extra += ["--blend"]
         if region == "CONUS":
             # The blend is a rule, not a model — resolved against the lead
-            # this run actually reaches. See _fcst_blend_base.
-            extra += ["--model",
-                      self._fcst_blend_base(lead)
-                      if picked == self._FCST_BLEND_LABEL
-                      else self._FCST_MODEL_ARG.get(picked, "gfs")]
+            # this run actually reaches. _fcst_blend_argv answers with the
+            # BASE and whether the engine should lay the 3 km tier over it,
+            # and --blend goes in the argv, so it is in the recipe key and a
+            # blended fan can never be served for a plain one.
+            if picked == self._FCST_BLEND_LABEL:
+                _base, _tier = self._fcst_blend_argv(lead)
+                extra += ["--model", _base] + (["--blend"] if _tier else [])
+            else:
+                extra += ["--model",
+                          self._FCST_MODEL_ARG.get(picked, "gfs")]
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                 if hasattr(self, "fcst_run") else None
             if stamp:
@@ -27453,9 +27703,19 @@ class WeatherLauncherApp(QMainWindow):
     # Horizon reminders shown next to the Output row (HRRR's is built
     # dynamically — its reach depends on WHICH cycle is pinned).
     _FCST_MODEL_NOTES = {
-        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 for its precip, "
-                            "simulated imagery and severe products on a "
-                            "pinned 00/06/12/18Z run), GFS beyond — 0–384 h"),
+        "FrostByte Blend": ("FrostByte Blend — the finest model that "
+                            "covers the frame laid OVER a global one and "
+                            "feathered at its edge, going no further than "
+                            "the fine model goes. CONUS: RRFS 3 km over the "
+                            "GFS, 0–60 h; the HRRR alone, 0–18 h "
+                            "(48 on a pinned synoptic run), for the parcel "
+                            "and shear products the RRFS cannot build. "
+                            "Europe: ICON-EU 6.5 km over the GFS, 0–120 h. "
+                            "Everywhere else: ICON 13 km over the GFS, "
+                            "0–180 h. The hour slider stops where the "
+                            "high-res model does — for a longer forecast "
+                            "pick the GFS or the ECMWF, which is what a "
+                            "blend past its own horizon would have been"),
         "GFS": "GFS: 0–384 h (3-hrly)",
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
@@ -27510,13 +27770,26 @@ class WeatherLauncherApp(QMainWindow):
     }
 
     def _fcst_effective_max(self):
-        """The horizon the CURRENT model + pinned run can actually reach.
-        HRRR is the interesting one: hourly cycles stop at F18, only
-        00/06/12/18Z extend to F48 — 'Latest' is capped at 18 because it
-        usually resolves to the newest hourly cycle (pin a synoptic run via
-        ⟳ to unlock 48)."""
+        """The horizon the CURRENT model + region + product + pinned run can
+        actually reach.
+
+        Two of them are interesting. The HRRR's hourly cycles stop at F18 and
+        only 00/06/12/18Z extend to F48 — 'Latest' is capped at 18 because it
+        resolves to the newest hourly cycle (pin a synoptic run via ⟳ to
+        unlock 48). And the blend's horizon is its TIER's, which is why it is
+        the one entry here that reads the region and the product as well
+        (_fcst_blend_reach)."""
         region = self.fcst_region.currentText() if hasattr(self, "fcst_region") else "CONUS"
-        model = "GFS" if region != "CONUS" else self.fcst_model.currentText()
+        model = self._fcst_model_for(region)
+        if model == self._FCST_BLEND_LABEL:
+            # THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL. This is the
+            # whole of Evan's answer on 2026-09-19 in one line: the horizon
+            # a Blend window may be dragged to is the high-res tier's, not
+            # the global's, so the label can never come to mean the GFS by
+            # the back door of a long fan.
+            return self._fcst_blend_reach(region)
+        if region != "CONUS":
+            return self._FCST_MODEL_MAX.get("GFS", 384)
         hi = self._FCST_MODEL_MAX.get(model, 384)
         if model == "HRRR":
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
@@ -27537,8 +27810,10 @@ class WeatherLauncherApp(QMainWindow):
             pass
         if hasattr(self, "fcst_note"):
             region = self.fcst_region.currentText() if hasattr(self, "fcst_region") else "CONUS"
-            model = "GFS" if region != "CONUS" else self.fcst_model.currentText()
-            if model == "HRRR":
+            model = self._fcst_model_for(region)
+            if model == self._FCST_BLEND_LABEL:
+                note = self._fcst_blend_note(region, hi)
+            elif model == "HRRR":
                 stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                     if hasattr(self, "fcst_run") else None
                 if stamp:
@@ -27559,13 +27834,18 @@ class WeatherLauncherApp(QMainWindow):
         if not rows:
             return
         live = self.fcst_model.currentText()
-        on = self.fcst_model.isEnabled()
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        usable = self._fcst_models_for(region)
         for name, b in rows.items():
             b.setChecked(name == live)
-            b.setEnabled(on)
+            b.setEnabled(usable is None or name in usable)
         if hasattr(self, "_fcst_model_note"):
             self._fcst_model_note.setText(
-                "" if on else "— GFS only outside CONUS")
+                "" if region == "CONUS" else
+                "— GFS, or the Blend (ICON over it)"
+                if self._fcst_blend_region(region) else
+                "— GFS only on the polar discs")
 
     def _on_fcst_model_change(self, value):
         # The buttons are a VIEW of the combo, so every path that moves the

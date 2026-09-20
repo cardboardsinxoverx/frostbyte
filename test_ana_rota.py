@@ -26,10 +26,18 @@ import fb_codmodels                                                # noqa: E402
 # ---------------------------------------------------------------------------
 # the bookkeeping
 # ---------------------------------------------------------------------------
+def _eng(script):
+    """The engine-wide epoch mark `script` carries, or "" — read off the
+    rota's own table so a bump does not rewrite these tests."""
+    mark = R.SCRIPT_EPOCH.get(script)
+    return f" @{script}-{mark}" if mark else ""
+
+
 def test_the_key_is_the_command_without_the_interpreter():
     a = R.key(["/venv/bin/python3", "/x/weather_maps.py", "wind300", "--sector", "NW"])
     b = R.key(["/usr/bin/python", "/y/weather_maps.py", "wind300", "--sector", "NW"])
-    assert a == b == "weather_maps.py wind300 --sector NW @all-" + R.EPOCH_ALL
+    assert a == b == ("weather_maps.py wind300 --sector NW @all-" + R.EPOCH_ALL
+                      + _eng("weather_maps.py"))
     assert R.key(["py", "weather_maps.py", "wind300"]) != a, "the sector fell out of the key"
     assert R.key([]) == ""
 
@@ -373,13 +381,20 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
     assert fan == "atl_weather_maps.py thickness " + mark
     pinned = G.fan_key(["/py", "/x/forecast_maps.py", "thickness", "--model",
                         "gfs", "--run", "2026091812", "--fhr", "0-36/3"])
-    assert pinned.endswith(mark) and "--run" in pinned.split(), \
+    # ...and that engine's OWN mark rides in front of the chart's, so the
+    # tail this checks is the two together
+    fcst_mark = (_all + _eng("forecast_maps.py")
+                 + " @" + R.CHART_EPOCH["thickness"])
+    assert pinned.endswith(fcst_mark) and "--run" in pinned.split(), \
         "a pinned fan is still read as pinned (_fan_keep_s splits the key)"
-    # a chart with no entry of its own carries the shared mark and nothing else
+    # a chart with no entry of its own carries the shared mark, and whatever
+    # its ENGINE carries (see SCRIPT_EPOCH), and nothing else
     assert R.key(["/py", "/x/weather_maps.py", "wind300"]) == \
-        "weather_maps.py wind300 " + _all
+        "weather_maps.py wind300 " + _all + _eng("weather_maps.py")
     assert G.fan_key(["/py", "/x/forecast_maps.py", "vort500", "--model", "gfs",
-                      "--fhr", "0-36/3"]) == "forecast_maps.py vort500 --model gfs " + _all
+                      "--fhr", "0-36/3"]) == ("forecast_maps.py vort500 "
+                                              "--model gfs " + _all
+                                              + _eng("forecast_maps.py"))
     # ...and a command with no script in it is not a chart at all
     assert R.epoch([]) == [] and R.key([]) == ""
     # every chart whose H/L stamps changed that day is on the list: the surface
@@ -404,24 +419,53 @@ def test_one_engines_chart_can_move_without_the_others_that_share_its_name():
     import inspect
 
     import forecast_maps as fm
-    own = "@all-" + R.EPOCH_ALL + " @" + R.CHART_EPOCH["forecast_maps.py:mslp"]
+    own = ("@all-" + R.EPOCH_ALL + _eng("forecast_maps.py")
+           + " @" + R.CHART_EPOCH["forecast_maps.py:mslp"])
     shared = "@all-" + R.EPOCH_ALL + " @" + R.CHART_EPOCH["mslp"]
     assert own != shared
     fcst = ["/py", "/x/forecast_maps.py", "mslp", "--model", "gfs"]
     assert R.key(fcst) == "forecast_maps.py mslp --model gfs " + own
     assert G.fan_key(fcst + ["--fhr", "0-36/3", "--animate"]) == \
         "forecast_maps.py mslp --model gfs " + own
-    # the engines that share the word keep the key they had
+    # the engines that share the word keep the chart mark they had (their own
+    # engine mark, if any, rides in front of it)
     for script in ("atl_weather_maps.py", "weather_maps.py", "us_weather_maps.py"):
-        assert R.key(["/py", "/x/" + script, "mslp"]) == script + " mslp " + shared
+        assert R.key(["/py", "/x/" + script, "mslp"]) == (
+            script + " mslp @all-" + R.EPOCH_ALL + _eng(script)
+            + " @" + R.CHART_EPOCH["mslp"])
     assert G.fan_key(["/py", "/x/eu_weather_maps.py", "mslp", "--fhr", "0-36/3"]) \
         == "eu_weather_maps.py mslp " + shared
-    # and an engine's own entry never leaks onto another subcommand of it
+    # and an engine's own CHART entry never leaks onto another subcommand of
+    # it -- the engine-wide mark rides every one of them, which is the point
+    # of it being engine-wide
     assert R.epoch(["/py", "/x/forecast_maps.py", "vort500"]) == \
-        ["@all-" + R.EPOCH_ALL]
+        ["@all-" + R.EPOCH_ALL, _eng("forecast_maps.py").strip()]
     # WHY the frames had to go: the chart stamps now. After the isobars, whose
     # note on the axes is what turns the closed-isobar rule on; before the
     # cities, whose names move off a stamp.
     draw = inspect.getsource(fm.run_mslp)
     at = draw.index("wm.mark_pressure_centers(ax, grid_x, grid_y, g_p")
     assert draw.index("wm.draw_isobars(") < at < draw.index("wm.draw_major_cities(")
+
+
+def test_an_engine_can_retire_its_whole_catalog_without_touching_another():
+    """2026-09-19: weather_maps' CONUS blend swapped its 3 km rung to the
+    RRFS — the NAM nest aloft, the HRRR at the surface — so every native
+    CONUS analysis is drawn off a different model than the frames on disk,
+    and no other engine's is. Forty subcommands in CHART_EPOCH would be forty
+    chances to forget one; EPOCH_ALL would re-render the world to fix North
+    America. SCRIPT_EPOCH is the third size."""
+    assert R.SCRIPT_EPOCH.get("weather_maps.py"), \
+        "the CONUS engine's catalog moved and nothing says so"
+    mark = _eng("weather_maps.py")
+    # it rides EVERY chart that engine draws, whatever the subcommand...
+    for sub in ("mslp", "wind300", "surfrh", "theta_e850"):
+        assert R.key(["/py", "/x/weather_maps.py", sub]).endswith(mark) or \
+            mark in R.key(["/py", "/x/weather_maps.py", sub]), sub
+    # ...and on the fan side too, which reads the same table
+    assert mark in G.fan_key(["/py", "/x/weather_maps.py", "wind300",
+                              "--fhr", "0-36/3", "--animate"])
+    # ...and on no other engine, including the ones whose NAME contains it
+    for other in ("us_weather_maps.py", "eu_weather_maps.py",
+                  "atl_weather_maps.py", "forecast_maps.py"):
+        assert mark not in R.key(["/py", "/x/" + other, "mslp"]), other

@@ -1097,7 +1097,13 @@ def _apply_region_patches():
     wm.UA_EXTRA_TIERS = ((
         (lambda lvl, _ext: wm.fetch_icon_upper(lvl, list(wm._ICON_EU_BOX)),
          'ICON-EU/GFS'),
-        (wm.fetch_nam3k_upper, 'NAM 3 km/GFS'),
+        # THE CONUS RUNG IS THE RRFS (Evan, 2026-09-19: "the RRFS was
+        # supposed to replace the HRRR and NAM since those are being phased
+        # out soon"). Same 3 km grid the nest was, asked for BY NAME so a
+        # world frame cannot land on the Alaska domain instead. If it has
+        # nothing for the hour the chart is simply GFS over CONUS and says
+        # so, which is what every tier in this engine does on a miss.
+        (wm.fetch_rrfs_conus_upper, 'RRFS 3 km/GFS'),
     ) if SECTOR_KEY == GLOBAL_SECTOR else (
         # Alaska, Hawaii and Puerto Rico: the RRFS posts a 3 km / 2.5 km grid
         # over each, so these sectors are no longer "GFS and nothing finer".
@@ -1806,6 +1812,8 @@ def main(argv=None):
                         help="render the --fhr range as animation frames and "
                              "emit the ANIM_* manifest for the GUI flip-player "
                              "(also encodes an MP4 when ffmpeg is available)")
+    common.add_argument('--blend', action=wm.BlendTierAction,
+                        help=wm.BLEND_HELP)
     common.add_argument('--fps', default='8', metavar='N',
                         help="animation playback rate (with --animate)")
     common.add_argument('--sector', choices=sorted(US_SECTORS), default=DEFAULT_SECTOR,

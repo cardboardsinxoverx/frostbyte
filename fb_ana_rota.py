@@ -95,6 +95,34 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19"}
 
+# ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
+#
+# Between a single product and the entire app sits the case that actually
+# keeps happening: an engine changes what it is BUILT FROM, and every chart it
+# draws moves at once while no other engine's does. Listing forty subcommands
+# would be forty chances to forget one, and EPOCH_ALL would re-render the
+# world to fix North America.
+#
+#   weather_maps.py 2026-09-19  the CONUS blend's high-res rung became the
+#                               RRFS 3 km -- aloft in place of the NAM nest,
+#                               at the surface in place of the HRRR -- so
+#                               every native CONUS analysis is drawn off a
+#                               different model than the frames on disk.
+#   forecast_maps.py 2026-09-19  the FrostByte Blend became a COMPOSITE --
+#                                 the RRFS 3 km feathered over the GFS rather
+#                                 than one model picked by lead -- so every
+#                                 blended frame is different DATA, and the
+#                                 ones built in the hour before that landed
+#                                 also carry the wrong model in their title
+#                                 (the title string was built before the
+#                                 fetch; see weather_maps.FRAME_MODEL_SWAP).
+#                                 The argv did not change with it, so without
+#                                 this they would answer for the new chart
+#                                 for ever -- and on a --run-pinned fan,
+#                                 literally for ever.
+SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
+                "forecast_maps.py": "2026-09-19-blend"}
+
 # ...AND THE CHANGE THAT IS NOT ONE CHART.
 #
 # Some of what a frame shows is not the product at all -- it is the frame
@@ -123,14 +151,19 @@ def epoch(argv):
     (EPOCH_ALL) and this chart's own, if it has one (see CHART_EPOCH).
 
     ``argv`` is the whole command, interpreter first; the subcommand is the
-    first argument after the script. One engine's own entry
-    ("script.py:subcommand") wins over the subcommand's. A command too short
-    to name a script is not a chart and carries nothing."""
+    first argument after the script. An engine-wide mark (SCRIPT_EPOCH) rides
+    alongside them both, because "everything this program draws changed" is
+    its own kind of change. One engine's own entry ("script.py:subcommand")
+    wins over the subcommand's. A command too short to name a script is not a
+    chart and carries nothing."""
     if len(argv) < 2:
         return []
     sub = str(argv[2]) if len(argv) > 2 else ""
     script = os.path.basename(str(argv[1]))
     marks = [f"@all-{EPOCH_ALL}"] if EPOCH_ALL else []
+    engine = SCRIPT_EPOCH.get(script)
+    if engine:
+        marks.append(f"@{script}-{engine}")
     mark = CHART_EPOCH.get(f"{script}:{sub}") or CHART_EPOCH.get(sub)
     if mark:
         marks.append(f"@{mark}")

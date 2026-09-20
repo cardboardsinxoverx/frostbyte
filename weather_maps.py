@@ -2075,10 +2075,20 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # tier actually blended this render (one-shot flag from blend_icon_surface;
     # excludes CONUS/EU). UA charts get the parallel relabel in
     # generate_upper_air_map. Consume the flag so it can't leak to the next map.
-    global _SFC_SOURCE_TAG
+    global _SFC_SOURCE_TAG, FRAME_MODEL_SWAP
     if _SFC_SOURCE_TAG != 'GFS' and title.rstrip().endswith('(GFS)'):
         title = title.rstrip()[:-len('(GFS)')].rstrip() + f' ({_SFC_SOURCE_TAG})'
     _SFC_SOURCE_TAG = 'GFS'
+    # ...and the same for the MODEL NAME anywhere in the title, when a tier
+    # blended this frame (FRAME_MODEL_SWAP). Skipped when the title already
+    # names the pair -- generate_upper_air_map does its own swap, and two
+    # would read "RRFS 3 km/RRFS 3 km/GFS". One-shot, like the tag above, so
+    # it cannot leak onto the next chart.
+    if FRAME_MODEL_SWAP:
+        _from, _to = FRAME_MODEL_SWAP
+        if _from and _to and _to not in title and _from in title:
+            title = title.replace(_from, _to, 1)
+    FRAME_MODEL_SWAP = None
     # The valid time gets the weekday, the year and THIS MACHINE's local clock
     # alongside the Z time -- see fb_valid_time for why here rather than at the
     # forty call sites that hand this string in already formatted. Restates the
@@ -10193,14 +10203,33 @@ _RRFS_PUB = ('https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
              'rrfs.{ymd}/{hh:02d}/')
 _RRFS_FILE = 'rrfs.t{hh:02d}z.prslev.{res}.f{fhr:03d}.{dom}.grib2'
 # domain -> (grid spacing in the file name, rough lon/lat footprint)
-_RRFS_DOMAINS = {'ak': ('3km', (-180.0, -125.0, 48.0, 75.0)),
+_RRFS_DOMAINS = {'conus': ('3km', (-134.0, -60.0, 20.0, 53.0)),
+                 'ak': ('3km', (-180.0, -125.0, 48.0, 75.0)),
                  'hi': ('2p5km', (-163.5, -152.0, 16.0, 25.0)),
                  'pr': ('2p5km', (-70.5, -62.0, 15.0, 21.0))}
+# ...and the CONUS grid beside them, because the RRFS IS THE CONUS BLEND'S
+# HIGH-RES TIER NOW. Evan, 2026-09-19, on the surface analysis header reading
+# "RAP . HRRR . RTMA blended": "the RRFS was supposed to replace the HRRR and
+# NAM since those are being phased out soon". So a native CONUS chart asks
+# this domain first and only falls back to the NAM nest (aloft) or the HRRR
+# (at the surface) when the RRFS has nothing for the hour -- and the header
+# names whichever one actually landed, because a chip that says RRFS over a
+# HRRR field is the one failure with no symptom.
+#
+# NAM and HRRR are not gone: they stay their own products on the forecast
+# model row for as long as NOAA runs them. What they are no longer is the
+# thing the word "blend" means.
+# Which domains _rrfs_domain_for may choose on its own. CONUS is asked for BY
+# NAME (fetch_rrfs_conus_*), never picked by overlap: it is the biggest box
+# here, so an Alaska frame -- or the whole planet -- would otherwise land on
+# it and Alaska would quietly lose the 3 km tier it was given this for.
+_RRFS_OUTLYING = ('ak', 'hi', 'pr')
 # Every how-many points are kept, and the grid's own spacing in km. Alaska's
 # grid is over four million points: at every other one the triangulation alone
 # took two minutes, and 9 km is still finer than anything else that reaches it
 # (ICON is 13). The island grids are small enough to keep at 5 km.
-_RRFS_THIN = {'ak': (3, 3.0), 'hi': (2, 2.5), 'pr': (2, 2.5)}
+_RRFS_THIN = {'conus': (3, 3.0), 'ak': (3, 3.0),
+              'hi': (2, 2.5), 'pr': (2, 2.5)}
 _RRFS_SMOOTH_KM = 24.0        # upper-air fields are read at synoptic scale
 _RRFS_MAX_FHR = 18            # every hourly cycle reaches this far
 _RRFS_BLEND = True
@@ -10208,9 +10237,11 @@ _rrfs_run_cache = {}
 
 
 def _rrfs_domain_for(extent):
-    """The RRFS outlying domain a frame overlaps most, or None."""
+    """The RRFS outlying domain a frame overlaps most, or None. CONUS is not
+    a candidate here -- see _RRFS_OUTLYING."""
     best, area = None, 0.0
-    for dom, (_res, (w, e, s_, n)) in _RRFS_DOMAINS.items():
+    for dom in _RRFS_OUTLYING:
+        _res, (w, e, s_, n) = _RRFS_DOMAINS[dom]
         ow = min(e, extent[1]) - max(w, extent[0])
         oh = min(n, extent[3]) - max(s_, extent[2])
         if ow > 0 and oh > 0 and ow * oh > area:
@@ -10252,9 +10283,9 @@ def _rrfs_resolve(dom, target_dt):
 _RRFS_SFC_FILE = 'rrfs.t{hh:02d}z.2dfld.{res}.f{fhr:03d}.{dom}.grib2'
 
 
-def fetch_rrfs_surface(extent):
-    """RRFS 2 m T/Td, 10 m wind and sea-level pressure for a frame over
-    Alaska, Hawaii or Puerto Rico, in fetch_icon_surface's dict (chart units,
+def fetch_rrfs_surface(extent, dom=None):
+    """RRFS 2 m T/Td, 10 m wind and sea-level pressure for a frame over one
+    of its grids, in fetch_icon_surface's dict (chart units,
     2-D here rather than scattered; the blender ravels either). The surface
     fields are NOT smoothed to synoptic scale the way the upper-air ones are:
     a sea breeze, a valley cold pool and a lee-side warm spot are exactly what
@@ -10263,7 +10294,7 @@ def fetch_rrfs_surface(extent):
         return None
     if FORECAST_HOUR > 0 and not icon_forecast_tier():
         return None                               # analysis-only, like ICON
-    dom = _rrfs_domain_for(extent)
+    dom = dom or _rrfs_domain_for(extent)
     if dom is None:
         return None
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -10338,13 +10369,14 @@ def fetch_rrfs_surface(extent):
                 pass
 
 
-def fetch_rrfs_upper(level, extent):
-    """RRFS isobaric fields at `level` Pa for a frame over Alaska, Hawaii or
-    Puerto Rico, valid at the chart's hour, in fetch_upper_air_model's dict
-    (2-D lat/lon). None on any miss, and the caller keeps its base."""
+def fetch_rrfs_upper(level, extent, dom=None):
+    """RRFS isobaric fields at `level` Pa for a frame over one of its grids
+    (CONUS by name, Alaska / Hawaii / Puerto Rico by overlap), valid at the
+    chart's hour, in fetch_upper_air_model's dict (2-D lat/lon). None on any
+    miss, and the caller keeps its base."""
     if not _RRFS_BLEND:
         return None
-    dom = _rrfs_domain_for(extent)
+    dom = dom or _rrfs_domain_for(extent)
     if dom is None:
         return None
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -10413,6 +10445,47 @@ def fetch_rrfs_upper(level, extent):
                 pass
 
 
+def fetch_rrfs_conus_upper(level, extent):
+    """The RRFS CONUS 3 km grid as an upper-air tier, whatever the frame is.
+
+    Pinned to the domain rather than chosen by overlap, so a chart that also
+    takes in Canada, the Gulf or the eastern Pacific still gets 3 km over the
+    land it is mostly about."""
+    return fetch_rrfs_upper(level, extent, dom='conus')
+
+
+def fetch_rrfs_conus_sfc(extent):
+    """The RRFS CONUS surface in blend_surface_models' OWN dict shape.
+
+    fetch_rrfs_surface speaks the ICON tier's dialect (temp_f / dp_f / u_kt /
+    v_kt / mslp_hpa, for _blend_surface_tier); the CONUS surface blender folds
+    native clouds keyed temp / dewpoint / u / v / pressure. Same numbers, same
+    units -- this is the two names for one thing, in one place, rather than a
+    second fetch."""
+    d = fetch_rrfs_surface(extent, dom='conus')
+    if not d or d.get('temp_f') is None:
+        return None
+    return {'lat': d['lat'], 'lon': d['lon'], 'temp': d['temp_f'],
+            'dewpoint': d.get('dp_f'), 'u': d.get('u_kt'),
+            'v': d.get('v_kt'), 'pressure': d.get('mslp_hpa')}
+
+
+def conus_hires_upper(level, extent):
+    """The CONUS blend's high-res upper-air tier: (data, tag).
+
+    RRFS 3 km first -- it is what the blend MEANS now -- and the NAM nest only
+    where the RRFS has nothing for the hour, which is a real case while v1.0
+    is young and NOMADS is the only road to it. The tag is the one that
+    landed, so the title and the header chip name the model on screen."""
+    if _RRFS_BLEND:
+        d = fetch_rrfs_conus_upper(level, extent)
+        if d is not None and d.get('hgt') is not None:
+            return d, 'RRFS 3 km/RAP'
+        logging.info("RRFS 3 km has nothing for this hour; trying the NAM "
+                     "nest for the high-res tier.")
+    return fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'
+
+
 # --- ICON (DWD) high-res tier for the OCONUS adapters ---------------------
 # The OCONUS adapters are GFS-only (0.25 deg ~25 km). ICON blends a higher-res
 # tier over that GFS base:
@@ -10432,6 +10505,38 @@ _ICON_GLOBAL_CYCLES = (0, 6, 12, 18)
 _ICON_EU_CYCLES = (0, 3, 6, 9, 12, 15, 18, 21)
 _ICON_MAX_FHR = 180
 _ICON_BLEND = True
+
+
+class BlendTierAction(argparse.Action):
+    """`--blend`, for every adapter that has a high-res tier to lay over GFS.
+
+    THE FLAG IS THE SWITCH. icon_forecast_tier() reads FB_ICON_FORECAST, and
+    an environment variable is exactly what a fan's identity cannot see: the
+    rota and the Charts page key a built frame on its ARGV (frostbyte_gui
+    .fan_key, fb_ana_rota.epoch), so a blend frame and a plain GFS frame of
+    the same product and hour would file under one key and be served for each
+    other -- a wrong chart with no symptom, since you still get a picture.
+    Set here, at parse time, so the ten adapters need one line each and none
+    of them needs to remember to act on it afterwards.
+
+    Still an env var underneath, because that is what the engine reads and
+    what a lane can set for a child; this only guarantees it is also in the
+    words that made the chart."""
+
+    def __init__(self, option_strings, dest, nargs=0, default=False, **kw):
+        super().__init__(option_strings, dest, nargs=0, default=default, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        os.environ['FB_ICON_FORECAST'] = '1'
+
+
+BLEND_HELP = ("draw this as the FrostByte Blend: the high-resolution tier "
+              "(ICON-EU 6.5 km over Europe, ICON 13 km elsewhere) laid over "
+              "the GFS frame and feathered at its edge, on FORECAST hours as "
+              "well as the analysis. The blend goes only as far as its tier "
+              "does -- ICON-EU to hour 120, ICON to hour 180 -- and refuses "
+              "an hour past that rather than quietly drawing the GFS alone")
 
 
 def icon_forecast_tier():
@@ -10470,6 +10575,25 @@ FORECAST_MINUTE = 0
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
 # it to relabel a trailing "(GFS)" surface title. 'GFS' = no blend this render.
 _SFC_SOURCE_TAG = 'GFS'
+# THE MODEL NAME IN A TITLE, FIXED AT DRAW TIME. (from_label, to_label), set
+# by whichever blender actually blended this frame and consumed by
+# draw_glass_map_header.
+#
+# Because a title is a STRING THE CALLER BUILT, often before it fetched
+# anything: forecast_maps.run_thickness hands wm.run_thickness_pipeline a
+# title made from the active model's name and only then goes and blends, so
+# a frame that really was RRFS-over-GFS went out titled "GFS 0.25°" (Evan,
+# 2026-09-19, third time round: "AGAIN / it still says GFS only"). Asking
+# every product to build its title later would be forty chances to forget;
+# the header is the ONE place every title passes through, and it is always
+# drawn after the data is in.
+FRAME_MODEL_SWAP = None
+# ...and the CONUS surface blend's own account of itself: the models that
+# really went into the last blend_surface_models call, finest rung named as it
+# fell out rather than as it was meant to ('RAP . RRFS . RTMA', or '. HRRR .'
+# on an hour the RRFS has no file for). A header reads this instead of
+# printing the trio it assumes; see fb_meso_global's surface source line.
+_SFC_BLEND_TAG = 'RAP · RRFS · RTMA'
 _icon_coord_cache = {}       # 'global' -> (clat_deg, clon_deg)
 _icon_run_cache = {}         # (model, target hour) -> (cycle_dt, fhr) | None
 
@@ -10906,6 +11030,22 @@ def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
             # only; ICON-EU (EU) and CONUS keep their "(GFS)"/native labels.
             _SFC_SOURCE_TAG = ('GFS/ICON Blend'
                                if not _extent_in_icon_eu(extent) else 'GFS')
+    elif _ICON_BLEND and FORECAST_HOUR > 0 and icon_forecast_tier():
+        # THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL (Evan,
+        # 2026-09-19), at the surface exactly as aloft. This path used to
+        # fall back QUIETLY: past ICON's horizon a --blend frame came out
+        # pure GFS wearing the blend's title, which is a different forecast
+        # under the same name and a visible jump in the middle of a loop.
+        # No frame instead -- the all-None tuple is the adapters' own
+        # fetch-failed shape, so every surface generator already aborts on
+        # it and says so.
+        _model = 'ICON-EU' if _extent_in_icon_eu(extent) else 'ICON'
+        logging.error(
+            f"F{FORECAST_HOUR:03d}: no {_model} forecast surface reaches "
+            f"this hour (ICON-EU runs to hour 120, ICON to hour 180), and "
+            f"the blend goes only as far as its shortest model. Pick an "
+            f"earlier hour, or the GFS.")
+        return None, None, None, None, None, None, None
     for fetch, tag in (SFC_EXTRA_TIERS or ()):
         try:
             tier = fetch(extent)
@@ -10968,14 +11108,109 @@ GFS_FRINGE_MIN_DEG = 0.20
 SFC_BACKGROUND_MAX_DEG = 5.0
 
 
-def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
+def feather_tier_2d(base, tier, extent, res=None, erode_deg=0.4,
+                    smooth=1.0):
+    """ONE 2-D FIELD, BLENDED: the base model's everywhere, the tier model's
+    wherever the tier truly has data, feathered across the seam.
+
+    `base` and `tier` are each (field2d, lat2d, lon2d) on their OWN native
+    meshes — a global regular grid and a 3 km Lambert one, typically — and
+    the answer is (field2d, lat2d, lon2d, share) on one regular display mesh
+    over `extent`, `share` being the fraction of the frame drawn at full
+    tier. `tier` None (or unusable) gives the base back on that same mesh,
+    with share 0.0, so a caller never has to branch on whether the tier
+    arrived.
+
+    THE SEAM IS THE WHOLE POINT. A limited-area model's domain boundary is a
+    hard edge with extrapolation streaks hanging off it; drawn straight, it
+    puts a diagonal scar across the western Atlantic on any CONUS chart whose
+    map reaches past the grid. Eroding the tier's coverage inward by
+    `erode_deg` drops that noisy ring, and blurring the mask into a 0..1
+    weight hands the last few tenths of a degree back to the base, so the
+    3 km field fades into the global one instead of ending.
+
+    The single-field twin of _blend_surface_tier (five fields, scattered
+    points, one shared mask). Kept apart from it rather than folded in: this
+    one is handed 2-D grids by a forecast engine that fetches one field at a
+    time, and a tier whose coverage is its own."""
+    from scipy.spatial import cKDTree
+    from scipy.ndimage import binary_erosion
+    res = blend_grid_res() if res is None else float(res)
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+
+    def to_mesh(src):
+        """A native (field, lat, lon) onto the display mesh -> (grid, pts)."""
+        if not src or src[0] is None:
+            return None, None
+        f = np.asarray(np.ma.filled(src[0], np.nan), dtype='float64')
+        la = np.asarray(src[1], dtype='float64')
+        lo = np.asarray(src[2], dtype='float64')
+        lo = np.where(lo > 180.0, lo - 360.0, lo)
+        if f.shape != la.shape:                 # 1-D coords on a regular grid
+            lo, la = np.meshgrid(lo.ravel(), la.ravel())
+        pts = np.column_stack((lo.ravel(), la.ravel()))
+        vals = f.ravel()
+        good = np.isfinite(pts).all(axis=1) & np.isfinite(vals)
+        if good.sum() < 16:
+            return None, None
+        g = griddata(pts[good], vals[good], (grid_x, grid_y), method='linear')
+        miss = np.isnan(g)
+        if miss.any():
+            g[miss] = griddata(pts[good], vals[good],
+                               (grid_x[miss], grid_y[miss]), method='nearest')
+        return gaussian_filter(g, sigma=smooth), pts[good]
+
+    b_g, _ = to_mesh(base)
+    if b_g is None:
+        return None, None, None, 0.0
+    t_g, t_pts = to_mesh(tier)
+    if t_g is None:
+        return b_g, grid_y, grid_x, 0.0
+    # Where the tier REALLY reaches: near one of its own points, then eroded
+    # inward so the domain's edge ring cannot survive.
+    d, _ = cKDTree(t_pts).query(
+        np.column_stack((grid_x.ravel(), grid_y.ravel())), k=1, workers=-1)
+    cov = (d <= max(4.0 * res, 0.4)).reshape(grid_x.shape)
+    cov = binary_erosion(cov, iterations=max(2, int(round(erode_deg / res))),
+                         border_value=0)
+    if not np.any(cov):
+        return b_g, grid_y, grid_x, 0.0
+    w = np.clip(gaussian_filter(cov.astype(np.float32),
+                                sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
+    # np.where, not a weighted sum: 0.0 * nan is nan, so a tier that is
+    # undefined anywhere would punch its own domain's shape out of the base
+    # it is supposed to be laid over. Where the tier has no number, the base
+    # is the answer outright.
+    w = np.where(np.isfinite(t_g), w, 0.0)
+    return (np.where(w > 0.0, w * np.nan_to_num(t_g) + (1.0 - w) * b_g, b_g),
+            grid_y, grid_x, float(np.mean(w > 0.5)))
+
+
+def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
+                         hires=True):
     """Unified surface analysis grid from the CONUS models, with GFS filling
     the ring beyond their domains.
 
     `gfs_data` (fetch_gfs_sfc) is a FRINGE tier only — every one of its points
     within GFS_FRINGE_MIN_DEG of a CONUS-model point is discarded, so RAP /
-    HRRR / RTMA still own every pixel they cover and the 0.25° field appears
-    only where the alternative is a hole."""
+    RRFS / RTMA still own every pixel they cover and the 0.25° field appears
+    only where the alternative is a hole.
+
+    THE 3 km RUNG IS FETCHED HERE, not by the caller. It is the RRFS now
+    (Evan, 2026-09-19: "the RRFS was supposed to replace the HRRR and NAM"),
+    and six call sites hand this function a `hrrr_data` they fetched
+    themselves — changing the rung in all six is six chances to change it in
+    five. So the blender asks for its own finest tier and uses the caller's
+    HRRR only when the RRFS has nothing, which also means a caller that
+    passes hrrr_data=None still gets 3 km. `hires=False` turns the rung off
+    for a frame that is deliberately one model (the globe's single-model
+    view).
+
+    What actually went in is left in _SFC_BLEND_TAG, so a header can name the
+    models on screen instead of the models we hoped for."""
+    global _SFC_BLEND_TAG
     from scipy.spatial import Delaunay, cKDTree
     from scipy.interpolate import LinearNDInterpolator
     logging.info("Blending Unified Surface Models (KDTree Spatial Masking)...")
@@ -11064,9 +11299,30 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
                 vals_u.append(u_arr[valid_w])
                 vals_v.append(v_arr[valid_w])
 
+    rrfs_data = fetch_rrfs_conus_sfc(extent) if (hires and _RRFS_BLEND) else None
+    if rrfs_data is None and hires and hrrr_data is None:
+        # The native callers stopped pre-fetching the HRRR the day the rung
+        # became the RRFS -- a model we no longer use is a minute of THREDDS
+        # on every surface chart. It is fetched HERE, only on the hour the
+        # RRFS has no file for, which is the only hour it is wanted.
+        logging.info("RRFS 3 km has nothing for this hour; fetching the HRRR "
+                     "for the blend's 3 km rung.")
+        hrrr_data = fetch_hrrr_sfc(extent)
     add_to_blend(rap_data, 1)
-    add_to_blend(hrrr_data, 3)
+    # The 3 km rung: RRFS, or the HRRR the caller brought when the RRFS has
+    # no file on this hour. Never both -- two 3 km models in one point cloud
+    # is an unweighted average of two analyses, drawn at a resolution neither
+    # of them earned.
+    if rrfs_data is not None:
+        add_to_blend(rrfs_data, 1)       # already thinned to ~9 km on the way in
+    elif hires:
+        add_to_blend(hrrr_data, 3)
     add_to_blend(rtma_data, 3)
+    _SFC_BLEND_TAG = ' · '.join(
+        [t for t, d in (('RAP', rap_data),
+                        ('RRFS', rrfs_data),
+                        ('HRRR', None if rrfs_data is not None else hrrr_data),
+                        ('RTMA', rtma_data)) if d] or ['GFS'])
 
     # --- GFS fringe: the ring the CONUS models don't reach ---------------
     # Added LAST, and measured per field against the cloud that already
@@ -11671,7 +11927,8 @@ def blend_upper_air_models(level, extent):
     the tier is chosen off that same identity. --no-nam / --no-icon, a fetch
     miss, or vanished coverage all fall back to the plain base. Returns
     (grid_x, grid_y, hgt, u, v, temp, rh) or a 7-tuple of None on base failure."""
-    global _UA_SOURCE_TAG
+    global _UA_SOURCE_TAG, FRAME_MODEL_SWAP
+    FRAME_MODEL_SWAP = None    # this render's, set below only if a tier lands
     res = blend_grid_res()
     grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
     grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
@@ -11721,19 +11978,30 @@ def blend_upper_air_models(level, extent):
         logging.info(f"Vertical velocity is the {base_tag}'s own field — "
                      f"no high-res tier on this chart.")
     elif native:
-        tiers.append((fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'))
-    elif FORECAST_HOUR > 0 and not icon_forecast_tier():
-        # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
-        # quiet: "why is this frame not blended" should be answerable from
-        # the log, and this is also most of a forecast frame's runtime back.
-        logging.info(f"F{FORECAST_HOUR:03d} is a forecast frame — {base_tag} "
-                     f"only (the ICON tier blends analyses, not forecasts).")
+        # THE CONUS BLEND (see _RRFS_OUTLYING): RRFS 3 km over the RAP, with
+        # the NAM nest as the named stand-in when the RRFS misses the hour.
+        tiers.append(conus_hires_upper(level, extent))
     else:
-        tiers.append((fetch_icon_upper(level, extent),
-                      'ICON-EU/GFS' if _extent_in_icon_eu(extent) else 'ICON/GFS'))
+        if FORECAST_HOUR > 0 and not icon_forecast_tier():
+            # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
+            # quiet: "why is this frame not blended" should be answerable from
+            # the log, and this is also most of a forecast frame's runtime back.
+            logging.info(f"F{FORECAST_HOUR:03d} is a forecast frame — no ICON "
+                         f"tier on it (the ICON tier blends analyses, not "
+                         f"forecasts).")
+        else:
+            tiers.append((fetch_icon_upper(level, extent),
+                          'ICON-EU/GFS' if _extent_in_icon_eu(extent)
+                          else 'ICON/GFS'))
         # Finer nests the adapter wants layered on top of that (global sets
-        # this to the NAM 3 km nest, so CONUS keeps its 3 km inside a world
-        # chart). Fetched here, at the resolution ladder's fine end.
+        # this to the RRFS CONUS grid, so CONUS keeps its 3 km inside a world
+        # chart; the forecast engine sets it to the blend's own tier).
+        #
+        # OUTSIDE THE ICON GATE since 2026-09-19. These are the CALLER's
+        # tiers, named and fetched by it, and whether an ICON tier may ride a
+        # forecast frame is a question about ICON -- the forecast engine's
+        # blend has its own model, its own run and its own horizon, and was
+        # being dropped on the way past a gate that is not about it.
         for fetch, tag in (UA_EXTRA_TIERS or ()):
             tiers.append((fetch(level, extent), tag))
 
@@ -11773,6 +12041,9 @@ def blend_upper_air_models(level, extent):
         hgt, u, v = mix(nh, hgt), mix(nu, u), mix(nv, v)
         temp, rh = mix(nt, temp), mix(nr, rh)
         _UA_SOURCE_TAG = tier_tag
+        # ...and tell the header, for the charts whose titles were built
+        # before this ran (the thickness pipeline is the live example).
+        globals()['FRAME_MODEL_SWAP'] = (base_tag, tier_tag)
         logging.info(f"Blended {tier_tag} "
                      f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full tier).")
     logging.info("Upper-air data processed successfully")
@@ -12869,7 +13140,7 @@ def generate_mslp_temp_map():
     run_date = analysis_stamp()
     
     rap_data = fetch_rap_full(EXTENT)
-    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
     gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
@@ -13249,7 +13520,7 @@ def generate_surface_rh_map():
     run_date = analysis_stamp()
 
     rap_data = fetch_rap_full(EXTENT)
-    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
     gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
@@ -13292,7 +13563,7 @@ def generate_surface_dewpoint_map():
     run_date = analysis_stamp()
 
     rap_data = fetch_rap_full(EXTENT)
-    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
     gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
@@ -13334,7 +13605,7 @@ def generate_apparent_temp_map():
     run_date = analysis_stamp()
 
     rap_data = fetch_rap_full(EXTENT)
-    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    hrrr_data = None                      # 3 km rung: blend_surface_models' RRFS
     rtma_data = fetch_rtma_sfc(EXTENT)
     gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
@@ -13926,7 +14197,7 @@ def generate_vis_map():
     g_u = g_v = g_p = None
     try:
         rap_data = fetch_rap_full(EXTENT)
-        hrrr_data = fetch_hrrr_sfc(EXTENT)
+        hrrr_data = None                  # 3 km rung: blend_surface_models' RRFS
         rtma_data = fetch_rtma_sfc(EXTENT)
         b_y, b_x, b_t, b_dp, b_u, b_v, b_p = blend_surface_models(
             rap_data, hrrr_data, rtma_data, EXTENT)
@@ -14442,7 +14713,7 @@ def generate_ceil_map():
     g_u = g_v = g_p = None
     try:
         rap_data = fetch_rap_full(EXTENT)
-        hrrr_data = fetch_hrrr_sfc(EXTENT)
+        hrrr_data = None                  # 3 km rung: blend_surface_models' RRFS
         rtma_data = fetch_rtma_sfc(EXTENT)
         b_y, b_x, b_t, b_dp, b_u, b_v, b_p = blend_surface_models(
             rap_data, hrrr_data, rtma_data, EXTENT)

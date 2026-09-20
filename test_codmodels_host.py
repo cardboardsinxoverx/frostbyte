@@ -35,6 +35,26 @@ class Owner(QWidget):
     _MAPWIN_REGION_ROW = G.WeatherLauncherApp._MAPWIN_REGION_ROW
     _FCST_MODEL_NOTES = getattr(G.WeatherLauncherApp, "_FCST_MODEL_NOTES", {})
     _MESO_MENU_ROWS = getattr(G.WeatherLauncherApp, "_MESO_MENU_ROWS", {})
+    # The blend's own rule and the constants it reads, straight off the
+    # launcher: the page asks which models a region can be drawn with
+    # (_models -> _fcst_models_for), and the caps ask how far the blend
+    # goes. A stand-in that answers neither aborts the process rather than
+    # failing a test -- an AttributeError raised inside a Qt slot is not
+    # catchable by pytest.
+    for _n in ("_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_FCST_BLEND_BASE", "_fcst_blend_argv",
+               "_FCST_OCONUS_MODELS", "_RRFS_BLEND_MAX", "_BLEND_HRRR_ONLY",
+               "_FCST_BLEND_EU_MAX", "_FCST_BLEND_OCONUS_MAX",
+               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
+               "_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
+               "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
+               "_fcst_script_cmd", "_fcst_models_for", "_fcst_model_for",
+               "_fcst_blend_region", "_fcst_blend_reach", "_fcst_blend_note",
+               "_fcst_subcommand_now", "_fcst_run_is_synoptic",
+               "_fcst_blend_base"):
+        if _n in G.WeatherLauncherApp.__dict__:
+            locals()[_n] = G.WeatherLauncherApp.__dict__[_n]
+    del _n
 
     def __init__(self):
         super().__init__()
@@ -1200,6 +1220,8 @@ class PolarCard(QWidget):
     for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
                "_fcst_script_cmd", "_fcst_region_args", "_fcst_anim_spec",
+               "_FCST_BLEND_LABEL", "_FCST_OCONUS_MODELS",
+               "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
                "_read_fps", "_maybe_boxology", "_maybe_roads"):
         locals()[_n] = W.__dict__[_n]
     del _n

@@ -1668,6 +1668,8 @@ def main(argv=None):
                         help="render the --fhr range as animation frames and "
                              "emit the ANIM_* manifest for the GUI flip-player "
                              "(also encodes an MP4 when ffmpeg is available)")
+    common.add_argument('--blend', action=wm.BlendTierAction,
+                        help=wm.BLEND_HELP)
     common.add_argument('--fps', default='8', metavar='N',
                         help="animation playback rate (with --animate)")
     common.add_argument('--itcz', action='store_true',
