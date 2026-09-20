@@ -1831,7 +1831,12 @@ def animate(storm_id, model, product, cycle, step=6, fps=8, start=0, end=None,
             except OSError:
                 pass
     frames, k = [], 0
-    taus = [t for t in range(0, md['max_tau'] + 1, _step) if start <= t <= end]
+    # FROM `start`, every `_step`. The grid used to be anchored at tau 0 and
+    # the slice taken out of it, so "from f006, every 12" quietly animated
+    # f012, f024, ... — frames the asker had not asked for, and not the one
+    # they named first. The snap above keeps `start` on the model's own
+    # output grid, which is the only anchoring the model imposes.
+    taus = [t for t in range(start, md['max_tau'] + 1, _step) if t <= end]
     if not taus:
         print(f"[DEBUG] Empty tau range f{start:03d}-f{end:03d}."); return None
     print(f"[DEBUG] Animating {md['label']} {product}: F{taus[0]:03d}..F{taus[-1]:03d} "

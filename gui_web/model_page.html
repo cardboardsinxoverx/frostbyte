@@ -220,6 +220,10 @@ button{font-family:inherit}
 .popup .win input{width:60px;height:22px;background:var(--fb-inset);color:var(--fb-text);
   border:1px solid var(--fb-border);border-radius:4px;text-align:center}
 .popup .hint{font-size:11px;color:var(--fb-muted);margin-top:4px}
+.popup .win select{height:22px;background:var(--fb-inset);color:var(--fb-text);
+  border:1px solid var(--fb-border);border-radius:4px}
+#loopGo{margin-top:10px}
+#loopfps{width:56px}
 #status{position:absolute;left:44px;bottom:31px;z-index:6;font-size:11px;color:var(--fb-muted);
   background:rgba(15,19,25,.7);padding:2px 8px;border-radius:4px;pointer-events:none}
 #status:empty{display:none}
@@ -243,7 +247,7 @@ button{font-family:inherit}
     <div id="gens">
       <div id="gensCap"></div>
       <button id="genhour" title="Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.">Generate this hour</button>
-      <button id="genloop" class="outline" title="Make the whole hour window as a loop with an MP4 — it lands on the Preview tab.">Generate the loop + MP4</button>
+      <button id="genloop" class="outline" title="Pick which frames to animate and how fast they play, then make the loop — it lands on the Preview tab.">Generate the loop + MP4</button>
     </div>
   </div>
   <div id="display">
@@ -282,6 +286,19 @@ button{font-family:inherit}
       <h4>Hour window (what the fan rota builds)</h4>
       <div class="win"><span>From</span><input id="setlo" type="number" min="0" step="1"><span>to</span><input id="sethi" type="number" min="0" step="1"><span>h, every</span><select id="setstep"></select><span>h</span><button id="setwin">Apply</button></div>
       <div class="hint" id="capHint"></div>
+    </div>
+    <div class="popup" id="loopmk">
+      <button class="close" id="loopmkClose" title="Key Shortcut (ESC)">✕</button>
+      <h3>Generate the loop + MP4</h3>
+      <h4>Which frames</h4>
+      <div class="win"><span>From</span><select id="loopfrom"></select><span>to</span><select id="loopto"></select>
+        <span>·</span><select id="loopevery"></select></div>
+      <h4>Frame rate</h4>
+      <div class="win"><input id="loopfps" type="number" min="1" max="10" step="1"><span>fps</span>
+        <span class="hint" id="loopfpsCap">whole frames a second, 1 to 10</span></div>
+      <div class="hint" id="loopHint"></div>
+      <div class="win" id="loopGo"><button id="loopmake">Make the loop</button>
+        <span class="hint">It renders in the background and lands on the Preview tab.</span></div>
     </div>
     <div class="popup" id="help">
       <button class="close" id="helpClose" title="Key Shortcut (ESC)">✕</button>
@@ -1171,6 +1188,89 @@ function buildGrid() {
   bb.disabled = !(n < total) || !!S.building;
   $("why").textContent = S.why || "";
 }
+/* ------------------------------------------------------- THE LOOP MAKER
+   "Generate the loop + MP4" used to mean the whole hour window at the
+   card's frame rate, and the only way to animate less than that was to drag
+   the fan's own window — which changes what the rota builds and what this
+   page shows. The button opens this instead: the first and last frame OF
+   THE FAN ON SCREEN, every Nth of them, and the rate the loop plays and the
+   MP4 is encoded at. It asks for one loop; it moves nothing. */
+var loopPick = null;            // {lo, hi, mult, fps} while the panel is up
+/* WHAT A FRAME RATE MAY BE HERE: a whole number of frames a second, at least
+   one and no more than ten. A weather loop is read, not watched — ten frames
+   a second is already faster than the eye follows a front across a map, and
+   the encoder is handed a whole number because both engines round to one. */
+var FPS_MIN = 1, FPS_MAX = 10;
+function fanStep() {
+  /* the fan's OWN cadence, in the unit its frame numbers count: the card's
+     hour step, or the quarter hour a sub-hourly fan is made of (where the
+     card's step combo still says 6 and means the window, not the frames) */
+  var n = Number(S.fan_step) || 0;
+  return n > 0 ? n : (byMinute() ? 15 : (Number(S.step) || 6));
+}
+function cadence(units) {
+  if (!byMinute()) return units + " h";
+  if (units % 60 === 0) return (units / 60) + " h";
+  if (units > 60) return Math.floor(units / 60) + " h " + (units % 60) + " min";
+  return units + " min";
+}
+/* The frames a loop may START or END on: the fan's, less the hours this
+   model does not post — there is no sense in an animation whose last frame
+   is one the engine will never draw. An hour like that INSIDE the range is
+   simply a gap, and the hint counts it. */
+function loopEnds() { return hours().filter(function (h) { return !isSkip(h); }); }
+function loopFrames(pick) {
+  var step = fanStep() * Math.max(1, pick.mult);
+  return hours().filter(function (h) {
+    return h >= pick.lo && h <= pick.hi && (h - pick.lo) % step === 0;
+  });
+}
+function buildLoopMaker() {
+  var hs = loopEnds();
+  if (!loopPick) {
+    loopPick = {lo: hs.length ? hs[0] : 0, hi: hs.length ? hs[hs.length - 1] : 0,
+                mult: 1,
+                fps: Math.max(FPS_MIN, Math.min(FPS_MAX, Number(S.fps) || 8))};
+  }
+  /* A PICK BELONGS TO THE FAN IT WAS MADE ON. Another product, model or run
+     is another set of frames; a pick left over from the last one is dragged
+     back to the ends of this one rather than asking for hours that are not
+     in it. */
+  if (hs.length) {
+    if (hs.indexOf(loopPick.lo) < 0) loopPick.lo = hs[0];
+    if (hs.indexOf(loopPick.hi) < 0) loopPick.hi = hs[hs.length - 1];
+    if (loopPick.hi < loopPick.lo) loopPick.hi = loopPick.lo;
+  }
+  var opts = hs.map(function (h) { return {value: String(h), label: frameLabel(h)}; });
+  fillSelect($("loopfrom"), opts, String(loopPick.lo));
+  fillSelect($("loopto"), opts, String(loopPick.hi));
+  var span = loopPick.hi - loopPick.lo, mults = [];
+  for (var m = 1; m <= 12; m++) {
+    if (m > 1 && fanStep() * m > span) break;
+    mults.push({value: String(m), label: "every " + cadence(fanStep() * m)});
+  }
+  if (mults.length && Number(loopPick.mult) > mults.length) loopPick.mult = 1;
+  fillSelect($("loopevery"), mults, String(loopPick.mult));
+  if (!isMine("loopfps")) $("loopfps").value = String(loopPick.fps);
+  var fr = loopFrames(loopPick), secs = fr.length / Math.max(1, Number(loopPick.fps) || 1);
+  var gaps = fr.filter(isSkip).length;
+  $("loopHint").textContent = fr.length < 2
+      ? "Pick at least two frames — a loop of one is a chart, and Generate this hour makes that."
+      : fr.length + " frames · " + frameLabel(fr[0]) + " to " + frameLabel(fr[fr.length - 1])
+        + " · every " + cadence(fanStep() * loopPick.mult) + " · "
+        + (Math.round(secs * 10) / 10) + " s at " + loopPick.fps + " fps"
+        + (gaps ? " · " + gaps + " of them this model does not post" : "");
+  $("loopmake").disabled = fr.length < 2;
+}
+function readLoopFps() {
+  /* Whatever was typed, made into a rate the encoder can take: a whole
+     number, never zero or negative, never past the cap. An empty box or a
+     word is the rate the panel opened on rather than a refusal — there is
+     nothing to correct in a box someone is still in the middle of. */
+  var v = Math.round(Number($("loopfps").value));
+  if (!isFinite(v) || v <= 0) return Number(loopPick && loopPick.fps) || FPS_MIN;
+  return Math.max(FPS_MIN, Math.min(FPS_MAX, v));
+}
 function buildSettings() {
   var ro = $("rateOpts"); clear(ro);
   RATES.forEach(function (ms, i) {
@@ -1283,7 +1383,7 @@ function buildModes() {
   }
 }
 function popup(id, on) {
-  ["settings", "help"].forEach(function (p) {
+  ["settings", "loopmk", "help"].forEach(function (p) {
     var el = $(p);
     var was = el.classList.contains("show");
     var show = (p === id) ? (on == null ? !was : !!on) : false;
@@ -1291,6 +1391,12 @@ function popup(id, on) {
     /* opened or closed, the settings' window boxes start from Qt's window
        again: what was typed and never applied is discarded with the panel */
     if (p === "settings" && was !== show) forgetTyped(["setlo", "sethi", "setstep"]);
+    /* the maker opens on the fan that is on screen NOW, and what was typed
+       into it and never made is discarded with the panel */
+    if (p === "loopmk" && was !== show) {
+      typed.loopfps = false;
+      if (show) { loopPick = null; buildLoopMaker(); }
+    }
   });
 }
 
@@ -1338,6 +1444,7 @@ window.FB_SET = function (state) {
   buildProducts();
   buildGrid();
   buildSettings();
+  if ($("loopmk").classList.contains("show")) buildLoopMaker();
   syncPlayBtn();
   if (cur != null) { ensure(cur); warm(); }
   syncHourUI();
@@ -1440,7 +1547,42 @@ function wire() {
     if (S.mode !== "Forecast") emit({kind: "generate", what: "analysis"});
     else emit({kind: "generate", what: "still", hour: cur});
   });
-  $("genloop").addEventListener("click", function () { emit({kind: "generate", what: "fan"}); });
+  $("genloop").addEventListener("click", function () { popup("loopmk"); });
+  $("loopmkClose").addEventListener("click", function () { popup(null); });
+  $("loopfrom").addEventListener("change", function () {
+    loopPick.lo = Number($("loopfrom").value) || 0;
+    if (loopPick.hi < loopPick.lo) loopPick.hi = loopPick.lo;
+    buildLoopMaker();
+  });
+  $("loopto").addEventListener("change", function () {
+    loopPick.hi = Number($("loopto").value) || 0;
+    if (loopPick.hi < loopPick.lo) loopPick.lo = loopPick.hi;
+    buildLoopMaker();
+  });
+  $("loopevery").addEventListener("change", function () {
+    loopPick.mult = Math.max(1, Number($("loopevery").value) || 1);
+    buildLoopMaker();
+  });
+  $("loopfps").addEventListener("input", function () { typed.loopfps = true; });
+  $("loopfps").addEventListener("change", function () {
+    loopPick.fps = readLoopFps();
+    typed.loopfps = false;
+    buildLoopMaker();
+  });
+  $("loopfps").addEventListener("blur", function () { typed.loopfps = false; });
+  /* THE ASK. Four numbers in the fan's own unit — first frame, last frame,
+     the cadence between them and the frame rate — and the host makes that
+     one recipe without moving the card's window (see run_fan_loop). */
+  $("loopmake").addEventListener("click", function () {
+    if (typed.loopfps) loopPick.fps = readLoopFps();
+    var fr = loopFrames(loopPick);
+    if (fr.length < 2) return;
+    emit({kind: "generate", what: "fan", lo: fr[0], hi: fr[fr.length - 1],
+          step: fanStep() * Math.max(1, loopPick.mult), fps: loopPick.fps});
+    flashStatus("🎞 " + fr.length + " frames at " + loopPick.fps
+                + " fps — it lands on the Preview tab.");
+    popup(null);
+  });
   $("mapToggle").addEventListener("click", function () { emit({kind: "map"}); });
   $("settingsToggle").addEventListener("click", function () { popup("settings"); });
   $("helpToggle").addEventListener("click", function () { popup("help"); });

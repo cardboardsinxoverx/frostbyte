@@ -61,6 +61,7 @@ class Owner(QWidget):
         self.aims = 0
         self.runs_listed = []
         self.generated = 0
+        self.loops = []
         self.built = []
         self.pieces = []
         self.swapped = None
@@ -144,6 +145,9 @@ class Owner(QWidget):
 
     def on_run_fcst(self):
         self.generated += 1
+
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None):
+        self.loops.append((lo, hi, step, fps))
 
     def on_refresh_runs(self, select_newest=True, quiet=False):
         self.runs_listed.append(select_newest)
@@ -790,6 +794,33 @@ def test_generate_says_what_it_makes(host, tmp_path):
     assert mb.payload()["output"]["mode"] == "fan"
     mb.apply_event({"kind": "generate", "what": "still"})     # no hour: the one on screen
     assert owner.fcst_fhr.text() == "12"
+
+
+def test_a_picked_loop_is_asked_for_as_a_loop_of_its_own(host, tmp_path):
+    """The page's loop maker names the frames and the frame rate. That goes
+    to the launcher's run_fan_loop — one recipe, made once — and NOT through
+    the card's window, which has a fan on it that the reader is browsing and
+    the rota is filling."""
+    owner, mb = host
+    owner.fcst_rng.set_handles(0, 48)
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "generate", "what": "fan", "lo": 12, "hi": 36,
+                    "step": 12, "fps": 24})
+    assert owner.loops == [(12, 36, 12, 24)]
+    assert owner.generated == 0, "the card's Generate ran a second time"
+    assert owner.fcst_anim.isChecked(), "the card does not say it made a loop"
+    assert owner.fcst_rng.get() == (0, 48) and owner.fcst_step.currentText() == "6", \
+        "one MP4 moved the fan on the page"
+
+
+def test_the_page_is_told_the_fans_cadence_and_the_cards_rate(host):
+    """What the loop maker's own pickers are built from: multiples of the
+    fan's step (which is the FAN's, not the card's hour combo — a sub-hourly
+    fan counts minutes), and the card's frames per second."""
+    owner, mb = host
+    owner.fcst_fps = QLineEdit("12", owner)
+    st = mb.payload()
+    assert st["fan_step"] == 6 and st["fps"] == "12"
 
 
 def test_runs_are_listed_without_pinning_the_newest(host):

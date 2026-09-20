@@ -662,7 +662,8 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
       E('runReload').dispatch('click', {});
       r.el('buildbtn').dispatch('click', {});
       r.el('genhour').dispatch('click', {});
-      r.el('genloop').dispatch('click', {});
+      r.el('genloop').dispatch('click', {});      // opens the loop maker
+      r.el('loopmake').dispatch('click', {});     // ...which is what asks
       E('fan-off').dispatch('click', {});
       E('fronts-on').dispatch('click', {});
       r.el('mapToggle').dispatch('click', {});
@@ -684,7 +685,10 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
     assert got["ev"][9] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
     assert got["ev"][11] == {"kind": "generate", "what": "still", "hour": 0}, \
         "Generate must say WHAT it makes — the hour on screen as a chart"
-    assert got["ev"][12] == {"kind": "generate", "what": "fan"}
+    assert got["ev"][12] == {"kind": "generate", "what": "fan", "lo": 0, "hi": 42,
+                             "step": 6, "fps": 8}, \
+        "the loop must carry the frames and the rate the reader picked"
+
     assert got["ev"][13] == {"kind": "fan", "value": False}
     assert got["ev"][14] == {"kind": "fronts", "value": True}
     assert got["ev"][16]["hour"] == 0
@@ -1289,3 +1293,135 @@ def test_a_minute_fan_is_named_by_the_clock_and_steps_like_any_other(page, tmp_p
     assert got["gen"] == "Generate +1:30 as a file"
     assert got["count"] == "6 of 12 frames built · filling in"
     assert got["ev"][-1] == 90, "Qt hears the frame's own number, in minutes"
+
+
+# ---------------------------------------------------------------------------
+# Generate the loop + MP4 — the reader's frames, at the reader's frame rate
+# ---------------------------------------------------------------------------
+def test_the_loop_maker_opens_on_the_whole_fan(page, tmp_path):
+    """The button used to fire a loop of the whole window at the card's rate.
+    It opens the maker now, and the maker STARTS there: every frame of the
+    fan on screen, every one of them, at the card's frames per second. The
+    hour the model does not post is not offered as an end — an animation
+    whose last frame the engine will never draw is not a thing to offer."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const opts = sel => r.el(sel).children.map(o => o.textContent);
+      console.log(JSON.stringify({
+        open: r.el('loopmk').classList.contains('show'),
+        from: opts('loopfrom'), lo: r.el('loopfrom').value, hi: r.el('loopto').value,
+        every: opts('loopevery'), mult: r.el('loopevery').value,
+        fps: r.el('loopfps').value, hint: r.el('loopHint').textContent,
+        ev: events()}));
+    """, tmp_path)
+    assert got["open"] is True
+    assert got["ev"] == [], "opening the maker must not ask for anything"
+    assert got["from"] == ["F000", "F006", "F012", "F018", "F024", "F030", "F036", "F042"], \
+        "F048 is not posted by this model and must not be offered as an end"
+    assert (got["lo"], got["hi"]) == ("0", "42")
+    assert got["every"][:3] == ["every 6 h", "every 12 h", "every 18 h"]
+    assert got["mult"] == "1" and got["fps"] == "8"
+    assert got["hint"] == "8 frames · F000 to F042 · every 6 h · 1 s at 8 fps"
+
+
+def test_the_loop_maker_asks_for_the_frames_and_the_rate_it_was_given(page, tmp_path):
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      r.el('loopfrom').value = '12'; r.el('loopfrom').dispatch('change', {});
+      r.el('loopto').value = '36'; r.el('loopto').dispatch('change', {});
+      r.el('loopevery').value = '2'; r.el('loopevery').dispatch('change', {});
+      r.el('loopfps').value = '3'; r.el('loopfps').dispatch('change', {});
+      const hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({hint, ev: events(), shut: r.el('loopmk').classList.contains('show'),
+                                  said: r.el('status').textContent}));
+    """, tmp_path)
+    assert got["hint"] == "3 frames · F012 to F036 · every 12 h · 1 s at 3 fps"
+    assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 12, "hi": 36,
+                          "step": 12, "fps": 3}]
+    assert got["shut"] is False, "the maker closes on the ask"
+    assert "3 fps" in got["said"]
+
+
+def test_the_frame_rate_is_a_box_you_type_a_number_into(page, tmp_path):
+    """Any whole number of frames a second, one to ten. Nothing above the cap,
+    nothing at or below zero, and nothing at all is the rate it opened on —
+    an empty box is someone mid-thought, not an error to shout about."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const typeFps = v => { r.el('loopfps').value = v; r.el('loopfps').dispatch('change', {}); };
+      const read = () => ({fps: r.el('loopfps').value, hint: r.el('loopHint').textContent});
+      typeFps('2');   const two = read();
+      typeFps('200'); const over = read();
+      typeFps('0');   const zero = read();
+      typeFps('-4');  const neg = read();
+      typeFps('');    const empty = read();
+      console.log(JSON.stringify({two, over, zero, neg, empty,
+                                  presets: !W.FB_EL('loopfpsOpts'), ev: events()}));
+    """, tmp_path)
+    assert got["presets"] is True, "the rate is a box now, not a ladder of buttons"
+    assert got["two"]["fps"] == "2" and "4 s at 2 fps" in got["two"]["hint"]
+    assert got["over"]["fps"] == "10", "a rate past the cap was taken as typed"
+    assert got["zero"]["fps"] == "10" and got["neg"]["fps"] == "10", \
+        "zero or a negative rate is not a frame rate"
+    assert got["empty"]["fps"] == "10", "an empty box threw away the rate"
+    assert got["ev"] == [], "typing a rate is not asking for a loop"
+
+
+def test_a_loop_of_one_frame_is_refused(page, tmp_path):
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      r.el('loopfrom').value = '18'; r.el('loopfrom').dispatch('change', {});
+      r.el('loopto').value = '18'; r.el('loopto').dispatch('change', {});
+      const one = {hint: r.el('loopHint').textContent, off: !!r.el('loopmake').disabled};
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({one, ev: events()}));
+    """, tmp_path)
+    assert got["one"]["off"] is True and "at least two frames" in got["one"]["hint"]
+    assert got["ev"] == [], "a loop of one frame must not be asked for"
+
+
+def test_the_loop_maker_counts_the_quarter_hours_of_a_subhourly_fan(page, tmp_path):
+    """A sub-hourly HRRR fan's frames are MINUTES (the card's step combo still
+    counts hours), so the cadences it offers are the quarter hour and its
+    multiples, and the labels are the page's own +h:mm."""
+    st = _state(unit="min", fan_step=15, step="6", fps="12",
+                hours=list(range(15, 121, 15)), skip=[],
+                built={str(h): f"file:///fan/f_{h}.web.jpg" for h in range(15, 121, 15)},
+                key="fan:hrrr15")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      r.el('genloop').dispatch('click', {});
+      const opts = sel => r.el(sel).children.map(o => o.textContent);
+      r.el('loopevery').value = '4'; r.el('loopevery').dispatch('change', {});
+      const hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({from: opts('loopfrom').slice(0, 3), every: opts('loopevery').slice(0, 4),
+                                  fps: r.el('loopfps').value, hint, ev: events()}));
+    """, tmp_path, next_state=st)
+    assert got["from"] == ["+0:15", "+0:30", "+0:45"]
+    assert got["every"] == ["every 15 min", "every 30 min", "every 45 min", "every 1 h"]
+    assert got["fps"] == "10", "the card's 12 fps is past the cap the box takes"
+    assert got["hint"] == "2 frames · +0:15 to +1:15 · every 1 h · 0.2 s at 10 fps"
+    assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 15, "hi": 75,
+                          "step": 60, "fps": 10}], \
+        "a sub-hourly loop counts in minutes, as its frame numbers do"
+
+
+def test_the_loop_maker_has_nothing_to_offer_before_a_fan_exists(page, tmp_path):
+    """A region and product the card cannot make a fan for: the page says
+    why, and the maker opens onto no frames rather than throwing."""
+    st = _state(hours=[], built={}, skip=[], why="Pick a model that posts this.")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      r.el('genloop').dispatch('click', {});
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({hint: r.el('loopHint').textContent,
+                                  off: !!r.el('loopmake').disabled, ev: events()}));
+    """, tmp_path, next_state=st)
+    assert got["off"] is True and "at least two frames" in got["hint"]
+    assert [e for e in got["ev"] if e["kind"] == "generate"] == []

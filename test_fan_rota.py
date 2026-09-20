@@ -54,7 +54,8 @@ class Card(QWidget):
                "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
-               "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
+               "on_run_fcst", "_fan_generate", "run_fan_loop",
+               "_fan_index_path", "_fan_index", "_fan_on_run",
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
                "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
@@ -915,6 +916,66 @@ def test_the_blends_rrfs_rung_is_only_what_the_engine_will_draw_on_it(card):
         "the two sides disagree about which products are the tier alone"
     assert card._fcst_blend_argv(48, "refc") == ("rrfs", False)
     assert "_need_cam(" in inspect.getsource(fm2.run_refc)
+
+
+# ---------------------------------------------------------------------------
+# Generate the loop + MP4, for the frames the reader picked
+# ---------------------------------------------------------------------------
+def test_a_picked_loop_is_its_own_recipe_and_moves_nothing(card, tmp_path):
+    """The Charts page's loop maker hands over four numbers — first frame,
+    last frame, cadence, frame rate. They make ONE recipe; the card's window,
+    step and FPS box are where they were, so the fan the page is browsing and
+    the rota filling it are untouched by an MP4 of part of it."""
+    card.fcst_rng.set_handles(0, 48)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=12, hi=36, step=12, fps=3)
+    cmd, anim = card.spawned[-1]
+    assert anim, "a loop was not asked for as a loop"
+    assert cmd[cmd.index("--fhr") + 1] == "12-36/12"
+    assert cmd[cmd.index("--fps") + 1] == "3"
+    assert list(card.fcst_rng.get()) == [0, 48], "the fan's window moved"
+    assert card.fcst_step.currentText() == "6" and card.fcst_fps.text() == "8", \
+        "the card's own step and frame rate were rewritten by one loop"
+
+
+def test_the_whole_fan_picked_frame_by_frame_is_still_the_warm_fan(card, tmp_path):
+    """A window is a RANGE and a fan is the frames inside it: 0-24/6 and the
+    maker's own "F000 to F024, every 6 h" are the same five frames. Asked for
+    by its frames, the whole fan has to stay the recipe the rota filed, or a
+    loop of everything would render a fan that is already on disk."""
+    spec = _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=spec["hours"][0], hi=spec["hours"][-1], step=6, fps=8)
+    assert card.served and not card.spawned, \
+        "the loop maker could not find the fan the rota had already built"
+
+    # ...and a different frame rate over the same frames is the same fan,
+    # played at the rate that was asked for.
+    card.served.clear()
+    card.run_fan_loop(lo=spec["hours"][0], hi=spec["hours"][-1], step=6, fps=4)
+    args, _kw = card.served[-1]
+    assert not card.spawned, "changing the frame rate threw away a warm fan"
+    assert str(args[2]) == "4", "the served loop plays at the rota's rate, not the reader's"
+
+
+def test_a_backwards_or_out_of_range_pick_is_made_sense_of(card, tmp_path):
+    card.fcst_rng.set_handles(0, 48)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=36, hi=12, step=6, fps=8)          # handed over backwards
+    cmd, _anim = card.spawned[-1]
+    assert cmd[cmd.index("--fhr") + 1] == "12-36/6"
+    card.run_fan_loop(fps=6)                                # frames left to the fan
+    cmd, _anim = card.spawned[-1]
+    assert cmd[cmd.index("--fhr") + 1] == "0-48/6"
+    assert cmd[cmd.index("--fps") + 1] == "6"
+
+    # A RATE IS A WHOLE NUMBER OF FRAMES A SECOND, 1 to 10 (LOOP_FPS_MAX).
+    # The box on the page will not send anything else; the clamp here is so
+    # that nothing else can arrive by another road either.
+    for asked, made in ((99, "10"), (0, "1"), (-3, "1"), (2.6, "2")):
+        card.run_fan_loop(fps=asked)
+        cmd, _anim = card.spawned[-1]
+        assert cmd[cmd.index("--fps") + 1] == made, f"{asked} fps became {cmd[-1]}"
 
 
 # ---------------------------------------------------------------------------

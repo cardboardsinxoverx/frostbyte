@@ -3123,6 +3123,13 @@ def us_sector_key(label):
 
 
 FAN_MAX_FRAMES = 200
+# What the loop maker's frame-rate box may say (the Charts and Tropical
+# Models pages; see run_fan_loop / run_meso_loop). A whole number of frames a
+# second, one to ten: a weather loop is READ, and past ten frames a second a
+# front crosses the map faster than anyone can follow it. Module scope for
+# the same reason as the two above -- the stand-in hosts borrow the methods
+# that clamp with it.
+LOOP_FPS_MIN, LOOP_FPS_MAX = 1, 10
 # Pickers move in bursts — a region change repopulates the product menu, which
 # moves the product, which re-caps the range. Building on the first of those
 # would start a fan for a combination that existed for 40 ms. The rota waits
@@ -18339,7 +18346,11 @@ class WeatherLauncherApp(QMainWindow):
         # the reader to go and install ffmpeg.
         self._on_anim_result(
             os.path.dirname(paths[0]) if paths else "", len(paths),
-            warm["fps"], "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
+            # the rate that was ASKED for, not the one the rota happened to
+            # file the frames at: the player is the only place a served fan's
+            # frame rate is felt, there being no MP4 to carry it
+            spec.get("fps") or warm["fps"],
+            "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
             tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
         self._flash_status(
             f"\U0001f39e {spec['label']} — pre-built "
@@ -21648,8 +21659,9 @@ class WeatherLauncherApp(QMainWindow):
                 tab, "Make files, on the Charts page: Analysis or Forecast, "
                      "the region, Select Model and Select Run, a parameter, "
                      "and the forecast hours as a grid (a lit hour is one "
-                     "already built in the background). Generate this hour "
-                     "or Generate the loop + MP4, styled per the Saved-look "
+                     "already built in the background). Generate this hour, "
+                     "or Generate the loop + MP4 — which asks which frames "
+                     "to animate and how fast — styled per the Saved-look "
                      "dropdown; every chart a run makes lands on the Preview "
                      "tab. 🗺 on the chart (or M) swaps the world picker "
                      "into this half, and ⚙ Rows brings back the launcher "
@@ -28119,7 +28131,8 @@ class WeatherLauncherApp(QMainWindow):
             extra += ["--sector", "global"]
         return extra
 
-    def _fcst_anim_spec(self, a=None, b=None, lead=None):
+    def _fcst_anim_spec(self, a=None, b=None, lead=None, step=None,
+                        fps=None):
         """What a Browse-hours run IS, as data: ({command, key, frames, fps},
         None) or (None, why-not).
 
@@ -28136,7 +28149,12 @@ class WeatherLauncherApp(QMainWindow):
         hours of a 0-120 Blend fan said --model hrrr while the fan said
         --model gfs, so every piece filed under a key the rota never looked
         up, and the same piece rendered again for ever — HRRR frames in a GFS
-        fan, had it ever been found."""
+        fan, had it ever been found.
+
+        `step` and `fps` are the loop-maker's overrides — the Charts page's
+        Generate the loop + MP4, where the reader picks which frames to
+        animate and how fast they play. Left None they are the card's, which
+        is where every other caller reads them from."""
         region = self.fcst_region.currentText()
         script, subcommand = self._fcst_script_cmd(region)
         polar = self._fcst_is_polar(region)
@@ -28162,7 +28180,11 @@ class WeatherLauncherApp(QMainWindow):
                 lead = max(1, min(int(hi), SUBH_LAST_H))
             a = max(SUBH_STEP_MIN, int(lo) * 60) if a is None else int(a)
             b = min(int(hi), SUBH_LAST_H) * 60 if b is None else int(b)
-            step = SUBH_STEP_MIN
+            # Every quarter hour, or every Nth of them: a loop asked for at a
+            # coarser cadence skips WHOLE frames, because the HRRR posts
+            # nothing in between the quarter hours.
+            step = (SUBH_STEP_MIN if step is None else
+                    max(1, round(int(step) / SUBH_STEP_MIN)) * SUBH_STEP_MIN)
         else:
             a = lo if a is None else int(a)
             b = hi if b is None else int(b)
@@ -28178,7 +28200,8 @@ class WeatherLauncherApp(QMainWindow):
                              "+18:00." if by_min else ""))
         if not by_min:
             try:
-                step = max(1, int(self.fcst_step.currentText() or 6))
+                step = max(1, int(self.fcst_step.currentText() or 6)
+                           if step is None else int(step))
             except (TypeError, ValueError):
                 step = 6
         # THE FIRST HOUR THE CHART EXISTS AT. A window product's frame covers
@@ -28210,7 +28233,12 @@ class WeatherLauncherApp(QMainWindow):
         if not polar:       # the disc engines take neither flag
             self._maybe_boxology(args, subcommand)
             self._maybe_roads(args)
-        fps = self._read_fps(self.fcst_fps, 8)
+        try:
+            fps = (self._read_fps(self.fcst_fps, 8) if fps is None
+                   else str(max(LOOP_FPS_MIN,
+                                min(LOOP_FPS_MAX, int(float(fps))))))
+        except (TypeError, ValueError):
+            fps = self._read_fps(self.fcst_fps, 8)
         return {"command": [sys.executable, script] + args
                            + ["--animate", "--fps", fps],
                 "key": fan_key([sys.executable, script] + args),
@@ -28223,6 +28251,95 @@ class WeatherLauncherApp(QMainWindow):
                 "label": f"{self.fcst_map_type.currentText()} — {region} "
                          + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
                             if by_min else f"F{a:03d}–F{b:03d}")}, None
+
+    def _fan_generate(self, spec):
+        """Put the fan `spec` describes in front of the reader: the one the
+        rota already built, or a fresh render of it. Both the card's Generate
+        and the Charts page's loop-maker come through here, so "the fan I
+        asked for" means the same thing however it was asked for."""
+        # THE WARM FAN. If the rota (or an earlier run) already built this
+        # exact recipe and it is still inside the model's cadence, browse
+        # it now instead of rendering it again — which is the whole point
+        # of pre-building, and the only place the user ever sees it.
+        #
+        # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
+        # index is the minimal look, and the recipe key is argv, which
+        # carries no look: with Saved look on Broadcast, a Generate was
+        # answered with plate-less, watermark-less frames and no MP4. So
+        # a Broadcast Generate renders, as the dropdown says it does.
+        #
+        # Asked of the LOOK, not of _saved_look_env: that used to mean the
+        # same thing (every fan script took FB_LITE on Minimal), and
+        # stopped meaning it the day a run began writing both looks and
+        # the env went away -- a gate reading its truthiness then never
+        # opened, and every animated Generate rendered a fan it had.
+        warm = (self._fan_lookup(spec["key"])
+                if self.saved_look() == "minimal" else None)
+        # ...AND ONLY A FAN OF PRODUCTS. The rota's frames are drawn for
+        # the page's pane now (fb_pane): about 2000 px across with the
+        # type enlarged, which is not what a Generate makes and must not
+        # be handed back as if it were ("i want to keep the big size for
+        # the rendered or saved product", Evan, 2026-09-19). A frame says
+        # which it is in its own sidecar; one that does not say is the
+        # product it always was.
+        if warm:
+            import fb_model_web
+            if any(fb_model_web.look(p) == "pane"
+                   for p in warm["hours"].values()):
+                warm = None
+        # WHOLE, or not at all. A part-built fan is exactly right to
+        # browse on the model page, where the missing squares are visible
+        # and say so — and exactly wrong to hand to a player as "your
+        # animation", where the gaps would just be hours that silently
+        # are not there.
+        if warm and all(h in warm["hours"]
+                        for h in (spec.get("hours") or [])):
+            self._fan_serve(warm, spec)
+            return
+        self._spawn_job(spec["command"], want_anim=True)
+
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None):
+        """GENERATE THE LOOP + MP4, for the frames the reader picked.
+
+        The Charts page's loop button asks with a first and last frame, a
+        cadence and a frame rate; the card's own window, step and FPS box are
+        the defaults behind it and are NOT moved by the asking — picking ten
+        frames for an MP4 must not shrink the fan the page is browsing, nor
+        re-aim the rota onto it.
+
+        `lo`/`hi` count in the fan's own unit (hours, or minutes on a
+        sub-hourly HRRR fan), which is what the page's frame numbers are.
+        The blend is resolved against the WHOLE window's lead, so a loop cut
+        out of the middle of a fan is the same model as the frames on screen
+        rather than a shorter-range one (see _fcst_anim_spec)."""
+        whole, why = self._fcst_anim_spec()
+        if whole is None:
+            self._error(why)
+            return
+        hours = [int(h) for h in (whole.get("hours") or [])] or [0]
+        try:
+            a = hours[0] if lo is None else int(lo)
+            b = hours[-1] if hi is None else int(hi)
+        except (TypeError, ValueError):
+            a, b = hours[0], hours[-1]
+        if b < a:
+            a, b = b, a
+        spec, why = self._fcst_anim_spec(a=a, b=b, lead=whole.get("lead"),
+                                         step=step, fps=fps)
+        if spec is None:
+            self._error(why)
+            return
+        # ASKED FOR THE WHOLE FAN, BY ITS OWN FRAMES. The window is a range
+        # and the fan is the frames inside it, so 0-50/6 and 0-48/6 are the
+        # same six frames under two different argvs — and two different keys,
+        # which would leave the rota's warm fan unfindable by the very loop
+        # that covers it. Same frames means the card's own recipe.
+        if list(spec.get("hours") or []) == hours:
+            cmd = list(whole["command"])
+            if "--fps" in cmd:
+                cmd[cmd.index("--fps") + 1] = str(spec.get("fps"))
+            spec = dict(whole, fps=spec.get("fps"), command=cmd)
+        self._fan_generate(spec)
 
     def on_run_fcst(self):
         region = self.fcst_region.currentText()
@@ -28245,46 +28362,7 @@ class WeatherLauncherApp(QMainWindow):
             if spec is None:
                 self._error(why)
                 return
-            # THE WARM FAN. If the rota (or an earlier run) already built this
-            # exact recipe and it is still inside the model's cadence, browse
-            # it now instead of rendering it again — which is the whole point
-            # of pre-building, and the only place the user ever sees it.
-            #
-            # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
-            # index is the minimal look, and the recipe key is argv, which
-            # carries no look: with Saved look on Broadcast, a Generate was
-            # answered with plate-less, watermark-less frames and no MP4. So
-            # a Broadcast Generate renders, as the dropdown says it does.
-            #
-            # Asked of the LOOK, not of _saved_look_env: that used to mean the
-            # same thing (every fan script took FB_LITE on Minimal), and
-            # stopped meaning it the day a run began writing both looks and
-            # the env went away -- a gate reading its truthiness then never
-            # opened, and every animated Generate rendered a fan it had.
-            warm = (self._fan_lookup(spec["key"])
-                    if self.saved_look() == "minimal" else None)
-            # ...AND ONLY A FAN OF PRODUCTS. The rota's frames are drawn for
-            # the page's pane now (fb_pane): about 2000 px across with the
-            # type enlarged, which is not what a Generate makes and must not
-            # be handed back as if it were ("i want to keep the big size for
-            # the rendered or saved product", Evan, 2026-09-19). A frame says
-            # which it is in its own sidecar; one that does not say is the
-            # product it always was.
-            if warm:
-                import fb_model_web
-                if any(fb_model_web.look(p) == "pane"
-                       for p in warm["hours"].values()):
-                    warm = None
-            # WHOLE, or not at all. A part-built fan is exactly right to
-            # browse on the model page, where the missing squares are visible
-            # and say so — and exactly wrong to hand to a player as "your
-            # animation", where the gaps would just be hours that silently
-            # are not there.
-            if warm and all(h in warm["hours"]
-                            for h in (spec.get("hours") or [])):
-                self._fan_serve(warm, spec)
-                return
-            self._spawn_job(spec["command"], want_anim=True)
+            self._fan_generate(spec)
             return
         fhr = self._read_fhr(self.fcst_fhr)
         if fhr is None:
@@ -36524,6 +36602,18 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         threading.Thread(target=_probe, daemon=True).start()
 
     def on_run_meso(self):
+        """The Meso model row's own Generate. NO ARGUMENTS: it is wired to a
+        button, and a slot that takes one would be handed `checked`."""
+        self._meso_run()
+
+    def run_meso_loop(self, lo=None, hi=None, step=None, fps=None):
+        """GENERATE THE LOOP + MP4 on the Tropical Models page, for the frames
+        the reader picked — the loop maker's four numbers, made into one run
+        without moving the row's range slider or its FPS box (see
+        run_fan_loop, which does the same for the Charts page)."""
+        self._meso_run(lo=lo, hi=hi, step=step, fps=fps, animate=True)
+
+    def _meso_run(self, lo=None, hi=None, step=None, fps=None, animate=None):
         storm_id, _ = self._normalize_storm_id(self.meso_storm.text())
         if not storm_id:
             self._error("Enter a storm ID like 09W or WP092026.")
@@ -36540,11 +36630,28 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         m_cyc = re.fullmatch(r"(\d{8}) (\d{2})Z", cyc)
         if m_cyc:
             cyc = m_cyc.group(1) + m_cyc.group(2)
-        fps = self._read_fps(self.meso_fps, 8)
-        if self.meso_anim.isChecked():
+        # The row's boxes, unless the loop maker named something else.
+        try:
+            fps = (self._read_fps(self.meso_fps, 8) if fps is None
+                   else str(max(LOOP_FPS_MIN,
+                                min(LOOP_FPS_MAX, int(float(fps))))))
+        except (TypeError, ValueError):
+            fps = self._read_fps(self.meso_fps, 8)
+        if self.meso_anim.isChecked() if animate is None else animate:
             a, b = self.meso_rng.get()
+            try:
+                a = int(a if lo is None else lo)
+                b = int(b if hi is None else hi)
+            except (TypeError, ValueError):
+                a, b = self.meso_rng.get()
+            if b < a:
+                a, b = b, a
+            try:
+                every = str(max(1, int(step))) if step is not None else "6"
+            except (TypeError, ValueError):
+                every = "6"
             command = [sys.executable, script, "anim", storm_id, model, product, cyc,
-                       "6", fps, f"{a}-{b}"]
+                       every, fps, f"{a}-{b}"]
             self._spawn_job(command, want_anim=True)
             return
         fhr = (self.meso_fhr.currentText() or "0").strip() or "0"

@@ -610,6 +610,7 @@ class ModelBrowser(QWidget):
         if pinned:
             run_stamp = str(pinned)
         step_cb = getattr(owner, "fcst_step", None)
+        fps_e = getattr(owner, "fcst_fps", None)
         rng = getattr(owner, "fcst_rng", None)
         try:
             window = list(rng.get()) if rng is not None else [0, 0]
@@ -653,6 +654,12 @@ class ModelBrowser(QWidget):
             # a sub-hourly fan (the page labels a frame +2:15, not F135)
             "unit": str((spec or {}).get("unit") or "h"),
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
+            # the card's frame rate — where the loop-maker's FPS box starts
+            "fps": ((fps_e.text() if fps_e is not None else "") or "8"),
+            # the fan's OWN cadence in the unit above (the loop-maker offers
+            # multiples of it); the step combo counts hours even where the
+            # frames count minutes
+            "fan_step": int((spec or {}).get("step") or 0),
             "geo": geo_,
             "run_stamp": run_stamp,
             "why": why if (self._mode == "Forecast" and spec is None) else "",
@@ -1198,7 +1205,9 @@ class ModelBrowser(QWidget):
         elif kind == "build":
             self._build_fan()
         elif kind == "generate":
-            self._generate(str(ev.get("what") or ""), ev.get("hour"))
+            self._generate(str(ev.get("what") or ""), ev.get("hour"),
+                           lo=ev.get("lo"), hi=ev.get("hi"),
+                           step=ev.get("step"), fps=ev.get("fps"))
         elif kind == "save":
             self._save_hour(ev.get("hour"))
         elif kind == "fan":
@@ -1304,11 +1313,18 @@ class ModelBrowser(QWidget):
             self._aim()
         self.refresh()
 
-    def _generate(self, what="", hour=None):
+    def _generate(self, what="", hour=None, lo=None, hi=None, step=None,
+                  fps=None):
         """ONE Generate, running whichever row this page is standing on —
         and saying what it makes. The card's hidden Output radio used to
         decide still-or-loop behind the page's back; the page's two buttons
-        set it: this hour as a chart, or the window as a loop with an MP4."""
+        set it: this hour as a chart, or the window as a loop with an MP4.
+
+        A loop comes with the reader's own pick of frames — first, last,
+        every Nth, and the frame rate (`lo`/`hi` count in the page's unit).
+        Those go to the launcher's run_fan_loop, which makes that one recipe
+        WITHOUT moving the card's window: the fan on the page stays the fan
+        on the page, and the rota goes on filling it."""
         owner = self._owner
         if self._mode != "Forecast" and callable(getattr(owner, "_ana_aim", None)):
             # The Analysis side's Generate renders the chart again NOW and it
@@ -1323,6 +1339,14 @@ class ModelBrowser(QWidget):
         if self._mode == "Forecast":
             still = getattr(owner, "fcst_still", None)
             anim = getattr(owner, "fcst_anim", None)
+            if what == "fan" and (lo is not None or hi is not None
+                                  or step is not None or fps is not None):
+                loop = getattr(owner, "run_fan_loop", None)
+                if callable(loop):
+                    if anim is not None:
+                        anim.setChecked(True)   # the card says what it made
+                    loop(lo=lo, hi=hi, step=step, fps=fps)
+                    return
             if what == "fan" and anim is not None:
                 anim.setChecked(True)
             elif what == "still" and self._unit() == "min":
