@@ -544,6 +544,89 @@ GLOBE_TIME_PAST_H = 72
 GLOBE_LOOP_SPEEDS = ((1200, "1x"), (600, "2x"), (300, "4x"))
 GLOBE_LOOP_BACK_H = 24
 
+# HOW FAR BEHIND NOW A PAGE MAY BE before the pane says so out loud.
+#
+# The shipped sample has always announced itself (_seed_note): a real map of
+# the right product, but the sky on the day the build was cut, and the only
+# person who could tell was the one reading the header. A page off the CACHE
+# is in exactly that position and said nothing. A launch opens on the newest
+# globe on disk -- which is the whole reason the first screen is a drawn map
+# and not a blank pane -- and if the machine was off overnight that map is
+# yesterday's, under a readout saying "live analysis". Evan, 2026-09-20,
+# pointing at a globe valid 19 Sep 09Z at 06Z on the 20th: "here's what the
+# installed app is showing for time and date".
+#
+# Three hours, not one: the grid is hourly and a full rota sweep of the
+# parameter wall takes the better part of an hour, so the last product in a
+# sweep is legitimately an hour or two behind. Flagging that would be crying
+# wolf at the rota doing its job.
+GLOBE_STALE_H = 3
+
+# The 'valid' line every built page carries in its own payload
+# (fb_meso_global._meta_valid), in the two shapes it is written in: the hour
+# for an analysis globe, the minute for a storm globe. It sits about 21 kB
+# in, so the head read below never touches the other 24 MB.
+_PAGE_VALID_RE = re.compile(rb'"valid":\s*"([^"]{6,32})"')
+# HOUR FIRST, and the order is load-bearing: strptime reads "%H%M" off the
+# two digits of "09Z" as hour 0 minute 9, so the minute form tried first
+# turns every analysis globe into one a few minutes past midnight. The hour
+# form simply fails on "0617Z" (the literal Z lands on "17Z") and falls
+# through, which is the way round that cannot be wrong.
+_PAGE_VALID_FMTS = ("%d %b %Y %HZ", "%d %b %Y %H%MZ")
+_PAGE_VALID_HEAD = 65536
+_page_valid_cache = {}
+
+
+def page_valid_utc(path):
+    """The UTC time a built globe page CLAIMS, or None.
+
+    Read off the page's own payload rather than its mtime: the two agree to
+    within the minutes a build takes, but the payload is the claim the page
+    puts on screen, and it is the one the reader is being asked to believe.
+    A page browsed from the archive says the hour it was aimed at, which the
+    mtime would get wrong by however long ago you asked for it.
+
+    Cached on (path, mtime, size) because the rail's readout asks on every
+    refresh and the answer only changes when the file does."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    if key in _page_valid_cache:
+        return _page_valid_cache[key]
+    when = None
+    try:
+        with open(path, "rb") as fh:
+            m = _PAGE_VALID_RE.search(fh.read(_PAGE_VALID_HEAD))
+        if m:
+            said = m.group(1).decode("utf-8", "replace").strip()
+            for fmt in _PAGE_VALID_FMTS:
+                try:
+                    when = datetime.strptime(said, fmt).replace(
+                        tzinfo=timezone.utc)
+                    break
+                except ValueError:
+                    continue
+    except OSError:
+        when = None
+    if len(_page_valid_cache) > 64:
+        _page_valid_cache.clear()
+    _page_valid_cache[key] = when
+    return when
+
+
+def page_age_h(path, now=None):
+    """Whole hours between a page's claimed valid time and now, or None when
+    the page does not say. Negative for a page aimed ahead of the clock,
+    which is not a thing the archive-only rail can produce but is cheaper to
+    carry than to rule out."""
+    when = page_valid_utc(path)
+    if when is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    return int((now - when).total_seconds() // 3600)
+
 # How many drawn figures to hold. Each is a live matplotlib canvas of roughly
 # 8 MB, so this is a memory budget, not a guess: ~380 MB at the cap. It was
 # sized for the Forecast tab's hour fan (one product across 25 hours, with
@@ -2251,7 +2334,18 @@ class MesoPanel(QWidget):
         if lab is None:
             return
         if not parked:
-            lab.setText("⦿ live analysis")
+            # "Live" is about WHERE THE RAIL IS PARKED, not about how fresh
+            # the page under it happens to be -- it read the same over a
+            # four-minute globe and a four-day one, and the header's valid
+            # time was the reader's only clue. Say the age out loud once the
+            # page is behind enough to matter (GLOBE_STALE_H).
+            age = page_age_h(self._globe_path) if self._globe_path else None
+            if age is not None and age >= GLOBE_STALE_H:
+                when = page_valid_utc(self._globe_path)
+                lab.setText(f"⦿ live analysis · {when:%d %b %HZ} "
+                            f"({age} h old)")
+            else:
+                lab.setText("⦿ live analysis")
         elif self._globe_building == self._globe_when:
             # Aimed, not there yet: the pane still shows the hour it left,
             # and a readout naming the new hour over it would be a time
@@ -2814,6 +2908,19 @@ class MesoPanel(QWidget):
         # refresh replaces it within the minute and the line goes with it.
         if seed:
             self.status.setText(self._seed_note())
+        else:
+            # ...and a page off the cache is in the same position whenever it
+            # has fallen behind: a real map of the right product, wearing a
+            # valid time nobody reads, under a readout that says "live".
+            stale = self._stale_note(path)
+            if stale:
+                self.status.setText(stale)
+            elif self.status.text().startswith(self._STALE_HEAD):
+                # The fresh build landed. Take the warning down -- but only
+                # when the line still up is OUR warning; anything said since
+                # is newer news, the same rule refresh_seed_note follows.
+                self.status.setText("")
+        self._globe_time_label()
         self.stack.setCurrentWidget(self._globe_pane)
         self._globe_hold = True
         return True
@@ -2846,6 +2953,26 @@ class MesoPanel(QWidget):
                     "replaces this once they answer.")
         return (self._SEED_HEAD + " A current one is building now and will "
                 "replace it.")
+
+    _STALE_HEAD = "\U0001f310 Older analysis —"
+
+    def _stale_note(self, path):
+        """The status line under a CACHED globe that has fallen behind, or
+        "" while the page is current enough to pass without comment.
+
+        Only for the live end of the rail. A page the rail was deliberately
+        parked on is old on purpose -- that is what browsing the archive IS
+        -- and the readout already names the hour it went to.
+        """
+        if self._globe_when is not None:
+            return ""
+        age = page_age_h(path)
+        if age is None or age < GLOBE_STALE_H:
+            return ""
+        when = page_valid_utc(path)
+        return (f"{self._STALE_HEAD} this globe is valid "
+                f"{when:%d %b %HZ}, about {age} hours old. A current one is "
+                "building; it replaces this when it lands.")
 
     def refresh_seed_note(self):
         """Say the sample note again, now that the launcher knows whether

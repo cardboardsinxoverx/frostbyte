@@ -803,3 +803,116 @@ def test_the_temps_switch_is_gone_from_a_globe_panel():
     assert not hasattr(p, "temp_stamps")
     argv, why = p.build_command("mslp")
     assert why is None and "--temp-stamps" in argv, argv
+
+
+# ---------------------------------------------------------------------------
+# A CACHED GLOBE THAT HAS FALLEN BEHIND says so, the way the sample does
+#
+# The shipped sample has always announced itself. A page off the cache was in
+# exactly the same position and said nothing: a launch opens on the newest
+# globe on disk, and after a night with the machine off that is yesterday's
+# sky under a readout reading "live analysis". Evan, 2026-09-20, pointing at
+# a globe valid 19 Sep 09Z at 06Z on the 20th: "here's what the installed app
+# is showing for time and date".
+# ---------------------------------------------------------------------------
+def _valid_page(tmp_path, name, said):
+    """A built page carrying the 'valid' line fb_meso_global bakes in."""
+    return _page_file(tmp_path, name,
+                      blob='{"meta":{"valid": "' + said + '"},"tiles":[]}')
+
+
+def test_a_pages_claimed_valid_hour_is_read_off_the_page(tmp_path):
+    """Off the payload, not the mtime: an archived page says the hour it was
+    AIMED at, which the mtime gets wrong by however long ago you asked."""
+    from datetime import datetime, timezone
+    hour = _valid_page(tmp_path, "a.html", "19 Sep 2026 09Z")
+    assert fb_mapwin.page_valid_utc(hour) == \
+        datetime(2026, 9, 19, 9, tzinfo=timezone.utc)
+    # THE REGRESSION: "%H%M" reads the two digits of "09Z" as hour 0 minute
+    # 9, so the minute form tried first turns every analysis globe into one
+    # a few minutes past midnight. The storm globe's real minute form still
+    # has to parse.
+    minute = _valid_page(tmp_path, "b.html", "20 Sep 2026 0617Z")
+    assert fb_mapwin.page_valid_utc(minute) == \
+        datetime(2026, 9, 20, 6, 17, tzinfo=timezone.utc)
+    # A page that does not say, and one that is not there at all.
+    assert fb_mapwin.page_valid_utc(_page_file(tmp_path, "c.html")) is None
+    assert fb_mapwin.page_valid_utc(str(tmp_path / "gone.html")) is None
+    assert fb_mapwin.page_age_h(str(tmp_path / "gone.html")) is None
+    now = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
+    assert fb_mapwin.page_age_h(hour, now=now) == 21
+
+
+def test_a_stale_cached_globe_says_so_and_a_current_one_does_not(tmp_path):
+    """The notice is for the reader who would otherwise have to parse the
+    header to find out the map is a day old."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=21)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old)
+    said = p.status.text()
+    assert said.startswith(p._STALE_HEAD), said
+    assert "hours old" in said and "building" in said, said
+
+    # A page inside the window passes without comment -- the rota sweeping
+    # the parameter wall legitimately leaves the last product an hour or two
+    # behind, and flagging that would be crying wolf.
+    fresh = _valid_page(tmp_path, "fresh.html",
+                        (now - timedelta(hours=1)).strftime("%d %b %Y %HZ"))
+    p2 = _panel(_Owner())
+    assert p2.show_globe(fresh)
+    assert not p2.status.text().startswith(p2._STALE_HEAD), p2.status.text()
+
+
+def test_the_warning_comes_down_when_the_fresh_build_lands(tmp_path):
+    """...and only our own warning does. Anything said since is newer news,
+    the rule refresh_seed_note already follows."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=30)).strftime("%d %b %Y %HZ"))
+    new = _valid_page(tmp_path, "new.html", now.strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old) and p.status.text().startswith(p._STALE_HEAD)
+    assert p.show_globe(new)
+    assert p.status.text() == "", p.status.text()
+
+    assert p.show_globe(old) and p.status.text().startswith(p._STALE_HEAD)
+    p.status.setText("something newer")
+    assert p.show_globe(new)
+    assert p.status.text() == "something newer"
+
+
+def test_the_rail_readout_carries_the_age_of_a_stale_page(tmp_path):
+    """"Live" is about WHERE THE RAIL IS PARKED, not how fresh the page under
+    it is -- it read the same over a four-minute globe and a four-day one."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=21)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old)
+    said = p._globe_time_lab.text()
+    assert said.startswith("⦿ live analysis · "), said
+    assert "21 h old" in said, said
+
+    fresh = _valid_page(tmp_path, "fresh.html", now.strftime("%d %b %Y %HZ"))
+    assert p.show_globe(fresh)
+    assert p._globe_time_lab.text() == "⦿ live analysis"
+
+
+def test_an_archived_page_is_old_on_purpose_and_is_not_flagged(tmp_path):
+    """Browsing the archive IS asking for an older hour, and the readout
+    already names the hour it went to. A warning there would fire on every
+    step of the rail."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=30)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    p._globe_when = now - timedelta(hours=30)          # parked, on purpose
+    assert p.show_globe(old)
+    assert not p.status.text().startswith(p._STALE_HEAD), p.status.text()
+    assert not p._globe_time_lab.text().startswith("⦿ live analysis")
