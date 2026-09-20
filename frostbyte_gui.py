@@ -10107,16 +10107,11 @@ class AnimPlayer(QWidget):
         acl.addWidget(self.keep_frame_btn)
         self.mp4_btn = _btn("Open MP4", self.open_mp4, width=90, kind="outline")
         acl.addWidget(self.mp4_btn)
-        # The loop as a file you can send someone. An MP4 loses per-frame
-        # control and a folder of PNGs loses the ordering and the timing;
-        # this keeps both, in one file, with no player to install.
-        self.loop_html_btn = _btn("🌐 Save loop", self.save_html, width=110,
-                                  kind="outline")
-        self.loop_html_btn.setToolTip(
-            "Save this loop as a single self-contained web page — scrub, step, "
-            "rock, and blink any two frames against each other. Works with no "
-            "network and nothing installed, so it can be emailed as-is.")
-        acl.addWidget(self.loop_html_btn)
+        # NO "SAVE LOOP" HERE. It baked the frames into a self-contained web
+        # page and then OPENED that page -- a couple of minutes' encoding to
+        # put a second window in front of the reader showing the loop they
+        # were already scrubbing. The player on this bar is that page, and
+        # the frames are already on disk for 💾 Save on the bar above.
         v.addWidget(self.controls)
 
         self._timer = QTimer(self)
@@ -10481,56 +10476,6 @@ class AnimPlayer(QWidget):
         self._show(self._idx)
 
     # -- the loop as a file --------------------------------------------------
-    def save_html(self):
-        """Bake the current loop into one shareable HTML page.
-
-        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
-        re-encoding it takes a few seconds, which on the UI thread reads as the
-        app having hung mid-loop."""
-        paths = list(self._paths)
-        if len(paths) < 2:
-            self.owner._info("No loop to save",
-                             "Load an animation into the preview first.")
-            return
-        out_dir = self._dir or os.path.dirname(paths[0])
-        out_path = os.path.join(out_dir, "loop.html")
-        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
-        self.loop_html_btn.setEnabled(False)
-        self.loop_html_btn.setText("Saving…")
-        fps = self._fps
-
-        def _work():
-            # sig_invoke is the app's existing way back onto the GUI thread;
-            # no new signals needed for a one-shot job like this.
-            try:
-                import fb_loop_web
-                info = fb_loop_web.emit(
-                    out_path, paths,
-                    meta={"title": title,
-                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
-                    fps=fps)
-                self.owner.sig_invoke.emit(lambda: self._on_saved(info))
-            except Exception as e:                              # noqa: BLE001
-                msg = f"{type(e).__name__}: {e}"
-                self.owner.sig_invoke.emit(lambda: self._on_failed(msg))
-
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _reset_loop_btn(self):
-        self.loop_html_btn.setEnabled(True)
-        self.loop_html_btn.setText("🌐 Save loop")
-
-    def _on_saved(self, info):
-        """Opening the page IS the confirmation, so there is no dialog to
-        dismiss; what the export actually did (re-encoded? scaled?) rides in
-        the page's own header rather than in a message the user loses."""
-        self._reset_loop_btn()
-        self.owner._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
-
-    def _on_failed(self, msg):
-        self._reset_loop_btn()
-        self.owner._info("Could not save the loop", msg)
-
     def open_mp4(self):
         if self._mp4 and os.path.exists(self._mp4):
             try:
@@ -18321,9 +18266,9 @@ class WeatherLauncherApp(QMainWindow):
 
     _FAN_SERVED_MP4_NOTE = (
         "This loop was pre-built in the background, which makes the frames "
-        "and not an MP4. \U0001f310 Save loop keeps it as one shareable page. "
-        "An MP4 comes with a loop that Generate renders, which it always "
-        "does with Saved look on Broadcast.")
+        "and not an MP4. \U0001f4be Save on the bar above keeps the whole "
+        "folder of them. An MP4 comes with a loop that Generate renders, "
+        "which it always does with Saved look on Broadcast.")
 
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.

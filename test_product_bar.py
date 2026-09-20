@@ -20,9 +20,11 @@ someone who could not see the other six, spelling it its own way.
 
 WHAT IS DELIBERATELY NOT UNIFORM, so a later reader does not "fix" it:
 
-  * AnimPlayer's "Save loop" writes a self-contained loop PAGE, which is a
-    different artifact from the frame beside it. A shared word there would be
-    two things under one name, which is the problem, not the cure.
+  * The loop player's "Save loop" is gone (it baked the frames into a web
+    page and then opened that page, which is the loop the reader was already
+    scrubbing). The "🌐 Save" spelling stays allowed below: a surface that
+    writes a PAGE rather than copying a file is a different artifact, and a
+    shared word there would be two things under one name.
   * The product window keeps Save this AND Save all, because it has a deck.
     Both are in the family.
   * The Satellite & Radar globe's Save is not a file copy: its page carries
@@ -280,10 +282,22 @@ def test_no_surface_spells_the_standard_controls_for_itself():
             "a product surface is spelling %s for itself again" % gone)
 
 
+def test_the_loop_player_does_not_export_the_loop_it_is_playing():
+    """Evan, 2026-09-20: "its redundant and takes a couple of minutes to open
+    a new window of what youre already looking at". 🌐 Save loop baked the
+    frames into a self-contained page and then OPENED it -- minutes of
+    encoding to put a second player in front of someone using the first. The
+    frames are already on disk; 💾 Save on the bar above keeps the folder."""
+    import inspect
+    body = inspect.getsource(G.AnimPlayer)
+    assert "Save loop" not in body, "the loop player grew its page export back"
+    assert "fb_loop_web" not in body
+
+
 def test_every_save_on_a_product_surface_is_in_the_family():
-    """"Save loop" is allowed to differ -- it writes a self-contained loop
-    PAGE, which is a different artifact from the frame beside it -- but it
-    still has to READ as a save, and nothing on these surfaces may not.
+    """A surface that writes a PAGE rather than copying a file is allowed to
+    say so (🌐 rather than 💾) -- it is a different artifact -- but it still
+    has to READ as a save, and nothing on these surfaces may not.
 
     (The Guides tab's "Save a copy to read anywhere" is deliberately outside
     this: it exports the Weather School to a portable file and has nothing to

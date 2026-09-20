@@ -1215,6 +1215,73 @@ def _watermark_pixmap():
     return pm
 
 
+# How the FALLBACK save signs and labels a frame. _render_panel draws the
+# scene, which already carries all of this as vector items; this is for the
+# one path that cannot -- when the scene has been rebuilt out from under the
+# player, so there is no panel left whose rectangle would match the frames the
+# player is still holding. It gets the identity (what, when, who) painted into
+# the raster. What it still cannot have is the graticule: the degrees are laid
+# out against a panel's extent, and the extent is exactly what has gone.
+_STAMP_BAR_FRAC = 0.032
+_STAMP_BAR_MIN = 14
+_STAMP_BAR_MAX = 28
+
+
+def stamp_frame_furniture(img, line):
+    """A COPY of `img` with the data bar along its foot and the mark in its
+    bottom-right corner. Never raises: an unstamped frame beats no frame."""
+    if img is None or img.isNull():
+        return img
+    try:
+        out = img.copy()
+        h, w = out.height(), out.width()
+        bar_h = int(min(_STAMP_BAR_MAX,
+                        max(_STAMP_BAR_MIN, round(h * _STAMP_BAR_FRAC))))
+        p = QPainter(out)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            floor = bar_h if line else 0
+            pm = _watermark_pixmap()
+            if pm is not None and not pm.isNull():
+                mh = min(MapPanel._WM_MAX_PX,
+                         max(MapPanel._WM_MIN_PX, h * MapPanel._WM_FRAC))
+                scale = mh / max(1.0, float(pm.height()))
+                mw = pm.width() * scale
+                pad = MapPanel._WM_PAD_FRAC * mh
+                p.drawPixmap(QRectF(w - pad - mw, h - floor - pad - mh,
+                                    mw, mh), pm,
+                             QRectF(0, 0, pm.width(), pm.height()))
+            if line:
+                p.fillRect(QRect(0, h - bar_h, w, bar_h), QColor("#000000"))
+                p.fillRect(QRect(0, h - bar_h, w, max(1, bar_h // 14)),
+                           QColor(PAL["cyan"]))
+                f = QFont("DejaVu Sans Mono")
+                f.setStyleHint(QFont.StyleHint.Monospace)
+                f.setPointSizeF(MapPanel._BAR_PT)
+                avail = max(1.0, w - 2 * MapPanel._BAR_PAD)
+                fm = QFontMetricsF(f)
+                adv = fm.horizontalAdvance(line)
+                if adv > avail:
+                    f.setPointSizeF(max(MapPanel._BAR_PT_MIN,
+                                        MapPanel._BAR_PT * avail / adv))
+                    fm = QFontMetricsF(f)
+                    line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
+                                         int(avail))
+                p.setFont(f)
+                p.setPen(QColor(PAL["cyan"]))
+                p.drawText(QRect(0, h - bar_h, w, bar_h),
+                           int(Qt.AlignmentFlag.AlignCenter), line)
+        finally:
+            p.end()
+        return out
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[sector_map] frame furniture skipped "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        return img
+
+
 def _res_note(extent, cols):
     """'2.0 km' for a panel drape, or None.
 
@@ -7612,12 +7679,21 @@ class _MapImageryMixin:
         return "".join(keep).strip("_") or "sector_map"
 
     def _frame_images(self):
-        """The player's frames as bare drapes, oldest first -- the MAIN map's
-        image from each. A frame carries one pair per panel (the radar
-        insets ride along); the first is the map this window is about.
+        """The player's frames, oldest first -- the MAIN map's image from
+        each. A frame carries one pair per panel (the radar insets ride
+        along); the first is the map this window is about.
 
-        The FALLBACK for the save (see _render_panel): imagery with nothing
-        around it, which is what the save used to write.
+        The FALLBACK for the save (see _render_panel), for the one case that
+        cannot render the scene: a rebuild has taken the panels, so there is
+        no rectangle left that matches the frames the player is still
+        holding. It used to hand back the bare drape -- a picture of weather
+        with no bird, no channel, no minute and no mark on it, which is
+        exactly what the save was changed to stop writing. The identity is
+        painted into the raster instead (stamp_frame_furniture). The degrees
+        are the one thing it still cannot have: they are laid out against a
+        panel's extent, and the extent is what has gone.
+
+        A COPY every time -- the player is still showing these.
         """
         out = []
         for fr in (getattr(self, "_anim_frames", None) or []):
@@ -7625,8 +7701,11 @@ class _MapImageryMixin:
             if not pairs:
                 continue
             img = pairs[0][1] if isinstance(pairs[0], tuple) else None
-            if img is not None and not img.isNull():
-                out.append(img)
+            if img is None or img.isNull():
+                continue
+            strip = fr[2] if len(fr) > 2 else None
+            line = _databar_line(*strip) if strip else ""
+            out.append(stamp_frame_furniture(img, line))
         return out
 
     # -- what a saved frame is made of -------------------------------------

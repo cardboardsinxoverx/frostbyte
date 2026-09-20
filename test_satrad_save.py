@@ -187,6 +187,35 @@ def test_every_frame_of_a_loop_is_signed():
         assert _diff_box(img, bare) is not None, f"frame {i} went out unsigned"
 
 
+def test_the_fallback_save_is_signed_and_labelled_too():
+    """The one save that cannot render the scene: a rebuild has taken the
+    panels, so no rectangle left matches the frames the player is holding.
+    It used to hand back the bare drape -- weather with no bird, no channel,
+    no minute and no mark -- which is exactly what the save was changed to
+    stop writing."""
+    p = _panel()
+    mp = _loaded(p)
+    mp._cancelled = True                    # the scene went out from under it
+    assert p._save_panel() is None, "this test is not exercising the fallback"
+    got = p._frame_images()
+    assert got, "the fallback wrote nothing"
+    img = got[0]
+
+    # NOT the frame the player is still showing -- a copy.
+    assert img is not p._anim_frames[0][0][0][1]
+
+    # the bar along the foot...
+    bar_top = img.height() - sector_map._STAMP_BAR_MAX - 2
+    assert _cyan_pixels(img, 0, img.width(), bar_top, img.height()) > 30, \
+        "the fallback frame went out with no data bar"
+    # ...and the mark stamped into the raster, over on the right
+    plain = QImage(img.width(), img.height(), QImage.Format.Format_RGB32)
+    plain.fill(QColor(200, 40, 40))         # _loaded's own fill, unstamped
+    box = _diff_box(img, plain)
+    assert box is not None, "nothing was stamped onto the fallback frame"
+    assert box[2] > img.width() * 0.5, box
+
+
 def test_the_degrees_step_around_the_mark():
     """Every latitude is labelled on BOTH margins, so the copy that would be
     set half under the emblem is dropped and nothing is lost."""
