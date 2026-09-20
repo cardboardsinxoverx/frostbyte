@@ -136,7 +136,35 @@ remembered. Same 29 frontal features and 13 centers drawn.
 
 Measured on warm charts, lane conditions, after everything above.
 
-1. **Keep the upper-air interpolation** (the mirror of the surface blend
+### DONE the same day (Claude): idea 1, and a hazard found on the way
+
+**Upper-air interpolation kept** (`wm._interp_upper_to_grid` is now a wrapper
+over `_interp_upper_to_grid_work`; entries in `ana-uainterp`, 2 h).
+Keyed by a sha1 of EVERY array the gridder reads plus the mesh, so a hit is
+the same numbers: RAP base 0.87 s -> 0.02 s, RRFS tier 1.31 s -> 0.02 s, all
+six arrays identical (dtype and the boolean coverage included); a miss costs
++0.04-0.16 s to hash and store. Whole charts, SE sector, warm, pixel-identical
+with the cache off vs on (0 of ~2.0 M pixels, four charts):
+
+    wind500 6.4 -> 4.3 s    vort500 6.6 -> 4.5 s
+    wind850 3.7 s   rh850 3.8 s   omega700 4.3 s   (second chart of a level)
+
+Analysis only (`FORECAST_HOUR == 0`), meshes up to 600k cells, never a failed
+result, `FB_UA_INTERP_CACHE=0` is the old path, off under pytest. Because the
+key is the VALUES, `rh700` reused the RAP grid the omega chart had made even
+though its RAP bytes came from a different (5-variable) reply. Tests:
+`test_ua_interp_cache.py` (8).
+
+**Hazard fixed in `fb_ncss_cache.fetch_once`:** the Charts page kills a lane
+the moment the reader picks another product. A lane killed mid-download left
+its `.fetching` marker, and the chart the reader had just asked for -- wanting
+the same RTMA box -- would have waited out `INFLIGHT_WAIT_S` (150 s) on a
+download nobody was making. The marker already held its maker's pid; a waiter
+now checks that pid is alive (POSIX only: `os.kill(pid, 0)` TERMINATES a
+process on Windows, so there the clock still decides) and takes over at once.
+Test: `test_a_marker_whose_maker_was_killed_is_not_waited_on`.
+
+1. ~~**Keep the upper-air interpolation**~~ DONE, see above. (the mirror of the surface blend
    cache). `_interp_upper_to_grid` + `interp` are 2.4 s of a 6.2 s `wind500`
    (39%), twice per chart (RAP, then the RRFS tier), and ~45 of the catalog's
    upper-air charts share a level with another chart in the same hour (500 mb
@@ -209,6 +237,7 @@ Lane-level (nice 10, real network; do not launch a second GUI):
 | Env | Default | Effect |
 |---|---|---|
 | `FB_SFC_BLEND_CACHE=0` | on | old blend every chart |
+| `FB_UA_INTERP_CACHE=0` | on | upper-air gridder runs every chart |
 | `FB_NCSS_PARALLEL=1` | 3 | serial NCSS downloads (groups still split) |
 | `FB_GEOCLIP=0` | on | Claude's base-map cache off |
 | `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |

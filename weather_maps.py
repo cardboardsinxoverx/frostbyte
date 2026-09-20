@@ -12342,7 +12342,102 @@ def _interp_regular_to_grid(model, grid_x, grid_y, axes):
     return tuple(out) + (cov,)
 
 
+# --- the upper-air interpolation, kept -------------------------------------
+# After the downloads were kept (fb_ncss_cache) and the base map stopped being
+# re-read (fb_geoclip), THIS was the largest thing left in an upper-air chart:
+# 2.4 s of a 6.2 s 500 mb wind chart (2026-09-20), a Delaunay triangulation of
+# ~150,000 RAP points and five interpolations onto the display mesh, then the
+# same again for the 3 km RRFS tier. And it is the same work for every chart
+# of a level: seven charts share 500 mb in the catalog, eleven share 850 --
+# each its own process, each triangulating the same points an hour long.
+#
+# _interp_upper_to_grid is PURE: arrays in, arrays out, nothing registered
+# with the banner, no omega or model-swap side channel (those live in
+# blend_upper_air_models, which is why the cache is here and not there; see
+# the surface blend's lost header, _sfc_blend_load). So its result is kept by
+# a hash of EXACTLY what it reads -- every input array and the mesh -- and a
+# hit is the same numbers, not nearly the same.
+#
+#   * analysis only (FORECAST_HOUR == 0): a forecast frame is rendered once,
+#     and its entry would be written and never read;
+#   * frames up to _UA_INTERP_MAX_CELLS: a planet-sized mesh takes the fast
+#     regular-grid road already, and packing 40 MB costs more than it saves;
+#   * FB_UA_INTERP_CACHE=0 is the old path; off under pytest like the rest.
+_UA_INTERP_VERSION = 1         # bump when the gridder's arithmetic changes
+_UA_INTERP_MAX_CELLS = 600_000
+_UA_INTERP_FIELDS = ('hgt', 'u', 'v', 'temp', 'rh', 'cov')
+
+
+def _ua_interp_key(model, grid_x, grid_y):
+    """Cache key for one call, or (None, None) when it is not to be kept."""
+    if FORECAST_HOUR != 0 or not model or model.get('hgt') is None:
+        return None, None
+    if os.environ.get("FB_UA_INTERP_CACHE", "1").strip().lower() in (
+            "0", "off", "no", "false"):
+        return None, None
+    try:
+        import hashlib
+        import fb_ncss_cache as nc
+        if not nc.enabled() or np.size(grid_x) > _UA_INTERP_MAX_CELLS:
+            return None, None
+        h = hashlib.sha1()
+        h.update(repr((_UA_INTERP_VERSION, _REGULAR_GRID_MIN_PTS)).encode())
+        for name in ('lon', 'lat', 'hgt', 'temp', 'u', 'v', 'rh'):
+            a = model.get(name)
+            if a is None:
+                h.update(f"{name}:none;".encode())
+                continue
+            # np.asarray, as the gridder's own strip() reads it: a masked
+            # array's DATA, mask and all ignored. The key is what is read.
+            a = np.ascontiguousarray(np.asarray(a), dtype='float64')
+            h.update(f"{name}:{a.shape};".encode())
+            h.update(a.tobytes())
+        for g in (grid_x, grid_y):
+            g = np.ascontiguousarray(np.asarray(g), dtype='float64')
+            h.update(f"grid:{g.shape};".encode())
+            h.update(g.tobytes())
+        bucket = nc.hour_bucket()
+        return nc, nc.arrays_key('ana-uainterp', bucket, 'interp',
+                                 {'sha1': h.hexdigest()})
+    except Exception:
+        return None, None
+
+
 def _interp_upper_to_grid(model, grid_x, grid_y):
+    """_interp_upper_to_grid_work, kept on disk for the hour (see above)."""
+    nc, k = _ua_interp_key(model, grid_x, grid_y)
+    if k is None:
+        return _interp_upper_to_grid_work(model, grid_x, grid_y)
+    made = []
+
+    def work():
+        r = _interp_upper_to_grid_work(model, grid_x, grid_y)
+        made.append(r)
+        if r is None:
+            return b''                       # a failure is never kept
+        return nc.arrays_pack(dict(zip(_UA_INTERP_FIELDS, r)))
+
+    try:
+        raw, hit = nc.fetch_once(k, work, what="upper-air interpolation")
+    except Exception as e:
+        logging.debug(f"ua interp cache: {e}")
+        return made[0] if made else _interp_upper_to_grid_work(
+            model, grid_x, grid_y)
+    if not hit:
+        return made[0] if made else None
+    try:
+        d = nc.arrays_unpack(raw, _UA_INTERP_FIELDS)
+        if any(d[f] is None for f in _UA_INTERP_FIELDS) \
+                or d['hgt'].shape != np.shape(grid_x):
+            raise ValueError("incomplete entry")
+        d['cov'] = d['cov'].astype(bool)
+    except Exception:
+        return _interp_upper_to_grid_work(model, grid_x, grid_y)
+    logging.info("    Reusing this level's interpolation already on disk.")
+    return tuple(d[f] for f in _UA_INTERP_FIELDS)
+
+
+def _interp_upper_to_grid_work(model, grid_x, grid_y):
     """Interpolate a fetched upper-air dict (native 2-D lat/lon points) onto the
     display grid. Returns (hgt, u, v, temp, rh, coverage) where `coverage` is
     the boolean mask of cells INSIDE the model's data hull (LinearND-valid,

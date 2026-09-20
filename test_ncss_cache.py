@@ -276,3 +276,39 @@ def test_arrays_round_trip_with_absent_fields(scratch):
     back = nc.arrays_unpack(nc.arrays_pack(d), ("lat", "hgt", "rh", "u"))
     np.testing.assert_array_equal(back["lat"], d["lat"])
     assert back["rh"] is None and back["u"] is None
+
+
+def test_a_marker_whose_maker_was_killed_is_not_waited_on(scratch):
+    """The Charts page kills a lane when the reader picks something else. A
+    lane killed mid-download leaves its marker, and the chart the reader just
+    asked for -- wanting the same box -- used to wait out INFLIGHT_WAIT_S
+    (150 s) on a download nobody was making."""
+    import subprocess
+    import sys
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()                                   # a pid that is no longer live
+    k = fb_fcst_cache.key("ana-ncss", "2026092013", "ncss", {"q": 3}, ext="nc")
+    path = fb_fcst_cache.local_path(k)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".fetching", "w") as f:
+        f.write(str(gone.pid))
+    t0 = time.time()
+    raw, hit = nc.fetch_once(k, lambda: b"m" * 100)
+    assert (raw, hit) == (b"m" * 100, False)
+    assert time.time() - t0 < 2.0, "waited on a dead process's marker"
+
+    # ...and a marker whose maker IS alive is still waited on
+    k2 = fb_fcst_cache.key("ana-ncss", "2026092013", "ncss", {"q": 4}, ext="nc")
+    p2 = fb_fcst_cache.local_path(k2)
+    with open(p2 + ".fetching", "w") as f:
+        f.write(str(os.getpid()))
+    import threading
+
+    def land():
+        time.sleep(0.4)
+        fb_fcst_cache.store(k2, b"y" * 200)
+        os.remove(p2 + ".fetching")
+
+    threading.Thread(target=land).start()
+    raw, hit = nc.fetch_once(k2, lambda: b"never" * 40)
+    assert hit is True and raw == b"y" * 200

@@ -303,9 +303,38 @@ def believable(data, query, ds_name, bucket, written_at, now=None):
     return now - written_at < NEAR_MISS_TTL_S
 
 
+def _marker_owner_alive(marker):
+    """Is the process that left this marker still running? True when that
+    cannot be told (no pid in it, or a platform where asking is not safe:
+    os.kill(pid, 0) TERMINATES the process on Windows)."""
+    if os.name != "posix":
+        return True
+    try:
+        with open(marker, "r") as f:
+            pid = int((f.read() or "0").strip())
+    except (OSError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True                  # it exists; it is just not ours to signal
+    return True
+
+
 def _wait_for(path, marker):
     """Another process is downloading this entry: wait for it. True when the
-    entry is there at the end."""
+    entry is there at the end.
+
+    ONLY WHILE THAT PROCESS LIVES. The Charts page kills a lane the moment
+    the reader picks something else (_ana_aim, _fan_aim), and a lane killed
+    mid-download leaves its marker behind. Waiting on the clock alone, the
+    next chart -- the one the reader just asked for, wanting the same RTMA
+    box -- sat out INFLIGHT_WAIT_S on a download nobody was making. The
+    marker holds its maker's pid, so the wait ends when the maker does."""
     t0 = time.time()
     while time.time() - t0 < INFLIGHT_WAIT_S:
         if os.path.exists(path):
@@ -315,6 +344,12 @@ def _wait_for(path, marker):
                 return False
         except OSError:
             return os.path.exists(path)      # marker gone: done, or gave up
+        if not _marker_owner_alive(marker):
+            try:
+                os.remove(marker)            # nobody is coming back for it
+            except OSError:
+                pass
+            return os.path.exists(path)
         time.sleep(0.25)
     return os.path.exists(path)
 
@@ -360,7 +395,8 @@ def fetch_once(k, download, check=None, what="reply", as_path=False):
     if raw is not None:
         return raw, True
     try:
-        fresh_marker = time.time() - os.path.getmtime(marker) < INFLIGHT_STALE_S
+        fresh_marker = (time.time() - os.path.getmtime(marker) < INFLIGHT_STALE_S
+                        and _marker_owner_alive(marker))
     except OSError:
         fresh_marker = False
     if fresh_marker and not os.path.exists(path):
