@@ -1472,3 +1472,27 @@ def test_the_analysis_side_keeps_every_model(host):
     _ens_row(owner, "500 mb Height Mean & Spread")
     mb._mode = "Analysis"
     assert not any(m["off"] for m in mb._models())
+
+
+def test_the_analysis_pane_prints_the_reason_the_rota_gives(host):
+    """The Analysis side's empty pane is the rota's sentence (rota_hint), so
+    a refusal or a failed render reaches the reader through the same slot
+    that used to say only "<product> renders in the background and appears
+    here" — which, for a chart the rota could not even ask for, it never
+    would (frostbyte_gui._ana_state)."""
+    owner, mb = host
+    mb.apply_event({"kind": "mode", "value": "Analysis"})
+    owner._ana_state = lambda: ("refused", "Script not found: nothing")
+    st = mb.payload()
+    assert st["empty"] == "Script not found: nothing"
+    assert st["rota"] == "refused"
+    assert not st["building"], "a refusal is not a render in flight"
+
+    owner._ana_state = lambda: ("cooldown", "The RAP has not posted an "
+                                            "analysis for this hour yet. "
+                                            "The rota tries again in 8 min.")
+    assert "RAP has not posted" in mb.payload()["empty"]
+
+    # ...and with nothing wrong, the slot says what it always said.
+    owner._ana_state = lambda: ("idle", "")
+    assert "appears here" in mb.payload()["empty"]

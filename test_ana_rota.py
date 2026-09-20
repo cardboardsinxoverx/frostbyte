@@ -107,6 +107,7 @@ class Page:
     def __init__(self):
         self._mode = "Analysis"
         self.refreshed = 0
+        self.said = []
 
     def _region_spec(self):
         return ("eu", "EU", "EU")
@@ -114,14 +115,23 @@ class Page:
     def refresh(self):
         self.refreshed += 1
 
+    def _say(self, text):
+        self.said.append(text)
+
 
 class Owner(QWidget):
     """One analysis row and the launcher's own lane methods."""
     _MESO_MENU_ROWS = {"eu": ("eu_map_group", "eu_map_type", "on_run_eu")}
     for _n in ("_spawn_job", "_error", "_ana_command", "_ana_row", "_ana_spec",
                "_ana_candidates", "_ana_lookup", "_ana_state", "_ana_aim",
-               "_ana_tick", "_ana_done", "_ana_read"):
-        locals()[_n] = getattr(G.WeatherLauncherApp, _n)
+               "_ana_tick", "_ana_done", "_ana_read", "_ana_say_failed",
+               "_fan_complaint"):
+        # Off __dict__, not getattr: _fan_complaint is a @staticmethod, and
+        # getattr hands back the bare function — which a class body then
+        # binds as an ordinary method, so `self` arrives as its first
+        # argument. test_fan_rota.Card borrows the same way for the same
+        # reason.
+        locals()[_n] = G.WeatherLauncherApp.__dict__[_n]
     del _n
 
     def __init__(self):
@@ -469,3 +479,142 @@ def test_an_engine_can_retire_its_whole_catalog_without_touching_another():
     for other in ("us_weather_maps.py", "eu_weather_maps.py",
                   "atl_weather_maps.py", "forecast_maps.py"):
         assert mark not in R.key(["/py", "/x/" + other, "mslp"]), other
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — the Analysis side of "its not saying whats wrong either": a
+# render that produced no chart, and a row that will not give a command
+# ---------------------------------------------------------------------------
+def _fail_with(owner, tmp_path, log, code=0):
+    """The lane in flight finishes having saved nothing, narrating `log`."""
+    spec = owner._ana_spec_now
+    owner._ana_out = [log]
+    owner._ana_done(spec, code, owner._ana_proc)
+    return spec
+
+
+ENGINE_SAID = ("2026-09-20 05:40:01,001 INFO fetching RAP\n"
+               "2026-09-20 05:40:22,009 ERROR The RAP has not posted an "
+               "analysis for this hour yet; try the hour before it.\n")
+
+
+def test_a_render_that_made_no_chart_says_what_the_engine_said(owner, tmp_path):
+    """Exit 0 with no ✅ line is a failure, and it used to be a silent one:
+    the pane went on saying "300 mb Wind Speed renders in the background and
+    appears here" while the rota sat out its cooldown. The engine's own
+    sentence is what the reader never had."""
+    owner._ana_aim()
+    _fail_with(owner, tmp_path, ENGINE_SAID)
+    assert owner.model_browser.said, "the page was told nothing"
+    assert "RAP has not posted" in owner.model_browser.said[-1]
+
+    # ...and it goes on saying it while the cooldown runs, because that is
+    # the whole time the reader is looking at an empty pane.
+    word, sentence = owner._ana_state()
+    assert word == "cooldown"
+    assert "RAP has not posted" in sentence and "tries again in" in sentence
+
+    # A render that works clears it.
+    owner._ana_aim(force=True)
+    _land(owner, tmp_path)
+    assert owner._ana_state()[0] == "fresh"
+    assert not owner._ana_failed_why
+
+
+def test_a_render_with_nothing_to_quote_still_says_it_failed(owner, tmp_path):
+    """An engine that dies without a word is still an answer — and a worse
+    one, so the page must not go quiet for it."""
+    owner._ana_aim()
+    _fail_with(owner, tmp_path, "some narration and then nothing\n", code=1)
+    assert "rendered no chart" in owner.model_browser.said[-1]
+    assert "exit 1" in owner._ana_state()[1]
+
+
+def test_only_the_chart_on_screen_is_said_but_all_of_it_is_journalled(
+        owner, tmp_path, monkeypatch):
+    """The walk covers the whole catalog, so a failure three groups down is
+    not news anyone asked for — the page speaks for the chart it is showing.
+    The JOURNAL takes every one of them: who is looking decides what is said,
+    not what a bug report may contain."""
+    filed = []
+    monkeypatch.setattr(G, "_journal",
+                        lambda where, msg, **k: filed.append((where, msg)))
+    owner._ana_aim()
+    spec = owner._ana_spec_now
+    owner.eu_map_type.setCurrentText("500 mb Wind Speed")   # the reader moved
+    owner._ana_out = [ENGINE_SAID]
+    owner._ana_done(spec, 0, owner._ana_proc)
+    assert not owner.model_browser.said, "spoke for a chart nobody is on"
+    assert filed and "RAP has not posted" in filed[-1][1]
+    assert filed[-1][0] == "analysis: 300 mb Wind Speed"
+
+
+def test_a_row_that_will_not_give_a_command_says_why(owner, monkeypatch):
+    """The row refuses through _error, which the rota intercepts so no dialog
+    is raised — and the sentence used to end there as one INFO line, leaving
+    the page promising a chart the rota could not even ask for."""
+    filed = []
+    monkeypatch.setattr(G, "_journal",
+                        lambda where, msg, **k: filed.append((where, msg)))
+    owner.eu_map_type.setCurrentText("No Such Chart")
+    assert owner._ana_spec() is None
+    word, sentence = owner._ana_state()
+    assert word == "refused"
+    assert sentence == "Script not found: nothing"
+    assert filed and filed[-1][1] == "Script not found: nothing"
+
+    # ...and a row that CAN answer leaves no stale reason behind it.
+    owner.eu_map_type.setCurrentText("300 mb Wind Speed")
+    assert owner._ana_spec() is not None
+    assert owner._ana_state()[0] != "refused"
+    assert not owner._ana_why
+
+
+def test_a_standing_refusal_is_filed_once_not_once_a_lap(owner, monkeypatch):
+    """The walk asks the row for EVERY label in its catalog, and the page
+    asks again on every refresh. A row that always refuses would otherwise
+    file the same line a few hundred times an hour and bury everything else
+    in the journal."""
+    filed = []
+    monkeypatch.setattr(G, "_journal",
+                        lambda where, msg, **k: filed.append((where, msg)))
+    owner.eu_map_type.setCurrentText("No Such Chart")
+    for _ in range(25):
+        owner._ana_spec()
+        owner._ana_state()
+    assert len(filed) == 1, filed
+
+    # ...and a DIFFERENT reason from the same row is news again.
+    owner.on_run_eu = lambda: owner._error("The RAP feed is unreachable")
+    owner._ana_spec()
+    assert len(filed) == 2
+    assert filed[-1][1] == "The RAP feed is unreachable"
+
+
+# _fan_complaint is shared by both rotas (_fan_say_failed / _ana_say_failed);
+# it is exercised here because this is where the engines that trip its
+# awkward cases live.
+@pytest.mark.parametrize("log,want", [
+    # what an engine says on purpose
+    ("2026-09-20 05:40:01,001 INFO fetching RAP\n"
+     "2026-09-20 05:40:22,009 ERROR The RAP has not posted this hour yet.\n",
+     "The RAP has not posted this hour yet."),
+    # ...the last one, where it says several
+    ("2026-09-20 05:40:01,001 ERROR first\n"
+     "2026-09-20 05:40:02,001 ERROR second\n", "second"),
+    # a WRONG COMMAND, which never reaches the logger at all — and is our
+    # bug rather than the weather's, so it is the one most worth surfacing
+    ("usage: eu_weather_maps.py [-h] {mslp,wind300}\n"
+     "eu_weather_maps.py: error: argument command: invalid choice: 'thetae850'\n",
+     "argument command: invalid choice: 'thetae850'"),
+    # a traceback: the worst case, and still better than silence
+    ("Traceback (most recent call last):\n"
+     "  File \"weather_maps.py\", line 9312, in run_mslp\n"
+     "KeyError: 'Pressure_reduced_to_MSL_msl'\n",
+     "KeyError: 'Pressure_reduced_to_MSL_msl'"),
+    # ...and nothing quotable is "" — the caller says exit code instead
+    ("rendering\nstill rendering\n", ""),
+    ("", ""),
+])
+def test_the_engines_own_sentence_is_what_gets_quoted(owner, log, want):
+    assert owner._fan_complaint(log.splitlines()) == want

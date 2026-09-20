@@ -18729,15 +18729,29 @@ class WeatherLauncherApp(QMainWindow):
     def _fan_complaint(lines):
         """The engine's own last complaint out of a piece's narration, or "".
 
-        forecast_maps logs "<date> <time> ERROR <sentence>", and its refusals
-        are written to be read by a person ("...Switch the model to GEFS
-        Ensemble."). So when a piece rendered nothing, the honest thing to
-        put in front of the reader is the engine's sentence rather than a
-        shrug of our own."""
-        for ln in reversed(list(lines or [])):
-            m = re.match(r"^\S+ \S+ (?:ERROR|CRITICAL) (.+)$", ln.strip())
-            if m and m.group(1).strip():
-                return m.group(1).strip()
+        The engines log "<date> <time> ERROR <sentence>" (forecast_maps and
+        weather_maps share the format), and their refusals are written to be
+        read by a person: "...Switch the model to GEFS Ensemble." So when a
+        render produced nothing, the honest thing to put in front of the
+        reader is the engine's own sentence rather than a shrug of ours.
+
+        Three shapes, in the order they deserve to be quoted. A logged ERROR
+        is the engine saying something deliberately. An argparse refusal
+        ("invalid choice: 'thetae850'") never reaches the logger at all and
+        is the shape a WRONG COMMAND takes — which is our bug, not the
+        weather's, and the most worth surfacing. A traceback's last line is
+        the worst case and still beats silence.
+
+        Shared by both rotas (_fan_say_failed, _ana_say_failed)."""
+        rows = [ln.rstrip() for ln in (lines or []) if ln.strip()]
+        for rx, group in (
+                (re.compile(r"^\S+ \S+ (?:ERROR|CRITICAL) (.+)$"), 1),
+                (re.compile(r"^\S*[\w.]+: error: (.+)$"), 1),
+                (re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception): .+)$"), 1)):
+            for ln in reversed(rows):
+                m = rx.match(ln.strip())
+                if m and m.group(group).strip():
+                    return m.group(group).strip()
         return ""
 
     def _fan_say_failed(self, page, spec, lines, code, aimed_away):
@@ -18946,6 +18960,7 @@ class WeatherLauncherApp(QMainWindow):
         was = tcb.currentIndex()
         blocked = tcb.blockSignals(True)
         self._cmd_capture = []
+        self._cmd_refusal = ""
         lent = None
         try:
             if label is not None:
@@ -18962,6 +18977,8 @@ class WeatherLauncherApp(QMainWindow):
             got = list(self._cmd_capture)
         except Exception:                                 # noqa: BLE001
             logging.exception("analysis rota: %s would not give its command", key)
+            self._cmd_refusal = ("the row raised while being asked for its "
+                                 "command — see the log")
             got = []
         finally:
             self._cmd_capture = None
@@ -18969,7 +18986,34 @@ class WeatherLauncherApp(QMainWindow):
                 tcb.removeItem(lent)
             tcb.setCurrentIndex(was)
             tcb.blockSignals(blocked)
-        return got[0] if got else None
+        if got:
+            self._ana_why = ""
+            return got[0]
+        # NO COMMAND IS AN ANSWER, and it has a reason. The row said it (to a
+        # dialog that was never shown, because nobody pressed anything), and
+        # without it the Charts page tells the reader for ever that this
+        # chart "renders in the background and appears here" while the rota
+        # cannot even ask for it. Carried out on _ana_why, which is what
+        # _ana_state puts on the page, and journalled once here: a row that
+        # will not answer is a problem whether or not anyone is looking.
+        why = getattr(self, "_cmd_refusal", "") or ""
+        self._ana_why = why
+        # ONCE PER ROW, PER REASON. The walk asks the row for EVERY label in
+        # its catalog (_ana_candidates) and the page asks again on every
+        # refresh, so a row that always refuses would otherwise file the same
+        # line a few hundred times an hour and drown everything else in the
+        # journal. A refusal is a standing fact about the row; it is news the
+        # first time, and again if the reason changes.
+        seen = getattr(self, "_ana_refusals_seen", None)
+        if seen is None:
+            seen = self._ana_refusals_seen = set()
+        mark = (key, label, why)
+        if mark not in seen:
+            seen.add(mark)
+            _journal(f"analysis: {label or key}",
+                     why or "the row gave no command for this chart",
+                     level="REFUSED")
+        return None
 
     def _ana_row(self):
         """(region key, group, product combo) the Charts page stands on."""
@@ -18992,12 +19036,15 @@ class WeatherLauncherApp(QMainWindow):
         {key, label, region, command}; None where the row has none."""
         if fb_ana_rota is None:
             return None
+        self._ana_why = ""
         region, _group, tcb = self._ana_row()
         if region is None or tcb is None:
             return None
         name = label if label is not None else tcb.currentText()
         if not name:
             return None
+        # _ana_command sets _ana_why when it has nothing to give — the row's
+        # own sentence, which _ana_state then puts in front of the reader.
         cmd = self._ana_command(region, label)
         if not cmd:
             return None
@@ -19056,7 +19103,11 @@ class WeatherLauncherApp(QMainWindow):
         chart on screen — building / queued / cooldown / fresh / idle."""
         spec = self._ana_spec()
         if spec is None:
-            return "", ""
+            # THE ROW WOULD NOT GIVE A COMMAND. This used to be two empty
+            # strings, and the page fell through to "<product> renders in the
+            # background and appears here" — which it never would.
+            why = getattr(self, "_ana_why", "") or ""
+            return ("refused", why) if why else ("", "")
         busy = getattr(self, "_ana_spec_now", None)
         if getattr(self, "_ana_proc", None) is not None and busy:
             if busy["key"] == spec["key"]:
@@ -19066,9 +19117,15 @@ class WeatherLauncherApp(QMainWindow):
         cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])
         if cool and cool[1] > time.time():
             mins = int((cool[1] - time.time()) // 60) + 1
-            return "cooldown", (f"The last render of {spec['label']} failed; "
-                                f"the rota tries again in {mins} min. "
-                                "Generate tries now.")
+            # ...and WHAT the engine said about it, where it said anything.
+            # "The last render failed" is the one fact the reader already had
+            # from the empty pane; the engine's own sentence is the one they
+            # did not (see _ana_done, which keeps it).
+            said = (getattr(self, "_ana_failed_why", None) or {}).get(spec["key"])
+            return "cooldown", ((f"{said} " if said else
+                                 f"The last render of {spec['label']} failed. ")
+                                + f"The rota tries again in {mins} min; "
+                                  "Generate tries now.")
         if self._ana_lookup(fresh=True) is not None:
             return "fresh", ""
         if getattr(self, "_runners", None):
@@ -19209,6 +19266,44 @@ class WeatherLauncherApp(QMainWindow):
             return          # the C++ half died first, or a stand-in process
         self._ana_out.append(text)
 
+    def _ana_say_failed(self, page, spec, text, code):
+        """A render that produced no chart, said out loud and written down.
+
+        The fan side's _fan_say_failed, for the Analysis half of the same
+        page. The engine's own complaint is the whole value here: the page
+        already had "the last render failed" from the cooldown line, and
+        never had the sentence that says what it failed ON. It is kept per
+        recipe so the cooldown line can go on saying it for the ten minutes
+        the reader is looking at an empty pane (_ana_state).
+
+        JOURNALLED WHATEVER IS ON SCREEN, like the fan's: who is looking
+        decides what is SAID, not what a bug report may contain."""
+        lines = str(text or "").splitlines()
+        why = self._fan_complaint(lines)
+        # `or {}` would have written into a throwaway the moment the ledger
+        # was empty, which is every FIRST failure — the one that matters.
+        said = getattr(self, "_ana_failed_why", None)
+        if said is None:
+            said = self._ana_failed_why = {}
+        said[spec["key"]] = (why or f"{spec['label']} rendered no chart "
+                                    f"(exit {code}).")
+        _journal(f"analysis: {spec['label']}",
+                 why or f"rendered no chart (exit {code})",
+                 detail="\n".join(lines[-40:]), level="WARNING")
+        say = getattr(page, "_say", None)
+        if not callable(say):
+            return
+        # Only for the chart the page is STANDING on — a walk that fails on
+        # something three groups down the list is not news anyone asked for.
+        try:
+            here = self._ana_spec()
+            if here is not None and here["key"] == spec["key"]:
+                say("⚠ " + (why or f"{spec['label']} rendered no chart "
+                                   f"(exit {code}) — see the log."))
+                page.refresh()
+        except RuntimeError:
+            pass                                 # the page went down under it
+
     def _ana_done(self, spec, code, finished=None):
         proc = getattr(self, "_ana_proc", None)
         if finished is not None and finished is not proc:
@@ -19250,6 +19345,9 @@ class WeatherLauncherApp(QMainWindow):
             rec = fb_ana_rota.register(PREVIEW_ROOT, spec["key"],
                                        fb_ana_rota.reported(text),
                                        label=spec["label"])
+        said = getattr(self, "_ana_failed_why", None)
+        if said is None:
+            said = self._ana_failed_why = {}
         if rec is None:
             # Exit 0 with no ✅ chart on disk is a failure too: filing nothing
             # and asking again at once is the same render every lap, forever.
@@ -19258,8 +19356,10 @@ class WeatherLauncherApp(QMainWindow):
                             "down %d min", spec["label"], code,
                             "no chart reported" if code == 0 else "see log",
                             wait // 60)
+            self._ana_say_failed(page, spec, text, code)
         else:
             fails.pop(spec["key"], None)
+            said.pop(spec["key"], None)
             logging.info("analysis rota: %s ready (%s)", spec["label"],
                          rec["paths"][0])
         if page is not None:
@@ -20726,7 +20826,11 @@ class WeatherLauncherApp(QMainWindow):
         self._recent_pending = None
         if getattr(self, "_cmd_capture", None) is not None:
             # A row asked for its command by the analysis rota (_ana_command)
-            # and had none to give. Nobody pressed anything, so no dialog.
+            # and had none to give. Nobody pressed anything, so no dialog —
+            # but the SENTENCE is the only account of why that chart will
+            # never appear, and it used to end here as one INFO line. Kept
+            # for _ana_command to hand to the page (and the journal).
+            self._cmd_refusal = str(msg)
             logging.info("analysis rota: a row has no command — %s", msg)
             return
         # Every refusal a person actually SEES is journalled. These are the
