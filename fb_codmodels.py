@@ -109,12 +109,13 @@ PROXY_RETRY_S = 30
 
 # The regions whose second picker is a DOMAIN on the card rather than an SPC
 # sector: the card's combo attribute, by the card's own region code.
-_DOMAIN_COMBOS = {"AU": "fcst_au_domain", "ANTARCTICA": "fcst_ant_domain",
-                  "ARCTIC": "fcst_arc_domain"}
+# Australia is the only one left: the Arctic's and Antarctica's held POLAR
+# and seven plate-carrée sectors each, and the sectors were deleted on
+# 2026-09-20 -- a pole is the round chart, whole, with nothing to pick.
+_DOMAIN_COMBOS = {"AU": "fcst_au_domain"}
 # The same picker on the ANALYSIS rows, by the row's key — the launcher's own
 # table (_ANALYSIS_DOMAIN_ROW) where the window has one.
-_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain", "arctic": "arc_domain",
-                           "antarctica": "ant_domain"}
+_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain"}
 
 
 def _state_key(spec, mode, region, product, sector=""):
@@ -294,7 +295,12 @@ class ModelBrowser(QWidget):
             if self._mode == "Forecast":
                 groups = owner._fcst_groups(fcst)
             else:
-                groups = owner._meso_row_groups.get(key) or {}
+                # The row's LIVE catalog, not the table of what it can hold:
+                # the United States row's list is the GFS adapter's shorter
+                # one while the sector is outside the CONUS box.
+                live = getattr(owner, "_analysis_row_groups", None)
+                groups = (live(key) if callable(live)
+                          else owner._meso_row_groups.get(key) or {})
         except Exception:                                     # noqa: BLE001
             return []
         return [{"group": g, "items": list(items)}
@@ -1217,13 +1223,10 @@ class ModelBrowser(QWidget):
         cb = getattr(self._owner, "fcst_region", None)
         if cb is not None and cb.currentText() != fcst:
             cb.setCurrentText(fcst)
-        # A polar region picked whole is the round chart, never whichever
-        # sector the domain combo was last left on (see the window's
-        # _FCST_POLAR note). The sectors stay on the page's Domain picker.
-        polar = getattr(self._owner, "_FCST_POLAR", None)
-        dom = getattr(self._owner, _DOMAIN_COMBOS.get(fcst, ""), None)
-        if polar and dom is not None and dom.findText(polar) >= 0:
-            dom.setCurrentText(polar)
+        # (A polar region picked whole used to need pinning back to POLAR
+        # here, because the domain combo could be left on a sector. The
+        # polar sectors were deleted on 2026-09-20 and those combos are
+        # gone -- a pole is the round chart and nothing else.)
         self._runs_for = None        # the card resets its cycle list per region
         return True
 

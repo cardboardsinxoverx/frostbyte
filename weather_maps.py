@@ -119,13 +119,22 @@ def reset_extent():
     SECTOR_KEY = SECTOR_LABEL = None
 
 
-def apply_sector(key):
+def apply_sector(key, spec=None):
     """Re-target the whole engine at an SPC mesoscale sector. Every fetcher,
     blender and plot reads the module-global EXTENT at call time, so mutating
     it here re-scopes them all; titles and filenames pick up the sector via
-    sector_title()/sector_filename()."""
+    sector_title()/sector_filename().
+
+    `spec` is (label, extent) for a box that is NOT in SPC_SECTORS -- the
+    forecast engine's United States sectors outside the RAP grid (Alaska,
+    Hawaii, Puerto Rico, the whole-country overview; see
+    forecast_maps.US_OCONUS_SECTORS). They are not added to SPC_SECTORS
+    because this module's own ANALYSIS runs off RAP, which has no grid over
+    any of them -- offering them on the analysis CLI would be a flag that
+    draws an empty map. The state they set here is identical, so titles,
+    filenames and the side-crop need to know nothing about the difference."""
     global SECTOR_KEY, SECTOR_LABEL, POST_SAVE_HOOK
-    label, extent = SPC_SECTORS[key]
+    label, extent = spec if spec is not None else SPC_SECTORS[key]
     EXTENT[:] = extent
     SECTOR_KEY, SECTOR_LABEL = key, label
     # Sector aspects rarely match the 18x11 figure; trim the resulting dark

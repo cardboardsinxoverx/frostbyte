@@ -73,7 +73,9 @@ class Card(QWidget):
             c.setCurrentText(cur)
             return c
         self.fcst_region = combo(["CONUS", "ATL", "GLOBAL"], "CONUS")
-        self.fcst_sector = combo(list(W._CONUS_SECTORS), "CONUS")
+        # The whole list the card offers, so a sector outside the CONUS
+        # box (Alaska, Hawaii...) can be set here the way it is on the card.
+        self.fcst_sector = combo(W._conus_sector_items(), "CONUS")
         self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
         self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
         self.fcst_au_domain = combo(["AU"], "AU")

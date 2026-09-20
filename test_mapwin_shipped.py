@@ -259,6 +259,11 @@ _REAL_HOOKS = (
     "_conus_sector_label", "_ensure_visible", "_show_model_browser",
     "_MAPWIN_REGION_ROW", "_MESO_MENU_ROWS", "_ANALYSIS_CMD",
     "_CONUS_SECTORS",
+    # The handoff asks the row what it is drawing NOW: a United States
+    # sector outside the CONUS box, or a polar row, answers differently
+    # from the table of what the row can hold.
+    "_analysis_row_groups", "_ana_is_polar", "_ana_polar_cmd",
+    "_ana_polar_groups", "_ANA_POLAR_SCRIPT", "_FCST_POLAR_CMD",
 )
 for _name in _REAL_HOOKS:
     # getattr_static keeps a staticmethod a staticmethod.

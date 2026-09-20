@@ -497,9 +497,14 @@ def test_browse_hands_over_the_box_it_is_on_every_time(win):
     """Midwest, then CONUS: the second handoff left the sector on MW, because
     the whole domain came over as "no sector" and that read as "leave it".
     The status said "CONUS analysis" and Generate drew the Midwest. Hawaii
-    (a GFS sector this row cannot draw) armed the CONUS row on whatever box
-    was left there, and Australia/Arctic/Antarctica never sent their domain
-    at all."""
+    armed the CONUS row on whatever box was left there, and
+    Australia/Arctic/Antarctica never sent their domain at all.
+
+    Hawaii used to be REFUSED here, because the row was the RAP engine and
+    its SPC sectors. Since 2026-09-20 the row draws the four boxes outside
+    the CONUS window from the GFS adapter, so the handoff lands like any
+    other -- and what this pins is that it lands on the right ENGINE, not
+    just the right combo text."""
     ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
     assert win.conus_sector.currentText() == "Midwest" \
@@ -512,26 +517,48 @@ def test_browse_hands_over_the_box_it_is_on_every_time(win):
     assert "sector" not in why, why
 
     win.conus_sector.setCurrentText("Southeast")
-    armed = (win.conus_sector.currentText(), win.conus_map_type.currentText())
     ok, why = win._mapwin_in_products("wind300", "United States", "hawaii")
-    assert not ok, "Hawaii armed the CONUS RAP row"
-    assert "Hawaii" in why, why
-    assert (win.conus_sector.currentText(),
-            win.conus_map_type.currentText()) == armed, \
-        "a refused handoff still moved the row"
+    assert ok, why
+    assert win.conus_sector.currentText() == "Hawaii", why
+    assert "Hawaii sector" in why, why
+    # ...and Generate on that row runs the GFS adapter at --sector hawaii,
+    # not the RAP engine, which has no grid there at all.
+    spawned = []
+    _was = win._spawn_job
+    win._spawn_job = lambda cmd, **k: spawned.append([str(a) for a in cmd])
+    try:
+        win.on_run_conus()
+    finally:
+        win._spawn_job = _was
+    cmd = spawned[-1]
+    assert os.path.basename(cmd[1]) == "us_weather_maps.py", cmd
+    assert cmd[cmd.index("--sector") + 1] == "hawaii", cmd
     win.conus_sector.setCurrentText("CONUS")
 
-    for region, attr, domain in (("Australia", "au_domain", "SY"),
-                                 ("Arctic", "arc_domain", "GS"),
-                                 ("Antarctica", "ant_domain", "WD")):
-        cb = getattr(win, attr)
-        cb.setCurrentIndex(0)
-        assert cb.currentText() != domain
-        ok, why = win._mapwin_in_products("vort500", region, domain)
+    cb = win.au_domain
+    cb.setCurrentIndex(0)
+    assert cb.currentText() != "SY"
+    ok, why = win._mapwin_in_products("vort500", "Australia", "SY")
+    assert ok, why
+    assert cb.currentText() == "SY", "Australia's domain did not travel"
+    assert "SY domain" in why, why
+    cb.setCurrentIndex(0)
+
+    # The two POLAR regions have no domain left to travel to: their
+    # plate-carrée sectors were deleted on 2026-09-20 and the row is the
+    # round chart, which covers every one of those boxes. Browse's globe
+    # still has the picker (a fetch box on a globe is not a projection), so
+    # a sector still arrives — and the handoff lands, saying what it drew.
+    for region, key in (("Arctic", "arctic"), ("Antarctica", "antarctica")):
+        assert not hasattr(win, "arc_domain") and not hasattr(win, "ant_domain")
+        ok, why = win._mapwin_in_products("vort500", region, "GS")
         assert ok, why
-        assert cb.currentText() == domain, f"{region}'s domain did not travel"
-        assert f"{domain} domain" in why, why
-        cb.setCurrentIndex(0)
+        assert "round chart" in why, why
+        assert win._ana_is_polar(key)
+    # ...and a product the disc engine does not draw is refused in words
+    # rather than armed onto a row that would run something else.
+    ok, why = win._mapwin_in_products("sbcape", "Arctic", "GS")
+    assert not ok and ("does not draw" in why or "no analysis row" in why), why
 
 
 def test_chart_in_products_sends_the_domain_the_browser_is_on():
@@ -1338,13 +1365,14 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
 
 def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     """Evan, 2026-09-16: ANTARCTICA on the region map drew the Peninsula
-    sector. The box is the disc now — domain, catalogue and engine."""
+    sector. The box is the disc — domain, catalog and engine — and since
+    2026-09-20 there is no way back to a sector: the plate-carrée cuts were
+    deleted at both poles, so the region has no second picker at all."""
     win, mb = page
-    win.fcst_ant_domain.setCurrentText("AP")          # left on a sector
     win._show_model_browser(False)                    # the map in front
     win._on_region_picked("antarctica")
     assert win.fcst_region.currentText() == "ANTARCTICA"
-    assert win.fcst_ant_domain.currentText() == "POLAR"
+    assert not hasattr(win, "fcst_ant_domain")
     items = [win.fcst_map_type.itemText(i)
              for i in range(win.fcst_map_type.count())]
     assert set(items) <= set(win._FCST_POLAR_CMD), items
@@ -1352,34 +1380,14 @@ def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     assert spec is not None, why
     assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
     assert "--domain" not in spec["command"]
-    assert mb.payload()["sector"] == "POLAR"
-    # a sector is still one pick away, with the sector engine's menu back
-    mb.apply_event({"kind": "sector", "value": "AP"})
-    spec, _ = win._fcst_anim_spec()
-    assert os.path.basename(spec["command"][1]) == "antarctica_weather_maps.py"
-    assert win.fcst_map_type.count() > len(win._FCST_POLAR_CMD)
+    st = mb.payload()
+    assert st["sectors"] == [] and st["sector"] == "", st
+    # ...and the ANALYSIS row for the same region is the same disc engine.
+    assert win._ana_is_polar("antarctica")
+    assert set(win._analysis_row_groups("antarctica")) == {"Surface",
+                                                           "Upper Air"}
     mb.apply_event({"kind": "region", "value": "United States"})
     win._show_model_browser(True)
-
-
-def test_a_restored_polar_region_opens_on_the_round_chart(page):
-    """settings.json carried fcst_region ANTARCTICA + fcst_ant_domain AP;
-    the restore put the sector back and the page reopened on it."""
-    win, mb = page
-    saved = getattr(win, "_saved_ui_state", None)
-    win._saved_ui_state = {"Regional Maps": {
-        "@fcst_region": ["combo", "ANTARCTICA"],
-        "@fcst_ant_domain": ["combo", "AP"]}}
-    try:
-        win._restore_ui_state()
-        assert win.fcst_region.currentText() == "ANTARCTICA"
-        assert win.fcst_ant_domain.currentText() == "POLAR"
-        spec, why = win._fcst_anim_spec()
-        assert spec is not None, why
-        assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
-    finally:
-        win._saved_ui_state = saved
-        win.fcst_region.setCurrentText("CONUS")
 
 
 def test_a_sector_step_and_window_land_on_the_card(page):
@@ -1856,7 +1864,13 @@ def test_the_analysis_side_offers_the_sector_its_row_draws(page, monkeypatch):
         mb.apply_event({"kind": "mode", "value": "Analysis"})
         st = mb.payload()
         assert st["sector_label"] == "Sector" and st["sector"] == "Southeast"
-        assert [s["label"] for s in st["sectors"]] == list(win._CONUS_SECTORS)
+        # The whole list the row offers -- the CONUS domain and the eleven
+        # zooms, then the four United States boxes outside that window.
+        assert ([s["label"] for s in st["sectors"]]
+                == win._conus_sector_items())
+        assert [s["label"] for s in st["sectors"]][-4:] == [
+            "Alaska", "Hawaii", "Puerto Rico & Caribbean",
+            "United States Overview"]
         assert "--sector" in win._ana_command("conus")
         mb.apply_event({"kind": "sector", "value": "CONUS"})
         assert win.conus_sector.currentText() == "CONUS"

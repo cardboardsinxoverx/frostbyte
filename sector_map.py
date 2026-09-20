@@ -259,22 +259,11 @@ def load_au_domains():
             if isinstance(cfg, dict) and cfg.get("extent")}
 
 
-def load_ant_domains():
-    """{code: (name, extent)} from antarctica_weather_maps.py DOMAINS."""
-    got = _literal_assigns(os.path.join(HERE, "antarctica_weather_maps.py"),
-                           {"DOMAINS"})
-    return {code: (cfg.get("name", code), cfg.get("extent"))
-            for code, cfg in got.get("DOMAINS", {}).items()
-            if isinstance(cfg, dict) and cfg.get("extent")}
-
-
-def load_arc_domains():
-    """{code: (name, extent)} from arctic_weather_maps.py DOMAINS."""
-    got = _literal_assigns(os.path.join(HERE, "arctic_weather_maps.py"),
-                           {"DOMAINS"})
-    return {code: (cfg.get("name", code), cfg.get("extent"))
-            for code, cfg in got.get("DOMAINS", {}).items()
-            if isinstance(cfg, dict) and cfg.get("extent")}
+# (load_ant_domains / load_arc_domains lived here, reading the Antarctic and
+# Arctic adapters' DOMAINS tables for the sector-box map dialogs. Those
+# dialogs were deleted on 2026-09-20 with the plate-carrée polar sectors
+# themselves -- a pole is the round chart -- and nothing else read them. The
+# engines keep their DOMAINS: they still draw the world map's polar TILES.)
 
 
 def build_conus_sector_boxes(sector_labels):

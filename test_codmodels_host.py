@@ -1163,28 +1163,20 @@ def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeyp
 # ---------------------------------------------------------------------------
 # The polar regions are the round charts
 # ---------------------------------------------------------------------------
-def test_a_polar_region_picked_lands_on_the_round_chart(host):
+def test_a_polar_region_is_the_round_chart_and_offers_no_sector(host):
     """Evan, 2026-09-16: Antarctica off the region map drew the Peninsula
-    sector — "next to useless". A whole-region pick is the POLAR disc, even
-    when the domain combo was last left on a sector."""
+    sector — "next to useless". It led with POLAR after that; on 2026-09-20
+    the plate-carrée sectors were deleted outright ("they're useless lol"),
+    so a polar region has no second picker at all and the page draws none."""
     owner, mb = host
-    owner._FCST_POLAR = G.WeatherLauncherApp._FCST_POLAR
     owner.fcst_region.addItems(["ARCTIC", "ANTARCTICA"])
-    owner.fcst_ant_domain = QComboBox(owner)
-    owner.fcst_ant_domain.addItems(["POLAR", "AP", "WD"])
-    owner.fcst_ant_domain.setCurrentText("AP")
-    owner.fcst_arc_domain = QComboBox(owner)
-    owner.fcst_arc_domain.addItems(["POLAR", "GR", "GS"])
-    owner.fcst_arc_domain.setCurrentText("GR")
-    mb.apply_event({"kind": "region", "value": "Antarctica"})
-    assert owner.fcst_region.currentText() == "ANTARCTICA"
-    assert owner.fcst_ant_domain.currentText() == "POLAR"
-    assert mb.payload()["sector"] == "POLAR"
-    mb.apply_event({"kind": "region", "value": "Arctic"})
-    assert owner.fcst_arc_domain.currentText() == "POLAR"
-    # the sectors stay one pick away
-    mb.apply_event({"kind": "sector", "value": "GS"})
-    assert owner.fcst_arc_domain.currentText() == "GS"
+    assert not hasattr(owner, "fcst_ant_domain")
+    assert not hasattr(owner, "fcst_arc_domain")
+    for label, code in (("Antarctica", "ANTARCTICA"), ("Arctic", "ARCTIC")):
+        mb.apply_event({"kind": "region", "value": label})
+        assert owner.fcst_region.currentText() == code
+        st = mb.payload()
+        assert st["sectors"] == [] and st["sector"] == "", st
 
 
 def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host):
@@ -1235,8 +1227,7 @@ class PolarCard(QWidget):
             c.setCurrentText(cur)
             return c
         self.fcst_region = combo(["ANTARCTICA", "ARCTIC"], "ANTARCTICA")
-        self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
-        self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
+        # No domain combos: the polar sectors were deleted on 2026-09-20.
         self.fcst_model = combo(["GFS"], "GFS")
         self.fcst_map_type = combo(["500 mb Relative Vorticity",
                                     "300 mb Wind Speed"],
@@ -1249,7 +1240,10 @@ class PolarCard(QWidget):
         self.regional_roads = QCheckBox(self)     # off -> --no-roads
 
 
-def test_polar_runs_the_circumpolar_engine_and_a_sector_does_not(app):
+def test_a_polar_region_only_ever_runs_the_circumpolar_engine(app):
+    """Both poles are the disc, with no way back to a plate-carrée sector:
+    the sectors were deleted on 2026-09-20, so there is no domain combo to
+    read and no --domain in the recipe."""
     card = PolarCard()
     spec, why = card._fcst_anim_spec()
     assert why is None, why
@@ -1263,11 +1257,8 @@ def test_polar_runs_the_circumpolar_engine_and_a_sector_does_not(app):
     spec, _ = card._fcst_anim_spec()
     assert os.path.basename(spec["command"][1]) == "arctic_polar.py"
     assert spec["command"][2] == "jet300"
-    card.fcst_arc_domain.setCurrentText("GR")
-    spec, _ = card._fcst_anim_spec()
-    argv = spec["command"][1:]
-    assert os.path.basename(argv[0]) == "arctic_weather_maps.py"
-    assert argv[argv.index("--domain") + 1] == "GR" and "--no-roads" in argv
+    assert "--domain" not in spec["command"][1:]
+    assert card._fcst_is_polar("ARCTIC") and card._fcst_is_polar("ANTARCTICA")
 
 
 def test_every_polar_label_is_a_product_the_disc_engines_draw():

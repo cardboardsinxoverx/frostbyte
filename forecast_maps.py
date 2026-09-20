@@ -94,6 +94,92 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # CONUS fetch box: matches wm.fetch_upper_air_model's RAP request exactly.
 BOX = dict(north=55.0, south=15.0, west=-130.0, east=-60.0)
 
+# --- The United States outside the CONUS box -------------------------------
+# The parts of the country the CONUS window above cannot hold: Alaska, Hawaii,
+# Puerto Rico, and the frame that shows all of them at once. Same boxes as
+# us_weather_maps.US_SECTORS -- one set of edges for the country, so the
+# analysis adapter and this forecast engine frame Alaska identically -- but
+# restated here rather than imported, because us_weather_maps imports
+# weather_maps and this module already does; a third edge in that triangle is
+# an import cycle waiting for someone to move a line.
+#
+# `rrfs` names the RRFS domain that covers the box, or None where there is
+# none. NOMADS posts the RRFS as four separate domains -- conus and ak at
+# 3 km, hi and pr at 2.5 km -- so a convection-allowing Alaska forecast is a
+# different FILE, not a different crop of the CONUS one. The overview spans
+# all of them and has no single domain, so it is a global-model frame only.
+US_OCONUS_SECTORS = {
+    'alaska':  dict(label='Alaska', extent=[-180.0, -129.0, 51.0, 72.0],
+                    rrfs='ak'),
+    'hawaii':  dict(label='Hawaii', extent=[-163.0, -152.0, 16.5, 24.5],
+                    rrfs='hi'),
+    'prcarib': dict(label='Puerto Rico & Caribbean',
+                    extent=[-85.0, -58.0, 0.0, 27.0], rrfs='pr'),
+    'us':      dict(label='United States Overview',
+                    extent=[-170.0, -52.0, 7.0, 75.0], rrfs=None),
+}
+
+# How far outside the plotted frame the fetch window reaches, in degrees.
+# Contours and wind vectors in the outermost cells are drawn from neighbors
+# that have to exist, and a box cut exactly at the frame edge has none.
+_US_BOX_CUSHION = 2.0
+
+# The models that can actually draw an OCONUS United States sector. Everything
+# global is here because its fetch is a lon/lat box and the box moved; the
+# CONUS-gridded regionals (the NAM and its nest, the NBM's CONUS tile, the
+# Canadian RDPS, the RRFS ensemble's conus-only members) are not, and neither
+# is the HRRR, whose Alaska domain is a separate product line this engine does
+# not read. The RRFS is here because it posts the domain (see above).
+_US_OCONUS_MODELS = frozenset({
+    'gfs', 'ecmwf', 'icon', 'gdps', 'geps', 'gefs', 'aigfs', 'aigefs',
+    'aifs', 'cfs', 'rrfs',
+})
+
+
+def _apply_sector(key):
+    """Point the whole suite at one sector; False (having said why) when this
+    model cannot draw it.
+
+    An SPC sector is the analysis engine's own, and nothing else moves: it is
+    a zoom INSIDE the CONUS box every fetcher already asks for. A United
+    States sector outside that box is a different piece of the planet, so the
+    fetch window moves with the frame (BOX, mutated in place for the same
+    reason wm.EXTENT is -- ten fetchers captured or copied it long before
+    this) and the RRFS is pointed at the domain that covers it."""
+    global MODEL_DOMAIN
+    us = US_OCONUS_SECTORS.get(key)
+    if us is None:
+        wm.apply_sector(key)
+        return True
+    # A model is allowed here if it is global, or if it posts a domain that
+    # covers this box. The RRFS is the second kind, which is why the
+    # overview -- which spans all four of its domains and matches none --
+    # refuses it: there is no one RRFS file that draws that frame.
+    dom = us['rrfs'] if MODELS.get(MODEL, {}).get('domains') else None
+    if MODEL not in _US_OCONUS_MODELS or (
+            MODELS.get(MODEL, {}).get('domains') and not dom):
+        alt = ("GFS, ECMWF, ICON, GDPS, the AI models"
+               + (", or the RRFS, which posts its own domain there"
+                  if us['rrfs'] else ""))
+        logging.error(
+            f"The {_md()['label']} has no grid over {us['label']}. "
+            f"Draw this sector with a model that reaches it: {alt}.")
+        return False
+    wm.apply_sector(key, spec=(us['label'], list(us['extent'])))
+    w, e, s_, n_ = us['extent']
+    c = _US_BOX_CUSHION
+    # Clamped at the poles and at the antimeridian. A cushion that ran past
+    # -180 would be a box no feed can answer in signed degrees -- it reads as
+    # the OTHER side of the planet -- and the far Aleutians lose the 2 degree
+    # pad there, which is the same trade us_weather_maps._fetch_box makes.
+    BOX.update(west=max(-180.0, w - c), east=min(180.0, e + c),
+               south=max(-90.0, s_ - c), north=min(90.0, n_ + c))
+    MODEL_DOMAIN = dom
+    if dom:
+        logging.info(f"{MODELS[MODEL]['label']}: the '{dom}' domain covers "
+                     f"{us['label']}.")
+    return True
+
 MODELS = {
     'gfs': dict(
         kind='thredds', label='GFS 0.25\u00b0', max_fhr=384, stride=1, range_cache=True,
@@ -185,6 +271,31 @@ MODELS = {
         file_tpl='rrfs.t{hh:02d}z.prslev.3km.f{fhr:03d}.conus.grib2',
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/v1.0/'
             'rrfs.{ymd}/{hh:02d}/',
+        # THE OTHER THREE DOMAINS. The RRFS is not one grid with a crop in
+        # it: the same cycle posts CONUS and Alaska at 3 km and Hawaii and
+        # Puerto Rico at 2.5 km, each in its own pair of files, each to F60.
+        # `domains` is read by _md() against the active sector
+        # (US_OCONUS_SECTORS' 'rrfs'), so every fetcher built on the .idx
+        # road follows without knowing a domain exists -- the file names
+        # change under it and nothing else does.
+        domains={
+            'conus': dict(),          # the entry above, unchanged
+            'ak': dict(
+                label='RRFS 3 km Alaska',
+                idx=dict(prs='rrfs.t{hh:02d}z.prslev.3km.f{fhr:03d}.ak.grib2',
+                         sfc='rrfs.t{hh:02d}z.2dfld.3km.f{fhr:03d}.ak.grib2'),
+                file_tpl='rrfs.t{hh:02d}z.prslev.3km.f{fhr:03d}.ak.grib2'),
+            'hi': dict(
+                label='RRFS 2.5 km Hawaii', ua_sigma=3.0,
+                idx=dict(prs='rrfs.t{hh:02d}z.prslev.2p5km.f{fhr:03d}.hi.grib2',
+                         sfc='rrfs.t{hh:02d}z.2dfld.2p5km.f{fhr:03d}.hi.grib2'),
+                file_tpl='rrfs.t{hh:02d}z.prslev.2p5km.f{fhr:03d}.hi.grib2'),
+            'pr': dict(
+                label='RRFS 2.5 km Puerto Rico', ua_sigma=3.0,
+                idx=dict(prs='rrfs.t{hh:02d}z.prslev.2p5km.f{fhr:03d}.pr.grib2',
+                         sfc='rrfs.t{hh:02d}z.2dfld.2p5km.f{fhr:03d}.pr.grib2'),
+                file_tpl='rrfs.t{hh:02d}z.prslev.2p5km.f{fhr:03d}.pr.grib2'),
+        },
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs)'),
     # DWD's ICON, the global model on the ICOSAHEDRAL mesh (13 km triangles,
     # no pole problem), read off DWD's open data: one bz2 GRIB per variable
@@ -366,6 +477,7 @@ MODELS = {
 
 # --- Run state (set in main) ----------------------------------------
 MODEL = 'gfs'      # active model key
+MODEL_DOMAIN = None  # a model's own domain for the active sector ('ak' ...)
 DRAW_FRONTS = False  # opt-in via --fronts: synthesized fronts on mslp
 FHR = 0            # forecast hour currently being generated
 RUN_DT = None      # model cycle time (UTC)
@@ -386,7 +498,24 @@ _DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
 
 
 def _md():
-    return MODELS[MODEL]
+    """The active model's table -- its DOMAIN's, where it has one.
+
+    A model with a `domains` table posts the same cycle as several separate
+    grids (the RRFS: CONUS and Alaska at 3 km, Hawaii and Puerto Rico at
+    2.5 km). MODEL_DOMAIN is set from the sector in main(), and the overlay
+    here is what makes every fetcher follow -- they all read `_md()` for the
+    file names, so none of them has to know."""
+    md = MODELS[MODEL]
+    over = (md.get('domains') or {}).get(MODEL_DOMAIN or '')
+    return dict(md, **over) if over else md
+
+
+def _model_tag():
+    """MODEL for anything that keys by it -- the disk caches above all. The
+    domain belongs in that key: the ak and conus files of one cycle hold the
+    same variables at the same hour over different ground, so without it the
+    second one asked for would be served the first one's bytes."""
+    return MODEL if not MODEL_DOMAIN else f"{MODEL}.{MODEL_DOMAIN}"
 
 
 def _active_catalog():
@@ -874,7 +1003,7 @@ def _ncss_fetch(varnames, level, time_sel):
     ck = None
     if time_sel is not None:
         ck = _fc_cache().key(
-            MODEL, RUN_DT, 'ncssiso',
+            _model_tag(), RUN_DT, 'ncssiso',
             {'cat': _active_catalog(), 'vars': sorted(varnames),
              'level': level, 'stride': st, 'box': BOX,
              'span': ([HOURS_SPAN[0], HOURS_SPAN[1]]
@@ -940,7 +1069,7 @@ def _ds_variables(fresh=False):
     cat = _active_catalog()
     if not fresh and cat in _DS_VARS:
         return _DS_VARS[cat]
-    ck = _fc_cache().key(MODEL, RUN_DT, 'dsvars', {'cat': cat}, ext='json')
+    ck = _fc_cache().key(_model_tag(), RUN_DT, 'dsvars', {'cat': cat}, ext='json')
     names = None
     if not fresh:
         raw = _fc_cache().lookup(ck, min_bytes=2)
@@ -1406,7 +1535,7 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     map area up front — worth doing when the request is 26 levels deep."""
     md = _md()
     if md.get('idx'):
-        ck = _fc_cache().key(MODEL, RUN_DT, 'grib',
+        ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
                              dict(extra_params, fhr=int(fhr), road='idx',
                                   **({'mem': _IDX_MEMBER}
                                      if md.get('members') else {})),
@@ -1430,7 +1559,7 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     # Immutable once the cycle is posted, and this CGI is the per-frame cost of
     # every NOMADS product (one request per hour, no range trick available), so
     # it is the fetch that most repays a disk cache.
-    ck = _fc_cache().key(MODEL, RUN_DT, 'grib',
+    ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
                          {k: v for k, v in params.items() if k != 'dir'},
                          ext='grib2')
     hit = _fc_cache().lookup(ck, min_bytes=64)
@@ -1780,7 +1909,7 @@ def _msc_field(var, level, fhr=None, quiet=False):
     if ck in _MSC_FIELDS:
         return _MSC_FIELDS[ck]
     url = _msc_url(var, level, fhr)
-    key = _fc_cache().key(MODEL, RUN_DT, 'grib',
+    key = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
                           {'var': var, 'level': level, 'fhr': fhr},
                           ext='grib2')
     blob = _fc_cache().lookup(key, min_bytes=64)
@@ -2196,7 +2325,29 @@ def _grib_subset(vals, lats, lons, extent):
     rows = np.where(inbox.any(axis=1))[0]
     cols = np.where(inbox.any(axis=0))[0]
     j0, j1, i0, i1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-    return vals[j0:j1, i0:i1], lat2d[j0:j1, i0:i1], lo[j0:j1, i0:i1]
+    return (vals[j0:j1, i0:i1], lat2d[j0:j1, i0:i1],
+            _unwrap_lon(lo[j0:j1, i0:i1], extent))
+
+
+def _unwrap_lon(lo, extent):
+    """Keep a cut that reaches the dateline on ONE side of it.
+
+    The box test above is exact, but the cut is a RECTANGLE of rows and
+    columns, and on a curvilinear grid (the RRFS's Alaska domain, a rotated
+    lat/lon mesh whose far Aleutians run past 180E) its corners carry points
+    the box itself excluded. Folded to -180..180 those corners land at +179
+    beside a frame that ends at -180, so the mesh jumps 359 degrees across
+    one cell: contours drawn on it wrap the planet, and projecting the filled
+    ones throws (cartopy hands back a GeometryCollection the polygon builder
+    cannot read). Carrying them as -181 instead puts them just off the west
+    edge, where they are, and the mesh stays monotonic.
+
+    Only for a frame that lives in the western hemisphere and touches the
+    dateline; every other cut comes back untouched."""
+    if extent[1] > 0 or extent[0] > -170.0:
+        return lo
+    far = lo > 90.0
+    return np.where(far, lo - 360.0, lo) if far.any() else lo
 
 
 def _rh_from_q(q, t_k, p_hpa):
@@ -2394,7 +2545,14 @@ def _surface_to_display(raw, extent):
     v_kt = v_ms * 1.94384
     mslp = None if p_pa is None else p_pa / 100.0     # the NBM posts none
 
-    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+    # The half-degree pad is CLAMPED at the antimeridian: on the Alaska
+    # frame, whose west edge IS -180, a grid starting at -180.5 makes every
+    # filled contour a polygon that wraps the planet, and projecting one
+    # throws (cartopy hands back a GeometryCollection). The pad exists so
+    # contours do not stop short of the frame; there is nothing past -180 to
+    # reach for.
+    grid_lon = np.arange(max(-180.0, extent[0] - 0.5),
+                         min(180.0, extent[1] + 0.5), 0.1)
     grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
     grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
     pts = np.column_stack((raw['lon2d'].ravel(), raw['lat2d'].ravel()))
@@ -2509,7 +2667,12 @@ def run_mslp():
         wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=extent)
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
-    skip = 13
+    # One barb every 1.3 degrees is what the CONUS box wants, and it is what
+    # every frame got. On the whole-country overview -- twice CONUS wide --
+    # that is ninety barbs across and the map fills solid. A wider frame
+    # takes the same barb COUNT instead; a narrower one (any SPC sector)
+    # keeps the spacing it has always had, so no existing chart moves.
+    skip = max(13, int(round(grid_x.shape[1] / 45.0)))
     wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                            g_u[::skip, ::skip], g_v[::skip, ::skip],
                            transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
@@ -3583,7 +3746,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
                     pass
 
     ck = _fc_cache().key(
-        MODEL, RUN_DT, 'ncss',
+        _model_tag(), RUN_DT, 'ncss',
         {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
          'vlevel': vlevel, 'bounds': bool(need_bounds),
          'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
@@ -6963,7 +7126,8 @@ def _dust_fields(want_refc):
     # Regrid everything onto wm's 0.1° display mesh (fields can sit on
     # DIFFERENT meshes here — e.g. HRRR REFC at model stride vs MSLP).
     extent = list(wm.EXTENT)
-    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+    grid_lon = np.arange(max(-180.0, extent[0] - 0.5),
+                         min(180.0, extent[1] + 0.5), 0.1)
     grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
     grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
 
@@ -8619,12 +8783,18 @@ def main(argv=None):
                              "for hrrr). 'latest' (default) keeps the "
                              "current auto-resolve. `runs` lists what each "
                              "model has posted.")
-    common.add_argument('--sector', choices=sorted(wm.SPC_SECTORS), default=None,
-                        metavar='KEY',
-                        help='SPC mesoscale sector zoom (same keys as the '
-                             'analysis engine): ' +
+    common.add_argument('--sector',
+                        choices=sorted(set(wm.SPC_SECTORS)
+                                       | set(US_OCONUS_SECTORS)),
+                        default=None, metavar='KEY',
+                        help='sector zoom. The SPC mesoscale sectors (same '
+                             'keys as the analysis engine): ' +
                              ', '.join(f"{k}={v[0]}" for k, v in
-                                       sorted(wm.SPC_SECTORS.items())))
+                                       sorted(wm.SPC_SECTORS.items()))
+                             + '. And the United States outside the CONUS '
+                               'box, for the models that reach it: ' +
+                             ', '.join(f"{k}={v['label']}" for k, v in
+                                       sorted(US_OCONUS_SECTORS.items())))
     common.add_argument('--jobs', default='0', metavar='N',
                         help="'all' only: products rendered in parallel "
                              "(each in its own subprocess, cycle pinned so "
@@ -8836,11 +9006,14 @@ def main(argv=None):
         import fb_ecmwf_open
         fb_ecmwf_open.set_product(_md().get('product', 'ifs'))
 
-    # SPC mesoscale sector: mutate the wm engine's EXTENT/title/filename
-    # state exactly like the analysis CLI does — every product here reads
-    # wm.EXTENT at call time, so the zoom applies across the whole suite.
+    # The sector: mutate the wm engine's EXTENT/title/filename state exactly
+    # like the analysis CLI does — every product here reads wm.EXTENT at call
+    # time, so the zoom applies across the whole suite. BEFORE `runs`,
+    # because an OCONUS sector picks the RRFS domain and `runs` probes the
+    # domain's own files to say which cycles are posted.
     if getattr(args, 'sector', None):
-        wm.apply_sector(args.sector)
+        if not _apply_sector(args.sector):
+            sys.exit(1)
 
     if args.command == 'runs':
         # Cycle listing for the GUI's run picker (and humans): no product

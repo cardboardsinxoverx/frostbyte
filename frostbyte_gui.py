@@ -527,8 +527,7 @@ from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
                         GaugeMapDialog, HydroMapPanel, bird_preview_is_slow,
-                        build_conus_sector_boxes, load_au_domains,
-                        load_ant_domains, load_arc_domains)
+                        build_conus_sector_boxes, load_au_domains)
 
 
 # ============================================================================
@@ -2832,6 +2831,53 @@ SUBH_LAST_H = 18
 # how much one run costs. 200 covers every posted ladder this app offers
 # (GFS's 129 at 3 h is the long one); past that the range is not a fan, it is
 # a mistake in the step box.
+# THE REST OF THE COUNTRY. WeatherLauncherApp._CONUS_SECTORS' eleven sectors
+# are zooms INSIDE the CONUS box; these four are the parts of the United
+# States that box cannot hold. Same labels and keys Browse already offers on
+# the globe (fb_mapwin.US_SECTORS' 'gfs' half), so a sector picked there and a
+# sector picked here are the same place.
+#
+# A separate table rather than more rows in _CONUS_SECTORS because the ENGINE
+# is different: those keys go to the RAP analysis (weather_maps.py --sector),
+# and RAP has no grid over any of these. The analysis here is
+# us_weather_maps.py, the GFS adapter that already draws the Global row; the
+# forecast is forecast_maps.py, which took these four sector keys on
+# 2026-09-20 (its US_OCONUS_SECTORS) so the whole multi-model forecast suite
+# reaches them -- the global models over any of the four, and the RRFS on its
+# own Alaska, Hawaii and Puerto Rico domains.
+#
+# AT MODULE SCOPE, with _CONUS_SECTORS' twin below, because the recipe
+# methods that read it (_fcst_region_args, _fcst_models_for) are borrowed by
+# the stand-in hosts in test_fan_rota and test_codmodels_host: a helper of
+# theirs that reaches for an instance method they have no reason to own
+# breaks a test about something else entirely.
+US_OCONUS_SECTORS = {
+    "Alaska": "alaska",
+    "Hawaii": "hawaii",
+    "Puerto Rico & Caribbean": "prcarib",
+    "United States Overview": "us",
+}
+
+# Which models can draw one. The global feeds are a lon/lat box and the box
+# simply moves; the RRFS posts its own grid for three of the four (Alaska and
+# Hawaii at the top of the list, which is what these sectors were added for).
+# Everything else in the model row is CONUS-gridded, and the engine refuses
+# it in words -- see forecast_maps._apply_sector.
+US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+                    "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS",
+                    "FrostByte Blend")
+# ...and the RRFS, on the three that are one of its domains. The overview
+# spans all four of them and matches none, so it stays global-model only.
+US_OCONUS_CAM = {"alaska", "hawaii", "prcarib"}
+
+
+def us_sector_key(label):
+    """The us_weather_maps / forecast_maps --sector key for `label`, or None
+    when the label is the CONUS engine's own (a SPC zoom, or the whole
+    domain)."""
+    return US_OCONUS_SECTORS.get(label)
+
+
 FAN_MAX_FRAMES = 200
 # Pickers move in bursts — a region change repopulates the product menu, which
 # moves the product, which re-caps the range. Building on the first of those
@@ -20133,9 +20179,10 @@ class WeatherLauncherApp(QMainWindow):
             return False, f"could not arm the Products page ({e})"
 
     # The analysis rows whose second picker is a DOMAIN Browse also offers
-    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key.
-    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain", "arctic": "arc_domain",
-                            "antarctica": "ant_domain"}
+    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key. Australia is
+    # the only one left: the two polar rows' sectors were deleted on
+    # 2026-09-20 and those regions are the round chart, whole.
+    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain"}
 
     def _arm_analysis_row(self, subcommand, key, code, sector,
                           boxology=None):
@@ -20166,23 +20213,26 @@ class WeatherLauncherApp(QMainWindow):
         if key == "conus":
             label_s = self._conus_sector_label(sector)
             if label_s is None:
-                # Hawaii, Alaska, Puerto Rico and the US overview are GFS
-                # sectors Browse draws with us_weather_maps. This row is the
-                # RAP CONUS engine and its SPC sectors; arming it would
-                # quietly draw some other box under the name of this one.
-                name = sector
-                try:
-                    import fb_mapwin
-                    name = next((lab for lab, _eng, k in fb_mapwin.US_SECTORS
-                                 if k == sector), sector)
-                except Exception:                             # noqa: BLE001
-                    pass
-                return False, (f"the Products page's United States row draws "
-                               f"CONUS and its SPC sectors only, so it has no "
-                               f"{name} chart.")
+                # Hawaii, Alaska, Puerto Rico and the US overview: not RAP's
+                # (no grid there) but the GFS adapter's, which this row has
+                # run since 2026-09-20 — same labels Browse uses, so the
+                # handoff is the same one line of arming as an SPC sector.
+                label_s = next((lab for lab, k in US_OCONUS_SECTORS.items()
+                                if k == sector), None)
+            if label_s is None:
+                return False, (f"the Products page's United States row has "
+                               f"no '{sector}' sector.")
             box_cb, box_value = getattr(self, "conus_sector", None), label_s
             if label_s != "CONUS":
                 where = f", {label_s} sector"
+        elif self._ana_is_polar(key):
+            # Browse's globe still has an Arctic/Antarctic sector picker (a
+            # fetch box on a globe is not a projection, so it still means
+            # something there). This row has none since 2026-09-20 — it
+            # draws the round chart, which covers every one of those boxes —
+            # so the domain does not travel, and the status line says why
+            # rather than letting the reader think it did.
+            where = " — the round chart, which is the whole region"
         elif key in self._ANALYSIS_DOMAIN_ROW and sector:
             box_cb = getattr(self, self._ANALYSIS_DOMAIN_ROW[key], None)
             box_value = str(sector)
@@ -20191,11 +20241,21 @@ class WeatherLauncherApp(QMainWindow):
                                f"{box_value} domain.")
             where = f", {box_value} domain"
         self._goto_tab("Regional Maps")
+        # THE BOX GOES FIRST. Three rows swap their product catalog when the
+        # box moves (the United States sector crossing out of the CONUS
+        # window, a polar domain crossing between the disc and a sector), so
+        # a product set before the box is a product set on the outgoing
+        # catalog — which drops it silently and leaves the row on whatever
+        # was there.
+        if box_cb is not None and box_value:
+            box_cb.setCurrentText(box_value)
+        live = self._analysis_row_groups(key)
+        if live and label not in {p for items in live.values() for p in items}:
+            return False, (f"the {code} row does not draw that product "
+                           f"over{where or ' this box'}.")
         if gcb is not None:
             gcb.setCurrentText(cat)
         pcb.setCurrentText(label)
-        if box_cb is not None and box_value:
-            box_cb.setCurrentText(box_value)
         self._ensure_visible(pcb)
         self._flash_widget(pcb)
         # Said on the status line, because the switch it set is out of sight.
@@ -21297,12 +21357,15 @@ class WeatherLauncherApp(QMainWindow):
                    ("fcst_run", "currentTextChanged"),
                    ("fcst_step", "currentTextChanged"),
                    ("fcst_au_domain", "currentTextChanged"),
-                   ("fcst_ant_domain", "currentTextChanged"),
-                   ("fcst_arc_domain", "currentTextChanged"),
                    ("fcst_fronts", "toggled"),
                    ("regional_roads", "toggled"),
                    ("regional_boxology", "toggled"),
-                   ("fan_prebuild", "toggled")]
+                   ("fan_prebuild", "toggled"),
+                   # The ANALYSIS side's own second picker: the page draws it
+                   # (_sectors reads this combo), so a sector changed from
+                   # ⚙ Rows or from Browse's 🗺 Chart in Products has to
+                   # reach the page the way the forecast one does.
+                   ("conus_sector", "currentTextChanged")]
         # The ANALYSIS rows' pickers too. On its Analysis side the page names
         # the region row's own product, and that row moves under it from ⚙
         # Rows and from Browse's 🗺 Chart in Products, not only from the page.
@@ -22045,14 +22108,30 @@ class WeatherLauncherApp(QMainWindow):
         # It was 78 px back when the zooms were "MW" and "E Cntrl", which
         # already clipped the four OCONUS boxes; now that every row is a
         # place name the box has to hold one.
-        self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS",
+        self.conus_sector = _combo(self._conus_sector_items(), "CONUS",
                                    width=150)
         cell.addWidget(self.conus_sector)
+        self.conus_sector.setToolTip(
+            "The United States frame. CONUS and the eleven SPC mesoscale "
+            "zooms inside it — RAP, with this row's full product list — "
+            "then the four boxes outside it: Alaska, Hawaii, Puerto Rico "
+            "and the whole-country overview, drawn from the GFS, which is "
+            "the only analysis that reaches them.")
+        self.conus_sector.currentTextChanged.connect(
+            lambda _t: self._on_conus_sector_change())
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
         cs_map_b.setToolTip("Pick the SPC sector zoom on a map")
         cell.addWidget(cs_map_b)
-        self.conus_map_group, self.conus_map_type, _ = _grouped_picker(
-            _analysis_groups("CONUS"))
+        # The catalog is the RAP engine's, and it is swapped for the GFS
+        # adapter's shorter one when the sector leaves the CONUS box (see
+        # _on_conus_sector_change) — outlooks, hazards, the HRRR's smoke and
+        # the rest of the CONUS-only half have no Alaska version to draw.
+        self._conus_groups = {
+            "conus": _analysis_groups("CONUS"),
+            "us": _analysis_groups("GLOBAL"),
+        }
+        (self.conus_map_group, self.conus_map_type,
+         self._conus_set_groups) = _grouped_picker(self._conus_groups["conus"])
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
@@ -22130,47 +22209,46 @@ class WeatherLauncherApp(QMainWindow):
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 1)
         self._region_rows["mideast"] = (cw, self.mideast_map_group)
         # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
-        # run); forecasts live in the Forecast card. 🗺 opens the clickable
-        # domain map, which also carries the POLAR whole-continent pseudo-box
-        # (jumps to the S-POLAR row just below).
+        # run); forecasts live in the Forecast card.
+        #
+        # A POLE IS A DISC, AND THAT IS ALL IT IS. This row had a domain
+        # picker holding seven plate-carrée Antarctic sectors (AP, WD, DML,
+        # EA, WL, RS, MB). They are gone — Evan, 2026-09-20: "the plate
+        # carree sectors for the arctic zones need to be deleted. they're
+        # useless lol", which is the same judgment he made on 2026-09-16
+        # when a region pick landed on the Peninsula sector ("next to
+        # useless"). A rectangle cut out of a polar stereographic world is
+        # not a chart anyone reads. So the region IS the round
+        # whole-continent map (antarctica_polar.py) and there is nothing
+        # here to choose; the S-POLAR row below is the same disc with its
+        # framing knobs (forecast hour, lat edge, longitude at the top).
+        #
+        # The engine keeps its --domain flag: antarctica_weather_maps.py is
+        # still what draws the world map's Antarctic TILES
+        # (fb_mapwin.STITCH_REGIONS), and Browse's globe still fetches by
+        # box there. What went is the offer to make one as a flat chart.
         cell = QHBoxLayout(); _rtag(cell, "ANTARCTICA")
-        self.ant_domain = _combo(["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=65)
-        self.ant_domain.setToolTip(
-            "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use the S-POLAR row below (or click 🗺 and pick POLAR).")
-        cell.addWidget(self.ant_domain)
-        ant_map_b = _btn("🗺", self.on_ant_domain_map, width=32, kind="outline")
-        ant_map_b.setToolTip("Pick the Antarctic domain on a map — the big "
-                             "POLAR box jumps to the round South-Polar charts")
-        cell.addWidget(ant_map_b)
-        self.ant_map_group, self.ant_map_type, _ = _grouped_picker(
-            _analysis_groups("ANTARCTICA"))
+        (self.ant_map_group, self.ant_map_type,
+         self._ant_set_groups) = _grouped_picker(
+            self._ana_polar_groups())
         cell.addWidget(self.ant_map_group); cell.addWidget(self.ant_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 1)
-        self._region_rows["antarctica"] = (cw, self.ant_domain)
+        self._region_rows["antarctica"] = (cw, self.ant_map_group)
         # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
-        # forecasts live in the Forecast card. 🗺 opens the clickable domain
-        # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
-        # the N-POLAR row just below).
+        # forecasts live in the Forecast card. The round North-Polar
+        # whole-Arctic map, and only that — see the ANTARCTICA row above for
+        # why the seven plate-carrée sectors are gone.
         cell = QHBoxLayout(); _rtag(cell, "ARCTIC")
-        self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
-        self.arc_domain.setToolTip(
-            "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use the N-POLAR row below (or click 🗺 and pick POLAR).")
-        cell.addWidget(self.arc_domain)
-        arc_map_b = _btn("🗺", self.on_arc_domain_map, width=32, kind="outline")
-        arc_map_b.setToolTip("Pick the Arctic domain on a map — the big "
-                             "POLAR box jumps to the round North-Polar charts")
-        cell.addWidget(arc_map_b)
-        self.arc_map_group, self.arc_map_type, _ = _grouped_picker(
-            _analysis_groups("ARCTIC"))
+        (self.arc_map_group, self.arc_map_type,
+         self._arc_set_groups) = _grouped_picker(
+            self._ana_polar_groups())
         cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
-        self._region_rows["arctic"] = (cw, self.arc_domain)
+        self._region_rows["arctic"] = (cw, self.arc_map_group)
         # ARCTIC circumpolar — round North-Polar whole-Arctic overview
         # (arctic_polar.py). Sits directly beneath the ARCTIC sector row (row 9,
         # left column) as its whole-hemisphere counterpart; these were formerly
@@ -22278,7 +22356,7 @@ class WeatherLauncherApp(QMainWindow):
             "archived obs (IEM METARs / NDBC buoys) assimilated into each "
             "surface frame.")
         pastrow.addWidget(_past_lab)
-        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS",
+        self.conus_past_sector = _combo(self._conus_sector_items(), "CONUS",
                                         width=150)
         self.conus_past_sector.setToolTip(
             "SPC mesoscale sector zoom for the archive scroll "
@@ -22493,9 +22571,15 @@ class WeatherLauncherApp(QMainWindow):
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
         # (grayed out elsewhere; the OCONUS scripts have no sectors).
-        self.fcst_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=150)
-        self.fcst_sector.setToolTip("SPC mesoscale sector zoom "
-                                    "(CONUS forecasts only)")
+        self.fcst_sector = _combo(self._conus_sector_items(), "CONUS", width=150)
+        self.fcst_sector.setToolTip(
+            "The United States frame. CONUS and the eleven SPC mesoscale "
+            "zooms inside it, then the four boxes outside it — Alaska, "
+            "Hawaii, Puerto Rico and the whole-country overview.\n\n"
+            "The zooms take every model in the row. The four outside take "
+            "the global models, and the RRFS on Alaska, Hawaii and Puerto "
+            "Rico, where it posts a grid of its own; the rest of the row is "
+            "CONUS files and goes quiet there.")
         top.addWidget(self.fcst_sector)
         # AU sub-domain — only shown when AU is the forecast region.
         self.fcst_au_domain = _combo(
@@ -22503,40 +22587,12 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_au_domain.setVisible(False)
         top.addWidget(self.fcst_au_domain)
         # Antarctica sub-domain — only shown when ANTARCTICA is the forecast region.
-        self.fcst_ant_domain = _combo(
-            ["POLAR", "AP", "WD", "DML", "EA", "WL", "RS", "MB"], "POLAR",
-            width=72)
-        self.fcst_ant_domain.setToolTip(
-            "POLAR = the round South-Polar whole-continent chart "
-            "(antarctica_polar.py); the rest are Antarctic sectors.")
-        self.fcst_ant_domain.setVisible(False)
-        top.addWidget(self.fcst_ant_domain)
-        self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
-                                   width=32, kind="outline")
-        self.fcst_ant_map_b.setToolTip(
-            "Pick the Antarctic domain on a map — POLAR jumps to the round charts")
-        self.fcst_ant_map_b.setVisible(False)
-        top.addWidget(self.fcst_ant_map_b)
-        # Arctic sub-domain — only shown when ARCTIC is the forecast region.
-        self.fcst_arc_domain = _combo(
-            ["POLAR", "GR", "GS", "BK", "LP", "CH", "BF", "CA"], "POLAR",
-            width=72)
-        self.fcst_arc_domain.setToolTip(
-            "POLAR = the round North-Polar whole-Arctic chart "
-            "(arctic_polar.py); the rest are Arctic sectors.")
-        self.fcst_arc_domain.setVisible(False)
-        top.addWidget(self.fcst_arc_domain)
-        self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
-                                   width=32, kind="outline")
-        self.fcst_arc_map_b.setToolTip(
-            "Pick the Arctic domain on a map — POLAR jumps to the round charts")
-        self.fcst_arc_map_b.setVisible(False)
-        top.addWidget(self.fcst_arc_map_b)
-        # POLAR and a sector are different engines with different menus.
-        for _dom in (self.fcst_ant_domain, self.fcst_arc_domain):
-            _dom.currentTextChanged.connect(
-                lambda _t: self._fcst_swap_catalog()
-                if hasattr(self, "fcst_map_type") else None)
+        # NO POLAR DOMAIN PICKERS. Both poles held one — POLAR first, then
+        # seven plate-carrée sectors — and the sectors were deleted on
+        # 2026-09-20 (Evan: "the plate carree sectors for the arctic zones
+        # need to be deleted. they're useless lol"). A pole is a disc; the
+        # region is the round chart and there is nothing left to choose, so
+        # there is no combo, the way Global has no sector combo.
         fcst_map_b = _btn("🗺", self.on_fcst_domain_map, width=32, kind="outline")
         fcst_map_b.setToolTip("Pick the forecast domain on a world map — "
                               "SPC sectors nested in CONUS, city domains in AU")
@@ -22708,6 +22764,11 @@ class WeatherLauncherApp(QMainWindow):
             lambda _t: self._refresh_fcst_caps())
         self.fcst_rng.changed = self._update_fcst_hint
         self.fcst_region.currentTextChanged.connect(self._on_fcst_region_change)
+        # A sector is a region change inside the United States: which models
+        # can draw the frame changes with it (see _fcst_models_for), and so
+        # does how far the blend reaches.
+        self.fcst_sector.currentTextChanged.connect(
+            lambda _t: self._on_fcst_sector_change())
         self.fcst_model.currentTextChanged.connect(self._on_fcst_model_change)
         self._on_fcst_region_change("CONUS")   # set initial enabled/visible state
         self._on_fcst_mode()                   # gray the inactive output cluster
@@ -22730,8 +22791,11 @@ class WeatherLauncherApp(QMainWindow):
             key: _analysis_groups(arg) for key, arg in (
                 ("conus", "CONUS"), ("atl", "ATL"), ("epac", "EPAC"),
                 ("cpac", "CPAC"), ("eu", "EU"), ("mideast", "MIDEAST"),
-                ("wpac", "WPAC"), ("au", "AU"), ("arctic", "ARCTIC"),
-                ("antarctica", "ANTARCTICA"), ("global", "GLOBAL"))}
+                ("wpac", "WPAC"), ("au", "AU"), ("global", "GLOBAL"))}
+        # The two polar rows are the DISC, and the disc engine draws ten
+        # products, not the adapter's fifty — see _ana_polar_groups.
+        for _k in ("arctic", "antarctica"):
+            self._meso_row_groups[_k] = self._ana_polar_groups()
 
         # THE MODEL PAGE, in the half the region map was using alone. Built
         # LAST because every control it mirrors — the model row, the product
@@ -26435,6 +26499,12 @@ class WeatherLauncherApp(QMainWindow):
         "Southeast": "se",
     }
 
+    @classmethod
+    def _conus_sector_items(cls):
+        """Every sector the United States row offers, in one list: the CONUS
+        domain and its SPC zooms, then the four boxes outside it."""
+        return list(cls._CONUS_SECTORS) + list(US_OCONUS_SECTORS)
+
     def _maybe_itcz(self, cmd, subcommand):
         """Append --itcz to a tropical adapter's surface-analysis command when
         the shared regional ITCZ toggle is on. No-op for any non-mslp product."""
@@ -26588,6 +26658,17 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_conus(self):
         label = self.conus_map_type.currentText()
         hazard = self._SEV14_CMD.get(label)
+        # Read BEFORE the hazard branch: severe_outlook.py takes the SPC
+        # sector keys and nothing else, so an Alaska pick there would fall
+        # through as no --sector at all and draw the whole CONUS under an
+        # Alaska label -- the one failure with no symptom.
+        us_label = self.conus_sector.currentText()
+        us_key = us_sector_key(us_label)
+        if hazard and us_key:
+            self._error(f"SPC's 14-day severe outlooks are a CONUS product; "
+                        f"there is no {us_label} version to draw. Set the "
+                        f"sector back to CONUS, or pick another product.")
+            return
         if hazard:
             script_name = SCRIPT_FILES.get("severe14")
             if not (script_name and os.path.exists(script_name)):
@@ -26604,6 +26685,12 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
+        # Alaska, Hawaii, Puerto Rico and the whole-country overview are the
+        # GFS adapter's, not RAP's -- a different script with the same
+        # subcommand names, so the pick above carries over untouched.
+        if us_key:
+            self._run_us_sector(subcommand, us_key)
+            return
         script_name = SCRIPT_FILES.get("conus_maps")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -26625,6 +26712,26 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
+    def _run_us_sector(self, subcommand, key):
+        """One United States chart outside the CONUS box: us_weather_maps.py,
+        the GFS adapter, at `key`.
+
+        The GLOBAL row has run exactly this script all along (on_run_global,
+        --sector global); Alaska, Hawaii, Puerto Rico and the overview are
+        its other four sectors, and the subcommand names are the same, so
+        the product pick above carries over untouched."""
+        script_name = SCRIPT_FILES.get("us_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand, "--sector", key]
+        self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
+        self._maybe_roads(cmd)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS",
+                        tag="conus_meso")
+
     def on_run_conus_past(self):
         """Archive row: animate the selected product over the past-hour
         window (weather_maps.py --past B-A/step --animate), with its own
@@ -26633,6 +26740,19 @@ class WeatherLauncherApp(QMainWindow):
         step don't apply there."""
         label = self.conus_past_type.currentText()
         hazard = self._SEV14_CMD.get(label)
+        us_label = self.conus_past_sector.currentText()
+        if us_sector_key(us_label):
+            # See on_run_conus: neither engine below has a sector for these,
+            # and a dropped --sector draws CONUS under the wrong name.
+            self._error(
+                f"The archive loop walks RAP's past analyses, and RAP has no "
+                f"grid over {us_label}. Generate a single {us_label} chart "
+                f"from the row above, or loop the GFS forward from the "
+                f"Forecast card."
+                if not hazard else
+                f"SPC's 14-day severe outlooks are a CONUS product; there is "
+                f"no {us_label} version to loop.")
+            return
         if hazard:
             script_name = SCRIPT_FILES.get("severe14")
             if not (script_name and os.path.exists(script_name)):
@@ -26718,36 +26838,20 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_antarctica(self):
         # Analysis only (0-hr latest run). Antarctic forecasts run from the
         # Forecast card. Mirrors on_run_au (same product set + --itcz support).
-        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
-        subcommand = cmd_map.get(self.ant_map_type.currentText(), "mslp")
-        domain = self.ant_domain.currentText()
-        script_name = SCRIPT_FILES.get("antarctica_maps")
-        if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
-            return
-        cmd = [sys.executable, script_name, subcommand, "--domain", domain]
-        self._maybe_itcz(cmd, subcommand)
-        self._maybe_metar_plots(cmd, subcommand)
-        self._maybe_boxology(cmd, subcommand)
-        self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        # THE DISC, always. This row used to pick between the round chart
+        # and seven plate-carrée Antarctic sectors; the sectors were deleted
+        # on 2026-09-20 (see the row's own note) and the region is the
+        # round chart now, so there is one thing to run.
+        self._run_polar_disc("antarctica")
 
     def on_run_arctic(self):
         # Analysis only (0-hr latest run). Arctic forecasts run from the
         # Forecast card. Mirrors on_run_antarctica (same product set + --itcz).
-        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
-        subcommand = cmd_map.get(self.arc_map_type.currentText(), "mslp")
-        domain = self.arc_domain.currentText()
-        script_name = SCRIPT_FILES.get("arctic_maps")
-        if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
-            return
-        cmd = [sys.executable, script_name, subcommand, "--domain", domain]
-        self._maybe_itcz(cmd, subcommand)
-        self._maybe_metar_plots(cmd, subcommand)
-        self._maybe_boxology(cmd, subcommand)
-        self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        # THE DISC, always. This row used to pick between the round chart
+        # and seven plate-carrée Arctic sectors; the sectors were deleted
+        # on 2026-09-20 (see the row's own note) and the region is the
+        # round chart now, so there is one thing to run.
+        self._run_polar_disc("arctic")
 
     def on_run_global(self):
         """The whole planet, flat. Analysis only (0-hr latest run); global
@@ -27019,13 +27123,26 @@ class WeatherLauncherApp(QMainWindow):
         it can honor is the menu. Elsewhere it is GFS, plus the blend where
         there is a tier to lay over it.
 
+        CONUS is not all of the United States, though. On one of the four
+        sectors outside the CONUS box the engine is the same but the GRIDS
+        are not: the global feeds move their fetch box and follow, the RRFS
+        has its own Alaska, Hawaii and Puerto Rico domains, and every other
+        regional in the row is a CONUS file. The engine refuses the rest in
+        words (forecast_maps._apply_sector); the row not offering them is the
+        same answer one press earlier.
+
         None rather than the menu itself because the menu (_FCST_MODEL_MAX)
         is built with the widgets, and this is borrowed by the stand-in
         hosts that pin the recipe (test_fan_rota, test_codmodels_host); a
         helper of theirs that reaches for an instance attribute they have no
         reason to own breaks a test about something else entirely."""
         if region == "CONUS":
-            return None
+            key = us_sector_key(self.fcst_sector.currentText()) \
+                if hasattr(self, "fcst_sector") else None
+            if key is None:
+                return None
+            return (US_OCONUS_MODELS + ("RRFS",)
+                    if key in US_OCONUS_CAM else US_OCONUS_MODELS)
         return (self._FCST_OCONUS_MODELS if self._fcst_blend_region(region)
                 else ("GFS",))
 
@@ -27164,6 +27281,16 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand is None:
             subcommand = self._fcst_subcommand_now()
         beyond = lead > self._fcst_blend_reach("CONUS", subcommand)
+        # OUTSIDE THE CONUS BOX the two rungs below are not there: the HRRR's
+        # files are the CONUS domain, and on the overview the RRFS has no one
+        # domain that frames it. The blend is then the base alone, which is
+        # what the blend has always meant past its tier -- not an error, and
+        # not an HRRR chart of the wrong part of the country.
+        key = us_sector_key(self.fcst_sector.currentText()) \
+            if hasattr(self, "fcst_sector") else None
+        if key is not None and (key not in US_OCONUS_CAM
+                                or subcommand in self._BLEND_HRRR_ONLY):
+            return (self._FCST_BLEND_FAR, False)
         if subcommand in self._BLEND_HRRR_ONLY:
             return (self._FCST_BLEND_FAR, False) if beyond else ("hrrr", False)
         if subcommand in self._BLEND_TIER_ALONE:
@@ -27197,6 +27324,9 @@ class WeatherLauncherApp(QMainWindow):
     _FCST_POLAR = "POLAR"
     _FCST_POLAR_SCRIPT = {"ARCTIC": "arctic_polar",
                           "ANTARCTICA": "antarctica_polar"}
+    # The same two engines on the ANALYSIS rows, by the row's key.
+    _ANA_POLAR_SCRIPT = {"arctic": "arctic_polar",
+                         "antarctica": "antarctica_polar"}
     # Card label -> the circumpolar engine's product. Only what the engine
     # draws: a label missing here is a chart the disc does not have, so the
     # POLAR catalog is exactly these keys (see _fcst_groups).
@@ -27213,13 +27343,56 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Divergence/Convergence": "divcon300",
     }
 
+    @classmethod
+    def _ana_polar_cmd(cls):
+        """The disc's catalog on the ANALYSIS side: the forecast card's ten
+        products (_FCST_POLAR_CMD — only what the circumpolar engine draws),
+        under the analysis row's own name for the surface chart. One table
+        derived from the other so the two sides cannot list different
+        products for one engine."""
+        return {("Surface Analysis (MSLP)" if k == "Surface Forecast (MSLP)"
+                 else k): v for k, v in cls._FCST_POLAR_CMD.items()}
+
+    @classmethod
+    def _ana_polar_groups(cls):
+        """...grouped the way every other analysis row's catalog is."""
+        polar = list(cls._ana_polar_cmd())
+        return {"Surface": [p for p in polar if not p.split()[0].isdigit()],
+                "Upper Air": [p for p in polar if p.split()[0].isdigit()]}
+
+    def _ana_is_polar(self, key):
+        """True when `key`'s ANALYSIS row draws the round chart — which, for
+        the two polar rows, is always. The plate-carrée sectors they used to
+        offer were deleted on 2026-09-20 (see the ARCTIC row's note); this
+        stayed a method because the answer is still a per-row question and
+        the callers read better for asking it."""
+        return key in self._ANA_POLAR_SCRIPT
+
+    def _run_polar_disc(self, key):
+        """One circumpolar analysis chart: the round North- or South-Polar
+        overview at hour 0, default framing. The N-POLAR / S-POLAR rows below
+        are the same engines with the knobs (forecast hour, lat edge, lon at
+        top) exposed; this is the region row reaching the disc, which is what
+        the region MEANS."""
+        gattr, tattr, _r = self._MESO_MENU_ROWS[key]
+        cb = getattr(self, tattr, None)
+        product = self._ana_polar_cmd().get(
+            cb.currentText() if cb is not None else "", "z500")
+        script_name = SCRIPT_FILES.get(self._ANA_POLAR_SCRIPT[key])
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        self._spawn_job([sys.executable, script_name, product],
+                        output_image_name="DYNAMIC_CONUS")
+
     def _fcst_is_polar(self, region):
-        """True when `region`'s forecast row is standing on the round chart."""
-        if region not in self._FCST_POLAR_SCRIPT:
-            return False
-        cb = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
-                     else "fcst_ant_domain", None)
-        return cb is None or cb.currentText() == self._FCST_POLAR
+        """True when `region`'s forecast row is standing on the round chart —
+        which, for the Arctic and Antarctica, is always. It used to ask the
+        region's domain picker; those pickers held POLAR and seven
+        plate-carrée sectors, and the sectors were deleted on 2026-09-20
+        (Evan: "the plate carree sectors for the arctic zones need to be
+        deleted. they're useless lol"). A pole is a disc."""
+        return region in self._FCST_POLAR_SCRIPT
 
     def _fcst_script_cmd(self, region):
         """(script path, subcommand) the forecast row runs for `region` —
@@ -27498,17 +27671,75 @@ class WeatherLauncherApp(QMainWindow):
         # AU sub-domain picker only applies to AU.
         self.fcst_au_domain.setVisible(is_au)
         # Antarctica sub-domain picker only applies to Antarctica.
-        self.fcst_ant_domain.setVisible(region == "ANTARCTICA")
-        self.fcst_ant_map_b.setVisible(region == "ANTARCTICA")
-        # Arctic sub-domain picker only applies to the Arctic.
-        self.fcst_arc_domain.setVisible(region == "ARCTIC")
-        self.fcst_arc_map_b.setVisible(region == "ARCTIC")
         # The --fronts overlay only exists on the CONUS forecast script.
         self.fcst_fronts.setEnabled(is_conus)
         if not is_conus and self.fcst_fronts.isChecked():
             self.fcst_fronts.setChecked(False)
         self._fcst_swap_catalog(region)
         # Re-cap the animation window for the (possibly forced) model.
+        self._on_fcst_model_change(self.fcst_model.currentText())
+
+    def _analysis_row_groups(self, key):
+        """The analysis catalog a region row is offering RIGHT NOW.
+
+        _meso_row_groups is the table of what each row CAN hold; the United
+        States row is the one whose answer moves without the region moving,
+        because its four sectors outside the CONUS box are a different
+        engine with a shorter list. One method so the row, the globe's
+        right-click menu and the Charts page cannot disagree about it."""
+        if key == "conus" and getattr(self, "_conus_groups", None):
+            return self._conus_groups[
+                "us" if us_sector_key(self.conus_sector.currentText())
+                else "conus"]
+        # ...and the two polar rows, whose domain picker leads with the DISC:
+        # the circumpolar engine draws ten products, not the adapter's fifty.
+        if self._ana_is_polar(key):
+            polar = list(self._ana_polar_cmd())
+            return {"Surface": [p for p in polar if not p.split()[0].isdigit()],
+                    "Upper Air": [p for p in polar if p.split()[0].isdigit()]}
+        return (getattr(self, "_meso_row_groups", None) or {}).get(key) or {}
+
+    def _swap_row_catalog(self, key, setter_attr, group_cb, type_cb,
+                          fallback):
+        """Put a region row's product pickers on the catalog it is offering
+        NOW, keeping the pick wherever the new list still has it. One method
+        for the three rows whose catalog moves without the region moving:
+        the United States row's sector, and the two polar rows' domain."""
+        setter = getattr(self, setter_attr, None)
+        gcb, pcb = getattr(self, group_cb, None), getattr(self, type_cb, None)
+        if setter is None or gcb is None or pcb is None:
+            return
+        groups = self._analysis_row_groups(key)
+        if not groups:
+            return
+        current = pcb.currentText()
+        setter(groups)
+        home = next((g for g, items in groups.items() if current in items),
+                    None)
+        if home is not None:
+            gcb.setCurrentText(home)
+            pcb.setCurrentText(current)
+        else:
+            gcb.setCurrentText(fallback[0])
+            pcb.setCurrentText(fallback[1])
+
+    def _on_conus_sector_change(self):
+        """The United States analysis sector changed: swap the catalog when
+        the frame crosses out of (or back into) the CONUS box."""
+        self._swap_row_catalog("conus", "_conus_set_groups",
+                               "conus_map_group", "conus_map_type",
+                               ("Surface", "Surface Analysis (MSLP)"))
+
+    def _on_fcst_sector_change(self):
+        """The United States sector changed: re-gate the model row and
+        re-cap the hour slider. A no-op outside CONUS, where the sector
+        picker is disabled and pinned to CONUS anyway."""
+        if self.fcst_region.currentText() != "CONUS":
+            return
+        usable = self._fcst_models_for("CONUS")
+        if usable is not None and self.fcst_model.currentText() not in usable:
+            self.fcst_model.setCurrentText("GFS")
+        self._sync_fcst_model_rows()
         self._on_fcst_model_change(self.fcst_model.currentText())
 
     def _fcst_swap_catalog(self, region=None):
@@ -27564,18 +27795,21 @@ class WeatherLauncherApp(QMainWindow):
                 if hasattr(self, "fcst_run") else None
             if stamp:
                 extra += ["--run", stamp]
-            sector = self._CONUS_SECTORS.get(self.fcst_sector.currentText()) \
-                if hasattr(self, "fcst_sector") else None
+            label = (self.fcst_sector.currentText()
+                     if hasattr(self, "fcst_sector") else "CONUS")
+            # One flag for both halves of the country: forecast_maps takes
+            # the SPC zoom keys and, since 2026-09-20, the four United
+            # States boxes outside the CONUS window (its US_OCONUS_SECTORS,
+            # which is where the RRFS's Alaska and Hawaii domains are
+            # chosen). The engine refuses a model that has no grid there.
+            sector = (self._CONUS_SECTORS.get(label)
+                      or us_sector_key(label))
             if sector:
                 extra += ["--sector", sector]
         elif region == "AU":
             extra += ["--domain", self.fcst_au_domain.currentText()]
         elif self._fcst_is_polar(region):
             pass            # the circumpolar engine has no domains
-        elif region == "ANTARCTICA":
-            extra += ["--domain", self.fcst_ant_domain.currentText()]
-        elif region == "ARCTIC":
-            extra += ["--domain", self.fcst_arc_domain.currentText()]
         elif region == "GLOBAL":
             extra += ["--sector", "global"]
         return extra
@@ -28420,17 +28654,10 @@ class WeatherLauncherApp(QMainWindow):
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
-        # A polar region opens on its round chart. Last session's sector
-        # (AP/GR) would otherwise come back with the region and the model
-        # page would reopen on the plate-carree cut Evan called "next to
-        # useless" -- the region-pick override never runs on a restore.
-        region = getattr(self, "fcst_region", None)
-        region = region.currentText() if region is not None else ""
-        if region in self._FCST_POLAR_SCRIPT:
-            dom = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
-                          else "fcst_ant_domain", None)
-            if dom is not None:
-                dom.setCurrentText(self._FCST_POLAR)
+        # (A polar region used to need pinning back to its round chart here,
+        # because a restored AP/GR sector reopened the page on the
+        # plate-carrée cut. Those sectors were deleted on 2026-09-20 and
+        # there is no longer a saved pick that could do it.)
 
     @staticmethod
     def _ui_state_subtab_of(path):
@@ -34634,53 +34861,12 @@ class WeatherLauncherApp(QMainWindow):
             self._ensure_visible(w)
             self._flash_widget(w)
 
-    def on_ant_domain_map(self, fcst=False):
-        """Antarctica rows (analysis + forecast): pick the sector on a map.
-        A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to the Products view's POLAR section (the S-POLAR row), where
-        the round whole-continent charts live (this is THE discoverable
-        path)."""
-        boxes = {code: (name, list(ext))
-                 for code, (name, ext) in load_ant_domains().items()}
-        # Big background box: clickable anywhere the sectors aren't (most of
-        # the interior). SectorBoxItem z-orders by 1/area, so it never covers
-        # the sector boxes' click targets.
-        boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Products → POLAR)", [-180.0, 180.0, -90.0, -50.0])
-        dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
-                                 boxes=boxes,
-                                 note="Sectors → antarctica charts · POLAR box "
-                                      "→ round South-Polar suite")
-        if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR" and not fcst:
-                self._goto_polar_tab(arctic=False)
-                return
-            (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
-            if dlg.generate_now:
-                (self.on_run_fcst if fcst else self.on_run_antarctica)()
-
-    def on_arc_domain_map(self, fcst=False):
-        """Arctic rows (analysis + forecast): pick the sector on a map. A
-        full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to the Products view's POLAR section (the N-POLAR row), where the round
-        whole-Arctic charts live (this is THE discoverable path)."""
-        boxes = {code: (name, list(ext))
-                 for code, (name, ext) in load_arc_domains().items()}
-        # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
-        # z-orders by 1/area, so it never covers the sector boxes' click targets.
-        boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Products → POLAR)", [-180.0, 180.0, 50.0, 90.0])
-        dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
-                                 boxes=boxes,
-                                 note="Sectors → arctic charts · POLAR box "
-                                      "→ round North-Polar suite")
-        if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR" and not fcst:
-                self._goto_polar_tab(arctic=True)
-                return
-            (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)
-            if dlg.generate_now:
-                (self.on_run_fcst if fcst else self.on_run_arctic)()
+    # (on_ant_domain_map / on_arc_domain_map are gone. They picked one of
+    # the seven plate-carrée sectors at each pole off a box map; the sectors
+    # were deleted on 2026-09-20 and the regions are the round charts, so
+    # there is nothing left to pick. The discs' own framing -- forecast hour,
+    # lat edge, longitude at the top -- is still on the N-POLAR / S-POLAR
+    # rows, which _goto_polar_tab above jumps to.)
 
     def on_fcst_domain_map(self):
         """Forecast Models card: world domain map. A domain pick sets the

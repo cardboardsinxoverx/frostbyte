@@ -429,7 +429,18 @@ _RAIL_ANIMATION = ("6979e6b removed the rail's Animate / Frames / FPS row: "
                    "Generate makes the still, the player makes the loop")
 _GENERATE_ON_PICK = ("6979e6b removed Generate-on-pick from the map panels: "
                      "Generate is one press on the map itself")
+_POLAR_SECTORS = ("the plate-carree Arctic and Antarctic sectors are gone "
+                  "(2026-09-20): a pole is the round circumpolar chart, so "
+                  "both polar regions lost their domain pickers, the box-map "
+                  "dialogs behind them, and the product catalogs of the "
+                  "adapters that drew the cuts")
 RETIRED_040 = {
+    "Regional Maps": {
+        "@arc_domain": _POLAR_SECTORS,
+        "@ant_domain": _POLAR_SECTORS,
+        "@fcst_arc_domain": _POLAR_SECTORS,
+        "@fcst_ant_domain": _POLAR_SECTORS,
+    },
     "Satellite & Radar": {
         "@sat_animate_switch": _RAIL_ANIMATION,
         "@sat_frames": _RAIL_ANIMATION,
@@ -477,10 +488,18 @@ OWN_KEY_040 = {
 # launch: since 6ee89a1 only a label still in the menu is restored, so a stale
 # one is never forced. Held both ways: restored, or listed and still not
 # restored, is a failure.
+_POLAR_CATALOG = ("the polar rows draw the round circumpolar chart now "
+                  "(2026-09-20), and that engine has ten products -- 0.4.0's "
+                  "pick came from the plate-carree adapter's fifty and is "
+                  "not in this menu")
 UNLISTED_040 = {
     "Regional Maps": {
         "@fcst_run": "cycles are listed only once ⟳ asks the model server; "
                      "0.4.0 dropped this pin on its own relaunch as well",
+        "@arc_map_group": _POLAR_CATALOG,
+        "@arc_map_type": _POLAR_CATALOG,
+        "@ant_map_group": _POLAR_CATALOG,
+        "@ant_map_type": _POLAR_CATALOG,
     },
 }
 
