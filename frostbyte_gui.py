@@ -13098,11 +13098,46 @@ _RENAMED_COMBO_LABELS = {
     "GOES East + West (Composite)": "Composite: GOES East+West",
     "GOES-East + Meteosat-0° (Composite)": "Composite: GOES+Meteosat",
 }
+# ...and the renames that belong to ONE picker. The CONUS sector rows offered
+# every sector under three spellings until 2026-09-20; the place name is the
+# one that stayed, and this puts a session saved under either of the other two
+# back on the same box.
+#
+# Kept OUT of the table above, which is consulted for every combo in the
+# window, because the words on the right are live labels on ANOTHER page over
+# DIFFERENT boxes: Satellite & Radar's "Midwest" is the COD crop
+# (-104..-82/36..49), not the SPC sector (-102.5..-79.5/32.75..46) -- the same
+# name, half a state off. Rewriting a satellite pick with this table would
+# reframe someone's view quietly, which is the one thing this mechanism exists
+# to avoid. That page dropped its own "SPC: ..." rows the same day and has no
+# rename at all: a session saved on one opens on the bird's default sector
+# instead, which is visible, and one pick puts it right.
+_RENAMED_SECTOR_LABELS = {
+    "NW": "Pacific Northwest", "SPC: Pacific Northwest": "Pacific Northwest",
+    "SW": "Southwest", "SPC: Southwest": "Southwest",
+    "GB": "Great Basin", "SPC: Great Basin": "Great Basin",
+    "N Plns": "Northern Plains", "SPC: Northern Plains": "Northern Plains",
+    "C Plns": "Central Plains", "SPC: Central Plains": "Central Plains",
+    "S Plns": "Southern Plains", "SPC: Southern Plains": "Southern Plains",
+    "MW": "Midwest", "SPC: Midwest": "Midwest",
+    "GL": "Great Lakes", "SPC: Great Lakes": "Great Lakes",
+    "NE": "Northeast", "SPC: Northeast": "Northeast",
+    "E Cntrl": "East Central", "SPC: East Central": "East Central",
+    "SE": "Southeast", "SPC: Southeast": "Southeast",
+}
+# Which pickers those apply to, by the ui-state key (the widget's own
+# attribute name): the Analysis row, its archive scroll, and the forecast
+# card. All three are built from _conus_sector_items().
+_RENAMED_BY_KEY = {
+    "@conus_sector": _RENAMED_SECTOR_LABELS,
+    "@conus_past_sector": _RENAMED_SECTOR_LABELS,
+    "@fcst_sector": _RENAMED_SECTOR_LABELS,
+}
 _SAT_BIRD_TIPS = {
     "Composite: GOES East+West":
         "GOES-19 and GOES-18 blended into one picture.\n"
         "North America, CONUS, Mexico, Canada, the E. Pacific basin and the\n"
-        "SPC sectors — views wider than either satellite sees well alone.",
+        "US regions — views wider than either satellite sees well alone.",
     "Composite: GOES+Meteosat":
         "GOES-19 and Meteosat 0° blended into one picture.\n"
         "The whole Atlantic basin, the tropical Atlantic (MDR) and the North\n"
@@ -20029,9 +20064,9 @@ class WeatherLauncherApp(QMainWindow):
         for a key this page's CONUS row cannot draw.
 
         fb_mapwin names a sector the way the engine's flag does ("nw"); this
-        page's combo is labeled the way SPC's own nav is ("NW"). One table
-        already pairs them -- read it backwards rather than giving the browser
-        a second set of names to keep in step.
+        page's combo names the place ("Pacific Northwest"). One table already
+        pairs them -- read it backwards rather than giving the browser a
+        second set of names to keep in step.
 
         No key is the whole domain, "CONUS" (the table's None). It used to
         answer None, which the caller read as "leave the sector alone", so a
@@ -22006,7 +22041,12 @@ class WeatherLauncherApp(QMainWindow):
         # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
         # shear, outlooks).
         cell = QHBoxLayout(); _rtag(cell, "CONUS")
-        self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        # Wide enough for the longest name in it ("Puerto Rico & Caribbean").
+        # It was 78 px back when the zooms were "MW" and "E Cntrl", which
+        # already clipped the four OCONUS boxes; now that every row is a
+        # place name the box has to hold one.
+        self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS",
+                                   width=150)
         cell.addWidget(self.conus_sector)
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
         cs_map_b.setToolTip("Pick the SPC sector zoom on a map")
@@ -22238,7 +22278,8 @@ class WeatherLauncherApp(QMainWindow):
             "archived obs (IEM METARs / NDBC buoys) assimilated into each "
             "surface frame.")
         pastrow.addWidget(_past_lab)
-        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS",
+                                        width=150)
         self.conus_past_sector.setToolTip(
             "SPC mesoscale sector zoom for the archive scroll "
             "(CONUS = full domain)")
@@ -24036,16 +24077,6 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Atlantic": "ca_e_atlantic",
                     "Canada: Southern Ontario": "ca_e_sont",
                     "Canada: Maritimes": "ca_e_maritimes",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector /
-                    # radar); GOES-East images these 8 central+eastern sectors cleanly.
-                    "SPC: Northern Plains": "east_nplains",
-                    "SPC: Central Plains": "east_cplains",
-                    "SPC: Southern Plains": "east_splains",
-                    "SPC: Midwest": "east_mw",
-                    "SPC: Great Lakes": "east_gl",
-                    "SPC: Northeast": "east_ne",
-                    "SPC: East Central": "east_ec",
-                    "SPC: Southeast": "east_se",
                 },
             },
             "GOES-West (GOES-18)": {
@@ -24073,11 +24104,6 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Yukon & NWT": "ca_w_yukon",
                     "Canada: SW BC / Vancouver": "ca_w_swbc",
                     "Canada: Alberta Corridor": "ca_w_alberta",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector /
-                    # radar); the 3 western sectors ride West's full disk (no wedge).
-                    "SPC: Pacific Northwest": "west_nw",
-                    "SPC: Southwest": "west_sw",
-                    "SPC: Great Basin": "west_gb",
                 },
             },
             # The two composites lead with the word and END on what is blended:
@@ -24106,18 +24132,22 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Quebec": "composite_ca_qc",
                     "Canada: Atlantic": "composite_ca_atl",
                     "Canada: North / Territories": "composite_ca_north",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector)
-                    "SPC: Pacific Northwest": "composite_nw",
-                    "SPC: Southwest": "composite_sw",
-                    "SPC: Great Basin": "composite_gb",
-                    "SPC: Northern Plains": "composite_nplains",
-                    "SPC: Central Plains": "composite_cplains",
-                    "SPC: Southern Plains": "composite_splains",
-                    "SPC: Midwest": "composite_mw",
-                    "SPC: Great Lakes": "composite_gl",
-                    "SPC: Northeast": "composite_ne",
-                    "SPC: East Central": "composite_ec",
-                    "SPC: Southeast": "composite_se",
+                    # US regions, the same boxes and names the two single
+                    # birds carry above -- the blend is what the western and
+                    # straddling ones are for (the seam runs down -100, through
+                    # the Plains and Texas). Florida and North GA + North AL
+                    # are single-bird only: they sit deep in GOES-East's good
+                    # view, where blending costs a fetch and buys nothing.
+                    "Northwest US": "composite_northwest",
+                    "West Coast US": "composite_westcoast",
+                    "Southwest US": "composite_southwest",
+                    "Rocky Mountains": "composite_rockies",
+                    "Texas": "composite_texas",
+                    "Midwest": "composite_midwest",
+                    "Great Lakes": "composite_greatlakes",
+                    "Northeast US": "composite_northeast",
+                    "Gulf Coast": "composite_gulfcoast",
+                    "Southeast US": "composite_southeast",
                 },
             },
             "Composite: GOES+Meteosat": {
@@ -26378,22 +26408,20 @@ class WeatherLauncherApp(QMainWindow):
         "torn1", "torn2", "hail1", "hail2", "wind1", "wind2", "prob3",
         "cpc610t", "cpc610p", "cpc814t", "cpc814p"})
 
+    # The eleven mesoscale zooms inside the CONUS box, west to east, each
+    # named ONCE. Until 2026-09-20 this table carried three spellings of
+    # every one of them -- "MW", "SPC: Midwest" and "Midwest" -- all three
+    # pointing at the same --sector key, so the Analysis and Forecast sector
+    # pickers were one list of eleven places offered three times over. The
+    # full place name is what stayed; it is the only one of the three that
+    # reads without a legend, and it costs the combo no width the four
+    # OCONUS boxes below it were not already asking for. The boxes are SPC's
+    # (radar_mrms REGIONS), but the menu does not need to say so: a reader
+    # picking the Midwest wants the Midwest, and the row's tooltip already
+    # names whose zooms these are. Old spellings still restore -- see
+    # _RENAMED_SECTOR_LABELS.
     _CONUS_SECTORS = {
         "CONUS": None,
-        "NW": "nw", "SW": "sw", "GB": "gb",
-        "N Plns": "nplains", "C Plns": "cplains", "S Plns": "splains",
-        "MW": "mw", "GL": "gl", "NE": "ne", "E Cntrl": "ec", "SE": "se",
-        "SPC: Pacific Northwest": "nw",
-        "SPC: Southwest": "sw",
-        "SPC: Great Basin": "gb",
-        "SPC: Northern Plains": "nplains",
-        "SPC: Central Plains": "cplains",
-        "SPC: Southern Plains": "splains",
-        "SPC: Midwest": "mw",
-        "SPC: Great Lakes": "gl",
-        "SPC: Northeast": "ne",
-        "SPC: East Central": "ec",
-        "SPC: Southeast": "se",
         "Pacific Northwest": "nw",
         "Southwest": "sw",
         "Great Basin": "gb",
@@ -28582,7 +28610,8 @@ class WeatherLauncherApp(QMainWindow):
                         # combos repopulate as earlier ones are set, so the
                         # order slots come back in (creation order) matters
                         # and stale labels are skipped instead of forced.
-                        val = _RENAMED_COMBO_LABELS.get(str(val), val)
+                        val = _RENAMED_BY_KEY.get(key, {}).get(
+                            str(val), _RENAMED_COMBO_LABELS.get(str(val), val))
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
                     elif kind == "check" and isinstance(w, QCheckBox):

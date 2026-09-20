@@ -460,6 +460,26 @@ def test_the_blend_resolves_to_a_model_the_engine_knows(win):
     win.fcst_model.setCurrentText("GFS")
 
 
+def test_the_sector_picker_names_each_box_once(win):
+    """One list, not three. The combo used to carry "MW", "SPC: Midwest" and
+    "Midwest" as separate rows onto the same --sector key -- eleven places
+    offered thirty-three times -- so picking a sector meant reading past two
+    copies of every other one. The place name is what is left, and the menu
+    no longer spells out whose boxes these are: the tooltip does that."""
+    labels = [win.conus_sector.itemText(i)
+              for i in range(win.conus_sector.count())]
+    assert labels == [win.fcst_sector.itemText(i)
+                      for i in range(win.fcst_sector.count())], \
+        "the Analysis and Forecast sides offer different sectors"
+    assert len(labels) == len(set(labels)), "a label is listed twice"
+    assert not [l for l in labels if l.startswith("SPC")], labels
+    # Eleven zooms, each named once, plus CONUS and the four OCONUS boxes.
+    keys = [k for k in G.WeatherLauncherApp._CONUS_SECTORS.values() if k]
+    assert len(keys) == len(set(keys)) == 11, keys
+    assert labels[:2] == ["CONUS", "Pacific Northwest"]
+    assert "Midwest" in labels and "East Central" in labels
+
+
 def test_browse_arms_this_page_on_what_it_is_looking_at(win):
     """The handoff behind 🗺 Chart in Products: the region's own ANALYSIS
     row, armed on the product Browse has up."""
@@ -470,7 +490,7 @@ def test_browse_arms_this_page_on_what_it_is_looking_at(win):
     # A sector comes over as the ENGINE'S key and lands on SPC's label.
     ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
-    assert win.conus_sector.currentText() == "MW"
+    assert win.conus_sector.currentText() == "Midwest"
 
 
 def test_browse_hands_over_the_box_it_is_on_every_time(win):
@@ -482,7 +502,8 @@ def test_browse_hands_over_the_box_it_is_on_every_time(win):
     at all."""
     ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
-    assert win.conus_sector.currentText() == "MW" and "MW sector" in why, why
+    assert win.conus_sector.currentText() == "Midwest" \
+        and "Midwest sector" in why, why
 
     ok, why = win._mapwin_in_products("vort500", "United States", None)
     assert ok, why
@@ -490,7 +511,7 @@ def test_browse_hands_over_the_box_it_is_on_every_time(win):
         "a CONUS handoff kept the Midwest box from the one before"
     assert "sector" not in why, why
 
-    win.conus_sector.setCurrentText("SE")
+    win.conus_sector.setCurrentText("Southeast")
     armed = (win.conus_sector.currentText(), win.conus_map_type.currentText())
     ok, why = win._mapwin_in_products("wind300", "United States", "hawaii")
     assert not ok, "Hawaii armed the CONUS RAP row"
@@ -565,7 +586,7 @@ def test_chart_in_products_sends_the_domain_the_browser_is_on():
     p = _Panel()
     p.sector = _Combo("SY", 1)
     fb_mapwin.MesoPanel._chart_in_products(p)
-    p._region_now, p.sector = "United States", _Combo("SPC: Midwest", 7)
+    p._region_now, p.sector = "United States", _Combo("Midwest", 7)
     fb_mapwin.MesoPanel._chart_in_products(p)
     p._region_now, p.sector = "Atlantic", _Combo("", -1)
     fb_mapwin.MesoPanel._chart_in_products(p)
@@ -1126,7 +1147,8 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
          "ECMWF AIFS", "AIGFS", "AIGEFS", "NBM", "FrostByte Blend"]
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
     assert st["window"] == [0, 48] and st["step"] == "6"
-    assert [s["label"] for s in st["sectors"]][:2] == ["CONUS", "NW"]
+    assert [s["label"] for s in st["sectors"]][:2] == \
+        ["CONUS", "Pacific Northwest"]
 
     _build_fan(win, tmp_path, 6)
     st = mb.payload()
@@ -1362,9 +1384,9 @@ def test_a_restored_polar_region_opens_on_the_round_chart(page):
 
 def test_a_sector_step_and_window_land_on_the_card(page):
     win, mb = page
-    mb.apply_event({"kind": "sector", "value": "MW"})
-    assert win.fcst_sector.currentText() == "MW"
-    assert mb.payload()["sector"] == "MW"
+    mb.apply_event({"kind": "sector", "value": "Midwest"})
+    assert win.fcst_sector.currentText() == "Midwest"
+    assert mb.payload()["sector"] == "Midwest"
     mb.apply_event({"kind": "step", "value": "3"})
     assert win.fcst_step.currentText() == "3"
     mb.apply_event({"kind": "step", "value": "7"})                # not a rung
@@ -1830,10 +1852,10 @@ def test_the_analysis_side_offers_the_sector_its_row_draws(page, monkeypatch):
                         raising=False)
     was = win.conus_sector.currentText()
     try:
-        win.conus_sector.setCurrentText("SE")
+        win.conus_sector.setCurrentText("Southeast")
         mb.apply_event({"kind": "mode", "value": "Analysis"})
         st = mb.payload()
-        assert st["sector_label"] == "Sector" and st["sector"] == "SE"
+        assert st["sector_label"] == "Sector" and st["sector"] == "Southeast"
         assert [s["label"] for s in st["sectors"]] == list(win._CONUS_SECTORS)
         assert "--sector" in win._ana_command("conus")
         mb.apply_event({"kind": "sector", "value": "CONUS"})

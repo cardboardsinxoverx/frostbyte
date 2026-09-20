@@ -2084,7 +2084,14 @@ CUSTOM_REGIONS = {
     # GOES-East images cleanly on its CONUS (CMIPC) scan -- all lie east of -110.5,
     # well inside East's good view -- and get the full-native-res + MRMS radar
     # treatment via US_REGIONAL_CROPS below. The 3 WESTERN SPC sectors (nw/sw/gb)
-    # go to GOES-West instead (see WEST_HEMI_REGIONS); the composite covers all 11.
+    # go to GOES-West instead (see WEST_HEMI_REGIONS).
+    #
+    # CLI ONLY since 2026-09-20. The Satellite page used to list these beside the
+    # COD regions above, which meant two overlapping sets of the same places under
+    # names a menu could not tell apart ("Midwest" and "SPC: Midwest", half a state
+    # apart). The page kept the COD set; --region still takes these, and they are
+    # what to reach for when a crop has to line up pixel-for-pixel with a
+    # mesoanalysis chart.
     'east_nplains': [-110.50, -83.50, 38.00, 51.00],
     'east_cplains': [-108.50, -86.00, 31.75, 44.00],
     'east_splains': [-110.00, -85.00, 25.25, 39.50],
@@ -2182,7 +2189,8 @@ WEST_HEMI_REGIONS = {
     'west_alaska': [-170, -134, 51, 71],         # Alaska + Aleutians (limb-distorted N.)
 
     # SPC mesoanalysis sectors, GOES-West single-bird: the 3 WESTERN SPC sectors
-    # (same boxes as weather_maps.py SPC_SECTORS nw/sw/gb). They extend east PAST
+    # (same boxes as weather_maps.py SPC_SECTORS nw/sw/gb). CLI only since
+    # 2026-09-20, for the reason above the east_ block. They extend east PAST
     # the GOES-West PACUS scan's tilted limb (~-105/-108), so rather than a no-data
     # wedge they ride the GOES-West FULL DISK feed and index-crop to the exact SPC
     # box in native geostationary projection -- same mechanism as Hawaii/E.Pac/
@@ -5500,13 +5508,50 @@ COMPOSITE_SECTORS = {
                            'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
 
     # --- SPC mesoanalysis sectors (match weather_maps.py SPC_SECTORS; keys are
-    # 'composite_' + the --sector key). All ride the East+West CONUS-scan blend:
+    # 'composite_' + the --sector key). OFF THE SATELLITE PAGE'S MENU since
+    # 2026-09-20 -- it offers the COD regions above instead -- but kept here,
+    # like the east_/west_ SPC crops in CUSTOM_REGIONS, because --region is a
+    # CLI too and these are the boxes the mesoanalysis charts use. All ride
+    # the East+West CONUS-scan blend:
     # the boxes reach ~-100E, past the GOES-West PACUS limb, and the western ones
     # sit in GOES-East's far limb, so neither single bird covers any of them
     # cleanly. Sectors wholly east of PACUS coverage just get an all-NaN West
     # side from _resample_geos_to_lonlat and blend to pure GOES-East (same as
     # composite_conus's eastern third). res 0.02: ~half the CONUS box span at
     # the same output pixel count. ---
+    # --- US regional sectors, the COD-menu boxes (same extents as the
+    # single-bird crops in CUSTOM_REGIONS, so a region means the same place
+    # whichever bird is picked). These are the tier the Satellite page offers
+    # on the composite since 2026-09-20, in place of the SPC sectors below --
+    # one set of regions across all three birds rather than two overlapping
+    # ones. Same mechanism as those: East+West CONUS-scan blend, seam at
+    # -100, a box wholly east of the PACUS limb getting an all-NaN West side
+    # and blending to pure GOES-East.
+    #
+    # The tight drill-downs (Florida, North GA + North AL) are NOT here on
+    # purpose: they sit deep inside GOES-East's good view, where a blend
+    # costs a second fetch and buys nothing. They stay single-bird.
+    'composite_northwest':  {'label': 'Northwest US',    'extent': [-127, -108, 40, 51],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_westcoast':  {'label': 'West Coast US',   'extent': [-129, -108, 32, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_southwest':  {'label': 'Southwest US',    'extent': [-125, -102, 30, 42],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_rockies':    {'label': 'Rocky Mountains', 'extent': [-117, -101, 35, 49],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_texas':      {'label': 'Texas',           'extent': [-107,  -93, 25, 37],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_midwest':    {'label': 'Midwest',         'extent': [-104,  -82, 36, 49],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_greatlakes': {'label': 'Great Lakes',     'extent': [ -93,  -74, 40, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_northeast':  {'label': 'Northeast US',    'extent': [ -85,  -65, 35, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_gulfcoast':  {'label': 'Gulf Coast',      'extent': [-100,  -80, 20, 35],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_southeast':  {'label': 'Southeast US',    'extent': [-100,  -70, 25, 40],
+                             'scan': 'CONUS', 'seam': -100.0},
+
     'composite_nw':      {'label': 'Pacific Northwest', 'extent': [-129.00, -100.75, 36.75, 52.00],
                           'scan': 'CONUS', 'seam': -100.0},
     'composite_sw':      {'label': 'Southwest',         'extent': [-126.75, -100.50, 27.75, 43.75],

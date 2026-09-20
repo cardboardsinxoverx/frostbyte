@@ -292,18 +292,25 @@ MIDEAST_EXTRA = ("Dust / Shamal", "dust", "any")
 # from the satellite tab -- Hawaii at the southwest corner, Alaska across the
 # top, east past Maine -- with GFS fields instead of ABI brightness temps.
 US_SECTORS = [
+    # The eleven mesoscale zooms are SPC's boxes (radar_mrms.REGIONS), named
+    # here by PLACE, not by whose they are: the Products page's sector pickers
+    # and the Satellite page's region menus both name these same places the
+    # same way since 2026-09-20, and a picker that says "SPC: Midwest" beside
+    # two that say "Midwest" reads like a different box. The keys are
+    # untouched -- they are what the engine is handed, and what
+    # WeatherLauncherApp._conus_sector_label reads a handoff back through.
     ("CONUS",                    "rap", None),
-    ("SPC: Pacific Northwest",   "rap", "nw"),
-    ("SPC: Southwest",           "rap", "sw"),
-    ("SPC: Great Basin",         "rap", "gb"),
-    ("SPC: Northern Plains",     "rap", "nplains"),
-    ("SPC: Central Plains",      "rap", "cplains"),
-    ("SPC: Southern Plains",     "rap", "splains"),
-    ("SPC: Midwest",             "rap", "mw"),
-    ("SPC: Great Lakes",         "rap", "gl"),
-    ("SPC: Northeast",           "rap", "ne"),
-    ("SPC: East Central",        "rap", "ec"),
-    ("SPC: Southeast",           "rap", "se"),
+    ("Pacific Northwest",        "rap", "nw"),
+    ("Southwest",                "rap", "sw"),
+    ("Great Basin",              "rap", "gb"),
+    ("Northern Plains",          "rap", "nplains"),
+    ("Central Plains",           "rap", "cplains"),
+    ("Southern Plains",          "rap", "splains"),
+    ("Midwest",                  "rap", "mw"),
+    ("Great Lakes",              "rap", "gl"),
+    ("Northeast",                "rap", "ne"),
+    ("East Central",             "rap", "ec"),
+    ("Southeast",                "rap", "se"),
     ("Hawaii",                   "gfs", "hawaii"),
     ("Alaska",                   "gfs", "alaska"),
     ("Puerto Rico & Caribbean",  "gfs", "prcarib"),

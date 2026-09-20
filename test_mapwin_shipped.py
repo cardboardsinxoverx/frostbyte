@@ -546,7 +546,7 @@ def test_a_region_or_sector_change_under_the_globe_draws_no_chart(browse):
     p.region.setCurrentText("Europe")
     browse.check()
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     browse.check()
     assert browse.web.urls == [jet] and browse.web.reloads == 0
     assert p._showing_globe() and p._globe_path == jet
@@ -620,7 +620,7 @@ def test_a_parked_rail_keeps_its_hour_across_a_product_click_and_now_goes_home(
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("region, sector, row, sector_label", [
     ("Europe", None, "eu", None),
-    ("United States", "SPC: Midwest", "conus", "MW"),
+    ("United States", "Midwest", "conus", "Midwest"),
 ])
 def test_chart_in_products_arms_the_row_and_fronts_the_model_page(
         browse, region, sector, row, sector_label):

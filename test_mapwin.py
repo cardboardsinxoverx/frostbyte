@@ -315,7 +315,7 @@ def test_the_queue_drains_in_order(win):
 
 
 @pytest.mark.parametrize("change", [
-    lambda w: w.sector.setCurrentText("SPC: Southeast"),
+    lambda w: w.sector.setCurrentText("Southeast"),
     lambda w: w.roads.setChecked(True),
     lambda w: w.tabs.setCurrentIndex(0),
     lambda w: w.region.setCurrentText("Europe"),
@@ -352,7 +352,7 @@ def test_a_drawn_chart_comes_back_instantly(win):
 
 
 @pytest.mark.parametrize("change,field", [
-    (lambda w: w.sector.setCurrentText("SPC: Southeast"), "sector"),
+    (lambda w: w.sector.setCurrentText("Southeast"), "sector"),
     (lambda w: w.region.setCurrentText("Europe"), "region"),
 ])
 def test_the_cache_key_carries_every_input(change, field, win):
@@ -736,7 +736,7 @@ def test_changing_the_sector_before_any_click_draws_nothing():
     p = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
     calls = []
     p._render = lambda *a: calls.append(a)
-    p.sector.setCurrentText("SPC: Southeast")
+    p.sector.setCurrentText("Southeast")
     p.region.setCurrentText("Europe")
     assert not calls and p._active is None
 
@@ -1048,7 +1048,7 @@ def test_the_status_line_survives_the_engine_talking(win):
 def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
     """A long wait should say WHICH model and which box it is waiting on, not
     just spin -- the boot window's detail line, for one chart."""
-    win.sector.setCurrentText("SPC: Southeast")
+    win.sector.setCurrentText("Southeast")
     click(win, "300 mb Relative Humidity")
     d = win.detail.text()
     assert "weather_maps.py" in d and "rh300" in d

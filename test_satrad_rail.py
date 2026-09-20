@@ -588,6 +588,43 @@ def test_a_geostationary_floater_has_no_storm_pickers_on_the_rail():
     assert win.sat_storm_lbl.isHidden() and win.sat_storm.isHidden()
 
 
+def test_every_bird_names_a_place_once_and_names_it_the_same_way():
+    """ONE set of US regions across the page. Each bird's menu used to carry
+    the COD crops AND the SPC mesoanalysis sectors, which are different boxes
+    over the same places -- "Midwest" and "SPC: Midwest" sat eight rows apart
+    on GOES-East, half a state out from each other, and the only thing telling
+    them apart was a prefix naming the agency the box came from. The COD set
+    is what the page kept (2026-09-20); the SPC boxes are still on sat.py's
+    --region for a crop that has to line up with a mesoanalysis chart.
+
+    The composite carries its own twins of those regions, because the birds'
+    seam runs down -100 -- through the Plains and Texas -- so for the western
+    and straddling boxes the blend is the whole point."""
+    win = window()
+    for bird, info in win.SATELLITES.items():
+        labels = list(info["sectors"])
+        assert len(labels) == len(set(labels)), f"{bird} lists a label twice"
+        assert not [l for l in labels if l.startswith("SPC")], bird
+        keys = list(info["sectors"].values())
+        assert len(keys) == len(set(keys)), f"{bird} lists a box twice"
+
+    east = win.SATELLITES["GOES-East (GOES-19)"]["sectors"]
+    comp = win.SATELLITES["Composite: GOES East+West"]["sectors"]
+    # A region named on both means the same place on both.
+    import sat
+    for lab in set(east) & set(comp):
+        if not lab.startswith(("Canada", "CONUS")):
+            box = sat.CUSTOM_REGIONS.get(east[lab])
+            cfg = sat.COMPOSITE_SECTORS.get(comp[lab])
+            if box and cfg:
+                assert list(box) == list(cfg["extent"]), \
+                    f"{lab} is a different box on the composite"
+    # The tight drill-downs stay single-bird: a blend there is a second fetch
+    # for a box that is pure GOES-East anyway.
+    assert "North GA + North AL" in east and "Florida" in east
+    assert "North GA + North AL" not in comp and "Florida" not in comp
+
+
 def test_the_pickers_come_back_when_the_map_cannot_aim():
     win = window()
     _on_floater(win)

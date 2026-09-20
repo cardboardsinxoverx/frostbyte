@@ -308,11 +308,43 @@ def test_a_kind_mismatch_still_declines():
 def test_capture_and_apply_round_trips():
     """Whatever the keys are, a snapshot has to replay onto itself."""
     win = window()
-    win.conus_sector.setCurrentText("SE")
+    win.conus_sector.setCurrentText("Southeast")
     snap = win._capture_ui_state()
     win.conus_sector.setCurrentText("CONUS")
     win._apply_ui_state(snap)
-    assert win.conus_sector.currentText() == "SE"
+    assert win.conus_sector.currentText() == "Southeast"
+
+
+@pytest.mark.parametrize("saved", ["MW", "SPC: Midwest"])
+def test_a_retired_sector_spelling_still_lands_on_its_box(saved):
+    """The CONUS rows used to offer every sector three times over -- "MW",
+    "SPC: Midwest" and "Midwest", all one box. Only the place name is left,
+    and a session saved under either of the other two has to come back on
+    the Midwest rather than silently on CONUS."""
+    win = window()
+    win.conus_sector.setCurrentText("CONUS")
+    win._apply_ui_state({"Regional Maps": {"@conus_sector": ["combo", saved]}})
+    assert win.conus_sector.currentText() == "Midwest"
+    win.conus_sector.setCurrentText("CONUS")
+
+
+def test_that_rewrite_does_not_reach_the_satellite_sectors():
+    """...and it is the sector rows' rename, not the window's. Satellite &
+    Radar's "Midwest" is the COD crop, a different box from the SPC sector of
+    the same name -- so a table that turns "MW" into "Midwest" must not be
+    consulted for that picker. Pinned with a value the satellite menu DOES
+    list, since a miss would pass this either way."""
+    win = window()
+    win.sat_bird.setCurrentText("GOES-East (GOES-19)")
+    _settle()
+    assert win.sat_sector.findText("Midwest") >= 0
+    win.sat_sector.setCurrentText("Midwest")
+    snap = win._capture_ui_state()
+    win.sat_sector.setCurrentText("CONUS")
+    win._apply_ui_state(snap)
+    assert win.sat_sector.currentText() == "Midwest"
+    # ...and the sector rows' own table is not reachable from here at all.
+    assert "@sat_sector" not in frostbyte_gui._RENAMED_BY_KEY
 
 
 # --------------------------------------------------------------------------
@@ -449,6 +481,21 @@ UNLISTED_040 = {
     "Regional Maps": {
         "@fcst_run": "cycles are listed only once ⟳ asks the model server; "
                      "0.4.0 dropped this pin on its own relaunch as well",
+    },
+}
+
+# Values a released file still names correctly, under a label this build has
+# since RENAMED: saved -> what the widget reads once the migration in
+# _apply_ui_state has had it. 0.4.0's CONUS rows were parked on "SE", one of
+# three spellings of the Southeast the sector pickers then offered; only the
+# place name is left. Not a pass by exception -- a rename that quietly stops
+# migrating restores nothing and still fails, and one that starts reading its
+# old label again fails too.
+RENAMED_040 = {
+    "Regional Maps": {
+        "@conus_sector": "Southeast",
+        "@conus_past_sector": "Southeast",
+        "@fcst_sector": "Southeast",
     },
 }
 
@@ -602,11 +649,11 @@ def test_the_0_4_0_lists_name_only_keys_the_file_has():
     assert set(data) == set(TOP_LEVEL_040) | {"ui_state"}
     seen = set()
     for table in (RETIRED_040, PENDING_040, UNLISTED_040, OWN_KEY_040,
-                  CHOICES_040):
+                  CHOICES_040, RENAMED_040):
         for tab, keys in table.items():
             for key in keys:
                 assert key in ui.get(tab, {}), f"{tab} › {key} is not in the file"
-                if table is not CHOICES_040:
+                if table not in (CHOICES_040, RENAMED_040):
                     assert (tab, key) not in seen, f"{tab} › {key} listed twice"
                     seen.add((tab, key))
     for tab, key in list(_TWINS_040) + list(PATHS_040):
@@ -669,6 +716,14 @@ def test_a_settings_file_written_by_0_4_0_restores_every_key_it_still_can(
             elif listed:
                 problems.append(f"{where}: {saved!r} is in the menu now and "
                                 f"still did not restore (got {value!r})")
+        elif key in RENAMED_040.get(tab, {}):
+            want = RENAMED_040[tab][key]
+            if value == saved:
+                problems.append(f"{where}: {saved!r} is a live label again; "
+                                f"remove it from RENAMED_040")
+            elif value != want:
+                problems.append(f"{where}: saved {saved!r}, which this build "
+                                f"names {want!r}, restored {value!r}")
         elif target is None:
             problems.append(f"{where}: the widget it named in 0.4.0 is gone; "
                             f"restore the key, or retire it on RETIRED_040 "

@@ -12617,10 +12617,13 @@ class HydroMapPanel(_EmbeddedMixin, HydroMapDialog):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     mode = (sys.argv[1] if len(sys.argv) > 1 else "sat").lower()
-    _CONUS_SECTORS = {"CONUS": None, "NW": "nw", "SW": "sw", "GB": "gb",
-                      "N Plns": "nplains", "C Plns": "cplains",
-                      "S Plns": "splains", "MW": "mw", "GL": "gl",
-                      "NE": "ne", "E Cntrl": "ec", "SE": "se"}
+    _CONUS_SECTORS = {"CONUS": None, "Pacific Northwest": "nw",
+                      "Southwest": "sw", "Great Basin": "gb",
+                      "Northern Plains": "nplains",
+                      "Central Plains": "cplains",
+                      "Southern Plains": "splains", "Midwest": "mw",
+                      "Great Lakes": "gl", "Northeast": "ne",
+                      "East Central": "ec", "Southeast": "se"}
     _STATES = ["Alabama (AL)", "California (CA)", "Florida (FL)",
                "Georgia (GA)", "Louisiana (LA)", "Minnesota (MN)",
                "Mississippi (MS)", "Montana (MT)", "North Carolina (NC)",

@@ -298,7 +298,7 @@ def test_a_rap_only_chart_is_refused_on_a_gfs_frame(region, sector):
 def test_a_rap_only_chart_still_builds_on_a_rap_sector():
     p = _panel()
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     cmd, why = p.build_command("thetae850")
     assert why is None
     assert cmd[:2] == ["/scripts/conus_maps.py", "thetae850"]
@@ -454,7 +454,7 @@ def test_a_sector_change_turns_the_globe_to_the_engines_own_box(tmp_path):
     owner = _Owner({"wind300": jet})
     p = _armed(owner, jet)
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     assert _aims(owner)[-1] == ("window.FB_AIM && window.FB_AIM("
                                 "-110.000, -85.000, 25.250, 39.500);")
     p.sector.setCurrentText("Hawaii")
