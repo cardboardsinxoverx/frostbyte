@@ -168,6 +168,48 @@ DRAW_DANGER_SWATH = True
 # the long-range points. Set False to draw ONLY what NHC actually issued (bare long-range points).
 SYNTH_RADII_FALLBACK = True
 DANGER_SWATH_COLOR = '#00E5FF'   # cyan edge for the danger-swath polygon (distinct from the cone)
+# The forecast centerline is coloured by WHOSE it is, because that is the one
+# thing a reader has to know before believing a single point on it:
+#   red     the office's own forecast, off its advisory
+#   cyan    FrostByte's multi-model consensus, standing in until one is out
+#   violet  a track from the official slot on a system no office advises on --
+#           neither of the above, and the colour says so at a glance (Evan,
+#           2026-09-20: "it might be worth changing the color of the line too")
+# Violet is free on these charts: it is not a category, not a wind radius, not
+# a watch or warning, and not the cone.
+UNOFFICIAL_TRACK_COLOR = '#B388FF'
+
+
+def _track_kind(has_official, has_consensus, is_invest):
+    """Whose the forecast centerline is, in one word.
+
+    'official'   the office's own forecast, off its advisory
+    'consensus'  FrostByte's multi-model stand-in, until one is out
+    'guidance'   a track sitting in the official slot for a system NO OFFICE
+                 ADVISES ON. An invest gets no advisory, so whatever answered
+                 -- a recycled number's product still being served, a deck row
+                 -- is not official and is not the consensus either.
+    None         nothing to draw a centerline from
+
+    One rule, named, because the chart says it three times over: the colour of
+    the line, the word in the legend, and the product's own title (and so its
+    filename). They disagreed before: the title and the legend read the
+    OFFICIAL slot while the cone beneath them was drawn here, and EP992026
+    went out as "NHC Cone Forecast" with an "Official Forecast" centerline on
+    a morning NHC had issued nothing at all."""
+    if has_official and not is_invest:
+        return 'official'
+    if has_consensus:
+        return 'consensus'
+    if has_official:
+        return 'guidance'
+    return None
+
+
+def _track_color(is_consensus, is_unofficial):
+    if is_unofficial:
+        return UNOFFICIAL_TRACK_COLOR
+    return '#00E5FF' if is_consensus else 'red'
 # 34-kt DANGER SWATH sizing. At each forecast point the swath radius is
 #     furthest 34-kt wind radius (from the same q34 drawn as the yellow wedges)
 #   + SWATH_BASE_BUFFER_NM (a fixed standoff so it always clears the wedge)
@@ -2665,8 +2707,18 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         else:
             ax.scatter(plot_obs_lons[:-1], plot_obs_lats[:-1], color='white', s=20, edgecolors='black', transform=ccrs.PlateCarree(), zorder=4.1, clip_on=True)
 
+    # Hoisted above the cone block, which asks it now: an invest is a system
+    # no office advises on, and that decides what the centerline and the cone
+    # may be called -- and what colour the line is drawn in.
+    _invest = invest_label(storm_id, storm_name)
+
     if show_cone_and_forecast:
         cone_is_consensus = False
+        # A track sitting in the OFFICIAL slot for a system no office advises
+        # on. Not the same thing as the consensus -- it came from the slot,
+        # not from the models -- and not official either, so it gets a line
+        # and a word of its own.
+        track_unofficial = False
         drew_cone_from_kmz = False
         drew_danger_swath = False
         # One (color, marker, single-line label) per marked track point -- current fix first,
@@ -2754,12 +2806,23 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         # Prefer JTWC's official track (including one parsed from the KMZ) for the centerline,
         # markers, wind radii and labels; fall back to the multi-model consensus only when no
         # official forecast is available at all.
+        # Evan, 2026-09-20, of EP992026: "i think the NHC may have just
+        # issued something ... nope they did not issue anything". Its a-deck
+        # carried no OFCL row and no TCM slot was serving it, and the chart
+        # said "Official Forecast" over the line anyway. See _track_kind.
         cone_fc = None
-        if _forecast_has_track(official_forecast):
+        _kind = _track_kind(
+            _forecast_has_track(official_forecast),
+            consensus_forecast is not None and _forecast_has_track(consensus_forecast),
+            bool(_invest))
+        if _kind == 'official':
             cone_fc = official_forecast
-        elif consensus_forecast is not None and _forecast_has_track(consensus_forecast):
+        elif _kind == 'consensus':
             cone_fc = consensus_forecast
             cone_is_consensus = True
+        elif _kind == 'guidance':
+            cone_fc = official_forecast
+            track_unofficial = True
 
         if cone_fc is not None:
             fc_lats, fc_lons, fc_fhrs = np.asarray(cone_fc['lat'], dtype=float), np.asarray(cone_fc['lon'], dtype=float), np.asarray(cone_fc['fhr'], dtype=float)
@@ -2795,7 +2858,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
             # Dashed centerline with a THIN BLACK WRAP around each dash. (The old effect used a
             # 2.5-px stroke under a 2.5-px line -- identical widths, so no rim ever showed.)
-            ax.plot(cone_lons, cone_lats, color=('#00E5FF' if cone_is_consensus else 'red'), linestyle='--', linewidth=2.5,
+            ax.plot(cone_lons, cone_lats, color=_track_color(cone_is_consensus, track_unofficial), linestyle='--', linewidth=2.5,
                     path_effects=[pe.withStroke(linewidth=4.3, foreground='black'), pe.Normal()],
                     transform=ccrs.PlateCarree(), zorder=5.0, clip_on=True)
 
@@ -3503,7 +3566,6 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     _pa = (_pub or (official_forecast.get('pub_adv')
                     if isinstance(official_forecast, dict) else None) or {})
     _office = _advisory_office(storm_id, _pa)
-    _invest = invest_label(storm_id, storm_name)
     time_str = (_advisory_valid_str(_adv_disp, storm_id, tz_abbr=_pa.get('tz'))
                 if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
@@ -3533,13 +3595,13 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         # the wires for EP992026 and found nothing issued, over a chart that
         # said "NHC Cone Forecast".
         if not drew_cone_from_kmz:
-            title_suffix = ("Multi-Model Consensus Cone"
-                            if (cone_is_consensus or _invest)
+            title_suffix = ("Multi-Model Consensus Cone" if cone_is_consensus
+                            else "FrostByte Guidance Cone" if track_unofficial
                             else f"{_office} Forecast with FrostByte Cone")
         _office_line = ((f'FrostByte Consensus Guidance  \u00b7  Invest (no {_office} advisories)'
                          if _invest else
                          f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast')
-                        if cone_is_consensus else 'National Hurricane Center Miami, FL')
+                        if (cone_is_consensus or track_unofficial) else 'National Hurricane Center Miami, FL')
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\n{_time_field}'
     else:
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n'
@@ -3677,20 +3739,23 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         custom_labels.append('(values = min MSLP, hPa @ 24/48/72/96/120 h)')
 
     if show_cone_and_forecast:
-        if cone_is_consensus:
-            custom_handles.append(Line2D([0], [0], color='#00E5FF', linestyle='--', linewidth=2.5, path_effects=text_outline))
-            custom_labels.append('Consensus Track')
-        else:
-            custom_handles.append(Line2D([0], [0], color='red', linestyle='--', linewidth=2.5, path_effects=[pe.withStroke(linewidth=4.3, foreground='black'), pe.Normal()]))
-            custom_labels.append('Official Forecast')
+        _tc = _track_color(cone_is_consensus, track_unofficial)
+        custom_handles.append(Line2D(
+            [0], [0], color=_tc, linestyle='--', linewidth=2.5,
+            path_effects=(text_outline if _tc != 'red' else
+                          [pe.withStroke(linewidth=4.3, foreground='black'),
+                           pe.Normal()])))
+        custom_labels.append('Consensus Track' if cone_is_consensus else
+                             ('Guidance Track \u2014 no advisory issued'
+                              if track_unofficial else 'Official Forecast'))
         custom_handles.append(Patch(facecolor='white', alpha=0.4, edgecolor='black'))
         # Whose cone this is, in its own words. It said "Forecast Cone"
         # whenever the CENTERLINE was official, including for the one drawn
         # here out of climatological track error.
         custom_labels.append(
             f'{_office} Forecast Cone' if drew_cone_from_kmz
-            else ('Multi-Model Consensus Cone'
-                  if (cone_is_consensus or _invest)
+            else ('Multi-Model Consensus Cone' if cone_is_consensus
+                  else 'FrostByte Guidance Cone' if track_unofficial
                   else 'FrostByte Track-Uncertainty Cone'))
         if drew_danger_swath:
             custom_handles.append(Patch(facecolor=DANGER_SWATH_COLOR, alpha=0.18,
