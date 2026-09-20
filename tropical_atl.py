@@ -3517,6 +3517,25 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # there will be, since NHC advises on none -- and the model/ensemble charts are
     # model guidance: neither gets the office line.
     if show_cone_and_forecast:
+        # THE CONE'S OWN PROVENANCE NAMES THE PRODUCT. This title was settled
+        # before the plot, from whether an official forecast TRACK existed --
+        # which is the CENTERLINE's provenance, not the cone's. The two come
+        # apart on an invest: there is no official cone polygon to fetch, so
+        # the grey cone was drawn here from climatological track error, and
+        # the chart still went out headed "NHC Cone Forecast" over a cone
+        # NHC never drew (Evan, 2026-09-20: "the multi model cone IS NOT
+        # the NHC cone. it must say its a multi model cone if its self drawn
+        # like this"). It renames the FILE as well, which is right: the name
+        # is built from this suffix and made the same claim.
+        # ...and an INVEST is always the consensus case, whatever the
+        # forecast dict happens to hold: no office advises on one, so there
+        # is no official track for the title to credit either. Evan checked
+        # the wires for EP992026 and found nothing issued, over a chart that
+        # said "NHC Cone Forecast".
+        if not drew_cone_from_kmz:
+            title_suffix = ("Multi-Model Consensus Cone"
+                            if (cone_is_consensus or _invest)
+                            else f"{_office} Forecast with FrostByte Cone")
         _office_line = ((f'FrostByte Consensus Guidance  \u00b7  Invest (no {_office} advisories)'
                          if _invest else
                          f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast')
@@ -3665,7 +3684,14 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             custom_handles.append(Line2D([0], [0], color='red', linestyle='--', linewidth=2.5, path_effects=[pe.withStroke(linewidth=4.3, foreground='black'), pe.Normal()]))
             custom_labels.append('Official Forecast')
         custom_handles.append(Patch(facecolor='white', alpha=0.4, edgecolor='black'))
-        custom_labels.append('Consensus Cone' if cone_is_consensus else 'Forecast Cone')
+        # Whose cone this is, in its own words. It said "Forecast Cone"
+        # whenever the CENTERLINE was official, including for the one drawn
+        # here out of climatological track error.
+        custom_labels.append(
+            f'{_office} Forecast Cone' if drew_cone_from_kmz
+            else ('Multi-Model Consensus Cone'
+                  if (cone_is_consensus or _invest)
+                  else 'FrostByte Track-Uncertainty Cone'))
         if drew_danger_swath:
             custom_handles.append(Patch(facecolor=DANGER_SWATH_COLOR, alpha=0.18,
                                         edgecolor=DANGER_SWATH_COLOR, linestyle='--', linewidth=1.5))

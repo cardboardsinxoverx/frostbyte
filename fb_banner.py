@@ -234,6 +234,10 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
         return
 
 
+# The clear air the minimal row keeps between its type and the image edge.
+LITE_GUTTER_IN = 0.22
+
+
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
                      accent=BANNER_ACCENT, top=0.995, brand=None):
     """The on-screen header: a title, a valid time, and a hairline.
@@ -272,12 +276,26 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     x0, x1 = float(left), float(right)
     try:
         boxes = [a.get_position() for a in fig.axes if a.get_visible()]
+        # ...but never a full-bleed backdrop. The anti-tamper texture is an
+        # axes across the whole figure, so where it is drawn it IS "the
+        # largest", and the row lined up with the image edges instead of the
+        # map -- see fb_watermark.set_visible, which hides it for this look.
+        boxes = [p for p in boxes if not (p.x0 <= 0.002 and p.x1 >= 0.998)]
         if boxes:
             main = max(boxes, key=lambda p: p.width * p.height)
             if main.width > 0.4:            # a real map, not a colorbar
                 x0, x1 = main.x0, main.x1
     except Exception:
         pass
+    # A MARGIN, whatever happened above. Falling back to the figure's own
+    # edges puts the title's first letter and the stamp's last one hard
+    # against the border, with their ink shaved by the crop -- Evan,
+    # 2026-09-20: "you could just put in a tiny indention or margin in between
+    # the edge of the product and the text itself". Quoted in inches so it
+    # looks the same on an 18-inch product and a 7-inch inset, and it only
+    # ever pulls the row IN.
+    gut = min(0.04, max(0.006, LITE_GUTTER_IN / fw))
+    x0, x1 = max(x0, gut), min(x1, 1.0 - gut)
 
     y = top - LITE_BAND * 0.62
     t_title = fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
