@@ -644,6 +644,45 @@ def test_composite_blend_feathers_the_handoff():
     assert (blind[:, :3, 3] == 255).all()
 
 
+def test_composite_crossfade_is_narrow_enough_not_to_ghost():
+    """The crossfade is a DEGREE OR SO wide, not the old nine.
+
+    Both birds are about 56 deg off nadir at the crossover, so parallax draws
+    the same cloud top 15 to 25 km apart in the two disks -- and every pixel
+    that is a real mix of the two is that cloud drawn twice. The wide feather
+    laid that mix over a fifth of the ground both birds see -- an eight-degree
+    swath down the Rockies (reported 2026-09-19). Offline: geometry only, no
+    tiles."""
+    na = [-125.0, -66.0, 23.0, 50.5]               # the CONUS composite's box
+    w_px, h_px = 600, 300
+    east = sector_map._view_radius("goes-19", na, w_px, h_px)
+    west = sector_map._view_radius("goes-18", na, w_px, h_px)
+    w = np.clip(0.5 + (east - west) / (2.0 * sector_map._VIEW_FEATHER), 0.0, 1.0)
+
+    # The band at 40 N, in degrees of longitude.
+    row = int(round((na[3] - 40.0) / (na[3] - na[2]) * (h_px - 1)))
+    mixed = np.flatnonzero((w[row] > 0.02) & (w[row] < 0.98))
+    span = (mixed[-1] - mixed[0] + 1) / (w_px - 1.0) * (na[1] - na[0])
+    assert 0.5 < span < 3.0, span
+
+    # ...and over the whole box, a few percent of the map, not a third of it.
+    assert ((w > 0.02) & (w < 0.98)).mean() < 0.06
+
+
+def test_a_fetch_is_judged_on_a_wider_margin_than_a_pixel():
+    """Narrowing the crossfade must not quietly stop a second disk from being
+    fetched. "Is this disk worth a round trip" is a different question from
+    "who owns this pixel", and it keeps the old tolerance: a bird that is a
+    little worse everywhere still gets asked, because the map it would fill in
+    is bare without it."""
+    base = np.full((8, 8), 0.50)
+    near = np.full((8, 8), 0.52)                   # worse, but only just
+    assert 0.02 > sector_map._VIEW_FEATHER         # ...outside the crossfade
+    assert 0.02 < sector_map._VIEW_MARGIN          # ...inside the fetch margin
+    assert sector_map._view_helps(base, near)
+    assert not sector_map._view_helps(base, np.full((8, 8), 0.90))
+
+
 def test_second_disk_is_not_fetched_when_it_cannot_help():
     """The cost guard is geometry, decided BEFORE the fetch: a bird that can
     only repeat what is on screen at a worse angle never costs a round trip."""
@@ -658,6 +697,178 @@ def test_second_disk_is_not_fetched_when_it_cannot_help():
     # No geometry to judge on (a bird with no known sub-point) -> just fetch.
     assert sector_map._view_helps(None, rad("goes-18", ne))
     assert rad("nobody-home", ne) is None
+
+
+def test_a_top_is_drawn_away_from_the_birds_own_sub_point():
+    """The geometry the whole correction rests on: a cloud top is imaged
+    displaced away from the satellite's nadir by its height times the tangent
+    of the view angle, and the two birds throw the same top OPPOSITE WAYS --
+    which is the double vision. Offline: no tiles, no network."""
+    lon, lat, top = -106.0, 40.0, 12.0          # the East/West crossover
+
+    # Nothing at ground level moves. Exactly nothing -- this is what keeps
+    # coastlines and city lights where they belong.
+    for bird in (-75.0, -137.0):
+        flat = sector_map._parallax_apparent(bird, lon, lat, 0.0)
+        assert abs(float(flat[0]) - lon) < 1e-9
+        assert abs(float(flat[1]) - lat) < 1e-9
+
+    e_lon, e_lat = sector_map._parallax_apparent(-75.0, lon, lat, top)
+    w_lon, w_lat = sector_map._parallax_apparent(-137.0, lon, lat, top)
+    assert float(e_lon) < lon < float(w_lon)    # East throws it west, West east
+    assert float(e_lat) > lat and float(w_lat) > lat        # ...both poleward
+
+    # 12 km at 56 deg off nadir is about 18 km of ground, which at 40 N is a
+    # sixth of a degree each way -- a third of a degree BETWEEN the two birds.
+    assert 0.10 < lon - float(e_lon) < 0.25
+    assert 0.25 < float(w_lon) - float(e_lon) < 0.45
+    # The displacement grows with height and with nothing else.
+    assert (lon - float(sector_map._parallax_apparent(-75.0, lon, lat, 3.0)[0])
+            < lon - float(e_lon))
+
+
+def test_cloud_top_height_takes_its_surface_from_the_scene():
+    """The height is a temperature difference over a lapse rate, so the ZERO
+    matters as much as the rate: a September afternoon runs near 300 K where
+    the annual mean for 40 N is 271, and reading the surface off a climatology
+    left half the parallax on the table. An overcast band, with no clear ground
+    to read, falls back to the climatology rather than calling cloud tops the
+    ground."""
+    lat = np.linspace(47.0, 30.0, 64)[:, None]
+    ok = np.ones((64, 64), bool)
+
+    warm = np.full((64, 64), 292.0, np.float32)
+    warm[20:40, 20:40] = 210.0                  # a cold shield in a warm scene
+    sfc = sector_map._surface_bt(warm, ok, lat)
+    assert 290.0 < float(sfc.min()) <= float(sfc.max()) < 294.0
+    km = sector_map._cloud_top_km(warm, lat, sfc)
+    assert 11.0 < float(km[30, 30]) < 14.0      # (292 - 210) / 6.5
+    assert float(km[5, 5]) == 0.0               # the ground is the ground
+
+    # Under the floor nothing moves: a deck a few kelvin below the surface is
+    # not worth dragging the map around for.
+    low = np.full((64, 64), 286.0, np.float32)
+    assert float(sector_map._cloud_top_km(
+        low, lat, sector_map._surface_bt(warm, ok, lat)).max()) == 0.0
+
+    # Overcast: no warm end to find, so the climatology stands in and the tops
+    # still get a height.
+    over = np.full((64, 64), 230.0, np.float32)
+    assert float(sector_map._cloud_top_km(
+        over, lat, sector_map._surface_bt(over, ok, lat)).mean()) > 3.0
+
+
+def test_deparallax_lands_the_two_disks_on_the_same_ground():
+    """The point of the whole pass. Give each bird its OWN picture of one
+    shield -- the same ground, drawn where that bird would draw it -- and after
+    the correction the two agree, which is what leaves the crossfade nothing to
+    ghost. Offline: the rasters are built here."""
+    ext = [-112.0, -100.0, 36.0, 44.0]
+    w, h = 240, 160                              # 20 px/deg
+    top, edge = 12.0, (-108.0, -104.0)           # the shield, over the ground
+    ppd = (w - 1) / (ext[1] - ext[0])
+
+    def picture(bird):
+        """What `bird` draws of that shield, and the height field that comes
+        back off its own IR -- both indexed where the bird DREW it."""
+        lo, hi = (float(sector_map._parallax_apparent(bird, e, 40.0, top)[0])
+                  for e in edge)
+        col = lambda v: int(round((v - ext[0]) * ppd))
+        rgba = np.zeros((h, w, 4), np.uint8)
+        rgba[..., 3] = 255
+        rgba[:, col(lo):col(hi), :3] = 255
+        km = np.zeros((h, w), np.float32)
+        km[:, col(lo):col(hi)] = top
+        return rgba, km
+
+    east, km_e = picture(-75.0)
+    west, km_w = picture(-137.0)
+    center = lambda a: float(np.average(np.arange(a.shape[1]),
+                                        weights=a[h // 2, :, 0] + 1e-6))
+    apart = center(west) - center(east)
+    assert apart > 4.0, apart                    # a third of a degree, as drawn
+
+    assert sector_map._deparallax(east, -75.0, ext, km_e)
+    assert sector_map._deparallax(west, -137.0, ext, km_w)
+    # Most of the way, not all: a slab with a hard edge loses half its rim
+    # each side (the cells there read as clear and never step out to find the
+    # cloud -- see _parallax_offsets), which on a lone stripe is most of what
+    # is left. On real scenes, where a shield is hundreds of kilometers and a
+    # displacement is tens, the disks close from 9 px apart to 1 (2026-09-19).
+    assert abs(center(west) - center(east)) < 0.45 * apart
+    # ...and toward the ground it actually sits, not just toward each other.
+    truth = (np.mean(edge) - ext[0]) * ppd
+    assert abs(center(east) - truth) < abs(center(west) - truth) + 2.0
+    assert abs(center(east) - truth) < 2.5 and abs(center(west) - truth) < 2.5
+
+
+def test_deparallax_leaves_a_clear_scene_exactly_alone():
+    """No cloud, no correction -- and no resample either, so a clear frame is
+    the bytes the warp made and not a copy of them run through a spline."""
+    ext = [-112.0, -100.0, 36.0, 44.0]
+    rgba = np.random.default_rng(7).integers(0, 255, (60, 90, 4), dtype=np.uint8)
+    before = rgba.copy()
+    assert not sector_map._deparallax(rgba, -75.0, ext, np.zeros((30, 45),
+                                                                np.float32))
+    assert (rgba == before).all()
+
+
+def test_deparallax_is_all_or_nothing_across_the_pair():
+    """One corrected disk blended against an uncorrected one disagrees by MORE
+    than the untouched pair did, so a bird with no window channel to read
+    stands the whole pair down. Offline: an unknown bird is refused before any
+    fetch is attempted."""
+    ext = [-112.0, -100.0, 36.0, 44.0]
+    a = np.full((40, 60, 4), 40, np.uint8)
+    b = np.full((40, 60, 4), 80, np.uint8)
+    keep_a, keep_b = a.copy(), b.copy()
+    assert sector_map._parallax_heights("nobody-home", ext,
+                                        "2026-09-19 20:01 UTC") is None
+    assert not sector_map._deparallax_set([("goes-19", a), ("nobody-home", b)],
+                                          ext, "2026-09-19 20:01 UTC")
+    assert (a == keep_a).all() and (b == keep_b).all()
+
+
+def test_the_products_hand_off_where_the_map_does():
+    """ONE DECISION IN TWO PLACES. The rendered composites used to cut on a
+    longitude set by hand per sector -- east of the meridian where the two
+    views actually cross, with eight degrees of crossfade over it -- while the
+    map cut on the geometry. Both ask the geometry now, and the feather means
+    the same thing on either side, so a storm cannot sit in one place on the
+    saved plate and another on the preview. Offline: no files, no network."""
+    import sat
+
+    assert sat.COMPOSITE_FEATHER == sector_map._VIEW_FEATHER
+
+    lon = np.arange(-125.0, -66.0, 0.25)          # the CONUS composite's box
+    lat = np.arange(23.0, 50.5, 0.25)
+    w, e = sat._composite_view_pair(("goes_west", "goes_east"), lon, lat)
+    row = int(np.argmin(np.abs(lat - 40.0)))
+    # Halfway between the two sub-points, not the -100 the table used to cut on.
+    cross = float(lon[int(np.argmin(np.abs(w[row] - e[row])))])
+    assert -107.0 < cross < -105.0, cross
+    # ...and a degree or two of crossfade over it, not eight.
+    wgt = np.clip(0.5 + (w[row] - e[row]) / (2.0 * sat.COMPOSITE_FEATHER), 0, 1)
+    mixed = np.flatnonzero((wgt > 0.02) & (wgt < 0.98))
+    assert float(lon[mixed[-1]] - lon[mixed[0]]) < 3.0
+
+    # The cross-agency pair lands on ITS own crossover, off the same geometry
+    # and with no second table entry to keep in step.
+    atl_lon = np.arange(-95.0, 20.0, 0.25)
+    aw, ae = sat._composite_view_pair(("goes_east", "meteosat_0"), atl_lon, lat)
+    assert -39.0 < float(atl_lon[int(np.argmin(np.abs(aw[row] - ae[row])))]) < -36.0
+
+    # Each bird owns its own side, and where one is blind the other goes in
+    # whole -- a smeared limb cell still beats a hole in the mosaic.
+    plane_w, plane_e = np.zeros((4, 6)), np.ones((4, 6))
+    rw = np.tile(np.linspace(0.0, 0.4, 6), (4, 1))
+    re = rw[:, ::-1].copy()
+    got = sat._composite_blend_pair(plane_w, plane_e, rw, re)
+    assert (np.diff(got[0]) >= 0).all()
+    assert got[0, 0] == 0.0 and got[0, -1] == 1.0
+    blind = np.full((4, 6), np.nan)
+    assert (sat._composite_blend_pair(blind, plane_e, rw, re) == 1.0).all()
+    assert (sat._composite_blend_pair(plane_w, blind, rw, re) == 0.0).all()
 
 
 def test_composite_frames_are_paired_on_the_clock():

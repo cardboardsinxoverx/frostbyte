@@ -5364,7 +5364,28 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 # overlap across the interior, so we hand the western third to GOES-West and the
 # eastern two-thirds to GOES-East, feathered across a seam near 100°W where both
 # are still well-resolved and the ABI IR/WV bands are cross-calibrated.
-COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
+# WHICH BIRD OWNS A PIXEL IS GEOMETRY. It used to be a longitude per sector --
+# a hand-set `seam` with a four-degree feather either side of it -- and that was
+# wrong twice over. The lines were east of the meridian where the two views
+# actually cross (100 W against 106 W for East+West), so a strip the eastern
+# bird saw better was being handed to the western one; and eight degrees of
+# crossfade is eight degrees of ground where the same cloud is drawn TWICE,
+# because at these view angles a 10 km top is thrown some 15 km off its ground
+# position, in opposite directions by the two birds. That is what read as double
+# vision on the map the same blend feeds (2026-09-19, see sector_map's
+# _VIEW_FEATHER, which this now matches).
+#
+# So each cell goes to whichever bird is looking closer to straight down on it,
+# and the crossfade is only as long as the eye needs to read a handoff rather
+# than an edge -- which at the crossover is short, because that is by definition
+# where the two are equally good and there is no step left to hide.
+COMPOSITE_FEATHER = 0.0085                 # half-width, in fractions of the disk
+                                           # radius: about 1.5 deg at 40 N
+# The per-sector `seam` longitude survives for the two things it is still the
+# right answer to: the band the birds are gain-matched and offset-matched over
+# (a wide strip both of them resolve well, which is the opposite of what the
+# crossfade wants), and the meridian the GLM flashes are split on.
+COMPOSITE_MATCH_DEG = 4.0                  # half-width of the calibration band
 
 # --- how finely a composite is blended ---------------------------------------
 # Two knobs used to be set by hand, per sector, and they fought each other: a
@@ -5514,12 +5535,20 @@ COMPOSITE_SECTORS = {
 # tuple: (x_m, y_m, pyproj_geos_proj, values2d, timestamp_str, channel_num) with
 # values in °C (IR/WV) or ~0-1 reflectance (VIS). A sector picks its pair via
 # 'birds': (west_side, east_side); default is the original GOES East+West pair.
+# `lon`/`sweep` are the ABI/SEVIRI FIXED GRID's projection origin, not where the
+# spacecraft happens to be parked this month -- the imagery is resampled onto
+# that grid before it is published, so it is the right sub-point to reason about
+# a view angle from. They are what decides which bird owns a pixel (see
+# _composite_view_radius).
 COMPOSITE_BIRDS = {
     'goes_west':  {'kind': 'goes',   'sat_id': '18', 'bucket': 'noaa-goes18',
-                   'short': 'West', 'name': 'GOES-West'},
+                   'short': 'West', 'name': 'GOES-West',
+                   'lon': -137.0, 'sweep': 'x'},
     'goes_east':  {'kind': 'goes',   'sat_id': '19', 'bucket': 'noaa-goes19',
-                   'short': 'East', 'name': 'GOES-East'},
-    'meteosat_0': {'kind': 'seviri', 'short': 'Meteosat-0°', 'name': 'Meteosat-0°'},
+                   'short': 'East', 'name': 'GOES-East',
+                   'lon': -75.0, 'sweep': 'x'},
+    'meteosat_0': {'kind': 'seviri', 'short': 'Meteosat-0°', 'name': 'Meteosat-0°',
+                   'lon': 0.0, 'sweep': 'y'},
 }
 
 
@@ -6405,7 +6434,7 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     ext = list(extent) if extent is not None else list(cfg['extent'])
     lon0, lon1, lat0, lat1 = ext
     res = composite_res_for(ext, product_code)
-    seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
+    seam, fw_ = cfg['seam'], COMPOSITE_MATCH_DEG
     skip = composite_skip_for(res, product_code)
     logging.info(f"Composite grid: {res:.4f}deg (~{res * KM_PER_DEG:.1f} km), "
                  f"source stride {skip}")
@@ -6519,16 +6548,54 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
             logging.info(f"Composite BT offset-match: {birds[1]} {off:+.2f}°C "
                          f"-> {birds[0]} reference ({int(band.sum())} px)")
 
-    blended = _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_)
+    w_rad, e_rad = _composite_view_pair(birds, tgt_lon, tgt_lat)
+    blended = _composite_blend_pair(wgrid, egrid, w_rad, e_rad)
     return tgt_lon, tgt_lat, blended, chn, wts, ets, ext
 
 
-def _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_):
-    """Feather-blend two co-gridded planes at the seam: East weight ramps 0 -> 1
-    across the seam band; both grids share the same target lon axis, so this is
-    a clean per-column linear blend. Where only one bird sees a pixel, use it."""
-    w_e = np.clip((tgt_lon - (seam - fw_)) / (2 * fw_), 0.0, 1.0)[None, :]   # (1, nx)
-    w_e = np.broadcast_to(w_e, wgrid.shape)
+GEOS_ORBIT_M = 35786023.0        # geostationary height above the ellipsoid
+GEOS_LIMB_RAD = 0.151844         # scan angle to the limb, asin(Re / (Re + h))
+
+
+def _composite_view_radius(sat_lon, sweep, tgt_lon, tgt_lat):
+    """How far off nadir a bird over `sat_lon` is looking, for every cell of the
+    target grid: 0 straight down, 1 at the limb, inf past it. Pure geometry --
+    no files, no network.
+
+    Normalized DISK RADIUS rather than the ground angle it stands for, because
+    it is monotonic in that angle (so it orders the two birds identically) and
+    because it is the same measure the sector map's crossfade is tuned in --
+    one number, COMPOSITE_FEATHER, means the same thing in both places."""
+    from pyproj import Proj
+    lons, lats = np.meshgrid(np.asarray(tgt_lon, float),
+                             np.asarray(tgt_lat, float))
+    p = Proj(proj='geos', h=GEOS_ORBIT_M, lon_0=float(sat_lon),
+             sweep=(sweep or 'x'), ellps='WGS84')
+    gx, gy = p(lons, lats)
+    gx, gy = np.asarray(gx, float), np.asarray(gy, float)
+    ok = (np.isfinite(gx) & np.isfinite(gy)
+          & (np.abs(gx) < 1e12) & (np.abs(gy) < 1e12))
+    rad = np.full(gx.shape, np.inf)
+    rad[ok] = np.hypot(gx[ok], gy[ok]) / (GEOS_ORBIT_M * GEOS_LIMB_RAD)
+    return rad
+
+
+def _composite_view_pair(birds, tgt_lon, tgt_lat):
+    """(radius of bird 1, radius of bird 2) on the target grid -- the pair
+    _composite_blend_pair apportions on."""
+    return tuple(_composite_view_radius(COMPOSITE_BIRDS[b].get('lon', 0.0),
+                                        COMPOSITE_BIRDS[b].get('sweep', 'x'),
+                                        tgt_lon, tgt_lat)
+                 for b in birds[:2])
+
+
+def _composite_blend_pair(wgrid, egrid, w_rad, e_rad):
+    """Blend two co-gridded planes BY VIEW GEOMETRY: each cell goes to whichever
+    bird is looking closer to straight down on it, crossfaded over
+    COMPOSITE_FEATHER so the handoff has no edge. Where only one bird reaches a
+    cell, that one is used whatever its angle -- a smeared limb cell still beats
+    a hole in the mosaic."""
+    w_e = np.clip(0.5 + (w_rad - e_rad) / (2.0 * COMPOSITE_FEATHER), 0.0, 1.0)
     both = np.isfinite(wgrid) & np.isfinite(egrid)
     return np.where(both, (1.0 - w_e) * wgrid + w_e * egrid,
                     np.where(np.isfinite(egrid), egrid, wgrid))
@@ -6560,7 +6627,7 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
     # MCMIP carries every band on the one 2 km grid, so the recipe's channels
     # do not change the floor -- ask for the default rather than a band's.
     res = composite_res_for(ext)
-    seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
+    seam, fw_ = cfg['seam'], COMPOSITE_MATCH_DEG
     skip = composite_skip_for(res)
     logging.info(f"Composite RGB grid: {res:.4f}deg "
                  f"(~{res * KM_PER_DEG:.1f} km), source stride {skip}")
@@ -6583,6 +6650,9 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
     eidx = _resample_geos_indices(ex, ey, eproj, tgt_lon, tgt_lat)
 
     progress(0.68, "Blending mosaic bands...")
+    # One geometry for every band of the recipe: the two birds look where they
+    # look whatever channel is being read off them.
+    w_rad, e_rad = _composite_view_pair(birds, tgt_lon, tgt_lat)
     planes = {}
     for tok in chans:
         wgrid = _resample_geos_apply(wvals[tok], *widx)
@@ -6599,7 +6669,7 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
                 wgrid = wgrid * gain
                 logging.info(f"Composite RGB gain-match C{tok}: {birds[0]} x{gain:.3f} "
                              f"({int(band.sum())} seam-band px)")
-        planes[tok] = _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_)
+        planes[tok] = _composite_blend_pair(wgrid, egrid, w_rad, e_rad)
     del wvals, evals
     return tgt_lon, tgt_lat, planes, wts, ets, ext
 

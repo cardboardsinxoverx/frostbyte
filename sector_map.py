@@ -4375,7 +4375,7 @@ def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TI
 # "remember college of dupage AND NOAA's satellite view is mixed in too.
 # can't you get the nice resolution sat imagery from NOAA and combine that
 # with slider?" -- STAR's CDN publishes the ABI CONUS/PACUS GeoColor as
-# whole timestamped JPEGs up to 10000x6000, which is half-kilometre class:
+# whole timestamped JPEGs up to 10000x6000, which is half-kilometer class:
 # about twice the linear detail SLIDER's full-disk pyramid tops out at
 # (zoom 4, ~76 px/deg). The globe lays these over the SLIDER base wherever
 # the view is zoomed deep enough for the difference to exist.
@@ -5186,11 +5186,36 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
 # Measured on the North America index view: GOES-East alone covers 62% of the
 # box, and the second disk takes it to 92%.
 #
-# Half-width of the feather, in fractions of the disk radius. Radius difference
-# runs about 0.011 per degree of longitude near the crossover, so 0.05 is a band
-# roughly 9 deg wide -- close to the products' own COMPOSITE_FEATHER_DEG, and it
-# narrows on its own where the two views separate faster.
-_VIEW_FEATHER = 0.05
+# HOW WIDE THE HANDOFF IS. Half-width of the feather, in fractions of the disk
+# radius. Radius difference runs about 0.011 per degree of longitude near the
+# crossover, so this is a band about 1.5 deg wide at 40 N, widening on its own
+# toward the pole where the two views separate more slowly.
+#
+# AND WHY IT IS NARROW. It was 0.05 once -- nine degrees, chosen to match the
+# products' feather -- and nine degrees of crossfade is nine
+# degrees of DOUBLE VISION. The two birds look at the same cloud from 75 W and
+# 137 W, and at the crossover each is about 56 deg off nadir: a top at 10 km is
+# drawn some 15 km west of the ground under it by East and 15 km east of it by
+# West. Measured on the 2026-09-19 scans, warped to one grid: sea-level
+# coastline registers to under a pixel at 150 px/deg, so the navigation is
+# right and this is not a warp bug -- but cloud through the band correlates 15
+# to 25 km apart. Averaging two pictures of the same storm that far apart is a
+# ghost, and every extra degree of feather ghosts another degree of map.
+#
+# What a feather is FOR is hiding a STEP, and at the crossover there is no step
+# left to hide. _level_to has already matched the exposure, and the crossover is
+# by definition the meridian where the two birds see the ground equally well --
+# high-frequency detail measured either side of it comes out the same whichever
+# disk drew it. So the crossfade only has to run long enough for the eye to read
+# a handoff instead of an edge, which is a degree or so; past that it buys
+# nothing but the ghost.
+_VIEW_FEATHER = 0.0085
+# The same geometry asked about a FETCH rather than about a pixel, and that
+# question wants the wider tolerance: "would this disk change anything
+# ANYWHERE on the map" is worth a round trip on a margin the blend itself would
+# round to one side. Split off the feather so narrowing the crossfade cannot
+# quietly stop a second disk from being fetched at all.
+_VIEW_MARGIN = 0.05
 # Grid the "is this disk worth a fetch" question is answered on. Coarse on
 # purpose: it asks whether a bird improves on the map ANYWHERE, which no amount
 # of resolution changes, and it runs before every fetch including the ones it
@@ -5238,7 +5263,7 @@ def _view_helps(base_rad, rad):
     if base_rad is None or rad is None:
         return True                     # no geometry to judge on -- just fetch
     import numpy as _np
-    return bool(_np.any((rad <= _LIMB_TRIM) & (rad < base_rad + _VIEW_FEATHER)))
+    return bool(_np.any((rad <= _LIMB_TRIM) & (rad < base_rad + _VIEW_MARGIN)))
 
 
 def _stamp_time(ts_str):
@@ -5412,6 +5437,270 @@ def _blend_view_pair(base, base_rad, fill, fill_rad):
     return True
 
 
+# --- parallax: the cloud where it IS, not where it looks from 75 W ----------
+# A geostationary bird does not draw a cloud top over the ground beneath it. It
+# draws it displaced AWAY from its own sub-point, by the top's height times the
+# tangent of the view angle -- about 15 km for a 10 km top at the East/West
+# crossover, where both birds are some 56 deg off nadir. East throws it west and
+# West throws it east, so the same storm stands 30 km apart in the two pictures.
+#
+# That is what the crossfade was averaging, and what read as double vision
+# (2026-09-19). Narrowing the feather confined it to a degree and a half; this
+# removes it, by pulling each disk back onto the ground BEFORE the two are
+# blended. With both birds agreeing about where the storm is there is nothing
+# left to ghost -- and the answer is simply truer, since a top drawn 20 km off
+# is 20 km off whether or not a second satellite is there to disagree about it.
+#
+# ONLY ON THE COMPOSITES. Every geostationary picture ever made has this in it,
+# but correcting one costs the bird's IR window on top of the frame itself, and
+# a single-bird view is the thing a user puts side by side with SLIDER's own
+# site. The composites are where it shows, so they are where it is paid for.
+#
+# THE HEIGHT IS THE BIRD'S OWN IR WINDOW, read back with the same curve the
+# Sandwich tint uses (_ir_bt_from_counts). Coarse on purpose: displacement is a
+# smooth field -- it follows the cloud, not the pixel -- so a grid a few hundred
+# wide resolves all of it and asks the pyramid for a tile or two instead of a
+# block.
+_PARALLAX_IR = "band_13"           # the window channel every composite bird has
+_PARALLAX_GRID = 360               # widest height grid; the field is smooth
+_PARALLAX_LAPSE = 6.5              # K/km through the troposphere
+_PARALLAX_SFC_PCTL = 97.0          # warm end of a band = its clear ground
+_PARALLAX_FLOOR_KM = 1.5           # under this a top is left where it was drawn
+_PARALLAX_MIN_PX = 0.35            # ...and under this the whole pass is skipped
+_EARTH_KM = 6371.0                 # sphere: the correction is tens of km, and
+_GEO_ORBIT_KM = 42164.17           # the ellipsoid's 20 km is inside its own error
+
+
+def _surface_bt(bt_k, ok, lat_deg):
+    """The ground's own brightness temperature under this scene, per latitude
+    band -- the warm end of what the window channel is seeing where it is not
+    seeing cloud.
+
+    READ OFF THE SCENE, not off a climatology. The height below is a
+    temperature DIFFERENCE over a lapse rate, so the zero matters as much as
+    the lapse does: a September afternoon over Colorado runs near 300 K and the
+    annual mean for 40 N is 271, and twenty-nine kelvin of error is four and a
+    half kilometers of height and three kilometers of displacement -- measured,
+    it left half the parallax on the table. The scene knows its own season,
+    hour and desert.
+
+    A band with no clear ground in it has no warm end to find, so the
+    climatological figure is the floor: an overcast band falls back to it
+    rather than calling the cloud tops the surface."""
+    import numpy as _np
+    bt = _np.asarray(bt_k, _np.float32)
+    gh = bt.shape[0]
+    s2 = _np.sin(_np.radians(_np.asarray(lat_deg, _np.float32))) ** 2
+    clim = _np.broadcast_to(288.0 - 40.0 * s2, (gh, 1)).reshape(gh)
+    bands = int(_np.clip(gh // 16, 1, 12))
+    edges = _np.linspace(0, gh, bands + 1).round().astype(int)
+    warm = _np.empty(bands, _np.float32)
+    for i in range(bands):
+        cut = bt[edges[i]:edges[i + 1]][ok[edges[i]:edges[i + 1]]]
+        warm[i] = (_np.percentile(cut, _PARALLAX_SFC_PCTL)
+                   if cut.size >= 64 else _np.nan)
+    mid = (edges[:-1] + edges[1:] - 1) * 0.5
+    good = _np.isfinite(warm)
+    rows = _np.arange(gh, dtype=_np.float32)
+    if good.any():
+        scene = _np.interp(rows, mid[good], warm[good])
+    else:
+        scene = _np.full(gh, -_np.inf, _np.float32)
+    return _np.maximum(scene, clim).astype(_np.float32)[:, None]
+
+
+def _cloud_top_km(bt_k, lat_deg, t_sfc):
+    """Cloud-top height (km) from an IR window brightness temperature.
+
+    A standard-atmosphere read, not a retrieval: the ground is where the scene
+    says it is (_surface_bt), the tropopause falls away toward the pole, and
+    between them the lapse is the textbook 6.5 K/km. It has to be good to a
+    kilometer or two, which is a kilometer or two of displacement -- a pixel on
+    a map drawn at 2 km. CO2 slicing would be better and is not worth a second
+    channel and a radiative transfer for the difference.
+
+    The floor is deliberate. Low cloud and bare ground are barely displaced at
+    all, and shoving them about on the strength of a warm brightness
+    temperature would drag coastlines and city lights around for nothing."""
+    import numpy as _np
+    s2 = _np.sin(_np.radians(_np.asarray(lat_deg, _np.float32))) ** 2
+    trop = 16.5 - 8.0 * s2              # the lid the tops stop under
+    km = (_np.asarray(t_sfc, _np.float32)
+          - _np.asarray(bt_k, _np.float32)) / _PARALLAX_LAPSE
+    km = _np.clip(km, 0.0, trop)
+    return _np.where(km < _PARALLAX_FLOOR_KM, 0.0, km).astype(_np.float32)
+
+
+def _parallax_apparent(sat_lon, lon, lat, km):
+    """Where a bird over `sat_lon` DRAWS a point `km` above (lon, lat): the
+    lon/lat its line of sight crosses the ground at, which is the place on the
+    map its picture has to be read off to find that point.
+
+    Vectorized over the grid, and exact at km = 0 -- the ray through a point
+    already on the ground meets the ground there -- so a clear pixel is left
+    strictly alone. Longitude comes back on the input's branch, because the
+    wide index views are framed past -180."""
+    import numpy as _np
+    R, A = _EARTH_KM, _GEO_ORBIT_KM
+    la, lo = _np.radians(lat), _np.radians(lon)
+    cl = _np.cos(la)
+    r = R + _np.asarray(km, _np.float64)
+    sx, sy = A * _np.cos(_np.radians(sat_lon)), A * _np.sin(_np.radians(sat_lon))
+    dx = cl * _np.cos(lo) * r - sx
+    dy = cl * _np.sin(lo) * r - sy
+    dz = _np.sin(la) * r
+    a = dx * dx + dy * dy + dz * dz
+    b = 2.0 * (sx * dx + sy * dy)
+    c = A * A - R * R
+    disc = b * b - 4.0 * a * c
+    ok = disc > 0.0
+    a_ok = _np.where(a > 0.0, a, 1.0)
+    t = _np.where(ok, (-b - _np.sqrt(_np.where(ok, disc, 0.0))) / (2.0 * a_ok),
+                  1.0)
+    xx, xy, xz = sx + t * dx, sy + t * dy, t * dz
+    lon_a = _np.degrees(_np.arctan2(xy, xx))
+    lon_a = lon_a + 360.0 * _np.round((lon - lon_a) / 360.0)
+    lat_a = _np.degrees(_np.arcsin(_np.clip(xz / R, -1.0, 1.0)))
+    return _np.where(ok, lon_a, lon), _np.where(ok, lat_a, lat)
+
+
+def _parallax_offsets(sat_lon, extent, km):
+    """(dlon, dlat) per cell of the height grid `km` over `extent`: how far off
+    a cell the bird's picture has to be read to find the cloud that is over it.
+
+    Iterated, because the height field is indexed by where a top was DRAWN and
+    the question is asked about where it IS. Starting at the cell itself lands
+    somewhere on the same shield -- a displacement is tens of kilometers and a
+    shield is hundreds -- and the refinements settle which part of it. A clear
+    cell answers zero and stays exactly where it is, which is the property
+    worth having: nothing drags bare ground around.
+
+    Where it misses: a top whose whole footprint is narrower than its own
+    displacement, because the cell under it reads as clear and never steps out
+    to find it. That is a fair-weather cumulus, which at 3 km is three pixels
+    of parallax and was never the thing that showed. Seeding the first guess
+    from the tallest top NEARBY instead does catch them, and was measured no
+    better where it matters (2026-09-19) while costing the guarantee above: on
+    a clear sea-level scene it left a pixel of disagreement between the two
+    disks where this leaves none, because it steps clear cells out toward
+    storms they are not under."""
+    import numpy as _np
+    from scipy.ndimage import map_coordinates
+    gh, gw = km.shape
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+    lon = _np.linspace(lon0, lon1, gw)[None, :]
+    lat = _np.linspace(lat1, lat0, gh)[:, None]     # row 0 = north, as the warp
+    h = km.astype(_np.float32)
+    for _ in range(2):
+        lon_a, lat_a = _parallax_apparent(sat_lon, lon, lat, h)
+        col = (lon_a - lon0) / (lon1 - lon0) * (gw - 1)
+        row = (lat1 - lat_a) / (lat1 - lat0) * (gh - 1)
+        h = map_coordinates(km, [row, col], order=1, mode="nearest")
+    lon_a, lat_a = _parallax_apparent(sat_lon, lon, lat, h)
+    return (lon_a - lon).astype(_np.float32), (lat_a - lat).astype(_np.float32)
+
+
+def _parallax_heights(sat_id, extent, ts_str, cache_only=False, keep_going=None):
+    """The bird's cloud-top height field over `extent`, on its own coarse grid,
+    or None when this bird has no window channel here or none near enough in
+    time to the frame being corrected.
+
+    Paired on the clock the way the Sandwich pairs its two halves: a window
+    scan from another hour would displace cloud that has since moved on, which
+    is a worse answer than not correcting at all."""
+    if sat_id in _EUMETVIEW_LAYERS or sat_id not in _SLIDER_GEO:
+        return None                     # EUMETView serves pictures, not bands
+    slot = _slot_of(ts_str)
+    if slot is None:
+        return None
+    near = _slider_nearest_ts(sat_id, _PARALLAX_IR, slot, sector="full_disk",
+                              cache_only=cache_only)
+    if near is None or not _slots_pair(near, slot):
+        return None
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+    span_x, span_y = abs(lon1 - lon0), abs(lat1 - lat0)
+    if not (span_x > 0 and span_y > 0):
+        return None
+    gw = int(_PARALLAX_GRID)
+    gh = max(8, int(round(gw * span_y / span_x)))
+    got = _slider_warp_counts(sat_id, extent, gw, gh, product=_PARALLAX_IR,
+                              ts_override=near, sector="full_disk",
+                              cache_only=cache_only, keep_going=keep_going)
+    if got is None:
+        return None
+    import numpy as _np
+    counts, ok, _ts = got
+    lat = _np.linspace(lat1, lat0, gh)[:, None]
+    bt = _ir_bt_from_counts(counts)
+    km = _cloud_top_km(bt, lat, _surface_bt(bt, ok, lat))
+    return _np.where(ok, km, 0.0).astype(_np.float32)
+
+
+def _deparallax(rgba, sat_lon, extent, km):
+    """Redraw `rgba` with every cloud over the ground it is actually above, in
+    place. False when the scene has nothing high enough to be worth moving."""
+    import numpy as _np
+    from scipy.ndimage import map_coordinates
+    h, w = rgba.shape[:2]
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+    dlon, dlat = _parallax_offsets(sat_lon, extent, km)
+    ppd_x = (w - 1) / (lon1 - lon0)
+    ppd_y = (h - 1) / (lat1 - lat0)
+    if (max(abs(float(dlon.max())), abs(float(dlon.min()))) * abs(ppd_x)
+            < _PARALLAX_MIN_PX
+            and max(abs(float(dlat.max())), abs(float(dlat.min())))
+            * abs(ppd_y) < _PARALLAX_MIN_PX):
+        return False                    # a clear scene: nothing to pull back
+    gh, gw = km.shape
+    rr = _np.broadcast_to(
+        _np.linspace(0, gh - 1, h, dtype=_np.float32)[:, None], (h, w))
+    cc = _np.broadcast_to(
+        _np.linspace(0, gw - 1, w, dtype=_np.float32)[None, :], (h, w))
+    up = lambda a: map_coordinates(a, [rr, cc], order=1, mode="nearest")
+    col = _np.arange(w, dtype=_np.float32)[None, :] + up(dlon) * ppd_x
+    row = _np.arange(h, dtype=_np.float32)[:, None] - up(dlat) * ppd_y
+    # CUBIC for the color, NEAREST for the alpha. Every pixel of the picture
+    # lands on a fractional offset here, and bilinear over the whole raster
+    # costs about 8% of its high-frequency energy -- measured, and visible as a
+    # softer cloud edge than the frame went in with. The spline holds it (and
+    # does not ring on this material: no rim showed around a -60 C top), for
+    # about 180 ms more per frame on a 1600 px map. Alpha is coverage, not
+    # color: it is where the disk reaches, and it stays a hard yes or no.
+    idx = [row, col]
+    for ch in range(3):
+        rgba[..., ch] = map_coordinates(rgba[..., ch].astype(_np.float32), idx,
+                                        order=3, mode="nearest"
+                                        ).round().clip(0, 255).astype(_np.uint8)
+    rgba[..., 3] = map_coordinates(rgba[..., 3], idx, order=0, mode="nearest")
+    return True
+
+
+def _deparallax_set(pairs, extent, ts_str, cache_only=False, keep_going=None):
+    """Pull EVERY raster in `pairs` -- [(sat_id, rgba), ...] -- back onto the
+    ground, or none of them. Returns whether it ran.
+
+    All or nothing on purpose. The point of this is that the disks agree about
+    where a storm is, and one corrected disk blended against an uncorrected one
+    disagrees by MORE than the untouched pair did."""
+    try:
+        heights = []
+        for sat_id, rgba in pairs:
+            if _cancelled(keep_going):
+                return False
+            km = _parallax_heights(sat_id, extent, ts_str,
+                                   cache_only=cache_only, keep_going=keep_going)
+            if km is None:
+                return False            # one blind bird stands the whole pair down
+            heights.append(km)
+        for (sat_id, rgba), km in zip(pairs, heights):
+            _deparallax(rgba, _SLIDER_GEO[sat_id]["lon"], extent, km)
+        return True
+    except Exception as e:                                       # noqa: BLE001
+        print(f"[sector_map] parallax correction skipped "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        return False
+
+
 def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
                             cache_only=False, keep_going=None):
     """fetch_map_imagery for every bird that answers, merged into one map by
@@ -5427,8 +5716,10 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
     `keep_going` as fetch_map_imagery_loop takes it: a superseded fetch comes
     back None rather than as one bird of two."""
     out = None
+    primary = None                       # the bird `out` was drawn from
     best = None                          # best view angle so far, per pixel
     probe = None                         # the same, coarse, to decide on fetches
+    fills = []                           # (sat_id, rgba, rad), in blend order
     for sat_id in ids:
         if _cancelled(keep_going):
             return None
@@ -5447,9 +5738,20 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
         rad = _view_radius(sat_id, extent, w, h)
         if out is None:
             out, best, probe = (got[0].copy(), got[1], got[2], got[3]), rad, coarse
+            primary = sat_id
         else:
-            _blend_view_pair(out[0], best, got[0], rad)
-            best, probe = _merge_rad(best, rad), _merge_rad(probe, coarse)
+            fills.append((sat_id, got[0], rad))
+            probe = _merge_rad(probe, coarse)
+    # Every disk is pulled back onto the ground BEFORE any of them is blended:
+    # the crossfade is over ground both birds see, which is exactly where two
+    # uncorrected pictures disagree about where a storm is (see _deparallax_set).
+    if out is not None and fills:
+        _deparallax_set([(primary, out[0])] + [(s, r) for s, r, _ in fills],
+                        extent, out[1], cache_only=cache_only,
+                        keep_going=keep_going)
+        for sat_id, rgba, rad in fills:
+            _blend_view_pair(out[0], best, rgba, rad)
+            best = _merge_rad(best, rad)
     return None if _cancelled(keep_going) else out
 
 
@@ -5512,22 +5814,28 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
             return geo[key]
 
     def _finish(fr):
-        best = None
-        for i, sat_id in enumerate([ids[0]] + per_frame):
-            shape = fr[0].shape[:2]
-            rad = _rad(sat_id, shape)
-            if i == 0:
-                best = rad
-                continue
+        shape = fr[0].shape[:2]
+        mates = []
+        for sat_id in per_frame:
             if _cancelled(keep_going):
                 return
             mate = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
                                      near_ts=_slot_of(fr[1]),
                                      cache_only=cache_only,
                                      keep_going=keep_going)
-            if mate is None:
-                continue
-            _blend_view_pair(fr[0], best, mate[0], rad)
+            if mate is not None:
+                mates.append((sat_id, mate[0]))
+        if not mates:
+            return
+        # Both disks onto the ground first, then blended -- a corrected frame
+        # blended against an uncorrected one would disagree by more than the
+        # untouched pair did (see _deparallax_set).
+        _deparallax_set([(ids[0], fr[0])] + mates, extent, fr[1],
+                        cache_only=cache_only, keep_going=keep_going)
+        best = _rad(ids[0], shape)
+        for sat_id, rgba in mates:
+            rad = _rad(sat_id, shape)
+            _blend_view_pair(fr[0], best, rgba, rad)
             best = _merge_rad(best, rad)
 
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
