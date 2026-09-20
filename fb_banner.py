@@ -217,10 +217,19 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
             w = _w(t_title)
         # Still over at the floor: trim, with an ellipsis so it reads as
         # trimmed rather than as a title someone forgot to finish.
+        #
+        # All the way down, including to a bare ellipsis. There used to be a
+        # six-character floor, which sounds like restraint and is really a
+        # promise this function cannot keep: on a row narrow enough that the
+        # stamp at ITS floor leaves a fifth of an inch, six characters are
+        # wider than the gap and the two print through each other -- which is
+        # the one thing this exists to stop. An ellipsis alone says the row is
+        # full, which is true, and is legible in a way an overprint is not.
         txt = t_title.get_text()
-        while len(txt) > 6 and _w(t_title) > avail:
+        while txt and _w(t_title) > avail:
             txt = txt[:-2]
-            t_title.set_text(txt.rstrip() + "\u2026")
+            t_title.set_text((txt.rstrip() + "\u2026") if txt.strip()
+                             else "\u2026")
     except Exception:
         return
 
@@ -811,7 +820,7 @@ def _added_since(fig, before):
             list(fig.axes[n_ax:]))
 
 
-def note_look(fig, before, draw_lite, draw_plate):
+def note_look(fig, before, draw_lite, draw_plate, extra=None):
     """Record how to redraw this figure's header in either look.
 
     `before` is a _counts() reading from just before the header was drawn; the
@@ -819,14 +828,26 @@ def note_look(fig, before, draw_lite, draw_plate):
     has landed on the figure yet. The two callables each draw one look onto a
     figure those artists have been taken off. Called by the drawers themselves
     -- a header nobody recorded simply does not get a twin, which is the right
-    answer for one this module does not own."""
+    answer for one this module does not own.
+
+    `extra` is for what the diff cannot see: anything the look put somewhere
+    other than the figure's own lists -- inside an axes, or in a piece of
+    figure state. The map family's anti-tamper background and ghost watermark
+    are both (the texture is an axes, but its facecolor change and its
+    once-per-figure guard are not artists at all), and they belong to the
+    look, not to the picture: a file that leaves the app wears them, and the
+    minimal look is the chart as the app itself draws it. Anything with a
+    .remove() does; see weather_maps._Undo for the state ones."""
     if not before:
         # mark() declines under FB_BANNER_THEME=0, which asks for the legacy
         # header on purpose. With nothing to lift, a swap would stack a second
         # header on the first -- so that figure gets no twin.
         return
     try:
-        fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
+        owned = _added_since(fig, before)
+        if extra:
+            owned = owned + (list(extra),)
+        fig._fb_look = (owned, draw_lite, draw_plate)
     except Exception:
         pass
 
@@ -852,10 +873,14 @@ def _wear(fig, want_lite):
     try:
         _lift(fig, owned)
         before = _counts(fig)
+        fig._fb_look = None
         (draw_lite if want_lite else draw_plate)(fig)
         # The look now on the figure owns a different set of artists, and it
-        # is the one the NEXT swap has to take off.
-        fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
+        # is the one the NEXT swap has to take off. A drawer that records its
+        # own (note_look from inside the callable) has already said which,
+        # and it knows about the ones this diff cannot see -- so it wins.
+        if getattr(fig, '_fb_look', None) is None:
+            fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
     except Exception:
         logging.debug("fb_banner: look swap failed", exc_info=True)
         return False
@@ -918,6 +943,35 @@ def twin_path(path):
     return stem + MIN_SUFFIX + ext
 
 
+# Set by an engine whose SIDECAR belongs to the look as much as the picture
+# does: called with (figure, twin path) right after the twin is written, while
+# the figure still wears it. weather_maps registers one for the map family's
+# .geo.json, whose pixel box is a property of the layout and so differs
+# between the two looks. The path is None for a buffered save, where the twin
+# has no name yet -- see take_twin_buf.
+TWIN_SAVED_HOOK = None
+
+# The twin of a BUFFERED save, waiting for the name its plate ends up under.
+# The map family renders into memory and decides the filename afterwards, by
+# which point the figure -- the only thing that can draw the other look -- is
+# usually closed. So the swap happens here, where the figure still is, and the
+# bytes wait here until the writer says where they go (weather_maps drains
+# this from its post-save hook, which is the one thing every one of its save
+# sites runs).
+_TWIN_BUF = None
+
+
+def take_twin_buf():
+    """The pending buffered twin's bytes, once. None if there is none."""
+    global _TWIN_BUF
+    buf, _TWIN_BUF = _TWIN_BUF, None
+    return buf
+
+
+def _is_buffer(fname):
+    return hasattr(fname, 'write') and not isinstance(fname, (str, bytes))
+
+
 def install_dual_save():
     """Make Figure.savefig write the minimal twin alongside the plate.
 
@@ -937,17 +991,49 @@ def install_dual_save():
     _orig = Figure.savefig
 
     def savefig(self, fname, *args, **kwargs):
+        global _TWIN_BUF
+        # A pending twin belongs to the save that made it. Cleared here so a
+        # buffered one whose plate never reached disk cannot be picked up by
+        # the next product's post-save hook and written under ITS name.
+        _TWIN_BUF = None
         out = _orig(self, fname, *args, **kwargs)
         if getattr(self, '_fb_twinning', False) or not both_looks():
             return out
+        if getattr(self, '_fb_look', None) is None:
+            return out
         twin = twin_path(fname)
-        if twin is None or getattr(self, '_fb_look', None) is None:
+        # A buffered save gets a buffered twin: the map family renders into
+        # memory and names the file afterwards, and the figure -- the only
+        # thing that can draw the other look -- is usually closed by then.
+        buffered = twin is None and _is_buffer(fname)
+        if twin is None and not buffered:
             return out
         self._fb_twinning = True
         snap = _geo_snapshot(self)
         try:
             if _wear(self, True):
-                _orig(self, twin, *args, **kwargs)
+                if buffered:
+                    import io as _io
+                    _b = _io.BytesIO()
+                    _orig(self, _b, *args, **kwargs)
+                    _TWIN_BUF = _b.getvalue()
+                else:
+                    _orig(self, twin, *args, **kwargs)
+                if TWIN_SAVED_HOOK is not None:
+                    try:
+                        TWIN_SAVED_HOOK(self, None if buffered else twin)
+                    except Exception:
+                        logging.debug("fb_banner: twin sidecar hook failed",
+                                      exc_info=True)
+                # The layout goes back BEFORE the first look does, because a
+                # look is SIZED against the layout it finds: the plate reads
+                # the content's top edge to work out how tall a bar will fit,
+                # and redrawn over the minimal look's reclaimed map it finds
+                # no room and comes back a stubby version of itself. Restored
+                # first, it measures exactly what it measured the first time
+                # and draws itself the same. (Then again afterwards, for the
+                # clearance the redraw may buy back out of the map.)
+                _geo_restore(self, snap)
                 _wear(self, False)        # hand the figure back as it was
                 _geo_restore(self, snap)  # ...at the size it was, too
         except Exception:

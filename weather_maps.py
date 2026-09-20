@@ -585,6 +585,69 @@ def _flush_geo_sidecar(path):
         pass
 
 
+# The twin's own georeference, waiting for the name its plate ends up under
+# (the buffered half of the dual save -- see save_map_buf).
+_PENDING_TWIN_GEO = None
+
+
+def _twin_geo_sidecar(fig, path):
+    """Georeference the minimal twin from ITS OWN layout.
+
+    The two looks put the map in different places -- the plate shrinks it to
+    clear a two-inch bar, the minimal row hands that strip back -- so the
+    plate's georeference read against the twin would land a click a couple of
+    degrees north of where it was made. fb_banner calls this with the figure
+    still wearing the twin, straight after writing it; `path` is None when the
+    twin went to a buffer and has no name yet, and then the reading waits here
+    with it.
+
+    The plate's own pending geo is put back afterwards: it has not been
+    flushed yet (the post-save hook does that, once this save returns), and
+    losing it would cost the PLATE its click-inspect."""
+    global _PENDING_GEO, _PENDING_TWIN_GEO
+    keep = _PENDING_GEO
+    try:
+        _stash_geo(fig)
+        if path is None:
+            _PENDING_TWIN_GEO = _PENDING_GEO
+        else:
+            _flush_geo_sidecar(path)
+    except Exception:                                # noqa: BLE001
+        pass
+    finally:
+        _PENDING_GEO = keep
+
+
+def _write_twin_beside(out_path):
+    """Write the minimal twin of a just-saved map, and its georeference.
+
+    Quietly: no "Saved:" line and no softfail sidecar, because the twin is not
+    a second product. It is the same product in the look the app draws in, and
+    the GUI's Saved-look dropdown decides which of the two is the one put in
+    front of the reader (frostbyte_gui.look_path)."""
+    global _PENDING_GEO, _PENDING_TWIN_GEO
+    data, geo = fb_banner.take_twin_buf(), _PENDING_TWIN_GEO
+    _PENDING_TWIN_GEO = None
+    twin = fb_banner.twin_path(out_path) if data else None
+    if not twin:
+        return
+    try:
+        with open(twin, 'wb') as f:
+            f.write(data)
+    except Exception as e:                           # noqa: BLE001
+        logging.warning(f"Minimal twin not written for "
+                        f"{os.path.basename(out_path)}: {e}")
+        return
+    keep = _PENDING_GEO
+    try:
+        _PENDING_GEO = geo
+        _flush_geo_sidecar(twin)
+    except Exception:                                # noqa: BLE001
+        pass
+    finally:
+        _PENDING_GEO = keep
+
+
 def _crop_sides(path, tol=12, pad_px=10, flush=True):
     """Trim the figure-background bands from the LEFT and RIGHT of a saved PNG.
     SPC --sector domains (and some OCONUS extents) are squarer than the shared
@@ -608,6 +671,16 @@ def _crop_sides(path, tol=12, pad_px=10, flush=True):
     output resolution (a raw pixel pad would tighten as dpi rises and change
     the aspect ratio of every cropped product)."""
     global _PENDING_GEO
+    # THE MINIMAL TWIN of this chart, if the render made one, lands here --
+    # not in save_map_buf, which looks like the one chokepoint and is not:
+    # the jet charts and the whole upper-air pipeline write their own buffer
+    # to disk and then call THIS. Every one of them runs the post-save hook,
+    # for the side-crop parity a --sector product needs, so it is the place a
+    # rule about a finished file actually reaches every finished file. Both
+    # looks come out of ONE render (fb_banner.install_dual_save): they differ
+    # by a header, not by a datum, so the second costs a header swap and a
+    # re-encode rather than another four minutes of fetching.
+    _write_twin_beside(path)
     if fb_pane.ON:
         # The pane look is trimmed on all four sides and between its bands,
         # whatever the header: it wears the lite one, which hangs from the
@@ -1785,6 +1858,12 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
 # flat gel bar.
 # ---------------------------------------------------------------------------
 import fb_banner
+
+# The map family's half of the dual save: fb_banner writes the twin picture,
+# _twin_geo_sidecar writes the georeference that goes with it. Registered here
+# rather than beside the function because this is where the module first holds
+# fb_banner.
+fb_banner.TWIN_SAVED_HOOK = _twin_geo_sidecar
 import fb_pressure_centers as _fb_hl
 import fb_temp_stamps as _fb_ts
 import fb_valid_time as _fb_vt              # weekday + year + local clock stamp
@@ -2105,6 +2184,47 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     If `ax` is provided, x0/width are OVERRIDDEN by the axes' actual drawn
     position (after cartopy's equal-aspect shrink), so the bar and emblem stay
     flush with the map on any domain aspect ratio (AU/NZ, WPac, city zooms)."""
+    # The pending stamp and its source list are ONE-SHOT, and this is the one
+    # place a figure enters the header once. Taken inside the look instead,
+    # the second draw would find the slot empty and the twin would come out
+    # with no run chip on it.
+    stamp = fb_banner.take_stamp()
+    out = _draw_map_look(fig, title, date_str, x0, width, badge_text, accent,
+                         ax, stamp)
+    # Capture this map's georeference (click-inspect + GIS export) while the
+    # figure is open; the post-save hook flushes it, adjusted for any
+    # side-crop. `ax` may be None here -- _stash_geo then finds the main map
+    # on the figure. The twin is georeferenced from its own layout at the
+    # moment it is written; see _twin_geo_sidecar.
+    _stash_geo(fig, ax)
+    return out
+
+
+def _draw_map_look(fig, title, date_str, x0, width, badge_text, accent, ax,
+                   stamp):
+    """Put ONE look's header on `fig`.
+
+    Everything that DIFFERS between the broadcast plate and the minimal row
+    lives here, and nothing that may happen only once does: the title's
+    model-swap relabels, the valid-time enrichment, the watermark and the
+    pending stamp all stay on the caller's side of the line. That is the whole
+    reason for the split -- fb_banner calls this a second time, on a figure
+    the first look has been lifted off, to get the other look from the same
+    arguments (note_look), and a one-shot run twice is a chart that lies.
+
+    The axes box is re-read rather than passed in, because the two looks pay
+    for their header out of the LAYOUT (the plate shrinks the map to clear
+    itself, the minimal row hands the strip back): by the time the second one
+    draws, the position the first was handed is stale.
+
+    BOTH LOOKS COME FROM HERE. It records itself (fb_banner.note_look) against
+    a mark taken on the way in, so a save can lift this look off and put the
+    other one on to write the twin beside it -- which is what the whole map
+    family was missing. Only the whole-figure specialty products recorded
+    anything, so every chart the Charts page makes had nothing but the
+    broadcast plate on disk, and "Saved look: Minimal" had no other file to
+    open."""
+    _mark = fb_banner.mark(fig)
     map_top = None
     if ax is not None:
         try:
@@ -2114,15 +2234,81 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
             map_top = pos.y1                # drawn top edge — caps a stacked bar's growth
         except Exception as e:
             logging.warning(f"Header ax-alignment failed, using x0/width: {e}")
-        # FrostByte in-map watermark. The header is the one chokepoint every
-        # wm-family product (CONUS + sectors, forecast_maps, the regional
-        # adapters, cross_section) passes through with the map axes in hand,
-        # so stamping here covers them all without touching each save site.
-        try:
-            from fb_watermark import draw_map_watermark
-            draw_map_watermark(ax)
-        except Exception:
-            pass
+    _extra = _draw_tamper_furniture(fig, ax)
+
+    def _again(f, _t=title, _d=date_str, _x=x0, _w=width, _b=badge_text,
+               _a=accent, _ax=ax, _s=stamp):
+        return _draw_map_look(f, _t, _d, _x, _w, _b, _a, _ax, _s)
+
+    try:
+        return _draw_map_header(fig, title, date_str, x0, width, badge_text,
+                                accent, ax, stamp, map_top)
+    finally:
+        fb_banner.note_look(fig, _mark, _again, _again, extra=_extra)
+
+
+class _Undo:
+    """An 'artist' whose removal is a state restore.
+
+    fb_banner lifts a look by calling .remove() on everything it owns, and the
+    anti-tamper background owns something that is not an artist: the
+    once-per-figure guard that stops it being drawn twice, which has to come
+    off with it or the look can never be put back on."""
+
+    def __init__(self, undo):
+        self._undo = undo
+
+    def remove(self):
+        self._undo()
+
+
+def _draw_tamper_furniture(fig, ax):
+    """The anti-tamper texture and the ghost watermark, if this look wears
+    them. Returns what has to come off again for the other look.
+
+    They are part of the LOOK, not of the picture. Their whole job is to
+    protect a file that LEAVES the app (fb_watermark), and the minimal look is
+    the chart as the app itself draws it -- Evan, 2026-09-20: "it shouldnt
+    have the anti tamper background on the minimal version". The header is the
+    one chokepoint every wm-family product (CONUS + sectors, forecast_maps,
+    the regional adapters, cross_section) passes through with the map axes in
+    hand, so stamping here covers them all without touching each save site."""
+    if ax is None or fb_banner.lite():
+        return []
+    try:
+        import fb_watermark
+    except Exception:                                # noqa: BLE001
+        return []
+    if fb_watermark.lite():
+        return []
+    extra = []
+    try:
+        done = getattr(fig, '_fb_dynbg_done', False)
+        bgax = fb_watermark.draw_dynamic_background(fig, panels=None)
+        if bgax is not None:
+            # The FACECOLOR it retoned stays retoned, deliberately. It is the
+            # dark edge of the texture's own vignette, near enough to the
+            # app's own background to be the right frame for the minimal look
+            # too -- and the alternative is a twin framed in the bare
+            # FIG_BG_COLOR grey, or worse, white on white where a product
+            # never set one.
+            def _undo(f=fig, _done=done):
+                f._fb_dynbg_done = _done
+            extra += [bgax, _Undo(_undo)]
+    except Exception:                                # noqa: BLE001
+        pass
+    try:
+        ghost = fb_watermark.draw_map_watermark(ax)
+        if ghost is not None:
+            extra.append(ghost)
+    except Exception:                                # noqa: BLE001
+        pass
+    return extra
+
+
+def _draw_map_header(fig, title, date_str, x0, width, badge_text, accent, ax,
+                     stamp, map_top):
+    """The header itself, in whichever look is on -- see _draw_map_look."""
     if fb_banner.lite():
         # Minimal look — the in-app interactive charts (fb_figcapture) and the
         # FB_LITE=1 subprocess saves the GUI's "Saved look: Minimal" makes.
@@ -2144,7 +2330,7 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         # narrow frame, and in a loop the blue row is where the eye already
         # is for the valid time. After the run, before the valid time: the
         # order you would say it in. An analysis carries none.
-        _stamp = fb_banner.take_stamp()
+        _stamp = stamp
         _title = title
         if FORECAST_HOUR or FORECAST_F000:
             _fh = f"FH{int(FORECAST_HOUR):03d}"
@@ -2163,10 +2349,8 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
             _title = fb_banner.strip_forecast_hour(title)
         # badge_text is the word the old gel bar's badge carried; in this look
         # it is the second row of the blue type at the top right.
-        fb_banner.draw_banner(fig, _title, date_str, 0.0, 1.0, top=1.0,
-                              stamp=_stamp, lite_brand=badge_text)
-        _stash_geo(fig, ax)
-        return
+        return fb_banner.draw_banner(fig, _title, date_str, 0.0, 1.0, top=1.0,
+                                     stamp=_stamp, lite_brand=badge_text)
 
     fw, fh = fig.get_size_inches()
     frame_left = x0
@@ -2226,17 +2410,16 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         # emblem bezel sits flush in the corner, the chip against the right
         # edge. _crop_sides is inert in banner mode, so these edges are the
         # finished product's edges.
-        fb_banner.draw_banner(fig, title, date_str, 0.0, 1.0, top=1.0,
-                              stamp=fb_banner.take_stamp(), icon=load_badge_icon(),
-                              map_top=map_top, h_in=h_want,
-                              min_in=min(BANNER_MIN_IN, h_want))
-        _stash_geo(fig, ax)
-        return
+        return fb_banner.draw_banner(
+            fig, title, date_str, 0.0, 1.0, top=1.0,
+            stamp=stamp, icon=load_badge_icon(),
+            map_top=map_top, h_in=h_want,
+            min_in=min(BANNER_MIN_IN, h_want))
 
-    # Legacy gel-bar header (FB_BANNER_THEME=0): it carries no chip, but the
-    # pending stamp/source list still has to be consumed here — otherwise the
-    # sources this figure registered would leak onto the next one.
-    fb_banner.take_stamp()
+    # Legacy gel-bar header (FB_BANNER_THEME=0): it carries no chip, and the
+    # pending stamp/source list it has to consume anyway (or the sources this
+    # figure registered leak onto the next one) is consumed by the caller now
+    # — the one place every look passes through.
 
     bh = 0.052
     icon_top = 0.995                       # top edge shared by the emblem and the bar
@@ -2331,11 +2514,6 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         bs = 13 if bn <= 9 else (11 if bn <= 13 else 9)
         fig.text(icon_x0 + icon_w / 2, icon_cy, badge_text, color='white', fontsize=bs, fontweight='bold',
                  ha='center', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
-
-    # Capture this map's georeference (click-inspect + GIS export) while the
-    # figure is open; the post-save hook flushes it, adjusted for any side-crop.
-    # `ax` may be None here — _stash_geo then finds the main map on the figure.
-    _stash_geo(fig, ax)
 
 
 def glassify_colorbar(fig, cb, pad=0.010, bottom_pad=0.024):
