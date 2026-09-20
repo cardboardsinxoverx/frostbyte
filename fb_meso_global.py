@@ -1013,6 +1013,11 @@ def _meta_valid():
     return t.strftime("%d %b %Y %HZ")
 
 
+NO_CLIMO = ("no climatology to subtract at this level (it is not one of the "
+            "normals that ship, and the one-time fetch from NOAA PSL has not "
+            "gone through — the Engine log says why)")
+
+
 def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh, hgt=None):
     """The chart's own variable dispatch, function for function — every
     branch mirrors generate_upper_air_map's `variable ==` ladder and calls
@@ -1042,9 +1047,16 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh, hgt=None):
         norm = fb_climo.normal_on_grid(
             "hgt" if variable == "height_anomaly" else "air",
             level_pa / 100.0, when, grid_x, grid_y)
-        if norm is None or (variable == "height_anomaly" and hgt is None):
-            raise RuntimeError("no climatology to subtract (the one-time "
-                               "fetch from NOAA PSL failed)")
+        # TWO WAYS THIS CHART HAS NOTHING TO SUBTRACT, AND THEY ARE NOT THE
+        # SAME TROUBLE. One is ours to wait out (the climatology is fetched
+        # once, ever, and that fetch has not gone through); the other is the
+        # model, which posted no heights at this level. Said as one message
+        # they sent a reader to NOAA PSL over a model's missing field.
+        if variable == "height_anomaly" and hgt is None:
+            raise RuntimeError("this frame's model posts no height field at "
+                               "this level, so there is no anomaly")
+        if norm is None:
+            raise RuntimeError(NO_CLIMO)
         return wm.anomaly_display(
             hgt, temp, norm, variable,
             grid_res=abs(float(np.asarray(grid_x)[0, 1]
@@ -1128,7 +1140,7 @@ def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
     for label, ext in INSETS:
         try:
             wm.EXTENT[:] = list(ext)
-            grid_x, grid_y, _h, u, v, temp, rh = wm.blend_upper_air_models(
+            grid_x, grid_y, hgt, u, v, temp, rh = wm.blend_upper_air_models(
                 level_pa, list(ext))
             if grid_x is None or u is None:
                 continue
@@ -1686,6 +1698,18 @@ def build_product_tile(subcommand):
     import weather_maps as wm
     import us_weather_maps as us
     level_pa, variable, cmap, label, lo, hi = UA_PRODUCTS[subcommand]
+    # THE CLIMATOLOGY IS ASKED FIRST. It is the one input that can be missing
+    # for good (fetched once from NOAA PSL, and that server has its bad days),
+    # and _derive asks for it LAST — after the blend has pulled GFS, the RRFS
+    # nest and ICON-EU down the wire. An anomaly that cannot be drawn should
+    # cost a cache read to find out about, not a model fetch; the answer is
+    # memoized, so _derive's own ask a minute later is free.
+    if variable in ("height_anomaly", "temp_anomaly"):
+        import fb_climo
+        if not fb_climo.available(
+                "hgt" if variable == "height_anomaly" else "air",
+                level_pa / 100.0):
+            raise RuntimeError(NO_CLIMO)
     _release_engine(wm)
     try:
         _point_global(wm, us)

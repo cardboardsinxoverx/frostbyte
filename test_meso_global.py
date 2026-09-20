@@ -561,6 +561,59 @@ def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
         "the source line claimed a tier that never landed"
 
 
+def test_an_anomaly_asks_the_climatology_before_it_asks_the_models(monkeypatch):
+    """The normals are the one input to an anomaly that can be missing for
+    good, and the derivation asks for them LAST — after the blend has pulled
+    GFS, an RRFS nest and ICON-EU down the wire. On 2026-09-20 NOAA PSL
+    answered 503 for hours, and every rota tick and every Refresh press paid
+    a full model fetch to learn what a cache read knew at the start."""
+    _no_pointing(monkeypatch)
+    import fb_climo
+    monkeypatch.setattr(fb_climo, "available", lambda var, lev: False)
+    asked = []
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda *a, **k: asked.append(a))
+    with pytest.raises(RuntimeError, match="climatology"):
+        fb_meso_global.build_product_tile("hgtanom500")
+    assert asked == [], \
+        "the models were fetched for a chart that could not be drawn"
+
+
+def test_an_upper_air_inset_that_can_be_built_is_built(monkeypatch):
+    """The mirror of the test above, and the one that was missing. Every
+    inset is built inside a `try` that logs and moves on, so a fault in
+    _inset_tiles' OWN body reads on screen exactly like a late model: the
+    world tile draws, the page looks right, and the two regions are simply
+    not on it. Pinned on the anomaly, the one product whose derivation
+    reads the blend's HEIGHT field inside the inset — the argument that
+    was dropped on the floor from 2026-09-19 until this test, taking both
+    insets of every upper-air product with it, anomaly or not."""
+    _no_pointing(monkeypatch)
+    import fb_climo
+    monkeypatch.setattr(fb_climo, "available", lambda var, lev: True)
+    monkeypatch.setattr(
+        fb_climo, "normal_on_grid",
+        lambda var, lev, when, gx, gy: np.full(np.shape(gx), 5500.0))
+
+    def fake_blend(level, extent):
+        lon = np.linspace(extent[0], extent[1], 41)
+        lat = np.linspace(extent[2], extent[3], 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        # heights that DEPART from the normal above, or anomaly_display
+        # empties the field at its first rung and every tile ships blank
+        hgt = 5500.0 + 200.0 * np.cos(np.deg2rad(gy))
+        return gx, gy, hgt, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_product_tile("hgtanom500")
+    assert [i["name"] for i in t["_insets"]] == ["CONUS", "Europe"], \
+        "the planet stopped sharpening where it can"
+    for ins in t["_insets"]:
+        assert ins["fld"] is not None, \
+            f"the {ins['name']} inset shipped without a field"
+
+
 def test_hrrr_tiers_only_where_it_posts_the_field(monkeypatch):
     """HRRR is a 3 km convection-allowing model and its CAPE has storms in
     it, which is why it is the top tier — but its isobaric stack carries
