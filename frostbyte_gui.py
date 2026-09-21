@@ -462,6 +462,37 @@ def _fb_web_profile():
     return _FB_WEB_PROFILE
 
 
+def _stop_lanes(owner, wait_ms=3000):
+    """Stop every rota heartbeat and every lane under `owner`, quietly.
+
+    closeEvent used to stop the lanes it knew by name, and the list never kept
+    up: the radar pane's dual and quad lanes, a globe's page build and the
+    model page's proxy frames all belong to a PANEL, not the window. A lane
+    left running is killed later by Qt's own teardown, and its finished()
+    then lands on widgets that are already gone. On 2026-09-21 that was a
+    RuntimeError out of a radar pane, and the crash handler's modal box held
+    the dev app open after its window had closed. So every timer stops (no
+    rota starts anything new), and every running QProcess under the owner is
+    disconnected BEFORE it is killed (fb_limits.stop_lanes). Returns how many
+    lanes were killed."""
+    from PyQt6.QtCore import QProcess
+    try:
+        timers = owner.findChildren(QTimer)
+        procs = owner.findChildren(QProcess)
+    except RuntimeError:
+        return 0                          # the owner is already gone
+    for t in timers:
+        try:
+            t.stop()
+        except RuntimeError:
+            pass
+    try:
+        import fb_limits
+    except Exception:                                     # noqa: BLE001
+        return 0
+    return fb_limits.stop_lanes(procs, wait_ms)
+
+
 def _release_web_profile():
     """Delete every web view, and then the shared profile, in that order.
 
@@ -5340,6 +5371,10 @@ def install_qt_excepthook():
     SystemExit, and why AiWorker catches BaseException.
     """
     import traceback as _tb
+    # Held by the hook itself: at interpreter exit this module's globals are
+    # set to None, and the teardown is exactly when the hook must still know
+    # the app is closing.
+    _wd = fb_watchdog
 
     def _hook(exc_type, exc, tb):
         if issubclass(exc_type, KeyboardInterrupt):
@@ -5358,13 +5393,27 @@ def install_qt_excepthook():
             from PyQt6.QtWidgets import QApplication as _QA, QMessageBox as _QMB
             if _QA.instance() is None:
                 return
+            # NOT ONCE FROSTBYTE IS CLOSING. The box is modal: it runs an event
+            # loop of its own until somebody dismisses it, and on the way out
+            # that loop is the only thing holding the process open, with every
+            # timer still firing inside it. On 2026-09-21 a radar pane's lane,
+            # killed at teardown, raised into a deleted widget, and this box
+            # kept the dev app alive after its window had gone. The terminal
+            # and the journal have it all; nobody is left to show a box to.
+            if _wd is not None and _wd.closing():
+                return
             where = ""
             for frame in reversed(_tb.extract_tb(tb)):
                 if "frostbyte" in frame.filename or frame.filename.endswith(".py"):
                     where = f"\n\n{os.path.basename(frame.filename)}:{frame.lineno}"
                     break
+            # Over the launcher, not a window of its own: a box with no parent
+            # is one more top-level window, and Qt will not quit on the last
+            # window closing while one is up.
+            owner = _wd.main_window() if _wd is not None else None
             _QMB.critical(
-                None, "Something went wrong",
+                owner if owner is not None and owner.isVisible() else None,
+                "Something went wrong",
                 f"{exc_type.__name__}: {exc}{where}\n\n"
                 "The app is still running — the full details are in the "
                 "terminal. Whatever you were doing did not finish.")
@@ -14368,7 +14417,10 @@ class _NexradLinkedPane:
 
     def _finished(self, _code=0, _status=None):
         self.proc = None
-        self.finish()
+        try:
+            self.finish()
+        except RuntimeError:
+            pass        # the pane's widgets went first (app teardown)
 
     def finish(self):
         if self.refreshing:
@@ -18086,6 +18138,13 @@ class WeatherLauncherApp(QMainWindow):
                 os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
             except OSError:
                 pass
+        # ...and everything the list above does not name: every rota's
+        # heartbeat and every lane a PANEL owns (the radar pane's dual and
+        # quad lanes, a globe's page build, the model page's proxy frames).
+        # A heartbeat left ticking kept a closed 0.5.4 building for two
+        # hours; a lane left running is killed by Qt's teardown later, into
+        # widgets already gone. See _stop_lanes.
+        _stop_lanes(self)
         super().closeEvent(ev)
 
     def _close_job_card(self, card):
@@ -21621,7 +21680,10 @@ class WeatherLauncherApp(QMainWindow):
         self._ana_build_asked = False
         clock = getattr(self, "_ana_clock", None)
         if clock is not None:
-            clock.stop()
+            try:
+                clock.stop()
+            except RuntimeError:
+                pass        # the C++ timer went first (app teardown)
         if proc is not None:
             try:
                 proc.deleteLater()
@@ -42402,7 +42464,31 @@ if __name__ == "__main__":
             win._start_update_check(announce=False)
         except Exception as _e:                          # noqa: BLE001
             print(f"update check skipped: {_e}")
+    # Closing the launcher ends the app, whatever else is on screen. Qt's own
+    # quit-on-last-window rule let a closed 0.5.4 run on invisibly for two
+    # hours; fb_watchdog.end_with has the measurements. Registered here and
+    # not before the boot: exit() outside exec() would cut the splash's
+    # waits short.
+    if fb_watchdog is not None:
+        try:
+            fb_watchdog.end_with(win, app)
+        except Exception as _ew_err:                          # noqa: BLE001
+            print(f"close hook skipped: {_ew_err}", file=sys.stderr)
     _rc = app.exec()
+    # The event loop is over, so nothing may reach a widget again. The crash
+    # handler goes quiet (a modal box now would hold the process open), and
+    # every lane still running is stopped with its signals disconnected --
+    # before Qt's teardown kills it with them still connected, into widgets
+    # it has already destroyed (a radar pane, 2026-09-21; _ana_done's QTimer
+    # on the SIGTERM that ended the closed 0.5.4).
+    if fb_watchdog is not None:
+        fb_watchdog.mark_closing()
+    try:
+        _stop_lanes(win)
+        import fb_limits as _fbl
+        _fbl.stop_lanes()             # a lane parented outside the window
+    except Exception as _sl_err:                              # noqa: BLE001
+        print(f"lane stop skipped: {_sl_err}", file=sys.stderr)
     # The pages before the profile they are built on, while this module's
     # globals still hold both -- see _release_web_profile.
     try:
