@@ -10300,7 +10300,17 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       var sx2 = Math.max(1, Math.ceil(GAP / Math.max(cw * pxDeg, 1e-6)));
       var sy2 = Math.max(1, Math.ceil(GAP / Math.max(ch * pxDeg, 1e-6)));
       for (var iy = 0; iy < tt.ny; iy += sy2) {
-        for (var ix = 0; ix < tt.nx; ix += sx2) {
+        /* a degree of longitude is cos(lat) of one at the equator, so a
+           fixed column stride packs a whole ring of barbs into a few
+           pixels near the pole -- the black circle at 89N. On the
+           sphere (the flat map draws every row full width) widen the
+           stride by 1/cos(lat), in powers of two so the columns kept
+           are a subset of the row below and the pattern stays a grid */
+        var cl = mode === "flat" ? 1
+                 : Math.cos((e[2] + iy * ch) * Math.PI / 180);
+        var sxr = sx2;
+        while (sxr < tt.nx && sxr * Math.max(cl, 1e-6) < sx2) sxr *= 2;
+        for (var ix = 0; ix < tt.nx; ix += sxr) {
           var lon = e[0] + ix * cw, lat = e[2] + iy * ch;
           var p = PT(lon, lat);
           if (!p[2] || p[0] < 0 || p[0] > W || p[1] < 0 || p[1] > H) continue;
@@ -10309,9 +10319,14 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
              two barbs on one station */
           var s = sample(lon, lat);
           if (!s || s.name !== tt.name) continue;
-          /* local compass: which way is north ON SCREEN at this station */
-          var pn = PT(lon, Math.min(89.5, lat + 0.8));
-          var nX = pn[0] - p[0], nY = pn[1] - p[1];
+          /* local compass: which way is north ON SCREEN at this station.
+             Within a degree of the north pole the probe looks south and
+             is turned round -- a probe clamped at 89.5 sat SOUTH of the
+             89.75 row and drew those barbs backwards */
+          var dn = lat < 89 ? 0.8 : -0.8;
+          var pn = PT(lon, lat + dn);
+          var nX = (pn[0] - p[0]) * Math.sign(dn),
+              nY = (pn[1] - p[1]) * Math.sign(dn);
           var nn = Math.hypot(nX, nY);
           if (nn < 1e-6) continue;
           nX /= nn; nY /= nn;
