@@ -19,8 +19,9 @@ scripts/chart_speed/, but the four ways this could be quietly wrong:
   * a chart that outlives the lane the launcher killed.
 """
 import os
-import signal
+import select
 import socket
+import subprocess
 import sys
 import time
 
@@ -83,27 +84,56 @@ def warm(tmp_path, monkeypatch):
     yield from _parent(str(engine))
 
 
+# A FRESH INTERPRETER, the way the app starts one (fb_warm._spawn_parent),
+# never os.fork() of pytest. conftest imports QtWebEngine before anything else
+# on purpose, so this process has threads, and a fork of a threaded process
+# can come up holding a lock nobody will release. That child took the job,
+# held the lane's pipe it was handed, and never answered: locally a 5 s
+# "declined" (code None), on CI a read that never saw EOF and a retry that
+# ran 77 minutes until the run was cancelled (PR #22, 2026-09-21).
+_SERVE = """
+import sys
+sys.path.insert(0, {here!r})
+import fb_warm
+fb_warm._warm_dir = lambda: {warm!r}
+fb_warm.serve({engine!r})
+"""
+
+
 def _parent(engine):
     path = fb_warm.socket_path(fb_warm.identity(engine))
-    pid = os.fork()
-    if pid == 0:                                   # ---- the parent; no return
-        try:
-            fb_warm.serve(engine)
-        finally:
-            os._exit(0)
-    for _ in range(600):                           # up to 6 s to come up
-        if os.path.exists(path):
+    here = os.path.dirname(os.path.abspath(fb_warm.__file__))
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _SERVE.format(
+            here=here, warm=fb_warm._warm_dir(), engine=engine)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, cwd=os.path.dirname(engine))
+    for _ in range(1000):                          # up to 10 s to come up
+        if os.path.exists(path) and _answers(path):
+            break
+        if proc.poll() is not None:
             break
         time.sleep(0.01)
+    assert proc.poll() is None, "the parent exited before it could serve"
     assert os.path.exists(path), "the parent never bound its socket"
     try:
-        yield _Warm(engine, path, pid)
+        yield _Warm(engine, path, proc.pid)
     finally:
-        try:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
+        proc.kill()
+        proc.wait()
+
+
+def _answers(path):
+    """Bound is not listening: the socket file exists a moment before the
+    parent calls listen(), and a connect in that moment is refused."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 
 class _Warm(object):
@@ -119,7 +149,14 @@ class _Warm(object):
             os.close(w)
             w = None
             out = b""
+            # A deadline, so a parent that took the pipe and went quiet FAILS
+            # this test instead of hanging the suite until CI is cancelled.
+            end = time.monotonic() + 60
             while True:
+                left = end - time.monotonic()
+                assert left > 0, "the chart held the pipe open for 60 s"
+                if not select.select([r], [], [], left)[0]:
+                    continue
                 chunk = os.read(r, 4096)
                 if not chunk:
                     break
@@ -304,12 +341,15 @@ def test_a_killed_client_takes_its_chart_with_it(warm):
     forked over in the parent is outside every budget the launcher keeps, so
     it has to die with the client -- the parent watches the socket for that.
     See the `.fetching` marker a killed lane used to leave behind."""
-    kid = os.fork()
-    if kid == 0:                                     # ---- a client; no return
-        try:
-            fb_warm._submit(warm.path, warm.engine, ["--sleep", "30"])
-        finally:
-            os._exit(0)
+    # A client in its own interpreter, for the reason _parent is one.
+    here = os.path.dirname(os.path.abspath(fb_warm.__file__))
+    client = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, %r); import fb_warm; "
+         "fb_warm._submit(%r, %r, ['--sleep', '30'])"
+         % (here, warm.path, warm.engine)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
     chart = None
     for _ in range(600):
         chart = _child_of(warm.pid)
@@ -317,8 +357,8 @@ def test_a_killed_client_takes_its_chart_with_it(warm):
             break
         time.sleep(0.01)
     assert chart, "the parent never forked the chart"
-    os.kill(kid, signal.SIGKILL)
-    os.waitpid(kid, 0)
+    client.kill()
+    client.wait()
     gone = False
     for _ in range(200):                             # inside two seconds
         if not _alive(chart):
