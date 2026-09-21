@@ -406,6 +406,17 @@ if __name__ == "__main__":
     except Exception as _boot_err:
         print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
 
+
+def _boot_step(key, text, detail=None):
+    """Name the stage the boot is entering, on the boot window if there is one.
+
+    `key` is what fb_splash files the stage's timing under, so the bar's share
+    for it comes from how long it really took on past boots; keep it stable
+    when rewording `text`. A no-op when imported (tests) or with no splash.
+    """
+    if _BOOT:
+        _BOOT.step(text, detail, key=key)
+
 # One named, on-disk web profile for every in-app pane.
 #
 # QWebEngineProfile.defaultProfile() is OFF-THE-RECORD (verified on Qt 6.11:
@@ -524,21 +535,19 @@ def _looks_like_a_question(q, scored):
 
 from PIL import Image
 
-# The imports below are the slow ones (matplotlib and cartopy come in behind
-# them), so each gets a line on the boot window on its way past. The fractions
-# are an honest ordering of the work, not a timer — see fb_splash.
-if _BOOT:
-    _BOOT.step("Loading the interactive viewer…", 0.10,
-               "interactive_viewer · matplotlib · numpy · Qt figure canvas")
+# Each import stage gets a line on the boot window on its way past. They are
+# quick on a warm start (matplotlib is already in, by way of fb_banner) and
+# the bar gives them only the share they measure at -- see fb_splash.
+_boot_step("viewer", "Loading the chart viewer…",
+           "matplotlib figures, zoom and pan, the animation player")
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
 from interactive_viewer import PageView
 
-if _BOOT:
-    _BOOT.step("Loading the sector maps…", 0.30,
-               "sector_map · cartopy coastlines · CONUS sector boxes · "
-               "METAR/buoy/gauge catalogs")
+_boot_step("maps", "Loading the sector maps…",
+           "coastlines and borders · CONUS sector boxes · METAR, buoy and "
+           "river-gauge sites · the WSR-88D list")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 import fb_railform
 from fb_flow import FlowLayout
@@ -13953,6 +13962,8 @@ class WeatherLauncherApp(QMainWindow):
         # opt-in rather than something an install turns on for you.
         self.goes_prefetch_enabled = False
         self._prefetch_stop = threading.Event()
+        _boot_step("setup", "Reading your settings…",
+                   "output folder, API keys, saved looks and the window frame")
         self._load_settings()
         # Resume warming if the user opted in on a previous run. Daemon thread,
         # no Qt calls, so it can start before the window is up without blocking
@@ -14296,19 +14307,44 @@ class WeatherLauncherApp(QMainWindow):
         # Before the tabs: the Generate buttons built below bind the handler
         # they find now, so the "used it" wrappers have to be in place first.
         self._install_recent_tracking()
+        # One boot stage per tab, each timed on its own: this is the longest
+        # stretch of the boot the bar cannot animate (nothing runs the event
+        # loop while a tab builds), so it moves in as many true steps as there
+        # are tabs rather than sitting still on one line for all of them.
+        _boot_step("tab:state", "Building State Maps…",
+                   "the state picker and its surface, upper-air and hazard "
+                   "products")
         self.setup_state_maps_tab()
         # Mesoanalysis FIRST: it builds the Browse/Products sub-tab scaffolding
         # and registers the Products page as _tab_pages["Regional Maps"], which
         # setup_regional_maps_tab then fills.
+        _boot_step("tab:meso", "Building Mesoanalysis…",
+                   "the Global Analysis globe, its parameter rack and the "
+                   "📈 Charts page")
         self.setup_mesoanalysis_tab()
+        _boot_step("tab:regional", "Building Mesoanalysis › Products…",
+                   "regional analysis and forecast pickers, by model and "
+                   "sector")
         self.setup_regional_maps_tab()
+        _boot_step("tab:satrad", "Building Satellite & Radar…",
+                   "satellite sector maps, the NEXRAD site browser and the "
+                   "radar mosaics")
         self.setup_sat_radar_tab()
+        _boot_step("tab:specialty", "Building Specialty Plots…",
+                   "Tropical, Aviation, Meteograms, Space & Astro, Climate, "
+                   "Hydrology, Snow, Damage Reports")
         self.setup_specialty_plots_tab()
+        _boot_step("tab:rest", "Building Utilities, Guides and Settings…",
+                   "text products, observations, desk calculators, the "
+                   "reference guides")
         self.setup_utilities_tab()
         self.setup_guides_tab()
         self.setup_settings_tab()
 
         # --- Navigation modernization wiring (all widgets now exist) ---------
+        _boot_step("session", "Restoring your last session…",
+                   "product search index, shortcuts, and the pickers as you "
+                   "left them")
         self._palette = None            # lazily built CommandPalette
         self._product_index = self._build_product_index()
         self._install_product_helper()
@@ -24261,18 +24297,18 @@ class WeatherLauncherApp(QMainWindow):
         # behind the open window) — started FIRST so its clock overlaps
         # every wait below rather than following them.
         self._satrad_warm_start()
-        # (status line, panel, own cap, bar milestone, detail) — a panel is
+        # (status line, panel, own cap, boot-stage key, detail) — a panel is
         # anything with warm() and imagery_landed(); a stage with no status
-        # line is warmed but not waited on.
+        # line is warmed but not waited on. The key is what fb_splash files
+        # the wait's timing under; the bar's share for it comes from there.
         stages = [("Fetching live satellite imagery…",
                    getattr(self, "sat_map_panel", None), 10.0,
-                   0.80, self._sat_boot_detail)]
+                   "sat", self._sat_boot_detail)]
         stages += self._radar_boot_stages()
-        live = [(text, panel, cap, upto, detail)
-                for text, panel, cap, upto, detail in stages]
+        live = list(stages)
         # Warm everything first so the fetches overlap; the waits below are
         # just collecting results that are already in flight.
-        for _text, panel, _cap, _upto, _detail in live:
+        for _text, panel, _cap, _key, _detail in live:
             if panel is not None:
                 try:
                     panel.warm()
@@ -24304,6 +24340,9 @@ class WeatherLauncherApp(QMainWindow):
         # its page no size — and worse, never finishes loading at all. The
         # pass makes each web tab current for a moment and builds the storm
         # globe while its own tab is up. See _layout_web_tabs.
+        boot.step("Preparing the globes…",
+                  "Global Analysis, the storm globe and the satellite globe "
+                  "get their pages", key="globes")
         self._layout_web_tabs()
 
         # THE MODEL PAGE, under the splash too. It used to make its browser
@@ -24331,7 +24370,7 @@ class WeatherLauncherApp(QMainWindow):
                 logging.warning(f"Globe landing skipped: {e}")
 
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
-        for text, panel, cap, upto, detail in live:
+        for text, panel, cap, key, detail in live:
             if panel is None or text is None:
                 continue                # nothing there, or warmed-not-waited
             left = min(cap, deadline - time.monotonic())
@@ -24340,7 +24379,7 @@ class WeatherLauncherApp(QMainWindow):
             except Exception:
                 line = ""       # a detail line is never worth failing a launch
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
-                      upto=upto, detail=line)
+                      detail=line, key=key)
 
         # The landing view is WAITED on. Evan: "the 300 mb wind chart should
         # be loaded when the splash screen of the app closes and the main app
@@ -24356,8 +24395,8 @@ class WeatherLauncherApp(QMainWindow):
         if meso is not None and hasattr(meso, "globe_ready"):
             try:
                 boot.wait(meso.globe_ready, timeout=8.0,
-                          text="Opening the mesoanalysis…", upto=0.99,
-                          detail=self._meso_boot_detail())
+                          text="Opening Global Analysis…",
+                          detail=self._meso_boot_detail(), key="meso_globe")
             except Exception as e:
                 logging.warning(f"Globe landing wait skipped: {e}")
 
@@ -24367,9 +24406,9 @@ class WeatherLauncherApp(QMainWindow):
         if model_page is not None and hasattr(model_page, "page_ready"):
             try:
                 boot.wait(model_page.page_ready, timeout=8.0,
-                          text="Opening the Charts page…", upto=0.995,
-                          detail="the forecast hours already built in the "
-                                 "background")
+                          text="Opening 📈 Charts…",
+                          detail="the analyses and forecast hours already "
+                                 "built in the background", key="charts")
             except Exception as e:                            # noqa: BLE001
                 logging.warning(f"Model page landing wait skipped: {e}")
 
@@ -24468,8 +24507,9 @@ class WeatherLauncherApp(QMainWindow):
         if globe is not None and hasattr(globe, "globe_ready"):
             try:
                 boot.wait(globe.globe_ready, timeout=8.0,
-                          text="Opening the storm globe…", upto=0.995,
-                          detail=self._storm_globe_boot_detail())
+                          text="Opening the storm globe…",
+                          detail=self._storm_globe_boot_detail(),
+                          key="storm_globe")
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Storm globe wait skipped: {e}")
         # THE GLOBE'S FIRST SKY. Evan: "why can't the splash screen just
@@ -24506,8 +24546,9 @@ class WeatherLauncherApp(QMainWindow):
         try:
             if not self.satrad_base_ready():
                 boot.wait(self.satrad_base_ready, timeout=150.0,
-                          text="Building the globe's world base…",
-                          upto=0.99, detail=self.satrad_warm_detail())
+                          text="Fetching the globe's world imagery…",
+                          detail=self.satrad_warm_detail(), key="world_base",
+                          progress=self.satrad_warm_progress)
         except Exception as e:                           # noqa: BLE001
             logging.warning(f"World-base wait skipped: {e}")
         finally:
@@ -24519,9 +24560,8 @@ class WeatherLauncherApp(QMainWindow):
                 pane.boot_fetch()
                 boot.wait(pane.sky_ready, timeout=75.0,
                           text="Draping the live sky on the globe…",
-                          upto=0.999,
-                          detail="the first look is fetched fresh — a "
-                                 "relaunch reuses the last one")
+                          detail="the newest satellite and radar composite, "
+                                 "worldwide", key="sky")
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Sky wait skipped: {e}")
             # The Browse globe landed (on the shipped sample, on a first
@@ -24680,7 +24720,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _radar_boot_stages(self):
         """The Radar page's share of the splash, in prewarm_imagery's stage
-        shape: (status line, panel, cap, bar milestone, detail line).
+        shape: (status line, panel, cap, boot-stage key, detail line).
 
         The mosaic map warms whatever the mode — it is one flip away, and its
         fetch is a few tiles — but it is only WAITED on when it is what the
@@ -24699,12 +24739,12 @@ class WeatherLauncherApp(QMainWindow):
         mosaic = getattr(self, "radar_map_panel", None)
         viewer = getattr(self, "nexrad_viewer", None)
         if getattr(self, "_radar_mode", "nexrad") != "nexrad" or viewer is None:
-            return [("Fetching live radar echoes…", mosaic, 6.0, 0.97,
+            return [("Fetching live radar echoes…", mosaic, 6.0, "radar",
                      self._radar_boot_detail)]
         pane = types.SimpleNamespace(warm=self._nexrad_boot_warm,
                                      imagery_landed=self._nexrad_panel_landed)
         return [(None, mosaic, 0.0, None, None),         # warmed, not waited on
-                ("Fetching live NEXRAD scans…", pane, 10.0, 0.97,
+                ("Fetching live NEXRAD scans…", pane, 10.0, "nexrad",
                  self._nexrad_boot_detail)]
 
     def _nexrad_boot_warm(self):
@@ -33497,7 +33537,11 @@ class WeatherLauncherApp(QMainWindow):
                 z, done, total = int(bits[1]), int(bits[2]), int(bits[3])
                 if z <= GO.WORLD_BASE_LEVEL:
                     self._satrad_warm_line = (
-                        "the world base — %d of %d tiles" % (done, total))
+                        "world base tiles — %d of %d in" % (done, total))
+                    # The base level's own count only: a coarser level
+                    # ahead of it would run the bar to the end early.
+                    if z == GO.WORLD_BASE_LEVEL and total > 0:
+                        self._satrad_warm_frac = done / float(total)
                 else:
                     self._satrad_warm_line = (
                         "sharpening level %d — %d of %d" % (z, done, total))
@@ -33514,8 +33558,8 @@ class WeatherLauncherApp(QMainWindow):
         boot = getattr(self, "_satrad_boot", None)
         if boot is not None and self._satrad_warm_line:
             try:
-                boot.step("Building the globe's world base…",
-                          boot.win.frac(), self._satrad_warm_line)
+                boot.detail(self._satrad_warm_line,
+                            progress=self.satrad_warm_progress())
             except Exception:                                # noqa: BLE001
                 self._satrad_boot = None
 
@@ -33527,7 +33571,15 @@ class WeatherLauncherApp(QMainWindow):
 
     def satrad_warm_detail(self):
         """The line under the splash's bar: what the warm is on right now."""
-        return getattr(self, "_satrad_warm_line", "") or "the world base"
+        return (getattr(self, "_satrad_warm_line", "")
+                or "18 tiles cover the earth — waiting for the first")
+
+    def satrad_warm_progress(self):
+        """How much of the world base has landed, 0..1 -- the tiles counted
+        off the warm's own WARM lines, so the splash's bar tracks the fetch
+        itself rather than a guess at how long it takes. None before the
+        first count."""
+        return getattr(self, "_satrad_warm_frac", None)
 
     def _satrad_warm_done(self, code=0, _st=None):
         proc = getattr(self, "_satrad_boot_warm", None)
@@ -39903,10 +39955,6 @@ if __name__ == "__main__":
             fb_watchdog.install_signals(app)
         except Exception as _wd_err:                          # noqa: BLE001
             print(f"signal handler skipped: {_wd_err}", file=sys.stderr)
-    if _BOOT:
-        _BOOT.step("Building the workspace…", 0.38,
-                   "WeatherLauncherApp · tab widgets · product catalog · "
-                   "saved settings + last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
     if _BOOT:
@@ -39926,6 +39974,9 @@ if __name__ == "__main__":
         # splash. Cleared below, and the hide/show is what re-maps it for
         # real -- toggling the attribute on a window already shown does not.
         win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        _boot_step("layout", "Laying out the window…",
+                   "every tab sized off-screen, so the globes open at full "
+                   "size")
         win.show()
         # Everything that used to load in front of the user happens here, with
         # the launcher window still invisible behind the boot box.
