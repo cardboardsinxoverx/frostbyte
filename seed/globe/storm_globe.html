@@ -4228,22 +4228,47 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     _pcl = Math.cos(l0); _psl = Math.sin(l0);
   }
 
-  /* How many vertices to skip at this zoom. The layers are cut at 0.01
-     degrees; anything finer than about a third of a pixel is detail the
-     screen cannot show. */
-  function geoStride(vspan) {
+  /* How fine the geography has to be drawn at this zoom, as an angular
+     tolerance in degrees: anything finer than about a third of a pixel is
+     detail the screen cannot show.
+
+     This used to be an INDEX STRIDE -- draw every n-th vertex -- on the
+     argument that the layers are cut at 0.01 degrees, so every n-th vertex
+     is an even n-hundredths of a degree further along. That is true of a
+     coastline and false of a political border. The bake simplifies with
+     Douglas-Peucker, which keeps the vertices a shape NEEDS and drops the
+     rest, so a ring's vertices are as far apart as its straight runs are
+     long: Colorado ships as five. Every third one of those is a line down
+     its west edge and nothing else; every second one is a diagonal slash
+     corner to corner. That was the admin-1 tier on every globe product at
+     any span wide enough to raise the stride above 1 (Evan: "messed up
+     state and provincial boundaries until you zoom in at a certain
+     point") -- and the boxy western states, drawn from the fewest
+     vertices, were the worst of it.
+
+     A DISTANCE threshold makes the same saving with the guarantee the
+     stride only claimed: a vertex is dropped when it falls within `tol` of
+     the last one kept, so the drawn line never departs its true course by
+     more than the third of a pixel that bought the saving, however
+     unevenly the source is sampled. A dense coastline sheds the same three
+     quarters of its vertices it always did. A five-vertex state keeps all
+     five. */
+  function geoTol(vspan) {
     var perDeg = W / Math.max(vspan, 1e-6);        /* screen px per degree */
-    var st = Math.floor(0.01 * perDeg > 0 ? (0.30 / (0.01 * perDeg)) : 1);
-    return Math.max(1, Math.min(8, st || 1));
+    var t = 0.30 / Math.max(perDeg, 1e-6);         /* degrees per 0.30 px */
+    return Math.max(0, Math.min(0.08, t));         /* the old stride ceiling */
   }
 
-  /* One layer, projected and stroked. Culls per polyline, strides per
-     vertex, and never allocates. */
-  function strokeGeo(name, src, stride) {
+  /* One layer, projected and stroked. Culls per polyline, thins per vertex
+     against `tol` degrees, and never allocates. */
+  function strokeGeo(name, src, tol) {
     if (typeof src === "undefined" || !src) return;
     var g = _geo[name] || (src.length ? geoPrep(name, src) : null);
     if (!g || !g.n) return;
-    var st = stride || 1;
+    /* the tolerance as a squared CHORD on the unit sphere, which is what
+       the prepared vertices are: for the hundredths of a degree in play
+       here a chord and its arc agree to one part in a billion. */
+    var tc = (tol || 0) * DEG, tc2 = tc * tc;
     var flat = mode === "flat";
     var polar = mode === "npolar" || mode === "spolar";
     /* the camera as a unit vector, for the near-side test */
@@ -4268,7 +4293,18 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       /* ---- stroke ---- */
       p0 = g.off[i]; p1 = g.off[i + 1];
       var started = false, prevLon = 0;
-      for (j = p0; j < p1; j += st) {
+      var hx = 0, hy = 0, hz = 0, held = false;
+      for (j = p0; j < p1; j++) {
+        /* thin: three subtractions and three multiplies against the last
+           vertex kept, and no projection at all for the ones dropped. The
+           run's LAST vertex is never dropped -- a polyline that ends short
+           of its own final point is a coastline missing its cape and a
+           ring that does not close. */
+        if (held && j !== p1 - 1) {
+          var tx = g.x[j] - hx, ty = g.y[j] - hy, tz = g.z[j] - hz;
+          if (tx * tx + ty * ty + tz * tz < tc2) continue;
+        }
+        hx = g.x[j]; hy = g.y[j]; hz = g.z[j]; held = true;
         var sx, sy, vis;
         if (flat) {
           sx = lon2p(g.lon[j]); sy = lat2p(g.lat[j]); vis = true;
@@ -4295,16 +4331,6 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
           if (vis) { ctx.moveTo(sx, sy); started = true; }
           else started = false;
         } else ctx.lineTo(sx, sy);
-      }
-      /* a stridden run must still close on its true last vertex, or a
-         coastline ends short of its own cape */
-      if (started && (p1 - 1 - p0) % st) {
-        j = p1 - 1;
-        if (flat) ctx.lineTo(lon2p(g.lon[j]), lat2p(g.lat[j]));
-        else {
-          var q = PT(g.lon[j], g.lat[j]);
-          if (q[2]) ctx.lineTo(q[0], q[1]);
-        }
       }
     }
   }
@@ -8893,7 +8919,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
 
     /* coastlines — the same geometry the Qt pickers draw. Themed, they
        take the adapters' own treatment: brand cyan over a dark halo. */
-    var gst = geoStride(vspan);
+    var gtol = geoTol(vspan);
     if (typeof COAST !== "undefined") {
       var coastPass = TH ? [["rgba(5,8,12,.8)", 2.4],
                            [hexA(TH.accent, 0.85), 1.1]]
@@ -8901,7 +8927,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       for (var cp = 0; cp < coastPass.length; cp++) {
         ctx.strokeStyle = coastPass[cp][0]; ctx.lineWidth = coastPass[cp][1];
         ctx.beginPath();
-        strokeGeo("COAST", COAST, gst);
+        strokeGeo("COAST", COAST, gtol);
         ctx.stroke();
       }
       ctx.lineWidth = 1;
@@ -8918,7 +8944,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       ctx.strokeStyle = style; ctx.lineWidth = lw;
       if (dash) ctx.setLineDash(dash);
       ctx.beginPath();
-      strokeGeo(name, L, gst);
+      strokeGeo(name, L, gtol);
       ctx.stroke();
       if (dash) ctx.setLineDash([]);
     }
@@ -8953,7 +8979,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
        state boundaries from the furthest zoom out -- so a world frame gets
        a thinner hairline at half the alpha instead of nothing at all: the
        states read as states without competing with the isobars over them,
-       and geoStride is already dropping vertices they could not resolve. */
+       and geoTol is already dropping vertices they could not resolve. */
     /* ...and DASH-DOT, at a weight that survives it. Evan asked for a
        heavier state line in a different pattern: solid at a hairline made
        an admin-1 boundary read as one more thin cyan line among the
