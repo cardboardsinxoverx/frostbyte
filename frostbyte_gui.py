@@ -11117,6 +11117,92 @@ class AnimPlayer(QWidget):
             + (f"\n\n{fix}" if fix else ""))
 
 
+def _find_ffmpeg():
+    """ffmpeg on PATH, else the one imageio-ffmpeg ships, else None."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _png_size(path):
+    """(w, h) from a PNG's IHDR, or None — no image library off-thread."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+        if head[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        w, h = int.from_bytes(head[16:20], "big"), int.from_bytes(
+            head[20:24], "big")
+        return (w, h) if w > 0 and h > 0 else None
+    except OSError:
+        return None
+
+
+def encode_loop_mp4(paths, fps, out_path):
+    """Encode `paths` (in order) into an H.264 MP4 at `fps`: (mp4, note).
+
+    The frames need not share a folder or a numbering — a pre-built fan is
+    filed in pieces — so ffmpeg reads them through a concat list. Every
+    frame is fitted into the first one's size (even-rounded, letterboxed in
+    the plate's own dark), the same framing weather_maps._finish_animation
+    gives a rendered loop. An existing MP4 newer than every frame is reused."""
+    paths = [str(p) for p in paths if p and os.path.exists(str(p))]
+    if not paths:
+        return "", "No frames on disk to encode."
+    try:
+        if (os.path.exists(out_path) and os.path.getmtime(out_path)
+                >= max(os.path.getmtime(p) for p in paths)):
+            return out_path, ""
+    except OSError:
+        pass
+    exe = _find_ffmpeg()
+    if not exe:
+        return "", ("ffmpeg not found. Install ffmpeg, or: "
+                    "pip install imageio-ffmpeg")
+    try:
+        fps = max(1, int(fps))
+    except (TypeError, ValueError):
+        fps = 8
+    size = _png_size(paths[0])
+    if size:
+        w0, h0 = size[0] - size[0] % 2, size[1] - size[1] % 2
+        vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+              f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+    else:
+        vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    lst = out_path + ".txt"
+    tmp = out_path + ".part.mp4"
+    try:
+        def _q(p):
+            return os.path.abspath(p).replace("'", "'\\''")
+        with open(lst, "w", encoding="utf-8") as f:
+            for p in paths:
+                f.write(f"file '{_q(p)}'\nduration {1.0 / fps:.6f}\n")
+        cmd = [exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+               "-i", lst, "-vf", vf, "-r", str(fps), "-c:v", "libx264",
+               "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+               tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            err = (r.stderr or "").strip()[-300:]
+            return "", f"ffmpeg failed: {err or r.returncode}"
+        os.replace(tmp, out_path)
+        return out_path, ""
+    except Exception as e:                               # noqa: BLE001
+        return "", f"ffmpeg failed: {e}"
+    finally:
+        for junk in (lst, tmp):
+            try:
+                os.remove(junk)
+            except OSError:
+                pass
+
+
 class _Slide:
     """One thing the product window shows. Four kinds, one pager:
 
@@ -19588,42 +19674,60 @@ class WeatherLauncherApp(QMainWindow):
                 "run": str(rec.get("run") or "")}
 
     _FAN_SERVED_MP4_NOTE = (
-        "This loop was pre-built in the background, which makes the frames "
-        "and not an MP4. \U0001f4be Save on the bar above keeps the whole "
-        "folder of them. An MP4 comes with a loop that Generate renders, "
-        "which it always does with Saved look on Broadcast.")
+        "This loop was pre-built in the background and its MP4 could not be "
+        "encoded from the frames.")
 
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
 
         The same road a finished --animate run takes, because it IS one — the
-        only difference is that nobody waited for it. The status line says how
+        only difference is that nobody rendered it. The status line says how
         old it is rather than pretending it is new: a fan from the last cycle
         is a perfectly good thing to browse, and a person reading a forecast is
-        owed the age of what they are reading."""
+        owed the age of what they are reading.
+
+        WITH ITS MP4. The rota never encodes one, and serving the frames bare
+        answered "Generate the loop + MP4" with a loop and a box saying there
+        was no MP4 ("why you'd say hey this makes an mp4 just to turn around
+        and say just kidding", Evan, 2026-09-21). The frames are already on
+        disk, so the MP4 is an ffmpeg pass off the GUI thread — seconds, not
+        a render — and the loop lands once it is done."""
         # ORDERED BY HOUR, across however many pieces the rota built it in.
         want = [h for h in (spec.get("hours") or []) if h in warm["hours"]]
         paths = [warm["hours"][h] for h in want]
         mins = int(warm["age"] // 60)
-        # NO `key=` on purpose, so this does not re-file the fan. Registering
-        # again would stamp it built-now every time it was looked at, and a fan
-        # you keep opening would never age out of its model's cycle — it would
-        # just quietly become last night's run wearing today's timestamp.
-        # NO MP4 either, and the loop says so in its own words: the rota
-        # never encodes one, and "Open MP4" on a served fan otherwise told
-        # the reader to go and install ffmpeg.
-        self._on_anim_result(
-            os.path.dirname(paths[0]) if paths else "", len(paths),
-            # the rate that was ASKED for, not the one the rota happened to
-            # file the frames at: the player is the only place a served fan's
-            # frame rate is felt, there being no MP4 to carry it
-            spec.get("fps") or warm["fps"],
-            "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
-            tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
+        # the rate that was ASKED for, not the one the rota happened to
+        # file the frames at
+        fps = spec.get("fps") or warm["fps"]
+        age = "just now" if mins < 2 else f"{mins} min ago"
+        out = ""
+        if paths:
+            tag = (f"F{want[0]:03d}-F{want[-1]:03d}_{len(want)}f_{fps}fps"
+                   if want else f"{len(paths)}f_{fps}fps")
+            out = os.path.join(os.path.dirname(paths[0]), f"loop_{tag}.mp4")
+
+        def _land(result):
+            mp4, note = result if result else ("", self._FAN_SERVED_MP4_NOTE)
+            # NO `key=` on purpose, so this does not re-file the fan.
+            # Registering again would stamp it built-now every time it was
+            # looked at, and a fan you keep opening would never age out of
+            # its model's cycle.
+            self._on_anim_result(
+                os.path.dirname(paths[0]) if paths else "", len(paths), fps,
+                mp4, "" if mp4 else note, spec["label"], None,
+                tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
+            self._flash_status(
+                f"\U0001f39e {spec['label']} — frames pre-built {age}"
+                + (", MP4 encoded." if mp4
+                   else f", no MP4: {note}"))
+
+        if not paths:
+            _land(("", "The pre-built fan had no frames on disk."))
+            return
         self._flash_status(
-            f"\U0001f39e {spec['label']} — pre-built "
-            + ("just now" if mins < 2 else f"{mins} min ago")
-            + ", no render and no MP4. Scrub it and keep the hour you want.")
+            f"\U0001f39e {spec['label']} — frames pre-built {age}; "
+            f"encoding the MP4…")
+        self._run_ai(lambda: encode_loop_mp4(paths, fps, out), _land)
 
     def _fan_aim(self, force=False):
         """Point the rota at what is ON SCREEN, now.

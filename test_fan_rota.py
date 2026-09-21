@@ -131,6 +131,9 @@ class Card(QWidget):
     def _fan_tick(self, asked=False):
         self.ticks += 1
 
+    def _run_ai(self, fn, on_done):
+        on_done(fn())                      # the worker thread, inline
+
 
 class _Proc:
     """What _fan_done asks of the lane's process."""
@@ -490,10 +493,9 @@ def _whole_fan(card, tmp_path):
 
 def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
         card, tmp_path):
-    """The rota's frames are always the minimal look with no MP4, and the
-    recipe key is argv, which carries no look. With Saved look on Broadcast
-    (the default), Browse hours was answered with plate-less, watermark-less
-    frames and no MP4 under a radio that reads "+ MP4"."""
+    """The rota's frames are always the minimal look, and the recipe key is
+    argv, which carries no look. With Saved look on Broadcast (the default),
+    Browse hours was answered with plate-less, watermark-less frames."""
     _whole_fan(card, tmp_path)
     card.fcst_anim.setChecked(True)
     card._saved_look_pref = "tv"
@@ -506,10 +508,25 @@ def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
     card.on_run_fcst()
     assert card.served and not card.spawned, \
         "a Minimal Generate paid for a render the rota had already made"
+
+
+def test_a_served_fan_comes_with_its_mp4(card, tmp_path):
+    """Generate the loop + MP4 answered by a pre-built fan used to hand back
+    the frames and a box saying there was no MP4 (Evan, 2026-09-21). The
+    frames are on disk, so the MP4 is encoded from them."""
+    if not G._find_ffmpeg():
+        pytest.skip("no ffmpeg on this machine")
+    spec = _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card._saved_look_pref = "minimal"
+    card.on_run_fcst()
+    assert card.served and not card.spawned
     args, _kw = card.served[-1]
-    assert args[3] == "" and "pre-built" in args[4], \
-        "the served loop does not say why it has no MP4"
-    assert "no MP4" in card.flashes[-1]
+    mp4, note = args[3], args[4]
+    assert mp4 and os.path.getsize(mp4) > 0 and not note, \
+        f"the served loop came back without its MP4: {note!r}"
+    assert args[1] == len(spec["hours"])
+    assert "MP4 encoded" in card.flashes[-1]
 
 
 def test_no_hand_run_loop_is_filed_for_the_page(card, tmp_path, monkeypatch):
