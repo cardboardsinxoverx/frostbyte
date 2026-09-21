@@ -444,6 +444,26 @@ def _finish_on_failed_start(proc, program):
 import weakref
 
 _LANES = weakref.WeakSet()
+# A fan the reader left mid-piece is SIGSTOP'd, not killed, so the window
+# UCAR is already cutting is not thrown away. Qt still reports that process
+# as Running. It must not hold a lane slot: the model now on screen has to
+# be able to start, and the stopped one resumes when the page is idle.
+_PAUSED = weakref.WeakSet()
+
+
+def note_paused(proc, paused):
+    """Count `proc` as stopped (True) or running (False) for the lane budget."""
+    try:
+        if paused:
+            _PAUSED.add(proc)
+        else:
+            _PAUSED.discard(proc)
+    except TypeError:
+        pass
+
+
+def is_paused(proc):
+    return proc in _PAUSED
 
 
 def lane_slots():
@@ -466,6 +486,8 @@ def lanes_running():
     """How many lane children started by `start_lane` are alive right now."""
     n = 0
     for proc in list(_LANES):
+        if proc in _PAUSED:
+            continue
         try:
             # QProcess.ProcessState.NotRunning == 0
             if int(proc.state().value) != 0:

@@ -455,6 +455,16 @@ class ModelBrowser(QWidget):
         return ([{"label": lab, "key": lab} for lab in items],
                 cb.currentText(), caption)
 
+    def _lane_sentence(self):
+        """What the fan lane is actually downloading, from the launcher."""
+        try:
+            fn = getattr(_gui(self._owner), "_fan_activity", None)
+            if callable(fn):
+                return fn(self._owner) or ""
+        except Exception:                                     # noqa: BLE001
+            return ""
+        return ""
+
     def _rota(self, spec, hours, building):
         """What the rota is doing about this fan, in one word and one
         sentence — the same gates _fan_tick keeps, read off the same
@@ -466,11 +476,20 @@ class ModelBrowser(QWidget):
                            "this whole fan; the switch in ⚙ turns the "
                            "background rota on.")
         if building:
-            return "building", "The rota is on this fan — the squares light as the hours land."
+            act = self._lane_sentence()
+            return "building", (act or "Downloading this model — the squares "
+                                "light as the hours land.")
         if getattr(owner, "_fan_proc", None) is not None:
             busy = getattr(owner, "_fan_spec", None) or {}
-            return "busy", (f"The rota is on {busy.get('label') or 'another fan'}; "
-                            "↻ Build takes the lane for this one.")
+            act = self._lane_sentence()
+            missing_now = [h for h in hours
+                           if h not in self._frames and h not in self._skip]
+            if spec and not missing_now:
+                tail = "This model is complete. That download is the idle fill."
+            else:
+                tail = "↻ Build pauses that and downloads this model."
+            who = act or (f"Downloading {busy.get('label') or 'another model'}")
+            return "busy", f"{who}. {tail}"
         missing = [h for h in hours if h not in self._frames and h not in self._skip]
         if spec and not missing:
             return "whole", "Every hour of this fan is built."
@@ -626,8 +645,10 @@ class ModelBrowser(QWidget):
         busy = getattr(owner, "_fan_spec", None)
         if (getattr(owner, "_fan_proc", None) is not None and busy and spec
                 and busy.get("key") == spec.get("key")):
+            model = str(busy.get("model") or "")
             n = len(busy.get("hours") or [])
-            building = f"building {n} hours…" if n else "building…"
+            building = (f"downloading {model}…" if model
+                        else (f"building {n} hours…" if n else "downloading…"))
         if self._mode == "Forecast":
             rota, rota_hint = self._rota(spec, hours, building)
             if rota == "queued":

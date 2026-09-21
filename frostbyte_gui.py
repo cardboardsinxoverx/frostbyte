@@ -2850,6 +2850,382 @@ def _fan_click_in_flight(owner):
             and _fan_is_aimed(owner, spec.get("key")))
 
 
+def _fan_pid(proc):
+    try:
+        return int(proc.processId())
+    except (TypeError, ValueError, AttributeError, RuntimeError):
+        return 0
+
+
+def _fan_model_of(spec):
+    """The model name a piece was aimed with, else the --model on its argv."""
+    name = (spec or {}).get("model") or ""
+    if name:
+        return str(name)
+    cmd = list((spec or {}).get("command") or [])
+    if "--model" in cmd:
+        i = cmd.index("--model")
+        if i + 1 < len(cmd):
+            return str(cmd[i + 1])
+    return ""
+
+
+def _fan_last_line(owner):
+    """The forecast engine's latest narration line, trimmed; "" if silent."""
+    for ln in reversed(getattr(owner, "_fan_out", None) or []):
+        ln = str(ln).strip()
+        if ln and not ln.startswith("ANIM_"):
+            return ln if len(ln) <= 90 else ln[:89] + "…"
+    return ""
+
+
+def _fan_activity(owner):
+    """One sentence for the model page: what the fan lane is actually doing.
+
+    The page used to say "building" only when the piece matched the model on
+    screen, and the other case lived in a button tooltip. A download that is
+    not the model you are looking at has to be said in the sentence under
+    the grid, or the squares look frozen while something else is on the wire.
+    """
+    spec = getattr(owner, "_fan_spec", None) or {}
+    proc = getattr(owner, "_fan_proc", None)
+    if proc is not None and spec:
+        model = _fan_model_of(spec)
+        label = spec.get("label") or "this fan"
+        who = f"{model} · {label}" if model else label
+        begun = float(getattr(owner, "_fan_run_at", 0.0) or 0.0)
+        extra = float(getattr(owner, "_fan_run_s", 0.0) or 0.0)
+        secs = int(extra + (time.time() - begun if begun else 0))
+        if secs < 0:
+            secs = 0
+        line = _fan_last_line(owner)
+        return (f"Downloading {who} · {secs // 60}:{secs % 60:02d}"
+                + (f" — {line}" if line else ""))
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if parked:
+        rec = next(reversed(list(parked.values())))
+        lab = (rec.get("spec") or {}).get("label") or "the previous model"
+        model = _fan_model_of(rec.get("spec") or {})
+        who = f"{model} · {lab}" if model else lab
+        return f"Paused {who}. It resumes when this page is idle."
+    return ""
+
+
+def _fan_clock_tick(owner):
+    """Repaint the model page while a fan piece is in flight, so the elapsed
+    time moves during a download that prints nothing."""
+    if getattr(owner, "_fan_proc", None) is None:
+        clock = getattr(owner, "_fan_clock", None)
+        if clock is not None:
+            try:
+                clock.stop()
+            except (RuntimeError, AttributeError):
+                pass
+        return
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+
+
+def _fan_tree(pid):
+    """`pid`, then every process under it.
+
+    A fan piece is not one process: the engine forks a frame pool, and a
+    child that downloads the NEXT piece's windows (_start_next_piece_prefetch).
+    A lane has no process group of its own (QProcess, no setsid), so the
+    children are found by walking the tree. SIGSTOP on the engine alone left
+    that child on the wire -- the one thing a pause is for."""
+    try:
+        import psutil
+        return [pid] + [c.pid for c in
+                        psutil.Process(pid).children(recursive=True)]
+    except Exception:                                         # noqa: BLE001
+        return [pid]
+
+
+def _fan_signal_under(pid, sig):
+    """`sig` to everything UNDER `pid`, best effort. The engine itself is the
+    caller's to signal, because that one failing means something."""
+    for child in _fan_tree(pid)[1:]:
+        try:
+            os.kill(child, sig)
+        except OSError:
+            pass
+
+
+def _fan_release_parked(owner):
+    """Kill every paused piece, quietly, and forget the models set aside for
+    idle time. For the moments nothing will ever resume them: the app is
+    closing, or the background rota was switched off. A stopped process never
+    exits by itself -- left alone it sits frozen, holding a render's worth of
+    memory, until the machine reboots. SIGKILL is the one signal a stopped
+    process still takes, and its workers die with it (PR_SET_PDEATHSIG)."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    while parked:
+        _key, rec = parked.popitem()
+        proc = rec.get("proc")
+        if proc is None:
+            continue
+        try:
+            proc.finished.disconnect()
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
+            import fb_limits
+            fb_limits.note_paused(proc, False)
+        except Exception:                                     # noqa: BLE001
+            pass
+        (getattr(owner, "_fan_deadlines", None) or {}).pop(id(proc), None)
+        try:
+            proc.kill()
+            proc.waitForFinished(3000)
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
+            proc.deleteLater()
+        except Exception:                                     # noqa: BLE001
+            pass
+    later = getattr(owner, "_fan_later", None)
+    if later:
+        del later[:]
+
+
+def _fan_park(owner):
+    """SIGSTOP the piece in flight and take it off the lane.
+
+    The frames it already filed stay filed. The process keeps the window it
+    was cutting, frozen, and does not hold a lane slot (fb_limits.note_paused).
+    False when there is nothing to pause or the process has no pid yet — the
+    caller kills that one, which is the old path."""
+    proc = getattr(owner, "_fan_proc", None)
+    spec = getattr(owner, "_fan_spec", None)
+    if proc is None or not spec or not spec.get("key"):
+        return False
+    pid = _fan_pid(proc)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except OSError:
+        return False
+    # The engine first, so it cannot fork another child behind the walk.
+    _fan_signal_under(pid, signal.SIGSTOP)
+    try:
+        import fb_limits
+        fb_limits.note_paused(proc, True)
+    except Exception:
+        pass
+    parked = getattr(owner, "_fan_parked", None)
+    if parked is None:
+        parked = owner._fan_parked = {}
+    if parked:
+        _fan_drop_parked(owner)
+    begun = float(getattr(owner, "_fan_run_at", 0.0) or 0.0)
+    run_s = float(getattr(owner, "_fan_run_s", 0.0) or 0.0)
+    if begun:
+        run_s += max(0.0, time.time() - begun)
+    parked[spec["key"]] = {
+        "proc": proc,
+        "spec": spec,
+        "out": list(getattr(owner, "_fan_out", []) or []),
+        "hours": list(getattr(owner, "_fan_hours", []) or []),
+        "run": getattr(owner, "_fan_run", "") or "",
+        "tried": getattr(owner, "_fan_tried", None),
+        "live": dict(getattr(owner, "_fan_live", None) or {}),
+        "paused_at": time.time(),
+        "run_s": run_s,
+    }
+    owner._fan_proc = None
+    owner._fan_spec = None
+    owner._fan_out = []
+    owner._fan_hours = []
+    owner._fan_run = ""
+    owner._fan_tried = None
+    owner._fan_live = {}
+    owner._fan_run_at = 0.0
+    owner._fan_run_s = 0.0
+    logging.info("fan rota: paused %s", spec.get("label"))
+    return True
+
+
+def _fan_drop_parked(owner):
+    """Only one piece stays frozen (it is a whole render). An older one is
+    stopped for good and remembered, so idle time continues it from the next
+    piece rather than from a second stopped process."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return
+    key, rec = parked.popitem()
+    proc = rec.get("proc")
+    spec = rec.get("spec")
+    later = getattr(owner, "_fan_later", None)
+    if later is None:
+        later = owner._fan_later = []
+    if spec and all(s.get("key") != spec.get("key") for s in later):
+        later.append(spec)
+    logging.info("fan rota: letting go of paused %s — it continues when idle",
+                 (spec or {}).get("label"))
+    try:
+        proc.kill()
+    except (RuntimeError, AttributeError):
+        pass
+
+
+def _fan_unpark(owner, key=None):
+    """SIGCONT a paused piece and put it back on the lane. The lane must be
+    empty. `key` None resumes whichever was paused last."""
+    if getattr(owner, "_fan_proc", None) is not None:
+        return False
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return False
+    if key is None:
+        key = next(reversed(list(parked)))
+    rec = parked.get(key)
+    if rec is None:
+        return False
+    proc = rec["proc"]
+    pid = _fan_pid(proc)
+    try:
+        if pid <= 0:
+            # pid 0 is "my own process group" to kill(2): the probe would
+            # pass and a dead piece would be put back on the lane.
+            raise ProcessLookupError(pid)
+        os.kill(pid, 0)
+    except OSError:
+        parked.pop(key, None)
+        try:
+            import fb_limits
+            fb_limits.note_paused(proc, False)
+        except Exception:
+            pass
+        return False
+    parked.pop(key, None)
+    try:
+        import fb_limits
+        fb_limits.note_paused(proc, False)
+    except Exception:
+        pass
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except OSError:
+        return False
+    _fan_signal_under(pid, signal.SIGCONT)
+    extra = max(0.0, time.time() - float(rec.get("paused_at") or time.time()))
+    deadlines = getattr(owner, "_fan_deadlines", None) or {}
+    if id(proc) in deadlines:
+        deadlines[id(proc)] = deadlines[id(proc)] + extra
+    owner._fan_proc = proc
+    owner._fan_spec = rec["spec"]
+    owner._fan_out = list(rec.get("out") or [])
+    owner._fan_hours = list(rec.get("hours") or [])
+    owner._fan_run = rec.get("run") or ""
+    owner._fan_tried = rec.get("tried")
+    owner._fan_live = dict(rec.get("live") or {})
+    owner._fan_run_s = float(rec.get("run_s") or 0.0)
+    owner._fan_run_at = time.time()
+    logging.info("fan rota: resuming %s", (rec.get("spec") or {}).get("label"))
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+    return True
+
+
+def _fan_rewrite_fhr(command, a, b, step):
+    cmd = list(command or [])
+    token = f"{a}-{b}/{step}"
+    if "--fhr" in cmd:
+        i = cmd.index("--fhr")
+        if i + 1 < len(cmd):
+            cmd[i + 1] = token
+        else:
+            cmd.append(token)
+    elif "--animate" in cmd:
+        i = cmd.index("--animate")
+        cmd[i:i] = ["--fhr", token]
+    else:
+        cmd += ["--fhr", token]
+    return cmd
+
+
+def _fan_next_of(owner, spec):
+    """The next piece of a fan we are NOT looking at, built by rewriting
+    --fhr on the command it was already using. The card's combos stay where
+    the reader left them."""
+    if not spec or not spec.get("key"):
+        return None
+    hours = list(spec.get("fan_hours") or spec.get("hours") or [])
+    if not hours:
+        return None
+    warm = owner._fan_lookup(spec["key"]) or {"hours": {}, "skip": set()}
+    skip = warm.get("skip") or set()
+    missing = [h for h in hours if h not in warm["hours"] and h not in skip]
+    if not missing:
+        return None
+    chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
+    want = missing[:chunk]
+    a, b = want[0], want[-1]
+    step = int(spec.get("step") or 1) or 1
+    if a == b:
+        b = a + step
+    base = list(spec.get("fan_command") or spec.get("command") or [])
+    after = missing[chunk:chunk + FAN_CHUNK_LATER]
+    piece = {
+        "command": _fan_rewrite_fhr(base, a, b, step),
+        "key": spec["key"],
+        "frames": len(want),
+        "hours": list(want),
+        "step": step,
+        "lead": spec.get("lead"),
+        "fps": spec.get("fps", 8),
+        "unit": spec.get("unit") or "h",
+        "label": spec.get("fan_label") or spec.get("label") or "fan",
+        "model": spec.get("model") or _fan_model_of(spec),
+        "fan_hours": list(hours),
+        "fan_command": base,
+        "fan_label": spec.get("fan_label") or spec.get("label") or "",
+    }
+    if after:
+        a2, b2 = after[0], after[-1]
+        if a2 == b2:
+            b2 = a2 + step
+        piece["next_fhr"] = f"{a2}-{b2}/{step}"
+    return piece
+
+
+def _fan_idle(owner):
+    """The model on screen needs nothing. Resume a paused piece, or the next
+    piece of a model the reader left, so idle time keeps downloading."""
+    if not getattr(owner, "fan_prebuild_enabled", False):
+        return False
+    if getattr(owner, "_fan_proc", None) is not None:
+        return False
+    if getattr(owner, "_runners", None):
+        return False
+    if _ana_click_in_flight(owner):
+        return False
+    if _fan_unpark(owner):
+        return True
+    later = getattr(owner, "_fan_later", None) or []
+    while later:
+        spec = later.pop(0)
+        piece = _fan_next_of(owner, spec)
+        if piece is None:
+            continue
+        if not _may_start_lane(who="fan"):
+            later.insert(0, spec)
+            return False
+        owner._fan_build(piece)
+        return True
+    return False
+
+
 def _charts_click_in_flight(owner):
     """A chart someone clicked for is rendering on the Charts page. Every
     background lane holds its NEXT start while this is true: they share one
@@ -17308,6 +17684,9 @@ class WeatherLauncherApp(QMainWindow):
         # The forecast fan rota is the fourth to inherit it, by adding its
         # attribute here and nothing else — which is the whole reason this is
         # one loop over names rather than four copies of the dance.
+        # A PAUSED fan piece is on no attribute: it is a stopped process in
+        # _fan_parked, and nothing but this would ever end it.
+        _fan_release_parked(self)
         for _attr in ("_globe_auto_proc", "_globe_watch_proc",
                       "_globe_overlay_proc",
                       "_globe_frame_proc", "_fan_proc", "_ana_proc",
@@ -19776,12 +20155,13 @@ class WeatherLauncherApp(QMainWindow):
         much of the old product was still rendering. From the desk that is
         indistinguishable from "this one doesn't load".
 
-        Two things happen here and nothing else. The settle is SPENT: it
-        exists for picker bursts — a region change cascading into the product
-        and the range — and a person clicking a product is not a burst. And a
-        build in flight for a DIFFERENT product is killed, because it is no
-        longer what anyone is looking at; the pieces it already filed keep
-        (they file as they land), and only the piece in progress is lost."""
+        The settle is SPENT: it exists for picker bursts — a region change
+        cascading into the product and the range — and a person clicking a
+        product is not a burst. A build in flight for a DIFFERENT model is
+        PAUSED (SIGSTOP), not killed: the window it was already downloading
+        stays in that process, off the wire, and comes back when this model
+        is caught up or the page is idle. A process that has no pid yet
+        cannot be paused, and is killed as before."""
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -19789,18 +20169,39 @@ class WeatherLauncherApp(QMainWindow):
         if spec is None:
             return
         self._fan_seen = (spec["key"], 0.0)        # settled, as of now
+        if (getattr(self, "_fan_proc", None) is None
+                and _fan_unpark(self, spec["key"])):
+            return
         busy = getattr(self, "_fan_spec", None)
         proc = getattr(self, "_fan_proc", None)
         if proc is not None and busy and busy.get("key") != spec["key"]:
-            logging.info("fan rota: re-aiming at %s — dropping the piece of "
-                         "%s still rendering", spec["label"], busy["label"])
+            logging.info("fan rota: re-aiming at %s — pausing %s",
+                         spec["label"], busy["label"])
+            # The model we are going TO may already be the paused one. Lift
+            # it out before parking, or parking a second piece would kill it.
+            held = (getattr(self, "_fan_parked", None) or {}).pop(
+                spec["key"], None)
+            if _fan_park(self):
+                if held:
+                    self._fan_parked[spec["key"]] = held
+                    if _fan_unpark(self, spec["key"]):
+                        return
+                self._fan_tick(asked=True)
+                return
+            if held is not None:
+                parked = getattr(self, "_fan_parked", None)
+                if parked is None:
+                    parked = self._fan_parked = {}
+                parked[spec["key"]] = held
             try:
-                proc.kill()          # _fan_done re-ticks onto the new aim
+                proc.kill()          # not up yet: _fan_done re-ticks
             except (RuntimeError, AttributeError):
                 # RuntimeError: the C++ half died first. AttributeError: a
                 # stand-in process object, which fb_limits.start_lane
                 # documents as a thing callers may hand it.
                 self._fan_proc = None
+                if held is not None and _fan_unpark(self, spec["key"]):
+                    return
                 self._fan_tick(asked=True)
             return
         if getattr(self, "fan_prebuild_enabled", False) or force:
@@ -19847,8 +20248,6 @@ class WeatherLauncherApp(QMainWindow):
             return
         if not hasattr(self, "fcst_rng"):
             return                       # the Products page is not built here
-        if _charts_side(self) == "Analysis":
-            return                       # the reader is not on a forecast (_fan_unaim)
         # NO MODE GATE. This used to sit out unless the Output row's radio was
         # on Browse hours — a control the model page does not use and most
         # people never touch, so the rota was off by default in the one place
@@ -19856,6 +20255,11 @@ class WeatherLauncherApp(QMainWindow):
         # them load automatically. i shouldn't have to tell you this."
         if getattr(self, "_runners", None):
             return                       # the user is running something
+        # On Analysis the forecast piece stays paused (_fan_unaim). It is not
+        # resumed here: the chart on that side owns the link. Idle fill runs
+        # once the reader is back on Forecast and the model there is caught up.
+        if _charts_side(self) == "Analysis":
+            return
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -19902,7 +20306,12 @@ class WeatherLauncherApp(QMainWindow):
         piece = self._fan_next_piece(spec)
         if piece is None:
             pledged.discard(key)         # whole: the press is answered
-            return                       # every hour of it is already built
+            # This model is caught up, aim or not. A paused model may use
+            # the lane; _fan_idle does nothing when pre-build is off.
+            _fan_idle(self)
+            return
+        if _fan_unpark(self, key):
+            return                       # this model was paused mid-piece
         if not asked and not _may_start_lane(who="fan"):
             return
         if not asked and _ana_click_in_flight(self):
@@ -19956,6 +20365,16 @@ class WeatherLauncherApp(QMainWindow):
             if a2 == b2:
                 b2 = a2 + step
             piece["next_fhr"] = f"{a2}-{b2}/{step}"
+        if piece is not None:
+            # What the WHOLE fan is, so a model the reader leaves can be
+            # continued later without moving the card's combos (_fan_next_of).
+            piece["fan_hours"] = list(hours)
+            piece["fan_command"] = list(spec.get("command") or [])
+            piece["fan_label"] = spec.get("label") or piece.get("label") or ""
+            try:
+                piece["model"] = self.fcst_model.currentText()
+            except (RuntimeError, AttributeError):
+                piece["model"] = spec.get("model") or ""
         return piece
 
     def _fan_build(self, spec):
@@ -20001,6 +20420,25 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_hours = []             # what the engine says it rendered
         self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
         self._fan_tried = None           # ...and the hours it tried (ANIM_HOURS)
+        self._fan_run_at = time.time()
+        self._fan_run_s = 0.0
+        deadlines = getattr(self, "_fan_deadlines", None)
+        if deadlines is None:
+            deadlines = self._fan_deadlines = {}
+        deadlines[id(proc)] = time.time() + FAN_BUILD_DEADLINE_S
+        clock = getattr(self, "_fan_clock", None)
+        if clock is None:
+            try:
+                clock = self._fan_clock = QTimer(self)
+                clock.setInterval(5000)
+                clock.timeout.connect(lambda o=self: _fan_clock_tick(o))
+            except (RuntimeError, AttributeError):
+                clock = None
+        if clock is not None:
+            try:
+                clock.start()
+            except (RuntimeError, AttributeError):
+                pass
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._fan_read(p))
         proc.finished.connect(
@@ -20071,6 +20509,9 @@ class WeatherLauncherApp(QMainWindow):
         Scanned as the lines arrive rather than from a kept tail: a twelve-hour
         chunk is a few hundred lines of narration and the names would fall off
         the end of any tail short enough to be worth keeping."""
+        parked = getattr(self, "_fan_parked", None) or {}
+        if any(rec.get("proc") is proc for rec in parked.values()):
+            return                       # frozen; its buffer is the park record
         try:
             chunk = bytes(proc.readAllStandardOutput()).decode(
                 "utf-8", "replace")
@@ -20210,22 +20651,55 @@ class WeatherLauncherApp(QMainWindow):
         the failure the way a crash does — see _globe_build_watchdog, which
         this is the same shape as and for the same reason."""
         def _reap():
-            if getattr(self, "_fan_proc", None) is proc:
-                logging.warning("fan rota watchdog: %s exceeded %d min — "
-                                "killing the hung build", spec["label"],
-                                FAN_BUILD_DEADLINE_S // 60)
-                try:
-                    proc.kill()
-                except RuntimeError:
-                    pass
+            parked = getattr(self, "_fan_parked", None) or {}
+            frozen = any(rec.get("proc") is proc for rec in parked.values())
+            if getattr(self, "_fan_proc", None) is not proc and not frozen:
+                return
+            if frozen:
+                QTimer.singleShot(60_000, _reap)
+                return
+            due = (getattr(self, "_fan_deadlines", None) or {}).get(id(proc), 0)
+            if due and time.time() < due:
+                QTimer.singleShot(int((due - time.time()) * 1000) + 500, _reap)
+                return
+            logging.warning("fan rota watchdog: %s exceeded %d min — "
+                            "killing the hung build", spec["label"],
+                            FAN_BUILD_DEADLINE_S // 60)
+            try:
+                proc.kill()
+            except RuntimeError:
+                pass
         QTimer.singleShot(FAN_BUILD_DEADLINE_S * 1000, _reap)
 
     def _fan_done(self, spec, code, finished=None):
         proc = getattr(self, "_fan_proc", None)
+        # id() is only unique among the living: a finished piece's deadline
+        # left behind would be read by whichever process gets that id next.
+        (getattr(self, "_fan_deadlines", None) or {}).pop(
+            id(finished if finished is not None else proc), None)
         if finished is not None and finished is not proc:
-            # A process that is no longer the lane's. Its finish must not
-            # clear — let alone delete — the piece that IS rendering now, nor
-            # file that piece's narration under its own name.
+            # A process that is no longer the lane's — a piece we paused and
+            # then had to drop, usually. Its finish must not clear the piece
+            # that IS rendering, and it is not a failure of that piece.
+            try:
+                import fb_limits
+                fb_limits.note_paused(finished, False)
+            except Exception:
+                pass
+            # It may have died WHILE paused (the OOM killer takes a stopped
+            # process as readily as a running one). Its record goes with it,
+            # or a later resume would reach for a deleted QProcess; the model
+            # is set aside so idle time starts its next piece clean.
+            parked = getattr(self, "_fan_parked", None) or {}
+            for k in [k for k, rec in parked.items()
+                      if rec.get("proc") is finished]:
+                gone = parked.pop(k).get("spec")
+                later = getattr(self, "_fan_later", None)
+                if later is None:
+                    later = self._fan_later = []
+                if (gone and gone.get("fan_hours")
+                        and all(x.get("key") != k for x in later)):
+                    later.append(gone)
             try:
                 finished.deleteLater()
             except (RuntimeError, AttributeError):
@@ -20338,6 +20812,16 @@ class WeatherLauncherApp(QMainWindow):
         # A quiet line, not a dialog and not a card: nothing was asked for, so
         # nothing may interrupt.
         self._flash_status(f"\U0001f39e Pre-built {spec['label']}")
+        # A model the reader is not looking at just finished a piece. Remember
+        # it so the next idle moment takes its next piece, without moving the
+        # card's combos. The model on screen is continued by the tick below.
+        on_key = (getattr(self, "_fan_seen", (None, 0.0)) or (None, 0.0))[0]
+        if spec.get("fan_hours") and spec.get("key") and spec.get("key") != on_key:
+            later = getattr(self, "_fan_later", None)
+            if later is None:
+                later = self._fan_later = []
+            if all(s.get("key") != spec.get("key") for s in later):
+                later.append(spec)
         # ...and straight on to the next piece, rather than waiting out a
         # minute of the tick between every twelve hours.
         QTimer.singleShot(1500, self._fan_tick)
@@ -20581,16 +21065,14 @@ class WeatherLauncherApp(QMainWindow):
             self._ana_proc = None
 
     def _fan_unaim(self):
-        """The reader left the Forecast side: stop building the fan they left.
+        """The reader left the Forecast side: stop using the link for the
+        fan they left.
 
         Evan, 2026-09-21: "if i click off something then it needs to stop
-        loading that". Picking West Pacific on the Analysis side had aimed
-        the WPac MSLP fan too (the page has one region control for both
-        sides), and an aimed fan is carried past the budget piece after
-        piece -- so it ate the link the thickness he WAS looking at needed.
-        The aim and any ↻ Build pledge are dropped, the piece in flight is
-        killed (not booked as a failure), and _fan_tick sits out while the
-        page stands on Analysis."""
+        loading that". The piece is PAUSED, not killed, so coming back — or
+        an idle moment once Analysis is not itself downloading — continues
+        the window already in flight. A process with no pid yet is killed,
+        as before, and that kill is not booked as a failure."""
         pledged = getattr(self, "_fan_pledged", None)
         if pledged:
             pledged.clear()
@@ -20599,6 +21081,8 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_seen = (seen[0], time.time())     # no longer an aim
         proc = getattr(self, "_fan_proc", None)
         if proc is None:
+            return
+        if _fan_park(self):
             return
         logging.info("fan rota: reader left Forecast — dropping %s",
                      (getattr(self, "_fan_spec", None) or {}).get("label"))
@@ -32623,6 +33107,9 @@ class WeatherLauncherApp(QMainWindow):
                 ana.kill()
             except RuntimeError:
                 pass
+        # Off means nothing resumes a paused piece (_fan_idle sits out), so
+        # it must not be left frozen behind the switch.
+        _fan_release_parked(self)
         proc = getattr(self, "_fan_proc", None)
         if proc is not None:
             # Remembered, so _fan_done files this kill as the switch's and not

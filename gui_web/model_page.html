@@ -1239,7 +1239,11 @@ function buildGrid() {
   bb.textContent = S.building ? "↻ " + S.building : "↻ Build";
   bb.title = S.rota_hint || "Render the missing hours of this fan in the background; the squares light as they land.";
   bb.disabled = !(n < total) || !!S.building;
-  $("why").textContent = S.why || "";
+  /* The refusal, or — when the recipe is fine — what the lane is actually
+     doing. That sentence used to live only on the Build button's tooltip,
+     so a model that was not the one downloading looked identical to one
+     that was. */
+  $("why").textContent = S.why || S.rota_hint || "";
 }
 /* ------------------------------------------------------- THE LOOP MAKER
    "Generate the loop + MP4" used to mean the whole hour window at the

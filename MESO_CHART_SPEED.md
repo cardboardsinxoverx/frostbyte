@@ -452,10 +452,94 @@ have hunks in `frostbyte_gui.py` and a staged `test_vis.py`.
 | `feat_time.py` | Each base-map layer's draw, and every full-figure draw |
 | `pixcmp.py` | Two charts compared, whole frame and below the header — how a change that is only meant to make a chart faster is proved not to have changed it |
 
+## FrostByte Blend on the overview (Grok, 2026-09-21)
+
+Saved forecast sector is **United States Overview**. On that sector the
+blend was dropping `--blend` and drawing plain GFS, while the slider still
+said "RRFS 3 km over the GFS". Alaska/Hawaii/Puerto Rico asked for the
+blend but the tier read the CONUS RRFS file, because the domain was chosen
+from the base model and the GFS has none.
+
+Now a normal product on every United States sector is `--model gfs --blend`.
+The tier uses that sector's own RRFS grid (Alaska, Hawaii, Puerto Rico);
+the overview lays ALL FOUR RRFS grids over the GFS, one after another (CONUS,
+Alaska, Hawaii, Puerto Rico -- `rrfs_more` on the sector, `_tier_domains`,
+`_each_tier`), on every blend road: single fields, accumulations, the 10 m
+wind pair, the five-field surface, and the upper-air tiers. One grid failing
+costs that grid alone. `wm.feather_tier_2d` takes a base that is already the
+display mesh as it is, so the fourth grid is not the fourth smoothing of the
+first. HRRR-only products (simulated satellite, the parcel
+family) stay off those sectors — the HRRR file is CONUS.
+
+Simulated reflectivity is the blend's one tier-alone product (the GFS has no
+honest radar to lay it over), and on the overview it resolved to `--model
+rrfs`, which `_apply_sector` refused: no one RRFS domain frames that box. It
+drew nothing, and said so only in the lane's log. The engine now lets a
+`_BLEND_TIER_ALONE` product through there and draws each of the four grids
+on its own native mesh (`_mosaic_domains`) -- radar where the RRFS reaches,
+blank between, the same truth it tells on CONUS. Wind arrows are thinned to 46
+across the FRAME rather than per mesh, or Hawaii's box is solid arrows. Every other
+product on `--model rrfs --sector us` is still refused.
+
+Dev tree only until the app is rebuilt. Launch:
+
+```bash
+cd /mnt/fast/frostbyte_project
+.venv-1/bin/python3 frostbyte_gui.py
+```
+
+The menu icon runs `/opt/frostbyte`, which does not have this or the
+download-scheduler changes.
+
+## Model download scheduler (Grok, 2026-09-21)
+
+Evan: switching models should pause the one that was downloading and start
+the one now on screen, and idle time should keep downloading. It was hard
+to tell whether the model on screen was the one on the wire.
+
+**What was true.** The forecast rota only builds the recipe on the card.
+Looking at a model is what keeps that model going. A switch KILLED the
+piece in flight (frames already filed stayed; the rest of that window was
+lost). When the model on screen was complete, the lane stopped. The sentence
+that another model was downloading lived on the Build button's tooltip.
+
+**What it does now.**
+
+- A switch SIGSTOPs the piece in flight (`_fan_park`) and starts the model
+  on screen. Switching back SIGCONTs that process instead of starting over.
+- One frozen process. A third switch drops the oldest paused one (kill, not
+  a failure) and remembers it; idle time continues from its next piece
+  (`_fan_later` / `_fan_next_of`), without moving the card's combos.
+- When the model on screen is complete, `_fan_idle` resumes the paused one.
+- Leaving Forecast still takes the forecast piece off the wire (pause, or
+  kill if it has no pid yet) so Analysis gets the link. It stays paused
+  until you are back on Forecast and the model there is caught up.
+- A stopped process does not hold a lane slot (`fb_limits.note_paused`).
+- The pause reaches the whole piece, not one pid. The engine forks a frame
+  pool and a child that downloads the NEXT piece's windows; a lane has no
+  process group, so `_fan_tree` walks the children (psutil) and they are
+  stopped and continued with it. SIGSTOP on the engine alone left that child
+  on the wire.
+- A paused piece is ended where nothing would ever resume it: closing the
+  app and switching the background rota off both go through
+  `_fan_release_parked`. A stopped process never exits by itself, and it is
+  on no `_*_proc` attribute for the teardown loop to find.
+- A piece that dies while paused (OOM) loses its park record in `_fan_done`
+  and the model is set aside for idle time. A resume never signals pid 0.
+- The line under the hour grid (`#why`) names the model actually
+  downloading, with a clock and the engine's last line. The Build button
+  reads "downloading NAM…" when that is the one on screen. If another model
+  is the idle fill, the line says this model is complete.
+
+**Needs an app restart.** This is launcher code (`frostbyte_gui.py`).
+
+Tests: `test_fan_pause.py` (10), plus `test_fan_switch.py`, `test_fan_rota.py`,
+`test_codmodels_host.py` — 97 passed.
+
 ## How to verify in the running app
 
-Engine edits are picked up by the next lane process; no relaunch needed
-unless the launcher itself changed (it did not).
+Engine edits are picked up by the next lane process. Launcher edits
+(`frostbyte_gui.py`, the model page) need a restart of the app.
 
 ```bash
 cd /mnt/fast/frostbyte_project
