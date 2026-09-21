@@ -41,9 +41,15 @@ button{font-family:inherit}
 #nav{flex:0 0 250px;width:250px;height:100%;overflow-y:auto;overflow-x:hidden;
   background:var(--fb-surface);border-right:2px solid var(--fb-border);
   user-select:none;scrollbar-width:thin}
-#brand{padding:8px 8px 4px;font-weight:700;letter-spacing:.5px;font-size:14px;
+/* The same wordmark as the app's header bar (QLabel#Wordmark /
+   #WordmarkSub): FROST in text, BYTE in cyan, bold, 15 px, 2 px tracking.
+   The side it names sits under it, small and muted, so it reads as a
+   readout and not as a third colour in the mark. */
+#brand{padding:8px 8px 4px;font-weight:700;letter-spacing:2px;font-size:15px;
   color:var(--fb-text);text-align:center}
-#brand span{color:var(--fb-cyan);font-weight:400}
+#brand .sub{color:var(--fb-cyan)}
+#brand #brandKind{display:block;margin-top:1px;font-size:11px;font-weight:400;
+  letter-spacing:.5px;color:var(--fb-muted)}
 /* NO Analysis/Forecast PAIR HERE any more. It sat under the brand, halfway
    down a rail that is otherwise all Forecast furniture, while the widest
    choice this half offers belongs at the top of the half — so it went up to
@@ -232,7 +238,7 @@ button{font-family:inherit}
 <body>
 <div id="page">
   <div id="nav">
-    <div id="brand">FROSTBYTE <span id="brandKind">Forecast</span></div>
+    <div id="brand">FROST<span class="sub">BYTE</span><span id="brandKind">Forecast</span></div>
     <button class="accordion" id="modelSelect"><span class="cap">Select Model</span><span class="cur" id="curmod"></span></button>
     <div class="panel" id="modelPanel"></div>
     <button class="accordion" id="runSelect"><span class="cap">Select Run</span><span class="cur" id="currun"></span></button>
