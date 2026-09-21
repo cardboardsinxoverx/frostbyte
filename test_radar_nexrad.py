@@ -314,6 +314,10 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp_L.png")
     assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp_L.png")
     assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp_L.png")
+    # a frame whose labels ride beside it never shares a slot with one
+    # that has them baked in
+    assert rn.panel_frame_path('KLOT', 'N0B', v, True, overlay=True) == \
+        w[:-4] + "_ov.png"
     # ...and the slots live in the CACHE, never the output tree.
     assert "cache" in w.lower()
 
@@ -944,7 +948,7 @@ def _save_host(gui, tmp_path, monkeypatch, frames):
         opened.append(a)
     monkeypatch.setattr(gui.subprocess, "Popen", popen)
     viewer = gui.NexradSiteViewer()
-    viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames))
+    viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames), code="N0B")
     for valid, path in frames:
         viewer.add_frame(valid, path)
     viewer.finish()
@@ -965,9 +969,10 @@ def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
     """⤓ Save keeps the NEWEST scans when the reader asks for fewer than are
     loaded (the dialog promises exactly that), keeps them in loop order, and
     names the file for the newest scan in the loop rather than the wall
-    clock. ZIP, because its members are the frames themselves and can be
-    read back by name. Which folder under the output root it lands in, and
-    how the write is run, are left open here."""
+    clock. ZIP, because its members are the saved frames -- the view as the
+    pane shows it, one per scan -- and can be read back by name. Which
+    folder under the output root it lands in, and how the write is run, are
+    left open here."""
     gui, app = _qt()
     import fb_nexrad_tools_gui as ntg
     from PyQt6.QtWidgets import QPushButton
@@ -997,7 +1002,8 @@ def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
     assert [os.path.basename(p) for p in written] == [
         "kffc_n0b_2f_20260909_1410.zip"]
     with zipfile.ZipFile(written[0]) as z:
-        assert z.namelist() == [os.path.basename(p) for _v, p in frames[1:]]
+        assert z.namelist() == ["kffc_n0b_20260909_1405.png",
+                                "kffc_n0b_20260909_1410.png"]
     assert not opened
 
 

@@ -13894,6 +13894,10 @@ class ZoomPanImage(QWidget):
         self.on_view_moved = None
         self._accent = None              # a colored rim: the pane picked
         self._fill = False               # 1x fills the pane, not fits it
+        # What rides over the frame at its own size -- names, chips,
+        # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
+        # or None for a picture that carries all of it baked in.
+        self._ov = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
@@ -13948,8 +13952,10 @@ class ZoomPanImage(QWidget):
                 pass
 
     # -- what is on it -----------------------------------------------------
-    def set_frame(self, pix):
+    def set_frame(self, pix, overlay=None):
         """Show `pix`, keeping wherever the view is. The loop calls this.
+        `overlay` is what the pane draws over it at its own size (see
+        fb_nexrad_view); None shows the picture as it is.
 
         Unless the picture changed SHAPE. Holding the view as a fraction of
         the frame is what lets it survive a loop at all, and it is sound while
@@ -13962,6 +13968,7 @@ class ZoomPanImage(QWidget):
         """
         was = self._aspect()
         self._pix = pix
+        self._ov = overlay
         now = self._aspect()
         if was and now and abs(now - was) > 0.01 * was:
             self.reset_view()
@@ -13976,7 +13983,12 @@ class ZoomPanImage(QWidget):
 
     def clear_frame(self):
         self._pix = None
+        self._ov = None
         self.update()
+
+    def overlay(self):
+        """The overlay drawn over the frame on screen, or None."""
+        return self._ov
 
     def set_placeholder(self, text):
         """A sentence painted where the picture goes, for as long as there is
@@ -14039,21 +14051,14 @@ class ZoomPanImage(QWidget):
         somewhere to pan to -- and one it overflows is clamped to the frame's
         own edges, so the picture can never be dragged off the pane.
         """
-        fit = self._fit_scale()
-        if fit <= 0:
+        if self._fit_scale() <= 0:
             return None
-        scale = fit * self._zoom
-        dw, dh = self._pix.width() * scale, self._pix.height() * scale
-        w, h = self.width(), self.height()
-        if dw <= w:
-            ox = (w - dw) / 2.0
-        else:
-            ox = min(0.0, max(w - dw, w / 2.0 - self._cx * dw))
-        if dh <= h:
-            oy = (h - dh) / 2.0
-        else:
-            oy = min(0.0, max(h - dh, h / 2.0 - self._cy * dh))
-        return scale, ox, oy, dw, dh
+        # fb_nexrad_view's copy of this rule is what places a SAVED frame, so
+        # the two must never drift: this one is it.
+        return _nexrad_view().placement(
+            self._pix.width(), self._pix.height(), self.width(),
+            self.height(), self._zoom, self._cx, self._cy, self._fill,
+            self._FILL_SLACK)
 
     def _clamp_center(self):
         """Pull the stored centre back to what the pane can actually show.
@@ -14079,37 +14084,22 @@ class ZoomPanImage(QWidget):
     def paintEvent(self, _ev):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#000000"))
-        p = self._placement()
-        if p is None:
-            if self._pix is None and self._placeholder:
-                painter.setPen(QColor("#00BFFF"))
-                f = painter.font()
-                f.setPointSizeF(max(f.pointSizeF(), 11.0))
-                painter.setFont(f)
-                painter.drawText(
-                    self.rect().adjusted(60, 20, -20, -20),
-                    int(Qt.AlignmentFlag.AlignCenter
-                        | Qt.TextFlag.TextWordWrap),
-                    self._placeholder)
-            self._paint_rim(painter)
-            painter.end()
-            return
-        scale, ox, oy, dw, dh = p
-        iw, ih = self._pix.width(), self._pix.height()
-        w, h = self.width(), self.height()
-        sx0, sy0 = max(0.0, -ox / scale), max(0.0, -oy / scale)
-        sx1 = min(float(iw), (w - ox) / scale)
-        sy1 = min(float(ih), (h - oy) / scale)
-        if sx1 <= sx0 or sy1 <= sy0:
-            self._paint_rim(painter)
-            painter.end()
-            return
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
-                              self._zoom <= self._SMOOTH_TO)
-        painter.drawPixmap(
-            QRectF(ox + sx0 * scale, oy + sy0 * scale,
-                   (sx1 - sx0) * scale, (sy1 - sy0) * scale),
-            self._pix, QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+        if self._placement() is not None:
+            # The frame's visible slice, then whatever rides over it at its
+            # own size -- the one painter Save uses too (fb_nexrad_view).
+            _nexrad_view().paint(
+                painter, self.width(), self.height(), self._pix, self._ov,
+                self._zoom, self._cx, self._cy, self._fill,
+                smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK)
+        elif self._pix is None and self._placeholder:
+            painter.setPen(QColor("#00BFFF"))
+            f = painter.font()
+            f.setPointSizeF(max(f.pointSizeF(), 11.0))
+            painter.setFont(f)
+            painter.drawText(
+                self.rect().adjusted(60, 20, -20, -20),
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                self._placeholder)
         self._paint_rim(painter)
         painter.end()
 
@@ -14198,6 +14188,38 @@ class ZoomPanImage(QWidget):
         self.reset_view()
         ev.accept()
 
+    def event(self, ev):
+        # Point at a warning, statement or watch and the pane says what it
+        # is: the product, its id and expiry, what it warns of. Anywhere
+        # else, the pane's own tooltip (the house gesture).
+        if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
+            text = self.hazards_at(ev.pos())
+            if text:
+                from PyQt6.QtWidgets import QToolTip
+                QToolTip.showText(ev.globalPos(), text, self,
+                                  QRect(ev.pos().x() - 4, ev.pos().y() - 4,
+                                        8, 8))
+                return True
+        return super().event(ev)
+
+    def hazards_at(self, pos):
+        """What the polygons under pane point `pos` are, as tooltip text,
+        or "" where there are none."""
+        if self._ov is None or self._pix is None or self._pix.isNull():
+            return ""
+        at = self.image_at(QPointF(pos))
+        if at is None or not (0.0 <= at[0] <= 1.0 and 0.0 <= at[1] <= 1.0):
+            return ""
+        infos = self._ov.hit(at[0] * self._ov.W, at[1] * self._ov.H)
+        return _nexrad_view().hit_text(infos) if infos else ""
+
+
+def _nexrad_view():
+    """fb_nexrad_view: the radar pane's painter and Save's (Qt-only, and
+    light to import, but only the NEXRAD pane needs it)."""
+    import fb_nexrad_view
+    return fb_nexrad_view
+
 
 def _nexrad_frame_pixmap(path, floor):
     """A panel frame as a pixmap, with the reader's threshold applied when
@@ -14226,16 +14248,16 @@ def _nexrad_floor_of(owner, code):
     return fn(code) if callable(fn) else None
 
 
-def _nexrad_save_floored(paths, out, kind, fps, floor):
-    """Save the loop as it is on screen: the threshold applied to each scan
-    first (off the GUI thread, into a scratch dir that goes after)."""
+def _nexrad_save_view(plan, out, kind, fps, scale=1.0, progress=None):
+    """Save the loop as it is on screen (NexradSiteViewer.export_plan): each
+    frame painted the way the pane paints it -- zoom, panes, threshold,
+    labels, scale and bar -- into a scratch dir that goes after, then
+    encoded. Runs off the GUI thread: fb_nexrad_view paints QImages only."""
     import tempfile
     import nexrad_tools
-    if floor is None:
-        return nexrad_tools.save_loop(paths, out, kind, fps)
     with tempfile.TemporaryDirectory(prefix="fb_nexrad_save_") as tmp:
-        return nexrad_tools.save_loop(
-            nexrad_tools.floored_frames(paths, floor, tmp), out, kind, fps)
+        pngs = _nexrad_view().render_plan(plan, tmp, scale, progress)
+        return nexrad_tools.save_loop(pngs, out, kind, fps)
 
 
 class _NexradLinkedPane:
@@ -14373,19 +14395,27 @@ class _NexradLinkedPane:
         self.frames.sort(key=lambda vp: vp[0])
         self.owner._sync_pane(self)
 
-    def show_at(self, valid_iso):
-        """The scan that goes with the main pane's time: the latest at or
-        before it (the one a reader would have been looking at then), else
-        the oldest held. No main time yet: the newest."""
+    def frame_at(self, valid_iso):
+        """(valid, path) of the scan that goes with the main pane's time: the
+        latest at or before it (the one a reader would have been looking at
+        then), else the oldest held. No main time yet: the newest. None
+        with nothing held."""
         if not self.frames:
-            return
+            return None
         idx = len(self.frames) - 1
         if valid_iso:
             idx = 0
             for i, (v, _p) in enumerate(self.frames):
                 if v and v <= valid_iso:
                     idx = i
-        valid, path = self.frames[idx]
+        return self.frames[idx]
+
+    def show_at(self, valid_iso):
+        """Show frame_at(valid_iso)."""
+        got = self.frame_at(valid_iso)
+        if got is None:
+            return
+        valid, path = got
         when = NexradSiteViewer._fmt_valid(valid)
         self.tag.setText(f"{self.code}  {when}" if when else self.code)
         self.tag.adjustSize()
@@ -14402,7 +14432,7 @@ class _NexradLinkedPane:
             return
         first = self.shown is None and self.img._pix is None
         self.shown = path
-        self.img.set_frame(pm)
+        self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -14494,7 +14524,8 @@ class NexradSiteViewer(QWidget):
         self._img.setToolTip(
             "Scroll to zoom, drag to pan, double-click to reset.\n"
             "The zoom stays put as the loop plays and as new scans land, so "
-            "you can sit on a storm and watch it move.")
+            "you can sit on a storm and watch it move.\n"
+            "Point at a warning or statement box to see what it is.")
         # Single, dual or quad: the main pane at top-left, the linked panes
         # (_NexradLinkedPane) beside and under it. They are built on first
         # use; single view is exactly the pane it always was.
@@ -15145,6 +15176,75 @@ class NexradSiteViewer(QWidget):
         """The scan as it is on screen, threshold and all, or None."""
         return self._img._pix
 
+    def export_plan(self, count=None, site="", current=False):
+        """What Save writes: the view as the reader has it. Evan wanted a
+        saved loop made "at that zoom", and it can be, because the bar comes
+        along -- zoomed or not, nothing that says what the picture is gets
+        cut off. So each saved frame is the pane grid as it stands: every
+        pane at its own zoom and threshold, each linked pane on the scan it
+        would show for that time (frame_at), each with its own bar and scale.
+
+        The newest `count` scans of the main pane (all of them by default),
+        or with `current` only the scan on screen (Copy). Returns
+        {"size": (w, h), "codes": [...], "frames": [{"valid", "name",
+        "cells": [{"rect", "path", "floor", "view", "fill"}]}]} in logical
+        px, for fb_nexrad_view.render_plan -- plain data, so the painting can
+        run off the GUI thread.
+
+        A pane that has never been laid out (nothing a reader could have
+        zoomed) saves its own frames whole, at the size they were drawn for.
+        """
+        if current:
+            cur = self.current_frame()
+            picks = [cur] if cur else []
+        else:
+            picks = list(self._frames)
+            if count:
+                picks = picks[-int(count):]
+        panes = [(self._img, None, getattr(self, "_floor", None), self._code)]
+        panes += [(p.img, p, p.floor, p.code)
+                  for p in self._panes[:self._pane_count - 1]]
+        codes = [c for _i, _p, _f, c in panes if c]
+        host = self._grid_host
+        size = (host.width(), host.height())
+        laid = (self.isVisible() and size[0] >= 50 and size[1] >= 50
+                and self._img.width() >= 50 and self._img.height() >= 50)
+        if not laid:
+            panes = panes[:1]
+            size = None
+            if picks:
+                size = _nexrad_view().natural_size(picks[-1][1])
+            size = size or (640, 480)
+        stem = "_".join(b for b in (str(site or "").lower(),
+                                    "-".join(c.lower() for c in codes)) if b)
+        frames = []
+        for k, (valid, path) in enumerate(picks):
+            cells = []
+            for img, pane, floor, _code in panes:
+                fpath = path
+                if pane is not None:
+                    got = pane.frame_at(valid)
+                    fpath = got[1] if got else None
+                if not fpath:
+                    continue
+                if laid:
+                    g = img.geometry()
+                    rect = (g.x(), g.y(), g.width(), g.height())
+                    view, fill = img.view(), img._fill
+                else:
+                    rect = (0, 0) + tuple(size)
+                    view, fill = (1.0, 0.5, 0.5), True
+                cells.append({"rect": rect, "path": fpath, "floor": floor,
+                              "view": view, "fill": fill})
+            try:
+                stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
+            except (TypeError, ValueError):
+                stamp = f"{k:04d}"
+            frames.append({"valid": valid, "cells": cells,
+                           "name": f"{stem}_{stamp}.png" if stem
+                           else f"{stamp}.png"})
+        return {"size": tuple(size), "codes": codes, "frames": frames}
+
     def _pixmap(self, path):
         pm = self._pix.get(path)
         if pm is None:
@@ -15173,7 +15273,9 @@ class NexradSiteViewer(QWidget):
             # Handed over at FULL resolution and placed by the view: it is the
             # zoom that decides which pixels are wanted, and pre-scaling to the
             # pane here would throw away the detail the zoom exists to reach.
-            self._img.set_frame(pm)
+            # Its overlay -- names, chips, polygons, scale, bar -- rides at its
+            # own size over whatever the zoom does to the map.
+            self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
@@ -28103,7 +28205,11 @@ class WeatherLauncherApp(QMainWindow):
         args = [script, icao, code, "--panel", "--frames", str(n),
                 "--view-km", str(self.NEXRAD_VIEW_KM),
                 "--aspect", f"{self._nexrad_aspect():g}",
-                "--pane-h", str(self._nexrad_pane_h())]
+                "--pane-h", str(self._nexrad_pane_h()),
+                # Labels, polygons, rings, the scale and the bar come back as
+                # data the pane draws at its own size (fb_nexrad_view), so a
+                # zoom never blows them up or pushes them off the pane.
+                "--overlay"]
         if not wwa:
             args.append("--no-wwa")
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
@@ -41241,8 +41347,18 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             picked = menu.exec(where)
             clip = QApplication.clipboard()
             if picked is a_img and cur is not None:
-                shown = viewer.current_pixmap()
-                clip.setPixmap(shown if shown is not None else QPixmap(cur[1]))
+                # The view, not the file: the zoom, every pane, the labels,
+                # the scale and the bar, as Save would write this frame.
+                plan = viewer.export_plan(site=icao, current=True)
+                img = None
+                if plan["frames"]:
+                    img = _nexrad_view().frame_image(
+                        plan["frames"][0], plan["size"],
+                        viewer.devicePixelRatioF() or 1.0)
+                if img is not None and not img.isNull():
+                    clip.setImage(img)
+                else:
+                    clip.setPixmap(QPixmap(cur[1]))
                 viewer.set_status("scan copied to the clipboard")
             elif picked is a_cod and link:
                 clip.setText(link)
@@ -41258,12 +41374,16 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not paths:
             viewer.set_status("nothing loaded to save yet")
             return
-        dlg = ntg.SaveDialog(self, len(paths))
+        dlg = ntg.SaveDialog(self, len(paths),
+                             size=viewer.export_plan(current=True)["size"])
         if not dlg.exec() or not dlg.kind:
             return
-        keep = paths[-dlg.frames.value():]
-        floor = _nexrad_floor_of(self, code)
-        newest = viewer._frames[-1][0] if viewer._frames else ""
+        # What the reader sees, frame by frame: the zoom they are at, every
+        # pane of a dual or quad view, each pane's bar and scale.
+        plan = viewer.export_plan(dlg.frames.value(), site=icao)
+        keep = plan["frames"]
+        codes = "-".join(plan["codes"]) or code
+        newest = keep[-1]["valid"] if keep else ""
         try:
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
@@ -41273,12 +41393,19 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # rather than a sibling "nexrad" folder for the loops saved here.
         out = os.path.join(
             fb_paths.output_dir("radar_nexrad"),
-            nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
+            nexrad_tools.save_name(icao, codes, len(keep), dlg.kind, when))
         fps = self._nexrad_fps_value()
         kind = dlg.kind
+        scale = dlg.scale
         viewer.set_status(f"saving {len(keep)} scans as {kind.upper()}…")
+        step = ntg.Progress(viewer)
+        step.step.connect(lambda n, total: viewer.set_status(
+            f"saving {total} scans as {kind.upper()}… {n}/{total}"
+            if n < total else f"saving {total} scans as {kind.upper()}… "
+            "encoding"))
 
         def _done(got):
+            step.deleteLater()
             if isinstance(got, Exception):
                 logging.warning("NEXRAD loop save failed (%s): %s", out, got)
                 viewer.set_status(nexrad_tools.save_error_text(got))
@@ -41295,7 +41422,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 self._nexrad_open_saved(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
-            self, lambda: _nexrad_save_floored(keep, out, kind, fps, floor),
+            self, lambda: _nexrad_save_view(plan, out, kind, fps, scale,
+                                            step.report),
             _done)
 
     def _nexrad_open_saved(self, path):

@@ -7,7 +7,7 @@ buttons; this answers them. Qt-free and plotting-free on purpose, the same
 reason nexrad_sites is its own module: the GUI process asks these questions
 and must not pay for the render stack to do it.
 
-    active_warnings()        TOR / SVR / FFW / SQW out now, with the radars that see them
+    active_warnings()        TOR / SVR / FFW / SQW (and storm SPS) out now, with the radars that see them
     radar_status(icao)       the site's latest FTM (radar status / outage notice)
     product_note(code)       what the product is and how to read it
     cod_link(icao, code, n)  the same view on weather.cod.edu (None off COD)
@@ -32,6 +32,13 @@ UA = "FrostByte (weather desktop app)"
 # are storm-based polygons too, and a radar is how both get warned.
 WARNING_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning",
                   "Flash Flood Warning", "Snow Squall Warning")
+# ...and the storm-based Special Weather Statement, listed after them. The
+# pane draws every SPS polygon (chartreuse, dashed, its gust and hail on a
+# chip), and a list of what is out that leaves off half the boxes on the map
+# had Evan asking what the green ones were (2026-09-21). Only the ones with
+# a polygon: a zone-wide fog or wind SPS has no storm and no radar.
+STATEMENT_EVENTS = ("Special Weather Statement",)
+LISTED_EVENTS = WARNING_EVENTS + STATEMENT_EVENTS
 # How far a radar can be from a warning and still count as "available" for
 # it: the Level III products' own 230 km reach.
 RADAR_REACH_KM = 230.0
@@ -258,16 +265,19 @@ def office_icao(node):
 
 def parse_warning(feature):
     """One alerts-API feature -> the row the warnings table shows, or None
-    for anything that is not one of WARNING_EVENTS."""
+    for anything that is not one of WARNING_EVENTS -- or a storm-based
+    statement (STATEMENT_EVENTS with a polygon)."""
     p = (feature or {}).get("properties") or {}
     event = (p.get("event") or "").strip()
-    if event not in WARNING_EVENTS:
+    if event not in LISTED_EVENTS:
         return None
     par = p.get("parameters") or {}
     sender = _first(par.get("AWIPSidentifier"))[-3:] or ""
     hail = _first(par.get("maxHailSize"))
     wind = _first(par.get("maxWindGust"))
     ring = _ring(feature.get("geometry"))
+    if event in STATEMENT_EVENTS and not ring:
+        return None
     return {
         "id": p.get("id") or feature.get("id") or "",
         "event": event,
@@ -291,7 +301,8 @@ def parse_warning(feature):
 
 
 def active_warnings(timeout=15):
-    """Every active TOR/SVR/FFW/SQW, tornado first then newest first.
+    """Every active TOR/SVR/FFW/SQW, tornado first then newest first, and
+    after them every storm-based Special Weather Statement.
 
     Returns a list of parse_warning rows, or None when the feed could not
     be reached -- which is a different answer from "nothing is out"."""
@@ -299,7 +310,7 @@ def active_warnings(timeout=15):
     try:
         r = requests.get(f"{NWS_API}/alerts/active",
                          params={"status": "actual",
-                                 "event": ",".join(WARNING_EVENTS)},
+                                 "event": ",".join(LISTED_EVENTS)},
                          timeout=timeout,
                          headers={"User-Agent": UA,
                                   "Accept": "application/geo+json"})
@@ -310,7 +321,7 @@ def active_warnings(timeout=15):
         return None
     rows = [w for w in (parse_warning(f) for f in feats or []) if w]
     epoch = datetime.min.replace(tzinfo=timezone.utc)
-    rows.sort(key=lambda w: (WARNING_EVENTS.index(w["event"]),
+    rows.sort(key=lambda w: (LISTED_EVENTS.index(w["event"]),
                              -(w["issued"] or epoch).timestamp()))
     return rows
 

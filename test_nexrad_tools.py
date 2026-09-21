@@ -420,8 +420,9 @@ def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
         frames.append((f"2026-09-17T00:{10 + i:02d}:00+00:00", str(p)))
 
     class _Dialog:
-        def __init__(self, parent, loaded):
+        def __init__(self, parent, loaded, size=None):
             self.kind = "zip"
+            self.scale = 1.0
             self.frames = types.SimpleNamespace(value=lambda: 2)
 
         def exec(self):
@@ -431,9 +432,14 @@ def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
     monkeypatch.setattr(ntg, "SaveDialog", _Dialog)
     monkeypatch.setattr(ntg, "run_off_thread",
                         lambda owner, work, done: ran.update(work=work))
-    viewer = types.SimpleNamespace(
-        _frames=frames, frame_paths=lambda: [p for _v, p in frames],
-        set_status=lambda text: None)
+    # A real pane: Save paints the view it shows (export_plan), and the
+    # count it reports rides a QObject parented to it.
+    from PyQt6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication(["frostbyte-tests"])
+    viewer = G.NexradSiteViewer()
+    viewer.begin("KVWX · N0B", depth=3, code="N0B")
+    viewer.add_frames(frames)
+    viewer.finish()
     host = types.SimpleNamespace(nexrad_viewer=viewer,
                                  _nexrad_fps_value=lambda: 8)
     G.WeatherLauncherApp._nexrad_save(host, "KVWX", "N0B", "KVWX · N0B")
@@ -526,26 +532,26 @@ def test_a_saved_pane_loop_lands_beside_the_sites_other_radar_output(
     import fb_paths
     import frostbyte_gui
     import fb_nexrad_tools_gui as ntg
+    from PIL import Image
+    from PyQt6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication(["frostbyte-tests"])
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
     scans = []
     for i in range(3):
         p = tmp_path / f"scan_{i}.png"
-        p.write_bytes(b"\x89PNG")
+        Image.new("RGB", (16, 16), (40 * i, 80, 120)).save(p)
         scans.append(str(p))
-
-    class _Viewer:
-        _frames = [("2026-09-17T01:12:00+00:00", s) for s in scans]
-
-        def frame_paths(self):
-            return list(scans)
-
-        def set_status(self, _text):
-            pass
+    # A real pane: Save paints the view it shows (export_plan).
+    viewer = frostbyte_gui.NexradSiteViewer()
+    viewer.begin("KLOT · Base Reflectivity", depth=3, code="N0B")
+    viewer.add_frames([(f"2026-09-17T01:1{i}:00+00:00", s)
+                       for i, s in enumerate(scans)])
 
     class _Dialog:
         kind = "gif"
+        scale = 1.0
 
-        def __init__(self, *_a):
+        def __init__(self, *_a, **_k):
             self.frames = type("F", (), {"value": lambda _s: 2})()
 
         def exec(self):
@@ -558,7 +564,7 @@ def test_a_saved_pane_loop_lands_beside_the_sites_other_radar_output(
                         lambda keep, out, kind, fps: saved.append(out) or out)
 
     class _Pane:
-        nexrad_viewer = _Viewer()
+        nexrad_viewer = viewer
 
         def _nexrad_fps_value(self):
             return 8
