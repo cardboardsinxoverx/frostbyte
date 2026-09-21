@@ -894,10 +894,13 @@ def test_a_whole_fan_is_not_built_again_and_is_served_without_a_render(
     win._fan_tick()
     assert not built, "the rota rebuilt a fan that was already whole"
 
-    # ...and Generate serves it instead of spawning.
+    # ...and Generate serves it instead of spawning. The serve encodes the
+    # loop's MP4 off the GUI thread and lands after it (_fan_serve); run that
+    # step in line so the landing is here to look at.
     served, spawned = [], []
     win._on_anim_result = lambda *a, **k: served.append(a)
     win._spawn_job = lambda *a, **k: spawned.append(a)
+    win._run_ai = lambda fn, on_done: on_done(fn())
     win.on_run_fcst()
     assert served and not spawned, "a whole fan still paid for a render"
     assert served[0][1] == spec["frames"]
@@ -918,6 +921,9 @@ def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,
     spawned = []
     monkeypatch.setattr(win, "_spawn_job",
                         lambda *a, **k: spawned.append(a), raising=False)
+    # The served loop lands after its MP4 is encoded off the GUI thread.
+    monkeypatch.setattr(win, "_run_ai",
+                        lambda fn, on_done: on_done(fn()), raising=False)
     out = tmp_path / "output"
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out))
     flashes = []
@@ -1353,11 +1359,15 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
     st = mb.payload()
     assert st["region"] == "Europe"
     assert st["sectors"] == [], "SPC sectors are CONUS's alone"
-    # The row is no longer all-or-nothing out here: GFS and the blend (the
-    # ICON tier over the GFS frame) are live, every other model is dim.
+    # The row is no longer all-or-nothing out here. Since 2026-09-21 the
+    # global models draw every world region (forecast_maps over the region's
+    # box; GFS and the blend on the region's own adapter), so what is live is
+    # the global set and nothing else -- the CONUS-gridded models stay dim.
     live = {m["name"] for m in st["models"] if not m.get("off")}
-    assert live == {"GFS", win._FCST_BLEND_LABEL}, live
-    assert any(m.get("off") for m in st["models"]), "nothing dim outside CONUS"
+    assert live <= set(G.WORLD_FCST_MODELS), live
+    assert {"GFS", win._FCST_BLEND_LABEL, "ECMWF"} <= live, live
+    dim = {m["name"] for m in st["models"] if m.get("off")}
+    assert {"HRRR", "NAM 3km", "NAM", "RRFS"} <= dim, dim
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("EU"))
     mb.apply_event({"kind": "region", "value": "Atlantis"})     # unknown: ignored
     assert win.fcst_region.currentText() == "EU"

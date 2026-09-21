@@ -37,6 +37,12 @@ _SATS = {"Test bird": {"pos": "", "prods": {2: "Red Visible"}, "sectors": {
 }}}
 
 
+def _full_label(btn):
+    """What a sector row SAYS, before the column's width cuts it with "…"
+    (SideButton elides to fit and keeps the whole label for its tooltip)."""
+    return getattr(btn, "_raw_text", None) or btn.text()
+
+
 def _quiet(panel):
     """Open the deferred-fetch gate and stub every live fetch: a panel built in
     a test must not reach for GOES."""
@@ -326,7 +332,7 @@ def test_the_meso_floaters_ride_the_region_views_too():
                      if isinstance(it, MesoFootprintItem)}
     assert boxed() == {"east_meso1", "east_meso2"}
     # The row carries where it is pointed right now, not just its name.
-    assert "37.3N 86.7W (18:00Z)" in p._side_buttons["east_meso1"].text()
+    assert "37.3N 86.7W (18:00Z)" in _full_label(p._side_buttons["east_meso1"])
 
     p.enter_region("CONUS")
     app.processEvents()
@@ -334,7 +340,7 @@ def test_the_meso_floaters_ride_the_region_views_too():
     assert boxed() == {"east_meso1", "east_meso2"}          # still on the map
     assert {"east_meso1", "east_meso2"} <= set(p._side_buttons)
     assert "goes_east_fd" not in p._side_buttons            # ...but not the disk
-    assert "37.3N 86.7W (18:00Z)" in p._side_buttons["east_meso1"].text()
+    assert "37.3N 86.7W (18:00Z)" in _full_label(p._side_buttons["east_meso1"])
 
     # A floater scanning somewhere this page cannot see keeps its row and loses
     # its box -- the row is how you aim at it, the box is only the preview.

@@ -16519,7 +16519,16 @@ class WeatherLauncherApp(QMainWindow):
         # Satellite & Radar
         "on_run_radar": "Radar (Rain & Storms)",
         "on_run_sat":   "Satellite Imagery",
+        # Generate the loop: the same row and the same index entry as the still.
+        "on_run_sat_anim": "Satellite Imagery",
         # Specialty Plots
+        # Damage Reports: one handler, two index entries -- the EF-rated
+        # tracks are their own, every other plate is the storm reports.
+        "on_run_damage":
+            lambda s, *a, **k: ("Damage Survey Tracks"
+                                if s.damage_product.currentText()
+                                == "Damage tracks (EF-rated)"
+                                else "Storm Reports (Damage)"),
         "on_run_tropical":      "Storm Tracker / Hurricanes",
         "on_run_7day_outlook":  "Tropical Outlook (7-Day)",
         "on_run_atl_shear":     "Tropical Wind Shear",

@@ -28,6 +28,12 @@ _SATS = {"Himawari-9": {"pos": "", "prods": {2: "GeoColor"}, "sectors": {
 }}}
 
 
+def _full_label(btn):
+    """What a sector row SAYS, before the column's width cuts it with "…"
+    (SideButton elides to fit and keeps the whole label for its tooltip)."""
+    return getattr(btn, "_raw_text", None) or btn.text()
+
+
 def _storm(sid, name, desig, lat, lon180, basin, kind="cyclone", vmax=65.0):
     return {"id": sid, "name": name, "desig": desig, "kind": kind,
             "lat": lat, "lon": lon180 % 360.0, "lon180": lon180, "vmax": vmax,
@@ -79,8 +85,8 @@ def test_a_storm_past_the_dateline_lands_in_the_panels_own_frame(sat):
 def test_each_storm_gets_a_row_and_the_floater_row_counts_them(sat):
     rows = [k for k in sat._side_buttons if "@" in k]
     assert set(rows) == set(sat._storm_boxes)
-    assert "2 storms on this map" in sat._side_buttons[
-        "himawari_raw_floater"].text()
+    assert "2 storms on this map" in _full_label(sat._side_buttons[
+        "himawari_raw_floater"])
 
 
 def test_a_click_picks_the_sector_carries_the_storm_and_drills_in(sat):

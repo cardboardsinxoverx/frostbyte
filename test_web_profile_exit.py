@@ -104,7 +104,10 @@ def test_release_deletes_the_pages_before_the_profile(tmp_path):
 def test_main_releases_the_profile_before_exiting():
     """The helper is only a fix if the launcher's exit path calls it."""
     src = open(os.path.join(HERE, "frostbyte_gui.py"), encoding="utf-8").read()
-    main = src[src.index('if __name__ == "__main__":\n    missing'):]
+    # The launcher's own main block is the file's last one (the others are
+    # helper scripts' guards); what opens it has changed and will again.
+    main = src[src.rindex('\nif __name__ == "__main__":'):]
+    assert "missing = [f for k, f in SCRIPT_FILES" in main
     assert "_release_web_profile()" in main
     assert main.index("_rc = app.exec()") < main.index("_release_web_profile()") \
         < main.index("sys.exit(_rc)")

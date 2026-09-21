@@ -1141,7 +1141,13 @@ def test_the_recipe_key_names_the_product_not_the_window():
     built in pieces and still file under one name — see fan_key."""
     base = ["/py", "/x/forecast_maps.py", "vort500", "--model", "hrrr"]
     k = G.fan_key(base + ["--fhr", "0-24/3", "--animate", "--fps", "8"])
-    assert k == "forecast_maps.py vort500 --model hrrr"
+    # A look change's epoch rides the key too (fb_ana_rota.CHART_EPOCH): that
+    # is a change to the picture, so it is the key's business.
+    import fb_ana_rota
+    tail = fb_ana_rota.epoch(base)
+    assert k == " ".join(["forecast_maps.py", "vort500", "--model", "hrrr"]
+                         + list(tail))
+    assert tail, "vort500 lost its epoch -- or the rota stopped keying looks"
     # Same product, a different slice of it, a different frame rate: one key.
     assert k == G.fan_key(base + ["--fhr", "24-48/3", "--animate",
                                   "--fps", "30"])
