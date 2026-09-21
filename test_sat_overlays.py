@@ -94,9 +94,26 @@ def test_a_flash_lands_where_its_lon_lat_says():
     SM.paint_glm_on_image(img, _glm([-97.5], [37.5], [10]), ext, NOW)
     ptr = img.bits(); ptr.setsize(img.sizeInBytes())
     a = np.frombuffer(ptr, np.uint8).reshape(200, img.bytesPerLine() // 3, 3)[:, :200]
-    ys, xs = np.where((a != bg).any(axis=2))
+    # The strike clock sits in the bottom-left corner; the cross is up here.
+    ys, xs = np.where((a[:120] != bg).any(axis=2))
     assert abs(xs.mean() - 50) <= 4, xs.mean()      # 1/4 across from the west
     assert abs(ys.mean() - 50) <= 4, ys.mean()      # 1/4 down from the north
+
+
+def test_frames_carry_the_products_strike_clock():
+    """Earliest / mid / latest flash in the window, purple over red over
+    yellow, bottom left -- the column sat.py's rendered product carries."""
+    ext = [-100.0, -90.0, 30.0, 40.0]
+    bg = 60
+    img = SM._qimage_from_array(np.full((400, 600, 3), bg, np.uint8))
+    SM.paint_glm_on_image(img, _glm([-97.5, -96.0], [37.5, 38.0], [10, 200]),
+                          ext, NOW)
+    ptr = img.bits(); ptr.setsize(img.sizeInBytes())
+    a = np.frombuffer(ptr, np.uint8).reshape(400, img.bytesPerLine() // 3, 3)[:, :600]
+    corner = a[300:, :200].reshape(-1, 3).astype(int)
+    yellow = ((corner[:, 0] > 200) & (corner[:, 1] > 180) & (corner[:, 2] < 80)).sum()
+    purple = ((corner[:, 0] > 100) & (corner[:, 1] < 60) & (corner[:, 2] > 180)).sum()
+    assert yellow > 20 and purple > 20, (yellow, purple)
 
 
 def test_no_flashes_is_not_a_failure():

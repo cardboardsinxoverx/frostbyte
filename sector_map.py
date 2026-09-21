@@ -7050,7 +7050,7 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
         keep &= (lon >= lon0) & (lon <= lon1) & (lat >= lat0) & (lat <= lat1)
         if not _np.any(keep):
             return 0
-        lon, lat, age = lon[keep], lat[keep], age[keep]
+        lon, lat, age, t = lon[keep], lat[keep], age[keep], t[keep]
         # Quantized to the same 5 s bins the product uses, so two frames a few
         # seconds apart do not shimmer through slightly different colors.
         binned = _np.floor(age / GLM_PANEL_BIN_S) * GLM_PANEL_BIN_S
@@ -7084,12 +7084,45 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
                 painter.setPen(p)
                 painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
                 painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
+        _paint_glm_times(painter, w, h, t)
         painter.end()
         return int(order.size)
     except Exception as e:
         print(f"[sector_map] GLM overlay failed ({type(e).__name__}: {e})",
               file=sys.stderr)
         return 0
+
+
+def _paint_glm_times(painter, w, h, t):
+    """sat.py's bottom-left strike clock: earliest, mid and latest flash in the
+    window, purple over red over yellow, "YYYYMMDD: HH:MM:SS:mmm", outlined in
+    black. The rendered product has always carried it; the live map lost it
+    when its frames stopped coming out of sat.py, and a flash with no time on
+    it is only half the report. Sized to the raster like the crosses."""
+    import numpy as _np
+    t = _np.asarray(t).astype("datetime64[ms]")
+    if not t.size:
+        return
+    first, last = t.min(), t.max()
+    rows = ((first, _GLM_STOPS[0][1]),
+            (first + (last - first) // 2, _GLM_STOPS[1][1]),
+            (last, _GLM_STOPS[2][1]))
+    font = QFont("DejaVu Sans Mono")
+    font.setPixelSize(max(10, int(round(w * 0.014))))
+    fm = QFontMetricsF(font)
+    x = w * 0.012
+    step = fm.height() * 1.05
+    base = h * (1.0 - 0.012) - fm.descent()  # yellow row, the product's
+    casing = QPen(QColor(0, 0, 0, 190))      # 0.012 up from the bottom
+    casing.setWidthF(max(1.2, font.pixelSize() * 0.10))
+    casing.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    for i, (t64, rgb) in enumerate(rows):
+        d = t64.item()
+        txt = (f"{d:%Y%m%d}: {d:%H:%M:%S}:{d.microsecond // 1000:03d}")
+        path = QPainterPath()
+        path.addText(QPointF(x, base - (2 - i) * step), font, txt)
+        painter.strokePath(path, casing)
+        painter.fillPath(path, QBrush(QColor(*rgb)))
 
 
 def fetch_mrms_overlay(extent, out_w, out_h, n_frames=1, times=None):
