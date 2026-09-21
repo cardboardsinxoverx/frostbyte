@@ -461,8 +461,10 @@ def read_level3(path):
     if valid is not None and valid.tzinfo is None:
         valid = valid.replace(tzinfo=timezone.utc)
     el = f.metadata.get('el_angle')
+    pd = getattr(f, 'prod_desc', None)
     out = dict(valid=valid, el=el, lat=getattr(f, 'lat', None),
-               lon=getattr(f, 'lon', None))
+               lon=getattr(f, 'lon', None),
+               vcp=getattr(pd, 'vcp', None), op_mode=getattr(pd, 'op_mode', None))
 
     if f.prod_desc.prod_code == 48:                      # NVW
         out.update(kind='vad', levels=parse_vad_pages(f.tab_pages))
@@ -509,6 +511,25 @@ def read_level3(path):
     out.update(kind='radial', az=az, rng=rng, data=data,
                rf=rf if rf is not None and rf.any() else None)
     return out
+
+
+# The product description block's operational mode (ICD 2620001, table V).
+_OP_MODES = {0: "maintenance", 1: "clear air", 2: "precip"}
+
+
+def vcp_text(vcp, op_mode=None):
+    """'VCP 212 (precip)' for the data bar, or '' when the header does not
+    say. The VCP is what the radar is doing -- how many tilts, how fast it
+    comes round -- and it is the first thing a reader checks when a loop's
+    cadence or a tilt's angle looks wrong."""
+    try:
+        n = int(vcp)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    mode = _OP_MODES.get(op_mode) if op_mode is not None else None
+    return f"VCP {n} ({mode})" if mode else f"VCP {n}"
 
 
 _VAD_ROW = re.compile(
@@ -583,7 +604,8 @@ STYLES = ("simple", "tv")
 
 
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
-               counties=True, style="simple", dpi=140, view_km=None):
+               counties=True, style="simple", dpi=140, view_km=None,
+               threshold=None):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -593,6 +615,13 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     edge, and none of the plate chrome comes along — no banner, no textured
     margin background, no emblem, no hazard-key band (the live hazard count
     stays in the bar's text).
+
+    `threshold` is the reader's floor, in the product's own unit: gates
+    below it come off the picture (clear-air returns and bugs under a dBZ
+    floor, the near-zero wash under a velocity one, non-met targets under a
+    CC one). Velocity is thresholded on its magnitude, so both colors of a
+    couplet survive. The HHC classes and the VWP are not a scale and ignore
+    it (THRESHOLD_KEYS).
 
     style 'tv': the broadcast plate the rest of the suite ships — glass
     header, margin colorbar, the hazard key band, the dynamic background."""
@@ -660,6 +689,12 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         x = rng_m[None, :] * np.sin(az)[:, None]
         y = rng_m[None, :] * np.cos(az)[:, None]
         data = decoded['data']
+        if threshold is not None and pstyle['key'] in THRESHOLD_KEYS:
+            if pstyle['key'] == 'vel':
+                data = np.ma.masked_where(np.abs(data) < float(threshold),
+                                          data)
+            else:
+                data = np.ma.masked_less(data, float(threshold))
         if pstyle['key'] == 'hhc':
             colors = ['#00000000'] + [c for _, c in HHC_CLASSES.values()]
             cmap = ListedColormap(colors)
@@ -726,7 +761,10 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     el_str = f" {el:.1f}°" if isinstance(el, (int, float)) and el else ""
     place = f"{name}, {st}" if st else name
     title_top = f"NEXRAD {icao} {place} — {pstyle['label']}{el_str}"
-    title_bot = f"{vstr}  ·  {code}  ·  NWS WSR-88D Level III via Unidata"
+    vcp = vcp_text(decoded.get('vcp'), decoded.get('op_mode'))
+    title_bot = f"{vstr}  ·  {code}"
+    if vcp:
+        title_bot += f"  ·  {vcp}"
     if n_wwa:
         title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
 
@@ -900,15 +938,20 @@ def panel_dir(icao, code):
     return d
 
 
+# The style keys a threshold applies to: every product drawn on a scale.
+# HHC is classes, not a scale, and the VWP is a wind profile.
+THRESHOLD_KEYS = ("refl", "vel", "zdr", "cc", "kdp", "precip", "vil", "eet")
+
 # The style keys whose products carry a range-fold level (_range_fold_level).
 _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
 
 
-def panel_frame_path(icao, code, valid, wwa):
+def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
-    wrong one."""
+    wrong one. So, for the same reason, are a dictated window (the linked
+    panes all draw one) and a reflectivity threshold."""
     stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
     key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
@@ -920,6 +963,13 @@ def panel_frame_path(icao, code, valid, wwa):
     # painted: a loop mixing them would blink its purple sectors on and off.
     if key in _FOLDING_KEYS:
         tag += "_rf"
+    if view_km is not None:
+        tag += f"_r{int(round(float(view_km)))}"
+    if threshold is not None and key in THRESHOLD_KEYS:
+        tag += f"_t{float(threshold):g}".replace("-", "m").replace(".", "p")
+    # The data bar has carried the VCP since 2026-09-21; a frame drawn
+    # before that would play without it in the middle of a loop.
+    tag += "_vcp"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
@@ -928,7 +978,8 @@ def _say(tag, *parts):
     print(" ".join([tag, *map(str, parts)]), flush=True)
 
 
-def panel(icao, code, n, wwa=True, counties=True):
+def panel(icao, code, n, wwa=True, counties=True, view_km=None,
+          threshold=None):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -938,7 +989,11 @@ def panel(icao, code, n, wwa=True, counties=True):
     PANEL_NOTE <text> for progress the pane should tell the reader, and
     PANEL_ERROR <text> for why a load brought nothing (or nothing new): the
     feed not answering, or no files to show. The pane puts that one in the
-    picture when it has no picture."""
+    picture when it has no picture.
+
+    `view_km` dictates the window instead of reading it off the first scan:
+    the GUI's linked panes pass one so that a zoom means the same county on
+    every product. `threshold` is render_ppi's floor."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
@@ -963,7 +1018,8 @@ def panel(icao, code, n, wwa=True, counties=True):
     served = []
     for fname, url in files:
         valid = _parse_valid(fname)
-        out = panel_frame_path(icao, code, valid, bool(wwa))
+        out = panel_frame_path(icao, code, valid, bool(wwa),
+                               view_km=view_km, threshold=threshold)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
@@ -1014,7 +1070,7 @@ def panel(icao, code, n, wwa=True, counties=True):
                             e)
                 wwa_alerts = []
 
-    panel_view_km = None
+    panel_view_km = view_km
     for k, (valid, nids, out) in enumerate(reversed(ready)):
         _say("PANEL_NOTE", f"rendering {k + 1}/{len(ready)}…")
         tmp = out + ".tmp.png"
@@ -1026,7 +1082,7 @@ def panel(icao, code, n, wwa=True, counties=True):
         try:
             render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
                        counties=counties, style="simple", dpi=PANEL_DPI,
-                       view_km=panel_view_km)
+                       view_km=panel_view_km, threshold=threshold)
             os.replace(tmp, out)
         except Exception as e:                           # noqa: BLE001
             log.warning("panel frame failed (%s); skipping.", e)
@@ -1109,14 +1165,14 @@ def _panel_vwp(icao, n):
 # the GUI flip-player picks these up with zero new wiring.
 # --------------------------------------------------------------------------
 def render_frame(icao, code, out_path, wwa=True, counties=True,
-                 style="simple"):
+                 style="simple", threshold=None):
     files = recent_nexrad_files(icao, code, 1)
     if not files:
         raise RuntimeError(_no_files_note(icao, code))
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
     return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,
-                      style=style)
+                      style=style, threshold=threshold)
 
 
 def _render_frame_task(payload):
@@ -1126,14 +1182,15 @@ def _render_frame_task(payload):
                    payload['out'], wwa=payload['wwa'],
                    wwa_alerts=payload['wwa_alerts'],
                    counties=payload['counties'],
-                   style=payload.get('style', 'simple'))
+                   style=payload.get('style', 'simple'),
+                   threshold=payload.get('threshold'))
         return payload['i'], payload['out'], None
     except Exception as e:                               # noqa: BLE001
         return payload['i'], None, str(e)
 
 
 def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
-            counties=True, style="simple"):
+            counties=True, style="simple", threshold=None):
     icao = icao.upper()
     n_frames = max(2, min(max(IMAGE_COUNTS), int(n_frames)))
     fps = max(1, int(fps))
@@ -1174,7 +1231,7 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
                      wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
-                     style=style)
+                     style=style, threshold=threshold)
                 for i in range(n)]
     rendered = {}
     workers = _radar_worker_count(n)
@@ -1210,7 +1267,7 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             try:
                 render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
                            wwa_alerts=wwa_alerts, counties=counties,
-                           style=style)
+                           style=style, threshold=threshold)
                 rendered[i] = p['out']
             except Exception as e:                       # noqa: BLE001
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -1311,6 +1368,12 @@ def main(argv=None):
                         "PANEL_FRAME lines as each is ready — the COD page's "
                         "click-to-load, not a file product. Implies the "
                         "simple style; ignores --animate/--out.")
+    p.add_argument('--threshold', type=float, default=None,
+                   help="Hide gates below this value, in the product's own "
+                        "unit (velocity by magnitude; HHC and VWP ignore it)")
+    p.add_argument('--view-km', type=float, default=None,
+                   help="--panel: draw every frame over this radius instead "
+                        "of the product's own (the GUI's linked panes)")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
@@ -1330,7 +1393,8 @@ def main(argv=None):
         import fb_paths
         if args.panel:
             n = max(1, min(max(IMAGE_COUNTS), args.frames))
-            panel(icao, code, n, wwa=args.wwa, counties=args.counties)
+            panel(icao, code, n, wwa=args.wwa, counties=args.counties,
+                  view_km=args.view_km, threshold=args.threshold)
             return 0
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —
@@ -1351,13 +1415,14 @@ def main(argv=None):
                 f"anim_nexrad_{icao.lower()}_{code.lower()}")
             animate(icao, code, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, wwa=args.wwa,
-                    counties=args.counties, style=args.style)
+                    counties=args.counties, style=args.style,
+                    threshold=args.threshold)
             return 0
         out = args.out or os.path.join(
             fb_paths.output_dir("radar_nexrad"),
             f"radar_nexrad_{icao.lower()}_{code.lower()}.png")
         render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
-                     style=args.style)
+                     style=args.style, threshold=args.threshold)
     except Exception as e:                               # noqa: BLE001
         log.error("Failed to render NEXRAD frame: %s", e)
         return 1

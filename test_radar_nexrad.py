@@ -292,13 +292,13 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
     assert w != nw
-    assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
-    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
+    assert os.path.basename(w) == "klot_n0b_20260907_1105_w_vcp.png"
+    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp.png"
     # velocity drawn before the knots fix must never be replayed, and no
     # product that folds replays a frame drawn before folds were painted
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf.png")
-    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf.png")
-    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf.png")
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf_vcp.png")
     # ...and the slots live in the CACHE, never the output tree.
     assert "cache" in w.lower()
 
@@ -415,7 +415,7 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
                         cached=["1100", "1105"])
     assert rn.panel("KFFC", "N0B", 3) == 3
     cached = _at(events, lambda e: e[0] == "PANEL_FRAME"
-                 and e[2].endswith(("_1100_w.png", "_1105_w.png")))
+                 and e[2].endswith(("_1100_w_vcp.png", "_1105_w_vcp.png")))
     fetched = _at(events, lambda e: e[0] in ("download", "fetch_alerts"))
     assert len(cached) == 2 and fetched
     assert max(cached) < min(fetched), events

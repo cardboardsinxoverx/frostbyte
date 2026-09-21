@@ -181,7 +181,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
-    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox, QStackedWidget,
+    QInputDialog, QFileDialog, QSpinBox, QDoubleSpinBox, QDialogButtonBox, QStackedWidget,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -13135,9 +13135,45 @@ class ZoomPanImage(QWidget):
         self._press = None
         self._press_center = None
         self.on_zoom_changed = None      # owner hook: the readout and ⤢ button
+        # Owner hook for ANY move of the view, drags included -- what the
+        # radar pane's linked panes follow. on_zoom_changed stays zoom-only.
+        self.on_view_moved = None
+        self._accent = None              # a colored rim: the pane picked
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
+
+    def view(self):
+        """(zoom, cx, cy): where the view is, in frame-relative terms."""
+        return self._zoom, self._cx, self._cy
+
+    def set_view(self, zoom, cx, cy):
+        """Put the view where another pane's is. Frame-relative, so it lands
+        on the same ground when the two frames are the same window. Does not
+        fire on_view_moved -- a follower echoing back would be a loop."""
+        z = max(1.0, min(self._MAX_ZOOM, float(zoom)))
+        if (z, cx, cy) == (self._zoom, self._cx, self._cy):
+            return
+        before = self._zoom
+        self._zoom, self._cx, self._cy = z, float(cx), float(cy)
+        self._clamp_center()
+        self._sync_cursor()
+        self.update()
+        if z != before:
+            self._announce()
+
+    def set_accent(self, color):
+        """A 2 px rim in `color` (or none): the linked pane the rail's next
+        product pick goes to."""
+        self._accent = QColor(color) if color else None
+        self.update()
+
+    def _moved(self):
+        if callable(self.on_view_moved):
+            try:
+                self.on_view_moved(self)
+            except Exception:                            # noqa: BLE001
+                pass
 
     # -- what is on it -----------------------------------------------------
     def set_frame(self, pix):
@@ -13195,6 +13231,7 @@ class ZoomPanImage(QWidget):
         self.update()
         if changed:
             self._announce()
+            self._moved()
         return changed
 
     def _announce(self):
@@ -13280,6 +13317,7 @@ class ZoomPanImage(QWidget):
                     int(Qt.AlignmentFlag.AlignCenter
                         | Qt.TextFlag.TextWordWrap),
                     self._placeholder)
+            self._paint_rim(painter)
             painter.end()
             return
         scale, ox, oy, dw, dh = p
@@ -13289,6 +13327,7 @@ class ZoomPanImage(QWidget):
         sx1 = min(float(iw), (w - ox) / scale)
         sy1 = min(float(ih), (h - oy) / scale)
         if sx1 <= sx0 or sy1 <= sy0:
+            self._paint_rim(painter)
             painter.end()
             return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
@@ -13297,7 +13336,17 @@ class ZoomPanImage(QWidget):
             QRectF(ox + sx0 * scale, oy + sy0 * scale,
                    (sx1 - sx0) * scale, (sy1 - sy0) * scale),
             self._pix, QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+        self._paint_rim(painter)
         painter.end()
+
+    def _paint_rim(self, painter):
+        if self._accent is None:
+            return
+        pen = QPen(self._accent)
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -13337,6 +13386,7 @@ class ZoomPanImage(QWidget):
         self._sync_cursor()
         self.update()
         self._announce()
+        self._moved()
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
@@ -13360,6 +13410,7 @@ class ZoomPanImage(QWidget):
         self._cy = self._press_center[1] - d.y() / max(dh, 1.0)
         self._clamp_center()
         self.update()
+        self._moved()
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
@@ -13372,6 +13423,182 @@ class ZoomPanImage(QWidget):
     def mouseDoubleClickEvent(self, ev):
         self.reset_view()
         ev.accept()
+
+
+class _NexradLinkedPane:
+    """One of the radar pane's extra panes (dual / quad view, the way
+    Supercell Wx splits its map): another product of the same site, its own
+    --panel lane, its own loop -- but no clock of its own. It shows whichever
+    of its scans goes with the time the MAIN pane is on (the latest at or
+    before it), and its view follows the main pane's zoom, so a couplet on
+    velocity sits on the hook on reflectivity. Every pane draws the same
+    300 km window (radar_nexrad --view-km) for that to hold pixel for pixel.
+
+    Owns display and its lane; WHAT to load comes from the launcher."""
+
+    _PIX_CACHE_MAX = 24
+
+    def __init__(self, owner, img):
+        self.owner = owner
+        self.img = img
+        self.tag = _nexrad_pane_tag(img)
+        self.code = ""
+        self.sig = None               # what this pane holds (launcher's key)
+        self.frames = []              # [(valid_iso, path)] oldest -> newest
+        self.pix = {}
+        self.depth = 0
+        self.proc = None
+        self.buf = ""
+        self.refreshing = False
+        self.problem = ""
+        self.shown = None             # path on screen
+
+    # -- the lane --------------------------------------------------------
+    def begin(self, code, depth, sig):
+        self.stop()
+        self.code = code
+        self.sig = sig
+        self.frames = []
+        self.pix.clear()
+        self.depth = int(depth or 0)
+        self.refreshing = False
+        self.problem = ""
+        self.shown = None
+        self.img.clear_frame()
+        self.img.set_placeholder(f"loading {code}…")
+        self.tag.setText(code)
+        self.tag.adjustSize()
+
+    def refresh(self):
+        """Newer scans onto what is up; nothing cleared (the main pane's
+        catch-up, for this pane)."""
+        self.refreshing = True
+        self.problem = ""
+
+    def spawn(self, starter, program, args):
+        proc = QProcess(self.owner)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._read)
+        proc.finished.connect(self._finished)
+        self.proc = proc
+        self.buf = ""
+        starter(proc, program, args)
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _read(self):
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            self.buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        batch = []
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            line = line.strip()
+            if line.startswith("PANEL_FRAME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    batch.append((parts[1], parts[2]))
+            elif line.startswith("PANEL_ERROR "):
+                self.problem = line[len("PANEL_ERROR "):].strip()
+            elif line.startswith("PANEL_DONE"):
+                self.finish()
+        if batch:
+            self.add_frames(batch)
+
+    def _finished(self, _code=0, _status=None):
+        self.proc = None
+        self.finish()
+
+    def finish(self):
+        if self.refreshing:
+            self.refreshing = False
+            extra = len(self.frames) - self.depth
+            if self.depth > 0 and extra > 0:
+                for _v, p in self.frames[:extra]:
+                    self.pix.pop(p, None)
+                del self.frames[:extra]
+                self.owner._sync_pane(self)
+        if not self.frames:
+            self.img.set_placeholder(
+                f"{self.code}: {self.problem}" if self.problem else
+                (f"{self.code}: nothing came back from the radar renderer"
+                 if self.proc is None else f"loading {self.code}…"))
+
+    # -- display -----------------------------------------------------------
+    def add_frames(self, frames):
+        have = {p for _v, p in self.frames}
+        new = [(v or "", p) for v, p in frames if p not in have]
+        if not new:
+            return
+        self.frames.extend(new)
+        self.frames.sort(key=lambda vp: vp[0])
+        self.owner._sync_pane(self)
+
+    def show_at(self, valid_iso):
+        """The scan that goes with the main pane's time: the latest at or
+        before it (the one a reader would have been looking at then), else
+        the oldest held. No main time yet: the newest."""
+        if not self.frames:
+            return
+        idx = len(self.frames) - 1
+        if valid_iso:
+            idx = 0
+            for i, (v, _p) in enumerate(self.frames):
+                if v and v <= valid_iso:
+                    idx = i
+        valid, path = self.frames[idx]
+        when = NexradSiteViewer._fmt_valid(valid)
+        self.tag.setText(f"{self.code}  {when}" if when else self.code)
+        self.tag.adjustSize()
+        _place_pane_tag(self.img, self.tag)
+        if path == self.shown:
+            return
+        pm = self.pix.get(path)
+        if pm is None:
+            pm = QPixmap(path)
+            if len(self.pix) >= self._PIX_CACHE_MAX:
+                self.pix.pop(next(iter(self.pix)))
+            self.pix[path] = pm
+        if pm.isNull():
+            return
+        first = self.shown is None
+        self.shown = path
+        self.img.set_frame(pm)
+        if first:
+            self.owner._adopt_view(self.img)
+
+
+def _nexrad_pane_tag(img):
+    """The product/time chip in a linked pane's top-right corner. Scans of
+    different products are minutes apart, so each pane says its own time."""
+    tag = QLabel(img)
+    tag.setStyleSheet("background:rgba(0,0,0,175); color:#e6f7ff;"
+                      "font-family:monospace; font-size:11px;"
+                      "padding:2px 6px; border:1px solid #1e2833;")
+    tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+    tag.hide()
+    return tag
+
+
+def _place_pane_tag(img, tag):
+    tag.adjustSize()
+    tag.move(max(0, img.width() - tag.width() - 8), 8)
+    tag.raise_()
 
 
 class NexradSiteViewer(QWidget):
@@ -13439,11 +13666,26 @@ class NexradSiteViewer(QWidget):
         # looked at is often one county of it.
         self._img = ZoomPanImage()
         self._img.on_zoom_changed = self._on_zoom_changed
+        self._img.on_view_moved = self._follow_view
         self._img.setToolTip(
             "Scroll to zoom, drag to pan, double-click to reset.\n"
             "The zoom stays put as the loop plays and as new scans land, so "
             "you can sit on a storm and watch it move.")
-        v.addWidget(self._img, 1)
+        # Single, dual or quad: the main pane at top-left, the linked panes
+        # (_NexradLinkedPane) beside and under it. They are built on first
+        # use; single view is exactly the pane it always was.
+        self.on_pane_picked = None     # launcher hook: (index) a pane was clicked
+        self._panes = []               # linked panes, main pane excluded
+        self._pane_count = 1
+        self._active = 0
+        self._code = ""
+        self._grid_host = QWidget()
+        self._grid = QGridLayout(self._grid_host)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(2)
+        self._grid.addWidget(self._img, 0, 0)
+        self._img_tag = _nexrad_pane_tag(self._img)
+        v.addWidget(self._grid_host, 1)
         # COD's six side buttons (site map, warnings, ?, !, share, save),
         # down the scan's left edge. The launcher answers them: it owns
         # what is loaded. See fb_nexrad_tools_gui.
@@ -13520,9 +13762,129 @@ class NexradSiteViewer(QWidget):
         v.addWidget(bar)
 
     def eventFilter(self, obj, ev):
+        if "_panes" not in self.__dict__:
+            # Torn down (or not built yet): a child's last events still
+            # come through here while the wrapper is being collected.
+            return False
         if obj is self._img and ev.type() == QEvent.Type.Resize:
             self._place_tools()
+        if ev.type() == QEvent.Type.Resize:
+            for img, tag in self._pane_tags():
+                if obj is img:
+                    _place_pane_tag(img, tag)
+        elif (ev.type() == QEvent.Type.MouseButtonPress
+              and self._pane_count > 1):
+            imgs = [self._img] + [p.img for p in self._panes]
+            if obj in imgs:
+                self.pick_pane(imgs.index(obj))
         return super().eventFilter(obj, ev)
+
+    # ---- linked panes (dual / quad) -------------------------------------
+    _PANE_SPOTS = {1: ((0, 0),), 2: ((0, 0), (0, 1)),
+                   4: ((0, 0), (0, 1), (1, 0), (1, 1))}
+
+    def _pane_tags(self):
+        return [(self._img, self._img_tag)] + [(p.img, p.tag)
+                                               for p in self._panes]
+
+    def pane_count(self):
+        return self._pane_count
+
+    def pane(self, i):
+        """Linked pane `i` (1..3); the main pane is this viewer itself."""
+        return self._panes[i - 1]
+
+    def active_pane(self):
+        return self._active
+
+    def set_pane_count(self, n):
+        """1, 2 (side by side) or 4 (two by two). Panes put away stop their
+        lanes and drop their frames; they load again when brought back."""
+        n = n if n in self._PANE_SPOTS else 1
+        while len(self._panes) < n - 1:
+            img = ZoomPanImage()
+            img.on_view_moved = self._follow_view
+            img.setToolTip(self._img.toolTip() + "\nClick a pane to pick "
+                           "what the rail's product buttons load into it.")
+            img.installEventFilter(self)
+            self._panes.append(_NexradLinkedPane(self, img))
+        if n == self._pane_count and all(
+                self._grid.indexOf(p.img) >= 0 for p in self._panes[:n - 1]):
+            return
+        self._pane_count = n
+        for p in self._panes:
+            self._grid.removeWidget(p.img)
+        for k, p in enumerate(self._panes):
+            if k < n - 1:
+                r, c = self._PANE_SPOTS[n][k + 1]
+                self._grid.addWidget(p.img, r, c)
+                p.img.show()
+                p.tag.show()
+            else:
+                p.stop()
+                p.sig = None
+                p.frames = []
+                p.pix.clear()
+                p.shown = None
+                p.img.clear_frame()
+                p.img.hide()
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1 if n > 1 else 0)
+        self._grid.setRowStretch(0, 1)
+        self._grid.setRowStretch(1, 1 if n > 2 else 0)
+        self._img_tag.setText(f"{self._code}  {self._when}".strip())
+        _place_pane_tag(self._img, self._img_tag)
+        self._img_tag.setVisible(n > 1)
+        if self._active >= n:
+            self._active = 0
+        self._paint_accents()
+
+    def pick_pane(self, i):
+        """Make pane `i` the one the rail's next product pick loads into."""
+        i = max(0, min(int(i), self._pane_count - 1))
+        changed = i != self._active
+        self._active = i
+        self._paint_accents()
+        if changed and self.on_pane_picked is not None:
+            self.on_pane_picked(i)
+
+    def _paint_accents(self):
+        multi = self._pane_count > 1
+        for k, img in enumerate([self._img] + [p.img for p in self._panes]):
+            img.set_accent("#00BFFF" if multi and k == self._active else None)
+
+    def _follow_view(self, src):
+        """One pane's zoom or drag, onto every other pane showing the same
+        shape of frame (a VWP wall is a different picture and keeps its own)."""
+        if self._pane_count < 2:
+            return
+        z, cx, cy = src.view()
+        lead = src._aspect()
+        for img in [self._img] + [p.img for p in
+                                  self._panes[:self._pane_count - 1]]:
+            if img is not src and self._same_shape(img._aspect(), lead):
+                img.set_view(z, cx, cy)
+
+    def _adopt_view(self, img):
+        """A linked pane's first frame opens where the main pane is looking."""
+        if self._same_shape(img._aspect(), self._img._aspect()):
+            img.set_view(*self._img.view())
+
+    @staticmethod
+    def _same_shape(a, b):
+        return a is not None and b is not None and abs(a - b) <= 0.01 * b
+
+    def _sync_pane(self, pane):
+        cur = self.current_frame()
+        pane.show_at(cur[0] if cur else "")
+
+    def _sync_panes(self):
+        for p in self._panes[:self._pane_count - 1]:
+            self._sync_pane(p)
+
+    def stop_panes(self):
+        for p in self._panes:
+            p.stop()
 
     def _place_tools(self):
         """Pin the strip inside the scan's left edge, where COD puts it --
@@ -13565,6 +13927,8 @@ class NexradSiteViewer(QWidget):
         # screen stays (the view holds its own reference), and the rest
         # decode again as the loop reaches them.
         self._pix.clear()
+        for p in self._panes:
+            p.pix.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -13579,7 +13943,7 @@ class NexradSiteViewer(QWidget):
         """Whether the last load (or catch-up) has spoken its PANEL_DONE."""
         return self._done
 
-    def begin(self, title, depth=None, new_ground=True):
+    def begin(self, title, depth=None, new_ground=True, code=""):
         """A new product was picked: forget the old loop, wait for frames.
 
         `depth` is the count the rail asked for -- what a later catch-up trims
@@ -13599,6 +13963,9 @@ class NexradSiteViewer(QWidget):
         self._depth = int(depth or 0)
         self._loaded_at = time.monotonic()
         self._title = title
+        self._code = str(code or "")
+        self._img_tag.setText(self._code)
+        _place_pane_tag(self._img, self._img_tag)
         self._info.setText(title)
         self._when = ""
         self._slider.setRange(0, 0)
@@ -13807,6 +14174,10 @@ class NexradSiteViewer(QWidget):
         self._slider.blockSignals(False)
         self._pill.setText(f"{idx + 1}/{len(self._frames)}")
         self._place_tools()
+        if self._pane_count > 1:
+            self._img_tag.setText(f"{self._code}  {self._when}".strip())
+            _place_pane_tag(self._img, self._img_tag)
+            self._sync_panes()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
@@ -24066,6 +24437,8 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_show = self._nexrad_panel_reload
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         self.nexrad_viewer.on_tool = self._nexrad_tool
+        self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
+        self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -25833,6 +26206,27 @@ class WeatherLauncherApp(QMainWindow):
          (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
     )
     NEXRAD_IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)   # COD's image-count grid
+    # Single / dual / quad, and what a linked pane opens on until the reader
+    # picks otherwise: Supercell Wx's four-up (reflectivity, velocity, CC,
+    # ZDR). Pane 0 is always the rail's own product.
+    NEXRAD_PANE_COUNTS = (1, 2, 4)
+    NEXRAD_PANE_DEFAULTS = ("N0B", "N0G", "N0C", "N0X")
+    # Every panel frame is drawn over this radius (radar_nexrad --view-km),
+    # so the linked panes are the same ground pixel for pixel and one zoom
+    # fits them all. 300 km is already the tilt products' own window.
+    NEXRAD_VIEW_KM = 300
+    # The threshold, per product family: (unit, low, high, step, decimals,
+    # default). Velocity's is a speed -- gates slower than it either way go.
+    NEXRAD_THR_FAMILIES = {
+        "refl": ("dBZ", -30.0, 75.0, 5.0, 0, 20.0),
+        "vel": ("kt", 0.0, 100.0, 5.0, 0, 10.0),
+        "zdr": ("dB", -4.0, 8.0, 0.5, 1, 0.5),
+        "cc": ("ρhv", 0.20, 1.05, 0.05, 2, 0.80),
+        "kdp": ("°/km", -2.0, 10.0, 0.5, 1, 0.5),
+        "precip": ("in", 0.0, 10.0, 0.1, 2, 0.10),
+        "vil": ("kg/m²", 0.0, 80.0, 5.0, 0, 5.0),
+        "eet": ("kft", 0.0, 70.0, 5.0, 0, 10.0),
+    }
 
     # What each product actually shows, for the tilt buttons' tooltips.
     _NEXRAD_PROD_TIPS = {
@@ -25945,6 +26339,36 @@ class WeatherLauncherApp(QMainWindow):
             "own scans.")
         srow.addWidget(self.radar_site)
 
+        # Single / dual / quad: more than one product of this site at once,
+        # linked in time and zoom (NexradSiteViewer's linked panes). Click a
+        # pane to pick it; the product buttons below then load into it.
+        _band("Panes")
+        pgrid_host = QWidget()
+        pg = QGridLayout(pgrid_host)
+        pg.setContentsMargins(6, 0, 6, 2)
+        pg.setSpacing(3)
+        self._nexrad_pane_btns = {}
+        for i, (n, text, tip) in enumerate((
+                (1, "Single", "One product, the whole pane."),
+                (2, "Dual", "Two products side by side — same site, same "
+                 "time, one zoom."),
+                (4, "Quad", "Four products two by two — reflectivity, "
+                 "velocity, CC and ZDR to start; click a pane and pick "
+                 "a product to change it."))):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=n: self._pick_nexrad_panes(k))
+            pg.addWidget(b, 0, i)
+            pg.setColumnStretch(i, 1)
+            self._nexrad_pane_btns[n] = b
+        nv.addWidget(pgrid_host)
+        self.radar_nexrad_pane_hint = QLabel("")
+        self.radar_nexrad_pane_hint.setObjectName("Muted")
+        self.radar_nexrad_pane_hint.setWordWrap(True)
+        nv.addWidget(self.radar_nexrad_pane_hint)
+
         # Product bands: COD's stacked menu, checkable buttons in a 4-wide
         # grid under each band label. One selection across ALL bands, like
         # NEXLAB's table — picking a tilt IS picking the product.
@@ -26011,6 +26435,46 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # Supercell Wx's threshold: gates under the floor come off the
+        # picture, in the picked product's own unit -- dBZ on reflectivity,
+        # knots of |V| on velocity, ρhv on CC... Each family keeps its own
+        # value; the box shows the one for the pane being picked for. HHC
+        # (classes) and the VWP (a profile) have no scale to cut.
+        trow = _hrow(nv, flow=True)
+        self.radar_nexrad_thr_on = _switch("Threshold", width=110)
+        self.radar_nexrad_thr_on.setChecked(
+            bool(getattr(self, "_radar_nexrad_thr_on", False)))
+        self.radar_nexrad_thr_on.setToolTip(
+            "Hide everything below a floor — clear-air returns and bugs "
+            "under a dBZ floor, the near-zero wash under a velocity one "
+            "(by speed, so both sides of a couplet stay), non-met targets "
+            "under a CC one. On for every pane; each product family keeps "
+            "its own value. Hydrometeor type and the VWP ignore it.")
+        self.radar_nexrad_thr_val = QDoubleSpinBox()
+        self.radar_nexrad_thr_val.setFixedWidth(110)
+        self.radar_nexrad_thr_val.setKeyboardTracking(False)
+        # Drag to set it, or type the exact value: the slider walks the
+        # family's steps and the box beside it says (and takes) the number.
+        self.radar_nexrad_thr_slider = QSlider(Qt.Orientation.Horizontal)
+        self.radar_nexrad_thr_slider.setMinimumWidth(120)
+        self.radar_nexrad_thr_slider.valueChanged.connect(
+            self._on_nexrad_thr_slider)
+        # A spin box speaks on every step; the re-render waits for it to
+        # settle rather than starting one per click of the arrow.
+        self._nexrad_thr_timer = QTimer(self)
+        self._nexrad_thr_timer.setSingleShot(True)
+        self._nexrad_thr_timer.setInterval(500)
+        self._nexrad_thr_timer.timeout.connect(self._on_nexrad_threshold)
+        self.radar_nexrad_thr_on.toggled.connect(
+            lambda _on: self._nexrad_thr_timer.start(0))
+        self.radar_nexrad_thr_val.valueChanged.connect(
+            lambda _v: self._nexrad_thr_timer.start())
+        self.radar_nexrad_thr_val.valueChanged.connect(
+            self._nexrad_thr_slider_follow)
+        trow.addWidget(self.radar_nexrad_thr_on)
+        trow.addWidget(self.radar_nexrad_thr_val)
+        srow2 = _hrow(nv, flow=False)
+        srow2.addWidget(self.radar_nexrad_thr_slider, 1)
         self.radar_site.currentTextChanged.connect(
             lambda _t: self._nexrad_panel_reload())
 
@@ -26088,6 +26552,7 @@ class WeatherLauncherApp(QMainWindow):
         # widgets, so this card re-applies them itself).
         self._pick_nexrad_product(self._radar_nexrad_prod, save=False)
         self._pick_nexrad_count(self._radar_nexrad_count, save=False)
+        self._pick_nexrad_panes(self._nexrad_pane_count(), save=False)
         self._set_radar_mode(self._radar_mode, save=False)
 
         lay.addWidget(card)
@@ -26120,9 +26585,21 @@ class WeatherLauncherApp(QMainWindow):
         a tilt unchecks whatever held the selection before."""
         if code not in self._nexrad_prod_btns:
             code = "N0B"
+        prods = self._nexrad_pane_prods()
+        active = self._nexrad_active_pane()
+        self._nexrad_check_prod(code)
+        prods[active] = code
+        self._nexrad_thr_box_sync()
+        if active > 0:
+            # A linked pane is picked: the product goes there, and only
+            # that pane reloads.
+            prods[active] = code
+            if save:
+                self._nexrad_panes_reload()
+                self._nexrad_save_pane_prods()
+            return
         self._radar_nexrad_prod = code
-        for c, b in self._nexrad_prod_btns.items():
-            b.setChecked(c == code)
+        prods[0] = code
         if save:
             # save=True is the finger on the button — COD loads on click,
             # so the pick IS the request. Build-time restores (save=False)
@@ -26145,6 +26622,246 @@ class WeatherLauncherApp(QMainWindow):
                 self._update_config(radar_nexrad_count=n)
             except Exception:                            # noqa: BLE001
                 pass
+
+    def _nexrad_check_prod(self, code):
+        for c, b in getattr(self, "_nexrad_prod_btns", {}).items():
+            b.setChecked(c == code)
+
+    def _nexrad_pane_count(self):
+        n = getattr(self, "_radar_nexrad_panes", 1)
+        return n if n in self.NEXRAD_PANE_COUNTS else 1
+
+    def _nexrad_pane_prods(self):
+        """The four panes' products, pane 0 being the rail's own."""
+        prods = getattr(self, "_radar_nexrad_pane_prods", None)
+        if not isinstance(prods, list) or len(prods) != 4:
+            prods = list(self.NEXRAD_PANE_DEFAULTS)
+            self._radar_nexrad_pane_prods = prods
+        prods[0] = getattr(self, "_radar_nexrad_prod", prods[0])
+        return prods
+
+    def _nexrad_active_pane(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None or self._nexrad_pane_count() < 2:
+            return 0
+        return viewer.active_pane()
+
+    def _nexrad_save_pane_prods(self):
+        try:
+            self._update_config(
+                radar_nexrad_pane_prods=list(self._nexrad_pane_prods()))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    _PANE_NAMES = {2: ("left", "right"),
+                   4: ("top left", "top right", "bottom left", "bottom right")}
+
+    def _nexrad_pane_hint_text(self):
+        n = self._nexrad_pane_count()
+        if n < 2:
+            return ""
+        i = self._nexrad_active_pane()
+        return (f"Picking for the {self._PANE_NAMES[n][i]} pane "
+                f"({self._nexrad_pane_prods()[i]}) — click a pane to "
+                "change which.")
+
+    def _pick_nexrad_panes(self, n, save=True):
+        """Single, dual or quad view."""
+        n = n if n in self.NEXRAD_PANE_COUNTS else 1
+        self._radar_nexrad_panes = n
+        for k, b in getattr(self, "_nexrad_pane_btns", {}).items():
+            b.setChecked(k == n)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_pane_count(n)
+        self._nexrad_check_prod(
+            self._nexrad_pane_prods()[self._nexrad_active_pane()])
+        self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+            hint.setVisible(n > 1)
+        if save:
+            self._nexrad_panes_reload()
+            try:
+                self._update_config(radar_nexrad_panes=n)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _on_nexrad_pane_picked(self, i):
+        """A pane was clicked: the rail now shows (and sets) its product."""
+        self._nexrad_check_prod(self._nexrad_pane_prods()[i])
+        self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+
+    @staticmethod
+    def _nexrad_family(code):
+        """Which threshold family a product is in; None for HHC and the
+        VWP, which have no scale to cut."""
+        if code in ("NVW", "HHC"):
+            return None
+        return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
+                "EET": "eet"}.get(code) or {
+            "B": "refl", "G": "vel", "U": "vel", "S": "vel", "X": "zdr",
+            "C": "cc", "K": "kdp"}.get(code[-1:])
+
+    def _nexrad_thr_vals(self):
+        vals = getattr(self, "_radar_nexrad_thr_vals", None)
+        if not isinstance(vals, dict):
+            vals = {}
+            self._radar_nexrad_thr_vals = vals
+        for fam, spec in self.NEXRAD_THR_FAMILIES.items():
+            vals.setdefault(fam, spec[5])
+        return vals
+
+    def _nexrad_thr_for(self, code):
+        """The floor for `code`, or None: switch off, or a product the
+        threshold does not touch (so flipping it never reloads those)."""
+        fam = self._nexrad_family(code)
+        if fam is None or not getattr(self, "_radar_nexrad_thr_on", False):
+            return None
+        return float(self._nexrad_thr_vals()[fam])
+
+    def _nexrad_thr_box_sync(self):
+        """Point the value box at the picked pane's product family."""
+        box = getattr(self, "radar_nexrad_thr_val", None)
+        if box is None:
+            return
+        code = self._nexrad_pane_prods()[self._nexrad_active_pane()]
+        fam = self._nexrad_family(code)
+        slider = getattr(self, "radar_nexrad_thr_slider", None)
+        box.blockSignals(True)
+        if slider is not None:
+            slider.blockSignals(True)
+        if fam is None:
+            box.setSuffix("")
+            box.setSpecialValueText("n/a")
+            box.setRange(0.0, 1.0)
+            box.setValue(0.0)
+            box.setEnabled(False)
+            box.setToolTip(f"{code} has no scale to threshold.")
+            if slider is not None:
+                slider.setRange(0, 0)
+                slider.setEnabled(False)
+        else:
+            unit, lo, hi, step, dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+            box.setSpecialValueText("")
+            box.setDecimals(dec)
+            box.setRange(lo, hi)
+            box.setSingleStep(step)
+            box.setSuffix(f" {unit}")
+            box.setValue(self._nexrad_thr_vals()[fam])
+            box.setEnabled(bool(getattr(self, "_radar_nexrad_thr_on", False)))
+            box.setToolTip(
+                f"The floor for {code}: "
+                + ("gates slower than this either way are hidden."
+                   if fam == "vel" else "anything below this is hidden."))
+            if slider is not None:
+                slider.setRange(0, int(round((hi - lo) / step)))
+                slider.setValue(int(round((box.value() - lo) / step)))
+                slider.setEnabled(box.isEnabled())
+                slider.setToolTip(box.toolTip())
+        box.blockSignals(False)
+        if slider is not None:
+            slider.blockSignals(False)
+
+    def _nexrad_thr_slider_follow(self, value):
+        slider = getattr(self, "radar_nexrad_thr_slider", None)
+        fam = self._nexrad_family(
+            self._nexrad_pane_prods()[self._nexrad_active_pane()])
+        if slider is None or fam is None:
+            return
+        _u, lo, _hi, step, _dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+        slider.blockSignals(True)
+        slider.setValue(int(round((value - lo) / step)))
+        slider.blockSignals(False)
+
+    def _on_nexrad_thr_slider(self, i):
+        """The slider moved: the box takes the step's value (and its own
+        change starts the settle timer, so a drag renders once, at the end)."""
+        code = self._nexrad_pane_prods()[self._nexrad_active_pane()]
+        fam = self._nexrad_family(code)
+        if fam is None:
+            return
+        _u, lo, hi, step, _dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+        self.radar_nexrad_thr_val.setValue(min(hi, lo + i * step))
+
+    def _on_nexrad_threshold(self):
+        """The switch or the value moved: save it, and reload the panes
+        whose picture it changes (and only those)."""
+        prods = self._nexrad_pane_prods()
+        before = [self._nexrad_thr_for(c) for c in prods]
+        self._radar_nexrad_thr_on = self.radar_nexrad_thr_on.isChecked()
+        fam = self._nexrad_family(prods[self._nexrad_active_pane()])
+        if fam is not None and self.radar_nexrad_thr_val.isEnabled():
+            self._nexrad_thr_vals()[fam] = round(
+                float(self.radar_nexrad_thr_val.value()), 3)
+        self._nexrad_thr_box_sync()
+        if [self._nexrad_thr_for(c) for c in prods] == before:
+            return
+        try:
+            self._update_config(radar_nexrad_thr_on=self._radar_nexrad_thr_on,
+                                radar_nexrad_thr_vals=dict(
+                                    self._nexrad_thr_vals()))
+        except Exception:                                # noqa: BLE001
+            pass
+        if self._nexrad_thr_for(prods[0]) != before[0]:
+            self._nexrad_panel_reload(force=True)
+        else:
+            self._nexrad_panes_reload()
+
+    def _nexrad_panel_args(self, icao, code, n, wwa):
+        """radar_nexrad.py's argv for one pane's --panel lane."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["radar_nexrad"])
+        args = [script, icao, code, "--panel", "--frames", str(n),
+                "--view-km", str(self.NEXRAD_VIEW_KM)]
+        if not wwa:
+            args.append("--no-wwa")
+        thr = self._nexrad_thr_for(code)
+        if thr is not None:
+            args += ["--threshold", f"{thr:g}"]
+        return args
+
+    def _nexrad_panes_reload(self, refresh=False):
+        """Load the linked panes (dual / quad) the way _nexrad_panel_reload
+        loads the main one: only while the pane can be seen, and a pane
+        already holding exactly its selection is left alone. `refresh` is
+        the main pane's catch-up, passed on: newer scans onto each pane's
+        loop, nothing cleared."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None or getattr(self, "_radar_mode", "nexrad") != "nexrad":
+            return
+        n_panes = self._nexrad_pane_count()
+        viewer.set_pane_count(n_panes)
+        if n_panes < 2 or not viewer.isVisible():
+            return
+        icao = self._nexrad_site_now()
+        if icao not in NEXRAD_SITES:
+            return
+        n = getattr(self, "_radar_nexrad_count", 24)
+        wwa = self.radar_nexrad_wwa.isChecked()
+        prods = self._nexrad_pane_prods()
+
+        def starter(proc, program, args):
+            _start_lane(proc, program, args)
+        for i in range(1, n_panes):
+            pane = viewer.pane(i)
+            code = prods[i]
+            sig = (icao, code, n, wwa, self._nexrad_thr_for(code))
+            if refresh:
+                if pane.sig == sig and pane.proc is None and pane.frames:
+                    pane.refresh()
+                    pane.spawn(starter, sys.executable,
+                               self._nexrad_panel_args(icao, code, n, wwa))
+                    continue
+            elif pane.sig == sig and (pane.proc is not None or pane.frames):
+                continue
+            pane.begin(code, depth=1 if code == "NVW" else n, sig=sig)
+            pane.spawn(starter, sys.executable,
+                       self._nexrad_panel_args(icao, code, n, wwa))
 
     # Worldwide-composite region keys — MUST stay in sync with
     # radar_world.WORLD_REGIONS (hardcoded here so the GUI never imports the
@@ -29487,6 +30204,31 @@ class WeatherLauncherApp(QMainWindow):
             cnt = 24
         self._radar_nexrad_count = (cnt if cnt in self.NEXRAD_IMAGE_COUNTS
                                     else 24)
+        # Single / dual / quad, the linked panes' products, and the
+        # threshold (a switch, and a floor per product family).
+        try:
+            panes = int(data.get("radar_nexrad_panes", 1))
+        except (TypeError, ValueError):
+            panes = 1
+        self._radar_nexrad_panes = (panes if panes in self.NEXRAD_PANE_COUNTS
+                                    else 1)
+        codes = self._nexrad_product_codes()
+        saved = data.get("radar_nexrad_pane_prods")
+        saved = saved if isinstance(saved, list) else []
+        self._radar_nexrad_pane_prods = [
+            self._radar_nexrad_prod] + [
+            (saved[k] if k < len(saved) and saved[k] in codes
+             else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
+        self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
+                                                  False))
+        vals = data.get("radar_nexrad_thr_vals")
+        self._radar_nexrad_thr_vals = {}
+        for fam, spec in self.NEXRAD_THR_FAMILIES.items():
+            try:
+                v = float((vals or {}).get(fam, spec[5]))
+            except (TypeError, ValueError, AttributeError):
+                v = spec[5]
+            self._radar_nexrad_thr_vals[fam] = max(spec[1], min(spec[2], v))
         # Which imagery the globe drapes. The Sandwich — Evan's own
         # composite, GeoColor with the IR enhancement over the cold tops —
         # is the default at his word ("doing the sandwich would be cool
@@ -38894,6 +39636,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if icao not in NEXRAD_SITES:
             viewer.set_status("pick a site")
             return
+        self._nexrad_panes_reload()
         if not force and sig == self._nexrad_panel_sig:
             if in_flight:
                 return                       # this very load is on its way
@@ -38915,7 +39658,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # flipped through and Save exported. Depth 1 keeps the newest wall.
         viewer.begin(f"{icao} · {self._nexrad_product_label(code)} ({code}) · "
                      f"last {n} scans", depth=1 if code == "NVW" else n,
-                     new_ground=prev is None or prev[:2] != sig[:2])
+                     new_ground=prev is None or prev[:2] != sig[:2],
+                     code=code)
         viewer.set_fps(self._nexrad_fps_value())
         self._nexrad_spawn(icao, code, n, wwa)
 
@@ -38992,6 +39736,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 and listed <= held):
             viewer.finish()              # nothing newer on the feed
             return
+        self._nexrad_panes_reload(refresh=True)
         self._nexrad_spawn(*sig)
 
     # ---- COD's side buttons on the NEXRAD pane -------------------------
@@ -39147,12 +39892,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         proc.finished.connect(self._on_nexrad_panel_finished)
         self._nexrad_proc = proc
         self._nexrad_buf = ""
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              SCRIPT_FILES["radar_nexrad"])
-        args = [script, icao, code, "--panel", "--frames", str(n)]
-        if not wwa:
-            args.append("--no-wwa")
-        _start_lane(proc, sys.executable, args)
+        _start_lane(proc, sys.executable,
+                    self._nexrad_panel_args(icao, code, n, wwa))
 
     def _nexrad_fps_value(self):
         try:
