@@ -2870,12 +2870,31 @@ def _fan_model_of(spec):
     return ""
 
 
+# What the engines print per FRAME, which is bookkeeping and not narration. A
+# still landing in its staging folder ("✅ Saved: …/.stage-005/…") quoted
+# under the grid read as "the piece is finished" while every square was still
+# dark (Evan, 2026-09-21: "it appears as if the process finished, but no
+# models are appearing"). How far the piece has got is _fan_drawn's to say.
+_FAN_NOISE = ("ANIM_", "PROGRESS", "\u2705", "=====")
+_FAN_LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ [A-Z]+ ")
+
+
 def _fan_last_line(owner):
     """The forecast engine's latest narration line, trimmed; "" if silent."""
     for ln in reversed(getattr(owner, "_fan_out", None) or []):
-        ln = str(ln).strip()
-        if ln and not ln.startswith("ANIM_"):
+        ln = _FAN_LOG_STAMP.sub("", str(ln).strip())
+        if ln and not ln.startswith(_FAN_NOISE):
             return ln if len(ln) <= 90 else ln[:89] + "…"
+    return ""
+
+
+def _fan_drawn(owner):
+    """'5 of 12 hours drawn', off the engine's own count (render_hours'
+    'PROGRESS … Rendered F015 (5/12)...'), or "" before the first lands."""
+    for ln in reversed(getattr(owner, "_fan_out", None) or []):
+        m = re.search(r"Rendered F\d+ \((\d+)/(\d+)\)", str(ln))
+        if m:
+            return f"{m.group(1)} of {m.group(2)} hours drawn"
     return ""
 
 
@@ -2898,9 +2917,10 @@ def _fan_activity(owner):
         secs = int(extra + (time.time() - begun if begun else 0))
         if secs < 0:
             secs = 0
-        line = _fan_last_line(owner)
+        tail = " — ".join(t for t in (_fan_drawn(owner),
+                                      _fan_last_line(owner)) if t)
         return (f"Downloading {who} · {secs // 60}:{secs % 60:02d}"
-                + (f" — {line}" if line else ""))
+                + (f" — {tail}" if tail else ""))
     parked = getattr(owner, "_fan_parked", None) or {}
     if parked:
         rec = next(reversed(list(parked.values())))
@@ -3074,6 +3094,34 @@ def _fan_drop_parked(owner):
         pass
 
 
+# A PAUSED PIECE IS A WHOLE RENDER'S MEMORY, FROZEN. On 2026-09-21 an East
+# Pacific Blend piece -- the engine and its six frame workers -- sat stopped
+# for fifty minutes holding 3.6 GB while the page was elsewhere. Resuming it
+# saves only the frames it was drawing: what it had DOWNLOADED is on disk
+# either way (fb_fcst_cache, and the Blend's ICON fields since that day). So
+# past this a pause is let go, and idle time continues that fan from its next
+# piece (_fan_later).
+FAN_PARK_MAX_S = 10 * 60
+
+
+def _fan_expire_parked(owner, now=None):
+    """Let go of a piece paused longer than FAN_PARK_MAX_S. The whole tree is
+    killed, not the engine alone: the next-piece prefetch child is the
+    engine's own fork, and nothing promises it dies with its parent."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return False
+    now = time.time() if now is None else now
+    rec = next(reversed(list(parked.values())))
+    if now - float(rec.get("paused_at") or now) < FAN_PARK_MAX_S:
+        return False
+    pid = _fan_pid(rec.get("proc"))
+    if pid > 0:
+        _fan_signal_under(pid, signal.SIGKILL)
+    _fan_drop_parked(owner)
+    return True
+
+
 def _fan_unpark(owner, key=None):
     """SIGCONT a paused piece and put it back on the lane. The lane must be
     empty. `key` None resumes whichever was paused last."""
@@ -3154,6 +3202,24 @@ def _fan_rewrite_fhr(command, a, b, step):
     return cmd
 
 
+def _fan_leading_run(missing, built, n):
+    """The first of `missing` (hours, in order), up to `n` of them, that make
+    ONE piece: no BUILT hour lies between any two. A piece is a single --fhr
+    range, so a piece that reached from a lost F000 to the next hour still
+    missing past F100 drew every hour in between again -- the whole fan's
+    download, to fill one square. A skipped hour between them is no reason to
+    stop: the engine declines it again, and draws nothing."""
+    if not missing:
+        return []
+    have = sorted(int(h) for h in (built or ()))
+    out = [missing[0]]
+    for h in list(missing[1:n]):
+        if any(out[-1] < x < h for x in have):
+            break
+        out.append(h)
+    return out
+
+
 def _fan_next_of(owner, spec):
     """The next piece of a fan we are NOT looking at, built by rewriting
     --fhr on the command it was already using. The card's combos stay where
@@ -3169,13 +3235,14 @@ def _fan_next_of(owner, spec):
     if not missing:
         return None
     chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
-    want = missing[:chunk]
+    want = _fan_leading_run(missing, warm["hours"], chunk)
     a, b = want[0], want[-1]
     step = int(spec.get("step") or 1) or 1
     if a == b:
         b = a + step
     base = list(spec.get("fan_command") or spec.get("command") or [])
-    after = missing[chunk:chunk + FAN_CHUNK_LATER]
+    after = _fan_leading_run(missing[len(want):],
+                             set(warm["hours"]) | set(want), FAN_CHUNK_LATER)
     piece = {
         "command": _fan_rewrite_fhr(base, a, b, step),
         "key": spec["key"],
@@ -3199,9 +3266,142 @@ def _fan_next_of(owner, spec):
     return piece
 
 
+# THE FANS A PERSON HAS LOOKED AT, newest first, kept so idle time can keep
+# them current: every fan's hours leave the page once they are older than
+# their model's cadence (_fan_lookup), and a fan nobody is looking at was
+# never rebuilt, so the one you opened this morning came back dark and paid
+# its whole download again while you waited. Evan, 2026-09-21: "filling in
+# idled app time with processing and downloading new model data, so that way
+# it can already be there when demanded". Derived from the picks themselves
+# (_fan_aim, _fan_tick) rather than a catalog of its own, which would be a
+# second place to say what matters. On disk beside the fan index, so a
+# relaunch keeps it.
+FAN_RECENT_MAX = 8
+_FAN_RECENT_HOME = PREVIEW_ROOT
+
+
+def _fan_recent_path():
+    """PREVIEW_ROOT/_fan_recent.json, or None under a test that has not moved
+    the preview root: a pytest pick must never land in the list the running
+    app builds from."""
+    if (os.environ.get("PYTEST_CURRENT_TEST")
+            and PREVIEW_ROOT == _FAN_RECENT_HOME):
+        return None
+    return os.path.join(PREVIEW_ROOT, "_fan_recent.json")
+
+
+def _fan_recent(owner):
+    """The recent list ([spec, ...], newest first), read from disk once per
+    process. Each key is derived again from its command, so a chart epoch
+    bumped since is the key the page asks for (fan_key); an entry whose
+    engine has gone is dropped."""
+    rec = getattr(owner, "_fan_recent_list", None)
+    if rec is not None:
+        return rec
+    rec = []
+    path = _fan_recent_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for s in data if isinstance(data, list) else []:
+                cmd = [str(a) for a in (s.get("command") or [])]
+                if (len(cmd) >= 2 and s.get("hours")
+                        and os.path.exists(cmd[1])):
+                    rec.append({**s, "command": cmd, "key": fan_key(cmd)})
+        except (OSError, ValueError, TypeError, AttributeError):
+            rec = []
+    try:
+        owner._fan_recent_list = rec
+    except AttributeError:
+        pass
+    return rec
+
+
+def _fan_note_recent(owner, spec, model=""):
+    """Put the fan on screen at the head of the recent list, and on disk.
+    A no-op when it already is: the rota ticks once a minute forever."""
+    if not spec or not spec.get("key") or not spec.get("command"):
+        return
+    rec = _fan_recent(owner)
+    hours = [int(h) for h in (spec.get("hours") or [])]
+    if rec and rec[0].get("key") == spec["key"] and rec[0].get("hours") == hours:
+        return
+    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
+                                      "label")}
+    entry.update(command=[str(a) for a in spec["command"]], hours=hours,
+                 model=model or _fan_model_of(spec), seen=time.time())
+    rec[:] = ([entry] + [s for s in rec if s.get("key") != spec["key"]]
+              )[:FAN_RECENT_MAX]
+    path = _fan_recent_path()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.part-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.replace(tmp, path)
+    except OSError as e:                                      # noqa: BLE001
+        logging.debug("fan rota: the recent list was not written (%s)", e)
+
+
+def _fan_card_model(owner):
+    """The model named on the card, or "" where there is no card (a test's
+    stand-in host)."""
+    try:
+        return str(owner.fcst_model.currentText())
+    except (AttributeError, RuntimeError):
+        return ""
+
+
+def _fan_is_blend(owner, spec):
+    """Is `spec` a FrostByte Blend fan? By the model it was aimed with, or
+    the --blend its recipe carries (the CONUS Blend's tier-alone and
+    HRRR-only products carry none, and are named by the model)."""
+    label = getattr(owner, "_FCST_BLEND_LABEL", "FrostByte Blend")
+    spec = spec or {}
+    return (str(spec.get("model") or "") == label
+            or "--blend" in [str(a) for a in (spec.get("command") or [])])
+
+
+def _fan_idle_queue(owner):
+    """What idle time builds, in order, once the fan on screen is whole.
+
+    THE BLEND FIRST, every time. It is the one that meshes models -- GFS
+    under ICON or the RRFS, every hour fetched twice -- so it is the slowest
+    to make on demand and the one most worth having made already (Evan,
+    2026-09-21). Within the Blend and then within everything else: a fan
+    the reader left part-built (_fan_later), then the Blend of the product
+    on screen (_fan_blend_twin, when the card is on another model), then the
+    fans looked at lately (_fan_recent), newest first. The fan on screen is
+    not here; it is the rota's own (_fan_tick)."""
+    on_key = (getattr(owner, "_fan_seen", None) or (None, None))[0]
+    later = list(getattr(owner, "_fan_later", None) or [])
+    twin = None
+    twin_of = getattr(owner, "_fan_blend_twin", None)
+    if callable(twin_of):
+        try:
+            twin = twin_of()
+        except Exception:                                     # noqa: BLE001
+            logging.debug("fan rota: no Blend twin", exc_info=True)
+    pool = later + ([twin] if twin else []) + list(_fan_recent(owner))
+    out, seen = [], {on_key}
+    for blend in (True, False):
+        for spec in pool:
+            key = (spec or {}).get("key")
+            if (not key or key in seen
+                    or _fan_is_blend(owner, spec) is not blend):
+                continue
+            seen.add(key)
+            out.append(spec)
+    return out
+
+
 def _fan_idle(owner):
-    """The model on screen needs nothing. Resume a paused piece, or the next
-    piece of a model the reader left, so idle time keeps downloading."""
+    """The model on screen needs nothing. Resume a paused piece, then take
+    the next piece of the first fan down _fan_idle_queue that is missing
+    hours, so idle time keeps downloading -- the Blend's first."""
     if not getattr(owner, "fan_prebuild_enabled", False):
         return False
     if getattr(owner, "_fan_proc", None) is not None:
@@ -3212,15 +3412,22 @@ def _fan_idle(owner):
         return False
     if _fan_unpark(owner):
         return True
-    later = getattr(owner, "_fan_later", None) or []
-    while later:
-        spec = later.pop(0)
+    later = getattr(owner, "_fan_later", None)
+    cool = getattr(owner, "_fan_fail", None) or {}
+    now = time.time()
+    for spec in _fan_idle_queue(owner):
+        key = spec["key"]
+        if now < (cool.get(key) or (0, 0.0))[1]:
+            continue            # it failed lately; it sits out as it would on screen
+        if len(spec.get("fan_hours") or spec.get("hours") or []) > FAN_MAX_FRAMES:
+            continue
         piece = _fan_next_of(owner, spec)
+        if piece is not None and not _may_start_lane(who="fan"):
+            return False
+        if later:               # whole, or about to be built: _fan_done files it again
+            later[:] = [s for s in later if s.get("key") != key]
         if piece is None:
             continue
-        if not _may_start_lane(who="fan"):
-            later.insert(0, spec)
-            return False
         owner._fan_build(piece)
         return True
     return False
@@ -3329,6 +3536,28 @@ GLOBE_BUILD_DEADLINE_S = 90 * 60
 # cadence and not above it.
 FAN_REFRESH_S = {"HRRR": 3600, "NAM 3km": 3600}
 FAN_DEFAULT_REFRESH_S = 6 * 3600
+# ...the same table by the name a recipe carries (--model; _FCST_MODEL_ARG),
+# because a fan's hours are judged by ITS model's cadence, not the card's
+# (_fan_cadence). Keep the two in step.
+FAN_REFRESH_ARG = {"hrrr": 3600, "nam3k": 3600}
+
+
+def _fan_cadence(key):
+    """How long a filed hour of the fan `key` stays current: its OWN model's
+    cycle cadence, read off the recipe -- the --model it names, or the GFS
+    for the regional adapters and polar discs, which name none.
+
+    It used to be the model on the CARD. That was the same answer while the
+    rota only built the fan on screen; once idle time builds others, a Blend
+    fan filed while the card sat on the HRRR was pruned an hour after each
+    piece landed, and rebuilt from the top every hour for as long as the
+    card stayed there."""
+    toks = str(key or "").split()
+    model = "gfs"
+    if "--model" in toks and toks.index("--model") + 1 < len(toks):
+        model = toks[toks.index("--model") + 1]
+    return FAN_REFRESH_ARG.get(model, FAN_DEFAULT_REFRESH_S)
+
 # A fan is N renders, not one, so both the deadline and the cooldown are
 # longer than the globe's — and there is a ceiling on how many frames the rota
 # will start unasked.
@@ -20045,10 +20274,14 @@ class WeatherLauncherApp(QMainWindow):
         The skip list keeps the cadence either way (see _fan_register): an
         hour a pinned run did not return is still asked for again once a
         cycle, since a soft-caught miss looks the same as a hole in the
-        model's ladder."""
+        model's ladder.
+
+        WHOSE cadence: the fan's own model, read off `key` (_fan_cadence),
+        not the model on the card -- idle time builds fans that are not on
+        screen."""
         if "--run" in str(key or "").split():
             return float("inf")
-        return self._fan_refresh_s()
+        return _fan_cadence(key)
 
     def _fan_lookup(self, key, max_age=None):
         """{hour: frame path} for `key`, or None when nothing usable is filed.
@@ -20169,6 +20402,7 @@ class WeatherLauncherApp(QMainWindow):
         if spec is None:
             return
         self._fan_seen = (spec["key"], 0.0)        # settled, as of now
+        _fan_note_recent(self, spec, _fan_card_model(self))
         if (getattr(self, "_fan_proc", None) is None
                 and _fan_unpark(self, spec["key"])):
             return
@@ -20237,6 +20471,9 @@ class WeatherLauncherApp(QMainWindow):
         This lane still runs one child at a time, so a click costs at most
         one render over the budget.
         """
+        # A pause held past its welcome is let go first, whatever else this
+        # tick decides (FAN_PARK_MAX_S).
+        _fan_expire_parked(self)
         # A PLEDGE is a ↻ Build press, and it covers the WHOLE fan (see
         # fb_codmodels._build_fan): every piece of a pledged fan starts as the
         # click it came from, until the fan is whole.
@@ -20265,6 +20502,9 @@ class WeatherLauncherApp(QMainWindow):
         except RuntimeError:
             return              # the window went away under a late signal
         if spec is None:
+            # Nothing on screen to build (a product this model cannot draw):
+            # that is idle time, not a reason to sit on it.
+            _fan_idle(self)
             return
         key = spec["key"]
         if key in pledged:
@@ -20297,11 +20537,14 @@ class WeatherLauncherApp(QMainWindow):
         # definition. See _fan_aim.
         if seen_at and now - seen_at < FAN_SETTLE_S:
             return
+        _fan_note_recent(self, spec, _fan_card_model(self))
         if spec["frames"] > FAN_MAX_FRAMES:
             pledged.discard(key)
+            _fan_idle(self)              # this one will not build; others may
             return
         cool = getattr(self, "_fan_fail", {})
         if now < cool.get(key, (0, 0.0))[1]:
+            _fan_idle(self)
             return
         piece = self._fan_next_piece(spec)
         if piece is None:
@@ -20341,7 +20584,9 @@ class WeatherLauncherApp(QMainWindow):
         # waited for); after that, longer pieces to pay the per-run startup
         # half as often. See FAN_CHUNK_LATER.
         chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
-        want = missing[:chunk]
+        # ...and only as far as the next hour already BUILT: a piece is one
+        # range, and one reaching across built hours draws them all again
+        want = _fan_leading_run(missing, warm["hours"], chunk)
         a, b = want[0], want[-1]
         step = spec.get("step", 1)
         if a == b:
@@ -20359,7 +20604,9 @@ class WeatherLauncherApp(QMainWindow):
         # FAN_CHUNK_LATER long whatever this one was — the hint has to name
         # the window the next run will actually ask for, or it prefetches
         # half of it.
-        after = missing[chunk:chunk + FAN_CHUNK_LATER]
+        after = _fan_leading_run(missing[len(want):],
+                                 set(warm["hours"]) | set(want),
+                                 FAN_CHUNK_LATER)
         if piece is not None and after:
             a2, b2 = after[0], after[-1]
             if a2 == b2:
@@ -30789,6 +31036,59 @@ class WeatherLauncherApp(QMainWindow):
                 "label": f"{self.fcst_map_type.currentText()} — {region} "
                          + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
                             if by_min else f"F{a:03d}–F{b:03d}")}, None
+
+    def _fan_blend_twin(self):
+        """The FrostByte Blend's fan of the product on screen, as a recipe:
+        what idle time builds first once the fan on screen is whole (see
+        _fan_idle_queue). Evan, 2026-09-21: the Blend "would be slow because
+        you're having to mesh multiple models together, so this should be
+        priority for any model processed during idled time".
+
+        None when the Blend IS on screen (that fan is the rota's own), when
+        this region or product has no Blend (a polar disc, a product gap),
+        for the minute fans, and while a run is PINNED: a pin is a cycle of
+        the model on the card, and picking the Blend starts it from Latest.
+
+        Read off the card with the MODEL combo lent to the Blend and put
+        back, signals blocked, the way _ana_command borrows a row: nothing
+        is started and neither the saved pickers nor the page hear of it.
+        The window is the card's, cut at the Blend's reach, which is what the
+        slider does when the Blend is picked (_refresh_fcst_caps) -- so the
+        recipe and its key are the ones the page will ask for then."""
+        blend = self._FCST_BLEND_LABEL
+        cb = getattr(self, "fcst_model", None)
+        try:
+            if cb is None or cb.currentText() == blend or cb.findText(blend) < 0:
+                return None
+            region = self.fcst_region.currentText()
+            if not self._fcst_blend_region(region):
+                return None
+            if self._fcst_script_cmd(region)[1] in SUBH_FAN_CMDS:
+                return None
+            if (hasattr(self, "fcst_run")
+                    and self._fcst_run_stamps.get(self.fcst_run.currentText())):
+                return None
+        except (AttributeError, RuntimeError):
+            return None
+        was = cb.currentIndex()
+        blocked = cb.blockSignals(True)
+        spec = None
+        try:
+            cb.setCurrentIndex(cb.findText(blend))
+            lo, hi = self.fcst_rng.get()
+            b = min(int(hi), int(self._fcst_effective_max()))
+            # a region that cannot honor the pick draws the GFS under it
+            # (_fcst_model_for); that is not the Blend's fan
+            if b > int(lo) and self._fcst_model_for(region) == blend:
+                spec, _why = self._fcst_anim_spec(b=b)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            spec = None
+        finally:
+            cb.setCurrentIndex(was)
+            cb.blockSignals(blocked)
+        if spec:
+            spec["model"] = blend
+        return spec
 
     def _fan_generate(self, spec):
         """Put the fan `spec` describes in front of the reader: the one the

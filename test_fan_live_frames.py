@@ -161,9 +161,49 @@ def test_every_regional_fan_engine_announces_its_frames_and_can_skip_the_mp4():
         name = os.path.basename(path)
         assert 'os.environ.get("FB_FRAMES_LIVE")' in src, \
             f"{name} ignores FB_FRAMES_LIVE"
-        assert 'print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}"' in src, \
-            f"{name} never announces a frame"
+        # AS EACH FRAME LANDS (2026-09-21): the adapters announced every
+        # hour only after the last one was drawn, and a seven-minute Blend
+        # piece left the page's grid dark the whole time
+        assert "on_frame=_live_frame if live else None" in src, \
+            f"{name} announces its frames only at the end of the piece"
+        assert "wm.place_fan_frame(" in src, f"{name} never announces a frame"
         assert 'os.environ.get("FB_NO_MP4")' in src, f"{name} ignores FB_NO_MP4"
+
+
+def test_an_adapter_hour_is_placed_parked_and_announced_as_it_lands(
+        tmp_path, capsys):
+    """wm.place_fan_frame: a COPY into the anim folder under the hour's
+    index, with its own run-stamped sidecar and web proxy, the still parked
+    in the output dir as the adapters always kept it, and the ANIM_FRAME
+    line last -- the page must be able to decode the frame when it hears."""
+    import json
+    import weather_maps as wm
+    import fb_model_web
+    frames_dir, stage, keep = (tmp_path / "anim", tmp_path / ".stage-002",
+                               tmp_path / "out")
+    for d in (frames_dir, stage, keep):
+        d.mkdir()
+    name = "epac_wind_speed_f006_300mb_20260921_1800Z.png"
+    _png(stage / name, 900, 576)
+    (stage / (name + ".geo.json")).write_text(json.dumps(
+        {"axes_px": [10, 10, 800, 500], "extent": [-140.0, -75.0, 0.0, 35.0]}))
+
+    dst = wm.place_fan_frame(str(frames_dir), 2, 6, str(stage), [name],
+                             str(keep), run="2026092112")
+    assert dst == str(frames_dir / "frame_002.png"), "numbered by the hour's index"
+    assert os.path.isfile(dst) and os.path.isfile(keep / name), \
+        "the frame is a copy and the still is parked, as at the end of a piece"
+    assert not os.path.exists(stage / name)
+    assert fb_model_web.has_proxy(dst)
+    assert fb_model_web.run_stamp(dst) == "2026092112"
+    assert fb_model_web.geo(dst)["extent"] == [-140.0, -75.0, 0.0, 35.0]
+    assert capsys.readouterr().out.splitlines()[-1] == f"ANIM_FRAME 2 6 {dst}"
+
+    # an hour that yielded two files is left to the end-of-run move
+    _png(stage / "a.png"); _png(stage / "b.png")
+    assert wm.place_fan_frame(str(frames_dir), 3, 9, str(stage),
+                              ["a.png", "b.png"], str(keep)) is None
+    assert os.path.exists(stage / "a.png")
 
 
 def test_a_regional_adapter_skips_the_mp4_when_asked(tmp_path, monkeypatch,

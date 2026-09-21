@@ -302,9 +302,10 @@ def _resolve_run():
 
 
 def _apply_fhr(query):
-    """Inject the forecast valid time into an NCSS query when FHR > 0.
-    At FHR == 0 this is a no-op, preserving the original analysis request."""
-    if FHR > 0 and VALID_DT is not None:
+    """Inject the frame's valid time into an NCSS query: every forecast hour,
+    and hour 0 of a fan, which is the run's own F000 (see _set_hour). A still
+    at hour 0 carries none, preserving the original analysis request."""
+    if VALID_DT is not None:
         query.time(VALID_DT)
         logging.info(f"    -> F{FHR:03d}: requesting valid {VALID_DT:%Y-%m-%d %HZ}")
 
@@ -328,9 +329,10 @@ def _fx_title(title):
 
 
 def _stamp_date():
-    """Header/filename timestamp: the forecast VALID time when FHR > 0
-    (run + FHR), otherwise now (analysis, original behavior)."""
-    if FHR > 0 and VALID_DT is not None:
+    """Header/filename timestamp: the frame's VALID time (run + FHR, which is
+    the cycle time itself at hour 0 of a fan), otherwise now (analysis,
+    original behavior)."""
+    if VALID_DT is not None:
         return VALID_DT
     return datetime.now(timezone.utc)
 
@@ -752,7 +754,7 @@ def fetch_goes_wv():
     aborting the map."""
     side = 'east' if GOES_SIDE == 'east' else 'west'
     name = 'GOES-East' if side == 'east' else 'GOES-West'
-    if FHR > 0:
+    if FHR > 0 or wm.FORECAST_F000:
         logging.info("500wv at F%03d: using RH-simulated WV (%s is "
                      "observed-only, not valid at forecast hours).", FHR, name)
         return None, None
@@ -1172,7 +1174,7 @@ def _pipe(level, variable, cmap, title, cb_label, levels=None,
                               levels=levels,
                               wv_background=wv_background, plot_vort_max=plot_vort_max,
                               file_tag=(file_tag or _ft(variable)) + _fhr_tag(),
-                              run_date=_stamp_date() if FHR > 0 else None)
+                              run_date=_stamp_date() if VALID_DT is not None else None)
 
 
 def run_wind300():
@@ -1252,7 +1254,7 @@ def run_500wv():
     wm.fetch_goes_ch9 (see fetch_goes_wv). At forecast hours — or if the
     GOES-West fetch fails — generate_upper_air_map degrades to its RH-simulated
     WV shading. The title follows suit so the source is honest."""
-    wv_src = 'Simulated WV' if FHR > 0 else 'GOES-West WV (6.9µm)'
+    wv_src = 'Simulated WV' if (FHR > 0 or wm.FORECAST_F000) else 'GOES-West WV (6.9µm)'
     _pipe(50000, 'vorticity', 'RdBu_r',
           f'GFS 500mb Analysis — %SECTOR%: {wv_src} / Heights / Vort Max',
           'Vorticity (10⁻⁵ s⁻¹)', np.linspace(-25, 25, 51),
@@ -1539,7 +1541,7 @@ def run_thickness():
     wm.run_thickness_pipeline(
         title=_fx_title('GFS Analysis — %SECTOR%: MSLP & 1000–500 hPa Thickness'),
         file_tag=_ft('thickness') + _fhr_tag(),
-        run_date=_stamp_date() if FHR > 0 else None)
+        run_date=_stamp_date() if VALID_DT is not None else None)
 
 
 def _run_cape(kind, prod_title):
@@ -1550,7 +1552,7 @@ def _run_cape(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_cape_map(kind, catalog=wm.GFS_CATALOG,
-                         valid_dt=(valid if FHR > 0 else None),
+                         valid_dt=(valid if VALID_DT is not None else None),
                          title=_fx_title('GFS Analysis \u2014 %SECTOR%: ' + prod_title),
                          file_tag=_ft(kind) + _fhr_tag(), model_label='GFS')
 
@@ -1570,7 +1572,7 @@ def run_tropo():
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_tropo_map(catalog=wm.GFS_CATALOG,
-                          valid_dt=(valid if FHR > 0 else None),
+                          valid_dt=(valid if VALID_DT is not None else None),
                           title=_fx_title('GFS Analysis — %SECTOR%: Tropospheric Ducting (VHF/UHF)'),
                           file_tag=_ft('tropo') + _fhr_tag(), model_label='GFS')
 
@@ -1582,7 +1584,7 @@ def run_muli():
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_muli_map(catalog=wm.GFS_CATALOG,
-                         valid_dt=(valid if FHR > 0 else None),
+                         valid_dt=(valid if VALID_DT is not None else None),
                          title=_fx_title('GFS Analysis \u2014 %SECTOR%: MU Lifted Index & 850/500 mb Winds'),
                          file_tag=_ft('muli') + _fhr_tag(), model_label='GFS')
 
@@ -1594,7 +1596,7 @@ def _run_comp(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_composite_map(kind, catalog=wm.GFS_CATALOG,
-                              valid_dt=(valid if FHR > 0 else None),
+                              valid_dt=(valid if VALID_DT is not None else None),
                               title=_fx_title('GFS Analysis \u2014 %SECTOR%: ' + prod_title),
                               file_tag=_ft(kind) + _fhr_tag(), model_label='GFS')
 
@@ -1612,7 +1614,7 @@ def _run_capeshear(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_cape_shear_map(kind, catalog=wm.GFS_CATALOG,
-                               valid_dt=(valid if FHR > 0 else None),
+                               valid_dt=(valid if VALID_DT is not None else None),
                                title=_fx_title('GFS Analysis \u2014 %SECTOR%: ' + prod_title),
                                file_tag=_ft(kind) + _fhr_tag(), model_label='GFS')
 
@@ -1714,7 +1716,7 @@ def run_pwat():
     logging.info(f"{SECTOR_KEY} PWAT pipeline (GFS"
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
-    data = wm.fetch_gfs_pwat(US_EXTENT, valid_dt=(valid if FHR > 0 else None),
+    data = wm.fetch_gfs_pwat(US_EXTENT, valid_dt=(valid if VALID_DT is not None else None),
                              buffer=1.0)
     if not data:
         return
@@ -1951,7 +1953,15 @@ def main(argv=None):
         # stays single-model, or a chart titled 'GFS Fxxx Forecast'
         # would be showing someone else's forecast.
         wm.FORECAST_HOUR = h
-        VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        # IN A FAN, HOUR 0 IS THE RUN'S OWN F000: the model by itself at its
+        # cycle time, like every frame beside it. A THREDDS query with no
+        # time in it answers with the step nearest NOW, so at 18Z a 12Z
+        # fan's "F000" was its F006, pixel for pixel (2026-09-21), with the
+        # obs and imagery of the hour laid in. A still at hour 0 is still
+        # the analysis (VALID_DT None); wm.observed_now() reads the flag.
+        wm.FORECAST_F000 = bool(animate)
+        VALID_DT = ((RUN_DT + timedelta(hours=h))
+                    if (RUN_DT and (h > 0 or animate)) else None)
         wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
 
     def _out_for(i):
@@ -1970,29 +1980,43 @@ def main(argv=None):
     if animate and RUN_DT is not None:
         print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
 
-    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+    # LIVE FRAMES for the fan rota (FB_FRAMES_LIVE): each hour goes into the
+    # animation folder and is announced the moment it lands, not after the
+    # last one, so the model page lights its square then (wm.place_fan_frame).
+    # F000's still carries no _fNNN tag and a frame that failed shifts every
+    # later one, so the GUI cannot pair frames with hours by counting; this
+    # line is how it knows which hour each frame IS.
+    live = animate and bool(os.environ.get("FB_FRAMES_LIVE"))
+    placed = {}
+    run_tag = f"{RUN_DT:%Y%m%d%H}" if (live and RUN_DT is not None) else None
+
+    def _live_frame(i, h, names):
+        dst = wm.place_fan_frame(frames_dir, i, h, _out_for(i), names,
+                                 real_out, run=run_tag)
+        if dst:
+            placed[i] = dst
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
+                           on_frame=_live_frame if live else None)
 
     if animate:
         # Assemble in HOUR order, never completion order. Frame it, then park
         # the still in the real output dir (same keep-the-stills behavior as
-        # before the staging guard).
-        announce = bool(os.environ.get("FB_FRAMES_LIVE"))
+        # before the staging guard). A live hour is both already.
         for i, h in enumerate(hours):
             sdir = _out_for(i)
-            for fn in made.get(i, []):
-                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+            if i in placed:
+                frames.append(placed[i])
+            for k, fn in enumerate([] if i in placed else made.get(i, [])):
+                # by hour INDEX on the live road, the way place_fan_frame
+                # numbers, so the two can never hand one number to two hours
+                name = ((f"frame_{i:03d}.png" if k == 0
+                         else f"frame_{i:03d}_{k}.png") if live
+                        else f"frame_{len(frames):03d}.png")
+                dst = os.path.join(frames_dir, name)
                 shutil.copy2(os.path.join(sdir, fn), dst)
                 os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
-            # THE FAN ROTA'S CONTRACT (FB_FRAMES_LIVE, forecast_maps'
-            # ANIM_FRAME line): say which hour each frame IS. F000's still
-            # carries no _fNNN tag and a frame that failed shifts every later
-            # one, so the GUI cannot pair frames with hours by counting, and
-            # a piece it cannot pair is a piece it rebuilds. An hour that
-            # yielded more than one file is not announced, as there.
-            if announce and len(made.get(i, [])) == 1:
-                print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}",
-                      flush=True)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
             try:

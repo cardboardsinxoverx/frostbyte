@@ -793,6 +793,15 @@ def fan(win, monkeypatch, tmp_path):
     # The rota's look. A pre-built fan answers only a Generate that would draw
     # the same frames (see on_run_fcst); a Broadcast one renders instead.
     monkeypatch.setattr(win, "_saved_look_pref", "minimal", raising=False)
+    # IDLE TIME builds OTHER fans once the one on screen needs nothing: the
+    # Blend of the product on screen, the fans looked at lately
+    # (_fan_idle_queue). These tests are about the rota's gates for the fan
+    # ON SCREEN, so the queue starts empty; the idle fill has tests of its
+    # own (test_fan_idle_fill.py, and the Blend twin further down).
+    monkeypatch.setattr(win, "_fan_blend_twin", lambda: None, raising=False)
+    monkeypatch.setattr(win, "_fan_recent_list", [], raising=False)
+    win._fan_later = []
+    win._fan_parked = {}
     win.fan_prebuild_enabled = True
     win._fan_proc = None
     win._fan_seen = (None, 0.0)
@@ -925,6 +934,34 @@ def test_a_whole_fan_is_not_built_again_and_is_served_without_a_render(
     win.on_run_fcst()
     assert served and not spawned, "a whole fan still paid for a render"
     assert served[0][1] == spec["frames"]
+
+
+def test_idle_time_builds_the_blend_of_the_product_on_screen(fan, tmp_path,
+                                                             monkeypatch):
+    """Once the fan on screen is whole, idle time builds the FrostByte
+    Blend's fan of the same product (Evan, 2026-09-21: the Blend "should be
+    priority for any model processed during idled time") -- and under the
+    key the page asks for the moment the Blend is picked, or it is a fan
+    nothing ever shows. The card is left exactly where it was."""
+    win, built = fan
+    monkeypatch.delattr(win, "_fan_blend_twin")          # the real one
+    blend = win._FCST_BLEND_LABEL
+    was = win.fcst_model.currentText()
+    assert was != blend
+    _build_fan(win, tmp_path, len(win._fcst_anim_spec()[0]["hours"]),
+               name="anim_whole_screen")
+    _settle(win)
+    win._fan_tick()
+    assert built, "the fan on screen was whole and idle time did nothing"
+    twin = built[0]
+    assert twin["model"] == blend
+    assert win.fcst_model.currentText() == was, "the card's model moved"
+    win.fcst_model.setCurrentText(blend)
+    try:
+        assert twin["key"] == win._fcst_anim_spec()[0]["key"], \
+            "the Blend was built under a key the page never asks for"
+    finally:
+        win.fcst_model.setCurrentText(was)
 
 
 def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,

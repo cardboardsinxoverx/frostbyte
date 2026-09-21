@@ -42,6 +42,7 @@ import re
 import collections
 import shutil
 import sys
+import threading
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 import requests
@@ -1313,6 +1314,52 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
     finally:
         OUTPUT_DIR = keep_out
     return results
+
+
+def place_fan_frame(frames_dir, idx, hour, stage_dir, names, keep_dir,
+                    run=None):
+    """One rendered hour of a REGIONAL ADAPTER's --animate run, into its
+    animation folder the moment it exists, announced on the line the fan
+    rota reads (FB_FRAMES_LIVE):
+
+        ANIM_FRAME <index> <hour> <path>
+
+    The adapters' half of the live-frame contract; forecast_maps keeps its
+    own (_live_frame_move). The adapters used to announce every hour only
+    after the LAST hour of the piece was drawn, so a Blend piece over the
+    East Pacific (GFS and ICON fetched and feathered, seven minutes for
+    twelve hours) left the model page's grid dark the whole time while its
+    status line quoted each hour's "Saved" (Evan, 2026-09-21: "it appears as
+    if the process finished, but no models are appearing").
+
+    Same shape as the adapters' own end-of-run move: the frame is a COPY,
+    numbered by the hour's INDEX in the range, and the still is parked in
+    `keep_dir` as it always was. Its georeference sidecar (stamped with
+    `run`) and its web proxy are written before the line goes out, so the
+    page can place and decode the frame the moment it hears of it. Returns
+    the frame's path, or None when the hour is left to the end-of-run move:
+    it yielded more than one file, or none, or the copy failed."""
+    if len(names) != 1:
+        return None
+    src = os.path.join(stage_dir, names[0])
+    dst = os.path.join(frames_dir, f"frame_{idx:03d}.png")
+    try:
+        shutil.copy2(src, dst)
+    except OSError as e:
+        logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
+        return None
+    try:
+        import fb_model_web
+        fb_model_web.adopt_sidecar(src, dst, run)
+        fb_model_web.make_proxies([dst])
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"F{hour:03d}: no frame sidecar or proxy ({e})")
+    try:
+        os.replace(src, os.path.join(keep_dir, names[0]))
+    except OSError as e:
+        logging.debug(f"F{hour:03d}: still left in its stage ({e})")
+    print(f"ANIM_FRAME {idx} {hour} {dst}", flush=True)
+    return dst
 
 
 def save_map_buf(buf, out_path):
@@ -6040,10 +6087,11 @@ def fetch_and_plot_wpc_fronts(ax, extent):
         logging.info("WPC fronts skipped: the drawn-front feed is "
                      "current-issuance only, no archive at past hours.")
         return 0
-    if FORECAST_HOUR > 0:
+    if not observed_now():
         # Same reason in the other direction: the feed is valid NOW, so
         # stamping it on an F096 frame draws today's fronts over next
-        # week's model field.
+        # week's model field -- or, at hour 0 of a run, over the cycle
+        # time's own field.
         logging.info(f"WPC fronts skipped at F{FORECAST_HOUR:03d}: the drawn "
                      f"fronts are valid at analysis time, not this frame.")
         return
@@ -6277,6 +6325,8 @@ def stamp_metar_temperatures(ax, extent=None, obs=None, **kw):
 
     Ordering is freshest first, so where two stations are too close for both to
     get a slot, the more recent report keeps it."""
+    if not observed_now():
+        return 0            # hour 0 of a forecast run: see observed_now
     if extent is None:
         extent = EXTENT
     if obs is None:
@@ -6304,7 +6354,7 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
         logging.info("WPC pressure centers skipped: the drawn H/L feed is "
                      "current-issuance only, no archive at past hours.")
         return 0
-    if FORECAST_HOUR > 0:
+    if not observed_now():
         # The H/L are analysis-time centers; the model's own forecast lows
         # are already in the isobars on a forecast frame, and these would
         # sit wherever the systems WERE.
@@ -7718,6 +7768,11 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     All the adapter extents share the feeds' -180..180 longitude convention
     (positive-east ≤ 180, straddling 0, or negative), none cross the dateline,
     so the plain bbox filter is correct without any longitude wrapping."""
+    # Hour 0 of a forecast run is the model by itself (see observed_now):
+    # obs valid now, folded into a field valid at the cycle time, would be
+    # neither.
+    if not observed_now():
+        return [], []
     # Build the (moderately expensive, now cached) water mask once and share
     # it; both passes fall back to computing their own if this is None.
     # _water_weight is internally defensive — it returns None rather than
@@ -11195,12 +11250,25 @@ _ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
 # and a chart titled "GFS F096 Forecast" that is 97% ICON is simply mislabeled.
 # So the tier is analysis-only, and a forecast frame stays single-model.
 FORECAST_HOUR = 0
-# Whether hour 0 is itself a FORECAST frame. For a regional adapter it is not
-# -- its hour 0 is the analysis, titled as one -- but forecast_maps' hour 0 is
-# the run's own F000, one frame of a fan whose other frames all say which hour
-# they are, and it sets this. Read by the minimal header's FHxxx (see
-# draw_glass_map_header).
+# Whether hour 0 is itself a FORECAST frame. For a regional adapter's still it
+# is not -- its hour 0 is the analysis, titled as one -- but forecast_maps'
+# hour 0 is the run's own F000, one frame of a fan whose other frames all say
+# which hour they are, and it sets this; so do the adapters, for hour 0 of an
+# --animate run (their _set_hour). Read by the minimal header's FHxxx (see
+# draw_glass_map_header) and by observed_now().
 FORECAST_F000 = False
+
+
+def observed_now():
+    """May layers made of OBSERVATIONS go on the frame being drawn -- obs
+    folded into the grids, METAR stamps, real satellite water vapor, WPC's
+    drawn fronts and centers? Only on an analysis. A forecast hour is not
+    one, and neither is hour 0 of a forecast run (FORECAST_F000): that frame
+    is the model by itself at its cycle time, which at 18Z is six hours
+    before the obs. Evan, 2026-09-21: "the first chart of a model run IS the
+    analysis instead of the model by itself". An archive hour (ANALYSIS_DT)
+    is each feed's own question: some have archives and some do not."""
+    return not (FORECAST_HOUR or FORECAST_F000)
 # Minutes into the run, on a sub-hourly frame (0 = not one). Set beside
 # FORECAST_HOUR by forecast_maps' minute runs; read by the minimal header.
 FORECAST_MINUTE = 0
@@ -11256,21 +11324,105 @@ def _icon_url(model, run_dt, fhr, var_dir, var_up, level_mb=None):
     return _ICON_DIR.format(model=model, hh=run_dt.hour, var=var_dir) + fname
 
 
+_icon_http = threading.local()
+
+
+def _icon_session():
+    """One requests.Session per THREAD of each process, so a frame's fields
+    ride kept-alive connections instead of a fresh TLS handshake apiece. The
+    pid is checked because frame workers are forked: a pooled socket carried
+    across a fork would be two readers on one stream."""
+    s = getattr(_icon_http, 'session', None)
+    if s is None or getattr(_icon_http, 'pid', None) != os.getpid():
+        s = _icon_http.session = requests.Session()
+        _icon_http.pid = os.getpid()
+    return s
+
+
+def _icon_cache_key(url):
+    """fb_fcst_cache key for one DWD file, or None. A posted file never
+    changes, so its name is the whole recipe and the cycle in the name is the
+    cache folder. The mesh files (time-invariant CLAT/CLON) describe the same
+    grid on every cycle, so they are keyed without one and fetched once."""
+    try:
+        import fb_fcst_cache as fc
+    except Exception:                                         # noqa: BLE001
+        return None
+    name = url.rsplit('/', 1)[-1]
+    model = 'icon-eu' if name.startswith('icon-eu') else 'icon'
+    if 'time-invariant' in name:
+        return fc.key(model, 'static', 'dwd',
+                      {'file': re.sub(r'_\d{10}_', '_', name)},
+                      ext='grib2.bz2')
+    m = re.search(r'_(\d{10})_', name)
+    return (fc.key(model, m.group(1), 'dwd', {'file': name}, ext='grib2.bz2')
+            if m else None)
+
+
+def _icon_grib(blob):
+    """The GRIB bytes inside a DWD .bz2, or None when they are not a whole
+    message (a truncated reply, a cache entry cut short by a full disk)."""
+    import bz2 as _bz2
+    try:
+        raw = _bz2.decompress(blob)
+    except Exception:                                         # noqa: BLE001
+        return None
+    return raw if raw[:4] == b'GRIB' and raw[-4:] == b'7777' else None
+
+
 def _icon_download(url):
     """Download a DWD .grib2.bz2, decompress to a temp .grib2, return the path
-    (or None on 404 / failure)."""
-    import bz2 as _bz2
+    (or None on 404 / failure).
+
+    KEPT ON DISK (fb_fcst_cache) since 2026-09-21. DWD's open data has no
+    subsetting: every field is the whole planet, 2.5-4.3 MB, and measured that
+    afternoon each one took 10-20 s to arrive (0.2-0.4 MB/s) against 0.1 s to
+    decompress and under 0.2 s to decode. A FrostByte Blend frame over the
+    East Pacific reads ten of them (five fields at 300 and 500 hPa), so the
+    Blend was slow on the WIRE, and it paid again for the same fields in every
+    product that shares a level (300 mb wind, divergence and humidity all read
+    300 hPa) and in every re-render. What is kept is the file as posted,
+    checked whole before it is kept."""
     import tempfile
-    try:
-        r = requests.get(url, timeout=150)
-        if r.status_code != 200 or not r.content:
+    k = _icon_cache_key(url)
+    raw = None
+    if k:
+        try:
+            import fb_fcst_cache as fc
+            blob = fc.lookup(k)
+            raw = _icon_grib(blob) if blob else None
+        except Exception:                                     # noqa: BLE001
+            raw = None
+    if raw is None:
+        try:
+            r = _icon_session().get(url, timeout=150)
+            if r.status_code != 200 or not r.content:
+                return None
+            raw = _icon_grib(r.content)
+            if raw is None:
+                return None
+            if k:
+                import fb_fcst_cache as fc
+                fc.store(k, r.content)
+        except Exception:                                     # noqa: BLE001
             return None
-        raw = _bz2.decompress(r.content)
-    except Exception:
-        return None
     tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
     tf.write(raw); tf.close()
     return tf.name
+
+
+def _icon_download_many(urls):
+    """_icon_download for several files AT ONCE, in order ([path | None]).
+    Each DWD connection runs at a fraction of the line, so a level's five
+    fields side by side arrive in about the time of the slowest one. Threads,
+    not processes: the wait is the network, and bz2 lets go of the GIL while
+    it decompresses. Decoding stays with the caller, in its own thread."""
+    urls = list(urls)
+    if len(urls) <= 1:
+        return [_icon_download(u) for u in urls]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(5, len(urls))) as ex:
+        return list(ex.map(_icon_download, urls))
 
 
 def _icon_decode(path, want_coords):
@@ -11310,14 +11462,17 @@ def _icon_global_coords():
         paths = []
         try:
             out = []
-            for var in ('clat', 'clon'):
-                url = (_ICON_DIR.format(model='icon', hh=cyc.hour, var=var)
-                       + f"icon_global_icosahedral_time-invariant_{cyc:%Y%m%d%H}"
-                       f"_{var.upper()}.grib2.bz2")
-                p = _icon_download(url)
+            # both at once, and off the disk after the first time: the mesh
+            # never changes, so _icon_download keys these files without the
+            # cycle (they used to cost every new process ~20 s of download)
+            got = _icon_download_many(
+                _ICON_DIR.format(model='icon', hh=cyc.hour, var=var)
+                + f"icon_global_icosahedral_time-invariant_{cyc:%Y%m%d%H}"
+                f"_{var.upper()}.grib2.bz2" for var in ('clat', 'clon'))
+            paths = [p for p in got if p]
+            for var, p in zip(('clat', 'clon'), got):
                 if p is None:
                     raise RuntimeError(f"{var} unavailable")
-                paths.append(p)
                 out.append(_icon_decode(p, want_coords=False)[0])
             clat, clon = out
             clon = np.where(clon > 180, clon - 360, clon)
@@ -11449,24 +11604,31 @@ def fetch_icon_upper(level_pa, extent, run=None):
     raw = {}
     lat = lon = None
     try:
-        for var_dir, var_up in want:
-            p = _icon_download(_icon_url(model, cyc, fhr, var_dir, var_up, mb))
-            if p is None:
-                if var_up in ('FI', 'T'):
-                    logging.warning(f"ICON {model} missing {var_up}; GFS-only.")
-                    return None
-                raw[var_up] = None
-                continue
-            try:
+        # the level's fields side by side (and off the disk once kept, see
+        # _icon_download), decoded here one at a time
+        got = _icon_download_many(
+            [_icon_url(model, cyc, fhr, var_dir, var_up, mb)
+             for var_dir, var_up in want])
+        try:
+            for (var_dir, var_up), p in zip(want, got):
+                if p is None:
+                    if var_up in ('FI', 'T'):
+                        logging.warning(f"ICON {model} missing {var_up}; "
+                                        f"GFS-only.")
+                        return None
+                    raw[var_up] = None
+                    continue
                 vals, la, lo = _icon_decode(p, want_coords=not is_global)
-            finally:
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-            raw[var_up] = vals
-            if not is_global and lat is None:
-                lat, lon = la, np.where(lo > 180, lo - 360, lo)
+                raw[var_up] = vals
+                if not is_global and lat is None:
+                    lat, lon = la, np.where(lo > 180, lo - 360, lo)
+        finally:
+            for p in got:
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
         if is_global:
             lat, lon = coords
     except Exception as e:
@@ -11544,25 +11706,30 @@ def fetch_icon_surface(extent, run=None):
     raw = {}
     lat = lon = None
     try:
-        for var_dir, var_up in want:
-            p = _icon_download(_icon_url(model, cyc, fhr, var_dir, var_up))
-            if p is None:
-                raw[var_up] = None
-                if var_up in ('T_2M', 'PMSL'):
-                    logging.warning(f"ICON {model} missing {var_up}; GFS-only "
-                                    f"surface.")
-                    return None
-                continue
-            try:
+        # side by side, as fetch_icon_upper does
+        got = _icon_download_many(
+            [_icon_url(model, cyc, fhr, var_dir, var_up)
+             for var_dir, var_up in want])
+        try:
+            for (var_dir, var_up), p in zip(want, got):
+                if p is None:
+                    raw[var_up] = None
+                    if var_up in ('T_2M', 'PMSL'):
+                        logging.warning(f"ICON {model} missing {var_up}; "
+                                        f"GFS-only surface.")
+                        return None
+                    continue
                 vals, la, lo = _icon_decode(p, want_coords=not is_global)
-            finally:
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-            raw[var_up] = vals
-            if not is_global and lat is None:
-                lat, lon = la, np.where(lo > 180, lo - 360, lo)
+                raw[var_up] = vals
+                if not is_global and lat is None:
+                    lat, lon = la, np.where(lo > 180, lo - 360, lo)
+        finally:
+            for p in got:
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
         if is_global:
             lat, lon = coords
     except Exception as e:
@@ -21810,7 +21977,10 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
         UA_WANT_OMEGA = False
 
     sat_ds, sat_var, wv_composite = None, None, None
-    if wv_background:
+    # REAL imagery only on an analysis (observed_now): a forecast frame's
+    # water vapor is the model's own, simulated from its humidity below, and
+    # the satellite shot is of the sky NOW, not of the hour on the frame.
+    if wv_background and observed_now():
         if SECTOR_KEY is not None:
             # SPC sub-sector: a single near-nadir bird (GOES-West for the 3 western
             # sectors, GOES-East for the rest) reprojected to PlateCarree, INSTEAD of
