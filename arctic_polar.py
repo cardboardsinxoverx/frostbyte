@@ -75,6 +75,7 @@ import weather_maps as wm
 import fb_softfail            # a moved frame keeps its lost-layer sidecar
 import arctic_weather_maps as arc   # reuse its PURE helpers + station list
 from fb_legend import attach_legend   # single-draw legend attach
+import fb_polar_declutter as declutter   # lettering kept off itself
 try:
     from fb_watermark import draw_map_watermark
 except Exception:
@@ -347,8 +348,10 @@ def _make_disc(lat_min, lon0):
     proj = ccrs.NorthPolarStereo(central_longitude=lon0)
     fig = plt.figure(figsize=(13, 13.6), facecolor=wm.FIG_BG_COLOR)
     # Bottom raised (0.075 → 0.103) so the OUTSIDE-rim longitude labels clear
-    # the colorbar row below the disc.
-    ax = fig.add_axes([0.045, 0.103, 0.91, 0.775], projection=proj)
+    # the colorbar row below the disc; top lowered (0.878 → 0.867) so the rim
+    # label at 12 o'clock clears the header's rule and the source chip clears
+    # the rim (both touched, 2026-09-21).
+    ax = fig.add_axes([0.045, 0.103, 0.91, 0.764], projection=proj)
     ax.set_extent([-180, 180, lat_min, 90], ccrs.PlateCarree())
 
     # Round boundary, edged in the FrostByte glass accent via the same helper
@@ -636,6 +639,7 @@ def _draw_stations(ax, lat_min):
     """White dot for every station on the disc; label the curated majors with
     offset-point annotations (stable in screen space, unlike +lat offsets that
     stretch/shrink with the stereographic scale)."""
+    names = []
     for s in arc.ARCTIC_STATIONS:
         if s['lat'] < lat_min:
             continue
@@ -643,12 +647,17 @@ def _draw_stations(ax, lat_min):
                 markersize=4.5, transform=ccrs.PlateCarree(), zorder=7)
         if s['name'] in LABELLED:
             dx, dy = _LABEL_OFFSETS.get(s['name'], (0, 7))
-            ax.annotate(s['name'], xy=(s['lon'], s['lat']),
+            names.append(ax.annotate(s['name'], xy=(s['lon'], s['lat']),
                         xycoords=ccrs.PlateCarree()._as_mpl_transform(ax),
                         xytext=(dx, dy), textcoords='offset points',
                         fontsize=8.5, color='white', ha='center', va='bottom', zorder=10,
                         path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
-                        annotation_clip=True)
+                        annotation_clip=True))
+    ax._fb_names = names   # yield to the jet tags (fb_polar_declutter)
+
+
+# Top edge of the colorbar row (figure fraction); the jet key sits on it.
+_CBAR_TOP = 0.062
 
 
 def _cbar(fig, ax, cf, label, ticks=None):
@@ -664,7 +673,7 @@ def _cbar(fig, ax, cf, label, ticks=None):
     position rather than hardcoded — robust to figure/latmin layout changes."""
     ax.apply_aspect()                      # settle the equal-aspect box first
     pos = ax.get_position()
-    cax = fig.add_axes([pos.x0, 0.042, pos.width, 0.020])
+    cax = fig.add_axes([pos.x0, _CBAR_TOP - 0.020, pos.width, 0.020])
     cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extendfrac=0.012)
     cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT,
                  labelpad=8, path_effects=wm.TEXT_OUTLINE)
@@ -727,6 +736,12 @@ def _finish(fig, ax, cf, cbar_label, title, valid_dt, product, lat_min, src_line
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     tag = f"arc_polar_{product}" + (f"_f{_FHR:03d}" if _FHR > 0 else "")
     out = os.path.join(wm.OUTPUT_DIR, f"{tag}_{valid_dt.strftime('%Y%m%d_%H%MZ')}.png")
+    # Last, with every piece of lettering on the page: contour labels the
+    # square axes put outside the circle, or on other lettering, go.
+    try:
+        declutter.drop_stray_labels(ax, getattr(ax, '_fb_names', ()))
+    except Exception as _e:                               # noqa: BLE001
+        logging.warning(f"label declutter skipped: {_e}")
     plt.savefig(out, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Saved without weather_maps.save_map_buf, so its sidecar hook is called
@@ -1085,15 +1100,18 @@ def render_jet300(lat_min, lon0, valid_dt):
             if hasattr(wm, 'reset_label_anchors'):
                 wm.reset_label_anchors()
             wm.register_label_anchors((c['lon'], c['lat']) for c in cores)
-            _reach = max(0.4, 0.012 * 360.0)
+            _tags = []
             for c in cores:
                 _col = wm.JET_SUP_COLOR if c.get('superposed') else wm.JET_CLASS_COLORS[c['cls']]
                 _tag = 'SUP' if c.get('superposed') else wm.JET_CLASS_NAMES[c['cls']]
                 ax.plot(c['lon'], c['lat'], marker='*', markersize=17, color=_col,
                         markeredgecolor='black', markeredgewidth=1.5, zorder=5.2,
                         transform=ccrs.PlateCarree(), clip_on=True)
-                wm.place_map_label(ax, c['lon'], c['lat'], f"{_tag} {c['kt']:.0f} kt",
-                                   color=_col, fontsize=10, reach=_reach, zorder=5.3)
+                _tags.append((c['lon'], c['lat'], f"{_tag} {c['kt']:.0f} kt",
+                              _col, wm.TEXT_OUTLINE))
+            # Placed in PIXELS: place_map_label dodges in degrees, and a
+            # degree of longitude is nothing near the pole (tags stacked).
+            declutter.place_tags(ax, _tags, fontsize=10, zorder=5.3)
             # Legend (classes present at jet grade only).
             _fxo = [pe.Stroke(linewidth=4, foreground='black'), pe.Normal()]
             handles = []
@@ -1111,7 +1129,9 @@ def render_jet300(lat_min, lon0, valid_dt):
                                              markersize=12, lw=0, markeredgecolor='black',
                                              label='Jet max (kt)', path_effects=_fxo))
             if handles:
-                leg = ax.legend(handles=handles, loc='lower right',
+                # In the figure's corner, off the disc and its rim labels.
+                leg = ax.legend(handles=handles,
+                                **declutter.corner_legend(fig, _CBAR_TOP),
                                 facecolor=wm.LAND_COLOR, edgecolor='black',
                                 labelcolor='white', fontsize=10,
                                 title="Jet Stream Cores", fancybox=True)
