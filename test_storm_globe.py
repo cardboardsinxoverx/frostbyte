@@ -3504,6 +3504,9 @@ def test_the_marks_thin_out_rather_than_pile_up(page):
                               preventDefault: function () {}});
         r.reset();
       }
+      // the last coarse wheel frame is queued for the next animation frame
+      // (motionDraw); draw it, THEN clear, so only the settled frame is read
+      r.frames();
       reset(); r.settle();
       const zoomed = marks();
       console.log(JSON.stringify({world: world.length, zoomed: zoomed.length,
