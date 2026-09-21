@@ -619,8 +619,11 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     lw, lh = sector_map._loop_raster(400, 300, frames)
     assert (lw, lh) != (400, 300) and lw * lh * 4 * frames <= 4 << 20
     assert set(fake.sizes) == {(lw, lh)}
-    assert asked == [(lw, lh)]
-    assert len(asked_times[0]) == frames, "the sweeps did not cover the loop"
+    # Every ask on the loop's grid: the loop's own pass, and the newest
+    # frame's early one that runs alongside the loop (see _early).
+    assert asked and set(asked) == {(lw, lh)}, asked
+    assert [len(t) for t in asked_times].count(frames) == 1, \
+        "the sweeps did not cover the loop"
     assert len(out) == frames
     drawn = sector_map._qimage_to_array(out[-1][0][0][1])
     assert drawn.shape[:2] == (lh, lw)
@@ -729,3 +732,64 @@ def test_the_row_by_row_digest_is_the_whole_raster_digest():
     b = a.copy()
     b[..., 3] = 0                                   # alpha is not the picture
     assert sector_map._rgb_digest(b) == whole
+
+
+def test_the_newest_frame_gets_its_lightning_before_the_loop_lands(
+        monkeypatch):
+    """The loop's overlays wait for the whole loop (they are chosen by the
+    frames' own times), which on a deep loop left the lightning switch doing
+    visibly nothing for a couple of minutes. The newest frame's time is known
+    as soon as the still lands, so its flashes are fetched alongside the loop
+    -- on the LOOP's window, so it does not change look when the full pass
+    redraws it -- and that frame is redrawn while the loop is still coming.
+    """
+    w, h = 64, 48
+    ext = [-100.0, -80.0, 25.0, 40.0]
+    m = _SatMapStandIn("goes-19", ext, w, h, frames=48)
+    m._overlay_glm = True
+    newest = _STAMPS[-1]
+    when = sector_map._ts_to_dt(newest)
+    monkeypatch.setattr(
+        sector_map, "fetch_map_imagery_multi",
+        lambda *a, **k: (None if k.get("cache_only") else
+                         (np.full((h, w, 4), 90, np.uint8), newest,
+                          "GeoColor", None)))
+    asked, early_drawn = [], threading.Event()
+    flash = {"lon": np.array([-90.0]), "lat": np.array([32.0]),
+             "time": np.array([np.datetime64(when.replace(tzinfo=None), "ns")
+                               - np.timedelta64(5, "s")])}
+
+    def _glm(bird, times, extent=None, window_s=None, budget=None,
+             keep_going=None):
+        asked.append((list(times), window_s))
+        return flash, window_s
+
+    monkeypatch.setattr(sector_map, "fetch_glm_flashes_loop", _glm)
+    real_emit = m._emit_imagery
+
+    def _emit(pairs, caption, token):
+        real_emit(pairs, caption, token)
+        if any("GLM flash" in p[1] for p in pairs):
+            early_drawn.set()
+
+    m._emit_imagery = _emit
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        # The loop does not land until the newest frame has its flashes.
+        assert early_drawn.wait(10), "no lightning before the loop landed"
+        return [(np.full((h, w, 4), 40 + i, np.uint8), ts, "GeoColor", None)
+                for i, ts in enumerate(_STAMPS)]
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    first_times, first_window = asked[0]
+    assert first_times == [when]
+    assert first_window == sector_map.glm_window_for([None] * 48)
+    # and the finished loop's own pass still covers every frame
+    assert len(asked[-1][0]) == 4
+    assert "GLM flash" in frames[-1][1]

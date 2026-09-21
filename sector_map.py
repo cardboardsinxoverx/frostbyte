@@ -8915,7 +8915,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     (f"{bird} \u00b7 {source}", ts,
                      _res_note(ext, arr.shape[1])))
 
-        def _overlays(loop, grid=None, keep_going=None, need=None):
+        def _overlays(loop, grid=None, keep_going=None, need=None,
+                      span_n=None):
             """The overlay sets for a loop, fetched ONCE and handed to every
             frame in it.
 
@@ -8936,6 +8937,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             across the span, so each frame still draws only what fell in the
             window ending at IT (a flash drawn at a time it did not happen is
             worse than no flash) -- but every frame has one.
+
+            `span_n` sizes the GLM window for a loop of that many frames when
+            only its newest is in hand (the early pass in _work), so the
+            newest frame wears the same window before the loop lands as after.
             """
             frames = list(loop or ()) if need is None else list(need)
             got = {"radar": (), "glm": None,
@@ -8944,7 +8949,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     if t is not None]
             span = [t for t in (_ts_to_dt(f[1]) for f in loop or ())
                     if t is not None] or when
-            got["glm_window"] = glm_window_for(span)
+            got["glm_window"] = glm_window_for(
+                span if span_n is None else [None] * int(span_n))
             if radar_on and when:
                 # On the grid the frames LANDED on: _alpha_over skips an
                 # overlay whose shape is not the frame's, and a clamped or
@@ -9104,7 +9110,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # bridge (above) -- that frame is doing this job already.
             if not _wanted():
                 return None
-            first = None
+            first, first_bare = None, False
             if hit is None:
                 first = fetch_map_imagery_multi(ids, ext, lw, lh, product,
                                                 keep_going=_wanted)
@@ -9129,6 +9135,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                             self._emit_imagery(out, "", token)
                     else:
                         pairs, cap, strip = _frame(*first)
+                        first_bare = True
                         # Say the animation is still coming. Play works off
                         # the frames that have landed, so pressing it on the
                         # still looks like a dead button unless the caption
@@ -9218,6 +9225,48 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                            strip_l)
                 self._emit_imagery(out, "", token)
 
+            # THE NEWEST FRAME GETS ITS LIGHTNING FIRST. The loop's overlays
+            # can only be pulled once the whole loop has landed (they are
+            # chosen by the frames' own times), and on a deep loop that is a
+            # minute of tile blocks and then another of GLM granules -- two
+            # minutes of a lightning switch that visibly did nothing. The
+            # newest frame's time is known now, and its sweep and its one
+            # window of flashes are a few granules, so they are fetched
+            # alongside the loop and that frame is redrawn the moment they
+            # land. The window is the LOOP's (span_n), so the frame does not
+            # change look when the full pass redraws it; that pass still
+            # redraws it, off the same fetch as every other frame.
+            done = [False]
+
+            def _early():
+                try:
+                    ov = _overlays([first], (lh, lw), _wanted,
+                                   span_n=n_frames)
+                    if not _wanted():
+                        return
+                    made = _frame(*first, **ov)
+                except Exception as e:                       # noqa: BLE001
+                    print(f"[sector_map] early overlays skipped "
+                          f"({type(e).__name__}: {e})", file=sys.stderr)
+                    return
+                with tick_lock:
+                    # Never over the finished loop: the final drape carries
+                    # every frame's overlays, this only the newest one's.
+                    if done[0] or not _wanted():
+                        return
+                    built[first[1]] = made
+                    out = [built[k] for k in sorted(built)][-n_frames:]
+                    if out[-1] is made:
+                        pairs_l, cap_l, strip_l = made
+                        out[-1] = (pairs_l, f"{cap_l}  ·  loading the loop…",
+                                   strip_l)
+                    self._emit_imagery(out, "", token)
+
+            if (first_bare and not plain
+                    and getattr(first[0], "shape", None) is not None):
+                threading.Thread(target=_early, daemon=True,
+                                 name="sat-early-overlays").start()
+
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, lw, lh,
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
@@ -9295,6 +9344,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # not hand its older frames to the one that replaced it.
             if _wanted():
                 self._bank_loop(bank_key, bank_new)
+            with tick_lock:
+                done[0] = True
             return frames_out
 
         # Name the channel while it loads, not just the bird: with the product
