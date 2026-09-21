@@ -1670,7 +1670,13 @@ def test_the_geography_is_culled_and_stridden(page):
       console.log(JSON.stringify({n: path.length}));
     """)
     assert got["n"] > 5000, "the geography stopped drawing"
-    assert got["n"] < 200000, f"the world frame projected {got['n']} points"
+    # 220,000 since 2026-09-21. geoTol (87115aa) thins by distance -- a vertex
+    # goes only within 0.30 px of the last one kept -- so a five-vertex state
+    # keeps its corners, and the world frame went from 114,634 points to
+    # 205,106. Accepted on purpose: that is the SETTLED frame, drawn once when
+    # the globe stops; motion frames thin at 1.5 px, and 87115aa measured the
+    # frame time unchanged. Past this, loosen geoTol rather than the number.
+    assert got["n"] < 220000, f"the world frame projected {got['n']} points"
 
 
 def test_a_sector_view_does_not_project_the_whole_planet(regional):
