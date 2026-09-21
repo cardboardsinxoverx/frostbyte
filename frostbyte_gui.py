@@ -1381,6 +1381,58 @@ def build_stylesheet():
         color: {C('text_faint')};
         border: 1px solid {C('surface_high')};
     }}
+    /* ...and in the Mesoanalysis rail they are a LIST, not a wall of boxes:
+       flat left-aligned rows, a tint and a cyan edge on hover, the checked
+       one still accent-filled. Thirty bordered boxes read as thirty
+       separate things; a list reads as one menu (2026-09-21). */
+    QTabWidget#ParamTabs QPushButton#Param {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-left: 2px solid transparent;
+        border-radius: 4px;
+        text-align: left;
+        padding: 4px 8px;
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:hover {{
+        background-color: {C('surface_high')};
+        border-left: 2px solid {C('cyan')};
+        color: {C('text')};
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:checked {{
+        background-color: {C('accent')};
+        border: 1px solid {C('accent')};
+        border-left: 2px solid {C('cyan_bright')};
+        color: {C('text')};
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:disabled {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        color: {C('text_faint')};
+    }}
+    QLabel#ParamLevel {{
+        color: {C('cyan')};
+        font-size: 10px; font-weight: bold; letter-spacing: 1px;
+        padding: 6px 4px 1px 4px;
+        border-bottom: 1px solid {C('border')};
+    }}
+    /* The category picker over that list: a segmented control, the page on
+       screen filled. */
+    QPushButton#CatBtn {{
+        background-color: {C('surface_high')};
+        border: 1px solid {_line_hi};
+        color: {C('text_muted')};
+        font-weight: normal;
+        padding: 4px 4px;
+        min-height: 14px; max-height: 14px;
+    }}
+    QPushButton#CatBtn:hover {{
+        border: 1px solid {C('cyan')}; color: {C('text')};
+    }}
+    QPushButton#CatBtn:checked {{
+        background-color: {C('accent')};
+        border: 1px solid {C('cyan_bright')};
+        color: {C('text')}; font-weight: bold;
+    }}
 
     /* FIELDS sit a shade BELOW the card (inset), buttons a shade above it:
        a thing you type or pick in reads as a well, a thing you press reads
@@ -2253,6 +2305,13 @@ def _emoji_icon(ch, px=18):
     f = QFont()
     f.setPixelSize(int(px * 0.86))
     p.setFont(f)
+    # A bare text-presentation glyph (⚙ 🗺 🛰 🖼) falls back to a monochrome
+    # font and inked in the painter's default black -- invisible on the dark
+    # tabs. VS16 asks for the color emoji; the light pen covers any glyph
+    # the emoji font still lacks.
+    if len(ch) == 1 and ch != "\ufe0f":
+        ch += "\ufe0f"
+    p.setPen(QColor(C("text")))
     p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, ch)
     p.end()
     return QIcon(pm)
@@ -5272,6 +5331,9 @@ class ProductBar:
             if cb is None:
                 continue
             b = QPushButton(label)
+            # Neutral, not accent-filled: a bar of filled buttons had
+            # nothing left to mark the one that mattered (2026-09-21).
+            b.setObjectName("Outline")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip((base + "\n" + tip) if tip else base)
             b.clicked.connect(cb)
@@ -9890,6 +9952,12 @@ def _bold(text):
     return lab
 
 
+def _lead_sentence(text):
+    """The first sentence of a help paragraph (the whole of a short one)."""
+    m = re.match(r"(.+?[.!?])\s", text or "")
+    return m.group(1) if m else (text or "")
+
+
 class ElidedLabel(QLabel):
     """A one-line label that ends in an ellipsis rather than growing. The
     status bar's product gloss is a sentence of unpredictable length; wrapped,
@@ -9902,9 +9970,9 @@ class ElidedLabel(QLabel):
         self._full = text
         super().setText(text)
 
-    def setText(self, text):                                   # noqa: N802
+    def setText(self, text, tip=None):                         # noqa: N802
         self._full = text or ""
-        self.setToolTip(self._full)
+        self.setToolTip(tip or self._full)
         self._repaint_elided()
 
     def resizeEvent(self, ev):                                 # noqa: N802
@@ -15886,9 +15954,21 @@ class WeatherLauncherApp(QMainWindow):
             tab = self._tab_name(self.tabs.currentIndex())
         except Exception:
             return
-        if (tab == "Mesoanalysis"
-                and self._sub_tab_name(getattr(self, "meso_subtabs", None))
-                == "Products"):
+        sub_name = self._sub_tab_name(getattr(self, "meso_subtabs", None))
+        meso = getattr(self, "_meso", None)
+        if (tab == "Mesoanalysis" and sub_name != "Products"
+                and meso is not None and hasattr(meso, "status_line")):
+            # The globe's own state, not a paragraph about the tab: the bar
+            # is one line, and "Global · 300 mb Wind Speed · live analysis"
+            # is what fits in it. The paragraph is the hover.
+            try:
+                line = meso.status_line()
+            except Exception:                                  # noqa: BLE001
+                line = ""
+            if line:
+                self._pe_helper.setText(line, tip=TAB_HINTS.get(tab))
+                return
+        if (tab == "Mesoanalysis" and sub_name == "Products"):
             text = getattr(self, "_pe_helper_product", "")
             if text:
                 gloss = PLAIN_ENGLISH.get(text, "")
@@ -15909,7 +15989,9 @@ class WeatherLauncherApp(QMainWindow):
             msg = SATRAD_SUBTAB_HINTS.get(name, TAB_HINTS.get(tab, ""))
         else:
             msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
-        self._pe_helper.setText(msg)
+        # The lead sentence on the bar, the whole paragraph on hover: these
+        # hints run to four sentences and the bar clipped them mid-word.
+        self._pe_helper.setText(_lead_sentence(msg), tip=msg)
 
     # ----------------------------------------------------------------------
     # Keyboard
@@ -23941,6 +24023,7 @@ class WeatherLauncherApp(QMainWindow):
         self._satrad_globe_btns = []
         for panel in (self.sat_map_panel, self.radar_map_panel):
             gb = QPushButton("🌍 Globe")
+            gb.setObjectName("Outline")
             gb.setCursor(Qt.CursorShape.PointingHandCursor)
             gb.setToolTip(
                 "Front the live globe instead of the flat sector picker: "

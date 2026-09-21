@@ -2405,7 +2405,15 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # it cannot leak onto the next chart.
     if FRAME_MODEL_SWAP:
         _from, _to = FRAME_MODEL_SWAP
-        if _from and _to and _to not in title and _from in title:
+        # "Already names the pair" means the TIER's model is in the title in
+        # any spelling: generate_upper_air_map writes 'GFS/ICON Blend' for an
+        # 'ICON/GFS' tier, the literal test missed it, and the 300 mb chart
+        # went out as "ICON/GFS/ICON Blend Analysis" (2026-09-21).
+        _tier = [t for t in _to.split('/') if t and t != _from] if _to else []
+        named = _to in title if _to else True
+        if not named and _tier:
+            named = all(t in title for t in _tier)
+        if _from and _to and not named and _from in title:
             title = title.replace(_from, _to, 1)
     FRAME_MODEL_SWAP = None
     # The valid time gets the weekday, the year and THIS MACHINE's local clock
@@ -4056,9 +4064,9 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 # the purple. These three are the ones that ramp has no claim on, and they are
 # also distinct from the two colours that now mean something specific -- red
 # for the traced axis, green for the max.
-#   AJ   white
-#   PFJ  black
-#   STJ  amber
+#   AJ   white   (the globe's AJ went white to match, 2026-09-21)
+#   PFJ  black   (yellow since 2026-09-21)
+#   STJ  amber   (salmon since 2026-09-21)
 #
 # Measured against the 'cool' ramp, no single hue wins everywhere: that fill is
 # BRIGHT end to end (cyan #00ffff through magenta #ff00ff), so black manages
@@ -4067,7 +4075,14 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 # contrast comes from that pair rather than from the line colour fighting the
 # map. The hue is then free to do the only job it needs to do, which is say
 # WHICH jet this is.
-JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#101010', JET_STJ: '#FFC400'}
+#
+# 2026-09-21: PFJ and STJ take the GLOBE's colors (meso_globe JETC) so a jet
+# reads the same on both pages -- Evan: "the PFJ on the chart analysis ...
+# needs to be yellow like it is on the global analysis". They move as a pair:
+# a yellow PFJ beside the old amber STJ would be one color twice. AJ stays
+# white, and the globe's AJ went white to match: its cyan sank into the cyan
+# end of the isotach fill.
+JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#FFD166', JET_STJ: '#FF7B7B'}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 
 # Jet max hatching, and the label of the ring that bounds it. Doctrine calls
@@ -20934,8 +20949,51 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
     return out_path
 
 
+# ONE ISOTACH RAMP PER LEVEL (Evan, 2026-09-21). Every wind chart below the
+# jet used YlOrBr, so 925, 850, 700 and 500 read as one chart; each level now
+# wears its own, and the globe's field table (fb_meso_global) names the same
+# four. 300/200 keep the 'cool' ramp their jet-class colors were picked
+# against. Chosen HERE, the one place every engine's wind chart passes
+# through, rather than at the forty _pipe call sites that all say 'YlOrBr'.
+WIND_LEVEL_CMAPS = {92500: 'BuPu', 85000: 'GnBu', 70000: 'YlGn',
+                    50000: 'YlOrBr'}
+# THE WEAK-WIND FADE (kt): the fill comes in from nothing at the first number
+# to full strength at the second, so slack air shows the ground and the
+# ramp's low end stops washing the whole map one color. The same windows
+# ride the globe (meso_globe windFade / rampF).
+WIND_FADE_JET = (30.0, 50.0)       # 300 / 200 hPa
+WIND_FADE_LOW = (25.0, 40.0)       # 925 - 500 hPa
+
+
+def wind_fill_cmap(level, cmap, levels, alpha=0.85):
+    """The wind chart's fill colormap for `level`: that level's ramp with the
+    weak-wind fade and the fill alpha baked into each color. Baked, because
+    an `alpha=` on contourf replaces a colormap's own alpha outright."""
+    from matplotlib import colormaps as _cmaps
+    name = WIND_LEVEL_CMAPS.get(int(level), cmap)
+    base = _cmaps[name] if isinstance(name, str) else name
+    if levels is None or len(levels) < 2:
+        return base
+    lo, hi = float(np.min(levels)), float(np.max(levels))
+    f0, f1 = WIND_FADE_JET if int(level) in (30000, 25000, 20000) \
+        else WIND_FADE_LOW
+    kt = np.linspace(lo, hi, 256)
+    u = np.clip((kt - f0) / max(1e-6, f1 - f0), 0.0, 1.0)
+    rgba = base(np.linspace(0.0, 1.0, 256))
+    rgba[:, 3] = alpha * u * u * (3.0 - 2.0 * u)
+    out = mcolors.ListedColormap(rgba, name=f"{getattr(base, 'name', 'wind')}_fade")
+    # "beyond the top" keeps the top color at full strength; "below the
+    # bottom" is slack air and stays clear
+    out.set_over(rgba[-1]); out.set_under((0, 0, 0, 0))
+    return out
+
+
 def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None):
     try:
+        _faded = False
+        if variable == 'wind_speed' and not wv_background:
+            cmap = wind_fill_cmap(level, cmap, levels)
+            _faded = not isinstance(cmap, str) and levels is not None
         # Stamp the actual source into the title when a high-res tier was
         # blended in ('NAM 3 km/RAP', 'ICON/GFS', ...): replace the base model
         # name (the token after the slash) with the full tag.
@@ -21171,6 +21229,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # wash reads better with the terrain shading showing through,
                 # and the overlay families sit on top more cleanly.
                 _fill_alpha = 0.70 if variable == 'relative_humidity' else 0.85
+                if _faded:
+                    _fill_alpha = None      # carried in the colormap's own alpha
                 if levels is None:
                     cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), extend='both', alpha=_fill_alpha)
                 else:
@@ -22462,7 +22522,7 @@ def run_fronto700():
     run_upper_air_pipeline(70000, 'frontogenesis', 'RdBu_r', 'RAP Analysis: 700-hPa Frontogenesis and Heights', 'Frontogenesis (K/100km/3hr)', np.linspace(-6, 6, 41))
 
 def run_wind850():
-    run_upper_air_pipeline(85000, 'wind_speed', 'YlOrBr', 'RAP Analysis: 850-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 141, 10))
+    run_upper_air_pipeline(85000, 'wind_speed', 'GnBu', 'RAP Analysis: 850-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 141, 10))
 
 def run_dew850():
     run_upper_air_pipeline(85000, 'dewpoint', 'BuGn', 'RAP Analysis: 850-hPa Dewpoint and Heights', 'Dewpoint (°C)', np.arange(-40, 31, 2))
@@ -22475,7 +22535,7 @@ def run_tAdv850():
 
 # --- 925 hPa suite (same params as the forecast_maps.py versions) ---
 def run_wind925():
-    run_upper_air_pipeline(92500, 'wind_speed', 'YlOrBr', 'RAP Analysis: 925-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
+    run_upper_air_pipeline(92500, 'wind_speed', 'BuPu', 'RAP Analysis: 925-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
 
 def run_dew925():
     run_upper_air_pipeline(92500, 'dewpoint', 'BuGn', 'RAP Analysis: 925-hPa Dewpoint and Heights', 'Dewpoint (°C)', np.arange(-30, 33, 2))
@@ -22493,7 +22553,7 @@ def run_mAdv925():
 # forecast engine already drew. Same fills and ladders as their neighbors one
 # level away, so a stack of them reads as one family.
 def run_wind700():
-    run_upper_air_pipeline(70000, 'wind_speed', 'YlOrBr', 'RAP Analysis: 700-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
+    run_upper_air_pipeline(70000, 'wind_speed', 'YlGn', 'RAP Analysis: 700-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
 
 def run_temp925():
     run_upper_air_pipeline(92500, 'temperature', 'RdYlBu_r', 'RAP Analysis: 925-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-24, 37, 3))

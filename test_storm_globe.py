@@ -2098,21 +2098,29 @@ def test_a_dateline_storms_track_survives_the_deep_zoom(page):
       const sphere = frame();
       // spin to face the dateline, release the drag, then scroll DEEP —
       // the wheel must keep the sphere the whole way down
+      // a drag turns the sphere by pixels / radius: 533 px was measured on
+      // a disc of 368 px (0.46 of an 800 px pane), so scale it to the one
+      // this page fits now
+      const g0 = r.window.FB_GLOBE_CENTER();
+      const dx = Math.round(533 * g0[2] / 368);
       cv.dispatch('mousedown', {clientX: 200, clientY: 400});
-      cv.dispatch('mousemove', {clientX: 733, clientY: 400});
+      cv.dispatch('mousemove', {clientX: 200 + dx, clientY: 400});
       r.fire('mouseup', {});
       const facing = frame();
       // Every notch repaints on the spot, and the recorder keeps every op of
       // every frame: twenty notches deep is some twelve million ops, about
       // 2.8 GB, more than the heap node sizes for itself under a 9 GB memory
       // cap. Only the last frame is measured, so forget each one as it lands.
+      // the disc's center, not the pane's: the globe sits above a bottom
+      // band when the colorbar cannot fit beside it (meso_globe globeBand)
+      const cy = r.window.FB_GLOBE_CENTER()[1];
       for (var i = 0; i < 20; i++) {
-        cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
+        cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: cy,
                               preventDefault: function () {}});
         r.reset();
       }
       const deep = frame();
-      cv.dispatch('mousemove', {clientX: 640, clientY: 400});
+      cv.dispatch('mousemove', {clientX: 640, clientY: cy});
       console.log(JSON.stringify({sphere: sphere, facing: facing,
                                   deep: deep,
                                   view: r.window.FB_VIEW(),

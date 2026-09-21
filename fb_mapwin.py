@@ -654,6 +654,18 @@ LOG_MAX_LINES = 400
 LOG_ROWS = 7               # visible lines when the subrow is open
 
 
+# The category picker's labels: the full names stay the keys (and the
+# tooltips); these are what fits two rows of a 300 px rail.
+CATEGORY_SHORT = {"Thermodynamics": "Thermo", "Composite Indices": "Composites"}
+
+
+def _param_level(label):
+    """'850 mb Theta-E' -> '850 mb', '2 PVU Theta & Wind' -> '2 PVU';
+    None for a label not led by a level."""
+    m = re.match(r"(\d{3} mb|\d+ PVU)\b", label)
+    return m.group(1) if m else None
+
+
 class _ParamButton(QPushButton):
     """One parameter. Checkable so the active chart is visibly the active one --
     SPC highlights the current parameter and that is most of how you keep your
@@ -1043,15 +1055,9 @@ class MesoPanel(QWidget):
             self.region.setCurrentText("Global")
         r.addWidget(self.region, 1)
 
-        if fb_pickmap is not None:
-            self.region_map_btn = QPushButton("\U0001f5fa")
-            self.region_map_btn.setFixedWidth(32)
-            self.region_map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.region_map_btn.setToolTip(
-                "Pick the region on a map instead of the list — the same "
-                "world picker the Products view uses.")
-            self.region_map_btn.clicked.connect(self._show_landing)
-            r.addWidget(self.region_map_btn)
+        # The 🗺 world-picker button that sat beside this combo is gone
+        # (Evan, 2026-09-21): the globe is the map. It was the only way onto
+        # the landing picker (_show_landing), which now has no button.
 
         r = _line(where, "Sector")
         self.sector = QComboBox()
@@ -1086,8 +1092,10 @@ class MesoPanel(QWidget):
         # The tab is where you find it; the window is where you read a chart at
         # full screen. Mirrors sector_map's pop-out on the satellite panel.
         self.popout_btn = QPushButton("\u29c9 Enlarge")
-        # Filled, like ProductBar's: it closes the same Refresh / Save /
-        # Enlarge trio the other globes end their bars with.
+        # Outline, like ProductBar's: it closes the same Refresh / Save /
+        # Enlarge trio the other globes end their bars with. The trio went
+        # neutral on 2026-09-21 -- a bar of accent fills marked nothing.
+        self.popout_btn.setObjectName("Outline")
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
             "Detach this panel into its own window \u2014 minimize, maximize and "
@@ -1111,6 +1119,7 @@ class MesoPanel(QWidget):
         # Save is what actually keeps it. One extra click, but it means
         # Mesoanalysis never grows a second "where do files go" decision.
         self.save_btn = QPushButton("\U0001f4be Save")
+        self.save_btn.setObjectName("Outline")
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.setToolTip(
             "Keep exactly what is on screen — the minimal look, no broadcast "
@@ -1162,6 +1171,7 @@ class MesoPanel(QWidget):
         # the checked parameter from the live models NOW, ahead of the
         # background rota. Evan: "which really should say refresh instead".
         self.globe_world_btn = QPushButton("\U0001f310 Refresh")
+        self.globe_world_btn.setObjectName("Outline")
         self.globe_world_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.globe_world_btn.setToolTip(
             "Rebuild the CHECKED parameter from the live models now, rather "
@@ -1497,6 +1507,7 @@ class MesoPanel(QWidget):
         """The tabs. Each is a wall of parameter buttons -- no dropdown, no
         Generate, every parameter one click away."""
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("ParamTabs")    # the rail's list look (QSS)
         self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding,
                                 QSizePolicy.Policy.Maximum)
         self.buttons = OrderedDict()      # category -> [_ParamButton]
@@ -1504,14 +1515,29 @@ class MesoPanel(QWidget):
         for name, params in CATEGORIES:
             page = QWidget()
             grid = QGridLayout(page)
-            grid.setContentsMargins(6, 6, 6, 6)
-            grid.setSpacing(4)
+            grid.setContentsMargins(4, 4, 4, 4)
+            grid.setSpacing(1)
             items = list(params)
             self.buttons[name] = []
-            for i, (label, sub, eng) in enumerate(items):
+            # A small heading wherever the level changes (925 / 850 / 700
+            # mb ...), so a flat list of thirty-odd rows can be scanned by
+            # level instead of read top to bottom. Only on a tab that is
+            # actually laid out by level: Upper Air, today.
+            levels = {_param_level(lab) for lab, _s, _e in items}
+            by_level = None not in levels and len(levels) > 1
+            row, last = 0, None
+            for label, sub, eng in items:
+                lvl = _param_level(label) if by_level else None
+                if lvl is not None and lvl != last:
+                    head = QLabel(lvl)
+                    head.setObjectName("ParamLevel")
+                    grid.addWidget(head, row, 0, 1, PARAM_COLUMNS)
+                    row += 1
+                    last = lvl
                 b = _ParamButton(label, sub, eng)
                 b.clicked.connect(lambda _c=False, w=b: self._on_param(w))
-                grid.addWidget(b, i // PARAM_COLUMNS, i % PARAM_COLUMNS)
+                grid.addWidget(b, row, 0)
+                row += 1
                 self.buttons[name].append(b)
             for c in range(PARAM_COLUMNS):
                 grid.setColumnStretch(c, 1)
@@ -1521,10 +1547,50 @@ class MesoPanel(QWidget):
         self._mideast_btn.clicked.connect(
             lambda _c=False: self._on_param(self._mideast_btn))
         sfc = self.tabs.widget(0).layout()
-        n = len(self.buttons["Surface"])
-        sfc.addWidget(self._mideast_btn, n // PARAM_COLUMNS, n % PARAM_COLUMNS)
+        sfc.addWidget(self._mideast_btn, sfc.rowCount(), 0)
         self.buttons["Surface"].append(self._mideast_btn)
-        return self.tabs
+        # THE CATEGORY PICKER. Five tab labels do not fit a 300 px rail: the
+        # tab bar scrolled, "Thermodynamics" came up clipped behind a pair of
+        # arrows, and two of the five tabs were off screen. Two rows of
+        # buttons show every category at once; the tab bar hides, and the
+        # QTabWidget stays the one source of truth for which page is up.
+        self.tabs.tabBar().hide()
+        self._cat_picker = picker = QWidget()
+        picker.setObjectName("CatPicker")
+        pg = QGridLayout(picker)
+        pg.setContentsMargins(0, 0, 0, 2)
+        pg.setSpacing(4)
+        self._cat_btns = []
+        for i, name in enumerate(self.buttons):
+            b = QPushButton(CATEGORY_SHORT.get(name, name))
+            b.setObjectName("CatBtn")
+            b.setCheckable(True)
+            b.setToolTip(name)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Policy.Ignored,
+                            QSizePolicy.Policy.Fixed)
+            b.clicked.connect(lambda _c=False, k=i:
+                              self.tabs.setCurrentIndex(k))
+            # 3 on the first row, 2 on the second, each row filling the width
+            r, c = (0, i * 2) if i < 3 else (1, (i - 3) * 3)
+            pg.addWidget(b, r, c, 1, 2 if i < 3 else 3)
+            self._cat_btns.append(b)
+        for c in range(6):
+            pg.setColumnStretch(c, 1)
+
+        def _sync_cat(k):
+            for j, b in enumerate(self._cat_btns):
+                b.setChecked(j == k)
+        self.tabs.currentChanged.connect(_sync_cat)
+        _sync_cat(self.tabs.currentIndex())
+
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(4)
+        bl.addWidget(picker)
+        bl.addWidget(self.tabs)
+        return box
 
     def _build_progress(self):
         """The render progress bar: full width, directly over the chart.
@@ -1802,12 +1868,14 @@ class MesoPanel(QWidget):
 
     def _on_region(self):
         was = self._checked()
+        QTimer.singleShot(0, self._status_changed)
         self._sync_region()
         self._drop_prefetch()
         self._show_where(was)
 
     def _on_sector(self):
         was = self._checked()
+        QTimer.singleShot(0, self._status_changed)
         self._sync_buttons()
         self._drop_prefetch()
         self._show_where(was)
@@ -1894,6 +1962,32 @@ class MesoPanel(QWidget):
         for btns in self.buttons.values():
             for b in btns:
                 b.setChecked(b is btn)
+        self._status_changed()
+
+    def status_line(self):
+        """Where and what, in one short line for the app's status bar:
+        "Global · 300 mb Wind Speed · live analysis". The bar used to carry a
+        paragraph of instructions here, clipped mid-sentence at the edge."""
+        parts = [self._region()]
+        sec = self.sector.currentText() if self.sector.isEnabled() else ""
+        if sec and not sec.startswith("("):
+            parts.append(sec)
+        btn = self._checked()
+        if btn is not None:
+            parts.append(btn.text())
+        lab = getattr(self, "_globe_time_lab", None)
+        when = lab.text().lstrip("⦿ ").strip() if lab is not None else ""
+        if when:
+            parts.append(when)
+        return "  ·  ".join(p for p in parts if p)
+
+    def _status_changed(self):
+        fn = getattr(self._owner, "_refresh_product_helper", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:                                  # noqa: BLE001
+                pass                    # the status bar is best-effort
 
     def _on_param(self, btn):
         if not btn.isEnabled():
@@ -2340,6 +2434,7 @@ class MesoPanel(QWidget):
         lab = getattr(self, "_globe_time_lab", None)
         if lab is None:
             return
+        QTimer.singleShot(0, self._status_changed)
         if not parked:
             # "Live" is about WHERE THE RAIL IS PARKED, not about how fresh
             # the page under it happens to be -- it read the same over a
@@ -2808,6 +2903,9 @@ class MesoPanel(QWidget):
             # path untouched.
             def _tbtn(glyph, tip, hours):
                 b = QPushButton(glyph)
+                # Neutral keys around a filled ▶: play is the one action
+                # the row is for.
+                b.setObjectName("Outline")
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
                 b.setToolTip(tip)
                 b.clicked.connect(lambda _c=False, h=hours:
@@ -2844,6 +2942,7 @@ class MesoPanel(QWidget):
                 "now — or to the live analysis when that is nearer.",
                 GLOBE_TIME_JUMP_H)
             self.globe_time_now = QPushButton("⦿ Now")
+            self.globe_time_now.setObjectName("Outline")
             self.globe_time_now.setCursor(Qt.CursorShape.PointingHandCursor)
             self.globe_time_now.setToolTip(
                 "Back to the live analysis — the constantly refreshed page "
@@ -2853,6 +2952,7 @@ class MesoPanel(QWidget):
             self.globe_time_speed = QPushButton(
                 GLOBE_LOOP_SPEEDS[self._globe_play_speed_idx][1])
             self.globe_time_speed.setFixedWidth(34)
+            self.globe_time_speed.setObjectName("Outline")
             self.globe_time_speed.setCursor(
                 Qt.CursorShape.PointingHandCursor)
             self.globe_time_speed.setToolTip(
@@ -4164,6 +4264,9 @@ class MesoPanel(QWidget):
         # nothing on the first press.
         show = self.tabs.isHidden()
         self.tabs.setVisible(show)
+        picker = getattr(self, "_cat_picker", None)
+        if picker is not None:
+            picker.setVisible(show)
         self.collapse_btn.setText("\u25b4 Hide controls" if show
                                   else "\u25be Show controls")
 

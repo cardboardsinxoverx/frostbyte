@@ -8578,7 +8578,7 @@ def run_fronto700():
 
 
 def run_wind850():
-    _pipe(85000, 'wind_speed', 'YlOrBr', '850-hPa Wind Speeds and Heights',
+    _pipe(85000, 'wind_speed', 'GnBu', '850-hPa Wind Speeds and Heights',
           'Wind Speed (knots)', np.arange(20, 141, 10))
 
 
@@ -8606,7 +8606,7 @@ def run_divcon300():
 # All five mandatory levels (1000/925/850/700/500) exist on every backend
 # including HRRR's NOAAPort feed, so these run on every model.
 def run_wind925():
-    _pipe(92500, 'wind_speed', 'YlOrBr', '925-hPa Wind Speeds and Heights',
+    _pipe(92500, 'wind_speed', 'BuPu', '925-hPa Wind Speeds and Heights',
           'Wind Speed (knots)', np.arange(20, 121, 10))
 
 
@@ -8631,7 +8631,7 @@ def run_mAdv925():
 # of the same name). Literal triples, like every wrapper here, so they can be
 # read against the analysis side's.
 def run_wind700():
-    _pipe(70000, 'wind_speed', 'YlOrBr', '700-hPa Wind Speeds and Heights',
+    _pipe(70000, 'wind_speed', 'YlGn', '700-hPa Wind Speeds and Heights',
           'Wind Speed (knots)', np.arange(20, 121, 10))
 
 

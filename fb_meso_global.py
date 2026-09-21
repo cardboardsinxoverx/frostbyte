@@ -59,9 +59,10 @@ UA_PRODUCTS = {
     # plotting 925 at SECTOR scale on a chart — GFS carries the level fine,
     # and a world view is read at synoptic scale anyway. "If 925 is capable
     # keep it" — Evan, 2026-08-29.
+    # one ramp per level, the charts' own (weather_maps.WIND_LEVEL_CMAPS)
     "wind500":   (50000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 180),
-    "wind850":   (85000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 140),
-    "wind925":   (92500, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "wind850":   (85000, "wind_speed", "GnBu", "Wind Speed (kt)", 20, 140),
+    "wind925":   (92500, "wind_speed", "BuPu", "Wind Speed (kt)", 20, 120),
     "dew925":    (92500, "dewpoint", "BuGn", "Dewpoint (°C)", -30, 32),
     "tAdv925":   (92500, "temp_advection", "RdBu_r",
                   "Temperature Advection (K/hr)", -3, 3),
@@ -98,7 +99,7 @@ UA_PRODUCTS = {
                   "Divergence (10⁻⁵/s)", -15, 15),
     # The COD-menu rows (2026-09-19): same fills as their neighbors a level
     # away, so the stack reads as one family.
-    "wind700":   (70000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "wind700":   (70000, "wind_speed", "YlGn", "Wind Speed (kt)", 20, 120),
     "temp925":   (92500, "temperature", "RdYlBu_r",
                   "Temperature (°C)", -24, 36),
     "tAdv700":   (70000, "temp_advection", "RdBu_r",
@@ -1731,6 +1732,10 @@ def build_product_tile(subcommand):
         step = UA_TICK_STEPS.get(subcommand, 0)
         fm = {"label": label, "lo": float(lo), "hi": float(hi),
               "ramp": _sample_cmap(cmap),
+              # which ends of the viewer's colorbar are pointed: the chart
+              # extends both, but RH is bounded 0-100 and has nowhere to go
+              "extend": ("neither" if variable == "relative_humidity"
+                         else "both"),
               "ticks": ([float(t) for t in
                          np.arange(lo, hi + step / 2.0, step)]
                         if step else [])}
@@ -2162,7 +2167,7 @@ def build_sfc_tile():
                "METAR assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
-        fm = {"label": "2 m Temperature (°F)",
+        fm = {"label": "2 m Temperature (°F)", "extend": "both",
               "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
               "ramp": _ga_temp_ramp(),
               "ticks": [float(t) for t in range(-40, 121, 10)]}
@@ -2371,7 +2376,9 @@ def _ladder_fmeta(spec, cm):
     return {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
             "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                      for t in np.linspace(0.0, 1.0, 48)],
-            "ticks": lv}
+            "ticks": lv,
+            # masked below the first rung, open above the last
+            "extend": "max"}
 
 
 def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
@@ -2901,6 +2908,7 @@ def build_sfc_extra_tile(sub):
             fld = g_dp
             cm = wm.get_dewpoint_cmap()
             fm = {"label": "2 m Dewpoint (°F)", "lo": -20.0, "hi": 84.0,
+                  "extend": "both",
                   "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                            for t in np.linspace(0.0, 1.0, 48)],
                   "ticks": [float(t) for t in range(-20, 86, 10)]}
@@ -2910,6 +2918,7 @@ def build_sfc_extra_tile(sub):
             fld = wm.apparent_temperature_f(g_temp, g_dp, g_u, g_v)
             cm = wm.get_ga_temp_cmap()
             fm = {"label": "Wind Chill / Heat Index (°F)", "lo": -40.0,
+                  "extend": "both",
                   "hi": 120.0,
                   "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                            for t in np.linspace(0.0, 1.0, 48)],
@@ -3093,6 +3102,7 @@ def build_pwat_tile():
         pwat_in = np.asarray(pwat_mm, dtype="float64") / 25.4
         cm = wm.get_pwat_cmap()
         fm = {"label": "Precipitable Water (in)", "lo": 0.0, "hi": 3.0,
+              "extend": "max",
               "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                        for t in np.linspace(0.0, 1.0, 48)],
               "ticks": [round(0.25 * k, 2) for k in range(0, 13)]}

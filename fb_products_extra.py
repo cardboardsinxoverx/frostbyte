@@ -23,7 +23,7 @@ import numpy as np
 # subcommand: (level_pa, variable, cmap, title tail, colorbar label,
 #              levels as a callable, --help text)
 UA_EXTRA = {
-    'wind700': (70000, 'wind_speed', 'YlOrBr',
+    'wind700': (70000, 'wind_speed', 'YlGn',
                 '700-hPa Wind Speeds and Heights', 'Wind Speed (knots)',
                 lambda: np.arange(20, 121, 10), '700 hPa wind speed'),
     'temp925': (92500, 'temperature', 'RdYlBu_r',

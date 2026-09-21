@@ -34,11 +34,11 @@ def _eng(script):
 
 
 def test_the_key_is_the_command_without_the_interpreter():
-    a = R.key(["/venv/bin/python3", "/x/weather_maps.py", "wind300", "--sector", "NW"])
-    b = R.key(["/usr/bin/python", "/y/weather_maps.py", "wind300", "--sector", "NW"])
-    assert a == b == ("weather_maps.py wind300 --sector NW @all-" + R.EPOCH_ALL
+    a = R.key(["/venv/bin/python3", "/x/weather_maps.py", "temp850", "--sector", "NW"])
+    b = R.key(["/usr/bin/python", "/y/weather_maps.py", "temp850", "--sector", "NW"])
+    assert a == b == ("weather_maps.py temp850 --sector NW @all-" + R.EPOCH_ALL
                       + _eng("weather_maps.py"))
-    assert R.key(["py", "weather_maps.py", "wind300"]) != a, "the sector fell out of the key"
+    assert R.key(["py", "weather_maps.py", "temp850"]) != a, "the sector fell out of the key"
     assert R.key([]) == ""
 
 
@@ -202,7 +202,9 @@ def test_asking_a_row_for_its_command_runs_nothing_and_moves_nothing(owner):
 def test_a_pick_builds_the_chart_on_screen_at_once(owner):
     owner._ana_aim()
     assert [b["label"] for b in owner.built] == ["300 mb Wind Speed"]
-    assert owner.built[0]["key"] == "eu_weather_maps.py wind300 @all-" + R.EPOCH_ALL
+    assert owner.built[0]["key"] == ("eu_weather_maps.py wind300 @all-"
+                                     + R.EPOCH_ALL + " @"
+                                     + R.CHART_EPOCH["wind300"])
     assert owner._ana_state()[0] == "building"
 
 
@@ -399,8 +401,8 @@ def test_a_chart_that_changed_carries_its_epoch_in_both_keys():
         "a pinned fan is still read as pinned (_fan_keep_s splits the key)"
     # a chart with no entry of its own carries the shared mark, and whatever
     # its ENGINE carries (see SCRIPT_EPOCH), and nothing else
-    assert R.key(["/py", "/x/weather_maps.py", "wind300"]) == \
-        "weather_maps.py wind300 " + _all + _eng("weather_maps.py")
+    assert R.key(["/py", "/x/weather_maps.py", "temp850"]) == \
+        "weather_maps.py temp850 " + _all + _eng("weather_maps.py")
     assert G.fan_key(["/py", "/x/forecast_maps.py", "vort500", "--model", "gfs",
                       "--fhr", "0-36/3"]) == ("forecast_maps.py vort500 "
                                               "--model gfs " + _all

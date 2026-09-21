@@ -150,6 +150,64 @@ LITE_BAND = 0.055
 LITE_FOOT = 0.018
 
 
+def _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y,
+                     keep=0.85, gap_frac=0.02):
+    """Break the minimal row's title onto two rows when one row would have to
+    shrink below `keep` of its size to fit beside the stamp. Breaks after a
+    " — " or ": " when there is one near the middle (the product and its
+    region read as two phrases), else at the word that best balances the
+    rows. Leaves the title alone when one row fits, when there is nothing to
+    break, or when there is no renderer to measure with; _fit_header_row
+    still shrinks or trims whatever is left over."""
+    try:
+        r = fig.canvas.get_renderer()
+        inv = fig.transFigure.inverted()
+
+        def _w(t):
+            bb = t.get_window_extent(renderer=r)
+            return abs(inv.transform((bb.x1, 0))[0]
+                       - inv.transform((bb.x0, 0))[0])
+
+        text = t_title.get_text()
+        words = text.split(" ")
+        if len(words) < 2:
+            return
+        span = float(x1) - float(x0)
+        avail = span * (1 - gap_frac) - (_w(t_right) if t_right is not None
+                                         else 0.0)
+        if avail <= 0 or _w(t_title) <= avail / keep:
+            return
+        fs = t_title.get_fontsize()
+        probe = fig.text(0, -1, "", fontsize=fs, fontweight='bold')
+        try:
+            best = None
+            for i in range(1, len(words)):
+                a, b = " ".join(words[:i]), " ".join(words[i:])
+                probe.set_text(a)
+                wa = _w(probe)
+                probe.set_text(b)
+                wb = _w(probe)
+                score = max(wa, wb)
+                if a.endswith(("\u2014", ":", " -")) or b.startswith("\u2014"):
+                    score *= 0.85          # a phrase break reads better
+                if best is None or score < best[0]:
+                    best = (score, a, b)
+        finally:
+            probe.remove()
+        _score, a, b = best
+        if b.startswith("\u2014 "):
+            a, b = a + " \u2014", b[2:]
+        # Two rows fill the band from the top to just above the rule.
+        fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
+        room_pt = (min(float(top), 1.0) - rule_y) * fh_pt - 3.0
+        t_title.set_fontsize(min(fs, max(6.0, room_pt / 2.4)))
+        t_title.set_linespacing(1.1)
+        t_title.set_text(a + "\n" + b)
+        t_title.set_y((min(float(top), 1.0) + rule_y) / 2.0)
+    except Exception:
+        return
+
+
 def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
                     right_floor=6.5, title_share=0.34):
     """Keep the title clear of the run stamp on the same row.
@@ -306,9 +364,14 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
         t_right = fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
                            fontsize=fs * 0.86, ha='right', va='center',
                            zorder=40)
+    rule_y = y - LITE_BAND * 0.42
+    # A long title takes TWO ROWS before it takes an ellipsis (Evan,
+    # 2026-09-21: "give the white text two rows instead of letting it get
+    # truncated at the end"). The band has the height -- the blue side
+    # already stacks two rows in it.
+    _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y)
     # Both are placed; now make sure they do not occupy the same inch.
     _fit_header_row(fig, t_title, t_right, x0, x1)
-    rule_y = y - LITE_BAND * 0.42
     if (brand or "").strip():
         # AFTER the fit, so "same size" means the size the first row ended up
         # at and not the one it started with. The row goes one line under the

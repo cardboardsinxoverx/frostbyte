@@ -1185,7 +1185,7 @@ def run_fronto700():
 
 
 def run_wind850():
-    _pipe(85000, 'wind_speed', 'YlOrBr',
+    _pipe(85000, 'wind_speed', 'GnBu',
           'GFS Analysis — Mideast: 850-hPa Winds & Heights',
           'Wind Speed (knots)', np.arange(20, 141, 10))
 

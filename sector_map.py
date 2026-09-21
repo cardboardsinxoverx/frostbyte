@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -105,6 +106,9 @@ def _load_palette():
         "cyan":      cyan,
         "cyan_hi":   cyan_hi,
         "border":    t("border", "#2C3242"),
+        "surface_hi": t("surface_high", "#242835"),
+        "accent":    t("accent", "#3E37B3"),
+        "hover":     t("outline_btn_hover", "#232D3A"),
         # basemap fills (slightly deeper than the GUI surfaces so cyan pops)
         "m_ocean":   "#0C0E15",
         "m_land":    "#262B38",
@@ -797,6 +801,11 @@ class SideButton(QPushButton):
         self.selected = False
         self.setToolTip(label)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # The column decides the width, never the label: a long floater label
+        # ("Mesoscale Floater 1 · 37.0N 100.0W (05Z)") used to set the list's
+        # minimum width and run off the window's edge.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,
+                           QSizePolicy.Policy.Fixed)
         self._restyle()
 
     def set_selected(self, on):
@@ -804,10 +813,49 @@ class SideButton(QPushButton):
         self._restyle()
 
     def _restyle(self):
+        # Quiet at rest, filled when picked. A column of fourteen accent-filled
+        # rows gave the picked one nothing to stand out against.
+        if self.selected:
+            body = (f"background:{PAL['accent']}; color:{PAL['text']}; "
+                    f"border:1px solid {PAL['cyan_hi']}; font-weight:bold;")
+        else:
+            body = (f"background:{PAL['surface_hi']}; color:{PAL['text']}; "
+                    f"border:1px solid {PAL['border']}; font-weight:normal;")
         self.setStyleSheet(
-            "text-align:left; padding:4px 8px;"
-            + (f"border-color:{PAL['cyan_hi']}; color:{PAL['cyan_hi']};"
-               if self.selected else ""))
+            f"QPushButton {{ text-align:left; padding:4px 8px; {body} }}"
+            f"QPushButton:hover {{ background:{PAL['hover']}; "
+            f"border:1px solid {PAL['cyan']}; color:{PAL['cyan_hi']}; }}")
+        self._elide_to_width()
+
+    def setText(self, text):
+        # Callers elide to a guessed column width with the font as it was
+        # before the stylesheet landed; re-elide to the row's real width.
+        full = str(text)
+        if full.endswith("…") and self._full_label.startswith(full[:-1]):
+            full = self._full_label   # a caller's pre-elided base label
+        self._raw_text = full
+        super().setText(text)
+        self._elide_to_width()
+
+    def _elide_to_width(self):
+        w = self.width() - 20            # 8 px padding + 1 px border, each side
+        if w <= 20 or not self.isVisible():
+            return
+        self.ensurePolished()
+        raw = getattr(self, "_raw_text", self._full_label)
+        text = self.fontMetrics().elidedText(
+            raw, Qt.TextElideMode.ElideRight, w)
+        self.setToolTip(raw)
+        if text != self.text():
+            QPushButton.setText(self, text)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._elide_to_width()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._elide_to_width()
 
     def enterEvent(self, ev):
         self.owner.on_side_hover(self.key, True)
@@ -2394,6 +2442,7 @@ class MapPlayerControls(QFrame):
             f"border-radius:4px; padding:2px 5px; }}"
             f"QPushButton:hover {{ background:{PAL['border']}; color:#FFFFFF; }}"
         )
+        self.btn_style = btn_style    # the owner dresses its Fit key to match
 
         combo_style = (
             f"QComboBox {{ background:{PAL['surface']}; color:{PAL['cyan']}; "
@@ -2809,6 +2858,33 @@ _HINT = ("Hover a sector to light it up · click to select · right-click for "
          "zoom, drag to pan")
 
 
+class _ReadoutLabel(QLabel):
+    """The line over the map. It is two things: standing instructions while
+    nothing is under the cursor, and the answer while something is. The
+    instructions sat there in bold cyan all the time, the loudest text on the
+    window, so they now go quiet gray and only an answer lights up."""
+
+    _QUIET = f"color:{PAL['muted']}; font-weight:normal; font-size:12px;"
+    _LIT = f"color:{PAL['cyan_hi']}; font-weight:bold; font-size:13px;"
+
+    def __init__(self, hint_fn):
+        super().__init__()
+        self._hint_fn = hint_fn
+        self._lit = None
+
+    def setText(self, text):
+        text = str(text)
+        try:
+            hint = self._hint_fn()
+        except Exception:                                      # noqa: BLE001
+            hint = _HINT
+        lit = text not in (hint, _HINT)
+        if lit != self._lit:
+            self._lit = lit
+            self.setStyleSheet(self._LIT if lit else self._QUIET)
+        super().setText(text)
+
+
 class _BaseMapDialog(QDialog):
     """Shared chrome: readout bar, graphics view, side-sector column,
     generate-now checkbox. Subclasses fill the scene via _rebuild()."""
@@ -2908,6 +2984,7 @@ class _BaseMapDialog(QDialog):
         self.crumb_row = QHBoxLayout()
         self.crumb_row.setSpacing(6)
         self.back_btn = QPushButton("← Regions")
+        self.back_btn.setObjectName("Outline")
         self.back_btn.setToolTip("Back to the region index for this bird")
         # ONE handler for every level, because there are three now: a drilled-in
         # sector steps out to the region it came from, a region to its index.
@@ -2920,9 +2997,8 @@ class _BaseMapDialog(QDialog):
         self.crumb_row.addStretch(1)
         outer.addLayout(self.crumb_row)
 
-        self.readout = QLabel(_HINT)
-        self.readout.setStyleSheet(
-            f"color:{PAL['cyan_hi']}; font-weight:bold; font-size:13px;")
+        self.readout = _ReadoutLabel(lambda: self._hint)
+        self.readout.setText(_HINT)
         self.readout.setMinimumHeight(22)
         # ...but no minimum WIDTH. A QLabel with no word wrap reports its
         # whole text as its minimum size hint, so the hint string became the
@@ -3302,6 +3378,16 @@ class _BaseMapDialog(QDialog):
         lay = self.layout()
         lay.insertWidget(lay.count() - 1, self.player_bar)
         lay.insertWidget(lay.count() - 1, self.preview_cap)
+        # ⤢ Fit is a view control; with a player on the map it rides the
+        # player's bar instead of sitting alone in the far bottom corner.
+        fit = getattr(self, "fit_btn", None)
+        if fit is not None:
+            self.bottom_row.removeWidget(fit)
+            fit.setStyleSheet(
+                self.player_bar.btn_style
+                + f"QPushButton:disabled {{ color:{PAL['muted']}; }}")
+            bl = self.player_bar.layout()
+            bl.insertWidget(bl.indexOf(self.player_bar.frame_label), fit)
 
     # -- the owner's Generate, on the player's ⤓ menu -----------------------
     def enable_generate(self, callback, label="Generate the full product…",
@@ -8016,11 +8102,15 @@ class _MapImageryMixin:
                 self._set_caption(base=caption)
             bar = getattr(self, "player_bar", None)
             if bar is not None:
+                # The frame's TIME, found by what it is rather than where it
+                # sits: parts[1] is the product ("Clean IR Window (10.3 µm)")
+                # on the satellite caption, and the bar repeated the caption
+                # line directly under it instead of saying when the frame was.
                 ts = ""
                 if caption:
                     parts = caption.split(" · ")
-                    if len(parts) >= 2:
-                        ts = parts[1]
+                    ts = next((p.strip() for p in parts[1:]
+                               if re.search(r"\d{2}:\d{2}", p)), "")
                 bar.update_state(idx, len(frames), ts_str=ts)
 
     def _fetch_soon(self, worker, loading, debounce_ms=0):
@@ -10599,6 +10689,7 @@ class _EmbeddedMixin:
         self._popout_home = None        # (layout, index, stretch) to return to
         self._popout_stub = None
         self.popout_btn = QPushButton("⧉ Enlarge")
+        self.popout_btn.setObjectName("Outline")
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
             "Open the map as its own window — full width as well as full "

@@ -84,6 +84,12 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #              2026-09-19b the CONUS surface FORECAST had no H/L at all, so the
 #                          entry above retired its frames for a chart that had
 #                          not changed; now it stamps, by the same rule
+#   wind300, wind200
+#              2026-09-21  the jet cores wear the globe's colors (PFJ
+#                          yellow, STJ salmon), the weak-wind fade, and a
+#                          blended upper-air title no longer says ICON twice
+#   wind500, wind700, wind850, wind925
+#              2026-09-21  a ramp of each level's own and the weak-wind fade
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
@@ -93,7 +99,10 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
-               "ceil": "2026-09-19", "vis": "2026-09-19"}
+               "ceil": "2026-09-19", "vis": "2026-09-19",
+               "wind300": "2026-09-21", "wind200": "2026-09-21",
+               "wind500": "2026-09-21", "wind700": "2026-09-21",
+               "wind850": "2026-09-21", "wind925": "2026-09-21"}
 
 # ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
 #
