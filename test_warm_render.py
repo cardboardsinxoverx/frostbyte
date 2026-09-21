@@ -91,35 +91,71 @@ def warm(tmp_path, monkeypatch):
 # held the lane's pipe it was handed, and never answered: locally a 5 s
 # "declined" (code None), on CI a read that never saw EOF and a retry that
 # ran 77 minutes until the run was cancelled (PR #22, 2026-09-21).
+# PROGRESS, printed unbuffered as each stage is reached: on 2026-09-21 CI, a
+# 10 s then a 60 s bind budget both ended the SAME way -- every one of this
+# file's 10 warm-fixture tests failed, every one of the other 10 (nothing to
+# do with a subprocess) passed, on two separate runs. That is not "slow under
+# load", which would read as a handful of flakes; it is total and
+# deterministic, and it means the bottleneck is not where the comment below
+# used to guess it was. These markers -- checked, not assumed -- are what
+# finds it: without them a timeout only ever proves "somewhere before line N
+# of fb_warm.serve", never which line.
 _SERVE = """
-import sys
+import sys, time
+def _mark(s):
+    sys.stderr.write("MARK %.3f %s\\n" % (time.monotonic(), s)); sys.stderr.flush()
+_mark("start")
 sys.path.insert(0, {here!r})
+_mark("path set")
 import fb_warm
+_mark("fb_warm imported")
 fb_warm._warm_dir = lambda: {warm!r}
+import os
+os.environ["FB_WARM_LOG"] = "1"
+_mark("about to call serve()")
 fb_warm.serve({engine!r})
+_mark("serve() returned")
 """
 
 
 _BIND_BUDGET_S = 60
-# 60 s, not the original 10: CI's runner spawns `sys.executable` off the same
-# fat conda env every test here uses (numpy/cartopy/Qt in site-packages), and
-# under -j 2 module parallelism that interpreter's own startup -- before a
-# single line of this script runs -- is what was blowing the old 10 s budget
-# roughly half the time (PR #22, 2026-09-21: 10 passed, 10 errors, ALL "never
-# bound its socket", surviving even a lone re-run). Matches the pipe-read
-# deadline below in order of magnitude, for the same reason: generous enough
-# for a loaded box, not so generous that a real hang reads as one more slow
-# CI run.
+# What used to be here (interpreter-startup-under-load) was a first guess
+# that a second CI run disproved -- see the _SERVE comment above. Left at
+# 60 s: whatever the real cause turns out to be, the markers below now say
+# where, so raising this further stops being the only lever.
+
+
+def _tail(proc, limit=8000):
+    """Whatever `proc` has written to stderr so far, without blocking --
+    the process may still be running. Best effort; never raises."""
+    try:
+        import fcntl
+        fd = proc.stderr.fileno()
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        chunks = []
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")[-limit:]
+    except Exception as e:                                # noqa: BLE001
+        return "(could not read stderr: %r)" % (e,)
 
 
 def _parent(engine):
     path = fb_warm.socket_path(fb_warm.identity(engine))
     here = os.path.dirname(os.path.abspath(fb_warm.__file__))
+    env = dict(os.environ, FB_WARM_LOG="1")
     proc = subprocess.Popen(
         [sys.executable, "-c", _SERVE.format(
             here=here, warm=fb_warm._warm_dir(), engine=engine)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE, cwd=os.path.dirname(engine))
+        stderr=subprocess.PIPE, cwd=os.path.dirname(engine), env=env)
     end = time.monotonic() + _BIND_BUDGET_S
     while time.monotonic() < end:
         if os.path.exists(path) and _answers(path):
@@ -136,10 +172,14 @@ def _parent(engine):
         assert False, "the parent exited before it could serve (code %r):\n%s" % (
             proc.returncode, err.decode("utf-8", "replace")[-4000:])
     if not os.path.exists(path):
+        tail = _tail(proc)
         proc.kill()
         proc.wait()
-        assert False, "the parent never bound its socket in %ds (still " \
-            "running -- a slow start, not a crash)" % _BIND_BUDGET_S
+        assert False, ("the parent never bound its socket in %ds (still "
+                       "running -- not a crash). Its progress markers:\n%s"
+                       % (_BIND_BUDGET_S, tail or "(nothing printed at all -- "
+                          "stuck before the first mark, i.e. before or during "
+                          "the interpreter's own startup)"))
     try:
         yield _Warm(engine, path, proc.pid)
     finally:
