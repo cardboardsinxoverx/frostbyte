@@ -175,8 +175,18 @@ check('single 110-kt STJ max -> 1 STJ core',
       len(cores) == 1 and cores[0]['cls'] == STJ and not cores[0]['superposed'],
       f"got {len(cores)}")
 
-cores, log = run_cores(20.0 + bump(-20, 30, 75), CLS)        # 95 kt < 100 STJ floor
-check('95-kt warm max -> below STJ core floor, no seed',
+# The STJ floor was a winter 100 kt; the 21 Sep 2026 Pacific STJ (62 kt at
+# 300 hPa, 28N 142W) went unmarked under it. Now 60 kt seeds, 55 does not.
+cores, _ = run_cores(20.0 + bump(-20, 30, 75), CLS)          # 95 kt STJ max
+check('95-kt warm max -> 1 STJ core (under the old 100-kt winter floor: none)',
+      len(cores) == 1 and cores[0]['cls'] == STJ, f"got {len(cores)}")
+
+cores, _ = run_cores(20.0 + bump(-20, 30, 42), CLS)          # 62 kt STJ max
+check('62-kt autumn STJ max -> 1 STJ core',
+      len(cores) == 1 and cores[0]['cls'] == STJ, f"got {len(cores)}")
+
+cores, log = run_cores(20.0 + bump(-20, 30, 35), CLS)        # 55 kt < 60 STJ floor
+check('55-kt warm max -> below STJ core floor, no seed',
       len(cores) == 0 and 'below STJ core floor' in log)
 
 cores, _ = run_cores(20.0 + bump(-20, 55, 50), CLS)          # 70-kt arctic max

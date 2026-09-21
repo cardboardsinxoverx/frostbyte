@@ -4105,20 +4105,31 @@ JET_MAX_HATCH_COLOR = '#00C853'
 #   sup_core = minimum core speed for a CONFIRMED STJ/PFJ superposition —
 #       superposed jets are anomalously strong because both fronts'
 #       thermal-wind contributions add through the column.
+#
+# 2026-09-21: the STJ floors were 70/100 kt at 300 hPa and 80/110 at 200 --
+# winter numbers, and the same mistake the regime fallback below exists to
+# patch, except that fallback is frame-wide and a world frame always has a
+# 100-kt winter jet somewhere. The 21 Sep 06Z Pacific STJ (25-30N, 160-130W:
+# warm, anticyclonic, 9,710 m) ran 55-61 kt at 300 and 75-86 kt at 200, all
+# of it classed STJ, none of it marked. Evan: "100 knot floor? ... that's way
+# too high". Membership is now the 50-kt jet-stream definition at both levels;
+# a max needs 60 kt at 300 and 70 at 200 (the PFJ's number there). The class
+# gates (T500, latitude, height, anticyclonic curvature) are what keep
+# subtropical fluff out, not the speed.
 JET_CLASS_PARAMS = {
-    30000: {'mask':  {JET_AJ: 50, JET_PFJ: 60, JET_STJ: 70},
-            'core':  {JET_AJ: 65, JET_PFJ: 80, JET_STJ: 100},
+    30000: {'mask':  {JET_AJ: 50, JET_PFJ: 60, JET_STJ: 50},
+            'core':  {JET_AJ: 65, JET_PFJ: 80, JET_STJ: 60},
             # Ladders run well past each class's core floor: the PFJ is the
             # residual class, so demoted 150-kt STJ trough segments and SH
             # winter 150+ kt cores need rungs up to 160 or the star label
             # ("PFJ 159 kt") outruns the outermost ring by 40 kt.
             'streaks': {JET_AJ: [65, 80, 100], JET_PFJ: [80, 100, 120, 140, 160],
-                        JET_STJ: [100, 120, 140, 160, 180]},
+                        JET_STJ: [60, 80, 100, 120, 140, 160, 180]},
             'stj_hgt_floor': 9350.0, 'sup_core': 120.0},
-    20000: {'mask':  {JET_AJ: 40, JET_PFJ: 50, JET_STJ: 80},
-            'core':  {JET_AJ: 55, JET_PFJ: 70, JET_STJ: 110},
+    20000: {'mask':  {JET_AJ: 40, JET_PFJ: 50, JET_STJ: 50},
+            'core':  {JET_AJ: 55, JET_PFJ: 70, JET_STJ: 70},
             'streaks': {JET_AJ: [55, 70, 90], JET_PFJ: [70, 90, 110, 130, 150],
-                        JET_STJ: [110, 130, 150, 170, 190]},
+                        JET_STJ: [70, 90, 110, 130, 150, 170, 190]},
             'stj_hgt_floor': 12100.0, 'sup_core': 130.0},
 }
 # Airmass boundaries at 500 hPa. -16C: winter STJ cores overlie T500 of

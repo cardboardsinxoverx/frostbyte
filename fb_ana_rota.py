@@ -88,8 +88,12 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #              2026-09-21  the jet cores wear the globe's colors (PFJ
 #                          yellow, STJ salmon), the weak-wind fade, and a
 #                          blended upper-air title no longer says ICON twice
+#              2026-09-21b the STJ floors came down from winter numbers (100
+#                          kt core at 300, 110 at 200) to 50 kt membership
+#                          and a 60/70 kt max, so an autumn STJ is marked
 #   wind500, wind700, wind850, wind925
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
+#   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
@@ -100,7 +104,8 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
-               "wind300": "2026-09-21", "wind200": "2026-09-21",
+               "wind300": "2026-09-21b", "wind200": "2026-09-21b",
+               "jet300": "2026-09-21",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21"}
 
