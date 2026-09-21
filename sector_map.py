@@ -7059,18 +7059,31 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
         px = (lon - lon0) / max(lon1 - lon0, 1e-9) * w
         py = (lat1 - lat) / max(lat1 - lat0, 1e-9) * h
         order = _np.argsort(recency)                  # oldest first
+        # SIZED TO THE RASTER, NOT IN FIXED PIXELS. The frame is warped at up
+        # to _MAP_MAX_PX (~1850 px across) and the view shows it at a third of
+        # that, so a fixed 5 px cross with a 1.1 px stroke came out about two
+        # screen pixels wide and half a pixel thick: a caption saying "+13 GLM
+        # flashes" over a map with none visible on it. And the ramp's red and
+        # purple are the Sandwich/IR enhancement's own cold-top colors, so
+        # every cross gets a black casing to stand off the cloud it sits in.
+        arm = max(2.5, w * 0.006)
+        stroke = max(1.1, arm * 0.4)
+        casing = QPen(QColor(0, 0, 0, 200))
+        casing.setWidthF(stroke + max(1.0, stroke * 0.8))
+        casing.setCapStyle(Qt.PenCapStyle.SquareCap)
+        pen = QPen()
+        pen.setWidthF(stroke)
+        pen.setCapStyle(Qt.PenCapStyle.SquareCap)
         painter = QPainter(img)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen()
-        pen.setWidthF(1.1)
-        arm = 2.5
         for i in order:
             r, g, b = _glm_color(float(recency[i]))
             pen.setColor(QColor(r, g, b))
-            painter.setPen(pen)
             x, y = float(px[i]), float(py[i])
-            painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
-            painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
+            for p in (casing, pen):
+                painter.setPen(p)
+                painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
+                painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
         painter.end()
         return int(order.size)
     except Exception as e:
