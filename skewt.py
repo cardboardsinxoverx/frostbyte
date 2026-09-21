@@ -136,7 +136,7 @@ def add_glass_panel(fig, x, y, w, h, accent=GLASS_ACCENT, fill=GLASS_FILL,
 
 
 def draw_banner_flush(fig, main_title, sub_title, stamp=None,
-                      accent=GLASS_ACCENT, h_in=None):
+                      accent=GLASS_ACCENT, h_in=None, lite_span=None):
     """Broadcast banner across the TOP of the finished Skew-T image.
 
     Call AFTER reframe_to_content: that bakes the content's tight bbox into
@@ -147,7 +147,25 @@ def draw_banner_flush(fig, main_title, sub_title, stamp=None,
 
     Height defaults to fb_banner's width-proportional size, so this ~30-inch
     canvas wears the same-looking banner as an 18-inch map rather than a ribbon
-    half the apparent size."""
+    half the apparent size.
+
+    The minimal look grows the canvas only by the band its one row needs
+    (LITE_BAND of the FINISHED height), not by the plate's height: the plate's
+    inch-and-a-half left an empty strip under the row (Evan, 2026-09-21: "get
+    rid of the extra background space at the top of the image"). It carries
+    FROSTBYTE on a second blue row, as the maps do. `lite_span` is the row's
+    (left, right) in figure fractions -- the Skew-T's left edge through the
+    hodograph's right (Evan, 2026-09-21: "flush with the right edge of the
+    hodograph"); None spans the figure."""
+    if fb_banner.lite():
+        h0 = float(fig.get_size_inches()[1]) or 1.0
+        fb_banner.make_room_on_top(
+            fig, fb_banner.LITE_BAND * h0 / (1.0 - fb_banner.LITE_BAND))
+        left, right = lite_span or (0.0, 1.0)
+        fb_banner.draw_lite_banner(fig, main_title, sub_title, left, right,
+                                   stamp=stamp, accent=accent, top=1.0,
+                                   brand=fb_banner.LITE_BRAND, exact_span=True)
+        return
     if h_in is None:
         h_in = fb_banner.default_h_in(fig)
     fb_banner.make_room_on_top(fig, h_in)
@@ -2489,7 +2507,14 @@ async def generate_skewt_plot(args):
         
         # Mask the data so barbs are only drawn at or below 100 hPa
         barb_mask = p >= 100 * units.hPa
-        skew.plot_barbs(p[barb_mask][::2], u[barb_mask][::2].to('knots'), v[barb_mask][::2].to('knots'), color='white', path_effects=text_outline)
+        _barbs = skew.plot_barbs(p[barb_mask][::2], u[barb_mask][::2].to('knots'), v[barb_mask][::2].to('knots'), color='white', path_effects=text_outline)
+        # Out of the tight bbox: the collection reports a box reaching ~0.9 in
+        # above the diagram (far past any barb's ink), and reframe_to_content
+        # kept that much empty canvas over the whole product.
+        try:
+            _barbs.set_in_layout(False)
+        except Exception:
+            pass
         skew.ax.set_xlim(-40, 60)
         
         if prof is not None:
@@ -3824,8 +3849,12 @@ async def generate_skewt_plot(args):
         # Banner last: it rides in a band grown onto the reframed canvas, so it
         # lands flush with the top of the image and as wide as it.
         if fb_banner.banner_enabled():
+            try:
+                _span = (skew.ax.get_position().x0, ax_hodo.get_position().x1)
+            except Exception:
+                _span = None
             draw_banner_flush(fig, 'Upper Air Sounding: Skew-T Log-P Diagram', header_sub,
-                              stamp=banner_stamp)
+                              stamp=banner_stamp, lite_span=_span)
 
         out_dir = fb_paths.output_dir('skewt')   # explicit product -> skewt/<date>/
         os.makedirs(out_dir, exist_ok=True)

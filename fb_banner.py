@@ -297,7 +297,8 @@ LITE_GUTTER_IN = 0.22
 
 
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
-                     accent=BANNER_ACCENT, top=0.995, brand=None):
+                     accent=BANNER_ACCENT, top=0.995, brand=None,
+                     exact_span=False):
     """The on-screen header: a title, a valid time, and a hairline.
 
     The broadcast plate is right for a file that leaves the app -- it is what
@@ -314,6 +315,10 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     Aligned to the MAP's edges rather than the figure's where it can be, so the
     title starts where the data starts. A title flush to the figure edge while
     the map is inset by 6% reads as a mistake even when nobody can say why.
+
+    ``exact_span`` keeps `left`..`right` as given instead of snapping to the
+    largest axes -- for a panel grid with no one map to line up with (the
+    Skew-T spans its diagram through its hodograph).
 
     ``brand`` is a second row under the valid time, in the same accent type at
     the same size, regular weight, flush with the map's right edge (Evan,
@@ -332,19 +337,20 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     # given the same boost, or the header would be the only small print left.
     fs = max(8.0, min(13.0, 0.72 * fw * _fb_pane.type_boost()))
     x0, x1 = float(left), float(right)
-    try:
-        boxes = [a.get_position() for a in fig.axes if a.get_visible()]
-        # ...but never a full-bleed backdrop. The anti-tamper texture is an
-        # axes across the whole figure, so where it is drawn it IS "the
-        # largest", and the row lined up with the image edges instead of the
-        # map -- see fb_watermark.set_visible, which hides it for this look.
-        boxes = [p for p in boxes if not (p.x0 <= 0.002 and p.x1 >= 0.998)]
-        if boxes:
-            main = max(boxes, key=lambda p: p.width * p.height)
-            if main.width > 0.4:            # a real map, not a colorbar
-                x0, x1 = main.x0, main.x1
-    except Exception:
-        pass
+    if not exact_span:
+        try:
+            boxes = [a.get_position() for a in fig.axes if a.get_visible()]
+            # ...but never a full-bleed backdrop. The anti-tamper texture is an
+            # axes across the whole figure, so where it is drawn it IS "the
+            # largest", and the row lined up with the image edges instead of the
+            # map -- see fb_watermark.set_visible, which hides it for this look.
+            boxes = [p for p in boxes if not (p.x0 <= 0.002 and p.x1 >= 0.998)]
+            if boxes:
+                main = max(boxes, key=lambda p: p.width * p.height)
+                if main.width > 0.4:            # a real map, not a colorbar
+                    x0, x1 = main.x0, main.x1
+        except Exception:
+            pass
     # A MARGIN, whatever happened above. Falling back to the figure's own
     # edges puts the title's first letter and the stamp's last one hard
     # against the border, with their ink shaved by the crop -- Evan,
