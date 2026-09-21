@@ -2031,6 +2031,23 @@ def fetch_nomads_upper(level):
         u = _phys(sub('u'), -175.0, 175.0)
         v = _phys(sub('v'), -175.0, 175.0)
         hgt = _phys(hgt, -800.0, 35000.0)
+        if temp is None or rh is None:
+            # A level the file posts only PART of. The GEFS mean's pgrb2a
+            # carries HGT/UGRD/VGRD at 300 mb and no TMP or RH at all (checked
+            # against the live .idx 2026-09-21), so the 300 mb suite handed
+            # the interpolator a None temperature and drew nothing. Both are
+            # posted at the levels either side, so fill them linearly in
+            # ln p from that bracket -- on the same file, grid and crop.
+            ft, fr = _bracket_fill(level, extent, s, temp is None,
+                                   rh is None and 'q' not in msgs)
+            if temp is None and ft is not None and ft.shape == hgt.shape:
+                temp = _phys(ft, 150.0, 340.0)
+            if rh is None and fr is not None and fr.shape == hgt.shape:
+                rh = _phys(fr, 0.0, 105.0)
+        if temp is None:
+            logging.error(f"{md['label']} posts no temperature at "
+                          f"{int(level / 100)} hPa, nor either side of it.")
+            return None
         if rh is None and 'q' in msgs and temp is not None:
             rh = _rh_from_q(sub('q'), temp, level / 100.0)
             logging.info("    RH derived from specific humidity (no RH on "
@@ -2060,6 +2077,55 @@ def fetch_nomads_upper(level):
                 os.unlink(path)
             except OSError:
                 pass
+
+
+def _bracket_fill(level, extent, stride, want_t, want_rh):
+    """(temp, rh) at `level` Pa, each interpolated linearly in ln p between
+    the nearest declared plevels above and below that post it, or None. For a
+    feed that posts a level's heights and winds but not its thermodynamics."""
+    if not (want_t or want_rh):
+        return None, None
+    levs = sorted(int(p) for p in _md().get('plevels', ()))
+    up = [p for p in levs if p < level]
+    dn = [p for p in levs if p > level]
+    if not up or not dn:
+        return None, None
+    names = (['t'] if want_t else []) + (['r'] if want_rh else [])
+    params = {'var_TMP': 'on'} if want_t else {}
+    if want_rh:
+        params['var_RH'] = 'on'
+    got = {}
+    for p in (up[-1], dn[0]):
+        path = None
+        try:
+            path = _nomads_grib(dict(params, **{f'lev_{p // 100}_mb': 'on'}),
+                                FHR)
+            msgs = _read_grib_messages(path)
+            for nm in names:
+                if nm in msgs:
+                    v, _, _ = _grib_subset(*msgs[nm], extent)
+                    got[(nm, p)] = np.asarray(v, dtype='float64')[::stride,
+                                                                  ::stride]
+        except Exception as e:
+            logging.warning(f"    Bracket fetch at {p // 100} hPa failed: {e}")
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    w = (np.log(level) - np.log(up[-1])) / (np.log(dn[0]) - np.log(up[-1]))
+
+    def lerp(nm):
+        a, b = got.get((nm, up[-1])), got.get((nm, dn[0]))
+        if a is None or b is None or a.shape != b.shape:
+            return None
+        logging.info(f"    {'Temperature' if nm == 't' else 'RH'} is not "
+                     f"posted at {int(level) // 100} hPa; interpolated in ln p "
+                     f"from {up[-1] // 100} and {dn[0] // 100} hPa.")
+        return a + w * (b - a)
+
+    return (lerp('t') if want_t else None), (lerp('r') if want_rh else None)
 
 
 def _nomads_surface(extent):
