@@ -374,7 +374,19 @@ for _wevar, _wecands in (
 # user has. (--disable-gpu-compositing alone also cleared it on this box; the
 # blanket flag is the safer default for unknown GPUs.) setdefault so a user can
 # still override, and it MUST be set before the WebEngine import below.
-os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+#
+# ...and since 2026-09-21 it is a default, not a verdict: fb_gpu draws a test
+# page with the GPU once per machine and driver (in the background, after
+# boot) and lets the GPU draw from the next launch when the WIDGET shows the
+# picture. On the box above the bug is gone, and a globe drag went from 30
+# fps to 60. Settings > General can force it either way.
+try:
+    import fb_gpu as _fb_gpu
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
+                          _fb_gpu.chromium_flags())
+except Exception:                                           # noqa: BLE001
+    _fb_gpu = None
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -30698,6 +30710,22 @@ class WeatherLauncherApp(QMainWindow):
         self.frost_clicks_switch.setChecked(self.frost_clicks)
         self.frost_clicks_switch.toggled.connect(self._save_frost_pref)
         vv.addWidget(self.frost_clicks_switch)
+        # The maps' graphics card (fb_gpu): Auto runs the one-time check.
+        grow = _hrow(vv)
+        glab = QLabel("Graphics card for maps and globes")
+        grow.addWidget(glab)
+        self.gpu_maps_combo = _combo(
+            ["Auto (checked once per machine)", "On", "Off"], width=260)
+        _gmode = _fb_gpu.setting() if _fb_gpu is not None else "auto"
+        self.gpu_maps_combo.setCurrentIndex(
+            {"auto": 0, "on": 1, "off": 2}.get(_gmode, 0))
+        self.gpu_maps_combo.currentIndexChanged.connect(self._save_gpu_pref)
+        grow.addWidget(self.gpu_maps_combo)
+        grow.addStretch(1)
+        self.gpu_maps_note = QLabel(self._gpu_note())
+        self.gpu_maps_note.setObjectName("Faint")
+        self.gpu_maps_note.setWordWrap(True)
+        vv.addWidget(self.gpu_maps_note)
 
         # Emptying the scratch by hand. The automatic sweep only takes what is
         # already older than PREVIEW_KEEP_DAYS, which is no help to someone who
@@ -31204,6 +31232,28 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._prefetch_stop.set()
         self._refresh_prefetch_status()
+
+    def _gpu_note(self):
+        """One line on what the maps are drawing with, and why."""
+        flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        now = "software" if "--disable-gpu" in flags else "the graphics card"
+        if _fb_gpu is None:
+            return f"Maps are drawing with {now}."
+        v = _fb_gpu.verdict()
+        why = ("the check found the card draws maps correctly" if v
+               else "the check found maps come out blank on the card"
+               if v is False else "the check has not run on this machine yet")
+        return (f"Maps are drawing with {now} this session ({why}). "
+                "A change takes effect after a restart.")
+
+    def _save_gpu_pref(self, idx):
+        mode = ("auto", "on", "off")[max(0, min(2, int(idx)))]
+        try:
+            self._update_config(**{"gpu_maps": mode})
+            self._flash_status("Graphics setting saved — it takes effect "
+                               "the next time FrostByte starts.")
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
 
     def _save_frost_pref(self, on):
         """The button freeze, on or off. Takes effect on the next press."""
@@ -40000,6 +40050,10 @@ if __name__ == "__main__":
     # Came up from the Restart button rather than from a launcher. Say so, and
     # name the version: confirming the new build actually loaded is the entire
     # reason anyone presses that button.
+    # The one-time GPU check (fb_gpu), well clear of the boot's own load:
+    # a background process, off-screen, whose verdict the NEXT launch uses.
+    if _fb_gpu is not None:
+        QTimer.singleShot(30_000, _fb_gpu.start_probe)
     if fb_relaunch is not None and fb_relaunch.took_restart_marker():
         _ver = (fb_version.version() if fb_version else None) or "an unknown version"
         QTimer.singleShot(600, lambda: win._flash_status(
