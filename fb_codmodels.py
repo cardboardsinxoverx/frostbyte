@@ -1231,7 +1231,14 @@ class ModelBrowser(QWidget):
     def _aim(self, force=False):
         """Tell the rota that what is on screen just changed. A click is not
         a picker burst — it does not wait out the settle, and it outranks a
-        piece still rendering for the product you just left."""
+        piece still rendering for the product you just left.
+
+        FORECAST SIDE ONLY. The region and product controls are shared by
+        both sides, and a region picked on Analysis used to aim the forecast
+        fan as well -- which then built past the budget, unseen, over the
+        chart that was on screen (2026-09-21)."""
+        if self._mode != "Forecast":
+            return
         fn = getattr(self._owner, "_fan_aim", None)
         if callable(fn):
             try:
@@ -1240,9 +1247,25 @@ class ModelBrowser(QWidget):
                 fn()
 
     def _pick_mode(self, name):
+        """Analysis | Forecast. The side LEFT stops rendering (Evan,
+        2026-09-21: "if i click off something then it needs to stop loading
+        that"): its build in flight is killed, not booked as a failure, and
+        a fan left behind is no longer aimed (the owner's _fan_unaim /
+        _ana_unaim)."""
         self._mode = "Analysis" if name == "Analysis" else "Forecast"
+        owner = self._owner
         if self._mode == "Analysis":
+            drop = getattr(owner, "_fan_unaim", None)
+            if callable(drop):
+                drop()
             self._auto_generate_analysis()
+        else:
+            # Aim first, so the analysis walk the kill below re-ticks finds a
+            # forecast click in flight and waits behind it.
+            self._aim()
+            drop = getattr(owner, "_ana_unaim", None)
+            if callable(drop):
+                drop()
         self.refresh()
 
     def _pick_region(self, label):

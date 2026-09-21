@@ -2836,6 +2836,62 @@ def _fan_is_aimed(owner, key):
             and seen[0] == key and seen[1] == 0.0)
 
 
+def _ana_click_in_flight(owner):
+    """Is the analysis lane rendering a chart a person clicked for?"""
+    return (getattr(owner, "_ana_proc", None) is not None
+            and bool(getattr(owner, "_ana_build_asked", False)))
+
+
+def _fan_click_in_flight(owner):
+    """Is the fan lane rendering a piece of a fan a person aimed at?"""
+    spec = getattr(owner, "_fan_spec", None) or {}
+    return (getattr(owner, "_fan_proc", None) is not None
+            and _fan_is_aimed(owner, spec.get("key")))
+
+
+def _charts_click_in_flight(owner):
+    """A chart someone clicked for is rendering on the Charts page. Every
+    background lane holds its NEXT start while this is true: they share one
+    network link, and on 2026-09-21 a WPac thickness click crawled for ten
+    minutes behind a forecast fan, an RTOFS pull and satellite prefetch.
+    Nothing in flight elsewhere is killed for it -- only new starts wait."""
+    return _ana_click_in_flight(owner) or _fan_click_in_flight(owner)
+
+
+def _charts_side(owner):
+    """'Analysis' / 'Forecast': the side the Charts page stands on, or ""
+    where there is no page (a test's stand-in host, a launcher without it)."""
+    return str(getattr(getattr(owner, "model_browser", None), "_mode", "")
+               or "")
+
+
+def _ana_last_line(owner):
+    """The analysis engine's latest line of narration, trimmed for a status
+    line; "" before it has said anything."""
+    text = "".join(getattr(owner, "_ana_out", None) or [])
+    for ln in reversed(text.splitlines()):
+        ln = ln.strip()
+        if ln:
+            return ln if len(ln) <= 90 else ln[:89] + "…"
+    return ""
+
+
+def _ana_clock_tick(owner):
+    """Every 5 s while an analysis chart renders: repaint the page, so its
+    elapsed time moves even while the engine is silent on a download."""
+    if getattr(owner, "_ana_proc", None) is None:
+        clock = getattr(owner, "_ana_clock", None)
+        if clock is not None:
+            clock.stop()
+        return
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+
+
 def _reload_reskinned_panes(root):
     """Reload every globe pane under `root` whose page on disk now carries a
     different viewer than the one the pane loaded -- the page was re-skinned
@@ -19400,6 +19456,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         if not hasattr(self, "fcst_rng"):
             return                       # the Products page is not built here
+        if _charts_side(self) == "Analysis":
+            return                       # the reader is not on a forecast (_fan_unaim)
         # NO MODE GATE. This used to sit out unless the Output row's radio was
         # on Browse hours — a control the model page does not use and most
         # people never touch, so the rota was off by default in the one place
@@ -19456,6 +19514,8 @@ class WeatherLauncherApp(QMainWindow):
             return                       # every hour of it is already built
         if not asked and not _may_start_lane(who="fan"):
             return
+        if not asked and _ana_click_in_flight(self):
+            return                       # an analysis someone clicked goes first
         self._fan_build(piece)
 
     def _fan_next_piece(self, spec):
@@ -20080,7 +20140,17 @@ class WeatherLauncherApp(QMainWindow):
         busy = getattr(self, "_ana_spec_now", None)
         if getattr(self, "_ana_proc", None) is not None and busy:
             if busy["key"] == spec["key"]:
-                return "building", f"Rendering {spec['label']}…"
+                # HOW LONG, AND ON WHAT. A bare "Rendering…" sat on screen
+                # for ten minutes on 2026-09-21 while the engine crawled
+                # ICON off DWD over a choked link, and nothing on the page
+                # or the status bar said it was alive (Evan: "i cant tell
+                # whats happening"). The clock is kept moving by _ana_clock.
+                secs = int(time.time() - (getattr(self, "_ana_started", 0.0)
+                                          or time.time()))
+                said = _ana_last_line(self)
+                return "building", (f"Rendering {spec['label']}… "
+                                    f"{secs // 60}:{secs % 60:02d}"
+                                    + (f" — {said}" if said else ""))
             return "queued", (f"Rendering {busy['label']} first; "
                               f"{spec['label']} is next.")
         cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])
@@ -20101,6 +20171,51 @@ class WeatherLauncherApp(QMainWindow):
             return "user_run", ("Your own run is in flight; this chart "
                                 "renders when it finishes.")
         return "idle", f"{spec['label']} renders in the background and appears here."
+
+    def _ana_unaim(self):
+        """The reader left the Analysis side: stop rendering for it. The
+        chart that was building is not a failure (_ana_done files the kill
+        like the switch's), and the walk resumes on its own ticks, yielding
+        to whatever the reader clicks next."""
+        self._ana_forced = None
+        proc = getattr(self, "_ana_proc", None)
+        if proc is None:
+            return
+        logging.info("analysis rota: reader left Analysis — dropping %s",
+                     (getattr(self, "_ana_spec_now", None) or {}).get("label"))
+        self._ana_switched_off = proc
+        try:
+            proc.kill()
+        except (RuntimeError, AttributeError):
+            self._ana_proc = None
+
+    def _fan_unaim(self):
+        """The reader left the Forecast side: stop building the fan they left.
+
+        Evan, 2026-09-21: "if i click off something then it needs to stop
+        loading that". Picking West Pacific on the Analysis side had aimed
+        the WPac MSLP fan too (the page has one region control for both
+        sides), and an aimed fan is carried past the budget piece after
+        piece -- so it ate the link the thickness he WAS looking at needed.
+        The aim and any ↻ Build pledge are dropped, the piece in flight is
+        killed (not booked as a failure), and _fan_tick sits out while the
+        page stands on Analysis."""
+        pledged = getattr(self, "_fan_pledged", None)
+        if pledged:
+            pledged.clear()
+        seen = getattr(self, "_fan_seen", None)
+        if seen and seen[0] is not None and not seen[1]:
+            self._fan_seen = (seen[0], time.time())     # no longer an aim
+        proc = getattr(self, "_fan_proc", None)
+        if proc is None:
+            return
+        logging.info("fan rota: reader left Forecast — dropping %s",
+                     (getattr(self, "_fan_spec", None) or {}).get("label"))
+        self._fan_switched_off = proc
+        try:
+            proc.kill()
+        except (RuntimeError, AttributeError):
+            self._fan_proc = None
 
     def _ana_aim(self, force=False):
         """A pick on the page's Analysis side: build what is on screen NOW if
@@ -20178,7 +20293,10 @@ class WeatherLauncherApp(QMainWindow):
         # looking at the empty slot this chart goes in.
         if not asked and not _may_start_lane(who="analysis"):
             return
+        if not asked and _fan_click_in_flight(self):
+            return                       # a forecast someone clicked goes first
         self._ana_forced = None
+        self._ana_build_asked = bool(asked)
         self._ana_build(spec)
 
     def _ana_build(self, spec):
@@ -20198,6 +20316,15 @@ class WeatherLauncherApp(QMainWindow):
         self._ana_proc = proc
         self._ana_spec_now = spec
         self._ana_out = []
+        self._ana_started = time.time()
+        # The page's "Rendering… m:ss — <engine line>" moves on this clock:
+        # an engine waiting on a slow download prints nothing for minutes.
+        clock = getattr(self, "_ana_clock", None)
+        if clock is None:
+            clock = self._ana_clock = QTimer(self)
+            clock.setInterval(5000)
+            clock.timeout.connect(lambda o=self: _ana_clock_tick(o))
+        clock.start()
         proc.readyReadStandardOutput.connect(lambda p=proc: self._ana_read(p))
         proc.finished.connect(
             lambda code, _st, sp=spec, p=proc: self._ana_done(sp, code, p))
@@ -20287,6 +20414,10 @@ class WeatherLauncherApp(QMainWindow):
         self._ana_proc = None
         self._ana_spec_now = None
         self._ana_out = []
+        self._ana_build_asked = False
+        clock = getattr(self, "_ana_clock", None)
+        if clock is not None:
+            clock.stop()
         if proc is not None:
             try:
                 proc.deleteLater()
@@ -20388,6 +20519,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         if getattr(self, "_globe_auto_proc", None) is not None:
             return                                   # one build at a time
+        if _charts_click_in_flight(self):
+            return            # a chart someone clicked has the link first
         try:
             import fb_meso_global as g
         except Exception:                            # noqa: BLE001
@@ -21164,6 +21297,8 @@ class WeatherLauncherApp(QMainWindow):
             self._trop_auto_fetch_storms()
         if getattr(self, "_trop_auto_proc", None) is not None:
             return                                   # one build at a time
+        if _charts_click_in_flight(self):
+            return            # a chart someone clicked has the link first
         try:
             jobs = self._trop_auto_plan()
         except Exception as e:                       # noqa: BLE001

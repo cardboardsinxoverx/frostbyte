@@ -1214,8 +1214,13 @@ def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host)
     """Browse's 🗺 Chart in Products arms a region's ANALYSIS row, and the
     page has to stand on that row, or its Generate runs the forecast card.
     That handoff asked for no forecast, so the rota is left alone: aiming it
-    kills a piece in flight and starts a render. A region picked ON the page
-    still aims, as it always did."""
+    kills a piece in flight and starts a render.
+
+    A region picked on the page's ANALYSIS side does not aim the forecast
+    either (Evan, 2026-09-21: "if i click off something then it needs to
+    stop loading that" -- the WPac MSLP fan built past the budget under a
+    thickness he was waiting on). Stepping onto Forecast aims it, and a
+    region picked there aims, as it always did."""
     owner, mb = host
     owner.eu_map_group = QComboBox(owner)
     owner.eu_map_group.addItems(["Upper Air"])
@@ -1233,7 +1238,44 @@ def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host)
     assert mb.show_analysis("Atlantis") is False
     assert owner.fcst_region.currentText() == "EU"
     mb.apply_event({"kind": "region", "value": "United States"})
-    assert owner.aims == 1, "a region picked on the page stopped aiming"
+    assert owner.aims == 0, "a region picked on Analysis aimed the forecast"
+    mb._pick_mode("Forecast")
+    assert owner.aims == 1, "stepping onto Forecast did not aim its fan"
+    mb.apply_event({"kind": "region", "value": "Europe"})
+    assert owner.aims == 2, "a region picked on Forecast stopped aiming"
+
+
+def test_leaving_a_side_stops_what_it_was_rendering(host, monkeypatch):
+    """Evan, 2026-09-21: "if i click off something then it needs to stop
+    loading that". Stepping onto Analysis drops the forecast fan's aim and
+    its piece in flight; stepping onto Forecast drops the analysis build."""
+    owner, mb = host
+    calls = []
+    monkeypatch.setattr(owner, "_fan_unaim", lambda: calls.append("fan"),
+                        raising=False)
+    monkeypatch.setattr(owner, "_ana_unaim", lambda: calls.append("ana"),
+                        raising=False)
+    mb._pick_mode("Analysis")
+    assert calls == ["fan"]
+    mb._pick_mode("Forecast")
+    assert calls == ["fan", "ana"]
+
+
+def test_a_background_fan_sits_out_while_the_page_is_on_analysis():
+    """The fan rota's gate: nothing starts from a tick while the reader is on
+    the Analysis side, and a background lane waits behind a clicked chart."""
+    class Page:
+        _mode = "Analysis"
+
+    class O:
+        model_browser = Page()
+    o = O()
+    assert G._charts_side(o) == "Analysis"
+    assert not G._charts_click_in_flight(o)
+    o._ana_proc, o._ana_build_asked = object(), True
+    assert G._charts_click_in_flight(o)
+    o._ana_build_asked = False            # the background walk, not a click
+    assert not G._charts_click_in_flight(o)
 
 
 class PolarCard(QWidget):
