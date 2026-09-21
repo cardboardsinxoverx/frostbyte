@@ -3517,6 +3517,12 @@ PREVIEW_RUN_STAMP = re.compile(r"_(\d{4}-\d{2}-\d{2}_\d{6}|\d{8}_\d{6})(?=\.|_|$
 # that yesterday's leftover twin is never carried in place of today's.
 PREVIEW_TWIN_WINDOW = 900
 
+# How far a storm product may trail that storm's NEWEST product and still be
+# offered as "already made" (storm_products). Two advisory cycles: the
+# slowest scheduled row, the discussion, runs on a 12 h clock at worst, so a
+# plate past this is not between refreshes but from an earlier advisory.
+STORM_PRODUCT_STALE_S = 12 * 3600
+
 # How many dated folders "📁 This product" will step back through looking for
 # one that actually holds a file, when there is no result on screen to answer
 # with.
@@ -36818,13 +36824,20 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         ("landfall_impacts_locations", "Impacts · locations"),
         ("navgem_ensemble_tracks", "NAVGEM tracks"),
         ("gencast_ensemble_tracks", "GenCast tracks"),
-        ("multi-model_consensus_cone", "Consensus cone"),
         ("fbyt_ensemble_tracks", "FrostByte ensemble"),
         ("sst_and_ocean_currents", "SST & currents"),
         ("model_track_guidance", "Track guidance"),
-        ("jtwc_cone_forecast", "JTWC cone"),
-        ("cphc_cone_forecast", "CPHC cone"),
-        ("nhc_cone_forecast", "NHC cone"),
+        # ONE cone, whatever the file is called. Since fa1dfee the name says
+        # whose cone it is ("..._jtwc_forecast_with_frostbyte_cone" when the
+        # office's track rides a cone drawn here), and with a label per name
+        # the old "JTWC cone" from the morning before sat on the deck beside
+        # the current one under a label this table had never met.
+        ("forecast_with_frostbyte_cone", "Cone"),
+        ("frostbyte_guidance_cone", "Cone"),
+        ("multi-model_consensus_cone", "Cone"),
+        ("jtwc_cone_forecast", "Cone"),
+        ("cphc_cone_forecast", "Cone"),
+        ("nhc_cone_forecast", "Cone"),
         ("landfall_impacts", "Landfall impacts"),
         ("shear_closeup", "Shear closeup"),
         ("geps_tracks", "GEPS tracks"),
@@ -36925,6 +36938,15 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                     continue
                 if kind not in best or mt > best[kind][0]:
                     best[kind] = (mt, path)
+        # A kind that has fallen well behind the storm's newest product is
+        # from an earlier advisory and is left out: a feed that stopped
+        # answering (NAVGEM's ensemble for DUJUAN after 2026-09-20 12Z) keeps
+        # its last plate forever, and the deck showed "Tropical Storm Dujuan"
+        # beside "Typhoon Dujuan" as if both were current.
+        if best:
+            newest = max(v[0] for v in best.values())
+            best = {k: v for k, v in best.items()
+                    if newest - v[0] <= STORM_PRODUCT_STALE_S}
         return sorted(((k, v[0], v[1]) for k, v in best.items()),
                       key=lambda r: -r[1])
 

@@ -106,6 +106,16 @@ WORLD = (-180.0, 180.0, -80.0, 80.0)
 # forecast runs. Five days each way is the NHC advisory's own horizon.
 HISTORY_H = 120
 FORECAST_H = 120
+# ...and a best track whose NEWEST fix is nowhere near the storm the feed
+# is reporting belongs to some earlier system. Invest numbers recycle all
+# season and the b-deck is not cleared between them: WP912026 on 2026-09-21
+# served 91W from August, and joining that deck's last fix (20.2N 167.4E,
+# 26 Aug) to today's invest near Guam drew a 1,500 nm "track" across the
+# map. Measured against the FEED'S fix (_bdeck_is_another_storm): a deck
+# one cycle behind a 50 kt storm is 300 nm back, a different storm is
+# usually thousands.
+BDECK_MAX_LAG_H = 48.0
+BDECK_MAX_LAG_NM = 600.0
 
 # HOW OLD A FORECAST MAY BE AND STILL BE A FORECAST.
 #
@@ -604,6 +614,34 @@ def _bdeck_track(rows):
     pts = _unwrap([(r["lon"], r["lat"]) for r in keep])
     return [[p[0], p[1], _f(r["vmax"], 0)] for p, r in zip(pts, keep)], \
         (keep[-1] if keep else None)
+
+
+def _bdeck_is_another_storm(fix, sys_):
+    """Why the deck's newest fix cannot be this system's, or "".
+
+    See BDECK_MAX_LAG_H. DISTANCE is the witness: a deck nowhere near the
+    feed's position is another storm. The clock, where the feed carries one,
+    can only clear a deck -- one newer than the feed's fix, or within two
+    days of it, is this storm moving on or its deck going quiet, however far
+    that has taken it. Silent when the feed gives no position.
+    """
+    if fix is None:
+        return ""
+    la, lo = sys_.get("lat"), sys_.get("lon")
+    fla, flo = _f(fix.get("lat")), _f(fix.get("lon"))
+    if None in (la, lo, fla, flo):
+        return ""
+    nm = _haversine_nm(la, lo, fla, flo)
+    if nm <= BDECK_MAX_LAG_NM:
+        return ""
+    ft = _iso_utc(sys_.get("fix_t"))
+    if ft is not None:
+        lag = (ft - fix["cycle"]).total_seconds() / 3600.0
+        if lag <= BDECK_MAX_LAG_H:
+            return ""
+        return (f"its newest fix is {nm:.0f} nm and {lag:.0f} h from the "
+                "feed's")
+    return f"its newest fix is {nm:.0f} nm from the feed's"
 
 
 def _wind_radii(rows, fix_cycle):
@@ -1199,13 +1237,21 @@ def _drop_overtaken(fcst, moved):
     if n < 1e-9:
         return fcst
     ux, uy = ux / n, uy / n
-    out = [a]
-    for q in fcst[1:]:
+    # Only the LEADING run of overtaken points comes off. The first cut
+    # tested every tau against the first leg's heading, so a forecast that
+    # recurves -- POLO (EP172026) looping east then back northwest, ODALYS
+    # stalling and turning east -- lost its day-4 and day-5 points for
+    # lying "behind" a direction the storm had long since left, and NHC's
+    # own cone ran two days past the end of the line drawn inside it.
+    rest = list(fcst[1:])
+    while len(rest) > 1:
+        q = rest[0]
         ahead = ((q["lon"] - a["lon"]) * clat * ux
                  + (q["lat"] - a["lat"]) * uy)
-        if ahead > 0 or len(out) + (len(fcst) - fcst.index(q)) <= 2:
-            out.append(q)
-    return out if len(out) >= 2 else fcst
+        if ahead > 0:
+            break
+        rest.pop(0)
+    return [a] + rest
 
 
 # How far the marker may sit from the deck before the two are treated as
@@ -1579,6 +1625,11 @@ def storm_layers(sys_):
         if btxt:
             brows = tc_discussion.parse_atcf(btxt)
             sys_["hist"], fix = _bdeck_track(brows)
+            why = _bdeck_is_another_storm(fix, sys_)
+            if why:
+                logger.info("storm globe: %s b-deck not drawn -- %s (an "
+                            "earlier system on a recycled number)", sid, why)
+                sys_["hist"], fix, brows = [], None, []
             _mv = _motion(brows)
             if _mv:
                 sys_["mdir"], sys_["mkt"] = _mv["mdir"], _mv["mkt"]
@@ -1621,20 +1672,33 @@ def storm_layers(sys_):
         # tracker, COAMPS-TC, ECMWF and the house aids from their own feeds
         # and archive the result, which for a JTWC storm routinely carries
         # eight aids where the aggregated public deck carries none.
-        atxt = None
+        #
+        # BUT THE PUBLIC DECK IS THE BASE, and the archive only ADDS to it.
+        # The archive is a snapshot taken whenever a plotter last ran, and
+        # taking it INSTEAD of the live deck froze the official forecast at
+        # that moment: on 2026-09-21 POLO's archive held the 00Z OFCL while
+        # the public deck and NHC's cone were already on 06Z, so the globe
+        # drew a 00Z line inside a 06Z cone. Same union tc_discussion makes:
+        # public rows first, archive rows only where the public deck has no
+        # row of that identity.
+        arows = []
+        live = tc_discussion.fetch_adeck(sid)
+        if live:
+            arows = tc_discussion.parse_atcf(live)
         spliced = tc_discussion.spliced_adeck(sid)
         if spliced and spliced[0]:
-            atxt = spliced[0]
-        if not atxt:
-            atxt = tc_discussion.fetch_adeck(sid)
+            def _key(r):
+                return (r["cycle"], r["tech"], r["tau"], r.get("rad"))
+            have = {_key(r) for r in arows}
+            arows = arows + [r for r in tc_discussion.parse_atcf(spliced[0])
+                             if _key(r) not in have]
         fcst, age_h, fr34 = [], None, {}
         # The whole forecast wind field, not just its 34 kt edge. The
         # envelope only ever needed the outer threshold; drawing the RINGS
         # tau by tau is the advisory's own picture of how the damaging wind
         # grows and shrinks along the track, and that needs all three.
         fr_all = {}
-        if atxt:
-            arows = tc_discussion.parse_atcf(atxt)
+        if arows:
             fcst, cyc = _forecast_track(arows)
             age_h = _hours_since(cyc)
             if cyc is not None:
