@@ -440,15 +440,36 @@ def test_the_blend_resolves_to_a_model_the_engine_knows(win):
     """forecast_maps.py knows a menu of models. "FrostByte Blend" is a RULE
     for choosing one, and it has to become a real --model in argv or the
     engine hears a name it cannot run. On CONUS the rung is the RRFS since
-    2026-09-19 — the HRRR only for what the RRFS has no field for."""
-    assert win._fcst_blend_argv(0) == ("gfs", True), "the GFS, with the tier on"
-    assert win._fcst_blend_argv(60) == ("gfs", True), "the RRFS reaches F060"
+    2026-09-19 — the HRRR only for what the RRFS has no field for.
+
+    The sector is set here on purpose. The window restores the saved
+    pickers, and United States Overview used to make this assertion read
+    the overview's old "plain GFS, no tier" answer. The product is named
+    for the same reason: a saved Simulated Reflectivity card turns "a normal
+    product" into the tier-alone case."""
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_sector.setCurrentText("CONUS")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True), "the GFS, with the tier on"
+    assert win._fcst_blend_argv(60, "mslp") == ("gfs", True), "the RRFS reaches F060"
     assert win._fcst_blend_argv(0, "simsat") == ("hrrr", False), \
         "no synthetic Tb on the RRFS: the HRRR, whole"
     assert win._fcst_blend_argv(0, "scp") == ("hrrr", False), \
         "no profile stack on the RRFS: the HRRR, whole"
-    assert win._fcst_blend_argv(300) == ("gfs", False), \
+    assert win._fcst_blend_argv(300, "mslp") == ("gfs", False), \
         "past every tier: the base alone, and no --blend to claim otherwise"
+    # The overview has no single RRFS file, but the blend is still a
+    # composite: the RRFS's four grids over the GFS between them. It used
+    # to drop --blend and draw plain GFS under the blend's name.
+    win.fcst_sector.setCurrentText("United States Overview")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True), "the overview still blends"
+    assert win._fcst_blend_argv(0, "simsat") == ("gfs", False), \
+        "the HRRR does not cover the overview"
+    assert win._fcst_blend_argv(0, "refc") == ("rrfs", False), \
+        "simulated radar is the tier alone; the engine draws each RRFS " \
+        "grid on the overview and leaves the rest blank"
+    win.fcst_sector.setCurrentText("Alaska")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True)
+    win.fcst_sector.setCurrentText("CONUS")
     # ...and the slider cannot ASK for hour 300 under the blend's name: the
     # blend goes only as far as its shortest model (Evan, 2026-09-19)
     assert win._FCST_MODEL_MAX[win._FCST_BLEND_LABEL] == win._RRFS_BLEND_MAX

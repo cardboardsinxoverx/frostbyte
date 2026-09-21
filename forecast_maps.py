@@ -107,7 +107,12 @@ BOX = dict(north=55.0, south=15.0, west=-130.0, east=-60.0)
 # none. NOMADS posts the RRFS as four separate domains -- conus and ak at
 # 3 km, hi and pr at 2.5 km -- so a convection-allowing Alaska forecast is a
 # different FILE, not a different crop of the CONUS one. The overview spans
-# all of them and has no single domain, so it is a global-model frame only.
+# all of them and has no single domain, so no model row entry but a global
+# one draws it. Under --blend its tier is ALL FOUR files, laid over the GFS
+# one after another (`rrfs_more`; SECTOR_RRFS_DOM stays None, which is the
+# CONUS file). Evan, 2026-09-21, on the overview's radar drawn over the lower
+# 48 alone: "does that not cover alaska and hawaii as well? i thought the
+# RRFS did". It does.
 US_OCONUS_SECTORS = {
     'alaska':  dict(label='Alaska', extent=[-180.0, -129.0, 51.0, 72.0],
                     rrfs='ak'),
@@ -116,7 +121,8 @@ US_OCONUS_SECTORS = {
     'prcarib': dict(label='Puerto Rico & Caribbean',
                     extent=[-85.0, -58.0, 0.0, 27.0], rrfs='pr'),
     'us':      dict(label='United States Overview',
-                    extent=[-170.0, -52.0, 7.0, 75.0], rrfs=None),
+                    extent=[-170.0, -52.0, 7.0, 75.0], rrfs=None,
+                    rrfs_more=('ak', 'hi', 'pr')),
 }
 
 # --- The rest of the world ---------------------------------------------------
@@ -181,15 +187,22 @@ def _apply_sector(key):
     """Point the whole suite at one sector; False (having said why) when this
     model cannot draw it.
 
+    SECTOR_RRFS_DOM is the RRFS grid that covers this box ('ak', 'hi', 'pr'),
+    or None for CONUS, an SPC zoom, and the United States Overview. The blend
+    reads it when it fetches the tier; the base model does not.
+
     An SPC sector is the analysis engine's own, and nothing else moves: it is
     a zoom INSIDE the CONUS box every fetcher already asks for. A United
     States sector outside that box is a different piece of the planet, so the
     fetch window moves with the frame (BOX, mutated in place for the same
     reason wm.EXTENT is -- ten fetchers captured or copied it long before
     this) and the RRFS is pointed at the domain that covers it."""
-    global MODEL_DOMAIN
+    global MODEL_DOMAIN, SECTOR_RRFS_DOM, SECTOR_RRFS_MORE
     us = US_OCONUS_SECTORS.get(key) or WORLD_SECTORS.get(key)
+    SECTOR_RRFS_MORE = ()
     if us is None:
+        SECTOR_RRFS_DOM = None
+        MODEL_DOMAIN = None
         wm.apply_sector(key)
         return True
     # A model is allowed here if it is global, or if it posts a domain that
@@ -197,8 +210,21 @@ def _apply_sector(key):
     # overview -- which spans all four of its domains and matches none --
     # refuses it: there is no one RRFS file that draws that frame.
     dom = us['rrfs'] if MODELS.get(MODEL, {}).get('domains') else None
+    # ...except where a partial frame IS the chart. Simulated radar under the
+    # blend is the tier alone, "blank past its domain, which is the truth"
+    # (_BLEND_TIER_ALONE) -- and on the overview that truth is the CONUS file
+    # over the lower 48, then the Alaska, Hawaii and Puerto Rico files each on
+    # its own mesh (_mosaic_domains). Refused, the blend's reflectivity drew
+    # nothing there at all, and said so only in a lane's log.
+    partial = (MODEL == BLEND_TIER_MODEL and not dom
+               and COMMAND in _BLEND_TIER_ALONE)
+    if partial:
+        logging.info(f"{MODELS[MODEL]['label']}: no one domain frames "
+                     f"{us['label']}; drawing each of its domains where it "
+                     f"reaches and leaving the rest blank.")
     if MODEL not in _US_OCONUS_MODELS or (
-            MODELS.get(MODEL, {}).get('domains') and not dom):
+            MODELS.get(MODEL, {}).get('domains') and not dom
+            and not partial):
         alt = ("GFS, ECMWF, ICON, GDPS, the AI models"
                + (", or the RRFS, which posts its own domain there"
                   if us['rrfs'] else ""))
@@ -206,6 +232,8 @@ def _apply_sector(key):
             f"The {_md()['label']} has no grid over {us['label']}. "
             f"Draw this sector with a model that reaches it: {alt}.")
         return False
+    SECTOR_RRFS_DOM = us.get('rrfs')
+    SECTOR_RRFS_MORE = tuple(us.get('rrfs_more') or ())
     wm.apply_sector(key, spec=(us['label'], list(us['extent'])))
     w, e, s_, n_ = us['extent']
     c = _US_BOX_CUSHION
@@ -564,6 +592,14 @@ MODELS = {
 # --- Run state (set in main) ----------------------------------------
 MODEL = 'gfs'      # active model key
 MODEL_DOMAIN = None  # a model's own domain for the active sector ('ak' ...)
+# The sector's RRFS domain, remembered even when the chart's own model is
+# the GFS. The FrostByte Blend fetches the RRFS as a tier (_as_tier); without
+# this, Alaska was laid over with the CONUS file, because the domain was
+# chosen from the base model and the GFS has none.
+SECTOR_RRFS_DOM = None
+# ...and the REST of the RRFS grids inside the frame, on the one sector that
+# holds more than one (the overview: 'ak', 'hi', 'pr' after the CONUS file).
+SECTOR_RRFS_MORE = ()
 DRAW_FRONTS = False  # opt-in via --fronts: synthesized fronts on mslp
 FHR = 0            # forecast hour currently being generated
 RUN_DT = None      # model cycle time (UTC)
@@ -4633,24 +4669,88 @@ def _tier_run_for(model, valid_dt):
 
 
 @contextlib.contextmanager
-def _as_tier(model):
+def _as_tier(model, dom=None):
     """Run the enclosed fetch AS `model`, on its own cycle, at the same valid
     time. Restores every global on the way out, including after a throw --
-    half a swap left behind would title the next chart with the tier's name."""
-    global MODEL, RUN_DT, FHR, _TIER_DEPTH, HRRR_NOMADS_RUN
+    half a swap left behind would title the next chart with the tier's name.
+
+    The RRFS tier also takes the sector's own domain (Alaska, Hawaii, Puerto
+    Rico). The base of the blend is the GFS, which has no domain, so
+    _apply_sector left MODEL_DOMAIN empty and the tier was reading the CONUS
+    file over every box. `dom` names one grid outright -- the overview lays
+    all four, one fetch each (_tier_domains)."""
+    global MODEL, RUN_DT, FHR, _TIER_DEPTH, HRRR_NOMADS_RUN, MODEL_DOMAIN
     run = _tier_run_for(model, VALID_DT) if VALID_DT is not None else None
     if run is None:
         yield False
         return
-    save = (MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN)
+    save = (MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN, MODEL_DOMAIN)
     MODEL, RUN_DT, FHR = model, run[0], run[1]
     HRRR_NOMADS_RUN = False
+    if (MODELS.get(model, {}).get('domains') is not None
+            and (dom or SECTOR_RRFS_DOM)):
+        MODEL_DOMAIN = dom or SECTOR_RRFS_DOM
     _TIER_DEPTH += 1
     try:
         yield True
     finally:
-        MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN = save
+        MODEL, RUN_DT, FHR, HRRR_NOMADS_RUN, MODEL_DOMAIN = save
         _TIER_DEPTH -= 1
+
+
+def _mosaic_domains():
+    """Walk the REST of the active model's grids inside this frame, with the
+    suite pointed at each in turn -- for a chart that is the RRFS alone on
+    the overview. Yields nothing anywhere else, and nothing under the blend
+    (there the grids are tiers: _tier_domains). MODEL_DOMAIN is put back
+    after every step, a throw in the caller's body included."""
+    global MODEL_DOMAIN
+    if (not SECTOR_RRFS_MORE or _TIER_DEPTH
+            or not MODELS.get(MODEL, {}).get('domains')):
+        return
+    for dom in SECTOR_RRFS_MORE:
+        save, MODEL_DOMAIN = MODEL_DOMAIN, dom
+        try:
+            yield dom
+        finally:
+            MODEL_DOMAIN = save
+
+
+def _tier_domains():
+    """Every grid of the tier inside this frame, in the order they are laid:
+    the sector's own (None is the CONUS file), then the rest. One entry
+    everywhere but the overview."""
+    return (SECTOR_RRFS_DOM,) + tuple(
+        d for d in SECTOR_RRFS_MORE if d != SECTOR_RRFS_DOM)
+
+
+def _pct(share):
+    """A tier's share of the frame, for the log. Hawaii is a third of a
+    percent of the overview, and "0%" reads as a grid that did not land."""
+    return "<1%" if 0.0 < share < 0.005 else f"{100.0 * share:.0f}%"
+
+
+def _tier_name(tier_model, dom):
+    md = MODELS[tier_model]
+    return ((md.get('domains') or {}).get(dom or '') or {}).get('label') \
+        or md['label']
+
+
+def _each_tier(tier_model, fetch, what):
+    """(dom, the tier's answer or None), once per grid of the tier in this
+    frame. `fetch` runs INSIDE the swap, so it reads the tier's own MODEL,
+    cycle, hour and domain. One grid failing -- Hawaii not posted yet, a
+    window its run does not reach -- costs that grid and nothing else."""
+    for dom in _tier_domains():
+        tier = None
+        with _as_tier(tier_model, dom) as on:
+            if on:
+                try:
+                    tier = fetch()
+                except Exception as e:                        # noqa: BLE001
+                    logging.warning(f"Blend: no {_tier_name(tier_model, dom)}"
+                                    f" {what} ({e}); the base carries it.")
+        yield dom, tier
 
 
 def tiered_2d(fetch, *a, **k):
@@ -4665,25 +4765,11 @@ def tiered_2d(fetch, *a, **k):
     tier_model = blend_tier()
     if base is None or base[0] is None or tier_model is None:
         return base
-    tier = None
-    with _as_tier(tier_model) as on:
-        if on:
-            try:
-                tier = fetch(*a, **k)
-            except Exception as e:                            # noqa: BLE001
-                logging.warning(f"Blend: the {tier_model.upper()} tier is "
-                                f"unavailable for this field ({e}); the base "
-                                f"carries it.")
-    if tier is None or tier[0] is None:
-        return base
-    f, gy, gx, share = wm.feather_tier_2d(base, tier, list(wm.EXTENT), res=0.1)
-    if f is None:
-        return base
-    logging.info(f"Blend: {MODELS[tier_model]['label']} over "
-                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
-                 f"tier).")
-    _note_blend(share)
-    return f, gy, gx
+    out = base
+    for dom, tier in _each_tier(tier_model, lambda: fetch(*a, **k),
+                                'field for this frame'):
+        out = _over_base(out, tier, tier_model, dom)
+    return out
 
 
 def tiered_accum(fetch, kind, h0, h1):
@@ -4697,37 +4783,42 @@ def tiered_accum(fetch, kind, h0, h1):
     tier_model = blend_tier()
     if base is None or base[0] is None or tier_model is None:
         return base
-    base_fhr, tier = FHR, None
-    with _as_tier(tier_model) as on:
-        if on:
-            shift = FHR - base_fhr
-            lo, hi = float(h0) + shift, float(h1) + shift
-            if lo < -_BND_TOL:
-                logging.info(f"Blend: this window reaches back before the "
-                             f"{MODELS[tier_model]['label']} run began; the "
-                             f"base carries it.")
-            else:
-                try:
-                    tier = fetch(kind, max(0.0, lo), hi)
-                except Exception as e:                        # noqa: BLE001
-                    logging.warning(f"Blend: no {tier_model.upper()} "
-                                    f"accumulation for this window ({e}).")
-    return _over_base(base, tier, tier_model)
+    base_fhr = FHR
+
+    def _window():
+        shift = FHR - base_fhr           # read inside the swap
+        lo, hi = float(h0) + shift, float(h1) + shift
+        if lo < -_BND_TOL:
+            logging.info(f"Blend: this window reaches back before the "
+                         f"{MODELS[tier_model]['label']} run began; the "
+                         f"base carries it.")
+            return None
+        return fetch(kind, max(0.0, lo), hi)
+
+    out = base
+    for dom, tier in _each_tier(tier_model, _window,
+                                'accumulation for this window'):
+        out = _over_base(out, tier, tier_model, dom)
+    return out
 
 
-def _over_base(base, tier, tier_model):
+def _over_base(base, tier, tier_model, dom=None):
     """The shared tail of tiered_2d / tiered_accum: feather, log, and fall
-    back to the base whenever the tier did not arrive."""
+    back to the base whenever the tier did not arrive. `base` may be the
+    last grid's answer, already on the display mesh -- feather_tier_2d takes
+    it as it is, so four grids are not four smoothings of the first."""
+    name = _tier_name(tier_model, dom)
     if tier is None or tier[0] is None:
-        logging.info(f"Blend: no {MODELS[tier_model]['label']} field for this "
-                     f"frame; the {_md()['label']} carries it alone.")
+        logging.info(f"Blend: no {name} field for this frame; the "
+                     f"{_md()['label']} carries it alone there.")
         return base
     f, gy, gx, share = wm.feather_tier_2d(base, tier, list(wm.EXTENT), res=0.1)
     if f is None:
         return base
-    logging.info(f"Blend: {MODELS[tier_model]['label']} over "
-                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
-                 f"tier).")
+    if share <= 0.0:
+        return f, gy, gx                 # that grid is not in this frame
+    logging.info(f"Blend: {name} over {_md()['label']} "
+                 f"({_pct(share)} of frame at full tier).")
     _note_blend(share)
     return f, gy, gx
 
@@ -4746,24 +4837,28 @@ def blend_surface_over(extent, grids):
     tier_model = blend_tier()
     if tier_model is None:
         return grids
-    got = None
-    with _as_tier(tier_model) as on:
-        if on:
-            try:
-                traw = {'thredds': _thredds_surface,
-                        'nomads_filter': _nomads_surface,
-                        'ecmwf': _ecmwf_surface,
-                        'icon': _icon_surface,
-                        'msc': _msc_surface}[_md()['kind']](extent)
-                if traw and traw.get('t_k') is not None:
-                    got = _surface_to_display(traw, extent)
-            except Exception as e:                            # noqa: BLE001
-                logging.warning(f"Blend: the {tier_model.upper()} surface is "
-                                f"unavailable for this hour ({e}); the base "
-                                f"carries it.")
+
+    def _surface():
+        traw = {'thredds': _thredds_surface,
+                'nomads_filter': _nomads_surface,
+                'ecmwf': _ecmwf_surface,
+                'icon': _icon_surface,
+                'msc': _msc_surface}[_md()['kind']](extent)
+        if traw and traw.get('t_k') is not None:
+            return _surface_to_display(traw, extent)
+        return None
+
+    for dom, got in _each_tier(tier_model, _surface, 'surface for this hour'):
+        grids = _lay_surface(grids, got, _tier_name(tier_model, dom))
+    return grids
+
+
+def _lay_surface(grids, got, name):
+    """One grid of the tier's surface over `grids`; `grids` back when it did
+    not arrive or does not reach this frame."""
     if got is None:
-        logging.info(f"Blend: no {MODELS[tier_model]['label']} surface this "
-                     f"frame; the {_md()['label']} carries it alone.")
+        logging.info(f"Blend: no {name} surface this frame; the "
+                     f"{_md()['label']} carries it alone there.")
         return grids
     from scipy.ndimage import binary_erosion
     cover = got[7]
@@ -4790,9 +4885,8 @@ def blend_surface_over(extent, grids):
         out.append(np.where(ww > 0.0,
                             ww * np.nan_to_num(t) + (1.0 - ww) * b, b))
     share = float(np.mean(w > 0.5))
-    logging.info(f"Blend: {MODELS[tier_model]['label']} surface over "
-                 f"{_md()['label']} ({100.0 * share:.0f}% of frame at full "
-                 f"tier).")
+    logging.info(f"Blend: {name} surface over {_md()['label']} "
+                 f"({_pct(share)} of frame at full tier).")
     _note_blend(share)
     return tuple(out)
 
@@ -4834,27 +4928,28 @@ def tiered_wind(fn):
         tier_model = blend_tier()
         if base is None or base[0] is None or tier_model is None:
             return base
-        tier = None
-        with _as_tier(tier_model) as on:
-            if on:
-                try:
-                    tier = fn(*a, **k)
-                except Exception as e:                        # noqa: BLE001
-                    logging.warning(f"Blend: no {tier_model.upper()} 10 m "
-                                    f"wind this hour ({e}).")
-        if tier is None or tier[0] is None:
-            return base
         ext = list(wm.EXTENT)
-        fu, gy, gx, share = wm.feather_tier_2d(
-            (base[0], base[2], base[3]), (tier[0], tier[2], tier[3]), ext, res=0.1)
-        fv, _, _, _ = wm.feather_tier_2d(
-            (base[1], base[2], base[3]), (tier[1], tier[2], tier[3]), ext, res=0.1)
-        if fu is None or fv is None:
-            return base
-        logging.info(f"Blend: {MODELS[tier_model]['label']} 10 m wind over "
-                     f"{_md()['label']} ({100.0 * share:.0f}% at full tier).")
-        _note_blend(share)
-        return fu, fv, gy, gx
+        out = base
+        for dom, tier in _each_tier(tier_model, lambda: fn(*a, **k),
+                                    '10 m wind this hour'):
+            if tier is None or tier[0] is None:
+                continue
+            fu, gy, gx, share = wm.feather_tier_2d(
+                (out[0], out[2], out[3]), (tier[0], tier[2], tier[3]), ext,
+                res=0.1)
+            fv, _, _, _ = wm.feather_tier_2d(
+                (out[1], out[2], out[3]), (tier[1], tier[2], tier[3]), ext,
+                res=0.1)
+            if fu is None or fv is None:
+                continue
+            out = (fu, fv, gy, gx)
+            if share <= 0.0:
+                continue
+            logging.info(f"Blend: {_tier_name(tier_model, dom)} 10 m wind "
+                         f"over {_md()['label']} ({_pct(share)} at "
+                         f"full tier).")
+            _note_blend(share)
+        return out
     go.base = fn
     return go
 
@@ -5600,7 +5695,14 @@ def _draw_wind_vectors(ax, wind_got):
     # lifts its stride for texture (_hi_res_stride).
     vis = ((np.asarray(lo) >= wm.EXTENT[0]) & (np.asarray(lo) <= wm.EXTENT[1]))
     cols_vis = max(1, int(vis.any(axis=0).sum()))
-    skip = max(1, int(round(cols_vis / 46.0)))
+    # 46 arrows across the FRAME, so a mesh that spans part of it gets that
+    # part of them. Counted per mesh, the RRFS's Hawaii grid -- a twelfth of
+    # the overview's width -- drew all 46 inside its own box and buried the
+    # islands under them.
+    lo_vis = np.asarray(lo)[vis]
+    part = ((float(lo_vis.max()) - float(lo_vis.min()))
+            / max(1e-6, wm.EXTENT[1] - wm.EXTENT[0])) if lo_vis.size else 1.0
+    skip = max(1, int(round(cols_vis / max(1.0, 46.0 * min(1.0, part)))))
     u_kt, v_kt = u_kt[::skip, ::skip], v_kt[::skip, ::skip]
     # Re-length each vector along its own direction. Guard the divide so a
     # dead-calm point (spd == 0) has no direction to stretch and stays put.
@@ -7521,6 +7623,21 @@ def run_refc():
                        zorder=1.6, shading='auto')
     _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
     arrows = _draw_wind_vectors(ax, _fetch_wind10())
+    # THE OVERVIEW HOLDS FOUR RRFS GRIDS. The first is drawn above; the rest
+    # go on beside it, each on its own native mesh -- the radar is the tier
+    # ALONE, so there is no base to feather them into and nothing between
+    # them to fill.
+    for _dom in _mosaic_domains():
+        try:
+            m_refc, m_la, m_lo = _refc_field()
+            ax.pcolormesh(m_lo, m_la, np.ma.masked_invalid(np.ma.masked_less(
+                              _phys(m_refc, -35.0, 90.0), _DBZ_BOUNDS[0])),
+                          cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                          zorder=1.6, shading='auto')
+            _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+            arrows = _draw_wind_vectors(ax, _fetch_wind10()) or arrows
+        except Exception as e:                                # noqa: BLE001
+            logging.warning(f"{_md()['label']}: not on this frame ({e}).")
     src = (f"{_label()} · simulated composite reflectivity "
            f"(entire column max) · white: MSLP"
            + (" · arrows: 10 m wind (longer = stronger)" if arrows else ""))
@@ -9382,7 +9499,7 @@ def fetch_prs_profile_stack(extent, catalog=None, valid_dt=None, stride=2,
                                         cache_tag=_prs_cache_tag(box) if filt else '')
 
 
-def _blend_upper_tier(level, _extent):
+def _blend_upper_tier(level, _extent, dom=None):
     """The blend's 3 km UPPER-AIR tier: this engine's own nomads_filter
     fetcher, run as the RRFS on the cycle whose hour lands on VALID_DT.
 
@@ -9390,13 +9507,13 @@ def _blend_upper_tier(level, _extent):
     wm.blend_upper_air_models' -- the same code that puts the NAM nest inside
     a world chart and ICON-EU over Europe. Nothing here knows how to blend;
     it knows how to fetch the tier."""
-    with _as_tier(BLEND_TIER_MODEL) as on:
+    with _as_tier(BLEND_TIER_MODEL, dom) as on:
         if not on:
             return None
         try:
             return fetch_nomads_upper(level)
         except Exception as e:                                # noqa: BLE001
-            logging.warning(f"Blend: no {MODELS[BLEND_TIER_MODEL]['label']} "
+            logging.warning(f"Blend: no {_tier_name(BLEND_TIER_MODEL, dom)} "
                             f"{int(level / 100)} mb for this hour ({e}); the "
                             f"base carries this level.")
             return None
@@ -9434,10 +9551,11 @@ def _apply_model_patches():
     # whole reason the blend exists rather than "pick the RRFS". The tag names
     # what is on screen, and wm swaps it into the title where the base model's
     # name was.
-    wm.UA_EXTRA_TIERS = ((
-        (_blend_upper_tier,
-         f"{MODELS[BLEND_TIER_MODEL]['label']}/{_md()['label']}"),
-    ) if blend_tier() else ())
+    # One entry per grid of the tier in this frame -- four on the overview.
+    wm.UA_EXTRA_TIERS = tuple(
+        (functools.partial(_blend_upper_tier, dom=d),
+         f"{MODELS[BLEND_TIER_MODEL]['label']}/{_md()['label']}")
+        for d in _tier_domains()) if blend_tier() else ()
     # Forecast charts are SINGLE-model by contract (the header says so).
     # Because fetch_upper_air_model is no longer the engine's native RAP
     # fetch, blend_upper_air_models would otherwise take its OCONUS-adapter

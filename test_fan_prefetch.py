@@ -237,6 +237,131 @@ def test_gfs_is_still_one_isobaric_group(gfs):
     assert fm._ISO_RH in groups[0] and "Geopotential_height_isobaric" in groups[0]
 
 
+def test_a_blend_tier_over_alaska_reads_the_alaska_file(monkeypatch):
+    """The blend's base is the GFS, which has no domain, so the RRFS tier
+    was reading the CONUS file over Alaska. The sector remembers which
+    RRFS grid covers it, and the tier fetch uses that file."""
+    when = RUN + timedelta(hours=12)
+    monkeypatch.setattr(fm, "VALID_DT", when)
+    monkeypatch.setattr(fm, "MODEL", "gfs")
+    monkeypatch.setattr(fm, "MODEL_DOMAIN", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_DOM", "ak")
+    monkeypatch.setattr(fm, "RUN_DT", RUN)
+    monkeypatch.setattr(fm, "FHR", 12)
+    monkeypatch.setattr(fm, "_tier_run_for", lambda model, valid: (RUN, 6))
+    with fm._as_tier("rrfs") as on:
+        assert on
+        assert fm.MODEL == "rrfs" and fm.MODEL_DOMAIN == "ak"
+        assert fm._md()["file_tpl"].endswith(".ak.grib2")
+    assert fm.MODEL == "gfs" and fm.MODEL_DOMAIN is None
+
+
+def test_the_overview_lays_every_rrfs_grid(monkeypatch):
+    """Evan, 2026-09-21: "does that not cover alaska and hawaii as well? i
+    thought the RRFS did". NOMADS posts it as four files, and the overview
+    holds all four: the tier is fetched once per grid, each as its own file,
+    and one grid failing costs that grid alone."""
+    when = RUN + timedelta(hours=12)
+    monkeypatch.setattr(fm, "VALID_DT", when)
+    monkeypatch.setattr(fm, "MODEL", "gfs")
+    monkeypatch.setattr(fm, "BLEND", True)
+    monkeypatch.setattr(fm, "COMMAND", "mslp")
+    monkeypatch.setattr(fm, "MODEL_DOMAIN", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_DOM", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_MORE", ("ak", "hi", "pr"))
+    monkeypatch.setattr(fm, "RUN_DT", RUN)
+    monkeypatch.setattr(fm, "FHR", 12)
+    monkeypatch.setattr(fm, "_tier_run_for", lambda model, valid: (RUN, 6))
+    assert fm._tier_domains() == (None, "ak", "hi", "pr")
+    read, laid = [], []
+
+    def fetch():
+        if fm.MODEL == "rrfs":
+            read.append(fm._md()["file_tpl"].rsplit(".", 2)[-2])
+            if fm.MODEL_DOMAIN == "hi":
+                raise OSError("not posted yet")
+        return (fm.MODEL, fm.MODEL_DOMAIN), None, None
+
+    def feather(base, tier, extent, res=None):
+        laid.append(tier[0])
+        return ("mesh", "gy", "gx", 0.2)
+
+    monkeypatch.setattr(fm.wm, "feather_tier_2d", feather)
+    monkeypatch.setattr(fm, "_note_blend", lambda share: None)
+    out = fm.tiered_2d(fetch)
+    assert read == ["conus", "ak", "hi", "pr"]
+    assert laid == [("rrfs", None), ("rrfs", "ak"), ("rrfs", "pr")]
+    assert out[0] == "mesh"
+    assert fm.MODEL == "gfs" and fm.MODEL_DOMAIN is None
+    # ...and one grid everywhere else.
+    monkeypatch.setattr(fm, "SECTOR_RRFS_MORE", ())
+    monkeypatch.setattr(fm, "SECTOR_RRFS_DOM", "ak")
+    assert fm._tier_domains() == ("ak",)
+
+
+def test_a_second_grid_does_not_smooth_the_first():
+    """The overview feathers four grids in turn, each over the last answer.
+    That answer is already the display mesh, and is taken as it is: put
+    through the regrid again it would be blurred once per grid after it."""
+    import numpy as np
+    ext = [-130.0, -60.0, 20.0, 60.0]
+    la, lo = np.meshgrid(np.arange(15, 66, 1.0), np.arange(-135, -54, 1.0),
+                         indexing="ij")
+    base = (np.zeros_like(la), la, lo)
+
+    def patch(w, e, s_, n_, val):
+        y, x = np.meshgrid(np.arange(s_, n_, 0.25), np.arange(w, e, 0.25),
+                           indexing="ij")
+        rng = np.random.default_rng(3)
+        return (val + rng.normal(0, 1.0, y.shape), y, x)
+
+    f1, gy, gx, share1 = fm.wm.feather_tier_2d(
+        base, patch(-120, -100, 30, 45, 50.0), ext, res=0.25)
+    f2, gy2, gx2, share2 = fm.wm.feather_tier_2d(
+        (f1, gy, gx), patch(-80, -70, 25, 35, 80.0), ext, res=0.25)
+    assert share1 > 0 and share2 > 0
+    first = (gx > -118) & (gx < -102) & (gy > 32) & (gy < 43)
+    assert np.array_equal(f2[first], f1[first]), "untouched, not re-smoothed"
+    second = (gx > -78) & (gx < -72) & (gy > 27) & (gy < 33)
+    assert f2[second].mean() > 70 and abs(f2[first].mean() - 50) < 2
+
+
+def test_the_radar_alone_walks_the_rest_of_the_grids(monkeypatch):
+    monkeypatch.setattr(fm, "MODEL", "rrfs")
+    monkeypatch.setattr(fm, "MODEL_DOMAIN", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_MORE", ("ak", "hi", "pr"))
+    seen = []
+    for dom in fm._mosaic_domains():
+        seen.append((dom, fm.MODEL_DOMAIN))
+    assert seen == [("ak", "ak"), ("hi", "hi"), ("pr", "pr")]
+    assert fm.MODEL_DOMAIN is None
+    monkeypatch.setattr(fm, "MODEL", "gfs")
+    assert list(fm._mosaic_domains()) == [], "a global model has one grid"
+
+
+def test_the_blends_radar_draws_on_the_overview(monkeypatch):
+    """No one RRFS domain frames the overview, so the RRFS is refused there
+    -- except for the product whose chart IS a partial frame. The blend's
+    simulated radar is the tier alone, and refused it drew nothing at all."""
+    monkeypatch.setattr(fm, "MODEL", "rrfs")
+    monkeypatch.setattr(fm, "MODEL_DOMAIN", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_DOM", None)
+    monkeypatch.setattr(fm, "SECTOR_RRFS_MORE", ())
+    monkeypatch.setattr(fm.wm, "apply_sector", lambda *a, **k: None)
+    box = dict(fm.BOX)
+    try:
+        monkeypatch.setattr(fm, "COMMAND", "mslp")
+        assert not fm._apply_sector("us"), "a half-drawn MSLP is not a chart"
+        monkeypatch.setattr(fm, "COMMAND", "refc")
+        assert fm._apply_sector("us")
+        assert fm.MODEL_DOMAIN is None, "the CONUS file first"
+        assert fm.SECTOR_RRFS_MORE == ("ak", "hi", "pr"), "then the rest"
+        assert fm._md()["file_tpl"].endswith(".conus.grib2")
+    finally:
+        fm.BOX.clear()
+        fm.BOX.update(box)
+
+
 def test_nam_does_not_ask_humidity_with_the_core(gfs, monkeypatch):
     """NAM RH sits on its own vertical-level set. The mixed request 400s,
     and waiting for that was the ~80 s cold window."""

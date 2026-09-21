@@ -11810,7 +11810,25 @@ def feather_tier_2d(base, tier, extent, res=None, erode_deg=0.4,
                                (grid_x[miss], grid_y[miss]), method='nearest')
         return gaussian_filter(g, sigma=smooth), pts[good]
 
-    b_g, _ = to_mesh(base)
+    def on_mesh(src):
+        """`src` when it is ALREADY this display mesh -- the answer of an
+        earlier call, handed back as the base for the next tier (the
+        overview lays four RRFS grids in turn). Taken as it is: regridding
+        it again would smooth the first tier once per tier after it."""
+        if not src or src[0] is None:
+            return None
+        f = np.asarray(src[0], dtype='float64')
+        if (f.shape != grid_x.shape or np.shape(src[1]) != f.shape
+                or np.shape(src[2]) != f.shape
+                or not np.array_equal(src[1], grid_y)
+                or not np.array_equal(src[2], grid_x)
+                or not np.isfinite(f).all()):
+            return None
+        return f
+
+    b_g = on_mesh(base)
+    if b_g is None:
+        b_g, _ = to_mesh(base)
     if b_g is None:
         return None, None, None, 0.0
     t_g, t_pts = to_mesh(tier)

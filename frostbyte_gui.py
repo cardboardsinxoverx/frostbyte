@@ -29509,6 +29509,16 @@ class WeatherLauncherApp(QMainWindow):
                         + ("" if hi > self._HRRR_HOURLY_MAX else
                            " (pin a 00/06/12/18Z run via ⟳ for 48 h; the "
                            "RRFS cannot draw this product)"))
+            key = us_sector_key(self.fcst_sector.currentText()) \
+                if hasattr(self, "fcst_sector") else None
+            if key == "us":
+                return (f"Blend: the RRFS's four grids — the lower 48, "
+                        f"Alaska, Hawaii and Puerto Rico — each feathered "
+                        f"into the GFS between them — 0–{hi} h, as far as "
+                        f"the RRFS goes")
+            if key in US_OCONUS_CAM:
+                return (f"Blend: RRFS over the GFS on this sector's own "
+                        f"grid, feathered at its edge — 0–{hi} h")
             return (f"Blend: RRFS 3 km over the GFS, feathered at its "
                     f"domain edge — 0–{hi} h, which is as far as the "
                     f"RRFS goes. Past that, pick GFS or ECMWF")
@@ -29623,15 +29633,17 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand is None:
             subcommand = self._fcst_subcommand_now()
         beyond = lead > self._fcst_blend_reach("CONUS", subcommand)
-        # OUTSIDE THE CONUS BOX the two rungs below are not there: the HRRR's
-        # files are the CONUS domain, and on the overview the RRFS has no one
-        # domain that frames it. The blend is then the base alone, which is
-        # what the blend has always meant past its tier -- not an error, and
-        # not an HRRR chart of the wrong part of the country.
+        # The HRRR rung is a CONUS file. On Alaska, Hawaii, Puerto Rico and
+        # the overview it would be a chart of the wrong country, so those
+        # products stay the base alone. A normal product does NOT: the blend
+        # is still GFS with the RRFS feathered over the part of the frame the
+        # RRFS actually covers (its own Alaska/Hawaii/Puerto Rico file there,
+        # the CONUS file on the overview and on every SPC zoom). Dropping
+        # --blend on the overview drew a plain GFS chart while the slider
+        # still said "RRFS 3 km over the GFS".
         key = us_sector_key(self.fcst_sector.currentText()) \
             if hasattr(self, "fcst_sector") else None
-        if key is not None and (key not in US_OCONUS_CAM
-                                or subcommand in self._BLEND_HRRR_ONLY):
+        if key is not None and subcommand in self._BLEND_HRRR_ONLY:
             return (self._FCST_BLEND_FAR, False)
         if subcommand in self._BLEND_HRRR_ONLY:
             return (self._FCST_BLEND_FAR, False) if beyond else ("hrrr", False)
