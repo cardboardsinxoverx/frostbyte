@@ -211,10 +211,10 @@ HHC_CLASSES = {
 }
 
 
-def _listed(bounds, colors):
+def _listed(bounds, colors, over=None):
     cmap = ListedColormap(colors)
     cmap.set_under((0, 0, 0, 0))
-    cmap.set_over(colors[-1])
+    cmap.set_over(over or colors[-1])
     cmap.set_bad((0, 0, 0, 0))
     return cmap, BoundaryNorm(bounds, cmap.N)
 
@@ -237,7 +237,11 @@ def product_style(code):
         return dict(label=label, unit=unit, key=key, cmap=None, norm=None,
                     bounds=None, ticks=None)
     bounds, colors = tables[key]
-    cmap, norm = _listed(bounds, colors)
+    # Past 75 dBZ reflectivity goes black, the mosaic's own over color
+    # (radar_mrms._DBZ_OVER): the clear-air steps below 0 are the site's,
+    # everything above them is the one house ramp, top end included.
+    cmap, norm = _listed(bounds, colors,
+                         over=rm._DBZ_OVER if key == "refl" else None)
     step = max(1, len(bounds) // 9)
     return dict(label=label, unit=unit, key=key, cmap=cmap, norm=norm,
                 bounds=bounds, ticks=bounds[::step], extend='both')

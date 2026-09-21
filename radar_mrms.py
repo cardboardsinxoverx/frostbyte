@@ -282,11 +282,16 @@ _DBZ_COLORS = [
     '#fd0000', '#d40000', '#bc0000',   # 50-65  reds
     '#f800fd', '#9854c6',              # 65-75  magenta / purple
 ]
+# Past the top of the scale: black, not more purple (Evan, 2026-09-21: "make
+# the pointy end of the dbz bar black, so anything thats over 75 is black").
+# The colorbar's pointed end wears it, and so does every pixel it stands for.
+_DBZ_OVER = '#000000'
 
 
 def _make_dbz_cmap():
     cmap = ListedColormap(_DBZ_COLORS)
     cmap.set_under((0, 0, 0, 0))   # < 5 dBZ -> transparent
+    cmap.set_over(_DBZ_OVER)       # >= 75 dBZ -> black
     cmap.set_bad((0, 0, 0, 0))     # NaN / sentinels -> transparent
     norm = BoundaryNorm(_DBZ_BOUNDS, cmap.N)
     return cmap, norm
@@ -982,7 +987,7 @@ def _panel_palette(product):
     if _is_qpe(product):
         bounds, colors, scale = _QPE_BOUNDS, _QPE_COLORS, 0.0393701   # mm -> in
     else:
-        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS, 1.0
+        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS + [_DBZ_OVER], 1.0
     table = np.zeros((len(colors) + 1, 4), dtype=np.uint8)
     for i, hexc in enumerate(colors):
         h = hexc.lstrip('#')
@@ -996,7 +1001,9 @@ def colorize_field(sub, product=DEFAULT_PRODUCT):
     Anything under the first bound -- including the -999 / -99 no-coverage
     sentinels and any NaN -- comes out fully transparent, which is what lets
     the panel drape this straight over its basemap. Values above the last bound
-    saturate into the top color, matching the colorbar's extend='max'.
+    take the over color: black for reflectivity (_DBZ_OVER, a row of its own at
+    the end of the table), the top color for QPE -- each matching its
+    colorbar's extend='max' point.
     """
     bounds, table, scale = _panel_palette(product)
     v = np.asarray(sub, dtype='float32')

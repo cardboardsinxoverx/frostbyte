@@ -2316,7 +2316,9 @@ def _radar_colorbar():
         import radar_mrms as RM
         bounds, _table, scale = RM._panel_palette(RM.DEFAULT_PRODUCT)
         lo, hi = float(bounds[0]), float(bounds[-1])
-        vals = np.linspace(hi, lo, 256).astype("float32")
+        # up to, not onto, the top bound: at it the table turns to its
+        # over color, which the bar's point carries instead
+        vals = np.linspace(hi - 0.01, lo, 256).astype("float32")
         v = vals if scale in (1.0, 0, None) else vals / float(scale)
         rgba = RM.colorize_field(v[:, None], RM.DEFAULT_PRODUCT)
         img = _png_b64(np.repeat(rgba, 8, axis=1))
@@ -2325,7 +2327,8 @@ def _radar_colorbar():
         t0 = int(math.ceil(lo / 10.0)) * 10
         ticks = [[round((hi - t) / (hi - lo), 4), str(int(t))]
                  for t in range(t0, int(hi) + 1, 10)]
-        return {"img": img, "ticks": ticks, "title": "dBZ"}
+        return {"img": img, "ticks": ticks, "title": "dBZ",
+                "over": getattr(RM, "_DBZ_OVER", None)}
     except Exception as e:                                     # noqa: BLE001
         log.warning("radar key unavailable (%s)", e)
         return None

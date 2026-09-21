@@ -8291,6 +8291,7 @@
         drawSketchOver();
         drawColorbar();
         drawOvKeys();
+        drawRadarBar();
         drawWatermark();
         animBarSync();
         trDayStrip();
@@ -8305,6 +8306,7 @@
 
     drawColorbar();
     drawOvKeys();
+    drawRadarBar();
     drawWatermark();
     animBarSync();
     trDayStrip();
@@ -9452,7 +9454,8 @@
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     var slots = [];
     if (LY.sat && OV && OV.sat && OV.sat.key) slots.push(OV.sat.key);
-    if (LY.radar && OV && OV.radar && OV.radar.key) slots.push(OV.radar.key);
+    /* the radar's ladder is not in this stack: it lies along the bottom,
+       over the field's bar (drawRadarBar) */
     if (!slots.length) return;
     var kh = Math.min(230, Math.round(H * 0.36));
     var total = kh * slots.length + 30 * (slots.length - 1);
@@ -9585,6 +9588,8 @@
     /* the colorbar is drawn, not DOM: same rectangle drawColorbar uses */
     if (T.length && (T[0].fmeta || T[0].spd))
       out.push([6, H - 100, Math.min(0.5 * W, 560) + 16, 64]);
+    var rb = radarBarRect();
+    if (rb) out.push([rb.px, rb.py, rb.pw, rb.ph]);
     return out;
   }
 
@@ -9622,6 +9627,87 @@
      and a second bar baked into the pixels would say everything twice. */
   var PRINTING = false;
 
+  /* Where the field's bar sits (its plate is bx-8, by-8, bw+16, 56), and
+     so where the radar's bar stacks above it. */
+  function cbarGeom() {
+    var bw = Math.min(0.5 * W, 560);
+    var side = mode === "flat" ? 0 : cbarBeside(W, O.R);
+    if (side) bw = Math.min(bw, side);
+    return {bx: 14, by: H - 84, bw: bw};
+  }
+  function cbarShown() {
+    return !PRINTING && !!LY.fill && !!colorbarSpec();
+  }
+
+  /* The radar's dBZ ladder, lying ABOVE the field's bar and as wide as
+     it (Evan, 2026-09-21: "put the dbz colorbar above the wind colorbar,
+     and then give the upper end of the dbz colorbar a pointy end"). It
+     hung off the right edge on its own, across the pane from the bar it
+     is read with. The key is baked in Python as a tall strip, highest
+     dBZ on top, so it is drawn turned a quarter: low on the left. The
+     point says the scale runs on past its top rung. With no field bar up
+     it takes the bar's own place. */
+  function radarBarRect() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return null;
+    if (!(LY.radar && OV && OV.radar && OV.radar.key)) return null;
+    var g = cbarGeom(), bh = 12;
+    /* plate: 8 above the bar, the bar, ticks and title under it */
+    var ph = 8 + bh + 32;
+    var top = cbarShown() ? (g.by - 8) - 6 - ph : (g.by - 8);
+    return {bx: g.bx, by: top + 8, bw: g.bw, bh: bh, px: g.bx - 8, py: top,
+            pw: g.bw + 16, ph: ph};
+  }
+  function drawRadarBar() {
+    var R = radarBarRect();
+    if (!R) return;
+    var key = OV.radar.key, im = ovKeyImage(key);
+    if (!im) return;
+    var bx = R.bx, by = R.by, bw = R.bw, bh = R.bh;
+    var tri = Math.round(bh * 0.9), x1 = bx + bw - tri, span = x1 - bx;
+    ctx.save();
+    ctx.fillStyle = TH ? hexA(TH.surface, 0.9) : "rgba(8,19,31,.9)";
+    ctx.fillRect(R.px, R.py, R.pw, R.ph);
+    /* the strip turned a quarter clockwise: its top (the high end) lands
+       on the right, at x1 */
+    ctx.save();
+    ctx.translate(x1, by);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(im, 0, 0, bh, span);
+    ctx.restore();
+    /* the point: the key's over colour where it names one (black past
+       75 dBZ, the colour the map paints there), else the strip's top row
+       stretched */
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2); ctx.lineTo(x1, by + bh);
+    ctx.closePath();
+    if (key.over) { ctx.fillStyle = key.over; ctx.fill(); }
+    else {
+      ctx.clip();
+      try { ctx.drawImage(im, 0, 0, im.width || 8, 1, x1 - 1, by, tri + 2, bh); }
+      catch (e) { /* a stub without the 9-argument form: the outline still points */ }
+    }
+    ctx.restore();
+    ctx.strokeStyle = TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(bx, by); ctx.lineTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2);
+    ctx.lineTo(x1, by + bh); ctx.lineTo(bx, by + bh);
+    ctx.closePath(); ctx.stroke();
+    ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
+    ctx.fillStyle = TH ? TH.text : "#e6e9f0";
+    ctx.textAlign = "center";
+    var t = key.ticks || [];
+    for (var j = 0; j < t.length; j++)
+      ctx.fillText(String(t[j][1]), x1 - t[j][0] * span, by + bh + 13);
+    ctx.font = "bold 13px 'DejaVu Sans Mono',monospace";
+    ctx.fillStyle = TH ? (TH.accent_bright || TH.accent) : "#aee6ff";
+    ctx.fillText("Radar Reflectivity (" + (key.title || "dBZ") + ")",
+                 bx + bw / 2, by + bh + 29);
+    ctx.textAlign = "left";
+    ctx.restore();
+  }
+
   /* The charts' own legend, from the base tile's ladder: one band per
      contourf interval (equal width, like a discrete colorbar), ticks at
      the ladder values thinned to stay readable, the label beneath. Wind
@@ -9638,10 +9724,8 @@
         ticks2 = spec.ticks, label2 = spec.label;
     /* clear of the HUD overlay (~26px of absolute-positioned chrome sits
        over the canvas bottom): bar, tick row and label all end above it */
-    var bw = Math.min(0.5 * W, 560), bh = 14;
-    var side = mode === "flat" ? 0 : cbarBeside(W, O.R);
-    if (side) bw = Math.min(bw, side);
-    var bx = 14, by = H - 84;
+    var g = cbarGeom(), bh = 14;
+    var bw = g.bw, bx = g.bx, by = g.by;
     ctx.save();
     ctx.fillStyle = TH ? hexA(TH.surface, 0.9) : "rgba(8,19,31,.9)";
     ctx.fillRect(bx - 8, by - 8, bw + 16, 56);
@@ -10157,6 +10241,7 @@
       drawSketchOver();            /* the analyst's pencil is read over all */
       drawColorbar();
       drawOvKeys();
+      drawRadarBar();
       drawWatermark();
       ctx = hold;
       FLOW.inkCam = FLOW.cam;
