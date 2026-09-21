@@ -556,6 +556,35 @@ def test_a_served_fan_comes_with_its_mp4(card, tmp_path):
     assert "MP4 encoded" in card.flashes[-1]
 
 
+def test_the_loop_maker_picks_its_own_look(card, tmp_path):
+    """The loop-maker's Look buttons: Minimal serves the warm fan (with its
+    MP4) even with Saved look on Broadcast, Broadcast renders, Both does
+    one of each — and the Saved look is left where it was."""
+    if not G._find_ffmpeg():
+        pytest.skip("no ffmpeg on this machine")
+    spec = _whole_fan(card, tmp_path)
+    lo, hi = spec["hours"][0], spec["hours"][-1]
+    card._saved_look_pref = "tv"
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="minimal")
+    assert card.served and not card.spawned, "Minimal did not serve the fan"
+    assert card.served[-1][0][3], "the minimal loop came without its MP4"
+    assert card.saved_look() == "tv", "the loop moved the Saved look"
+
+    card.served.clear()
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="both")
+    assert len(card.served) == 1 and len(card.spawned) == 1, \
+        "Both did not make one loop of each look"
+    assert card.spawned[-1][1], "the broadcast half was not a loop"
+    assert card.saved_look() == "tv"
+
+    card.served.clear()
+    card.spawned.clear()
+    card._saved_look_pref = "minimal"
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="tv")
+    assert card.spawned and not card.served, "Broadcast served minimal frames"
+    assert card.saved_look() == "minimal"
+
+
 def test_no_hand_run_loop_is_filed_for_the_page(card, tmp_path, monkeypatch):
     """A person's own Browse hours run used to be filed under the rota's
     recipe key when it was Minimal, because that was then the same picture the

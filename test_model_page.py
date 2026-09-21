@@ -686,7 +686,7 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
     assert got["ev"][11] == {"kind": "generate", "what": "still", "hour": 0}, \
         "Generate must say WHAT it makes — the hour on screen as a chart"
     assert got["ev"][12] == {"kind": "generate", "what": "fan", "lo": 0, "hi": 42,
-                             "step": 6, "fps": 8}, \
+                             "step": 6, "fps": 8, "look": "minimal"}, \
         "the loop must carry the frames and the rate the reader picked"
 
     assert got["ev"][13] == {"kind": "fan", "value": False}
@@ -1340,9 +1340,31 @@ def test_the_loop_maker_asks_for_the_frames_and_the_rate_it_was_given(page, tmp_
     """, tmp_path)
     assert got["hint"] == "3 frames · F012 to F036 · every 12 h · 1 s at 3 fps"
     assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 12, "hi": 36,
-                          "step": 12, "fps": 3}]
+                          "step": 12, "fps": 3, "look": "minimal"}]
     assert got["shut"] is False, "the maker closes on the ask"
     assert "3 fps" in got["said"]
+
+
+def test_the_loop_maker_asks_for_the_look_it_was_given(page, tmp_path):
+    """Broadcast, Minimal, or Both: the MP4's look is the loop's own pick,
+    starting on the Saved look (Minimal here, the page having said none)."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const on = () => r.el('loopLook').children.filter(b => b.className === 'on')
+                        .map(b => b.textContent);
+      const start = on();
+      const labels = r.el('loopLook').children.map(b => b.textContent);
+      r.el('loopLook').children[2].dispatch('click', {});
+      const after = on(), hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({start, labels, after, hint, ev: events()}));
+    """, tmp_path)
+    assert got["labels"] == ["Broadcast", "Minimal", "Both"]
+    assert got["start"] == ["Minimal"]
+    assert got["after"] == ["Both"]
+    assert "two MP4s" in got["hint"]
+    assert got["ev"][-1]["look"] == "both"
 
 
 def test_the_frame_rate_is_a_box_you_type_a_number_into(page, tmp_path):
@@ -1408,7 +1430,7 @@ def test_the_loop_maker_counts_the_quarter_hours_of_a_subhourly_fan(page, tmp_pa
     assert got["fps"] == "10", "the card's 12 fps is past the cap the box takes"
     assert got["hint"] == "2 frames · +0:15 to +1:15 · every 1 h · 0.2 s at 10 fps"
     assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 15, "hi": 75,
-                          "step": 60, "fps": 10}], \
+                          "step": 60, "fps": 10, "look": "minimal"}], \
         "a sub-hourly loop counts in minutes, as its frame numbers do"
 
 

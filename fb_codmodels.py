@@ -657,6 +657,9 @@ class ModelBrowser(QWidget):
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
             # the card's frame rate — where the loop-maker's FPS box starts
             "fps": ((fps_e.text() if fps_e is not None else "") or "8"),
+            # the Saved look — where the loop-maker's Look buttons start
+            "look": (owner.saved_look() if callable(getattr(owner, "saved_look",
+                                                            None)) else "minimal"),
             # the fan's OWN cadence in the unit above (the loop-maker offers
             # multiples of it); the step combo counts hours even where the
             # frames count minutes
@@ -1208,7 +1211,8 @@ class ModelBrowser(QWidget):
         elif kind == "generate":
             self._generate(str(ev.get("what") or ""), ev.get("hour"),
                            lo=ev.get("lo"), hi=ev.get("hi"),
-                           step=ev.get("step"), fps=ev.get("fps"))
+                           step=ev.get("step"), fps=ev.get("fps"),
+                           look=ev.get("look"))
         elif kind == "save":
             self._save_hour(ev.get("hour"))
         elif kind == "fan":
@@ -1338,7 +1342,7 @@ class ModelBrowser(QWidget):
         self.refresh()
 
     def _generate(self, what="", hour=None, lo=None, hi=None, step=None,
-                  fps=None):
+                  fps=None, look=None):
         """ONE Generate, running whichever row this page is standing on —
         and saying what it makes. The card's hidden Output radio used to
         decide still-or-loop behind the page's back; the page's two buttons
@@ -1369,7 +1373,10 @@ class ModelBrowser(QWidget):
                 if callable(loop):
                     if anim is not None:
                         anim.setChecked(True)   # the card says what it made
-                    loop(lo=lo, hi=hi, step=step, fps=fps)
+                    if look:
+                        loop(lo=lo, hi=hi, step=step, fps=fps, look=look)
+                    else:
+                        loop(lo=lo, hi=hi, step=step, fps=fps)
                     return
             if what == "fan" and anim is not None:
                 anim.setChecked(True)

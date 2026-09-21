@@ -146,8 +146,9 @@ class Owner(QWidget):
     def on_run_fcst(self):
         self.generated += 1
 
-    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None):
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
         self.loops.append((lo, hi, step, fps))
+        self.loop_looks = getattr(self, "loop_looks", []) + [look]
 
     def on_refresh_runs(self, select_newest=True, quiet=False):
         self.runs_listed.append(select_newest)

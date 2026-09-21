@@ -321,6 +321,7 @@ button{font-family:inherit}
       <h4>Frame rate</h4>
       <div class="win"><input id="loopfps" type="number" min="1" max="10" step="1"><span>fps</span>
         <span class="hint" id="loopfpsCap">whole frames a second, 1 to 10</span></div>
+      <h4>Look</h4><div class="opts" id="loopLook"></div>
       <div class="hint" id="loopHint"></div>
       <div class="win" id="loopGo"><button id="loopmake">Make the loop</button>
         <span class="hint">It renders in the background and lands on the Preview tab.</span></div>
@@ -1247,7 +1248,11 @@ function buildGrid() {
    page shows. The button opens this instead: the first and last frame OF
    THE FAN ON SCREEN, every Nth of them, and the rate the loop plays and the
    MP4 is encoded at. It asks for one loop; it moves nothing. */
-var loopPick = null;            // {lo, hi, mult, fps} while the panel is up
+var loopPick = null;            // {lo, hi, mult, fps, look} while the panel is up
+/* THE LOOK OF THE MP4: the broadcast plate, the minimal one, or one of each.
+   It starts on the Saved look dropdown and moves nothing but this loop. */
+var LOOKS = [{value: "tv", label: "Broadcast"}, {value: "minimal", label: "Minimal"},
+             {value: "both", label: "Both"}];
 /* WHAT A FRAME RATE MAY BE HERE: a whole number of frames a second, at least
    one and no more than ten. A weather loop is read, not watched — ten frames
    a second is already faster than the eye follows a front across a map, and
@@ -1282,8 +1287,15 @@ function buildLoopMaker() {
   if (!loopPick) {
     loopPick = {lo: hs.length ? hs[0] : 0, hi: hs.length ? hs[hs.length - 1] : 0,
                 mult: 1,
-                fps: Math.max(FPS_MIN, Math.min(FPS_MAX, Number(S.fps) || 8))};
+                fps: Math.max(FPS_MIN, Math.min(FPS_MAX, Number(S.fps) || 8)),
+                look: S.look === "tv" ? "tv" : "minimal"};
   }
+  var lk = $("loopLook"); clear(lk);
+  LOOKS.forEach(function (o) {
+    var b = mk("button", "look-" + o.value, o.value === loopPick.look ? "on" : "", o.label);
+    b.addEventListener("click", function () { loopPick.look = o.value; buildLoopMaker(); });
+    lk.appendChild(b);
+  });
   /* A PICK BELONGS TO THE FAN IT WAS MADE ON. Another product, model or run
      is another set of frames; a pick left over from the last one is dragged
      back to the ends of this one rather than asking for hours that are not
@@ -1311,7 +1323,8 @@ function buildLoopMaker() {
       : fr.length + " frames · " + frameLabel(fr[0]) + " to " + frameLabel(fr[fr.length - 1])
         + " · every " + cadence(fanStep() * loopPick.mult) + " · "
         + (Math.round(secs * 10) / 10) + " s at " + loopPick.fps + " fps"
-        + (gaps ? " · " + gaps + " of them this model does not post" : "");
+        + (gaps ? " · " + gaps + " of them this model does not post" : "")
+        + (loopPick.look === "both" ? " · two MP4s, one per look" : "");
   $("loopmake").disabled = fr.length < 2;
 }
 function readLoopFps() {
@@ -1630,7 +1643,8 @@ function wire() {
     var fr = loopFrames(loopPick);
     if (fr.length < 2) return;
     emit({kind: "generate", what: "fan", lo: fr[0], hi: fr[fr.length - 1],
-          step: fanStep() * Math.max(1, loopPick.mult), fps: loopPick.fps});
+          step: fanStep() * Math.max(1, loopPick.mult), fps: loopPick.fps,
+          look: loopPick.look});
     flashStatus("🎞 " + fr.length + " frames at " + loopPick.fps
                 + " fps — it lands on the Preview tab.");
     popup(null);

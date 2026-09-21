@@ -30326,7 +30326,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._spawn_job(spec["command"], want_anim=True)
 
-    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None):
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
         """GENERATE THE LOOP + MP4, for the frames the reader picked.
 
         The Charts page's loop button asks with a first and last frame, a
@@ -30367,7 +30367,26 @@ class WeatherLauncherApp(QMainWindow):
             if "--fps" in cmd:
                 cmd[cmd.index("--fps") + 1] = str(spec.get("fps"))
             spec = dict(whole, fps=spec.get("fps"), command=cmd)
-        self._fan_generate(spec)
+        # THE LOOK IS THIS LOOP'S, not the dropdown's: "tv", "minimal", or
+        # "both" (one MP4 of each). The Saved look is borrowed for the one
+        # call — the render reads it as it starts (_attach_runner) and a warm
+        # fan is only served in Minimal (_fan_generate) — and put back, so
+        # asking for a minimal MP4 does not flip every later save.
+        looks = {"tv": ["tv"], "minimal": ["minimal"],
+                 "both": ["tv", "minimal"]}.get(str(look or ""), [None])
+        for lk in looks:
+            if lk is None or lk == self.saved_look():
+                self._fan_generate(spec)
+                continue
+            had = self.__dict__.get("_saved_look_pref", None)
+            self._saved_look_pref = lk
+            try:
+                self._fan_generate(spec)
+            finally:
+                if had is None:
+                    self.__dict__.pop("_saved_look_pref", None)
+                else:
+                    self._saved_look_pref = had
 
     def on_run_fcst(self):
         region = self.fcst_region.currentText()
