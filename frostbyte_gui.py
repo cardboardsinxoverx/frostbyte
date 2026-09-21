@@ -3402,11 +3402,12 @@ def model_product_gap(product, subcommand, model, region="CONUS"):
     over another, so it has no more spread and no more members than either of
     them has on its own.
 
-    CONUS only, and that is not a shortcut: the model row means something
-    only where forecast_maps is the engine. The OCONUS adapters take no
-    --model at all, draw a menu of their own, and have their own ideas about
-    what a GFS frame can carry."""
-    if region != "CONUS":
+    Only where forecast_maps is the engine: CONUS, and since 2026-09-21 any
+    other region drawn with a global model that is not the GFS (see
+    WORLD_FCST_SECTORS). The GFS and the Blend outside CONUS are the region's
+    own adapter, which takes no --model, draws a menu of its own, and has its
+    own ideas about what a GFS frame can carry."""
+    if region != "CONUS" and model in ("GFS", "FrostByte Blend"):
         return None
     if subcommand in ENS_SPREAD_CMDS and model not in ENS_SPREAD_MODELS:
         return (f"{product} is an ensemble chart — the members' mean "
@@ -3471,11 +3472,28 @@ US_OCONUS_SECTORS = {
 # Everything else in the model row is CONUS-gridded, and the engine refuses
 # it in words -- see forecast_maps._apply_sector.
 US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
-                    "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS",
+                    "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
                     "FrostByte Blend")
 # ...and the RRFS, on the three that are one of its domains. The overview
 # spans all four of them and matches none, so it stays global-model only.
 US_OCONUS_CAM = {"alaska", "hawaii", "prcarib"}
+
+# THE REST OF THE WORLD. Evan, 2026-09-21, on an East Pacific jet chart with
+# the ECMWF button dark: "shouldnt the ECMWF cover this part of earth too",
+# then the CFS, the GEFS, "all world sectors too". Every region row outside
+# CONUS used to be GFS (its own adapter) or the Blend (ICON over that GFS).
+# The global models are a lon/lat box that moves, so forecast_maps draws them
+# over each region the way it draws Alaska: `--model X --sector <key>`, its
+# WORLD_SECTORS. The GFS and the Blend stay on the region's own adapter, which
+# is the look those regions have always had. The two polar DISCS stay GFS
+# only: arctic_polar / antarctica_polar read the GFS and take no --model.
+WORLD_FCST_MODELS = US_OCONUS_MODELS
+WORLD_FCST_SECTORS = {"ATL": "atl", "EPAC": "epac", "CPAC": "cpac",
+                      "WPAC": "wpac", "EU": "eu", "MIDEAST": "mideast",
+                      "GLOBAL": "global"}
+# AU's eight domains, by the domain picker's code; AU itself is the basin.
+WORLD_FCST_AU = {"AU": "au", "SY": "au_sy", "ME": "au_me", "BN": "au_bn",
+                 "AD": "au_ad", "PH": "au_ph", "DN": "au_dn", "R": "au_r"}
 
 
 def us_sector_key(label):
@@ -24456,7 +24474,8 @@ class WeatherLauncherApp(QMainWindow):
                       "region and forecast hour, then Generate. Global Analysis keeps "
                       "the globe; the flat chart is made here.")
         top = _hrow(fv, flow=True); _tag(top, "FCST")
-        # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
+        # Region picker: CONUS forecasts allow any model; elsewhere the
+        # global models (WORLD_FCST_MODELS; the polar discs are GFS only).
         # Region order mirrors the analysis card's category sections:
         # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
         # GLOBAL last, and deliberately: the Browse view opens on the whole
@@ -29251,7 +29270,9 @@ class WeatherLauncherApp(QMainWindow):
         return str(max(lo, min(hi, v)))
 
     # Region -> forecast script. CONUS uses the multi-model forecast_maps.py;
-    # the OCONUS scripts are GFS-only and (for AU) take a --domain.
+    # the OCONUS scripts draw the GFS (and the Blend) and, for AU, take a
+    # --domain; any other global model goes to forecast_maps over the
+    # region's box (_fcst_world_sector).
     # THE BLEND, as a rule rather than a model. forecast_maps.py knows five
     # models; "FrostByte Blend" is a way of CHOOSING one by lead — the high-res
     # model while it reaches, the global after — and it is resolved to a real
@@ -29298,9 +29319,10 @@ class WeatherLauncherApp(QMainWindow):
     _FCST_BLEND_NEAR = "rrfs"         # ...and what the engine rides over it
     _FCST_BLEND_FAR = "gfs"           # past every tier: the base, alone
     _RRFS_BLEND_MAX = 60
-    # What the model row offers outside CONUS. The adapters take no --model
-    # and never will; the blend is not one, it is the ICON tier switched on
-    # over the same GFS frame (--blend).
+    # What the ADAPTERS draw outside CONUS. They take no --model and never
+    # will; the blend is not one, it is the ICON tier switched on over the
+    # same GFS frame (--blend). The rest of the row reaches these regions
+    # through forecast_maps since 2026-09-21 (WORLD_FCST_MODELS).
     _FCST_OCONUS_MODELS = ("GFS", _FCST_BLEND_LABEL)
     _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
     # The HRRR products forecast_maps reads off NCEP's own files rather than
@@ -29420,8 +29442,29 @@ class WeatherLauncherApp(QMainWindow):
                 return None
             return (US_OCONUS_MODELS + ("RRFS",)
                     if key in US_OCONUS_CAM else US_OCONUS_MODELS)
-        return (self._FCST_OCONUS_MODELS if self._fcst_blend_region(region)
+        # Every other region takes the global models too (WORLD_FCST_MODELS,
+        # drawn by forecast_maps over the region's box); the polar discs are
+        # a GFS program and stay GFS.
+        return (WORLD_FCST_MODELS if self._fcst_blend_region(region)
                 else ("GFS",))
+
+    def _fcst_world_sector(self, region=None):
+        """The forecast_maps --sector key when `region`'s chart is a global
+        model other than the GFS -- which makes forecast_maps the engine
+        instead of the region's own adapter -- or None when the adapter
+        draws it (the GFS, the Blend, CONUS, the polar discs)."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        if region == "CONUS" or self._fcst_is_polar(region):
+            return None
+        if self._fcst_model_for(region) in ("GFS", self._FCST_BLEND_LABEL):
+            return None
+        if region == "AU":
+            code = (self.fcst_au_domain.currentText()
+                    if hasattr(self, "fcst_au_domain") else "AU")
+            return WORLD_FCST_AU.get(code, "au")
+        return WORLD_FCST_SECTORS.get(region)
 
     def _fcst_model_for(self, region=None):
         """The model the pickers really mean for `region` — the pick itself
@@ -29678,6 +29721,9 @@ class WeatherLauncherApp(QMainWindow):
         if self._fcst_is_polar(region):
             return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
                     self._FCST_POLAR_CMD.get(label, "z500"))
+        if self._fcst_world_sector(region):
+            return (SCRIPT_FILES.get("fcst_maps"),
+                    self._FCST_CMD.get(label, "vort500"))
         return (SCRIPT_FILES.get(
                     self._FCST_REGION_SCRIPT.get(region, "fcst_maps")),
                 self._FCST_CMD.get(label, "vort500"))
@@ -29929,19 +29975,19 @@ class WeatherLauncherApp(QMainWindow):
         # to GFS, because the OCONUS adapters take no --model. They still do
         # not -- but the blend out here is not a model, it is the ICON tier
         # laid over the same GFS frame, so two buttons stay live: GFS, and
-        # FrostByte Blend. Everything else is still dead, because a row you
+        # FrostByte Blend. Since 2026-09-21 the other global models are live
+        # too, drawn by forecast_maps over the region's box (see
+        # WORLD_FCST_SECTORS). The CONUS-only ones stay dead, because a row you
         # can press that the engine will ignore is a lie.
         self.fcst_model.setEnabled(True)
         _usable = self._fcst_models_for(region)
         if _usable is not None and self.fcst_model.currentText() not in _usable:
             self.fcst_model.setCurrentText("GFS")
         self._sync_fcst_model_rows()
-        # Run picker rides forecast_maps.py's --run: CONUS-only, like --model.
-        if hasattr(self, "fcst_run"):
-            self.fcst_run.setEnabled(is_conus)
-            self.fcst_run_btn.setEnabled(is_conus)
-            if not is_conus:
-                self._reset_fcst_runs()
+        # Run picker rides forecast_maps.py's --run: live where that is the
+        # engine (_sync_fcst_run_enabled, which the model-row sync above ran).
+        if hasattr(self, "fcst_run") and not is_conus:
+            self._reset_fcst_runs()
         # Sector zoom is a CONUS-engine feature too — gray it out elsewhere.
         if hasattr(self, "fcst_sector"):
             self.fcst_sector.setEnabled(is_conus)
@@ -30050,6 +30096,18 @@ class WeatherLauncherApp(QMainWindow):
         just not the picture the pickers describe."""
         extra = []
         picked = self._fcst_model_for(region)
+        world = self._fcst_world_sector(region)
+        if world:
+            # A global model over a region outside CONUS: forecast_maps, on
+            # the region's box (WORLD_FCST_SECTORS), with the run the picker
+            # pinned -- the same tail a CONUS run has.
+            extra += ["--model", self._FCST_MODEL_ARG.get(picked, "gfs"),
+                      "--sector", world]
+            stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
+                if hasattr(self, "fcst_run") else None
+            if stamp:
+                extra += ["--run", stamp]
+            return extra
         if region != "CONUS" and picked == self._FCST_BLEND_LABEL:
             # A REAL FLAG, not an environment variable. weather_maps reads
             # FB_ICON_FORECAST too, but a fan's identity is its argv
@@ -30441,7 +30499,10 @@ class WeatherLauncherApp(QMainWindow):
             # the back door of a long fan.
             return self._fcst_blend_reach(region)
         if region != "CONUS":
-            return self._FCST_MODEL_MAX.get("GFS", 384)
+            # the GFS on the adapters and polar discs, the picked global
+            # model's own horizon everywhere forecast_maps draws the region
+            return self._FCST_MODEL_MAX.get(
+                model if self._fcst_world_sector(region) else "GFS", 384)
         hi = self._FCST_MODEL_MAX.get(model, 384)
         if model == "HRRR":
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
@@ -30480,8 +30541,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _sync_fcst_model_rows(self):
         """Fill the picked model's button and empty the others, and follow the
-        combo's enabled state — OCONUS and GLOBAL forecasts are GFS-only, and
-        a row you can press that the engine will ignore is a lie."""
+        combo's enabled state — outside CONUS only the global models are
+        live, and a row you can press that the engine will ignore is a lie."""
         rows = getattr(self, "fcst_model_rows", {})
         if not rows:
             return
@@ -30494,10 +30555,22 @@ class WeatherLauncherApp(QMainWindow):
             b.setEnabled(usable is None or name in usable)
         if hasattr(self, "_fcst_model_note"):
             self._fcst_model_note.setText(
-                "" if region == "CONUS" else
-                "— GFS, or the Blend (ICON over it)"
-                if self._fcst_blend_region(region) else
-                "— GFS only on the polar discs")
+                "" if region == "CONUS" or self._fcst_blend_region(region)
+                else "— GFS only on the polar discs")
+        self._sync_fcst_run_enabled()
+
+    def _sync_fcst_run_enabled(self):
+        """The run picker is forecast_maps' --run, so it is live wherever
+        forecast_maps is the engine: CONUS, and a global model over any other
+        region. An adapter picks its own cycle."""
+        if not hasattr(self, "fcst_run"):
+            return
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        live = region == "CONUS" or bool(self._fcst_world_sector(region))
+        self.fcst_run.setEnabled(live)
+        if not getattr(self, "_fcst_runs_loading", False):
+            self.fcst_run_btn.setEnabled(live)
 
     def _on_fcst_model_change(self, value):
         # The buttons are a VIEW of the combo, so every path that moves the
@@ -30506,7 +30579,7 @@ class WeatherLauncherApp(QMainWindow):
         # A different model's cycle list no longer applies.
         self._reset_fcst_runs()
         # Slider cap + horizon note follow the model (and, for HRRR, the
-        # pinned cycle; OCONUS regions are GFS-only).
+        # pinned cycle).
         if hasattr(self, "fcst_hint"):
             self._refresh_fcst_caps()
         else:   # during construction, before the Output row exists

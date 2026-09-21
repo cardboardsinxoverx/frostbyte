@@ -119,6 +119,47 @@ US_OCONUS_SECTORS = {
                     extent=[-170.0, -52.0, 7.0, 75.0], rrfs=None),
 }
 
+# --- The rest of the world ---------------------------------------------------
+# The forecast row's other regions, for every model that is not the GFS. Evan,
+# 2026-09-21, on an East Pacific jet chart with ECMWF grayed out: "shouldnt
+# the ECMWF cover this part of earth too" -- and the CFS, the GEFS, "all of
+# them", "all world sectors too". The GFS still draws these through each
+# region's own adapter (epac_weather_maps and the rest); a global model is a
+# lon/lat box that moves, the same as it does for Alaska, so the other models
+# draw them here.
+#
+# Same edges as each adapter's own EXTENT (EPAC_EXTENT, AUNZ_EXTENT's DOMAINS,
+# us_weather_maps' 'global'), restated for the reason given above. No RRFS
+# domain covers any of them.
+WORLD_SECTORS = {
+    'atl':     dict(label='Atlantic', extent=[-100.0, -16.0, 0.0, 50.0]),
+    'epac':    dict(label='East Pacific', extent=[-140.0, -75.0, 0.0, 35.0]),
+    'cpac':    dict(label='Central Pacific',
+                    extent=[-180.0, -140.0, 0.0, 35.0]),
+    'wpac':    dict(label='West Pacific', extent=[100.0, 180.0, 0.0, 40.0]),
+    'eu':      dict(label='Europe', extent=[-25.0, 45.0, 35.0, 71.0]),
+    'mideast': dict(label='Middle East', extent=[22.0, 68.0, 8.0, 44.0]),
+    'au':      dict(label='Australia / New Zealand',
+                    extent=[105.0, 180.0, -50.0, 0.0]),
+    'au_sy':   dict(label='Sydney / New South Wales',
+                    extent=[138.0, 157.0, -38.0, -26.0]),
+    'au_me':   dict(label='Melbourne / Victoria & Tasmania',
+                    extent=[135.0, 152.0, -44.0, -33.0]),
+    'au_bn':   dict(label='Brisbane / Queensland',
+                    extent=[135.0, 156.0, -30.0, -10.0]),
+    'au_ad':   dict(label='Adelaide / South Australia',
+                    extent=[126.0, 143.0, -40.0, -25.0]),
+    'au_ph':   dict(label='Perth / Western Australia',
+                    extent=[108.0, 130.0, -37.0, -13.0]),
+    'au_dn':   dict(label='Darwin / Top End',
+                    extent=[123.0, 140.0, -22.0, -8.0]),
+    'au_r':    dict(label='Tasman Sea / New Zealand',
+                    extent=[160.0, 180.0, -50.0, -28.0]),
+    'global':  dict(label='Global', extent=[-180.0, 180.0, -85.0, 85.0]),
+}
+for _w in WORLD_SECTORS.values():
+    _w['rrfs'] = None
+
 # How far outside the plotted frame the fetch window reaches, in degrees.
 # Contours and wind vectors in the outermost cells are drawn from neighbors
 # that have to exist, and a box cut exactly at the frame edge has none.
@@ -147,7 +188,7 @@ def _apply_sector(key):
     reason wm.EXTENT is -- ten fetchers captured or copied it long before
     this) and the RRFS is pointed at the domain that covers it."""
     global MODEL_DOMAIN
-    us = US_OCONUS_SECTORS.get(key)
+    us = US_OCONUS_SECTORS.get(key) or WORLD_SECTORS.get(key)
     if us is None:
         wm.apply_sector(key)
         return True
@@ -2719,6 +2760,18 @@ def _grib_subset(vals, lats, lons, extent):
     else:
         lat2d, lon2d = lats, lons
     lo = np.where(lon2d > 180.0, lon2d - 360.0, lon2d)
+    # A REGULAR 0..360 grid folded to -180..180 is no longer in order: its
+    # columns run 0 -> 180, then -180 -> 0. A box on one side of the seam
+    # does not care, but Europe (-25..45) and the whole planet do -- the cut
+    # below is a rectangle of columns, and on that grid it took every column
+    # between 0 and 360 and handed back a mesh that jumps 360 degrees in the
+    # middle. Put the columns back in longitude order first. Curvilinear
+    # grids (rows that differ) are left alone; none of them reaches 0 E.
+    if lo.ndim == 2 and lo.shape[1] > 1 and np.array_equal(lo[0], lo[-1]):
+        order = np.argsort(lo[0], kind='stable')
+        if (np.diff(lo[0]) < 0).any():
+            vals, lat2d, lo = (np.asarray(vals)[:, order], lat2d[:, order],
+                               lo[:, order])
     inbox = ((lo >= extent[0]) & (lo <= extent[1])
              & (lat2d >= extent[2]) & (lat2d <= extent[3]))
     if not inbox.any():
@@ -9566,7 +9619,8 @@ def main(argv=None):
                              "model has posted.")
     common.add_argument('--sector',
                         choices=sorted(set(wm.SPC_SECTORS)
-                                       | set(US_OCONUS_SECTORS)),
+                                       | set(US_OCONUS_SECTORS)
+                                       | set(WORLD_SECTORS)),
                         default=None, metavar='KEY',
                         help='sector zoom. The SPC mesoscale sectors (same '
                              'keys as the analysis engine): ' +
@@ -9575,7 +9629,11 @@ def main(argv=None):
                              + '. And the United States outside the CONUS '
                                'box, for the models that reach it: ' +
                              ', '.join(f"{k}={v['label']}" for k, v in
-                                       sorted(US_OCONUS_SECTORS.items())))
+                                       sorted(US_OCONUS_SECTORS.items()))
+                             + '. And the rest of the world, for the global '
+                               'models: ' +
+                             ', '.join(f"{k}={v['label']}" for k, v in
+                                       sorted(WORLD_SECTORS.items())))
     common.add_argument('--jobs', default='0', metavar='N',
                         help="'all' only: products rendered in parallel "
                              "(each in its own subprocess, cycle pinned so "

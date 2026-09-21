@@ -328,10 +328,10 @@ class ModelBrowser(QWidget):
         which of them THIS region can actually be drawn with.
 
         `off` is per model rather than one flag for the whole row, because the
-        row is no longer all-or-nothing outside CONUS. The OCONUS adapters
-        still take no --model — but "FrostByte Blend" out there is not a
-        model, it is the ICON tier switched on over the same GFS frame, so
-        two buttons stay live and the other fifteen go dim. A button you can
+        row is no longer all-or-nothing outside CONUS. The global models are
+        live everywhere (forecast_maps over the region's box, or the
+        region's own adapter for the GFS and the Blend); the CONUS-gridded
+        ones go dim, and on the polar discs all but the GFS do. A button you can
         press that the engine will ignore is a lie; a whole row you cannot
         press when two of its choices work is a different one."""
         owner = self._owner

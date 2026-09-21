@@ -47,6 +47,7 @@ class Card(QWidget):
                "_FCST_BLEND_BASE", "_fcst_blend_argv", "_BLEND_TIER_ALONE",
                "_FCST_BLEND_EU_MAX", "_FCST_BLEND_OCONUS_MAX",
                "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
+               "_fcst_world_sector",
                "_fcst_blend_reach", "_fcst_subcommand_now",
                "_fcst_run_is_synoptic",
                "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
@@ -445,6 +446,32 @@ def test_the_blend_outside_conus_is_the_icon_tier_and_rides_the_argv(card):
     plain = card._fcst_anim_spec()[0]["key"]
     assert blended != plain and "--blend" in blended.split()
 
+
+
+def test_a_global_model_outside_conus_is_forecast_maps_on_the_regions_box(card):
+    """Evan, 2026-09-21, on an East Pacific jet chart with the ECMWF button
+    dark: "shouldnt the ECMWF cover this part of earth too". The GFS and the
+    Blend stay on the region's adapter; any other global model is
+    forecast_maps with --model and the region's WORLD_SECTORS key, and every
+    key the launcher can send is one the engine takes."""
+    import forecast_maps as fm
+    card.fcst_region.setCurrentText("ATL")
+    assert "ECMWF" in card._fcst_models_for("ATL")
+    assert "CFS" in card._fcst_models_for("ATL")
+    assert "NAM" not in card._fcst_models_for("ATL")
+    card.fcst_model.setCurrentText("ECMWF")
+    script, _cmd = card._fcst_script_cmd("ATL")
+    assert os.path.basename(script) == "forecast_maps.py"
+    args = card._fcst_region_args("ATL", 24)
+    assert args[:4] == ["--model", "ecmwf", "--sector", "atl"], args
+    card.fcst_model.setCurrentText("GFS")
+    assert card._fcst_world_sector("ATL") is None
+    assert "--model" not in card._fcst_region_args("ATL", 24)
+    sent = set(G.WORLD_FCST_SECTORS.values()) | set(G.WORLD_FCST_AU.values())
+    assert sent <= set(fm.WORLD_SECTORS), sent - set(fm.WORLD_SECTORS)
+    engine_ok = {k for k in fm._US_OCONUS_MODELS}
+    assert {card._FCST_MODEL_ARG[m] for m in G.WORLD_FCST_MODELS
+            if m != card._FCST_BLEND_LABEL} <= engine_ok
 
 def test_the_blends_off_thredds_list_is_the_engines():
     import forecast_maps as fm

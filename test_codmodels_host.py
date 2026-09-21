@@ -49,7 +49,7 @@ class Owner(QWidget):
                "_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
                "_fcst_script_cmd", "_fcst_models_for", "_fcst_model_for",
-               "_fcst_blend_region", "_fcst_blend_reach", "_fcst_blend_note",
+               "_fcst_world_sector", "_fcst_blend_region", "_fcst_blend_reach", "_fcst_blend_note",
                "_fcst_subcommand_now", "_fcst_run_is_synoptic",
                "_fcst_blend_base"):
         if _n in G.WeatherLauncherApp.__dict__:
@@ -1287,7 +1287,7 @@ class PolarCard(QWidget):
                "_fcst_script_cmd", "_fcst_region_args", "_fcst_anim_spec",
                "_FCST_BLEND_LABEL", "_FCST_OCONUS_MODELS",
                "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
-               "_read_fps", "_maybe_boxology", "_maybe_roads"):
+               "_fcst_world_sector", "_FCST_MODEL_ARG", "_read_fps", "_maybe_boxology", "_maybe_roads"):
         locals()[_n] = W.__dict__[_n]
     del _n
 
