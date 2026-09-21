@@ -6309,6 +6309,25 @@ def _gust_gap():
     return None
 
 
+# 300 mb MOISTURE. The GEFS mean's pgrb2a posts HGT/UGRD/VGRD at 300 mb and
+# no TMP or RH (checked against the live .idx 2026-09-21). fetch_nomads_upper
+# fills both from 250 and 500 mb so the wind and divergence charts draw, but
+# an RH chart would then be that fill and nothing else: upper-level moisture
+# sits in layers too thin for a 250-500 mb blend to resolve.
+_NO_RH300_MODELS = frozenset({'gefs'})
+
+
+def _rh300_gap():
+    """Why the active model has no 300 mb RH chart, or None. The gate
+    run_rh300 opens with, and the entry _unsupported_products() makes."""
+    if MODEL in _NO_RH300_MODELS:
+        return (f"The {_md()['label']} files post no relative humidity at "
+                f"300 hPa, so there's no 300 mb RH chart from this model — "
+                f"its 500 hPa RH chart draws, or switch the model to the "
+                f"GFS.")
+    return None
+
+
 def _dust_gap(haboob=False):
     """Why the active model has no dust or haboob chart, or None.
 
@@ -6396,6 +6415,8 @@ def _unsupported_products():
         skip |= {'gust'}
     if _dust_gap():
         skip |= {'dust', 'haboob'}
+    if _rh300_gap():
+        skip |= {'rh300'}
     for name, (need, _menu) in _WINDOW_FLOOR.items():
         if FHR < need or need > _cycle_max_fhr():
             skip.add(name)
@@ -8687,6 +8708,10 @@ def run_rh500():
 
 
 def run_rh300():
+    gap = _rh300_gap()
+    if gap:
+        logging.error(gap)
+        return
     _pipe(30000, 'relative_humidity', 'BuGn', '300-hPa Relative Humidity and Heights',
           'Relative Humidity (%)', np.arange(10, 101, 5))
 

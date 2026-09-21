@@ -3194,6 +3194,11 @@ for _m in ("ICON", "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
 # their road having no fallback, both dust charts with it.
 for _m in ("GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS"):
     MODEL_CANNOT[_m] |= GUST_CMDS | DUST_CMDS
+# ...and 300 mb RH on the GEFS mean alone: its pgrb2a posts heights and winds
+# at 300 mb and no RH or TMP (checked 2026-09-21). The wind and divergence
+# charts draw off a 250/500 mb fill; an RH chart would be nothing but that
+# fill (forecast_maps._rh300_gap).
+MODEL_CANNOT["GEFS Ensemble"] |= frozenset({"rh300"})
 # The other three DO post a gust and draw the gust chart. What they lose is
 # the dust pair, and that gap is OURS: the dust charts want a gust, a 2 m
 # humidity and a sea-level pressure off one feed, and the collector has no
@@ -3299,6 +3304,9 @@ GAP_WHY_PAIR = {
     # ...and the CFS's four. Three are one absence -- no wind gust in either
     # of its files -- said once each in the words of the chart that was
     # picked, because "not a chart the CFS has a road to" tells nobody why.
+    ("rh300", "GEFS Ensemble"):
+        "{product} needs relative humidity at 300 hPa, and the GEFS mean "
+        "posts only heights and winds there — its 500 hPa RH chart draws.",
     ("gust", "CFS"):
         "{product} is the model's own surface gust, and neither of the "
         "CFS files carries one at any level.",
