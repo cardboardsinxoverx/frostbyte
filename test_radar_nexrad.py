@@ -66,15 +66,30 @@ def test_colortable_shapes(bounds, colors):
 
 
 def test_velocity_ramp_turns_at_zero():
-    """Inbound greens, outbound reds, the turn exactly at 0 kt — a velocity
-    plate whose colors cross anywhere else misreads every couplet."""
+    """Inbound cool (greens, then lavender and blue), outbound warm (reds
+    into yellow), the turn exactly at 0 kt -- a velocity plate whose colors
+    cross anywhere else misreads every couplet."""
     zero_bin = rn._VEL_BOUNDS.index(0.)
     for c in rn._VEL_COLORS[:zero_bin]:            # every inbound bin
-        r, g = int(c[1:3], 16), int(c[3:5], 16)
-        assert g >= r, c
+        r, g, b = (int(c[k:k + 2], 16) for k in (1, 3, 5))
+        assert max(g, b) >= r, c
     for c in rn._VEL_COLORS[zero_bin:]:            # every outbound bin
-        r, g = int(c[1:3], 16), int(c[3:5], 16)
-        assert r >= g, c
+        r, g, b = (int(c[k:k + 2], 16) for k in (1, 3, 5))
+        assert r >= g and r >= b, c
+
+
+def test_velocity_is_the_radaromega_bv_table():
+    """Evan picked wxtools.org's RadarOmega BV bar whole: the outbound side
+    brightens dark red -> red -> yellow. Its stops land on the bins."""
+    def at(v):
+        return rn._VEL_COLORS[rn._VEL_BOUNDS.index(v)]
+    assert rn._VEL_BOUNDS[0] == -120. and rn._VEL_BOUNDS[-1] == 120.
+    r, g, b = (int(at(58.)[k:k + 2], 16) for k in (1, 3, 5))
+    assert r > 240 and g > 220 and b < 30        # ~60 kt is yellow
+    r, g, b = (int(at(28.)[k:k + 2], 16) for k in (1, 3, 5))
+    assert r > 200 and g < 50                    # ~30 kt is red
+    assert rn.RANGE_FOLD_COLOR == '#64009e'
+    assert rn.product_style("N0G")["ticks"][0] == -120.
 
 
 # --- the VAD parser ---------------------------------------------------------
@@ -296,9 +311,9 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp.png"
     # velocity drawn before the knots fix must never be replayed, and no
     # product that folds replays a frame drawn before folds were painted
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf_vcp.png")
-    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf_vcp.png")
-    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp.png")
     # ...and the slots live in the CACHE, never the output tree.
     assert "cache" in w.lower()
 

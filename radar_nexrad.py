@@ -148,14 +148,39 @@ _CLEAR_AIR_COLORS = ['#1d2430', '#22303f', '#27404d', '#2b4f5c',
 _REFL_BOUNDS = _CLEAR_AIR_BOUNDS + list(rm._DBZ_BOUNDS)
 _REFL_COLORS = _CLEAR_AIR_COLORS + list(rm._DBZ_COLORS)
 
-_VEL_BOUNDS = [-70., -60., -50., -40., -30., -20., -10., -5.,
-               0., 5., 10., 20., 30., 40., 50., 60., 70.]
-_VEL_COLORS = [                       # inbound greens (bright = fast) ...
-    '#63ffff', '#22e9e9', '#00ff00', '#00d500', '#00ab00', '#008200',
-    '#005a00', '#3d4d3d',
-    '#4d3d3d',                        # ... outbound reds (bright = fast)
-    '#5a0000', '#820000', '#ab0000', '#d50000', '#ff0000', '#ff5a5a',
-    '#ff9e9e']
+# Velocity: the RadarOmega BV table from wxtools.org (Evan, 2026-09-21: the
+# outbound side should brighten as it speeds up -- dark red through red to
+# yellow -- and he took the whole bar). GR-style "Color:" stops in knots,
+# each a gradient to the next; drawn here as 2 kt bins so it reads smooth.
+# Inbound runs dark green -> green -> pale lavender -> blue -> black, outbound
+# dark red -> red -> yellow -> black, gray at the turn.
+_VEL_STOPS = ((-120., (0, 0, 0)), (-70., (126, 125, 251)),
+              (-45., (220, 214, 253)), (-30., (36, 176, 106)),
+              (-10., (14, 63, 38)), (0., (128, 128, 128)),
+              (10., (87, 8, 6)), (30., (228, 33, 15)),
+              (60., (255, 255, 0)), (120., (0, 0, 0)))
+
+
+def _gradient_table(stops, step):
+    """Stops -> (bounds, colors): `step`-wide bins, each colored at its
+    center by linear interpolation between the stops around it."""
+    lo, hi = stops[0][0], stops[-1][0]
+    n = int(round((hi - lo) / step))
+    bounds = [lo + k * step for k in range(n + 1)]
+    colors = []
+    for k in range(n):
+        v = lo + (k + 0.5) * step
+        for (v0, c0), (v1, c1) in zip(stops, stops[1:]):
+            if v0 <= v <= v1:
+                f = (v - v0) / (v1 - v0)
+                rgb = [round(a + (b - a) * f) for a, b in zip(c0, c1)]
+                colors.append('#%02x%02x%02x' % tuple(rgb))
+                break
+    return bounds, colors
+
+
+_VEL_BOUNDS, _VEL_COLORS = _gradient_table(_VEL_STOPS, 2.0)
+_VEL_TICKS = [-120., -90., -60., -30., 0., 30., 60., 90., 120.]
 
 _ZDR_BOUNDS = [-4., -2., -1., -.5, 0., .25, .5, 1., 1.5, 2., 2.5, 3., 4., 5., 6., 8.]
 _ZDR_COLORS = ['#404040', '#606060', '#8c8c8c', '#b5b5b5', '#312878',
@@ -188,7 +213,7 @@ _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
 # read as clear air -- while the velocity note and the HHC key both promised
 # purple. read_level3 recovers them from the raw levels and render_ppi paints
 # them this one color: AWIPS's range-folded purple, and the HHC key's swatch.
-RANGE_FOLD_COLOR = '#77007d'
+RANGE_FOLD_COLOR = '#64009e'    # the BV table's RF: 100 0 158
 
 # HHC classes: the file's mapped value is class/10 (scale in the threshold
 # block), so 1 = biological ... 15 = range folded.
@@ -243,8 +268,9 @@ def product_style(code):
     cmap, norm = _listed(bounds, colors,
                          over=rm._DBZ_OVER if key == "refl" else None)
     step = max(1, len(bounds) // 9)
+    ticks = _VEL_TICKS if key == "vel" else bounds[::step]
     return dict(label=label, unit=unit, key=key, cmap=cmap, norm=norm,
-                bounds=bounds, ticks=bounds[::step], extend='both')
+                bounds=bounds, ticks=ticks, extend='both')
 
 
 # --------------------------------------------------------------------------
@@ -957,12 +983,14 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None):
     key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
     # Velocity frames cached before read_level3 converted m/s to knots were
     # painted at half speed; a new name means they are never replayed.
+    # (_bv: the RadarOmega BV table replaced the AWIPS one, 2026-09-21.)
     if key == "vel":
-        tag += "_kt"
+        tag += "_kt_bv"
     # Nor are frames of a product that folds, drawn before folded gates were
     # painted: a loop mixing them would blink its purple sectors on and off.
+    # (_rf2: the fold purple became the BV table's, 2026-09-21.)
     if key in _FOLDING_KEYS:
-        tag += "_rf"
+        tag += "_rf2"
     if view_km is not None:
         tag += f"_r{int(round(float(view_km)))}"
     if threshold is not None and key in THRESHOLD_KEYS:
