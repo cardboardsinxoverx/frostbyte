@@ -1135,18 +1135,8 @@ def _finish_animation(frames_dir, frames, fps):
               "pip install imageio-ffmpeg", flush=True)
     else:
         mp4_path = os.path.join(frames_dir, "anim.mp4")
-        try:
-            h0, w0 = plt.imread(frames[0]).shape[:2]
-            w0 -= w0 % 2
-            h0 -= h0 % 2
-            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
-                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
-        except Exception:
-            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        cmd = [exe, "-y", "-framerate", str(fps),
-               "-i", os.path.join(frames_dir, "frame_%03d.png"),
-               "-vf", vf, "-c:v", "libx264", "-crf", "18",
-               "-pix_fmt", "yuv420p", mp4_path]
+        import fb_anim
+        cmd = fb_anim.mp4_command(exe, frames_dir, frames, fps, mp4_path)
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
         except Exception as e:

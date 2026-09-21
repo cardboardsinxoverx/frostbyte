@@ -11760,28 +11760,15 @@ def _find_ffmpeg():
         return None
 
 
-def _png_size(path):
-    """(w, h) from a PNG's IHDR, or None — no image library off-thread."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(24)
-        if head[:8] != b"\x89PNG\r\n\x1a\n":
-            return None
-        w, h = int.from_bytes(head[16:20], "big"), int.from_bytes(
-            head[20:24], "big")
-        return (w, h) if w > 0 and h > 0 else None
-    except OSError:
-        return None
-
-
 def encode_loop_mp4(paths, fps, out_path):
     """Encode `paths` (in order) into an H.264 MP4 at `fps`: (mp4, note).
 
     The frames need not share a folder or a numbering — a pre-built fan is
-    filed in pieces — so ffmpeg reads them through a concat list. Every
-    frame is fitted into the first one's size (even-rounded, letterboxed in
-    the plate's own dark), the same framing weather_maps._finish_animation
-    gives a rendered loop. An existing MP4 newer than every frame is reused."""
+    filed in pieces — so ffmpeg reads them through a concat list. The framing
+    and the encoder settings are fb_anim's, the same every engine's
+    _finish_animation gives a rendered loop. An existing MP4 newer than every
+    frame is reused."""
+    import fb_anim
     paths = [str(p) for p in paths if p and os.path.exists(str(p))]
     if not paths:
         return "", "No frames on disk to encode."
@@ -11799,13 +11786,7 @@ def encode_loop_mp4(paths, fps, out_path):
         fps = max(1, int(fps))
     except (TypeError, ValueError):
         fps = 8
-    size = _png_size(paths[0])
-    if size:
-        w0, h0 = size[0] - size[0] % 2, size[1] - size[1] % 2
-        vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
-              f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
-    else:
-        vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    vf = fb_anim.fit_filter(paths[0])
     lst = out_path + ".txt"
     tmp = out_path + ".part.mp4"
     try:
@@ -11814,10 +11795,9 @@ def encode_loop_mp4(paths, fps, out_path):
         with open(lst, "w", encoding="utf-8") as f:
             for p in paths:
                 f.write(f"file '{_q(p)}'\nduration {1.0 / fps:.6f}\n")
-        cmd = [exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-               "-i", lst, "-vf", vf, "-r", str(fps), "-c:v", "libx264",
-               "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-               tmp]
+        cmd = ([exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                "-i", lst, "-vf", vf, "-r", str(fps)] + fb_anim.x264()
+               + ["-movflags", "+faststart", tmp])
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if r.returncode != 0 or not os.path.exists(tmp):
             err = (r.stderr or "").strip()[-300:]

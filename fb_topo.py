@@ -63,6 +63,16 @@ _MAX_PX = 2600
 # extent, not one per product.
 _FAILED = set()
 
+# The last overlay draw_terrain_shading made, for the next frame of the same
+# box (2026-09-21). Every frame of a loop shades one extent under one light,
+# and each paid ~0.2 s to re-read the DEM from its .npz and run the hillshade
+# again; a render_hours worker inherits frame 0's across the fork. Kept only
+# while KEEP_SHADE is on, which weather_maps turns on for the length of a
+# range and off (emptying this) after it -- a long-lived process that draws
+# one chart must not carry a ~45 MB overlay on. One entry: a range is one box.
+KEEP_SHADE = False
+_SHADE_MEMO = {}
+
 
 def _cache_dir():
     try:
@@ -252,11 +262,20 @@ def draw_terrain_shading(ax, extent=None, strength=0.65, zorder=1.5,
         logging.warning(f"topo: no PlateCarree extent for these axes ({exc}); "
                         "terrain shading skipped")
         return None
-    dem = get_dem(extent)
-    if dem is None:
-        return None
     w, e, s, n = _norm_extent(extent)
-    rgba = _shade_rgba(dem, (w, e, s, n), strength, azdeg, altdeg, vert_exag)
+    # get_dem keys its file on this same normalized box, so the key is exact
+    key = (w, e, s, n, strength, azdeg, altdeg, vert_exag)
+    rgba = _SHADE_MEMO.get(key) if KEEP_SHADE else None
+    if rgba is None:
+        dem = get_dem(extent)
+        if dem is None:
+            return None
+        rgba = _shade_rgba(dem, (w, e, s, n), strength, azdeg, altdeg,
+                           vert_exag)
+        if KEEP_SHADE:
+            rgba.setflags(write=False)   # shared by every frame that reuses it
+            _SHADE_MEMO.clear()
+            _SHADE_MEMO[key] = rgba
     # imshow extent must match the fetched panel; a dateline-crossing DEM was
     # stitched on a continuous axis, which PlateCarree handles via e > 180.
     if e <= w:

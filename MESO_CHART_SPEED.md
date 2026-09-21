@@ -536,6 +536,36 @@ that another model was downloading lived on the Build button's tooltip.
 Tests: `test_fan_pause.py` (10), plus `test_fan_switch.py`, `test_fan_rota.py`,
 `test_codmodels_host.py` — 97 passed.
 
+## Model loops into MP4s (Claude, 2026-09-21)
+
+Evan: "speed up the rendering of model loops into mp4 files". A Make-the-loop
+is a full `--animate` render at 3600 px (the rota's pane frames are never
+served for it), so the time is frames first, MP4 second. On a warm cache a
+GFS frame was 3-5 s, of which: the gridder's Delaunay of the same model grid
+(~0.4 s, again for every level and omega), the PNG at zlib level 6 (0.4-1.4
+s), and the terrain overlay re-read and re-shaded (~0.2 s). Then libx264
+medium, 2-5 s after the last frame.
+
+- `fb_anim.py`: one home for every model loop's ffmpeg line (forecast_maps,
+  weather_maps `--past`, the ten regional adapters, the GUI's served fan).
+  veryfast CRF 16 instead of medium CRF 18: same PSNR against the frames, 2x
+  faster, files 17-22 % bigger. Frame size rounded UP to even and padded (an
+  odd frame used to be resampled a row smaller). `frame_pngs()` writes the
+  frames of a multi-hour run at zlib level 2: lossless, 8-11 % bigger.
+- `wm._ua_mesh`: the triangulation + coverage mask kept for IDENTICAL arrays
+  (np.array_equal), inherited by the pool across the fork. A GFS gridder
+  call 580 -> 52 ms, output bit-identical.
+- `fb_topo._SHADE_MEMO`: the last terrain overlay, one entry.
+
+Frames compared with pixcmp.py: 0 of 8,247,600 px differ, every frame.
+25-frame loops, warm cache, interleaved x3 against a symlink overlay of the
+old code: GFS wind300 25.3 -> 18.8 s, GFS vort500 32.3 -> 24.8 s. Surface
+products (mslp family) are UCAR-bound, 11-30 s a frame; a whole-window
+surface request measured SLOWER (120 s for F000-F072) than per-hour requests
+spread over the pool, so that road was left alone. More than six frame
+workers measured 5-25 % (noisy) and costs memory; not changed. Tests:
+`test_loop_speed.py` (11).
+
 ## How to verify in the running app
 
 Engine edits are picked up by the next lane process. Launcher edits
@@ -604,3 +634,5 @@ print([json.load(open(p))for p in glob.glob(os.path.join(fc.CACHE_ROOT,\
 | `FB_LEVEL_PREFETCH=0` | on | a multi-level product asks level by level again |
 | `FB_GEOCLIP=0` | on | Claude's base-map cache off |
 | `FROSTBYTE_FCST_CACHE=off` | on | all forecast/analysis disk cache off |
+| `FB_ANIM_FAST=0` | on | loop frames at zlib 6, MP4 back to libx264 medium CRF 18 |
+| `FB_UA_MESH_CACHE=0` | on | the gridder triangulates on every call again |

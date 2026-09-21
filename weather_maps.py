@@ -917,13 +917,17 @@ POST_SAVE_HOOK = _crop_sides
 # at 200 dpi, single-threaded — and the regional adapters are worse, because an
 # Atlantic or WPac box carries far more coastline than a sector does. That cost
 # is real work, not overhead: cartopy already caches its Natural Earth geometry
-# for the life of the process, and PNG encoding is a fifth of a second of it.
+# for the life of the process. PNG encoding was not small: at 3600 px, zlib's
+# default level took 0.4-1.4 s of every frame (2026-09-21), so the frames of a
+# range are written at fb_anim.FRAME_PNG_LEVEL -- lossless, faster, 8-11 %
+# bigger.
 #
 # Frames don't depend on each other, so the win is scheduling, not caching.
 # Shared here rather than per-adapter because all nine callers (the CONUS
 # forecast suite and the eight regional adapters) had byte-identical loops.
 _FRAME_SET_HOUR = None      # callback: install the caller's per-frame state
 _FRAME_DISPATCH = None      # callback: render the current product
+_FRAME_SERIES = False       # more than one hour: write the PNGs fast
 
 
 # What one forked frame worker costs on top of what it shares with its parent,
@@ -1207,7 +1211,9 @@ def _render_frame_job(job):
         root.handlers = [handler]
         sys.stdout = cap
     try:
-        _FRAME_DISPATCH()
+        import fb_anim
+        with fb_anim.frame_pngs(_FRAME_SERIES):
+            _FRAME_DISPATCH()
     except Exception as e:
         logging.error(f"F{h:03d} failed: {e}")
     finally:
@@ -1246,8 +1252,10 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
     it produces nothing the failure is structural — the pool would just
     reproduce it six at a time — so the rest stays sequential and the caller's
     own error handling governs."""
-    global _FRAME_SET_HOUR, _FRAME_DISPATCH, OUTPUT_DIR
+    global _FRAME_SET_HOUR, _FRAME_DISPATCH, _FRAME_SERIES, OUTPUT_DIR
     _FRAME_SET_HOUR, _FRAME_DISPATCH = set_hour, dispatch
+    _FRAME_SERIES = len(hours) > 1
+    _keep_frame_caches(True)
     keep_out = OUTPUT_DIR
     results, n = {}, len(hours)
 
@@ -1313,6 +1321,7 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
                     break
     finally:
         OUTPUT_DIR = keep_out
+        _keep_frame_caches(False)
     return results
 
 
@@ -12867,6 +12876,77 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
     return tuple(d[f] for f in _UA_INTERP_FIELDS)
 
 
+# The gridder's GEOMETRY, kept for the next call (2026-09-21). Every frame of a
+# loop, every level of a chart and a chart's omega come off one model grid onto
+# one display mesh; only the values change. Triangulating the 45k points of a
+# GFS CONUS box was ~390 ms of a ~585 ms call, paid again for each of them. The
+# render_hours pool forks after frame 0, so its workers inherit the
+# triangulation and never build it. Believed only for IDENTICAL arrays
+# (np.array_equal, not a hash): a reused mesh is exactly the one building it
+# again would give, so not a pixel moves. Kept only while a range renders
+# (_keep_frame_caches); FB_UA_MESH_CACHE=0 builds every time.
+_UA_MESH = []           # (pts, grid_x, grid_y, tri, near_native), oldest first
+_UA_MESH_ON = False     # inside render_hours or a --past loop
+_UA_MESH_KEEP = 3       # base, tier, one spare: ~15 MB each at GFS size...
+_UA_MESH_MAX_PTS = 400_000   # ...and never more points than this all told (a
+                             # NAM 12 km grid is 263k points, ~70 MB of mesh)
+
+
+def _keep_frame_caches(on):
+    """Keep what the frames of one range share -- the gridder's mesh, the
+    terrain overlay -- while the range renders, and let it go after. A
+    long-lived process must not carry them on to whatever it draws next:
+    Interactive mode renders a chart inside the GUI itself."""
+    global _UA_MESH_ON
+    import fb_topo
+    _UA_MESH_ON = fb_topo.KEEP_SHADE = bool(on)
+    if not on:
+        del _UA_MESH[:]
+        fb_topo._SHADE_MEMO.clear()
+
+
+def _ua_mesh(pts, grid_x, grid_y):
+    """(Delaunay of ``pts``, the mask of display cells near a native point)."""
+    from scipy.spatial import Delaunay, cKDTree
+    keep = (_UA_MESH_ON
+            and os.environ.get("FB_UA_MESH_CACHE", "1").strip() != "0")
+    if keep:
+        for p, gx, gy, tri, near in list(_UA_MESH):
+            if (np.array_equal(p, pts) and np.array_equal(gx, grid_x)
+                    and np.array_equal(gy, grid_y)):
+                return tri, near
+    tri = Delaunay(pts)
+
+    # Coverage by DISTANCE to the nearest native point, not just the
+    # Delaunay CONVEX HULL. A limited-area model on a Lambert-Conformal
+    # grid (the NAM 3 km nest) has curved lat/lon edges and its corners
+    # fall short of the rectangular map box, so its convex hull BRIDGES
+    # those empty corners; LinearNDInterpolator fills the bridge triangles
+    # with stretched values that read as diagonal skewed streaks — and
+    # because they sit INSIDE the hull, the inward erosion downstream never
+    # clears them. Gating coverage on proximity to real data (a few native
+    # spacings) drops the bridges cleanly while keeping the true footprint.
+    tree = cKDTree(pts)
+    samp = pts[::max(1, len(pts) // 3000)]
+    dnn, _ = tree.query(samp, k=2)
+    native_sp = (float(np.median(dnn[:, 1])) if dnn.shape[0]
+                 and dnn.shape[1] > 1 else 0.1)
+    disp_sp = float(min(abs(grid_x[0, 1] - grid_x[0, 0]),
+                        abs(grid_y[1, 0] - grid_y[0, 0])))
+    cov_thresh = max(2.5 * native_sp, 1.5 * disp_sp)
+    gd, _ = tree.query(np.column_stack((grid_x.ravel(), grid_y.ravel())))
+    near_native = gd.reshape(grid_x.shape) < cov_thresh
+    if keep:
+        near_native.setflags(write=False)     # shared: nobody writes into it
+        _UA_MESH.append((np.array(pts, copy=True), np.array(grid_x, copy=True),
+                         np.array(grid_y, copy=True), tri, near_native))
+        del _UA_MESH[:-_UA_MESH_KEEP]
+        while (len(_UA_MESH) > 1
+               and sum(len(m[0]) for m in _UA_MESH) > _UA_MESH_MAX_PTS):
+            del _UA_MESH[0]
+    return tri, near_native
+
+
 def _interp_upper_to_grid_work(model, grid_x, grid_y):
     """Interpolate a fetched upper-air dict (native 2-D lat/lon points) onto the
     display grid. Returns (hgt, u, v, temp, rh, coverage) where `coverage` is
@@ -12875,8 +12955,8 @@ def _interp_upper_to_grid_work(model, grid_x, grid_y):
     model (the NAM nest) only where it actually has data. None on failure.
 
     One Delaunay triangulation + KD-tree is built and shared across all five
-    fields (griddata would silently redo them per variable)."""
-    from scipy.spatial import Delaunay
+    fields (griddata would silently redo them per variable), and kept for
+    the next call on the same grids (_ua_mesh)."""
     from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
     if not model or model.get('hgt') is None:
         return None
@@ -12917,28 +12997,8 @@ def _interp_upper_to_grid_work(model, grid_x, grid_y):
         us, vs = strip(model['u'])[valid], strip(model['v'])[valid]
         rhs = (strip(model['rh'])[valid] if model.get('rh') is not None
                else np.zeros_like(hgts))
-        tri = Delaunay(pts)
-
-        # Coverage by DISTANCE to the nearest native point, not just the
-        # Delaunay CONVEX HULL. A limited-area model on a Lambert-Conformal
-        # grid (the NAM 3 km nest) has curved lat/lon edges and its corners
-        # fall short of the rectangular map box, so its convex hull BRIDGES
-        # those empty corners; LinearNDInterpolator fills the bridge triangles
-        # with stretched values that read as diagonal skewed streaks — and
-        # because they sit INSIDE the hull, the inward erosion downstream never
-        # clears them. Gating coverage on proximity to real data (a few native
-        # spacings) drops the bridges cleanly while keeping the true footprint.
         from scipy.spatial import cKDTree
-        tree = cKDTree(pts)
-        samp = pts[::max(1, len(pts) // 3000)]
-        dnn, _ = tree.query(samp, k=2)
-        native_sp = (float(np.median(dnn[:, 1])) if dnn.shape[0]
-                     and dnn.shape[1] > 1 else 0.1)
-        disp_sp = float(min(abs(grid_x[0, 1] - grid_x[0, 0]),
-                            abs(grid_y[1, 0] - grid_y[0, 0])))
-        cov_thresh = max(2.5 * native_sp, 1.5 * disp_sp)
-        gd, _ = tree.query(np.column_stack((grid_x.ravel(), grid_y.ravel())))
-        near_native = gd.reshape(grid_x.shape) < cov_thresh
+        tri, near_native = _ua_mesh(pts, grid_x, grid_y)
 
         def interp(vals, sigma):
             # Repair NaN in THIS field before it reaches the interpolators.
@@ -23976,18 +24036,8 @@ def _finish_animation(frames_dir, frames, fps):
               "pip install imageio-ffmpeg", flush=True)
     else:
         mp4_path = os.path.join(frames_dir, "anim.mp4")
-        try:
-            h0, w0 = plt.imread(frames[0]).shape[:2]
-            w0 -= w0 % 2
-            h0 -= h0 % 2
-            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
-                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
-        except Exception:
-            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        cmd = [exe, "-y", "-framerate", str(fps),
-               "-i", os.path.join(frames_dir, "frame_%03d.png"),
-               "-vf", vf, "-c:v", "libx264", "-crf", "18",
-               "-pix_fmt", "yuv420p", mp4_path]
+        import fb_anim
+        cmd = fb_anim.mp4_command(exe, frames_dir, frames, fps, mp4_path)
         try:
             import subprocess as _sp
             _sp.run(cmd, check=True, capture_output=True, text=True)
@@ -24553,6 +24603,7 @@ def main(argv=None):
     os.makedirs(stage_dir, exist_ok=True)
     OUTPUT_DIR = stage_dir
     frames = []
+    _keep_frame_caches(True)
     for i, h in enumerate(hours_ago):
         ANALYSIS_DT = top_now - timedelta(hours=h)
         print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours_ago) - 1, 1):.3f} "
@@ -24560,7 +24611,9 @@ def main(argv=None):
         print(f"\n===== archive {ANALYSIS_DT:%Y-%m-%d %HZ}  ({h} h ago) =====",
               flush=True)
         try:
-            task()
+            import fb_anim
+            with fb_anim.frame_pngs():
+                task()
         except Exception as e:
             logging.error(f"{h} h-ago frame failed: {e}")
             continue
@@ -24580,6 +24633,7 @@ def main(argv=None):
             if os.path.isfile(src):
                 os.replace(src, os.path.join(real_out, fn))
 
+    _keep_frame_caches(False)
     OUTPUT_DIR = real_out
     try:
         os.rmdir(stage_dir)
