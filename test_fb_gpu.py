@@ -7,10 +7,14 @@ saved verdict, and when to ask again."""
 
 import json
 import os
+import threading
+import time
 
 import pytest
 
 import fb_gpu
+
+_real_open = open
 
 
 @pytest.fixture
@@ -98,3 +102,32 @@ def test_the_launcher_asks_fb_gpu_before_webengine_loads():
     assert ask < src.index("from PyQt6.QtWebEngineWidgets import"), (
         "the flags must be set before QtWebEngine is imported, or they do "
         "nothing")
+
+
+def test_fingerprint_does_not_hang_on_a_stuck_device_read(cfg, monkeypatch):
+    """This is what actually happened: fb_gpu's first real CI run hung for
+    the full 900 s module timeout, reproducibly, running alone -- and every
+    test in this file calls fingerprint() at least once. A `show()` callback
+    stuck for one device file must not cost more than the bounded deadline,
+    however many callers are waiting on it."""
+    event = threading.Event()
+
+    def hung_open(path, *a, **kw):
+        if "/sys/class/drm" in str(path):
+            event.wait(30)             # stands in for a device read that
+            raise OSError("simulated")  # never returns on its own
+        return _real_open(path, *a, **kw)
+
+    monkeypatch.setattr(fb_gpu.glob, "glob",
+                        lambda pat: ["/sys/class/drm/card0/device"]
+                        if "drm" in pat else [])
+    monkeypatch.setattr("builtins.open", hung_open)
+    try:
+        start = time.monotonic()
+        fp = fb_gpu.fingerprint()
+        elapsed = time.monotonic() - start
+    finally:
+        event.set()                    # release the stub read; a daemon
+                                        # thread, so nothing needs it to stop
+    assert elapsed < fb_gpu._FINGERPRINT_TIMEOUT_S + 2
+    assert isinstance(fp, str) and fp

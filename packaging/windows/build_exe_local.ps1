@@ -112,7 +112,9 @@ New-Item -ItemType Directory -Force build\FrostByte\env, build\FrostByte\app, di
 # Clear old installers so the FrostByte-*-Setup.exe wildcard is unambiguous.
 Remove-Item -Force dist\FrostByte-*-Setup.exe -ErrorAction SilentlyContinue
 # Use a temp tar file (NOT a PowerShell pipe — PS mangles binary streams).
-git archive -o app.tar HEAD
+# core.autocrlf=false keeps the app tree byte-identical to the .deb's (LF), which
+# app updates rely on -- see the same step in .github/workflows/build-windows.yml.
+git -c core.autocrlf=false archive -o app.tar HEAD
 tar -xf app.tar -C build\FrostByte\app
 Remove-Item app.tar
 tar -xf fb-env.tar -C build\FrostByte\env

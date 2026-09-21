@@ -4,16 +4,27 @@ REM FrostByte launcher (Windows) — installed at %LOCALAPPDATA%\FrostByte\.
 REM Starts the GUI with pythonw.exe (no console window) from the bundled env,
 REM isolated from any user site-packages. Output goes to a user-writable folder
 REM (fb_paths sends it to Documents\FrostByte when installed).
+REM
+REM WHICH COPY OF THE APP. The installed tree (app\) belongs to the installer,
+REM which rewrites it on every upgrade. App updates (fb_appupdate.py) are
+REM complete trees of their own in app-versions\, and fb_launchpick.py -- run
+REM from the INSTALLED tree, so an update can never rewrite the rule that lets
+REM it run -- says which one starts. Any doubt means the installed copy.
 REM ==========================================================================
 setlocal
 
 set "ROOT=%~dp0"
 set "ENV=%ROOT%env"
-set "FROSTBYTE_HOME=%ROOT%app"
-REM How the app restarts itself into a newly-installed build: fb_relaunch
-REM re-runs THIS file rather than pythonw.exe, so the PATH and eccodes
-REM exports below are rebuilt by the new build instead of being inherited
-REM from this one.
+set "BASE_APP=%ROOT%app"
+REM The installed tree, whichever tree runs (fb_paths and fb_appupdate read it).
+set "FROSTBYTE_BASE_HOME=%BASE_APP%"
+REM A per-user install: this whole folder is the user's, so app updates live
+REM beside the installed tree. Exported so the app writes them exactly here.
+if not defined FROSTBYTE_APP_VERSIONS set "FROSTBYTE_APP_VERSIONS=%ROOT%app-versions"
+REM How the app restarts itself into a newly-installed build (or a downloaded
+REM app update): fb_relaunch re-runs THIS file rather than pythonw.exe, so the
+REM PATH and eccodes exports below -- and the pick -- are rebuilt by the new
+REM build instead of being inherited from this one.
 set "FROSTBYTE_LAUNCHER=%~f0"
 set "PYTHONNOUSERSITE=1"
 
@@ -37,6 +48,21 @@ REM relocated env can't miss them.
 set "ECCODES_DEFINITION_PATH=%ENV%\Library\share\eccodes\definitions"
 set "ECCODES_SAMPLES_PATH=%ENV%\Library\share\eccodes\samples"
 
+REM Pick the tree to start (see fb_launchpick.py). No parenthesized blocks
+REM here: a ")" in the install path (a user name like "Sam (Work)") would end
+REM one early. The picker gets the paths as arguments and answers with a bare
+REM version number, so no path ever passes through a console code page.
+set "APP=%BASE_APP%"
+if defined FROSTBYTE_NO_APP_UPDATES goto :start
+if not exist "%FROSTBYTE_APP_VERSIONS%\current.json" goto :start
+set "PICK="
+for /f "usebackq delims=" %%P in (`""%ENV%\python.exe" -I -S "%BASE_APP%\fb_launchpick.py" "%FROSTBYTE_APP_VERSIONS%" "%BASE_APP%""`) do set "PICK=%%P"
+if not defined PICK goto :start
+if not exist "%FROSTBYTE_APP_VERSIONS%\%PICK%\frostbyte_gui.py" goto :start
+set "APP=%FROSTBYTE_APP_VERSIONS%\%PICK%"
+
+:start
+set "FROSTBYTE_HOME=%APP%"
 REM GUI launches products by relative name -> run from the app dir.
 cd /d "%FROSTBYTE_HOME%"
 start "" "%ENV%\pythonw.exe" -s "%FROSTBYTE_HOME%\frostbyte_gui.py" %*

@@ -216,6 +216,10 @@ try:
 except Exception:
     fb_updates = None
 try:
+    import fb_appupdate
+except Exception:
+    fb_appupdate = None
+try:
     import fb_diag
 except Exception:
     fb_diag = None
@@ -1807,6 +1811,7 @@ def build_stylesheet():
     QLabel#StatusText {{ color: {C('text_muted')}; font-size: 11px; }}
     QLabel#StatusDot {{ color: {C('success')}; font-size: 11px; }}
     QLabel#StatusHint {{ color: {C('text_faint')}; font-size: 11px; }}
+    QLabel#StatusUpdate {{ font-size: 11px; font-weight: 600; }}
     """
 
 
@@ -13138,8 +13143,12 @@ class ManageWatchesDialog(QDialog):
         self.resize(640, 440)
         import location_watch as lw
         self._lw = lw
-        self._script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    "watch_locations.sh")
+        # From the INSTALLED tree when there is one: the cron line has to
+        # outlive app updates, and a tree under app-versions/ is deleted once
+        # a newer one replaces it (fb_appupdate). The installed tree stays.
+        self._script = os.path.join(
+            os.environ.get("FROSTBYTE_BASE_HOME")
+            or os.path.dirname(os.path.abspath(__file__)), "watch_locations.sh")
         v = QVBoxLayout(self)
         self._list_area = QScrollArea(); self._list_area.setWidgetResizable(True)
         self._list_area.setObjectName("Inset")
@@ -15909,6 +15918,22 @@ class WeatherLauncherApp(QMainWindow):
                                       QSizePolicy.Policy.Preferred)
         sbar.addWidget(self._pe_helper, 1)
         sbar.addWidget(_rule(vertical=True))
+        # A new version, when there is one: a link that is only here while it
+        # has something to say ("⬆ FrostByte 0.5.6 is available" -> "Updating…
+        # 42%" -> "↻ Restart to finish updating"). A link rather than a button
+        # because a 30 px button would make this bar taller the moment it
+        # appeared -- the same reason the helper strip above stopped wrapping.
+        self._update_link = QLabel("")
+        self._update_link.setObjectName("StatusUpdate")
+        self._update_link.setTextFormat(Qt.TextFormat.RichText)
+        self._update_link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._update_link.linkActivated.connect(lambda _href: self._on_update_link())
+        self._update_link.setVisible(False)
+        sbar.addWidget(self._update_link)
+        self._update_rule = _rule(vertical=True)
+        self._update_rule.setVisible(False)
+        sbar.addWidget(self._update_rule)
         _hint = QLabel("Ctrl+K search  ·  F1 shortcuts")
         _hint.setObjectName("StatusHint")
         sbar.addWidget(_hint)
@@ -33266,15 +33291,20 @@ class WeatherLauncherApp(QMainWindow):
         uv.addWidget(vlab)
 
         udesc = QLabel(
-            "This beta isn't code-signed, so no app store or updater will tell "
-            "you when a new build lands. FrostByte can check its own releases "
-            "page instead — it reads the latest version number and links you to "
-            "it. It never downloads or installs anything on its own.")
+            "FrostByte checks its releases page when it starts, and every few "
+            "hours after, and tells you when there's a new version: a link "
+            "appears at the bottom right of the window. Most updates are app "
+            "updates — FrostByte downloads only the files that changed, checks "
+            "every one against the release's signature, and switches to the "
+            "new version the next time it starts. Nothing downloads until you "
+            "say so. An update that needs a new runtime still comes as an "
+            "installer from the releases page.")
         udesc.setWordWrap(True)
         udesc.setObjectName("Muted")
         uv.addWidget(udesc)
 
-        self.update_check_switch = _switch("Check for a newer version at startup")
+        self.update_check_switch = _switch("Check for new versions (at startup "
+                                           "and every few hours)")
         self.update_check_switch.setChecked(self.update_check_enabled)
         self.update_check_switch.setEnabled(fb_updates is not None)
         uv.addWidget(self.update_check_switch)
@@ -33289,16 +33319,26 @@ class WeatherLauncherApp(QMainWindow):
                                 fb_updates.releases_url() if fb_updates
                                 else "https://github.com"),
                             width=170, kind="outline"))
+        # Back to the installed version: forgets the downloaded update, so the
+        # next start runs what the installer put down (fb_appupdate.undo).
+        self.update_undo_btn = _btn("Undo update", self._undo_app_update,
+                                    width=130, kind="outline")
+        self.update_undo_btn.setToolTip(
+            "Start the installed version next time instead of the downloaded "
+            "update. The installed copy is never changed by an update.")
+        urow.addWidget(self.update_undo_btn)
         urow.addStretch(1)
         self.update_status_label = QLabel("")
         self.update_status_label.setObjectName("Muted")
+        self.update_status_label.setWordWrap(True)
         uv.addWidget(self.update_status_label)
+        self._refresh_app_update_state()
 
         # Restart lives HERE rather than on the ribbon, because this is the
-        # card that already tells the story it belongs to: FrostByte cannot
-        # install its own updates, so the user goes and installs one — and then
-        # has a running app that is still the old build. This is the missing
-        # last step, one control away from the check that told them to go.
+        # card that already tells the story it belongs to: an update -- an app
+        # update FrostByte downloaded, or an installer the user ran -- lands
+        # on disk under a running app that is still the old build. This is the
+        # last step, one control away from the check that found it.
         rdesc = QLabel(
             "\nInstalled a new build — a .deb, an .exe, or a fresh build of "
             "the dev tree? The copy you're looking at is still the old one: "
@@ -34052,7 +34092,7 @@ class WeatherLauncherApp(QMainWindow):
 
         def _work():
             try:
-                found = fb_updates.check()
+                found = fb_updates.check(detail=True)
                 err = None
             except Exception as e:                        # noqa: BLE001
                 found, err = None, e
@@ -34062,30 +34102,30 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_update_result(self, found, err, announce):
+        if found and fb_appupdate is not None:
+            # Whether this is a small app update or an installer is one more
+            # round trip away (the release's signed manifest), so say nothing
+            # until that answers -- see _on_update_plan.
+            self._plan_app_update(found, announce)
+            return
+        self._show_update_result(found, err, announce)
+
+    def _show_update_result(self, found, err, announce, reason=""):
+        """The installer route: a notice, and a link to the releases page."""
         lbl = getattr(self, "update_status_label", None)
         if found:
             msg = f"Version {found['version']} is available."
             if lbl is not None:
-                lbl.setText(msg + "  Open the releases page to get it.")
+                lbl.setText(msg + "  " + (reason + "  " if reason else "")
+                            + "Open the releases page to get it.")
+            self._upd = {"state": "installer", "found": found, "reason": reason}
+            self._set_update_link(f"⬆ FrostByte {found['version']} is available",
+                                  tip="An installer update: click for the details.")
             self._flash_status(msg + "  See Settings › System › About.")
             # A modal on launch would be an interruption; the user asked for
             # this one, so answer it in the same breath.
             if announce:
-                box = QMessageBox(self)
-                box.setWindowTitle("Update available")
-                box.setText(f"FrostByte {found['version']} is available.\n\n"
-                            f"You're running "
-                            f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
-                box.setInformativeText(
-                    "Downloads are on the releases page. Your settings, "
-                    "presets and rendered maps are kept when you install over "
-                    "the top.")
-                open_btn = box.addButton("Open releases page",
-                                         QMessageBox.ButtonRole.AcceptRole)
-                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-                box.exec()
-                if box.clickedButton() is open_btn:
-                    webbrowser.open(found["url"])
+                self._offer_installer(found, reason)
             return
         if not announce:
             return                # startup: silence is the correct answer
@@ -34101,6 +34141,345 @@ class WeatherLauncherApp(QMainWindow):
 
     def _check_updates_clicked(self):
         self._start_update_check(announce=True)
+
+    # --- app updates (fb_appupdate) ----------------------------------------
+    # One small state machine, self._upd["state"], behind one status-bar link:
+    #   available   -> the link offers the update (_offer_app_update)
+    #   downloading -> the link shows progress; clicking offers to cancel
+    #   ready       -> the link restarts into the new version
+    #   failed      -> the link shows why, and offers to try again
+    #   installer   -> this release needs the installer (_offer_installer)
+    # Nothing downloads without a click. The work runs off the GUI thread and
+    # comes back through sig_invoke, like the check above.
+
+    def _offer_installer(self, found, reason=""):
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setText(f"FrostByte {found['version']} is available.\n\n"
+                    f"You're running "
+                    f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
+        box.setInformativeText(
+            (reason + "\n\n" if reason else "")
+            + "Downloads are on the releases page. Your settings, presets and "
+            "rendered maps are kept when you install over the top.")
+        notes = str(found.get("notes") or "").strip()
+        if notes:
+            box.setDetailedText(notes[:6000])
+        open_btn = box.addButton("Open releases page", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            webbrowser.open(found["url"])
+
+    def _plan_app_update(self, found, announce):
+        """Read the release's signed manifest off-thread, then _on_update_plan."""
+        if (getattr(self, "_upd", None) or {}).get("state") == "downloading":
+            return              # one update at a time; the next check can wait
+
+        def _work():
+            try:
+                plan, err = fb_appupdate.plan(found), None
+            except Exception as e:                        # noqa: BLE001
+                plan, err = None, e
+            self.sig_invoke.emit(
+                lambda: self._on_update_plan(found, plan, err, announce))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    @staticmethod
+    def _update_size_note(size):
+        if not size:
+            return "already downloaded"
+        mb = size / 1e6
+        return (f"{mb:.0f} MB" if mb >= 10 else f"{mb:.1f} MB") + " download"
+
+    def _on_update_plan(self, found, plan, err, announce):
+        v = found["version"]
+        if err is not None or plan is None:
+            # The release is real, but its app update could not be read -- or
+            # was refused (a bad signature is refused, never shrugged off:
+            # the message says so). Offer it the installer way.
+            why = str(err) if isinstance(err, fb_appupdate.UpdateError) else ""
+            if err is not None and not why:
+                logging.getLogger("fb_appupdate").warning(
+                    "planning the update to %s failed: %s", v, err)
+            self._show_update_result(found, None, announce, reason=why)
+            return
+        kind = plan.get("kind")
+        if kind == "ready":
+            self._upd = {"state": "ready", "found": found, "plan": plan}
+            self._refresh_app_update_state()
+            if announce:
+                self._flash_status(f"FrostByte {v} is already downloaded — "
+                                   f"restart to switch to it.", 10)
+            return
+        if kind != "app":
+            self._show_update_result(found, None, announce,
+                                     reason=plan.get("reason") or "")
+            return
+        self._upd = {"state": "available", "found": found, "plan": plan}
+        note = self._update_size_note(plan.get("size"))
+        self._set_update_link(f"⬆ FrostByte {v} is available",
+                              tip=f"An app update ({note}). Click to see "
+                                  f"what's in it and install it.")
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(f"FrostByte {v} is available as an app update ({note}). "
+                        f"Click the link at the bottom right of the window to "
+                        f"install it.")
+        self._flash_status(f"FrostByte {v} is available ({note}) — click "
+                           f"“⬆ FrostByte {v}” at the bottom right to update.", 10)
+        if announce:
+            self._offer_app_update()
+
+    def _set_update_link(self, text=None, color=None, tip=""):
+        """Show `text` as the status bar's update link, or hide it (None)."""
+        lbl = getattr(self, "_update_link", None)
+        if lbl is None:
+            return
+        rule = getattr(self, "_update_rule", None)
+        if not text:
+            lbl.setVisible(False)
+            if rule is not None:
+                rule.setVisible(False)
+            return
+        import html as _html
+        col = color or C('cyan_bright')
+        lbl.setText(f'<a href="update" style="color:{col}; text-decoration:none;">'
+                    f'{_html.escape(text, quote=False)}</a>')
+        lbl.setToolTip(tip)
+        lbl.setVisible(True)
+        if rule is not None:
+            rule.setVisible(True)
+
+    def _on_update_link(self):
+        upd = getattr(self, "_upd", None) or {}
+        st = upd.get("state")
+        if st in ("available", "failed"):
+            self._offer_app_update()
+        elif st == "downloading":
+            self._offer_cancel_update()
+        elif st == "ready":
+            self._restart_app()
+        elif st == "installer" and upd.get("found"):
+            self._offer_installer(upd["found"], upd.get("reason", ""))
+
+    def _offer_app_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        plan, found = upd.get("plan"), upd.get("found") or {}
+        if not plan:
+            return
+        v = plan["version"]
+        running = (fb_version.version() if fb_version else None) or "an unknown version"
+        size = plan.get("size") or 0
+        box = QMessageBox(self)
+        box.setWindowTitle("Update FrostByte")
+        box.setText(f"FrostByte {v} is available.\n\nYou're running {running}.")
+        how = ("It's already downloaded and checked; installing only points "
+               "FrostByte at it." if not size else
+               f"Updating downloads {size / 1e6:.1f} MB — just the files that "
+               f"changed — and checks every file against the release's "
+               f"signature before any of it is used.")
+        tried = (f"The last try didn't finish: {upd['error']}\n\n"
+                 if upd.get("state") == "failed" and upd.get("error") else "")
+        box.setInformativeText(
+            tried + how + "\n\nThe new version takes over the next time "
+            "FrostByte starts, and you can keep working while it downloads. "
+            "Your settings, presets and rendered maps are kept, and Settings › "
+            "System › About can put the installed version back.")
+        notes = str(plan.get("notes") or found.get("notes") or "").strip()
+        if notes:
+            box.setDetailedText(notes[:6000])
+        go = box.addButton("Try again" if tried else
+                           ("Download update" if size else "Install update"),
+                           QMessageBox.ButtonRole.AcceptRole)
+        page = box.addButton("Release page", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is go:
+            self._start_app_update()
+        elif box.clickedButton() is page:
+            webbrowser.open(plan.get("url") or found.get("url")
+                            or (fb_updates.releases_url() if fb_updates else "https://github.com"))
+
+    def _start_app_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        plan = upd.get("plan")
+        if fb_appupdate is None or not plan or upd.get("state") == "downloading":
+            return
+        cancel = threading.Event()
+        self._upd = dict(upd, state="downloading", cancel=cancel, shown=0.0)
+        self._upd.pop("error", None)
+        v = plan["version"]
+        self._set_update_link(f"⬇ Updating to {v}…",
+                              tip="Downloading in the background. Click to cancel.")
+        self._flash_status(f"Downloading FrostByte {v} in the background — keep working.")
+
+        def _progress(phase, done, total):
+            # From the worker thread: at most four updates a second.
+            now = time.monotonic()
+            u = self._upd if isinstance(getattr(self, "_upd", None), dict) else {}
+            if now - u.get("shown", 0.0) < 0.25 and done < total:
+                return
+            u["shown"] = now
+            self.sig_invoke.emit(
+                lambda: self._on_update_progress(v, phase, done, total))
+
+        def _work():
+            try:
+                fb_appupdate.stage(plan, progress=_progress, cancel=cancel)
+                err = None
+            except Exception as e:                        # noqa: BLE001
+                err = e
+            self.sig_invoke.emit(lambda: self._on_update_done(v, err))
+
+        threading.Thread(target=_work, daemon=True, name="fb-appupdate").start()
+
+    def _on_update_progress(self, v, phase, done, total):
+        if (getattr(self, "_upd", None) or {}).get("state") != "downloading":
+            return
+        pct = int(100 * done / total) if total else 0
+        word = {"download": "Downloading", "unpack": "Unpacking",
+                "copy": "Preparing"}.get(phase, "Updating")
+        text = f"⬇ {word} FrostByte {v}… {pct}%"
+        self._set_update_link(text, tip="Click to cancel the update.")
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(text.lstrip("⬇ "))
+
+    def _offer_cancel_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        ev = upd.get("cancel")
+        if ev is None:
+            return
+        v = (upd.get("plan") or {}).get("version", "")
+        ans = QMessageBox.question(
+            self, "Update in progress",
+            f"FrostByte {v} is downloading in the background.\n\nStop it? "
+            f"Nothing changes until an update finishes, so stopping leaves "
+            f"FrostByte exactly as it is.")
+        if ans == QMessageBox.StandardButton.Yes:
+            ev.set()
+
+    def _on_update_done(self, v, err):
+        upd = getattr(self, "_upd", None) or {}
+        lbl = getattr(self, "update_status_label", None)
+        if err is None:
+            self._upd = dict(upd, state="ready")
+            self._refresh_app_update_state()
+            self._flash_status(f"FrostByte {v} is ready — click “↻ Restart to "
+                               f"finish updating” at the bottom right, or it "
+                               f"starts the next time you open FrostByte.", 12)
+            return
+        if isinstance(err, fb_appupdate.Canceled):
+            self._upd = dict(upd, state="available")
+            self._set_update_link(f"⬆ FrostByte {v} is available",
+                                  tip="Click to see what's in it and install it.")
+            self._flash_status("Update canceled — nothing was changed.")
+            if lbl is not None:
+                lbl.setText(f"Update to {v} canceled — nothing was changed.")
+            return
+        msg = str(err) if isinstance(err, fb_appupdate.UpdateError) else \
+            f"The update failed unexpectedly ({type(err).__name__}: {err})."
+        logging.getLogger("fb_appupdate").warning("update to %s failed: %s", v, msg)
+        self._upd = dict(upd, state="failed", error=msg)
+        self._set_update_link(f"⚠ Update to {v} didn't finish", color=C('warning'),
+                              tip=msg)
+        self._flash_status(f"The update to {v} didn't finish: {msg}", 12)
+        if lbl is not None:
+            lbl.setText(f"The update to {v} didn't finish: {msg}  Nothing was "
+                        f"changed; FrostByte runs as before.")
+
+    def _staged_update_version(self):
+        try:
+            return fb_appupdate.staged_version() if fb_appupdate is not None else None
+        except Exception:                                 # noqa: BLE001
+            return None
+
+    def _refresh_app_update_state(self):
+        """Bring the Undo button, the Settings note and the status-bar link in
+        line with what is on disk. A few small file reads; safe any time."""
+        btn = getattr(self, "update_undo_btn", None)
+        if fb_appupdate is None:
+            if btn is not None:
+                btn.setEnabled(False)
+            return
+        try:
+            staged = fb_appupdate.staged_version()
+            running_staged = fb_appupdate.is_staged_run()
+            base = fb_appupdate.base_version()
+            ok, why = fb_appupdate.availability()
+        except Exception:                                 # noqa: BLE001
+            return
+        if btn is not None:
+            btn.setEnabled(bool(staged or running_staged))
+        notes = []
+        if running_staged:
+            running = (fb_version.version() if fb_version else None) or "?"
+            notes.append(f"Running app update {running}; the installed version "
+                         f"is {base}.")
+        if staged:
+            notes.append(f"FrostByte {staged} is downloaded and verified — it "
+                         f"starts the next time FrostByte does.")
+            self._upd = dict(getattr(self, "_upd", None) or {}, state="ready")
+            self._set_update_link(f"↻ Restart to finish updating to {staged}",
+                                  color=C('success'),
+                                  tip="Restarts FrostByte into the new version, "
+                                      "keeping your session.")
+        elif (getattr(self, "_upd", None) or {}).get("state") == "ready":
+            # Undone since -- here, or from another FrostByte window.
+            self._upd = None
+            self._set_update_link(None)
+        if not ok:
+            notes.append(why)
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None and notes:
+            lbl.setText("  ".join(notes))
+
+    def _undo_app_update(self):
+        if fb_appupdate is None:
+            return
+        staged = self._staged_update_version()
+        running_staged = fb_appupdate.is_staged_run()
+        base = fb_appupdate.base_version() or "the installed version"
+        if not staged and not running_staged:
+            self._flash_status("Nothing to undo — FrostByte is running the "
+                               "installed version.")
+            return
+        ans = QMessageBox.question(
+            self, "Undo update",
+            f"Start FrostByte {base} — the installed version — next time, "
+            f"instead of the downloaded update?\n\nThe installed copy was "
+            f"never changed. The update stays on disk until a newer one "
+            f"replaces it, so Check now can put it back.")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        fb_appupdate.undo()
+        if (getattr(self, "_upd", None) or {}).get("state") == "ready":
+            self._upd = None
+            self._set_update_link(None)
+        self._refresh_app_update_state()
+        self._flash_status(f"FrostByte will start the installed version ({base}) "
+                           f"next time." + ("  Restart to switch now."
+                                            if running_staged else ""), 10)
+
+    def _note_rolled_back(self, version):
+        """The launcher gave up on an update that never came up (fb_launchpick)."""
+        running = (fb_version.version() if fb_version else None) or "the installed version"
+        msg = (f"The update to FrostByte {version} didn't start, so FrostByte "
+               f"opened the installed version ({running}) instead.")
+        logging.getLogger("fb_appupdate").warning(
+            "update %s never came up; the launcher fell back to %s", version, running)
+        self._flash_status(msg + "  Settings › System › About has more.", 15)
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(msg + "  Check now can offer it again; if it fails "
+                        "again, the installer on the releases page is the sure way.")
+        try:
+            fb_appupdate.undo()      # said once; not again on every launch
+        except Exception:                                 # noqa: BLE001
+            pass
 
     # --- restart ------------------------------------------------------------
     def _live_job_count(self):
@@ -34138,8 +34517,12 @@ class WeatherLauncherApp(QMainWindow):
             return
 
         lines = [f"FrostByte will close and start again from:\n{fb_relaunch.describe()}"]
+        staged = self._staged_update_version()
         bumped = fb_relaunch.newer_build_on_disk()
-        if bumped:
+        if staged:
+            lines.append(f"FrostByte {staged} is downloaded and verified — "
+                         f"restarting switches to it.")
+        elif bumped:
             was, now = bumped
             lines.append(f"A newer build is already installed — {now} is on "
                          f"disk, and this window is still running {was}. "
@@ -42538,6 +42921,25 @@ if __name__ == "__main__":
             win._start_update_check(announce=False)
         except Exception as _e:                          # noqa: BLE001
             print(f"update check skipped: {_e}")
+    # And again every six hours: a session can outlive a release by days. The
+    # switch is read when the timer fires, so turning it off mid-session holds.
+    _update_timer = QTimer(win)
+    _update_timer.setInterval(6 * 3600 * 1000)
+    _update_timer.timeout.connect(
+        lambda: win._start_update_check(announce=False)
+        if getattr(win, "update_check_enabled", False) else None)
+    _update_timer.start()
+    if fb_appupdate is not None:
+        # The launcher's boot handshake (fb_launchpick): a downloaded update
+        # is on probation until its window has been up a while. And when the
+        # launcher had to give up on one, say which -- once.
+        QTimer.singleShot(12_000, fb_appupdate.mark_booted)
+        try:
+            _rolled = fb_appupdate.rolled_back()
+        except Exception:                                # noqa: BLE001
+            _rolled = None
+        if _rolled:
+            QTimer.singleShot(1_500, lambda: win._note_rolled_back(_rolled))
     # Closing the launcher ends the app, whatever else is on screen. Qt's own
     # quit-on-last-window rule let a closed 0.5.4 run on invisibly for two
     # hours; fb_watchdog.end_with has the measurements. Registered here and

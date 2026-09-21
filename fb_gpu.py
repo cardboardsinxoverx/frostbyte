@@ -36,6 +36,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 SAFE_FLAGS = "--disable-gpu"
@@ -83,14 +84,28 @@ def _headless():
     return False
 
 
-def fingerprint():
-    """What a verdict is good for: the kernel, the GPUs present, the driver
-    stack's versions and QtWebEngine's. Any of them changing asks again."""
-    parts = [sys.platform]
-    try:
-        parts.append(os.uname().release)
-    except AttributeError:
-        pass
+_FINGERPRINT_TIMEOUT_S = 2.0
+
+
+def _hw_signature():
+    """The GPU-specific part of the fingerprint: what device files and
+    driver libraries the machine happens to have.
+
+    RUN OFF THE MAIN THREAD AND BOUNDED (see fingerprint()) -- this reads
+    kernel-owned pseudo-files (/sys/class/drm/.../vendor, .../device,
+    /proc/driver/nvidia/version), and a `show()` callback stuck in an
+    unusual driver is a real, previously-hit failure mode here, not a
+    theoretical one: a recursive `**` glob that used to sit in this same
+    function took 17 s on a cold cache and once ran past 15 minutes on a CI
+    runner before it was narrowed to the two non-recursive patterns below
+    (2026-09; same files found, same fingerprint). That fixed the glob; it
+    did nothing for the device reads beside it, which is exactly what this
+    function's first real CI run (fb_gpu's own, 2026-09-21) then hung on for
+    the same 900 s, on a runner this could not be reproduced against by
+    hand. Bounding the CALL, not any one read inside it, is what makes the
+    next undiscovered slow file in here safe too.
+    """
+    parts = []
     for dev in sorted(glob.glob("/sys/class/drm/card*/device")):
         for leaf in ("vendor", "device"):
             try:
@@ -103,9 +118,40 @@ def fingerprint():
             parts.append(f.readline().strip())
     except OSError:
         pass
-    # Mesa ships its version in the gallium driver's file name
-    parts += sorted(os.path.basename(p) for p in
-                    glob.glob("/usr/lib*/**/libgallium*.so*", recursive=True))
+    # Mesa ships its version in the gallium driver's file name. It sits in
+    # the library directory itself (/usr/lib64, Arch's /usr/lib) or one level
+    # down (Debian's /usr/lib/x86_64-linux-gnu), so look exactly there --
+    # not the recursive `**` the docstring above describes.
+    parts += sorted(os.path.basename(p) for pat in (
+        "/usr/lib*/libgallium*.so*", "/usr/lib*/*/libgallium*.so*")
+        for p in glob.glob(pat))
+    return parts
+
+
+def fingerprint():
+    """What a verdict is good for: the kernel, the GPUs present, the driver
+    stack's versions and QtWebEngine's. Any of them changing asks again.
+
+    Called before QtWebEngine loads, on every launch (chromium_flags()), so
+    it must return -- there is no later point to recover at. _hw_signature
+    runs in a daemon thread with a hard deadline; on a machine where it would
+    hang, the thread is simply abandoned (a daemon thread never blocks
+    process exit) and this returns without the GPU-specific parts. That
+    fingerprint will not match a saved verdict's, which only ever costs one
+    extra probe -- the same "ask again rather than guess" rule _probe()
+    itself follows on its own timeout.
+    """
+    parts = [sys.platform]
+    try:
+        parts.append(os.uname().release)
+    except AttributeError:
+        pass
+    box = []
+    t = threading.Thread(target=lambda: box.append(_hw_signature()), daemon=True)
+    t.start()
+    t.join(_FINGERPRINT_TIMEOUT_S)
+    if box:
+        parts += box[0]
     try:
         from importlib.metadata import version
         parts.append("webengine " + version("PyQt6-WebEngine-Qt6"))

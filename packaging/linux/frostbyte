@@ -4,20 +4,58 @@
 # Starts the GUI from the bundled (relocated) conda env, isolated from any
 # ~/.local packages. Rendered maps + data go to a user-writable folder;
 # fb_paths.py decides where (a visible ~/Documents/FrostByte when installed).
+#
+# WHICH COPY OF THE APP. The installed tree (/opt/frostbyte/app) is root's and
+# nothing writes to it after install. App updates (fb_appupdate.py) are
+# complete trees of their own under the user's data folder, and
+# fb_launchpick.py -- run from the INSTALLED tree, so an update can never
+# rewrite the rule that lets it run -- says which one starts. Any doubt, a
+# failed pick, or FROSTBYTE_NO_APP_UPDATES set to anything means the installed
+# copy, which always works.
 # ============================================================================
 set -euo pipefail
 
 # Resolve to the install root even when invoked via a /usr/bin/frostbyte symlink.
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"   # /opt/frostbyte
+PY="$ROOT/env/bin/python"
+BASE_APP="$ROOT/app"
 
-export FROSTBYTE_HOME="$ROOT/app"     # read-only app source + assets
-# How the app restarts itself into a newly-installed build: fb_relaunch
-# re-runs THIS script rather than the interpreter, so an update that
-# changes the env path or the exports above is picked up on the restart
-# instead of on the launch after it.
+# Where app updates live: the per-user data folder fb_paths gives an install
+# (FROSTBYTE_DATA, else the XDG data dir), because /opt is root's. Exported so
+# the app writes updates exactly where this script looks for them.
+if [ -z "${FROSTBYTE_APP_VERSIONS:-}" ]; then
+    if [ -n "${FROSTBYTE_DATA:-}" ]; then
+        FROSTBYTE_APP_VERSIONS="$FROSTBYTE_DATA/app-versions"
+    elif [ -n "${XDG_DATA_HOME:-}" ]; then
+        FROSTBYTE_APP_VERSIONS="$XDG_DATA_HOME/FrostByte/app-versions"
+    elif [ -n "${HOME:-}" ]; then
+        FROSTBYTE_APP_VERSIONS="$HOME/.local/share/FrostByte/app-versions"
+    fi
+fi
+
+APP="$BASE_APP"
+if [ -z "${FROSTBYTE_NO_APP_UPDATES:-}" ] && [ -n "${FROSTBYTE_APP_VERSIONS:-}" ] \
+        && [ -f "$FROSTBYTE_APP_VERSIONS/current.json" ]; then
+    PICK="$("$PY" -I -S "$BASE_APP/fb_launchpick.py" \
+                 "$FROSTBYTE_APP_VERSIONS" "$BASE_APP" 2>/dev/null || true)"
+    case "$PICK" in
+        ""|*..*|*[!0-9A-Za-z.-]*) ;;        # nothing, or not a bare version
+        *) if [ -f "$FROSTBYTE_APP_VERSIONS/$PICK/frostbyte_gui.py" ]; then
+               APP="$FROSTBYTE_APP_VERSIONS/$PICK"
+           fi ;;
+    esac
+fi
+
+export FROSTBYTE_APP_VERSIONS="${FROSTBYTE_APP_VERSIONS:-}"
+export FROSTBYTE_BASE_HOME="$BASE_APP"   # the installed tree, whichever runs
+export FROSTBYTE_HOME="$APP"             # the tree that runs: app source + assets
+# How the app restarts itself into a newly-installed build (or a downloaded
+# app update): fb_relaunch re-runs THIS script rather than the interpreter,
+# so an update that changes the env path, the exports above or the pick is
+# picked up on the restart instead of on the launch after it.
 export FROSTBYTE_LAUNCHER="$(readlink -f "${BASH_SOURCE[0]}")"
 export PYTHONNOUSERSITE=1             # ignore ~/.local so nothing shadows the bundle
 
 # The GUI launches product scripts by relative name, so run from the app dir.
 cd "$FROSTBYTE_HOME"
-exec "$ROOT/env/bin/python" -s "$FROSTBYTE_HOME/frostbyte_gui.py" "$@"
+exec "$PY" -s "$FROSTBYTE_HOME/frostbyte_gui.py" "$@"

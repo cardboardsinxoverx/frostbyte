@@ -48,6 +48,13 @@ Name: "{group}\FrostByte"; Filename: "{app}\launch.bat"; IconFilename: "{app}\ap
 Name: "{group}\Uninstall FrostByte"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\FrostByte"; Filename: "{app}\launch.bat"; IconFilename: "{app}\app\icons\app\frostbyte.ico"; WorkingDir: "{app}\app"; Tasks: desktopicon
 
+[UninstallDelete]
+; App updates (fb_appupdate) are trees the APP writes beside the installed one,
+; so the uninstaller has no record of them. An upgrade leaves them alone on
+; purpose: fb_launchpick ignores a tree staged against a different installed
+; version, and the app cleans up what it no longer needs.
+Type: filesandordirs; Name: "{app}\app-versions"
+
 [Run]
 ; Relocate the bundled conda env to this machine's install dir (one-time).
 ; Run via finalize_env.bat, which puts the env's DLL dirs on PATH first --

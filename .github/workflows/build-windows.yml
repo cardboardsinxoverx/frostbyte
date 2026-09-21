@@ -57,7 +57,13 @@ jobs:
       - name: Assemble the build tree (env + app + launcher)
         run: |
           mkdir -p build/FrostByte/env build/FrostByte/app
-          git archive HEAD | tar -x -C build/FrostByte/app
+          # core.autocrlf=false: git archive applies the runner's line-ending
+          # conversion, and Windows runners default to CRLF. The app tree must
+          # be byte-for-byte the tree the .deb ships, because app updates
+          # (fb_appupdate) check the files already installed against one
+          # manifest built on Linux; a CRLF copy matches nothing and every
+          # Windows install would download the full tree instead of a delta.
+          git -c core.autocrlf=false archive HEAD | tar -x -C build/FrostByte/app
           tar -xf fb-env.tar -C build/FrostByte/env
           cp packaging/windows/launch.bat build/FrostByte/
           cp packaging/windows/finalize_env.bat build/FrostByte/

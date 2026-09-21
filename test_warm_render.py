@@ -100,6 +100,18 @@ fb_warm.serve({engine!r})
 """
 
 
+_BIND_BUDGET_S = 60
+# 60 s, not the original 10: CI's runner spawns `sys.executable` off the same
+# fat conda env every test here uses (numpy/cartopy/Qt in site-packages), and
+# under -j 2 module parallelism that interpreter's own startup -- before a
+# single line of this script runs -- is what was blowing the old 10 s budget
+# roughly half the time (PR #22, 2026-09-21: 10 passed, 10 errors, ALL "never
+# bound its socket", surviving even a lone re-run). Matches the pipe-read
+# deadline below in order of magnitude, for the same reason: generous enough
+# for a loaded box, not so generous that a real hang reads as one more slow
+# CI run.
+
+
 def _parent(engine):
     path = fb_warm.socket_path(fb_warm.identity(engine))
     here = os.path.dirname(os.path.abspath(fb_warm.__file__))
@@ -107,15 +119,27 @@ def _parent(engine):
         [sys.executable, "-c", _SERVE.format(
             here=here, warm=fb_warm._warm_dir(), engine=engine)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, cwd=os.path.dirname(engine))
-    for _ in range(1000):                          # up to 10 s to come up
+        stderr=subprocess.PIPE, cwd=os.path.dirname(engine))
+    end = time.monotonic() + _BIND_BUDGET_S
+    while time.monotonic() < end:
         if os.path.exists(path) and _answers(path):
             break
         if proc.poll() is not None:
             break
         time.sleep(0.01)
-    assert proc.poll() is None, "the parent exited before it could serve"
-    assert os.path.exists(path), "the parent never bound its socket"
+    if proc.poll() is not None:
+        # Exited instead of slow: the interesting case, and stderr -- silent
+        # in ordinary operation, see fb_warm._log -- is why. communicate() is
+        # safe here; the process is already gone, so it cannot still be
+        # filling the pipe.
+        _out, err = proc.communicate(timeout=5)
+        assert False, "the parent exited before it could serve (code %r):\n%s" % (
+            proc.returncode, err.decode("utf-8", "replace")[-4000:])
+    if not os.path.exists(path):
+        proc.kill()
+        proc.wait()
+        assert False, "the parent never bound its socket in %ds (still " \
+            "running -- a slow start, not a crash)" % _BIND_BUDGET_S
     try:
         yield _Warm(engine, path, proc.pid)
     finally:
@@ -351,9 +375,10 @@ def test_a_killed_client_takes_its_chart_with_it(warm):
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL)
     chart = None
-    for _ in range(600):
-        chart = _child_of(warm.pid)
-        if chart:
+    end = time.monotonic() + 20          # was 6 s; see _BIND_BUDGET_S above --
+    while time.monotonic() < end:        # this client pays the same fat-env
+        chart = _child_of(warm.pid)      # interpreter startup before it can
+        if chart:                        # even connect() to submit the job.
             break
         time.sleep(0.01)
     assert chart, "the parent never forked the chart"

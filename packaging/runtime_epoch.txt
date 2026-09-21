@@ -1,0 +1,17 @@
+# FrostByte runtime epoch -- read by fb_appupdate and packaging/make_app_update.py.
+#
+# An app update carries FrostByte's own files and nothing else, so it may only
+# run on a runtime built for it. Each row pairs an epoch with the fingerprint
+# of everything that decides the runtime (make_app_update.RUNTIME_FILES: the
+# environment, the vendored wheels, the launchers, the installer scripts, the
+# build workflows, and fb_launchpick's protocol). An install takes an app
+# update only when both were built for the same epoch; otherwise the update
+# reaches it as an installer.
+#
+# WHEN test_appupdate SAYS THE RUNTIME CHANGED: add a row with the next epoch
+# and the fingerprint it prints (or run `packaging/make_app_update.py
+# fingerprint`). Never edit a row a release has shipped with. A row no release
+# has shipped yet may simply have its fingerprint updated.
+#
+# epoch  fingerprint
+1  adea10c9e1954723
