@@ -8398,6 +8398,74 @@ def bird_preview_is_slow(bird):
 # ---------------------------------------------------------------------------
 # Satellite picker
 # ---------------------------------------------------------------------------
+class PassPanel:
+    """The microwave floater's stand-in for a MapPanel: one storm-centered NRL
+    pass per frame, letterboxed onto a fixed canvas.
+
+    The polar orbiters have no disk and no fixed sector to drape, so the map
+    machinery has nothing to hold -- but the player does not care what a panel
+    IS, only that it takes set_imagery / set_databar. Each pass is its own
+    projection (NRL centers every one on the storm), so the image is shown as
+    NRL drew it, scaled to fit, never warped."""
+
+    W, H = 1400, 1000
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.extent = [0.0, 0.0, 0.0, 0.0]
+        self.width, self.height = self.W, self.H
+        self._cancelled = False
+        self._img_item = None
+        bg = scene.addRect(QRectF(0, 0, self.W, self.H),
+                           QPen(Qt.PenStyle.NoPen),
+                           QBrush(QColor(PAL["m_ocean"])))
+        bg.setZValue(-1.1e9)
+        self._note = QGraphicsSimpleTextItem("")
+        self._note.setBrush(QBrush(QColor(PAL["muted"])))
+        f = QFont(); f.setPointSizeF(22); self._note.setFont(f)
+        scene.addItem(self._note)
+
+    def set_note(self, text):
+        """Centered text on the empty canvas (cleared by the first pass)."""
+        try:
+            self._note.setText(text or "")
+            r = self._note.boundingRect()
+            self._note.setPos((self.W - r.width()) / 2,
+                              (self.H - r.height()) / 2)
+        except RuntimeError:
+            pass                          # scene.clear() got there first
+
+    def set_imagery(self, qimg):
+        """A pass (QImage), or a line of text in place of one (str)."""
+        if self._cancelled or qimg is None:
+            return
+        if isinstance(qimg, str):
+            if self._img_item is not None:
+                try:
+                    self.scene.removeItem(self._img_item)
+                except RuntimeError:
+                    pass
+                self._img_item = None
+            self.set_note(qimg)
+            return
+        pm = QPixmap.fromImage(qimg).scaled(
+            self.W, self.H, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        try:
+            self.set_note("")
+            if self._img_item is None:
+                self._img_item = self.scene.addPixmap(pm)
+            else:
+                self._img_item.setPixmap(pm)
+            self._img_item.setPos((self.W - pm.width()) / 2,
+                                  (self.H - pm.height()) / 2)
+        except RuntimeError:
+            self._img_item = None
+
+    def set_databar(self, *_a, **_k):
+        """The pass carries NRL's own title; the caption names it too."""
+
+
 class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     """Pick (bird, sector) on a map. `satellites` is the GUI's SATELLITES dict
     ({bird: {'pos':…, 'sectors': {label: key}}}); picked_bird/picked_label
@@ -8450,6 +8518,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._storm_floater = None    # (sector key, label) this bird carries
         self._storm_boxes = {}        # '<sector>@<id>' -> (box, storm, title)
         self._storm_sel = None        # the storm the card is aimed at
+        self._mw_panel = None         # PassPanel on the microwave floater
+        self._mw_platform = None      # pinned NRL platform, None = freshest
         self.picked_storm = None
         self._install_caption()
         self._rebuild()
@@ -8524,6 +8594,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._clear_side()
         self._side_buttons = {}
         self._geo_panel = None
+        if getattr(self, "_mw_panel", None) is not None:
+            self._mw_panel._cancelled = True
+        self._mw_panel = None
+        self._mw_want = None
 
         geo, side = {}, []
         for label, key in info.get("sectors", {}).items():
@@ -8587,10 +8661,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self.scene.addItem(
                         RegionBoxItem(name, len(members), rext,
                                       self._geo_panel.rect_for(rext), self))
+        elif self._is_mw_bird(info):
+            # The polar orbiters: no disk, no sectors, one storm-centered pass
+            # at a time. The canvas holds the newest passes as the loop.
+            self._mw_panel = PassPanel(self.scene)
         else:
             note = QGraphicsSimpleTextItem(
                 "No fixed-geography sectors for this bird —\n"
-                "pick from the list on the right.")
+                "pick from the sector list.")
             note.setBrush(QBrush(QColor(PAL["muted"])))
             f = QFont(); f.setPointSizeF(12); note.setFont(f)
             self.scene.addItem(note)
@@ -8811,6 +8889,104 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         bird = self.bird_combo.currentText()
         return tuple(self._imagery_ids_for_bird(bird)), self._product_code
 
+    # -- the microwave floater: NRL passes instead of a map -----------------
+    # A pass is a whole download (a few hundred kB) and a storm gets one every
+    # few hours, so a dozen already reaches back a day or two.
+    _MW_MAX_PASSES = 12
+
+    @staticmethod
+    def _is_mw_bird(info):
+        return "tcweb_floater" in (info or {}).get("sectors", {}).values()
+
+    def set_mw_platform(self, platform):
+        """The card's platform pin (an NRL platform id, or None for whichever
+        bird passed most recently). Refetches only when it moved."""
+        platform = (platform or "").strip() or None
+        if platform == self._mw_platform:
+            return
+        self._mw_platform = platform
+        self._refresh_mw()
+
+    def _refresh_mw(self, force=False, debounce_ms=0):
+        """Fetch the newest passes of the picked product over the picked storm
+        and hand them to the player, newest last. Nothing to fetch without a
+        storm: the canvas says so instead."""
+        panel = getattr(self, "_mw_panel", None)
+        if panel is None:
+            return
+        storm = getattr(self, "_storm_sel", None)
+        product = self._product_code
+        platform = self._mw_platform
+        n = max(1, min(int(getattr(self, "_num_frames", 12)),
+                       self._MW_MAX_PASSES))
+        want = (storm, product, platform, n)
+        if not force and want == getattr(self, "_mw_want", None):
+            return
+        self._mw_want = want
+        if not storm or not product:
+            self._cancel_pending()
+            self._imagery_init()
+            self._img_token += 1              # drops a fetch still in flight
+            self._anim_frames = []
+            panel.set_note("Pick a storm on the rail (⟳ Storms)\n"
+                           "to see its microwave passes.")
+            self._settle_imagery("Passive microwave — no storm picked.")
+            return
+        panel.set_note(f"Fetching {product} passes over {storm}…")
+
+        def _worker(token):
+            import datetime as _dt
+            import numpy as _np
+            import sat_tcweb as T
+
+            def _live():
+                return (getattr(self, "_alive", True)
+                        and token == getattr(self, "_img_token", None))
+
+            def _said(text):
+                """A one-frame 'loop' that writes `text` on the canvas: a
+                text frame, so the big 'Fetching…' does not outlive it."""
+                cap = "Passive microwave — " + text.replace("\n", " ")
+                return [([(panel, text)], cap)]
+            sid = str(storm).strip()
+            if not re.match(r"^[a-z]{2}\d{6}", sid.lower()):
+                hit = T.resolve_storm(sid)
+                if hit is None:
+                    return _said(f"NRL has no live storm matching {storm}.")
+                sid = hit["id"]
+            recs = T.recent_products(sid, product, platform=platform,
+                                     limit=n)
+            if not _live():
+                return []
+            # The downloads are the quick part and independent: a few at once.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                imgs = list(pool.map(T.download_image, recs))
+            frames = []
+            for rec, img in zip(recs, imgs):
+                if img is None:
+                    continue
+                try:
+                    t = _dt.datetime.fromisoformat(
+                        str(rec.get("product_date", "")).replace("Z", ""))
+                    ts = t.strftime("%Y-%m-%d %H:%M UTC")
+                except ValueError:
+                    ts = str(rec.get("product_date") or "")
+                ident = (f"{str(rec.get('platform') or '').upper()} "
+                         f"{str(rec.get('sensor') or '').upper()} · {product}")
+                cap = (f"{sid.upper()} · {ident} · {ts}"
+                       f"{_frame_age_note(ts, stale_h=6.0)}  ·  NRL tcweb")
+                qimg = _qimage_from_array(_np.asarray(img))
+                frames.insert(0, ([(panel, qimg)], cap, (ident, ts, "")))
+            if not frames:
+                plat = f" from {platform.upper()}" if platform else ""
+                return _said(f"No {product} pass{plat} for {sid.upper()}\n"
+                             f"in the NRL tcweb archive.")
+            return frames
+
+        self._fetch_soon(_worker, f"Fetching {product} passes over {storm}…",
+                         debounce_ms=debounce_ms)
+
     def set_product(self, code, refresh=True):
         """Drape the map in `code` (a satellite-card product code). Returns
         whether it changed; `refresh=False` adopts it without fetching, for a
@@ -8829,6 +9005,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     def _refresh_imagery(self, force=False, debounce_ms=0):
         bird = self.bird_combo.currentText()
         panel = self._geo_panel
+        if panel is None and getattr(self, "_mw_panel", None) is not None:
+            self._refresh_mw(force=force, debounce_ms=debounce_ms)
+            return
         if panel is None:
             self._settle_imagery(
                 "This bird has no fixed-geography sectors \u2014 pick a "
@@ -11356,7 +11535,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         return changed
 
     def sync(self, bird=None, product=None, key=None, label=None,
-             glm=None, radar=None, storm=None):
+             glm=None, radar=None, storm=None, mw_platform=None):
         """The whole card state in one call — bird, product, sector, overlays.
 
         One entry point rather than three setters because a bird switch
@@ -11376,6 +11555,10 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
         # Before show_sector: its highlight and caption both read the storm.
         self._storm_sel = str(storm).strip() if storm else None
+        # The microwave floater's frames ARE the storm's passes, so the storm
+        # and the platform pin are what it fetches (a no-op when unchanged).
+        self._mw_platform = (mw_platform or "").strip() or None
+        self._refresh_mw()
         self.show_sector(key, label)
 
     def show_sector(self, key, label):
@@ -11446,6 +11629,10 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             return (f"{zlabel}{when} — drilled in: the loop is fetched at this "
                     f"sector's own extent. ← steps back out.")
         if not key or self.extents.get(key) is not None:
+            return ""
+        if key == "tcweb_floater":
+            # Its own canvas says what it is showing (or that it wants a
+            # storm); the storm-box line below is about a map it does not have.
             return ""
         mb = getattr(self, "_meso_live_boxes", {}).get(key)
         if mb:
@@ -11549,6 +11736,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
 
     def set_storm(self, arg):
         SatSectorMapDialog.set_storm(self, arg)
+        self._refresh_mw()
         sel = getattr(self, "_sel", None)
         if sel and storm_floater_key(sel[0]) and self._zoom is None:
             self._set_caption(note=self._sel_note(*sel))

@@ -573,6 +573,26 @@ def latest_product(storm_id, product, platform=None, sensor=None, offset=0, sess
     return recs[0]
 
 
+def recent_products(storm_id, product, platform=None, limit=12, session=None):
+    """The newest `limit` image records for `product`, newest first, in ONE
+    query. Walking them by offset costs a slow round trip each (8-11 s), and
+    an offset past the end is answered by NRL's firewall with an HTML
+    'Request Rejected' page rather than an empty list. [] on any failure."""
+    year = _storm_year(storm_id)
+    params = dict(storm_id=storm_id, product=product, offset=0,
+                  limit=max(1, int(limit)))
+    if platform:
+        params["platform"] = platform
+    try:
+        j = _get_json(f"{API_BASE}/products/{year}", session=session, **params)
+    except Exception as e:
+        logging.error(f"tcweb product query failed ({product}/{storm_id}): {e}")
+        return []
+    recs = [r for r in j.get("products", []) if r.get("product_url")]
+    recs.sort(key=lambda r: r.get("product_date") or "", reverse=True)
+    return recs
+
+
 def download_image(record, session=None, timeout=30):
     """Fetch a record's image (webp/png) as a PIL RGB image, or None on failure."""
     url = record["product_url"] if isinstance(record, dict) else record

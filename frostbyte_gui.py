@@ -25701,7 +25701,8 @@ class WeatherLauncherApp(QMainWindow):
                key=self._current_region(), label=self.sat_sector.currentText(),
                glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
                radar=self.radar_switch.isChecked(),
-               storm=self._selected_storm_arg())
+               storm=self._selected_storm_arg(),
+               mw_platform=self._selected_mw_platform())
         # The globe's boxes are this bird's boxes, so they follow the combo
         # the same way the flat map does.
         self._push_satrad_sectors()
@@ -26410,6 +26411,10 @@ class WeatherLauncherApp(QMainWindow):
             "the newest. Pinning a platform lets you pick a sharper sensor (AMSR2 / "
             "GMI over SSMIS) or step back to an earlier, better-centered overpass.")
         f2b.addWidget(self.sat_mw_platform)
+        # The map pane shows the pinned bird's passes, not just the render.
+        self.sat_mw_platform.currentTextChanged.connect(
+            lambda _t: getattr(self, "sat_map_panel", None) is not None
+            and self.sat_map_panel.set_mw_platform(self._selected_mw_platform()))
         # Freshness gate. Availability alone isn't enough: tcweb keeps a storm's
         # whole history, so a product whose last pass was 20 hours ago still reads
         # as "available" while showing structure the cyclone no longer has. On by
