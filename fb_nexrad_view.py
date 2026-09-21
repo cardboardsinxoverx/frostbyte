@@ -149,6 +149,11 @@ class SpriteCache:
 
     def __init__(self):
         self._d = {}
+        # The map layer as drawn for a view, and the towns placed for it:
+        # both are the same for every frame of a loop (same window, same
+        # ground), so a playing loop draws neither again.
+        self.layers = {}
+        self.towns = {}
 
     def get(self, item, dpr):
         key = (item.get("text"), item.get("pt"), tuple(item.get("color") or ()),
@@ -337,6 +342,11 @@ class Overlay:
                 items.append((it.get("z", 14.5), "icon", (img, it)))
         for it in spec.get("labels") or ():
             items.append((it.get("z", 15.0), "label", it))
+        self.basemap = Basemap.for_frame(frame, spec.get("basemap"))
+        if self.basemap is not None and self.basemap.towns:
+            # Over the polygons, under the chips and the city names: a
+            # warning's own writing is never covered by a town's.
+            items.append((TOWN_Z, "towns", None))
         items.sort(key=lambda e: e[0])            # stable: draw order holds
         self.items = items
         self.pins = list(spec.get("pins") or ())
@@ -380,6 +390,76 @@ class Overlay:
                     found.append(info)
         found.sort(key=lambda i: -float(i.get("rank") or 0.0))
         return found
+
+
+TOWN_Z = 12.9
+# How big a town has to be to be named, by how many km the pane spans: the
+# frame's own cities (matplotlib's declutter) are the whole-scan set, and
+# these come in as the reader closes in (sat._city_pop_floor's idea, in km).
+TOWN_FLOORS = ((900.0, 150000), (600.0, 50000), (350.0, 15000),
+               (200.0, 5000), (100.0, 2000), (0.0, 0))
+TOWN_MAX = 250
+
+
+class Basemap:
+    """A window's map layer (nexrad_overlay.write_basemap): its line work as
+    paths in frame pixels, bucketed into tiles so a zoomed view only strokes
+    what it can see, and its towns, biggest first."""
+
+    TILE = 256.0
+    _cache = {}
+    _lock = threading.Lock()
+
+    def __init__(self, body):
+        self.W, self.H = (float(v) for v in body.get("size") or (1, 1))
+        self.km_per_px = float(body.get("km_per_px") or 0.5)
+        self.layers = []
+        for L in body.get("layers") or ():
+            buckets = {}
+            for line in L.get("lines") or ():
+                for i in range(0, len(line) - 1, 199):
+                    chunk = line[i:i + 200]
+                    if len(chunk) < 2:
+                        continue
+                    xs = [q[0] for q in chunk]
+                    ys = [q[1] for q in chunk]
+                    key = (int((min(xs) + max(xs)) / 2 // self.TILE),
+                           int((min(ys) + max(ys)) / 2 // self.TILE))
+                    b = buckets.get(key)
+                    if b is None:
+                        b = buckets[key] = [QPainterPath(), None]
+                    b[0].moveTo(chunk[0][0], chunk[0][1])
+                    for x, y in chunk[1:]:
+                        b[0].lineTo(x, y)
+                    r = QRectF(min(xs), min(ys), max(xs) - min(xs) + 0.01,
+                               max(ys) - min(ys) + 0.01)
+                    b[1] = r if b[1] is None else b[1].united(r)
+            cells = [(r, path) for path, r in buckets.values()]
+            if cells:
+                self.layers.append((float(L.get("z", 2.0)),
+                                    _qcolor(L.get("color"), "#ffffff"),
+                                    float(L.get("lw") or 0.5),
+                                    L.get("dash"), cells))
+        self.layers.sort(key=lambda e: e[0])
+        self.towns = list(body.get("towns") or ())
+
+    @classmethod
+    def for_frame(cls, frame, name):
+        if not name:
+            return None
+        body = nexrad_overlay.read_basemap(frame, name)
+        if body is None:
+            return None
+        with cls._lock:
+            hit = cls._cache.get(name)
+            if hit is not None and hit[0] is body:
+                return hit[1]
+        bm = cls(body)
+        with cls._lock:
+            if len(cls._cache) > 16:
+                cls._cache.clear()
+            cls._cache[name] = (body, bm)
+        return bm
 
 
 def hit_text(infos):
@@ -439,10 +519,211 @@ def _paint_poly(p, path, it):
     p.strokePath(path, _pen(edge, lw, dash))
 
 
-def _paint_items(p, ov, tr, w, h, sprites):
+# How much the map's lines thicken as the view closes in: not with the map
+# (a road 3.5 times its width at 3.5x is a smear across the county), but
+# not a fixed hairline either, which a dense echo swallows. Sharp at every
+# zoom, a little heavier the closer the reader is.
+MAP_LW_GROW = 0.35
+MAP_LW_MAX = 1.6
+
+
+def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
+    """The window's line work -- counties, state lines, coasts, roads --
+    stroked at its own width (MAP_LW_GROW), drawn once per view into an
+    image the loop reuses."""
+    grow = min(MAP_LW_MAX, max(1.0, float(zoom)) ** MAP_LW_GROW)
+    dpr = p.device().devicePixelRatioF() or 1.0
+    s, ox, oy = tr.m11(), tr.dx(), tr.dy()
+    key = (id(bm), int(round(w)), int(round(h)), round(s, 7), round(ox, 2),
+           round(oy, 2), round(dpr, 3))
+    img = cache.layers.get(key)
+    if img is None and moving:
+        # Mid-glide or mid-drag: the last layer drawn for this map and pane,
+        # moved to where the map is now. A frame or two of slightly soft
+        # lines while the view travels; stroked sharp when it stops.
+        last = next((k for k in reversed(list(cache.layers))
+                     if k[0] == key[0] and k[1:3] == key[1:3]
+                     and k[6] == key[6]), None)
+        if last is not None:
+            ls, lox, loy = last[3], last[4], last[5]
+            k = s / ls
+            p.save()
+            p.setTransform(QTransform(k, 0.0, 0.0, k, ox - k * lox,
+                                      oy - k * loy), True)
+            p.drawImage(QRectF(0.0, 0.0, w, h), cache.layers[last])
+            p.restore()
+            return
+    if img is None:
+        img = QImage(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        q = QPainter(img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        view = QRectF((-ox - 6.0) / s, (-oy - 6.0) / s, (w + 12.0) / s,
+                      (h + 12.0) / s)
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        for _z, color, lw, dash, cells in bm.layers:
+            q.setPen(_pen(color, lw * grow,
+                          [d * grow for d in dash] if dash else None,
+                          cap=Qt.PenCapStyle.FlatCap
+                          if dash else Qt.PenCapStyle.RoundCap))
+            for r, path in cells:
+                if r.intersects(view):
+                    q.drawPath(tr.map(path))
+        q.end()
+        if len(cache.layers) >= 6:
+            cache.layers.pop(next(iter(cache.layers)))
+        cache.layers[key] = img
+    p.drawImage(QRectF(0.0, 0.0, w, h), img)
+
+
+def _town_style(ov, pop):
+    """A town's label: the frame's own city style, a size down."""
+    city = next((it for _z, k, it in ov.items
+                 if k == "label" and it.get("kind") == "city"), None) or {}
+    pt = 9.0 if pop >= 50000 else (8.0 if pop >= 10000 else 7.5)
+    return {"pt": pt, "color": city.get("color") or [239, 227, 190, 255],
+            "weight": 400, "family": city.get("family") or "DejaVu Sans",
+            "ls": 1.2, "stroke": city.get("stroke") or [1.4, [0, 0, 0, 255]],
+            "box": None, "va": "center"}
+
+
+def _static_rects(ov, tr, w, h, sprites, dpr):
+    """Where the frame's own writing sits on the pane -- city names and
+    dots, shields, ring labels, the scale, the bar -- for towns to keep off.
+    Not the warning chips: those move scan to scan, and a town that came
+    and went under them would blink through the loop."""
+    out = []
+    for _z, kind, it in ov.items:
+        if kind == "label" and it.get("kind") != "wwa":
+            c = tr.map(QPointF(*it["tie"]))
+            ox, oy = it.get("off") or (0.0, 0.0)
+            _img, r = sprites.get(it, dpr)
+            out.append(r.translated(c.x() + ox * PX_PER_PT,
+                                    c.y() + oy * PX_PER_PT))
+        elif kind == "dot":
+            c = tr.map(QPointF(*it["at"]))
+            rr = float(it.get("r") or 2.5) * PX_PER_PT + 1.0
+            out.append(QRectF(c.x() - rr, c.y() - rr, 2 * rr, 2 * rr))
+        elif kind == "icon":
+            _img, it2 = it
+            c = tr.map(QPointF(*it2["at"]))
+            iw = float(it2.get("w") or it2["h"]) * PX_PER_PT / 2.0
+            ih = float(it2["h"]) * PX_PER_PT / 2.0
+            out.append(QRectF(c.x() - iw, c.y() - ih, 2 * iw, 2 * ih))
+    bh = bar_height(ov)
+    if bh:
+        out.append(QRectF(0.0, h - bh - 2.0, w, bh + 2.0))
+    if ov.key is not None:
+        img, key = ov.key
+        x0, _y0, x1, y1 = key["box"]
+        kw, kh = img.width() * ov.k, img.height() * ov.k
+        y = h - (ov.H - y1) * ov.k - kh
+        x = x0 * ov.k if key.get("side") == "left" else \
+            w - (ov.W - x1) * ov.k - kw
+        out.append(QRectF(x - 4.0, y - 4.0, kw + 8.0, kh + 8.0))
+    return out
+
+
+def _place_towns(ov, bm, tr, w, h, zoom, sprites, dpr):
+    """The towns this view has room to name: none at the whole scan (the
+    frame's own cities are that), then more, and smaller, the closer the
+    reader comes -- biggest first, each only where its dot and name clear
+    everything already written."""
+    if zoom <= 1.05:
+        return []
+    s = tr.m11()
+    span_km = (w / max(s, 1e-9)) * bm.km_per_px
+    floor = next(f for km, f in TOWN_FLOORS if span_km >= km)
+    grid = {}
+    G = 64.0
+
+    def cells(r):
+        for gx in range(int(r.left() // G), int(r.right() // G) + 1):
+            for gy in range(int(r.top() // G), int(r.bottom() // G) + 1):
+                yield gx, gy
+
+    def free(r):
+        return not any(o.intersects(r) for c in cells(r)
+                       for o in grid.get(c, ()))
+
+    def take(r):
+        for c in cells(r):
+            grid.setdefault(c, []).append(r)
+
+    for r in _static_rects(ov, tr, w, h, sprites, dpr):
+        take(r)
+    bottom = h - bar_height(ov) - 6.0
+    placed = []
+    for name, x, y, pop in bm.towns:
+        if pop < floor:
+            break
+        c = tr.map(QPointF(x, y))
+        if not (6.0 <= c.x() <= w - 6.0 and 6.0 <= c.y() <= bottom):
+            continue
+        style = _town_style(ov, pop)
+        rdot = (2.0 if pop >= 10000 else 1.6) * PX_PER_PT
+        gap = rdot + 2.5
+        item = dict(style, text=name, ha="left")
+        _img, r = sprites.get(item, dpr)
+        lab = r.translated(c.x() + gap, c.y())
+        if lab.right() > w - 4.0:
+            item = dict(style, text=name, ha="right")
+            _img, r = sprites.get(item, dpr)
+            lab = r.translated(c.x() - gap, c.y())
+        dot = QRectF(c.x() - rdot - 1, c.y() - rdot - 1, 2 * rdot + 2,
+                     2 * rdot + 2)
+        whole = lab.united(dot).adjusted(-2.0, -1.0, 2.0, 1.0)
+        if not free(whole):
+            continue
+        take(whole)
+        placed.append((x, y, rdot, gap, item))
+        if len(placed) >= TOWN_MAX:
+            break
+    return placed
+
+
+def _paint_towns(p, ov, tr, w, h, zoom, sprites, moving=False):
+    bm = ov.basemap
+    dpr = p.device().devicePixelRatioF() or 1.0
+    key = (id(bm), int(round(w)), int(round(h)), round(tr.m11(), 7),
+           round(tr.dx(), 2), round(tr.dy(), 2), round(dpr, 3))
+    placed = sprites.towns.get(key)
+    if placed is None and moving:
+        # Mid-motion: the towns last chosen, where the map has them now;
+        # the choice is made again when the view settles.
+        last = next((k for k in reversed(list(sprites.towns))
+                     if k[0] == key[0] and k[1:3] == key[1:3]), None)
+        if last is not None:
+            placed = sprites.towns[last]
+    if placed is None:
+        placed = _place_towns(ov, bm, tr, w, h, zoom, sprites, dpr)
+        if len(sprites.towns) >= 12:
+            sprites.towns.pop(next(iter(sprites.towns)))
+        sprites.towns[key] = placed
+    if not placed:
+        return
+    dot = next((it for _z, k, it in ov.items if k == "dot"), None) or {}
+    fill = _qcolor(dot.get("fill"), "#ffd966")
+    edge = _qcolor(dot.get("edge"), "#000000")
+    for fx, fy, rdot, gap, item in placed:
+        c = tr.map(QPointF(fx, fy))
+        x, y = c.x(), c.y()
+        p.setBrush(QBrush(fill))
+        p.setPen(_pen(edge, 0.5))
+        p.drawEllipse(QPointF(x, y), rdot, rdot)
+        _stamp(p, sprites, item, x + (gap if item["ha"] == "left" else -gap),
+               y)
+
+
+def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False):
     """The overlay's ground-tied pieces, through `tr` (frame px -> pane)."""
     view = QRectF(-60.0, -60.0, w + 120.0, h + 120.0)
     for _z, kind, obj in ov.items:
+        if kind == "towns":
+            _paint_towns(p, ov, tr, w, h, zoom, sprites, moving)
+            continue
         if kind in ("poly", "line"):
             path, it = obj
             sp = tr.map(path)
@@ -559,10 +840,12 @@ _SCREEN_SPRITES = SpriteCache()
 
 
 def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
-          smooth=True, sprites=None, slack=FILL_SLACK):
+          smooth=True, sprites=None, slack=FILL_SLACK, moving=False):
     """Paint the pane: black, the frame's visible slice at the view, then the
-    overlay. `pix` is a QPixmap on screen or a QImage in a save. Returns
-    the frame's placement, or None when there was no frame to place."""
+    overlay. `pix` is a QPixmap on screen or a QImage in a save. `moving`:
+    the view is mid-glide or mid-drag, so the map's lines and the towns are
+    carried over from the last settled view rather than worked out again.
+    Returns the frame's placement, or None when there was no frame."""
     p.fillRect(QRectF(0.0, 0.0, w, h), QColor("#000000"))
     if pix is None or pix.isNull():
         return None
@@ -593,7 +876,9 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    _paint_items(p, ov, tr, w, h, sprites)
+    if ov.basemap is not None:
+        _paint_map(p, ov.basemap, tr, w, h, sprites, zoom, moving)
+    _paint_items(p, ov, tr, w, h, sprites, zoom, moving)
     _paint_chrome(p, ov, w, h, sprites)
     p.restore()
     return pl

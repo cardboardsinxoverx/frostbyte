@@ -13947,6 +13947,14 @@ class ZoomPanImage(QWidget):
         # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
         # or None for a picture that carries all of it baked in.
         self._ov = None
+        # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
+        # notch at a time; `moving` tells the painter to reuse what it drew
+        # a moment ago for the map's lines while the view is on the way.
+        self._glide = None
+        self._glide_timer = QTimer(self)
+        self._glide_timer.setInterval(15)
+        self._glide_timer.timeout.connect(self._glide_step)
+        self.moving = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
@@ -13955,12 +13963,16 @@ class ZoomPanImage(QWidget):
         """(zoom, cx, cy): where the view is, in frame-relative terms."""
         return self._zoom, self._cx, self._cy
 
-    def set_view(self, zoom, cx, cy):
+    def set_view(self, zoom, cx, cy, moving=False):
         """Put the view where another pane's is. Frame-relative, so it lands
         on the same ground when the two frames are the same window. Does not
-        fire on_view_moved -- a follower echoing back would be a loop."""
+        fire on_view_moved -- a follower echoing back would be a loop.
+        `moving`: the leader is mid-glide or mid-drag (see paintEvent)."""
         z = max(1.0, min(self._MAX_ZOOM, float(zoom)))
+        was_moving, self.moving = self.moving, bool(moving)
         if (z, cx, cy) == (self._zoom, self._cx, self._cy):
+            if was_moving and not self.moving:
+                self.update()            # settled: draw it sharp
             return
         before = self._zoom
         self._zoom, self._cx, self._cy = z, float(cx), float(cy)
@@ -14058,6 +14070,9 @@ class ZoomPanImage(QWidget):
     def reset_view(self):
         """Back to the whole frame. Returns whether that changed anything, so
         a caller can leave a ⤢ button gray when there is nothing to undo."""
+        self._glide = None
+        self._glide_timer.stop()
+        self.moving = False
         changed = self.is_zoomed() or self._cx != 0.5 or self._cy != 0.5
         self._zoom, self._cx, self._cy = 1.0, 0.5, 0.5
         self._sync_cursor()
@@ -14139,7 +14154,8 @@ class ZoomPanImage(QWidget):
             _nexrad_view().paint(
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
-                smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK)
+                smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
+                moving=self.moving)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -14177,10 +14193,59 @@ class ZoomPanImage(QWidget):
         notches = ev.angleDelta().y() / 120.0
         if not notches:
             return
-        anchor, before = self.image_at(ev.position()), self._zoom
-        self._zoom = max(1.0, min(self._MAX_ZOOM,
-                                  self._zoom * (self._STEP ** notches)))
+        pos = QPointF(ev.position())
+        # A notch during a glide adds to where the glide was GOING, so a
+        # quick spin of the wheel lands exactly where the notches say.
+        base = self._glide["z1"] if self._glide else self._zoom
+        target = max(1.0, min(self._MAX_ZOOM, base * (self._STEP ** notches)))
+        if target == self._zoom and self._glide is None:
+            return
+        anchor = self.image_at(pos)
+        if self._GLIDE_MS <= 0 or not self.isVisible():
+            self._zoom_to(target, pos, anchor)
+            return
+        self._glide = {"t0": time.monotonic(), "z0": self._zoom,
+                       "z1": target, "pos": pos, "anchor": anchor}
+        self.moving = True
+        self._glide_timer.start()
+
+    # How long a wheel notch takes to arrive (ms), eased out. Long enough to
+    # read as motion, short enough that nobody waits on it.
+    _GLIDE_MS = 160
+
+    def _glide_step(self):
+        g = self._glide
+        if g is None:
+            self._glide_timer.stop()
+            return
+        t = min(1.0, (time.monotonic() - g["t0"]) * 1000.0 / self._GLIDE_MS)
+        e = 1.0 - (1.0 - t) ** 3
+        z = g["z0"] * (g["z1"] / g["z0"]) ** e
+        if t >= 1.0:
+            self._glide = None
+            self._glide_timer.stop()
+            self.moving = False
+            z = g["z1"]
+        self._zoom_to(z, g["pos"], g["anchor"])
+        if not self.moving:
+            self.update()                # arrived: the map drawn sharp
+
+    def finish_zoom(self):
+        """Land a glide now (where it was going)."""
+        g, self._glide = self._glide, None
+        self._glide_timer.stop()
+        self.moving = False
+        if g is not None:
+            self._zoom_to(g["z1"], g["pos"], g["anchor"])
+            self.update()
+
+    def _zoom_to(self, z, pos, anchor):
+        """Zoom to `z` about pane point `pos`, keeping frame point `anchor`
+        (image_at(pos) when the zoom began) under it."""
+        before = self._zoom
+        self._zoom = max(1.0, min(self._MAX_ZOOM, z))
         if self._zoom == before:
+            self._moved()
             return
         # Zoom about the cursor: whatever was under it stays under it, on
         # whichever axis is long enough to hold a position at all.
@@ -14190,9 +14255,9 @@ class ZoomPanImage(QWidget):
                 _s, _ox, _oy, dw, dh = p
                 w, h = self.width(), self.height()
                 if dw > w:
-                    self._cx = (w / 2.0 - (ev.position().x() - anchor[0] * dw)) / dw
+                    self._cx = (w / 2.0 - (pos.x() - anchor[0] * dw)) / dw
                 if dh > h:
-                    self._cy = (h / 2.0 - (ev.position().y() - anchor[1] * dh)) / dh
+                    self._cy = (h / 2.0 - (pos.y() - anchor[1] * dh)) / dh
         else:
             self._cx = self._cy = 0.5
         self._clamp_center()
@@ -14203,6 +14268,8 @@ class ZoomPanImage(QWidget):
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
+            if self._glide is not None:
+                self.finish_zoom()
             self._press = ev.position()
             self._press_center = (self._cx, self._cy)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -14222,6 +14289,7 @@ class ZoomPanImage(QWidget):
         self._cx = self._press_center[0] - d.x() / max(dw, 1.0)
         self._cy = self._press_center[1] - d.y() / max(dh, 1.0)
         self._clamp_center()
+        self.moving = True
         self.update()
         self._moved()
         ev.accept()
@@ -14231,6 +14299,10 @@ class ZoomPanImage(QWidget):
             return
         self._press = None
         self._sync_cursor()
+        if self.moving:
+            self.moving = False
+            self.update()                # let go: the map drawn sharp
+            self._moved()
         ev.accept()
 
     def mouseDoubleClickEvent(self, ev):
@@ -14934,7 +15006,7 @@ class NexradSiteViewer(QWidget):
         for img in [self._img] + [p.img for p in
                                   self._panes[:self._pane_count - 1]]:
             if img is not src and self._same_shape(img._aspect(), lead):
-                img.set_view(z, cx, cy)
+                img.set_view(z, cx, cy, moving=src.moving)
 
     def _adopt_view(self, img):
         """A linked pane's first frame opens where the main pane is looking."""
@@ -28270,8 +28342,10 @@ class WeatherLauncherApp(QMainWindow):
                 "--pane-h", str(self._nexrad_pane_h()),
                 # Labels, polygons, rings, the scale and the bar come back as
                 # data the pane draws at its own size (fb_nexrad_view), so a
-                # zoom never blows them up or pushes them off the pane.
-                "--overlay"]
+                # zoom never blows them up or pushes them off the pane. The
+                # map's lines and towns too: sharp at any zoom, more towns
+                # named the closer the reader comes.
+                "--overlay", "--vector-map"]
         if not wwa:
             args.append("--no-wwa")
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).

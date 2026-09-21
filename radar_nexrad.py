@@ -649,7 +649,7 @@ STYLES = ("simple", "tv")
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                counties=True, style="simple", dpi=140, view_km=None,
                threshold=None, aspect=1.0, pane_h=None, layers_to=None,
-               overlay_to=None):
+               overlay_to=None, vector_map=False):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -697,6 +697,13 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     data (nexrad_overlay) for the viewer to draw at any zoom. The map then
     runs under the strip the bar takes, since the viewer pins the bar to
     the foot of the pane rather than the foot of the picture.
+
+    `vector_map` (with overlay_to) takes the map's line work out of the
+    PNG too -- county and state lines, coasts, roads -- and writes it, with
+    the gazetteer's towns on the frame, as a map layer every frame of the
+    same window shares (nexrad_overlay.write_basemap): the pane draws the
+    lines at their own width at any zoom and names more towns as it
+    closes in. Terrain, water fills and the echoes stay in the picture.
 
     style 'tv': the broadcast plate the rest of the suite ships — glass
     header, margin colorbar, the hazard key band, the dynamic background."""
@@ -908,7 +915,8 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             try:
                 spec, hide = _collect_overlay(fig, ax, pieces, key,
                                               overlay_to, title_top,
-                                              title_bot, bar_in)
+                                              title_bot, bar_in,
+                                              vector_map=vector_map)
                 for a in hide:
                     a.set_visible(False)
             except Exception as e:                       # noqa: BLE001
@@ -980,7 +988,7 @@ def _added(ax, before):
 
 
 def _collect_overlay(fig, ax, pieces, key, frame, title_top, title_bot,
-                     bar_in):
+                     bar_in, vector_map=False):
     """The frame's overlay (nexrad_overlay): read back where every label,
     polygon, ring, dot and shield landed, save the scale as its own PNG,
     and hand back the spec and the artists the picture must now leave out.
@@ -1043,12 +1051,39 @@ def _collect_overlay(fig, ax, pieces, key, frame, title_top, title_bot,
     for t in list(ax.texts):
         if id(t) not in done and t.get_transform() is ax.transAxes:
             ov.pin(t)
+    if vector_map:
+        _collect_map(ov, ax, frame)
     if fb_databar is not None and fb_databar.enabled() and bar_in > 0:
         ov.bar(fb_databar.bar_text(title_top, title_bot), bar_in,
                fb_databar.BANNER_ACCENT, text_h=fb_databar._TEXT_H,
                pad_in=fb_databar._PAD_X_IN, rule_lw=fb_databar._RULE_LW,
                family=fb_databar.FONT_FAMILY)
     return ov.spec, ov.hidden
+
+
+def _collect_map(ov, ax, frame):
+    """--vector-map: the frame's line work and the towns on it, as the map
+    layer its window shares (see render_ppi's vector_map)."""
+    import nexrad_overlay as no
+    from cartopy.mpl.feature_artist import FeatureArtist
+    layers = []
+    for c in list(ax.collections):
+        if isinstance(c, FeatureArtist):
+            layer = ov.feature(c)
+            if layer is not None:
+                layers.append(layer)
+    towns = []
+    gaz = no.gazetteer()
+    if gaz is not None:
+        named = [(lb["text"], lb["tie"][0], lb["tie"][1])
+                 for lb in ov.spec["labels"] if lb["kind"] == "city"]
+        towns = ov.towns(*gaz, labeled=named)
+    x0, x1 = ax.get_xlim()
+    body = {"v": no.VERSION, "size": ov.spec["size"], "dpi": ov.dpi,
+            "km_per_px": abs(x1 - x0) / 1000.0 / max(ov.W, 1.0),
+            "layers": layers, "towns": towns,
+            "credit": "Towns: GeoNames (geonames.org), CC BY 4.0"}
+    ov.spec["basemap"] = no.write_basemap(body, frame)
 
 
 def _save_layers(fig, ax, mesh, pstyle, frame, dpi):
@@ -1247,7 +1282,8 @@ _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
 
 
 def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
-                     aspect=1.0, pane_h=None, overlay=False):
+                     aspect=1.0, pane_h=None, overlay=False,
+                     vector_map=False):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
@@ -1283,7 +1319,8 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
     # under the viewer's own overlay would wear every label twice, and a
     # bare one shown by a GUI that draws none would wear nothing.
     if overlay and code.upper() != "NVW":
-        tag += "_ov"
+        # _ovm: the map's lines and towns ride beside it too (vector_map).
+        tag += "_ovm" if vector_map else "_ov"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
@@ -1293,7 +1330,8 @@ def _say(tag, *parts):
 
 
 def panel(icao, code, n, wwa=True, counties=True, view_km=None,
-          threshold=None, aspect=1.0, pane_h=None, overlay=False):
+          threshold=None, aspect=1.0, pane_h=None, overlay=False,
+          vector_map=False):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -1309,7 +1347,8 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     the GUI's linked panes pass one so that a zoom means the same county on
     every product. `threshold` is render_ppi's floor. `overlay` asks for
     frames whose labels, polygons, scale and bar ride beside them as data
-    (render_ppi's overlay_to) -- for a GUI that draws them itself."""
+    (render_ppi's overlay_to) -- for a GUI that draws them itself, and
+    `vector_map` the map's lines and towns as well (render_ppi's)."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
@@ -1336,7 +1375,8 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         valid = _parse_valid(fname)
         out = panel_frame_path(icao, code, valid, bool(wwa),
                                view_km=view_km, threshold=threshold,
-                               aspect=aspect, pane_h=pane_h, overlay=overlay)
+                               aspect=aspect, pane_h=pane_h, overlay=overlay,
+                               vector_map=vector_map)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
@@ -1404,7 +1444,8 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
                        counties=counties, style="simple", dpi=PANEL_DPI,
                        view_km=panel_view_km, threshold=threshold,
                        aspect=aspect, pane_h=pane_h, layers_to=out,
-                       overlay_to=out if overlay else None)
+                       overlay_to=out if overlay else None,
+                       vector_map=overlay and vector_map)
             os.replace(tmp, out)
         except Exception as e:                           # noqa: BLE001
             log.warning("panel frame failed (%s); skipping.", e)
@@ -1707,6 +1748,10 @@ def main(argv=None):
                         "scale and the data bar out of the frames and write "
                         "them beside each as data for the GUI to draw at any "
                         "zoom (nexrad_overlay)")
+    p.add_argument('--vector-map', action='store_true',
+                   help="--panel --overlay: the map's lines and the towns on "
+                        "it ride beside the frames too, for the GUI to draw "
+                        "at any zoom")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
@@ -1729,7 +1774,7 @@ def main(argv=None):
             panel(icao, code, n, wwa=args.wwa, counties=args.counties,
                   view_km=args.view_km, threshold=args.threshold,
                   aspect=args.aspect, pane_h=args.pane_h,
-                  overlay=args.overlay)
+                  overlay=args.overlay, vector_map=args.vector_map)
             return 0
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —

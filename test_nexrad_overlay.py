@@ -464,3 +464,198 @@ def test_the_warnings_list_carries_storm_statements_after_warnings(
     sps = rows[1]
     assert sps["wind"] == "40 MPH" and sps["hail"] == "0.88 in"
     assert sps["radars"] and sps["radars"][0] == "KHTX"
+
+
+# --------------------------------------------------------------------------
+# --vector-map: the map's own lines and the towns, drawn by the pane
+# --------------------------------------------------------------------------
+def _map_frame(tmp_path, name="m.png"):
+    """_frame plus a shared map layer: one white road across the middle and
+    three towns, biggest first."""
+    path = _frame(tmp_path, name, with_key=False)
+    body = {"v": no.VERSION, "size": [800, 400], "dpi": 192.0,
+            "km_per_px": 0.6,
+            "layers": [{"z": 11.0, "color": [255, 255, 255, 255], "lw": 1.0,
+                        "dash": None, "lines": [[[0, 300], [800, 300]]]}],
+            "towns": [["Bigtown", 200.0, 120.0, 60000],
+                      ["Midtown", 250.0, 200.0, 12000],
+                      ["Smallville", 260.0, 150.0, 1500]]}
+    spec = no.read(path)
+    spec = dict(spec, basemap=no.write_basemap(body, path))
+    no.write(spec, path)
+    no._READ.clear()
+    return path
+
+
+def test_the_maps_lines_stay_thin_as_the_map_grows(tmp_path):
+    """A road is stroked by the pane: at 3x it is a little heavier (so an
+    echo does not swallow it), never three times as wide."""
+    import numpy as np
+    path = _map_frame(tmp_path)
+    widths = {}
+    for zoom, cy in ((1.0, 0.5), (3.0, 0.75)):
+        a = _px(_paint(path, zoom, 0.5, cy))
+        col = a[:, 20].sum(axis=-1) > 330        # lighter than the gray map
+        runs = np.flatnonzero(np.diff(np.r_[0, col.astype(int), 0]))
+        widths[zoom] = int((runs[1::2] - runs[::2]).max()) if len(runs) else 0
+    assert 1 <= widths[1.0] <= 3, widths
+    assert widths[1.0] <= widths[3.0] <= widths[1.0] + 2, widths
+
+
+def test_towns_come_in_as_the_view_closes_in(tmp_path):
+    """None at the whole scan (the frame's own cities are that), the big
+    ones first, the small ones only once the pane spans little enough."""
+    path = _map_frame(tmp_path)
+    ov = nv.Overlay.for_frame(path)
+    assert ov.basemap is not None and len(ov.basemap.towns) == 3
+
+    def named(zoom, cx, cy):
+        from PyQt6.QtGui import QTransform
+        pl = nv.placement(800, 400, 400, 200, zoom, cx, cy, True)
+        s, ox, oy = pl[0], pl[1], pl[2]
+        got = nv._place_towns(ov, ov.basemap, QTransform(s, 0, 0, s, ox, oy),
+                              400, 200, zoom, nv.SpriteCache(), 1.0)
+        return [item["text"] for _x, _y, _r, _g, item in got]
+    assert named(1.0, 0.5, 0.5) == []
+    # 2x: the pane spans 400 frame px * 0.6 km = 240 km -> 5,000 and up
+    assert named(2.0, 0.3, 0.4) == ["Bigtown", "Midtown"]
+    # 5x: ~96 km -> everything
+    assert "Smallville" in named(5.0, 0.3, 0.37)
+
+
+def test_a_moving_view_reuses_the_map_it_drew_and_settles_sharp(tmp_path):
+    """Mid-glide the pane moves the layer it last stroked instead of
+    stroking the whole map again; the settled view is stroked afresh."""
+    path = _map_frame(tmp_path)
+    ov = nv.Overlay.for_frame(path)
+    base = QImage(path)
+    cache = nv.SpriteCache()
+    img = QImage(400, 200, QImage.Format.Format_RGB32)
+    from PyQt6.QtGui import QPainter
+
+    def go(zoom, moving):
+        p = QPainter(img)
+        nv.paint(p, 400, 200, base, ov, zoom, 0.5, 0.75, True,
+                 sprites=cache, moving=moving)
+        p.end()
+    go(2.0, False)
+    assert len(cache.layers) == 1
+    go(2.1, True)
+    assert len(cache.layers) == 1, "a moving view strokes nothing new"
+    a = _px(img)
+    assert _near(a, (255, 255, 255), 90).any(), "the road still shows"
+    go(2.1, False)
+    assert len(cache.layers) == 2
+
+
+def test_a_vector_map_render_leaves_lines_and_towns_to_the_pane(
+        monkeypatch, tmp_path):
+    import numpy as np
+    from PIL import Image
+    if not rn._HAVE_THEME:
+        pytest.skip("the map theme does not import here")
+    if no.gazetteer() is None:
+        pytest.skip("catalogs/nexrad_towns.npz is not baked")
+    monkeypatch.setenv("FB_NO_TOPO", "1")
+    monkeypatch.setattr(rn, "read_level3", lambda _p: dict(
+        kind="radial", az=np.linspace(0, 360, 37), rng=np.linspace(0, 200, 41),
+        data=np.ma.masked_all((36, 40)), rf=None, valid=None, el=0.5,
+        lat=None, lon=None, vcp=212, op_mode=2))
+    shots = {}
+    for name, vm in (("ov", False), ("ovm", True)):
+        f = str(tmp_path / f"{name}.png")
+        rn.render_ppi("x.nids", "KHTX", "N0B", f, wwa=False, counties=True,
+                      view_km=300, aspect=2.0, pane_h=300, layers_to=f,
+                      overlay_to=f, vector_map=vm)
+        shots[name] = np.asarray(Image.open(f).convert("RGB")).astype(int)
+    white = lambda a: int(_near(a, (255, 255, 255), 20).sum())
+    assert white(shots["ov"]) > 300, "roads are in an --overlay picture"
+    assert white(shots["ovm"]) < 20, "and out of a --vector-map one"
+    spec = no.read(str(tmp_path / "ovm.png"))
+    body = no.read_basemap(str(tmp_path / "ovm.png"), spec["basemap"])
+    assert body["km_per_px"] > 0
+    zs = sorted(L["z"] for L in body["layers"])
+    assert 2.2 in zs and 11.0 in zs, zs          # counties ... roads
+    names = [t[0] for t in body["towns"]]
+    for town in ("Decatur", "Madison", "Scottsboro", "Guntersville"):
+        assert town in names, town
+    # the frame already names Huntsville, AL: no second "Huntsville" at it
+    # (Huntsville, AR, off at the window's west edge, is its own town)
+    hx, hy = next(lb["tie"] for lb in spec["labels"]
+                  if lb["text"] == "Huntsville")
+    assert not [t for t in body["towns"] if t[0] == "Huntsville"
+                and abs(t[1] - hx) < 120 and abs(t[2] - hy) < 120]
+    pops = [t[3] for t in body["towns"]]
+    assert pops == sorted(pops, reverse=True)
+    assert no.read(str(tmp_path / "ov.png")).get("basemap") is None
+
+
+def test_the_vector_map_is_asked_for_and_filed_apart(monkeypatch, tmp_path):
+    import datetime as dt
+    v = dt.datetime(2026, 9, 21, 20, 50, tzinfo=dt.timezone.utc)
+    ov = rn.panel_frame_path("KHTX", "N0B", v, True, overlay=True)
+    ovm = rn.panel_frame_path("KHTX", "N0B", v, True, overlay=True,
+                              vector_map=True)
+    assert ovm == ov[:-7] + "_ovm.png"
+    seen = []
+    monkeypatch.setattr(rn, "recent_nexrad_files", lambda i, c, n: [
+        ("Level3_HTX_N0B_20260921_2050.nids", "u")])
+    monkeypatch.setattr(rn, "panel_dir", lambda i, c: str(tmp_path))
+    monkeypatch.setattr(rn, "download_nids",
+                        lambda url, fname, i, c, timeout=60: fname)
+    monkeypatch.setattr(rn, "_panel_window_km", lambda p: 300.0)
+    monkeypatch.setattr(rn, "_say", lambda *a: None)
+
+    def render(nids, icao, code, out, **kw):
+        seen.append(kw.get("vector_map"))
+        open(out, "wb").write(b"png")
+    monkeypatch.setattr(rn, "render_ppi", render)
+    rn.panel("KHTX", "N0B", 1, wwa=False, overlay=True, vector_map=True)
+    rn.panel("KHTX", "N0B", 1, wwa=False, vector_map=True)
+    assert seen == [True, False], "no map layer without an overlay"
+
+    class _Owner:
+        NEXRAD_VIEW_KM = 300
+
+        def _nexrad_aspect(self):
+            return 2.0
+
+        def _nexrad_pane_h(self):
+            return 500
+    a = G.WeatherLauncherApp._nexrad_panel_args(_Owner(), "KHTX", "N0B",
+                                                24, True)
+    assert "--vector-map" in a
+
+
+def test_linked_panes_follow_a_glide_and_settle_with_it(tmp_path):
+    import time as _time
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QWheelEvent
+    frames = [(f"2026-09-21T20:{m:02d}:00+00:00",
+               _frame(tmp_path, f"g_{m}.png")) for m in (40, 45)]
+    v = G.NexradSiteViewer()
+    _kept.append(v)
+    v.resize(900, 330)
+    v.show()
+    app.processEvents()
+    v.begin("KHTX · N0B", depth=2, code="N0B")
+    v.add_frames(frames)
+    v.set_pane_count(2)
+    pane = v.pane(1)
+    pane.begin("N0G", 2, sig=("KHTX", "N0G"))
+    pane.add_frames(frames)
+    app.processEvents()
+    at = QPointF(200, 150)
+    v._img.wheelEvent(QWheelEvent(
+        at, at, QPoint(0, 0), QPoint(0, 360), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    moving = []
+    deadline = _time.monotonic() + 2.0
+    while v._img._glide is not None and _time.monotonic() < deadline:
+        app.processEvents()
+        _time.sleep(0.005)
+        moving.append(pane.img.moving)
+    app.processEvents()
+    assert any(moving), "the follower knew the view was traveling"
+    assert not pane.img.moving and not v._img.moving
+    assert pane.img.view() == pytest.approx(v._img.view())

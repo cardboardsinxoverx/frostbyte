@@ -82,10 +82,14 @@ def _pane(scans, n=4):
 
 
 def _wheel(w, x, y, notches):
+    """A wheel turn, landed: the pane glides to the zoom a notch asks for
+    (test_the_wheel_glides pins the glide itself); these tests are about
+    where it arrives."""
     w.wheelEvent(QWheelEvent(
         QPointF(x, y), QPointF(x, y), QPoint(0, 0),
         QPoint(0, int(120 * notches)), Qt.MouseButton.NoButton,
         Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    w.finish_zoom()
 
 
 def _drag(w, x0, y0, x1, y1):
@@ -426,3 +430,40 @@ def test_a_hidden_pane_lets_its_decoded_frames_go(scans):
     v._show(0)
     assert len(v._pix) == 1
 
+
+
+def test_the_wheel_glides_and_keeps_the_ground_under_the_pointer(scans):
+    """A notch no longer jumps: the zoom travels there over _GLIDE_MS, eased,
+    the point under the pointer held still the whole way, and a second
+    notch mid-glide adds to where the first was going."""
+    import time as _time
+    v = _pane(scans)
+    img = v._img
+    _wheel(img, 400, 200, 8)          # past the letterbox on both axes
+    at = QPointF(300.0, 120.0)
+    ground = img.image_at(at)
+    z0 = v.zoom()
+    img.wheelEvent(QWheelEvent(
+        at, at, QPoint(0, 0), QPoint(0, 240), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    assert v.zoom() == z0 and img.moving, "a glide, not a jump"
+    seen = []
+    deadline = _time.monotonic() + 2.0
+    while img._glide is not None and _time.monotonic() < deadline:
+        app.processEvents()
+        _time.sleep(0.005)
+        seen.append(v.zoom())
+        assert img.image_at(at) == pytest.approx(ground, abs=1e-6)
+    want = z0 * img._STEP ** 2
+    assert v.zoom() == pytest.approx(want)
+    assert any(z0 < z < want for z in seen), "it passed through between"
+    assert not img.moving
+    # two notches in quick succession land two notches in
+    img.wheelEvent(QWheelEvent(
+        at, at, QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    img.wheelEvent(QWheelEvent(
+        at, at, QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    img.finish_zoom()
+    assert v.zoom() == pytest.approx(want * img._STEP ** 2)

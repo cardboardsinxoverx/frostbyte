@@ -25,6 +25,10 @@ that should hold its size on screen is written beside it as DATA
   pins    text set on the view rather than the ground ("no data")
   key     the color scale (or the HHC class key), as a small transparent PNG
   bar     the data bar's one line
+  basemap (--vector-map) the name of the window's shared map layer: county
+          and state lines, coasts and roads as polylines, and the towns on
+          the frame from catalogs/nexrad_towns.npz (GeoNames, CC BY 4.0),
+          which the pane names more of as it zooms in
 
 matplotlib still lays everything out -- the city declutter, the chip
 ladders, the shield placer all run exactly as they did -- and this module only
@@ -435,6 +439,181 @@ class Collector:
                             "text_h": float(text_h), "pad": float(pad_in),
                             "rule": float(rule_lw), "family": list(family)}
         return self.spec["bar"]
+
+
+    # -- the map itself, for --vector-map ------------------------------------
+    def feature(self, fa):
+        """A line layer of the map (county lines, state lines and coasts,
+        roads -- a cartopy FeatureArtist with no fill) as polylines in frame
+        pixels, so the pane can draw it at its own width at any zoom. Filled
+        features (the ocean) stay in the picture. Returns the layer, or
+        None when this artist is not one to carry."""
+        import numpy as np
+        from shapely.geometry import box as sbox
+        feat = getattr(fa, "_feature", None)
+        if feat is None or not fa.get_visible():
+            return None
+        fc = fa.get_facecolor()
+        if len(fc) and float(np.asarray(fc)[..., 3].max()) > 0:
+            return None
+        ec = fa.get_edgecolor()
+        if not len(ec):
+            return None
+        ax = self.ax
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        pad = 0.02 * max(x1 - x0, y1 - y0)
+        clip = sbox(min(x0, x1) - pad, min(y0, y1) - pad,
+                    max(x0, x1) + pad, max(y0, y1) + pad)
+        try:
+            geoms = list(feat.intersecting_geometries(ax.get_extent(feat.crs)))
+        except Exception:                                # noqa: BLE001
+            geoms = list(feat.geometries())
+        lines = []
+        tr = ax.transData
+        for g in geoms:
+            try:
+                pg = ax.projection.project_geometry(g, feat.crs)
+                if pg.geom_type in ("Polygon", "MultiPolygon"):
+                    pg = pg.boundary
+                pg = pg.intersection(clip)
+            except Exception:                            # noqa: BLE001
+                continue
+            for ls in _linestrings(pg):
+                xy = np.asarray(ls.coords, dtype=float)[:, :2]
+                if len(xy) < 2:
+                    continue
+                d = tr.transform(xy)
+                pts = [[float(x), float(self.H - y)] for x, y in d]
+                pts = _thin(pts, 0.3)
+                if len(pts) >= 2:
+                    lines.append(pts)
+        self.hidden.append(fa)
+        if not lines:
+            return None
+        ls = fa.get_linestyle()
+        dash = None
+        if ls and ls[0] and ls[0][1]:
+            dash = [round(float(v), 3) for v in ls[0][1]]
+        return {"z": float(fa.get_zorder()),
+                "color": _rgba(np.asarray(ec)[0]),
+                "lw": float(np.asarray(fa.get_linewidth()).ravel()[0]),
+                "dash": dash, "lines": lines}
+
+    def towns(self, names, lats, lons, pops, labeled=(), cap=4000):
+        """The gazetteer's towns on this frame, in frame pixels, biggest
+        first -- the pane names more of them the closer it zooms. A town
+        the frame already names (a city label at the same place) is left
+        out."""
+        import numpy as np
+        import cartopy.crs as ccrs
+        ax = self.ax
+        lo0, lo1, la0, la1 = ax.get_extent(ccrs.PlateCarree())
+        keep = ((lons >= lo0 - 1) & (lons <= lo1 + 1)
+                & (lats >= la0 - 1) & (lats <= la1 + 1))
+        idx = np.flatnonzero(keep)
+        if not len(idx):
+            return []
+        xy = ax.projection.transform_points(
+            ccrs.PlateCarree(), lons[idx].astype(float),
+            lats[idx].astype(float))[:, :2]
+        d = ax.transData.transform(xy)
+        taken = [(str(n).lower(), x, y) for n, x, y in labeled]
+        out = []
+        for k, (x, yd) in zip(idx, d):
+            y = self.H - yd
+            if not (0 <= x <= self.W and 0 <= y <= self.H):
+                continue
+            name = str(names[k])
+            # The same place: its name nearby (the gazetteer and the
+            # city list put a city's point a few km apart), or any label's
+            # point within a few pixels. A NEIGHBOR -- Madison, a dozen
+            # miles from Huntsville -- is a town of its own.
+            # A part of a named city ("East Chattanooga", which GeoNames
+            # carries as a place of its own) goes too.
+            low = name.lower()
+            if any((abs(x - tx) < 6 and abs(y - ty) < 6)
+                   or (tn in low and abs(x - tx) < 120
+                       and abs(y - ty) < 120) for tn, tx, ty in taken):
+                continue
+            out.append([name, round(float(x), 1), round(float(y), 1),
+                        int(pops[k])])
+            if len(out) >= cap:
+                break
+        return out
+
+
+def write_basemap(body, frame):
+    """The map layer shared by every frame drawn over the same window (it is
+    the same geography scan after scan), filed once under its own content:
+    returns the file name the frame's spec points at."""
+    text = json.dumps(body, separators=(",", ":"))
+    name = "_map_" + hashlib.sha1(text.encode()).hexdigest()[:16] + ".json"
+    path = os.path.join(os.path.dirname(os.path.abspath(frame)), name)
+    if not os.path.exists(path):
+        tmp = path + f".{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    return name
+
+
+_BASEMAPS = {}
+
+
+def read_basemap(frame, name):
+    """A frame's shared map layer (write_basemap), or None."""
+    if not name:
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(frame)), name)
+    hit = _BASEMAPS.get(path)
+    if hit is not None:
+        return hit
+    try:
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if len(_BASEMAPS) > 16:
+        _BASEMAPS.clear()
+    _BASEMAPS[path] = body
+    return body
+
+
+_TOWNS = None
+
+
+def gazetteer():
+    """catalogs/nexrad_towns.npz (scripts/bake_nexrad_towns.py): (names,
+    lats, lons, pops), biggest first, or None when it is not there."""
+    global _TOWNS
+    if _TOWNS is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "catalogs", "nexrad_towns.npz")
+        try:
+            import numpy as np
+            with np.load(path) as z:
+                _TOWNS = (z["name"], z["lat"], z["lon"], z["pop"])
+        except Exception:                                # noqa: BLE001
+            _TOWNS = False
+    return _TOWNS or None
+
+
+def _linestrings(g):
+    """Every LineString in a shapely geometry."""
+    if g is None or g.is_empty:
+        return []
+    t = g.geom_type
+    if t == "LineString" or t == "LinearRing":
+        return [g]
+    if t in ("MultiLineString", "GeometryCollection", "MultiPolygon",
+             "Polygon"):
+        out = []
+        parts = [g.boundary] if t == "Polygon" else list(g.geoms)
+        for part in parts:
+            out.extend(_linestrings(part))
+        return out
+    return []
 
 
 def _thin(pts, tol=0.35):
