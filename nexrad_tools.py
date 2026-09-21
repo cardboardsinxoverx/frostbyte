@@ -633,3 +633,101 @@ def save_error_text(e):
     if isinstance(e, RuntimeError):
         return f"save failed — the encoder stopped: {e}"
     return f"save failed — {e}"
+
+
+# --------------------------------------------------------------------------
+# The reader's threshold, applied to a finished frame. radar_nexrad --panel
+# saves every scan with two layers beside it (render_ppi's layers_to): the
+# frame with its echoes hidden, and an index image whose gray is each echo
+# pixel's color bin. A floor is a pixel swap -- bins under it take the
+# echo-free pixel -- so changing it redraws nothing: no render, no lane.
+# --------------------------------------------------------------------------
+def layer_paths(frame):
+    """(echo-free frame, bin index) beside `frame`."""
+    base = frame[:-4] if frame.endswith(".png") else frame
+    return base + ".clear.png", base + ".idx.png"
+
+
+_TABLES = {}
+
+
+def frame_table(frame):
+    """The product's color bins for a panel frame (its dir's table.json),
+    or None."""
+    path = os.path.join(os.path.dirname(frame), "table.json")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    hit = _TABLES.get(path)
+    if hit is None or hit[0] != mtime:
+        import json
+        try:
+            with open(path) as f:
+                hit = (mtime, json.load(f))
+        except (OSError, ValueError):
+            return None
+        _TABLES[path] = hit
+    return hit[1]
+
+
+def floor_lut(table, floor):
+    """256 booleans: which index grays a floor hides. Gray g (1..254) holds
+    values lo + (g - 1) * step up to one step more (radar_nexrad.index_scale);
+    it goes when its middle is under the floor -- by magnitude for velocity,
+    so both sides of a couplet stay. 0 (no echo) and 255 (past the top)
+    never do."""
+    import numpy as np
+    lo, step = float(table["lo"]), float(table["step"])
+    v = lo + (np.arange(256) - 0.5) * step
+    if table.get("symmetric"):
+        v = np.abs(v)
+    lut = v < float(floor)
+    lut[0] = lut[255] = False
+    return lut
+
+
+def can_floor(frame):
+    return (frame_table(frame) is not None
+            and all(os.path.exists(p) for p in layer_paths(frame)))
+
+
+def apply_floor(frame, floor):
+    """`frame` with everything under `floor` taken off, as an RGB uint8
+    array; None when the frame has no layers (drawn before they existed, or
+    a product with no scale) -- the caller shows it as it is."""
+    if floor is None or not can_floor(frame):
+        return None
+    import numpy as np
+    from PIL import Image
+    table = frame_table(frame)
+    clear_p, idx_p = layer_paths(frame)
+    with Image.open(frame) as im:
+        out = np.array(im.convert("RGB"))
+    with Image.open(idx_p) as im:
+        idx = np.asarray(im.convert("L"))
+    with Image.open(clear_p) as im:
+        clear = np.asarray(im.convert("RGB"))
+    if idx.shape != out.shape[:2] or clear.shape != out.shape:
+        return None
+    hide = floor_lut(table, floor)[idx]
+    out[hide] = clear[hide]
+    return out
+
+
+def floored_frames(paths, floor, tmpdir):
+    """Save's copy of a loop with the floor applied: PNGs in `tmpdir` in the
+    same order (a frame with no layers goes as it is)."""
+    if floor is None:
+        return list(paths)
+    from PIL import Image
+    out = []
+    for k, p in enumerate(paths):
+        arr = apply_floor(p, floor)
+        if arr is None:
+            out.append(p)
+            continue
+        q = os.path.join(tmpdir, f"{k:04d}_{os.path.basename(p)}")
+        Image.fromarray(arr).save(q)
+        out.append(q)
+    return out

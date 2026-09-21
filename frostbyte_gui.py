@@ -101,6 +101,7 @@ except Exception:
 import re
 import sys
 import json
+import math
 import time
 import types
 import shlex
@@ -13195,6 +13196,7 @@ class ZoomPanImage(QWidget):
         # radar pane's linked panes follow. on_zoom_changed stays zoom-only.
         self.on_view_moved = None
         self._accent = None              # a colored rim: the pane picked
+        self._fill = False               # 1x fills the pane, not fits it
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
@@ -13217,6 +13219,23 @@ class ZoomPanImage(QWidget):
         self.update()
         if z != before:
             self._announce()
+
+    # How far a frame's shape may be from the pane's and still FILL it.
+    _FILL_SLACK = 1.25
+
+    def set_fill(self, on):
+        """At 1x, FILL the pane (crop the long way) instead of fitting the
+        whole frame in it -- but only a frame drawn near the pane's own shape
+        (the radar asks for frames of its pane's shape in steps; the sliver
+        between two steps is cropped rather than letterboxed). A frame of
+        another shape altogether, the VWP wall, is still fitted whole."""
+        on = bool(on)
+        if on == self._fill:
+            return
+        self._fill = on
+        self._clamp_center()
+        self._sync_cursor()
+        self.update()
 
     def set_accent(self, color):
         """A 2 px rim in `color` (or none): the linked pane the rail's next
@@ -13300,7 +13319,8 @@ class ZoomPanImage(QWidget):
     def _sync_cursor(self):
         # An open hand says "this moves" before the user tries it, and only
         # while there is somewhere to move to.
-        self.setCursor(Qt.CursorShape.OpenHandCursor if self.is_zoomed()
+        self.setCursor(Qt.CursorShape.OpenHandCursor
+                       if self.is_zoomed() or self._fill
                        else Qt.CursorShape.ArrowCursor)
 
     # -- where the picture lands -------------------------------------------
@@ -13312,7 +13332,8 @@ class ZoomPanImage(QWidget):
         w, h = self.width(), self.height()
         if iw <= 0 or ih <= 0 or w <= 0 or h <= 0:
             return 0.0
-        return min(w / iw, h / ih)
+        near = max(iw * h, ih * w) <= self._FILL_SLACK * min(iw * h, ih * w)
+        return (max if self._fill and near else min)(w / iw, h / ih)
 
     def _placement(self):
         """(scale, ox, oy, dw, dh): where the whole frame lands, in pane px.
@@ -13481,6 +13502,45 @@ class ZoomPanImage(QWidget):
         ev.accept()
 
 
+def _nexrad_frame_pixmap(path, floor):
+    """A panel frame as a pixmap, with the reader's threshold applied when
+    there is one: a pixel swap against the frame's own layers
+    (nexrad_tools.apply_floor), ~50 ms, no render. A frame without layers
+    shows as it is."""
+    if floor is not None:
+        try:
+            import nexrad_tools
+            arr = nexrad_tools.apply_floor(path, floor)
+        except Exception:                                # noqa: BLE001
+            arr = None
+        if arr is not None:
+            h, w = arr.shape[:2]
+            img = QImage(arr.tobytes(), w, h, 3 * w,
+                         QImage.Format.Format_RGB888)
+            return QPixmap.fromImage(img.copy())
+    return QPixmap(path)
+
+
+def _nexrad_floor_of(owner, code):
+    """The owner's threshold for `code`, or None -- including on a host that
+    has no threshold at all (a test's stand-in launcher borrowing the load
+    and save paths)."""
+    fn = getattr(owner, "_nexrad_thr_for", None)
+    return fn(code) if callable(fn) else None
+
+
+def _nexrad_save_floored(paths, out, kind, fps, floor):
+    """Save the loop as it is on screen: the threshold applied to each scan
+    first (off the GUI thread, into a scratch dir that goes after)."""
+    import tempfile
+    import nexrad_tools
+    if floor is None:
+        return nexrad_tools.save_loop(paths, out, kind, fps)
+    with tempfile.TemporaryDirectory(prefix="fb_nexrad_save_") as tmp:
+        return nexrad_tools.save_loop(
+            nexrad_tools.floored_frames(paths, floor, tmp), out, kind, fps)
+
+
 class _NexradLinkedPane:
     """One of the radar pane's extra panes (dual / quad view, the way
     Supercell Wx splits its map): another product of the same site, its own
@@ -13508,6 +13568,17 @@ class _NexradLinkedPane:
         self.refreshing = False
         self.problem = ""
         self.shown = None             # path on screen
+        self.floor = None             # the threshold, applied on display
+
+    def set_floor(self, floor):
+        """A new threshold: redraw what is up from the frames already held."""
+        if floor == self.floor:
+            return
+        self.floor = floor
+        self.pix.clear()
+        path, self.shown = self.shown, None
+        if path is not None:
+            self.owner._sync_pane(self)
 
     # -- the lane --------------------------------------------------------
     def begin(self, code, depth, sig):
@@ -13626,13 +13697,13 @@ class _NexradLinkedPane:
             return
         pm = self.pix.get(path)
         if pm is None:
-            pm = QPixmap(path)
+            pm = _nexrad_frame_pixmap(path, self.floor)
             if len(self.pix) >= self._PIX_CACHE_MAX:
                 self.pix.pop(next(iter(self.pix)))
             self.pix[path] = pm
         if pm.isNull():
             return
-        first = self.shown is None
+        first = self.shown is None and self.img._pix is None
         self.shown = path
         self.img.set_frame(pm)
         if first:
@@ -13742,6 +13813,18 @@ class NexradSiteViewer(QWidget):
         self._grid.addWidget(self._img, 0, 0)
         self._img_tag = _nexrad_pane_tag(self._img)
         v.addWidget(self._grid_host, 1)
+        # The pane's SHAPE, in the steps the renderer draws (radar_nexrad
+        # --aspect): frames are made wider than tall to match it instead of
+        # a square scan letterboxed in a wide pane. A resize that crosses a
+        # step tells the launcher once it settles; it re-renders.
+        self._img.set_fill(True)
+        self.on_shape_changed = None   # launcher hook: the step changed
+        self._aspect = 1.0
+        self._pane_h = 650
+        self._shape_timer = QTimer(self)
+        self._shape_timer.setSingleShot(True)
+        self._shape_timer.setInterval(700)
+        self._shape_timer.timeout.connect(self._shape_settled)
         # COD's six side buttons (site map, warnings, ?, !, share, save),
         # down the scan's left edge. The launcher answers them: it owns
         # what is loaded. See fb_nexrad_tools_gui.
@@ -13790,6 +13873,11 @@ class NexradSiteViewer(QWidget):
         self._fit_btn = _mk("⤢", self._img.reset_view,
                             "Back to the whole scan (or double-click it)")
         self._fit_btn.setEnabled(False)
+        # The satellite map's ⧉, for the same reason: the radar pane shares
+        # its tab with the rail, and a quad view wants a whole screen.
+        self._pop_btn = _mk("⧉", lambda: self.set_popped_out(
+            not self.popped_out()), "")
+        self._pop_btn.setToolTip(self._POP_TIPS[False])
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setStyleSheet(
             "QSlider::groove:horizontal { background:#0a3742; height:8px; }"
@@ -13817,6 +13905,49 @@ class NexradSiteViewer(QWidget):
         bv.addLayout(row)
         v.addWidget(bar)
 
+    ASPECTS = (1.0, 1.5, 2.0, 2.5)
+    # ...and the pane's height, in steps, which the frames are DRAWN for
+    # (radar_nexrad --pane-h): type and lines at their true size on screen
+    # instead of a 1150 px frame shrunk 3x (the Charts page's pane look).
+    HEIGHTS = (300, 400, 500, 650, 850, 1100)
+
+    @classmethod
+    def height_step(cls, h):
+        return min(cls.HEIGHTS, key=lambda s: abs(math.log(max(h, 1) / s)))
+
+    def pane_h(self):
+        return self._pane_h
+
+    def set_pane_h(self, h):
+        self._pane_h = h if h in self.HEIGHTS else 650
+
+    @classmethod
+    def aspect_step(cls, w, h):
+        """The drawable shape nearest a w x h pane (nearest by ratio)."""
+        if w <= 0 or h <= 0:
+            return 1.0
+        r = max(1.0, w / h)
+        return min(cls.ASPECTS, key=lambda a: abs(math.log(r / a)))
+
+    def aspect(self):
+        """The step the frames should be drawn at. Held, not measured, while
+        the pane is not laid out (hidden, or still building): a 200 px
+        stand-in says nothing about the shape it will have."""
+        return self._aspect
+
+    def set_aspect(self, a):
+        self._aspect = a if a in self.ASPECTS else 1.0
+
+    def _shape_settled(self):
+        w, h = self._img.width(), self._img.height()
+        if not self.isVisible() or w < 300 or h < 150:
+            return
+        a, ph = self.aspect_step(w, h), self.height_step(h)
+        if (a, ph) != (self._aspect, self._pane_h):
+            self._aspect, self._pane_h = a, ph
+            if self.on_shape_changed is not None:
+                self.on_shape_changed(a)
+
     def eventFilter(self, obj, ev):
         if "_panes" not in self.__dict__:
             # Torn down (or not built yet): a child's last events still
@@ -13824,6 +13955,7 @@ class NexradSiteViewer(QWidget):
             return False
         if obj is self._img and ev.type() == QEvent.Type.Resize:
             self._place_tools()
+            self._shape_timer.start()
         if ev.type() == QEvent.Type.Resize:
             for img, tag in self._pane_tags():
                 if obj is img:
@@ -13834,6 +13966,108 @@ class NexradSiteViewer(QWidget):
             if obj in imgs:
                 self.pick_pane(imgs.index(obj))
         return super().eventFilter(obj, ev)
+
+    # ---- pop out --------------------------------------------------------
+    # The satellite map's ⧉ Pop out (sector_map._pop_out), for this pane:
+    # the same widget becomes its own window -- lanes, loop and zoom carry
+    # on untouched -- and the tab holds a stub that says where it went.
+    # Closing the window puts it back.
+    _POP_TIPS = {
+        False: "Open the radar as its own window — bigger, resizable, and "
+               "it can go on another screen.\nClosing the window puts it "
+               "back on this tab.",
+        True: "Put the radar back on its tab.\nClosing this window does "
+              "the same.",
+    }
+    _POP_SIZE = (1500, 1000)
+
+    def popped_out(self):
+        return getattr(self, "_popout_home", None) is not None
+
+    def popout_stub(self):
+        """What stands in the tab while the pane is away, or None."""
+        return getattr(self, "_popout_stub", None)
+
+    def set_popped_out(self, on):
+        if bool(on) != self.popped_out():
+            self._pop_out() if on else self._pop_in()
+
+    def _pop_out(self):
+        parent = self.parentWidget()
+        lay = parent.layout() if parent is not None else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if idx < 0:
+            return                      # not in a layout it can go back into
+        owner = self.window()
+        self._popout_home = (lay, idx, lay.stretch(idx))
+        stub = QFrame()
+        stub.setStyleSheet("QFrame { background:#000; }"
+                           "QLabel { color:#00BFFF; font-size:13px; }")
+        sv = QVBoxLayout(stub)
+        sv.addStretch(1)
+        lab = QLabel("The radar is open in its own window.")
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sv.addWidget(lab)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        back = QPushButton("⧉ Put it back here")
+        back.clicked.connect(lambda: self.set_popped_out(False))
+        row.addWidget(back)
+        fwd = QPushButton("Bring the window forward")
+        fwd.clicked.connect(lambda: (self.raise_(), self.activateWindow()))
+        row.addWidget(fwd)
+        row.addStretch(1)
+        sv.addLayout(row)
+        sv.addStretch(1)
+        self._popout_stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._popout_home[2])
+        # A real top-level window with its own taskbar entry and the full
+        # button set (sector_map's reasoning), parented so it dies with the
+        # app.
+        self.setParent(owner, Qt.WindowType.Window
+                       | Qt.WindowType.WindowMinimizeButtonHint
+                       | Qt.WindowType.WindowMaximizeButtonHint
+                       | Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowTitle(f"FrostByte Radar — {self._title}"
+                            if self._title else "FrostByte Radar")
+        geo = getattr(self, "_popout_geo", None)
+        if geo is not None:
+            self.setGeometry(geo)
+        else:
+            self.resize(*self._POP_SIZE)
+        self._pop_btn.setToolTip(self._POP_TIPS[True])
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _pop_in(self):
+        home = getattr(self, "_popout_home", None)
+        if home is None:
+            return
+        lay, idx, stretch = home
+        self._popout_geo = self.geometry()      # for the next pop-out
+        stub, self._popout_stub = self._popout_stub, None
+        up = not stub.isHidden() if stub is not None else True
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.hide()
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._popout_home = None
+        self._pop_btn.setToolTip(self._POP_TIPS[False])
+        # Back in the state the tab wants it in (the page may have flipped to
+        # Mosaics while it was away).
+        self.setVisible(up)
+
+    def closeEvent(self, ev):
+        if self.popped_out():
+            ev.ignore()
+            self._pop_in()
+            return
+        super().closeEvent(ev)
 
     # ---- linked panes (dual / quad) -------------------------------------
     _PANE_SPOTS = {1: ((0, 0),), 2: ((0, 0), (0, 1)),
@@ -13859,6 +14093,7 @@ class NexradSiteViewer(QWidget):
         n = n if n in self._PANE_SPOTS else 1
         while len(self._panes) < n - 1:
             img = ZoomPanImage()
+            img.set_fill(True)
             img.on_view_moved = self._follow_view
             img.setToolTip(self._img.toolTip() + "\nClick a pane to pick "
                            "what the rail's product buttons load into it.")
@@ -14019,6 +14254,8 @@ class NexradSiteViewer(QWidget):
         self._depth = int(depth or 0)
         self._loaded_at = time.monotonic()
         self._title = title
+        if self.popped_out():
+            self.setWindowTitle(f"FrostByte Radar — {title}")
         self._code = str(code or "")
         self._img_tag.setText(self._code)
         _place_pane_tag(self._img, self._img_tag)
@@ -14196,10 +14433,25 @@ class NexradSiteViewer(QWidget):
         self._play_btn.setText("▶")
 
     # ---- display ---------------------------------------------------------
+    def set_floor(self, floor):
+        """The reader's threshold for the main pane: applied as each frame
+        is shown (_nexrad_frame_pixmap), so a new value redraws the scan up
+        from the frames already here -- no render."""
+        if floor == getattr(self, "_floor", None):
+            return
+        self._floor = floor
+        self._pix.clear()
+        if 0 <= self._idx < len(self._frames):
+            self._show(self._idx)
+
+    def current_pixmap(self):
+        """The scan as it is on screen, threshold and all, or None."""
+        return self._img._pix
+
     def _pixmap(self, path):
         pm = self._pix.get(path)
         if pm is None:
-            pm = QPixmap(path)
+            pm = _nexrad_frame_pixmap(path, getattr(self, "_floor", None))
             if len(self._pix) >= self._PIX_CACHE_MAX:
                 self._pix.pop(next(iter(self._pix)))
             self._pix[path] = pm
@@ -24573,6 +24825,9 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         self.nexrad_viewer.on_tool = self._nexrad_tool
         self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
+        self.nexrad_viewer.on_shape_changed = self._on_nexrad_shape
+        self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
+        self.nexrad_viewer.set_pane_h(getattr(self, "_radar_nexrad_pane_h", 650))
         self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
@@ -26353,8 +26608,8 @@ class WeatherLauncherApp(QMainWindow):
     # The threshold, per product family: (unit, low, high, step, decimals,
     # default). Velocity's is a speed -- gates slower than it either way go.
     NEXRAD_THR_FAMILIES = {
-        "refl": ("dBZ", -30.0, 75.0, 5.0, 0, 20.0),
-        "vel": ("kt", 0.0, 100.0, 5.0, 0, 10.0),
+        "refl": ("dBZ", -30.0, 75.0, 1.0, 0, 20.0),
+        "vel": ("kt", 0.0, 100.0, 1.0, 0, 10.0),
         "zdr": ("dB", -4.0, 8.0, 0.5, 1, 0.5),
         "cc": ("ρhv", 0.20, 1.05, 0.05, 2, 0.80),
         "kdp": ("°/km", -2.0, 10.0, 0.5, 1, 0.5),
@@ -26723,8 +26978,16 @@ class WeatherLauncherApp(QMainWindow):
         prods = self._nexrad_pane_prods()
         active = self._nexrad_active_pane()
         self._nexrad_check_prod(code)
+        if active == 0:
+            # First: _nexrad_pane_prods() reads pane 0 back from this, and
+            # the hint below read the OLD product off it (it said N0C over
+            # an N0B pane).
+            self._radar_nexrad_prod = code
         prods[active] = code
         self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
         if active > 0:
             # A linked pane is picked: the product goes there, and only
             # that pane reloads.
@@ -26942,22 +27205,52 @@ class WeatherLauncherApp(QMainWindow):
                                     self._nexrad_thr_vals()))
         except Exception:                                # noqa: BLE001
             pass
-        if self._nexrad_thr_for(prods[0]) != before[0]:
-            self._nexrad_panel_reload(force=True)
-        else:
-            self._nexrad_panes_reload()
+        # No render and no lane: the frames carry their layers, and the
+        # floor is a pixel swap as each is shown (_nexrad_frame_pixmap).
+        self._nexrad_apply_floors()
+
+    def _nexrad_apply_floors(self):
+        """Every pane's threshold, from its own product's family value."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        prods = self._nexrad_pane_prods()
+        viewer.set_floor(self._nexrad_thr_for(prods[0]))
+        for i in range(1, viewer.pane_count()):
+            viewer.pane(i).set_floor(self._nexrad_thr_for(prods[i]))
+
+    def _on_nexrad_shape(self, aspect):
+        """The pane settled into another shape step (a resize, a pop-out, a
+        switch to dual or quad): every pane re-renders at it. Remembered, so
+        the next launch's first frames are already the right shape."""
+        self._radar_nexrad_aspect = aspect
+        self._radar_nexrad_pane_h = self._nexrad_pane_h()
+        try:
+            self._update_config(radar_nexrad_aspect=aspect,
+                                radar_nexrad_pane_h=self._radar_nexrad_pane_h)
+        except Exception:                                # noqa: BLE001
+            pass
+        self._nexrad_panel_reload(force=True)
+
+    def _nexrad_aspect(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        return viewer.aspect() if viewer is not None else 1.0
+
+    def _nexrad_pane_h(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        return viewer.pane_h() if viewer is not None else 650
 
     def _nexrad_panel_args(self, icao, code, n, wwa):
         """radar_nexrad.py's argv for one pane's --panel lane."""
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               SCRIPT_FILES["radar_nexrad"])
         args = [script, icao, code, "--panel", "--frames", str(n),
-                "--view-km", str(self.NEXRAD_VIEW_KM)]
+                "--view-km", str(self.NEXRAD_VIEW_KM),
+                "--aspect", f"{self._nexrad_aspect():g}",
+                "--pane-h", str(self._nexrad_pane_h())]
         if not wwa:
             args.append("--no-wwa")
-        thr = self._nexrad_thr_for(code)
-        if thr is not None:
-            args += ["--threshold", f"{thr:g}"]
+        # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
 
     def _nexrad_panes_reload(self, refresh=False):
@@ -26985,7 +27278,8 @@ class WeatherLauncherApp(QMainWindow):
         for i in range(1, n_panes):
             pane = viewer.pane(i)
             code = prods[i]
-            sig = (icao, code, n, wwa, self._nexrad_thr_for(code))
+            sig = (icao, code, n, wwa, self._nexrad_aspect(),
+                   self._nexrad_pane_h())
             if refresh:
                 if pane.sig == sig and pane.proc is None and pane.frames:
                     pane.refresh()
@@ -26997,6 +27291,7 @@ class WeatherLauncherApp(QMainWindow):
             pane.begin(code, depth=1 if code == "NVW" else n, sig=sig)
             pane.spawn(starter, sys.executable,
                        self._nexrad_panel_args(icao, code, n, wwa))
+        self._nexrad_apply_floors()
 
     # Worldwide-composite region keys — MUST stay in sync with
     # radar_world.WORLD_REGIONS (hardcoded here so the GUI never imports the
@@ -30340,7 +30635,20 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_nexrad_count = (cnt if cnt in self.NEXRAD_IMAGE_COUNTS
                                     else 24)
         # Single / dual / quad, the linked panes' products, and the
-        # threshold (a switch, and a floor per product family).
+        # threshold (a switch, and a floor per product family), and the
+        # shape step the pane was last drawn at.
+        try:
+            asp = float(data.get("radar_nexrad_aspect", 1.0))
+        except (TypeError, ValueError):
+            asp = 1.0
+        self._radar_nexrad_aspect = (asp if asp in NexradSiteViewer.ASPECTS
+                                     else 1.0)
+        try:
+            ph = int(data.get("radar_nexrad_pane_h", 650))
+        except (TypeError, ValueError):
+            ph = 650
+        self._radar_nexrad_pane_h = (ph if ph in NexradSiteViewer.HEIGHTS
+                                     else 650)
         try:
             panes = int(data.get("radar_nexrad_panes", 1))
         except (TypeError, ValueError):
@@ -34668,8 +34976,12 @@ class WeatherLauncherApp(QMainWindow):
             rad_panel.setVisible(not globe_up and not nexrad_up)
         for hkey, host in hosts.items():
             host.setVisible(globe_up and not (hkey == "radar" and nexrad_up))
-        if getattr(self, "nexrad_viewer", None) is not None:
-            self.nexrad_viewer.setVisible(nexrad_up)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            # Popped out, the pane's own window stays up either way; it is the
+            # stub holding its place in the tab that swaps with the mode.
+            stub = viewer.popout_stub()
+            (stub if stub is not None else viewer).setVisible(nexrad_up)
 
     def _tropical_globe_host(self, name):
         """Put the storm globe in the Tropical tab, built on first arrival.
@@ -39795,6 +40107,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                      f"last {n} scans", depth=1 if code == "NVW" else n,
                      new_ground=prev is None or prev[:2] != sig[:2],
                      code=code)
+        viewer.set_floor(_nexrad_floor_of(self, code))
         viewer.set_fps(self._nexrad_fps_value())
         self._nexrad_spawn(icao, code, n, wwa)
 
@@ -39931,7 +40244,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             picked = menu.exec(where)
             clip = QApplication.clipboard()
             if picked is a_img and cur is not None:
-                clip.setPixmap(QPixmap(cur[1]))
+                shown = viewer.current_pixmap()
+                clip.setPixmap(shown if shown is not None else QPixmap(cur[1]))
                 viewer.set_status("scan copied to the clipboard")
             elif picked is a_cod and link:
                 clip.setText(link)
@@ -39951,6 +40265,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not dlg.exec() or not dlg.kind:
             return
         keep = paths[-dlg.frames.value():]
+        floor = _nexrad_floor_of(self, code)
         newest = viewer._frames[-1][0] if viewer._frames else ""
         try:
             when = datetime.fromisoformat(newest)
@@ -39983,7 +40298,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 self._nexrad_open_saved(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
-            self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
+            self, lambda: _nexrad_save_floored(keep, out, kind, fps, floor),
+            _done)
 
     def _nexrad_open_saved(self, path):
         """Show a saved loop in the OS file browser (Explorer, Finder, or the

@@ -307,13 +307,13 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
     assert w != nw
-    assert os.path.basename(w) == "klot_n0b_20260907_1105_w_vcp.png"
-    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp.png"
+    assert os.path.basename(w) == "klot_n0b_20260907_1105_w_vcp_L.png"
+    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp_L.png"
     # velocity drawn before the knots fix must never be replayed, and no
     # product that folds replays a frame drawn before folds were painted
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp.png")
-    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp.png")
-    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp.png")
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp_L.png")
     # ...and the slots live in the CACHE, never the output tree.
     assert "cache" in w.lower()
 
@@ -430,7 +430,7 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
                         cached=["1100", "1105"])
     assert rn.panel("KFFC", "N0B", 3) == 3
     cached = _at(events, lambda e: e[0] == "PANEL_FRAME"
-                 and e[2].endswith(("_1100_w_vcp.png", "_1105_w_vcp.png")))
+                 and e[2].endswith(("_1100_w_vcp_L.png", "_1105_w_vcp_L.png")))
     fetched = _at(events, lambda e: e[0] in ("download", "fetch_alerts"))
     assert len(cached) == 2 and fetched
     assert max(cached) < min(fetched), events
@@ -1096,3 +1096,54 @@ def test_save_with_nothing_loaded_or_a_cancelled_dialog_writes_nothing(
     assert len(seen) == 1 and isinstance(seen[0], ntg.SaveDialog)
     assert saves == []
     assert _files_under(out_root) == []
+
+
+def test_pane_drawn_frames_are_the_panes_shape_and_keyed_apart():
+    """--aspect/--pane-h: a frame drawn for a pane is its shape, at twice
+    its pixels, and never shares a cache slot with a frame for another."""
+    v = _dt.datetime(2026, 9, 21, 12, 0, tzinfo=_dt.timezone.utc)
+    p = rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300, aspect=2.5,
+                            pane_h=300)
+    assert p.endswith("_w_r300_a2p5_p300_vcp_L.png")
+    assert rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300) != p
+
+
+def test_a_frames_layers_are_pruned_with_it(tmp_path):
+    import time as _t
+    d = str(tmp_path)
+    old = [os.path.join(d, f"k_n0b_{k:04d}_w.png") for k in range(3)]
+    for k, p in enumerate(old):
+        for q in (p, p[:-4] + ".clear.png", p[:-4] + ".idx.png"):
+            open(q, "wb").close()
+            os.utime(q, (_t.time() - 100 + k, _t.time() - 100 + k))
+    rn._prune_cache(d, keep=2, suffix=".png")
+    left = sorted(os.listdir(d))
+    assert "k_n0b_0000_w.png" not in left
+    assert not any(f.startswith("k_n0b_0000") for f in left), left
+    assert len(left) == 6, "layers counted as frames"
+
+
+def test_panel_frames_carry_layers_that_register(tmp_path, monkeypatch):
+    """A layered render: the echo-free frame and the index are the frame's
+    own size, and the index is empty wherever the frame has no echo."""
+    import numpy as np
+    from PIL import Image
+    import nexrad_tools as nt
+    data = np.ma.array(np.tile(np.linspace(-20, 60, 40), (36, 1)))
+    monkeypatch.setattr(rn, "read_level3", lambda _p: dict(
+        kind="radial", az=np.linspace(0, 360, 37), rng=np.linspace(0, 200, 41),
+        data=data, rf=None, valid=None, el=0.5, lat=None, lon=None,
+        vcp=212, op_mode=2))
+    monkeypatch.setenv("FB_NO_TOPO", "1")
+    frame = str(tmp_path / "f.png")
+    rn.render_ppi("x.nids", "KHTX", "N0B", frame, wwa=False, counties=False,
+                  view_km=300, aspect=2.0, pane_h=300, layers_to=frame)
+    clear_p, idx_p = nt.layer_paths(frame)
+    F = np.asarray(Image.open(frame).convert("RGB"))
+    C = np.asarray(Image.open(clear_p).convert("RGB"))
+    I = np.asarray(Image.open(idx_p).convert("L"))
+    assert F.shape == C.shape and I.shape == F.shape[:2]
+    assert (I > 0).any()
+    same = np.all(F == C, axis=2)
+    assert (I[same] == 0).mean() > 0.97, "an index where the echo is not"
+
