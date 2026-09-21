@@ -1310,3 +1310,61 @@ def test_a_saved_page_is_shown_as_a_page_not_read_as_a_picture(tmp_path):
         assert w.url().toLocalFile() == str(page)
     finally:
         win.close()
+
+
+def _enlarged_over(launcher, far=False):
+    """A panel from a slot in `launcher`, enlarged -- over the launcher's
+    middle, or (far) off to one side as if on another monitor."""
+    lay = QVBoxLayout(launcher)
+    panel = _Panel()
+    panel._owner = launcher
+    lay.addWidget(panel)
+    launcher.resize(800, 600)
+    launcher.show()
+    panel.pop_out()
+    g = launcher.frameGeometry()
+    panel.setGeometry(g.translated(g.width() * 3, 0) if far else g)
+    QApplication.processEvents()
+    return panel
+
+
+def test_a_save_from_an_enlarged_window_steps_aside_for_the_preview_tab():
+    """Save docks on the Preview tab and raises it -- inside the launcher,
+    which an enlarged window (a child of it, so always above it) covers.
+    Evan asked three times: the product landed and nobody could see it."""
+    launcher = QWidget()
+    panel = _enlarged_over(launcher)
+    try:
+        panel.uncover_owner()
+        QApplication.processEvents()
+        assert panel.isMinimized(), "the enlarged window still covers Preview"
+        assert panel.popped_out, "stepping aside is not putting it back"
+    finally:
+        panel.showNormal()
+        panel.put_back()
+
+
+def test_an_enlarged_window_on_another_monitor_is_left_where_it_is():
+    launcher = QWidget()
+    panel = _enlarged_over(launcher, far=True)
+    try:
+        panel.uncover_owner()
+        QApplication.processEvents()
+        assert not panel.isMinimized()
+    finally:
+        panel.put_back()
+
+
+def test_the_mesoanalysis_pane_steps_aside_the_same_way():
+    """fb_mapwin cannot import the launcher, so it carries its own copy of
+    the step; this holds the copy to the same behavior."""
+    import fb_mapwin
+    launcher = QWidget()
+    panel = _enlarged_over(launcher)
+    try:
+        fb_mapwin.MesoPanel._uncover_owner(panel)
+        QApplication.processEvents()
+        assert panel.isMinimized()
+    finally:
+        panel.showNormal()
+        panel.put_back()

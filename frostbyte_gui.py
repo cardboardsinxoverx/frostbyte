@@ -5391,6 +5391,31 @@ class PopsOut:
         self.raise_()
         self.activateWindow()
 
+    def uncover_owner(self):
+        """Step aside so the launcher -- and the Preview tab a Save just
+        raised in it -- is actually in front of the reader.
+
+        WHY. Save from an enlarged window docked the product on Preview and
+        raised that tab, all inside the launcher, which the enlarged window
+        was sitting on top of. Being a child window, it stays above the
+        launcher whatever the launcher raises, so the save landed where
+        nobody could see it (Evan asked three times). When the enlarged
+        window covers the launcher's middle it is minimized -- geometry kept,
+        one click on the taskbar brings it back; one on another monitor is
+        left where it is. Either way the launcher comes forward."""
+        owner = self._pop_owner()
+        top = owner.window() if isinstance(owner, QWidget) else None
+        if top is None or top is self:
+            return
+        if self.popped_out and self.isVisible() and not self.isMinimized() \
+                and self.frameGeometry().contains(
+                    top.frameGeometry().center()):
+            self.showMinimized()
+        if top.isMinimized():
+            top.showNormal()
+        top.raise_()
+        top.activateWindow()
+
     def move_home(self, layout, stretch=1):
         """Change the slot Put back returns to, WITHOUT bringing it back.
 
@@ -5514,6 +5539,8 @@ class PopsOut:
         path = keep(pm, label, where, product="globe")
         if path:
             self._set_status(f"📸 sent to the Preview tab — {label}")
+            if self.popped_out:
+                self.uncover_owner()
         else:
             self._set_status("could not save the screenshot")
 
@@ -7156,6 +7183,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             spec = self.PAGES.get(self._kind, {})
             title = spec.get("title", "Space & Astro")
             route([kept], title)
+            if self.popped_out:
+                self.uncover_owner()
         self._kept.add(self._kind)
         self._sync_keep()
 
@@ -8018,6 +8047,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
         route = getattr(self._owner, "_route_preview_batch", None)
         if callable(route):
             route([dst], "Satellite & Radar Globe")
+            if self.popped_out:
+                self.uncover_owner()
         self._kept = True
         self._sync_keep()
 

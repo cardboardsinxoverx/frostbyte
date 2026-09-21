@@ -3619,6 +3619,7 @@ class MesoPanel(QWidget):
                 self.status.setText(
                     f"\U0001f4f8 Sent to the Preview tab \u2014 {label}, in the "
                     f"Minimal plate")
+                self._uncover_owner()
                 return
         page = getattr(self._globe_web, "page", None) \
             if self._globe_web is not None else None
@@ -3677,6 +3678,7 @@ class MesoPanel(QWidget):
         path = keep(pm, label, self._where()) if callable(keep) else None
         if path:
             self.status.setText(f"\U0001f4be Sent to the Preview tab — {label}")
+            self._uncover_owner()
         else:
             self.status.setText(f"⚠ Could not send {label} to the Preview tab.")
 
@@ -4032,6 +4034,7 @@ class MesoPanel(QWidget):
         path = keep(page.fig, label, self._where())
         if path:
             self.status.setText(f"\U0001f4be Sent to the Preview tab — {label}")
+            self._uncover_owner()
         else:
             self.status.setText(f"⚠ Could not send {label} to the Preview tab.")
 
@@ -4237,6 +4240,33 @@ class MesoPanel(QWidget):
         lay.insertWidget(idx, self, stretch)
         self.popout_btn.setText("\u29c9 Enlarge")
         self.show()
+
+    def _uncover_owner(self):
+        """After a save lands on the Preview tab: step aside so the launcher,
+        where that tab lives, is in front of the reader.
+
+        The enlarged window is a child of the launcher, so it stays above it
+        whatever the launcher raises -- a save from here docked on Preview
+        and raised the tab behind it, out of sight. When this window covers
+        the launcher's middle it is minimized (geometry kept, one click on
+        the taskbar restores it); one on another monitor is left alone.
+        frostbyte_gui.PopsOut.uncover_owner is the same step for the other
+        globes -- repeated here, not imported, because this module never
+        imports the launcher."""
+        if not self.popped_out:
+            return
+        owner = self._owner
+        top = owner.window() if isinstance(owner, QWidget) else None
+        if top is None or top is self:
+            return
+        if self.isVisible() and not self.isMinimized() \
+                and self.frameGeometry().contains(
+                    top.frameGeometry().center()):
+            self.showMinimized()
+        if top.isMinimized():
+            top.showNormal()
+        top.raise_()
+        top.activateWindow()
 
     def closeEvent(self, ev):
         """Closing the popped-out window puts the panel back rather than

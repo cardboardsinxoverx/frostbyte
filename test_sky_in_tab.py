@@ -1299,3 +1299,44 @@ def test_arriving_re_checks_the_page_that_is_showing(win):
     assert "built " in panel.status.text() and "Z" in panel.status.text(), \
         panel.status.text()
     panel.show_page("sky", force=True)
+
+
+def test_save_from_the_enlarged_window_lands_where_it_can_be_seen(
+        win, tmp_path, monkeypatch):
+    """Save from the ENLARGED sky docked the capture on Preview and raised
+    that tab -- inside the launcher, which the enlarged window (a child of
+    it, so always above it) was covering. The product landed and nobody
+    could see it. The enlarged window steps aside for the launcher now."""
+    prev, out = tmp_path / "preview", tmp_path / "output"
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(G.fb_paths, "OUTPUT_DIR", str(out))
+    monkeypatch.setattr(win, "_keep_preview",
+                        G.WeatherLauncherApp._keep_preview, raising=False)
+    _goto(win)
+    win.show()
+    panel = win._sky_panel
+    day = prev / "space" / "20260917"
+    day.mkdir(parents=True)
+    sky = day / "live_sky.html"
+    sky.write_text("<html>sky</html>")
+    panel._built["sky"] = {"path": str(sky), "at": time.time(), "for": None,
+                           "when": ("", "")}
+    panel._kept.discard("sky")
+    panel._kind = "sky"
+    panel.pop_out()
+    try:
+        panel.setGeometry(win.frameGeometry())      # covering the launcher
+        QApplication.processEvents()
+        panel._keep_clicked()
+        QApplication.processEvents()
+        pw = win._product_win
+        assert pw._slides and pw._slides[-1].path.endswith(".png"), \
+            "the save never reached the deck"
+        assert pw.docked
+        assert win._tab_name(win.tabs.currentIndex()) == "Preview"
+        assert panel.isMinimized(), \
+            "the enlarged sky still sits over the Preview tab"
+    finally:
+        panel.showNormal()
+        panel.put_back()
+        QApplication.processEvents()
