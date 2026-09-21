@@ -4095,7 +4095,10 @@ JET_MAX_HATCH_COLOR = '#00C853'
 
 # Per-level (Pa) / per-class thresholds, all in KNOTS:
 #   mask   = minimum speed to BE that jet (membership; axis tracing floor)
-#   core   = minimum speed for a jet MAX to seed an axis
+#   core   = the speed at which cold (AJ-class) air is read as PFJ instead
+#            (classify_jet_airmass). It USED to be the floor a jet max had to
+#            clear; since 2026-09-21 a max is relative -- membership floor
+#            plus JET_MAX_PROMINENCE_KT above its col (jet_max_peaks).
 #   streaks= per-class isotach ladder for the streak contours
 #   stj_hgt_floor = minimum geopotential height (m) of the chart level for
 #       the STJ class — the STJ rides the poleward rim of the high-thickness
@@ -4230,6 +4233,65 @@ def jet_vortex_cell(tc_zone, cyc_curv, wind_kts):
 # downstream streak, and collapsing both into one star under-reports the
 # pattern. 4 deg is wide enough that two stars never crowd each other.
 JET_STAR_MIN_SEP_DEG = 4.0
+
+# A jet max is a river within a river: a wind maximum that stands out from the
+# jet around it, not a speed. It needs jet-grade air under it (the class
+# MEMBERSHIP floor, gradient-wind scaled -- the 50-kt jet-stream definition),
+# and it has to stand this far above its COL: the highest saddle connecting it
+# to any faster air (its topographic prominence, morphological "dynamics").
+#
+# 2026-09-21: the gate WAS a per-class absolute core floor (PFJ 80 kt at 300
+# hPa). Evan: "a jet max is relevant to the winds around it". Measured on the
+# 21 Sep 06Z world 300 hPa frame: 25 maxima standing >= 10 kt clear of every
+# faster neighbor carried no star (75 kt polar jets under the 80-kt floor),
+# while ~75 of 126 stars were SHOULDER bumps < 10 kt above the col joining
+# them to a faster core on the same jet (a "155 kt max" 9 deg down the flank
+# of a 167). 10 kt is one rung of the chart's own isotach fill: every star
+# closes a ring of its own at the chart's spacing, which is what the green
+# oval then draws.
+JET_MAX_PROMINENCE_KT = 10.0
+
+
+def jet_max_peaks(grid_x, wind_kts, prominence_kt=JET_MAX_PROMINENCE_KT):
+    """One True cell per wind maximum that stands `prominence_kt` above its
+    col (see JET_MAX_PROMINENCE_KT), at the maximum's own peak cell.
+
+    A world grid is a RING: the field is extended with wrapped columns before
+    the prominence is measured (a jet crossing the dateline is one jet, not
+    two half-jets that each end at the frame edge), and a grid that overlaps
+    past 360 deg keeps a peak only in its first 360 deg of columns from the
+    frame's west edge -- the overlap columns duplicate data, and a max there
+    was starred twice. Regional grids are measured as they stand."""
+    from skimage.morphology import h_maxima
+    w = np.nan_to_num(np.asarray(wind_kts, dtype=float), nan=0.0)
+    ny, nx = w.shape
+    lon1 = np.asarray(grid_x)[0, :]
+    dlon = float(np.nanmean(np.diff(lon1))) if nx > 1 else 0.0
+    period = int(round(360.0 / abs(dlon))) if dlon else 0
+    ring = bool(dlon) and 0 < period <= nx
+    if ring:
+        pad = min(period // 4, nx)
+        cols = np.arange(-pad, nx + pad) % period
+        ext = w[:, cols]
+    else:
+        pad, ext = 0, w
+    tops = h_maxima(ext, float(prominence_kt)).astype(bool)[:, pad:pad + nx]
+    lab, n = ndimage.label(tops, structure=np.ones((3, 3)))
+    out = np.zeros((ny, nx), dtype=bool)
+    if not n:
+        return out
+    if ring:
+        # The canonical 360 deg: `period` columns from the first one at or
+        # east of the frame's west edge (EXTENT -180 on the -180.5 world grid).
+        c0 = int(np.argmax(lon1 >= min(float(EXTENT[0]), float(lon1[-1]))))
+        c0 = min(c0, nx - period)
+        keep_col = np.zeros(nx, dtype=bool)
+        keep_col[c0:c0 + period] = True
+    for i, j in ndimage.maximum_position(w, lab, range(1, n + 1)):
+        if ring and not keep_col[j]:
+            continue
+        out[i, j] = True
+    return out
 
 # How many jet maxima a GLOBAL frame HEADLINES (seed=True). It was born as a
 # time budget -- each seeded core used to be a separate streamline
@@ -5113,9 +5175,11 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     """Find, gate, and CLASS-AWARE-merge jet wind maxima. Returns a list of
     dicts {lon, lat, kt, cls, superposed}, one per axis seed.
 
-    Gates per candidate local max (2.5-deg physical neighborhood, so 0.05-deg
-    sector grids behave like the 0.1-deg synoptic grids): must beat its OWN
-    class's core threshold (already gradient-wind-scaled by the caller), not
+    A candidate is a wind maximum standing JET_MAX_PROMINENCE_KT above its
+    col (jet_max_peaks: relative to the jet around it, not a fixed speed).
+    Gates per candidate: jet-grade air under it (`mask_thr_eff`, the class
+    MEMBERSHIP floor, gradient-wind scaled by the caller; `core_thr_eff`
+    stands in only when no membership floor is handed over), not
     be predominantly easterly (no backwards jets — but meridional blocking
     legs where u ~ 0 pass), sit outside TC/vortex cells, and not be
     radial TC OUTFLOW (within 8 deg of a closed-low centre with the wind
@@ -5142,15 +5206,21 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         subtropical tropopause breaks being collocated;
       - anomalous strength: core >= sup_core (both fronts' thermal winds
         are adding through the column)."""
-    from scipy.ndimage import maximum_filter
     params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
     if extent is None:
         extent = EXTENT
     lat1, lon1 = grid_y[:, 0], grid_x[0, :]
     d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
                    abs(float(np.nanmean(np.diff(lon1)))))
-    neigh = max(int(round(2.5 / max(d_deg, 1e-6))), 3)
-    local_max = maximum_filter(wind_kts, size=neigh) == wind_kts
+
+    def _dist(a_lon, a_lat, b_lon, b_lat):
+        # Wrapped: a max at 179.8E and one at 179.8W are 0.4 deg apart.
+        dl = (a_lon - b_lon + 180.0) % 360.0 - 180.0
+        return float(np.hypot(dl * np.cos(np.deg2rad(0.5 * (a_lat + b_lat))),
+                              a_lat - b_lat))
+
+    peak = jet_max_peaks(grid_x, wind_kts)
+    floor = mask_thr_eff if mask_thr_eff is not None else core_thr_eff
 
     # "No backwards jets" — but only reject PREDOMINANTLY easterly flow
     # (direction beyond ~107° from due west). A strict u > 0 test throws
@@ -5158,29 +5228,14 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     # meridional leg of an omega/Rex block carries 100+ kt where smoothed u
     # hovers around zero. A TEJ core is near-purely easterly and still fails.
     westerly_ok = u_smooth > -0.3 * np.hypot(u_smooth, v_smooth)
-    core_ok = (local_max & (wind_kts >= core_thr_eff) &
-               westerly_ok & (~vortex_cell))
+    # No absolute core floor and so no weak-regime fallback any more: a
+    # 65-kt summer max standing clear of 45-kt flow is a jet max, and a
+    # 150-kt bump on the flank of a 160 is not (JET_MAX_PROMINENCE_KT).
+    core_ok = peak & (wind_kts >= floor) & westerly_ok & (~vortex_cell)
 
-    # Regime fallback. The class core floors are absolute knots tuned on a
-    # winter jet, so a summer chart can carry an obvious, well-organised jet
-    # and still label NO jet max at all (2026-07-29 CONUS: a coherent 70-kt
-    # PFJ across five states against an 80-kt floor). When nothing anywhere
-    # clears its core floor, fall back to the class MEMBERSHIP floor — the
-    # same bar the legend advertises and the axis tracer already uses. This
-    # can only ever weaken the gate to "jet-grade flow", never below it: a
-    # chart with no jet-grade flow on it still yields no cores, which is the
-    # honest answer rather than a star on the strongest 30-kt breeze.
-    if not core_ok.any() and mask_thr_eff is not None:
-        relaxed = (local_max & (wind_kts >= mask_thr_eff) &
-                   westerly_ok & (~vortex_cell))
-        if relaxed.any():
-            print("  ⚖ No core cleared its class core floor — weak-regime "
-                  "fallback: seeding on the class membership floor instead.")
-            core_ok = relaxed
-
-    # Diagnostic: log candidates that were locally strong but failed a gate.
-    min_core = 0.75 * min(params['core'].values())
-    rejected = local_max & (wind_kts >= min_core) & (~core_ok)
+    # Diagnostic: log standing-clear maxima that failed a gate.
+    min_core = 0.75 * min(params['mask'].values())
+    rejected = peak & (wind_kts >= min_core) & (~core_ok)
     for ry, rx in zip(*np.where(rejected)):
         if not (extent[0] <= grid_x[ry, rx] <= extent[1] and
                 extent[2] <= grid_y[ry, rx] <= extent[3]):
@@ -5191,8 +5246,8 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         elif vortex_cell[ry, rx]:
             why = 'TC / closed vortex'
         else:
-            why = (f'below {cname} core floor '
-                   f'({wind_kts[ry, rx]:.0f} < {core_thr_eff[ry, rx]:.0f} kt eff.)')
+            why = (f'below {cname} jet floor '
+                   f'({wind_kts[ry, rx]:.0f} < {floor[ry, rx]:.0f} kt eff.)')
         print(f"  ✋ Core REJECTED [{why}]: {wind_kts[ry, rx]:.0f} kt at "
               f"({grid_y[ry, rx]:.1f}, {grid_x[ry, rx]:.1f})")
 
@@ -5208,7 +5263,8 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         # axis into the frame; the star clips at the boundary).
         outflow = False
         for clon, clat in tc_centres:
-            dlon_ = (lon_v - clon) * np.cos(np.deg2rad(0.5 * (lat_v + clat)))
+            dlon_ = (((lon_v - clon + 180.0) % 360.0 - 180.0)
+                     * np.cos(np.deg2rad(0.5 * (lat_v + clat))))
             dlat_ = lat_v - clat
             dist = float(np.hypot(dlon_, dlat_))
             if 1e-6 < dist <= 8.0:
@@ -5270,7 +5326,12 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
             _bad = None
             for s_ in _stj:
                 _dlon = abs((c['lon'] - s_['lon'] + 180.0) % 360.0 - 180.0)
+                # Same hemisphere only: the 21 Sep 2026 06Z world 200 hPa
+                # frame lost its strongest max (170 kt, 29S 112W) to an STJ
+                # at 33N 114W -- |33| > |29|, the right longitude band, and
+                # the far side of the equator.
                 if _dlon <= JET_ORDER_LON_BAND_DEG and \
+                        (s_['lat'] >= 0.0) == (c['lat'] >= 0.0) and \
                         abs(s_['lat']) > abs(c['lat']):
                     _bad = s_
                     break
@@ -5298,8 +5359,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     for i in range(len(raw)):
         for j in range(i + 1, len(raw)):
             ci, cj = raw[i], raw[j]
-            dlon = (ci['lon'] - cj['lon']) * np.cos(np.deg2rad(0.5 * (ci['lat'] + cj['lat'])))
-            dist = float(np.hypot(dlon, ci['lat'] - cj['lat']))
+            dist = _dist(ci['lon'], ci['lat'], cj['lon'], cj['lat'])
             if ci['cls'] == cj['cls']:
                 if dist <= 6.0:
                     parent[_find(i)] = _find(j)
@@ -5322,8 +5382,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
             far = True
             for a in accepted:
                 ca = raw[a]
-                dlon = (cm['lon'] - ca['lon']) * np.cos(np.deg2rad(0.5 * (cm['lat'] + ca['lat'])))
-                if np.hypot(dlon, cm['lat'] - ca['lat']) <= 8.0:
+                if _dist(cm['lon'], cm['lat'], ca['lon'], ca['lat']) <= 8.0:
                     far = False
                     break
             if far:
@@ -5369,11 +5428,8 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
             if m in accepted:
                 continue
             cm = raw[m]
-            if all(float(np.hypot(
-                    (cm['lon'] - c['lon']) * np.cos(np.deg2rad(
-                        0.5 * (cm['lat'] + c['lat']))),
-                    cm['lat'] - c['lat'])) >= JET_STAR_MIN_SEP_DEG
-                   for c in cores):
+            if all(_dist(cm['lon'], cm['lat'], c['lon'], c['lat'])
+                   >= JET_STAR_MIN_SEP_DEG for c in cores):
                 print(f"  ★ Secondary {JET_CLASS_NAMES[cm['cls']]} max kept "
                       f"(its own star, on its jet's axis): {cm['kt']:.0f} kt at "
                       f"({cm['lat']:.1f}, {cm['lon']:.1f})")
@@ -5533,22 +5589,22 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
         for _cid in (JET_STJ, JET_PFJ, JET_AJ):
             _n = int((jet_mask & (cls_grid == _cid)).sum())
             print(f"  {JET_CLASS_NAMES[_cid]:>3}: {100.0 * _n / _n_jet:3.0f}% "
-                  f"of jet-grade cells (floor {jp['mask'][_cid]} kt · "
-                  f"jet-max core {jp['core'][_cid]} kt)")
+                  f"of jet-grade cells (floor {jp['mask'][_cid]} kt)")
     # Regime line: every "why is this chart empty?" starts here — the class
     # floors are absolute knots, so the peak tells you at a glance whether
     # the field can reach them at all.
     print(f"• Peak wind on the frame: {float(np.nanmax(wind_kts)):.0f} kt "
-          f"(class core floors "
-          f"{'/'.join(str(jp['core'][c]) for c in (JET_AJ, JET_PFJ, JET_STJ))}"
+          f"(a jet max stands {JET_MAX_PROMINENCE_KT:.0f} kt above its col "
+          f"on jet floors "
+          f"{'/'.join(str(jp['mask'][c]) for c in (JET_AJ, JET_PFJ, JET_STJ))}"
           f" kt for AJ/PFJ/STJ)")
     print(f"• Gradient-wind gate scaling: x{float(np.nanmin(gw_factor)):.2f} "
           f"(subgeostrophic trough relief) to "
           f"x{float(np.nanmax(gw_factor)):.2f} "
           f"(supergeostrophic ridge penalty)")
 
-    print("• Scanning for jet maxes (per-class core floors, "
-          "gradient-wind scaled, 2.5° neighborhood)...")
+    print("• Scanning for jet maxes (standing clear of the jet around "
+          "them, on the gradient-wind scaled class floors)...")
     cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
                              cls_grid, core_eff, vortex_cell,
                              tc_centres, t500_c, level,

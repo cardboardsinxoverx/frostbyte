@@ -91,9 +91,15 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #              2026-09-21b the STJ floors came down from winter numbers (100
 #                          kt core at 300, 110 at 200) to 50 kt membership
 #                          and a 60/70 kt max, so an autumn STJ is marked
+#              2026-09-21c a jet max is RELATIVE: 10 kt above its col on the
+#                          membership floor, no core floor (shoulder bumps
+#                          lose their stars, bare 60-75 kt maxima gain them);
+#                          no dateline double stars; the PFJ/STJ ordering
+#                          veto stays in its own hemisphere
 #   wind500, wind700, wind850, wind925
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
 #   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
+#              2026-09-21b same relative jet max
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
@@ -104,8 +110,8 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
-               "wind300": "2026-09-21b", "wind200": "2026-09-21b",
-               "jet300": "2026-09-21",
+               "wind300": "2026-09-21c", "wind200": "2026-09-21c",
+               "jet300": "2026-09-21b",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21"}
 

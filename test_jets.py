@@ -157,6 +157,12 @@ def core_thr_for(c, level=30000):
                      [float(p['core'][AJ]), float(p['core'][PFJ]),
                       float(p['core'][STJ])])
 
+def mask_thr_for(c, level=30000):
+    p = PARAMS[level]
+    return np.select([c == AJ, c == PFJ, c == STJ],
+                     [float(p['mask'][AJ]), float(p['mask'][PFJ]),
+                      float(p['mask'][STJ])])
+
 def run_cores(wind, cls_c, u=None, v=None, vortex=None, tcs=(), t500=None):
     u = wind if u is None else u
     v = np.zeros_like(wind) if v is None else v
@@ -165,7 +171,8 @@ def run_cores(wind, cls_c, u=None, v=None, vortex=None, tcs=(), t500=None):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         cores = select_cores(GX3, GY3, wind, u, v, cls_c, core_thr_for(cls_c),
-                             vortex, list(tcs), t500, 30000, extent=EXT)
+                             vortex, list(tcs), t500, 30000, extent=EXT,
+                             mask_thr_eff=mask_thr_for(cls_c))
     return cores, buf.getvalue()
 
 CLS = mk_cls()
@@ -185,9 +192,44 @@ cores, _ = run_cores(20.0 + bump(-20, 30, 42), CLS)          # 62 kt STJ max
 check('62-kt autumn STJ max -> 1 STJ core',
       len(cores) == 1 and cores[0]['cls'] == STJ, f"got {len(cores)}")
 
-cores, log = run_cores(20.0 + bump(-20, 30, 35), CLS)        # 55 kt < 60 STJ floor
-check('55-kt warm max -> below STJ core floor, no seed',
-      len(cores) == 0 and 'below STJ core floor' in log)
+# A jet max is RELATIVE (JET_MAX_PROMINENCE_KT above its col), not a speed:
+# 55 kt standing 35 kt clear of the air around it is a max; the 50-kt jet
+# floor is the only absolute left, and 45 kt is below it.
+cores, log = run_cores(20.0 + bump(-20, 30, 35), CLS)        # 55 kt, clear
+check('55-kt warm max standing clear of 20-kt air -> 1 STJ core',
+      len(cores) == 1 and cores[0]['cls'] == STJ, f"got {len(cores)}")
+cores, log = run_cores(20.0 + bump(-20, 30, 25), CLS)        # 45 kt < 50 floor
+check('45-kt warm max -> below the STJ jet floor, no seed',
+      len(cores) == 0 and 'below STJ jet floor' in log)
+
+# A shoulder bump on a faster jet is not a max: a 150-kt core with a bump
+# 6 deg down its flank whose col sits < 10 kt under it.
+_river = 20.0 + 110.0 * np.exp(-((GY3 - 30) / 2.0) ** 2)     # 130-kt jet band
+_shoulder = _river + bump(-26, 30, 20) + bump(-20, 30, 8)
+cores, _ = run_cores(_shoulder, CLS)
+check('150-kt max + 138-kt shoulder bump on one jet -> one star',
+      len(cores) == 1 and abs(cores[0]['lon'] + 26) < 1.0,
+      f"got {[(round(c['lon'], 1), round(c['kt'])) for c in cores]}")
+# ...but the same bump standing 10+ kt above the col is its own max.
+_twin = _river + bump(-30, 30, 30) + bump(-20, 30, 22)
+cores, _ = run_cores(_twin, CLS)
+check('160-kt and 152-kt maxima with a 130-kt col -> two stars',
+      len(cores) == 2, f"got {len(cores)}")
+
+# A world grid overlaps past +-180: a max on the dateline is ONE star.
+_wx, _wy = np.meshgrid(np.arange(-180.5, 180.26, 0.25),
+                       np.arange(20.0, 50.0, 0.25))
+_ww = 20.0 + 100.0 * np.exp(-(((((_wx - 179.9 + 180) % 360) - 180)
+                                 * np.cos(np.deg2rad(35))) ** 2
+                                + (_wy - 35) ** 2) / 2.0 ** 2)
+_wc = np.full(_wx.shape, PFJ, dtype=np.uint8)
+with contextlib.redirect_stdout(io.StringIO()):
+    _wcores = select_cores(_wx, _wy, _ww, _ww, np.zeros_like(_ww), _wc,
+                           np.full(_ww.shape, 60.0),
+                           np.zeros(_ww.shape, bool), [], None, 30000,
+                           extent=[-180, 180, 20, 50])
+check('a 120-kt max on the dateline -> exactly one star',
+      len(_wcores) == 1, f"got {[(c['lon'], c['lat']) for c in _wcores]}")
 
 cores, _ = run_cores(20.0 + bump(-20, 55, 50), CLS)          # 70-kt arctic max
 check('70-kt AJ max -> SEEDED (impossible under old flat 80-kt gate)',
@@ -362,27 +404,16 @@ check('a secondary star never lands on top of the seeded core',
                    s['lat'] - k['lat']) >= ns['JET_STAR_MIN_SEP_DEG']
           for s in stars for k in seeds))
 
-# Weak-regime core fallback: nothing clears the core floor, but jet-grade
-# flow is plainly there -> label it rather than show an empty chart.
-wind_weak = 20.0 + bump(-90, 38, 48)          # peaks ~68 kt, PFJ floor is 80
-cores_no, _ = run_cores(wind_weak, CLS)
-core_thr_w = np.full(GX3.shape, 80.0)
-mask_thr_w = np.full(GX3.shape, 60.0)
-u_w = gaussian_filter(np.full(GX3.shape, 60.0), 1.0)
-v_w = gaussian_filter(np.zeros(GX3.shape), 1.0)
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    cores_fb = select_cores(GX3, GY3, wind_weak, u_w, v_w, CLS, core_thr_w,
-                            np.zeros(GX3.shape, bool), [], None, 30000,
-                            extent=EXT, mask_thr_eff=mask_thr_w)
-check('no fallback offered -> weak regime still yields no core',
-      len(cores_no) == 0, f"got {len(cores_no)}")
-check('fallback offered -> the jet that is there gets labelled',
-      len(cores_fb) >= 1, f"got {len(cores_fb)}")
-check('fallback still refuses flow below the membership floor',
-      len(select_cores(GX3, GY3, 20.0 + bump(-90, 38, 25), u_w, v_w, CLS,
-                       core_thr_w, np.zeros(GX3.shape, bool), [], None,
-                       30000, extent=EXT, mask_thr_eff=mask_thr_w)) == 0)
+# Weak regime: there is no fallback any more because there is no absolute
+# core floor to fall back from. A 68-kt jet standing clear of 20-kt air is a
+# jet max outright (the old 80-kt PFJ floor left it bare); flow under the
+# membership floor still is not.
+wind_weak = 20.0 + bump(-90, 38, 48)          # peaks ~68 kt
+cores_w, _ = run_cores(wind_weak, CLS)
+check('68-kt PFJ max standing clear -> a jet max, no fallback needed',
+      len(cores_w) == 1, f"got {len(cores_w)}")
+cores_lo, _ = run_cores(20.0 + bump(-90, 38, 25), CLS)
+check('45-kt bump -> below the PFJ jet floor, no star', len(cores_lo) == 0)
 
 print()
 print(f"{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
