@@ -10,7 +10,10 @@ Launching FrostByte opens a small \textbf{loading window} with a progress bar be
 main window appears. It is doing real work: importing the plotting stack, building the
 tabs, and fetching the live satellite and radar imagery the sector maps are drawn on---so
 the launcher opens already warm instead of assembling itself in front of you. Each step
-is named as it runs. The imagery fetches are on a short leash, so a slow or unresponsive
+is named as it runs, in plain words, with a percentage beside it. The bar is sized off how
+long each step took on your machine the last few times, so the minutes spent drawing the
+globe's world base get most of the bar rather than the last sliver, and it only ever moves
+forward. The imagery fetches are on a short leash, so a slow or unresponsive
 provider delays the launch by seconds rather than minutes; anything that misses the leash
 keeps loading quietly behind the open window. Closing the loading window cancels the
 launch.

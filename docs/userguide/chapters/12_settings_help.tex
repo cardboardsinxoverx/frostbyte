@@ -215,6 +215,16 @@ still worth keeping is never deleted out from under you without a word. It refus
 outright while a render is running, since that job is writing into the scratch as you
 read this.
 
+\textbf{Graphics card for maps and globes.} The same panel decides whether the maps,
+globes and model pages are drawn on your graphics card. \menu{Auto}, the default, runs a
+one-time check half a minute after the app first opens: an off-screen window draws four
+known colors with the card on, and if they come back right the next launch uses the
+card---a 300\,mb globe drag runs twice as smooth on it. Some drivers render pages that
+reach the window as one flat color, and on those machines the check keeps the software
+renderer. A driver update asks again. \menu{On} and \menu{Off} overrule it, and the line
+under the dropdown says what this session is drawing with and why. The change takes
+effect at the next launch.
+
 \subsection{Satellite pre-fetch}
 
 A satellite animation downloads one file per frame from NOAA's public archive, and that

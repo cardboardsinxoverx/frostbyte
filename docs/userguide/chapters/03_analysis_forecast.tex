@@ -271,14 +271,14 @@ column.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Select Model} & Six models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}), and \menu{FrostByte Blend}. Each names its last forecast hour, and the same six ride as buttons across the top of the chart. The choice is CONUS-only; every other region's forecast is GFS.\\
-\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. CONUS-only, like the model.\\
+\menu{Select Model} & Grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why.\\
+\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
 \menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach.\\
-Product groups & The catalog as accordions, one group open at a time---the same menus the launcher rows carry.\\
+Product groups & The catalog laid out the way \menu{Global Analysis} lays out its parameters: every category on screen at once as a picker, and one list of products under it---the same menus the launcher rows carry. A list that runs by level is broken up by level headings (925, 850, 700\,mb\dots).\\
 Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now.\\
 \uikey{Generate this hour} & Render the hour on screen as a file, styled per \menu{Saved look}. Once an hour is up it names it: \uikey{Generate F024 as a file}.\\
-\uikey{Generate the loop + MP4} & Asks which frames to animate---the first and the last of them, and every one in between or every second, third or fourth---and how many frames a second the loop plays and the MP4 is encoded at, typed into a box (a whole number, 1 to 10). It says how many frames that is and how long they run before you make them. The pick is the loop's alone: the hour window on the left, and what the background is building in it, do not move.\\
+\uikey{Generate the loop + MP4} & Asks which frames to animate---the first and the last of them, and every one in between or every second, third or fourth---and how many frames a second the loop plays and the MP4 is encoded at, typed into a box (a whole number, 1 to 10), and its \menu{Look}: \uikey{Broadcast}, \uikey{Minimal}, or \uikey{Both}, which makes one MP4 of each. The \menu{Look} row starts on your \menu{Saved look} and changes only this loop; the dropdown stays where you left it. It says how many frames that is and how long they run before you make them. The pick is the loop's alone: the hour window on the left, and what the background is building in it, do not move.\\
 \end{tabularx}
 \end{optbox}
 
@@ -306,7 +306,12 @@ only when one of them is on screen.
 
 While there is nothing to show yet, the sentence under the button says why: the chart is
 rendering, another chart is rendering first and yours is next, your own run is in flight,
-or the last render failed and the lane will try again in so many minutes.
+or the last render failed and the lane will try again in so many minutes. While a chart
+renders, the sentence counts the seconds and shows the engine's latest line, so a long
+render is visibly moving. A chart you click goes first: the background lanes hold their
+next start until it is on the page. Switching between \menu{Analysis} and
+\menu{Forecast} stops the side you left from loading, and a region picked on one side
+does not aim the other.
 \uikey{Render again} renders the chart on screen now, whatever its age, and the new one
 replaces it on the page. \uikey{Save this chart} (\uikey{D}) files the chart on screen in
 your output folder. The lane follows the same \menu{Auto-update} switch in

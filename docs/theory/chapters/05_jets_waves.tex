@@ -146,7 +146,12 @@ gradient-wind-scaled wind speed. The decision reduces to
 with the PFJ as the residual class. Superposition (a stacked STJ+PFJ) is confirmed
 only where a $3\degree$ box spans both air masses ($T_{500}>-16\,\degC$ \emph{and}
 $\le-26\,\degC$) and the core exceeds a class-specific speed. The per-level
-membership floors and core thresholds (in knots) are tabulated below.
+membership floors and core speeds (in knots) are tabulated below. Membership is
+what makes a cell part of a jet of that class; the core speed is now used only to
+read fast air over an arctic column as the PFJ. The STJ's floors are the $50$-knot
+jet-stream definition at both levels: the class gates---$T_{500}$, latitude, height
+and anticyclonic curvature---are what keep subtropical fluff out, not the speed, and
+an autumn STJ running $55$--$60$\,kt at $300\,\si{\hecto\pascal}$ is marked.
 
 \begin{constbox}[Constants — jet thresholds (knots at 300 / 200\,hPa)]
 \centering\small
@@ -154,13 +159,29 @@ membership floors and core thresholds (in knots) are tabulated below.
 \toprule
  & AJ mask/core & PFJ mask/core & STJ mask/core \\
 \midrule
-$300\ \si{\hecto\pascal}$ & $50/65$ & $60/80$ & $70/100$ \\
-$200\ \si{\hecto\pascal}$ & $40/55$ & $50/70$ & $80/110$ \\
+$300\ \si{\hecto\pascal}$ & $50/65$ & $60/80$ & $50/60$ \\
+$200\ \si{\hecto\pascal}$ & $40/55$ & $50/70$ & $50/70$ \\
+max prominence & \multicolumn{3}{c}{$10$\,kt above its col, on the class's mask}\\
 height floor & \multicolumn{3}{c}{$9350\ \si{\meter}$ (300) / $12100\ \si{\meter}$ (200)}\\
 $T_{500}$ gates & \multicolumn{3}{c}{STJ $>-16\,\degC$, AJ $\le-34\,\degC$}\\
 \bottomrule
 \end{tabular}
 \end{constbox}
+
+\subsection{What counts as a jet maximum}
+
+A jet maximum is relative to the wind around it, not a fixed speed. A cell is a
+maximum when it is a local peak of $V$ that stands at least
+$\Delta_{\text{max}}=10$\,kt above its \emph{col}---the highest saddle joining it to
+any faster air, its topographic prominence---and lies on its class's membership
+floor. The peaks are the regional $h$-maxima of the wind with $h=\Delta_{\text{max}}$,
+one star at each one's own peak cell. Ten knots is one rung of the chart's isotach
+fill, so every star closes a ring of its own at the chart's spacing. A shoulder bump a
+few knots below the col that joins it to a faster core on the same jet is not a
+maximum, however fast it is; a $70$-knot polar jet standing clear of everything around
+it is. On a world grid the field is a ring: the prominence is measured with wrapped
+columns, so a jet across the dateline is one jet, and a peak in the grid's overlap
+columns is kept once.
 
 \section{The jet axis}
 
