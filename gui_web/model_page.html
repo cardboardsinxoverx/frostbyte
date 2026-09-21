@@ -81,6 +81,25 @@ button{font-family:inherit}
   border-top:1px solid var(--fb-bg);border-bottom:1px solid var(--fb-bg);background:var(--fb-surface)}
 #nav div.panel .item .note{float:right;color:var(--fb-faint);font-size:11px}
 #nav div.panel .item.selected .note{color:var(--fb-cyan-bright)}
+/* The product picker: Global Analysis's rail (QPushButton#CatBtn over a
+   list of QPushButton#Param rows with QLabel#ParamLevel headings), in CSS. */
+#products{padding:6px 6px 4px}
+#nav .catpick{display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px}
+#nav .catpick button.cat{flex:1 1 30%;min-width:0;height:24px;padding:0 4px;
+  background:var(--fb-surface-high);border:1px solid var(--fb-border);border-radius:4px;
+  color:var(--fb-muted);font-size:11px;cursor:pointer;outline:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#nav .catpick button.cat:hover{border-color:var(--fb-cyan);color:var(--fb-text)}
+#nav .catpick button.cat.active{background:var(--fb-accent);border-color:var(--fb-cyan-bright);
+  color:var(--fb-text);font-weight:700}
+#nav div.panel.plist{background:transparent;border-bottom:none;padding-bottom:4px}
+#nav div.panel.plist button{border-left:2px solid transparent;border-radius:4px;padding:4px 8px;
+  color:var(--fb-muted)}
+#nav div.panel.plist button:hover{background:var(--fb-surface-high);border-left-color:var(--fb-cyan);color:var(--fb-text)}
+#nav div.panel.plist button.selected{background:var(--fb-accent);border-left-color:var(--fb-cyan-bright);
+  color:var(--fb-text);box-shadow:none}
+#nav div.panel.plist .lvl{margin:0 0 1px;padding:6px 4px 1px;font-size:10px;font-weight:700;
+  letter-spacing:1px;color:var(--fb-cyan);border-bottom:1px solid var(--fb-border)}
 /* COD's table.runlinks: a date row, then the cycles newest-rightmost */
 #runPanel table{width:100%;border-collapse:collapse;font-size:12px;text-align:center}
 #runPanel th{padding:4px;color:var(--fb-muted);font-weight:700;border-bottom:2px solid var(--fb-border)}
@@ -1098,36 +1117,63 @@ function buildRows() {
   fillWindowBoxes();
   $("capHint").textContent = S.max_hour ? "This model and run reach F" + pad3(S.max_hour) + "." : "";
 }
+/* The products are laid out the way Global Analysis lays out its rail
+   (fb_mapwin._build_categories): every group on screen at once as a
+   segmented picker, ONE list under it, and a small level heading wherever
+   the level changes on a list that is laid out by level (Upper Air). The
+   accordion stack it replaced hid every group but one behind a 30 px bar,
+   and a thirty-row list read top to bottom (Evan, 2026-09-21). */
+var GROUP_SHORT = {"Hazards (WWA)": "Hazards", "Observed Precip": "Obs Precip",
+                   "Severe 14-Day": "14-Day Svr", "Precip & Clouds": "Precip",
+                   "Aviation Wx": "Aviation"};
+function paramLevel(label) {
+  var m = /^(\d{3,4} mb|\d+ PVU)\b/.exec(String(label));
+  return m ? m[1] : null;
+}
 function buildProducts() {
   var host = $("products");
   clear(host);
   EL.__groups = {};
   var cat = S.catalog || [];
   if (openGroup == null || !cat.some(function (c) { return c.group === openGroup; })) openGroup = S.group || (cat[0] && cat[0].group) || null;
+  var pick = mk("div", "catPick", "catpick");
+  host.appendChild(pick);
+  function show(g) {
+    openGroup = g;
+    for (var k in EL.__groups) {
+      EL.__groups[k].panel.classList.toggle("show", k === g);
+      EL.__groups[k].btn.classList.toggle("active", k === g);
+    }
+  }
   cat.forEach(function (c) {
-    var btn = mk("button", "grp-" + c.group.replace(/[^A-Za-z0-9]+/g, "_"), "accordion" + (c.group === openGroup ? " active" : ""));
-    btn.appendChild(mk("span", null, "cap", c.group));
-    var panel = mk("div", "pnl-" + c.group.replace(/[^A-Za-z0-9]+/g, "_"), "panel" + (c.group === openGroup ? " show" : ""));
-    (c.items || []).forEach(function (label) {
+    var slug = c.group.replace(/[^A-Za-z0-9]+/g, "_");
+    var btn = mk("button", "grp-" + slug, "cat" + (c.group === openGroup ? " active" : ""), GROUP_SHORT[c.group] || c.group);
+    btn.title = c.group;
+    var panel = mk("div", "pnl-" + slug, "panel plist" + (c.group === openGroup ? " show" : ""));
+    var items = c.items || [];
+    var levels = {}, nlev = 0, bare = false;
+    items.forEach(function (l) {
+      var v = paramLevel(l);
+      if (v == null) bare = true;
+      else if (!levels[v]) { levels[v] = 1; nlev++; }
+    });
+    var byLevel = !bare && nlev > 1, last = null;
+    items.forEach(function (label) {
+      var lvl = byLevel ? paramLevel(label) : null;
+      if (lvl != null && lvl !== last) {
+        panel.appendChild(mk("div", null, "lvl", lvl));
+        last = lvl;
+      }
       var b = mk("button", "prod-" + label.replace(/[^A-Za-z0-9]+/g, "_"), (label === S.product && c.group === S.group) ? "selected" : "", label);
       b.title = label;
       b.addEventListener("click", function () { emit({kind: "param", group: c.group, label: label}); });
       panel.appendChild(b);
     });
-    /* ONE panel open at a time — COD's accordion handler closes the rest */
-    btn.addEventListener("click", function () {
-      var on = panel.classList.contains("show");
-      for (var g in EL.__groups) {
-        EL.__groups[g].panel.classList.remove("show");
-        EL.__groups[g].btn.classList.remove("active");
-      }
-      if (!on) { panel.classList.add("show"); btn.classList.add("active"); openGroup = c.group; }
-      else openGroup = null;
-    });
+    btn.addEventListener("click", function () { show(c.group); });
     EL.__groups[c.group] = {btn: btn, panel: panel};
-    host.appendChild(btn);
-    host.appendChild(panel);
+    pick.appendChild(btn);
   });
+  cat.forEach(function (c) { host.appendChild(EL.__groups[c.group].panel); });
 }
 /* COD's header cell: 'MM/DD/YYYY HHZ MODEL'. The run comes from the card
    when one is pinned and from the engine's own sidecars otherwise, so

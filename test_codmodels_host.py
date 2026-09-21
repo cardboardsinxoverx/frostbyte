@@ -1421,6 +1421,29 @@ def test_a_frame_that_is_a_product_is_still_copied(host, tmp_path):
     assert not rendered and "Saved F012" in mb._status
 
 
+def test_a_copied_analysis_chart_lands_on_preview_too(host, tmp_path):
+    """Evan, 2026-09-21, on the Arctic 300 mb chart: "why doesnt clicking
+    save not show this in the preview tab". An analysis chart not drawn for
+    the pane (the polar disc, the OCONUS adapters) is copied rather than
+    re-rendered, and that branch filed it in the tree without docking it --
+    the one save of three that never reached Preview."""
+    owner, mb = host
+    mb._mode = "Analysis"
+    frame = tmp_path / "arc_polar_jet300.png"
+    frame.write_bytes(b"PNG...")
+    dest = tmp_path / "out" / "arc_polar_jet300.png"
+    dest.parent.mkdir()
+    dest.write_bytes(b"PNG...")
+    mb._frames = {0: str(frame)}
+    popped = []
+    owner._save_full = lambda *a: True
+    owner._keep_preview = lambda path: str(dest)
+    owner._open_product_popup = lambda paths, title: popped.append((paths, title))
+    mb._save_hour(0)
+    assert "Saved" in mb._status
+    assert popped == [([str(dest)], "Analysis chart")]
+
+
 # ---------------------------------------------------------------------------
 # 2026-09-20 — "its not saying whats wrong either or even letting me know it
 # wont build": the model row dims what cannot draw the picked product

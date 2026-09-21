@@ -1503,6 +1503,14 @@ class ModelBrowser(QWidget):
             try:
                 dest = keep(path)
                 self._say(f"💾 Saved · {os.path.dirname(dest)}")
+                # Docked on Preview like the other two saves: a chart that
+                # is not drawn for the pane (the polar disc, the OCONUS
+                # adapters) is copied, not re-rendered, and the copy used to
+                # land in the tree without ever showing up there.
+                if dest and os.path.exists(dest):
+                    pop = getattr(self._owner, "_open_product_popup", None)
+                    if callable(pop):
+                        pop([dest], "Analysis chart")
             except Exception as e:                            # noqa: BLE001
                 self._say(f"⚠ Could not save the chart — {e}")
             self.refresh()
