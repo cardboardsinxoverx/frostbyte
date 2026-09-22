@@ -21,6 +21,7 @@ _fb_sources.install()
 import ast
 import collections
 import os
+import shutil
 
 import pytest
 
@@ -74,6 +75,40 @@ def test_source_refuses_what_is_not_ours():
     for name in ("os", "sys", "json", "pytest", "no_such_frostbyte_module"):
         with pytest.raises(ImportError):
             fb_sources.source(name)
+
+
+def test_source_refuses_a_module_under_the_root_but_outside_a_source_folder():
+    """The rule is "in the root or in a source folder", NOT "somewhere under
+    the root" -- which is a real distinction here, because the virtualenv
+    lives INSIDE the project directory. `.venv-1/lib/.../site-packages/` is
+    under the root, so the looser rule accepted every third-party package in
+    it: source("pytest") returned pytest's own __init__.py and the caller read
+    it as FrostByte source. Asserted with a directory of our own making, so it
+    holds on a box whose venv lives somewhere else."""
+    import tempfile
+    sandbox = tempfile.mkdtemp(prefix=".not-a-source-folder-", dir=ROOT)
+    try:
+        name = "frostbyte_not_really_one_of_ours"
+        with open(os.path.join(sandbox, name + ".py"), "w") as fh:
+            fh.write("# close enough to fool a path prefix check\n")
+        _sys.path.insert(0, sandbox)
+        try:
+            with pytest.raises(ImportError):
+                fb_sources.source(name)
+        finally:
+            _sys.path.remove(sandbox)
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def test_every_path_source_hands_back_is_in_a_source_dir():
+    """The invariant behind both of the above, over the real tree."""
+    for folder in fb_sources.FOLDERS:
+        for f in sorted(os.listdir(os.path.join(ROOT, folder))):
+            if not f.endswith(".py"):
+                continue
+            got = fb_sources.source(f[:-3])
+            assert os.path.dirname(got) in fb_sources._SOURCE_DIRS, got
 
 
 def test_source_finds_a_module_in_every_folder():

@@ -58,6 +58,12 @@ FOLDERS = (
 # Folders that exist but stay OFF sys.path. state_maps/ shadows on purpose.
 NOT_ON_PATH = ("state_maps",)
 
+# Exactly the directories a FrostByte module may live in: the root (which
+# still holds frostbyte_gui.py and this file) and the source folders. Used by
+# source() to tell our modules from everything else find_spec can reach.
+_SOURCE_DIRS = frozenset(
+    [ROOT] + [os.path.join(ROOT, name) for name in FOLDERS])
+
 
 def install():
     """Put ROOT and every source folder on sys.path. Idempotent and cheap:
@@ -96,11 +102,17 @@ def source(name):
     origin = getattr(spec, "origin", None)
     # A built-in or frozen module reports "built-in"/"frozen" here rather than
     # a path, and os.path.abspath would happily turn that into a filename
-    # under the current directory. Only a real file under ROOT answers this.
+    # under the current directory. Only a real file answers this.
     if not origin or not origin.endswith(".py") or not os.path.isfile(origin):
         raise ImportError("no FrostByte module named %r" % (name,))
     origin = os.path.abspath(origin)
-    if not origin.startswith(ROOT + os.sep):
+    # "Ours" is a file sitting IN the root or in one of the source folders --
+    # not merely somewhere under the root. The virtualenv lives inside the
+    # project directory on the dev box (.venv-1/), so "under the root" would
+    # accept every package in site-packages: source("pytest") would hand back
+    # .venv-1/lib/python3.12/site-packages/pytest/__init__.py and the caller
+    # would go on to read it as FrostByte source.
+    if os.path.dirname(origin) not in _SOURCE_DIRS:
         raise ImportError(
             "%r is not a FrostByte module; it resolves to %s" % (name, origin))
     return origin
