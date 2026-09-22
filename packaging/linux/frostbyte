@@ -36,7 +36,7 @@ fi
 APP="$BASE_APP"
 if [ -z "${FROSTBYTE_NO_APP_UPDATES:-}" ] && [ -n "${FROSTBYTE_APP_VERSIONS:-}" ] \
         && [ -f "$FROSTBYTE_APP_VERSIONS/current.json" ]; then
-    PICK="$("$PY" -I -S "$BASE_APP/fb_launchpick.py" \
+    PICK="$("$PY" -I -S "$BASE_APP/core/fb_launchpick.py" \
                  "$FROSTBYTE_APP_VERSIONS" "$BASE_APP" 2>/dev/null || true)"
     case "$PICK" in
         ""|*..*|*[!0-9A-Za-z.-]*) ;;        # nothing, or not a bare version

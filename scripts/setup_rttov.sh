@@ -36,7 +36,7 @@ Done. Next steps:
 2) Test pyRTTOV:  python -c "import pyrttov; print('pyrttov', pyrttov.__version__)"
 3) Test the helper: python - <<'PY'
 import runpy
-m = runpy.run_path('state maps/rttov_helper.py')
+m = runpy.run_path('state_maps/rttov_helper.py')
 print('rttov helper reports available:', m.get('is_available')())
 PY
 

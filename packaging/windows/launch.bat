@@ -56,7 +56,7 @@ set "APP=%BASE_APP%"
 if defined FROSTBYTE_NO_APP_UPDATES goto :start
 if not exist "%FROSTBYTE_APP_VERSIONS%\current.json" goto :start
 set "PICK="
-for /f "usebackq delims=" %%P in (`""%ENV%\python.exe" -I -S "%BASE_APP%\fb_launchpick.py" "%FROSTBYTE_APP_VERSIONS%" "%BASE_APP%""`) do set "PICK=%%P"
+for /f "usebackq delims=" %%P in (`""%ENV%\python.exe" -I -S "%BASE_APP%\core\fb_launchpick.py" "%FROSTBYTE_APP_VERSIONS%" "%BASE_APP%""`) do set "PICK=%%P"
 if not defined PICK goto :start
 if not exist "%FROSTBYTE_APP_VERSIONS%\%PICK%\frostbyte_gui.py" goto :start
 set "APP=%FROSTBYTE_APP_VERSIONS%\%PICK%"

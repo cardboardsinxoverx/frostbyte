@@ -50,10 +50,10 @@ fi
 # Only the lock holder rotates: before the flock, an overlapping cron fire
 # copy-truncated the log under the run still writing it, then found the lock
 # held and left, losing that run's lines between the copy and the truncate.
-"$PY" "$PROJ/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
+"$PY" "$PROJ/core/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
 
 # Once-per-boot cache sweep (instant no-op on every later run this boot).
-"$PY" fb_cache_prune.py >> "$LOG" 2>&1 || true
+"$PY" core/fb_cache_prune.py >> "$LOG" 2>&1 || true
 
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
 # Wall-clock synoptic cycle. NO LONGER the dedup key -- see the per-storm CYC below --
@@ -96,7 +96,7 @@ for SID in "${WATCH[@]}"; do
     # on its own polar-orbit cadence, so this runs every cycle regardless of the
     # preflight gate below. sat_tcweb dedups on frame timestamp (watch_state/mw_*.json),
     # so a 30-min cron only saves genuinely new passes. Best-effort; never fatal.
-    MWNEW=$("$PY" sat_tcweb.py --grab --storm "$SID" --basin wpac \
+    MWNEW=$("$PY" engine/sat_tcweb.py --grab --storm "$SID" --basin wpac \
                 --products "$MW_PRODUCTS" --out-dir "$OUT/mw" \
                 --state "$STATE/mw_${SID}.json" 2>>"$LOG" | tee -a "$LOG" \
             | sed -n 's/^MW: \([0-9][0-9]*\) new.*/\1/p')
@@ -106,7 +106,7 @@ for SID in "${WATCH[@]}"; do
 
     # preflight exits non-zero when there's no a-deck yet OR the a-deck has gone
     # stale (JTWC discontinued the system — see its STALE line logged just above).
-    if ! "$PY" preflight_wpac.py "$SID" >> "$LOG" 2>&1; then
+    if ! "$PY" tropical/preflight_wpac.py "$SID" >> "$LOG" 2>&1; then
         echo "  $SID: not plottable — waiting or discontinued (see preflight above)" >> "$LOG"
         continue
     fi
@@ -125,7 +125,7 @@ for SID in "${WATCH[@]}"; do
     # no EPS/FGN/GenCast members at all (those are spliced from ECMWF open data and Weather
     # Lab), so requiring those would freeze the cycle permanently. GEFS is the heartbeat:
     # 31 members, every cycle.
-    CYC="$("$PY" adeck_watch.py cycle "$SID" 2>>"$LOG")" || CYC=""
+    CYC="$("$PY" feeds/adeck_watch.py cycle "$SID" 2>>"$LOG")" || CYC=""
     if [ -z "$CYC" ]; then
         # No ensemble members in this storm's deck. NOT an error, and NOT a reason to skip:
         # preflight already cleared this storm, which for a warned system can mean the
@@ -147,7 +147,7 @@ for SID in "${WATCH[@]}"; do
 
     echo "  $SID: READY → generating spaghetti plot suite…" >> "$LOG"
     REF="$(mktemp)"     # timestamp reference; find -newer is reliable here, -newermt is not
-    "${CAP[@]}" "$PY" tropical_wpac.py spaghetti_wpac "$SID" false true >> "$LOG" 2>&1
+    "${CAP[@]}" "$PY" tropical/tropical_wpac.py spaghetti_wpac "$SID" false true >> "$LOG" 2>&1
     # The plotter prints "Success." even on failure, so verify by the PNGs it actually
     # dropped (named <ID>_*.png) rather than trusting its exit text. Recurse instead of
     # -maxdepth 1: the files sit one level down in a <YYYYMMDD>/ dir, and recursing also

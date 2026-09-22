@@ -35,7 +35,7 @@ never by importing it, which is the very thing that explodes:
 
 Before the check scripts ran as items they ran only when someone remembered to
 run them by hand, and one had already rotted in silence
-(state maps/test_city_cards.py still looked for a reserved-corner argument the
+(state_maps/test_city_cards.py still looked for a reserved-corner argument the
 state scripts had dropped).
 
 Both groups keep working the way they always have. The scripts stay runnable
@@ -62,7 +62,31 @@ import subprocess
 import sys
 import tempfile
 
-import pytest
+# The source folders, before a single test module is imported. pytest puts a
+# test file's OWN directory on sys.path and nothing else, so a test in engine/
+# would see engine/ but not core/ -- and every test that imports fb_paths is
+# in some other folder than the one it needs. fb_sources is the one place that
+# knows the layout; this is the root conftest, so importing it needs no walk.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fb_sources                                               # noqa: E402
+
+fb_sources.install()
+
+# ...and for the CHILD interpreters the suite starts. A good few tests prove
+# something by running `python -c "import fb_watchdog; ..."` in a fresh
+# process -- the point being a process that has not been shaped by the test.
+# Those relied on the cwd carrying the repo root onto sys.path, which stopped
+# being enough when the modules moved into folders, and several of them run
+# from somewhere else entirely (a fake app tree, an engine's own directory).
+# PYTHONPATH reaches all of them at once. It does NOT reach the ones started
+# with -I, which is correct: fb_launchpick is meant to run with nothing of
+# ours on the path.
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [fb_sources.ROOT]
+    + [os.path.join(fb_sources.ROOT, f) for f in fb_sources.FOLDERS]
+    + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else []))
+
+import pytest                                                   # noqa: E402
 
 # Same class of problem as the SystemExit above, from the other direction. A
 # test module that builds a QApplication at import (test_job_cancel.py) does not
@@ -245,7 +269,7 @@ def pytest_ignore_collect(collection_path, config):
     script.
 
     A hook rather than a `collect_ignore` list so the rule covers the whole
-    tree, not just this directory: `state maps/` carries a CRTM smoke script
+    tree, not just this directory: `state_maps/` carries a CRTM smoke script
     named test_crtm_fix.py, and future ones will land wherever they land.
     Returning None (not False) leaves the decision to pytest's normal rules;
     a check script goes on to pytest_pycollect_makemodule below.

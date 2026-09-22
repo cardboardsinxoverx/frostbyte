@@ -38,9 +38,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPC_UA = os.path.join(HERE, "SHARPpy", "datasources", "spc_ua.csv")
-OUT = os.path.join(HERE, "skewt_raob_sites.py")
+OUT = _fb_sources.source("skewt_raob_sites")
 # Wyoming answers in tens of seconds and has to be asked once per station per
 # cycle, so it dominates the runtime — roughly half an hour of the run is spent
 # waiting on it, against about three minutes for everything else. Its verdicts

@@ -30,5 +30,5 @@ fi
 
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
 echo "==== $STAMP  location watch check ====" >> "$LOG"
-"$PY" location_watch.py check --notify >> "$LOG" 2>&1
+"$PY" feeds/location_watch.py check --notify >> "$LOG" 2>&1
 echo "  done" >> "$LOG"

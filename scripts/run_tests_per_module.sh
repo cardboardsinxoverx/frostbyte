@@ -46,7 +46,9 @@ echo "${#MODS[@]} modules, $JOBS at a time; logs in $LOGS"
 MOD_TIMEOUT="${MOD_TIMEOUT:-900}"
 export MOD_TIMEOUT
 
-# A module's log file: "state maps/test_city_cards.py" has a space AND a slash.
+# A module's log file: every module is "<folder>/test_*.py" now, so the slash
+# always has to go. The space is handled too -- it is one rename away from
+# coming back, and tr costs nothing.
 logname() { printf '%s' "$1" | tr '/ ' '__'; }
 
 run_one() {
