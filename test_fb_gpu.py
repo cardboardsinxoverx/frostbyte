@@ -131,3 +131,27 @@ def test_fingerprint_does_not_hang_on_a_stuck_device_read(cfg, monkeypatch):
                                         # thread, so nothing needs it to stop
     assert elapsed < fb_gpu._FINGERPRINT_TIMEOUT_S + 2
     assert isinstance(fp, str) and fp
+
+
+def test_the_gpu_road_skips_gbm_before_webengine_loads(monkeypatch):
+    """0.5.5: the shipped Qt's GBM hand-off draws a blank widget on the
+    RX 580; GBM off draws on the GPU. The launcher must set it before
+    QtWebEngine is imported, and the probe must test the same road."""
+    monkeypatch.delenv("QTWEBENGINE_FORCE_USE_GBM", raising=False)
+    fb_gpu.apply_gpu_env()
+    assert os.environ["QTWEBENGINE_FORCE_USE_GBM"] == "0"
+    here = os.path.dirname(__file__)
+    src = open(os.path.join(here, "frostbyte_gui.py"), encoding="utf-8").read()
+    assert (src.index("_fb_gpu.apply_gpu_env()")
+            < src.index("from PyQt6.QtWebEngineWidgets import"))
+    gpu = open(os.path.join(here, "fb_gpu.py"), encoding="utf-8").read()
+    probe = gpu[gpu.index("def _probe"):]
+    assert probe.index("apply_gpu_env()") < probe.index("QtWebEngineWidgets")
+
+
+def test_a_verdict_belongs_to_one_runtime(cfg, monkeypatch):
+    """The dev venv's verdict turned the GPU on in the shipped env (0.5.5)."""
+    _verdict(cfg, True)
+    assert fb_gpu.verdict() is True
+    monkeypatch.setattr(fb_gpu.sys, "prefix", "/some/other/env")
+    assert fb_gpu.verdict() is None

@@ -389,6 +389,7 @@ try:
     import fb_gpu as _fb_gpu
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
                           _fb_gpu.chromium_flags())
+    _fb_gpu.apply_gpu_env()
 except Exception:                                           # noqa: BLE001
     _fb_gpu = None
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")

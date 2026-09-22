@@ -40,6 +40,22 @@ import threading
 import time
 
 SAFE_FLAGS = "--disable-gpu"
+# The shipped (conda) QtWebEngine hands each frame to the window as a GBM
+# dma_buf, which radeonsi on kernel 7.0 refuses ("Failed to get native pixmap
+# due to dma_buf acquisition failure"): GPU on, widget blank. With GBM off it
+# takes the GLX road and draws -- on the GPU (the WebGL renderer is still the
+# RX 580). The pip Qt the dev tree runs never took the GBM road, which is how
+# 0.5.5 passed its check on the dev box and shipped blank. Measured 2026-09-22.
+GPU_ENV = {"QTWEBENGINE_FORCE_USE_GBM": "0"}
+# Bumped when the road a verdict was measured on changes: 2 = GBM off.
+PROBE_EPOCH = "2"
+
+
+def apply_gpu_env():
+    """Set GPU_ENV (without overriding the user's own) -- before QtWebEngine
+    is imported, in the app and in the probe alike."""
+    for k, v in GPU_ENV.items():
+        os.environ.setdefault(k, v)
 MODES = ("auto", "on", "off")
 SETTING_KEY = "gpu_maps"
 VERDICT_FILE = "gpu_probe.json"
@@ -141,7 +157,10 @@ def fingerprint():
     extra probe -- the same "ask again rather than guess" rule _probe()
     itself follows on its own timeout.
     """
-    parts = [sys.platform]
+    # sys.prefix: the dev venv and the shipped env carry the same
+    # PyQt6-WebEngine version but different Qt builds, and one's verdict
+    # turned the GPU on in the other (0.5.5).
+    parts = [sys.platform, "epoch " + PROBE_EPOCH, "prefix " + sys.prefix]
     try:
         parts.append(os.uname().release)
     except AttributeError:
@@ -257,6 +276,7 @@ def _probe():
     except (AttributeError, OSError):
         pass
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = ""
+    apply_gpu_env()
     from PyQt6.QtWebEngineWidgets import QWebEngineView
     from PyQt6.QtWidgets import QApplication
     from PyQt6.QtCore import Qt, QTimer
