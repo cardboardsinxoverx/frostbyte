@@ -116,6 +116,87 @@ def test_frames_carry_the_products_strike_clock():
     assert yellow > 20 and purple > 20, (yellow, purple)
 
 
+def test_the_strike_clock_stands_on_the_data_bar():
+    """The live panel lays its black data bar over the drape's foot (a scene
+    item, not pixels), and the clock painted 1.2% up from the bottom sat
+    under it: the newest row gone, the middle one cut in half, and the
+    latitudes down the left margin printed through the oldest. `floor_frac`
+    and `left_frac` are the furniture's share, and the clock stays inside."""
+    ext = [-100.0, -90.0, 30.0, 40.0]
+    img = SM._qimage_from_array(np.full((400, 600, 3), 60, np.uint8))
+    SM.paint_glm_on_image(img, _glm([-97.5, -96.0], [37.5, 38.0], [10, 200]),
+                          ext, NOW, floor_frac=0.1, left_frac=0.1)
+    ptr = img.bits(); ptr.setsize(img.sizeInBytes())
+    a = np.frombuffer(ptr, np.uint8).reshape(400, img.bytesPerLine() // 3, 3)[:, :600]
+    under = a[360:, :200].reshape(-1, 3).astype(int)
+    assert (np.abs(under - 60).max(axis=1) > 30).sum() == 0
+    gutter = a[250:, :60].reshape(-1, 3).astype(int)    # the latitude column
+    assert (np.abs(gutter - 60).max(axis=1) > 30).sum() == 0
+    above = a[250:360, :200].reshape(-1, 3).astype(int)
+    yellow = ((above[:, 0] > 200) & (above[:, 1] > 180) & (above[:, 2] < 80)).sum()
+    assert yellow > 20, yellow
+
+
+def _fake_granule(tmp_path, lon, lat, secs, flags):
+    """A GLM L2 LCFA granule's three flash variables, packed the way NOAA
+    packs them: the time offset an UNSIGNED int16 with scale and offset."""
+    import h5py
+    fp = tmp_path / "g.nc"
+    sf, off = 0.00038148, -5.0
+    with h5py.File(fp, "w") as f:
+        f["flash_lon"] = np.asarray(lon, np.float32)
+        f["flash_lat"] = np.asarray(lat, np.float32)
+        packed = np.round((np.asarray(secs) - off) / sf).astype(np.uint16)
+        v = f.create_dataset("flash_time_offset_of_first_event",
+                             data=packed.view(np.int16))
+        v.attrs["scale_factor"] = np.array([sf], np.float32)
+        v.attrs["add_offset"] = np.array([off], np.float32)
+        v.attrs["_Unsigned"] = np.bytes_(b"true")
+        v.attrs["units"] = np.bytes_(b"seconds since 2026-09-21 17:31:20.000")
+        q = f.create_dataset("flash_quality_flag",
+                             data=np.asarray(flags, np.int16))
+        q.attrs["_Unsigned"] = np.bytes_(b"true")
+    return fp.read_bytes()
+
+
+def test_the_fast_reader_decodes_a_packed_granule(tmp_path):
+    """h5py in place of xarray (150 ms a granule, under the GIL) has to do the
+    CF decoding by hand: unsigned packed seconds past the granule start, and
+    the quality flag dropping the bad flashes."""
+    raw = _fake_granule(tmp_path, [-97.0, -96.0, -95.0], [30.0, 31.0, 32.0],
+                        [1.0, 12.5, 18.0], [0, 1, 0])
+    lo, la, tt = SM._glm_parse_h5py(raw)
+    assert list(lo) == [-97.0, -95.0] and list(la) == [30.0, 32.0]
+    base = np.datetime64("2026-09-21T17:31:20", "ns")
+    got = (tt - base) / np.timedelta64(1, "s")
+    assert np.allclose(got, [1.0, 18.0], atol=0.001), got
+
+
+def test_a_granule_is_read_off_the_network_once(tmp_path, monkeypatch):
+    """Granules never change once published, and every build used to re-read
+    the whole loop's worth: the lightning switch took a minute or two every
+    time. The second read comes off disk."""
+    raw = _fake_granule(tmp_path, [-97.0], [30.0], [1.0], [0])
+    monkeypatch.setattr(SM, "_GLM_DISK", str(tmp_path / "glm"))
+    calls = []
+
+    class _Resp:
+        status_code, content = 200, raw
+
+    class _Sess:
+        def get(self, url, timeout=None):
+            calls.append(url)
+            return _Resp()
+
+    monkeypatch.setattr(SM, "_glm_session", lambda: _Sess())
+    url = "s3://noaa-goes19/GLM-L2-LCFA/2026/264/17/OR_GLM-L2-LCFA_G19_s20262641731200_e_c.nc"
+    a = SM._glm_granule_flashes(url)
+    b = SM._glm_granule_flashes(url)
+    assert len(calls) == 1
+    assert calls[0].startswith("https://noaa-goes19.s3.amazonaws.com/")
+    assert np.allclose(a[0], b[0]) and np.array_equal(a[2], b[2])
+
+
 def test_no_flashes_is_not_a_failure():
     """Most frames of most sectors have no lightning in them."""
     img = SM._qimage_from_array(np.full((60, 60, 3), 60, np.uint8))
@@ -270,11 +351,11 @@ def test_every_frame_of_a_loop_is_fetched_for(monkeypatch):
     times = _loop_times(24)
     asked = {}
 
-    def _listing(name, end_dt, window_seconds):
-        asked["end"], asked["span"] = end_dt, window_seconds
+    def _listing(name, t0, t1):
+        asked["start"], asked["end"] = t0, t1
         # every granule the span covers, at the real 20 s cadence
-        out, t = [], end_dt - dt.timedelta(seconds=window_seconds)
-        while t <= end_dt:
+        out, t = [], t0
+        while t <= t1:
             out.append("s3://b/OR_GLM-L2-LCFA_G19_s%s0_e_c.nc"
                        % t.strftime("%Y%j%H%M%S"))
             t += dt.timedelta(seconds=20)
@@ -285,14 +366,13 @@ def test_every_frame_of_a_loop_is_fetched_for(monkeypatch):
                         lambda urls, extent=None, keep_going=None:
                         got.update(urls=list(urls)) or {"lon": [], "lat": [],
                                                         "time": []})
-    import sat
-    monkeypatch.setattr(sat, "get_glm_files_window", _listing)
+    monkeypatch.setattr(SM, "_glm_list_span", _listing)
 
     flashes, win = SM.fetch_glm_flashes_loop("GOES-East (GOES-19)", times)
     assert flashes is not None
     # the listing reaches the oldest frame...
     assert asked["end"] == times[-1]
-    assert asked["span"] >= (times[-1] - times[0]).total_seconds()
+    assert asked["start"] <= times[0] - dt.timedelta(seconds=win)
     # ...and every frame has granules of its own inside its window
     starts = sorted(SM._glm_granule_start(u) for u in got["urls"])
     for t in times:
@@ -306,9 +386,9 @@ def test_the_gaps_between_frames_are_not_downloaded(monkeypatch):
     frame draws."""
     times = _loop_times(48)                     # window is at the floor here
 
-    def _listing(name, end_dt, window_seconds):
-        out, t = [], end_dt - dt.timedelta(seconds=window_seconds)
-        while t <= end_dt:
+    def _listing(name, t0, t1):
+        out, t = [], t0
+        while t <= t1:
             out.append("s3://b/OR_GLM-L2-LCFA_G19_s%s0_e_c.nc"
                        % t.strftime("%Y%j%H%M%S"))
             t += dt.timedelta(seconds=20)
@@ -318,8 +398,7 @@ def test_the_gaps_between_frames_are_not_downloaded(monkeypatch):
     monkeypatch.setattr(SM, "_load_glm_granules",
                         lambda urls, extent=None, keep_going=None:
                         got.update(n=len(urls)) or None)
-    import sat
-    monkeypatch.setattr(sat, "get_glm_files_window", _listing)
+    monkeypatch.setattr(SM, "_glm_list_span", _listing)
     SM.fetch_glm_flashes_loop("GOES-East (GOES-19)", times)
     whole_span = (times[-1] - times[0]).total_seconds() / 20.0
     assert got["n"] < whole_span / 2, got["n"]

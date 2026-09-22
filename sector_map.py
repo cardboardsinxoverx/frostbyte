@@ -1615,6 +1615,19 @@ class MapPanel:
         except RuntimeError:                    # scene.clear() got there first
             self._bar_items = None
 
+    def corner_inset(self):
+        """(left, foot) scene px of the bottom-left corner that the panel's
+        own furniture lays over: the latitude column down the left margin,
+        and the data bar under the bottom row of longitudes. Anything burned
+        into the drape's corner (the GLM strike clock) is set inside this, or
+        the bar hides it and the degree labels print through it."""
+        f = QFont()
+        f.setPointSizeF(self._GRAT_PT)
+        fm = QFontMetricsF(f)
+        pad = self._GRAT_PAD
+        return (pad + fm.horizontalAdvance("88\u00b0N") + pad,
+                self._BAR_H + pad + fm.height() + pad)
+
     def clear_databar(self):
         items, self._bar_items = self._bar_items, None
         for it in (items or ()):
@@ -6925,8 +6938,201 @@ def _glm_granule_start(url):
         return None
 
 
+# EVERY GRANULE IS READ OFF THE NETWORK ONCE. A GLM granule never changes
+# after it is published, and the loop used to re-read all of them on every
+# build: turning the switch on, stepping the dial, a refresh a few minutes
+# later, going back to a sector -- each paid the whole span again, a minute or
+# two of a lightning switch that looked broken. The flashes each granule holds
+# (quality-filtered, UNCROPPED, so every sector shares one copy) are kept on
+# disk as a few KB of npz, and only granules no build has read yet go to the
+# wire.
+#
+# And the wire is plain HTTPS, not s3fs. Measured 2026-09-22 on 215 KB
+# granules: s3fs's h5netcdf-over-a-file-handle read ~3 granules/s (a dozen
+# small ranged reads each, serialized through its one event loop), a pooled
+# requests.Session GET of the whole object ~10/s. s3fs stays as the fallback.
+_GLM_DISK = os.path.join(CACHE_DIR, "glm")
+_GLM_DISK_KEEP_S = 36 * 3600      # a day and a half: the deepest loop and then some
+_GLM_HTTP_WORKERS = 16
+_glm_http_lock = threading.Lock()
+_glm_http = [None]
+_glm_pruned = [0.0]
+
+
+def _glm_session():
+    with _glm_http_lock:
+        if _glm_http[0] is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            sess.mount("https://", HTTPAdapter(
+                pool_connections=4, pool_maxsize=_GLM_HTTP_WORKERS * 2))
+            _glm_http[0] = sess
+        return _glm_http[0]
+
+
+def _glm_disk_path(url):
+    return os.path.join(_GLM_DISK, os.path.basename(str(url)) + ".npz")
+
+
+def _glm_prune_disk():
+    """Drop cached granules older than _GLM_DISK_KEEP_S, at most hourly."""
+    now = time.time()
+    if now - _glm_pruned[0] < 3600:
+        return
+    _glm_pruned[0] = now
+    try:
+        for name in os.listdir(_GLM_DISK):
+            fp = os.path.join(_GLM_DISK, name)
+            try:
+                if now - os.path.getmtime(fp) > _GLM_DISK_KEEP_S:
+                    os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _glm_granule_flashes(url, keep_going=None):
+    """(lon, lat, time[ns]) of every good flash in one granule, or None.
+
+    Off disk when any earlier build read it; otherwise fetched whole over
+    HTTPS (s3fs if that fails), parsed, and written back for the next one. An
+    empty granule is cached as empty -- a quiet hour is the common case, and
+    it must not be asked for again every build."""
+    import numpy as _np
+    fp = _glm_disk_path(url)
+    try:
+        with _np.load(fp) as z:
+            return (z["lon"].astype(float), z["lat"].astype(float),
+                    z["time"].astype("datetime64[ns]"))
+    except (OSError, ValueError, KeyError):
+        pass
+    if _cancelled(keep_going):
+        return None
+    key = str(url)[5:] if str(url).startswith("s3://") else str(url)
+    raw = None
+    try:
+        bucket, obj = key.split("/", 1)
+        r = _glm_session().get(
+            f"https://{bucket}.s3.amazonaws.com/{obj}", timeout=30)
+        if r.status_code == 200 and r.content:
+            raw = r.content
+    except Exception:                                        # noqa: BLE001
+        raw = None
+    if raw is None:
+        try:
+            import s3fs
+            raw = s3fs.S3FileSystem(anon=True).cat(key)
+        except Exception as e:                               # noqa: BLE001
+            print(f"[sector_map] GLM granule skipped "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            return None
+    got = _glm_parse_h5py(raw)
+    if got is not None:
+        lo, la, tt = got
+    else:
+        got = _glm_parse_xarray(raw)
+        if got is None:
+            return None
+        lo, la, tt = got
+    ok = _np.isfinite(lo) & _np.isfinite(la)
+    lo, la, tt = lo[ok], la[ok], tt[ok]
+    try:
+        os.makedirs(_GLM_DISK, exist_ok=True)
+        tmp = f"{fp}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
+        _np.savez(tmp, lon=lo.astype(_np.float32), lat=la.astype(_np.float32),
+                  time=tt.astype("int64"))
+        os.replace(tmp, fp)
+    except OSError:
+        pass
+    return lo, la, tt
+
+
+def _glm_parse_h5py(raw):
+    """The three flash arrays straight out of the HDF5, or None to fall back.
+
+    xarray's open_dataset costs ~150 ms a granule and holds the GIL doing it,
+    so sixteen download threads queued behind one parser: 352 granules took
+    105 s cold, and 53 of those were parsing. h5py reads the same arrays in
+    about a millisecond. The CF decoding xarray did is done here by hand --
+    the time offset is a packed UNSIGNED int16 (scale, offset, units "seconds
+    since <granule start>"), and the quality flag is unsigned too."""
+    import datetime as _dt
+    import numpy as _np
+    try:
+        import h5py
+        with h5py.File(BytesIO(raw), "r") as f:
+            lo = _np.asarray(f["flash_lon"][()], dtype=float)
+            la = _np.asarray(f["flash_lat"][()], dtype=float)
+            v = f["flash_time_offset_of_first_event"]
+            a = v.attrs
+            q = _np.asarray(v[()])
+            if _glm_attr(a, "_Unsigned") == "true" and q.dtype.kind == "i":
+                q = q.view(q.dtype.str.replace("i", "u"))
+            sec = (q.astype(float) * float(_glm_attr(a, "scale_factor", 1.0))
+                   + float(_glm_attr(a, "add_offset", 0.0)))
+            m = re.match(r"\s*seconds since\s+(.+?)\s*$",
+                         _glm_attr(a, "units", ""))
+            if not m:
+                return None
+            base = _dt.datetime.fromisoformat(m.group(1).replace("Z", ""))
+            tt = (_np.datetime64(base, "ns")
+                  + _np.round(sec * 1e9).astype("timedelta64[ns]"))
+            if "flash_quality_flag" in f:
+                fl = f["flash_quality_flag"]
+                g = _np.asarray(fl[()])
+                if _glm_attr(fl.attrs, "_Unsigned") == "true" and g.dtype.kind == "i":
+                    g = g.view(g.dtype.str.replace("i", "u"))
+                good = g == 0
+                lo, la, tt = lo[good], la[good], tt[good]
+        return lo, la, tt
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def _glm_attr(attrs, name, default=""):
+    """One HDF5 attribute as a plain str/number (they come back as 1-element
+    arrays and bytes)."""
+    import numpy as _np
+    if name not in attrs:
+        return default
+    v = attrs[name]
+    if isinstance(v, _np.ndarray):
+        v = v.reshape(-1)[0] if v.size else default
+    if isinstance(v, (bytes, _np.bytes_)):
+        v = v.decode("utf-8", "replace")
+    if isinstance(default, float):
+        return float(v)
+    return v if not isinstance(default, str) else str(v).strip()
+
+
+def _glm_parse_xarray(raw):
+    """The slow, sure reader: what the loop used before h5py. None on failure."""
+    import numpy as _np
+    try:
+        import xarray as _xr
+        with _xr.open_dataset(BytesIO(raw), engine="h5netcdf") as g:
+            lo = _np.asarray(g["flash_lon"].values, dtype=float)
+            la = _np.asarray(g["flash_lat"].values, dtype=float)
+            tt = _np.asarray(
+                g["flash_time_offset_of_first_event"].values
+            ).astype("datetime64[ns]")
+            if "flash_quality_flag" in g:
+                try:
+                    good = _np.asarray(g["flash_quality_flag"].values) == 0
+                    lo, la, tt = lo[good], la[good], tt[good]
+                except Exception:                            # noqa: BLE001
+                    pass
+        return lo, la, tt
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[sector_map] GLM granule skipped "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        return None
+
+
 def _load_glm_granules(urls, extent=None, keep_going=None):
-    """Open GLM granules in parallel and keep EVERY flash in them.
+    """Read GLM granules in parallel and keep EVERY flash in them.
 
     sat.load_glm_flashes filters to one window as it reads, which is right for
     a single rendered frame and wrong for a loop: the loop wants one pool the
@@ -6937,38 +7143,17 @@ def _load_glm_granules(urls, extent=None, keep_going=None):
     import numpy as _np
     if not urls:
         return None
-    try:
-        import s3fs
-        import xarray as _xr
-    except Exception as e:                                   # noqa: BLE001
-        print(f"[sector_map] GLM unavailable ({type(e).__name__}: {e})",
-              file=sys.stderr)
-        return None
-    fs = s3fs.S3FileSystem(anon=True)
     box = [float(v) for v in extent[:4]] if extent else None
+    _glm_prune_disk()
 
     def _one(url):
         if _cancelled(keep_going):
             return None
-        try:
-            with fs.open(str(url)[5:], "rb") as fh:
-                g = _xr.open_dataset(fh, engine="h5netcdf")
-                lo = _np.asarray(g["flash_lon"].values, dtype=float)
-                la = _np.asarray(g["flash_lat"].values, dtype=float)
-                tt = _np.asarray(
-                    g["flash_time_offset_of_first_event"].values)
-                if "flash_quality_flag" in g:
-                    try:
-                        good = _np.asarray(g["flash_quality_flag"].values) == 0
-                        lo, la, tt = lo[good], la[good], tt[good]
-                    except Exception:                        # noqa: BLE001
-                        pass
-                g.close()
-        except Exception as e:                               # noqa: BLE001
-            print(f"[sector_map] GLM granule skipped "
-                  f"({type(e).__name__}: {e})", file=sys.stderr)
+        got = _glm_granule_flashes(url, keep_going)
+        if got is None:
             return None
-        keep = _np.isfinite(lo) & _np.isfinite(la)
+        lo, la, tt = got
+        keep = _np.ones(lo.shape, bool)
         if box is not None:
             keep &= ((lo >= box[0]) & (lo <= box[1])
                      & (la >= box[2]) & (la <= box[3]))
@@ -6978,7 +7163,7 @@ def _load_glm_granules(urls, extent=None, keep_going=None):
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(
-            max_workers=min(_GLM_LOAD_WORKERS, len(urls))) as pool:
+            max_workers=min(_GLM_HTTP_WORKERS, len(urls))) as pool:
         got = [g for g in pool.map(_one, urls) if g is not None]
     if not got or _cancelled(keep_going):
         return None
@@ -6986,6 +7171,65 @@ def _load_glm_granules(urls, extent=None, keep_going=None):
             "lat": _np.concatenate([g[1] for g in got]),
             "time": _np.concatenate([g[2] for g in got]).astype(
                 "datetime64[ns]")}
+
+
+# A finished hour's listing never changes; the current one does. Keyed by the
+# hour directory, and only kept once the hour is over.
+_glm_hour_cache = {}
+
+
+def _glm_list_span(name, t0, t1):
+    """s3:// URLs of every granule starting in [t0, t1], oldest first.
+
+    sat.get_glm_files_window's rule -- operational bird, then its standby --
+    with the hour directories listed in PARALLEL and finished hours
+    remembered: a deep loop spans eight or more hours, and listing them one
+    after another was ~0.8 s each before a single flash was read."""
+    import datetime as _dt
+    import sat as _sat
+    import s3fs
+    fs = s3fs.S3FileSystem(anon=True)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    hours, cur = [], t0.replace(minute=0, second=0, microsecond=0)
+    while cur <= t1:
+        hours.append(cur)
+        cur += _dt.timedelta(hours=1)
+    from concurrent.futures import ThreadPoolExecutor
+    for bucket, sat_id in _sat._goes_bucket_chain(name):
+        prefix = f"OR_GLM-L2-LCFA_G{sat_id}_"
+
+        def _ls(h, bucket=bucket, prefix=prefix):
+            d = (f"{bucket}/GLM-L2-LCFA/{h.year}/"
+                 f"{h.timetuple().tm_yday:03d}/{h:%H}")
+            hit = _glm_hour_cache.get(d)
+            if hit is not None:
+                return hit
+            try:
+                names = fs.ls(d, detail=False, refresh=True)
+            except FileNotFoundError:
+                names = []
+            except Exception as e:                           # noqa: BLE001
+                print(f"[sector_map] GLM listing failed for {d} "
+                      f"({type(e).__name__}: {e})", file=sys.stderr)
+                return []
+            out = []
+            for f in names:
+                b = os.path.basename(f)
+                if not b.startswith(prefix):
+                    continue
+                s = _glm_granule_start(b)
+                if s is not None:
+                    out.append((s, f"s3://{f}"))
+            if h + _dt.timedelta(hours=1, minutes=2) < now:
+                _glm_hour_cache[d] = out
+            return out
+
+        with ThreadPoolExecutor(max_workers=min(8, len(hours))) as pool:
+            rows = [r for part in pool.map(_ls, hours) for r in part]
+        hits = sorted((s, u) for s, u in rows if t0 <= s <= t1)
+        if hits:
+            return [u for _, u in hits]
+    return []
 
 
 def fetch_glm_flashes_loop(bird, times, extent=None,
@@ -7002,10 +7246,11 @@ def fetch_glm_flashes_loop(bird, times, extent=None,
     name = _glm_bird_name(bird)
     if name is None or not when:
         return None, win
-    span = (when[-1] - when[0]).total_seconds() + win
+    import datetime as _dt
+    lead = win + _GLM_GRANULE_S
     try:
-        import sat as _sat
-        urls = _sat.get_glm_files_window(name, when[-1], span)
+        urls = _glm_list_span(name, when[0] - _dt.timedelta(seconds=lead),
+                              when[-1])
     except Exception as e:                                   # noqa: BLE001
         print(f"[sector_map] GLM unavailable ({type(e).__name__}: {e})",
               file=sys.stderr)
@@ -7013,7 +7258,9 @@ def fetch_glm_flashes_loop(bird, times, extent=None,
     # ONLY THE GRANULES A FRAME WILL ACTUALLY DRAW FROM. A loop stepping five
     # minutes with a one-minute window touches a fifth of the span; reading
     # the gaps would be four times the download for flashes no frame shows.
-    slots, lead = [], win + _GLM_GRANULE_S
+    # A granule starting exactly `lead` before the frame ends as its window
+    # opens, so it holds nothing the frame draws: the lower bound is strict.
+    slots = []
     for t in when:
         slots.append((t.timestamp() - lead, t.timestamp()))
     wanted = []
@@ -7022,13 +7269,18 @@ def fetch_glm_flashes_loop(bird, times, extent=None,
         if s is None:
             continue
         ss = s.timestamp()
-        if any(a <= ss <= b for a, b in slots):
+        if any(a < ss <= b for a, b in slots):
             wanted.append(u)
     return _load_glm_granules(wanted, extent, keep_going), win
 
 
-def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
+def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S,
+                       floor_frac=0.0, left_frac=0.0):
     """Draw the flashes that fell in [end_dt - window, end_dt] onto `img`.
+
+    `floor_frac` and `left_frac` are the shares of the image the panel's data
+    bar (foot) and latitude column (left) will lay over; the strike clock is
+    set inside them rather than under them.
 
     Newest drawn last, so a fresh strike is never hidden under a stale one --
     the same ordering sat.py's scatter gets from sorting on recency.
@@ -7084,7 +7336,9 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
                 painter.setPen(p)
                 painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
                 painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
-        _paint_glm_times(painter, w, h, t)
+        _paint_glm_times(painter, w, h, t,
+                         floor=h * max(0.0, float(floor_frac or 0.0)),
+                         left=w * max(0.0, float(left_frac or 0.0)))
         painter.end()
         return int(order.size)
     except Exception as e:
@@ -7093,12 +7347,17 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
         return 0
 
 
-def _paint_glm_times(painter, w, h, t):
+def _paint_glm_times(painter, w, h, t, floor=0.0, left=0.0):
     """sat.py's bottom-left strike clock: earliest, mid and latest flash in the
     window, purple over red over yellow, "YYYYMMDD: HH:MM:SS:mmm", outlined in
     black. The rendered product has always carried it; the live map lost it
     when its frames stopped coming out of sat.py, and a flash with no time on
-    it is only half the report. Sized to the raster like the crosses."""
+    it is only half the report. Sized to the raster like the crosses.
+
+    `floor` and `left` are the raster px the live panel's data bar and
+    degree labels lay over (scene items on top of the drape, not part of it):
+    the clock sits inside them, or the black strip hides the newest row and
+    the latitudes print through the oldest."""
     import numpy as _np
     t = _np.asarray(t).astype("datetime64[ms]")
     if not t.size:
@@ -7110,9 +7369,9 @@ def _paint_glm_times(painter, w, h, t):
     font = QFont("DejaVu Sans Mono")
     font.setPixelSize(max(10, int(round(w * 0.014))))
     fm = QFontMetricsF(font)
-    x = w * 0.012
+    x = w * 0.012 + left
     step = fm.height() * 1.05
-    base = h * (1.0 - 0.012) - fm.descent()  # yellow row, the product's
+    base = h * (1.0 - 0.012) - floor - fm.descent()  # yellow row, the product's
     casing = QPen(QColor(0, 0, 0, 190))      # 0.012 up from the bottom
     casing.setWidthF(max(1.2, font.pixelSize() * 0.10))
     casing.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -9056,6 +9315,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             loading = f"{hit[1]}  ·  loading the loop…"
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
+        # The share of the drape the latitude column and the data bar (with
+        # the longitudes over it) cover; the GLM strike clock is set inside
+        # them (MapPanel.corner_inset).
+        inset = ((0.0, 0.0) if not hasattr(panel, "corner_inset") else
+                 tuple(float(v) / max(1.0, float(d)) for v, d in
+                       zip(panel.corner_inset(), (panel.width, panel.height))))
 
         def _frame(arr, ts, source, no_prod, radar=(), glm=None,
                    glm_window=GLM_PANEL_WINDOW_S):
@@ -9081,7 +9346,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             img = _qimage_from_array(arr)
             if glm:
                 n = paint_glm_on_image(img, glm, ext, when,
-                                       window_s=glm_window)
+                                       window_s=glm_window,
+                                       left_frac=inset[0],
+                                       floor_frac=inset[1])
                 cap += (f"  \u00b7  + {n} GLM flash{'es' if n != 1 else ''} "
                         f"({int(glm_window)}s)" if n else
                         "  \u00b7  no GLM flashes in this window")
