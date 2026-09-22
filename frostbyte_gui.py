@@ -15976,13 +15976,22 @@ class WeatherLauncherApp(QMainWindow):
         # Mesoanalysis tab's sub-tab strip now — see setup_mesoanalysis_tab.)
 
         # Bundled documentation — always one click away on every tab.
+        # The course leads the group: it's the one reference somebody reads
+        # end to end, and it belongs beside the two PDFs, not only on Guides.
+        school_btn = _btn("\U0001F393 FrostByte School",
+                          lambda _=False: self._open_weather_school(),
+                          width=None, kind="ghost")
+        school_btn.setToolTip(
+            "Open the Weather School course page (GUIDES/weather-school.html) "
+            "— the full course, in the app.")
         guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
                          width=None, kind="ghost")
         theory_btn = _btn("\U0001F4D0 Theory & Math", self._open_theory,
                           width=None, kind="ghost")
         keys_btn = _btn("\u2328 Shortcuts", self._show_shortcuts,
                         width=None, kind="ghost")
-        rib.addWidget(_ribbon_group([guide_btn, theory_btn, keys_btn], "Reference"))
+        rib.addWidget(_ribbon_group([school_btn, guide_btn, theory_btn, keys_btn],
+                                    "Reference"))
         rib.addWidget(_rule(vertical=True))
 
         # The Jobs group is assembled here but its widgets are made below,
