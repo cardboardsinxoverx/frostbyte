@@ -4746,15 +4746,41 @@ class ProductRenderWorker(QObject):
         # stdout redirect — interactive renders are user-driven and one at a time.)
         import io
         import contextlib
+        import threading
+
+        # ONLY THIS RENDER'S OUTPUT. The redirect is process-wide, so every
+        # other thread's print landed in this card too: a Sun Map run sat on
+        # a five-minute terrain fetch while its card filled with the tropical
+        # auto-build's narration and a fan's ECMWF downloads (Evan,
+        # 2026-09-22: "it started downloading ECMWF data for the sun map.
+        # w0t"). Threads that were already running when the render started --
+        # the Qt main thread, where the auto-build relays its lanes, and every
+        # rota -- are someone else's and go on to the terminal as they would
+        # have. This thread, and any the product starts for itself (a
+        # download pool), are the product's and still reach the card.
+        _others = ({t.ident for t in threading.enumerate()}
+                   - {threading.get_ident()})
 
         class _Tee(io.TextIOBase):
-            def __init__(self, emit):
+            def __init__(self, emit, orig):
                 self._emit = emit
+                self._orig = orig
 
             def write(self, s):
+                if threading.get_ident() in _others:
+                    try:
+                        return self._orig.write(s)
+                    except Exception:                          # noqa: BLE001
+                        return len(s)
                 if s:
                     self._emit(s)
                 return len(s)
+
+            def flush(self):
+                try:
+                    self._orig.flush()
+                except Exception:                              # noqa: BLE001
+                    pass
 
         def _keep(s):
             # Buffer as well as forward: an in-process render still writes its
@@ -4763,9 +4789,11 @@ class ProductRenderWorker(QObject):
             self._out.append(s)
             self.sig_log.emit(s)
 
-        tee = _Tee(_keep)
+        tee_out = _Tee(_keep, sys.stdout)
+        tee_err = _Tee(_keep, sys.stderr)
         try:
-            with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
+            with contextlib.redirect_stdout(tee_out), \
+                    contextlib.redirect_stderr(tee_err):
                 pages = hook(self.argv)
             _pages = _resolve_interactive_pages("".join(self._out))
             if _pages:
