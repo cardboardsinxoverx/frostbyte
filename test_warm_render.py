@@ -91,108 +91,52 @@ def warm(tmp_path, monkeypatch):
 # held the lane's pipe it was handed, and never answered: locally a 5 s
 # "declined" (code None), on CI a read that never saw EOF and a retry that
 # ran 77 minutes until the run was cancelled (PR #22, 2026-09-21).
-# PROGRESS, printed unbuffered as each stage is reached: on 2026-09-21 CI, a
-# 10 s then a 60 s bind budget both ended the SAME way -- every one of this
-# file's 10 warm-fixture tests failed, every one of the other 10 (nothing to
-# do with a subprocess) passed, on two separate runs. That is not "slow under
-# load", which would read as a handful of flakes; it is total and
-# deterministic, and it means the bottleneck is not where the comment below
-# used to guess it was. These markers -- checked, not assumed -- are what
-# finds it: without them a timeout only ever proves "somewhere before line N
-# of fb_warm.serve", never which line.
+#
+# THE ACTUAL BUG THIS FIXTURE THEN FOUND (2026-09-21, same day). Two rounds of
+# CI-only, 100%-reproducible "never bound its socket" -- passing every time
+# locally, no matter what -- turned out to have nothing to do with speed. The
+# parent bound and logged "parent up" within milliseconds every time; this
+# fixture's OWN independently-recomputed `path` just never matched what it
+# had bound. fb_warm.serve() used to always call identity() itself instead of
+# being told the value its caller already computed and was about to poll
+# for -- the exact thing fb_warm._spawn_parent does in production too. A CI
+# runner proved that a fresh interpreter's os.environ can disagree with its
+# spawner's by the time it gets there, in some variable neither this fixture
+# nor identity()'s own signature list treats as unstable. fb_warm.py now
+# hands the key over explicitly (FB_WARM_KEY) instead of trusting a second
+# computation to agree with the first; this fixture does the same, exercising
+# the real, fixed path rather than a test-only workaround for it.
 _SERVE = """
-import sys, time
-def _mark(s):
-    sys.stderr.write("MARK %.3f %s\\n" % (time.monotonic(), s)); sys.stderr.flush()
-_mark("start")
+import sys
 sys.path.insert(0, {here!r})
-_mark("path set")
 import fb_warm
-_mark("fb_warm imported")
 fb_warm._warm_dir = lambda: {warm!r}
-import os
-os.environ["FB_WARM_LOG"] = "1"
-_mark("about to call serve()")
 fb_warm.serve({engine!r})
-_mark("serve() returned")
 """
 
 
-_BIND_BUDGET_S = 60
-# What used to be here (interpreter-startup-under-load) was a first guess
-# that a second CI run disproved -- see the _SERVE comment above. Left at
-# 60 s: whatever the real cause turns out to be, the markers below now say
-# where, so raising this further stops being the only lever.
-
-
-def _tail(proc, limit=8000):
-    """Whatever `proc` has written to stderr so far, without blocking --
-    the process may still be running. Best effort; never raises."""
-    try:
-        import fcntl
-        fd = proc.stderr.fileno()
-        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        chunks = []
-        while True:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", "replace")[-limit:]
-    except Exception as e:                                # noqa: BLE001
-        return "(could not read stderr: %r)" % (e,)
+_BIND_BUDGET_S = 15
 
 
 def _parent(engine):
-    path = fb_warm.socket_path(fb_warm.identity(engine))
+    key = fb_warm.identity(engine)
+    path = fb_warm.socket_path(key)
     here = os.path.dirname(os.path.abspath(fb_warm.__file__))
-    env = dict(os.environ, FB_WARM_LOG="1")
+    env = dict(os.environ, FB_WARM_KEY=key)
     proc = subprocess.Popen(
         [sys.executable, "-c", _SERVE.format(
             here=here, warm=fb_warm._warm_dir(), engine=engine)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE, cwd=os.path.dirname(engine), env=env)
+        stderr=subprocess.DEVNULL, cwd=os.path.dirname(engine), env=env)
     end = time.monotonic() + _BIND_BUDGET_S
-    last_connect_err = None
     while time.monotonic() < end:
-        if os.path.exists(path):
-            ok, last_connect_err = _answers(path)
-            if ok:
-                break
+        if os.path.exists(path) and _answers(path):
+            break
         if proc.poll() is not None:
             break
         time.sleep(0.01)
-    if proc.poll() is not None:
-        # Exited instead of slow: the interesting case, and stderr -- silent
-        # in ordinary operation, see fb_warm._log -- is why. communicate() is
-        # safe here; the process is already gone, so it cannot still be
-        # filling the pipe.
-        _out, err = proc.communicate(timeout=5)
-        assert False, "the parent exited before it could serve (code %r):\n%s" % (
-            proc.returncode, err.decode("utf-8", "replace")[-4000:])
-    if not os.path.exists(path) or last_connect_err is not None:
-        tail = _tail(proc)
-        try:
-            listing = os.listdir(os.path.dirname(path))
-        except OSError as e:                              # noqa: BLE001
-            listing = "(could not list: %r)" % (e,)
-        proc.kill()
-        proc.wait()
-        assert False, (
-            "the parent never bound its socket in %ds (still running -- "
-            "not a crash).\n"
-            "  test's own path:  %r  (exists: %s)\n"
-            "  that directory's actual contents: %r\n"
-            "  last connect() error: %r\n"
-            "Its progress markers:\n%s"
-            % (_BIND_BUDGET_S, path, os.path.exists(path), listing,
-               last_connect_err,
-               tail or "(nothing printed at all -- stuck before the first "
-               "mark, i.e. before or during the interpreter's own startup)"))
+    assert proc.poll() is None, "the parent exited before it could serve"
+    assert os.path.exists(path), "the parent never bound its socket"
     try:
         yield _Warm(engine, path, proc.pid)
     finally:
@@ -201,17 +145,14 @@ def _parent(engine):
 
 
 def _answers(path):
-    """(True, None) once connect() succeeds, else (False, the OSError) --
-    the error itself, not just whether there was one: a socket file that
-    exists a moment before the parent calls listen() answers ECONNREFUSED,
-    and this is also how a total, never-once-true failure gets a reason
-    instead of a shrug."""
+    """Bound is not listening: the socket file exists a moment before the
+    parent calls listen(), and a connect in that moment is refused."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(path)
-        return True, None
-    except OSError as e:
-        return False, e
+        return True
+    except OSError:
+        return False
     finally:
         s.close()
 

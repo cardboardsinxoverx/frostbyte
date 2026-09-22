@@ -91,7 +91,7 @@ CONNECT_WAIT_S = 1.0
 # render, and only one of those is a bug.
 _ENV_IGNORED = frozenset((
     "_", "PWD", "OLDPWD", "SHLVL", "COLUMNS", "LINES", "TERM",
-    "FB_WARM_RENDER", "FB_WARM_LOG",
+    "FB_WARM_RENDER", "FB_WARM_LOG", "FB_WARM_KEY",
 ))
 
 
@@ -138,6 +138,15 @@ def identity(engine, env=None):
         sig.update(b"=")
         sig.update(str(env[k]).encode("utf-8", "replace"))
     return sig.hexdigest()[:16]
+
+
+def _passed_key():
+    """The identity _spawn_parent already computed and handed this process
+    via FB_WARM_KEY, or None (unset, or not identity()'s own shape -- 16 hex
+    digits -- in which case it is never trusted, only ignored: a malformed
+    value here must fall back to computing one, not become a path)."""
+    v = os.environ.get("FB_WARM_KEY", "")
+    return v if len(v) == 16 and all(c in "0123456789abcdef" for c in v) else None
 
 
 def _warm_dir():
@@ -369,7 +378,11 @@ def _spawn_parent(engine, key):
             stdin=subprocess.DEVNULL, stdout=sink, stderr=sink,
             cwd=os.path.dirname(os.path.abspath(engine)),
             start_new_session=True,
-            env=dict(os.environ, FB_WARM_RENDER="0"))
+            # FB_WARM_KEY: this process already computed `key`; the spawned
+            # one binds under it directly instead of recomputing its own
+            # (see serve()'s _passed_key() and its comment for why that
+            # independent recomputation was the actual bug here).
+            env=dict(os.environ, FB_WARM_RENDER="0", FB_WARM_KEY=key))
     except OSError:
         return None
     finally:
@@ -470,7 +483,17 @@ def serve(engine_path):
                                        # "__main__", so the engine's own handoff
                                        # hook and its main() both stay asleep.
     stamp = _engine_stamp(engine_path)
-    key = identity(engine_path)
+    # The caller (handoff() -> _spawn_parent()) already computed this from
+    # ITS OWN process's environment and is about to poll for a listener at
+    # exactly that path; recomputing it here independently needs THIS fresh
+    # interpreter's os.environ to agree with theirs in every hashed variable
+    # (identity()'s docstring), which turned out not to be a safe bet -- a
+    # real CI runner reproduced the two disagreeing, every time, though nothing
+    # here looked machine-specific. _spawn_parent hands it over via
+    # FB_WARM_KEY so this never has to be recomputed at all; a manual `fb_warm
+    # --serve <engine>` (this file's own docstring) has no caller to be
+    # handed one by, so that path is kept as the fallback.
+    key = _passed_key() or identity(engine_path)
     lock, path = _lock_path(key), socket_path(key)
 
     fh = open(lock, "a+b")
