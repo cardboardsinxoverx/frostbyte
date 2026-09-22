@@ -1340,3 +1340,73 @@ def test_save_from_the_enlarged_window_lands_where_it_can_be_seen(
         panel.showNormal()
         panel.put_back()
         QApplication.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# The house credit on what Save writes
+#
+# Evan, 2026-09-22: every picture that leaves FrostByte carries "Chart by
+# Evan J. Lane · FROSTBYTE", and where a page has no header or strip to hold
+# it, the capture grows one -- a black band with a cyan lid under the grab,
+# the credit in the strip's cyan ("make the text cyan blue"). The sky draws
+# its own data bar and the globe has it in its title card, so those two are
+# marked "credited" and get no second one.
+# ---------------------------------------------------------------------------
+def test_the_panels_copy_of_the_credit_matches_the_products():
+    import fb_banner
+    assert G.SpaceViewPanel._CREDIT == fb_banner.LITE_BRAND
+
+
+def test_the_pages_that_credit_themselves_say_so():
+    pages = G.SpaceViewPanel.PAGES
+    assert pages["sky"].get("credited"), "the sky draws its own data bar"
+    assert pages["globe"].get("credited"), "the globe's title card carries it"
+    assert not pages["swx"].get("credited"), \
+        "the dashboard has neither, so its capture grows a strip"
+
+
+def test_the_grown_strip_is_a_band_under_the_picture():
+    """Under the grab, never over it: the page keeps every pixel it had and
+    the canvas is one strip taller, with the lid in the house accent."""
+    from PyQt6.QtGui import QColor, QPixmap
+    pix = QPixmap(900, 400)
+    pix.fill(QColor("#101820"))
+    out = G.SpaceViewPanel._with_credit_strip(pix, "SPACE WEATHER DASHBOARD")
+    assert out.width() == 900
+    bh = out.height() - 400
+    assert 18 <= bh <= 40, bh
+    # The picture is untouched, the band under it is black...
+    assert QColor(out.pixel(10, 10)).name() == "#101820"
+    assert QColor(out.pixel(10, out.height() - 4)).name() == "#000000"
+    # ...under a cyan lid, and there is type in the band.
+    assert QColor(out.pixel(10, 400)).name() == "#00bfff"
+    ink = sum(QColor(out.pixel(x, 400 + bh // 2)).name() != "#000000"
+              for x in range(900))
+    assert ink > 50, "nothing was written in the strip"
+
+
+def test_a_page_that_credits_itself_is_captured_as_it_stands(win, tmp_path,
+                                                             monkeypatch):
+    """The sky's own data bar already says it, so Save must not stack a
+    second credit under the picture -- and the dashboard, which has none,
+    must get one."""
+    from PyQt6.QtGui import QColor, QImage, QPixmap
+    panel = G.SpaceViewPanel(win)
+    try:
+        pix = QPixmap(600, 300)
+        pix.fill(QColor("#101820"))
+        monkeypatch.setattr(panel, "_grab_whole", lambda: pix)
+        panel._built["sky"] = {"path": str(tmp_path / "live_sky.html"),
+                               "at": 0.0}
+        panel._built["swx"] = {"path": str(tmp_path / "space_wx.html"),
+                               "at": 0.0}
+
+        panel._kind = "sky"
+        shot = panel._shot_beside(str(tmp_path / "live_sky.html"))
+        assert QImage(shot).height() == 300, "the sky was given a second strip"
+
+        panel._kind = "swx"
+        shot = panel._shot_beside(str(tmp_path / "space_wx.html"))
+        assert QImage(shot).height() > 300, "the dashboard got no credit"
+    finally:
+        panel.deleteLater()

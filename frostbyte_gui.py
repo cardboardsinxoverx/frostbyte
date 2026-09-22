@@ -6328,6 +6328,19 @@ class PopsOut:
         self.show()
 
 
+    def _set_status(self, text):
+        """Say `text` on the panel's own status line. screenshot() reports
+        through this, and only the storm globe (which overrides it) ever had
+        one: the Satellite & Radar globe, wired to screenshot() for its Save,
+        raised AttributeError on the first word. Every PopsOut panel names
+        its label `status`; one that has none just says nothing."""
+        lbl = getattr(self, "status", None)
+        if lbl is not None and callable(getattr(lbl, "setText", None)):
+            try:
+                lbl.setText(text)
+            except RuntimeError:            # the label is already gone
+                pass
+
     def screenshot(self):
         """Capture the globe on screen and send it to the product window.
 
@@ -6437,7 +6450,22 @@ class PopsOut:
                  or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
         keep = getattr(self._owner, "_keep_globe_print", None)
         if not callable(keep):
-            self._set_status("nowhere to save the screenshot into")
+            # THE RAW ROAD, which is what this was until the composer went in
+            # (515f01c): an owner with no composer still gets its picture,
+            # filed beside the page it is a picture of. product="globe": the
+            # interactive page is already under globe/<YYYYMMDD>/. The keeper
+            # docks it itself, so nothing is routed from here -- a second call
+            # put the one screenshot on the deck twice.
+            raw = getattr(self._owner, "_keep_globe_capture", None)
+            if not callable(raw):
+                self._set_status("nowhere to save the screenshot into")
+                return
+            if raw(pm, label, where, product="globe"):
+                self._set_status(f"📸 sent to the Preview tab — {label}")
+                if self.popped_out:
+                    self.uncover_owner()
+            else:
+                self._set_status("could not save the screenshot")
             return
         
         # QByteArray is already imported at module level (line 174); importing
@@ -6505,8 +6533,11 @@ class HtmlWindow(QDialog):
             bar.setContentsMargins(8, 4, 8, 4)
             # No Enlarge: this IS its own window already, and a button that
             # would do nothing is worse than no button.
+            # _keep_clicked, not PopsOut.screenshot: this is a QDialog, not a
+            # PopsOut, and has no screenshot -- bound here, the missing name
+            # raised before the window could open (wired so in 515f01c).
             self._bar = ProductBar(
-                bar, on_save=self.screenshot,
+                bar, on_save=self._keep_clicked,
                 save_tip=("Closing this window does not delete it, but the "
                           "sweep eventually will."))
             lay.addLayout(bar)
@@ -8000,14 +8031,17 @@ class SpaceViewPanel(QWidget, PopsOut):
     # a status line can afford "Aurora · HF · terminator" because the reader
     # is watching it build, and a title bar wants the name they clicked.
     PAGES = {
+        # "credited": the page carries the house credit itself -- the sky
+        # in its own data bar, the globe in its title card -- so a capture
+        # of it grows no strip of ours (see _with_credit_strip).
         "sky": {"script": "space_sky", "args": (), "file": "live_sky.html",
                 "label": "Live Sky", "title": "Live Sky",
-                "max_age": 3600, "located": True},
+                "max_age": 3600, "located": True, "credited": True},
         "globe": {"script": "space_web", "args": (),
                   "file": "space_astro_globe.html",
                   "label": "Aurora · HF · terminator",
                   "title": "Aurora & HF globe", "max_age": 1800,
-                  "located": False},
+                  "located": False, "credited": True},
         "swx": {"script": "space_web", "args": ("swx",),
                 "file": "space_wx.html", "label": "Space weather",
                 "title": "Space weather dashboard",
@@ -8055,7 +8089,14 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=lambda: self.show_page(self._kind, force=True),
-            on_save=self.screenshot,
+            # _keep_clicked: the pane AS A PICTURE with the page beside it.
+            # PopsOut.screenshot is the GLOBE'S capture -- it asks for a
+            # globe exporter the sky and the dashboard do not have, falls
+            # back to a raw grab and captions it "Tropical Systems" -- and it
+            # died on a _set_status this panel never had (Evan, 2026-09-22:
+            # "you get this error when saving a png ... sky (web) via the
+            # save button").
+            on_save=self._keep_clicked,
             on_enlarge=self.toggle_popout,
             now_tip=("The sky already covers ±24 h on its own rail; this "
                      "is for when it has been open long enough that 'now' has "
@@ -8210,12 +8251,83 @@ class SpaceViewPanel(QWidget, PopsOut):
             if pix.isNull() or pix.width() < 64 or pix.height() < 64:
                 return None
             shot = os.path.splitext(page_path)[0] + ".png"
-            return shot if pix.save(shot) else None
+            spec = self.PAGES.get(self._kind, {})
+            img = pix if spec.get("credited") else \
+                self._with_credit_strip(pix, self._strip_caption(self._kind))
+            return shot if img.save(shot) else None
         except Exception as e:                                 # noqa: BLE001
             logging.warning("space view: could not capture the pane (%s)", e)
             return None
         finally:
             self._capturing = False
+
+    # fb_banner.LITE_BRAND, copied: this window must not import matplotlib to
+    # save a screenshot. test_sky_in_tab pins the copy against the source.
+    _CREDIT = "Chart by Evan J. Lane  \u00b7  FROSTBYTE"
+
+    def _strip_caption(self, kind):
+        """The strip's caption for a page that has none of its own: what it
+        is, then when it was built, in the house valid-time form. The build
+        instant is the honest 'valid' for a dashboard -- it shows the feeds
+        as they stood when it was made."""
+        spec = self.PAGES.get(kind, {})
+        what = spec.get("title") or "Space & Astro"
+        when = ""
+        rec = self._built.get(kind) or {}
+        try:
+            import fb_valid_time
+            when = fb_valid_time.enrich(datetime.fromtimestamp(
+                float(rec["at"]), timezone.utc).strftime("%d %b %Y %H%MZ"))
+        except Exception:                                  # noqa: BLE001
+            when = ""
+        return "  |  ".join(b for b in (what, when) if b).upper()
+
+    @classmethod
+    def _with_credit_strip(cls, pix, caption=""):
+        """`pix` as a QImage with a data-bar strip UNDER it: black band, cyan
+        lid, `caption` and the house credit on one centred line in the strip's
+        cyan, the way the satellite and radar frames carry theirs (Evan,
+        2026-09-22: every picture leaving FrostByte carries "Chart by Evan J.
+        Lane · FROSTBYTE", "make the text cyan blue"). For a page with no
+        strip or header of its own to hold it (PAGES "credited" says which
+        do), so the canvas grows by one strip rather than laying type over
+        the page. Sized off the width the way fb_databar's strip is (0.40 in
+        per 18 in), and set smaller to fit rather than cut. On any failure
+        the grab comes back as it was: an uncredited picture beats none."""
+        from PyQt6.QtGui import QFont, QFontMetricsF, QImage, QPainter
+        img = pix.toImage() if hasattr(pix, "toImage") else QImage(pix)
+        try:
+            img.setDevicePixelRatio(1.0)
+            w, h = img.width(), img.height()
+            bh = max(18, int(round(w * 0.40 / 18.0)))
+            out = QImage(w, h + bh, QImage.Format.Format_RGB32)
+            out.fill(QColor("#000000"))
+            p = QPainter(out)
+            try:
+                p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                p.drawImage(0, 0, img)
+                accent = QColor("#00BFFF")      # fb_banner.BANNER_ACCENT
+                p.fillRect(0, h, w, max(1, bh // 14), accent)
+                line = (f"{caption}  |  {cls._CREDIT}" if caption
+                        else cls._CREDIT)
+                f = QFont("DejaVu Sans Mono")
+                f.setStyleHint(QFont.StyleHint.Monospace)
+                px = max(9, int(round(bh * 0.46)))
+                f.setPixelSize(px)
+                need = QFontMetricsF(f).horizontalAdvance(line)
+                avail = w - 2.0 * max(10, bh // 2)
+                if need > avail > 0:
+                    f.setPixelSize(max(7, int(px * avail / need)))
+                p.setFont(f)
+                p.setPen(accent)
+                p.drawText(QRect(0, h, w, bh),
+                           int(Qt.AlignmentFlag.AlignCenter), line)
+            finally:
+                p.end()
+            return out
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("space view: credit strip skipped (%s)", e)
+            return img
 
     def _named_for_keeping(self, kind, rec):
         """A twin of the built page in the scratch, named for what it is OF,
@@ -8868,6 +8980,13 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=self.force_refresh,
+            # A PICTURE, like every other Save on the bar (Evan, 2026-09-22:
+            # "wait the save button saves to an interactive thing? thats
+            # awfully redundant. yeah png of course"). This pane flies the
+            # shared viewer, so screenshot() gets FB_PRINT's chrome-free
+            # frame and the launcher composes the credited Minimal plate
+            # around it. The page bake (_keep_clicked / _bake_standalone) is
+            # still here and still tested; nothing on the bar calls it.
             on_save=self.screenshot,
             on_enlarge=self.toggle_popout,
             now_tip=("The pane already refreshes itself every few minutes; "

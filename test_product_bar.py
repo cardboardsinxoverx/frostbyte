@@ -344,6 +344,27 @@ def test_the_panels_that_can_pop_out_share_one_implementation():
 # through its own signal, which also proves Save is wired to the handler, on
 # a real surface with no launcher behind it.
 # ---------------------------------------------------------------------------
+class _Printer(_Owner):
+    """The launcher's half of a composed print: `_keep_globe_print` is what
+    the surfaces hand a bundle to, and it docks what it filed itself."""
+    _is_preview_path = staticmethod(G.WeatherLauncherApp._is_preview_path)
+
+    def __init__(self, dst=None):
+        super().__init__()
+        self.prints = []
+        self.routed = []
+        self._dst = dst
+
+    def _keep_globe_print(self, bundle, label, where):
+        self.prints.append((bundle, label, where))
+        if self._dst:
+            self.routed.append(([self._dst], f"{label} — {where}"))
+        return self._dst
+
+    def _route_preview_batch(self, paths, label=None):
+        self.routed.append((list(paths), label))
+
+
 class _Keeper(_Owner):
     """The launcher's half of a keep, without the launcher. `_keep_preview`
     records what it was handed and reports where a copy would have gone;
@@ -514,38 +535,45 @@ def test_a_storm_globe_capture_that_fails_says_so(scratch, press):
         _gone(win)
 
 
-def test_the_satrad_save_keeps_the_page_it_baked(scratch, press):
-    """This Save is two steps, and pressing it has to get through both: bake
-    the chrome and this moment's sky into a page of its own, then hand THAT
-    page -- not the bare chrome, which is an empty globe -- to the keep every
-    other surface uses. Its label is `status`, where the storm globe's is
-    `_status`, which is the mix-up a press finds and a grep does not."""
+def test_the_satrad_save_writes_a_picture_of_the_globe(scratch, press,
+                                                       monkeypatch):
+    """Save here is a PICTURE, like every other Save on the bar (Evan,
+    2026-09-22: "wait the save button saves to an interactive thing? thats
+    awfully redundant. yeah png of course"). The pane flies the shared
+    viewer, so the press takes FB_PRINT's frame and hands it to the
+    launcher's composer, which dresses it as a Minimal chart -- credit and
+    all. It used to bake a standalone page instead (_bake_standalone, still
+    tested below, no longer on the bar), and before that it raised
+    AttributeError on a status line this panel does not have: its label is
+    `status`, where the storm globe's is `_status`."""
     if not G.HAVE_WEBENGINE:
         pytest.skip("no QtWebEngine in this environment")
     panel = G.SatRadGlobePanel()
     try:
         chrome = panel._page_path()
-        os.makedirs(os.path.dirname(chrome))
+        os.makedirs(os.path.dirname(chrome), exist_ok=True)
         with open(chrome, "w", encoding="utf-8") as fh:
             fh.write("<html><body>chrome</body>\n"
                      "<script>/* the viewer */</script>\n")
-        panel._blob = '{"sat": {"label": "the sky at 1200"}}'
-        kept = os.path.join("kept", "globe", "20260910", "satrad_globe.html")
-        owner = _Keeper(dst=kept)
+        kept = os.path.join("kept", "globe", "20260910", "satrad_globe.png")
+        owner = _Printer(dst=kept)
         panel._owner = owner
+        panel._blob = '{"sat": {"label": "the sky at 1200"}}'
         panel._sync_keep()
+        import json as _json
+        bundle = _json.dumps({"png": _PNG_1PX,
+                              "title": "Satellite & Radar — Southeast",
+                              "sub": "GOES-East · 1200Z",
+                              "valid": "22 Sep 2026 1200Z"})
+        panel._view.page().runJavaScript = lambda _src, cb: cb(bundle)
         press(panel._bar.save)
-        assert len(owner.asked) == 1, owner.asked
-        handed = owner.asked[0]
-        assert os.path.abspath(handed) != os.path.abspath(chrome), \
-            "the bare chrome was kept, which is an empty globe"
-        with open(handed, encoding="utf-8") as fh:
-            assert "the sky at 1200" in fh.read(), "the sky was not baked in"
-        assert panel._kept
-        assert panel._bar.save.text() == G.ProductBar.SAVED
-        assert not panel._bar.save.isEnabled()
-        assert any(t.startswith("saved · ") and os.path.dirname(kept) in t
-                   for t in _said(panel)), _said(panel)
+        assert len(owner.prints) == 1, "Save never reached the composer"
+        got, label, where = owner.prints[0]
+        assert got["png"].startswith("data:image/png"), "no pixels"
+        assert label == "Satellite & Radar — Southeast"
+        assert "1200Z" in where, "the picture is not dated"
+        assert any("Preview tab" in t for t in _said(panel)), _said(panel)
+        assert panel._bar.save.isEnabled(), "a picture can be taken again"
     finally:
         panel.teardown()
         _gone(panel)
