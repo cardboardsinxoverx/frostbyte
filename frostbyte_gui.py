@@ -19036,24 +19036,94 @@ class WeatherLauncherApp(QMainWindow):
             map_w, map_h = mw / dpi, mh / dpi
             pad = 0.14
             left_pad = 0.46 if e_left else pad
-            cred_line_h = 0.19   # one accent-row's worth, title size down
-            head = 0.36 + cred_line_h * len(_cred_lines)
             lon_gap = 0.24 if e_bot else 0.04
             key_h = 0.40 if keys else 0.0   # the key box itself, plus its gaps
             bar_gap, bar_h = 0.12, 0.17
             pad_bot = 0.62 if spec else 0.14   # tick row + label live here
             fig_w = map_w + left_pad + pad
-            fig_h = head + map_h + lon_gap + key_h \
+            below = map_h + lon_gap + key_h \
                 + ((bar_gap + bar_h) if spec else 0.0) + pad_bot
-            fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
+            x0, mwf = left_pad / fig_w, map_w / fig_w
+
+            # The header goes on FIRST, because it decides how tall the
+            # canvas is. draw_lite_banner lays its row out in fractions of
+            # the figure (LITE_BAND), which is right for a chart and wrong
+            # here: a 1:1 print of a big pane is 11-12 inches tall, the
+            # fraction came to ~0.7 in, and the valid/credit rows hung off
+            # the hairline landed INSIDE the map, faint over the land
+            # (Evan, 2026-09-22, of the worldwide storm print: "needs my
+            # credit ... in the second row in the cyan text top right").
+            # So its row is placed, then re-placed in inches: title and
+            # source line on row 1, the valid time and the credit stacked
+            # under the source line at ITS size and right edge (the
+            # Minimal rule: "same text size, no bold"), the hairline under
+            # the last row, the map under that. Width alone sizes the row,
+            # so the provisional height only has to be near the final one.
+            fig = Figure(figsize=(fig_w, below + 0.9), dpi=dpi)
             FigureCanvasAgg(fig)
+            _had = {id(t) for t in fig.texts}
+            _rule = fb_banner.draw_lite_banner(
+                fig, (bundle.get("title") or label or "").strip(),
+                (bundle.get("sub") or "").strip(),
+                x0, x0 + mwf, accent=bright, brand=None)
+            _hdr = [t for t in fig.texts if id(t) not in _had]
+            _t_sub = next((t for t in _hdr
+                           if t.get_horizontalalignment() == "right"), None)
+            _t_ttl = next((t for t in _hdr
+                           if t.get_horizontalalignment() == "left"), None)
+            _ttl_pt = _t_ttl.get_fontsize() if _t_ttl is not None else 11.0
+            _row_pt = (_t_sub.get_fontsize() if _t_sub is not None
+                       else 0.86 * _ttl_pt)
+            _x_right = (_t_sub.get_position()[0] if _t_sub is not None
+                        else x0 + mwf)
+            _line_in = 1.28 * _row_pt / 72.0
+            _row1_in = 0.10 + 0.6 * _ttl_pt / 72.0     # row 1's centre
+            _k0 = 1 if _t_sub is not None else 0
+            _last_in = _row1_in + (_k0 + len(_cred_lines) - 1) * _line_in
+            # A title too long for one row was wrapped onto two; it hangs
+            # from row 1's top down the left while the credit stacks down
+            # the right, and the hairline clears whichever runs lower.
+            _ttl_wrapped = _t_ttl is not None and "\n" in _t_ttl.get_text()
+            _ttl_bot_in = _row1_in + 0.6 * _ttl_pt / 72.0
+            if _ttl_wrapped:
+                try:
+                    _bb = _t_ttl.get_window_extent(
+                        renderer=fig.canvas.get_renderer())
+                    _ttl_bot_in = (_row1_in - 0.6 * _ttl_pt / 72.0
+                                   + _bb.height / dpi)
+                except Exception:
+                    _ttl_bot_in = _row1_in + 1.9 * _ttl_pt / 72.0
+            _rule_in = max(_last_in + fb_banner.LITE_BRAND_CLEAR_EM * _row_pt / 72.0,
+                           _ttl_bot_in + 0.05)
+            head = _rule_in + 0.10
+            fig_h = head + below
+            fig.set_size_inches(fig_w, fig_h)
+
+            def _fy(inches):
+                return 1.0 - inches / fig_h
+
+            if _t_sub is not None:
+                _t_sub.set_y(_fy(_row1_in))
+            if _t_ttl is not None:
+                if _ttl_wrapped:
+                    _t_ttl.set_verticalalignment("top")
+                    _t_ttl.set_y(_fy(_row1_in - 0.6 * _ttl_pt / 72.0))
+                else:
+                    _t_ttl.set_y(_fy(_row1_in))
+            for _i, _cl in enumerate(_cred_lines):
+                fig.text(_x_right, _fy(_row1_in + (_k0 + _i) * _line_in),
+                         _cl, color=bright, fontsize=_row_pt,
+                         fontweight="normal", ha="right", va="center",
+                         zorder=40)
+            if _rule is not None:
+                _rule.set_ydata([_fy(_rule_in), _fy(_rule_in)])
+
             # The launcher charts' own slate, not the viewer's near-black
             # terminal bg: the plate has to read as one of THOSE files.
             # Copied from weather_maps.FIG_BG_COLOR (importing the engine
             # for one literal is a boot cost this window must not pay);
             # test_globe_print pins the copy against the source.
             fig.patch.set_facecolor("#333333")
-            x0, mwf = left_pad / fig_w, map_w / fig_w
             y_bar = pad_bot / fig_h
             y_keys = (pad_bot + ((bar_h + bar_gap) if spec else 0.0)) / fig_h
             y_map = y_keys + (key_h + lon_gap) / fig_h
@@ -19079,17 +19149,6 @@ class WeatherLauncherApp(QMainWindow):
                 fx = x0 + float(x_px) / mw * mwf
                 fig.text(fx, y_map - 0.008, str(lab), color="#f2f2f2",
                          fontsize=10, ha="center", va="top")
-
-            _rule = fb_banner.draw_lite_banner(
-                fig, (bundle.get("title") or label or "").strip(),
-                (bundle.get("sub") or "").strip(),
-                x0, x0 + mwf, accent=bright, brand=None)
-            _rule_y = _rule.get_ydata()[0] if _rule is not None else \
-                (fig_h - 0.30) / fig_h
-            for _i, _cl in enumerate(_cred_lines):
-                fig.text(x0 + mwf, _rule_y - (_i + 0.8) * cred_line_h / fig_h,
-                         _cl, color=bright, fontsize=9, fontweight="normal",
-                         ha="right", va="center", zorder=40)
 
             note = str(bundle.get("barb_note") or "").strip()
             if note:

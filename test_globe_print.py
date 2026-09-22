@@ -300,6 +300,50 @@ def test_the_header_is_fb_banners_own(sandboxed, monkeypatch):
     assert any("doi:10.5281/zenodo" in t for t in texts)
 
 
+@pytest.mark.parametrize("w,h", [(1914, 1015), (900, 420)])
+def test_the_credit_rows_sit_in_the_header_not_the_map(sandboxed,
+                                                       monkeypatch, w, h):
+    """Evan, 2026-09-22, of a 1:1 worldwide storm print: the valid time
+    and "Chart by Evan J. Lane · FROSTBYTE" belong under the cyan source
+    line, top right. They were hung off draw_lite_banner's hairline, which
+    sits a FRACTION of the figure down -- ~0.7 in on a pane-sized print --
+    so on a tall one they landed inside the map, faint over the land. Both
+    a pane-sized and a short print: every row above the map's top edge, at
+    the source line's own size, sharing its right edge."""
+    import fb_banner
+    from matplotlib.figure import Figure
+    win, _ = sandboxed
+    seen = []
+    real_save = Figure.savefig
+    monkeypatch.setattr(Figure, "savefig",
+                        lambda self, *a, **k: seen.append(self)
+                        or real_save(self, *a, **k))
+    sub = ("NHC advisories · NRL/JTWC worldwide feed · ATCF best track + "
+           "guidance · NHC & JTWC outlooks")
+    assert win._keep_globe_print(
+        _bundle(png=_map_png(w, h), title="Tropical Systems — Worldwide",
+                sub=sub, valid="22 Sep 2026 1604Z", spec=None,
+                kind="swatch", keys=[["TD", "#00bfff"], ["TS", "#00fa9a"]]),
+        "Tropical Systems", "Worldwide")
+    fig = seen[-1]
+    r = fig.canvas.get_renderer()
+    map_ax = max(fig.axes, key=lambda a: a.get_position().height)
+    map_top = map_ax.get_window_extent(r).y1
+    by_text = {t.get_text(): t for t in fig.texts}
+    t_sub, t_cred = by_text[sub], by_text[fb_banner.LITE_BRAND]
+    t_valid = next(t for t in fig.texts if "1604Z" in t.get_text())
+    rows = [t_sub, t_valid, t_cred]
+    ext = [t.get_window_extent(r) for t in rows]
+    # Stacked in that order, top down, and all of them clear of the map.
+    assert ext[0].y0 > ext[1].y1 - 1 and ext[1].y0 > ext[2].y1 - 1
+    assert min(e.y0 for e in ext) > map_top, "a credit row is on the map"
+    assert max(e.y1 for e in ext) <= fig.bbox.height
+    # The Minimal rule: same size as the blue row, flush with its end.
+    assert t_cred.get_fontsize() == t_valid.get_fontsize() \
+        == t_sub.get_fontsize()
+    assert abs(ext[2].x1 - ext[0].x1) < 1.5 and abs(ext[1].x1 - ext[0].x1) < 1.5
+
+
 def test_edge_labels_widen_the_frame_margin(sandboxed):
     """A print with coordinate labels gets the chart's label margin; one
     without them (whole-planet fit) stays tight. The map pixels are the
