@@ -157,9 +157,12 @@ def _parent(engine):
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE, cwd=os.path.dirname(engine), env=env)
     end = time.monotonic() + _BIND_BUDGET_S
+    last_connect_err = None
     while time.monotonic() < end:
-        if os.path.exists(path) and _answers(path):
-            break
+        if os.path.exists(path):
+            ok, last_connect_err = _answers(path)
+            if ok:
+                break
         if proc.poll() is not None:
             break
         time.sleep(0.01)
@@ -171,15 +174,25 @@ def _parent(engine):
         _out, err = proc.communicate(timeout=5)
         assert False, "the parent exited before it could serve (code %r):\n%s" % (
             proc.returncode, err.decode("utf-8", "replace")[-4000:])
-    if not os.path.exists(path):
+    if not os.path.exists(path) or last_connect_err is not None:
         tail = _tail(proc)
+        try:
+            listing = os.listdir(os.path.dirname(path))
+        except OSError as e:                              # noqa: BLE001
+            listing = "(could not list: %r)" % (e,)
         proc.kill()
         proc.wait()
-        assert False, ("the parent never bound its socket in %ds (still "
-                       "running -- not a crash). Its progress markers:\n%s"
-                       % (_BIND_BUDGET_S, tail or "(nothing printed at all -- "
-                          "stuck before the first mark, i.e. before or during "
-                          "the interpreter's own startup)"))
+        assert False, (
+            "the parent never bound its socket in %ds (still running -- "
+            "not a crash).\n"
+            "  test's own path:  %r  (exists: %s)\n"
+            "  that directory's actual contents: %r\n"
+            "  last connect() error: %r\n"
+            "Its progress markers:\n%s"
+            % (_BIND_BUDGET_S, path, os.path.exists(path), listing,
+               last_connect_err,
+               tail or "(nothing printed at all -- stuck before the first "
+               "mark, i.e. before or during the interpreter's own startup)"))
     try:
         yield _Warm(engine, path, proc.pid)
     finally:
@@ -188,14 +201,17 @@ def _parent(engine):
 
 
 def _answers(path):
-    """Bound is not listening: the socket file exists a moment before the
-    parent calls listen(), and a connect in that moment is refused."""
+    """(True, None) once connect() succeeds, else (False, the OSError) --
+    the error itself, not just whether there was one: a socket file that
+    exists a moment before the parent calls listen() answers ECONNREFUSED,
+    and this is also how a total, never-once-true failure gets a reason
+    instead of a shrug."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(path)
-        return True
-    except OSError:
-        return False
+        return True, None
+    except OSError as e:
+        return False, e
     finally:
         s.close()
 
