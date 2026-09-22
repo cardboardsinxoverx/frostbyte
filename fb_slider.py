@@ -117,6 +117,20 @@ def resolve_product(sat, product):
 # enough that structure calls are not trustworthy.
 MAX_VIEW_DEG = 62.0
 
+# Some basins get a satellite named outright rather than the nearest one.
+#
+# The eastern and central Pacific sit far enough east of GOES-18 that a plain
+# nearest-sub-point test hands the eastern half of EPAC to GOES-19, which sees
+# it at a steep angle from 75.2W: the pixels are stretched along the line of
+# sight and cloud-top structure -- the eye, the notch, which side of the shield
+# is colder -- reads mushy well before MAX_VIEW_DEG would reject the frame.
+# GOES-18 is the operational West bird for those basins and has the storm much
+# closer to nadir, so EP and CP take it whenever it can see the storm at all.
+BASIN_SATELLITE = {
+    "ep": "goes-18",
+    "cp": "goes-18",
+}
+
 
 def _sess(session=None):
     s = session or requests.Session()
@@ -124,19 +138,35 @@ def _sess(session=None):
     return s
 
 
-def pick_satellite(lat, lon):
+def _view_angle(lat, lon, sub_lon):
+    """Great-circle angle from a satellite's sub-satellite point, in degrees."""
+    return math.degrees(math.acos(max(-1.0, min(1.0,
+        math.sin(math.radians(lat)) * math.sin(0.0)
+        + math.cos(math.radians(lat)) * math.cos(0.0)
+        * math.cos(math.radians(lon - sub_lon))))))
+
+
+def pick_satellite(lat, lon, basin=None):
     """(slug, label, view_angle_deg) for the best-placed satellite, or None.
 
     Chosen by great-circle distance from the sub-satellite point, then rejected
     outright past MAX_VIEW_DEG -- a storm on the limb is better served by no
     imagery than by a smeared frame the vision model will read literally.
+
+    A basin in BASIN_SATELLITE overrides the distance test with the bird that
+    basin is actually forecast from, as long as it still holds the storm inside
+    MAX_VIEW_DEG; past that the named bird cannot see the storm and the nearest
+    one is picked as usual.
     """
+    want = BASIN_SATELLITE.get((basin or "").lower())
+    if want in SATELLITES:
+        slon, _sweep, label, _ir, _wv, _tp = SATELLITES[want]
+        d = _view_angle(lat, lon, slon)
+        if d <= MAX_VIEW_DEG:
+            return (want, label, d)
     best = None
     for slug, (slon, _sweep, label, _ir, _wv, _tp) in SATELLITES.items():
-        d = math.degrees(math.acos(max(-1.0, min(1.0,
-            math.sin(math.radians(lat)) * math.sin(0.0)
-            + math.cos(math.radians(lat)) * math.cos(0.0)
-            * math.cos(math.radians(lon - slon))))))
+        d = _view_angle(lat, lon, slon)
         if best is None or d < best[2]:
             best = (slug, label, d)
     if best is None or best[2] > MAX_VIEW_DEG:
@@ -265,7 +295,7 @@ def crop_frame(sat, product, ts, lat, lon, half_km=650.0, zoom=3,
 
 def storm_frames(lat, lon, product=IR_PRODUCT, n_frames=2, gap_h=3.0,
                  max_age_h=2.0, half_km=650.0, zoom=3, session=None,
-                 timeout=25, sat=None):
+                 timeout=25, sat=None, basin=None):
     """[{image, product, product_date, platform, label, age_hours}], oldest first.
 
     The newest usable timeslot, plus one about `gap_h` back for the convective
@@ -273,7 +303,8 @@ def storm_frames(lat, lon, product=IR_PRODUCT, n_frames=2, gap_h=3.0,
     newest -- the same window _geo_pair enforces, so a trend is never quoted off
     two frames minutes apart). Returns [] rather than raising on anything missing.
     """
-    pick = (sat, SATELLITES[sat][2], 0.0) if sat in SATELLITES else pick_satellite(lat, lon)
+    pick = (sat, SATELLITES[sat][2], 0.0) if sat in SATELLITES else \
+        pick_satellite(lat, lon, basin=basin)
     if not pick:
         log.info("slider: no satellite covers %.1f,%.1f", lat, lon)
         return []

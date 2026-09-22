@@ -2144,8 +2144,12 @@ def infrared_structure(storm_id, max_age_h=8, model_id=None, timeout=25,
     if lat is not None and lon is not None:
         try:
             import fb_slider
+            # The basin, not just the position, names the bird: EP and CP are
+            # GOES-18's to watch even where GOES-19 is nominally closer.
+            _p = _split_id(storm_id)
             ir = fb_slider.storm_frames(lat, lon, product=fb_slider.IR_PRODUCT,
-                                        n_frames=2, gap_h=3.0, timeout=timeout)
+                                        n_frames=2, gap_h=3.0, timeout=timeout,
+                                        basin=_p[0] if _p else None)
             if ir:
                 wv_list = fb_slider.storm_frames(
                     lat, lon, product=fb_slider.WV_PRODUCT, n_frames=1,
