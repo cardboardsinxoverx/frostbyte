@@ -57,16 +57,42 @@ def test_no_two_folders_hold_the_same_module_name():
         "silently pick one: %s" % clashes)
 
 
-def test_the_folders_that_stay_off_the_path_stay_off_it():
+def _without(dirs):
+    """sys.path with `dirs` taken out, restored on the way back."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def ctx():
+        saved = list(_sys.path)
+        _sys.path[:] = [d for d in _sys.path
+                        if os.path.abspath(d or ".") not in dirs]
+        try:
+            yield
+        finally:
+            _sys.path[:] = saved
+    return ctx()
+
+
+def test_install_never_puts_the_off_path_folders_on():
     """state_maps/ carries its own crtm_helper.py and pyCRTM.py, which shadow
-    tools/ for its own scripts and must not shadow anything else."""
-    for name in fb_sources.NOT_ON_PATH:
-        assert os.path.isdir(os.path.join(ROOT, name)), name
-        assert name not in fb_sources.FOLDERS, \
-            "%s is named as both on and off the path" % name
-        for d in _sys.path:
-            assert os.path.basename(os.path.normpath(d)) != name, \
-                "%s/ is on sys.path; its modules now shadow the real ones" % name
+    tools/ for its own scripts and must not shadow anything else.
+
+    Asserted against what install() DOES, not against the ambient sys.path:
+    a state_maps script puts its own folder first on purpose, and so does
+    pytest when it collects state_maps/test_*.py, so "nothing anywhere ever
+    put it there" is not the rule and a test that says so fails on how it was
+    invoked rather than on anything real."""
+    off = [os.path.join(ROOT, n) for n in fb_sources.NOT_ON_PATH]
+    for n, d in zip(fb_sources.NOT_ON_PATH, off):
+        assert os.path.isdir(d), n
+        assert n not in fb_sources.FOLDERS, \
+            "%s is named as both on and off the path" % n
+    with _without({os.path.abspath(d) for d in off}):
+        fb_sources.install()
+        on = {os.path.abspath(d or ".") for d in _sys.path}
+        for n, d in zip(fb_sources.NOT_ON_PATH, off):
+            assert os.path.abspath(d) not in on, \
+                "install() put %s/ on sys.path; it now shadows the real ones" % n
 
 
 def test_source_refuses_what_is_not_ours():
@@ -102,13 +128,22 @@ def test_source_refuses_a_module_under_the_root_but_outside_a_source_folder():
 
 
 def test_every_path_source_hands_back_is_in_a_source_dir():
-    """The invariant behind both of the above, over the real tree."""
-    for folder in fb_sources.FOLDERS:
-        for f in sorted(os.listdir(os.path.join(ROOT, folder))):
-            if not f.endswith(".py"):
-                continue
-            got = fb_sources.source(f[:-3])
-            assert os.path.dirname(got) in fb_sources._SOURCE_DIRS, got
+    """The invariant behind both of the above, over the real tree.
+
+    Run with the off-path folders removed, which is the condition app code
+    actually runs under: state_maps/ holds a crtm_helper.py of its own, so
+    with it on sys.path source("crtm_helper") reaches that one instead of
+    tools/ -- correctly refused, but it makes this assertion about how pytest
+    was invoked rather than about the tree."""
+    off = {os.path.abspath(os.path.join(ROOT, n))
+           for n in fb_sources.NOT_ON_PATH}
+    with _without(off):
+        for folder in fb_sources.FOLDERS:
+            for f in sorted(os.listdir(os.path.join(ROOT, folder))):
+                if not f.endswith(".py"):
+                    continue
+                got = fb_sources.source(f[:-3])
+                assert os.path.dirname(got) in fb_sources._SOURCE_DIRS, got
 
 
 def test_source_finds_a_module_in_every_folder():
