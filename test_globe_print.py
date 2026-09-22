@@ -263,25 +263,41 @@ def test_the_plate_grows_around_the_map_untouched(sandboxed):
 
 def test_the_header_is_fb_banners_own(sandboxed, monkeypatch):
     import fb_banner
+    from matplotlib.figure import Figure
     win, _ = sandboxed
     calls = []
     real = fb_banner.draw_lite_banner
     monkeypatch.setattr(fb_banner, "draw_lite_banner",
                         lambda *a, **k: calls.append((a, k)) or real(*a, **k))
+    texts = []
+    real_text = Figure.text
+    monkeypatch.setattr(Figure, "text",
+                        lambda self, *a, **k: texts.append(
+                            k.get("s") if "s" in k else
+                            (a[2] if len(a) > 2 else "")) or
+                        real_text(self, *a, **k))
     win._keep_globe_print(_bundle(valid="06 Sep 2026 0400Z"), "x", "Global")
     assert calls, "the brand header is no longer the Minimal banner"
     args, kwargs = calls[0]
     assert args[1] == "Global 1000-500 mb Thickness"
     assert args[2] == "GFS 0.25° · 06 Sep 2026 04Z"
+    # draw_lite_banner draws no brand of its own here -- its fixed LITE_BAND
+    # margins assume a whole-figure product tall enough to hold more than
+    # one extra line, which this composer's map-sized figure is not (a
+    # second brand line pushed the title/sub row up past the top of the
+    # canvas and clipped it). The valid time and the house credit are drawn
+    # separately instead, off this composer's own head/fig_h budget (Evan,
+    # 2026-09-22: its own row, then "Chart by Evan J. Lane · FROSTBYTE" on
+    # a third row below that; "fix the exported pngs too") -- see
+    # _keep_globe_print.
+    assert kwargs.get("brand") is None
     # fb_valid_time.enrich grew the weekday (and this machine's local
     # clock) out of the page's bare Z time, the way every chart header
     # does. The UTC halves are stable whatever zone the suite runs in.
-    # The valid time rides the brand block now, ahead of the credit line
-    # (Evan, 2026-09-22: its own row, then "Chart by Evan J. Lane ·
-    # FROSTBYTE" on a third row below that) -- see _keep_globe_print.
-    brand = kwargs.get("brand") or ""
-    assert "Sun 06 Sep 2026" in brand and "0400Z" in brand
-    assert brand.strip().endswith(fb_banner.LITE_BRAND_THICKNESS)
+    joined = "\n".join(texts)
+    assert "Sun 06 Sep 2026" in joined and "0400Z" in joined
+    assert fb_banner.LITE_BRAND in texts
+    assert any("doi:10.5281/zenodo" in t for t in texts)
 
 
 def test_edge_labels_widen_the_frame_margin(sandboxed):

@@ -18845,6 +18845,30 @@ class WeatherLauncherApp(QMainWindow):
             e_bot = [e for e in (edges.get("bottom") or [])
                      if isinstance(e, (list, tuple)) and len(e) == 2]
 
+            # The run line grows the weekday and the local clock exactly
+            # the way every chart header does — fb_valid_time.enrich is
+            # that formatter, and it leaves a sub with no Z time alone.
+            _lbl = f"{bundle.get('title') or ''} {label or ''}".lower()
+            _is_thk = "thickness" in _lbl or "1000-500" in _lbl or "1000–500" in _lbl or "1000 - 500" in _lbl
+            # The rows under the title/sub row, in order: the valid time
+            # (Evan, 2026-09-22: "everything from the day of the week and
+            # to the right of that needs its own row, then the standard
+            # 'Chart by Evan J. Lane · FROSTBYTE' on a third row below
+            # that"), the house credit, and the thickness chart's DOI
+            # citation. draw_lite_banner's own multi-line brand (see
+            # LITE_BRAND_THICKNESS) assumes a whole-figure product tall
+            # enough that its fixed LITE_BAND margins hold more than one
+            # extra line -- true everywhere else it is called, and false
+            # on this composer's map-sized figure, where a second brand
+            # line pushed the title/sub row up past the top of the canvas
+            # and clipped it (Evan: "fix the exported pngs too"). Drawn
+            # here instead, stacked off this composer's OWN head/fig_h
+            # budget rather than a fraction tuned for a much taller page.
+            _valid = fb_valid_time.enrich((bundle.get("valid") or "").strip())
+            _cred_lines = ([_valid] if _valid else []) + [fb_banner.LITE_BRAND]
+            if _is_thk:
+                _cred_lines += fb_banner.LITE_BRAND_THICKNESS.split("\n")[1:]
+
             # Inches at 1:1 pixels (dpi 100): the map is never resampled,
             # the plate grows around it. The margins are the chart's:
             # coordinate labels live OUTSIDE the frame on the left and
@@ -18855,9 +18879,10 @@ class WeatherLauncherApp(QMainWindow):
             map_w, map_h = mw / dpi, mh / dpi
             pad = 0.14
             left_pad = 0.46 if e_left else pad
-            head = 0.55
+            cred_line_h = 0.19   # one accent-row's worth, title size down
+            head = 0.36 + cred_line_h * len(_cred_lines)
             lon_gap = 0.24 if e_bot else 0.04
-            key_h = 0.34 if keys else 0.0
+            key_h = 0.40 if keys else 0.0   # the key box itself, plus its gaps
             bar_gap, bar_h = 0.12, 0.17
             pad_bot = 0.62 if spec else 0.14   # tick row + label live here
             fig_w = map_w + left_pad + pad
@@ -18898,28 +18923,16 @@ class WeatherLauncherApp(QMainWindow):
                 fig.text(fx, y_map - 0.008, str(lab), color="#f2f2f2",
                          fontsize=10, ha="center", va="top")
 
-            # The run line grows the weekday and the local clock exactly
-            # the way every chart header does — fb_valid_time.enrich is
-            # that formatter, and it leaves a sub with no Z time alone.
-            _lbl = f"{bundle.get('title') or ''} {label or ''}".lower()
-            _is_thk = "thickness" in _lbl or "1000-500" in _lbl or "1000–500" in _lbl or "1000 - 500" in _lbl
-            _brand = fb_banner.LITE_BRAND_THICKNESS if _is_thk else fb_banner.LITE_BRAND
-            # The globe's own sub-line used to carry the source list AND the
-            # valid time crammed onto the title's row, which on a worldwide
-            # product (four feeds named) ran the row straight into the brand
-            # underneath it. Evan, 2026-09-22: "everything from the day of
-            # the week and to the right of that needs its own row, then the
-            # standard 'Chart by Evan J. Lane · FROSTBYTE' on a third row
-            # below that" -- so the valid time joins the brand block as ITS
-            # OWN line, ahead of the credit, using draw_lite_banner's
-            # existing multi-line brand support (see LITE_BRAND_THICKNESS).
-            _valid = fb_valid_time.enrich((bundle.get("valid") or "").strip())
-            if _valid:
-                _brand = f"{_valid}\n{_brand}"
-            fb_banner.draw_lite_banner(
+            _rule = fb_banner.draw_lite_banner(
                 fig, (bundle.get("title") or label or "").strip(),
                 (bundle.get("sub") or "").strip(),
-                x0, x0 + mwf, accent=bright, brand=_brand)
+                x0, x0 + mwf, accent=bright, brand=None)
+            _rule_y = _rule.get_ydata()[0] if _rule is not None else \
+                (fig_h - 0.30) / fig_h
+            for _i, _cl in enumerate(_cred_lines):
+                fig.text(x0 + mwf, _rule_y - (_i + 0.8) * cred_line_h / fig_h,
+                         _cl, color=bright, fontsize=9, fontweight="normal",
+                         ha="right", va="center", zorder=40)
 
             note = str(bundle.get("barb_note") or "").strip()
             if note:
@@ -18931,8 +18944,15 @@ class WeatherLauncherApp(QMainWindow):
                                   boxstyle="round,pad=0.35"))
 
             if keys:
-                kax = fig.add_axes([x0, y_keys + 0.02 / fig_h, mwf,
-                                    0.28 / fig_h])
+                # The box's own facecolor only fills the AXES rectangle --
+                # a title tall enough to reach past its top edge shows
+                # against the figure's slate instead, ungrounded (Evan,
+                # 2026-09-22, of the exported PNG: "the background should
+                # cover all of saffir simpson scale text too" / "make the
+                # background height for the legend a bit taller"). 0.28in
+                # left the bold 10.5pt title's ascenders outside it.
+                kax = fig.add_axes([x0, y_keys + 0.03 / fig_h, mwf,
+                                    0.34 / fig_h])
                 kax.set_facecolor(surface)
                 kax.set_xlim(0, 1)
                 kax.set_ylim(0, 1)
@@ -18942,7 +18962,7 @@ class WeatherLauncherApp(QMainWindow):
                     s.set_color(border)
                     s.set_linewidth(0.8)
                 swatch = bundle.get("kind") == "swatch"
-                kax.text(0.5, 0.74,
+                kax.text(0.5, 0.72,
                          "Saffir-Simpson Scale" if swatch else "Jet Axes",
                          color="white", fontsize=10.5, fontweight="bold",
                          ha="center", va="center")
