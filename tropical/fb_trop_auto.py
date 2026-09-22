@@ -95,11 +95,33 @@ log = logging.getLogger("fb_trop_auto")
 #   DISCUSSION   Costs real money per run (Claude, plus two vision calls for
 #                the microwave and infrared reads). Twice a day per storm is
 #                enough to keep it useful and is a bill Evan agreed to.
+#   RECON        The odd one out, and the reason it has a constant of its own.
+#                Every other row reads something that is REISSUED -- an
+#                advisory, a model cycle, a daily analysis -- so a window
+#                measured in hours only ever costs you the tail of one cycle.
+#                HDOB is not reissued: the aircraft transmits a fresh 10-minute
+#                set the whole time it is on station, and each one is a new
+#                file that extends the SAME mission. On the diagnostic's
+#                six-hour window that meant the plot on screen could sit most
+#                of a sortie behind the feed -- built off HDOB 16 while the
+#                crew was transmitting HDOB 42, missing every eyewall pass in
+#                between, which is precisely the part you opened it for. Twenty
+#                minutes is two transmissions' slack on a run that costs ~5 s
+#                (the per-file cache makes a re-scan nearly all local reads).
 REFRESH_TRACK_S = 3 * 3600
 REFRESH_DIAG_S = 6 * 3600
 REFRESH_BASIN_S = 6 * 3600
 REFRESH_SLOW_S = 12 * 3600
 REFRESH_DISCUSSION_S = 12 * 3600
+REFRESH_RECON_S = 20 * 60
+
+# ...but only while there is a mission to follow. The common case by far is a
+# storm no aircraft has flown, where the run correctly writes nothing, and
+# re-asking the HDOB archive every twenty minutes for every such storm is all
+# cost and no product. A run that finished with nothing to make is therefore
+# held for this window instead -- the old six-hour leash, which is the right
+# clock for "has anyone been tasked yet".
+REFRESH_RECON_NOTHING_S = 6 * 3600
 
 # After a run that produced nothing this planner can see, how long before the
 # key is offered again. Success is held off for the product's own refresh
@@ -161,10 +183,10 @@ class Job:
     """One thing to build: what to run, and what proves it is already done."""
 
     __slots__ = ("key", "label", "row", "argv", "globs", "refresh_s",
-                 "priority", "sid", "stamp_globs")
+                 "priority", "sid", "stamp_globs", "nothing_refresh_s")
 
     def __init__(self, key, label, row, argv, globs, refresh_s, priority,
-                 sid=None, stamp_globs=None):
+                 sid=None, stamp_globs=None, nothing_refresh_s=None):
         self.key = key
         self.label = label
         self.row = row
@@ -176,6 +198,13 @@ class Job:
         self.sid = sid
         self.stamp_globs = list(stamp_globs or ())
         self.refresh_s = refresh_s
+        # How long a run that FINISHED WITH NOTHING TO MAKE holds the key.
+        # Defaults to the row's own window, which is the answer for every row
+        # that cannot report that outcome at all; recon overrides it, because
+        # "no aircraft has flown it" moves on a completely different clock
+        # from "the aircraft on station has transmitted again".
+        self.nothing_refresh_s = (refresh_s if nothing_refresh_s is None
+                                  else nothing_refresh_s)
         self.priority = priority
 
     def __repr__(self):                                # pragma: no cover
@@ -248,17 +277,28 @@ class Ledger:
             log.debug("ledger not saved (%s)", e)
         return self
 
-    def record(self, key, ok, now=None):
-        self.entries[key] = {"t": float(now if now is not None else time.time()),
-                             "ok": bool(ok)}
+    def record(self, key, ok, now=None, nothing=False):
+        """Book an attempt. `nothing` marks the third outcome -- a run that
+        finished cleanly with nothing to make -- which is a success to `ok`
+        but answers to its own refresh window (see Job.nothing_refresh_s).
+        The flag is only written when true, so an older ledger and a row that
+        never reports the outcome both read back as the plain success they
+        are."""
+        ent = {"t": float(now if now is not None else time.time()),
+               "ok": bool(ok)}
+        if nothing:
+            ent["nothing"] = True
+        self.entries[key] = ent
         return self.save()
 
     def held_until(self, job, now, superseded=False):
         """When `job` may next be attempted, from the attempt record alone.
 
         A successful attempt holds the key for the product's own refresh
-        window; a failed one for the shorter fail leash. Returns 0.0 for a key
-        that has never been tried.
+        window; a failed one for the shorter fail leash; one that finished
+        with nothing to make for the job's `nothing_refresh_s`, which is the
+        same window for every row but recon. Returns 0.0 for a key that has
+        never been tried.
 
         `superseded` says the product on disk quotes a replaced advisory. A run
         that "succeeded" into a stale cone has not really succeeded, so it may not
@@ -277,7 +317,12 @@ class Ledger:
             # A clock that ran backwards (or a ledger copied from another
             # machine) would otherwise hold a key for years. Distrust it.
             return 0.0
-        hold = job.refresh_s if ent.get("ok") else RETRY_FAIL_S
+        if not ent.get("ok"):
+            hold = RETRY_FAIL_S
+        elif ent.get("nothing"):
+            hold = getattr(job, "nothing_refresh_s", job.refresh_s)
+        else:
+            hold = job.refresh_s
         if superseded:
             hold = min(hold, RETRY_FAIL_S)
         return when + hold
@@ -677,7 +722,7 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
     jobs = []
 
     def _add(key, label, row, script_key, args, globs, refresh_s, priority,
-             sid=None, stamps=None):
+             sid=None, stamps=None, nothing_refresh_s=None):
         if row not in rows:
             return
         script = script_for(script_key)
@@ -685,7 +730,8 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
             log.debug("auto-build: no script for %s (%s)", key, script_key)
             return
         jobs.append(Job(key, label, row, [python, script] + list(args),
-                        globs, refresh_s, priority, sid=sid, stamp_globs=stamps))
+                        globs, refresh_s, priority, sid=sid, stamp_globs=stamps,
+                        nothing_refresh_s=nothing_refresh_s))
 
     # --- per storm, strongest first ------------------------------------
     for rank, (sid, name, _vmax) in enumerate(build_order(storms)):
@@ -734,12 +780,20 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
         # common case is a storm no aircraft has flown, where the run
         # correctly writes nothing, and a file-only rule would re-fly it
         # every launch forever.
+        #
+        # The two windows are the whole point of this row. A flown storm is
+        # followed at HDOB speed (REFRESH_RECON_S) so the plot keeps up with
+        # the aircraft; an unflown one falls back to the six-hour question
+        # "has anyone been tasked yet" (REFRESH_RECON_NOTHING_S) rather than
+        # re-reading the archive three times an hour for a storm no plane has
+        # ever pointed at.
         if basin in ("AL", "EP", "CP"):
             _add(f"recon:{sid}", f"Aircraft recon · {pretty}", "recon",
                  "tc_recon",
                  ["plot", "--basin", "atl" if basin == "AL" else "epac",
                   "--product", "both", "--storm", sid],
-                 [], REFRESH_DIAG_S, band + 5)
+                 [], REFRESH_RECON_S, band + 5,
+                 nothing_refresh_s=REFRESH_RECON_NOTHING_S)
 
     # --- per basin ------------------------------------------------------
     # The basins that always get one, plus any basin with something alive in
@@ -874,7 +928,7 @@ def summarize(jobs):
 # WITHOUT having built a Job for it — crediting a hand-made product, and
 # saying out loud how long it is now crossed off for.
 ROW_REFRESH = {"track": REFRESH_TRACK_S, "diag": REFRESH_DIAG_S,
-               "recon": REFRESH_DIAG_S, "discussion": REFRESH_DISCUSSION_S,
+               "recon": REFRESH_RECON_S, "discussion": REFRESH_DISCUSSION_S,
                "outlook": REFRESH_BASIN_S, "shear": REFRESH_BASIN_S,
                "waves": REFRESH_BASIN_S, "sst": REFRESH_SLOW_S,
                "ace": REFRESH_SLOW_S,

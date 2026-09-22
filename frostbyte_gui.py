@@ -23078,7 +23078,13 @@ class WeatherLauncherApp(QMainWindow):
         result = fb_trop_auto.outcome(key, code)
         ok = result != "failed"
         try:
-            self._trop_auto_ledger().record(key, ok=ok)
+            # "nothing" is booked as its own outcome, not folded into plain
+            # success: recon follows an aircraft on station every twenty
+            # minutes, but a storm nobody has flown is only worth re-asking
+            # about every six hours, and the ledger is where those two windows
+            # are told apart (fb_trop_auto.Job.nothing_refresh_s).
+            self._trop_auto_ledger().record(key, ok=ok,
+                                            nothing=(result == "nothing"))
         except Exception:                            # noqa: BLE001
             pass
         label = job.label if job is not None else key

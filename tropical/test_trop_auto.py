@@ -673,9 +673,12 @@ def test_a_failed_build_stays_a_failure(win):
 
 
 def _recon_job(sid="AL982026"):
+    """Built with the same two windows the planner gives the row, so a test
+    that leans on the hold is testing what actually ships."""
     return T.Job(f"recon:{sid}", f"Aircraft recon · INVEST ({sid})", "recon",
                  ["python3", "tc_recon.py", "plot", "--basin", "atl",
-                  "--product", "both", "--storm", sid], [], T.REFRESH_DIAG_S, 5)
+                  "--product", "both", "--storm", sid], [], T.REFRESH_RECON_S, 5,
+                 nothing_refresh_s=T.REFRESH_RECON_NOTHING_S)
 
 
 def test_a_storm_no_aircraft_has_flown_is_not_a_failure(win):
@@ -692,11 +695,68 @@ def test_a_storm_no_aircraft_has_flown_is_not_a_failure(win):
     led = T.Ledger(win._trop_auto_led.path)
     assert led.entries["recon:AL982026"]["ok"] is True
     t = led.entries["recon:AL982026"]["t"]
-    assert led.held_until(_recon_job(), t) == t + T.REFRESH_DIAG_S, (
-        "held for the row's own window, not the fail leash")
+    assert led.held_until(_recon_job(), t) == t + T.REFRESH_RECON_NOTHING_S, (
+        "held for the unflown window, not the fail leash and not the short "
+        "on-station window")
     assert "failed" not in win.trop_auto_status.text
     assert "nothing to make" in win.trop_auto_status.text
     assert not any("✘" in m or "failed" in m for m in win.said), win.said
+
+
+def test_a_flown_storm_is_followed_at_hdob_speed(win):
+    """The bug this window exists for. Recon used to ride REFRESH_DIAG_S, the
+    shear diagnostic's six hours -- but a shear map is rebuilt from a model
+    cycle that is only reissued every six hours, while an aircraft on station
+    transmits a fresh HDOB set every ten minutes and each one EXTENDS the
+    mission already on screen. Live on POLO 2026-09-22 that meant the plot in
+    the tab was drawn from HDOB 16 (through 1816Z) while NOAA3 was
+    transmitting HDOB 42 (through 2246Z): four and a half hours of the sortie
+    missing, including every eyewall pass and the 889-hPa fix, against a
+    ~5-second rebuild.
+    """
+    import tc_recon
+    win._trop_auto_plan = lambda **k: [_recon_job()]
+    win._trop_auto_tick()
+    win._trop_auto_done("recon:AL982026", 0)          # a mission WAS plotted
+    led = T.Ledger(win._trop_auto_led.path)
+    ent = led.entries["recon:AL982026"]
+    assert ent["ok"] is True
+    assert not ent.get("nothing"), "a built plot is not 'nothing to make'"
+    t = ent["t"]
+    assert led.held_until(_recon_job(), t) == t + T.REFRESH_RECON_S, (
+        "a storm being flown is followed on the short window")
+    assert T.REFRESH_RECON_S <= 30 * 60, (
+        "HDOB lands every 10 minutes; a window past ~30 min shows a stale pass")
+
+
+def test_the_two_recon_windows_come_off_the_ledger_not_the_job(win):
+    """Both outcomes are ok=True and both use the same Job, so the ledger
+    entry is the only thing that can tell them apart. An entry written before
+    this split (no 'nothing' key) reads back as the plain success it was."""
+    job = _recon_job()
+    led = T.Ledger(win._trop_auto_led.path)
+    led.record("recon:AL982026", ok=True, now=NOW, nothing=True)
+    assert led.held_until(job, NOW) == NOW + T.REFRESH_RECON_NOTHING_S
+    led.record("recon:AL982026", ok=True, now=NOW, nothing=False)
+    assert led.held_until(job, NOW) == NOW + T.REFRESH_RECON_S
+    assert "nothing" not in led.entries["recon:AL982026"], (
+        "the flag is only written when true, so old ledgers still read")
+    led.record("recon:AL982026", ok=False, now=NOW, nothing=True)
+    assert led.held_until(job, NOW) == NOW + T.RETRY_FAIL_S, (
+        "a failure is a failure however it was labelled")
+    # Every other row has one window, and it is the row's own.
+    plain = T.Job("track:AL052026", "t", "track", ["python3", "x.py"], [],
+                  T.REFRESH_TRACK_S, 1)
+    assert plain.nothing_refresh_s == T.REFRESH_TRACK_S
+
+
+def test_the_planner_wires_both_recon_windows(empty_tree):
+    """The constants only matter if the row the planner builds carries them."""
+    jobs = plan([("AL052026", "FIONA", 90)], str(empty_tree), rows=("recon",))
+    recon = [j for j in jobs if j.key == "recon:AL052026"]
+    assert recon, "an Atlantic storm gets a recon row"
+    assert recon[0].refresh_s == T.REFRESH_RECON_S
+    assert recon[0].nothing_refresh_s == T.REFRESH_RECON_NOTHING_S
 
 
 def test_nothing_to_make_is_only_spoken_by_the_rows_that_say_it():
