@@ -12467,19 +12467,31 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                    || "#aee6ff";
       var muted = (typeof TH === "object" && TH && TH.muted) || "#7f97ad";
       x.textBaseline = "top";
-      /* the title block, left */
+      /* the title block, left -- every row the screen's #tl carries: the
+         title, the source line, the valid time and the credit (Evan,
+         2026-09-22: "Chart by Evan J. Lane · FROSTBYTE" belongs on every
+         product; this copy used to stop after the source line, so a raw
+         capture was the one picture of the page without it) */
       var t1 = (document.getElementById("title") || {}).textContent || "";
-      var t2 = (document.getElementById("sub") || {}).textContent || "";
-      x.font = f1; var w1 = x.measureText(t1).width;
-      x.font = f2; var w2 = x.measureText(t2).width;
+      var rows = [], ids = ["sub", "valid", "brand"], ri;
+      for (ri = 0; ri < ids.length; ri++) {
+        var rt = ((document.getElementById(ids[ri]) || {}).textContent
+                  || "").trim();
+        if (rt) { rows.push(rt); }
+      }
+      x.font = f1; var w1 = x.measureText(t1).width, w2 = 0;
+      x.font = f2;
+      for (ri = 0; ri < rows.length; ri++) {
+        w2 = Math.max(w2, x.measureText(rows[ri]).width);
+      }
       var bw = Math.max(w1, w2) + pad * 2;
-      var bh = padY * 2 + 17 * s + (t2 ? 13 * s : 0);
+      var bh = padY * 2 + 17 * s + rows.length * 13 * s;
       plate(12 * s, top, bw, bh);
       x.font = f1; x.fillStyle = accent;
       x.fillText(t1, 12 * s + pad, top + padY);
-      if (t2) {
-        x.font = f2; x.fillStyle = muted;
-        x.fillText(t2, 12 * s + pad, top + padY + 17 * s);
+      x.font = f2; x.fillStyle = muted;
+      for (ri = 0; ri < rows.length; ri++) {
+        x.fillText(rows[ri], 12 * s + pad, top + padY + 17 * s + ri * 13 * s);
       }
       /* the key -- the meteorological half of #keys, whichever one this
          page is wearing.

@@ -1243,6 +1243,21 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
     fig.text(0.07, 0.885, f"latest volume {vstr}  ·  NVW  ·  "
              "NWS WSR-88D Level III via Unidata  ·  barbs in kt, "
              "colored by speed", color='#9ab', fontsize=9)
+    # The house credit, in the accent at the top right on the second row --
+    # where every minimal-look product carries it (Evan, 2026-09-22: "Chart
+    # by Evan J. Lane" and FROSTBYTE "in the second row in the cyan text top
+    # right"). This panel keeps its own two rows rather than the house
+    # header: it is read inside the radar page, and the width-scaled minimal
+    # row would cut its 15-pt title nearly in half.
+    try:
+        from fb_banner import LITE_BRAND as _credit
+    except Exception:                                    # noqa: BLE001
+        _credit = "Chart by Evan J. Lane  \u00b7  FROSTBYTE"
+    # 0.96, not the axes' 0.97: the save is a tight crop, and the frame's
+    # right spine IS the image edge -- flush with it, the last letter's ink
+    # would be shaved.
+    fig.text(0.96, 0.885, _credit, color=GLASS_ACCENT, fontsize=9,
+             ha='right')
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
     fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0)

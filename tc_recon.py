@@ -1858,16 +1858,25 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
     plate_top = 1.0 - _gap_in / fig_height
     plate_bot = 1.0 - (_gap_in + _plate_h_in) / fig_height
     title_y = 0.5 * (plate_top + plate_bot)
+    # The plate, its two rows and the emblem are the LEGACY header: lifted
+    # and replaced by the house header below, exactly as the shear close-up
+    # this layout was copied from does. Without the swap this was the one
+    # tropical chart still wearing the old glass plate in the minimal look,
+    # and the only one with no "Chart by Evan J. Lane · FROSTBYTE" up top
+    # (Evan, 2026-09-22: "double check now for the rest").
+    _hdr_mark = fb_banner.mark(fig)
     fig.add_artist(FancyBboxPatch((ax_x0 - 0.006, plate_bot), 0.62, plate_top - plate_bot,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT,
                    linewidth=2.0, zorder=8, mutation_aspect=0.5))
     storm_disp = mi.storm.title() if mi.storm else "Unknown"
-    fig.text(ax_x0 + 0.005, title_y + 0.21 / fig_height,
-             f"Hurricane Hunter Recon — {storm_disp}  ·  {mi.callsign} mission {mi.mission_id}",
+    _title = (f"Hurricane Hunter Recon — {storm_disp}  ·  "
+              f"{mi.callsign} mission {mi.mission_id}")
+    _sub = _mission_subtitle(mi)
+    fig.text(ax_x0 + 0.005, title_y + 0.21 / fig_height, _title,
              fontsize=14.5, fontweight="bold", color="white", va="center", ha="left",
              path_effects=TEXT_OUTLINE, zorder=9)
-    fig.text(ax_x0 + 0.005, title_y - 0.28 / fig_height, _mission_subtitle(mi),
+    fig.text(ax_x0 + 0.005, title_y - 0.28 / fig_height, _sub,
              fontsize=11, fontweight="bold", color=GLASS_ACCENT, va="center",
              ha="left", path_effects=TEXT_OUTLINE, zorder=9)
 
@@ -1881,6 +1890,9 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
             badge_left = got
     except Exception:
         pass
+    # byline=None: this family keeps its credit line at the bottom.
+    fb_banner.replace_legacy_header(fig, _title, _sub, marker=_hdr_mark,
+                                    byline=None)
 
     # Legend under the badge -- only what this mission actually drew.
     # The track label carries the framing: on a deployed sortie the grey line
@@ -1958,8 +1970,12 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
              "Data: NOAA / USAF 53rd WRS aircraft reconnaissance — "
              "High-Density Obs (HDOB) & Vortex Data Messages via NHC",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
-    fig.text(ax_x0 + ax_w, 0.03 / fig_height, "created by: Evan J. Lane",
-             ha="right", va="bottom", fontsize=7.5, color=BYLINE_GRAY)
+    # The broadcast plate's only credit (it is drawn byline=None). The
+    # minimal look's header row already says "Chart by Evan J. Lane ·
+    # FROSTBYTE", so there this was the credit twice (Evan, 2026-09-22).
+    if not fb_banner.lite():
+        fig.text(ax_x0 + ax_w, 0.03 / fig_height, "created by: Evan J. Lane",
+                 ha="right", va="bottom", fontsize=7.5, color=BYLINE_GRAY)
 
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)   # map = margins only
@@ -2846,8 +2862,11 @@ def plot_recon_dropsheet(mi, out_dir=OUTPUT_DIR, max_cells=40):
     fig.text(x0m, 0.014, f"T (red) · Td (green) · common frame "
                          f"{p_bot:.0f}–{p_top:.0f} hPa · magenta title = eye/center drop",
              ha="left", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
+    # The old byline tail only where the header row does not already carry
+    # the credit (the minimal look's "Chart by Evan J. Lane · FROSTBYTE").
     fig.text(x1m, 0.014, "Data: NOAA / USAF recon dropsondes (TEMP DROP) via NHC"
-                         "  ·  created by: Evan J. Lane",
+                         + ("" if fb_banner.lite()
+                            else "  ·  created by: Evan J. Lane"),
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)   # multi-skew sheet → margins only

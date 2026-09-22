@@ -425,8 +425,12 @@ async def shear_map_WPAC(output_path):
              'Shear: GFS 0.25° analysis  ·  Invests: JTWC ABPW10  ·  '
              'Background: Himawari-9 GeoColor (CIRA SLIDER)',
              ha='right', va='bottom', fontsize=8.5, color=BYLINE_GRAY)
-    fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
-             ha='right', va='bottom', fontsize=7.5, color=BYLINE_GRAY)
+    # The broadcast plate's only credit (it is drawn byline=None). The
+    # minimal look's header row already says "Chart by Evan J. Lane ·
+    # FROSTBYTE", so there this was the credit twice (Evan, 2026-09-22).
+    if not fb_banner.lite():
+        fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
+                 ha='right', va='bottom', fontsize=7.5, color=BYLINE_GRAY)
 
     out_dir, out_file = os.path.split(output_path)
     base_name, ext = os.path.splitext(out_file)

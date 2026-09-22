@@ -39,6 +39,28 @@ main{position:relative}
      cursor:grab; overflow:hidden}
 #sky.drag{cursor:grabbing}
 #sky canvas{position:absolute; inset:0; width:100%; height:100%}
+/* THE DATA BAR: the strip the satellite and radar frames carry along their
+   foot, on the sky (Evan, 2026-09-22: "a black band in the dome astro product
+   that shows the location, time/date, and anything else needed ... like the
+   satellite and radar have"). Black band, cyan lid, ONE centred monospace
+   line -- what this is and from where, then when, then the house credit --
+   so a screenshot of the sky with the column and the rail cropped away still
+   says where it was standing and what minute it was.
+   Its height comes out of the CANVAS, not over it: the dome is fitted to
+   the canvas box, and a band laid across it would cut the southern horizon
+   off, the same thing the satellite strip learned on the full disk. The
+   canvas stays pinned to the top, so every pointer offset (measured from the
+   box's top-left) is exactly what it was. */
+#sky{--fbbar:24px}
+#sky canvas{height:calc(100% - var(--fbbar))}
+#databar{
+  position:absolute; left:0; right:0; bottom:0; height:var(--fbbar);
+  box-sizing:border-box; padding:0 10px; background:#000;
+  border-top:1.5px solid #00BFFF; color:#00BFFF;
+  font:11px "DejaVu Sans Mono", Consolas, monospace;
+  line-height:calc(var(--fbbar) - 1.5px); text-align:center;
+  white-space:nowrap; overflow:hidden; pointer-events:none;
+}
 /* THE COLUMN HAS A HEIGHT BUDGET, and it is spent in order. Docked in the
    Space & Astro tab the page gets about 500 pixels between the toolbar and
    the rail, and the observer line, a 330-pixel globe and the upstream panel
@@ -141,7 +163,7 @@ main{position:relative}
 #rail button.on{background:#1a5f7a; border-color:var(--accent)}
 /* ---------- the compass strip, horizon view only ---------- */
 #fovnote{
-  position:absolute; left:8px; bottom:8px; font-size:11px; color:#8fa8bd;
+  position:absolute; left:8px; bottom:calc(var(--fbbar) + 8px); font-size:11px; color:#8fa8bd;
   background:rgba(5,7,13,.7); border:1px solid rgba(120,150,180,.25);
   border-radius:4px; padding:3px 7px; pointer-events:none;
   font-variant-numeric:tabular-nums;
@@ -204,6 +226,7 @@ main{position:relative}
       <canvas id="skycv"></canvas>
       <div id="fovnote"></div>
       <div id="hint"></div>
+      <div id="databar"></div>
     </div>
     <div id="earthpane">
       <div id="where">
@@ -5466,6 +5489,63 @@ function redraw() {
     MODE === "horizon"
       ? "drag to look around · scroll to zoom · click for details"
       : "click a star, planet or smudge · click the earth to move";
+  furniture("data bar", function () {
+    renderDataBar((named ? D.observer.label + "  " : "") + ll, sa);
+  });
+}
+
+/* ---- the data bar (see #databar in the CSS) ------------------------- */
+/* fb_banner.LITE_BRAND, word for word: the credit every FrostByte picture
+   carries, in its own casing after the capitals. */
+var FB_CREDIT = "Chart by Evan J. Lane  \u00b7  FROSTBYTE";
+/* The instant the way every chart header writes it (fb_valid_time.enrich):
+   weekday, date, year, the Z time, then this machine's local clock. The
+   OBSERVER's zone is not in the payload -- the pin can be dropped anywhere
+   -- so "local" is the reader's, as it is on every other product. */
+function barWhen(t) {
+  var d = new Date(t * 1000);
+  function p2(n) { return (n < 10 ? "0" : "") + n; }
+  var z = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()] +
+    " " + p2(d.getUTCDate()) + " " +
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+     "Oct", "Nov", "Dec"][d.getUTCMonth()] + " " + d.getUTCFullYear() +
+    " \u00b7 " + p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + "Z";
+  var tz = "";
+  try {
+    var parts = new Intl.DateTimeFormat("en-US", {timeZoneName: "short"})
+      .formatToParts(d);
+    for (var i = 0; i < parts.length; i++)
+      if (parts[i].type === "timeZoneName") tz = parts[i].value;
+  } catch (e) { tz = ""; }
+  if (tz === "UTC" || tz === "GMT") return z;
+  return z + " \u00b7 " + p2(d.getHours()) + p2(d.getMinutes()) +
+    (tz ? " " + tz : " local");
+}
+var _barKey = "";
+function renderDataBar(place, sa) {
+  var el = document.getElementById("databar");
+  if (!el) return;
+  var view = MODE === "horizon"
+    ? "Horizon, looking " + compass(LOOK.az) + " " + LOOK.az.toFixed(0) +
+      "\u00b0"
+    : "Dome";
+  var sun = "Sun " + sa.toFixed(0) + "\u00b0 " +
+    (sa > 0 ? "up" : sa > -6 ? "civil twilight" : sa > -12
+     ? "nautical twilight" : sa > -18 ? "astronomical twilight" : "night");
+  var line = ("Live Sky \u00b7 " + view + " \u00b7 " + place + " \u00b7 " +
+              sun + "  |  " + barWhen(T)).toUpperCase() +
+             "  |  " + FB_CREDIT;
+  /* Set smaller to fit rather than cut: one measurement, because the face
+     is monospace and its width scales with its size. Only when the line or
+     the width changed -- a pan rewrites the bearing every frame. */
+  var key = line + "\n" + el.clientWidth;
+  if (key === _barKey) return;
+  _barKey = key;
+  el.textContent = line;
+  el.style.fontSize = "11px";
+  var avail = el.clientWidth - 20, need = el.scrollWidth - 20;
+  if (need > avail && avail > 0)
+    el.style.fontSize = Math.max(7, 11 * avail / need).toFixed(2) + "px";
 }
 
 /* ---- and the thing that makes it a clock ---------------------------- */

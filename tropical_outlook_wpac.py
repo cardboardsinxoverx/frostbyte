@@ -892,8 +892,12 @@ async def tropical_outlook_WPAC(output_path):
 
             # Creator credit, bottom right: the badge-left slot the other
             # FrostByte charts use is occupied by the legend on this layout.
-            fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
-                     ha='right', va='bottom', fontsize=7.5, color='#9AA0A6')
+            # The broadcast plate's only credit (it is drawn byline=None). The
+            # minimal look's header row already says "Chart by Evan J. Lane ·
+            # FROSTBYTE", so there this was the credit twice (Evan, 2026-09-22).
+            if not fb_banner.lite():
+                fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
+                         ha='right', va='bottom', fontsize=7.5, color='#9AA0A6')
 
             # --- SAVE ---
             out_dir2, out_file = os.path.split(output_path)

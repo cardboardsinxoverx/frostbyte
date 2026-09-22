@@ -4096,3 +4096,25 @@ def test_an_aurora_frame_is_not_a_full_frame_blur(tmp_path, sky_at):
     """ % base["clock"]["now"])
     assert got["blits"] >= 1, "the tick never drew the aurora: %r" % got
     assert got["blurs"] == [], got
+
+
+def test_the_sky_page_carries_the_house_credit_in_its_data_bar():
+    """Evan, 2026-09-22: "a black band in the dome astro product that shows
+    the location, time/date, and anything else needed ... like the satellite
+    and radar have". The sky draws its own strip along the foot of the view
+    -- place, view, Sun state, the instant, then the credit -- and its copy
+    of the credit has to match fb_banner.LITE_BRAND, which is what every
+    other product's header row says."""
+    import fb_banner
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    assert 'id="databar"' in src, "the sky lost its data bar"
+    assert 'var FB_CREDIT = "' + fb_banner.LITE_BRAND.replace(
+        "·", "\\u00b7") + '";' in src, "the page's credit has drifted"
+    # The strip takes its height out of the CANVAS rather than lying over it:
+    # a band across the dome would cut the southern horizon off.
+    assert "#sky canvas{height:calc(100% - var(--fbbar))}" in src
+    # One line, and the credit is last on it.
+    assert 'barWhen(T)).toUpperCase() +' in src
+    assert '"  |  " + FB_CREDIT;' in src

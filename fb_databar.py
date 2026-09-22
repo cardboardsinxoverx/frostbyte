@@ -28,6 +28,16 @@ a borrowed strip. Pure black behind it, not the figure's near-black slate: the
 bar has to be a hard edge under the imagery, and #0B0E14 against a night ocean
 is no edge at all.
 
+THE CREDIT RIDES AT THE END OF THE LINE. Evan, 2026-09-22: every picture that
+leaves FrostByte carries "Chart by Evan J. Lane  ·  FROSTBYTE" (fb_banner.
+LITE_BRAND), and the bare imagery -- the simple-style satellite and radar
+frames, the sector map's saves, the radar page's loops -- has no header to put
+it in, so it goes here, in the strip's own cyan ("make the text cyan blue").
+Same line, after the caption and the same pipe, so it is still ONE centred
+line that sets smaller as a whole. Kept in its own casing: it is a signature,
+not a designator. `credit=False` for a strip drawn under a header that already
+carries it (sat.frost_databar).
+
 IT IS NOT THE HEADER AGAIN. The banner across the top is branding — emblem,
 byline, a title set large enough to read from across a room. This is the
 caption: small, flat, and complete. They carry the same two strings on purpose,
@@ -40,7 +50,7 @@ import os as _os
 
 from matplotlib.patches import Rectangle
 
-from fb_banner import BANNER_ACCENT
+from fb_banner import BANNER_ACCENT, LITE_BRAND
 
 # The bar's height as a fraction of the figure's WIDTH -- keyed off width for
 # the same reason fb_banner.H_PER_WIDTH is, so a 30-inch canvas gets the same
@@ -56,6 +66,7 @@ _TEXT_H = 0.46
 _PAD_X_IN = 0.14        # inset from the bar's ends, the fit's only hard limit
 _RULE_LW = 1.2          # the cyan hairline along the bar's top edge
 _SEP = "  |  "          # what joins the identity to the valid time
+CREDIT = LITE_BRAND     # the house credit, last on the line (see above)
 # Over the imagery, the geography and the radar blend; under the sector/legend
 # furniture the map draws at 50+. The strip is part of the picture, not a label
 # floating above the whole plate.
@@ -180,6 +191,18 @@ def bar_text(ident, valid, res=None):
     return _caps(_SEP.join(parts))
 
 
+def strip_line(ident, valid, res=None, credit=True):
+    """What the strip actually SETS: bar_text's caption, then the house
+    credit after the same pipe -- unless `credit` is off or there is no
+    caption (a strip with nothing to say is not drawn at all, credit or no).
+    bar_text stays the caption alone: sector_map keeps a copy of that rule
+    and test_sat_preview pins the two against each other."""
+    line = bar_text(ident, valid, res)
+    if line and credit:
+        line = f"{line}{_SEP}{CREDIT}"
+    return line
+
+
 # The dpi the family SAVES at: 200 for the satellite plates and the plain
 # pictures, 140 for the radar, world-radar and meso products. Both are measured
 # and the WIDEST wins, so one strip fits whichever of them writes it -- see
@@ -249,7 +272,7 @@ def _fit(fig, text, span_frac, start_pt, floor_pt=3.5):
 
 
 def draw_on_axes(ax, ident, valid, *, res=None, h_in=None, accent=BANNER_ACCENT,
-                 face="#000000"):
+                 face="#000000", credit=True):
     """Lay the data bar along the bottom edge of `ax` -- inside the map frame,
     which is where COD's sits and what makes it survive a crop down to the
     picture. On a map axes it takes its band out of the view rather than out of
@@ -262,6 +285,8 @@ def draw_on_axes(ax, ident, valid, *, res=None, h_in=None, accent=BANNER_ACCENT,
     ident -- what this is: bird, sector, channel.
     valid -- when it is good for.
     res   -- how finely it is sampled ("2.0 km"); joins the identity half.
+    credit -- end the line with the house credit (see the module docstring);
+              off only where a header over the picture already carries it.
 
     The two are joined into ONE line and centred, which is how COD's reads and
     what keeps the strip legible when the map is narrow: split left and right, a
@@ -272,7 +297,7 @@ def draw_on_axes(ax, ident, valid, *, res=None, h_in=None, accent=BANNER_ACCENT,
     switched off or there is nothing to put in it."""
     if not enabled():
         return 0.0
-    line = bar_text(ident, valid, res)
+    line = strip_line(ident, valid, res, credit=credit)
     if not line:
         return 0.0
 

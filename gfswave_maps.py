@@ -953,10 +953,16 @@ def render_point(lat, lon, hours='0-120/6', output=None):
     now_utc = datetime.now(timezone.utc)
     title_main = (f"Point Wave & Swell Forecast — {abs(lat):.2f}°{hemi_ns}, "
                   f"{abs(lon):.2f}°{hemi_ew}\nGFS-Wave {cycle:%Y-%m-%d %HZ} cycle")
+    _plotted = (f"Plotted {now_utc:%d/%H%MZ}  ·  "
+                f"{len(T)} forecast hours to F{fhrs[-1]:03d}")
+    # Everything from here to the byline is the LEGACY header, lifted and
+    # replaced by the house one below like every other specialty plot: it
+    # was the one GFS-Wave product with no "Chart by Evan J. Lane ·
+    # FROSTBYTE" row in the minimal look (Evan, 2026-09-22).
+    _hdr_mark = fb_banner.mark(fig)
     fig.text(0.07, 0.955, title_main, fontsize=15, fontweight='bold', color='white',
              va='top', ha='left', path_effects=_TEXT_OUTLINE)
-    fig.text(0.07, 0.888, f"Plotted {now_utc:%d/%H%MZ}  ·  "
-             f"{len(T)} forecast hours to F{fhrs[-1]:03d}", fontsize=10,
+    fig.text(0.07, 0.888, _plotted, fontsize=10,
              fontweight='bold', color=GLASS_ACCENT, va='top', ha='left',
              path_effects=_TEXT_OUTLINE)
     # Box spans below the "Plotted" line (bottom ~0.874) and above the title top
@@ -972,6 +978,10 @@ def render_point(lat, lon, hours='0-120/6', output=None):
             pass
     fig.text(0.95, 0.875, "created by: Evan J. Lane", ha='right', va='top',
              fontsize=7, color='#9AA0A6')
+    _t1, _, _t2 = title_main.partition("\n")
+    fb_banner.replace_legacy_header(
+        fig, _t1, "   ·   ".join(b for b in (_t2, _plotted) if b),
+        marker=_hdr_mark)
 
     output = output or os.path.join(OUTPUT_DIR, f"gfswave_point_{lat:.1f}_{lon:.1f}.png")
     os.makedirs(os.path.dirname(output) or '.', exist_ok=True)

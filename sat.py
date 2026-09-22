@@ -452,7 +452,12 @@ def frost_databar(ax, title_top, title_bottom, enabled=True, res=None):
     if not enabled:
         return 0.0
     try:
-        return fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res)
+        # credit=False: this strip is drawn by _frost_title_header, under a
+        # header that already carries "Chart by Evan J. Lane · FROSTBYTE" (or
+        # the legacy byline). The bare picture's strip (save_bare_image) is
+        # the one with no header over it, and keeps the credit.
+        return fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res,
+                                       credit=False)
     except Exception as e:
         logging.warning(f"Data bar skipped: {e}")
         return 0.0

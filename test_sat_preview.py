@@ -2730,3 +2730,102 @@ def test_an_abandoned_block_is_not_a_missing_one(monkeypatch):
     assert got is None
     assert blocks == [3], blocks                   # one block, no walk
     assert sum(net.asked.values()) <= sector_map._SLIDER_HTTP_CAP
+
+
+# ---------------------------------------------------------------------------
+# The house credit on the bare imagery
+#
+# Evan, 2026-09-22: every picture that leaves FrostByte carries "Chart by
+# Evan J. Lane · FROSTBYTE", and the simple-look satellite and radar frames
+# have no header to hold it -- so it closes the strip's own line, in the
+# strip's cyan ("make the text cyan blue"). The wording lives in
+# fb_banner.LITE_BRAND; sector_map keeps a copy for the no-matplotlib reason
+# its caption rule is copied, and these pin the copies to the source.
+# ---------------------------------------------------------------------------
+def test_the_strip_line_ends_with_the_house_credit():
+    import fb_banner
+    import fb_databar
+    ident, valid = "GOES-East Clean IR", "2026-08-06 22:30 UTC"
+    line = fb_databar.strip_line(ident, valid)
+    assert line.startswith(fb_databar.bar_text(ident, valid))
+    assert line.endswith(fb_banner.LITE_BRAND)
+    assert fb_databar._SEP + fb_banner.LITE_BRAND in line
+    # The caption itself is untouched -- sector_map's copy is pinned to it.
+    assert fb_banner.LITE_BRAND not in fb_databar.bar_text(ident, valid)
+    # Off for a strip drawn under a header that already credits it.
+    assert fb_databar.strip_line(ident, valid, credit=False) \
+        == fb_databar.bar_text(ident, valid)
+    # Nothing to caption is still nothing at all: no credit-only strip.
+    assert fb_databar.strip_line("", "") == ""
+
+
+def test_the_drawn_strip_carries_the_credit_in_its_own_cyan():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_banner
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])
+    fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14",
+                            "2026-08-06 22:30 UTC")
+    # Still ONE centred line (COD's convention), with the credit on its end.
+    assert len(ax.texts) == 1
+    t = ax.texts[0]
+    assert t.get_text().endswith(fb_banner.LITE_BRAND)
+    assert t.get_color() == fb_databar.BANNER_ACCENT
+    plt.close(fig)
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])
+    fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14",
+                            "2026-08-06 22:30 UTC", credit=False)
+    assert fb_banner.LITE_BRAND not in ax.texts[0].get_text()
+    plt.close(fig)
+
+
+def test_the_sat_header_leaves_the_credit_to_the_header():
+    """sat.frost_databar's strip is drawn UNDER _frost_title_header, which
+    carries the credit itself -- so that one asks for no credit and the two
+    do not say it twice. The bare picture (save_bare_image) draws its own
+    strip and keeps it."""
+    import inspect
+    import sat
+    src = inspect.getsource(sat.frost_databar)
+    assert "credit=False" in src, src
+
+
+def test_the_panels_copy_of_the_credit_matches_the_products():
+    import fb_banner
+    assert sector_map._DATABAR_CREDIT == fb_banner.LITE_BRAND
+
+
+def test_the_panel_strip_credits_and_gives_the_caption_up_first():
+    """The panel's strip ends with the credit like every other one. A tile
+    too narrow for the whole line sets smaller and then elides -- and what
+    gives its characters up is the CAPTION: the full caption still reads in
+    the line under the map, while the credit is only ever on the picture."""
+    from PyQt6.QtGui import QFont, QFontMetricsF
+
+    f = QFont("DejaVu Sans Mono")
+    f.setPointSizeF(sector_map.MapPanel._BAR_PT_MIN)
+    fm = QFontMetricsF(f)
+    cap = sector_map._databar_line("GOES-East · Clean IR Window (10.3 µm)",
+                                   "2026-08-06 22:30 UTC")
+    whole = fm.horizontalAdvance(
+        f"{cap}{sector_map._DATABAR_SEP}{sector_map._DATABAR_CREDIT}")
+
+    # Room for everything: the whole line, caption first, credit last.
+    wide = sector_map._databar_fit_text(fm, cap, whole + 40)
+    assert wide.startswith(cap) and wide.endswith(sector_map._DATABAR_CREDIT)
+
+    # A region tile: the caption is cut, the credit survives whole.
+    tight = sector_map._databar_fit_text(fm, cap, whole * 0.6)
+    assert tight.endswith(sector_map._DATABAR_CREDIT), tight
+    assert not tight.startswith(cap), "the caption was not the part cut"
+    assert fm.horizontalAdvance(tight) <= whole * 0.6 + 1.0
+
+    # Narrower than the credit alone: the whole line elides, as it always did.
+    crumb = sector_map._databar_fit_text(fm, cap, 60.0)
+    assert fm.horizontalAdvance(crumb) <= 61.0

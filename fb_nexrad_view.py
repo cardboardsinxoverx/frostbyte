@@ -34,6 +34,14 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
 import nexrad_overlay
 
 SCREEN_DPI = nexrad_overlay.SCREEN_DPI
+# The house credit, closing the data bar's line (Evan, 2026-09-22: the bare
+# radar frames carry "Chart by Evan J. Lane · FROSTBYTE" in the strip's cyan).
+# A COPY of fb_banner.LITE_BRAND -- fb_banner imports matplotlib, which the
+# pane must not pay for -- pinned against it by test_radar_nexrad. Added HERE,
+# at paint time, not baked into the overlay: every frame cached before today
+# carries a caption-only line, and a loop mixing the two would flicker.
+CREDIT = "Chart by Evan J. Lane  \u00b7  FROSTBYTE"
+BAR_SEP = "  |  "
 PX_PER_PT = SCREEN_DPI / 72.0
 # ZoomPanImage._FILL_SLACK: how far a frame's shape may be from the pane's
 # and still FILL it (crop the long way) rather than be fitted whole.
@@ -780,6 +788,17 @@ def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False):
                 p.drawEllipse(c, half / 2.0, half / 2.0)
 
 
+def credited(line):
+    """`line` with the house credit closing it -- the strip's caption is
+    written by radar_nexrad and cached in the overlay beside each frame, so
+    the credit is added HERE, as the pane paints, rather than baked: every
+    frame cached before 2026-09-22 carries a caption-only line and a loop
+    mixing the two would flicker."""
+    if not line or CREDIT in line:
+        return line
+    return f"{line}{BAR_SEP}{CREDIT}"
+
+
 def bar_height(ov):
     """The data bar's height on the pane, in logical px (0: no bar)."""
     bar = ov.bar if ov is not None else None
@@ -798,7 +817,7 @@ def _paint_bar(p, bar, w, h, sprites):
     rule = max(float(bar.get("rule") or 1.2) / 72.0,
                0.02 * float(bar["h"])) * SCREEN_DPI
     p.fillRect(QRectF(0.0, top, w, rule), accent)
-    line = str(bar.get("line") or "")
+    line = credited(str(bar.get("line") or ""))
     if not line:
         return
     fam = bar.get("family") or ["DejaVu Sans Mono", "monospace"]

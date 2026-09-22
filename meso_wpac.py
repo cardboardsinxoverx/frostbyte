@@ -200,7 +200,7 @@ def _header(ax, title_top, title_bottom):
         pass
     pos = ax.get_position()
     title_top, title_bottom = _hour_to_blue_row(title_top, title_bottom)
-    return _fb_banner.draw_lite_banner(fig, title_top, title_bottom, pos.x0, pos.x1)
+    return _fb_banner.draw_lite_banner(fig, title_top, title_bottom, pos.x0, pos.x1, brand=_fb_banner.LITE_BRAND)
 
 
 def _storm_sid(storm_id):

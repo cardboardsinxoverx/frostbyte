@@ -1198,6 +1198,30 @@ _DATABAR_SEP = "  |  "
 # whole unit is held, not just the sign: "µM" keeps the prefix but is
 # micromolar, and a wavelength is not a concentration.
 _DATABAR_KEEP = ("µm", "μm")
+# The house credit that closes the strip's line (Evan, 2026-09-22: the bare
+# imagery carries "Chart by Evan J. Lane · FROSTBYTE" in the strip's cyan). A
+# copy of fb_banner.LITE_BRAND for the same no-matplotlib reason as the rule
+# above; test_sat_preview pins the two together. It is NOT part of
+# _databar_line, which stays the caption fb_databar.bar_text is pinned to.
+_DATABAR_CREDIT = "Chart by Evan J. Lane  \u00b7  FROSTBYTE"
+
+
+def _databar_fit_text(fm, caption, avail):
+    """The strip's line as it will be DRAWN in `avail` px at `fm`'s size:
+    the caption, the pipe, the credit -- and when that is too long even at
+    the floor size, the CAPTION gives the characters up, not the credit. The
+    full caption still reads in the line under the map; the credit is only
+    ever on the picture. A tile too narrow for the credit alone elides the
+    whole line from the right, as before."""
+    tail = f"{_DATABAR_SEP}{_DATABAR_CREDIT}"
+    full = f"{caption}{tail}" if caption else _DATABAR_CREDIT
+    if fm.horizontalAdvance(full) <= avail:
+        return full
+    room = avail - fm.horizontalAdvance(tail)
+    if caption and room >= fm.horizontalAdvance("M" * 6):
+        return fm.elidedText(caption, Qt.TextElideMode.ElideRight,
+                             int(room)) + tail
+    return fm.elidedText(full, Qt.TextElideMode.ElideRight, int(avail))
 
 
 def _databar_line(ident, valid, res=None):
@@ -1311,13 +1335,14 @@ def stamp_frame_furniture(img, line):
                 f.setPointSizeF(MapPanel._BAR_PT)
                 avail = max(1.0, w - 2 * MapPanel._BAR_PAD)
                 fm = QFontMetricsF(f)
+                cap = line
+                line = f"{cap}{_DATABAR_SEP}{_DATABAR_CREDIT}"
                 adv = fm.horizontalAdvance(line)
                 if adv > avail:
                     f.setPointSizeF(max(MapPanel._BAR_PT_MIN,
                                         MapPanel._BAR_PT * avail / adv))
                     fm = QFontMetricsF(f)
-                    line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
-                                         int(avail))
+                    line = _databar_fit_text(fm, cap, avail)
                 p.setFont(f)
                 p.setPen(QColor(PAL["cyan"]))
                 p.drawText(QRect(0, h - bar_h, w, bar_h),
@@ -1675,16 +1700,15 @@ class MapPanel:
         f = text.font()
         f.setPointSizeF(self._BAR_PT)
         text.setFont(f)
-        full = self._bar_line
+        cap = self._bar_line
+        full = (f"{cap}{_DATABAR_SEP}{_DATABAR_CREDIT}" if cap
+                else _DATABAR_CREDIT)
         text.setText(full)
         w = text.boundingRect().width()
         if w > avail:
             f.setPointSizeF(max(self._BAR_PT_MIN, self._BAR_PT * avail / w))
             text.setFont(f)
-            metrics = QFontMetricsF(f)
-            if metrics.horizontalAdvance(full) > avail:
-                text.setText(metrics.elidedText(
-                    full, Qt.TextElideMode.ElideRight, int(avail)))
+            text.setText(_databar_fit_text(QFontMetricsF(f), cap, avail))
         br = text.boundingRect()
         text.setPos(self.x0 + (self.width - br.width()) / 2.0,
                     top + (self._BAR_H - br.height()) / 2.0)

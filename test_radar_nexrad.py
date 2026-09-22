@@ -1146,3 +1146,24 @@ def test_panel_frames_carry_layers_that_register(tmp_path, monkeypatch):
     same = np.all(F == C, axis=2)
     assert (I[same] == 0).mean() > 0.97, "an index where the echo is not"
 
+
+
+def test_the_radar_pane_strip_carries_the_house_credit():
+    """Evan, 2026-09-22: the bare radar frames carry "Chart by Evan J. Lane ·
+    FROSTBYTE" in the strip's cyan. The pane adds it as it PAINTS rather than
+    radar_nexrad baking it into the overlay: every frame cached before that
+    day holds a caption-only line, and a loop mixing the two would flicker.
+    The wording is a copy of fb_banner.LITE_BRAND (fb_banner imports
+    matplotlib, which the pane must not pay for); this is what stops it
+    drifting."""
+    import fb_banner
+    import fb_nexrad_view
+
+    assert fb_nexrad_view.CREDIT == fb_banner.LITE_BRAND
+    caption = "NEXRAD KHTX · BASE REFLECTIVITY  |  2026-08-06 22:30 UTC"
+    line = fb_nexrad_view.credited(caption)
+    assert line.startswith(caption) and line.endswith(fb_banner.LITE_BRAND)
+    # Said once: a frame whose caption already carries it is left alone.
+    assert fb_nexrad_view.credited(line) == line
+    # Nothing to say stays nothing -- no credit-only strip on an empty bar.
+    assert fb_nexrad_view.credited("") == ""

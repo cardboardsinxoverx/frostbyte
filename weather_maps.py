@@ -2628,9 +2628,20 @@ def _draw_map_header(fig, title, date_str, x0, width, badge_text, accent, ax,
             # fb_banner.strip_forecast_hour.
             _title = fb_banner.strip_forecast_hour(title)
         # badge_text is the word the old gel bar's badge carried; in this look
-        # it is the second row of the blue type at the top right.
+        # it is the second row of the blue type at the top right: Evan's byline
+        # plus the brand. A caller passing the legacy default 'FROSTBYTE' gets
+        # the house credit (LITE_BRAND); the 1000-500 mb thickness chart gets
+        # the Boxology Zenodo DOI credit; anything else is honored as given.
+        t_low = str(_title or "").lower()
+        is_thk = "thickness" in t_low or "1000-500" in t_low or "1000–500" in t_low or "1000 - 500" in t_low
+        if is_thk and badge_text in (None, "FROSTBYTE", fb_banner.LITE_BRAND, fb_banner.LITE_BRAND_THICKNESS):
+            _lite_brand = fb_banner.LITE_BRAND_THICKNESS
+        elif badge_text in (None, "FROSTBYTE", fb_banner.LITE_BRAND):
+            _lite_brand = fb_banner.LITE_BRAND
+        else:
+            _lite_brand = badge_text
         return fb_banner.draw_banner(fig, _title, date_str, 0.0, 1.0, top=1.0,
-                                     stamp=_stamp, lite_brand=badge_text)
+                                     stamp=_stamp, lite_brand=_lite_brand)
 
     fw, fh = fig.get_size_inches()
     frame_left = x0
@@ -22718,7 +22729,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             title = f"{title} · Air-Mass Origin (12 h)"
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=_map_rect[0], width=_map_rect[2], tray=_tray,
-                              badge_text="FROSTBYTE", ax=ax)
+                              badge_text=fb_banner.LITE_BRAND_THICKNESS, ax=ax)
         _key_title = ('Thickness Reference Lines + Boxology (Thermal Advection)'
                      if _boxes and _boxology_adv is not None
                      else 'Thickness Reference Lines')
