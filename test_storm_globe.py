@@ -2098,21 +2098,29 @@ def test_a_dateline_storms_track_survives_the_deep_zoom(page):
       const sphere = frame();
       // spin to face the dateline, release the drag, then scroll DEEP —
       // the wheel must keep the sphere the whole way down
+      // a drag turns the sphere by pixels / radius: 533 px was measured on
+      // a disc of 368 px (0.46 of an 800 px pane), so scale it to the one
+      // this page fits now
+      const g0 = r.window.FB_GLOBE_CENTER();
+      const dx = Math.round(533 * g0[2] / 368);
       cv.dispatch('mousedown', {clientX: 200, clientY: 400});
-      cv.dispatch('mousemove', {clientX: 733, clientY: 400});
+      cv.dispatch('mousemove', {clientX: 200 + dx, clientY: 400});
       r.fire('mouseup', {});
       const facing = frame();
       // Every notch repaints on the spot, and the recorder keeps every op of
       // every frame: twenty notches deep is some twelve million ops, about
       // 2.8 GB, more than the heap node sizes for itself under a 9 GB memory
       // cap. Only the last frame is measured, so forget each one as it lands.
+      // the disc's center, not the pane's: the globe sits above a bottom
+      // band when the colorbar cannot fit beside it (meso_globe globeBand)
+      const cy = r.window.FB_GLOBE_CENTER()[1];
       for (var i = 0; i < 20; i++) {
-        cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
+        cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: cy,
                               preventDefault: function () {}});
         r.reset();
       }
       const deep = frame();
-      cv.dispatch('mousemove', {clientX: 640, clientY: 400});
+      cv.dispatch('mousemove', {clientX: 640, clientY: cy});
       console.log(JSON.stringify({sphere: sphere, facing: facing,
                                   deep: deep,
                                   view: r.window.FB_VIEW(),
@@ -3496,6 +3504,9 @@ def test_the_marks_thin_out_rather_than_pile_up(page):
                               preventDefault: function () {}});
         r.reset();
       }
+      // the last coarse wheel frame is queued for the next animation frame
+      // (motionDraw); draw it, THEN clear, so only the settled frame is read
+      r.frames();
       reset(); r.settle();
       const zoomed = marks();
       console.log(JSON.stringify({world: world.length, zoomed: zoomed.length,
@@ -4618,3 +4629,64 @@ def test_a_package_without_a_track_layer_still_ships_its_cone(stubbed,
     G.storm_layers(st)
     assert st["cone"] and st["cone_src"] == "NHC"
     assert not st.get("cone_lag_nm")
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-21: three ways the globe drew a storm wrong at once
+# ---------------------------------------------------------------------------
+def _recurving():
+    """POLO (EP172026) off its 06Z OFCL: east first, then back northwest."""
+    return [{"tau_h": t, "lat": la, "lon": lo, "vmax_kt": 40}
+            for t, la, lo in ((0, 15.5, -104.0), (3, 15.5, -103.8),
+                              (12, 15.5, -103.1), (24, 15.3, -102.5),
+                              (36, 15.3, -102.0), (48, 15.9, -102.4),
+                              (60, 16.6, -103.0), (72, 17.5, -104.1),
+                              (96, 18.7, -106.6), (120, 19.8, -109.0))]
+
+
+def test_a_recurving_forecast_keeps_its_last_days():
+    """Only the LEADING overtaken points come off. The first cut judged
+    every tau against the first leg's heading, so a track that turns back
+    lost its day-4 and day-5 points and NHC's cone ran two days past the
+    end of the line drawn inside it (Polo, Odalys and Fay, 2026-09-21)."""
+    kept = G._anchor_at_fix(_recurving(), 15.5, -103.8, 40.0)
+    taus = [p["tau_h"] for p in kept]
+    assert taus[-2:] == [96, 120], taus
+    assert taus == [0, 12, 24, 36, 48, 60, 72, 96, 120], taus
+
+
+def test_the_public_deck_is_not_shadowed_by_an_older_archive(monkeypatch):
+    """The assembled archive ADDS aids; it never stands in for a newer
+    official forecast the public deck already has."""
+    import tc_discussion as td
+    monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
+    monkeypatch.setattr(td, "fetch_adeck",
+                        lambda sid: _aged_adeck(3, 17.0, -63.4))
+    old = _aged_adeck(9, 16.4, -61.4).replace("AP01", "HFSA")
+    monkeypatch.setattr(td, "spliced_adeck", lambda sid: (old, 1.0, "x.dat"))
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
+    st = _sys("AL042026", "AL")
+    G.storm_layers(st)
+    assert st["fcst"], st.get("no_fcst")
+    assert st["fcst"][-1]["lon"] == -76.0, \
+        "the archive's older cycle was drawn over the public deck's newer one"
+
+
+def test_a_recycled_invests_old_best_track_is_not_drawn(monkeypatch):
+    """WP912026 on 2026-09-21: the b-deck still held August's 91W, and its
+    last fix was joined to today's invest by a 1,500 nm line."""
+    import tc_discussion as td
+    monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
+    monkeypatch.setattr(td, "fetch_adeck", lambda sid: "")
+    monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
+    monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
+    st = _sys("AL912026", "AL", invest=True)
+    st.update(lat=11.3, lon=-30.0, vmax=15.0)     # far from the deck's 17N 63W
+    G.storm_layers(st)
+    assert st["hist"] == [], st["hist"]
+    assert (st["lat"], st["lon"], st["vmax"]) == (11.3, -30.0, 15.0)
+    # ...and a deck that IS this storm is still drawn, up to the marker.
+    st = _sys("AL052026", "AL")
+    st.update(lat=17.2, lon=-63.6, vmax=95.0)
+    G.storm_layers(st)
+    assert len(st["hist"]) >= 4

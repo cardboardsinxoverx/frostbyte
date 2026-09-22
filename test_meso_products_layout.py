@@ -5,6 +5,7 @@ are 460–776px wide against a specialty row's ~250, so they get a column sized
 to the widest of them rather than the 268px one — a rail that wraps the CONUS
 row into a stack has not made anything easier to read.
 """
+import json
 import os
 
 import pytest
@@ -45,10 +46,33 @@ def _products(win):
 
 
 def _toggle(page):
+    """The button on the region card. It is named for what pressing it does,
+    which depends on what else this half has: "📈 Charts" with the model page
+    built (it is the way back to it), Hide map / Show map without one."""
     btns = [b for b in page.findChildren(QPushButton)
-            if b.text() in ("Hide map", "Show map")]
+            if b.text() in ("Hide map", "Show map", "📈 Charts")]
     assert btns, "no map toggle on the Products view"
     return btns[0]
+
+
+def test_products_opens_on_the_charts_page_not_the_picker(win):
+    """Evan, 2026-09-19: "i want it to appear like this when you click the
+    products tab, not that earth selection page. that should only appear when
+    you click the button i circled in green."
+
+    So: the sub-tab lands on the Charts page, on its Forecast side, with the
+    World Region Picker put away — the picker is what 🗺 (or M) asks for, and
+    nothing else brings it up on its own. FIRST in this module on purpose: the
+    window is shared, and this is the state it was BUILT in, before any test
+    trades the two halves."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    page = _products(win)
+    assert win._mb_on_page, "Products opened on the region picker"
+    assert _on_screen(win.model_browser, page), "the Charts page is not in front"
+    assert not _on_screen(win._region_map_card, page), \
+        "the earth selection page is up without anyone asking for it"
+    assert win._mb_fcst_btn.isChecked() and not win._mb_ana_btn.isChecked()
 
 
 def test_the_map_sits_beside_the_controls(win):
@@ -136,23 +160,25 @@ def _on_screen(w, page):
 
 
 def test_hide_map_never_blanks_the_model_page_half(win):
-    """The dead end this closes: 🗺 Region map puts the picker in front, and
-    its Hide map folded away the whole right half — the model page, the
-    🗺/📈/⚙ swap row and the button itself — beside a rows column the model
-    page keeps hidden. The view went blank with nothing on screen to bring it
+    """The dead end this closes: the region picker in front of the page, and
+    its Hide map folded away the whole right half — the model page, the row
+    above it and the button itself — beside a rows column the model page
+    keeps hidden. The view went blank with nothing on screen to bring it
     back. The old test pressed the hidden Show map from code, so it passed.
 
-    Hide map means the page comes back now, and after it every control that
-    trades this half is still somewhere a person can press it."""
+    Hide map means the page comes back now — and it is the ONLY button that
+    says so since the 🗺/📈 pair went (the picker opens from the chart's own
+    🗺 now), so it wears that name and it has to be on screen."""
     if getattr(win, "model_browser", None) is None:
         pytest.skip("fb_codmodels not importable in this environment")
     page = _products(win)
     mb = win.model_browser
     try:
-        win._mb_map_btn.click()                    # 🗺 Region map
+        mb.apply_event({"kind": "map"})            # 🗺 on the chart
         QApplication.processEvents()
         tog = _toggle(page)
-        assert _on_screen(tog, page), "Hide map is not on the region card"
+        assert _on_screen(tog, page), "the way back is not on the region card"
+        assert "Charts" in tog.text(), tog.text()
         assert not _on_screen(mb, page)
 
         tog.click()
@@ -160,15 +186,15 @@ def test_hide_map_never_blanks_the_model_page_half(win):
         assert not win._meso_map_host.isHidden(), \
             "Hide map blanked the whole right half"
         assert _on_screen(mb, page), "the model page did not come back"
-        assert win._mb_page_btn.isChecked() and not win._mb_map_btn.isChecked()
+        assert win._mb_on_page
         assert win._meso_grid_cols == 1, "the rows restacked behind the page"
         pressable = [b for b in page.findChildren(QPushButton)
                      if _on_screen(b, page)]
-        for b in (win._mb_map_btn, win._mb_page_btn, win._mb_rows_btn):
+        for b in (win._mb_ana_btn, win._mb_fcst_btn, win._mb_rows_btn):
             assert b in pressable, f"{b.text()!r} went off screen"
 
-        # ...and the map is one press away again, Hide map and all.
-        win._mb_map_btn.click()
+        # ...and the map is one press away again, its way back and all.
+        mb.apply_event({"kind": "map"})
         QApplication.processEvents()
         assert _on_screen(win._region_map_card, page)
         assert _on_screen(_toggle(page), page)
@@ -185,7 +211,7 @@ def test_the_region_picker_describes_the_model_page_it_serves(win):
         pytest.skip("fb_codmodels not importable in this environment")
     sub = win.meso_subtabs
     hint = win._region_map_card.findChild(QLabel, "SectionHint")
-    words = [hint.text(), win._mb_map_btn.toolTip(),
+    words = [hint.text(), win._region_map_toggle.toolTip(),
              sub.tabToolTip(sub.indexOf(win._meso_products_page))]
     for text in words:
         assert "product row" not in text, text
@@ -385,7 +411,11 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
     of it -- but it is not what you read any more."""
     _products(win)
     assert list(win.fcst_model_rows) == list(win._FCST_MODEL_MAX)
-    assert len(win.fcst_model_rows) == 6, "all six models, blend included"
+    assert len(win.fcst_model_rows) == 18, \
+        ("all eighteen: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, ECMWF, "
+         "ICON, GDPS, RDPS, GEFS, GEPS, 3 AI, NBM, and the CFS, which joined "
+         "the row on 2026-09-20 when it was moved off UCAR's retired "
+         "collection onto NOMADS")
     assert not win.fcst_model.isVisible(), \
         "the old dropdown is still on the row beside its own replacement"
 
@@ -407,13 +437,71 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
 
 
 def test_the_blend_resolves_to_a_model_the_engine_knows(win):
-    """forecast_maps.py knows five models. "FrostByte Blend" is a RULE for
-    choosing one by lead, and it has to become a real --model in argv or the
-    engine hears a name it cannot run."""
-    assert win._fcst_blend_base(0) == "hrrr"
-    assert win._fcst_blend_base(18) == "hrrr", "HRRR posts F018 off every cycle"
-    assert win._fcst_blend_base(300) == "gfs", "past every HRRR horizon"
-    assert win._FCST_MODEL_MAX[win._FCST_BLEND_LABEL] == 384
+    """forecast_maps.py knows a menu of models. "FrostByte Blend" is a RULE
+    for choosing one, and it has to become a real --model in argv or the
+    engine hears a name it cannot run. On CONUS the rung is the RRFS since
+    2026-09-19 — the HRRR only for what the RRFS has no field for.
+
+    The sector is set here on purpose. The window restores the saved
+    pickers, and United States Overview used to make this assertion read
+    the overview's old "plain GFS, no tier" answer. The product is named
+    for the same reason: a saved Simulated Reflectivity card turns "a normal
+    product" into the tier-alone case."""
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_sector.setCurrentText("CONUS")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True), "the GFS, with the tier on"
+    assert win._fcst_blend_argv(60, "mslp") == ("gfs", True), "the RRFS reaches F060"
+    assert win._fcst_blend_argv(0, "simsat") == ("hrrr", False), \
+        "no synthetic Tb on the RRFS: the HRRR, whole"
+    assert win._fcst_blend_argv(0, "scp") == ("hrrr", False), \
+        "no profile stack on the RRFS: the HRRR, whole"
+    assert win._fcst_blend_argv(300, "mslp") == ("gfs", False), \
+        "past every tier: the base alone, and no --blend to claim otherwise"
+    # The overview has no single RRFS file, but the blend is still a
+    # composite: the RRFS's four grids over the GFS between them. It used
+    # to drop --blend and draw plain GFS under the blend's name.
+    win.fcst_sector.setCurrentText("United States Overview")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True), "the overview still blends"
+    assert win._fcst_blend_argv(0, "simsat") == ("gfs", False), \
+        "the HRRR does not cover the overview"
+    assert win._fcst_blend_argv(0, "refc") == ("rrfs", False), \
+        "simulated radar is the tier alone; the engine draws each RRFS " \
+        "grid on the overview and leaves the rest blank"
+    win.fcst_sector.setCurrentText("Alaska")
+    assert win._fcst_blend_argv(0, "mslp") == ("gfs", True)
+    win.fcst_sector.setCurrentText("CONUS")
+    # ...and the slider cannot ASK for hour 300 under the blend's name: the
+    # blend goes only as far as its shortest model (Evan, 2026-09-19)
+    assert win._FCST_MODEL_MAX[win._FCST_BLEND_LABEL] == win._RRFS_BLEND_MAX
+    win.fcst_model.setCurrentText(win._FCST_BLEND_LABEL)
+    win.fcst_region.setCurrentText("CONUS")
+    assert win._fcst_effective_max() == 60
+    win.fcst_region.setCurrentText("EU")
+    assert win._fcst_effective_max() == 120, "ICON-EU stops at F120"
+    win.fcst_region.setCurrentText("ATL")
+    assert win._fcst_effective_max() == 180, "ICON global stops at F180"
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_model.setCurrentText("GFS")
+
+
+def test_the_sector_picker_names_each_box_once(win):
+    """One list, not three. The combo used to carry "MW", "SPC: Midwest" and
+    "Midwest" as separate rows onto the same --sector key -- eleven places
+    offered thirty-three times -- so picking a sector meant reading past two
+    copies of every other one. The place name is what is left, and the menu
+    no longer spells out whose boxes these are: the tooltip does that."""
+    labels = [win.conus_sector.itemText(i)
+              for i in range(win.conus_sector.count())]
+    assert labels == [win.fcst_sector.itemText(i)
+                      for i in range(win.fcst_sector.count())], \
+        "the Analysis and Forecast sides offer different sectors"
+    assert len(labels) == len(set(labels)), "a label is listed twice"
+    assert not [l for l in labels if l.startswith("SPC")], labels
+    # Eleven zooms, each named once, plus CONUS and the four OCONUS boxes.
+    keys = [k for k in G.WeatherLauncherApp._CONUS_SECTORS.values() if k]
+    assert len(keys) == len(set(keys)) == 11, keys
+    assert labels[:2] == ["CONUS", "Pacific Northwest"]
+    assert "Midwest" in labels and "East Central" in labels
 
 
 def test_browse_arms_this_page_on_what_it_is_looking_at(win):
@@ -426,19 +514,25 @@ def test_browse_arms_this_page_on_what_it_is_looking_at(win):
     # A sector comes over as the ENGINE'S key and lands on SPC's label.
     ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
-    assert win.conus_sector.currentText() == "MW"
+    assert win.conus_sector.currentText() == "Midwest"
 
 
 def test_browse_hands_over_the_box_it_is_on_every_time(win):
     """Midwest, then CONUS: the second handoff left the sector on MW, because
     the whole domain came over as "no sector" and that read as "leave it".
     The status said "CONUS analysis" and Generate drew the Midwest. Hawaii
-    (a GFS sector this row cannot draw) armed the CONUS row on whatever box
-    was left there, and Australia/Arctic/Antarctica never sent their domain
-    at all."""
+    armed the CONUS row on whatever box was left there, and
+    Australia/Arctic/Antarctica never sent their domain at all.
+
+    Hawaii used to be REFUSED here, because the row was the RAP engine and
+    its SPC sectors. Since 2026-09-20 the row draws the four boxes outside
+    the CONUS window from the GFS adapter, so the handoff lands like any
+    other -- and what this pins is that it lands on the right ENGINE, not
+    just the right combo text."""
     ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
-    assert win.conus_sector.currentText() == "MW" and "MW sector" in why, why
+    assert win.conus_sector.currentText() == "Midwest" \
+        and "Midwest sector" in why, why
 
     ok, why = win._mapwin_in_products("vort500", "United States", None)
     assert ok, why
@@ -446,27 +540,49 @@ def test_browse_hands_over_the_box_it_is_on_every_time(win):
         "a CONUS handoff kept the Midwest box from the one before"
     assert "sector" not in why, why
 
-    win.conus_sector.setCurrentText("SE")
-    armed = (win.conus_sector.currentText(), win.conus_map_type.currentText())
+    win.conus_sector.setCurrentText("Southeast")
     ok, why = win._mapwin_in_products("wind300", "United States", "hawaii")
-    assert not ok, "Hawaii armed the CONUS RAP row"
-    assert "Hawaii" in why, why
-    assert (win.conus_sector.currentText(),
-            win.conus_map_type.currentText()) == armed, \
-        "a refused handoff still moved the row"
+    assert ok, why
+    assert win.conus_sector.currentText() == "Hawaii", why
+    assert "Hawaii sector" in why, why
+    # ...and Generate on that row runs the GFS adapter at --sector hawaii,
+    # not the RAP engine, which has no grid there at all.
+    spawned = []
+    _was = win._spawn_job
+    win._spawn_job = lambda cmd, **k: spawned.append([str(a) for a in cmd])
+    try:
+        win.on_run_conus()
+    finally:
+        win._spawn_job = _was
+    cmd = spawned[-1]
+    assert os.path.basename(cmd[1]) == "us_weather_maps.py", cmd
+    assert cmd[cmd.index("--sector") + 1] == "hawaii", cmd
     win.conus_sector.setCurrentText("CONUS")
 
-    for region, attr, domain in (("Australia", "au_domain", "SY"),
-                                 ("Arctic", "arc_domain", "GS"),
-                                 ("Antarctica", "ant_domain", "WD")):
-        cb = getattr(win, attr)
-        cb.setCurrentIndex(0)
-        assert cb.currentText() != domain
-        ok, why = win._mapwin_in_products("vort500", region, domain)
+    cb = win.au_domain
+    cb.setCurrentIndex(0)
+    assert cb.currentText() != "SY"
+    ok, why = win._mapwin_in_products("vort500", "Australia", "SY")
+    assert ok, why
+    assert cb.currentText() == "SY", "Australia's domain did not travel"
+    assert "SY domain" in why, why
+    cb.setCurrentIndex(0)
+
+    # The two POLAR regions have no domain left to travel to: their
+    # plate-carrée sectors were deleted on 2026-09-20 and the row is the
+    # round chart, which covers every one of those boxes. Browse's globe
+    # still has the picker (a fetch box on a globe is not a projection), so
+    # a sector still arrives — and the handoff lands, saying what it drew.
+    for region, key in (("Arctic", "arctic"), ("Antarctica", "antarctica")):
+        assert not hasattr(win, "arc_domain") and not hasattr(win, "ant_domain")
+        ok, why = win._mapwin_in_products("vort500", region, "GS")
         assert ok, why
-        assert cb.currentText() == domain, f"{region}'s domain did not travel"
-        assert f"{domain} domain" in why, why
-        cb.setCurrentIndex(0)
+        assert "round chart" in why, why
+        assert win._ana_is_polar(key)
+    # ...and a product the disc engine does not draw is refused in words
+    # rather than armed onto a row that would run something else.
+    ok, why = win._mapwin_in_products("sbcape", "Arctic", "GS")
+    assert not ok and ("does not draw" in why or "no analysis row" in why), why
 
 
 def test_chart_in_products_sends_the_domain_the_browser_is_on():
@@ -521,7 +637,7 @@ def test_chart_in_products_sends_the_domain_the_browser_is_on():
     p = _Panel()
     p.sector = _Combo("SY", 1)
     fb_mapwin.MesoPanel._chart_in_products(p)
-    p._region_now, p.sector = "United States", _Combo("SPC: Midwest", 7)
+    p._region_now, p.sector = "United States", _Combo("Midwest", 7)
     fb_mapwin.MesoPanel._chart_in_products(p)
     p._region_now, p.sector = "Atlantic", _Combo("", -1)
     fb_mapwin.MesoPanel._chart_in_products(p)
@@ -639,7 +755,7 @@ def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
         assert (st["mode"], st["region"]) == ("Analysis", "Europe")
         assert st["product"] == "300 mb Wind Speed"
 
-        assert mb.isVisibleTo(page) and win._mb_page_btn.isChecked(), \
+        assert mb.isVisibleTo(page) and win._mb_on_page, \
             "the model page is not in front"
         assert not win._meso_products_scroll.isVisibleTo(page), \
             "the rows came back: two product pickers on screen again"
@@ -677,6 +793,15 @@ def fan(win, monkeypatch, tmp_path):
     # The rota's look. A pre-built fan answers only a Generate that would draw
     # the same frames (see on_run_fcst); a Broadcast one renders instead.
     monkeypatch.setattr(win, "_saved_look_pref", "minimal", raising=False)
+    # IDLE TIME builds OTHER fans once the one on screen needs nothing: the
+    # Blend of the product on screen, the fans looked at lately
+    # (_fan_idle_queue). These tests are about the rota's gates for the fan
+    # ON SCREEN, so the queue starts empty; the idle fill has tests of its
+    # own (test_fan_idle_fill.py, and the Blend twin further down).
+    monkeypatch.setattr(win, "_fan_blend_twin", lambda: None, raising=False)
+    monkeypatch.setattr(win, "_fan_recent_list", [], raising=False)
+    win._fan_later = []
+    win._fan_parked = {}
     win.fan_prebuild_enabled = True
     win._fan_proc = None
     win._fan_seen = (None, 0.0)
@@ -799,13 +924,44 @@ def test_a_whole_fan_is_not_built_again_and_is_served_without_a_render(
     win._fan_tick()
     assert not built, "the rota rebuilt a fan that was already whole"
 
-    # ...and Generate serves it instead of spawning.
+    # ...and Generate serves it instead of spawning. The serve encodes the
+    # loop's MP4 off the GUI thread and lands after it (_fan_serve); run that
+    # step in line so the landing is here to look at.
     served, spawned = [], []
     win._on_anim_result = lambda *a, **k: served.append(a)
     win._spawn_job = lambda *a, **k: spawned.append(a)
+    win._run_ai = lambda fn, on_done: on_done(fn())
     win.on_run_fcst()
     assert served and not spawned, "a whole fan still paid for a render"
     assert served[0][1] == spec["frames"]
+
+
+def test_idle_time_builds_the_blend_of_the_product_on_screen(fan, tmp_path,
+                                                             monkeypatch):
+    """Once the fan on screen is whole, idle time builds the FrostByte
+    Blend's fan of the same product (Evan, 2026-09-21: the Blend "should be
+    priority for any model processed during idled time") -- and under the
+    key the page asks for the moment the Blend is picked, or it is a fan
+    nothing ever shows. The card is left exactly where it was."""
+    win, built = fan
+    monkeypatch.delattr(win, "_fan_blend_twin")          # the real one
+    blend = win._FCST_BLEND_LABEL
+    was = win.fcst_model.currentText()
+    assert was != blend
+    _build_fan(win, tmp_path, len(win._fcst_anim_spec()[0]["hours"]),
+               name="anim_whole_screen")
+    _settle(win)
+    win._fan_tick()
+    assert built, "the fan on screen was whole and idle time did nothing"
+    twin = built[0]
+    assert twin["model"] == blend
+    assert win.fcst_model.currentText() == was, "the card's model moved"
+    win.fcst_model.setCurrentText(blend)
+    try:
+        assert twin["key"] == win._fcst_anim_spec()[0]["key"], \
+            "the Blend was built under a key the page never asks for"
+    finally:
+        win.fcst_model.setCurrentText(was)
 
 
 def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,
@@ -823,6 +979,9 @@ def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,
     spawned = []
     monkeypatch.setattr(win, "_spawn_job",
                         lambda *a, **k: spawned.append(a), raising=False)
+    # The served loop lands after its MP4 is encoded off the GUI thread.
+    monkeypatch.setattr(win, "_run_ai",
+                        lambda fn, on_done: on_done(fn()), raising=False)
     out = tmp_path / "output"
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out))
     flashes = []
@@ -1076,11 +1235,18 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
     assert st["hours"] == [0, 6, 12, 18, 24, 30, 36, 42, 48]
     assert st["built"] == {} and st["skip"] == []
     assert st["mode"] == "Forecast" and st["region"] == "United States"
+    # fb_codmodels.MODEL_GROUPS' order, group by group. The Climate group had
+    # been written and stood empty: CFS was filtered out of the page by
+    # `name not in known` for as long as the card's own row had no CFS in it,
+    # which it gained on 2026-09-20.
     assert [m["name"] for m in st["models"]] == \
-        ["HRRR", "NAM 3km", "NAM", "GFS", "ECMWF", "FrostByte Blend"]
+        ["HRRR", "RRFS", "RRFS Ensemble", "NAM 3km", "NAM", "RDPS", "GFS",
+         "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "GEPS Ensemble",
+         "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS", "NBM", "FrostByte Blend"]
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
     assert st["window"] == [0, 48] and st["step"] == "6"
-    assert [s["label"] for s in st["sectors"]][:2] == ["CONUS", "NW"]
+    assert [s["label"] for s in st["sectors"]][:2] == \
+        ["CONUS", "Pacific Northwest"]
 
     _build_fan(win, tmp_path, 6)
     st = mb.payload()
@@ -1158,13 +1324,40 @@ def test_build_goes_through_the_rotas_own_lane(page, monkeypatch):
 def test_the_two_halves_trade_places_without_a_third_sub_tab(page):
     win, mb = page
     win._show_model_browser(False)
-    assert not mb.isVisible() or win._mb_map_btn.isChecked()
+    assert not mb.isVisible() or not win._mb_on_page
     win._show_model_browser(True)
-    assert win._mb_page_btn.isChecked()
+    assert win._mb_on_page
     # ...and the page's own map icon is the same swap.
     mb.apply_event({"kind": "map"})
-    assert win._mb_map_btn.isChecked()
+    assert not win._mb_on_page
     win._show_model_browser(True)
+
+
+def test_the_row_above_the_page_is_the_two_sides_and_follows_a_handoff(page):
+    """Evan, 2026-09-19: the region picker moved onto the chart, so the
+    button beside Charts is "redundant... maybe Analysis and Forecast can be
+    brought up to where the region map and charts tabs are now." They are —
+    and being Qt buttons now, they have to follow the side when it moves
+    without them, which it does on every Browse handoff."""
+    win, mb = page
+    try:
+        win._pick_model_mode("Analysis")
+        assert mb._mode == "Analysis"
+        assert win._mb_ana_btn.isChecked() and not win._mb_fcst_btn.isChecked()
+        assert win._mb_on_page, "a side is the page's; the map cannot show one"
+
+        win._pick_model_mode("Forecast")
+        assert mb._mode == "Forecast" and win._mb_fcst_btn.isChecked()
+
+        # Moved from underneath (the page's own picks, and Browse's handoff):
+        # the row is lit by the refresh every one of those ends in.
+        mb.apply_event({"kind": "mode", "value": "Analysis"})
+        mb.refresh(now=True)
+        assert win._mb_ana_btn.isChecked() and not win._mb_fcst_btn.isChecked()
+    finally:
+        mb._mode = "Forecast"
+        mb.refresh(now=True)
+        win._show_model_browser(True)
 
 
 def test_there_is_exactly_one_place_to_pick_a_product(page):
@@ -1224,7 +1417,15 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
     st = mb.payload()
     assert st["region"] == "Europe"
     assert st["sectors"] == [], "SPC sectors are CONUS's alone"
-    assert st["model_enabled"] is False, "OCONUS forecasts are GFS only"
+    # The row is no longer all-or-nothing out here. Since 2026-09-21 the
+    # global models draw every world region (forecast_maps over the region's
+    # box; GFS and the blend on the region's own adapter), so what is live is
+    # the global set and nothing else -- the CONUS-gridded models stay dim.
+    live = {m["name"] for m in st["models"] if not m.get("off")}
+    assert live <= set(G.WORLD_FCST_MODELS), live
+    assert {"GFS", win._FCST_BLEND_LABEL, "ECMWF"} <= live, live
+    dim = {m["name"] for m in st["models"] if m.get("off")}
+    assert {"HRRR", "NAM 3km", "NAM", "RRFS"} <= dim, dim
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("EU"))
     mb.apply_event({"kind": "region", "value": "Atlantis"})     # unknown: ignored
     assert win.fcst_region.currentText() == "EU"
@@ -1239,14 +1440,14 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
 
 def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     """Evan, 2026-09-16: ANTARCTICA on the region map drew the Peninsula
-    sector. The box is the disc now — domain, catalogue and engine."""
+    sector. The box is the disc — domain, catalog and engine — and since
+    2026-09-20 there is no way back to a sector: the plate-carrée cuts were
+    deleted at both poles, so the region has no second picker at all."""
     win, mb = page
-    win.fcst_ant_domain.setCurrentText("AP")          # left on a sector
     win._show_model_browser(False)                    # the map in front
-    win._mb_map_btn.setChecked(True)
     win._on_region_picked("antarctica")
     assert win.fcst_region.currentText() == "ANTARCTICA"
-    assert win.fcst_ant_domain.currentText() == "POLAR"
+    assert not hasattr(win, "fcst_ant_domain")
     items = [win.fcst_map_type.itemText(i)
              for i in range(win.fcst_map_type.count())]
     assert set(items) <= set(win._FCST_POLAR_CMD), items
@@ -1254,41 +1455,21 @@ def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     assert spec is not None, why
     assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
     assert "--domain" not in spec["command"]
-    assert mb.payload()["sector"] == "POLAR"
-    # a sector is still one pick away, with the sector engine's menu back
-    mb.apply_event({"kind": "sector", "value": "AP"})
-    spec, _ = win._fcst_anim_spec()
-    assert os.path.basename(spec["command"][1]) == "antarctica_weather_maps.py"
-    assert win.fcst_map_type.count() > len(win._FCST_POLAR_CMD)
+    st = mb.payload()
+    assert st["sectors"] == [] and st["sector"] == "", st
+    # ...and the ANALYSIS row for the same region is the same disc engine.
+    assert win._ana_is_polar("antarctica")
+    assert set(win._analysis_row_groups("antarctica")) == {"Surface",
+                                                           "Upper Air"}
     mb.apply_event({"kind": "region", "value": "United States"})
     win._show_model_browser(True)
 
 
-def test_a_restored_polar_region_opens_on_the_round_chart(page):
-    """settings.json carried fcst_region ANTARCTICA + fcst_ant_domain AP;
-    the restore put the sector back and the page reopened on it."""
-    win, mb = page
-    saved = getattr(win, "_saved_ui_state", None)
-    win._saved_ui_state = {"Regional Maps": {
-        "@fcst_region": ["combo", "ANTARCTICA"],
-        "@fcst_ant_domain": ["combo", "AP"]}}
-    try:
-        win._restore_ui_state()
-        assert win.fcst_region.currentText() == "ANTARCTICA"
-        assert win.fcst_ant_domain.currentText() == "POLAR"
-        spec, why = win._fcst_anim_spec()
-        assert spec is not None, why
-        assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
-    finally:
-        win._saved_ui_state = saved
-        win.fcst_region.setCurrentText("CONUS")
-
-
 def test_a_sector_step_and_window_land_on_the_card(page):
     win, mb = page
-    mb.apply_event({"kind": "sector", "value": "MW"})
-    assert win.fcst_sector.currentText() == "MW"
-    assert mb.payload()["sector"] == "MW"
+    mb.apply_event({"kind": "sector", "value": "Midwest"})
+    assert win.fcst_sector.currentText() == "Midwest"
+    assert mb.payload()["sector"] == "Midwest"
     mb.apply_event({"kind": "step", "value": "3"})
     assert win.fcst_step.currentText() == "3"
     mb.apply_event({"kind": "step", "value": "7"})                # not a rung
@@ -1513,6 +1694,49 @@ def test_the_rota_stops_asking_for_hours_the_model_will_not_post(fan, tmp_path):
     assert piece is not None, "the rota thought a part-built fan was whole"
     assert piece["hours"][0] == hours[4], \
         "the rota went back for hours the model had already declined"
+
+
+def test_the_first_piece_is_short_and_the_ones_after_it_are_not(fan, tmp_path):
+    """A piece costs about 5.6 s that is not a frame — a new interpreter, the
+    engine's imports, the catalog, frame 0 alone in the parent — against
+    ~15 s for a GFS twelve. Six of those in a 65-hour fan is a fifth of the fan
+    spent starting up, so only the FIRST piece is twelve hours: that is the
+    one being waited for, on a grid with nothing in it yet. The rest are
+    FAN_CHUNK_LATER, and the frames inside a piece still land one at a time
+    (ANIM_FRAME), so a longer piece is not a longer dark spell."""
+    win, built = fan
+    try:
+        win.fcst_region.setCurrentText("CONUS")
+        win.fcst_step.setCurrentText("1")
+        _window(win, 0, 120)
+        spec, why = win._fcst_anim_spec()
+        assert spec is not None, why
+        first = win._fan_next_piece(spec)
+        assert first["hours"] == list(range(0, _G.FAN_CHUNK))
+        # ...and the hint names the window the NEXT run will really ask for,
+        # or the engine prefetches half of it.
+        assert first["next_fhr"] == (
+            f"{_G.FAN_CHUNK}-{_G.FAN_CHUNK + _G.FAN_CHUNK_LATER - 1}/1")
+
+        d = tmp_path / "preview" / "forecast_maps" / "20260916" / "anim_chunk"
+        d.mkdir(parents=True)
+        from PyQt6.QtGui import QImage
+        for i in range(len(first["hours"])):
+            img = QImage(8, 6, QImage.Format.Format_RGB32)
+            img.fill(0x101010)
+            assert img.save(str(d / f"frame_{i:03d}.png"))
+        win._fan_register(first["key"], str(d), 8, command=first["command"],
+                          hours=first["hours"], asked=first["hours"])
+
+        nxt = win._fan_next_piece(spec)
+        assert _G.FAN_CHUNK_LATER > _G.FAN_CHUNK
+        assert nxt["hours"] == list(
+            range(_G.FAN_CHUNK, _G.FAN_CHUNK + _G.FAN_CHUNK_LATER)), \
+            "a piece after the first is still paying the startup every " \
+            "twelve hours"
+    finally:
+        win.fcst_step.setCurrentText("6")
+        _window(win, 0, 24)
 
 
 def test_a_blend_fan_is_built_in_pieces_of_the_model_the_fan_names(fan,
@@ -1754,11 +1978,17 @@ def test_the_analysis_side_offers_the_sector_its_row_draws(page, monkeypatch):
                         raising=False)
     was = win.conus_sector.currentText()
     try:
-        win.conus_sector.setCurrentText("SE")
+        win.conus_sector.setCurrentText("Southeast")
         mb.apply_event({"kind": "mode", "value": "Analysis"})
         st = mb.payload()
-        assert st["sector_label"] == "Sector" and st["sector"] == "SE"
-        assert [s["label"] for s in st["sectors"]] == list(win._CONUS_SECTORS)
+        assert st["sector_label"] == "Sector" and st["sector"] == "Southeast"
+        # The whole list the row offers -- the CONUS domain and the eleven
+        # zooms, then the four United States boxes outside that window.
+        assert ([s["label"] for s in st["sectors"]]
+                == win._conus_sector_items())
+        assert [s["label"] for s in st["sectors"]][-4:] == [
+            "Alaska", "Hawaii", "Puerto Rico & Caribbean",
+            "United States Overview"]
         assert "--sector" in win._ana_command("conus")
         mb.apply_event({"kind": "sector", "value": "CONUS"})
         assert win.conus_sector.currentText() == "CONUS"
@@ -2072,10 +2302,11 @@ def test_an_hour_the_model_skipped_is_asked_for_again_a_cycle_later(fan,
 
 def test_a_hand_run_loop_files_under_the_run_it_drew(win, tmp_path,
                                                      monkeypatch):
-    """A person's own --animate files its fan too (see _on_anim_result), so
-    the job runner has to carry the engine's ANIM_RUN line across — or a
-    hand-built fan would be a fan of no run, and the rota's next piece would
-    throw it away."""
+    """The job runner carries the engine's ANIM_RUN line across to
+    _on_anim_result, so a loop knows which cycle it drew. (It used to be FILED
+    under that run as a page fan too; since the page's fans became the pane
+    look, 2026-09-19, no loop a person runs is -- see
+    test_fan_rota.test_no_hand_run_loop_is_filed_for_the_page.)"""
     import sys
     import frostbyte_gui as GG
     frames = tmp_path / "anim_hand"
@@ -2161,3 +2392,148 @@ def test_no_boxology_product_can_reach_a_disc_engine(win):
     assert not clash, (
         f"{clash} is both a boxology product and a POLAR subcommand; the disc "
         "engines do not accept --boxology and would abort on it")
+
+
+# ---------------------------------------------------------------------------
+# The HRRR's 15-minute charts: a fan whose numbers are MINUTES
+# ---------------------------------------------------------------------------
+def test_a_fifteen_minute_fan_counts_minutes_and_says_so(fan):
+    """Evan, 2026-09-19: "add real 15-minute steps to the Charts page's time
+    rail". The recipe's hours are minutes, its unit is declared, the flag is
+    in the argv (and so in the key: it can never answer for an hourly fan),
+    and a piece past the last quarter hour reaches BACK for its range."""
+    win, _built = fan
+    import frostbyte_gui as _G
+    win.fcst_model.setCurrentText("HRRR")
+    win.fcst_map_group.setCurrentText("Precip & Clouds")
+    win.fcst_map_type.setCurrentText("15-min Reflectivity (HRRR)")
+    _window(win, 0, 6)          # the slider snaps to its 6-hour step
+    spec, why = win._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["unit"] == "min" and spec["step"] == 15
+    assert spec["hours"] == list(range(15, 361, 15))
+    cmd = spec["command"]
+    assert cmd[cmd.index("--fhr-unit") + 1] == "min"
+    assert cmd[cmd.index("--fhr") + 1] == "15-360/15"
+    assert "--fhr-unit min" in spec["key"]
+    assert spec["lead"] == 6, "the blend is resolved against HOURS"
+    assert "+0:15" in spec["label"] and "+6:00" in spec["label"]
+    # a piece hands its own window back, already in minutes
+    piece, _ = win._fcst_anim_spec(a=75, b=120, lead=spec["lead"])
+    assert piece["hours"] == [75, 90, 105, 120] and piece["key"] == spec["key"]
+    last, _ = win._fcst_anim_spec(a=1080, b=1095, lead=18)
+    assert last["hours"] == [1065, 1080]
+    # the still of a minute frame is the fan's own command for that minute
+    import fb_codmodels
+    for mk in (getattr(win, "_still_of_fan", None), fb_codmodels._still_argv):
+        if mk is None:          # the launcher's own arrives with the pane look
+            continue
+        still = mk(spec, 135, "2026091920")
+        assert still[still.index("--fhr") + 1] == "135"
+        assert "--fhr-unit" in still and "--animate" not in still
+    # ...and an hourly product on the same card is untouched
+    win.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
+    hourly, _ = win._fcst_anim_spec()
+    assert hourly["unit"] == "h" and "--fhr-unit" not in hourly["command"]
+    assert _G.SUBH_FAN_CMDS == {"refc15", "gust15"}
+
+
+def test_the_page_is_told_a_minute_fans_unit_and_its_built_minutes(page, fan,
+                                                                  tmp_path):
+    """The index, the lookup and the payload all carry the minutes as the
+    integers they are; the only new word on the wire is the unit."""
+    win, mb = page
+    win.fcst_model.setCurrentText("HRRR")
+    win.fcst_map_group.setCurrentText("Precip & Clouds")
+    win.fcst_map_type.setCurrentText("15-min Wind Gusts (HRRR)")
+    _window(win, 0, 6)
+    spec = _build_fan(win, tmp_path, 5, name="anim_minutes")
+    _settle(win)
+    st = mb.payload()
+    assert st["unit"] == "min"
+    assert st["hours"] == list(range(15, 361, 15))
+    assert sorted(int(h) for h in st["built"]) == [15, 30, 45, 60, 75]
+    assert mb._label(135) == "+2:15"
+    win.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
+    assert mb.payload()["unit"] == "h"
+
+
+def test_the_saved_look_stands_in_the_row_above_the_page(page):
+    """Evan, 2026-09-19: "put back the option to save the analysis and
+    forecast products in mesoanalysis as minimal or broadcast style."
+
+    Nothing had removed the setting — the Charts page had hidden the column it
+    stood in. Its one copy has always been at the top of the launcher rail,
+    this page hides that rail (see _build_model_browser), and so the choice
+    governing how this page's Generate styles a product went behind ⚙ Rows
+    with it. A copy stands in the row above the page now, beside the two sides
+    it governs, and it is the SAME setting: set it either place and both read
+    alike."""
+    from PyQt6.QtWidgets import QComboBox                        # noqa: PLC0415
+    win, _mb = page
+    products = win._meso_products_page
+    host = win._meso_map_host
+    on_row = [cb for cb in win._saved_look_combos
+              if host.isAncestorOf(cb) and _on_screen(cb, products)]
+    assert on_row, "the Saved-look choice is not on the Charts page's row"
+    assert len(on_row) == 1, f"{len(on_row)} Saved-look combos on one row"
+    cb = on_row[0]
+    assert isinstance(cb, QComboBox)
+    # Both positions, matched by DATA — set_saved_look syncs on that, not on
+    # the label, so a combo offering only the words would silently never move.
+    assert sorted(cb.itemData(i) for i in range(cb.count())) \
+        == ["minimal", "tv"]
+    # In the row the two sides are in, not somewhere else on the page.
+    assert cb.parentWidget() is win._mb_ana_btn.parentWidget()
+    was = win.saved_look()
+    try:
+        win.set_saved_look("tv")
+        assert cb.currentData() == "tv", "the row's copy ignored the setting"
+        cb.setCurrentIndex(cb.findData("minimal"))
+        assert win.saved_look() == "minimal", "the row's copy is a second setting"
+        assert all(c.currentData() == "minimal"
+                   for c in win._saved_look_combos)
+    finally:
+        win.set_saved_look(was)
+
+
+def test_minimal_is_the_look_an_install_with_no_answer_gets(tmp_path):
+    """"default is minimal" (Evan, 2026-09-19). Minimal is what the app draws
+    everywhere it draws — Browse, the Charts page, the pre-built frames — so a
+    saved file that matches what you were looking at is the unsurprising
+    answer, and the broadcast plate is the deliberate pick. Only the word "tv"
+    asks for the plate: an absent key, a nonsense one or no settings file at
+    all all mean minimal.
+
+    Read off _load_settings itself rather than the shared window: this module's
+    window is loaded once and every later test reads the state it came up
+    with."""
+    class _Bare:
+        """Just enough of the app for _load_settings to run against a file.
+
+        It only ever WRITES attributes on self; the handful it reads are the
+        class's own constants and one classmethod, none of them widgets, so
+        the fallback below covers the lot without building a window."""
+
+        def __init__(self, path):
+            self._path = str(path)
+
+        def _config_path(self):
+            return self._path
+
+        def __getattr__(self, name):
+            return getattr(G.WeatherLauncherApp, name)
+
+    assert G.WeatherLauncherApp.saved_look(_Bare(tmp_path)) == "minimal", \
+        "with nothing loaded at all, the default is not minimal"
+    for stored, want in (({}, "minimal"),
+                         ({"saved_look": "tv"}, "tv"),
+                         ({"saved_look": "minimal"}, "minimal"),
+                         ({"saved_look": "broadcast"}, "minimal")):
+        cfg = tmp_path / "settings.json"
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(stored, f)
+        bare = _Bare(cfg)
+        G.WeatherLauncherApp._load_settings(bare)
+        assert bare._saved_look_pref == want, stored
+        assert G.WeatherLauncherApp.saved_look(bare) == want, stored

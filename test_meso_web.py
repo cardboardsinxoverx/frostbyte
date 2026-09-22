@@ -546,7 +546,14 @@ def test_the_colorbar_sits_clear_of_the_hud():
     bottom; the bar, its tick row and its label must all end above that
     (the first cut drew at H-46 and the ramp clipped mid-bar on screen)."""
     js = _template()
-    assert "by = H - 84" in js, "the colorbar is back under the HUD overlay"
+    # The placement lives in cbarGeom() since 2026-09-21 (the radar bar
+    # stacks on it), so pin the number there AND that the bar reads it.
+    geom = js[js.index("function cbarGeom()"):]
+    geom = geom[:geom.index("\n  }")]
+    assert "by: H - 84" in geom, "the colorbar is back under the HUD overlay"
+    bar = js[js.index("function drawColorbar()"):]
+    bar = bar[:bar.index("\n  }")]
+    assert "cbarGeom()" in bar, "the colorbar stopped using its shared geometry"
 
 
 def test_contours_wear_the_charts_one_treatment():

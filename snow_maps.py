@@ -575,6 +575,114 @@ def accumulate_snowfall(region, hours, run=None):
     return lon2d, lat2d, snow_k, snow_10, run, tmax_last
 
 
+def resolve_cycle_reaching(valid, now=None, head=None):
+    """The newest GFS cycle whose file for the LAST step of a snowfall ending
+    at `valid` is posted. A cycle fills in over an hour and a half, and
+    _gfs_resolve_cycle asks only for f000 -- so for a day-five total it names
+    a run whose day five is not there yet."""
+    now = now or datetime.now(timezone.utc)
+    if head is None:
+        def head(url):
+            try:
+                return requests.head(url, timeout=20).status_code == 200
+            except Exception:                       # noqa: BLE001
+                return False
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(GFS_CYCLES, reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=3) or run >= valid:
+                continue
+            win = snow_window(valid, run)
+            if win is None or win[1] > 384:
+                continue
+            if head(f"{GFS_PUB}/gfs.{run:%Y%m%d}/{hh:02d}/atmos/"
+                    f"gfs.t{hh:02d}z.pgrb2.0p25.f{win[1]:03d}.idx"):
+                return run
+    raise RuntimeError("No posted GFS 0.25 cycle reaches that hour yet.")
+
+
+def snow_window(valid, run, hours_back=None, step=6):
+    """(h0, h1) on the GFS's 6-hour ladder for a snowfall ending at `valid`
+    off `run`: h1 is the last whole step at or before the valid time, h0 the
+    step `hours_back` before it (None = the run's start). None when there is
+    nothing to sum yet."""
+    h1 = int((valid - run).total_seconds() // 3600) // step * step
+    if h1 < step:
+        return None
+    h0 = 0 if hours_back is None else max(0, h1 - int(hours_back))
+    return (h0, h1) if h1 > h0 else None
+
+
+def _step_cached(run, fhr, box):
+    """One decoded GFS step for one box, kept on disk: a forecast loop asks
+    for hour 6 again at every frame after it, and a run's file never
+    changes."""
+    key = "_".join(f"{v:g}" for v in box).replace("-", "m")
+    path = os.path.join(CACHE_DIR, "steps",
+                        f"{run:%Y%m%d%H}_f{fhr:03d}_{key}.npz")
+    try:
+        with np.load(path) as z:
+            return tuple(z[k] for k in ("lon", "lat", "apcp", "tmax", "csnow"))
+    except (OSError, ValueError, KeyError):
+        pass
+    p = _gfs_grib(run, fhr, box)
+    try:
+        got = _read_gfs_step(p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".part.npz"
+        np.savez_compressed(tmp, lon=got[0], lat=got[1], apcp=got[2],
+                            tmax=got[3], csnow=got[4])
+        os.replace(tmp, path)
+        cut = time.time() - 2 * 86400
+        for n in os.listdir(os.path.dirname(path)):
+            q = os.path.join(os.path.dirname(path), n)
+            if os.path.getmtime(q) < cut:
+                os.unlink(q)
+    except OSError:
+        pass
+    return got
+
+
+def accumulate_box(box, h0, h1, run=None):
+    """Snowfall over (h0, h1] for ANY box [w, e, s, n] -- the regional chart
+    engines borrow this for their own frame (fb_products_extra). The same
+    arithmetic as accumulate_snowfall: per 6 h step the fresh liquid (the
+    run total, differenced) times the ratio times the snow fraction.
+    -> (lon2d, lat2d, kuchera_in, ten_in, run)."""
+    if run is None:
+        run = _gfs_resolve_cycle()
+    box = [max(-180.0, float(box[0])), min(180.0, float(box[1])),
+           max(-90.0, float(box[2])), min(90.0, float(box[3]))]
+    steps = ([h0] if h0 > 0 else []) + list(range(h0 + 6, h1 + 1, 6))
+    from concurrent.futures import ThreadPoolExecutor
+    # three at a time: NOMADS refuses a burst, and a loop asks for these
+    # steps once (they are on disk for every later frame)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        results = dict(zip(steps, ex.map(
+            lambda h: _step_cached(run, h, box), steps)))
+    lon2d = lat2d = snow_k = snow_10 = prev = None
+    for fhr in steps:
+        lon2d, lat2d, total, tmax, csnow = results[fhr]
+        if fhr == h0:                     # the baseline, not a bucket
+            prev = total
+            continue
+        if snow_k is None:
+            snow_k, snow_10 = np.zeros_like(total), np.zeros_like(total)
+            prev = np.zeros_like(total) if prev is None else prev
+        liquid_in = np.clip(total - prev, 0.0, None) / MM_PER_IN
+        prev = total
+        snow_k += liquid_in * kuchera_slr(tmax) * csnow
+        snow_10 += liquid_in * 10.0 * csnow
+    return lon2d, lat2d, snow_k, snow_10, run
+
+
 def _render_snowfall(kind, region, hours, output):
     r = REGIONS[region]
     extent = r['extent']
@@ -613,7 +721,261 @@ def render_snow10(region='conus', hours=72, output=None):
                             output or os.path.join(OUTPUT_DIR, f"snow_snow10_{region}.png"))
 
 
+# ===========================================================================
+# IMS SNOW AND ICE COVER  (the analysts' own map of where it is)
+# ===========================================================================
+# SNODAS is a model of how DEEP the snow is over the CONUS; the IMS is the
+# U.S. National Ice Center's daily analyst-drawn map of WHERE snow and ice ARE,
+# over the whole Northern Hemisphere at 4 km -- satellites, stations and a
+# person deciding. Five categories, of which two are drawn: snow on land, and
+# ice on the sea or a lake. It answers a different question (extent, not
+# depth), reaches every region here but the southern one, and is the field the
+# operational models themselves are given as their snow and ice mask.
+IMS_DIR = 'https://noaadata.apps.nsidc.org/NOAA/G02156/netcdf/4km/{y}/'
+IMS_FILE = 'ims{y}{doy:03d}_4km_v1.3.nc.gz'
+IMS_SNOW, IMS_ICE, IMS_LAND, IMS_WATER = 4, 3, 2, 1
+_IMS_GLOBE = ccrs.Globe(semimajor_axis=6378137.0, semiminor_axis=6356257.0)
+IMS_CRS = ccrs.NorthPolarStereo(central_longitude=-80.0,
+                                true_scale_latitude=60.0, globe=_IMS_GLOBE)
+
+
+def fetch_ims(max_back=6):
+    """The newest posted IMS day -> (categories int8 [y, x], x_m, y_m, day).
+    Half a megabyte gzipped; the day's file lands in the evening UTC."""
+    import netCDF4
+    import tempfile
+    now = datetime.now(timezone.utc)
+    last = None
+    for back in range(0, max_back + 1):
+        day = now - timedelta(days=back)
+        url = (IMS_DIR.format(y=day.year)
+               + IMS_FILE.format(y=day.year, doy=day.timetuple().tm_yday))
+        try:
+            r = requests.get(url, timeout=90)
+            if r.status_code != 200:
+                continue
+            raw = gzip.decompress(r.content)
+        except Exception as e:                                 # noqa: BLE001
+            last = e
+            continue
+        tf = tempfile.NamedTemporaryFile(suffix='.nc', delete=False)
+        tf.write(raw); tf.close()
+        try:
+            ds = netCDF4.Dataset(tf.name)
+            try:
+                v = ds.variables['IMS_Surface_Values']
+                v.set_auto_mask(False)
+                cat = np.asarray(v[0], dtype='int8')
+                x = np.asarray(ds.variables['x'][:], dtype='float64')
+                y = np.asarray(ds.variables['y'][:], dtype='float64')
+            finally:
+                ds.close()
+        finally:
+            os.unlink(tf.name)
+        return cat, x, y, day
+    raise RuntimeError(f"No IMS snow and ice file in the last {max_back} days"
+                       + (f" ({last})" if last else ""))
+
+
+def ims_window(cat, x, y, extent):
+    """The piece of the hemisphere grid that covers a lon/lat box -> (sub,
+    [x0, x1, y0, y1] in projected metres). The box's EDGE is projected, not
+    its corners: on a polar grid the corners of a lat/lon box are not the
+    extremes of it."""
+    w, e, so, no = extent
+    n = 60
+    lon = np.r_[np.linspace(w, e, n), np.full(n, e), np.linspace(e, w, n),
+                np.full(n, w)]
+    lat = np.r_[np.full(n, so), np.linspace(so, no, n), np.full(n, no),
+                np.linspace(no, so, n)]
+    pts = IMS_CRS.transform_points(ccrs.PlateCarree(), lon, lat)
+    xs, ys = pts[:, 0], pts[:, 1]
+    ok = np.isfinite(xs) & np.isfinite(ys)
+    if not ok.any():
+        raise ValueError("this box is outside the IMS's hemisphere")
+    # a box that reaches the pole side contains the pole's neighborhood too
+    x0, x1, y0, y1 = xs[ok].min(), xs[ok].max(), ys[ok].min(), ys[ok].max()
+    if no >= 89.0 or (e - w) >= 300.0:
+        x0, x1, y0, y1 = min(x0, -2e5), max(x1, 2e5), min(y0, -2e5), max(y1, 2e5)
+    i0, i1 = np.searchsorted(x, [x0, x1])
+    j0, j1 = np.searchsorted(y, [y0, y1])
+    i0, j0 = max(i0 - 2, 0), max(j0 - 2, 0)
+    i1, j1 = min(i1 + 2, x.size - 1), min(j1 + 2, y.size - 1)
+    half = 0.5 * float(x[1] - x[0])
+    return (cat[j0:j1 + 1, i0:i1 + 1],
+            [x[i0] - half, x[i1] + half, y[j0] - half, y[j1] + half])
+
+
+def render_ims(region='conus', output=None):
+    r = REGIONS[region]
+    extent = r['extent']
+    if extent[3] <= 0:
+        raise SystemExit("The IMS maps the Northern Hemisphere; this region "
+                         "is south of it.")
+    output = output or os.path.join(OUTPUT_DIR, f"snow_ims_{region}.png")
+    print("PROGRESS 0.2 fetching IMS", flush=True)
+    cat, x, y, day = fetch_ims()
+    sub, imx = ims_window(cat, x, y, extent)
+    fig, ax, geom = _base_map(extent, us_overlay=(r.get('src') != 'gfs'))
+    print("PROGRESS 0.85 rendering", flush=True)
+    cmap = mcolors.ListedColormap([(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0),
+                                   '#7fdcff', '#ffffff'])
+    ax.imshow(sub, extent=imx, origin='lower', transform=IMS_CRS, cmap=cmap,
+              norm=mcolors.BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5, 4.5], 5),
+              interpolation='nearest', zorder=3, alpha=0.92)
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    land = int(((sub == IMS_SNOW) | (sub == IMS_LAND)).sum())
+    water = int(((sub == IMS_ICE) | (sub == IMS_WATER)).sum())
+    snow_pc = 100.0 * int((sub == IMS_SNOW).sum()) / land if land else 0.0
+    ice_pc = 100.0 * int((sub == IMS_ICE).sum()) / water if water else 0.0
+    ax.legend(handles=[
+        Line2D([], [], marker='s', linestyle='', markersize=11,
+               markerfacecolor='#ffffff', markeredgecolor='black',
+               label='snow on land'),
+        Line2D([], [], marker='s', linestyle='', markersize=11,
+               markerfacecolor='#7fdcff', markeredgecolor='black',
+               label='sea or lake ice')],
+        loc='lower left', fontsize=9, framealpha=0.85, facecolor='#11161d',
+        edgecolor='black', labelcolor='white').set_zorder(12)
+    main = (f"IMS Snow and Ice Cover — {r['name']}\n"
+            f"U.S. National Ice Center analysis, 4 km  ·  valid {day:%d %b %Y}")
+    bits = [f"snow on {snow_pc:.1f}% of the land in frame",
+            f"ice on {ice_pc:.1f}% of the water", "src: USNIC IMS via NSIDC"]
+    return _finish(fig, ax, geom, main, bits, output)
+
+
+# ===========================================================================
+# NOHRSC OBSERVED SNOWFALL  (what actually fell)
+# ===========================================================================
+# SNODAS says how deep the pack is, the GFS says what may come, the IMS says
+# where snow lies. None of them says what FELL -- and NOHRSC's National
+# Snowfall Analysis does: observer and station reports (CoCoRaHS, COOP, NWS
+# spotters) analyzed onto a 0.04 degree CONUS grid over the last 24, 48 and
+# 72 hours, and summed since the first of October for the season. The chart to
+# verify a forecast against, and -- for the season -- the one that answers
+# "how has this winter been" with a number.
+NSA_DIR = 'https://www.nohrsc.noaa.gov/snowfall_v2/data/{ym}/'
+# product -> (what to look for in the month's listing, words)
+NSA_KINDS = {
+    'obsnow24': (r'sfav2_CONUS_24h_(\d{10})\.nc', 'Last 24 Hours'),
+    'obsnow72': (r'sfav2_CONUS_72h_(\d{10})\.nc', 'Last 72 Hours'),
+    'obsnowseason': (r'sfav2_CONUS_(\d{10})_to_(\d{10})\.nc',
+                     'Season to Date'),
+}
+SEASON_LEVELS = [1, 6, 12, 24, 36, 48, 72, 96, 144, 200, 300, 400, 600, 900]
+
+
+def fetch_nsa(kind):
+    """The newest analysis of this kind -> (inches [lat, lon], lat1d, lon1d,
+    start datetime | None, end datetime). This month's folder, then last
+    month's: on the first of a month the new folder is still empty."""
+    import re as _re
+    import tempfile
+    import netCDF4
+    pat, _words = NSA_KINDS[kind]
+    now = datetime.now(timezone.utc)
+    months = [now, now.replace(day=1) - timedelta(days=1)]
+    for m in months:
+        base = NSA_DIR.format(ym=m.strftime('%Y%m'))
+        try:
+            r = requests.get(base, timeout=60)
+            if r.status_code != 200:
+                continue
+        except Exception:                                      # noqa: BLE001
+            continue
+        hits = sorted({h if isinstance(h, tuple) else (h,)
+                       for h in _re.findall(pat, r.text)}, key=lambda t: t[-1])
+        if not hits:
+            continue
+        stamps = hits[-1]                      # newest by its END time
+        fname = (f"sfav2_CONUS_{stamps[0]}_to_{stamps[1]}.nc"
+                 if len(stamps) == 2 else
+                 f"sfav2_CONUS_{kind[6:]}h_{stamps[0]}.nc")
+        rr = requests.get(base + fname, timeout=180)
+        rr.raise_for_status()
+        tf = tempfile.NamedTemporaryFile(suffix='.nc', delete=False)
+        tf.write(rr.content); tf.close()
+        try:
+            ds = netCDF4.Dataset(tf.name)
+            try:
+                d = np.ma.filled(ds.variables['Data'][:].astype('float64'),
+                                 np.nan)
+                lat = np.asarray(ds.variables['lat'][:], dtype='float64')
+                lon = np.asarray(ds.variables['lon'][:], dtype='float64')
+            finally:
+                ds.close()
+        finally:
+            os.unlink(tf.name)
+        d[d < 0] = np.nan
+        to_dt = lambda t: datetime.strptime(t, '%Y%m%d%H').replace(  # noqa: E731
+            tzinfo=timezone.utc)
+        return (d * 39.3701, lat, lon,
+                to_dt(stamps[0]) if len(stamps) == 2 else None,
+                to_dt(stamps[-1]))
+    raise RuntimeError("NOHRSC posted no snowfall analysis this month or last.")
+
+
+def _render_nsa(kind, region, output):
+    r = REGIONS[region]
+    if r.get('src') == 'gfs':
+        raise SystemExit("The National Snowfall Analysis covers the CONUS; "
+                         "pick one of the U.S. regions.")
+    extent = r['extent']
+    words = NSA_KINDS[kind][1]
+    print("PROGRESS 0.2 fetching NOHRSC snowfall analysis", flush=True)
+    inches, lat, lon, start, end = fetch_nsa(kind)
+    season = kind == 'obsnowseason'
+    levels = SEASON_LEVELS if season else SNOWFALL_LEVELS
+    # one ramp for both ladders: the season's fourteen rungs take the same
+    # fourteen colors the 72-hour chart's do
+    cmap, norm = _snow_cmap(levels, SNOWFALL_COLORS)
+    fig, ax, geom = _base_map(extent, us_overlay=True)
+    print("PROGRESS 0.85 rendering", flush=True)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    inside = ((lon2d >= extent[0]) & (lon2d <= extent[1])
+              & (lat2d >= extent[2]) & (lat2d <= extent[3]))
+    field = np.where(inches >= levels[0], inches, np.nan)
+    mesh = ax.pcolormesh(lon, lat, field, cmap=cmap, norm=norm,
+                         transform=ccrs.PlateCarree(), zorder=3,
+                         shading='nearest')
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    ticks = list(levels)
+    _glass_cbar(fig, geom, mesh, 0.12, 0.76, 'Observed snowfall (in)',
+                ticks=ticks, ticklabels=[f"{t:g}" for t in ticks], extend='max')
+    in_frame = np.where(inside, inches, np.nan)
+    mx = float(np.nanmax(in_frame)) if np.isfinite(in_frame).any() else 0.0
+    cover = (100.0 * float((in_frame >= levels[0]).sum())
+             / max(int(np.isfinite(in_frame).sum()), 1))
+    span = (f"{start:%d %b %Y} \u2192 {end:%d %b %Y %HZ}" if start is not None
+            else f"ending {end:%a %d %b %Y %HZ}")
+    main = (f"Observed Snowfall, {words} \u2014 {r['name']}\n"
+            f"NOAA NOHRSC National Snowfall Analysis  \u00b7  {span}")
+    bits = [(f"max {mx:.0f} in" if season else f"max {mx:.1f} in"),
+            f"{levels[0]:g} in or more over {cover:.1f}% of the area",
+            "src: NOAA NOHRSC"]
+    return _finish(fig, ax, geom, main, bits, output)
+
+
+def render_obsnow24(region='conus', output=None):
+    return _render_nsa('obsnow24', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnow24_{region}.png"))
+
+
+def render_obsnow72(region='conus', output=None):
+    return _render_nsa('obsnow72', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnow72_{region}.png"))
+
+
+def render_obsnowseason(region='conus', output=None):
+    return _render_nsa('obsnowseason', region, output or os.path.join(
+        OUTPUT_DIR, f"snow_obsnowseason_{region}.png"))
+
+
 _PRODUCTS = {
+    'obsnow24': render_obsnow24,
+    'obsnow72': render_obsnow72,
+    'obsnowseason': render_obsnowseason,
+    'ims': render_ims,
     'snowdepth': render_snowdepth,
     'swe': render_swe,
     'snowfall': render_snowfall,

@@ -39,12 +39,19 @@ if [ "${#MODS[@]}" -eq 0 ]; then
 fi
 echo "${#MODS[@]} modules, $JOBS at a time; logs in $LOGS"
 
+# A module that hangs is a failure, not a wait. No module takes more than a
+# few minutes alone; a stuck fork in test_warm_render held PR #22's retry for
+# 77 minutes with nothing in the log until the run was cancelled. 124 is
+# timeout's own exit code, so a hang shows up as "(exit 124)".
+MOD_TIMEOUT="${MOD_TIMEOUT:-900}"
+export MOD_TIMEOUT
+
 # A module's log file: "state maps/test_city_cards.py" has a space AND a slash.
 logname() { printf '%s' "$1" | tr '/ ' '__'; }
 
 run_one() {
     local m="$1" rc
-    pytest "$m" > "$LOGS/$(logname "$m").log" 2>&1
+    timeout -k 30 "$MOD_TIMEOUT" pytest "$m" > "$LOGS/$(logname "$m").log" 2>&1
     rc=$?
     # 5 = nothing collected (every test deselected or skipped at import).
     # The module rides after a TAB so a path with spaces parses back whole.
@@ -61,7 +68,8 @@ mapfile -t FAILED < <(awk -F'\t' '$1 == "FAIL" { print $2 }' "$LOGS/_summary.txt
 STILL=()
 for m in "${FAILED[@]}"; do
     echo "--- re-running $m alone"
-    if pytest "$m" > "$LOGS/$(logname "$m").retry.log" 2>&1; then
+    if timeout -k 30 "$MOD_TIMEOUT" pytest "$m" \
+            > "$LOGS/$(logname "$m").retry.log" 2>&1; then
         echo "ok on retry  $m  (failed under load; see $(logname "$m").log)"
     else
         STILL+=("$m")

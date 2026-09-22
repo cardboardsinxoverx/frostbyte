@@ -20,9 +20,11 @@ someone who could not see the other six, spelling it its own way.
 
 WHAT IS DELIBERATELY NOT UNIFORM, so a later reader does not "fix" it:
 
-  * AnimPlayer's "Save loop" writes a self-contained loop PAGE, which is a
-    different artifact from the frame beside it. A shared word there would be
-    two things under one name, which is the problem, not the cure.
+  * The loop player's "Save loop" is gone (it baked the frames into a web
+    page and then opened that page, which is the loop the reader was already
+    scrubbing). The "🌐 Save" spelling stays allowed below: a surface that
+    writes a PAGE rather than copying a file is a different artifact, and a
+    shared word there would be two things under one name.
   * The product window keeps Save this AND Save all, because it has a deck.
     Both are in the family.
   * The Satellite & Radar globe's Save is not a file copy: its page carries
@@ -280,10 +282,22 @@ def test_no_surface_spells_the_standard_controls_for_itself():
             "a product surface is spelling %s for itself again" % gone)
 
 
+def test_the_loop_player_does_not_export_the_loop_it_is_playing():
+    """Evan, 2026-09-20: "its redundant and takes a couple of minutes to open
+    a new window of what youre already looking at". 🌐 Save loop baked the
+    frames into a self-contained page and then OPENED it -- minutes of
+    encoding to put a second player in front of someone using the first. The
+    frames are already on disk; 💾 Save on the bar above keeps the folder."""
+    import inspect
+    body = inspect.getsource(G.AnimPlayer)
+    assert "Save loop" not in body, "the loop player grew its page export back"
+    assert "fb_loop_web" not in body
+
+
 def test_every_save_on_a_product_surface_is_in_the_family():
-    """"Save loop" is allowed to differ -- it writes a self-contained loop
-    PAGE, which is a different artifact from the frame beside it -- but it
-    still has to READ as a save, and nothing on these surfaces may not.
+    """A surface that writes a PAGE rather than copying a file is allowed to
+    say so (🌐 rather than 💾) -- it is a different artifact -- but it still
+    has to READ as a save, and nothing on these surfaces may not.
 
     (The Guides tab's "Save a copy to read anywhere" is deliberately outside
     this: it exports the Weather School to a portable file and has nothing to
@@ -416,6 +430,11 @@ class _Capturer(_Owner):
         self.shots.append((pixmap, label, where, product))
         if self._boom:
             raise RuntimeError(self._boom)
+        # The real keeper docks what it filed, and it is the ONLY thing that
+        # docks it -- a window that routed as well put the one screenshot on
+        # the deck twice. The stub keeps that shape so the count can be read.
+        if self._dst:
+            self._route_preview_batch([self._dst], f"{label} — {where}")
         return self._dst
 
     def _route_preview_batch(self, paths, label=None):
@@ -465,7 +484,12 @@ def test_the_storm_globe_save_captures_the_page_and_says_where(scratch, press):
         assert where == "0900Z", "the advisory time is what dates the picture"
         assert product == "globe", \
             "the capture belongs beside the page it is a picture of"
-        assert owner.routed and owner.routed[0][0] == [kept]
+        # ONE slide on the deck. The keeper docks the capture itself, so the
+        # window must not dock it a second time: it used to, and every press
+        # of Save left a pair of identical screenshots on the Preview tab.
+        assert len(owner.routed) == 1, \
+            f"the screenshot reached the deck {len(owner.routed)} times"
+        assert owner.routed[0][0] == [kept]
         assert any("Preview tab" in t for t in _said(win)), _said(win)
         # A screenshot can be taken again -- the button is not a one-shot.
         assert win._bar.save.isEnabled()
@@ -1117,7 +1141,13 @@ def test_the_recipe_key_names_the_product_not_the_window():
     built in pieces and still file under one name — see fan_key."""
     base = ["/py", "/x/forecast_maps.py", "vort500", "--model", "hrrr"]
     k = G.fan_key(base + ["--fhr", "0-24/3", "--animate", "--fps", "8"])
-    assert k == "forecast_maps.py vort500 --model hrrr"
+    # A look change's epoch rides the key too (fb_ana_rota.CHART_EPOCH): that
+    # is a change to the picture, so it is the key's business.
+    import fb_ana_rota
+    tail = fb_ana_rota.epoch(base)
+    assert k == " ".join(["forecast_maps.py", "vort500", "--model", "hrrr"]
+                         + list(tail))
+    assert tail, "vort500 lost its epoch -- or the rota stopped keying looks"
     # Same product, a different slice of it, a different frame rate: one key.
     assert k == G.fan_key(base + ["--fhr", "24-48/3", "--animate",
                                   "--fps", "30"])
@@ -1286,3 +1316,61 @@ def test_a_saved_page_is_shown_as_a_page_not_read_as_a_picture(tmp_path):
         assert w.url().toLocalFile() == str(page)
     finally:
         win.close()
+
+
+def _enlarged_over(launcher, far=False):
+    """A panel from a slot in `launcher`, enlarged -- over the launcher's
+    middle, or (far) off to one side as if on another monitor."""
+    lay = QVBoxLayout(launcher)
+    panel = _Panel()
+    panel._owner = launcher
+    lay.addWidget(panel)
+    launcher.resize(800, 600)
+    launcher.show()
+    panel.pop_out()
+    g = launcher.frameGeometry()
+    panel.setGeometry(g.translated(g.width() * 3, 0) if far else g)
+    QApplication.processEvents()
+    return panel
+
+
+def test_a_save_from_an_enlarged_window_steps_aside_for_the_preview_tab():
+    """Save docks on the Preview tab and raises it -- inside the launcher,
+    which an enlarged window (a child of it, so always above it) covers.
+    Evan asked three times: the product landed and nobody could see it."""
+    launcher = QWidget()
+    panel = _enlarged_over(launcher)
+    try:
+        panel.uncover_owner()
+        QApplication.processEvents()
+        assert panel.isMinimized(), "the enlarged window still covers Preview"
+        assert panel.popped_out, "stepping aside is not putting it back"
+    finally:
+        panel.showNormal()
+        panel.put_back()
+
+
+def test_an_enlarged_window_on_another_monitor_is_left_where_it_is():
+    launcher = QWidget()
+    panel = _enlarged_over(launcher, far=True)
+    try:
+        panel.uncover_owner()
+        QApplication.processEvents()
+        assert not panel.isMinimized()
+    finally:
+        panel.put_back()
+
+
+def test_the_mesoanalysis_pane_steps_aside_the_same_way():
+    """fb_mapwin cannot import the launcher, so it carries its own copy of
+    the step; this holds the copy to the same behavior."""
+    import fb_mapwin
+    launcher = QWidget()
+    panel = _enlarged_over(launcher)
+    try:
+        fb_mapwin.MesoPanel._uncover_owner(panel)
+        QApplication.processEvents()
+        assert panel.isMinimized()
+    finally:
+        panel.showNormal()
+        panel.put_back()

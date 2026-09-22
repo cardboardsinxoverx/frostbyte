@@ -12,7 +12,8 @@ product, answers it.
 import threading
 
 from PyQt6.QtCore import Qt, QObject, pyqtSignal
-from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
+from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
+                             QDialogButtonBox,
                              QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
                              QPushButton, QSpinBox, QSplitter, QTableWidget,
                              QTableWidgetItem, QToolButton, QVBoxLayout,
@@ -23,14 +24,16 @@ import nexrad_tools
 # (name, glyph, tooltip) top to bottom, in COD's order.
 TOOLS = (
     ("map", "🗺", "Site map — pick a radar on the map"),
-    ("warnings", "⚠", "Active severe weather warnings — load a radar that "
-                     "sees one"),
+    ("warnings", "⚠", "Active severe weather warnings and special weather "
+                     "statements — load a radar that sees one"),
     ("info", "?", "Product description — what this product is and how to "
                   "read it"),
     ("status", "!", "Radar status message — the site's latest NWS outage / "
                     "free-text notice (FTM)"),
-    ("share", "🔗", "Share — copy this scan, or the same view on COD"),
-    ("save", "⤓", "Save the loop — pick how many scans, then GIF or ZIP"),
+    ("share", "🔗", "Share — copy this scan as you see it, or the same "
+                    "view on COD"),
+    ("save", "⤓", "Save the loop as you see it — zoom, panes, bar and "
+                   "all: pick how many scans, then GIF, MP4 or ZIP"),
 )
 
 
@@ -71,6 +74,18 @@ class NexradToolStrip(QWidget):
 
 class _Relay(QObject):
     done = pyqtSignal(object)
+
+
+class Progress(QObject):
+    """A worker's count of what it has done, carried to the GUI thread:
+    connect `step` to something that shows it, hand `report` to the work."""
+    step = pyqtSignal(int, int)
+
+    def report(self, done, total):
+        try:
+            self.step.emit(int(done), int(total))
+        except RuntimeError:
+            pass                          # owner already gone
 
 
 def run_off_thread(owner, work, on_done):
@@ -139,7 +154,10 @@ def status_text(icao, got):
 class WarningsDialog(QDialog):
     """COD's "Active Severe Weather Warnings": one row per warning, the full
     text under the table for the selected row, and a load button per radar
-    that sees it. `on_site(icao)` loads that radar; the dialog then closes."""
+    that sees it. `on_site(icao)` loads that radar; the dialog then closes.
+
+    The storm-based Special Weather Statements follow the warnings: the pane
+    draws them (the dashed chartreuse boxes), so the list names them too."""
 
     COLUMNS = ("Type", "Counties affected", "Tornado", "Hail", "Wind",
                "Radar(s)", "Issued by", "Issued", "Expires")
@@ -187,10 +205,16 @@ class WarningsDialog(QDialog):
             return
         self.rows = rows
         mine = sum(1 for w in rows if self._current in w["radars"])
+        sps = sum(1 for w in rows
+                  if w["event"] in nexrad_tools.STATEMENT_EVENTS)
+        warn = len(rows) - sps
+        said = f"{warn} active warning{'s' if warn != 1 else ''}"
+        if sps:
+            said += (f" and {sps} special weather statement"
+                     f"{'s' if sps != 1 else ''}")
         self.note.setText(
-            f"{len(rows)} active warning{'s' if len(rows) != 1 else ''}"
-            + (f" · {mine} in range of {self._current}"
-               if self._current and mine else "")
+            said + (f" · {mine} in range of {self._current}"
+                    if self._current and mine else "")
             + " · pick a radar to load it")
         self.table.setRowCount(len(rows))
         for r, w in enumerate(rows):
@@ -252,20 +276,35 @@ _EVENT_COLOR = {
     "Severe Thunderstorm Warning": _qcolor("#ffa500"),
     "Flash Flood Warning": _qcolor("#2ecc71"),
     "Snow Squall Warning": _qcolor("#e080ff"),
+    # wwa_overlay.STATEMENT_COLORS: the chartreuse the pane draws them in
+    "Special Weather Statement": _qcolor("#7fff00"),
 }
 
 
 class SaveDialog(QDialog):
-    """COD's "Save Data": how many scans, then ZIP or GIF. `kind` is set to
-    'zip' or 'gif' when the reader picks one."""
+    """COD's "Save Data": how many scans, then ZIP, GIF or MP4. `kind` is set
+    to 'zip', 'gif' or 'mp4' when the reader picks one.
 
-    def __init__(self, parent, loaded):
+    What is saved is the view: the zoom the reader is at, every pane of a
+    dual or quad view, each with its bar and scale. `size` (the view's
+    width and height) adds the choice of saving it as shown or at twice the
+    pixels -- the labels and lines come out sharper, not bigger -- and
+    `scale` says which (1.0 or 2.0).
+
+    MP4 is grayed, and says why on its face, where the machine has no ffmpeg
+    to encode with — the same way the share menu grays a COD link for a radar
+    COD does not carry. A button that fails after the reader has already
+    chosen how many scans to keep is worse than one that never offered."""
+
+    def __init__(self, parent, loaded, size=None):
         super().__init__(parent)
         self.setWindowTitle("Save Data")
         self.kind = None
+        self.scale = 1.0
         v = QVBoxLayout(self)
         v.addWidget(QLabel("Select # of frames to save, then choose file "
-                           "type.\nThe newest scans are kept."))
+                           "type.\nThe newest scans are kept, as the pane "
+                           "shows them: zoom, panes, bar and all."))
         row = QHBoxLayout()
         row.addWidget(QLabel("Frames"))
         self.frames = QSpinBox()
@@ -275,12 +314,39 @@ class SaveDialog(QDialog):
         row.addWidget(QLabel(f"of {int(loaded)} loaded"))
         row.addStretch(1)
         v.addLayout(row)
+        self.sizes = None
+        if size and size[0] > 0 and size[1] > 0:
+            w, h = int(size[0]), int(size[1])
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Size"))
+            self.sizes = QComboBox()
+            self.sizes.addItem(f"As shown — {w}×{h}", 1.0)
+            self.sizes.addItem(f"Sharp (2×) — {2 * w}×{2 * h}", 2.0)
+            self.sizes.setToolTip(
+                "Sharp draws the same view with twice the pixels: type and "
+                "lines come out crisper, not larger.\nThe map itself is as "
+                "sharp as the scans were drawn, and a GIF at 2× is about "
+                "four times the file.")
+            self.sizes.currentIndexChanged.connect(
+                lambda _i: setattr(self, "scale",
+                                   float(self.sizes.currentData() or 1.0)))
+            row.addWidget(self.sizes)
+            row.addStretch(1)
+            v.addLayout(row)
         btns = QHBoxLayout()
+        have_ffmpeg = bool(nexrad_tools.ffmpeg_exe())
         for kind, label, tip in (
-                ("zip", "ZIP", "The scans as PNGs, one file each"),
-                ("gif", "GIF", "One animated loop, newest scan held")):
+                ("zip", "ZIP", "The scans as PNGs, one file each, as the "
+                               "pane shows them"),
+                ("gif", "GIF", "One animated loop, newest scan held"),
+                ("mp4", "MP4" if have_ffmpeg else "MP4 — needs ffmpeg",
+                 "One H.264 video, newest scan held — every color the scans "
+                 "have, in about half a GIF's size" if have_ffmpeg else
+                 "No ffmpeg on this machine. Install ffmpeg, or: pip "
+                 "install imageio-ffmpeg")):
             b = QPushButton(label)
             b.setToolTip(tip)
+            b.setEnabled(kind != "mp4" or have_ffmpeg)
             b.clicked.connect(lambda _c=False, k=kind: self._pick(k))
             btns.addWidget(b)
         cancel = QPushButton("Cancel")

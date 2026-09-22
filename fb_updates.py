@@ -7,9 +7,12 @@ on 0.3.2 until they thought to go look. Meanwhile the README they installed
 from documented whatever version it was written against.
 
 WHAT IT DOES NOT DO. It does not download, install, or modify anything. It
-reads the latest release tag and hands back a version and a link — the user
-decides. Downloading an executable on a user's behalf is exactly the behavior
-their antivirus already distrusts about this app.
+reads the latest release tag and hands back a version and a link (and, when
+asked, the release's asset list) — the user decides. Installing is
+fb_appupdate's job, and only when the user says so; it fetches FrostByte's own
+files, signed, and never an executable. Downloading an installer on a user's
+behalf is exactly the behavior their antivirus already distrusts about this
+app, so an update that needs one is still a link to the releases page.
 
 PRIVACY / OFFLINE. One unauthenticated GET to api.github.com, no query string,
 nothing about the user in it. FrostByte needs the network to render anything at
@@ -180,11 +183,34 @@ def _fetch_latest(repo, timeout, platform=None):
             continue
         if best is None or parsed > best[0]:
             best = (parsed, {"tag": str(tag),
-                             "url": rel.get("html_url") or releases_url(repo)})
+                             "url": rel.get("html_url") or releases_url(repo),
+                             "assets": _uploaded_assets(rel),
+                             "notes": str(rel.get("body") or "")})
     return best[1] if best else None
 
 
-def check(current=None, repo=REPO, timeout=TIMEOUT, platform=None):
+def _uploaded_assets(rel):
+    """{name: {"url", "size"}} for the release's fully uploaded assets.
+
+    What fb_appupdate needs to find the release's app update: the manifest,
+    its signature and the packs, each by name. The download URL, not the API
+    one -- it needs no Accept header and counts against no API rate limit.
+    """
+    out = {}
+    for asset in rel.get("assets") or ():
+        if not isinstance(asset, dict) or asset.get("state", "uploaded") != "uploaded":
+            continue
+        name, url = asset.get("name"), asset.get("browser_download_url")
+        if isinstance(name, str) and isinstance(url, str):
+            try:
+                size = int(asset.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            out[name] = {"url": url, "size": size}
+    return out
+
+
+def check(current=None, repo=REPO, timeout=TIMEOUT, platform=None, detail=False):
     """Return {"version", "url"} when a NEWER release exists, else None.
 
     None covers every "nothing to say" case — up to date, offline, rate
@@ -192,6 +218,9 @@ def check(current=None, repo=REPO, timeout=TIMEOUT, platform=None):
     neither side can parse. The caller shows a notice if and only if it gets a
     dict back, so there is no path where a failed check produces a wrong claim
     about being current. `platform` defaults to sys.platform.
+
+    `detail=True` adds "assets" ({name: {"url", "size"}}) and "notes" (the
+    release's own text) -- what fb_appupdate.plan() reads the release from.
     """
     if disabled_by_env():
         return None
@@ -207,8 +236,12 @@ def check(current=None, repo=REPO, timeout=TIMEOUT, platform=None):
     if not fb_version.is_newer(latest["tag"], current):
         return None
     tag = latest["tag"]
-    return {"version": tag[1:] if tag[:1] in ("v", "V") else tag,
-            "url": latest["url"]}
+    found = {"version": tag[1:] if tag[:1] in ("v", "V") else tag,
+             "url": latest["url"]}
+    if detail:
+        found["assets"] = latest.get("assets") or {}
+        found["notes"] = latest.get("notes") or ""
+    return found
 
 
 if __name__ == "__main__":                      # manual check from a terminal

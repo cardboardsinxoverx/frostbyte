@@ -217,6 +217,111 @@ def test_the_gif_holds_one_scan_at_a_time(monkeypatch, tmp_path):
     assert live["max"] <= 2, live
 
 
+needs_ffmpeg = pytest.mark.skipif(not nt.ffmpeg_exe(),
+                                  reason="no ffmpeg on this machine")
+
+
+@needs_ffmpeg
+def test_the_mp4_is_the_loop_frame_for_frame(tmp_path):
+    """Every scan is in the video in order, the newest is held, and the
+    frames are the scans rather than a 256-color version of them — the whole
+    reason to offer MP4 beside the GIF. Read back through ffmpeg itself: the
+    encoder is the thing under test, and nothing else here decodes H.264."""
+    import subprocess
+    import numpy as np
+    from PIL import Image
+    paths = _scans(tmp_path, 9)
+    out = nt.save_loop(paths, str(tmp_path / "loop.mp4"), "mp4", fps=5)
+    assert out.endswith(".mp4") and os.path.getsize(out) > 0
+    w, h = Image.open(paths[0]).size
+    raw = subprocess.run(
+        [nt.ffmpeg_exe(), "-v", "error", "-i", out, "-f", "rawvideo",
+         "-pix_fmt", "rgb24", "-"],
+        check=True, capture_output=True).stdout
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3).astype(int)
+    # 8 scans, then the newest four times over (MP4_HOLD_FRAMES).
+    assert len(frames) == 8 + nt.MP4_HOLD_FRAMES
+    # Each decoded frame is nearer its OWN scan than any other: in order, and
+    # the picture itself rather than a re-colored one. 4:2:0 softens the
+    # edges of a block, so the match is by which scan is closest, not by a
+    # tolerance a chroma edge would blow through.
+    src = [np.asarray(Image.open(p).convert("RGB")).astype(int)
+           for p in paths]
+    for k, got in enumerate(frames[:len(paths)]):
+        gaps = [np.abs(got - s).mean() for s in src]
+        assert gaps.index(min(gaps)) == k, (k, gaps)
+        assert gaps[k] < 8
+    for held in frames[len(paths) - 1:]:
+        assert np.abs(held - frames[len(paths) - 1]).max() == 0
+
+
+@needs_ffmpeg
+def test_the_mp4_holds_one_scan_at_a_time(monkeypatch, tmp_path):
+    """The pipe exists so a 200-scan save never has more than the frame being
+    written in memory — the same line the GIF writer holds. A staged folder
+    of PNGs, or a list of decoded frames, would break it quietly."""
+    import weakref
+    from PIL import Image
+    live = {"now": 0, "max": 0}
+    real = Image.Image.convert
+
+    def counted(self, *a, **k):
+        out = real(self, *a, **k)
+        live["now"] += 1
+        live["max"] = max(live["max"], live["now"])
+        weakref.finalize(out, lambda: live.__setitem__("now", live["now"] - 1))
+        return out
+    monkeypatch.setattr(Image.Image, "convert", counted)
+    nt.save_loop(_scans(tmp_path, 30), str(tmp_path / "loop.mp4"), "mp4")
+    assert live["max"] <= 2, live
+
+
+@needs_ffmpeg
+def test_an_odd_sized_scan_still_encodes(tmp_path):
+    """libx264 refuses an odd width under yuv420p outright. The scans are
+    whatever COD's renderer made them, so the stream is sized down to even
+    rather than the save failing on a 1-pixel column."""
+    paths = _scans(tmp_path, 4, size=(65, 49))
+    out = nt.save_loop(paths, str(tmp_path / "odd.mp4"), "mp4")
+    assert os.path.getsize(out) > 0
+
+
+def test_no_ffmpeg_is_said_before_the_encode(monkeypatch, tmp_path):
+    """No encoder means no MP4; it is named as its own failure so the pane
+    can print the line that fixes it, and nothing is left behind."""
+    monkeypatch.setattr(nt, "ffmpeg_exe", lambda: "")
+    out = tmp_path / "out" / "loop.mp4"
+    with pytest.raises(nt.FFmpegMissing) as e:
+        nt.save_loop(_scans(tmp_path, 3), str(out), "mp4")
+    assert "imageio-ffmpeg" in nt.save_error_text(e.value)
+    assert os.listdir(out.parent) == []
+
+
+@needs_ffmpeg
+def test_a_dead_encoder_leaves_no_part_file(monkeypatch, tmp_path):
+    """ffmpeg told to write a codec it does not have dies on the first
+    frames, which breaks the pipe mid-walk. Its own words come back, and the
+    half-written .part goes with it."""
+    real = nt.subprocess.Popen
+
+    def bad(cmd, **kw):
+        return real([c if c != "libx264" else "no_such_codec" for c in cmd],
+                    **kw)
+    monkeypatch.setattr(nt.subprocess, "Popen", bad)
+    out = tmp_path / "out" / "loop.mp4"
+    with pytest.raises(RuntimeError) as e:
+        nt.save_loop(_scans(tmp_path, 6), str(out), "mp4")
+    assert not isinstance(e.value, nt.FFmpegMissing)
+    assert os.listdir(out.parent) == []
+    assert nt.save_error_text(e.value).startswith(
+        "save failed — the encoder")
+
+
+def test_an_unknown_kind_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        nt.save_loop(_scans(tmp_path, 2), str(tmp_path / "x.webm"), "webm")
+
+
 def test_a_failed_write_leaves_no_part_file(monkeypatch, tmp_path):
     """A full disk, a locked file or an encoder error used to leave a
     20-60 MB .gif.part in the reader's output folder, with nothing to sweep
@@ -315,8 +420,9 @@ def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
         frames.append((f"2026-09-17T00:{10 + i:02d}:00+00:00", str(p)))
 
     class _Dialog:
-        def __init__(self, parent, loaded):
+        def __init__(self, parent, loaded, size=None):
             self.kind = "zip"
+            self.scale = 1.0
             self.frames = types.SimpleNamespace(value=lambda: 2)
 
         def exec(self):
@@ -326,9 +432,14 @@ def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
     monkeypatch.setattr(ntg, "SaveDialog", _Dialog)
     monkeypatch.setattr(ntg, "run_off_thread",
                         lambda owner, work, done: ran.update(work=work))
-    viewer = types.SimpleNamespace(
-        _frames=frames, frame_paths=lambda: [p for _v, p in frames],
-        set_status=lambda text: None)
+    # A real pane: Save paints the view it shows (export_plan), and the
+    # count it reports rides a QObject parented to it.
+    from PyQt6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication(["frostbyte-tests"])
+    viewer = G.NexradSiteViewer()
+    viewer.begin("KVWX · N0B", depth=3, code="N0B")
+    viewer.add_frames(frames)
+    viewer.finish()
     host = types.SimpleNamespace(nexrad_viewer=viewer,
                                  _nexrad_fps_value=lambda: 8)
     G.WeatherLauncherApp._nexrad_save(host, "KVWX", "N0B", "KVWX · N0B")
@@ -421,26 +532,26 @@ def test_a_saved_pane_loop_lands_beside_the_sites_other_radar_output(
     import fb_paths
     import frostbyte_gui
     import fb_nexrad_tools_gui as ntg
+    from PIL import Image
+    from PyQt6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication(["frostbyte-tests"])
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
     scans = []
     for i in range(3):
         p = tmp_path / f"scan_{i}.png"
-        p.write_bytes(b"\x89PNG")
+        Image.new("RGB", (16, 16), (40 * i, 80, 120)).save(p)
         scans.append(str(p))
-
-    class _Viewer:
-        _frames = [("2026-09-17T01:12:00+00:00", s) for s in scans]
-
-        def frame_paths(self):
-            return list(scans)
-
-        def set_status(self, _text):
-            pass
+    # A real pane: Save paints the view it shows (export_plan).
+    viewer = frostbyte_gui.NexradSiteViewer()
+    viewer.begin("KLOT · Base Reflectivity", depth=3, code="N0B")
+    viewer.add_frames([(f"2026-09-17T01:1{i}:00+00:00", s)
+                       for i, s in enumerate(scans)])
 
     class _Dialog:
         kind = "gif"
+        scale = 1.0
 
-        def __init__(self, *_a):
+        def __init__(self, *_a, **_k):
             self.frames = type("F", (), {"value": lambda _s: 2})()
 
         def exec(self):
@@ -453,7 +564,7 @@ def test_a_saved_pane_loop_lands_beside_the_sites_other_radar_output(
                         lambda keep, out, kind, fps: saved.append(out) or out)
 
     class _Pane:
-        nexrad_viewer = _Viewer()
+        nexrad_viewer = viewer
 
         def _nexrad_fps_value(self):
             return 8

@@ -59,6 +59,9 @@ class _Owner:
     def _nexrad_stop_proc(self):
         self._nexrad_proc = None
 
+    def _nexrad_panes_reload(self, refresh=False):
+        pass                           # single view: no linked panes here
+
     def _nexrad_fps_value(self):
         return 8
 

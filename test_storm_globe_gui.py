@@ -716,6 +716,42 @@ def test_only_the_newest_of_each_kind_is_offered(launcher, monkeypatch,
     assert made[0][2] == new
 
 
+def test_every_cone_name_is_one_cone(launcher, monkeypatch, tmp_path):
+    """fa1dfee renamed a self-drawn cone by whose it is. The deck kept one
+    label per NAME, so yesterday morning's "JTWC cone" sat beside today's
+    "..._jtwc_forecast_with_frostbyte_cone" as two products."""
+    import os
+    root = tmp_path / "out"
+    old = _make(str(root), "tropical_wpac/20260920/"
+                "WP242026_jtwc_cone_forecast_20260920_073748.png")
+    new = _make(str(root), "tropical_wpac/20260921/"
+                "WP242026_jtwc_forecast_with_frostbyte_cone_20260921_080012.png")
+    os.utime(old, (1000, 1000))
+    os.utime(new, (2000, 2000))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    made = launcher.storm_products("WP242026")
+    assert [(k, p) for k, _m, p in made] == [("Cone", new)], made
+
+
+def test_a_plate_from_an_earlier_advisory_is_left_out(launcher, monkeypatch,
+                                                      tmp_path):
+    """DUJUAN, 2026-09-21: NAVGEM's ensemble stopped answering, its last
+    plate still said "Tropical Storm Dujuan", and the deck showed it beside
+    the "Typhoon Dujuan" plates as if both were current."""
+    import os
+    root = tmp_path / "out"
+    stale = _make(str(root), "tropical_wpac/20260920/WP242026_tropical_storm"
+                  "_dujuan_navgem_ensemble_tracks_20260920_124018.png")
+    fresh = _make(str(root), "tropical_wpac/20260921/WP242026_typhoon"
+                  "_dujuan_gefs_tracks_20260921_083000.png")
+    t = 1_800_000_000
+    os.utime(stale, (t - 20 * 3600, t - 20 * 3600))
+    os.utime(fresh, (t, t))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    made = launcher.storm_products("WP242026")
+    assert [k for k, _m, _p in made] == ["GEFS tracks"], made
+
+
 def test_the_search_is_media_only_and_id_bounded(launcher, monkeypatch,
                                                  tmp_path):
     """An ATCF id is a basin and six digits, so a substring match is safe --
@@ -1696,3 +1732,61 @@ def test_the_live_viewer_is_remembered_when_a_page_loads(tmp_path):
     win._sig = None
     frostbyte_gui.StormGlobeWindow._load_done(win, False)
     assert win._sig is None
+
+
+def test_one_batch_is_never_capped_away(launcher, tmp_path):
+    """The cap stops the deck growing without bound ACROSS runs. It does not
+    get to decide which of one run's products the reader may see.
+
+    A storm with sixteen products already made is exactly that ask, and the
+    cap used to answer it by throwing four of them out -- which is how the
+    intensity guidance chart went missing from a Dujuan deck of sixteen."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    win = launcher._product_window()
+    paths = []
+    for i in range(win.DECK_MAX + 4):
+        p_ = tmp_path / f"batch{i:02d}.png"
+        p_.write_bytes(b"x")
+        paths.append(str(p_))
+    launcher._open_product_popup(paths, "one big run")
+    assert win.paths() == paths, "the cap ate part of the batch it was handed"
+    assert win.jump.count() == len(paths)
+    # and the next run brings the deck back down to the cap
+    later = tmp_path / "later.png"
+    later.write_bytes(b"x")
+    launcher._open_product_popup([str(later)], "the run after")
+    assert len(win._slides) == win.DECK_MAX
+    assert win.paths()[-1] == str(later)
+    win.close()
+
+
+def test_open_what_is_already_made_keeps_the_newest(launcher, monkeypatch,
+                                                    tmp_path):
+    """storm_products answers newest first, for the button's tooltip. The
+    deck reads in save order like any finished run's, so the list is
+    reversed on the way in -- and the newest product, which is the one the
+    reader just watched finish, is on it."""
+    import os
+    root = tmp_path / "out"
+    launcher._product_win = None
+    launcher._product_popups = []
+    kinds = ("gefs_tracks", "geps_tracks", "eps_tracks",
+             "navgem_ensemble_tracks", "gencast_ensemble_tracks",
+             "deepmind_fgn_ensemble_tracks", "fbyt_ensemble_tracks",
+             "model_track_guidance", "jtwc_forecast_with_frostbyte_cone",
+             "sst_and_ocean_currents", "shear_closeup", "landfall_impacts",
+             "landfall_impacts_locations", "tc_dvorak", "tc_ace",
+             "model_intensity_guidance_intensity")
+    for i, kind in enumerate(kinds):
+        p_ = _make(str(root), f"tropical_wpac/20260919/WP242026_{kind}.png")
+        os.utime(p_, (1000 + i, 1000 + i))      # the intensity chart is newest
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    launcher._apply_active_storm("WP242026", "DUJUAN")
+    launcher.on_open_storm_products()
+    win = launcher._product_win
+    names = [os.path.basename(p) for p in win.paths()]
+    assert len(names) == len(kinds), names
+    assert "intensity" in names[-1], names[-1]
+    assert "gefs" in names[0], names[0]
+    win.close()

@@ -72,6 +72,7 @@ def test_storm_globe_reader_opens_pages_named_on_crlf_lines():
     proc = _Proc("storm globe: fetching the feeds\r\nGLOBE_READY /c/globe/storm.html\r",
                  "\nGLOBE_FULL /c/globe/storm_full.html\r\n")
     me = types.SimpleNamespace(_proc=proc, _buf="", _has_env=False,
+                               SAY_PREFIX=G.StormGlobeWindow.SAY_PREFIX,
                                show_page=shown.append,
                                _set_status=status.append)
     for _ in range(2):

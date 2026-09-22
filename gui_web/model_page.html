@@ -41,15 +41,20 @@ button{font-family:inherit}
 #nav{flex:0 0 250px;width:250px;height:100%;overflow-y:auto;overflow-x:hidden;
   background:var(--fb-surface);border-right:2px solid var(--fb-border);
   user-select:none;scrollbar-width:thin}
-#brand{padding:8px 8px 4px;font-weight:700;letter-spacing:.5px;font-size:14px;
+/* The same wordmark as the app's header bar (QLabel#Wordmark /
+   #WordmarkSub): FROST in text, BYTE in cyan, bold, 15 px, 2 px tracking.
+   The side it names sits under it, small and muted, so it reads as a
+   readout and not as a third colour in the mark. */
+#brand{padding:8px 8px 4px;font-weight:700;letter-spacing:2px;font-size:15px;
   color:var(--fb-text);text-align:center}
-#brand span{color:var(--fb-cyan);font-weight:400}
-#modes{display:flex;gap:2px;padding:2px 6px 6px}
-#modes button{flex:1;height:24px;border:1px solid var(--fb-border);
-  background:var(--fb-surface);color:var(--fb-muted);cursor:pointer;
-  font-size:12px;border-radius:4px}
-#modes button.selected{background:var(--fb-accent);color:var(--fb-text);
-  border-color:var(--fb-cyan-bright);font-weight:700}
+#brand .sub{color:var(--fb-cyan)}
+#brand #brandKind{display:block;margin-top:1px;font-size:11px;font-weight:400;
+  letter-spacing:.5px;color:var(--fb-muted)}
+/* NO Analysis/Forecast PAIR HERE any more. It sat under the brand, halfway
+   down a rail that is otherwise all Forecast furniture, while the widest
+   choice this half offers belongs at the top of the half — so it went up to
+   the row above this page, in Qt, where the 🗺/📈 swap buttons used to be
+   (Evan, 2026-09-19). The brand still names the side, as a readout. */
 #nav button.accordion{display:flex;align-items:center;width:100%;height:30px;
   padding:5px 6px;text-align:left;border:none;border-bottom:1px solid var(--fb-bg);
   background:var(--fb-surface-high);color:var(--fb-text);cursor:pointer;
@@ -76,6 +81,25 @@ button{font-family:inherit}
   border-top:1px solid var(--fb-bg);border-bottom:1px solid var(--fb-bg);background:var(--fb-surface)}
 #nav div.panel .item .note{float:right;color:var(--fb-faint);font-size:11px}
 #nav div.panel .item.selected .note{color:var(--fb-cyan-bright)}
+/* The product picker: Global Analysis's rail (QPushButton#CatBtn over a
+   list of QPushButton#Param rows with QLabel#ParamLevel headings), in CSS. */
+#products{padding:6px 6px 4px}
+#nav .catpick{display:flex;flex-wrap:wrap;gap:4px;padding-bottom:6px}
+#nav .catpick button.cat{flex:1 1 30%;min-width:0;height:24px;padding:0 4px;
+  background:var(--fb-surface-high);border:1px solid var(--fb-border);border-radius:4px;
+  color:var(--fb-muted);font-size:11px;cursor:pointer;outline:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#nav .catpick button.cat:hover{border-color:var(--fb-cyan);color:var(--fb-text)}
+#nav .catpick button.cat.active{background:var(--fb-accent);border-color:var(--fb-cyan-bright);
+  color:var(--fb-text);font-weight:700}
+#nav div.panel.plist{background:transparent;border-bottom:none;padding-bottom:4px}
+#nav div.panel.plist button{border-left:2px solid transparent;border-radius:4px;padding:4px 8px;
+  color:var(--fb-muted)}
+#nav div.panel.plist button:hover{background:var(--fb-surface-high);border-left-color:var(--fb-cyan);color:var(--fb-text)}
+#nav div.panel.plist button.selected{background:var(--fb-accent);border-left-color:var(--fb-cyan-bright);
+  color:var(--fb-text);box-shadow:none}
+#nav div.panel.plist .lvl{margin:0 0 1px;padding:6px 4px 1px;font-size:10px;font-weight:700;
+  letter-spacing:1px;color:var(--fb-cyan);border-bottom:1px solid var(--fb-border)}
 /* COD's table.runlinks: a date row, then the cycles newest-rightmost */
 #runPanel table{width:100%;border-collapse:collapse;font-size:12px;text-align:center}
 #runPanel th{padding:4px;color:var(--fb-muted);font-weight:700;border-bottom:2px solid var(--fb-border)}
@@ -142,8 +166,11 @@ button{font-family:inherit}
 #quickmod button:disabled{opacity:.45;cursor:default}
 #animator{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;position:relative;
   border:1px solid var(--fb-border);border-radius:4px;overflow:hidden;background:var(--fb-inset)}
-#stage{flex:1 1 auto;min-height:0;position:relative;overflow:hidden;cursor:crosshair;background:#000}
-#stage.drag{cursor:grabbing}
+/* The stage is the PLATE'S OWN MATTE (weather_maps.FIG_BG_COLOR), not black:
+   a frame is fit by height into a pane far wider than it, and on black the
+   chart was a framed picture hung in a void with 300 px of nothing either
+   side. On its own matte the plate simply ends where the map does. */
+#stage{flex:1 1 auto;min-height:0;position:relative;overflow:hidden;cursor:crosshair;background:var(--fb-matte,#333333)}
 #cv,#progress{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
 #progress{pointer-events:none}
 /* COD's #readoutVal: a monospace tooltip that follows the cursor */
@@ -218,6 +245,10 @@ button{font-family:inherit}
 .popup .win input{width:60px;height:22px;background:var(--fb-inset);color:var(--fb-text);
   border:1px solid var(--fb-border);border-radius:4px;text-align:center}
 .popup .hint{font-size:11px;color:var(--fb-muted);margin-top:4px}
+.popup .win select{height:22px;background:var(--fb-inset);color:var(--fb-text);
+  border:1px solid var(--fb-border);border-radius:4px}
+#loopGo{margin-top:10px}
+#loopfps{width:56px}
 #status{position:absolute;left:44px;bottom:31px;z-index:6;font-size:11px;color:var(--fb-muted);
   background:rgba(15,19,25,.7);padding:2px 8px;border-radius:4px;pointer-events:none}
 #status:empty{display:none}
@@ -226,11 +257,7 @@ button{font-family:inherit}
 <body>
 <div id="page">
   <div id="nav">
-    <div id="brand">FROSTBYTE <span id="brandKind">Forecast</span></div>
-    <div id="modes">
-      <button id="mode-analysis">Analysis</button>
-      <button id="mode-forecast" class="selected">Forecast</button>
-    </div>
+    <div id="brand">FROST<span class="sub">BYTE</span><span id="brandKind">Forecast</span></div>
     <button class="accordion" id="modelSelect"><span class="cap">Select Model</span><span class="cur" id="curmod"></span></button>
     <div class="panel" id="modelPanel"></div>
     <button class="accordion" id="runSelect"><span class="cap">Select Run</span><span class="cur" id="currun"></span></button>
@@ -245,7 +272,7 @@ button{font-family:inherit}
     <div id="gens">
       <div id="gensCap"></div>
       <button id="genhour" title="Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.">Generate this hour</button>
-      <button id="genloop" class="outline" title="Make the whole hour window as a loop with an MP4 — it lands on the Preview tab.">Generate the loop + MP4</button>
+      <button id="genloop" class="outline" title="Pick which frames to animate and how fast they play, then make the loop — it lands on the Preview tab.">Generate the loop + MP4</button>
     </div>
   </div>
   <div id="display">
@@ -285,6 +312,20 @@ button{font-family:inherit}
       <div class="win"><span>From</span><input id="setlo" type="number" min="0" step="1"><span>to</span><input id="sethi" type="number" min="0" step="1"><span>h, every</span><select id="setstep"></select><span>h</span><button id="setwin">Apply</button></div>
       <div class="hint" id="capHint"></div>
     </div>
+    <div class="popup" id="loopmk">
+      <button class="close" id="loopmkClose" title="Key Shortcut (ESC)">✕</button>
+      <h3>Generate the loop + MP4</h3>
+      <h4>Which frames</h4>
+      <div class="win"><span>From</span><select id="loopfrom"></select><span>to</span><select id="loopto"></select>
+        <span>·</span><select id="loopevery"></select></div>
+      <h4>Frame rate</h4>
+      <div class="win"><input id="loopfps" type="number" min="1" max="10" step="1"><span>fps</span>
+        <span class="hint" id="loopfpsCap">whole frames a second, 1 to 10</span></div>
+      <h4>Look</h4><div class="opts" id="loopLook"></div>
+      <div class="hint" id="loopHint"></div>
+      <div class="win" id="loopGo"><button id="loopmake">Make the loop</button>
+        <span class="hint">It renders in the background and lands on the Preview tab.</span></div>
+    </div>
     <div class="popup" id="help">
       <button class="close" id="helpClose" title="Key Shortcut (ESC)">✕</button>
       <h3>Keyboard</h3>
@@ -293,7 +334,6 @@ button{font-family:inherit}
         <dt>← →</dt><dd>Step one hour (stops the loop; wraps at the ends).</dd>
         <dt>Home / End</dt><dd>First / last built hour.</dd>
         <dt>+ −</dt><dd>Faster / slower.</dd>
-        <dt>[ ]</dt><dd>Zoom out / in (the wheel zooms on the cursor; drag pans; double-click fits).</dd>
         <dt>M</dt><dd>The region map (this half of the tab swaps to it; a pick there comes back here).</dd>
         <dt>O</dt><dd>Feature settings.</dd>
         <dt>D</dt><dd>Save the hour on screen to the output folder.</dd>
@@ -318,7 +358,7 @@ __FB_CORE_JS__
  * product, hour window, and which hours are built — every one of those is
  * a picker on the Products card, and the fan rota builds what the card
  * describes. This page owns only VIEW state: the hour on screen, the loop,
- * the rate, zoom and pan, which panel is open. Two doors:
+ * the rate, which panel is open. Two doors:
  *
  *   Qt -> page   window.FB_SET(state)        the whole state, pushed on
  *                                            every change (a merge, so a
@@ -372,11 +412,8 @@ var decodeWin = DECODE_WIN_DEFAULT;
 var hideIcons = false;
 var frames = {};            // hour -> {url, img, bmp, ok, err, w, h}
 var dir = 1;                // last direction of travel, for the decode bias
-var scale = 1, tx = 0, ty = 0, fitted = false;
-var userView = false;        // the reader zoomed or panned since the last fit
-var viewW = 0, viewH = 0;    // the stage size the transform was made for
+var scale = 1, tx = 0, ty = 0, fitted = false;   // the FIT, and nothing else
 var natW = 0, natH = 0;
-var dragging = false, lx = 0, ly = 0, moved = 0;
 var sliding = false, wasLooping = false;
 var openGroup = null;       // which product accordion is open
 var rateFlash = null;
@@ -386,6 +423,20 @@ var STORE_KEY = "fb.modelpage";
 
 function $(id) { return document.getElementById(id); }
 function pad3(h) { h = Number(h) || 0; return (h < 100 ? (h < 10 ? "00" : "0") : "") + h; }
+/* WHAT A FRAME IS CALLED. A fan's numbers are hours -- or, for a sub-hourly
+   fan (S.unit === "min": the HRRR's 15-minute charts), MINUTES. They stay
+   integers either way, so the grid ids, the built map and the stepping never
+   notice; only the words do. cellText is the short form the rail and a grid
+   cell wear ("024" / "2:15"), frameLabel the one a sentence uses ("F024" /
+   "+2:15") -- fb_model_web.frame_label spells the same thing host-side. */
+function byMinute() { return S.unit === "min"; }
+function cellText(h) {
+  h = Number(h) || 0;
+  if (!byMinute()) return pad3(h);
+  var m = h % 60;
+  return Math.floor(h / 60) + ":" + (m < 10 ? "0" : "") + m;
+}
+function frameLabel(h) { return byMinute() ? "+" + cellText(h) : "F" + pad3(h); }
 function emit(ev) { EVQ.push(ev); }
 function mk(tag, id, cls, text) {
   var e = document.createElement(tag);
@@ -544,7 +595,7 @@ function ensure(h) {
     f.err = true;
     f.img = null;
     var td = (EL.__hourcells || {})[h];
-    if (td) { td.classList.add("err"); td.title = "F" + pad3(h) + " — could not be read"; }
+    if (td) { td.classList.add("err"); td.title = frameLabel(h) + " — could not be read"; }
     if (cur === h) draw();                 // say so, instead of the last picture
     paintProgress();
   };
@@ -565,34 +616,33 @@ function cvSize() {
   }
   return {W: W, H: H, dpr: dpr};
 }
+/* THE PICTURE IS FIT, AND THAT IS ALL IT IS. It used to zoom on the wheel from
+   a twentieth of the fit to twelve times it and pan on a drag, and both ends
+   were silly (Evan, 2026-09-19, with a chart wheeled down to a thumbnail in a
+   corner of a black pane: "prevent it from being able to be zoomed out on like
+   that. the zooming in may be a bit on the silly side too seeing how there's
+   drill down sections within CONUS on this now"). The zoom was there because
+   the frames could not be read at the fit: a 3600 px product shrunk 3.7 times.
+   They are drawn for this pane now (fb_pane), the sectors are the drill-down,
+   and College of DuPage's and Pivotal Weather's pages do not zoom either.
+
+   Never LARGER than the frame's real pixels: on a pane bigger than the chart
+   it sits at one to one in the middle rather than being blown up soft.
+   `native` is the full frame's width where the page is drawing a proxy. */
 function fit() {
   if (!natW || !natH) return;
   var s = cvSize();
-  scale = Math.min(s.W / natW, s.H / natH);
+  var g = S.geo, full = (g && g.native && g.native[0]) ? g.native[0] / natW : 1;
+  scale = Math.min(s.W / natW, s.H / natH, Math.max(1, full) / s.dpr);
   tx = (s.W - natW * scale) / 2;
   ty = (s.H - natH * scale) / 2;
   fitted = true;
-  userView = false;
-  viewW = s.W; viewH = s.H;
   draw();
 }
-/* The pane changed size. A view nobody has touched is fit again; a view the
-   reader zoomed or panned KEEPS its place: the point in the middle stays in
-   the middle and the zoom keeps its ratio to the fit. ⚙ Rows, a splitter
-   drag and a maximize all resize the pane, and each used to throw a zoom
-   into Oklahoma back out to the whole of CONUS. */
+/* The pane changed size (⚙ Rows, a splitter drag, a maximize): fit again. */
 function refit() {
   if (!natW || !natH || !fitted) { draw(); return; }
-  if (!userView) { fit(); return; }
-  var s = cvSize();
-  if (!viewW || !viewH || (s.W === viewW && s.H === viewH)) { draw(); return; }
-  var k = Math.min(s.W / natW, s.H / natH) / Math.min(viewW / natW, viewH / natH);
-  var cx = (viewW / 2 - tx) / scale, cy = (viewH / 2 - ty) / scale;
-  scale = Math.max(0.05, Math.min(12, scale * k));
-  tx = s.W / 2 - cx * scale;
-  ty = s.H / 2 - cy * scale;
-  viewW = s.W; viewH = s.H;
-  draw();
+  fit();
 }
 /* One raster per animation frame, however many wheel ticks, drag moves or
    loop ticks asked for it — a burst never queues more than one draw. */
@@ -610,7 +660,7 @@ var unreadable = null;
 function sayUnreadable(h) {
   var em = $("emptyMsg");
   unreadable = h;
-  em.textContent = "F" + pad3(h) + " could not be read.\n\nIts file is missing or unreadable " +
+  em.textContent = frameLabel(h) + " could not be read.\n\nIts file is missing or unreadable " +
       "(the preview scratch may have been cleared); the grid catches up on the next refresh.";
   em.classList.add("show");
 }
@@ -651,6 +701,11 @@ function drawNow() {
   ctx.save();
   ctx.setTransform(s.dpr * scale, 0, 0, s.dpr * scale, s.dpr * tx, s.dpr * ty);
   ctx.imageSmoothingEnabled = true;
+  /* A chart is mostly TYPE, and the default resampler is the fast one: it
+     turned a 12 px town name into a smear on the way down. "high" is the
+     area-averaging one, and a frame is drawn once per hour shown, not per
+     tick of anything. */
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(f.bmp || f.img, 0, 0, natW, natH);
   ctx.restore();
   paintProgress();
@@ -688,16 +743,6 @@ function paintProgress() {
   var txt = "Loading: " + Math.round(per * 100) + "%";
   ctx.strokeText(txt, s.W / 2, by - 8);
   ctx.fillText(txt, s.W / 2, by - 8);
-}
-function zoomAt(cx, cy, factor) {
-  if (!natW) return;
-  var s2 = Math.max(0.05, Math.min(12, scale * factor));
-  if (s2 === scale) return;
-  tx = cx - (cx - tx) * (s2 / scale);
-  ty = cy - (cy - ty) * (s2 / scale);
-  scale = s2;
-  userView = true;
-  draw();
 }
 /* Latitude and longitude under the cursor, off the engine's sidecar: the
    axes box (in the FULL frame's pixels) and the lon/lat extent it spans.
@@ -747,7 +792,7 @@ function show(h, why) {
 }
 function syncHourUI() {
   var bh = builtHours();
-  var lab = cur == null ? "---" : pad3(cur);
+  var lab = cur == null ? "---" : cellText(cur);
   $("slider").textContent = lab;
   placeSlider();
   var tds = EL.__hourcells || {};
@@ -766,7 +811,7 @@ function syncHourUI() {
 function genHourLabel(gh, lab) {
   var tip = (S.labels || {}).genhour || "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
   gh.disabled = false;
-  if (cur != null) { gh.textContent = "Generate F" + lab + " as a file"; gh.title = tip; return; }
+  if (cur != null) { gh.textContent = "Generate " + frameLabel(cur) + " as a file"; gh.title = tip; return; }
   var hrs = String((S.output || {}).fhr || "").split(",").map(function (t) { return t.trim(); })
       .filter(function (t) { return /^\d+$/.test(t); });
   if (hrs.length === 1) {
@@ -929,12 +974,15 @@ function buildModels() {
   order.forEach(function (g) {
     p.appendChild(mk("h1", null, null, g));
     groups[g].forEach(function (m) {
+      /* dim PER MODEL: outside CONUS only GFS and the blend are live, and
+         the rest of the menu has to look like what it is. */
+      var mOff = (m.off === true) || (S.model_enabled === false);
       var it = mk("div", "model-" + m.name, "item" + (m.name === S.model ? " selected" : "")
-                  + (S.model_enabled === false ? " off" : ""), m.name);
+                  + (mOff ? " off" : ""), m.name);
       if (m.note) { it.appendChild(mk("span", null, "note", m.note)); }
       it.title = m.tip || "";
       it.addEventListener("click", function () {
-        if (S.model_enabled === false) return;
+        if (mOff) return;
         emit({kind: "model", value: m.name});
       });
       p.appendChild(it);
@@ -946,7 +994,7 @@ function buildModels() {
   (S.models || []).forEach(function (m) {
     var b = mk("button", "qm-" + m.name, m.name === S.model ? "selected" : "");
     b.appendChild(mk("span", null, null, m.name));
-    b.disabled = (S.model_enabled === false);
+    b.disabled = (m.off === true) || (S.model_enabled === false);
     b.title = m.tip || "";
     b.addEventListener("click", function () { emit({kind: "model", value: m.name}); });
     qm.appendChild(b);
@@ -1070,36 +1118,63 @@ function buildRows() {
   fillWindowBoxes();
   $("capHint").textContent = S.max_hour ? "This model and run reach F" + pad3(S.max_hour) + "." : "";
 }
+/* The products are laid out the way Global Analysis lays out its rail
+   (fb_mapwin._build_categories): every group on screen at once as a
+   segmented picker, ONE list under it, and a small level heading wherever
+   the level changes on a list that is laid out by level (Upper Air). The
+   accordion stack it replaced hid every group but one behind a 30 px bar,
+   and a thirty-row list read top to bottom (Evan, 2026-09-21). */
+var GROUP_SHORT = {"Hazards (WWA)": "Hazards", "Observed Precip": "Obs Precip",
+                   "Severe 14-Day": "14-Day Svr", "Precip & Clouds": "Precip",
+                   "Aviation Wx": "Aviation"};
+function paramLevel(label) {
+  var m = /^(\d{3,4} mb|\d+ PVU)\b/.exec(String(label));
+  return m ? m[1] : null;
+}
 function buildProducts() {
   var host = $("products");
   clear(host);
   EL.__groups = {};
   var cat = S.catalog || [];
   if (openGroup == null || !cat.some(function (c) { return c.group === openGroup; })) openGroup = S.group || (cat[0] && cat[0].group) || null;
+  var pick = mk("div", "catPick", "catpick");
+  host.appendChild(pick);
+  function show(g) {
+    openGroup = g;
+    for (var k in EL.__groups) {
+      EL.__groups[k].panel.classList.toggle("show", k === g);
+      EL.__groups[k].btn.classList.toggle("active", k === g);
+    }
+  }
   cat.forEach(function (c) {
-    var btn = mk("button", "grp-" + c.group.replace(/[^A-Za-z0-9]+/g, "_"), "accordion" + (c.group === openGroup ? " active" : ""));
-    btn.appendChild(mk("span", null, "cap", c.group));
-    var panel = mk("div", "pnl-" + c.group.replace(/[^A-Za-z0-9]+/g, "_"), "panel" + (c.group === openGroup ? " show" : ""));
-    (c.items || []).forEach(function (label) {
+    var slug = c.group.replace(/[^A-Za-z0-9]+/g, "_");
+    var btn = mk("button", "grp-" + slug, "cat" + (c.group === openGroup ? " active" : ""), GROUP_SHORT[c.group] || c.group);
+    btn.title = c.group;
+    var panel = mk("div", "pnl-" + slug, "panel plist" + (c.group === openGroup ? " show" : ""));
+    var items = c.items || [];
+    var levels = {}, nlev = 0, bare = false;
+    items.forEach(function (l) {
+      var v = paramLevel(l);
+      if (v == null) bare = true;
+      else if (!levels[v]) { levels[v] = 1; nlev++; }
+    });
+    var byLevel = !bare && nlev > 1, last = null;
+    items.forEach(function (label) {
+      var lvl = byLevel ? paramLevel(label) : null;
+      if (lvl != null && lvl !== last) {
+        panel.appendChild(mk("div", null, "lvl", lvl));
+        last = lvl;
+      }
       var b = mk("button", "prod-" + label.replace(/[^A-Za-z0-9]+/g, "_"), (label === S.product && c.group === S.group) ? "selected" : "", label);
       b.title = label;
       b.addEventListener("click", function () { emit({kind: "param", group: c.group, label: label}); });
       panel.appendChild(b);
     });
-    /* ONE panel open at a time — COD's accordion handler closes the rest */
-    btn.addEventListener("click", function () {
-      var on = panel.classList.contains("show");
-      for (var g in EL.__groups) {
-        EL.__groups[g].panel.classList.remove("show");
-        EL.__groups[g].btn.classList.remove("active");
-      }
-      if (!on) { panel.classList.add("show"); btn.classList.add("active"); openGroup = c.group; }
-      else openGroup = null;
-    });
+    btn.addEventListener("click", function () { show(c.group); });
     EL.__groups[c.group] = {btn: btn, panel: panel};
-    host.appendChild(btn);
-    host.appendChild(panel);
+    pick.appendChild(btn);
   });
+  cat.forEach(function (c) { host.appendChild(EL.__groups[c.group].panel); });
 }
 /* COD's header cell: 'MM/DD/YYYY HHZ MODEL'. The run comes from the card
    when one is pinned and from the engine's own sidecars otherwise, so
@@ -1141,10 +1216,10 @@ function buildGrid() {
     if (isSkip(h)) cls += " omit";
     else if (!isBuilt(h)) cls += " unavailable";
     if (h === cur) cls += " selected";
-    var td = mk("td", "fh" + h, cls, pad3(h));
-    td.title = isSkip(h) ? "F" + pad3(h) + " — this model does not post it"
-             : isBuilt(h) ? "F" + pad3(h)
-             : "F" + pad3(h) + " — not built yet; ↻ Build renders it";
+    var td = mk("td", "fh" + h, cls, cellText(h));
+    td.title = isSkip(h) ? frameLabel(h) + " — this model does not post it"
+             : isBuilt(h) ? frameLabel(h)
+             : frameLabel(h) + " — not built yet; ↻ Build renders it";
     td.addEventListener("click", function () {
       if (!isBuilt(h)) return;
       stopLoop();
@@ -1156,15 +1231,114 @@ function buildGrid() {
   host.appendChild(table);
   var n = builtHours().length, skip = (S.skip || []).length, total = hs.length - skip;
   $("hourcount").textContent = !hs.length ? "" :
-      (n === 0 ? "0 of " + total + " hours built" :
-       n + " of " + total + " hours built" + (n < total ? " · filling in" : ""))
+      (n === 0 ? "0 of " + total + (byMinute() ? " frames built" : " hours built") :
+       n + " of " + total + (byMinute() ? " frames built" : " hours built") + (n < total ? " · filling in" : ""))
       + (skip ? " · " + skip + " not posted" : "");
   var bb = $("buildbtn");
   bb.classList.toggle("needed", n < total && !S.building && S.rota !== "off");
   bb.textContent = S.building ? "↻ " + S.building : "↻ Build";
   bb.title = S.rota_hint || "Render the missing hours of this fan in the background; the squares light as they land.";
   bb.disabled = !(n < total) || !!S.building;
-  $("why").textContent = S.why || "";
+  /* The refusal, or — when the recipe is fine — what the lane is actually
+     doing. That sentence used to live only on the Build button's tooltip,
+     so a model that was not the one downloading looked identical to one
+     that was. */
+  $("why").textContent = S.why || S.rota_hint || "";
+}
+/* ------------------------------------------------------- THE LOOP MAKER
+   "Generate the loop + MP4" used to mean the whole hour window at the
+   card's frame rate, and the only way to animate less than that was to drag
+   the fan's own window — which changes what the rota builds and what this
+   page shows. The button opens this instead: the first and last frame OF
+   THE FAN ON SCREEN, every Nth of them, and the rate the loop plays and the
+   MP4 is encoded at. It asks for one loop; it moves nothing. */
+var loopPick = null;            // {lo, hi, mult, fps, look} while the panel is up
+/* THE LOOK OF THE MP4: the broadcast plate, the minimal one, or one of each.
+   It starts on the Saved look dropdown and moves nothing but this loop. */
+var LOOKS = [{value: "tv", label: "Broadcast"}, {value: "minimal", label: "Minimal"},
+             {value: "both", label: "Both"}];
+/* WHAT A FRAME RATE MAY BE HERE: a whole number of frames a second, at least
+   one and no more than ten. A weather loop is read, not watched — ten frames
+   a second is already faster than the eye follows a front across a map, and
+   the encoder is handed a whole number because both engines round to one. */
+var FPS_MIN = 1, FPS_MAX = 10;
+function fanStep() {
+  /* the fan's OWN cadence, in the unit its frame numbers count: the card's
+     hour step, or the quarter hour a sub-hourly fan is made of (where the
+     card's step combo still says 6 and means the window, not the frames) */
+  var n = Number(S.fan_step) || 0;
+  return n > 0 ? n : (byMinute() ? 15 : (Number(S.step) || 6));
+}
+function cadence(units) {
+  if (!byMinute()) return units + " h";
+  if (units % 60 === 0) return (units / 60) + " h";
+  if (units > 60) return Math.floor(units / 60) + " h " + (units % 60) + " min";
+  return units + " min";
+}
+/* The frames a loop may START or END on: the fan's, less the hours this
+   model does not post — there is no sense in an animation whose last frame
+   is one the engine will never draw. An hour like that INSIDE the range is
+   simply a gap, and the hint counts it. */
+function loopEnds() { return hours().filter(function (h) { return !isSkip(h); }); }
+function loopFrames(pick) {
+  var step = fanStep() * Math.max(1, pick.mult);
+  return hours().filter(function (h) {
+    return h >= pick.lo && h <= pick.hi && (h - pick.lo) % step === 0;
+  });
+}
+function buildLoopMaker() {
+  var hs = loopEnds();
+  if (!loopPick) {
+    loopPick = {lo: hs.length ? hs[0] : 0, hi: hs.length ? hs[hs.length - 1] : 0,
+                mult: 1,
+                fps: Math.max(FPS_MIN, Math.min(FPS_MAX, Number(S.fps) || 8)),
+                look: S.look === "tv" ? "tv" : "minimal"};
+  }
+  var lk = $("loopLook"); clear(lk);
+  LOOKS.forEach(function (o) {
+    var b = mk("button", "look-" + o.value, o.value === loopPick.look ? "on" : "", o.label);
+    b.addEventListener("click", function () { loopPick.look = o.value; buildLoopMaker(); });
+    lk.appendChild(b);
+  });
+  /* A PICK BELONGS TO THE FAN IT WAS MADE ON. Another product, model or run
+     is another set of frames; a pick left over from the last one is dragged
+     back to the ends of this one rather than asking for hours that are not
+     in it. */
+  if (hs.length) {
+    if (hs.indexOf(loopPick.lo) < 0) loopPick.lo = hs[0];
+    if (hs.indexOf(loopPick.hi) < 0) loopPick.hi = hs[hs.length - 1];
+    if (loopPick.hi < loopPick.lo) loopPick.hi = loopPick.lo;
+  }
+  var opts = hs.map(function (h) { return {value: String(h), label: frameLabel(h)}; });
+  fillSelect($("loopfrom"), opts, String(loopPick.lo));
+  fillSelect($("loopto"), opts, String(loopPick.hi));
+  var span = loopPick.hi - loopPick.lo, mults = [];
+  for (var m = 1; m <= 12; m++) {
+    if (m > 1 && fanStep() * m > span) break;
+    mults.push({value: String(m), label: "every " + cadence(fanStep() * m)});
+  }
+  if (mults.length && Number(loopPick.mult) > mults.length) loopPick.mult = 1;
+  fillSelect($("loopevery"), mults, String(loopPick.mult));
+  if (!isMine("loopfps")) $("loopfps").value = String(loopPick.fps);
+  var fr = loopFrames(loopPick), secs = fr.length / Math.max(1, Number(loopPick.fps) || 1);
+  var gaps = fr.filter(isSkip).length;
+  $("loopHint").textContent = fr.length < 2
+      ? "Pick at least two frames — a loop of one is a chart, and Generate this hour makes that."
+      : fr.length + " frames · " + frameLabel(fr[0]) + " to " + frameLabel(fr[fr.length - 1])
+        + " · every " + cadence(fanStep() * loopPick.mult) + " · "
+        + (Math.round(secs * 10) / 10) + " s at " + loopPick.fps + " fps"
+        + (gaps ? " · " + gaps + " of them this model does not post" : "")
+        + (loopPick.look === "both" ? " · two MP4s, one per look" : "");
+  $("loopmake").disabled = fr.length < 2;
+}
+function readLoopFps() {
+  /* Whatever was typed, made into a rate the encoder can take: a whole
+     number, never zero or negative, never past the cap. An empty box or a
+     word is the rate the panel opened on rather than a refusal — there is
+     nothing to correct in a box someone is still in the middle of. */
+  var v = Math.round(Number($("loopfps").value));
+  if (!isFinite(v) || v <= 0) return Number(loopPick && loopPick.fps) || FPS_MIN;
+  return Math.max(FPS_MIN, Math.min(FPS_MAX, v));
 }
 function buildSettings() {
   var ro = $("rateOpts"); clear(ro);
@@ -1216,15 +1390,21 @@ function applyIcons() {
   });
 }
 /* A HOST MAY RENAME THE FURNITURE. The Tropical Models page is this same
-   page over the hurricane models: its "region" is a storm, it has no
-   Analysis side and no region map to swap to, and its frames are 1600-px
-   PNGs that need no proxy (light_png). All optional — a state without
-   them is the Charts page exactly as it was. */
+   page over the hurricane models: its "region" is a storm, it has no region
+   map to swap to, and its frames are 1600-px PNGs that need no proxy
+   (light_png). All optional — a state without them is the Charts page
+   exactly as it was. (It has no Analysis side either, and needs to say
+   nothing to get one: the two sides are a Qt control now, and only the
+   Charts page's own host builds that row.) */
 function buildLabels() {
   var L = S.labels || {};
-  $("brandKind").textContent = L.brand || "Forecast";
+  // The brand is the only thing left on the page that names the side, now
+  // that the pair under it is a Qt control, so it has to follow the side and
+  // not just say "Forecast" over an analysis chart. A host that names itself
+  // (Tropical Models) still wins.
+  $("brandKind").textContent =
+      L.brand || (S.mode === "Analysis" ? "Analysis" : "Forecast");
   $("regionLabel").textContent = L.region || "Region";
-  $("modes").style.display = (S.modes === false) ? "none" : "";
   $("mapToggle").style.display = (S.map === false) ? "none" : "";
   $("gens").classList.toggle("quiet", !!L.quiet);
   $("gensCap").textContent = L.quiet || "";
@@ -1234,8 +1414,6 @@ function buildLabels() {
 }
 function buildModes() {
   buildLabels();
-  $("mode-analysis").classList.toggle("selected", S.mode === "Analysis");
-  $("mode-forecast").classList.toggle("selected", S.mode !== "Analysis");
   var fc = (S.mode !== "Analysis");
   $("modelSelect").style.display = fc ? "" : "none";
   $("modelPanel").style.display = fc ? "" : "none";
@@ -1274,7 +1452,7 @@ function buildModes() {
   }
 }
 function popup(id, on) {
-  ["settings", "help"].forEach(function (p) {
+  ["settings", "loopmk", "help"].forEach(function (p) {
     var el = $(p);
     var was = el.classList.contains("show");
     var show = (p === id) ? (on == null ? !was : !!on) : false;
@@ -1282,17 +1460,22 @@ function popup(id, on) {
     /* opened or closed, the settings' window boxes start from Qt's window
        again: what was typed and never applied is discarded with the panel */
     if (p === "settings" && was !== show) forgetTyped(["setlo", "sethi", "setstep"]);
+    /* the maker opens on the fan that is on screen NOW, and what was typed
+       into it and never made is discarded with the panel */
+    if (p === "loopmk" && was !== show) {
+      typed.loopfps = false;
+      if (show) { loopPick = null; buildLoopMaker(); }
+    }
   });
 }
 
 /* --------------------------------------------------- Qt's door: FB_SET */
 /* A MERGE, not a reset. The rota lands a piece every few minutes and Qt
    pushes the whole state each time; if the product is the one on screen,
-   the loop, the hour and the zoom all survive and only the grid and the
-   decode window learn about the new hours. A different product keeps the
-   HOUR when the new fan has it (COD falls to F000 only when the hour is
-   absent), keeps the zoom when the map's extent is the same, and a loop
-   that was running resumes once the new frame is decoded. */
+   the loop and the hour survive and only the grid and the decode window
+   learn about the new hours. A different product keeps the HOUR when the
+   new fan has it (COD falls to F000 only when the hour is absent), and a
+   loop that was running resumes once the new frame is decoded. */
 function sameGeo(a, b) {
   return JSON.stringify((a && a.extent) || null) === JSON.stringify((b && b.extent) || null)
       && JSON.stringify((a && a.native) || null) === JSON.stringify((b && b.native) || null);
@@ -1311,7 +1494,7 @@ window.FB_SET = function (state) {
     stopLoop();
     dropAllFrames();
     openGroup = null;
-    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; userView = false; }
+    if (!sameGeo(prev.geo, S.geo)) { natW = natH = 0; fitted = false; }
     resumeWhenReady = wasPlaying && S.mode === "Forecast" && builtHours().length >= 2;
   }
   /* Qt's view hint: after a reload (a re-baked template, a crash) the
@@ -1330,6 +1513,7 @@ window.FB_SET = function (state) {
   buildProducts();
   buildGrid();
   buildSettings();
+  if ($("loopmk").classList.contains("show")) buildLoopMaker();
   syncPlayBtn();
   if (cur != null) { ensure(cur); warm(); }
   syncHourUI();
@@ -1359,13 +1543,12 @@ window.FB_STATE = function () {
           decoded: decoded.sort(function (a, b) { return a - b; }), decodeWin: decodeWin,
           effectiveWin: effectiveWin(), decodedPng: decodedPng, askedPng: askedPng,
           incomplete: $("timerBar").classList.contains("incomplete"),
-          openGroup: openGroup, scale: scale, tx: tx, ty: ty, userView: userView, dir: dir, natW: natW,
+          openGroup: openGroup, scale: scale, tx: tx, ty: ty, dir: dir, natW: natW, natH: natH,
           pending: EVQ.length};
 };
 window.FB_EL = function (id) { return EL[id] || document.getElementById(id) || null; };
 window.FB_SHOW = function (h) { stopLoop(); return show(Number(h), "qt"); };
-/* Qt's resize nudge (a maximize can arrive as one jump the observer misses):
-   the same refit, so it keeps a zoom the reader made. */
+/* Qt's resize nudge (a maximize can arrive as one jump the observer misses). */
 window.FB_FIT = function () { refit(); };
 window.FB_PLAY = function (on) { if (on) play(); else stopLoop(); };
 window.FB_STEP = step;
@@ -1392,8 +1575,6 @@ function onKey(ev) {
   else if (k === "End") { ends(true); }
   else if ((k === "+" || k === "=") && !ev.ctrlKey) { changeRate(1); }
   else if ((k === "-" || k === "_") && !ev.ctrlKey) { changeRate(-1); }
-  else if (k === "[") { var s1 = cvSize(); zoomAt(s1.W / 2, s1.H / 2, 1 / 1.3); }
-  else if (k === "]") { var s2 = cvSize(); zoomAt(s2.W / 2, s2.H / 2, 1.3); }
   else if (k === "o" || k === "O") { popup("settings"); }
   else if (k === "?") { popup("help"); }
   else if (k === "d" || k === "D") { saveHour(); }
@@ -1401,15 +1582,13 @@ function onKey(ev) {
 function saveHour() {
   if (cur == null) { flashStatus("Nothing on screen to save."); return; }
   emit({kind: "save", hour: cur});
-  flashStatus(S.mode === "Forecast" ? "Saving F" + pad3(cur) + " to the output folder…"
+  flashStatus(S.mode === "Forecast" ? "Saving " + frameLabel(cur) + " to the output folder…"
                                     : "Saving this chart to the output folder…");
 }
 function wire() {
   var sl = $("slider"), tb = $("timerBar"), st = $("stage");
   accordion($("modelSelect"), $("modelPanel"));
   accordion($("runSelect"), $("runPanel"));
-  $("mode-analysis").addEventListener("click", function () { emit({kind: "mode", value: "Analysis"}); });
-  $("mode-forecast").addEventListener("click", function () { emit({kind: "mode", value: "Forecast"}); });
   $("region").addEventListener("change", function () { emit({kind: "region", value: $("region").value}); });
   $("sector").addEventListener("change", function () { emit({kind: "sector", value: $("sector").value}); });
   $("step").addEventListener("change", function () { emit({kind: "step", value: $("step").value}); });
@@ -1437,7 +1616,43 @@ function wire() {
     if (S.mode !== "Forecast") emit({kind: "generate", what: "analysis"});
     else emit({kind: "generate", what: "still", hour: cur});
   });
-  $("genloop").addEventListener("click", function () { emit({kind: "generate", what: "fan"}); });
+  $("genloop").addEventListener("click", function () { popup("loopmk"); });
+  $("loopmkClose").addEventListener("click", function () { popup(null); });
+  $("loopfrom").addEventListener("change", function () {
+    loopPick.lo = Number($("loopfrom").value) || 0;
+    if (loopPick.hi < loopPick.lo) loopPick.hi = loopPick.lo;
+    buildLoopMaker();
+  });
+  $("loopto").addEventListener("change", function () {
+    loopPick.hi = Number($("loopto").value) || 0;
+    if (loopPick.hi < loopPick.lo) loopPick.lo = loopPick.hi;
+    buildLoopMaker();
+  });
+  $("loopevery").addEventListener("change", function () {
+    loopPick.mult = Math.max(1, Number($("loopevery").value) || 1);
+    buildLoopMaker();
+  });
+  $("loopfps").addEventListener("input", function () { typed.loopfps = true; });
+  $("loopfps").addEventListener("change", function () {
+    loopPick.fps = readLoopFps();
+    typed.loopfps = false;
+    buildLoopMaker();
+  });
+  $("loopfps").addEventListener("blur", function () { typed.loopfps = false; });
+  /* THE ASK. Four numbers in the fan's own unit — first frame, last frame,
+     the cadence between them and the frame rate — and the host makes that
+     one recipe without moving the card's window (see run_fan_loop). */
+  $("loopmake").addEventListener("click", function () {
+    if (typed.loopfps) loopPick.fps = readLoopFps();
+    var fr = loopFrames(loopPick);
+    if (fr.length < 2) return;
+    emit({kind: "generate", what: "fan", lo: fr[0], hi: fr[fr.length - 1],
+          step: fanStep() * Math.max(1, loopPick.mult), fps: loopPick.fps,
+          look: loopPick.look});
+    flashStatus("🎞 " + fr.length + " frames at " + loopPick.fps
+                + " fps — it lands on the Preview tab.");
+    popup(null);
+  });
   $("mapToggle").addEventListener("click", function () { emit({kind: "map"}); });
   $("settingsToggle").addEventListener("click", function () { popup("settings"); });
   $("helpToggle").addEventListener("click", function () { popup("help"); });
@@ -1474,32 +1689,12 @@ function wire() {
   }
   tb.addEventListener("mousedown", slideStart);
   sl.addEventListener("mousedown", function (e) { slideStart(e); if (e.stopPropagation) e.stopPropagation(); });
-  window.addEventListener("mousemove", function (e) {
-    slideMove(e);
-    if (dragging) {
-      tx += e.clientX - lx; ty += e.clientY - ly; moved += Math.abs(e.clientX - lx) + Math.abs(e.clientY - ly);
-      if (moved) userView = true;
-      lx = e.clientX; ly = e.clientY; draw();
-    }
-  });
-  window.addEventListener("mouseup", function () {
-    slideEnd();
-    dragging = false; st.classList.remove("drag");
-  });
+  window.addEventListener("mousemove", slideMove);
+  window.addEventListener("mouseup", slideEnd);
 
-  /* the picture: wheel zooms on the cursor, drag pans, double-click fits */
-  st.addEventListener("wheel", function (e) {
-    if (e.preventDefault) e.preventDefault();
-    var r = st.getBoundingClientRect();
-    zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.15 : 1 / 1.15);
-  }, {passive: false});
-  st.addEventListener("mousedown", function (e) {
-    if (e.button != null && e.button !== 0) return;
-    dragging = true; moved = 0; lx = e.clientX; ly = e.clientY; st.classList.add("drag");
-  });
+  /* the picture: a cursor readout, and nothing to wheel or drag (see fit) */
   st.addEventListener("mousemove", readout);
   st.addEventListener("mouseleave", function () { $("readout").textContent = ""; });
-  st.addEventListener("dblclick", function () { fit(); });
   window.addEventListener("keydown", onKey);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("resize", function () { refit(); placeSlider(); });

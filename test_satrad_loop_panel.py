@@ -734,6 +734,9 @@ def test_satrad_loop_fps_survives_a_relaunch(tmp_path):
     class _Cfg:
         NEXRAD_PRODUCT_MENU = App.NEXRAD_PRODUCT_MENU
         NEXRAD_IMAGE_COUNTS = App.NEXRAD_IMAGE_COUNTS
+        NEXRAD_PANE_COUNTS = App.NEXRAD_PANE_COUNTS
+        NEXRAD_PANE_DEFAULTS = App.NEXRAD_PANE_DEFAULTS
+        NEXRAD_THR_FAMILIES = App.NEXRAD_THR_FAMILIES
         _nexrad_product_codes = App._nexrad_product_codes
         _update_config = App._update_config
         _load_settings = App._load_settings
@@ -765,6 +768,9 @@ def test_an_upgrade_keeps_the_old_players_loop_dials(tmp_path):
     class _Cfg:
         NEXRAD_PRODUCT_MENU = App.NEXRAD_PRODUCT_MENU
         NEXRAD_IMAGE_COUNTS = App.NEXRAD_IMAGE_COUNTS
+        NEXRAD_PANE_COUNTS = App.NEXRAD_PANE_COUNTS
+        NEXRAD_PANE_DEFAULTS = App.NEXRAD_PANE_DEFAULTS
+        NEXRAD_THR_FAMILIES = App.NEXRAD_THR_FAMILIES
         _nexrad_product_codes = App._nexrad_product_codes
         _load_settings = App._load_settings
 

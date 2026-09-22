@@ -560,7 +560,7 @@ def test_analysis_mode_has_no_hours_and_says_its_chart_lands_here(page, tmp_path
                                   gen: r.el('genhour').textContent,
                                   loopBtn: r.el('genloop').style.display,
                                   ev: events(),
-                                  modeSel: r.el('mode-analysis').classList.contains('selected')}));
+                                  brand: r.el('brandKind').textContent}));
     """, tmp_path, next_state=ana)
     assert got["playing"] is False
     assert "Preview" not in got["msg"] and "appears here" in got["msg"]
@@ -568,7 +568,9 @@ def test_analysis_mode_has_no_hours_and_says_its_chart_lands_here(page, tmp_path
     assert got["gen"] == "↻ Render again" and got["loopBtn"] == "none", \
         "Analysis has one thing to make; the loop button belongs to Forecast"
     assert got["ev"] == [{"kind": "generate", "what": "analysis"}]
-    assert got["modeSel"]
+    # The pair that used to light is a Qt control now (the row above this
+    # page), so the brand is what names the side on the page itself.
+    assert got["brand"] == "Analysis"
 
 
 # ---------------------------------------------------------------------------
@@ -651,7 +653,6 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
       E('model-HRRR').dispatch('click', {});
       E('qm-HRRR').dispatch('click', {});
       E('prod-500_mb_Relative_Vorticity').dispatch('click', {});
-      r.el('mode-analysis').dispatch('click', {});
       r.el('region').value = 'Europe'; r.el('region').dispatch('change', {});
       r.el('sector').value = 'NW'; r.el('sector').dispatch('change', {});
       r.el('step').value = '3'; r.el('step').dispatch('change', {});
@@ -661,7 +662,8 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
       E('runReload').dispatch('click', {});
       r.el('buildbtn').dispatch('click', {});
       r.el('genhour').dispatch('click', {});
-      r.el('genloop').dispatch('click', {});
+      r.el('genloop').dispatch('click', {});      // opens the loop maker
+      r.el('loopmake').dispatch('click', {});     // ...which is what asks
       E('fan-off').dispatch('click', {});
       E('fronts-on').dispatch('click', {});
       r.el('mapToggle').dispatch('click', {});
@@ -671,22 +673,25 @@ def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
                                   again: W.FB_TAKE_EVENTS()}));
     """, tmp_path)
     kinds = [e["kind"] for e in got["ev"]]
-    assert kinds == ["model", "model", "param", "mode", "region", "sector", "step", "window",
+    assert kinds == ["model", "model", "param", "region", "sector", "step", "window",
                      "runs_open", "run", "runs_open", "build", "generate", "generate",
                      "fan", "fronts", "map", "save"], kinds
     assert got["ev"][0]["value"] == "HRRR"
     assert got["ev"][2] == {"kind": "param", "group": "Upper Air", "label": "500 mb Relative Vorticity"}
-    assert got["ev"][4]["value"] == "Europe" and got["ev"][5]["value"] == "NW"
-    assert got["ev"][6]["value"] == "3" and got["ev"][7] == {"kind": "window", "lo": 0, "hi": 120}
-    assert got["ev"][8] == {"kind": "runs_open"}
-    assert got["ev"][9]["value"] == "12Z Wed 16 Sep"
-    assert got["ev"][10] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
-    assert got["ev"][12] == {"kind": "generate", "what": "still", "hour": 0}, \
+    assert got["ev"][3]["value"] == "Europe" and got["ev"][4]["value"] == "NW"
+    assert got["ev"][5]["value"] == "3" and got["ev"][6] == {"kind": "window", "lo": 0, "hi": 120}
+    assert got["ev"][7] == {"kind": "runs_open"}
+    assert got["ev"][8]["value"] == "12Z Wed 16 Sep"
+    assert got["ev"][9] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
+    assert got["ev"][11] == {"kind": "generate", "what": "still", "hour": 0}, \
         "Generate must say WHAT it makes — the hour on screen as a chart"
-    assert got["ev"][13] == {"kind": "generate", "what": "fan"}
-    assert got["ev"][14] == {"kind": "fan", "value": False}
-    assert got["ev"][15] == {"kind": "fronts", "value": True}
-    assert got["ev"][17]["hour"] == 0
+    assert got["ev"][12] == {"kind": "generate", "what": "fan", "lo": 0, "hi": 42,
+                             "step": 6, "fps": 8, "look": "minimal"}, \
+        "the loop must carry the frames and the rate the reader picked"
+
+    assert got["ev"][13] == {"kind": "fan", "value": False}
+    assert got["ev"][14] == {"kind": "fronts", "value": True}
+    assert got["ev"][16]["hour"] == 0
     # ...and nothing on the page changed its own mind: the state is Qt's.
     assert (got["model"], got["product"], got["mode"]) == ("GFS", "Surface Forecast (MSLP)", "Forecast")
     assert got["again"] is None, "the queue was not drained by the take"
@@ -790,40 +795,57 @@ def test_the_readout_scales_the_sidecar_onto_the_proxy(page, tmp_path):
     assert re.match(r"^\d+px$", got["left"]), "the readout must follow the cursor"
 
 
-def test_a_resize_keeps_the_readers_zoom_and_refits_an_untouched_view(page, tmp_path):
-    """⚙ Rows, a splitter drag and a maximize all resize the pane, and each
-    one threw a zoom into Oklahoma back out to the whole of CONUS. A view the
-    reader zoomed keeps the point in its middle and its zoom relative to the
-    fit; a double-click hands it back to the fit, which then follows the
-    pane again."""
+def test_the_picture_is_fit_and_nothing_wheels_or_drags_it(page, tmp_path):
+    """Evan, 2026-09-19, with a chart wheeled down to a thumbnail in a corner
+    of a black pane: "prevent it from being able to be zoomed out on like
+    that. the zooming in may be a bit on the silly side too seeing how
+    there's drill down sections within CONUS on this now". The wheel went from
+    a twentieth of the fit to twelve times it because the frames could not be
+    read AT the fit; they are drawn for the pane now (fb_pane). So the
+    picture is the fit: the wheel, a drag, a double-click and [ ] change
+    nothing, and a resized pane is simply fit again."""
     got = _run(page, """
       flush(); r.settle();
       const st = r.el('stage');
-      const mid = s => ({x: (st.box.width / 2 - s.tx) / s.scale, y: (st.box.height / 2 - s.ty) / s.scale});
-      const fitOf = (w, h) => Math.min(w / S().natW, h / (S().natW * 1024 / 1600));
-      for (let i = 0; i < 4; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
-      const a = S(), midA = mid(a), ratioA = a.scale / fitOf(1200, 800);
+      const fitOf = (w, h) => Math.min(w / S().natW, h / S().natH);
+      const a = S();
+      for (let i = 0; i < 6; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: 1});
+      for (let i = 0; i < 6; i++) st.dispatch('wheel', {clientX: 300, clientY: 250, deltaY: -1});
+      st.dispatch('mousedown', {clientX: 300, clientY: 250, button: 0});
+      r.fire('mousemove', {clientX: 420, clientY: 330});
+      r.fire('mouseup', {});
+      st.dispatch('dblclick', {});
+      r.fire('keydown', {key: '[', preventDefault() {}}); r.fire('keydown', {key: ']', preventDefault() {}}); r.settle();
+      const b = S();
       st.box = {x: 0, y: 0, width: 900, height: 560};
       r.fire('resize'); r.settle();
-      const b = S(), midB = mid(b), ratioB = b.scale / fitOf(900, 560);
-      W.FB_FIT(); r.settle();                          // Qt's nudge after a maximize
       const c = S();
-      st.dispatch('dblclick', {}); r.settle();
-      st.box = {x: 0, y: 0, width: 1200, height: 800};
-      r.fire('resize'); r.settle();
-      const d = S();
-      console.log(JSON.stringify({midA, midB, ratioA, ratioB, zoomedA: a.userView,
-                                  sameC: c.scale === b.scale && c.tx === b.tx,
-                                  scaleD: d.scale, fitD: fitOf(1200, 800), zoomedD: d.userView}));
+      console.log(JSON.stringify({a: [a.scale, a.tx, a.ty], b: [b.scale, b.tx, b.ty],
+                                  fitA: fitOf(1200, 800), scaleC: c.scale, fitC: fitOf(900, 560),
+                                  help: r.el('help').textContent}));
     """, tmp_path)
-    assert abs(got["ratioA"] - 1.15 ** 4) < 1e-6
-    assert abs(got["ratioB"] - got["ratioA"]) < 1e-6, "a resize threw the reader's zoom away"
-    assert got["zoomedA"] is True
-    assert abs(got["midB"]["x"] - got["midA"]["x"]) < 1e-6 and \
-        abs(got["midB"]["y"] - got["midA"]["y"]) < 1e-6, "the middle of the view moved"
-    assert got["sameC"], "Qt's refit nudge reset a zoom the pane had not changed"
-    assert got["zoomedD"] is False and abs(got["scaleD"] - got["fitD"]) < 1e-9, \
-        "an untouched view did not follow the pane"
+    assert abs(got["a"][0] - got["fitA"]) < 1e-9, "the picture did not open at the fit"
+    assert got["b"] == got["a"], "something still zooms or pans the picture"
+    assert abs(got["scaleC"] - got["fitC"]) < 1e-9, "a resized pane was not fit again"
+    assert "oom" not in got["help"], "the help still offers a zoom"
+
+
+def test_the_picture_is_never_blown_up_past_its_real_pixels(page, tmp_path):
+    """On a pane larger than the chart the fit would enlarge it, and an
+    enlarged raster is soft type again. It sits at one to one instead: the
+    FULL frame's pixels (the sidecar's `native`), since the page may be
+    drawing a smaller proxy of it."""
+    got = _run(page, """
+      flush(); r.settle();
+      const st = r.el('stage');
+      st.box = {x: 0, y: 0, width: 9000, height: 6000};
+      r.fire('resize'); r.settle();
+      const s = S();
+      console.log(JSON.stringify({scale: s.scale, natW: s.natW, tx: s.tx}));
+    """, tmp_path)
+    # the fixture's frames are 1600 px proxies of 3600 px frames: 2.25 at most
+    assert abs(got["scale"] - 3600 / 1600) < 1e-9, got
+    assert abs(got["tx"] - (9000 - 1600 * got["scale"]) / 2) < 1e-6, "not centered"
 
 
 def test_keys_open_panels_and_escape_closes_them(page, tmp_path):
@@ -1211,27 +1233,217 @@ def test_the_run_stamp_never_names_another_laps_cycle(tmp_path):
 # its furniture renamed by the state.
 # ---------------------------------------------------------------------------
 def test_a_host_may_rename_the_furniture_and_the_charts_page_is_untouched(page, tmp_path):
-    st = _state(modes=False, map=False, light_png=True,
+    st = _state(map=False, light_png=True,
                 labels={"brand": "Tropical Models", "region": "Storm",
                         "quiet": "On demand · broadcast version",
                         "genhour": "On demand: a file on the Preview tab."},
                 built={str(h): f"file:///tm/f{h:03d}.png" for h in (0, 6, 12, 18)})
     got = _run(page, """
       const before = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
-                      modes: r.el('modes').style.display, map: r.el('mapToggle').style.display};
+                      map: r.el('mapToggle').style.display};
       W.FB_SET(NEXT);
       flush(); r.settle();
       const after = {brand: r.el('brandKind').textContent, region: r.el('regionLabel').textContent,
-                     modes: r.el('modes').style.display, map: r.el('mapToggle').style.display,
+                     map: r.el('mapToggle').style.display,
                      tip: r.el('genhour').title, decoded: S().decoded,
                      cap: r.el('gensCap').textContent,
                      quiet: r.el('gens').classList.contains('quiet')};
       console.log(JSON.stringify({before, after}));
     """, tmp_path, next_state=st)
-    assert got["before"] == {"brand": "Forecast", "region": "Region", "modes": "", "map": ""}
+    assert got["before"] == {"brand": "Forecast", "region": "Region", "map": ""}
     a = got["after"]
     assert a["brand"] == "Tropical Models" and a["region"] == "Storm"
-    assert a["modes"] == "none" and a["map"] == "none"
+    assert a["map"] == "none"
     assert a["tip"].startswith("On demand")
     assert a["quiet"] and a["cap"] == "On demand · broadcast version"
     assert a["decoded"] == [0, 6, 12, 18], "light PNGs get the whole decode window"
+
+
+# ---------------------------------------------------------------------------
+# A sub-hourly fan: the numbers are MINUTES, and only the words change
+# ---------------------------------------------------------------------------
+def test_a_minute_fan_is_named_by_the_clock_and_steps_like_any_other(page, tmp_path):
+    """The HRRR's 15-minute charts (S.unit === "min"). The frame numbers stay
+    integers, so the grid ids, the built map and the stepping are untouched;
+    the rail, the cells and the sentences read +H:MM instead of Fxxx."""
+    mins = list(range(15, 181, 15))
+    st = _state(key="fan:forecast_maps.py refc15 --model hrrr --fhr-unit min",
+                unit="min", model="HRRR", hours=mins, skip=[], step="15",
+                built={str(m): f"file:///fan/frame_{i:03d}.web.jpg"
+                       for i, m in enumerate(mins[:6])},
+                window=[0, 3], max_hour=18)
+    got = _run(page, """
+      W.FB_SET(NEXT); flush();
+      E('fh75').dispatch('click', {});
+      const a = S();
+      W.FB_STEP(1);
+      const b = S();
+      console.log(JSON.stringify({
+        cell15: E('fh15').textContent, cell75: E('fh75').textContent,
+        cell120: E('fh120').textContent, tip120: E('fh120').title,
+        hourA: a.hour, hourB: b.hour, handle: r.el('slider').textContent,
+        gen: r.el('genhour').textContent, count: r.el('hourcount').textContent,
+        ev: events().filter(e => e.kind === 'hour').map(e => e.value)}));
+    """, tmp_path, next_state=st)
+    assert got["cell15"] == "0:15" and got["cell75"] == "1:15"
+    assert got["cell120"] == "2:00"
+    assert got["tip120"].startswith("+2:00"), got["tip120"]
+    assert got["hourA"] == 75 and got["hourB"] == 90, "a step is the next FRAME"
+    assert got["handle"] == "1:30"
+    assert got["gen"] == "Generate +1:30 as a file"
+    assert got["count"] == "6 of 12 frames built · filling in"
+    assert got["ev"][-1] == 90, "Qt hears the frame's own number, in minutes"
+
+
+# ---------------------------------------------------------------------------
+# Generate the loop + MP4 — the reader's frames, at the reader's frame rate
+# ---------------------------------------------------------------------------
+def test_the_loop_maker_opens_on_the_whole_fan(page, tmp_path):
+    """The button used to fire a loop of the whole window at the card's rate.
+    It opens the maker now, and the maker STARTS there: every frame of the
+    fan on screen, every one of them, at the card's frames per second. The
+    hour the model does not post is not offered as an end — an animation
+    whose last frame the engine will never draw is not a thing to offer."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const opts = sel => r.el(sel).children.map(o => o.textContent);
+      console.log(JSON.stringify({
+        open: r.el('loopmk').classList.contains('show'),
+        from: opts('loopfrom'), lo: r.el('loopfrom').value, hi: r.el('loopto').value,
+        every: opts('loopevery'), mult: r.el('loopevery').value,
+        fps: r.el('loopfps').value, hint: r.el('loopHint').textContent,
+        ev: events()}));
+    """, tmp_path)
+    assert got["open"] is True
+    assert got["ev"] == [], "opening the maker must not ask for anything"
+    assert got["from"] == ["F000", "F006", "F012", "F018", "F024", "F030", "F036", "F042"], \
+        "F048 is not posted by this model and must not be offered as an end"
+    assert (got["lo"], got["hi"]) == ("0", "42")
+    assert got["every"][:3] == ["every 6 h", "every 12 h", "every 18 h"]
+    assert got["mult"] == "1" and got["fps"] == "8"
+    assert got["hint"] == "8 frames · F000 to F042 · every 6 h · 1 s at 8 fps"
+
+
+def test_the_loop_maker_asks_for_the_frames_and_the_rate_it_was_given(page, tmp_path):
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      r.el('loopfrom').value = '12'; r.el('loopfrom').dispatch('change', {});
+      r.el('loopto').value = '36'; r.el('loopto').dispatch('change', {});
+      r.el('loopevery').value = '2'; r.el('loopevery').dispatch('change', {});
+      r.el('loopfps').value = '3'; r.el('loopfps').dispatch('change', {});
+      const hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({hint, ev: events(), shut: r.el('loopmk').classList.contains('show'),
+                                  said: r.el('status').textContent}));
+    """, tmp_path)
+    assert got["hint"] == "3 frames · F012 to F036 · every 12 h · 1 s at 3 fps"
+    assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 12, "hi": 36,
+                          "step": 12, "fps": 3, "look": "minimal"}]
+    assert got["shut"] is False, "the maker closes on the ask"
+    assert "3 fps" in got["said"]
+
+
+def test_the_loop_maker_asks_for_the_look_it_was_given(page, tmp_path):
+    """Broadcast, Minimal, or Both: the MP4's look is the loop's own pick,
+    starting on the Saved look (Minimal here, the page having said none)."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const on = () => r.el('loopLook').children.filter(b => b.className === 'on')
+                        .map(b => b.textContent);
+      const start = on();
+      const labels = r.el('loopLook').children.map(b => b.textContent);
+      r.el('loopLook').children[2].dispatch('click', {});
+      const after = on(), hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({start, labels, after, hint, ev: events()}));
+    """, tmp_path)
+    assert got["labels"] == ["Broadcast", "Minimal", "Both"]
+    assert got["start"] == ["Minimal"]
+    assert got["after"] == ["Both"]
+    assert "two MP4s" in got["hint"]
+    assert got["ev"][-1]["look"] == "both"
+
+
+def test_the_frame_rate_is_a_box_you_type_a_number_into(page, tmp_path):
+    """Any whole number of frames a second, one to ten. Nothing above the cap,
+    nothing at or below zero, and nothing at all is the rate it opened on —
+    an empty box is someone mid-thought, not an error to shout about."""
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      const typeFps = v => { r.el('loopfps').value = v; r.el('loopfps').dispatch('change', {}); };
+      const read = () => ({fps: r.el('loopfps').value, hint: r.el('loopHint').textContent});
+      typeFps('2');   const two = read();
+      typeFps('200'); const over = read();
+      typeFps('0');   const zero = read();
+      typeFps('-4');  const neg = read();
+      typeFps('');    const empty = read();
+      console.log(JSON.stringify({two, over, zero, neg, empty,
+                                  presets: !W.FB_EL('loopfpsOpts'), ev: events()}));
+    """, tmp_path)
+    assert got["presets"] is True, "the rate is a box now, not a ladder of buttons"
+    assert got["two"]["fps"] == "2" and "4 s at 2 fps" in got["two"]["hint"]
+    assert got["over"]["fps"] == "10", "a rate past the cap was taken as typed"
+    assert got["zero"]["fps"] == "10" and got["neg"]["fps"] == "10", \
+        "zero or a negative rate is not a frame rate"
+    assert got["empty"]["fps"] == "10", "an empty box threw away the rate"
+    assert got["ev"] == [], "typing a rate is not asking for a loop"
+
+
+def test_a_loop_of_one_frame_is_refused(page, tmp_path):
+    got = _run(page, """
+      events();
+      r.el('genloop').dispatch('click', {});
+      r.el('loopfrom').value = '18'; r.el('loopfrom').dispatch('change', {});
+      r.el('loopto').value = '18'; r.el('loopto').dispatch('change', {});
+      const one = {hint: r.el('loopHint').textContent, off: !!r.el('loopmake').disabled};
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({one, ev: events()}));
+    """, tmp_path)
+    assert got["one"]["off"] is True and "at least two frames" in got["one"]["hint"]
+    assert got["ev"] == [], "a loop of one frame must not be asked for"
+
+
+def test_the_loop_maker_counts_the_quarter_hours_of_a_subhourly_fan(page, tmp_path):
+    """A sub-hourly HRRR fan's frames are MINUTES (the card's step combo still
+    counts hours), so the cadences it offers are the quarter hour and its
+    multiples, and the labels are the page's own +h:mm."""
+    st = _state(unit="min", fan_step=15, step="6", fps="12",
+                hours=list(range(15, 121, 15)), skip=[],
+                built={str(h): f"file:///fan/f_{h}.web.jpg" for h in range(15, 121, 15)},
+                key="fan:hrrr15")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      r.el('genloop').dispatch('click', {});
+      const opts = sel => r.el(sel).children.map(o => o.textContent);
+      r.el('loopevery').value = '4'; r.el('loopevery').dispatch('change', {});
+      const hint = r.el('loopHint').textContent;
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({from: opts('loopfrom').slice(0, 3), every: opts('loopevery').slice(0, 4),
+                                  fps: r.el('loopfps').value, hint, ev: events()}));
+    """, tmp_path, next_state=st)
+    assert got["from"] == ["+0:15", "+0:30", "+0:45"]
+    assert got["every"] == ["every 15 min", "every 30 min", "every 45 min", "every 1 h"]
+    assert got["fps"] == "10", "the card's 12 fps is past the cap the box takes"
+    assert got["hint"] == "2 frames · +0:15 to +1:15 · every 1 h · 0.2 s at 10 fps"
+    assert got["ev"] == [{"kind": "generate", "what": "fan", "lo": 15, "hi": 75,
+                          "step": 60, "fps": 10, "look": "minimal"}], \
+        "a sub-hourly loop counts in minutes, as its frame numbers do"
+
+
+def test_the_loop_maker_has_nothing_to_offer_before_a_fan_exists(page, tmp_path):
+    """A region and product the card cannot make a fan for: the page says
+    why, and the maker opens onto no frames rather than throwing."""
+    st = _state(hours=[], built={}, skip=[], why="Pick a model that posts this.")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      r.el('genloop').dispatch('click', {});
+      r.el('loopmake').dispatch('click', {});
+      console.log(JSON.stringify({hint: r.el('loopHint').textContent,
+                                  off: !!r.el('loopmake').disabled, ev: events()}));
+    """, tmp_path, next_state=st)
+    assert got["off"] is True and "at least two frames" in got["hint"]
+    assert [e for e in got["ev"] if e["kind"] == "generate"] == []

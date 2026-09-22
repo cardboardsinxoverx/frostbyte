@@ -285,15 +285,16 @@ class _Boot:
         self.waits = []
         self.steps = []
 
-    def step(self, text, upto=None, detail=""):
+    def step(self, text, detail="", key=None):
         self.steps.append(text)
 
-    def wait(self, done, timeout=0.0, text="", upto=None, detail=""):
+    def wait(self, done, timeout=0.0, text="", detail="",
+             key=None, progress=None):
         # The predicate is recorded, not run: a QWebEngineView never finishes
         # loading under the offscreen platform, so waiting on it here would
         # time out and prove nothing. What is worth asserting is that the
         # splash asks at all, and with a leash.
-        self.waits.append({"text": text, "upto": upto, "timeout": timeout,
+        self.waits.append({"text": text, "key": key, "timeout": timeout,
                            "done": done})
 
     def finish(self, text="Ready."):
@@ -322,7 +323,7 @@ def test_the_splash_waits_for_the_storm_globe(win):
     w = globe_waits[0]
     assert w["done"] == win._storm_globe_win.globe_ready
     assert 0 < w["timeout"] <= 15, "the leash must be short"
-    assert w["upto"] and w["upto"] <= 1.0
+    assert w["key"], "an unkeyed wait is timed under its wording"
 
 
 def test_the_globe_exists_before_the_splash_closes(win):

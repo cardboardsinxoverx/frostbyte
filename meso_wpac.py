@@ -164,6 +164,30 @@ def _lite():
         return False
 
 
+_TITLE_HOUR = re.compile(r'\bF(\d{3})\b')
+
+
+def _hour_to_blue_row(title_top, title_bottom):
+    """Move the frame's hour out of the white title and into the blue row.
+
+    The title ended "(F048)" and the row under it read "init 06z Sep 19 ·
+    valid 1800Z Sep 20" -- the hour in the big white type, the times it
+    belongs with in the small blue type beside it. Evan, 2026-09-19: "i
+    decided to put the forecast hour in the blue text part, can you remove it
+    from the white text part of the title". So it goes where the rest of the
+    clock is, written FHxxx the way the CONUS family's minimal header writes
+    it (weather_maps.draw_glass_map_header), and straight after the init it is
+    counted from. An analysis frame is tagged "(analysis)", carries no F###,
+    and comes back untouched.
+    """
+    m = _TITLE_HOUR.search(title_top or '')
+    if not m or _fb_banner is None:
+        return title_top, title_bottom
+    bits = [b for b in (title_bottom or '').split(' \u00b7 ') if b.strip()]
+    bits.insert(1 if bits else 0, f"FH{m.group(1)}")
+    return _fb_banner.strip_forecast_hour(title_top), ' \u00b7 '.join(bits)
+
+
 def _header(ax, title_top, title_bottom):
     """The plate, or in the in-app look the slim row: title left, init/valid
     right, aligned to the map's own edges."""
@@ -175,6 +199,7 @@ def _header(ax, title_top, title_bottom):
     except Exception:
         pass
     pos = ax.get_position()
+    title_top, title_bottom = _hour_to_blue_row(title_top, title_bottom)
     return _fb_banner.draw_lite_banner(fig, title_top, title_bottom, pos.x0, pos.x1)
 
 
@@ -1806,7 +1831,12 @@ def animate(storm_id, model, product, cycle, step=6, fps=8, start=0, end=None,
             except OSError:
                 pass
     frames, k = [], 0
-    taus = [t for t in range(0, md['max_tau'] + 1, _step) if start <= t <= end]
+    # FROM `start`, every `_step`. The grid used to be anchored at tau 0 and
+    # the slice taken out of it, so "from f006, every 12" quietly animated
+    # f012, f024, ... — frames the asker had not asked for, and not the one
+    # they named first. The snap above keeps `start` on the model's own
+    # output grid, which is the only anchoring the model imposes.
+    taus = [t for t in range(start, md['max_tau'] + 1, _step) if t <= end]
     if not taus:
         print(f"[DEBUG] Empty tau range f{start:03d}-f{end:03d}."); return None
     print(f"[DEBUG] Animating {md['label']} {product}: F{taus[0]:03d}..F{taus[-1]:03d} "

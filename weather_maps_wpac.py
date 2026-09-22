@@ -52,6 +52,8 @@ Outputs land in the same ``output/`` folder your CONUS script uses, tagged
 
 import io
 import os
+
+import fb_products_extra
 import re
 import sys
 import shutil
@@ -157,9 +159,10 @@ def _resolve_run():
 
 
 def _apply_fhr(query):
-    """Inject the forecast valid time into an NCSS query when FHR > 0.
-    At FHR == 0 this is a no-op, preserving the original analysis request."""
-    if FHR > 0 and VALID_DT is not None:
+    """Inject the frame's valid time into an NCSS query: every forecast hour,
+    and hour 0 of a fan, which is the run's own F000 (see _set_hour). A still
+    at hour 0 carries none, preserving the original analysis request."""
+    if VALID_DT is not None:
         query.time(VALID_DT)
         logging.info(f"    -> F{FHR:03d}: requesting valid {VALID_DT:%Y-%m-%d %HZ}")
 
@@ -178,9 +181,10 @@ def _fx_title(title):
 
 
 def _stamp_date():
-    """Header/filename timestamp: the forecast VALID time when FHR > 0
-    (run + FHR), otherwise now (analysis, original behavior)."""
-    if FHR > 0 and VALID_DT is not None:
+    """Header/filename timestamp: the frame's VALID time (run + FHR, which is
+    the cycle time itself at hour 0 of a fan), otherwise now (analysis,
+    original behavior)."""
+    if VALID_DT is not None:
         return VALID_DT
     return datetime.now(timezone.utc)
 
@@ -300,6 +304,9 @@ def fetch_gfs_upper(level):
         query.variables('Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
                         'v-component_of_wind_isobaric', 'Temperature_isobaric',
                         'Relative_humidity_isobaric')
+        # vertical velocity rides a side channel (see wm.UA_WANT_OMEGA)
+        if wm.UA_WANT_OMEGA and wm.OMEGA_VAR in set(getattr(ds, 'variables', []) or []):
+            query.variables(wm.OMEGA_VAR)
         query.vertical_level([level])
         _apply_fhr(query)
         data = _polite_get_data(ds, query, 'GFS NCSS')
@@ -330,7 +337,8 @@ def fetch_gfs_upper(level):
         lon2d, lat2d = _meshgrid_coords(lon, lat, np.asarray(hgt).shape)
         logging.info(f"GFS {int(level/100)} hPa fetched ({np.asarray(hgt).shape}).")
         return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
-                'u': u, 'v': v, 'temp': temp, 'rh': rh}
+                'u': u, 'v': v, 'temp': temp, 'rh': rh,
+                'omega': get_var(wm.OMEGA_VAR) if wm.UA_WANT_OMEGA else None}
     except Exception as e:
         logging.error(f"GFS upper-air fetch failed at {level} Pa: {e}")
         return None
@@ -473,7 +481,7 @@ def fetch_himawari_wv():
     RH-simulated WV, keeping forecast maps self-consistent. Any fetch failure
     (network, no s3fs, empty slot) also degrades to that fallback rather than
     aborting the map."""
-    if FHR > 0:
+    if FHR > 0 or wm.FORECAST_F000:
         logging.info("500wv at F%03d: using RH-simulated WV (Himawari is "
                      "observed-only, not valid at forecast hours).", FHR)
         return None, None
@@ -832,7 +840,7 @@ def _pipe(level, variable, cmap, title, cb_label, levels=None,
                               levels=levels,
                               wv_background=wv_background, plot_vort_max=plot_vort_max,
                               file_tag=(file_tag or f"wpac_{variable}") + _fhr_tag(),
-                              run_date=_stamp_date() if FHR > 0 else None)
+                              run_date=_stamp_date() if VALID_DT is not None else None)
 
 
 def run_wind300():
@@ -912,7 +920,7 @@ def run_500wv():
     loader via the patched wm.fetch_goes_ch9 (see fetch_himawari_wv). At forecast
     hours — or if the Himawari fetch fails — generate_upper_air_map degrades to
     its RH-simulated WV shading. The title follows suit so the source is honest."""
-    wv_src = 'Simulated WV' if FHR > 0 else 'Himawari-9 WV (6.9µm)'
+    wv_src = 'Simulated WV' if (FHR > 0 or wm.FORECAST_F000) else 'Himawari-9 WV (6.9µm)'
     _pipe(50000, 'vorticity', 'RdBu_r',
           f'GFS 500mb Analysis — West Pacific: {wv_src} / Heights / Vort Max',
           'Vorticity (10⁻⁵ s⁻¹)', np.linspace(-25, 25, 51),
@@ -956,7 +964,7 @@ def run_fronto700():
 
 
 def run_wind850():
-    _pipe(85000, 'wind_speed', 'YlOrBr',
+    _pipe(85000, 'wind_speed', 'GnBu',
           'GFS Analysis — West Pacific: 850-hPa Wind Speeds and Heights',
           'Wind Speed (knots)', np.arange(20, 141, 10))
 
@@ -1168,18 +1176,8 @@ def _finish_animation(frames_dir, frames, fps):
               "pip install imageio-ffmpeg", flush=True)
     else:
         mp4_path = os.path.join(frames_dir, "anim.mp4")
-        try:
-            h0, w0 = plt.imread(frames[0]).shape[:2]
-            w0 -= w0 % 2
-            h0 -= h0 % 2
-            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
-                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
-        except Exception:
-            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        cmd = [exe, "-y", "-framerate", str(fps),
-               "-i", os.path.join(frames_dir, "frame_%03d.png"),
-               "-vf", vf, "-c:v", "libx264", "-crf", "18",
-               "-pix_fmt", "yuv420p", mp4_path]
+        import fb_anim
+        cmd = fb_anim.mp4_command(exe, frames_dir, frames, fps, mp4_path)
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
         except Exception as e:
@@ -1198,7 +1196,7 @@ def run_thickness():
     wm.run_thickness_pipeline(
         title=_fx_title('GFS Analysis — West Pacific: MSLP & 1000–500 hPa Thickness'),
         file_tag='wpac_thickness' + _fhr_tag(),
-        run_date=_stamp_date() if FHR > 0 else None)
+        run_date=_stamp_date() if VALID_DT is not None else None)
 
 
 def _run_cape(kind, prod_title):
@@ -1209,7 +1207,7 @@ def _run_cape(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_cape_map(kind, catalog=wm.GFS_CATALOG,
-                         valid_dt=(valid if FHR > 0 else None),
+                         valid_dt=(valid if VALID_DT is not None else None),
                          title=_fx_title('GFS Analysis \u2014 West Pacific: ' + prod_title),
                          file_tag=f"wpac_" + kind + _fhr_tag(), model_label='GFS')
 
@@ -1229,7 +1227,7 @@ def run_tropo():
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_tropo_map(catalog=wm.GFS_CATALOG,
-                          valid_dt=(valid if FHR > 0 else None),
+                          valid_dt=(valid if VALID_DT is not None else None),
                           title=_fx_title('GFS Analysis — West Pacific: Tropospheric Ducting (VHF/UHF)'),
                           file_tag="wpac_tropo" + _fhr_tag(), model_label='GFS')
 
@@ -1241,7 +1239,7 @@ def run_muli():
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_muli_map(catalog=wm.GFS_CATALOG,
-                         valid_dt=(valid if FHR > 0 else None),
+                         valid_dt=(valid if VALID_DT is not None else None),
                          title=_fx_title('GFS Analysis \u2014 West Pacific: MU Lifted Index & 850/500 mb Winds'),
                          file_tag="wpac_muli" + _fhr_tag(), model_label='GFS')
 
@@ -1253,7 +1251,7 @@ def _run_comp(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_composite_map(kind, catalog=wm.GFS_CATALOG,
-                              valid_dt=(valid if FHR > 0 else None),
+                              valid_dt=(valid if VALID_DT is not None else None),
                               title=_fx_title('GFS Analysis \u2014 West Pacific: ' + prod_title),
                               file_tag="wpac_" + kind + _fhr_tag(), model_label='GFS')
 
@@ -1271,7 +1269,7 @@ def _run_capeshear(kind, prod_title):
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
     wm.generate_cape_shear_map(kind, catalog=wm.GFS_CATALOG,
-                               valid_dt=(valid if FHR > 0 else None),
+                               valid_dt=(valid if VALID_DT is not None else None),
                                title=_fx_title('GFS Analysis \u2014 West Pacific: ' + prod_title),
                                file_tag="wpac_" + kind + _fhr_tag(), model_label='GFS')
 
@@ -1338,6 +1336,34 @@ def run_surfdew():
             f"wpac_surfdew{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
 
 
+def run_apptemp():
+    """Wind chill / heat index: this engine's own surface fields (2 m T, Td,
+    10 m wind) through wm.apparent_temperature_f, on the surface dewpoint
+    chart's scaffolding. Forecast-aware."""
+    logging.info("West Pacific wind chill / heat index (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    run_date = _stamp_date()
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = fetch_gfs_surface(WPAC_EXTENT)
+    if g_dp is None:
+        logging.error("No GFS surface data; aborting wind chill / heat index map.")
+        return
+
+    # Fold real surface obs (NDBC buoys over water + METARs over land) into
+    # the analysis GFS grids IN PLACE before contouring — masked, no station
+    # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
+    # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
+    if FHR <= 0:
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=WPAC_EXTENT)
+    title = ("West Pacific Surface Analysis — Wind Chill / Heat Index (GFS)" if FHR <= 0
+             else f"West Pacific Surface F{FHR:03d} Forecast — Wind Chill / Heat Index (GFS)")
+    buf = wm.render_apparent_temp(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                     run_date, title)
+    if buf:
+        wm.save_map_buf(buf, os.path.join(
+            wm.OUTPUT_DIR,
+            f"wpac_apptemp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+
+
 def run_pwat():
     """GFS total precipitable water over the West Pacific (analysis at FHR 0,
     the forecast valid time otherwise), rendered with the CONUS PWAT styling
@@ -1345,7 +1371,7 @@ def run_pwat():
     logging.info("WPac PWAT pipeline (GFS"
                  + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
     valid = _stamp_date()
-    data = wm.fetch_gfs_pwat(WPAC_EXTENT, valid_dt=(valid if FHR > 0 else None),
+    data = wm.fetch_gfs_pwat(WPAC_EXTENT, valid_dt=(valid if VALID_DT is not None else None),
                              buffer=1.0)
     if not data:
         return
@@ -1381,6 +1407,7 @@ COMMANDS = {
     'mslp': run_mslp,
     'surfrh': run_surfrh,
     'surfdew': run_surfdew,
+    'apptemp': run_apptemp,
     'sbcape': run_sbcape, 'mlcape': run_mlcape, 'mucape': run_mucape,
     'ncape': run_ncape, 'dcape': run_dcape, 'cape3': run_cape3,
     'tropo': run_tropo,
@@ -1392,6 +1419,11 @@ COMMANDS = {
     'pwat': run_pwat,
     'thickness': run_thickness,
 }
+
+# The COD-menu rows every regional engine shares (fb_products_extra): the
+# 700 mb wind and temperature advection, 925 mb temperature, 700/850 mb
+# vorticity, 850 mb frontogenesis. One table, so ten engines cannot drift.
+fb_products_extra.register(COMMANDS, _pipe, 'GFS Analysis — West Pacific: ')
 
 
 def main(argv=None):
@@ -1409,7 +1441,15 @@ def main(argv=None):
                         help='thickness chart only: shade the boxes the '
                              'isobars and thickness lines cut the map into '
                              '-- red warm, blue cold, deeper as a box '
-                             'tightens (OFF by default; ignored elsewhere)')
+                             'tightens. The thickness chart shades them '
+                             'anyway unless --no-origin; ignored elsewhere')
+    common.add_argument('--no-origin', action='store_true',
+                        help='thickness chart only: leave off the Air-Mass '
+                             'Origin layers (12 h boxology back-trajectories '
+                             'and Bergeron air-mass codes, with the boxes '
+                             'they integrate), which it carries by default '
+                             'at analysis and at every forecast hour; '
+                             'ignored by every other product')
     common.add_argument('--temp-stamps', action='store_true',
                         help='temperature products only (surface analysis, '
                              '850/700/500 hPa temperature): print the value on '
@@ -1429,6 +1469,8 @@ def main(argv=None):
                         help="render the --fhr range as animation frames and "
                              "emit the ANIM_* manifest for the GUI flip-player "
                              "(also encodes an MP4 when ffmpeg is available)")
+    common.add_argument('--blend', action=wm.BlendTierAction,
+                        help=wm.BLEND_HELP)
     common.add_argument('--fps', default='8', metavar='N',
                         help="animation playback rate (with --animate)")
     common.add_argument('--itcz', action='store_true',
@@ -1441,6 +1483,7 @@ def main(argv=None):
         ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
+        ('apptemp', 'Wind chill / heat index (GFS)'),
         ('wind300', '300 hPa wind + jet axes'),
         ('wind200', '200 hPa wind + jet axes'),
         ('wind500', '500 hPa wind speed'),
@@ -1478,7 +1521,7 @@ def main(argv=None):
         ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (computed)'),
         ('pwat', 'Total precipitable water (GFS column)'),
         ('all', 'Generate every product above'),
-    ]:
+    ] + fb_products_extra.parser_entries():
         sub.add_parser(name, help=help_text, parents=[common])
 
     # argv is None on the command line and a list from the GUI's
@@ -1499,6 +1542,10 @@ def main(argv=None):
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
     wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    # The thickness chart carries AIR-MASS ORIGIN's layers by default, here as
+    # on the CONUS analysis (see weather_maps.DRAW_ORIGIN). After the region
+    # patch for the roads' reason: reset_engine() puts it back to off.
+    wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
@@ -1552,7 +1599,15 @@ def main(argv=None):
         # stays single-model, or a chart titled 'GFS Fxxx Forecast'
         # would be showing someone else's forecast.
         wm.FORECAST_HOUR = h
-        VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        # IN A FAN, HOUR 0 IS THE RUN'S OWN F000: the model by itself at its
+        # cycle time, like every frame beside it. A THREDDS query with no
+        # time in it answers with the step nearest NOW, so at 18Z a 12Z
+        # fan's "F000" was its F006, pixel for pixel (2026-09-21), with the
+        # obs and imagery of the hour laid in. A still at hour 0 is still
+        # the analysis (VALID_DT None); wm.observed_now() reads the flag.
+        wm.FORECAST_F000 = bool(animate)
+        VALID_DT = ((RUN_DT + timedelta(hours=h))
+                    if (RUN_DT and (h > 0 or animate)) else None)
         wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
 
     def _out_for(i):
@@ -1571,29 +1626,43 @@ def main(argv=None):
     if animate and RUN_DT is not None:
         print(f"ANIM_RUN {RUN_DT:%Y%m%d%H}", flush=True)
 
-    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+    # LIVE FRAMES for the fan rota (FB_FRAMES_LIVE): each hour goes into the
+    # animation folder and is announced the moment it lands, not after the
+    # last one, so the model page lights its square then (wm.place_fan_frame).
+    # F000's still carries no _fNNN tag and a frame that failed shifts every
+    # later one, so the GUI cannot pair frames with hours by counting; this
+    # line is how it knows which hour each frame IS.
+    live = animate and bool(os.environ.get("FB_FRAMES_LIVE"))
+    placed = {}
+    run_tag = f"{RUN_DT:%Y%m%d%H}" if (live and RUN_DT is not None) else None
+
+    def _live_frame(i, h, names):
+        dst = wm.place_fan_frame(frames_dir, i, h, _out_for(i), names,
+                                 real_out, run=run_tag)
+        if dst:
+            placed[i] = dst
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
+                           on_frame=_live_frame if live else None)
 
     if animate:
         # Assemble in HOUR order, never completion order. Frame it, then park
         # the still in the real output dir (same keep-the-stills behavior as
-        # before the staging guard).
-        announce = bool(os.environ.get("FB_FRAMES_LIVE"))
+        # before the staging guard). A live hour is both already.
         for i, h in enumerate(hours):
             sdir = _out_for(i)
-            for fn in made.get(i, []):
-                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+            if i in placed:
+                frames.append(placed[i])
+            for k, fn in enumerate([] if i in placed else made.get(i, [])):
+                # by hour INDEX on the live road, the way place_fan_frame
+                # numbers, so the two can never hand one number to two hours
+                name = ((f"frame_{i:03d}.png" if k == 0
+                         else f"frame_{i:03d}_{k}.png") if live
+                        else f"frame_{len(frames):03d}.png")
+                dst = os.path.join(frames_dir, name)
                 shutil.copy2(os.path.join(sdir, fn), dst)
                 os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
-            # THE FAN ROTA'S CONTRACT (FB_FRAMES_LIVE, forecast_maps'
-            # ANIM_FRAME line): say which hour each frame IS. F000's still
-            # carries no _fNNN tag and a frame that failed shifts every later
-            # one, so the GUI cannot pair frames with hours by counting, and
-            # a piece it cannot pair is a piece it rebuilds. An hour that
-            # yielded more than one file is not announced, as there.
-            if announce and len(made.get(i, [])) == 1:
-                print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}",
-                      flush=True)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
             try:

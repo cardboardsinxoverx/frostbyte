@@ -30,7 +30,8 @@ similar); nothing here overrides those licenses for those components.
 Weather, satellite, and ocean data retrieved through FrostByte is provided by
 third parties (including NOAA/NWS, the National Hurricane Center, EUMETSAT, the
 Japan Meteorological Agency, and others) under their own terms and attribution
-requirements, and is not covered by this license.
+requirements, and is not covered by this license. The town names on the NEXRAD
+radar pane come from GeoNames (geonames.org), licensed CC BY 4.0.
 
 ===============================================================================
 The full text of the GNU General Public License, Version 3, follows.

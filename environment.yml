@@ -85,6 +85,7 @@ dependencies:
   - s3fs
   - fsspec
   - psutil
+  - cryptography         # fb_appupdate: Ed25519 check of every app update (was only here as a dependency's dependency)
   - pytz
   - timezonefinder
   - geopy

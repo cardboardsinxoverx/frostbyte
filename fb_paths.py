@@ -117,10 +117,17 @@ def _writable_root():
     env = os.environ.get("FROSTBYTE_DATA")
     if env:
         return env
+    # An app update runs from a tree under the user's data folder (see
+    # fb_appupdate), which is writable by construction -- so judging "dev
+    # checkout" by the tree that runs would move the cache INTO that tree, and
+    # every update would start cold and throw the cache away with the tree. The
+    # launcher names the installed tree, and that tree decides, exactly as it
+    # did before updates existed.
+    probe = os.environ.get("FROSTBYTE_BASE_HOME") or BASE_DIR
     # Dev checkout: app dir is writable -> keep everything in-tree, identical to
     # the old hardcoded layout (so the dev machine sees no change).
-    if os.access(BASE_DIR, os.W_OK):
-        return BASE_DIR
+    if os.access(probe, os.W_OK):
+        return probe
     # Installed app: BASE_DIR is read-only -> OS per-user data dir.
     try:
         from platformdirs import user_data_dir

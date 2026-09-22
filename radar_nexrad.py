@@ -25,6 +25,7 @@ Usage:
 import os
 import re
 import sys
+import json
 import math
 import time
 import shutil
@@ -45,7 +46,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 from matplotlib.cm import ScalarMappable
-from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.colors import ListedColormap, Normalize, BoundaryNorm
 import cartopy.crs as ccrs
 
 from metpy.io import Level3File
@@ -148,14 +149,39 @@ _CLEAR_AIR_COLORS = ['#1d2430', '#22303f', '#27404d', '#2b4f5c',
 _REFL_BOUNDS = _CLEAR_AIR_BOUNDS + list(rm._DBZ_BOUNDS)
 _REFL_COLORS = _CLEAR_AIR_COLORS + list(rm._DBZ_COLORS)
 
-_VEL_BOUNDS = [-70., -60., -50., -40., -30., -20., -10., -5.,
-               0., 5., 10., 20., 30., 40., 50., 60., 70.]
-_VEL_COLORS = [                       # inbound greens (bright = fast) ...
-    '#63ffff', '#22e9e9', '#00ff00', '#00d500', '#00ab00', '#008200',
-    '#005a00', '#3d4d3d',
-    '#4d3d3d',                        # ... outbound reds (bright = fast)
-    '#5a0000', '#820000', '#ab0000', '#d50000', '#ff0000', '#ff5a5a',
-    '#ff9e9e']
+# Velocity: the RadarOmega BV table from wxtools.org (Evan, 2026-09-21: the
+# outbound side should brighten as it speeds up -- dark red through red to
+# yellow -- and he took the whole bar). GR-style "Color:" stops in knots,
+# each a gradient to the next; drawn here as 1 kt bins so it reads smooth.
+# Inbound runs dark green -> green -> pale lavender -> blue -> black, outbound
+# dark red -> red -> yellow -> black, gray at the turn.
+_VEL_STOPS = ((-120., (0, 0, 0)), (-70., (126, 125, 251)),
+              (-45., (220, 214, 253)), (-30., (36, 176, 106)),
+              (-10., (14, 63, 38)), (0., (128, 128, 128)),
+              (10., (87, 8, 6)), (30., (228, 33, 15)),
+              (60., (255, 255, 0)), (120., (0, 0, 0)))
+
+
+def _gradient_table(stops, step):
+    """Stops -> (bounds, colors): `step`-wide bins, each colored at its
+    center by linear interpolation between the stops around it."""
+    lo, hi = stops[0][0], stops[-1][0]
+    n = int(round((hi - lo) / step))
+    bounds = [lo + k * step for k in range(n + 1)]
+    colors = []
+    for k in range(n):
+        v = lo + (k + 0.5) * step
+        for (v0, c0), (v1, c1) in zip(stops, stops[1:]):
+            if v0 <= v <= v1:
+                f = (v - v0) / (v1 - v0)
+                rgb = [round(a + (b - a) * f) for a, b in zip(c0, c1)]
+                colors.append('#%02x%02x%02x' % tuple(rgb))
+                break
+    return bounds, colors
+
+
+_VEL_BOUNDS, _VEL_COLORS = _gradient_table(_VEL_STOPS, 1.0)
+_VEL_TICKS = [-120., -90., -60., -30., 0., 30., 60., 90., 120.]
 
 _ZDR_BOUNDS = [-4., -2., -1., -.5, 0., .25, .5, 1., 1.5, 2., 2.5, 3., 4., 5., 6., 8.]
 _ZDR_COLORS = ['#404040', '#606060', '#8c8c8c', '#b5b5b5', '#312878',
@@ -188,7 +214,7 @@ _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
 # read as clear air -- while the velocity note and the HHC key both promised
 # purple. read_level3 recovers them from the raw levels and render_ppi paints
 # them this one color: AWIPS's range-folded purple, and the HHC key's swatch.
-RANGE_FOLD_COLOR = '#77007d'
+RANGE_FOLD_COLOR = '#64009e'    # the BV table's RF: 100 0 158
 
 # HHC classes: the file's mapped value is class/10 (scale in the threshold
 # block), so 1 = biological ... 15 = range folded.
@@ -211,10 +237,10 @@ HHC_CLASSES = {
 }
 
 
-def _listed(bounds, colors):
+def _listed(bounds, colors, over=None):
     cmap = ListedColormap(colors)
     cmap.set_under((0, 0, 0, 0))
-    cmap.set_over(colors[-1])
+    cmap.set_over(over or colors[-1])
     cmap.set_bad((0, 0, 0, 0))
     return cmap, BoundaryNorm(bounds, cmap.N)
 
@@ -237,10 +263,15 @@ def product_style(code):
         return dict(label=label, unit=unit, key=key, cmap=None, norm=None,
                     bounds=None, ticks=None)
     bounds, colors = tables[key]
-    cmap, norm = _listed(bounds, colors)
+    # Past 75 dBZ reflectivity goes black, the mosaic's own over color
+    # (radar_mrms._DBZ_OVER): the clear-air steps below 0 are the site's,
+    # everything above them is the one house ramp, top end included.
+    cmap, norm = _listed(bounds, colors,
+                         over=rm._DBZ_OVER if key == "refl" else None)
     step = max(1, len(bounds) // 9)
+    ticks = _VEL_TICKS if key == "vel" else bounds[::step]
     return dict(label=label, unit=unit, key=key, cmap=cmap, norm=norm,
-                bounds=bounds, ticks=bounds[::step], extend='both')
+                bounds=bounds, ticks=ticks, extend='both')
 
 
 # --------------------------------------------------------------------------
@@ -360,6 +391,10 @@ _STALE_TEMP_S = 10 * 60
 _TEMP_SUFFIXES = ('.part', '.tmp.png')
 
 
+# nexrad_tools.layer_paths, then nexrad_overlay.paths
+_LAYER_SUFFIXES = (".clear.png", ".idx.png", ".ov.json", ".key.png")
+
+
 def _prune_cache(d, keep=260, suffix='.nids', protect=()):
     """A 200-frame loop plus headroom; beyond that the oldest files go.
 
@@ -388,6 +423,14 @@ def _prune_cache(d, keep=260, suffix='.nids', protect=()):
                 with contextlib.suppress(OSError):
                     os.remove(path)
             continue
+        if f.endswith(_LAYER_SUFFIXES):
+            # A frame's threshold layers are not frames: they go with it.
+            frame = f[:-len(next(x for x in _LAYER_SUFFIXES
+                                 if f.endswith(x)))] + ".png"
+            if frame not in names and now - mtime > _STALE_TEMP_S:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            continue
         if f.endswith(suffix):
             entries.append((mtime, f))
     entries.sort()
@@ -397,6 +440,10 @@ def _prune_cache(d, keep=260, suffix='.nids', protect=()):
             continue
         with contextlib.suppress(OSError):
             os.remove(path)
+        if f.endswith(".png"):
+            for x in _LAYER_SUFFIXES:
+                with contextlib.suppress(OSError):
+                    os.remove(path[:-4] + x)
 
 
 def _parse_valid(fname):
@@ -457,8 +504,10 @@ def read_level3(path):
     if valid is not None and valid.tzinfo is None:
         valid = valid.replace(tzinfo=timezone.utc)
     el = f.metadata.get('el_angle')
+    pd = getattr(f, 'prod_desc', None)
     out = dict(valid=valid, el=el, lat=getattr(f, 'lat', None),
-               lon=getattr(f, 'lon', None))
+               lon=getattr(f, 'lon', None),
+               vcp=getattr(pd, 'vcp', None), op_mode=getattr(pd, 'op_mode', None))
 
     if f.prod_desc.prod_code == 48:                      # NVW
         out.update(kind='vad', levels=parse_vad_pages(f.tab_pages))
@@ -505,6 +554,25 @@ def read_level3(path):
     out.update(kind='radial', az=az, rng=rng, data=data,
                rf=rf if rf is not None and rf.any() else None)
     return out
+
+
+# The product description block's operational mode (ICD 2620001, table V).
+_OP_MODES = {0: "maintenance", 1: "clear air", 2: "precip"}
+
+
+def vcp_text(vcp, op_mode=None):
+    """'VCP 212 (precip)' for the data bar, or '' when the header does not
+    say. The VCP is what the radar is doing -- how many tilts, how fast it
+    comes round -- and it is the first thing a reader checks when a loop's
+    cadence or a tilt's angle looks wrong."""
+    try:
+        n = int(vcp)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    mode = _OP_MODES.get(op_mode) if op_mode is not None else None
+    return f"VCP {n} ({mode})" if mode else f"VCP {n}"
 
 
 _VAD_ROW = re.compile(
@@ -579,7 +647,9 @@ STYLES = ("simple", "tv")
 
 
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
-               counties=True, style="simple", dpi=140, view_km=None):
+               counties=True, style="simple", dpi=140, view_km=None,
+               threshold=None, aspect=1.0, pane_h=None, layers_to=None,
+               overlay_to=None, vector_map=False):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -589,6 +659,51 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     edge, and none of the plate chrome comes along — no banner, no textured
     margin background, no emblem, no hazard-key band (the live hazard count
     stays in the bar's text).
+
+    `threshold` is the reader's floor, in the product's own unit: gates
+    below it come off the picture (clear-air returns and bugs under a dBZ
+    floor, the near-zero wash under a velocity one, non-met targets under a
+    CC one). Velocity is thresholded on its magnitude, so both colors of a
+    couplet survive. The HHC classes and the VWP are not a scale and ignore
+    it (THRESHOLD_KEYS).
+
+    `aspect` (simple style) draws the frame wider than tall, width over
+    height: the SAME north-south span as the square frame, and aspect times
+    the east-west span. The echoes stay exactly the size they were on
+    screen; the map simply carries on sideways where the pane used to be
+    black (Evan: "make the view of the map wider", as Supercell Wx does).
+    The canvas keeps the square's pixel count (sqrt(aspect) wider, taller
+    by 1/sqrt), so a wide frame costs what a square one did.
+
+    `pane_h` (simple style) draws the frame FOR a pane that tall, in screen
+    pixels -- the Charts page's pane look (fb_pane), for the same reason: a
+    1150 px frame shrunk 3x into a quad pane took every city name, shield
+    and line down with it, and more ground or more pixels does not fix
+    that. The figure gets the pane's inches at 96 px/in, so a point of type
+    is a point on screen, and twice its pixels, so a 2x zoom stays sharp.
+
+    `layers_to` (simple style, a frame path) also writes the two layers the
+    GUI thresholds with (nexrad_tools.layer_paths): the SAME figure saved
+    again with the echoes hidden, and once more with nothing but the echoes,
+    each gate painted its color bin's index. A floor is then a pixel swap in
+    the viewer -- every pixel whose bin is under it takes the echo-free
+    frame's pixel -- and changing it re-renders nothing. The extra saves
+    reuse the drawn figure (~10% of a render).
+
+    `overlay_to` (simple style, a frame path) keeps out of the PNG
+    everything that should hold its size on screen -- the warning polygons
+    and their chips, city names and dots, route shields, the range rings,
+    the color scale and the data bar -- and writes it beside the frame as
+    data (nexrad_overlay) for the viewer to draw at any zoom. The map then
+    runs under the strip the bar takes, since the viewer pins the bar to
+    the foot of the pane rather than the foot of the picture.
+
+    `vector_map` (with overlay_to) takes the map's line work out of the
+    PNG too -- county and state lines, coasts, roads -- and writes it, with
+    the gazetteer's towns on the frame, as a map layer every frame of the
+    same window shares (nexrad_overlay.write_basemap): the pane draws the
+    lines at their own width at any zoom and names more towns as it
+    closes in. Terrain, water fills and the echoes stay in the picture.
 
     style 'tv': the broadcast plate the rest of the suite ships — glass
     header, margin colorbar, the hazard key band, the dynamic background."""
@@ -621,10 +736,15 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         max_km = float(decoded['rng'][-1])
     if view_km is None:
         view_km = min(max_km, 300.0)
-    extent_deg = _degree_extent(lat, lon, view_km)
+    aspect = max(1.0, float(aspect or 1.0)) if simple else 1.0
+    half_w = view_km * aspect
+    half_h = view_km
+    extent_deg = _degree_extent(lat, lon, half_w)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)
     fig_w = 10.0
+    overlay = simple and bool(overlay_to)
+    pieces = {}                    # what each drawing step added (overlay)
     if simple:
         # Full bleed: the axes ARE the canvas. The figure gets the data
         # bar's height back on top of the square, so when draw_on_axes
@@ -632,8 +752,21 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         # fills a 10x10 square instead of letterboxing.
         wwa_legend_box = None
         fig = plt.figure(figsize=(fig_w, fig_w), facecolor='black')
+        # The bar's height is the SQUARE frame's: default_h_in grows with
+        # width, and a wide frame would otherwise wear a fatter strip.
         bar_in = fb_databar.default_h_in(fig) if fb_databar else 0.0
-        fig.set_size_inches(fig_w, fig_w + bar_in)
+        pic_w = fig_w * math.sqrt(aspect)
+        pic_h = fig_w / math.sqrt(aspect)
+        if pane_h:
+            pic_h = max(3.0, min(pic_h, float(pane_h) / PANE_SCREEN_DPI))
+            pic_w = pic_h * aspect
+            bar_in = min(bar_in, 0.20)
+            dpi = 2 * PANE_SCREEN_DPI
+        fig.set_size_inches(pic_w, pic_h + bar_in)
+        if overlay:
+            # Display coordinates ARE the frame's pixels: the overlay is read
+            # back off the laid-out figure (nexrad_overlay.Collector).
+            fig.set_dpi(dpi)
         ax = fig.add_axes([0.0, 0.0, 1.0, 1.0], projection=proj)
     else:
         map_rect, wwa_legend_box = nexrad_map_layout(wwa and _HAVE_WWA)
@@ -644,18 +777,33 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         fig_h = fig_w * map_rect[2] / map_rect[3]
         fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
         ax = fig.add_axes(map_rect, projection=proj)
-    lim = view_km * 1000.0
-    ax.set_xlim(-lim, lim)
-    ax.set_ylim(-lim, lim)
+    ax.set_xlim(-half_w * 1000.0, half_w * 1000.0)
+    ax.set_ylim(-half_h * 1000.0, half_h * 1000.0)
+    if overlay and bar_in > 0:
+        # The viewer pins the data bar to the foot of the PANE, so the frame
+        # carries map rather than an empty band where the strip goes: the
+        # window reaches the bar's height further south, and everything that
+        # showed above the strip still does.
+        band_m = 2.0 * half_h * 1000.0 * bar_in / pic_h
+        ax.set_ylim(-half_h * 1000.0 - band_m, half_h * 1000.0)
+        if half_h + band_m / 1000.0 > half_w:
+            extent_deg = _degree_extent(lat, lon, half_h + band_m / 1000.0)
     ax.set_facecolor(MAP_BG)
     draw_radar_terrain(ax)
 
+    data_mesh = None               # the thresholdable echoes (see layers_to)
     if decoded['kind'] == 'radial':
         az = np.deg2rad(decoded['az'])
         rng_m = decoded['rng'] * 1000.0
         x = rng_m[None, :] * np.sin(az)[:, None]
         y = rng_m[None, :] * np.cos(az)[:, None]
         data = decoded['data']
+        if threshold is not None and pstyle['key'] in THRESHOLD_KEYS:
+            if pstyle['key'] == 'vel':
+                data = np.ma.masked_where(np.abs(data) < float(threshold),
+                                          data)
+            else:
+                data = np.ma.masked_less(data, float(threshold))
         if pstyle['key'] == 'hhc':
             colors = ['#00000000'] + [c for _, c in HHC_CLASSES.values()]
             cmap = ListedColormap(colors)
@@ -663,8 +811,9 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             ax.pcolormesh(x, y, np.ma.round(data), cmap=cmap, norm=norm,
                           shading='flat', zorder=1.5)
         else:
-            ax.pcolormesh(x, y, data, cmap=pstyle['cmap'], norm=pstyle['norm'],
-                          shading='flat', zorder=1.5)
+            data_mesh = ax.pcolormesh(x, y, data, cmap=pstyle['cmap'],
+                                      norm=pstyle['norm'], shading='flat',
+                                      zorder=1.5)
         rf = decoded.get('rf')
         if rf is not None:
             # Painted, not left blank: a folded sector is a place the radar
@@ -694,8 +843,12 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                 sp.set_visible(False)
         else:
             _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
+        snap = _artists(ax)
         draw_us_overlays(ax, extent_deg, z_lift=rm._REF_Z_LIFT)
+        pieces["us"] = _added(ax, snap)
+    snap = _artists(ax)
     _draw_range_rings(ax, max_km)
+    pieces["rings"] = _added(ax, snap)
 
     n_wwa = 0
     if wwa and _HAVE_WWA:
@@ -707,6 +860,7 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             except Exception as e:                       # noqa: BLE001
                 log.warning("WWA fetch failed (%s); rendering without.", e)
                 alerts = []
+        snap = _artists(ax)
         try:
             # Simple keeps the polygons and drops the key band — the live
             # hazard count still rides the data bar's text.
@@ -715,6 +869,8 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                 accent=GLASS_ACCENT, legend_box=wwa_legend_box)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA draw failed: %s", e)
+        pieces["wwa"] = _added(ax, snap)
+        pieces["alerts"] = alerts
 
     valid = decoded.get('valid') or _parse_valid(os.path.basename(nids_path))
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
@@ -722,7 +878,10 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     el_str = f" {el:.1f}°" if isinstance(el, (int, float)) and el else ""
     place = f"{name}, {st}" if st else name
     title_top = f"NEXRAD {icao} {place} — {pstyle['label']}{el_str}"
-    title_bot = f"{vstr}  ·  {code}  ·  NWS WSR-88D Level III via Unidata"
+    vcp = vcp_text(decoded.get('vcp'), decoded.get('op_mode'))
+    title_bot = f"{vstr}  ·  {code}"
+    if vcp:
+        title_bot += f"  ·  {vcp}"
     if n_wwa:
         title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
 
@@ -730,16 +889,57 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     if simple:
         # The bottom bar is the caption — banner's two lines, one strip.
         bar_h = 0.0
-        if fb_databar is not None:
+        if overlay:
+            # Not drawn here: the viewer pins it to the pane (see
+            # _collect_overlay). The scale still sits clear of where it goes.
+            if fb_databar is not None and fb_databar.enabled():
+                bar_h = bar_in / float(fig.get_size_inches()[1])
+        elif fb_databar is not None:
             try:
-                bar_h = fb_databar.draw_on_axes(ax, title_top, title_bot)
+                bar_h = fb_databar.draw_on_axes(ax, title_top, title_bot,
+                                                h_in=bar_in)
             except Exception as e:                       # noqa: BLE001
                 log.warning("data bar skipped: %s", e)
+        key = None
         if pstyle['key'] == 'hhc':
-            _hhc_legend(ax, anchor=(0.005, bar_h + 0.012))
+            key = _hhc_legend(ax, anchor=(0.005, bar_h + 0.012))
         elif pstyle['cmap'] is not None:
-            _inset_scale(ax, pstyle, floor=bar_h)
+            if pane_h and pstyle['ticks'] is not None \
+                    and len(pstyle['ticks']) > 7:
+                # A pane-sized scale is a couple of inches tall: CC's and
+                # ZDR's dozen labels ran into each other.
+                pstyle = dict(pstyle, ticks=list(pstyle['ticks'])[::2])
+            key = _inset_scale(ax, pstyle, floor=bar_h).ax
+        spec = None
+        if overlay:
+            try:
+                spec, hide = _collect_overlay(fig, ax, pieces, key,
+                                              overlay_to, title_top,
+                                              title_bot, bar_in,
+                                              vector_map=vector_map)
+                for a in hide:
+                    a.set_visible(False)
+            except Exception as e:                       # noqa: BLE001
+                # Never a lost frame: without its overlay the frame is
+                # drawn whole, bar and all, as it always was -- and an
+                # overlay left from an earlier render of this slot goes, or
+                # the viewer would draw its labels over the baked ones.
+                log.warning("overlay skipped (%s); the frame keeps its "
+                            "labels.", e)
+                spec = None
+                import nexrad_overlay
+                with contextlib.suppress(OSError):
+                    os.remove(nexrad_overlay.paths(overlay_to)[0])
+                if fb_databar is not None:
+                    with contextlib.suppress(Exception):
+                        fb_databar.draw_on_axes(ax, title_top, title_bot,
+                                                h_in=bar_in)
         fig.savefig(out_path, dpi=dpi, facecolor='black')
+        if spec is not None:
+            import nexrad_overlay
+            nexrad_overlay.write(spec, overlay_to)
+        if layers_to and pstyle['key'] in THRESHOLD_KEYS:
+            _save_layers(fig, ax, data_mesh, pstyle, layers_to, dpi)
     else:
         if pstyle['key'] == 'hhc':
             _hhc_legend(ax)
@@ -770,6 +970,182 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     plt.close(fig)
     log.info("Saved %s", out_path)
     return out_path
+
+
+def _artists(ax):
+    """Everything on the axes, by identity: what a drawing step added is
+    the difference (_added)."""
+    return {id(a) for a in (*ax.texts, *ax.patches, *ax.lines,
+                            *ax.collections, *ax.artists)}
+
+
+def _added(ax, before):
+    """(texts, patches, lines, collections, artists) added since `before`,
+    each in the order it was drawn."""
+    return tuple([a for a in group if id(a) not in before]
+                 for group in (ax.texts, ax.patches, ax.lines,
+                               ax.collections, ax.artists))
+
+
+def _collect_overlay(fig, ax, pieces, key, frame, title_top, title_bot,
+                     bar_in, vector_map=False):
+    """The frame's overlay (nexrad_overlay): read back where every label,
+    polygon, ring, dot and shield landed, save the scale as its own PNG,
+    and hand back the spec and the artists the picture must now leave out.
+
+    Each label is tied to the ground it names -- a city name to its dot, a
+    shield's number to its shield, a warning's stamp to the edge of its box
+    and a statement's chip to the middle of its (wwa_overlay's `_fb_tie`) --
+    so at any zoom it keeps the distance from that place it was given."""
+    import nexrad_overlay as no
+    from matplotlib.collections import PathCollection
+    from matplotlib.offsetbox import AnnotationBbox
+    ov = no.Collector(fig, ax)
+    # The scale first: its lone draw is what lays the figure out, and every
+    # transform read below is the laid-out one.
+    if key is not None:
+        ov.key(key, no.paths(frame)[1])
+    else:
+        ax.apply_aspect()
+    to_disp = ccrs.PlateCarree()._as_mpl_transform(ax)
+
+    texts, _p, _l, colls, arts = pieces.get("us") or ((),) * 5
+    shields = []
+    for ab in arts:
+        if isinstance(ab, AnnotationBbox):
+            d = ov.icon(ab, no.icon_dir(frame))
+            if d is not None:
+                shields.append((ab.xy, d))
+    for c in colls:
+        if isinstance(c, PathCollection):
+            ov.dots(c)
+    for t in texts:
+        dot = getattr(t, "_fb_city_dot", None)
+        if dot is not None:
+            ov.text(t, "city", tie=to_disp.transform(dot))
+            continue
+        # A route number: drawn at its shield's own longitude. One whose
+        # shield is off the frame goes with it.
+        x, y = t.get_position()
+        near = [(abs(y - xy[1]), d) for xy, d in shields if xy[0] == x]
+        if near:
+            ov.text(t, "shield", tie=min(near, key=lambda m: m[0])[1])
+        else:
+            ov.drop(t)
+
+    texts, _p, lines, _c, _a = pieces.get("rings") or ((),) * 5
+    for ln in lines:
+        ov.line(ln)
+    for t in texts:
+        ov.text(t, "ring")
+
+    texts, patches, _l, _c, _a = pieces.get("wwa") or ((),) * 5
+    owners = no.pair_alert_patches(pieces.get("alerts"), patches)
+    for p, a in zip(patches, owners):
+        ov.poly(p, no.alert_info(a) if a is not None else None)
+    for t in texts:
+        tie = getattr(t, "_fb_tie", None)
+        ov.text(t, "wwa", tie=to_disp.transform(tie) if tie else None)
+
+    done = {id(a) for a in ov.hidden}
+    for t in list(ax.texts):
+        if id(t) not in done and t.get_transform() is ax.transAxes:
+            ov.pin(t)
+    if vector_map:
+        _collect_map(ov, ax, frame)
+    if fb_databar is not None and fb_databar.enabled() and bar_in > 0:
+        ov.bar(fb_databar.bar_text(title_top, title_bot), bar_in,
+               fb_databar.BANNER_ACCENT, text_h=fb_databar._TEXT_H,
+               pad_in=fb_databar._PAD_X_IN, rule_lw=fb_databar._RULE_LW,
+               family=fb_databar.FONT_FAMILY)
+    return ov.spec, ov.hidden
+
+
+def _collect_map(ov, ax, frame):
+    """--vector-map: the frame's line work and the towns on it, as the map
+    layer its window shares (see render_ppi's vector_map)."""
+    import nexrad_overlay as no
+    from cartopy.mpl.feature_artist import FeatureArtist
+    layers = []
+    for c in list(ax.collections):
+        if isinstance(c, FeatureArtist):
+            layer = ov.feature(c)
+            if layer is not None:
+                layers.append(layer)
+    towns = []
+    gaz = no.gazetteer()
+    if gaz is not None:
+        named = [(lb["text"], lb["tie"][0], lb["tie"][1])
+                 for lb in ov.spec["labels"] if lb["kind"] == "city"]
+        towns = ov.towns(*gaz, labeled=named)
+    x0, x1 = ax.get_xlim()
+    body = {"v": no.VERSION, "size": ov.spec["size"], "dpi": ov.dpi,
+            "km_per_px": abs(x1 - x0) / 1000.0 / max(ov.W, 1.0),
+            "layers": layers, "towns": towns,
+            "credit": "Towns: GeoNames (geonames.org), CC BY 4.0"}
+    ov.spec["basemap"] = no.write_basemap(body, frame)
+
+
+def _save_layers(fig, ax, mesh, pstyle, frame, dpi):
+    """The frame's two threshold layers (render_ppi's `layers_to`), saved
+    from the very figure the frame was, so they register pixel for pixel.
+    A scan with no echoes to draw gets an echo-free layer identical to the
+    frame and an empty index."""
+    import nexrad_tools
+    clear_p, idx_p = nexrad_tools.layer_paths(frame)
+    if mesh is not None:
+        mesh.set_visible(False)
+    fig.savefig(clear_p + ".tmp.png", dpi=dpi, facecolor='black')
+    # The gray is the gate's VALUE, not its color bin (the reflectivity bins
+    # are 5 dBZ wide and the reader's floor moves by 1): 254 levels across
+    # the table's span (index_scale), 255 past the top, 0 no echo.
+    # Everything but the echoes is hidden and the mesh is not antialiased,
+    # so a pixel's gray is exactly the level of the gate painted there.
+    for a in ax.get_children():
+        a.set_visible(a is mesh)
+    for a in fig.get_children():
+        if a is not ax and a is not fig.patch:
+            a.set_visible(False)
+    if mesh is not None:
+        lo, step = index_scale(pstyle)
+        grays = ListedColormap([(k / 255.0,) * 3 for k in range(1, 255)])
+        # Transparent exactly where the frame's colors are (under the scale,
+        # no data): a pixel several tiny gates share shows the same gate in
+        # both passes. Opaque black here blanked ~10% of clear-air echo.
+        grays.set_under((0, 0, 0, 0))
+        grays.set_over((1, 1, 1, 1))
+        grays.set_bad((0, 0, 0, 0))
+        mesh.set_cmap(grays)
+        mesh.set_norm(Normalize(lo, lo + 254 * step))
+        mesh.set_antialiased(False)
+        mesh.set_visible(True)
+    fig.savefig(idx_p + ".tmp.png", dpi=dpi, facecolor='black')
+    os.replace(clear_p + ".tmp.png", clear_p)
+    os.replace(idx_p + ".tmp.png", idx_p)
+
+
+def index_scale(pstyle):
+    """(lo, step): index gray g (1..254) holds values from lo + (g - 1) *
+    step up to one step more; lo is the color scale's own bottom edge."""
+    b = pstyle['bounds']
+    return float(b[0]), (float(b[-1]) - float(b[0])) / 253.0
+
+
+def write_table(icao, code):
+    """The panel dir's table.json: the color bins' values, which is what the
+    GUI's floor reads an index layer against (nexrad_tools.apply_floor)."""
+    pstyle = product_style(code)
+    if pstyle['key'] not in THRESHOLD_KEYS:
+        return None
+    lo, step = index_scale(pstyle)
+    path = os.path.join(panel_dir(icao, code), "table.json")
+    body = {"key": pstyle['key'], "lo": lo, "step": step,
+            "symmetric": pstyle['key'] == "vel"}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(body, f)
+    os.replace(tmp, path)
+    return path
 
 
 def _hhc_legend(ax, anchor=None):
@@ -886,6 +1262,7 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
 # the loop deepens behind it. A product already rendered replays instantly.
 # --------------------------------------------------------------------------
 PANEL_DPI = 115          # ~1150 px — pane-sized, and ~2/3 the render cost
+PANE_SCREEN_DPI = 96     # what an inch of a pane-drawn frame is on screen
 
 
 def panel_dir(icao, code):
@@ -896,26 +1273,54 @@ def panel_dir(icao, code):
     return d
 
 
+# The style keys a threshold applies to: every product drawn on a scale.
+# HHC is classes, not a scale, and the VWP is a wind profile.
+THRESHOLD_KEYS = ("refl", "vel", "zdr", "cc", "kdp", "precip", "vil", "eet")
+
 # The style keys whose products carry a range-fold level (_range_fold_level).
 _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
 
 
-def panel_frame_path(icao, code, valid, wwa):
+def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
+                     aspect=1.0, pane_h=None, overlay=False,
+                     vector_map=False):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
-    wrong one."""
+    wrong one. So, for the same reason, are a dictated window (the linked
+    panes all draw one) and a reflectivity threshold."""
     stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
     key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
     # Velocity frames cached before read_level3 converted m/s to knots were
     # painted at half speed; a new name means they are never replayed.
+    # (_bv: the RadarOmega BV table replaced the AWIPS one, 2026-09-21.)
     if key == "vel":
-        tag += "_kt"
+        tag += "_kt_bv"
     # Nor are frames of a product that folds, drawn before folded gates were
     # painted: a loop mixing them would blink its purple sectors on and off.
+    # (_rf2: the fold purple became the BV table's, 2026-09-21.)
     if key in _FOLDING_KEYS:
-        tag += "_rf"
+        tag += "_rf2"
+    if view_km is not None:
+        tag += f"_r{int(round(float(view_km)))}"
+    if threshold is not None and key in THRESHOLD_KEYS:
+        tag += f"_t{float(threshold):g}".replace("-", "m").replace(".", "p")
+    if aspect and float(aspect) > 1.0 and code.upper() != "NVW":
+        tag += f"_a{float(aspect):g}".replace(".", "p")
+    if pane_h and code.upper() != "NVW":
+        tag += f"_p{int(pane_h)}"
+    # The data bar has carried the VCP since 2026-09-21; a frame drawn
+    # before that would play without it in the middle of a loop. _L: the
+    # frame carries its threshold layers (render_ppi's layers_to).
+    tag += "_vcp_L"
+    # _ov: its labels, polygons, scale and bar ride beside it as an overlay
+    # (render_ppi's overlay_to). Never one slot for both: a baked frame
+    # under the viewer's own overlay would wear every label twice, and a
+    # bare one shown by a GUI that draws none would wear nothing.
+    if overlay and code.upper() != "NVW":
+        # _ovm: the map's lines and towns ride beside it too (vector_map).
+        tag += "_ovm" if vector_map else "_ov"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
@@ -924,7 +1329,9 @@ def _say(tag, *parts):
     print(" ".join([tag, *map(str, parts)]), flush=True)
 
 
-def panel(icao, code, n, wwa=True, counties=True):
+def panel(icao, code, n, wwa=True, counties=True, view_km=None,
+          threshold=None, aspect=1.0, pane_h=None, overlay=False,
+          vector_map=False):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -934,7 +1341,14 @@ def panel(icao, code, n, wwa=True, counties=True):
     PANEL_NOTE <text> for progress the pane should tell the reader, and
     PANEL_ERROR <text> for why a load brought nothing (or nothing new): the
     feed not answering, or no files to show. The pane puts that one in the
-    picture when it has no picture."""
+    picture when it has no picture.
+
+    `view_km` dictates the window instead of reading it off the first scan:
+    the GUI's linked panes pass one so that a zoom means the same county on
+    every product. `threshold` is render_ppi's floor. `overlay` asks for
+    frames whose labels, polygons, scale and bar ride beside them as data
+    (render_ppi's overlay_to) -- for a GUI that draws them itself, and
+    `vector_map` the map's lines and towns as well (render_ppi's)."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
@@ -959,7 +1373,10 @@ def panel(icao, code, n, wwa=True, counties=True):
     served = []
     for fname, url in files:
         valid = _parse_valid(fname)
-        out = panel_frame_path(icao, code, valid, bool(wwa))
+        out = panel_frame_path(icao, code, valid, bool(wwa),
+                               view_km=view_km, threshold=threshold,
+                               aspect=aspect, pane_h=pane_h, overlay=overlay,
+                               vector_map=vector_map)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
@@ -1010,7 +1427,10 @@ def panel(icao, code, n, wwa=True, counties=True):
                             e)
                 wwa_alerts = []
 
-    panel_view_km = None
+    panel_view_km = view_km
+    if ready:
+        with contextlib.suppress(OSError):
+            write_table(icao, code)
     for k, (valid, nids, out) in enumerate(reversed(ready)):
         _say("PANEL_NOTE", f"rendering {k + 1}/{len(ready)}…")
         tmp = out + ".tmp.png"
@@ -1022,7 +1442,10 @@ def panel(icao, code, n, wwa=True, counties=True):
         try:
             render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
                        counties=counties, style="simple", dpi=PANEL_DPI,
-                       view_km=panel_view_km)
+                       view_km=panel_view_km, threshold=threshold,
+                       aspect=aspect, pane_h=pane_h, layers_to=out,
+                       overlay_to=out if overlay else None,
+                       vector_map=overlay and vector_map)
             os.replace(tmp, out)
         except Exception as e:                           # noqa: BLE001
             log.warning("panel frame failed (%s); skipping.", e)
@@ -1105,14 +1528,14 @@ def _panel_vwp(icao, n):
 # the GUI flip-player picks these up with zero new wiring.
 # --------------------------------------------------------------------------
 def render_frame(icao, code, out_path, wwa=True, counties=True,
-                 style="simple"):
+                 style="simple", threshold=None):
     files = recent_nexrad_files(icao, code, 1)
     if not files:
         raise RuntimeError(_no_files_note(icao, code))
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
     return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,
-                      style=style)
+                      style=style, threshold=threshold)
 
 
 def _render_frame_task(payload):
@@ -1122,14 +1545,15 @@ def _render_frame_task(payload):
                    payload['out'], wwa=payload['wwa'],
                    wwa_alerts=payload['wwa_alerts'],
                    counties=payload['counties'],
-                   style=payload.get('style', 'simple'))
+                   style=payload.get('style', 'simple'),
+                   threshold=payload.get('threshold'))
         return payload['i'], payload['out'], None
     except Exception as e:                               # noqa: BLE001
         return payload['i'], None, str(e)
 
 
 def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
-            counties=True, style="simple"):
+            counties=True, style="simple", threshold=None):
     icao = icao.upper()
     n_frames = max(2, min(max(IMAGE_COUNTS), int(n_frames)))
     fps = max(1, int(fps))
@@ -1170,7 +1594,7 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
                      wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
-                     style=style)
+                     style=style, threshold=threshold)
                 for i in range(n)]
     rendered = {}
     workers = _radar_worker_count(n)
@@ -1206,7 +1630,7 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             try:
                 render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
                            wwa_alerts=wwa_alerts, counties=counties,
-                           style=style)
+                           style=style, threshold=threshold)
                 rendered[i] = p['out']
             except Exception as e:                       # noqa: BLE001
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -1307,6 +1731,27 @@ def main(argv=None):
                         "PANEL_FRAME lines as each is ready — the COD page's "
                         "click-to-load, not a file product. Implies the "
                         "simple style; ignores --animate/--out.")
+    p.add_argument('--threshold', type=float, default=None,
+                   help="Hide gates below this value, in the product's own "
+                        "unit (velocity by magnitude; HHC and VWP ignore it)")
+    p.add_argument('--aspect', type=float, default=1.0,
+                   help="--panel: frame width over height (the GUI pane's "
+                        "shape); the same ground area, drawn wider")
+    p.add_argument('--pane-h', type=int, default=None,
+                   help="--panel: draw for a GUI pane this many screen "
+                        "pixels tall (type at true size on screen)")
+    p.add_argument('--view-km', type=float, default=None,
+                   help="--panel: draw every frame over this radius instead "
+                        "of the product's own (the GUI's linked panes)")
+    p.add_argument('--overlay', action='store_true',
+                   help="--panel: keep labels, warning polygons, rings, the "
+                        "scale and the data bar out of the frames and write "
+                        "them beside each as data for the GUI to draw at any "
+                        "zoom (nexrad_overlay)")
+    p.add_argument('--vector-map', action='store_true',
+                   help="--panel --overlay: the map's lines and the towns on "
+                        "it ride beside the frames too, for the GUI to draw "
+                        "at any zoom")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
@@ -1326,7 +1771,10 @@ def main(argv=None):
         import fb_paths
         if args.panel:
             n = max(1, min(max(IMAGE_COUNTS), args.frames))
-            panel(icao, code, n, wwa=args.wwa, counties=args.counties)
+            panel(icao, code, n, wwa=args.wwa, counties=args.counties,
+                  view_km=args.view_km, threshold=args.threshold,
+                  aspect=args.aspect, pane_h=args.pane_h,
+                  overlay=args.overlay, vector_map=args.vector_map)
             return 0
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —
@@ -1347,13 +1795,14 @@ def main(argv=None):
                 f"anim_nexrad_{icao.lower()}_{code.lower()}")
             animate(icao, code, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, wwa=args.wwa,
-                    counties=args.counties, style=args.style)
+                    counties=args.counties, style=args.style,
+                    threshold=args.threshold)
             return 0
         out = args.out or os.path.join(
             fb_paths.output_dir("radar_nexrad"),
             f"radar_nexrad_{icao.lower()}_{code.lower()}.png")
         render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
-                     style=args.style)
+                     style=args.style, threshold=args.threshold)
     except Exception as e:                               # noqa: BLE001
         log.error("Failed to render NEXRAD frame: %s", e)
         return 1

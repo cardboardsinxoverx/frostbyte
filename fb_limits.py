@@ -444,6 +444,26 @@ def _finish_on_failed_start(proc, program):
 import weakref
 
 _LANES = weakref.WeakSet()
+# A fan the reader left mid-piece is SIGSTOP'd, not killed, so the window
+# UCAR is already cutting is not thrown away. Qt still reports that process
+# as Running. It must not hold a lane slot: the model now on screen has to
+# be able to start, and the stopped one resumes when the page is idle.
+_PAUSED = weakref.WeakSet()
+
+
+def note_paused(proc, paused):
+    """Count `proc` as stopped (True) or running (False) for the lane budget."""
+    try:
+        if paused:
+            _PAUSED.add(proc)
+        else:
+            _PAUSED.discard(proc)
+    except TypeError:
+        pass
+
+
+def is_paused(proc):
+    return proc in _PAUSED
 
 
 def lane_slots():
@@ -466,6 +486,8 @@ def lanes_running():
     """How many lane children started by `start_lane` are alive right now."""
     n = 0
     for proc in list(_LANES):
+        if proc in _PAUSED:
+            continue
         try:
             # QProcess.ProcessState.NotRunning == 0
             if int(proc.state().value) != 0:
@@ -527,3 +549,52 @@ def may_start_lane(slots=None, who=None):
         return True
     _WAITING[who] = (first, now)
     return False
+
+
+# ---------------------------------------------------------------------------
+# Ending lanes at the end of a session.
+#
+# QUIET, then dead. A lane's finished() is connected to the rota or panel that
+# started it, and at the end of a session those are being torn down: a
+# finished() delivered after its widgets are gone raises (a deleted QTimer, a
+# deleted radar pane), and the crash handler's modal box then held a closed
+# FrostByte open. Qt kills a still-running QProcess itself when it destroys
+# one, with every signal still connected, so a lane has to be stopped BEFORE
+# that: signals disconnected first, then killed, then reaped.
+# ---------------------------------------------------------------------------
+_LANE_SIGNALS = ("finished", "readyReadStandardOutput",
+                 "readyReadStandardError", "errorOccurred", "started")
+
+
+def stop_lanes(procs=None, wait_ms=3000):
+    """Kill running lanes without a word from any of them.
+
+    `procs` is any iterable of QProcess; None means every lane start_lane has
+    started that is still alive. Each is disconnected, then killed; then all
+    get `wait_ms` between them to be reaped. Returns how many were killed."""
+    import time
+    live = []
+    for proc in list(_LANES if procs is None else procs):
+        try:
+            if int(proc.state().value) == 0:          # NotRunning
+                continue
+        except Exception:
+            continue          # C++ half already gone, or not a QProcess
+        for name in _LANE_SIGNALS:
+            try:
+                getattr(proc, name).disconnect()
+            except Exception:
+                pass          # nothing connected to that one
+        try:
+            proc.kill()
+        except Exception:
+            continue
+        live.append(proc)
+    deadline = time.monotonic() + max(0, wait_ms) / 1000.0
+    for proc in live:
+        left = int((deadline - time.monotonic()) * 1000)
+        try:
+            proc.waitForFinished(max(1, left))
+        except Exception:
+            pass
+    return len(live)

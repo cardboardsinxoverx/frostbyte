@@ -43,16 +43,25 @@ class Card(QWidget):
     for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_FCST_MODEL_ARG",
                "_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_FCST_OCONUS_MODELS", "_RRFS_BLEND_MAX", "_BLEND_HRRR_ONLY",
+               "_FCST_BLEND_BASE", "_fcst_blend_argv", "_BLEND_TIER_ALONE",
+               "_FCST_BLEND_EU_MAX", "_FCST_BLEND_OCONUS_MAX",
+               "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
+               "_fcst_world_sector",
+               "_fcst_blend_reach", "_fcst_subcommand_now",
+               "_fcst_run_is_synoptic",
                "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
                "_HRRR_LATENCY_H", "_CONUS_SECTORS", "_fcst_is_polar",
                "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
-               "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
+               "on_run_fcst", "_fan_generate", "run_fan_loop",
+               "_fan_index_path", "_fan_index", "_fan_on_run",
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
                "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
-               "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
+               "_fan_done", "_fan_complaint", "_fan_say_failed",
+               "_fan_serve", "_job_out_root", "_saved_look_env",
                "saved_look", "_FAN_SERVED_MP4_NOTE"):
         if _n in W.__dict__:
             locals()[_n] = W.__dict__[_n]
@@ -67,7 +76,9 @@ class Card(QWidget):
             c.setCurrentText(cur)
             return c
         self.fcst_region = combo(["CONUS", "ATL", "GLOBAL"], "CONUS")
-        self.fcst_sector = combo(list(W._CONUS_SECTORS), "CONUS")
+        # The whole list the card offers, so a sector outside the CONUS
+        # box (Alaska, Hawaii...) can be set here the way it is on the card.
+        self.fcst_sector = combo(W._conus_sector_items(), "CONUS")
         self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
         self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
         self.fcst_au_domain = combo(["AU"], "AU")
@@ -120,6 +131,9 @@ class Card(QWidget):
 
     def _fan_tick(self, asked=False):
         self.ticks += 1
+
+    def _run_ai(self, fn, on_done):
+        on_done(fn())                      # the worker thread, inline
 
 
 class _Proc:
@@ -338,44 +352,65 @@ def clock(monkeypatch):
     return _At
 
 
-def test_the_blend_does_not_follow_the_clock_past_hrrrs_thredds_horizon(
-        card, clock):
+def test_the_blend_does_not_follow_the_clock(card, clock):
     """At 02/08/14/20Z the blend sent leads 19-48 to HRRR for EVERY product.
     forecast_maps drops HRRR past F018 for anything on the THREDDS feed, so a
     500 mb vorticity F036 failed at 02Z and worked at 03Z, and a 0-36 fan's
     recipe key flipped between --model gfs and --model hrrr with the clock,
-    orphaning the fan that was built."""
+    orphaning the fan that was built.
+
+    The blend is a COMPOSITE now (2026-09-19): --model gfs --blend, the
+    engine laying the RRFS 3 km over the GFS and feathering the seam. The
+    RRFS is offered on the 00/06/12/18Z cycles only and all four reach F060,
+    so F036 is the blend at every hour of the day -- and the guarantee this
+    test was written for is the one still being made: one recipe is one
+    command, all day, whatever the wall clock says."""
     card.fcst_model.setCurrentText("FrostByte Blend")
     card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
     card.fcst_rng.set_handles(0, 36)
     keys = set()
     for hour in range(24):
         clock.hour_now = hour
-        assert card._fcst_blend_base(36) == "gfs", \
-            f"vort500 F036 went to HRRR at {hour:02d}Z"
+        assert card._fcst_blend_argv(36) == ("gfs", True), \
+            f"vort500 F036 moved with the clock at {hour:02d}Z"
         spec, _why = card._fcst_anim_spec()
         keys.add(spec["key"])
+        assert "--blend" in spec["command"]
         card.fcst_fhr.setText("36")
         card.fcst_still.setChecked(True)
         card.on_run_fcst()
         assert _model(card.spawned[-1][0]) == "gfs"
+        assert "--blend" in card.spawned[-1][0]
     assert len(keys) == 1, f"one recipe, {len(keys)} keys over a day: {keys}"
-    assert card._fcst_blend_base(18) == "hrrr"
-    assert card._fcst_blend_base(49) == "gfs"
+    # ...and it goes exactly as far as the RRFS does. Past that the rule
+    # still answers (a window can arrive from a preset or a settings file),
+    # and the slider is capped so the pickers themselves cannot ask.
+    assert card._fcst_blend_reach("CONUS", "vort500") == 60
+    assert card._fcst_blend_argv(60) == ("gfs", True)
+    assert card._fcst_blend_argv(61) == ("gfs", False), "past the tier"
 
 
-def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
-    """HRRR serves F019-F048 for the NCEP-file products, and only off a
-    pinned 00/06/12/18Z run. 'Latest' resolves to the newest HRRR cycle,
-    usually an hourly one that stops at F018."""
+def test_the_blend_keeps_the_hrrr_for_what_the_rrfs_cannot_draw(card):
+    """The RRFS replaced the HRRR as the blend's 3 km rung, but not for the
+    products it has no field for: the parcel and shear family (no profile
+    stack on the RRFS in forecast_maps' table) and the simulated satellite
+    (no BRTMP/SBT in the RRFS CONUS files at all). Those keep the HRRR --
+    and with it the HRRR's two horizons: F018 off the THREDDS feed, F048 out
+    of the NOMADS files and only off a pinned 00/06/12/18Z run, because
+    'Latest' resolves to the newest cycle, usually an hourly one."""
     card.fcst_model.setCurrentText("FrostByte Blend")
+    assert "simsat" in card._BLEND_HRRR_ONLY
+    assert "eshear" in card._BLEND_HRRR_ONLY and "scp" in card._BLEND_HRRR_ONLY
+    assert "refc" not in card._BLEND_HRRR_ONLY, "the RRFS does carry REFC"
     assert card._fcst_blend_base(36, "simsat") == "gfs", "Latest is not a synoptic run"
+    assert card._fcst_blend_reach("CONUS", "simsat") == 18
     card._fcst_run_stamps = {"17 Sep 12Z": "2026091712",
                              "17 Sep 13Z": "2026091713"}
     card.fcst_run.addItems(list(card._fcst_run_stamps))
     card.fcst_run.setCurrentText("17 Sep 12Z")
     assert card._fcst_blend_base(36, "simsat") == "hrrr"
-    assert card._fcst_blend_base(36, "vort500") == "gfs"
+    assert card._fcst_blend_reach("CONUS", "simsat") == 48
+    assert card._fcst_blend_argv(36, "vort500") == ("gfs", True)
     card.fcst_run.setCurrentText("17 Sep 13Z")
     assert card._fcst_blend_base(36, "simsat") == "gfs"
     # read off the card when the caller does not name the product
@@ -384,6 +419,59 @@ def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
     card.fcst_map_type.setCurrentText("Simulated IR Satellite (HRRR/NAM3k)")
     assert card._fcst_blend_base(36) == "hrrr"
 
+
+def test_the_blend_outside_conus_is_the_icon_tier_and_rides_the_argv(card):
+    """An OCONUS adapter takes no --model and never will, so the blend out
+    there is the ICON tier switched on over the same GFS frame. It has to be
+    IN THE RECIPE: the rota keys a built fan on its argv, and an environment
+    switch is invisible to that -- a blend frame and a plain GFS frame of the
+    same product and hour would file under one key and answer for each other.
+
+    And it goes only as far as its tier: ICON-EU to F120 in Europe, ICON to
+    F180 everywhere else, which is what the hour slider is capped at."""
+    card.fcst_region.setCurrentText("ATL")
+    card.fcst_model.setCurrentText("GFS")
+    assert "--blend" not in card._fcst_region_args("ATL", 24)
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    args = card._fcst_region_args("ATL", 24)
+    assert "--blend" in args
+    assert "--model" not in args, "the adapters take no model"
+    assert card._fcst_blend_reach("ATL") == 180
+    assert card._fcst_blend_reach("EU") == 120
+    # ...and the two keys differ, which is the whole point of the flag
+    card.fcst_rng.set_handles(0, 24)
+    card.fcst_anim.setChecked(True)
+    blended = card._fcst_anim_spec()[0]["key"]
+    card.fcst_model.setCurrentText("GFS")
+    plain = card._fcst_anim_spec()[0]["key"]
+    assert blended != plain and "--blend" in blended.split()
+
+
+
+def test_a_global_model_outside_conus_is_forecast_maps_on_the_regions_box(card):
+    """Evan, 2026-09-21, on an East Pacific jet chart with the ECMWF button
+    dark: "shouldnt the ECMWF cover this part of earth too". The GFS and the
+    Blend stay on the region's adapter; any other global model is
+    forecast_maps with --model and the region's WORLD_SECTORS key, and every
+    key the launcher can send is one the engine takes."""
+    import forecast_maps as fm
+    card.fcst_region.setCurrentText("ATL")
+    assert "ECMWF" in card._fcst_models_for("ATL")
+    assert "CFS" in card._fcst_models_for("ATL")
+    assert "NAM" not in card._fcst_models_for("ATL")
+    card.fcst_model.setCurrentText("ECMWF")
+    script, _cmd = card._fcst_script_cmd("ATL")
+    assert os.path.basename(script) == "forecast_maps.py"
+    args = card._fcst_region_args("ATL", 24)
+    assert args[:4] == ["--model", "ecmwf", "--sector", "atl"], args
+    card.fcst_model.setCurrentText("GFS")
+    assert card._fcst_world_sector("ATL") is None
+    assert "--model" not in card._fcst_region_args("ATL", 24)
+    sent = set(G.WORLD_FCST_SECTORS.values()) | set(G.WORLD_FCST_AU.values())
+    assert sent <= set(fm.WORLD_SECTORS), sent - set(fm.WORLD_SECTORS)
+    engine_ok = {k for k in fm._US_OCONUS_MODELS}
+    assert {card._FCST_MODEL_ARG[m] for m in G.WORLD_FCST_MODELS
+            if m != card._FCST_BLEND_LABEL} <= engine_ok
 
 def test_the_blends_off_thredds_list_is_the_engines():
     import forecast_maps as fm
@@ -432,10 +520,9 @@ def _whole_fan(card, tmp_path):
 
 def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
         card, tmp_path):
-    """The rota's frames are always the minimal look with no MP4, and the
-    recipe key is argv, which carries no look. With Saved look on Broadcast
-    (the default), Browse hours was answered with plate-less, watermark-less
-    frames and no MP4 under a radio that reads "+ MP4"."""
+    """The rota's frames are always the minimal look, and the recipe key is
+    argv, which carries no look. With Saved look on Broadcast (the default),
+    Browse hours was answered with plate-less, watermark-less frames."""
     _whole_fan(card, tmp_path)
     card.fcst_anim.setChecked(True)
     card._saved_look_pref = "tv"
@@ -448,18 +535,65 @@ def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
     card.on_run_fcst()
     assert card.served and not card.spawned, \
         "a Minimal Generate paid for a render the rota had already made"
+
+
+def test_a_served_fan_comes_with_its_mp4(card, tmp_path):
+    """Generate the loop + MP4 answered by a pre-built fan used to hand back
+    the frames and a box saying there was no MP4 (Evan, 2026-09-21). The
+    frames are on disk, so the MP4 is encoded from them."""
+    if not G._find_ffmpeg():
+        pytest.skip("no ffmpeg on this machine")
+    spec = _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card._saved_look_pref = "minimal"
+    card.on_run_fcst()
+    assert card.served and not card.spawned
     args, _kw = card.served[-1]
-    assert args[3] == "" and "pre-built" in args[4], \
-        "the served loop does not say why it has no MP4"
-    assert "no MP4" in card.flashes[-1]
+    mp4, note = args[3], args[4]
+    assert mp4 and os.path.getsize(mp4) > 0 and not note, \
+        f"the served loop came back without its MP4: {note!r}"
+    assert args[1] == len(spec["hours"])
+    assert "MP4 encoded" in card.flashes[-1]
 
 
-def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
-                                                           monkeypatch):
-    """A person's own Browse hours run is filed under the same recipe key the
-    rota uses, so the next ask finds it warm. A Broadcast one filed there is
-    served to the model page and to the next Minimal Generate as if it were
-    the minimal look."""
+def test_the_loop_maker_picks_its_own_look(card, tmp_path):
+    """The loop-maker's Look buttons: Minimal serves the warm fan (with its
+    MP4) even with Saved look on Broadcast, Broadcast renders, Both does
+    one of each — and the Saved look is left where it was."""
+    if not G._find_ffmpeg():
+        pytest.skip("no ffmpeg on this machine")
+    spec = _whole_fan(card, tmp_path)
+    lo, hi = spec["hours"][0], spec["hours"][-1]
+    card._saved_look_pref = "tv"
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="minimal")
+    assert card.served and not card.spawned, "Minimal did not serve the fan"
+    assert card.served[-1][0][3], "the minimal loop came without its MP4"
+    assert card.saved_look() == "tv", "the loop moved the Saved look"
+
+    card.served.clear()
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="both")
+    assert len(card.served) == 1 and len(card.spawned) == 1, \
+        "Both did not make one loop of each look"
+    assert card.spawned[-1][1], "the broadcast half was not a loop"
+    assert card.saved_look() == "tv"
+
+    card.served.clear()
+    card.spawned.clear()
+    card._saved_look_pref = "minimal"
+    card.run_fan_loop(lo=lo, hi=hi, fps=4, look="tv")
+    assert card.spawned and not card.served, "Broadcast served minimal frames"
+    assert card.saved_look() == "minimal"
+
+
+def test_no_hand_run_loop_is_filed_for_the_page(card, tmp_path, monkeypatch):
+    """A person's own Browse hours run used to be filed under the rota's
+    recipe key when it was Minimal, because that was then the same picture the
+    rota made. The page's fans are the PANE look now (fb_pane: 0.7 of the
+    plate's inches, drawn to be read in a 630 px pane), and a person's loop
+    is the 3600 px product in either Saved look ("i want to keep the big size
+    for the rendered or saved product", Evan, 2026-09-19). Filed under the
+    fan's key it would reach the page as twelve frames of eight-pixel type
+    among the readable ones, so no loop a person runs is filed there."""
     import sys
     for n in ("_attach_runner",):
         monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
@@ -491,7 +625,7 @@ def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
             pass
 
     cmd = [sys.executable, str(eng), "vort500", "--fhr", "0-6/6", "--animate"]
-    for look, filed in (("tv", False), ("minimal", True)):
+    for look, filed in (("tv", False), ("minimal", False)):
         card._saved_look_pref = look
         card.served.clear()
         card._attach_runner(_JobCard(), cmd, None, True)
@@ -586,3 +720,650 @@ def test_a_pick_carries_every_piece_past_the_budget_too(card, tmp_path,
     assert not built and not G._fan_is_aimed(card, spec["key"])
     card._fan_pledged = {spec["key"]}
     assert G._fan_is_aimed(card, spec["key"])
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-19 — "the products in the forecast tab ... load VERY slow"
+# ---------------------------------------------------------------------------
+def test_the_hint_is_the_window_the_next_piece_asks_for(card, tmp_path):
+    """FB_FAN_NEXT is a PROMISE: the engine spends frame 0's idle minute
+    pulling that window into the on-disk caches, and a window nobody then
+    asks for is a download for nothing. So the hint is read back off the
+    rota — land the first piece, ask for the next one, and the --fhr it
+    carries is the one the piece before it named. The two are worked out by
+    different slices (missing[:chunk] and missing[chunk:...]), which is
+    exactly the pair that drifts when the piece length changes."""
+    card.fcst_rng.set_handles(0, 144)              # 25 hours at the 6 h step
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    piece = card._fan_next_piece(spec)
+    assert piece["next_fhr"], "no hint to check"
+    d = _frames(tmp_path, "anim_hint", len(piece["hours"]))
+    card._fan_register(piece["key"], str(d), 8, command=piece["command"],
+                       hours=piece["hours"], asked=piece["hours"])
+    after = card._fan_next_piece(spec)
+    assert after is not None, "the rota thought a part-built fan was whole"
+    cmd = after["command"]
+    assert cmd[cmd.index("--fhr") + 1] == piece["next_fhr"], \
+        f"the engine prefetched {piece['next_fhr']} and was then asked for " \
+        f"{cmd[cmd.index('--fhr') + 1]}"
+    assert len(after["hours"]) == len(spec["hours"]) - len(piece["hours"])
+
+
+def test_a_piece_names_the_piece_after_it_and_the_lane_is_told(card,
+                                                               monkeypatch):
+    """Every piece of a fan opened the same way: frame 0 alone in the engine's
+    parent, waiting half a minute on UCAR for its windows, then eleven frames
+    through the pool while the PARENT idled. The rota now names the piece
+    after this one (the --fhr it will be asked with) and the lane carries it
+    as FB_FAN_NEXT, so the engine spends that idle time fetching it into the
+    on-disk caches (forecast_maps._start_next_piece_prefetch). Measured: a
+    GFS piece that opens on its data is 45 s with first light at 17 s, not
+    73 s and 45 s."""
+    card.fcst_rng.set_handles(0, 144)              # 25 hours at the 6 h step
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    piece = card._fan_next_piece(spec)
+    assert piece["hours"] == list(range(0, 67, 6))
+    # ...the rest of the fan: a piece after the first is FAN_CHUNK_LATER
+    # hours, and the hint has to name what that run will really ask for
+    # (test_the_hint_is_the_window_the_next_piece_asks_for).
+    assert piece["next_fhr"] == "72-144/6", piece.get("next_fhr")
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    card._fan_build(piece)
+    card._fan_proc = None
+    assert seen["env"].get("FB_FAN_NEXT") == "72-144/6"
+    # The hint is not part of the recipe: the key still names the PRODUCT.
+    assert "72-144" not in piece["key"] and "FB_FAN_NEXT" not in " ".join(
+        piece["command"])
+    # The last piece has nothing after it, and says nothing.
+    card.fcst_rng.set_handles(0, 24)
+    spec, _why = card._fcst_anim_spec()
+    last = card._fan_next_piece(spec)
+    assert "next_fhr" not in last
+    seen.clear()
+    card._fan_build(last)
+    card._fan_proc = None
+    assert "FB_FAN_NEXT" not in seen["env"]
+
+
+def test_a_lost_hour_is_asked_for_again_and_a_declined_one_is_not(card,
+                                                                  tmp_path):
+    """A throttled ECMWF fan, 2026-09-19: ten hours the model posts (F003,
+    F009, F012, ...) failed to render and were filed as hours "this model
+    does not post" -- dark squares under that caption for six hours. Any hour
+    asked for and not returned was read that way. The engine now says which
+    hours it set out to render (ANIM_HOURS), so an hour it DECLINED (off the
+    model's ladder) is skipped at once, as before, and an hour it TRIED and
+    lost is asked for again -- once; a second loss is skipped, or an hour
+    that can never render would stall the fan on one piece for ever."""
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 12)               # asked: 0 3 6 9 12
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [0, 3, 6, 9, 12]
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_a", 3)
+    landed = {0: str(d / "frame_000.png"), 6: str(d / "frame_002.png"),
+              12: str(d / "frame_004.png")}
+    for h, p in landed.items():                    # frame_<index>.png
+        if not os.path.exists(p):
+            os.replace(str(d / "frame_001.png"), p)
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 6, 9, 12]                # F003 declined, F009 tried
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert sorted(warm["hours"]) == [0, 6, 12]
+    assert warm["skip"] == {3}, \
+        "a declined hour is skipped; a lost one must be asked for again"
+    nxt = card._fan_next_piece(spec)
+    assert nxt is not None and nxt["hours"][0] == 9, \
+        "the hour the render lost was never asked for again"
+    # ...and lost a second time, it joins the skips: the fan is whole.
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [9, 12]
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"])["skip"] == {3, 9}
+    assert card._fan_next_piece(spec) is None
+    # An engine that does not say what it tried is judged the old way.
+    card.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")
+    spec2, _why = card._fcst_anim_spec()
+    assert spec2["key"] != spec["key"]
+    proc = _lane_ending(card, spec2, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_done(spec2, 0, proc)                 # no ANIM_HOURS heard
+    assert card._fan_lookup(spec2["key"])["skip"] == {3, 9}
+
+
+def test_the_lane_hears_the_hours_the_engine_tried(card):
+    class _P:
+        def __init__(self, text):
+            self._t = text.encode()
+
+        def readAllStandardOutput(self):
+            return self._t
+    spec, _why = card._fcst_anim_spec()
+    card._fan_spec, card._fan_out, card._fan_hours = spec, [], []
+    card._fan_live, card._fan_run, card._fan_tried = {}, "", None
+    card._fan_read(_P("ANIM_RUN 2026091900\nANIM_HOURS 144,150,156\n"))
+    assert card._fan_run == "2026091900"
+    assert card._fan_tried == [144, 150, 156]
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-19 — "its hard to read the town names" / "keep the big size for the
+# rendered or saved product": the page's frames are the pane look (fb_pane)
+# ---------------------------------------------------------------------------
+def test_the_fan_lane_asks_for_the_pane_look_and_files_it_apart(card,
+                                                               monkeypatch):
+    """A product is an 18-inch poster; fit by height into a 630 px pane its
+    map came out 842 px wide and its town names under 8 px. The fan lane asks
+    for frames drawn FOR the pane, and they are filed in an index of their
+    own: a 3600 px frame under the same recipe key is a different picture,
+    and the older "_fans.json" must not go on answering for it (for good, on
+    a fan pinned to a run)."""
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    card._fan_build(spec)
+    card._fan_proc = None
+    assert seen["env"].get("FB_PANE") == "1"
+    assert seen["env"].get("FB_LITE") == "1"
+    assert os.path.basename(card._fan_index_path()) == "_fans.pane.json"
+    import fb_ana_rota
+    assert fb_ana_rota.INDEX_NAME == "_analysis.pane.json"
+    # ...and no key changed to do it
+    assert "pane" not in spec["key"]
+
+
+def test_the_analysis_lane_asks_for_the_pane_look_too():
+    import inspect
+    src = inspect.getsource(W._ana_build)
+    assert '"FB_PANE": "1"' in src and '"FB_LITE": "1"' in src
+
+
+def test_a_generate_is_never_answered_with_a_fan_drawn_for_the_pane(card,
+                                                                    tmp_path):
+    """The warm fan used to BE the product in the Minimal look, so a whole one
+    answered a Generate without a render. A pane fan is about 2000 px across
+    with its type enlarged: handed back as "your animation" it is not what a
+    Generate makes ("i want to keep the big size for the rendered ...
+    product"). A frame says which it is in its sidecar; one that does not say
+    is the product it always was, and is still served."""
+    card.fcst_anim.setChecked(True)
+    card.fcst_rng.set_handles(0, 12)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_pane", len(spec["hours"]))
+    assert card._fan_register(spec["key"], str(d), 8, command=spec["command"],
+                              hours=spec["hours"], run="2026091700") == "filed"
+    card.on_run_fcst()
+    assert card.served and not card.spawned, "a fan of PRODUCTS is still served"
+    # the same fan, drawn for the pane
+    for i in range(len(spec["hours"])):
+        (d / f"frame_{i:03d}.png.geo.json").write_text(json.dumps(
+            {"axes_px": [1, 2, 3, 4], "extent": [0, 1, 2, 3], "look": "pane"}))
+    card.served.clear()
+    card.on_run_fcst()
+    assert card.spawned and not card.served, \
+        "a Generate was answered with pictures drawn for a 630 px pane"
+
+
+def test_the_still_of_a_fan_is_the_fans_own_command_for_one_hour():
+    spec = {"command": ["py", "/x/forecast_maps.py", "thickness", "--model",
+                        "gfs", "--sector", "cplains", "--fhr", "36-69/3",
+                        "--boxology", "--no-roads", "--animate", "--fps", "2"]}
+    cmd = W._still_of_fan(spec, 48, "2026091900")
+    assert cmd == ["py", "/x/forecast_maps.py", "thickness", "--model", "gfs",
+                   "--sector", "cplains", "--fhr", "48", "--boxology",
+                   "--no-roads", "--run", "2026091900"]
+    # a recipe that is already pinned keeps ITS run
+    pinned = {"command": spec["command"][:5] + ["--run", "2026091812"]
+              + spec["command"][5:]}
+    cmd = W._still_of_fan(pinned, 48, "2026091900")
+    assert cmd.count("--run") == 1 and "2026091812" in cmd
+    # only forecast_maps takes --run; a run nobody named is not invented
+    atl = {"command": ["py", "/x/atl_weather_maps.py", "mslp", "--fhr",
+                       "0-36/6", "--animate"]}
+    assert "--run" not in W._still_of_fan(atl, 12, "2026091900")
+    assert "--run" not in W._still_of_fan(spec, 48, "")
+    assert W._still_of_fan({}, 48) is None
+
+
+def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
+                                                                monkeypatch):
+    """No FB_PANE and no scratch: this is the one run on the page that is FOR
+    the tree. The engine's own "Saved:" line names what it wrote; a render
+    that names nothing is a failure the page is told about, in words."""
+    import fb_paths
+    for n in ("_save_full", "_save_read", "_save_done"):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            program=program, args=list(args or []), env=dict(env or {})))
+    card._saved_look_pref = "minimal"
+    got = []
+    cmd = ["py", "/x/forecast_maps.py", "mslp", "--model", "gfs", "--fhr", "12"]
+    assert card._save_full(cmd, lambda p, why: got.append((p, why))) is True
+    assert seen["args"] == cmd[1:]
+    assert "FB_PANE" not in seen["env"], "the saved chart would be the pane look"
+    assert seen["env"]["FROSTBYTE_OUTPUT"] == fb_paths.OUTPUT_DIR
+    # The look IS a property of the render (2026-09-20): Save makes the one
+    # the dropdown asks for and nothing else. For a day a run wrote both and
+    # the dropdown chose which was opened, which is how a Save on Minimal came
+    # back as a broadcast plate whenever the twin was not there yet.
+    assert seen["env"].get("FB_LITE") == "1", \
+        "Save on Minimal rendered the broadcast plate"
+    # one at a time
+    assert card._save_full(cmd, lambda *a: got.append(a)) is False
+    out = tmp_path / "fcst_gfs_mslp_f012.png"
+    out.write_bytes(b"\x89PNG")
+    proc = card._save_proc
+    card._save_out = ["fetching...", f"✅ Saved: {out}", "done"]
+    card._save_done(proc, 0, lambda p, why: got.append((p, why)))
+    assert got == [(str(out), "")] and card._save_proc is None
+    # a render that wrote nothing
+    assert card._save_full(cmd, lambda *a: None) is True
+    proc = card._save_proc
+    card._save_out = ["Traceback ..."]
+    card._save_done(proc, 1, lambda p, why: got.append((p, why)))
+    assert got[-1][0] is None and "exited 1" in got[-1][1]
+    # ...and the other look asks nothing of the child either.
+    card._saved_look_pref = "tv"
+    assert card._save_full(cmd, lambda *a: None) is True
+    assert "FB_LITE" not in seen["env"] and "FB_PANE" not in seen["env"]
+    card._save_proc = None
+    # ...and the lane is one the app tears down when it closes
+    import inspect
+    assert '"_save_proc"' in inspect.getsource(W.closeEvent)
+
+
+def test_the_blends_rrfs_rung_is_only_what_the_engine_will_draw_on_it(card):
+    """The blend picking a rung the engine refuses is not a wrong-looking
+    chart, it is NO chart. So this list is checked against forecast_maps
+    itself rather than against a memory of it: whatever the engine skips for
+    --model rrfs, the blend must not send there."""
+    import forecast_maps as fm
+    engine_skips = set(fm._PROFILE_CMDS) | {"sbcape", "mlcape", "mucape",
+                                            "shear1", "shear3", "simwv",
+                                            "smoke", "smokecol", "simsat"}
+    missing = engine_skips - set(card._BLEND_HRRR_ONLY)
+    assert not missing, f"the blend would hand the RRFS: {sorted(missing)}"
+    # ...and run_ceil's gate is a list of model names; the blend may only
+    # send it a model that is on it.
+    import inspect
+    gate = inspect.getsource(fm.run_ceil)
+    assert "'rrfs'" not in gate.split("logging.error")[0], \
+        "run_ceil learned the RRFS — take 'ceil' out of _BLEND_HRRR_ONLY"
+    assert "ceil" in card._BLEND_HRRR_ONLY and "vis" in card._BLEND_HRRR_ONLY
+    # what IS left on the RRFS is the app's own answer for it: upper air,
+    # surface, precip, reflectivity, gusts
+    for sub in ("vort500", "mslp", "ptotal", "p6", "gust", "thickness"):
+        assert sub not in card._BLEND_HRRR_ONLY, sub
+        assert card._fcst_blend_argv(48, sub) == ("gfs", True), sub
+    # ...except where the base has no honest field to lay the tier over. The
+    # GFS parameterizes its convection, so the engine refuses reflectivity on
+    # it outright and the blend draws that product as the RRFS alone.
+    import forecast_maps as fm2
+    assert card._BLEND_TIER_ALONE == fm2._BLEND_TIER_ALONE, \
+        "the two sides disagree about which products are the tier alone"
+    assert card._fcst_blend_argv(48, "refc") == ("rrfs", False)
+    assert "_need_cam(" in inspect.getsource(fm2.run_refc)
+
+
+# ---------------------------------------------------------------------------
+# Generate the loop + MP4, for the frames the reader picked
+# ---------------------------------------------------------------------------
+def test_a_picked_loop_is_its_own_recipe_and_moves_nothing(card, tmp_path):
+    """The Charts page's loop maker hands over four numbers — first frame,
+    last frame, cadence, frame rate. They make ONE recipe; the card's window,
+    step and FPS box are where they were, so the fan the page is browsing and
+    the rota filling it are untouched by an MP4 of part of it."""
+    card.fcst_rng.set_handles(0, 48)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=12, hi=36, step=12, fps=3)
+    cmd, anim = card.spawned[-1]
+    assert anim, "a loop was not asked for as a loop"
+    assert cmd[cmd.index("--fhr") + 1] == "12-36/12"
+    assert cmd[cmd.index("--fps") + 1] == "3"
+    assert list(card.fcst_rng.get()) == [0, 48], "the fan's window moved"
+    assert card.fcst_step.currentText() == "6" and card.fcst_fps.text() == "8", \
+        "the card's own step and frame rate were rewritten by one loop"
+
+
+def test_the_whole_fan_picked_frame_by_frame_is_still_the_warm_fan(card, tmp_path):
+    """A window is a RANGE and a fan is the frames inside it: 0-24/6 and the
+    maker's own "F000 to F024, every 6 h" are the same five frames. Asked for
+    by its frames, the whole fan has to stay the recipe the rota filed, or a
+    loop of everything would render a fan that is already on disk."""
+    spec = _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=spec["hours"][0], hi=spec["hours"][-1], step=6, fps=8)
+    assert card.served and not card.spawned, \
+        "the loop maker could not find the fan the rota had already built"
+
+    # ...and a different frame rate over the same frames is the same fan,
+    # played at the rate that was asked for.
+    card.served.clear()
+    card.run_fan_loop(lo=spec["hours"][0], hi=spec["hours"][-1], step=6, fps=4)
+    args, _kw = card.served[-1]
+    assert not card.spawned, "changing the frame rate threw away a warm fan"
+    assert str(args[2]) == "4", "the served loop plays at the rota's rate, not the reader's"
+
+
+def test_a_backwards_or_out_of_range_pick_is_made_sense_of(card, tmp_path):
+    card.fcst_rng.set_handles(0, 48)
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=36, hi=12, step=6, fps=8)          # handed over backwards
+    cmd, _anim = card.spawned[-1]
+    assert cmd[cmd.index("--fhr") + 1] == "12-36/6"
+    card.run_fan_loop(fps=6)                                # frames left to the fan
+    cmd, _anim = card.spawned[-1]
+    assert cmd[cmd.index("--fhr") + 1] == "0-48/6"
+    assert cmd[cmd.index("--fps") + 1] == "6"
+
+    # A RATE IS A WHOLE NUMBER OF FRAMES A SECOND, 1 to 10 (LOOP_FPS_MAX).
+    # The box on the page will not send anything else; the clamp here is so
+    # that nothing else can arrive by another road either.
+    for asked, made in ((99, "10"), (0, "1"), (-3, "1"), (2.6, "2")):
+        card.run_fan_loop(fps=asked)
+        cmd, _anim = card.spawned[-1]
+        assert cmd[cmd.index("--fps") + 1] == made, f"{asked} fps became {cmd[-1]}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "this product wont build. its not saying whats wrong either or
+# even letting me know it wont build, the build button just resets": the
+# Ensemble group asked for on a model that has no ensemble in it
+# ---------------------------------------------------------------------------
+def _ens_card(card, product, model):
+    """Put the card on one Ensemble-group product and one model."""
+    if card.fcst_map_type.findText(product) < 0:
+        card.fcst_map_type.addItem(product)
+    if card.fcst_model.findText(model) < 0:
+        card.fcst_model.addItem(model)
+    card.fcst_map_type.setCurrentText(product)
+    card.fcst_model.setCurrentText(model)
+
+
+def test_an_ensemble_chart_on_a_single_run_is_refused_in_words(card):
+    """500 mb Height Mean & Spread with GFS in the model row rendered
+    NOTHING: forecast_maps says "a mean-and-spread chart needs an ensemble"
+    and returns, so the piece exited 0, filed no frames, and the page went
+    back to "No hour of this fan is built yet" with ↻ Build ready to do it
+    again. The pair is refused before a lane is spent on it, and the refusal
+    names the models that CAN draw it — it is what fb_codmodels prints in the
+    empty pane (state["why"]) and what ↻ Build says back."""
+    for product, sub in (("500 mb Height Mean & Spread", "spread500"),
+                         ("MSLP Mean & Spread", "spreadmslp"),
+                         ("850 mb Temp Mean & Spread", "spreadt850")):
+        assert W._FCST_CMD[product] == sub
+        for model in ("GFS", "ECMWF", "FrostByte Blend", "HRRR",
+                      "RRFS Ensemble"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is None, f"{product} on {model} should not be a recipe"
+            assert "GEFS Ensemble" in why and product in why, why
+        # ...and the three that post a spread beside their mean do build it.
+        for model in ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is not None, f"{product} on {model}: {why}"
+            assert sub in spec["command"]
+
+
+def test_a_paintball_needs_the_members_of_a_storm_scale_ensemble(card):
+    """Updraft Helicity Paintball on anything but the RRFS Ensemble was the
+    same silence (Evan, 2026-09-20). Each member's footprint in its own ink
+    is not a chart one run can be asked for."""
+    for product, sub in (("Reflectivity Paintball (40 dBZ)", "ensrefc"),
+                         ("Updraft Helicity Paintball", "ensuh"),
+                         ("QPF Mean & Wettest Member", "ensqpf"),
+                         ("Max Gust (Any Member)", "ensgust")):
+        assert W._FCST_CMD[product] == sub
+        for model in ("GFS", "HRRR", "FrostByte Blend", "GEFS Ensemble"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is None, f"{product} on {model} should not be a recipe"
+            assert "RRFS Ensemble" in why and product in why, why
+        _ens_card(card, product, "RRFS Ensemble")
+        spec, why = card._fcst_anim_spec()
+        assert spec is not None, f"{product} on the RRFS Ensemble: {why}"
+        assert sub in spec["command"]
+        assert "rrfsens" in spec["command"]
+
+
+def test_the_storm_scale_ensemble_draws_its_four_and_nothing_else(card):
+    """--model rrfsens on an ordinary product is the one case the engine
+    already exits on (exit 1), which cost a lane and a cooldown per press.
+    Refused here too, and the refusal points at the single-run RRFS."""
+    _ens_card(card, "500 mb Relative Vorticity", "RRFS Ensemble")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None
+    assert "set the model to RRFS." in why, why
+
+
+def test_generate_refuses_the_same_pair_the_fan_does(card):
+    """The card's own Generate does not go through the recipe when it is
+    making a still, so the gate sits above the still/animation fork: one
+    frame of an ensemble chart off one run is the same empty answer as a fan
+    of them."""
+    _ens_card(card, "Updraft Helicity Paintball", "GFS")
+    card.fcst_still.setChecked(True)
+    card.fcst_anim.setChecked(False)
+    card.errors = []
+    card.spawned = []
+    card.on_run_fcst()
+    assert not card.spawned, "a still was started for a model with no members"
+    assert card.errors and "RRFS Ensemble" in card.errors[-1], card.errors
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "2m 24-h Max Temperature failed to build too": a fan that asks
+# for hours its product cannot exist at
+# ---------------------------------------------------------------------------
+def test_a_window_product_starts_at_the_hour_it_first_exists(card):
+    """A 24-h max-temperature frame covers the day ending at it, all of it
+    inside this run — so F000 is not an early frame of it, it is no frame.
+    The fan's hours came straight off the range slider, and the rota builds
+    OLDEST FIRST: a 0–384 window asked for F000…F021 as its first piece,
+    every hour of which the engine declines. The piece rendered nothing,
+    exited 0, filed nothing, and the page went dark with ↻ Build ready to do
+    it again. The window now starts at the floor."""
+    if card.fcst_map_type.findText("2 m 24-h Max Temperature") < 0:
+        card.fcst_map_type.addItem("2 m 24-h Max Temperature")
+    card.fcst_map_type.setCurrentText("2 m 24-h Max Temperature")
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 48)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [24, 30, 36, 42, 48]
+    assert spec["command"][spec["command"].index("--fhr") + 1] == "24-48/6"
+
+    # ...and a window that ENDS before the floor is not a fan of anything.
+    card.fcst_rng.set_handles(0, 12)
+    spec, why = card._fcst_anim_spec()
+    assert spec is None
+    assert "F024" in why and "24 hours ending at each frame" in why, why
+
+    # An ordinary product is untouched: its F000 is a chart.
+    card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    card.fcst_rng.set_handles(0, 48)
+    assert card._fcst_anim_spec()[0]["hours"][0] == 0
+
+
+def test_the_window_floors_are_the_engines_own(card):
+    """One table, mirrored — forecast_maps._WINDOW_FLOOR is where a window
+    product's first hour is decided, and a copy that drifts is a fan of hours
+    the engine declines (or, worse, a chart refused that would have drawn)."""
+    import forecast_maps as F
+    assert G.WINDOW_FLOOR == {k: need for k, (need, _menu)
+                              in F._WINDOW_FLOOR.items()}
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "i'll keep poking around for failures": every by-design gap
+# between a model and a product, said rather than rendered into nothing
+# ---------------------------------------------------------------------------
+def test_the_model_gaps_are_the_engines_own(card):
+    """forecast_maps._unsupported_products() decides what a model has no road
+    to, off that model's own traits; MODEL_CANNOT mirrors it so the launcher
+    can refuse the pair before it spends a lane on it. A copy that drifted
+    would refuse a chart that draws — worse than the silence it replaces — so
+    every model's set is checked against the engine's own answer.
+
+    The hour-dependent skips are not in the mirror and are not checked here:
+    the sub-hourly fans have their own gate (SUBH_FAN_CMDS), the window
+    products have theirs (WINDOW_FLOOR), and the air-quality horizons are a
+    property of a FRAME, not of the pair."""
+    import forecast_maps as F
+    by_hour = (set(F._SUBH) | {"pm25", "ozone", "geosdust", "geosaod"}
+               | set(F._WINDOW_FLOOR))
+    for label, arg in W._FCST_MODEL_ARG.items():
+        F.MODEL, F.FHR = arg, 24
+        theirs = {c for c in F._unsupported_products()
+                  if c in F.COMMANDS} - by_hour
+        assert G.MODEL_CANNOT.get(label, frozenset()) == theirs, label
+    # The blend is the one entry with no gap: it already resolves to the HRRR
+    # for this whole list and to the RRFS alone for the simulated radar.
+    assert not G.MODEL_CANNOT.get(G.WeatherLauncherApp._FCST_BLEND_LABEL)
+
+
+def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
+    """Simulated radar on the GFS, smoke on anything but the HRRR, SBCAPE on
+    the ECMWF: all of them rendered nothing and said nothing. Each is now a
+    sentence that names what the chart needs and which models have it — and
+    every model the sentence offers really can draw it."""
+    for product, sub, model in (
+            ("Simulated Reflectivity (HRRR/NAM3k)", "refc", "GFS"),
+            ("Near-Surface Smoke (HRRR)", "smoke", "NAM 3km"),
+            ("SB CAPE (Surface-Based)", "sbcape", "ECMWF"),
+            ("Supercell Composite (RM)", "scp", "ICON"),
+            # ...and the flight-category pair, whose gaps lived INSIDE the two
+            # run functions until 2026-09-20 and so were in neither table: the
+            # launcher offered both on every model, a lane was spent, the
+            # engine said its sentence and filed nothing.
+            ("Cloud Ceiling & Flight Category", "ceil", "ECMWF"),
+            ("Surface Visibility & Fog", "vis", "GDPS"),
+            # ...and the surface gust, whose model list lived inside
+            # run_gust's own body the same way ("the gust chart runs on the
+            # FrostByte Blend, the HRRR, the NAM 3 km and the GFS") until
+            # 2026-09-20. Seven models on this row post no gust at all.
+            ("10 m Wind Gusts", "gust", "AIGFS"),
+            # ...and the two charts that stand on that gust, which are NOT
+            # the same question: the dust collector falls back to the
+            # sustained 10 m wind on the THREDDS road, so the NAM 12 km
+            # draws both of these and no gust chart.
+            ("Dust / Blowing Dust", "dust", "GEFS Ensemble"),
+            ("Haboob Potential", "haboob", "AIGEFS"),
+            # ...and the convective share of the rain, whose five separate
+            # refusals were scattered down fetch_accum_precip's own dispatch
+            # until 2026-09-20 and reached this table for only two of the
+            # eight models they applied to.
+            ("Convective Precip & MSLP", "cprecip", "NBM")):
+        assert W._FCST_CMD[product] == sub
+        _ens_card(card, product, model)
+        spec, why = card._fcst_anim_spec()
+        assert spec is None, f"{product} on {model} should not be a recipe"
+        assert product in why and model in why, why
+        offered = why.split("Set the model to ", 1)[1].rstrip(".")
+        named = [m.strip() for m in offered.replace(" or ", ", ").split(",")
+                 if m.strip() in G.FCST_MODEL_ORDER]
+        assert named, why
+        for m in named:
+            assert sub not in G.MODEL_CANNOT.get(m, ()), \
+                f"{why!r} offers {m}, which cannot draw {sub} either"
+
+    # THE CEILING ON THE RRFS IS OUR GAP, NOT THE MODEL'S. Its files carry
+    # both CEIL and HGT at cloud ceiling; the engine has no road to them yet
+    # (forecast_maps._CEIL_NO_ROAD). The family sentence would say the field
+    # does not exist, which about a 3 km model that resolves low stratus
+    # better than anything else on the row is simply false — so this pair has
+    # a sentence of its own, and it must not claim the RRFS has no ceiling.
+    _ens_card(card, "Cloud Ceiling & Flight Category", "RRFS")
+    why = card._fcst_anim_spec()[1]
+    assert "carry one" in why, why
+    assert "no cloud ceiling in" not in why, why
+
+    # THE IFS'S GUST WAS OURS TOO, and is not a refusal any more: _gust_field
+    # got an ECMWF branch on 2026-09-20 — the same 10fg fetch _dust_fields was
+    # already making on this very model — so the pair draws and the sentence
+    # that described the gap went with it. What is left to check is that the
+    # launcher agrees the chart is offered at all.
+    assert "gust" not in G.MODEL_CANNOT.get("ECMWF", ())
+    assert ("gust", "ECMWF") not in G.GAP_WHY_PAIR
+    # ...and the dust pair on the three feeds that DO post a gust and draw
+    # the gust chart. Until 2026-09-20 _dust_fields had no branch for either
+    # of them and every request fell into the ECMWF one below, so a GDPS dust
+    # chart drew IFS fields under Canada's name.
+    for _m in ("ICON", "GDPS", "RDPS"):
+        _ens_card(card, "Dust / Blowing Dust", _m)
+        why = card._fcst_anim_spec()[1]
+        assert "posts one" in why and "gap is ours" in why, why
+
+    # THE CONVECTIVE SHARE SPLITS THREE WAYS, and the family sentence -- "the
+    # model's files here do not carry it" -- is true of only one of them.
+    # A convection-allowing model has no parameterized convection to record,
+    # which is a fact about the model and not an absence in its files...
+    for _m in ("HRRR", "RRFS"):
+        _ens_card(card, "Convective Precip & MSLP", _m)
+        why = card._fcst_anim_spec()[1]
+        assert "resolves its convection" in why, why
+        assert "do not carry" not in why, why
+    # ...and ICON DOES parameterize its convection and post the result, in
+    # separate rain and snow parts this suite does not read, so that gap is
+    # ours as much as the feed's.
+    _ens_card(card, "Convective Precip & MSLP", "ICON")
+    why = card._fcst_anim_spec()[1]
+    assert "gap is ours" in why, why
+    assert "do not carry" not in why, why
+    # ...and the CFS is the model that came OFF this list the day the rest
+    # went on it. It posts ACPCP in 6-hour buckets rather than as a run
+    # total, which was a gap in the engine's bucket walk and not in the
+    # files, so the walk got a convective variant and the chart draws.
+    _ens_card(card, "Convective Precip & MSLP", "CFS")
+    assert card._fcst_anim_spec()[0] is not None
+
+    # ...and the NAM 12 km is the other half of that split: no gust chart,
+    # both dust charts, because its road is the one with a fallback.
+    _ens_card(card, "10 m Wind Gusts", "NAM")
+    assert card._fcst_anim_spec()[0] is None
+    for product in ("Dust / Blowing Dust", "Haboob Potential"):
+        _ens_card(card, product, "NAM")
+        spec, why = card._fcst_anim_spec()
+        assert spec is not None, f"{product} on the NAM: {why}"
+
+    # THE TWO ECMWF ENTRIES PART COMPANY ON THE CONVECTIVE SHARE, and this
+    # is the one pair in the table where the KIND is the wrong question: the
+    # IFS open data posts no 'cp' at any step and the AIFS posts one at every
+    # step it posts a 'tp' (checked against the live indexes 2026-09-20). The
+    # refusal asked the kind, so the machine-learned run was turned away for
+    # the physical model's gap — offered, a lane spent, nothing filed.
+    _ens_card(card, "Convective Precip & MSLP", "ECMWF")
+    assert card._fcst_anim_spec()[0] is None
+    _ens_card(card, "Convective Precip & MSLP", "ECMWF AIFS")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, f"the AIFS posts cp and must draw it: {why}"
+    assert "cprecip" in spec["command"] and "aifs" in spec["command"]
+    # ...and the engine's own sentence for the IFS points at the AIFS beside
+    # it rather than leaving the pair of them refused together.
+    import forecast_maps as F
+    F.MODEL = "ecmwf"
+    assert "AIFS" in F._cprecip_gap(), F._cprecip_gap()
+    F.MODEL = "aifs"
+    assert F._cprecip_gap() is None
+    F.MODEL = "gfs"          # the engine's MODEL is global; put it back
+
+    # ...and the model row outside CONUS is not this row at all: the OCONUS
+    # adapters take no --model and carry their own menu.
+    card.fcst_region.setCurrentText("ATL")
+    _ens_card(card, "Supercell Composite (RM)", "GFS")
+    assert card._fcst_anim_spec()[0] is not None

@@ -66,15 +66,30 @@ def test_colortable_shapes(bounds, colors):
 
 
 def test_velocity_ramp_turns_at_zero():
-    """Inbound greens, outbound reds, the turn exactly at 0 kt — a velocity
-    plate whose colors cross anywhere else misreads every couplet."""
+    """Inbound cool (greens, then lavender and blue), outbound warm (reds
+    into yellow), the turn exactly at 0 kt -- a velocity plate whose colors
+    cross anywhere else misreads every couplet."""
     zero_bin = rn._VEL_BOUNDS.index(0.)
     for c in rn._VEL_COLORS[:zero_bin]:            # every inbound bin
-        r, g = int(c[1:3], 16), int(c[3:5], 16)
-        assert g >= r, c
+        r, g, b = (int(c[k:k + 2], 16) for k in (1, 3, 5))
+        assert max(g, b) >= r, c
     for c in rn._VEL_COLORS[zero_bin:]:            # every outbound bin
-        r, g = int(c[1:3], 16), int(c[3:5], 16)
-        assert r >= g, c
+        r, g, b = (int(c[k:k + 2], 16) for k in (1, 3, 5))
+        assert r >= g and r >= b, c
+
+
+def test_velocity_is_the_radaromega_bv_table():
+    """Evan picked wxtools.org's RadarOmega BV bar whole: the outbound side
+    brightens dark red -> red -> yellow. Its stops land on the bins."""
+    def at(v):
+        return rn._VEL_COLORS[rn._VEL_BOUNDS.index(v)]
+    assert rn._VEL_BOUNDS[0] == -120. and rn._VEL_BOUNDS[-1] == 120.
+    r, g, b = (int(at(58.)[k:k + 2], 16) for k in (1, 3, 5))
+    assert r > 240 and g > 220 and b < 30        # ~60 kt is yellow
+    r, g, b = (int(at(28.)[k:k + 2], 16) for k in (1, 3, 5))
+    assert r > 200 and g < 50                    # ~30 kt is red
+    assert rn.RANGE_FOLD_COLOR == '#64009e'
+    assert rn.product_style("N0G")["ticks"][0] == -120.
 
 
 # --- the VAD parser ---------------------------------------------------------
@@ -292,13 +307,17 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
     assert w != nw
-    assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
-    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
+    assert os.path.basename(w) == "klot_n0b_20260907_1105_w_vcp_L.png"
+    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp_L.png"
     # velocity drawn before the knots fix must never be replayed, and no
     # product that folds replays a frame drawn before folds were painted
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf.png")
-    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf.png")
-    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf.png")
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp_L.png")
+    # a frame whose labels ride beside it never shares a slot with one
+    # that has them baked in
+    assert rn.panel_frame_path('KLOT', 'N0B', v, True, overlay=True) == \
+        w[:-4] + "_ov.png"
     # ...and the slots live in the CACHE, never the output tree.
     assert "cache" in w.lower()
 
@@ -415,7 +434,7 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
                         cached=["1100", "1105"])
     assert rn.panel("KFFC", "N0B", 3) == 3
     cached = _at(events, lambda e: e[0] == "PANEL_FRAME"
-                 and e[2].endswith(("_1100_w.png", "_1105_w.png")))
+                 and e[2].endswith(("_1100_w_vcp_L.png", "_1105_w_vcp_L.png")))
     fetched = _at(events, lambda e: e[0] in ("download", "fetch_alerts"))
     assert len(cached) == 2 and fetched
     assert max(cached) < min(fetched), events
@@ -912,17 +931,24 @@ def _save_host(gui, tmp_path, monkeypatch, frames):
     """A bare QWidget standing in for the launcher (the save's dialogs and
     relay need a real parent), carrying a pane loaded with `frames`. The
     output root is tmp_path, and Popen is stubbed so no run of this test
-    can open a file manager on the desk it runs on."""
+    can open a file manager on the desk it runs on. ffmpeg is let through:
+    the MP4 save IS a Popen, and stubbing it out would test the stub."""
     import fb_paths
     from PyQt6.QtWidgets import QWidget
     out_root = tmp_path / "output"
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out_root))
     monkeypatch.setenv("FROSTBYTE_OUTPUT", str(out_root))
     opened = []
-    monkeypatch.setattr(gui.subprocess, "Popen",
-                        lambda *a, **k: opened.append(a))
+    real_popen = gui.subprocess.Popen
+
+    def popen(*a, **k):
+        cmd = (a[0] if a else k.get("args")) or []
+        if cmd and os.path.basename(str(cmd[0])).startswith("ffmpeg"):
+            return real_popen(*a, **k)
+        opened.append(a)
+    monkeypatch.setattr(gui.subprocess, "Popen", popen)
     viewer = gui.NexradSiteViewer()
-    viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames))
+    viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames), code="N0B")
     for valid, path in frames:
         viewer.add_frame(valid, path)
     viewer.finish()
@@ -943,9 +969,10 @@ def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
     """⤓ Save keeps the NEWEST scans when the reader asks for fewer than are
     loaded (the dialog promises exactly that), keeps them in loop order, and
     names the file for the newest scan in the loop rather than the wall
-    clock. ZIP, because its members are the frames themselves and can be
-    read back by name. Which folder under the output root it lands in, and
-    how the write is run, are left open here."""
+    clock. ZIP, because its members are the saved frames -- the view as the
+    pane shows it, one per scan -- and can be read back by name. Which
+    folder under the output root it lands in, and how the write is run, are
+    left open here."""
     gui, app = _qt()
     import fb_nexrad_tools_gui as ntg
     from PyQt6.QtWidgets import QPushButton
@@ -975,8 +1002,67 @@ def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
     assert [os.path.basename(p) for p in written] == [
         "kffc_n0b_2f_20260909_1410.zip"]
     with zipfile.ZipFile(written[0]) as z:
-        assert z.namelist() == [os.path.basename(p) for _v, p in frames[1:]]
+        assert z.namelist() == ["kffc_n0b_20260909_1405.png",
+                                "kffc_n0b_20260909_1410.png"]
     assert not opened
+
+
+def test_the_save_dialog_offers_mp4_and_files_one(monkeypatch, tmp_path):
+    """MP4 sits beside GIF and ZIP, and picking it lands a playable video in
+    the same radar_nexrad folder under the same name, extension apart."""
+    if not __import__("nexrad_tools").ffmpeg_exe():
+        pytest.skip("no ffmpeg on this machine")
+    gui, app = _qt()
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    frames = _scan_files(str(tmp_path / "panel"), ["1400", "1405", "1410"])
+    host, viewer, out_root, opened = _save_host(gui, tmp_path, monkeypatch,
+                                                frames)
+
+    def answer(w):
+        if isinstance(w, ntg.SaveDialog):
+            next(b for b in w.findChildren(QPushButton)
+                 if b.text() == "MP4").click()
+        else:
+            w.reject()
+
+    with _modals_answered(answer) as seen:
+        gui.WeatherLauncherApp._nexrad_save(host, "KFFC", "N0B", "KFFC")
+        deadline = time.monotonic() + 30
+        while (viewer._status.text().startswith("saving")
+               and time.monotonic() < deadline):
+            app.processEvents()
+            time.sleep(0.01)
+    assert seen and isinstance(seen[0], ntg.SaveDialog)
+    assert viewer._status.text().startswith("saved"), viewer._status.text()
+    written = _files_under(out_root)
+    assert [os.path.basename(p) for p in written] == [
+        "kffc_n0b_3f_20260909_1410.mp4"]
+    assert os.path.getsize(written[0]) > 0
+    assert not opened
+
+
+def test_mp4_is_grayed_when_there_is_no_ffmpeg(monkeypatch):
+    """No encoder on the machine: the button says so on its face rather than
+    taking the pick and failing after the reader chose a frame count."""
+    gui, _app = _qt()                                        # noqa: F841
+    import nexrad_tools
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    monkeypatch.setattr(nexrad_tools, "ffmpeg_exe", lambda: "")
+    dlg = ntg.SaveDialog(None, 12)
+    _qt_kept.append(dlg)
+    mp4 = [b for b in dlg.findChildren(QPushButton) if "MP4" in b.text()]
+    assert len(mp4) == 1 and not mp4[0].isEnabled()
+    assert "ffmpeg" in mp4[0].text() and "ffmpeg" in mp4[0].toolTip()
+    for other in ("GIF", "ZIP"):
+        assert next(b for b in dlg.findChildren(QPushButton)
+                    if b.text() == other).isEnabled()
+    monkeypatch.setattr(nexrad_tools, "ffmpeg_exe", lambda: "/usr/bin/ffmpeg")
+    dlg2 = ntg.SaveDialog(None, 12)
+    _qt_kept.append(dlg2)
+    assert next(b for b in dlg2.findChildren(QPushButton)
+                if b.text() == "MP4").isEnabled()
 
 
 def test_save_with_nothing_loaded_or_a_cancelled_dialog_writes_nothing(
@@ -1016,3 +1102,54 @@ def test_save_with_nothing_loaded_or_a_cancelled_dialog_writes_nothing(
     assert len(seen) == 1 and isinstance(seen[0], ntg.SaveDialog)
     assert saves == []
     assert _files_under(out_root) == []
+
+
+def test_pane_drawn_frames_are_the_panes_shape_and_keyed_apart():
+    """--aspect/--pane-h: a frame drawn for a pane is its shape, at twice
+    its pixels, and never shares a cache slot with a frame for another."""
+    v = _dt.datetime(2026, 9, 21, 12, 0, tzinfo=_dt.timezone.utc)
+    p = rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300, aspect=2.5,
+                            pane_h=300)
+    assert p.endswith("_w_r300_a2p5_p300_vcp_L.png")
+    assert rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300) != p
+
+
+def test_a_frames_layers_are_pruned_with_it(tmp_path):
+    import time as _t
+    d = str(tmp_path)
+    old = [os.path.join(d, f"k_n0b_{k:04d}_w.png") for k in range(3)]
+    for k, p in enumerate(old):
+        for q in (p, p[:-4] + ".clear.png", p[:-4] + ".idx.png"):
+            open(q, "wb").close()
+            os.utime(q, (_t.time() - 100 + k, _t.time() - 100 + k))
+    rn._prune_cache(d, keep=2, suffix=".png")
+    left = sorted(os.listdir(d))
+    assert "k_n0b_0000_w.png" not in left
+    assert not any(f.startswith("k_n0b_0000") for f in left), left
+    assert len(left) == 6, "layers counted as frames"
+
+
+def test_panel_frames_carry_layers_that_register(tmp_path, monkeypatch):
+    """A layered render: the echo-free frame and the index are the frame's
+    own size, and the index is empty wherever the frame has no echo."""
+    import numpy as np
+    from PIL import Image
+    import nexrad_tools as nt
+    data = np.ma.array(np.tile(np.linspace(-20, 60, 40), (36, 1)))
+    monkeypatch.setattr(rn, "read_level3", lambda _p: dict(
+        kind="radial", az=np.linspace(0, 360, 37), rng=np.linspace(0, 200, 41),
+        data=data, rf=None, valid=None, el=0.5, lat=None, lon=None,
+        vcp=212, op_mode=2))
+    monkeypatch.setenv("FB_NO_TOPO", "1")
+    frame = str(tmp_path / "f.png")
+    rn.render_ppi("x.nids", "KHTX", "N0B", frame, wwa=False, counties=False,
+                  view_km=300, aspect=2.0, pane_h=300, layers_to=frame)
+    clear_p, idx_p = nt.layer_paths(frame)
+    F = np.asarray(Image.open(frame).convert("RGB"))
+    C = np.asarray(Image.open(clear_p).convert("RGB"))
+    I = np.asarray(Image.open(idx_p).convert("L"))
+    assert F.shape == C.shape and I.shape == F.shape[:2]
+    assert (I > 0).any()
+    same = np.all(F == C, axis=2)
+    assert (I[same] == 0).mean() > 0.97, "an index where the echo is not"
+

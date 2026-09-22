@@ -35,12 +35,33 @@ class Owner(QWidget):
     _MAPWIN_REGION_ROW = G.WeatherLauncherApp._MAPWIN_REGION_ROW
     _FCST_MODEL_NOTES = getattr(G.WeatherLauncherApp, "_FCST_MODEL_NOTES", {})
     _MESO_MENU_ROWS = getattr(G.WeatherLauncherApp, "_MESO_MENU_ROWS", {})
+    # The blend's own rule and the constants it reads, straight off the
+    # launcher: the page asks which models a region can be drawn with
+    # (_models -> _fcst_models_for), and the caps ask how far the blend
+    # goes. A stand-in that answers neither aborts the process rather than
+    # failing a test -- an AttributeError raised inside a Qt slot is not
+    # catchable by pytest.
+    for _n in ("_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_FCST_BLEND_BASE", "_fcst_blend_argv",
+               "_FCST_OCONUS_MODELS", "_RRFS_BLEND_MAX", "_BLEND_HRRR_ONLY",
+               "_FCST_BLEND_EU_MAX", "_FCST_BLEND_OCONUS_MAX",
+               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
+               "_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
+               "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
+               "_fcst_script_cmd", "_fcst_models_for", "_fcst_model_for",
+               "_fcst_world_sector", "_fcst_blend_region", "_fcst_blend_reach", "_fcst_blend_note",
+               "_fcst_subcommand_now", "_fcst_run_is_synoptic",
+               "_fcst_blend_base"):
+        if _n in G.WeatherLauncherApp.__dict__:
+            locals()[_n] = G.WeatherLauncherApp.__dict__[_n]
+    del _n
 
     def __init__(self):
         super().__init__()
         self.aims = 0
         self.runs_listed = []
         self.generated = 0
+        self.loops = []
         self.built = []
         self.pieces = []
         self.swapped = None
@@ -124,6 +145,10 @@ class Owner(QWidget):
 
     def on_run_fcst(self):
         self.generated += 1
+
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
+        self.loops.append((lo, hi, step, fps))
+        self.loop_looks = getattr(self, "loop_looks", []) + [look]
 
     def on_refresh_runs(self, select_newest=True, quiet=False):
         self.runs_listed.append(select_newest)
@@ -772,6 +797,33 @@ def test_generate_says_what_it_makes(host, tmp_path):
     assert owner.fcst_fhr.text() == "12"
 
 
+def test_a_picked_loop_is_asked_for_as_a_loop_of_its_own(host, tmp_path):
+    """The page's loop maker names the frames and the frame rate. That goes
+    to the launcher's run_fan_loop — one recipe, made once — and NOT through
+    the card's window, which has a fan on it that the reader is browsing and
+    the rota is filling."""
+    owner, mb = host
+    owner.fcst_rng.set_handles(0, 48)
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "generate", "what": "fan", "lo": 12, "hi": 36,
+                    "step": 12, "fps": 24})
+    assert owner.loops == [(12, 36, 12, 24)]
+    assert owner.generated == 0, "the card's Generate ran a second time"
+    assert owner.fcst_anim.isChecked(), "the card does not say it made a loop"
+    assert owner.fcst_rng.get() == (0, 48) and owner.fcst_step.currentText() == "6", \
+        "one MP4 moved the fan on the page"
+
+
+def test_the_page_is_told_the_fans_cadence_and_the_cards_rate(host):
+    """What the loop maker's own pickers are built from: multiples of the
+    fan's step (which is the FAN's, not the card's hour combo — a sub-hourly
+    fan counts minutes), and the card's frames per second."""
+    owner, mb = host
+    owner.fcst_fps = QLineEdit("12", owner)
+    st = mb.payload()
+    assert st["fan_step"] == 6 and st["fps"] == "12"
+
+
 def test_runs_are_listed_without_pinning_the_newest(host):
     """The page is asking to SEE the cycles; the card's own ⟳ pins the
     newest, which would change the recipe under the fan on screen."""
@@ -1143,36 +1195,33 @@ def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeyp
 # ---------------------------------------------------------------------------
 # The polar regions are the round charts
 # ---------------------------------------------------------------------------
-def test_a_polar_region_picked_lands_on_the_round_chart(host):
+def test_a_polar_region_is_the_round_chart_and_offers_no_sector(host):
     """Evan, 2026-09-16: Antarctica off the region map drew the Peninsula
-    sector — "next to useless". A whole-region pick is the POLAR disc, even
-    when the domain combo was last left on a sector."""
+    sector — "next to useless". It led with POLAR after that; on 2026-09-20
+    the plate-carrée sectors were deleted outright ("they're useless lol"),
+    so a polar region has no second picker at all and the page draws none."""
     owner, mb = host
-    owner._FCST_POLAR = G.WeatherLauncherApp._FCST_POLAR
     owner.fcst_region.addItems(["ARCTIC", "ANTARCTICA"])
-    owner.fcst_ant_domain = QComboBox(owner)
-    owner.fcst_ant_domain.addItems(["POLAR", "AP", "WD"])
-    owner.fcst_ant_domain.setCurrentText("AP")
-    owner.fcst_arc_domain = QComboBox(owner)
-    owner.fcst_arc_domain.addItems(["POLAR", "GR", "GS"])
-    owner.fcst_arc_domain.setCurrentText("GR")
-    mb.apply_event({"kind": "region", "value": "Antarctica"})
-    assert owner.fcst_region.currentText() == "ANTARCTICA"
-    assert owner.fcst_ant_domain.currentText() == "POLAR"
-    assert mb.payload()["sector"] == "POLAR"
-    mb.apply_event({"kind": "region", "value": "Arctic"})
-    assert owner.fcst_arc_domain.currentText() == "POLAR"
-    # the sectors stay one pick away
-    mb.apply_event({"kind": "sector", "value": "GS"})
-    assert owner.fcst_arc_domain.currentText() == "GS"
+    assert not hasattr(owner, "fcst_ant_domain")
+    assert not hasattr(owner, "fcst_arc_domain")
+    for label, code in (("Antarctica", "ANTARCTICA"), ("Arctic", "ARCTIC")):
+        mb.apply_event({"kind": "region", "value": label})
+        assert owner.fcst_region.currentText() == code
+        st = mb.payload()
+        assert st["sectors"] == [] and st["sector"] == "", st
 
 
 def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host):
     """Browse's 🗺 Chart in Products arms a region's ANALYSIS row, and the
     page has to stand on that row, or its Generate runs the forecast card.
     That handoff asked for no forecast, so the rota is left alone: aiming it
-    kills a piece in flight and starts a render. A region picked ON the page
-    still aims, as it always did."""
+    kills a piece in flight and starts a render.
+
+    A region picked on the page's ANALYSIS side does not aim the forecast
+    either (Evan, 2026-09-21: "if i click off something then it needs to
+    stop loading that" -- the WPac MSLP fan built past the budget under a
+    thickness he was waiting on). Stepping onto Forecast aims it, and a
+    region picked there aims, as it always did."""
     owner, mb = host
     owner.eu_map_group = QComboBox(owner)
     owner.eu_map_group.addItems(["Upper Air"])
@@ -1190,7 +1239,44 @@ def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host)
     assert mb.show_analysis("Atlantis") is False
     assert owner.fcst_region.currentText() == "EU"
     mb.apply_event({"kind": "region", "value": "United States"})
-    assert owner.aims == 1, "a region picked on the page stopped aiming"
+    assert owner.aims == 0, "a region picked on Analysis aimed the forecast"
+    mb._pick_mode("Forecast")
+    assert owner.aims == 1, "stepping onto Forecast did not aim its fan"
+    mb.apply_event({"kind": "region", "value": "Europe"})
+    assert owner.aims == 2, "a region picked on Forecast stopped aiming"
+
+
+def test_leaving_a_side_stops_what_it_was_rendering(host, monkeypatch):
+    """Evan, 2026-09-21: "if i click off something then it needs to stop
+    loading that". Stepping onto Analysis drops the forecast fan's aim and
+    its piece in flight; stepping onto Forecast drops the analysis build."""
+    owner, mb = host
+    calls = []
+    monkeypatch.setattr(owner, "_fan_unaim", lambda: calls.append("fan"),
+                        raising=False)
+    monkeypatch.setattr(owner, "_ana_unaim", lambda: calls.append("ana"),
+                        raising=False)
+    mb._pick_mode("Analysis")
+    assert calls == ["fan"]
+    mb._pick_mode("Forecast")
+    assert calls == ["fan", "ana"]
+
+
+def test_a_background_fan_sits_out_while_the_page_is_on_analysis():
+    """The fan rota's gate: nothing starts from a tick while the reader is on
+    the Analysis side, and a background lane waits behind a clicked chart."""
+    class Page:
+        _mode = "Analysis"
+
+    class O:
+        model_browser = Page()
+    o = O()
+    assert G._charts_side(o) == "Analysis"
+    assert not G._charts_click_in_flight(o)
+    o._ana_proc, o._ana_build_asked = object(), True
+    assert G._charts_click_in_flight(o)
+    o._ana_build_asked = False            # the background walk, not a click
+    assert not G._charts_click_in_flight(o)
 
 
 class PolarCard(QWidget):
@@ -1200,7 +1286,9 @@ class PolarCard(QWidget):
     for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
                "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
                "_fcst_script_cmd", "_fcst_region_args", "_fcst_anim_spec",
-               "_read_fps", "_maybe_boxology", "_maybe_roads"):
+               "_FCST_BLEND_LABEL", "_FCST_OCONUS_MODELS",
+               "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
+               "_fcst_world_sector", "_FCST_MODEL_ARG", "_read_fps", "_maybe_boxology", "_maybe_roads"):
         locals()[_n] = W.__dict__[_n]
     del _n
 
@@ -1213,8 +1301,7 @@ class PolarCard(QWidget):
             c.setCurrentText(cur)
             return c
         self.fcst_region = combo(["ANTARCTICA", "ARCTIC"], "ANTARCTICA")
-        self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
-        self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
+        # No domain combos: the polar sectors were deleted on 2026-09-20.
         self.fcst_model = combo(["GFS"], "GFS")
         self.fcst_map_type = combo(["500 mb Relative Vorticity",
                                     "300 mb Wind Speed"],
@@ -1227,7 +1314,10 @@ class PolarCard(QWidget):
         self.regional_roads = QCheckBox(self)     # off -> --no-roads
 
 
-def test_polar_runs_the_circumpolar_engine_and_a_sector_does_not(app):
+def test_a_polar_region_only_ever_runs_the_circumpolar_engine(app):
+    """Both poles are the disc, with no way back to a plate-carrée sector:
+    the sectors were deleted on 2026-09-20, so there is no domain combo to
+    read and no --domain in the recipe."""
     card = PolarCard()
     spec, why = card._fcst_anim_spec()
     assert why is None, why
@@ -1241,11 +1331,8 @@ def test_polar_runs_the_circumpolar_engine_and_a_sector_does_not(app):
     spec, _ = card._fcst_anim_spec()
     assert os.path.basename(spec["command"][1]) == "arctic_polar.py"
     assert spec["command"][2] == "jet300"
-    card.fcst_arc_domain.setCurrentText("GR")
-    spec, _ = card._fcst_anim_spec()
-    argv = spec["command"][1:]
-    assert os.path.basename(argv[0]) == "arctic_weather_maps.py"
-    assert argv[argv.index("--domain") + 1] == "GR" and "--no-roads" in argv
+    assert "--domain" not in spec["command"][1:]
+    assert card._fcst_is_polar("ARCTIC") and card._fcst_is_polar("ANTARCTICA")
 
 
 def test_every_polar_label_is_a_product_the_disc_engines_draw():
@@ -1310,3 +1397,168 @@ def test_save_hour_routes_to_preview_tab(host, tmp_path):
     assert len(saved_pop) == 1
     assert saved_pop[0][0] == [str(dest_path)]
     assert "F012" in saved_pop[0][1]
+
+
+def test_saving_a_pane_frame_renders_the_hour_again_at_full_size(host,
+                                                                tmp_path):
+    """The page's frames are drawn for its pane (fb_pane: about 2000 px, the
+    type enlarged to be read at 630 px of height) -- the right picture to look
+    at and the wrong one to keep. Evan, 2026-09-19, the same hour he asked for
+    them: "i want to keep the big size for the rendered or saved product
+    though. im not sure if that's possible without rerendering it via a python
+    command". It is not, so that is what Save does: the FAN'S OWN command for
+    that one hour, pinned to the cycle the frame on screen came out of, and
+    the page says so while it waits. Nothing is copied."""
+    import json
+    owner, mb = host
+    frame = tmp_path / "frame_004.png"
+    frame.write_bytes(b"PNG...")
+    (tmp_path / "frame_004.png.geo.json").write_text(json.dumps(
+        {"axes_px": [1, 2, 3, 4], "extent": [0, 1, 2, 3], "look": "pane"}))
+    mb._frames = {12: str(frame)}
+    owner.warm = {"hours": {12: str(frame)}, "skip": set(),
+                  "run": "2026091900"}
+    asked, copied, popped = [], [], []
+    owner._keep_anim_frame = lambda *a: copied.append(a) or "x"
+    owner._open_product_popup = lambda paths, title: popped.append((paths, title))
+    owner._still_of_fan = staticmethod(G.WeatherLauncherApp._still_of_fan)
+    owner._save_full = lambda cmd, done: asked.append((cmd, done)) or True
+
+    mb._save_hour(12)
+    assert not copied, "a picture drawn for a 630 px pane was filed as the product"
+    assert len(asked) == 1
+    cmd, done = asked[0]
+    assert cmd[cmd.index("--fhr") + 1] == "12"
+    assert "--animate" not in cmd and "--fps" not in cmd
+    assert cmd[cmd.index("--run") + 1] == "2026091900", \
+        "the saved chart must be off the cycle that was on screen"
+    assert "full size" in mb._status and "Rendering F012" in mb._status
+
+    out = tmp_path / "fcst_gfs_mslp_f012.png"
+    out.write_bytes(b"PNG...")
+    done(str(out), "")
+    assert "Saved F012 at full size" in mb._status
+    assert popped == [([str(out)], "Model Frame (F012)")]
+    done(None, "the render exited 1")
+    assert "Could not save F012" in mb._status and "exited 1" in mb._status
+
+    # one at a time: the lane says no, and the page says why
+    owner._save_full = lambda cmd, done: False
+    mb._save_hour(12)
+    assert "one at a time" in mb._status
+
+
+def test_a_frame_that_is_a_product_is_still_copied(host, tmp_path):
+    """A frame made before the pane look, or by an engine that does not draw
+    it, IS the product: it says nothing in its sidecar, and Save copies it the
+    way it always did, without a render."""
+    owner, mb = host
+    frame = tmp_path / "frame_012.png"
+    frame.write_bytes(b"PNG...")
+    mb._frames = {12: str(frame)}
+    rendered = []
+    owner._save_full = lambda *a: rendered.append(a) or True
+    owner._keep_anim_frame = lambda path, label: str(frame)
+    owner._open_product_popup = lambda *a: None
+    mb._save_hour(12)
+    assert not rendered and "Saved F012" in mb._status
+
+
+def test_a_copied_analysis_chart_lands_on_preview_too(host, tmp_path):
+    """Evan, 2026-09-21, on the Arctic 300 mb chart: "why doesnt clicking
+    save not show this in the preview tab". An analysis chart not drawn for
+    the pane (the polar disc, the OCONUS adapters) is copied rather than
+    re-rendered, and that branch filed it in the tree without docking it --
+    the one save of three that never reached Preview."""
+    owner, mb = host
+    mb._mode = "Analysis"
+    frame = tmp_path / "arc_polar_jet300.png"
+    frame.write_bytes(b"PNG...")
+    dest = tmp_path / "out" / "arc_polar_jet300.png"
+    dest.parent.mkdir()
+    dest.write_bytes(b"PNG...")
+    mb._frames = {0: str(frame)}
+    popped = []
+    owner._save_full = lambda *a: True
+    owner._keep_preview = lambda path: str(dest)
+    owner._open_product_popup = lambda paths, title: popped.append((paths, title))
+    mb._save_hour(0)
+    assert "Saved" in mb._status
+    assert popped == [([str(dest)], "Analysis chart")]
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-20 — "its not saying whats wrong either or even letting me know it
+# wont build": the model row dims what cannot draw the picked product
+# ---------------------------------------------------------------------------
+def _ens_row(owner, product):
+    owner._FCST_MODEL_MAX = dict(owner._FCST_MODEL_MAX,
+                                 **{"GEFS Ensemble": 384, "GEPS Ensemble": 384,
+                                    "AIGEFS": 384, "RRFS Ensemble": 60})
+    if owner.fcst_map_type.findText(product) < 0:
+        owner.fcst_map_type.addItem(product)
+    owner.fcst_map_type.setCurrentText(product)
+
+
+def test_the_model_row_dims_what_cannot_draw_this_product(host):
+    """The Ensemble group is two different ensembles' work. Picking a
+    mean-and-spread chart leaves the three ensembles that post a spread
+    pressable and dims the rest; picking a paintball leaves the RRFS
+    Ensemble. A dimmed button carries the reason in its own tip, so the
+    answer is on screen before anything is pressed."""
+    owner, mb = host
+    _ens_row(owner, "500 mb Height Mean & Spread")
+    live = {m["name"]: m for m in mb._models() if not m["off"]}
+    assert set(live) == {"GEFS Ensemble", "GEPS Ensemble", "AIGEFS"}
+    off = {m["name"]: m for m in mb._models() if m["off"]}
+    assert "GEFS Ensemble" in off["GFS"]["tip"], off["GFS"]["tip"]
+
+    _ens_row(owner, "Updraft Helicity Paintball")
+    live = {m["name"]: m for m in mb._models() if not m["off"]}
+    assert set(live) == {"RRFS Ensemble"}
+
+    # ...and the storm-scale ensemble is the one dimmed on an ordinary chart:
+    # five runs drawn together is not a forecast to ask one product of.
+    owner.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    off = {m["name"] for m in mb._models() if m["off"]}
+    assert off == {"RRFS Ensemble"}
+
+    # The same row answers for every other by-design gap, not only the
+    # ensembles: simulated radar is a convection-allowing model's picture.
+    _ens_row(owner, "Simulated Reflectivity (HRRR/NAM3k)")
+    dim = {m["name"]: m for m in mb._models() if m["off"]}
+    assert "GFS" in dim and "convection" in dim["GFS"]["tip"], dim.get("GFS")
+    assert not any(m["off"] for m in mb._models() if m["name"] == "HRRR")
+
+
+def test_the_analysis_side_keeps_every_model(host):
+    """_models is shared with the Analysis side, which has no forecast
+    product to judge a model against — every button stays as it was."""
+    owner, mb = host
+    _ens_row(owner, "500 mb Height Mean & Spread")
+    mb._mode = "Analysis"
+    assert not any(m["off"] for m in mb._models())
+
+
+def test_the_analysis_pane_prints_the_reason_the_rota_gives(host):
+    """The Analysis side's empty pane is the rota's sentence (rota_hint), so
+    a refusal or a failed render reaches the reader through the same slot
+    that used to say only "<product> renders in the background and appears
+    here" — which, for a chart the rota could not even ask for, it never
+    would (frostbyte_gui._ana_state)."""
+    owner, mb = host
+    mb.apply_event({"kind": "mode", "value": "Analysis"})
+    owner._ana_state = lambda: ("refused", "Script not found: nothing")
+    st = mb.payload()
+    assert st["empty"] == "Script not found: nothing"
+    assert st["rota"] == "refused"
+    assert not st["building"], "a refusal is not a render in flight"
+
+    owner._ana_state = lambda: ("cooldown", "The RAP has not posted an "
+                                            "analysis for this hour yet. "
+                                            "The rota tries again in 8 min.")
+    assert "RAP has not posted" in mb.payload()["empty"]
+
+    # ...and with nothing wrong, the slot says what it always said.
+    owner._ana_state = lambda: ("idle", "")
+    assert "appears here" in mb.payload()["empty"]

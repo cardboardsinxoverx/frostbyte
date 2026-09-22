@@ -216,7 +216,10 @@ def test_the_lite_title_never_runs_under_the_longer_stamp(chicago_box,
     """The in-app header (the Mesoanalysis tab's) puts the title and the stamp
     on ONE row, so a stamp half again as long is exactly where this collides.
     The stamp shrinks to its floor, then the title shrinks, then it trims."""
-    texts = header(figwidth, lite=True)
+    # FROSTBYTE is the header's second row (2026-09-19) and was never in this
+    # collision; what shares the FIRST row is the title and the stamp.
+    texts = [t for t in header(figwidth, lite=True)
+             if t[-1].get_text() != "FROSTBYTE"]
     assert len(texts) == 2
     (_t0, t1, *_a), (s0, _s1, *_b) = texts
     assert t1 <= s0, f"title overruns the stamp at {figwidth} in"

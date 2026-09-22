@@ -140,14 +140,24 @@ def test_the_ink_rides_the_earth_not_the_glass(tmp_path):
       const at1 = anchorAt();
       stroke(700, 400, 460, 400, 4);          // spin ~west
       const at2 = anchorAt();
-      stroke(700, 400, 100, 400, 4);          // and far around
-      stroke(700, 400, 100, 400, 4);
+      // ...and on around until the anchor is on the far side. Stepped, not
+      // one fixed drag: how far a pixel of drag turns the globe depends on
+      // the globe's size on the canvas, and a fixed pair of long drags that
+      // once reached the far side now sails past it and back toward the limb.
+      function away() {
+        var v = W.FB_VIEW(), c = (v.lon0 + v.lon1) / 2;
+        return Math.abs(((c - (-80)) % 360 + 540) % 360 - 180);
+      }
+      var guard = 0;
+      while (away() < 160 && guard++ < 40) stroke(700, 400, 600, 400, 4);
       const far = anchorAt();
-      console.log(JSON.stringify({at1: at1, at2: at2, far: far}));
+      console.log(JSON.stringify({at1: at1, at2: at2, far: far,
+                                  away: away()}));
     """)
     assert got["at1"] and got["at2"], "the label did not paint"
     dx = got["at2"][0] - got["at1"][0]
     assert dx < -100, "the ground moved west and the ink did not: %r" % dx
+    assert got["away"] >= 160, "never spun the anchor round to the far side"
     assert got["far"] is None, "ink painted through the planet"
 
 

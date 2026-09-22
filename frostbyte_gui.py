@@ -29,6 +29,13 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 
+# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
+# also installs its dual save, which belongs in the ENGINE children and not
+# here: the launcher's own figures are views, and 💾 Save re-renders at full
+# size in a lane whose child picks the setting up from the environment.
+import fb_banner
+fb_banner.set_both_looks(False)
+
 # Crash log, on-demand stack dumps, and a Ctrl-C that ends the app. FIRST,
 # ahead of every other import: a relaunched instance has no terminal to print
 # to (fb_relaunch detaches it), so until this runs every warning and traceback
@@ -94,6 +101,7 @@ except Exception:
 import re
 import sys
 import json
+import math
 import time
 import types
 import shlex
@@ -174,7 +182,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
-    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox, QStackedWidget,
+    QInputDialog, QFileDialog, QSpinBox, QDoubleSpinBox, QDialogButtonBox, QStackedWidget,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -208,9 +216,35 @@ try:
 except Exception:
     fb_updates = None
 try:
+    import fb_appupdate
+except Exception:
+    fb_appupdate = None
+try:
     import fb_diag
 except Exception:
     fb_diag = None
+# The error journal the bundle above is made of. Imported here with the rest
+# and INSTALLED as the first thing __main__ does, so a failure during startup
+# is in the journal too. Optional in the same sense as its neighbors: with it
+# missing, every record() call site is a no-op through _journal().
+try:
+    import fb_errlog
+except Exception:
+    fb_errlog = None
+
+
+def _journal(where, message, detail="", level="ERROR"):
+    """File one thing that went wrong, if the journal is there to take it.
+
+    A free function rather than a method: half the callers (the excepthook,
+    a worker, a module-level helper) have no window to hang it off, and an
+    error report must never depend on which of them noticed."""
+    if fb_errlog is None:
+        return
+    try:
+        fb_errlog.record(where, message, detail=detail, level=level)
+    except Exception:                                   # noqa: BLE001
+        pass                          # a journal is never worth a second error
 # Restarting into a build that landed underneath us. Guarded like the rest —
 # without it the Settings card's Restart button disables itself and says why,
 # which is the same shape as every other optional feature here.
@@ -345,7 +379,19 @@ for _wevar, _wecands in (
 # user has. (--disable-gpu-compositing alone also cleared it on this box; the
 # blanket flag is the safer default for unknown GPUs.) setdefault so a user can
 # still override, and it MUST be set before the WebEngine import below.
-os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+#
+# ...and since 2026-09-21 it is a default, not a verdict: fb_gpu draws a test
+# page with the GPU once per machine and driver (in the background, after
+# boot) and lets the GPU draw from the next launch when the WIDGET shows the
+# picture. On the box above the bug is gone, and a globe drag went from 30
+# fps to 60. Settings > General can force it either way.
+try:
+    import fb_gpu as _fb_gpu
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
+                          _fb_gpu.chromium_flags())
+except Exception:                                           # noqa: BLE001
+    _fb_gpu = None
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -377,6 +423,17 @@ if __name__ == "__main__":
     except Exception as _boot_err:
         print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
 
+
+def _boot_step(key, text, detail=None):
+    """Name the stage the boot is entering, on the boot window if there is one.
+
+    `key` is what fb_splash files the stage's timing under, so the bar's share
+    for it comes from how long it really took on past boots; keep it stable
+    when rewording `text`. A no-op when imported (tests) or with no splash.
+    """
+    if _BOOT:
+        _BOOT.step(text, detail, key=key)
+
 # One named, on-disk web profile for every in-app pane.
 #
 # QWebEngineProfile.defaultProfile() is OFF-THE-RECORD (verified on Qt 6.11:
@@ -407,6 +464,37 @@ def _fb_web_profile():
             pass  # a read-only cache dir is not worth failing the GUI over
         _FB_WEB_PROFILE = prof
     return _FB_WEB_PROFILE
+
+
+def _stop_lanes(owner, wait_ms=3000):
+    """Stop every rota heartbeat and every lane under `owner`, quietly.
+
+    closeEvent used to stop the lanes it knew by name, and the list never kept
+    up: the radar pane's dual and quad lanes, a globe's page build and the
+    model page's proxy frames all belong to a PANEL, not the window. A lane
+    left running is killed later by Qt's own teardown, and its finished()
+    then lands on widgets that are already gone. On 2026-09-21 that was a
+    RuntimeError out of a radar pane, and the crash handler's modal box held
+    the dev app open after its window had closed. So every timer stops (no
+    rota starts anything new), and every running QProcess under the owner is
+    disconnected BEFORE it is killed (fb_limits.stop_lanes). Returns how many
+    lanes were killed."""
+    from PyQt6.QtCore import QProcess
+    try:
+        timers = owner.findChildren(QTimer)
+        procs = owner.findChildren(QProcess)
+    except RuntimeError:
+        return 0                          # the owner is already gone
+    for t in timers:
+        try:
+            t.stop()
+        except RuntimeError:
+            pass
+    try:
+        import fb_limits
+    except Exception:                                     # noqa: BLE001
+        return 0
+    return fb_limits.stop_lanes(procs, wait_ms)
 
 
 def _release_web_profile():
@@ -495,21 +583,19 @@ def _looks_like_a_question(q, scored):
 
 from PIL import Image
 
-# The imports below are the slow ones (matplotlib and cartopy come in behind
-# them), so each gets a line on the boot window on its way past. The fractions
-# are an honest ordering of the work, not a timer — see fb_splash.
-if _BOOT:
-    _BOOT.step("Loading the interactive viewer…", 0.10,
-               "interactive_viewer · matplotlib · numpy · Qt figure canvas")
+# Each import stage gets a line on the boot window on its way past. They are
+# quick on a warm start (matplotlib is already in, by way of fb_banner) and
+# the bar gives them only the share they measure at -- see fb_splash.
+_boot_step("viewer", "Loading the chart viewer…",
+           "matplotlib figures, zoom and pan, the animation player")
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
 from interactive_viewer import PageView
 
-if _BOOT:
-    _BOOT.step("Loading the sector maps…", 0.30,
-               "sector_map · cartopy coastlines · CONUS sector boxes · "
-               "METAR/buoy/gauge catalogs")
+_boot_step("maps", "Loading the sector maps…",
+           "coastlines and borders · CONUS sector boxes · METAR, buoy and "
+           "river-gauge sites · the WSR-88D list")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 import fb_railform
 from fb_flow import FlowLayout
@@ -520,8 +606,7 @@ from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
                         GaugeMapDialog, HydroMapPanel, bird_preview_is_slow,
-                        build_conus_sector_boxes, load_au_domains,
-                        load_ant_domains, load_arc_domains)
+                        build_conus_sector_boxes, load_au_domains)
 
 
 # ============================================================================
@@ -1353,6 +1438,58 @@ def build_stylesheet():
         color: {C('text_faint')};
         border: 1px solid {C('surface_high')};
     }}
+    /* ...and in the Mesoanalysis rail they are a LIST, not a wall of boxes:
+       flat left-aligned rows, a tint and a cyan edge on hover, the checked
+       one still accent-filled. Thirty bordered boxes read as thirty
+       separate things; a list reads as one menu (2026-09-21). */
+    QTabWidget#ParamTabs QPushButton#Param {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-left: 2px solid transparent;
+        border-radius: 4px;
+        text-align: left;
+        padding: 4px 8px;
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:hover {{
+        background-color: {C('surface_high')};
+        border-left: 2px solid {C('cyan')};
+        color: {C('text')};
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:checked {{
+        background-color: {C('accent')};
+        border: 1px solid {C('accent')};
+        border-left: 2px solid {C('cyan_bright')};
+        color: {C('text')};
+    }}
+    QTabWidget#ParamTabs QPushButton#Param:disabled {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        color: {C('text_faint')};
+    }}
+    QLabel#ParamLevel {{
+        color: {C('cyan')};
+        font-size: 10px; font-weight: bold; letter-spacing: 1px;
+        padding: 6px 4px 1px 4px;
+        border-bottom: 1px solid {C('border')};
+    }}
+    /* The category picker over that list: a segmented control, the page on
+       screen filled. */
+    QPushButton#CatBtn {{
+        background-color: {C('surface_high')};
+        border: 1px solid {_line_hi};
+        color: {C('text_muted')};
+        font-weight: normal;
+        padding: 4px 4px;
+        min-height: 14px; max-height: 14px;
+    }}
+    QPushButton#CatBtn:hover {{
+        border: 1px solid {C('cyan')}; color: {C('text')};
+    }}
+    QPushButton#CatBtn:checked {{
+        background-color: {C('accent')};
+        border: 1px solid {C('cyan_bright')};
+        color: {C('text')}; font-weight: bold;
+    }}
 
     /* FIELDS sit a shade BELOW the card (inset), buttons a shade above it:
        a thing you type or pick in reads as a well, a thing you press reads
@@ -1674,6 +1811,7 @@ def build_stylesheet():
     QLabel#StatusText {{ color: {C('text_muted')}; font-size: 11px; }}
     QLabel#StatusDot {{ color: {C('success')}; font-size: 11px; }}
     QLabel#StatusHint {{ color: {C('text_faint')}; font-size: 11px; }}
+    QLabel#StatusUpdate {{ font-size: 11px; font-weight: 600; }}
     """
 
 
@@ -1692,17 +1830,34 @@ PLAIN_ENGLISH = {
     # ---- Surface ----
     "Surface Analysis (MSLP)": "The basic surface weather map: air pressure, highs and lows, and fronts right now.",
     "Surface Forecast (MSLP)": "The forecast surface map: where highs, lows and fronts are expected at a future hour.",
-    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator.",
+    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator — with the boxology's thermal advection and where each air mass came from.",
     "Precipitable Water (PWAT)": "Total moisture in the air column — high values mean muggy, humid air and heavy-rain or flooding potential.",
     "Surface 2 m Relative Humidity": "How humid the air is near the ground, as a percentage.",
     "Surface 2 m Dewpoint": "The near-ground dewpoint — how muggy or dry it feels; higher dewpoint = stickier air.",
     "Dust / Blowing Dust": "Where blowing dust or dust storms are likely.",
     "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
     "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
+    "SBCAPE & Sfc/500 mb Crossover": "Instability with the surface wind (white) and the 500 mb wind (cyan) on top of it; hatched where the upper wind crosses the surface wind at 45-135\u00b0 \u2014 turning with height over unstable air.",
+    "Hodograph Map": "A small hodograph (surface to 9 km) at every lattice point over the 0-6 km shear: red 0-3 km, green 3-6, gold 6-9, ring at 40 kt, dot at the Bunkers right-mover.",
     "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
     "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
     "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
+    "Dust Concentration (NASA GEOS)": "Dust actually in the air near the ground, from NASA's GEOS model, which carries dust as a tracer \u2014 where the plume IS, not where one could lift.",
+    "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
+    "Winter Storm Severity (Day 1)": "WPC's Winter Storm Severity Index: not how much snow, but how much disruption \u2014 snow, ice and wind weighed against where people live. Blank outside winter.",
+    "Winter Storm Severity (Days 1-3)": "The worst winter-storm impact WPC expects anywhere in the next three days.",
+    "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
+    "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
+    "Gauge Precip: Last 90 Days": "Measured precipitation over the last 90 days \u2014 the season so far.",
+    "Percent of Normal: 30 Days": "The last 30 days' measured precipitation against the 1991-2020 average for the same days: brown is drier than normal, green wetter.",
+    "Percent of Normal: 90 Days": "The last 90 days against normal \u2014 where a drought is building or breaking.",
+    "PM2.5 Now (NOAA AQM)": "Fine particles in the air this hour (smoke, haze, soot), from NOAA's air-quality model, in the EPA index's colors.",
+    "Ozone Now (NOAA AQM)": "Ground-level ozone this hour from NOAA's air-quality model, in the EPA index's colors.",
+    "15-min Reflectivity (HRRR)": "The HRRR's simulated radar every 15 minutes: each hour's frame shows its four quarter hours side by side, so a storm line's motion can be followed between the hourly charts. HRRR only, hours 1-18.",
+    "15-min Wind Gusts (HRRR)": "The HRRR's surface gusts every 15 minutes, four panels to the hour \u2014 when a gust front arrives, to the quarter hour. HRRR only, hours 1-18.",
+    "Hourly PM2.5 (NOAA AQM)": "Forecast fine particles hour by hour, out to 72 hours, whichever model the row is on.",
+    "Hourly Ozone (NOAA AQM)": "Forecast ground-level ozone hour by hour, out to 72 hours, whichever model the row is on.",
     # ---- Upper air ----
     "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
     "925 mb Wind Speed": "Wind speed low in the atmosphere (about 2,500 ft up).",
@@ -1983,9 +2138,9 @@ TAB_HINTS = {
                     "and forward again to now, and its ▶ loops the last day's "
                     "built hours satellite-bar style. The forecast lives on the "
                     "Products view's Charts page. "
-                    "The view is always the minimal look; 💾 Save (and the Products "
-                    "view's Generate buttons) file a copy styled per the Saved-look "
-                    "dropdown — Broadcast (TV) or Minimal.",
+                    "The view is always the minimal look, and so is what its "
+                    "💾 Save keeps; the Products view's Generate buttons file "
+                    "Broadcast (TV) or Minimal per its Saved-look dropdown.",
     "Preview": "Preview — where every product a run makes lands: charts, live "
                "figures and animation loops, newest first. Page through them with "
                "‹ ›. ⧉ Enlarge takes the whole deck to its own window, and "
@@ -2011,8 +2166,10 @@ SATRAD_SUBTAB_HINTS = {
              "velocity, SRM, ZDR, CC, KDP, precip, VIL, echo tops, VWP, HHC "
              "— the COD NEXLAB menu). Picking a product LOADS it into the "
              "pane, newest scan first, and ▶ plays the loop — nothing is "
-             "filed. The Mosaics option (NOAA MRMS + RainViewer worldwide) "
-             "keeps the 🌍 globe / 🗺 sector picker pair, each with its own "
+             "filed until the side strip's ⤓ saves the loaded scans as a "
+             "GIF, an MP4 or a ZIP. The Mosaics option (NOAA MRMS + "
+             "RainViewer worldwide) keeps the 🌍 globe / 🗺 sector picker "
+             "pair, each with its own "
              "⤓ Generate.",
 }
 
@@ -2206,6 +2363,13 @@ def _emoji_icon(ch, px=18):
     f = QFont()
     f.setPixelSize(int(px * 0.86))
     p.setFont(f)
+    # A bare text-presentation glyph (⚙ 🗺 🛰 🖼) falls back to a monochrome
+    # font and inked in the painter's default black -- invisible on the dark
+    # tabs. VS16 asks for the color emoji; the light pen covers any glyph
+    # the emoji font still lacks.
+    if len(ch) == 1 and ch != "\ufe0f":
+        ch += "\ufe0f"
+    p.setPen(QColor(C("text")))
     p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, ch)
     p.end()
     return QIcon(pm)
@@ -2503,6 +2667,11 @@ SCRIPT_FILES = {
     "cfs_plume": "cfs_plume.py",
     "hydro_maps": "hydro_maps.py",
     "snow_maps": "snow_maps.py",
+    # What actually happened: NWS local storm reports, SPC's filtered
+    # convective-day set and the damage surveys, as plates. The globe half
+    # of the same data is fb_damage_globe, which the tab hosts rather than
+    # spawns as a job.
+    "damage_reports": "damage_reports.py",
     "gis_export": "gis_export.py",
     "auto_briefing": "auto_briefing.py",
     "locator": "locator_map.py",
@@ -2554,31 +2723,56 @@ BOXOLOGY_CMDS = ("thickness", "slpprecip")
 _BASIN_SLUGS = {"Atlantic": "atl", "E. Pacific": "epac", "W. Pacific": "wpac"}
 _SSTA_MODES = {"Anomaly": ("anom", "sst_anomaly"),
                "7-day change": ("change", "ssta_7day_change"),
-               "vs. global mean": ("relative", "ssta_vs_global")}
+               "vs. global mean": ("relative", "ssta_vs_global"),
+               # not a departure: today's ocean itself, at JPL MUR's 1 km
+               "High-res SST (MUR 1 km)": ("mur", "sst_mur_1km")}
 
 # The two looks a SAVED regional/mesoanalysis product can have — (label,
 # value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The
 # value is what settings.json stores and what decides the FB_LITE env; the
-# label is display only. fb_mapwin.SAVED_LOOKS is the deliberate twin for the
-# Browse strip's combo (this module must build the Products page even when
-# fb_mapwin fails to import, so neither can own the constant for both); the
-# two sync BY VALUE, so a label edit is cosmetic, not breaking.
+# label is display only. THE ONLY COPY, and the only dropdown: Browse's strip
+# carried a twin of both until 2026-09-19 (that view saves minimal, always),
+# so the look a saved file wears is picked here, beside the Generate buttons
+# that honor it.
 SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
 
-# The engines whose SAVED files the dropdown governs: the wm family plus its
-# satellites — everything the Mesoanalysis tab (Browse or Products) launches.
-# Keyed by script basename so _saved_look_env can gate at the one place every
-# static run passes through instead of threading a flag into a dozen
-# on_run_* handlers. Products outside this set (state maps, tropical,
-# specialty) keep their broadcast plate whatever the dropdown says — it is a
-# regional-suite choice, not an app-wide theme.
+# The engines whose SAVED files the dropdown governs, keyed by script basename
+# so _saved_look_env can gate at the one place every static run passes through
+# instead of threading a flag into a dozen on_run_* handlers.
+#
+# It began as a regional-suite choice — the wm family plus its satellites, and
+# everything else kept its broadcast plate whatever the dropdown said. The
+# tropical and specialty products joined on 2026-09-19 (Evan, of the surface
+# forecast chart: "build a minimal option for these products too"). The state
+# maps are still out: they draw their own gel bar and have no minimal look to
+# offer, so listing them would make the dropdown lie.
+#
+# Engines the Saved-look dropdown governs: the ones whose header knows what
+# Minimal means. The map family got there first (draw_glass_map_header); the
+# specialty family joined it once fb_banner.draw_top_banner learned to draw the
+# same slim row instead of nothing at all, which is what the tropical products
+# were saving in the minimal look until 2026-09-19.
+#
+# Only ENTRY POINTS are listed. tc_impacts, tc_shear_closeup, tc_surge and
+# tropical_core are bundled into a parent run and read the FB_LITE their
+# parent's process was started with, so naming them here would say nothing.
 _MINIMAL_LOOK_SCRIPTS = frozenset(
     os.path.basename(SCRIPT_FILES[k]) for k in (
+        # the map family
         "conus_maps", "us_maps", "atl_maps", "epac_maps", "cpac_maps",
         "eu_maps", "mideast_maps", "wpac_maps", "au_maps",
         "arctic_maps", "arctic_fcst", "arctic_polar",
         "antarctica_maps", "antarctica_fcst", "antarctica_polar",
-        "fcst_maps", "severe14",
+        "fcst_maps", "severe14", "cfs_maps",
+        # the tropical/storm family
+        "trop_atl", "trop_epac", "trop_wpac",
+        "trop_outlook", "trop_outlook_epac", "trop_outlook_wpac",
+        "atl_shear", "epac_shear", "wpac_shear",
+        "atl_sst_currents", "epac_sst_currents", "wpac_sst_currents",
+        "tc_diag", "tc_ace", "tc_recon",
+        # the rest of the whole-figure specialty plots
+        "astro", "windrose", "airsigmet", "bathymetry", "gfswave_maps",
+        "fcst_meteogram", "obs_meteogram", "cfs_plume",
     ))
 
 # --- Utilities menus --------------------------------------------------------
@@ -2679,6 +2873,645 @@ def _fan_is_aimed(owner, key):
             and seen[0] == key and seen[1] == 0.0)
 
 
+def _ana_click_in_flight(owner):
+    """Is the analysis lane rendering a chart a person clicked for?"""
+    return (getattr(owner, "_ana_proc", None) is not None
+            and bool(getattr(owner, "_ana_build_asked", False)))
+
+
+def _fan_click_in_flight(owner):
+    """Is the fan lane rendering a piece of a fan a person aimed at?"""
+    spec = getattr(owner, "_fan_spec", None) or {}
+    return (getattr(owner, "_fan_proc", None) is not None
+            and _fan_is_aimed(owner, spec.get("key")))
+
+
+def _fan_pid(proc):
+    try:
+        return int(proc.processId())
+    except (TypeError, ValueError, AttributeError, RuntimeError):
+        return 0
+
+
+def _fan_model_of(spec):
+    """The model name a piece was aimed with, else the --model on its argv."""
+    name = (spec or {}).get("model") or ""
+    if name:
+        return str(name)
+    cmd = list((spec or {}).get("command") or [])
+    if "--model" in cmd:
+        i = cmd.index("--model")
+        if i + 1 < len(cmd):
+            return str(cmd[i + 1])
+    return ""
+
+
+# What the engines print per FRAME, which is bookkeeping and not narration. A
+# still landing in its staging folder ("✅ Saved: …/.stage-005/…") quoted
+# under the grid read as "the piece is finished" while every square was still
+# dark (Evan, 2026-09-21: "it appears as if the process finished, but no
+# models are appearing"). How far the piece has got is _fan_drawn's to say.
+_FAN_NOISE = ("ANIM_", "PROGRESS", "\u2705", "=====")
+_FAN_LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ [A-Z]+ ")
+
+
+def _fan_last_line(owner):
+    """The forecast engine's latest narration line, trimmed; "" if silent."""
+    for ln in reversed(getattr(owner, "_fan_out", None) or []):
+        ln = _FAN_LOG_STAMP.sub("", str(ln).strip())
+        if ln and not ln.startswith(_FAN_NOISE):
+            return ln if len(ln) <= 90 else ln[:89] + "…"
+    return ""
+
+
+def _fan_drawn(owner):
+    """'5 of 12 hours drawn', off the engine's own count (render_hours'
+    'PROGRESS … Rendered F015 (5/12)...'), or "" before the first lands."""
+    for ln in reversed(getattr(owner, "_fan_out", None) or []):
+        m = re.search(r"Rendered F\d+ \((\d+)/(\d+)\)", str(ln))
+        if m:
+            return f"{m.group(1)} of {m.group(2)} hours drawn"
+    return ""
+
+
+def _fan_activity(owner):
+    """One sentence for the model page: what the fan lane is actually doing.
+
+    The page used to say "building" only when the piece matched the model on
+    screen, and the other case lived in a button tooltip. A download that is
+    not the model you are looking at has to be said in the sentence under
+    the grid, or the squares look frozen while something else is on the wire.
+    """
+    spec = getattr(owner, "_fan_spec", None) or {}
+    proc = getattr(owner, "_fan_proc", None)
+    if proc is not None and spec:
+        model = _fan_model_of(spec)
+        label = spec.get("label") or "this fan"
+        who = f"{model} · {label}" if model else label
+        begun = float(getattr(owner, "_fan_run_at", 0.0) or 0.0)
+        extra = float(getattr(owner, "_fan_run_s", 0.0) or 0.0)
+        secs = int(extra + (time.time() - begun if begun else 0))
+        if secs < 0:
+            secs = 0
+        tail = " — ".join(t for t in (_fan_drawn(owner),
+                                      _fan_last_line(owner)) if t)
+        return (f"Downloading {who} · {secs // 60}:{secs % 60:02d}"
+                + (f" — {tail}" if tail else ""))
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if parked:
+        rec = next(reversed(list(parked.values())))
+        lab = (rec.get("spec") or {}).get("label") or "the previous model"
+        model = _fan_model_of(rec.get("spec") or {})
+        who = f"{model} · {lab}" if model else lab
+        return f"Paused {who}. It resumes when this page is idle."
+    return ""
+
+
+def _fan_clock_tick(owner):
+    """Repaint the model page while a fan piece is in flight, so the elapsed
+    time moves during a download that prints nothing."""
+    if getattr(owner, "_fan_proc", None) is None:
+        clock = getattr(owner, "_fan_clock", None)
+        if clock is not None:
+            try:
+                clock.stop()
+            except (RuntimeError, AttributeError):
+                pass
+        return
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+
+
+def _fan_tree(pid):
+    """`pid`, then every process under it.
+
+    A fan piece is not one process: the engine forks a frame pool, and a
+    child that downloads the NEXT piece's windows (_start_next_piece_prefetch).
+    A lane has no process group of its own (QProcess, no setsid), so the
+    children are found by walking the tree. SIGSTOP on the engine alone left
+    that child on the wire -- the one thing a pause is for."""
+    try:
+        import psutil
+        return [pid] + [c.pid for c in
+                        psutil.Process(pid).children(recursive=True)]
+    except Exception:                                         # noqa: BLE001
+        return [pid]
+
+
+def _fan_signal_under(pid, sig):
+    """`sig` to everything UNDER `pid`, best effort. The engine itself is the
+    caller's to signal, because that one failing means something."""
+    for child in _fan_tree(pid)[1:]:
+        try:
+            os.kill(child, sig)
+        except OSError:
+            pass
+
+
+def _fan_release_parked(owner):
+    """Kill every paused piece, quietly, and forget the models set aside for
+    idle time. For the moments nothing will ever resume them: the app is
+    closing, or the background rota was switched off. A stopped process never
+    exits by itself -- left alone it sits frozen, holding a render's worth of
+    memory, until the machine reboots. SIGKILL is the one signal a stopped
+    process still takes, and its workers die with it (PR_SET_PDEATHSIG)."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    while parked:
+        _key, rec = parked.popitem()
+        proc = rec.get("proc")
+        if proc is None:
+            continue
+        try:
+            proc.finished.disconnect()
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
+            import fb_limits
+            fb_limits.note_paused(proc, False)
+        except Exception:                                     # noqa: BLE001
+            pass
+        (getattr(owner, "_fan_deadlines", None) or {}).pop(id(proc), None)
+        try:
+            proc.kill()
+            proc.waitForFinished(3000)
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
+            proc.deleteLater()
+        except Exception:                                     # noqa: BLE001
+            pass
+    later = getattr(owner, "_fan_later", None)
+    if later:
+        del later[:]
+
+
+def _fan_park(owner):
+    """SIGSTOP the piece in flight and take it off the lane.
+
+    The frames it already filed stay filed. The process keeps the window it
+    was cutting, frozen, and does not hold a lane slot (fb_limits.note_paused).
+    False when there is nothing to pause or the process has no pid yet — the
+    caller kills that one, which is the old path."""
+    proc = getattr(owner, "_fan_proc", None)
+    spec = getattr(owner, "_fan_spec", None)
+    if proc is None or not spec or not spec.get("key"):
+        return False
+    pid = _fan_pid(proc)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except OSError:
+        return False
+    # The engine first, so it cannot fork another child behind the walk.
+    _fan_signal_under(pid, signal.SIGSTOP)
+    try:
+        import fb_limits
+        fb_limits.note_paused(proc, True)
+    except Exception:
+        pass
+    parked = getattr(owner, "_fan_parked", None)
+    if parked is None:
+        parked = owner._fan_parked = {}
+    if parked:
+        _fan_drop_parked(owner)
+    begun = float(getattr(owner, "_fan_run_at", 0.0) or 0.0)
+    run_s = float(getattr(owner, "_fan_run_s", 0.0) or 0.0)
+    if begun:
+        run_s += max(0.0, time.time() - begun)
+    parked[spec["key"]] = {
+        "proc": proc,
+        "spec": spec,
+        "out": list(getattr(owner, "_fan_out", []) or []),
+        "hours": list(getattr(owner, "_fan_hours", []) or []),
+        "run": getattr(owner, "_fan_run", "") or "",
+        "tried": getattr(owner, "_fan_tried", None),
+        "live": dict(getattr(owner, "_fan_live", None) or {}),
+        "paused_at": time.time(),
+        "run_s": run_s,
+    }
+    owner._fan_proc = None
+    owner._fan_spec = None
+    owner._fan_out = []
+    owner._fan_hours = []
+    owner._fan_run = ""
+    owner._fan_tried = None
+    owner._fan_live = {}
+    owner._fan_run_at = 0.0
+    owner._fan_run_s = 0.0
+    logging.info("fan rota: paused %s", spec.get("label"))
+    return True
+
+
+def _fan_drop_parked(owner):
+    """Only one piece stays frozen (it is a whole render). An older one is
+    stopped for good and remembered, so idle time continues it from the next
+    piece rather than from a second stopped process."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return
+    key, rec = parked.popitem()
+    proc = rec.get("proc")
+    spec = rec.get("spec")
+    later = getattr(owner, "_fan_later", None)
+    if later is None:
+        later = owner._fan_later = []
+    if spec and all(s.get("key") != spec.get("key") for s in later):
+        later.append(spec)
+    logging.info("fan rota: letting go of paused %s — it continues when idle",
+                 (spec or {}).get("label"))
+    try:
+        proc.kill()
+    except (RuntimeError, AttributeError):
+        pass
+
+
+# A PAUSED PIECE IS A WHOLE RENDER'S MEMORY, FROZEN. On 2026-09-21 an East
+# Pacific Blend piece -- the engine and its six frame workers -- sat stopped
+# for fifty minutes holding 3.6 GB while the page was elsewhere. Resuming it
+# saves only the frames it was drawing: what it had DOWNLOADED is on disk
+# either way (fb_fcst_cache, and the Blend's ICON fields since that day). So
+# past this a pause is let go, and idle time continues that fan from its next
+# piece (_fan_later).
+FAN_PARK_MAX_S = 10 * 60
+
+
+def _fan_expire_parked(owner, now=None):
+    """Let go of a piece paused longer than FAN_PARK_MAX_S. The whole tree is
+    killed, not the engine alone: the next-piece prefetch child is the
+    engine's own fork, and nothing promises it dies with its parent."""
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return False
+    now = time.time() if now is None else now
+    rec = next(reversed(list(parked.values())))
+    if now - float(rec.get("paused_at") or now) < FAN_PARK_MAX_S:
+        return False
+    pid = _fan_pid(rec.get("proc"))
+    if pid > 0:
+        _fan_signal_under(pid, signal.SIGKILL)
+    _fan_drop_parked(owner)
+    return True
+
+
+def _fan_unpark(owner, key=None):
+    """SIGCONT a paused piece and put it back on the lane. The lane must be
+    empty. `key` None resumes whichever was paused last."""
+    if getattr(owner, "_fan_proc", None) is not None:
+        return False
+    parked = getattr(owner, "_fan_parked", None) or {}
+    if not parked:
+        return False
+    if key is None:
+        key = next(reversed(list(parked)))
+    rec = parked.get(key)
+    if rec is None:
+        return False
+    proc = rec["proc"]
+    pid = _fan_pid(proc)
+    try:
+        if pid <= 0:
+            # pid 0 is "my own process group" to kill(2): the probe would
+            # pass and a dead piece would be put back on the lane.
+            raise ProcessLookupError(pid)
+        os.kill(pid, 0)
+    except OSError:
+        parked.pop(key, None)
+        try:
+            import fb_limits
+            fb_limits.note_paused(proc, False)
+        except Exception:
+            pass
+        return False
+    parked.pop(key, None)
+    try:
+        import fb_limits
+        fb_limits.note_paused(proc, False)
+    except Exception:
+        pass
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except OSError:
+        return False
+    _fan_signal_under(pid, signal.SIGCONT)
+    extra = max(0.0, time.time() - float(rec.get("paused_at") or time.time()))
+    deadlines = getattr(owner, "_fan_deadlines", None) or {}
+    if id(proc) in deadlines:
+        deadlines[id(proc)] = deadlines[id(proc)] + extra
+    owner._fan_proc = proc
+    owner._fan_spec = rec["spec"]
+    owner._fan_out = list(rec.get("out") or [])
+    owner._fan_hours = list(rec.get("hours") or [])
+    owner._fan_run = rec.get("run") or ""
+    owner._fan_tried = rec.get("tried")
+    owner._fan_live = dict(rec.get("live") or {})
+    owner._fan_run_s = float(rec.get("run_s") or 0.0)
+    owner._fan_run_at = time.time()
+    logging.info("fan rota: resuming %s", (rec.get("spec") or {}).get("label"))
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+    return True
+
+
+def _fan_rewrite_fhr(command, a, b, step):
+    cmd = list(command or [])
+    token = f"{a}-{b}/{step}"
+    if "--fhr" in cmd:
+        i = cmd.index("--fhr")
+        if i + 1 < len(cmd):
+            cmd[i + 1] = token
+        else:
+            cmd.append(token)
+    elif "--animate" in cmd:
+        i = cmd.index("--animate")
+        cmd[i:i] = ["--fhr", token]
+    else:
+        cmd += ["--fhr", token]
+    return cmd
+
+
+def _fan_leading_run(missing, built, n):
+    """The first of `missing` (hours, in order), up to `n` of them, that make
+    ONE piece: no BUILT hour lies between any two. A piece is a single --fhr
+    range, so a piece that reached from a lost F000 to the next hour still
+    missing past F100 drew every hour in between again -- the whole fan's
+    download, to fill one square. A skipped hour between them is no reason to
+    stop: the engine declines it again, and draws nothing."""
+    if not missing:
+        return []
+    have = sorted(int(h) for h in (built or ()))
+    out = [missing[0]]
+    for h in list(missing[1:n]):
+        if any(out[-1] < x < h for x in have):
+            break
+        out.append(h)
+    return out
+
+
+def _fan_next_of(owner, spec):
+    """The next piece of a fan we are NOT looking at, built by rewriting
+    --fhr on the command it was already using. The card's combos stay where
+    the reader left them."""
+    if not spec or not spec.get("key"):
+        return None
+    hours = list(spec.get("fan_hours") or spec.get("hours") or [])
+    if not hours:
+        return None
+    warm = owner._fan_lookup(spec["key"]) or {"hours": {}, "skip": set()}
+    skip = warm.get("skip") or set()
+    missing = [h for h in hours if h not in warm["hours"] and h not in skip]
+    if not missing:
+        return None
+    chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
+    want = _fan_leading_run(missing, warm["hours"], chunk)
+    a, b = want[0], want[-1]
+    step = int(spec.get("step") or 1) or 1
+    if a == b:
+        b = a + step
+    base = list(spec.get("fan_command") or spec.get("command") or [])
+    after = _fan_leading_run(missing[len(want):],
+                             set(warm["hours"]) | set(want), FAN_CHUNK_LATER)
+    piece = {
+        "command": _fan_rewrite_fhr(base, a, b, step),
+        "key": spec["key"],
+        "frames": len(want),
+        "hours": list(want),
+        "step": step,
+        "lead": spec.get("lead"),
+        "fps": spec.get("fps", 8),
+        "unit": spec.get("unit") or "h",
+        "label": spec.get("fan_label") or spec.get("label") or "fan",
+        "model": spec.get("model") or _fan_model_of(spec),
+        "fan_hours": list(hours),
+        "fan_command": base,
+        "fan_label": spec.get("fan_label") or spec.get("label") or "",
+    }
+    if after:
+        a2, b2 = after[0], after[-1]
+        if a2 == b2:
+            b2 = a2 + step
+        piece["next_fhr"] = f"{a2}-{b2}/{step}"
+    return piece
+
+
+# THE FANS A PERSON HAS LOOKED AT, newest first, kept so idle time can keep
+# them current: every fan's hours leave the page once they are older than
+# their model's cadence (_fan_lookup), and a fan nobody is looking at was
+# never rebuilt, so the one you opened this morning came back dark and paid
+# its whole download again while you waited. Evan, 2026-09-21: "filling in
+# idled app time with processing and downloading new model data, so that way
+# it can already be there when demanded". Derived from the picks themselves
+# (_fan_aim, _fan_tick) rather than a catalog of its own, which would be a
+# second place to say what matters. On disk beside the fan index, so a
+# relaunch keeps it.
+FAN_RECENT_MAX = 8
+_FAN_RECENT_HOME = PREVIEW_ROOT
+
+
+def _fan_recent_path():
+    """PREVIEW_ROOT/_fan_recent.json, or None under a test that has not moved
+    the preview root: a pytest pick must never land in the list the running
+    app builds from."""
+    if (os.environ.get("PYTEST_CURRENT_TEST")
+            and PREVIEW_ROOT == _FAN_RECENT_HOME):
+        return None
+    return os.path.join(PREVIEW_ROOT, "_fan_recent.json")
+
+
+def _fan_recent(owner):
+    """The recent list ([spec, ...], newest first), read from disk once per
+    process. Each key is derived again from its command, so a chart epoch
+    bumped since is the key the page asks for (fan_key); an entry whose
+    engine has gone is dropped."""
+    rec = getattr(owner, "_fan_recent_list", None)
+    if rec is not None:
+        return rec
+    rec = []
+    path = _fan_recent_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for s in data if isinstance(data, list) else []:
+                cmd = [str(a) for a in (s.get("command") or [])]
+                if (len(cmd) >= 2 and s.get("hours")
+                        and os.path.exists(cmd[1])):
+                    rec.append({**s, "command": cmd, "key": fan_key(cmd)})
+        except (OSError, ValueError, TypeError, AttributeError):
+            rec = []
+    try:
+        owner._fan_recent_list = rec
+    except AttributeError:
+        pass
+    return rec
+
+
+def _fan_note_recent(owner, spec, model=""):
+    """Put the fan on screen at the head of the recent list, and on disk.
+    A no-op when it already is: the rota ticks once a minute forever."""
+    if not spec or not spec.get("key") or not spec.get("command"):
+        return
+    rec = _fan_recent(owner)
+    hours = [int(h) for h in (spec.get("hours") or [])]
+    if rec and rec[0].get("key") == spec["key"] and rec[0].get("hours") == hours:
+        return
+    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
+                                      "label")}
+    entry.update(command=[str(a) for a in spec["command"]], hours=hours,
+                 model=model or _fan_model_of(spec), seen=time.time())
+    rec[:] = ([entry] + [s for s in rec if s.get("key") != spec["key"]]
+              )[:FAN_RECENT_MAX]
+    path = _fan_recent_path()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.part-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.replace(tmp, path)
+    except OSError as e:                                      # noqa: BLE001
+        logging.debug("fan rota: the recent list was not written (%s)", e)
+
+
+def _fan_card_model(owner):
+    """The model named on the card, or "" where there is no card (a test's
+    stand-in host)."""
+    try:
+        return str(owner.fcst_model.currentText())
+    except (AttributeError, RuntimeError):
+        return ""
+
+
+def _fan_is_blend(owner, spec):
+    """Is `spec` a FrostByte Blend fan? By the model it was aimed with, or
+    the --blend its recipe carries (the CONUS Blend's tier-alone and
+    HRRR-only products carry none, and are named by the model)."""
+    label = getattr(owner, "_FCST_BLEND_LABEL", "FrostByte Blend")
+    spec = spec or {}
+    return (str(spec.get("model") or "") == label
+            or "--blend" in [str(a) for a in (spec.get("command") or [])])
+
+
+def _fan_idle_queue(owner):
+    """What idle time builds, in order, once the fan on screen is whole.
+
+    THE BLEND FIRST, every time. It is the one that meshes models -- GFS
+    under ICON or the RRFS, every hour fetched twice -- so it is the slowest
+    to make on demand and the one most worth having made already (Evan,
+    2026-09-21). Within the Blend and then within everything else: a fan
+    the reader left part-built (_fan_later), then the Blend of the product
+    on screen (_fan_blend_twin, when the card is on another model), then the
+    fans looked at lately (_fan_recent), newest first. The fan on screen is
+    not here; it is the rota's own (_fan_tick)."""
+    on_key = (getattr(owner, "_fan_seen", None) or (None, None))[0]
+    later = list(getattr(owner, "_fan_later", None) or [])
+    twin = None
+    twin_of = getattr(owner, "_fan_blend_twin", None)
+    if callable(twin_of):
+        try:
+            twin = twin_of()
+        except Exception:                                     # noqa: BLE001
+            logging.debug("fan rota: no Blend twin", exc_info=True)
+    pool = later + ([twin] if twin else []) + list(_fan_recent(owner))
+    out, seen = [], {on_key}
+    for blend in (True, False):
+        for spec in pool:
+            key = (spec or {}).get("key")
+            if (not key or key in seen
+                    or _fan_is_blend(owner, spec) is not blend):
+                continue
+            seen.add(key)
+            out.append(spec)
+    return out
+
+
+def _fan_idle(owner):
+    """The model on screen needs nothing. Resume a paused piece, then take
+    the next piece of the first fan down _fan_idle_queue that is missing
+    hours, so idle time keeps downloading -- the Blend's first."""
+    if not getattr(owner, "fan_prebuild_enabled", False):
+        return False
+    if getattr(owner, "_fan_proc", None) is not None:
+        return False
+    if getattr(owner, "_runners", None):
+        return False
+    if _ana_click_in_flight(owner):
+        return False
+    if _fan_unpark(owner):
+        return True
+    later = getattr(owner, "_fan_later", None)
+    cool = getattr(owner, "_fan_fail", None) or {}
+    now = time.time()
+    for spec in _fan_idle_queue(owner):
+        key = spec["key"]
+        if now < (cool.get(key) or (0, 0.0))[1]:
+            continue            # it failed lately; it sits out as it would on screen
+        if len(spec.get("fan_hours") or spec.get("hours") or []) > FAN_MAX_FRAMES:
+            continue
+        piece = _fan_next_of(owner, spec)
+        if piece is not None and not _may_start_lane(who="fan"):
+            return False
+        if later:               # whole, or about to be built: _fan_done files it again
+            later[:] = [s for s in later if s.get("key") != key]
+        if piece is None:
+            continue
+        owner._fan_build(piece)
+        return True
+    return False
+
+
+def _charts_click_in_flight(owner):
+    """A chart someone clicked for is rendering on the Charts page. Every
+    background lane holds its NEXT start while this is true: they share one
+    network link, and on 2026-09-21 a WPac thickness click crawled for ten
+    minutes behind a forecast fan, an RTOFS pull and satellite prefetch.
+    Nothing in flight elsewhere is killed for it -- only new starts wait."""
+    return _ana_click_in_flight(owner) or _fan_click_in_flight(owner)
+
+
+def _charts_side(owner):
+    """'Analysis' / 'Forecast': the side the Charts page stands on, or ""
+    where there is no page (a test's stand-in host, a launcher without it)."""
+    return str(getattr(getattr(owner, "model_browser", None), "_mode", "")
+               or "")
+
+
+def _ana_last_line(owner):
+    """The analysis engine's latest line of narration, trimmed for a status
+    line; "" before it has said anything."""
+    text = "".join(getattr(owner, "_ana_out", None) or [])
+    for ln in reversed(text.splitlines()):
+        ln = ln.strip()
+        if ln:
+            return ln if len(ln) <= 90 else ln[:89] + "…"
+    return ""
+
+
+def _ana_clock_tick(owner):
+    """Every 5 s while an analysis chart renders: repaint the page, so its
+    elapsed time moves even while the engine is silent on a download."""
+    if getattr(owner, "_ana_proc", None) is None:
+        clock = getattr(owner, "_ana_clock", None)
+        if clock is not None:
+            clock.stop()
+        return
+    page = getattr(owner, "model_browser", None)
+    if page is not None:
+        try:
+            page.refresh()
+        except RuntimeError:
+            pass
+
+
 def _reload_reskinned_panes(root):
     """Reload every globe pane under `root` whose page on disk now carries a
     different viewer than the one the pane loaded -- the page was re-skinned
@@ -2739,6 +3572,28 @@ GLOBE_BUILD_DEADLINE_S = 90 * 60
 # cadence and not above it.
 FAN_REFRESH_S = {"HRRR": 3600, "NAM 3km": 3600}
 FAN_DEFAULT_REFRESH_S = 6 * 3600
+# ...the same table by the name a recipe carries (--model; _FCST_MODEL_ARG),
+# because a fan's hours are judged by ITS model's cadence, not the card's
+# (_fan_cadence). Keep the two in step.
+FAN_REFRESH_ARG = {"hrrr": 3600, "nam3k": 3600}
+
+
+def _fan_cadence(key):
+    """How long a filed hour of the fan `key` stays current: its OWN model's
+    cycle cadence, read off the recipe -- the --model it names, or the GFS
+    for the regional adapters and polar discs, which name none.
+
+    It used to be the model on the CARD. That was the same answer while the
+    rota only built the fan on screen; once idle time builds others, a Blend
+    fan filed while the card sat on the HRRR was pruned an hour after each
+    piece landed, and rebuilt from the top every hour for as long as the
+    card stayed there."""
+    toks = str(key or "").split()
+    model = "gfs"
+    if "--model" in toks and toks.index("--model") + 1 < len(toks):
+        model = toks[toks.index("--model") + 1]
+    return FAN_REFRESH_ARG.get(model, FAN_DEFAULT_REFRESH_S)
+
 # A fan is N renders, not one, so both the deadline and the cooldown are
 # longer than the globe's — and there is a ceiling on how many frames the rota
 # will start unasked.
@@ -2752,6 +3607,9 @@ FAN_DEFAULT_REFRESH_S = 6 * 3600
 # free. Finer than the default — 0-384 at an hour is 385 charts — is refused,
 # and the Output row's hint says so rather than going quiet.
 FAN_BUILD_DEADLINE_S = 3 * 3600
+# The page's Save renders ONE chart at full size (see _save_full). A thickness
+# frame is the slowest at about half a minute; ten is a hung engine.
+SAVE_FULL_DEADLINE_S = 10 * 60
 FAN_FAIL_COOLDOWN_S = 30 * 60
 # A piece that comes back on an OLDER model run than the hours already filed
 # is not a failure: its feed has not posted the newer run that far yet (HRRR's
@@ -2765,11 +3623,543 @@ FAN_BEHIND_WAIT_S = 10 * 60
 # then flipping to whole. It is also the unit the deadline and the failure
 # cooldown apply to, which is why they can stay short.
 FAN_CHUNK = 12
+# ...AND TWICE THAT ONCE THE GRID HAS SOMETHING IN IT. A piece costs about
+# 5.6 s that is not a frame (a new interpreter, the engine's imports, the
+# catalog, frame 0 alone in the parent while its pool waits, the manifest at
+# the end) against ~15 s for a GFS twelve (measured 2026-09-20, after the
+# fetch work in MESO_CHART_SPEED.md). Paying that six times for a 65-hour fan
+# is ~20% of the fan spent starting up.
+#
+# THE FIRST PIECE STAYS SHORT because that one is being waited for: the grid
+# is dark until its hours land, and twelve of them land in a quarter of a
+# minute. Every piece after it is filling in a grid the reader can already
+# use — and the frames inside a piece are filed AS THEY LAND (ANIM_FRAME,
+# _fan_register_live), so a longer piece does not mean a longer dark spell,
+# only fewer startups.
+FAN_CHUNK_LATER = 24
+# forecast_maps' sub-hourly charts (its _SUBH). As a FAN they step by the
+# quarter hour: the recipe's numbers count MINUTES and say so ("unit": "min",
+# and --fhr-unit min in the argv, which puts it in the fan key -- the minute
+# fan can never answer for an hourly one). Module scope, not class: the
+# stand-in hosts in test_codmodels_host / test_fan_rota borrow
+# _fcst_anim_spec, and a class attribute would not come with it.
+SUBH_FAN_CMDS = frozenset({"refc15", "gust15"})
+SUBH_STEP_MIN = 15
+SUBH_LAST_H = 18
+
+# THE ENSEMBLE GROUP IS NOT A MENU EVERY MODEL CAN ANSWER. Two families, two
+# different ensembles, and neither one is drawable from a single run:
+#
+#   * mean-and-spread needs a model that posts a SPREAD file beside its mean
+#     (forecast_maps' idx_alt['spr'], or the GEPS's all-members file) -- the
+#     GEFS, the AIGEFS and the GEPS, and nothing else;
+#   * the paintballs need the MEMBERS of a convection-allowing ensemble,
+#     which in this app is the RRFS Ensemble alone.
+#
+# ...and the RRFS Ensemble answers ONLY those four: it is five storm-scale
+# runs drawn TOGETHER, and the engine exits rather than hand one of them back
+# as if it were a forecast.
+#
+# WHY THE RULE IS MIRRORED HERE. The engine already refuses all three cases,
+# but it refuses two of them as a log line and a soft return: the process
+# exits 0, the fan files no frames, and the page goes back to "No hour of this
+# fan is built yet" with the button ready to do the whole thing again. Evan,
+# 2026-09-20, on 500 mb Height Mean & Spread with GFS in the model row: "this
+# product wont build. its not saying whats wrong either or even letting me
+# know it wont build, the build button just resets" -- and again on Updraft
+# Helicity Paintball. So the combination is refused HERE, before a lane is
+# spent on it, in the place the reader is already looking: the recipe comes
+# back (None, why), which is what the page prints in its empty pane and what
+# the build button says back (fb_codmodels._build_fan).
+#
+# Module scope rather than class attributes, like SUBH_FAN_CMDS above and for
+# exactly the same reason -- the stand-in hosts in test_codmodels_host /
+# test_fan_rota borrow _fcst_anim_spec, and a class attribute would not come
+# with it.
+# ...and the products whose FRAME IS A WINDOW ending at it. A run's rain
+# ledger, its snowfall, its 24-hour temperature extremes and its 12-hour
+# height change all start with nothing behind them at F000 (what already fell
+# is in the observations, not in the model), so the earliest hour any of them
+# can exist at is the width of its own window.
+#
+# forecast_maps._WINDOW_FLOOR is the original; this mirrors it (the launcher
+# does not import the engine, as above) and test_fan_rota pins the two
+# together. WHAT IT FIXES: the fan's hours came straight off the range
+# slider, so a 0-384 window of 24-h Max Temperature asked for F000 first --
+# and the rota builds oldest-first, so the whole first piece was hours the
+# engine can only decline. It rendered nothing, exited 0, filed nothing, and
+# the page went dark and offered the press again. Evan, 2026-09-20: "2m 24-h
+# Max Temperature failed to build too" / "same with 2m 24-h min temp". The
+# fan now STARTS at the floor, which is where the chart starts existing.
+WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
+                "sn6": 6, "sn12": 12, "sn24": 24,
+                "snk6": 6, "snk12": 12, "snk24": 24,
+                "tmax24": 24, "tmin24": 24, "hgtchg500": 12}
+
+# --- and what a model simply has no road to --------------------------------
+# forecast_maps._unsupported_products() is where this is decided, off the
+# model's own traits in its MODELS entry: a profile stack or a feed that
+# carries the troposphere, convection resolved or parameterized, the HRRR's
+# own fields. The engine uses it to tell a by-design gap from a failure when
+# it renders 'all'; asked for ONE of those products it says so and returns,
+# which in a background lane is a chart that never appears.
+#
+# So the same table lives here, as the families the engine reasons in, and
+# test_fan_rota pins every model's set against the engine's own answer -- a
+# copy that drifts would refuse a chart that draws, which is worse than the
+# silence it replaces. The FrostByte Blend is absent on purpose: it already
+# resolves to the HRRR for exactly this list (_BLEND_HRRR_ONLY) and to the
+# RRFS alone for the simulated radar (_BLEND_TIER_ALONE), so there is nothing
+# it cannot draw.
+#
+# THE PARCEL AND SHEAR FAMILY -- every chart worked out by lifting a parcel
+# or integrating the wind through the column, which needs the run's whole
+# temperature and humidity profile (forecast_maps._PROFILE_CMDS, which is
+# weather_maps.PARAM_KINDS and the composites over it).
+PARCEL_CMDS = frozenset({
+    "bunkers", "cape3", "colmaxt", "critang", "crossover", "dcape",
+    "ehi1", "ehi3", "eshear", "esrh", "hodomap", "kratio", "lr3",
+    "lr75", "lr85", "mixr", "mlcin", "mleshear", "mllcl", "mnwind",
+    "mueshear", "muli", "ncape", "pv2pres", "pv2theta", "sbcin",
+    "sblcl", "sbli", "sbshear", "scp", "scplm", "shear500",
+    "shear6", "shear8", "sigtor", "sigtorf", "srh1", "srh3",
+    "srw02", "srw46", "srw911", "thetaesfc", "tropo"})
+# ...the three CAPEs and the two shallow shear layers, which come off a
+# THREDDS feed's own layer records where there is no profile stack.
+LAYER_CAPE_CMDS = frozenset({"sbcape", "mlcape", "mucape", "shear1", "shear3"})
+# ...what a convection-allowing model's own storms look like. A model that
+# parameterizes its convection has no honest version of either.
+CAM_IMAGERY_CMDS = frozenset({"refc", "simsat"})
+# ...and three fields that exist in the HRRR's files and nowhere else.
+HRRR_FIELD_CMDS = frozenset({"simwv", "smoke", "smokecol"})
+# ...and the flight-category pair, which is not one family but two separate
+# fields a model either posts or does not -- so they are two one-command sets
+# rather than a third family, and a model can lack one and have the other (the
+# NAM 12 km and the RRFS both draw the fog chart and neither draws the
+# ceiling). Held apart here so MODEL_CANNOT can say which of the two it means.
+#
+# A CLOUD CEILING is the rarer of the two: four models on this row have a road
+# to one (forecast_maps._CEIL_MODELS). A SURFACE VISIBILITY most of them post;
+# the ones that do not are the foreign globals, the AI models and the GEFS
+# mean (forecast_maps._VIS_NO_KINDS / _VIS_NO_MODELS, checked against the live
+# indexes 2026-09-20).
+CEIL_CMDS = frozenset({"ceil"})
+VIS_CMDS = frozenset({"vis"})
+# ...and the convective share of the rain, which is a third one-command set
+# for the same reason: a model either posts a convective-precipitation record
+# of its own or it does not, and the ones that do not are not one family but
+# three (the models that RESOLVE their convection and so have no share to
+# separate, the feeds that post none at all, and ICON, which posts it in
+# pieces this suite does not read). Its gap lived inside
+# forecast_maps.fetch_accum_precip's dispatch until 2026-09-20 and so reached
+# this table for only two of the eight models it applies to -- and one of
+# those two was wrong: it refused the ECMWF AIFS along with the IFS, on a
+# per-KIND test, when the AIFS is the one ECMWF entry that posts a 'cp'.
+CPRECIP_CMDS = frozenset({"cprecip"})
+# ...and the SURFACE GUST, with the two dust charts that stand on it. Two
+# sets, not one, because the answer really is different for four models: the
+# dust charts collect their own gust and the THREDDS road falls back to the
+# sustained 10 m wind when a feed posts none, so the NAM 12 km draws both
+# dust charts and no gust chart; and the ICON, GDPS and RDPS draw the gust
+# chart while the dust charts have no road to the rest of their set on those
+# feeds. Checked against the live feeds 2026-09-20
+# (forecast_maps._NO_GUST_MODELS / _GUST_NO_KINDS / _DUST_NO_KINDS, and
+# _gust_gap / _dust_gap, which are the engine's own answer).
+GUST_CMDS = frozenset({"gust"})
+DUST_CMDS = frozenset({"dust", "haboob"})
+
+MODEL_CANNOT = {
+    "GFS": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS,
+    # the NAM's THREDDS collection carries a visibility but no ceiling, and
+    # no wind gust either -- 59 variables and not one of them a gust. The
+    # dust charts stay lit: theirs is the road that can fall back to the
+    # sustained 10 m wind, and does, with the thresholds scaled.
+    "NAM": CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS | CEIL_CMDS | GUST_CMDS,
+    "NAM 3km": HRRR_FIELD_CMDS,
+    # the HRRR resolves its convection, so there is no convective share of
+    # its rain to draw (and no ACPCP in its files)
+    "HRRR": CPRECIP_CMDS,
+    # a CAM with no synthetic satellite in its files, and no profile stack.
+    # The ceiling is the one gap here that is OURS: see GAP_WHY_PAIR.
+    "RRFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
+             | frozenset({"simsat"}) | CEIL_CMDS | CPRECIP_CMDS),
+    "RRFS Ensemble": (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
+                      | CEIL_CMDS | CPRECIP_CMDS),
+    # The IFS posts a 10 m gust (10fg), and since 2026-09-20 the gust chart
+    # has the same road to it the dust chart always had, so the gust is not
+    # on this set. What it still loses of that family is the haboob, whose
+    # gate wants a reflectivity ECMWF's open data has none of (GAP_WHY_PAIR).
+    "ECMWF": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+              | HRRR_FIELD_CMDS | CEIL_CMDS | VIS_CMDS | CPRECIP_CMDS
+              | frozenset({"haboob"})),
+    # ...where the AIFS posts NO 10fg at all (checked 2026-09-20), so both
+    # dust charts go with the gust chart: their road here has no fallback.
+    # CPRECIP_CMDS is NOT here, and that is the one row where the two ECMWF
+    # entries part company: the AIFS posts a 'cp' at every step it posts a
+    # 'tp', where the IFS posts none at all. The refusal used to ask the KIND
+    # and so turned the machine-learned run away for the physical model's
+    # gap (forecast_maps._cprecip_gap, which asks the model now).
+    "ECMWF AIFS": (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                   | HRRR_FIELD_CMDS | CEIL_CMDS | VIS_CMDS
+                   | GUST_CMDS | DUST_CMDS),
+}
+# The globals: a 0.25-0.5 degree grid with no profile stack in this suite and
+# no resolved convection. One set, eight models.
+for _m in ("ICON", "GDPS", "RDPS", "GEFS Ensemble", "GEPS Ensemble",
+           "AIGFS", "AIGEFS", "NBM"):
+    MODEL_CANNOT[_m] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                        | HRRR_FIELD_CMDS)
+# ...and the flight-category pair on top of that, for all of them BUT THE NBM
+# -- which is the one entry on this row built to post sensible surface
+# weather, and posts both a visibility and an already-AGL ceiling.
+for _m in ("ICON", "GDPS", "RDPS", "GEFS Ensemble", "GEPS Ensemble",
+           "AIGFS", "AIGEFS"):
+    MODEL_CANNOT[_m] |= CEIL_CMDS | VIS_CMDS
+# ...and the convective share, which splits this row differently again: the
+# two Canadian deterministic runs post a ConvectivePrecip-Accum of their own
+# and draw the chart, and every other model on it does not. Checked against
+# the live indexes and the Datamart listings, 2026-09-20 -- the GEFS mean's
+# pgrb2a, the two NOAA AI models' surface files and the NBM core carry APCP
+# and nothing convective; the GEPS raw members split rain into ARAIN/ASNOW/
+# AFRAIN/AICEP with no ACPCP; ICON posts its convective half as separate rain
+# and snow parts this suite does not read.
+# (forecast_maps._cprecip_gap is the engine's own answer to all of this.)
+for _m in ("ICON", "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
+           "NBM"):
+    MODEL_CANNOT[_m] |= CPRECIP_CMDS
+# ...and the surface gust, which splits it a third way. Four of these models
+# post no gust at any level -- the GEFS mean's pgrb2a has UGRD/VGRD and no
+# GUST, both NOAA AI models post six surface fields with no gust among them,
+# and the Datamart's raw GEPS posts WIND (the sustained speed) at four
+# heights and no gust at any of them -- so they lose the gust chart and,
+# their road having no fallback, both dust charts with it.
+for _m in ("GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS"):
+    MODEL_CANNOT[_m] |= GUST_CMDS | DUST_CMDS
+# ...and 300 mb RH on the GEFS mean alone: its pgrb2a posts heights and winds
+# at 300 mb and no RH or TMP (checked 2026-09-21). The wind and divergence
+# charts draw off a 250/500 mb fill; an RH chart would be nothing but that
+# fill (forecast_maps._rh300_gap).
+MODEL_CANNOT["GEFS Ensemble"] |= frozenset({"rh300"})
+# The other three DO post a gust and draw the gust chart. What they lose is
+# the dust pair, and that gap is OURS: the dust charts want a gust, a 2 m
+# humidity and a sea-level pressure off one feed, and the collector has no
+# road to that set on the ICON or the Datamart (see GAP_WHY_PAIR). Until
+# 2026-09-20 it silently asked ECMWF for them instead and drew IFS fields
+# under these models' names.
+for _m in ("ICON", "GDPS", "RDPS"):
+    MODEL_CANNOT[_m] |= DUST_CMDS
+del _m
+
+# THE SEASONAL MODEL, which ends up with the shortest gap list of any global
+# on this row -- not what a 1 degree model looks like from the outside. Three
+# of its gaps are one absence: neither of the CFS's two files carries a wind
+# gust at any level (checked against the live indexes, 2026-09-20), so the
+# gust chart and the two dust charts -- whose gate IS the gust -- have nothing
+# to read.
+#
+# THE PARCEL AND SHEAR FAMILY IS NOT AMONG THEM, which is the surprise. Every
+# other global here is refused it for want of the run's temperature and
+# humidity profile; the CFS's own pressure file carries 37 levels to 1 mb with
+# RH on all of them -- a deeper ladder than the GFS's -- and since 2026-09-20
+# it is read down the road the 3 km models use (forecast_maps `prs_profile`,
+# fb_prs_profile). Its own CAPE and CIN records come with it, so the layer
+# CAPE charts are here too. Read them for what they are: a parcel lifted
+# through a seasonal model at 1 degree is a pattern, not a storm.
+#
+# CPRECIP IS NOT AMONG THEM EITHER: the CFS is the one model here that posts
+# ACPCP in 6-hour buckets rather than as a run total, and since 2026-09-20 the
+# engine's bucket walk has a convective variant to read them with
+# (forecast_maps._bucket6_road / _nbm_accum), so the convective chart draws on
+# the seasonal model when it draws nowhere else on this row.
+MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
+                       | CEIL_CMDS | VIS_CMDS | GUST_CMDS | DUST_CMDS)
+
+# The order the refusal below offers models in: the blend first, because it
+# is the one entry that never has a gap, then the rest as the row lists them.
+FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
+                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
+                    "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
+                    "ECMWF AIFS", "RRFS Ensemble",
+                    # last: it reaches furthest of anything here and resolves
+                    # least, so it is the model to offer once the others have
+                    # run out rather than the one to reach for first.
+                    "CFS")
+
+# ...and how to say it: a whole sentence per family, first one that owns the
+# subcommand wins. The models that CAN draw it are read back off MODEL_CANNOT
+# itself, so the advice can never name a model that has since lost the road.
+GAP_WHY = (
+    (PARCEL_CMDS | LAYER_CAPE_CMDS,
+     "{product} is worked out by lifting a parcel through the run's own "
+     "temperature and humidity profile, which the {model} does not carry "
+     "here."),
+    (CAM_IMAGERY_CMDS,
+     "{product} is what a convection-allowing model's storms look like, and "
+     "the {model} parameterizes its convection rather than resolving it."),
+    (HRRR_FIELD_CMDS,
+     "{product} is a field of the HRRR's own files, and the {model} is not "
+     "the HRRR."),
+    (CPRECIP_CMDS,
+     "{product} is the model's separate convective-precipitation record, "
+     "which the {model}'s files here do not carry — they post the total "
+     "and nothing convective beside it."),
+    (GUST_CMDS,
+     "{product} is the model's own 10 m wind gust, and there is none in the "
+     "{model} files this suite reads."),
+    (DUST_CMDS,
+     "{product} is gated on the run's own surface gust lofting the dust, "
+     "and there is none in the {model} files this suite reads — only the "
+     "THREDDS feeds can stand the sustained 10 m wind in for one."),
+    (CEIL_CMDS,
+     "{product} is drawn off the run's own cloud-ceiling field, and there is "
+     "none in the {model} data this suite reads."),
+    (VIS_CMDS,
+     "{product} is drawn off the run's own surface-visibility field, and "
+     "there is none in the {model} data this suite reads."),
+)
+GAP_WHY_DEFAULT = "{product} is not a chart the {model} has a road to here."
+# ...and the one gap that is about a PARTICULAR model rather than a family.
+# The RRFS is a convection-allowing model -- it draws the simulated radar --
+# so the sentence above would be a lie about it: its CONUS files simply carry
+# no synthetic brightness temperature at any level (checked against the live
+# .idx, 2026-09-19; see forecast_maps._unsupported_products).
+GAP_WHY_PAIR = {
+    ("simsat", "RRFS"):
+        "{product} is a synthetic brightness temperature, and the RRFS "
+        "CONUS files carry none at any level — it resolves its storms, it "
+        "just has no satellite in it.",
+    # ...and the one gap on this row that is OURS rather than the model's.
+    # The RRFS files carry both CEIL and HGT at cloud ceiling (checked against
+    # the live .idx, 2026-09-20); what is missing is the fetch on the engine
+    # side (forecast_maps._CEIL_NO_ROAD, the same gap _BLEND_NO_RRFS names).
+    # The family sentence above would say the field does not exist, which
+    # about a 3 km model that resolves low stratus would simply be untrue.
+    ("ceil", "RRFS"):
+        "{product} needs a cloud ceiling, and the RRFS files carry one — "
+        "this suite has no road to it yet, so the gap is ours and not the "
+        "model's.",
+    # The RRFS Ensemble has the same gap and never reaches this table: five
+    # storm-scale runs are refused for every non-ensemble product first, in
+    # a sentence of their own.
+
+    # ...and the CFS's four. Three are one absence -- no wind gust in either
+    # of its files -- said once each in the words of the chart that was
+    # picked, because "not a chart the CFS has a road to" tells nobody why.
+    ("rh300", "GEFS Ensemble"):
+        "{product} needs relative humidity at 300 hPa, and the GEFS mean "
+        "posts only heights and winds there — its 500 hPa RH chart draws.",
+    ("gust", "CFS"):
+        "{product} is the model's own surface gust, and neither of the "
+        "CFS files carries one at any level.",
+    ("dust", "CFS"):
+        "{product} is gated on the surface gust lofting the dust, and "
+        "neither of the CFS files carries a gust at any level.",
+    # There is no fourth. The convective share WAS refused here for a gap of
+    # ours -- the CFS posts ACPCP in 6-hour buckets rather than as a run
+    # total, and the bucket walk had no convective variant -- and the honest
+    # answer to that was to write the variant rather than the sentence, so
+    # cprecip draws on the CFS and is not in its set above.
+    #
+    # THE CONVECTIVE SHARE, for the two models the family sentence would
+    # misdescribe. A convection-allowing model does not "not carry" ACPCP the
+    # way a coarse global does not: it has no parameterized convection to
+    # record, because it resolves the storms instead. That is a fact about the
+    # model worth saying, and it points somewhere useful.
+    ("cprecip", "HRRR"):
+        "{product} is the parameterized half of a model's rain, and the HRRR "
+        "resolves its convection instead — all of its precipitation is "
+        "explicit, so there is no share to separate out. Its total QPF and "
+        "its simulated reflectivity answer the same question.",
+    ("cprecip", "RRFS"):
+        "{product} is the parameterized half of a model's rain, and the RRFS "
+        "resolves its convection at 3 km — all of its precipitation is "
+        "explicit, so there is no share to separate out. Its total QPF and "
+        "its simulated reflectivity answer the same question.",
+    # ...and ICON, which DOES parameterize its convection and posts the
+    # result -- as separate rain and snow parts, which this suite does not
+    # read. "Does not carry" would be untrue about it.
+    ("cprecip", "ICON"):
+        "{product} is the model's convective precipitation, and ICON's open "
+        "data posts that as separate rain and snow parts this suite does not "
+        "read — the gap is ours as much as the feed's. Its total precip "
+        "charts all draw.",
+    # THE ECMWF'S HABOOB is the one haboob gap that is not about the gust:
+    # the IFS posts 10fg and its plain dust chart draws. What it has none of
+    # is a reflectivity for the storm-proximity gate, which is what
+    # forecast_maps.run_haboob has always said.
+    ("haboob", "ECMWF"):
+        "{product} confines the dust gate to the neighborhood of simulated "
+        "storms, and ECMWF's open data carries no reflectivity to find them "
+        "with — the plain dust chart on the ECMWF draws.",
+    # There is no ECMWF GUST sentence any more. It said the IFS carries a
+    # 10 m gust the gust chart had no road to; _gust_field has an ECMWF
+    # branch since 2026-09-20, so the pair draws and there is nothing to
+    # refuse. The AIFS's gust gap is the model's own and needs no sentence:
+    # it posts no 10fg at all.
+}
+# ...and the same shape for the three feeds whose DUST gap is ours. All three
+# draw the gust chart, so "there is no gust in it" would be false about them:
+# what the dust charts need is the gust, a 2 m humidity and a sea-level
+# pressure off ONE feed, and forecast_maps._dust_fields has no road to that
+# set on the ICON or the MSC Datamart (_DUST_NO_KINDS). Until 2026-09-20 it
+# asked ECMWF for them instead and drew IFS fields under these names.
+_DUST_OURS = ("{product} is gated on the run's own surface gust, and the "
+              "{model} posts one — the gust chart from it draws. What this "
+              "suite has no road to on that feed is the rest of the set the "
+              "dust charts need beside it, so the gap is ours and not the "
+              "model's.")
+for _m in ("ICON", "GDPS", "RDPS"):
+    for _c in DUST_CMDS:
+        GAP_WHY_PAIR[(_c, _m)] = _DUST_OURS
+del _m, _c
+
+
+def model_can_draw(subcommand, model):
+    """May `subcommand` be asked of `model` at all? The predicate behind both
+    halves of the refusal below — which models it offers, and whether there
+    is anything to refuse — so the two can never disagree."""
+    if subcommand in ENS_SPREAD_CMDS:
+        return model in ENS_SPREAD_MODELS
+    if subcommand in ENS_CAM_CMDS:
+        return model == ENS_CAM_MODEL
+    if model == ENS_CAM_MODEL:
+        return False                 # five runs drawn together, or nothing
+    return subcommand not in MODEL_CANNOT.get(model, ())
+
+ENS_SPREAD_CMDS = frozenset({"spread500", "spreadmslp", "spreadt850"})
+ENS_CAM_CMDS = frozenset({"ensrefc", "ensuh", "ensqpf", "ensgust"})
+# The model row's own labels: the three ensembles that post a spread, and the
+# one convection-allowing ensemble.
+ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS")
+ENS_CAM_MODEL = "RRFS Ensemble"
+
+
+def _name_list(names):
+    """['A', 'B', 'C'] -> 'A, B or C' -- a model list as a sentence."""
+    names = [str(n) for n in names]
+    if len(names) < 2:
+        return names[0] if names else ""
+    return ", ".join(names[:-1]) + " or " + names[-1]
+
+
+def model_product_gap(product, subcommand, model, region="CONUS"):
+    """Why `model` cannot draw `subcommand` -- one sentence, or None.
+
+    `product` is the row's own label, so the answer names the chart that was
+    picked rather than the engine's subcommand. `model` is the model row's
+    label, the blend included: the blend is one deterministic run feathered
+    over another, so it has no more spread and no more members than either of
+    them has on its own.
+
+    Only where forecast_maps is the engine: CONUS, and since 2026-09-21 any
+    other region drawn with a global model that is not the GFS (see
+    WORLD_FCST_SECTORS). The GFS and the Blend outside CONUS are the region's
+    own adapter, which takes no --model, draws a menu of its own, and has its
+    own ideas about what a GFS frame can carry."""
+    if region != "CONUS" and model in ("GFS", "FrostByte Blend"):
+        return None
+    if subcommand in ENS_SPREAD_CMDS and model not in ENS_SPREAD_MODELS:
+        return (f"{product} is an ensemble chart — the members' mean "
+                f"drawn over how far apart they are. The {model} is one "
+                f"forecast and posts no spread to fill under it. Set the "
+                f"model to {_name_list(ENS_SPREAD_MODELS)}.")
+    if subcommand in ENS_CAM_CMDS and model != ENS_CAM_MODEL:
+        return (f"{product} paints every member's own footprint, so it needs "
+                f"the members of a convection-allowing ensemble. The {model} "
+                f"is not one. Set the model to {ENS_CAM_MODEL}.")
+    if model == ENS_CAM_MODEL and subcommand not in ENS_CAM_CMDS:
+        return (f"The {ENS_CAM_MODEL} is five storm-scale runs, and this "
+                f"suite draws them together — the Ensemble group's two "
+                f"paintballs, the QPF mean with its wettest member, and the "
+                f"max gust. For {product} from one run, set the model to "
+                f"RRFS.")
+    if model_can_draw(subcommand, model):
+        return None
+    can = [m for m in FCST_MODEL_ORDER if model_can_draw(subcommand, m)]
+    why = GAP_WHY_PAIR.get((subcommand, model)) or next(
+        (clause for names, clause in GAP_WHY if subcommand in names),
+        GAP_WHY_DEFAULT)
+    return (why.format(product=product, model=model)
+            + f" Set the model to {_name_list(can[:4])}"
+            + ("." if len(can) <= 4 else ", or another the row leaves lit."))
+
+
 # ...and the ceiling on the whole fan, which is now a different question from
 # how much one run costs. 200 covers every posted ladder this app offers
 # (GFS's 129 at 3 h is the long one); past that the range is not a fan, it is
 # a mistake in the step box.
+# THE REST OF THE COUNTRY. WeatherLauncherApp._CONUS_SECTORS' eleven sectors
+# are zooms INSIDE the CONUS box; these four are the parts of the United
+# States that box cannot hold. Same labels and keys Browse already offers on
+# the globe (fb_mapwin.US_SECTORS' 'gfs' half), so a sector picked there and a
+# sector picked here are the same place.
+#
+# A separate table rather than more rows in _CONUS_SECTORS because the ENGINE
+# is different: those keys go to the RAP analysis (weather_maps.py --sector),
+# and RAP has no grid over any of these. The analysis here is
+# us_weather_maps.py, the GFS adapter that already draws the Global row; the
+# forecast is forecast_maps.py, which took these four sector keys on
+# 2026-09-20 (its US_OCONUS_SECTORS) so the whole multi-model forecast suite
+# reaches them -- the global models over any of the four, and the RRFS on its
+# own Alaska, Hawaii and Puerto Rico domains.
+#
+# AT MODULE SCOPE, with _CONUS_SECTORS' twin below, because the recipe
+# methods that read it (_fcst_region_args, _fcst_models_for) are borrowed by
+# the stand-in hosts in test_fan_rota and test_codmodels_host: a helper of
+# theirs that reaches for an instance method they have no reason to own
+# breaks a test about something else entirely.
+US_OCONUS_SECTORS = {
+    "Alaska": "alaska",
+    "Hawaii": "hawaii",
+    "Puerto Rico & Caribbean": "prcarib",
+    "United States Overview": "us",
+}
+
+# Which models can draw one. The global feeds are a lon/lat box and the box
+# simply moves; the RRFS posts its own grid for three of the four (Alaska and
+# Hawaii at the top of the list, which is what these sectors were added for).
+# Everything else in the model row is CONUS-gridded, and the engine refuses
+# it in words -- see forecast_maps._apply_sector.
+US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+                    "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
+                    "FrostByte Blend")
+# ...and the RRFS, on the three that are one of its domains. The overview
+# spans all four of them and matches none, so it stays global-model only.
+US_OCONUS_CAM = {"alaska", "hawaii", "prcarib"}
+
+# THE REST OF THE WORLD. Evan, 2026-09-21, on an East Pacific jet chart with
+# the ECMWF button dark: "shouldnt the ECMWF cover this part of earth too",
+# then the CFS, the GEFS, "all world sectors too". Every region row outside
+# CONUS used to be GFS (its own adapter) or the Blend (ICON over that GFS).
+# The global models are a lon/lat box that moves, so forecast_maps draws them
+# over each region the way it draws Alaska: `--model X --sector <key>`, its
+# WORLD_SECTORS. The GFS and the Blend stay on the region's own adapter, which
+# is the look those regions have always had. The two polar DISCS stay GFS
+# only: arctic_polar / antarctica_polar read the GFS and take no --model.
+WORLD_FCST_MODELS = US_OCONUS_MODELS
+WORLD_FCST_SECTORS = {"ATL": "atl", "EPAC": "epac", "CPAC": "cpac",
+                      "WPAC": "wpac", "EU": "eu", "MIDEAST": "mideast",
+                      "GLOBAL": "global"}
+# AU's eight domains, by the domain picker's code; AU itself is the basin.
+WORLD_FCST_AU = {"AU": "au", "SY": "au_sy", "ME": "au_me", "BN": "au_bn",
+                 "AD": "au_ad", "PH": "au_ph", "DN": "au_dn", "R": "au_r"}
+
+
+def us_sector_key(label):
+    """The us_weather_maps / forecast_maps --sector key for `label`, or None
+    when the label is the CONUS engine's own (a SPC zoom, or the whole
+    domain)."""
+    return US_OCONUS_SECTORS.get(label)
+
+
 FAN_MAX_FRAMES = 200
+# What the loop maker's frame-rate box may say (the Charts and Tropical
+# Models pages; see run_fan_loop / run_meso_loop). A whole number of frames a
+# second, one to ten: a weather loop is READ, and past ten frames a second a
+# front crosses the map faster than anyone can follow it. Module scope for
+# the same reason as the two above -- the stand-in hosts borrow the methods
+# that clamp with it.
+LOOP_FPS_MIN, LOOP_FPS_MAX = 1, 10
 # Pickers move in bursts — a region change repopulates the product menu, which
 # moves the product, which re-caps the range. Building on the first of those
 # would start a fan for a combination that existed for 40 ms. The rota waits
@@ -2850,6 +4240,12 @@ PREVIEW_RUN_STAMP = re.compile(r"_(\d{4}-\d{2}-\d{2}_\d{6}|\d{8}_\d{6})(?=\.|_|$
 # only has to be wider than a slow disk -- wide enough to be sure, narrow enough
 # that yesterday's leftover twin is never carried in place of today's.
 PREVIEW_TWIN_WINDOW = 900
+
+# How far a storm product may trail that storm's NEWEST product and still be
+# offered as "already made" (storm_products). Two advisory cycles: the
+# slowest scheduled row, the discussion, runs on a 12 h clock at worst, so a
+# plate past this is not between refreshes but from an earlier advisory.
+STORM_PRODUCT_STALE_S = 12 * 3600
 
 # How many dated folders "📁 This product" will step back through looking for
 # one that actually holds a file, when there is no result on screen to answer
@@ -3980,23 +5376,49 @@ def install_qt_excepthook():
     SystemExit, and why AiWorker catches BaseException.
     """
     import traceback as _tb
+    # Held by the hook itself: at interpreter exit this module's globals are
+    # set to None, and the teardown is exactly when the hook must still know
+    # the app is closing.
+    _wd = fb_watchdog
 
     def _hook(exc_type, exc, tb):
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc, tb)
             return
         _tb.print_exception(exc_type, exc, tb)
+        # ...and into the journal, with the traceback. The terminal is where
+        # this used to end: "the full details are in the terminal" is true and
+        # useless to someone reporting it a day later (see fb_errlog).
+        if fb_errlog is not None:
+            try:
+                fb_errlog.note_exception(exc_type, exc, tb, where="slot")
+            except Exception:                        # noqa: BLE001
+                pass
         try:
             from PyQt6.QtWidgets import QApplication as _QA, QMessageBox as _QMB
             if _QA.instance() is None:
+                return
+            # NOT ONCE FROSTBYTE IS CLOSING. The box is modal: it runs an event
+            # loop of its own until somebody dismisses it, and on the way out
+            # that loop is the only thing holding the process open, with every
+            # timer still firing inside it. On 2026-09-21 a radar pane's lane,
+            # killed at teardown, raised into a deleted widget, and this box
+            # kept the dev app alive after its window had gone. The terminal
+            # and the journal have it all; nobody is left to show a box to.
+            if _wd is not None and _wd.closing():
                 return
             where = ""
             for frame in reversed(_tb.extract_tb(tb)):
                 if "frostbyte" in frame.filename or frame.filename.endswith(".py"):
                     where = f"\n\n{os.path.basename(frame.filename)}:{frame.lineno}"
                     break
+            # Over the launcher, not a window of its own: a box with no parent
+            # is one more top-level window, and Qt will not quit on the last
+            # window closing while one is up.
+            owner = _wd.main_window() if _wd is not None else None
             _QMB.critical(
-                None, "Something went wrong",
+                owner if owner is not None and owner.isVisible() else None,
+                "Something went wrong",
                 f"{exc_type.__name__}: {exc}{where}\n\n"
                 "The app is still running — the full details are in the "
                 "terminal. Whatever you were doing did not finish.")
@@ -4678,6 +6100,9 @@ class ProductBar:
             if cb is None:
                 continue
             b = QPushButton(label)
+            # Neutral, not accent-filled: a bar of filled buttons had
+            # nothing left to mark the one that mattered (2026-09-21).
+            b.setObjectName("Outline")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip((base + "\n" + tip) if tip else base)
             b.clicked.connect(cb)
@@ -4797,6 +6222,31 @@ class PopsOut:
         self.raise_()
         self.activateWindow()
 
+    def uncover_owner(self):
+        """Step aside so the launcher -- and the Preview tab a Save just
+        raised in it -- is actually in front of the reader.
+
+        WHY. Save from an enlarged window docked the product on Preview and
+        raised that tab, all inside the launcher, which the enlarged window
+        was sitting on top of. Being a child window, it stays above the
+        launcher whatever the launcher raises, so the save landed where
+        nobody could see it (Evan asked three times). When the enlarged
+        window covers the launcher's middle it is minimized -- geometry kept,
+        one click on the taskbar brings it back; one on another monitor is
+        left where it is. Either way the launcher comes forward."""
+        owner = self._pop_owner()
+        top = owner.window() if isinstance(owner, QWidget) else None
+        if top is None or top is self:
+            return
+        if self.popped_out and self.isVisible() and not self.isMinimized() \
+                and self.frameGeometry().contains(
+                    top.frameGeometry().center()):
+            self.showMinimized()
+        if top.isMinimized():
+            top.showNormal()
+        top.raise_()
+        top.activateWindow()
+
     def move_home(self, layout, stretch=1):
         """Change the slot Put back returns to, WITHOUT bringing it back.
 
@@ -4913,12 +6363,15 @@ class PopsOut:
         # product="globe": the interactive page this is a picture OF is
         # already filed under globe/<YYYYMMDD>/, and the capture belongs
         # beside it rather than in the mesoanalysis tree.
+        # The keeper DOCKS it too (_keep_globe_capture ends in
+        # _route_preview_batch, captioned "<label> — <where>"), so there is
+        # nothing to route from here: a second call put the one screenshot
+        # on the deck twice, once with the advisory time and once without.
         path = keep(pm, label, where, product="globe")
         if path:
             self._set_status(f"📸 sent to the Preview tab — {label}")
-            route = getattr(self._owner, "_route_preview_batch", None)
-            if callable(route):
-                route([path], label)
+            if self.popped_out:
+                self.uncover_owner()
         else:
             self._set_status("could not save the screenshot")
 
@@ -5553,11 +7006,11 @@ def _blank_capture(pixmap):
     back a perfectly good pixmap full of one color, which would otherwise be
     saved and filed as a product.
 
-    A DELIBERATE TWIN of fb_mapwin.MesoPanel._blank, for the same reason
-    SAVED_LOOKS is twinned: this module has to build with fb_mapwin missing
-    (see setup_mesoanalysis_tab's fallback), so it cannot reach into it for
-    a guard that runs on the tropical globe's save path. Twelve lines and no
-    state — if one of the two changes, change both."""
+    A DELIBERATE TWIN of fb_mapwin.MesoPanel._blank: this module has to
+    build with fb_mapwin missing (see setup_mesoanalysis_tab's fallback), so
+    it cannot reach into it for a guard that runs on the tropical globe's
+    save path. Twelve lines and no state — if one of the two changes, change
+    both."""
     img = pixmap.toImage()
     if img.isNull():
         return True
@@ -5591,8 +7044,8 @@ class StormGlobeWindow(QWidget, PopsOut):
     📸 SCREENSHOT is the mesoanalysis globe's capture on this one:
     the view as it stands, as a picture, onto the Preview tab, where
     💾 Save files it. It is a screenshot and nothing else -- see the
-    note above `screenshot` for why the Saved-look dropdown that sits beside
-    the mesoanalysis twin has no meaning here.
+    note above `screenshot` for why re-rendering, the other half of the
+    Products view's Saved-look choice, has no meaning here.
 
     THE BUILD is a subprocess (fb_storm_globe), for the reason the globe
     auto-refresher is one: its own interpreter and its own engine, so a
@@ -5609,6 +7062,36 @@ class StormGlobeWindow(QWidget, PopsOut):
     Qt is listening is still there when it arrives.
     """
 
+    # ---- WHAT MAKES THIS PAGE THIS PAGE ---------------------------------
+    # Everything below the seams is about a BAKED GLOBE and not about
+    # storms: opening a cached build, swapping a payload into a live
+    # viewer without moving the camera, refusing a payload from a viewer
+    # of a different vintage, reloading after a renderer crash, taking a
+    # screenshot of the view as it stands. The damage-reports globe
+    # (DamageGlobePanel) needs all of it and none of the tropical half, so
+    # the storm-specific facts are these six names and a subclass says its
+    # own.
+    #
+    # Seamed rather than copied deliberately. The payload-swap guard below
+    # is the kind of thing that is got right once, after a real failure
+    # (see _swap_payload's note), and a second copy of it is a second copy
+    # that will not have the guard the day it matters.
+    GLOBE_MODULE = "fb_storm_globe"     # the builder, imported by name
+    GLOBE_DIR = "globe"                 # its folder under the preview root
+    PAGE_NAME = "storm_globe.html"      # what it writes, and the shipped seed
+    SAY_PREFIX = "storm globe: "        # the builder's own status lines
+    WINDOW_TITLE = "FrostByte — Tropical Systems"
+    POP_TITLE = "The storm globe"
+
+    def build_args(self, out_dir):
+        """The argv tail for one build. A subclass whose builder takes a
+        window or a source says so here."""
+        return [out_dir]
+
+    def fresh_s(self):
+        """How long a build on disk stays worth reusing."""
+        return STORM_GLOBE_FRESH_S
+
     picked = pyqtSignal(str, str)          # ATCF id, storm name
     # A click on open water: the basin rows and the wave/bathymetry rows both
     # aim at it. The picker this globe replaced answered these with basin
@@ -5623,7 +7106,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._path = None
         self._proc = None
         self._stage = ""
-        self.setWindowTitle("FrostByte — Tropical Systems")
+        self.setWindowTitle(self.WINDOW_TITLE)
         # Where it came from when it is popped out: (layout, index, stretch),
         # or None while it is living in the tab. Same shape as MesoPanel's,
         # and for the same reason — the page, the camera and the build in
@@ -5710,7 +7193,7 @@ class StormGlobeWindow(QWidget, PopsOut):
     # a rebuild costs a subprocess and a 18 MB page. Straight from MesoPanel,
     # which does the same trip for the mesoanalysis pane.
     def _pop_title(self):
-        return "The storm globe"
+        return self.POP_TITLE
 
     def _sync_keep(self):
         """A REBUILD IS A NEW DOCUMENT: the file on disk has been overwritten
@@ -5728,7 +7211,7 @@ class StormGlobeWindow(QWidget, PopsOut):
             bar.set_saved(kept, bool(path))
 
     def out_dir(self):
-        return os.path.join(PREVIEW_ROOT, "globe",
+        return os.path.join(PREVIEW_ROOT, self.GLOBE_DIR,
                             datetime.now(timezone.utc).strftime("%Y%m%d"))
 
     def existing(self):
@@ -5736,9 +7219,10 @@ class StormGlobeWindow(QWidget, PopsOut):
         is the difference between a map that is up before you let go of the
         mouse and one that makes you wait for two feeds and a grib."""
         import glob
-        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "storm_globe.html"),
-                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
-                             "storm_globe.html")]
+        pats = [os.path.join(PREVIEW_ROOT, self.GLOBE_DIR, "*",
+                             self.PAGE_NAME),
+                os.path.join(fb_paths.OUTPUT_DIR, self.GLOBE_DIR, "*",
+                             self.PAGE_NAME)]
         found = [f for pat in pats for f in glob.glob(pat)]
         if found:
             return max(found, key=os.path.getmtime)
@@ -5746,7 +7230,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         # carries its own build time in its header and the panel says on the
         # status line that it is the sample, because stale storm positions
         # must not read as live ones.
-        return seed_globe("storm_globe.html")
+        return seed_globe(self.PAGE_NAME)
 
     def rebuild(self, force=False):
         """Start (or restart) the two-stage build.
@@ -5765,13 +7249,14 @@ class StormGlobeWindow(QWidget, PopsOut):
             except OSError:
                 age = 1e12
             self.show_page(cur)
-            if age < STORM_GLOBE_FRESH_S:
+            if age < self.fresh_s():
                 self._set_status(
                     f"{self._age_text(age)} old — Refresh to re-ask the feeds")
                 return
         elif cur:
             self.show_page(cur)
-        script = os.path.abspath(fb_storm_globe.__file__)
+        script = os.path.abspath(
+            importlib.import_module(self.GLOBE_MODULE).__file__)
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(self._on_output)
@@ -5780,7 +7265,8 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._buf = ""
         self._bar.now.setEnabled(False)
         self._set_status("asking who is alive…")
-        _start_lane(proc, sys.executable, [script, self.out_dir()])
+        _start_lane(proc, sys.executable,
+                    [script] + list(self.build_args(self.out_dir())))
 
     def _on_output(self):
         """Read the builder's narration.
@@ -5820,8 +7306,8 @@ class StormGlobeWindow(QWidget, PopsOut):
                     self._set_status(
                         "systems are up — building the ocean fields…"
                         if tag == "GLOBE_READY" else "up to date")
-            elif line.startswith("storm globe: "):
-                self._set_status(line[len("storm globe: "):])
+            elif line.startswith(self.SAY_PREFIX):
+                self._set_status(line[len(self.SAY_PREFIX):])
 
     def _on_finished(self, code, _status):
         proc, self._proc = self._proc, None
@@ -5837,7 +7323,7 @@ class StormGlobeWindow(QWidget, PopsOut):
             self._set_status("the rebuild failed — showing the last good map"
                              if self._path else
                              "could not reach the storm feeds")
-            logging.warning("storm globe: build failed (exit %s)", code)
+            logging.warning("%sbuild failed (exit %s)", self.SAY_PREFIX, code)
         elif self._path:
             self._set_status("up to date")
 
@@ -5986,12 +7472,14 @@ class StormGlobeWindow(QWidget, PopsOut):
     # The mesoanalysis pane's globe capture, brought over whole: same page
     # exporter, same blankness guard, same preview-scratch-then-product-
     # window road (WeatherLauncherApp._keep_globe_capture is the one keeper
-    # both use). What it deliberately does NOT bring is the Saved-look
-    # dropdown beside it there. That dropdown chooses between saving the
-    # picture and RE-RENDERING the chart as a broadcast launcher job, and a
-    # live storm globe has no engine to re-run — its build is an HTML page,
-    # not a plate. So this is the one thing the button can honestly be, and
-    # it says so on its face: a screenshot.
+    # both use). What it deliberately does NOT bring is a Saved-look choice.
+    # That choice is between saving the picture and RE-RENDERING the chart as
+    # a broadcast launcher job, and a live storm globe has no engine to
+    # re-run — its build is an HTML page, not a plate. So this is the one
+    # thing the button can honestly be, and it says so on its face: a
+    # screenshot. (The mesoanalysis globe carried a twin of the dropdown
+    # beside its own 💾 Save until 2026-09-19; it saves minimal now, which is
+    # what this button has always done.)
 
     def _load_done(self, ok):
         # Whatever the outcome: the load is OVER, and a page that failed is
@@ -6209,6 +7697,177 @@ class StormGlobeWindow(QWidget, PopsOut):
         super().closeEvent(ev)
 
 
+# How stale a damage-reports globe may get before arriving at the tab
+# rebuilds it. The LSR feed is continuous -- an office files a report minutes
+# after the phone call -- so this is much shorter than the storm globe's
+# advisory-cycle wait. Long enough that flicking between sub-tabs does not
+# start a build each time.
+DAMAGE_GLOBE_FRESH_S = 12 * 60
+
+
+# THE DAMAGE-REPORT BOXES, mirrored from damage_reports.REGIONS.
+#
+# Mirrored rather than imported because importing the engine to fill a combo
+# would pull cartopy, matplotlib and weather_maps into the launcher's startup
+# for the sake of fourteen strings. Same call MODEL_CANNOT and WINDOW_FLOOR
+# make against forecast_maps, and the same safety net: test_damage_reports
+# pins this list against the engine's own table, so a sector added there and
+# forgotten here fails a test instead of going quietly missing from the
+# picker.
+#
+# In the order the picker offers them: the country, SPC's eleven mesoscale
+# sectors in SPC's order, then the boxes outside CONUS.
+DAMAGE_REGIONS = (
+    ("conus", "CONUS"),
+    ("nw", "Pacific Northwest"), ("sw", "Southwest"), ("gb", "Great Basin"),
+    ("nplains", "Northern Plains"), ("cplains", "Central Plains"),
+    ("splains", "Southern Plains"), ("mw", "Midwest"),
+    ("gl", "Great Lakes"), ("ne", "Northeast"), ("ec", "East Central"),
+    ("se", "Southeast"),
+    ("alaska", "Alaska"), ("hawaii", "Hawaii"),
+    ("prcarib", "Puerto Rico & the Virgin Islands"),
+    ("guam", "Guam & the Marianas"), ("samoa", "American Samoa"),
+    ("us", "United States"),
+    ("canada", "Canada"), ("onqc", "Ontario & Quebec"),
+    ("prairies", "Prairies"), ("namer", "North America"),
+)
+
+
+def _damage_region_labels():
+    return [label for _key, label in DAMAGE_REGIONS]
+
+
+def _damage_region_key(label):
+    for key, lab in DAMAGE_REGIONS:
+        if lab == label:
+            return key
+    return "conus"
+
+
+class DamageGlobePanel(StormGlobeWindow):
+    """The Damage Reports tab's map: every storm report on the globe.
+
+    THE TAB'S MAP IS ONE OF ITS OWN PRODUCTS, the way Tropical's is the
+    storm globe and Space & Astro's is the sky. The rail beside it makes
+    PNG plates of the same reports (damage_reports.py); this is the half
+    you interrogate — hover a dot and the office's own words come back.
+
+    A SUBCLASS AND NOT A COPY. Everything this needs from the storm globe
+    is about a BAKED PAGE rather than about storms: open the cached build
+    so the tab is not a black rectangle, swap a second-stage payload into
+    the live viewer without moving the camera, refuse a payload baked by a
+    viewer of a different vintage, reload after a renderer crash, screenshot
+    the view as it stands. Each of those was got right once, after a real
+    failure; a second copy is a copy that will be missing the guard on the
+    day it matters. So the storm globe grew six class-level seams and this
+    fills them in.
+
+    WHAT IT ASKS FOR is the reader's own window and source, which the rail's
+    pickers set and `set_window` pushes down. A change to either starts a
+    build rather than filtering what is on screen: the window is what the
+    FEED is asked for, not a view of something already fetched.
+    """
+
+    GLOBE_MODULE = "fb_damage_globe"
+    GLOBE_DIR = "damage"
+    PAGE_NAME = "damage_globe.html"
+    SAY_PREFIX = "damage globe: "
+    WINDOW_TITLE = "FrostByte — Storm Reports & Damage Surveys"
+    POP_TITLE = "The damage-reports globe"
+
+    def __init__(self, parent=None, size=(1420, 900)):
+        # What the build is asked for. Set before the base constructor runs
+        # anything that could reach build_args.
+        self._hours = 24
+        self._day = ""            # YYYYMMDD, or "" for a rolling window
+        self._source = "lsr"
+        self._surveys = True
+        # ASKED FOR SOMETHING THE PAGE ON SCREEN IS NOT. Set when the
+        # pickers move and cleared when a build starts, so a change made
+        # while the reader is on another sub-tab is honored when they come
+        # back rather than being silently dropped -- which is what happened
+        # before, because the immediate rebuild is gated on the panel being
+        # visible and an off-screen panel is not.
+        self._stale_window = False
+        super().__init__(parent, size)
+        self._bar.now.setToolTip(
+            "Re-ask the report feed and the damage surveys. Offices file "
+            "local storm reports continuously, so this is worth a click "
+            "during an event and rarely between them.")
+
+    def set_window(self, hours=None, day=None, source=None, surveys=None):
+        """Point the globe at a different window, source or day.
+
+        Returns True when something actually changed, which is the caller's
+        cue to rebuild — a picker that fires on every repaint must not start
+        a subprocess each time.
+        """
+        before = (self._hours, self._day, self._source, self._surveys)
+        if hours is not None:
+            self._hours = int(hours)
+        if day is not None:
+            self._day = str(day or "")
+        if source is not None:
+            self._source = str(source)
+        if surveys is not None:
+            self._surveys = bool(surveys)
+        changed = before != (self._hours, self._day, self._source,
+                             self._surveys)
+        self._stale_window = self._stale_window or changed
+        return changed
+
+    def rebuild(self, force=False):
+        # The page about to be built is the one the pickers describe, so
+        # whatever they asked for is no longer outstanding. Cleared on the
+        # way IN rather than on completion: a build that fails leaves the
+        # last good map up (see the base class), and asking for the same
+        # failing window again on every visit to the tab would be a
+        # subprocess per visit.
+        self._stale_window = False
+        return super().rebuild(force=force)
+
+    def build_args(self, out_dir):
+        args = [out_dir, "--source", self._source]
+        # A DAY WINS OVER A WINDOW. They are two ways of asking and the
+        # builder takes both, so sending both would let its argument order
+        # decide which the reader meant.
+        if self._day:
+            args += ["--day", self._day]
+        else:
+            args += ["--hours", str(self._hours)]
+        if not self._surveys:
+            args.append("--no-surveys")
+        return args
+
+    def fresh_s(self):
+        # A FIXED day never changes again -- the reports are filed, the
+        # surveys settle within weeks -- so a build of one stays good for
+        # the session. A rolling window is being added to while you look
+        # at it.
+        return 6 * 3600 if self._day else DAMAGE_GLOBE_FRESH_S
+
+    @staticmethod
+    def _page_has_env(path):
+        """Does this build carry the SURVEY half, or is it stage one?
+
+        The storm globe asks the same question of its environment fields
+        and answers it by reading the file rather than by remembering which
+        line announced the page — so a page reopened from disk is
+        classified the same way a freshly built one is. Same here, with
+        "has it any rated tracks" in place of "has it any field layers".
+        """
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                body = fh.read()
+        except OSError:
+            return False
+        # "[{" and not just the key: meta.counts carries a "tracks" NUMBER
+        # too, and a page with zero of them would otherwise read as
+        # complete. Both spacings, because the payload's separators are the
+        # serializer's business and not this test's.
+        return '"tracks": [{' in body or '"tracks":[{' in body
+
+
 class SpaceViewPanel(QWidget, PopsOut):
     """The Space & Astro tab's map: whichever of its pages you asked for.
 
@@ -6355,6 +8014,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             spec = self.PAGES.get(self._kind, {})
             title = spec.get("title", "Space & Astro")
             route([kept], title)
+            if self.popped_out:
+                self.uncover_owner()
         self._kept.add(self._kind)
         self._sync_keep()
 
@@ -7217,6 +8878,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
         route = getattr(self._owner, "_route_preview_batch", None)
         if callable(route):
             route([dst], "Satellite & Radar Globe")
+            if self.popped_out:
+                self.uncover_owner()
         self._kept = True
         self._sync_keep()
 
@@ -9058,6 +10721,12 @@ def _bold(text):
     return lab
 
 
+def _lead_sentence(text):
+    """The first sentence of a help paragraph (the whole of a short one)."""
+    m = re.match(r"(.+?[.!?])\s", text or "")
+    return m.group(1) if m else (text or "")
+
+
 class ElidedLabel(QLabel):
     """A one-line label that ends in an ellipsis rather than growing. The
     status bar's product gloss is a sentence of unpredictable length; wrapped,
@@ -9070,9 +10739,9 @@ class ElidedLabel(QLabel):
         self._full = text
         super().setText(text)
 
-    def setText(self, text):                                   # noqa: N802
+    def setText(self, text, tip=None):                         # noqa: N802
         self._full = text or ""
-        self.setToolTip(self._full)
+        self.setToolTip(tip or self._full)
         self._repaint_elided()
 
     def resizeEvent(self, ev):                                 # noqa: N802
@@ -9558,7 +11227,15 @@ def fan_key(command):
     The command itself is the recipe, rather than a hand-kept tuple beside it.
     A tuple is a second description of the same thing, and the day it forgets
     a flag the cache serves a fan of a DIFFERENT chart under the right label —
-    a failure with no symptom, since you still get a picture."""
+    a failure with no symptom, since you still get a picture.
+
+    ONE THING THE COMMAND CANNOT SAY is that the ENGINE changed what a
+    subcommand draws. The argv is the same the day after, so the frames
+    rendered the day before answer for a chart they are not — until the
+    model's next cycle, or for good on a fan pinned with --run. A chart that
+    has changed that way carries its epoch in the key (fb_ana_rota.CHART_EPOCH,
+    shared with the analysis rota's key), and its old frames are simply never
+    looked up again."""
     argv = [str(a) for a in (command or [])]
     if len(argv) < 2:
         return ""
@@ -9572,6 +11249,8 @@ def fan_key(command):
             continue
         out.append(argv[i])
         i += 1
+    if fb_ana_rota is not None:
+        out += fb_ana_rota.epoch(argv)
     return " ".join(out)
 
 
@@ -9726,16 +11405,11 @@ class AnimPlayer(QWidget):
         acl.addWidget(self.keep_frame_btn)
         self.mp4_btn = _btn("Open MP4", self.open_mp4, width=90, kind="outline")
         acl.addWidget(self.mp4_btn)
-        # The loop as a file you can send someone. An MP4 loses per-frame
-        # control and a folder of PNGs loses the ordering and the timing;
-        # this keeps both, in one file, with no player to install.
-        self.loop_html_btn = _btn("🌐 Save loop", self.save_html, width=110,
-                                  kind="outline")
-        self.loop_html_btn.setToolTip(
-            "Save this loop as a single self-contained web page — scrub, step, "
-            "rock, and blink any two frames against each other. Works with no "
-            "network and nothing installed, so it can be emailed as-is.")
-        acl.addWidget(self.loop_html_btn)
+        # NO "SAVE LOOP" HERE. It baked the frames into a self-contained web
+        # page and then OPENED that page -- a couple of minutes' encoding to
+        # put a second window in front of the reader showing the loop they
+        # were already scrubbing. The player on this bar is that page, and
+        # the frames are already on disk for 💾 Save on the bar above.
         v.addWidget(self.controls)
 
         self._timer = QTimer(self)
@@ -10100,56 +11774,6 @@ class AnimPlayer(QWidget):
         self._show(self._idx)
 
     # -- the loop as a file --------------------------------------------------
-    def save_html(self):
-        """Bake the current loop into one shareable HTML page.
-
-        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
-        re-encoding it takes a few seconds, which on the UI thread reads as the
-        app having hung mid-loop."""
-        paths = list(self._paths)
-        if len(paths) < 2:
-            self.owner._info("No loop to save",
-                             "Load an animation into the preview first.")
-            return
-        out_dir = self._dir or os.path.dirname(paths[0])
-        out_path = os.path.join(out_dir, "loop.html")
-        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
-        self.loop_html_btn.setEnabled(False)
-        self.loop_html_btn.setText("Saving…")
-        fps = self._fps
-
-        def _work():
-            # sig_invoke is the app's existing way back onto the GUI thread;
-            # no new signals needed for a one-shot job like this.
-            try:
-                import fb_loop_web
-                info = fb_loop_web.emit(
-                    out_path, paths,
-                    meta={"title": title,
-                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
-                    fps=fps)
-                self.owner.sig_invoke.emit(lambda: self._on_saved(info))
-            except Exception as e:                              # noqa: BLE001
-                msg = f"{type(e).__name__}: {e}"
-                self.owner.sig_invoke.emit(lambda: self._on_failed(msg))
-
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _reset_loop_btn(self):
-        self.loop_html_btn.setEnabled(True)
-        self.loop_html_btn.setText("🌐 Save loop")
-
-    def _on_saved(self, info):
-        """Opening the page IS the confirmation, so there is no dialog to
-        dismiss; what the export actually did (re-encoded? scaled?) rides in
-        the page's own header rather than in a message the user loses."""
-        self._reset_loop_btn()
-        self.owner._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
-
-    def _on_failed(self, msg):
-        self._reset_loop_btn()
-        self.owner._info("Could not save the loop", msg)
-
     def open_mp4(self):
         if self._mp4 and os.path.exists(self._mp4):
             try:
@@ -10176,6 +11800,72 @@ class AnimPlayer(QWidget):
             "MP4 not available",
             f"{note}\n\nThe PNG frames are still here:\n{frames_dir}"
             + (f"\n\n{fix}" if fix else ""))
+
+
+def _find_ffmpeg():
+    """ffmpeg on PATH, else the one imageio-ffmpeg ships, else None."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def encode_loop_mp4(paths, fps, out_path):
+    """Encode `paths` (in order) into an H.264 MP4 at `fps`: (mp4, note).
+
+    The frames need not share a folder or a numbering — a pre-built fan is
+    filed in pieces — so ffmpeg reads them through a concat list. The framing
+    and the encoder settings are fb_anim's, the same every engine's
+    _finish_animation gives a rendered loop. An existing MP4 newer than every
+    frame is reused."""
+    import fb_anim
+    paths = [str(p) for p in paths if p and os.path.exists(str(p))]
+    if not paths:
+        return "", "No frames on disk to encode."
+    try:
+        if (os.path.exists(out_path) and os.path.getmtime(out_path)
+                >= max(os.path.getmtime(p) for p in paths)):
+            return out_path, ""
+    except OSError:
+        pass
+    exe = _find_ffmpeg()
+    if not exe:
+        return "", ("ffmpeg not found. Install ffmpeg, or: "
+                    "pip install imageio-ffmpeg")
+    try:
+        fps = max(1, int(fps))
+    except (TypeError, ValueError):
+        fps = 8
+    vf = fb_anim.fit_filter(paths[0])
+    lst = out_path + ".txt"
+    tmp = out_path + ".part.mp4"
+    try:
+        def _q(p):
+            return os.path.abspath(p).replace("'", "'\\''")
+        with open(lst, "w", encoding="utf-8") as f:
+            for p in paths:
+                f.write(f"file '{_q(p)}'\nduration {1.0 / fps:.6f}\n")
+        cmd = ([exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                "-i", lst, "-vf", vf, "-r", str(fps)] + fb_anim.x264()
+               + ["-movflags", "+faststart", tmp])
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            err = (r.stderr or "").strip()[-300:]
+            return "", f"ffmpeg failed: {err or r.returncode}"
+        os.replace(tmp, out_path)
+        return out_path, ""
+    except Exception as e:                               # noqa: BLE001
+        return "", f"ffmpeg failed: {e}"
+    finally:
+        for junk in (lst, tmp):
+            try:
+                os.remove(junk)
+            except OSError:
+                pass
 
 
 class _Slide:
@@ -10511,8 +12201,16 @@ class ProductWindow(QWidget):
             self.stack.addWidget(self._widget_for(s))
         # Cap it, oldest first. Dropping from the front shifts every index, so
         # the slide we mean to land on is tracked as an offset from the end.
+        #
+        # The cap NEVER eats the batch it was just handed. It is there to stop
+        # the deck growing without bound across runs, not to decide which of
+        # one run's products the reader is allowed to see -- and a storm with
+        # sixteen products already made (Open N made) is exactly that ask.
+        # Dropping four of them silently is how the intensity guidance chart
+        # went missing from a sixteen-product Dujuan deck.
         from_end = len(self._slides) - first_new
-        while len(self._slides) > self.DECK_MAX:
+        keep = max(self.DECK_MAX, len(slides))
+        while len(self._slides) > keep:
             self._drop(0)
         self._rebuild_jump()
         self._goto(len(self._slides) - from_end)
@@ -11445,8 +13143,12 @@ class ManageWatchesDialog(QDialog):
         self.resize(640, 440)
         import location_watch as lw
         self._lw = lw
-        self._script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    "watch_locations.sh")
+        # From the INSTALLED tree when there is one: the cron line has to
+        # outlive app updates, and a tree under app-versions/ is deleted once
+        # a newer one replaces it (fb_appupdate). The installed tree stays.
+        self._script = os.path.join(
+            os.environ.get("FROSTBYTE_BASE_HOME")
+            or os.path.dirname(os.path.abspath(__file__)), "watch_locations.sh")
         v = QVBoxLayout(self)
         self._list_area = QScrollArea(); self._list_area.setWidgetResizable(True)
         self._list_area.setObjectName("Inset")
@@ -12245,13 +13947,85 @@ class ZoomPanImage(QWidget):
         self._press = None
         self._press_center = None
         self.on_zoom_changed = None      # owner hook: the readout and ⤢ button
+        # Owner hook for ANY move of the view, drags included -- what the
+        # radar pane's linked panes follow. on_zoom_changed stays zoom-only.
+        self.on_view_moved = None
+        self._accent = None              # a colored rim: the pane picked
+        self._fill = False               # 1x fills the pane, not fits it
+        # What rides over the frame at its own size -- names, chips,
+        # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
+        # or None for a picture that carries all of it baked in.
+        self._ov = None
+        # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
+        # notch at a time; `moving` tells the painter to reuse what it drew
+        # a moment ago for the map's lines while the view is on the way.
+        self._glide = None
+        self._glide_timer = QTimer(self)
+        self._glide_timer.setInterval(15)
+        self._glide_timer.timeout.connect(self._glide_step)
+        self.moving = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
 
+    def view(self):
+        """(zoom, cx, cy): where the view is, in frame-relative terms."""
+        return self._zoom, self._cx, self._cy
+
+    def set_view(self, zoom, cx, cy, moving=False):
+        """Put the view where another pane's is. Frame-relative, so it lands
+        on the same ground when the two frames are the same window. Does not
+        fire on_view_moved -- a follower echoing back would be a loop.
+        `moving`: the leader is mid-glide or mid-drag (see paintEvent)."""
+        z = max(1.0, min(self._MAX_ZOOM, float(zoom)))
+        was_moving, self.moving = self.moving, bool(moving)
+        if (z, cx, cy) == (self._zoom, self._cx, self._cy):
+            if was_moving and not self.moving:
+                self.update()            # settled: draw it sharp
+            return
+        before = self._zoom
+        self._zoom, self._cx, self._cy = z, float(cx), float(cy)
+        self._clamp_center()
+        self._sync_cursor()
+        self.update()
+        if z != before:
+            self._announce()
+
+    # How far a frame's shape may be from the pane's and still FILL it.
+    _FILL_SLACK = 1.25
+
+    def set_fill(self, on):
+        """At 1x, FILL the pane (crop the long way) instead of fitting the
+        whole frame in it -- but only a frame drawn near the pane's own shape
+        (the radar asks for frames of its pane's shape in steps; the sliver
+        between two steps is cropped rather than letterboxed). A frame of
+        another shape altogether, the VWP wall, is still fitted whole."""
+        on = bool(on)
+        if on == self._fill:
+            return
+        self._fill = on
+        self._clamp_center()
+        self._sync_cursor()
+        self.update()
+
+    def set_accent(self, color):
+        """A 2 px rim in `color` (or none): the linked pane the rail's next
+        product pick goes to."""
+        self._accent = QColor(color) if color else None
+        self.update()
+
+    def _moved(self):
+        if callable(self.on_view_moved):
+            try:
+                self.on_view_moved(self)
+            except Exception:                            # noqa: BLE001
+                pass
+
     # -- what is on it -----------------------------------------------------
-    def set_frame(self, pix):
+    def set_frame(self, pix, overlay=None):
         """Show `pix`, keeping wherever the view is. The loop calls this.
+        `overlay` is what the pane draws over it at its own size (see
+        fb_nexrad_view); None shows the picture as it is.
 
         Unless the picture changed SHAPE. Holding the view as a fraction of
         the frame is what lets it survive a loop at all, and it is sound while
@@ -12264,6 +14038,7 @@ class ZoomPanImage(QWidget):
         """
         was = self._aspect()
         self._pix = pix
+        self._ov = overlay
         now = self._aspect()
         if was and now and abs(now - was) > 0.01 * was:
             self.reset_view()
@@ -12278,7 +14053,12 @@ class ZoomPanImage(QWidget):
 
     def clear_frame(self):
         self._pix = None
+        self._ov = None
         self.update()
+
+    def overlay(self):
+        """The overlay drawn over the frame on screen, or None."""
+        return self._ov
 
     def set_placeholder(self, text):
         """A sentence painted where the picture goes, for as long as there is
@@ -12299,12 +14079,16 @@ class ZoomPanImage(QWidget):
     def reset_view(self):
         """Back to the whole frame. Returns whether that changed anything, so
         a caller can leave a ⤢ button gray when there is nothing to undo."""
+        self._glide = None
+        self._glide_timer.stop()
+        self.moving = False
         changed = self.is_zoomed() or self._cx != 0.5 or self._cy != 0.5
         self._zoom, self._cx, self._cy = 1.0, 0.5, 0.5
         self._sync_cursor()
         self.update()
         if changed:
             self._announce()
+            self._moved()
         return changed
 
     def _announce(self):
@@ -12317,7 +14101,8 @@ class ZoomPanImage(QWidget):
     def _sync_cursor(self):
         # An open hand says "this moves" before the user tries it, and only
         # while there is somewhere to move to.
-        self.setCursor(Qt.CursorShape.OpenHandCursor if self.is_zoomed()
+        self.setCursor(Qt.CursorShape.OpenHandCursor
+                       if self.is_zoomed() or self._fill
                        else Qt.CursorShape.ArrowCursor)
 
     # -- where the picture lands -------------------------------------------
@@ -12329,7 +14114,8 @@ class ZoomPanImage(QWidget):
         w, h = self.width(), self.height()
         if iw <= 0 or ih <= 0 or w <= 0 or h <= 0:
             return 0.0
-        return min(w / iw, h / ih)
+        near = max(iw * h, ih * w) <= self._FILL_SLACK * min(iw * h, ih * w)
+        return (max if self._fill and near else min)(w / iw, h / ih)
 
     def _placement(self):
         """(scale, ox, oy, dw, dh): where the whole frame lands, in pane px.
@@ -12338,21 +14124,14 @@ class ZoomPanImage(QWidget):
         somewhere to pan to -- and one it overflows is clamped to the frame's
         own edges, so the picture can never be dragged off the pane.
         """
-        fit = self._fit_scale()
-        if fit <= 0:
+        if self._fit_scale() <= 0:
             return None
-        scale = fit * self._zoom
-        dw, dh = self._pix.width() * scale, self._pix.height() * scale
-        w, h = self.width(), self.height()
-        if dw <= w:
-            ox = (w - dw) / 2.0
-        else:
-            ox = min(0.0, max(w - dw, w / 2.0 - self._cx * dw))
-        if dh <= h:
-            oy = (h - dh) / 2.0
-        else:
-            oy = min(0.0, max(h - dh, h / 2.0 - self._cy * dh))
-        return scale, ox, oy, dw, dh
+        # fb_nexrad_view's copy of this rule is what places a SAVED frame, so
+        # the two must never drift: this one is it.
+        return _nexrad_view().placement(
+            self._pix.width(), self._pix.height(), self.width(),
+            self.height(), self._zoom, self._cx, self._cy, self._fill,
+            self._FILL_SLACK)
 
     def _clamp_center(self):
         """Pull the stored centre back to what the pane can actually show.
@@ -12378,36 +14157,34 @@ class ZoomPanImage(QWidget):
     def paintEvent(self, _ev):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#000000"))
-        p = self._placement()
-        if p is None:
-            if self._pix is None and self._placeholder:
-                painter.setPen(QColor("#00BFFF"))
-                f = painter.font()
-                f.setPointSizeF(max(f.pointSizeF(), 11.0))
-                painter.setFont(f)
-                painter.drawText(
-                    self.rect().adjusted(60, 20, -20, -20),
-                    int(Qt.AlignmentFlag.AlignCenter
-                        | Qt.TextFlag.TextWordWrap),
-                    self._placeholder)
-            painter.end()
-            return
-        scale, ox, oy, dw, dh = p
-        iw, ih = self._pix.width(), self._pix.height()
-        w, h = self.width(), self.height()
-        sx0, sy0 = max(0.0, -ox / scale), max(0.0, -oy / scale)
-        sx1 = min(float(iw), (w - ox) / scale)
-        sy1 = min(float(ih), (h - oy) / scale)
-        if sx1 <= sx0 or sy1 <= sy0:
-            painter.end()
-            return
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
-                              self._zoom <= self._SMOOTH_TO)
-        painter.drawPixmap(
-            QRectF(ox + sx0 * scale, oy + sy0 * scale,
-                   (sx1 - sx0) * scale, (sy1 - sy0) * scale),
-            self._pix, QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+        if self._placement() is not None:
+            # The frame's visible slice, then whatever rides over it at its
+            # own size -- the one painter Save uses too (fb_nexrad_view).
+            _nexrad_view().paint(
+                painter, self.width(), self.height(), self._pix, self._ov,
+                self._zoom, self._cx, self._cy, self._fill,
+                smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
+                moving=self.moving)
+        elif self._pix is None and self._placeholder:
+            painter.setPen(QColor("#00BFFF"))
+            f = painter.font()
+            f.setPointSizeF(max(f.pointSizeF(), 11.0))
+            painter.setFont(f)
+            painter.drawText(
+                self.rect().adjusted(60, 20, -20, -20),
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                self._placeholder)
+        self._paint_rim(painter)
         painter.end()
+
+    def _paint_rim(self, painter):
+        if self._accent is None:
+            return
+        pen = QPen(self._accent)
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -12425,10 +14202,59 @@ class ZoomPanImage(QWidget):
         notches = ev.angleDelta().y() / 120.0
         if not notches:
             return
-        anchor, before = self.image_at(ev.position()), self._zoom
-        self._zoom = max(1.0, min(self._MAX_ZOOM,
-                                  self._zoom * (self._STEP ** notches)))
+        pos = QPointF(ev.position())
+        # A notch during a glide adds to where the glide was GOING, so a
+        # quick spin of the wheel lands exactly where the notches say.
+        base = self._glide["z1"] if self._glide else self._zoom
+        target = max(1.0, min(self._MAX_ZOOM, base * (self._STEP ** notches)))
+        if target == self._zoom and self._glide is None:
+            return
+        anchor = self.image_at(pos)
+        if self._GLIDE_MS <= 0 or not self.isVisible():
+            self._zoom_to(target, pos, anchor)
+            return
+        self._glide = {"t0": time.monotonic(), "z0": self._zoom,
+                       "z1": target, "pos": pos, "anchor": anchor}
+        self.moving = True
+        self._glide_timer.start()
+
+    # How long a wheel notch takes to arrive (ms), eased out. Long enough to
+    # read as motion, short enough that nobody waits on it.
+    _GLIDE_MS = 160
+
+    def _glide_step(self):
+        g = self._glide
+        if g is None:
+            self._glide_timer.stop()
+            return
+        t = min(1.0, (time.monotonic() - g["t0"]) * 1000.0 / self._GLIDE_MS)
+        e = 1.0 - (1.0 - t) ** 3
+        z = g["z0"] * (g["z1"] / g["z0"]) ** e
+        if t >= 1.0:
+            self._glide = None
+            self._glide_timer.stop()
+            self.moving = False
+            z = g["z1"]
+        self._zoom_to(z, g["pos"], g["anchor"])
+        if not self.moving:
+            self.update()                # arrived: the map drawn sharp
+
+    def finish_zoom(self):
+        """Land a glide now (where it was going)."""
+        g, self._glide = self._glide, None
+        self._glide_timer.stop()
+        self.moving = False
+        if g is not None:
+            self._zoom_to(g["z1"], g["pos"], g["anchor"])
+            self.update()
+
+    def _zoom_to(self, z, pos, anchor):
+        """Zoom to `z` about pane point `pos`, keeping frame point `anchor`
+        (image_at(pos) when the zoom began) under it."""
+        before = self._zoom
+        self._zoom = max(1.0, min(self._MAX_ZOOM, z))
         if self._zoom == before:
+            self._moved()
             return
         # Zoom about the cursor: whatever was under it stays under it, on
         # whichever axis is long enough to hold a position at all.
@@ -12438,18 +14264,21 @@ class ZoomPanImage(QWidget):
                 _s, _ox, _oy, dw, dh = p
                 w, h = self.width(), self.height()
                 if dw > w:
-                    self._cx = (w / 2.0 - (ev.position().x() - anchor[0] * dw)) / dw
+                    self._cx = (w / 2.0 - (pos.x() - anchor[0] * dw)) / dw
                 if dh > h:
-                    self._cy = (h / 2.0 - (ev.position().y() - anchor[1] * dh)) / dh
+                    self._cy = (h / 2.0 - (pos.y() - anchor[1] * dh)) / dh
         else:
             self._cx = self._cy = 0.5
         self._clamp_center()
         self._sync_cursor()
         self.update()
         self._announce()
+        self._moved()
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
+            if self._glide is not None:
+                self.finish_zoom()
             self._press = ev.position()
             self._press_center = (self._cx, self._cy)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -12469,7 +14298,9 @@ class ZoomPanImage(QWidget):
         self._cx = self._press_center[0] - d.x() / max(dw, 1.0)
         self._cy = self._press_center[1] - d.y() / max(dh, 1.0)
         self._clamp_center()
+        self.moving = True
         self.update()
+        self._moved()
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
@@ -12477,11 +14308,284 @@ class ZoomPanImage(QWidget):
             return
         self._press = None
         self._sync_cursor()
+        if self.moving:
+            self.moving = False
+            self.update()                # let go: the map drawn sharp
+            self._moved()
         ev.accept()
 
     def mouseDoubleClickEvent(self, ev):
         self.reset_view()
         ev.accept()
+
+    def event(self, ev):
+        # Point at a warning, statement or watch and the pane says what it
+        # is: the product, its id and expiry, what it warns of. Anywhere
+        # else, the pane's own tooltip (the house gesture).
+        if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
+            text = self.hazards_at(ev.pos())
+            if text:
+                from PyQt6.QtWidgets import QToolTip
+                QToolTip.showText(ev.globalPos(), text, self,
+                                  QRect(ev.pos().x() - 4, ev.pos().y() - 4,
+                                        8, 8))
+                return True
+        return super().event(ev)
+
+    def hazards_at(self, pos):
+        """What the polygons under pane point `pos` are, as tooltip text,
+        or "" where there are none."""
+        if self._ov is None or self._pix is None or self._pix.isNull():
+            return ""
+        at = self.image_at(QPointF(pos))
+        if at is None or not (0.0 <= at[0] <= 1.0 and 0.0 <= at[1] <= 1.0):
+            return ""
+        infos = self._ov.hit(at[0] * self._ov.W, at[1] * self._ov.H)
+        return _nexrad_view().hit_text(infos) if infos else ""
+
+
+def _nexrad_view():
+    """fb_nexrad_view: the radar pane's painter and Save's (Qt-only, and
+    light to import, but only the NEXRAD pane needs it)."""
+    import fb_nexrad_view
+    return fb_nexrad_view
+
+
+def _nexrad_frame_pixmap(path, floor):
+    """A panel frame as a pixmap, with the reader's threshold applied when
+    there is one: a pixel swap against the frame's own layers
+    (nexrad_tools.apply_floor), ~50 ms, no render. A frame without layers
+    shows as it is."""
+    if floor is not None:
+        try:
+            import nexrad_tools
+            arr = nexrad_tools.apply_floor(path, floor)
+        except Exception:                                # noqa: BLE001
+            arr = None
+        if arr is not None:
+            h, w = arr.shape[:2]
+            img = QImage(arr.tobytes(), w, h, 3 * w,
+                         QImage.Format.Format_RGB888)
+            return QPixmap.fromImage(img.copy())
+    return QPixmap(path)
+
+
+def _nexrad_floor_of(owner, code):
+    """The owner's threshold for `code`, or None -- including on a host that
+    has no threshold at all (a test's stand-in launcher borrowing the load
+    and save paths)."""
+    fn = getattr(owner, "_nexrad_thr_for", None)
+    return fn(code) if callable(fn) else None
+
+
+def _nexrad_save_view(plan, out, kind, fps, scale=1.0, progress=None):
+    """Save the loop as it is on screen (NexradSiteViewer.export_plan): each
+    frame painted the way the pane paints it -- zoom, panes, threshold,
+    labels, scale and bar -- into a scratch dir that goes after, then
+    encoded. Runs off the GUI thread: fb_nexrad_view paints QImages only."""
+    import tempfile
+    import nexrad_tools
+    with tempfile.TemporaryDirectory(prefix="fb_nexrad_save_") as tmp:
+        pngs = _nexrad_view().render_plan(plan, tmp, scale, progress)
+        return nexrad_tools.save_loop(pngs, out, kind, fps)
+
+
+class _NexradLinkedPane:
+    """One of the radar pane's extra panes (dual / quad view, the way
+    Supercell Wx splits its map): another product of the same site, its own
+    --panel lane, its own loop -- but no clock of its own. It shows whichever
+    of its scans goes with the time the MAIN pane is on (the latest at or
+    before it), and its view follows the main pane's zoom, so a couplet on
+    velocity sits on the hook on reflectivity. Every pane draws the same
+    300 km window (radar_nexrad --view-km) for that to hold pixel for pixel.
+
+    Owns display and its lane; WHAT to load comes from the launcher."""
+
+    _PIX_CACHE_MAX = 24
+
+    def __init__(self, owner, img):
+        self.owner = owner
+        self.img = img
+        self.tag = _nexrad_pane_tag(img)
+        self.code = ""
+        self.sig = None               # what this pane holds (launcher's key)
+        self.frames = []              # [(valid_iso, path)] oldest -> newest
+        self.pix = {}
+        self.depth = 0
+        self.proc = None
+        self.buf = ""
+        self.refreshing = False
+        self.problem = ""
+        self.shown = None             # path on screen
+        self.floor = None             # the threshold, applied on display
+
+    def set_floor(self, floor):
+        """A new threshold: redraw what is up from the frames already held."""
+        if floor == self.floor:
+            return
+        self.floor = floor
+        self.pix.clear()
+        path, self.shown = self.shown, None
+        if path is not None:
+            self.owner._sync_pane(self)
+
+    # -- the lane --------------------------------------------------------
+    def begin(self, code, depth, sig):
+        self.stop()
+        self.code = code
+        self.sig = sig
+        self.frames = []
+        self.pix.clear()
+        self.depth = int(depth or 0)
+        self.refreshing = False
+        self.problem = ""
+        self.shown = None
+        self.img.clear_frame()
+        self.img.set_placeholder(f"loading {code}…")
+        self.tag.setText(code)
+        self.tag.adjustSize()
+
+    def refresh(self):
+        """Newer scans onto what is up; nothing cleared (the main pane's
+        catch-up, for this pane)."""
+        self.refreshing = True
+        self.problem = ""
+
+    def spawn(self, starter, program, args):
+        proc = QProcess(self.owner)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._read)
+        proc.finished.connect(self._finished)
+        self.proc = proc
+        self.buf = ""
+        starter(proc, program, args)
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _read(self):
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            self.buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        batch = []
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            line = line.strip()
+            if line.startswith("PANEL_FRAME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    batch.append((parts[1], parts[2]))
+            elif line.startswith("PANEL_ERROR "):
+                self.problem = line[len("PANEL_ERROR "):].strip()
+            elif line.startswith("PANEL_DONE"):
+                self.finish()
+        if batch:
+            self.add_frames(batch)
+
+    def _finished(self, _code=0, _status=None):
+        self.proc = None
+        try:
+            self.finish()
+        except RuntimeError:
+            pass        # the pane's widgets went first (app teardown)
+
+    def finish(self):
+        if self.refreshing:
+            self.refreshing = False
+            extra = len(self.frames) - self.depth
+            if self.depth > 0 and extra > 0:
+                for _v, p in self.frames[:extra]:
+                    self.pix.pop(p, None)
+                del self.frames[:extra]
+                self.owner._sync_pane(self)
+        if not self.frames:
+            self.img.set_placeholder(
+                f"{self.code}: {self.problem}" if self.problem else
+                (f"{self.code}: nothing came back from the radar renderer"
+                 if self.proc is None else f"loading {self.code}…"))
+
+    # -- display -----------------------------------------------------------
+    def add_frames(self, frames):
+        have = {p for _v, p in self.frames}
+        new = [(v or "", p) for v, p in frames if p not in have]
+        if not new:
+            return
+        self.frames.extend(new)
+        self.frames.sort(key=lambda vp: vp[0])
+        self.owner._sync_pane(self)
+
+    def frame_at(self, valid_iso):
+        """(valid, path) of the scan that goes with the main pane's time: the
+        latest at or before it (the one a reader would have been looking at
+        then), else the oldest held. No main time yet: the newest. None
+        with nothing held."""
+        if not self.frames:
+            return None
+        idx = len(self.frames) - 1
+        if valid_iso:
+            idx = 0
+            for i, (v, _p) in enumerate(self.frames):
+                if v and v <= valid_iso:
+                    idx = i
+        return self.frames[idx]
+
+    def show_at(self, valid_iso):
+        """Show frame_at(valid_iso)."""
+        got = self.frame_at(valid_iso)
+        if got is None:
+            return
+        valid, path = got
+        when = NexradSiteViewer._fmt_valid(valid)
+        self.tag.setText(f"{self.code}  {when}" if when else self.code)
+        self.tag.adjustSize()
+        _place_pane_tag(self.img, self.tag)
+        if path == self.shown:
+            return
+        pm = self.pix.get(path)
+        if pm is None:
+            pm = _nexrad_frame_pixmap(path, self.floor)
+            if len(self.pix) >= self._PIX_CACHE_MAX:
+                self.pix.pop(next(iter(self.pix)))
+            self.pix[path] = pm
+        if pm.isNull():
+            return
+        first = self.shown is None and self.img._pix is None
+        self.shown = path
+        self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+        if first:
+            self.owner._adopt_view(self.img)
+
+
+def _nexrad_pane_tag(img):
+    """The product/time chip in a linked pane's top-right corner. Scans of
+    different products are minutes apart, so each pane says its own time."""
+    tag = QLabel(img)
+    tag.setStyleSheet("background:rgba(0,0,0,175); color:#e6f7ff;"
+                      "font-family:monospace; font-size:11px;"
+                      "padding:2px 6px; border:1px solid #1e2833;")
+    tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+    tag.hide()
+    return tag
+
+
+def _place_pane_tag(img, tag):
+    tag.adjustSize()
+    tag.move(max(0, img.width() - tag.width() - 8), 8)
+    tag.raise_()
 
 
 class NexradSiteViewer(QWidget):
@@ -12549,11 +14653,39 @@ class NexradSiteViewer(QWidget):
         # looked at is often one county of it.
         self._img = ZoomPanImage()
         self._img.on_zoom_changed = self._on_zoom_changed
+        self._img.on_view_moved = self._follow_view
         self._img.setToolTip(
             "Scroll to zoom, drag to pan, double-click to reset.\n"
             "The zoom stays put as the loop plays and as new scans land, so "
-            "you can sit on a storm and watch it move.")
-        v.addWidget(self._img, 1)
+            "you can sit on a storm and watch it move.\n"
+            "Point at a warning or statement box to see what it is.")
+        # Single, dual or quad: the main pane at top-left, the linked panes
+        # (_NexradLinkedPane) beside and under it. They are built on first
+        # use; single view is exactly the pane it always was.
+        self.on_pane_picked = None     # launcher hook: (index) a pane was clicked
+        self._panes = []               # linked panes, main pane excluded
+        self._pane_count = 1
+        self._active = 0
+        self._code = ""
+        self._grid_host = QWidget()
+        self._grid = QGridLayout(self._grid_host)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(2)
+        self._grid.addWidget(self._img, 0, 0)
+        self._img_tag = _nexrad_pane_tag(self._img)
+        v.addWidget(self._grid_host, 1)
+        # The pane's SHAPE, in the steps the renderer draws (radar_nexrad
+        # --aspect): frames are made wider than tall to match it instead of
+        # a square scan letterboxed in a wide pane. A resize that crosses a
+        # step tells the launcher once it settles; it re-renders.
+        self._img.set_fill(True)
+        self.on_shape_changed = None   # launcher hook: the step changed
+        self._aspect = 1.0
+        self._pane_h = 650
+        self._shape_timer = QTimer(self)
+        self._shape_timer.setSingleShot(True)
+        self._shape_timer.setInterval(700)
+        self._shape_timer.timeout.connect(self._shape_settled)
         # COD's six side buttons (site map, warnings, ?, !, share, save),
         # down the scan's left edge. The launcher answers them: it owns
         # what is loaded. See fb_nexrad_tools_gui.
@@ -12602,6 +14734,11 @@ class NexradSiteViewer(QWidget):
         self._fit_btn = _mk("⤢", self._img.reset_view,
                             "Back to the whole scan (or double-click it)")
         self._fit_btn.setEnabled(False)
+        # The satellite map's ⧉, for the same reason: the radar pane shares
+        # its tab with the rail, and a quad view wants a whole screen.
+        self._pop_btn = _mk("⧉", lambda: self.set_popped_out(
+            not self.popped_out()), "")
+        self._pop_btn.setToolTip(self._POP_TIPS[False])
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setStyleSheet(
             "QSlider::groove:horizontal { background:#0a3742; height:8px; }"
@@ -12629,10 +14766,277 @@ class NexradSiteViewer(QWidget):
         bv.addLayout(row)
         v.addWidget(bar)
 
+    ASPECTS = (1.0, 1.5, 2.0, 2.5)
+    # ...and the pane's height, in steps, which the frames are DRAWN for
+    # (radar_nexrad --pane-h): type and lines at their true size on screen
+    # instead of a 1150 px frame shrunk 3x (the Charts page's pane look).
+    HEIGHTS = (300, 400, 500, 650, 850, 1100)
+
+    @classmethod
+    def height_step(cls, h):
+        return min(cls.HEIGHTS, key=lambda s: abs(math.log(max(h, 1) / s)))
+
+    def pane_h(self):
+        return self._pane_h
+
+    def set_pane_h(self, h):
+        self._pane_h = h if h in self.HEIGHTS else 650
+
+    @classmethod
+    def aspect_step(cls, w, h):
+        """The drawable shape nearest a w x h pane (nearest by ratio)."""
+        if w <= 0 or h <= 0:
+            return 1.0
+        r = max(1.0, w / h)
+        return min(cls.ASPECTS, key=lambda a: abs(math.log(r / a)))
+
+    def aspect(self):
+        """The step the frames should be drawn at. Held, not measured, while
+        the pane is not laid out (hidden, or still building): a 200 px
+        stand-in says nothing about the shape it will have."""
+        return self._aspect
+
+    def set_aspect(self, a):
+        self._aspect = a if a in self.ASPECTS else 1.0
+
+    def _shape_settled(self):
+        w, h = self._img.width(), self._img.height()
+        if not self.isVisible() or w < 300 or h < 150:
+            return
+        a, ph = self.aspect_step(w, h), self.height_step(h)
+        if (a, ph) != (self._aspect, self._pane_h):
+            self._aspect, self._pane_h = a, ph
+            if self.on_shape_changed is not None:
+                self.on_shape_changed(a)
+
     def eventFilter(self, obj, ev):
+        if "_panes" not in self.__dict__:
+            # Torn down (or not built yet): a child's last events still
+            # come through here while the wrapper is being collected.
+            return False
         if obj is self._img and ev.type() == QEvent.Type.Resize:
             self._place_tools()
+            self._shape_timer.start()
+        if ev.type() == QEvent.Type.Resize:
+            for img, tag in self._pane_tags():
+                if obj is img:
+                    _place_pane_tag(img, tag)
+        elif (ev.type() == QEvent.Type.MouseButtonPress
+              and self._pane_count > 1):
+            imgs = [self._img] + [p.img for p in self._panes]
+            if obj in imgs:
+                self.pick_pane(imgs.index(obj))
         return super().eventFilter(obj, ev)
+
+    # ---- pop out --------------------------------------------------------
+    # The satellite map's ⧉ Pop out (sector_map._pop_out), for this pane:
+    # the same widget becomes its own window -- lanes, loop and zoom carry
+    # on untouched -- and the tab holds a stub that says where it went.
+    # Closing the window puts it back.
+    _POP_TIPS = {
+        False: "Open the radar as its own window — bigger, resizable, and "
+               "it can go on another screen.\nClosing the window puts it "
+               "back on this tab.",
+        True: "Put the radar back on its tab.\nClosing this window does "
+              "the same.",
+    }
+    _POP_SIZE = (1500, 1000)
+
+    def popped_out(self):
+        return getattr(self, "_popout_home", None) is not None
+
+    def popout_stub(self):
+        """What stands in the tab while the pane is away, or None."""
+        return getattr(self, "_popout_stub", None)
+
+    def set_popped_out(self, on):
+        if bool(on) != self.popped_out():
+            self._pop_out() if on else self._pop_in()
+
+    def _pop_out(self):
+        parent = self.parentWidget()
+        lay = parent.layout() if parent is not None else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if idx < 0:
+            return                      # not in a layout it can go back into
+        owner = self.window()
+        self._popout_home = (lay, idx, lay.stretch(idx))
+        stub = QFrame()
+        stub.setStyleSheet("QFrame { background:#000; }"
+                           "QLabel { color:#00BFFF; font-size:13px; }")
+        sv = QVBoxLayout(stub)
+        sv.addStretch(1)
+        lab = QLabel("The radar is open in its own window.")
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sv.addWidget(lab)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        back = QPushButton("⧉ Put it back here")
+        back.clicked.connect(lambda: self.set_popped_out(False))
+        row.addWidget(back)
+        fwd = QPushButton("Bring the window forward")
+        fwd.clicked.connect(lambda: (self.raise_(), self.activateWindow()))
+        row.addWidget(fwd)
+        row.addStretch(1)
+        sv.addLayout(row)
+        sv.addStretch(1)
+        self._popout_stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._popout_home[2])
+        # A real top-level window with its own taskbar entry and the full
+        # button set (sector_map's reasoning), parented so it dies with the
+        # app.
+        self.setParent(owner, Qt.WindowType.Window
+                       | Qt.WindowType.WindowMinimizeButtonHint
+                       | Qt.WindowType.WindowMaximizeButtonHint
+                       | Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowTitle(f"FrostByte Radar — {self._title}"
+                            if self._title else "FrostByte Radar")
+        geo = getattr(self, "_popout_geo", None)
+        if geo is not None:
+            self.setGeometry(geo)
+        else:
+            self.resize(*self._POP_SIZE)
+        self._pop_btn.setToolTip(self._POP_TIPS[True])
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _pop_in(self):
+        home = getattr(self, "_popout_home", None)
+        if home is None:
+            return
+        lay, idx, stretch = home
+        self._popout_geo = self.geometry()      # for the next pop-out
+        stub, self._popout_stub = self._popout_stub, None
+        up = not stub.isHidden() if stub is not None else True
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.hide()
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._popout_home = None
+        self._pop_btn.setToolTip(self._POP_TIPS[False])
+        # Back in the state the tab wants it in (the page may have flipped to
+        # Mosaics while it was away).
+        self.setVisible(up)
+
+    def closeEvent(self, ev):
+        if self.popped_out():
+            ev.ignore()
+            self._pop_in()
+            return
+        super().closeEvent(ev)
+
+    # ---- linked panes (dual / quad) -------------------------------------
+    _PANE_SPOTS = {1: ((0, 0),), 2: ((0, 0), (0, 1)),
+                   4: ((0, 0), (0, 1), (1, 0), (1, 1))}
+
+    def _pane_tags(self):
+        return [(self._img, self._img_tag)] + [(p.img, p.tag)
+                                               for p in self._panes]
+
+    def pane_count(self):
+        return self._pane_count
+
+    def pane(self, i):
+        """Linked pane `i` (1..3); the main pane is this viewer itself."""
+        return self._panes[i - 1]
+
+    def active_pane(self):
+        return self._active
+
+    def set_pane_count(self, n):
+        """1, 2 (side by side) or 4 (two by two). Panes put away stop their
+        lanes and drop their frames; they load again when brought back."""
+        n = n if n in self._PANE_SPOTS else 1
+        while len(self._panes) < n - 1:
+            img = ZoomPanImage()
+            img.set_fill(True)
+            img.on_view_moved = self._follow_view
+            img.setToolTip(self._img.toolTip() + "\nClick a pane to pick "
+                           "what the rail's product buttons load into it.")
+            img.installEventFilter(self)
+            self._panes.append(_NexradLinkedPane(self, img))
+        if n == self._pane_count and all(
+                self._grid.indexOf(p.img) >= 0 for p in self._panes[:n - 1]):
+            return
+        self._pane_count = n
+        for p in self._panes:
+            self._grid.removeWidget(p.img)
+        for k, p in enumerate(self._panes):
+            if k < n - 1:
+                r, c = self._PANE_SPOTS[n][k + 1]
+                self._grid.addWidget(p.img, r, c)
+                p.img.show()
+                p.tag.show()
+            else:
+                p.stop()
+                p.sig = None
+                p.frames = []
+                p.pix.clear()
+                p.shown = None
+                p.img.clear_frame()
+                p.img.hide()
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1 if n > 1 else 0)
+        self._grid.setRowStretch(0, 1)
+        self._grid.setRowStretch(1, 1 if n > 2 else 0)
+        self._img_tag.setText(f"{self._code}  {self._when}".strip())
+        _place_pane_tag(self._img, self._img_tag)
+        self._img_tag.setVisible(n > 1)
+        if self._active >= n:
+            self._active = 0
+        self._paint_accents()
+
+    def pick_pane(self, i):
+        """Make pane `i` the one the rail's next product pick loads into."""
+        i = max(0, min(int(i), self._pane_count - 1))
+        changed = i != self._active
+        self._active = i
+        self._paint_accents()
+        if changed and self.on_pane_picked is not None:
+            self.on_pane_picked(i)
+
+    def _paint_accents(self):
+        multi = self._pane_count > 1
+        for k, img in enumerate([self._img] + [p.img for p in self._panes]):
+            img.set_accent("#00BFFF" if multi and k == self._active else None)
+
+    def _follow_view(self, src):
+        """One pane's zoom or drag, onto every other pane showing the same
+        shape of frame (a VWP wall is a different picture and keeps its own)."""
+        if self._pane_count < 2:
+            return
+        z, cx, cy = src.view()
+        lead = src._aspect()
+        for img in [self._img] + [p.img for p in
+                                  self._panes[:self._pane_count - 1]]:
+            if img is not src and self._same_shape(img._aspect(), lead):
+                img.set_view(z, cx, cy, moving=src.moving)
+
+    def _adopt_view(self, img):
+        """A linked pane's first frame opens where the main pane is looking."""
+        if self._same_shape(img._aspect(), self._img._aspect()):
+            img.set_view(*self._img.view())
+
+    @staticmethod
+    def _same_shape(a, b):
+        return a is not None and b is not None and abs(a - b) <= 0.01 * b
+
+    def _sync_pane(self, pane):
+        cur = self.current_frame()
+        pane.show_at(cur[0] if cur else "")
+
+    def _sync_panes(self):
+        for p in self._panes[:self._pane_count - 1]:
+            self._sync_pane(p)
+
+    def stop_panes(self):
+        for p in self._panes:
+            p.stop()
 
     def _place_tools(self):
         """Pin the strip inside the scan's left edge, where COD puts it --
@@ -12675,6 +15079,8 @@ class NexradSiteViewer(QWidget):
         # screen stays (the view holds its own reference), and the rest
         # decode again as the loop reaches them.
         self._pix.clear()
+        for p in self._panes:
+            p.pix.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -12689,7 +15095,7 @@ class NexradSiteViewer(QWidget):
         """Whether the last load (or catch-up) has spoken its PANEL_DONE."""
         return self._done
 
-    def begin(self, title, depth=None, new_ground=True):
+    def begin(self, title, depth=None, new_ground=True, code=""):
         """A new product was picked: forget the old loop, wait for frames.
 
         `depth` is the count the rail asked for -- what a later catch-up trims
@@ -12709,6 +15115,11 @@ class NexradSiteViewer(QWidget):
         self._depth = int(depth or 0)
         self._loaded_at = time.monotonic()
         self._title = title
+        if self.popped_out():
+            self.setWindowTitle(f"FrostByte Radar — {title}")
+        self._code = str(code or "")
+        self._img_tag.setText(self._code)
+        _place_pane_tag(self._img, self._img_tag)
         self._info.setText(title)
         self._when = ""
         self._slider.setRange(0, 0)
@@ -12883,10 +15294,94 @@ class NexradSiteViewer(QWidget):
         self._play_btn.setText("▶")
 
     # ---- display ---------------------------------------------------------
+    def set_floor(self, floor):
+        """The reader's threshold for the main pane: applied as each frame
+        is shown (_nexrad_frame_pixmap), so a new value redraws the scan up
+        from the frames already here -- no render."""
+        if floor == getattr(self, "_floor", None):
+            return
+        self._floor = floor
+        self._pix.clear()
+        if 0 <= self._idx < len(self._frames):
+            self._show(self._idx)
+
+    def current_pixmap(self):
+        """The scan as it is on screen, threshold and all, or None."""
+        return self._img._pix
+
+    def export_plan(self, count=None, site="", current=False):
+        """What Save writes: the view as the reader has it. Evan wanted a
+        saved loop made "at that zoom", and it can be, because the bar comes
+        along -- zoomed or not, nothing that says what the picture is gets
+        cut off. So each saved frame is the pane grid as it stands: every
+        pane at its own zoom and threshold, each linked pane on the scan it
+        would show for that time (frame_at), each with its own bar and scale.
+
+        The newest `count` scans of the main pane (all of them by default),
+        or with `current` only the scan on screen (Copy). Returns
+        {"size": (w, h), "codes": [...], "frames": [{"valid", "name",
+        "cells": [{"rect", "path", "floor", "view", "fill"}]}]} in logical
+        px, for fb_nexrad_view.render_plan -- plain data, so the painting can
+        run off the GUI thread.
+
+        A pane that has never been laid out (nothing a reader could have
+        zoomed) saves its own frames whole, at the size they were drawn for.
+        """
+        if current:
+            cur = self.current_frame()
+            picks = [cur] if cur else []
+        else:
+            picks = list(self._frames)
+            if count:
+                picks = picks[-int(count):]
+        panes = [(self._img, None, getattr(self, "_floor", None), self._code)]
+        panes += [(p.img, p, p.floor, p.code)
+                  for p in self._panes[:self._pane_count - 1]]
+        codes = [c for _i, _p, _f, c in panes if c]
+        host = self._grid_host
+        size = (host.width(), host.height())
+        laid = (self.isVisible() and size[0] >= 50 and size[1] >= 50
+                and self._img.width() >= 50 and self._img.height() >= 50)
+        if not laid:
+            panes = panes[:1]
+            size = None
+            if picks:
+                size = _nexrad_view().natural_size(picks[-1][1])
+            size = size or (640, 480)
+        stem = "_".join(b for b in (str(site or "").lower(),
+                                    "-".join(c.lower() for c in codes)) if b)
+        frames = []
+        for k, (valid, path) in enumerate(picks):
+            cells = []
+            for img, pane, floor, _code in panes:
+                fpath = path
+                if pane is not None:
+                    got = pane.frame_at(valid)
+                    fpath = got[1] if got else None
+                if not fpath:
+                    continue
+                if laid:
+                    g = img.geometry()
+                    rect = (g.x(), g.y(), g.width(), g.height())
+                    view, fill = img.view(), img._fill
+                else:
+                    rect = (0, 0) + tuple(size)
+                    view, fill = (1.0, 0.5, 0.5), True
+                cells.append({"rect": rect, "path": fpath, "floor": floor,
+                              "view": view, "fill": fill})
+            try:
+                stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
+            except (TypeError, ValueError):
+                stamp = f"{k:04d}"
+            frames.append({"valid": valid, "cells": cells,
+                           "name": f"{stem}_{stamp}.png" if stem
+                           else f"{stamp}.png"})
+        return {"size": tuple(size), "codes": codes, "frames": frames}
+
     def _pixmap(self, path):
         pm = self._pix.get(path)
         if pm is None:
-            pm = QPixmap(path)
+            pm = _nexrad_frame_pixmap(path, getattr(self, "_floor", None))
             if len(self._pix) >= self._PIX_CACHE_MAX:
                 self._pix.pop(next(iter(self._pix)))
             self._pix[path] = pm
@@ -12911,12 +15406,18 @@ class NexradSiteViewer(QWidget):
             # Handed over at FULL resolution and placed by the view: it is the
             # zoom that decides which pixels are wanted, and pre-scaling to the
             # pane here would throw away the detail the zoom exists to reach.
-            self._img.set_frame(pm)
+            # Its overlay -- names, chips, polygons, scale, bar -- rides at its
+            # own size over whatever the zoom does to the map.
+            self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
         self._pill.setText(f"{idx + 1}/{len(self._frames)}")
         self._place_tools()
+        if self._pane_count > 1:
+            self._img_tag.setText(f"{self._code}  {self._when}".strip())
+            _place_pane_tag(self._img, self._img_tag)
+            self._sync_panes()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
@@ -13014,11 +15515,46 @@ _RENAMED_COMBO_LABELS = {
     "GOES East + West (Composite)": "Composite: GOES East+West",
     "GOES-East + Meteosat-0° (Composite)": "Composite: GOES+Meteosat",
 }
+# ...and the renames that belong to ONE picker. The CONUS sector rows offered
+# every sector under three spellings until 2026-09-20; the place name is the
+# one that stayed, and this puts a session saved under either of the other two
+# back on the same box.
+#
+# Kept OUT of the table above, which is consulted for every combo in the
+# window, because the words on the right are live labels on ANOTHER page over
+# DIFFERENT boxes: Satellite & Radar's "Midwest" is the COD crop
+# (-104..-82/36..49), not the SPC sector (-102.5..-79.5/32.75..46) -- the same
+# name, half a state off. Rewriting a satellite pick with this table would
+# reframe someone's view quietly, which is the one thing this mechanism exists
+# to avoid. That page dropped its own "SPC: ..." rows the same day and has no
+# rename at all: a session saved on one opens on the bird's default sector
+# instead, which is visible, and one pick puts it right.
+_RENAMED_SECTOR_LABELS = {
+    "NW": "Pacific Northwest", "SPC: Pacific Northwest": "Pacific Northwest",
+    "SW": "Southwest", "SPC: Southwest": "Southwest",
+    "GB": "Great Basin", "SPC: Great Basin": "Great Basin",
+    "N Plns": "Northern Plains", "SPC: Northern Plains": "Northern Plains",
+    "C Plns": "Central Plains", "SPC: Central Plains": "Central Plains",
+    "S Plns": "Southern Plains", "SPC: Southern Plains": "Southern Plains",
+    "MW": "Midwest", "SPC: Midwest": "Midwest",
+    "GL": "Great Lakes", "SPC: Great Lakes": "Great Lakes",
+    "NE": "Northeast", "SPC: Northeast": "Northeast",
+    "E Cntrl": "East Central", "SPC: East Central": "East Central",
+    "SE": "Southeast", "SPC: Southeast": "Southeast",
+}
+# Which pickers those apply to, by the ui-state key (the widget's own
+# attribute name): the Analysis row, its archive scroll, and the forecast
+# card. All three are built from _conus_sector_items().
+_RENAMED_BY_KEY = {
+    "@conus_sector": _RENAMED_SECTOR_LABELS,
+    "@conus_past_sector": _RENAMED_SECTOR_LABELS,
+    "@fcst_sector": _RENAMED_SECTOR_LABELS,
+}
 _SAT_BIRD_TIPS = {
     "Composite: GOES East+West":
         "GOES-19 and GOES-18 blended into one picture.\n"
         "North America, CONUS, Mexico, Canada, the E. Pacific basin and the\n"
-        "SPC sectors — views wider than either satellite sees well alone.",
+        "US regions — views wider than either satellite sees well alone.",
     "Composite: GOES+Meteosat":
         "GOES-19 and Meteosat 0° blended into one picture.\n"
         "The whole Atlantic basin, the tropical Atlantic (MDR) and the North\n"
@@ -13055,6 +15591,8 @@ class WeatherLauncherApp(QMainWindow):
         # opt-in rather than something an install turns on for you.
         self.goes_prefetch_enabled = False
         self._prefetch_stop = threading.Event()
+        _boot_step("setup", "Reading your settings…",
+                   "output folder, API keys, saved looks and the window frame")
         self._load_settings()
         # Resume warming if the user opted in on a previous run. Daemon thread,
         # no Qt calls, so it can start before the window is up without blocking
@@ -13297,17 +15835,37 @@ class WeatherLauncherApp(QMainWindow):
         self._build_preview_tab()
 
         # --- Jobs dock -------------------------------------------------------
-        # Its controls belong to the ribbon's last group; the dock itself sits
-        # under the tabs. (The Interactive toggle lives in the Storm Tracker
-        # row, built later in setup_specialty_plots_tab.)
-        self._jobs_toggle = QPushButton()
-        self._jobs_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._jobs_toggle.setStyleSheet(self._jobs_toggle_style(C("cyan")))
-        self._jobs_toggle.clicked.connect(self._toggle_jobs_dock)
+        # The dock sits under the tabs, with its own header above it and a
+        # copy of its controls in the ribbon's last group. (The Interactive
+        # toggle lives in the Storm Tracker row, built later in
+        # setup_specialty_plots_tab.)
+        # The dock answers to two toggles that say the same thing: the one in
+        # the ribbon, and one on the dock's OWN header at the bottom of the
+        # window. The header went away when these controls moved up to the
+        # ribbon, and Evan, 2026-09-20, looking at the bottom of the window
+        # where the jobs are: "put the minimize button back for the jobs
+        # section at the bottom." A panel you fold is folded from its own
+        # edge; hunting to the far corner of the ribbon to shut the thing you
+        # are looking at is the long way round.
+        self._jobs_toggles = []
+        self._jobs_toggle = self._make_jobs_toggle()
         clear_btn = _btn("Clear finished", self._clear_finished_jobs,
                          width=None, kind="ghost")
         self._ribbon_jobs_slot.addWidget(
             _ribbon_group([self._jobs_toggle, clear_btn], "Jobs"))
+
+        # The dock's header. It stays on screen while the dock is folded --
+        # it is the only way back -- and leaves with the last job card, so an
+        # idle window carries no empty bar.
+        self._jobs_bar = QWidget()
+        jb = QHBoxLayout(self._jobs_bar)
+        jb.setContentsMargins(PAD_S, 0, PAD_S, 0)
+        jb.setSpacing(PAD_S)
+        jb.addWidget(self._make_jobs_toggle())
+        jb.addStretch(1)
+        jb.addWidget(_btn("Clear finished", self._clear_finished_jobs,
+                          width=None, kind="ghost"))
+        outer.addWidget(self._jobs_bar)
 
         self._jobs_scroll = QScrollArea()
         self._jobs_scroll.setWidgetResizable(True)
@@ -13360,6 +15918,22 @@ class WeatherLauncherApp(QMainWindow):
                                       QSizePolicy.Policy.Preferred)
         sbar.addWidget(self._pe_helper, 1)
         sbar.addWidget(_rule(vertical=True))
+        # A new version, when there is one: a link that is only here while it
+        # has something to say ("⬆ FrostByte 0.5.6 is available" -> "Updating…
+        # 42%" -> "↻ Restart to finish updating"). A link rather than a button
+        # because a 30 px button would make this bar taller the moment it
+        # appeared -- the same reason the helper strip above stopped wrapping.
+        self._update_link = QLabel("")
+        self._update_link.setObjectName("StatusUpdate")
+        self._update_link.setTextFormat(Qt.TextFormat.RichText)
+        self._update_link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._update_link.linkActivated.connect(lambda _href: self._on_update_link())
+        self._update_link.setVisible(False)
+        sbar.addWidget(self._update_link)
+        self._update_rule = _rule(vertical=True)
+        self._update_rule.setVisible(False)
+        sbar.addWidget(self._update_rule)
         _hint = QLabel("Ctrl+K search  ·  F1 shortcuts")
         _hint.setObjectName("StatusHint")
         sbar.addWidget(_hint)
@@ -13378,19 +15952,44 @@ class WeatherLauncherApp(QMainWindow):
         # Before the tabs: the Generate buttons built below bind the handler
         # they find now, so the "used it" wrappers have to be in place first.
         self._install_recent_tracking()
+        # One boot stage per tab, each timed on its own: this is the longest
+        # stretch of the boot the bar cannot animate (nothing runs the event
+        # loop while a tab builds), so it moves in as many true steps as there
+        # are tabs rather than sitting still on one line for all of them.
+        _boot_step("tab:state", "Building State Maps…",
+                   "the state picker and its surface, upper-air and hazard "
+                   "products")
         self.setup_state_maps_tab()
         # Mesoanalysis FIRST: it builds the Browse/Products sub-tab scaffolding
         # and registers the Products page as _tab_pages["Regional Maps"], which
         # setup_regional_maps_tab then fills.
+        _boot_step("tab:meso", "Building Mesoanalysis…",
+                   "the Global Analysis globe, its parameter rack and the "
+                   "📈 Charts page")
         self.setup_mesoanalysis_tab()
+        _boot_step("tab:regional", "Building Mesoanalysis › Products…",
+                   "regional analysis and forecast pickers, by model and "
+                   "sector")
         self.setup_regional_maps_tab()
+        _boot_step("tab:satrad", "Building Satellite & Radar…",
+                   "satellite sector maps, the NEXRAD site browser and the "
+                   "radar mosaics")
         self.setup_sat_radar_tab()
+        _boot_step("tab:specialty", "Building Specialty Plots…",
+                   "Tropical, Aviation, Meteograms, Space & Astro, Climate, "
+                   "Hydrology, Snow, Damage Reports")
         self.setup_specialty_plots_tab()
+        _boot_step("tab:rest", "Building Utilities, Guides and Settings…",
+                   "text products, observations, desk calculators, the "
+                   "reference guides")
         self.setup_utilities_tab()
         self.setup_guides_tab()
         self.setup_settings_tab()
 
         # --- Navigation modernization wiring (all widgets now exist) ---------
+        _boot_step("session", "Restoring your last session…",
+                   "product search index, shortcuts, and the pickers as you "
+                   "left them")
         self._palette = None            # lazily built CommandPalette
         self._product_index = self._build_product_index()
         self._install_product_helper()
@@ -13478,6 +16077,15 @@ class WeatherLauncherApp(QMainWindow):
             # radiowx and bathy are typeset from docs/guides/*.tex in the
             # user-guide style; make_styled_guides.py rebuilds both and
             # installs the PDF + page PNGs into GUIDES/ itself.
+            if base in ("windrose", "hodograph_comparison"):
+                # No builder regenerates these two (see the cards that offer
+                # them); their pages are rendered from the PDF and tracked, so
+                # missing images mean a broken install, not an unbuilt guide.
+                self._info("Guide pages missing",
+                           f"The page images for this guide are missing from "
+                           f"{GUIDES_DIR}.\n\nThe PDF is still there — use "
+                           f"Open PDF, or reinstall to restore the pages.")
+                return
             builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
                        else "make_band_guides.py" if base.startswith("band")
                        else "make_rgb_guides.py")
@@ -14194,7 +16802,7 @@ class WeatherLauncherApp(QMainWindow):
         five, it is the same kind of thing and it belongs in the same place --
         and since the deck accumulates, a one-chart run no longer throws away
         the run before it."""
-        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        paths = [self.look_path(p) for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
         self._open_product_popup(paths, title)
@@ -14586,6 +17194,8 @@ class WeatherLauncherApp(QMainWindow):
             ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
             ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
+            ("Storm Reports (Damage)", "Specialty Plots", "damage_product", "on_run_damage"),
+            ("Damage Survey Tracks", "Specialty Plots", "damage_product", "on_run_damage"),
             ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
             ("Live Sky (animated dome)", "Specialty Plots", "astro_loc", "on_run_live_sky"),
             # The Space & Astro tab's own three pages (SpaceViewPanel). They end
@@ -14745,7 +17355,16 @@ class WeatherLauncherApp(QMainWindow):
         # Satellite & Radar
         "on_run_radar": "Radar (Rain & Storms)",
         "on_run_sat":   "Satellite Imagery",
+        # Generate the loop: the same row and the same index entry as the still.
+        "on_run_sat_anim": "Satellite Imagery",
         # Specialty Plots
+        # Damage Reports: one handler, two index entries -- the EF-rated
+        # tracks are their own, every other plate is the storm reports.
+        "on_run_damage":
+            lambda s, *a, **k: ("Damage Survey Tracks"
+                                if s.damage_product.currentText()
+                                == "Damage tracks (EF-rated)"
+                                else "Storm Reports (Damage)"),
         "on_run_tropical":      "Storm Tracker / Hurricanes",
         "on_run_7day_outlook":  "Tropical Outlook (7-Day)",
         "on_run_atl_shear":     "Tropical Wind Shear",
@@ -15025,9 +17644,21 @@ class WeatherLauncherApp(QMainWindow):
             tab = self._tab_name(self.tabs.currentIndex())
         except Exception:
             return
-        if (tab == "Mesoanalysis"
-                and self._sub_tab_name(getattr(self, "meso_subtabs", None))
-                == "Products"):
+        sub_name = self._sub_tab_name(getattr(self, "meso_subtabs", None))
+        meso = getattr(self, "_meso", None)
+        if (tab == "Mesoanalysis" and sub_name != "Products"
+                and meso is not None and hasattr(meso, "status_line")):
+            # The globe's own state, not a paragraph about the tab: the bar
+            # is one line, and "Global · 300 mb Wind Speed · live analysis"
+            # is what fits in it. The paragraph is the hover.
+            try:
+                line = meso.status_line()
+            except Exception:                                  # noqa: BLE001
+                line = ""
+            if line:
+                self._pe_helper.setText(line, tip=TAB_HINTS.get(tab))
+                return
+        if (tab == "Mesoanalysis" and sub_name == "Products"):
             text = getattr(self, "_pe_helper_product", "")
             if text:
                 gloss = PLAIN_ENGLISH.get(text, "")
@@ -15048,7 +17679,9 @@ class WeatherLauncherApp(QMainWindow):
             msg = SATRAD_SUBTAB_HINTS.get(name, TAB_HINTS.get(tab, ""))
         else:
             msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
-        self._pe_helper.setText(msg)
+        # The lead sentence on the bar, the whole paragraph on hover: these
+        # hints run to four sentences and the bar clipped them mid-word.
+        self._pe_helper.setText(_lead_sentence(msg), tip=msg)
 
     # ----------------------------------------------------------------------
     # Keyboard
@@ -15247,6 +17880,20 @@ class WeatherLauncherApp(QMainWindow):
         """Bank a successful run's duration for its product key (newest 5)."""
         self._refresh_status()
         self._update_jobs_toggle_text()   # "2 running" -> "3" as they land
+        if not ok:
+            # THE LOG OF A FAILED JOB, KEPT. fb_diag could only ever bundle
+            # the cards still on screen, and the dock drops the oldest once
+            # there are too many (_job_max) — so the run someone is reporting
+            # was routinely the one that had already scrolled off.
+            try:
+                title = (card.title_label.text()
+                         if hasattr(card, "title_label")
+                         else str(getattr(card, "_dur_key", "job")))
+                text = card.log.toPlainText() if hasattr(card, "log") else ""
+            except Exception:                            # noqa: BLE001
+                title, text = "job", ""
+            _journal(f"job: {title}", "the job failed",
+                     detail="\n".join(str(text).splitlines()[-60:]))
         t0 = getattr(card, "_dur_t0", None)
         key = getattr(card, "_dur_key", None)
         if not ok or t0 is None or key is None or getattr(card, "_dur_saved", False):
@@ -15282,6 +17929,17 @@ class WeatherLauncherApp(QMainWindow):
         box.setDetailedText(raw)
         box.exec()
 
+    def _make_jobs_toggle(self):
+        """One more button that folds the Jobs dock, registered so the text
+        and the flash reach every copy. The ribbon has one; the dock's own
+        header has the other."""
+        b = QPushButton()
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(self._jobs_toggle_style(C("cyan")))
+        b.clicked.connect(self._toggle_jobs_dock)
+        self._jobs_toggles.append(b)
+        return b
+
     @staticmethod
     def _jobs_toggle_style(color):
         return ("QPushButton { background:transparent; border:none; padding:0 2px; "
@@ -15300,8 +17958,9 @@ class WeatherLauncherApp(QMainWindow):
         pay for it. Now an empty dock takes no height at all and the first job
         spawns it back in; the manual toggle (Ctrl+J) still forces it shut over
         the top of that, which is what a user who does not want it expects."""
-        self._jobs_scroll.setVisible(bool(self._job_cards)
-                                     and not self._jobs_collapsed)
+        have = bool(self._job_cards)
+        self._jobs_scroll.setVisible(have and not self._jobs_collapsed)
+        self._jobs_bar.setVisible(have)
 
     def _set_jobs_collapsed(self, collapsed, save=True):
         """Hide/show the job-card scroller; the preview pane absorbs the
@@ -15309,9 +17968,10 @@ class WeatherLauncherApp(QMainWindow):
         self._jobs_collapsed = bool(collapsed)
         self._apply_jobs_visibility()
         self._update_jobs_toggle_text()
-        self._jobs_toggle.setToolTip(
-            "Expand the Jobs panel" if self._jobs_collapsed else
-            "Collapse the Jobs panel — the preview gets the space")
+        tip = ("Expand the Jobs panel" if self._jobs_collapsed else
+               "Collapse the Jobs panel — the preview gets the space")
+        for b in self._jobs_toggles:
+            b.setToolTip(tip)
         if save:
             try:
                 self._update_config(jobs_collapsed=self._jobs_collapsed)
@@ -15328,7 +17988,8 @@ class WeatherLauncherApp(QMainWindow):
                 color = base
             else:
                 color = bright if n % 2 else base
-            self._jobs_toggle.setStyleSheet(self._jobs_toggle_style(color))
+            for b in self._jobs_toggles:
+                b.setStyleSheet(self._jobs_toggle_style(color))
             if n > 0 and self._jobs_collapsed:
                 QTimer.singleShot(350, lambda: _tick(n - 1))
 
@@ -15350,11 +18011,13 @@ class WeatherLauncherApp(QMainWindow):
         running = sum(1 for c in self._job_cards if not getattr(c, "done", False))
         chev = "▸" if self._jobs_collapsed else "▾"
         if not n:
-            self._jobs_toggle.setText(f"{chev} Jobs")
+            text = f"{chev} Jobs"
         elif running:
-            self._jobs_toggle.setText(f"{chev} Jobs · {running} running")
+            text = f"{chev} Jobs · {running} running"
         else:
-            self._jobs_toggle.setText(f"{chev} Jobs · {n}")
+            text = f"{chev} Jobs · {n}"
+        for b in self._jobs_toggles:
+            b.setText(text)
 
     def _make_job_card(self, title, closable=True):
         card = JobCard(title, closable=closable)
@@ -15481,10 +18144,13 @@ class WeatherLauncherApp(QMainWindow):
         # The forecast fan rota is the fourth to inherit it, by adding its
         # attribute here and nothing else — which is the whole reason this is
         # one loop over names rather than four copies of the dance.
+        # A PAUSED fan piece is on no attribute: it is a stopped process in
+        # _fan_parked, and nothing but this would ever end it.
+        _fan_release_parked(self)
         for _attr in ("_globe_auto_proc", "_globe_watch_proc",
                       "_globe_overlay_proc",
                       "_globe_frame_proc", "_fan_proc", "_ana_proc",
-                      "_satrad_boot_warm", "_nexrad_proc"):
+                      "_save_proc", "_satrad_boot_warm", "_nexrad_proc"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -15569,6 +18235,13 @@ class WeatherLauncherApp(QMainWindow):
                 os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
             except OSError:
                 pass
+        # ...and everything the list above does not name: every rota's
+        # heartbeat and every lane a PANEL owns (the radar pane's dual and
+        # quad lanes, a globe's page build, the model page's proxy frames).
+        # A heartbeat left ticking kept a closed 0.5.4 building for two
+        # hours; a lane left running is killed by Qt's teardown later, into
+        # widgets already gone. See _stop_lanes.
+        _stop_lanes(self)
         super().closeEvent(ev)
 
     def _close_job_card(self, card):
@@ -15791,6 +18464,122 @@ class WeatherLauncherApp(QMainWindow):
         dest = os.path.join(dest_dir, name)
         shutil.copy2(src, dest)
         return dest
+
+    # ------------------------------------------------------------------
+    # SAVE, AT FULL SIZE. The Charts page's frames are drawn for its pane
+    # (fb_pane, FB_PANE=1 in both of its lanes): 0.7 of the plate's inches and
+    # about 2000 px across, so that ten-point town names can be read in a pane
+    # 630 px tall. That is the right picture to LOOK at and the wrong one to
+    # KEEP -- Evan, 2026-09-19, the same hour he asked for it: "i want to keep
+    # the big size for the rendered or saved product though. im not sure if
+    # that's possible without rerendering it via a python command". It is not,
+    # and so that is what 💾 does: the hour on screen is rendered again, as the
+    # 3600 px product in the Saved look, straight into the output tree.
+    #
+    # It costs a render (about fifteen seconds; the data is already on disk,
+    # fb_fcst_cache) where a copy cost nothing, and the page says so while it
+    # waits. A lane and not a job: nothing lands on the Preview tab and no
+    # card opens, because the reader asked to keep what they are looking at,
+    # not to go somewhere else. A press is never put to the lane budget
+    # (fb_limits: a click has nobody to ask again for it).
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _still_of_fan(spec, hour, run=""):
+        """The argv that draws ONE hour of the fan `spec` describes: the
+        fan's own command with its window swapped for the hour and the two
+        loop flags taken out, so the model the blend resolved to, the sector
+        and every overlay flag are the fan's, byte for byte. Pinned to `run`
+        (the cycle the fan's frames came out of) when the recipe says Latest:
+        the chart that is saved has to be the chart that was on screen, and a
+        newer cycle may have posted since. Only forecast_maps takes --run."""
+        cmd, out, i = [str(a) for a in (spec or {}).get("command") or []], [], 0
+        if len(cmd) < 3:
+            return None
+        while i < len(cmd):
+            a = cmd[i]
+            if a == "--animate":
+                i += 1
+            elif a == "--fps":
+                i += 2
+            elif a == "--fhr":
+                out += ["--fhr", str(int(hour))]
+                i += 2
+            else:
+                out.append(a)
+                i += 1
+        if (re.fullmatch(r"\d{10}", str(run or "")) and "--run" not in out
+                and os.path.basename(out[1]) == "forecast_maps.py"):
+            out += ["--run", str(run)]
+        return out
+
+    def _save_full(self, command, done):
+        """Render `command` at full size into the output tree, then call
+        ``done(path, why)``: the chart's path, or None and the reason. False
+        (and no call) when a save is already rendering."""
+        if getattr(self, "_save_proc", None) is not None:
+            return False
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._save_proc = proc
+        self._save_out = []
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc: self._save_read(p))
+        proc.finished.connect(
+            lambda code, _st, p=proc, cb=done: self._save_done(p, code, cb))
+        cmd = [str(a) for a in command]
+        # The product's own look and the product's own place. No FB_PANE, and
+        # no scratch: this is the one run on the page that is FOR the tree.
+        env = dict(self._saved_look_env(cmd) or {})
+        env["FROSTBYTE_OUTPUT"] = fb_paths.OUTPUT_DIR
+        _start_lane(proc, cmd[0], cmd[1:], env=env)
+
+        def _reap(p=proc):
+            if getattr(self, "_save_proc", None) is p:
+                logging.warning("save lane: exceeded %d min -- killing it",
+                                SAVE_FULL_DEADLINE_S // 60)
+                try:
+                    p.kill()
+                except RuntimeError:
+                    pass
+        QTimer.singleShot(SAVE_FULL_DEADLINE_S * 1000, _reap)
+        logging.info("save lane: rendering at full size: %s",
+                     " ".join(cmd[1:]))
+        return True
+
+    def _save_read(self, proc):
+        try:
+            chunk = bytes(proc.readAllStandardOutput()).decode("utf-8",
+                                                               "replace")
+        except RuntimeError:
+            return                       # the C++ half died first
+        self._save_out.extend(chunk.splitlines())
+        del self._save_out[:-400]
+
+    def _save_done(self, proc, code, done):
+        if proc is not getattr(self, "_save_proc", None):
+            return
+        lines = list(getattr(self, "_save_out", []))
+        self._save_proc = None
+        self._save_out = []
+        try:
+            proc.deleteLater()
+        except RuntimeError:
+            pass
+        # The engine's own account of what it wrote, last one standing (a
+        # chart with a companion file names the chart last).
+        saved = [m.group(1) for ln in lines
+                 for m in [re.search(r"Saved:\s*(\S.*?\.png)\s*$", ln)] if m]
+        path = next((p for p in reversed(saved) if os.path.isfile(p)), None)
+        why = ""
+        if path is None:
+            tail = [ln for ln in lines if ln.strip()][-1:] or [""]
+            why = (f"the render exited {code}" if code else
+                   "the render finished without naming a chart")
+            logging.warning("save lane: nothing saved (%s): %s", why, tail[0])
+        try:
+            done(path, why)
+        except Exception:                                 # noqa: BLE001
+            logging.exception("save lane: the page's answer failed")
 
     @staticmethod
     def _copy_loop_frames(paths, dest_dir):
@@ -16760,11 +19549,15 @@ class WeatherLauncherApp(QMainWindow):
                               out_root=self._job_out_root(),
                               extra_env=look_env)
         # A loop is filed in the fan index only when it drew the look the
-        # index holds: the rota's frames are always minimal (FB_LITE=1, see
-        # _fan_build), and the recipe key is argv, which says nothing about
-        # the look. A Broadcast loop filed under that key would be served to
-        # the model page, and to the next Minimal Generate, as if it were one.
-        fan_look = bool((look_env or {}).get("FB_LITE"))
+        # index holds, and since 2026-09-19 no loop a person runs does. The
+        # page's fans are the PANE look (fb_pane, FB_PANE=1 in _fan_build):
+        # 0.7 of the plate's inches, drawn to be read in a 630 px pane. A
+        # person's own loop is the 3600 px product in either Saved look, and
+        # the recipe key is argv, which says nothing about any of that. Filed
+        # under the fan's key it would reach the page as twelve frames of
+        # eight-pixel type among the readable ones. (It used to be filed when
+        # it was Minimal, which was then the same picture the rota made.)
+        fan_look = False
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -16836,10 +19629,12 @@ class WeatherLauncherApp(QMainWindow):
     # --- the Saved-look choice ---------------------------------------------
     # One setting, more than one combo — the same pattern as the Interactive
     # switches above, and for the same reason: the choice governs saves from
-    # BOTH Mesoanalysis views (Browse's 💾 and Products' Generate buttons),
-    # so a control that lived on only one of them would be a mode whose
-    # switch is on another page. What's on screen in Browse is always the
-    # minimal look; this only decides how a SAVED file is styled.
+    # ONLY the Products view's Generate buttons. It governed Browse's 💾 Save
+    # too, through a twin combo on that strip, until Evan had the twin taken
+    # out (2026-09-19): "it should always be set to minimal. The broadcast
+    # option belongs in the products tab with the regular charts." Browse
+    # draws minimal and now saves minimal; this decides how a GENERATED file
+    # is styled.
     def _make_saved_look_combo(self):
         cb = QComboBox()
         for label, val in SAVED_LOOKS:
@@ -16851,15 +19646,17 @@ class WeatherLauncherApp(QMainWindow):
             "How saved files from this tab are styled.\n"
             "Broadcast (TV) — the full broadcast banner, emblem, byline and "
             "watermark every saved product historically carried.\n"
-            "Minimal — the slim in-app header instead: title, valid time, a "
-            "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
-            "Applies to the regional engines this tab launches; state maps "
-            "and specialty products keep their own look. The in-app Global Analysis "
-            "view is always minimal regardless.\n"
-            "It governs RE-RENDERS, so it has no say over a capture of the "
-            "view itself — the Tropical tab's \U0001f4f8 Screenshot, and "
-            "this tab's own \U0001f4be Save on Minimal, keep the pixels "
-            "already on screen and never re-run an engine.")
+            "Minimal — the slim in-app header instead: title, run and valid "
+            "time, FROSTBYTE, a hairline, no plate or watermark (FB_LITE=1 on "
+            "the render).\n"
+            "Applies to the regional engines, the tropical and storm products "
+            "and the whole-figure specialty plots. State maps draw their own "
+            "gel bar and keep it. The Global Analysis view is always minimal "
+            "— on screen and in what its \U0001f4be Save keeps.\n"
+            "It governs RE-RENDERS, so it has no say over a capture of a view "
+            "itself — the Tropical tab's \U0001f4f8 Screenshot and Global "
+            "Analysis's \U0001f4be Save keep the pixels already on screen and "
+            "never re-run an engine.")
         cb.currentIndexChanged.connect(
             lambda _i, w=cb: self.set_saved_look(w.currentData()))
         cb.setProperty(self._UI_STATE_SKIP, True)   # saved_look is its memory
@@ -16867,13 +19664,18 @@ class WeatherLauncherApp(QMainWindow):
         return cb
 
     def saved_look(self):
-        """The Saved-look choice: "tv" (broadcast, the default) or "minimal"."""
-        return getattr(self, "_saved_look_pref", "tv")
+        """The Saved-look choice: "minimal" (the default) or "tv" (broadcast).
+
+        Minimal by default since 2026-09-19 (Evan: "default is minimal"). It
+        is what the app itself draws everywhere — Browse, the Charts page, the
+        pre-built frames — so a saved file matching what you were looking at
+        is the unsurprising answer; the broadcast plate is the deliberate
+        pick."""
+        return getattr(self, "_saved_look_pref", "minimal")
 
     def set_saved_look(self, value):
         """Set the choice everywhere at once: state, every registered combo
-        (matched by item DATA, so fb_mapwin's twin labels can't drift it),
-        and settings.json."""
+        (matched by item DATA, not by label), and settings.json."""
         value = "minimal" if value == "minimal" else "tv"
         self._saved_look_pref = value
         for cb in self._saved_look_combos:
@@ -16888,18 +19690,48 @@ class WeatherLauncherApp(QMainWindow):
             pass
 
     def _saved_look_env(self, command):
-        """Extra child env for a static run, or None: FB_LITE=1 when the
-        Saved look is Minimal AND the command is one of the regional engines
-        the dropdown governs (see _MINIMAL_LOOK_SCRIPTS). Gated here — the
-        one place every static run passes through — rather than in a dozen
-        on_run_* handlers, so palette launches and reveal-and-run take the
-        same styling as a Generate click."""
-        if self.saved_look() != "minimal":
-            return None
-        script = command[1] if len(command) > 1 else ""
-        if os.path.basename(str(script)) in _MINIMAL_LOOK_SCRIPTS:
+        """Extra child env for a static run, or None.
+
+        FB_LITE=1 when the Saved look is Minimal, which makes the look a
+        property of the RENDER: the product comes out in the look you picked,
+        under its own name, and the other one does not exist.
+
+        For a day (2026-09-19) this returned None and an engine wrote BOTH
+        looks from one run, with the dropdown choosing which was opened. It
+        cost twice the disk for every product, it left anything made before
+        the twin existed opening in the look you did not ask for — and it
+        answered "make me the minimal one" by making both and choosing
+        afterwards. Evan, 2026-09-20: "whats up with this twin crap when it
+        should only be making what I'm requesting, the minimal version". The
+        broadcast plate is what you get by asking for it.
+
+        The one place every static run passes through, which is why the rota
+        lanes ask it too: a background build that ignored the dropdown would
+        leave a storm's deck half broadcast and half minimal depending on
+        which of the two got there first."""
+        if self.saved_look() == "minimal":
             return {"FB_LITE": "1"}
         return None
+
+    def look_path(self, path):
+        """`path` in the Saved look currently chosen, if that file is there.
+
+        The products name the broadcast plate and hang the minimal twin off it
+        (fb_banner.MIN_SUFFIX), so this is the one translation between "the
+        product the run reported" and "the picture to put in front of the
+        reader". Falls back to what it was handed whenever the twin is missing
+        -- an older product from before both looks existed, a state map that
+        has only ever had one, or a run that wrote its own."""
+        p = str(path or "")
+        if not p:
+            return path
+        stem, ext = os.path.splitext(p)
+        plate = stem[:-len(fb_banner.MIN_SUFFIX)] + ext \
+            if stem.endswith(fb_banner.MIN_SUFFIX) else p
+        if self.saved_look() != "minimal":
+            return plate if os.path.exists(plate) else path
+        twin = fb_banner.twin_path(plate)
+        return twin if twin and os.path.exists(twin) else path
 
     # --- the map window -----------------------------------------------
     # A second surface onto the same engines. The launcher cards produce files;
@@ -16914,9 +19746,9 @@ class WeatherLauncherApp(QMainWindow):
         inch of the window spent restating what the app already says. PRODUCTS
         is the launcher that used to be the Regional Maps tab: pickers,
         Generate, files. The two were separate tabs making two different-
-        looking products; now the LOOK of a saved file is the Saved-look
-        dropdown (Broadcast (TV) / Minimal) both views share, and the tab
-        split it used to encode is gone.
+        looking products; now Browse is minimal end to end and the LOOK of a
+        GENERATED file is the Saved-look dropdown (Broadcast (TV) / Minimal)
+        on Products, so the tab split it used to encode is gone.
 
         A first-class TAB rather than a button that opens a window, because a
         button on another tab's toolbar is a feature nobody finds. The Browse
@@ -16979,7 +19811,8 @@ class WeatherLauncherApp(QMainWindow):
                "The forecast is on the Products page's Charts page, and so "
                "is the flat chart of the same product — 🗺 Chart in "
                "Products arms it there. "
-               "💾 Save files a copy styled per the Saved-look dropdown. "
+               "💾 Save keeps exactly what is on screen, in the minimal "
+               "look — the broadcast plate is a Products Generate. "
                "Right-click the globe for the point's menu: explain the "
                "point, capture exactly this view, or render any launcher "
                "product that frames the spot.")
@@ -16994,10 +19827,10 @@ class WeatherLauncherApp(QMainWindow):
             self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
                                              self._mapwin_render)
             blay.addWidget(self._meso, 1)
-            # The strip's Saved-look combo joins the shared registry so it and
-            # the Products page's twin can never disagree (see set_saved_look).
-            self._saved_look_combos.append(self._meso.saved_look)
-            self._meso.saved_look.setProperty(self._UI_STATE_SKIP, True)
+            # NO Saved-look combo to register: the Browse strip carried a
+            # twin of the Products page's dropdown until 2026-09-19, when
+            # Evan had it removed -- that view always saves minimal, and the
+            # broadcast choice belongs on Products with the regular charts.
 
         # -- Products: the launcher, scroll-wrapped like a normal tab page --
         # (Its content can run past a short window; the Browse map cannot be
@@ -17422,7 +20255,11 @@ class WeatherLauncherApp(QMainWindow):
     # about to ask for.
 
     def _fan_index_path(self):
-        return os.path.join(PREVIEW_ROOT, "_fans.json")
+        # ".pane": the fans filed here are drawn for the page's pane (fb_pane,
+        # FB_PANE=1 in _fan_build). The 3600 px frames that "_fans.json" names
+        # are a different picture under the same recipe key; a new file is how
+        # they stop answering for it, for a pinned run as well as a Latest.
+        return os.path.join(PREVIEW_ROOT, "_fans.pane.json")
 
     def _fan_index(self):
         """recipe key -> {dir, built, fps}. A small index and not a glob of
@@ -17513,7 +20350,7 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run="", frames=None):
+                      asked=None, run="", frames=None, tried=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
         hours already filed, so nothing was), or None (nothing of THIS piece
@@ -17602,13 +20439,37 @@ class WeatherLauncherApp(QMainWindow):
         # So a declined hour is stamped and asked for again once it is older
         # than the model's cadence, the same clock the hours themselves keep;
         # and a new cycle starts with no skips at all (_fan_on_run).
+        #
+        # DECLINED IS NOT THE SAME AS LOST. `tried` is the engine's own list
+        # of the hours it set out to render (ANIM_HOURS: the asked-for range
+        # snapped to the model's ladder). An asked-for hour that is not on it
+        # was declined, and is skipped as above. One that IS on it and did
+        # not come back was lost in the rendering -- a fetch that gave up, a
+        # worker that died -- and the model posts it perfectly well: it stays
+        # missing, so the next piece asks again. Once. A second loss files it
+        # with the declined ones, or an hour that can never render would be
+        # the F213 stall all over again. (No `tried`: an engine that does not
+        # say, judged the old way.)
         have = {int(x) for x in got}
         skip = {h: at for h, at in self._fan_skips(rec, now_, stale_s).items()
                 if int(h) not in have}
+        fails = {str(h): int(n) for h, n in (rec.get("fails") or {}).items()
+                 if str(h).isdigit() and int(h) not in have}
+        on_ladder = None if tried is None else {int(h) for h in tried}
         for h in (asked or []):
-            if int(h) not in have:
-                skip.setdefault(str(int(h)), now_)
+            h = int(h)
+            if h in have:
+                continue
+            if on_ladder is not None and h in on_ladder:
+                fails[str(h)] = fails.get(str(h), 0) + 1
+                if fails[str(h)] < 2:
+                    logging.info("fan index: F%03d of %s was tried and did "
+                                 "not land — it will be asked for once more",
+                                 h, key)
+                    continue
+            skip.setdefault(str(h), now_)
         idx[key] = {"run": str(run or ""), "hours": got, "skip": skip,
+                    "fails": fails,
                     "stamps": stamps, "built": now_, "fps": int(fps or 8)}
         # Drop frames the three-day preview sweep has already taken, and any
         # product left with none — the index cannot grow forever on the
@@ -17651,10 +20512,14 @@ class WeatherLauncherApp(QMainWindow):
         The skip list keeps the cadence either way (see _fan_register): an
         hour a pinned run did not return is still asked for again once a
         cycle, since a soft-caught miss looks the same as a hole in the
-        model's ladder."""
+        model's ladder.
+
+        WHOSE cadence: the fan's own model, read off `key` (_fan_cadence),
+        not the model on the card -- idle time builds fans that are not on
+        screen."""
         if "--run" in str(key or "").split():
             return float("inf")
-        return self._fan_refresh_s()
+        return _fan_cadence(key)
 
     def _fan_lookup(self, key, max_age=None):
         """{hour: frame path} for `key`, or None when nothing usable is filed.
@@ -17694,38 +20559,60 @@ class WeatherLauncherApp(QMainWindow):
                 "run": str(rec.get("run") or "")}
 
     _FAN_SERVED_MP4_NOTE = (
-        "This loop was pre-built in the background, which makes the frames "
-        "and not an MP4. \U0001f310 Save loop keeps it as one shareable page. "
-        "An MP4 comes with a loop that Generate renders, which it always "
-        "does with Saved look on Broadcast.")
+        "This loop was pre-built in the background and its MP4 could not be "
+        "encoded from the frames.")
 
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
 
         The same road a finished --animate run takes, because it IS one — the
-        only difference is that nobody waited for it. The status line says how
+        only difference is that nobody rendered it. The status line says how
         old it is rather than pretending it is new: a fan from the last cycle
         is a perfectly good thing to browse, and a person reading a forecast is
-        owed the age of what they are reading."""
+        owed the age of what they are reading.
+
+        WITH ITS MP4. The rota never encodes one, and serving the frames bare
+        answered "Generate the loop + MP4" with a loop and a box saying there
+        was no MP4 ("why you'd say hey this makes an mp4 just to turn around
+        and say just kidding", Evan, 2026-09-21). The frames are already on
+        disk, so the MP4 is an ffmpeg pass off the GUI thread — seconds, not
+        a render — and the loop lands once it is done."""
         # ORDERED BY HOUR, across however many pieces the rota built it in.
         want = [h for h in (spec.get("hours") or []) if h in warm["hours"]]
         paths = [warm["hours"][h] for h in want]
         mins = int(warm["age"] // 60)
-        # NO `key=` on purpose, so this does not re-file the fan. Registering
-        # again would stamp it built-now every time it was looked at, and a fan
-        # you keep opening would never age out of its model's cycle — it would
-        # just quietly become last night's run wearing today's timestamp.
-        # NO MP4 either, and the loop says so in its own words: the rota
-        # never encodes one, and "Open MP4" on a served fan otherwise told
-        # the reader to go and install ffmpeg.
-        self._on_anim_result(
-            os.path.dirname(paths[0]) if paths else "", len(paths),
-            warm["fps"], "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
-            tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
+        # the rate that was ASKED for, not the one the rota happened to
+        # file the frames at
+        fps = spec.get("fps") or warm["fps"]
+        age = "just now" if mins < 2 else f"{mins} min ago"
+        out = ""
+        if paths:
+            tag = (f"F{want[0]:03d}-F{want[-1]:03d}_{len(want)}f_{fps}fps"
+                   if want else f"{len(paths)}f_{fps}fps")
+            out = os.path.join(os.path.dirname(paths[0]), f"loop_{tag}.mp4")
+
+        def _land(result):
+            mp4, note = result if result else ("", self._FAN_SERVED_MP4_NOTE)
+            # NO `key=` on purpose, so this does not re-file the fan.
+            # Registering again would stamp it built-now every time it was
+            # looked at, and a fan you keep opening would never age out of
+            # its model's cycle.
+            self._on_anim_result(
+                os.path.dirname(paths[0]) if paths else "", len(paths), fps,
+                mp4, "" if mp4 else note, spec["label"], None,
+                tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
+            self._flash_status(
+                f"\U0001f39e {spec['label']} — frames pre-built {age}"
+                + (", MP4 encoded." if mp4
+                   else f", no MP4: {note}"))
+
+        if not paths:
+            _land(("", "The pre-built fan had no frames on disk."))
+            return
         self._flash_status(
-            f"\U0001f39e {spec['label']} — pre-built "
-            + ("just now" if mins < 2 else f"{mins} min ago")
-            + ", no render and no MP4. Scrub it and keep the hour you want.")
+            f"\U0001f39e {spec['label']} — frames pre-built {age}; "
+            f"encoding the MP4…")
+        self._run_ai(lambda: encode_loop_mp4(paths, fps, out), _land)
 
     def _fan_aim(self, force=False):
         """Point the rota at what is ON SCREEN, now.
@@ -17739,12 +20626,13 @@ class WeatherLauncherApp(QMainWindow):
         much of the old product was still rendering. From the desk that is
         indistinguishable from "this one doesn't load".
 
-        Two things happen here and nothing else. The settle is SPENT: it
-        exists for picker bursts — a region change cascading into the product
-        and the range — and a person clicking a product is not a burst. And a
-        build in flight for a DIFFERENT product is killed, because it is no
-        longer what anyone is looking at; the pieces it already filed keep
-        (they file as they land), and only the piece in progress is lost."""
+        The settle is SPENT: it exists for picker bursts — a region change
+        cascading into the product and the range — and a person clicking a
+        product is not a burst. A build in flight for a DIFFERENT model is
+        PAUSED (SIGSTOP), not killed: the window it was already downloading
+        stays in that process, off the wire, and comes back when this model
+        is caught up or the page is idle. A process that has no pid yet
+        cannot be paused, and is killed as before."""
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -17752,18 +20640,40 @@ class WeatherLauncherApp(QMainWindow):
         if spec is None:
             return
         self._fan_seen = (spec["key"], 0.0)        # settled, as of now
+        _fan_note_recent(self, spec, _fan_card_model(self))
+        if (getattr(self, "_fan_proc", None) is None
+                and _fan_unpark(self, spec["key"])):
+            return
         busy = getattr(self, "_fan_spec", None)
         proc = getattr(self, "_fan_proc", None)
         if proc is not None and busy and busy.get("key") != spec["key"]:
-            logging.info("fan rota: re-aiming at %s — dropping the piece of "
-                         "%s still rendering", spec["label"], busy["label"])
+            logging.info("fan rota: re-aiming at %s — pausing %s",
+                         spec["label"], busy["label"])
+            # The model we are going TO may already be the paused one. Lift
+            # it out before parking, or parking a second piece would kill it.
+            held = (getattr(self, "_fan_parked", None) or {}).pop(
+                spec["key"], None)
+            if _fan_park(self):
+                if held:
+                    self._fan_parked[spec["key"]] = held
+                    if _fan_unpark(self, spec["key"]):
+                        return
+                self._fan_tick(asked=True)
+                return
+            if held is not None:
+                parked = getattr(self, "_fan_parked", None)
+                if parked is None:
+                    parked = self._fan_parked = {}
+                parked[spec["key"]] = held
             try:
-                proc.kill()          # _fan_done re-ticks onto the new aim
+                proc.kill()          # not up yet: _fan_done re-ticks
             except (RuntimeError, AttributeError):
                 # RuntimeError: the C++ half died first. AttributeError: a
                 # stand-in process object, which fb_limits.start_lane
                 # documents as a thing callers may hand it.
                 self._fan_proc = None
+                if held is not None and _fan_unpark(self, spec["key"]):
+                    return
                 self._fan_tick(asked=True)
             return
         if getattr(self, "fan_prebuild_enabled", False) or force:
@@ -17799,6 +20709,9 @@ class WeatherLauncherApp(QMainWindow):
         This lane still runs one child at a time, so a click costs at most
         one render over the budget.
         """
+        # A pause held past its welcome is let go first, whatever else this
+        # tick decides (FAN_PARK_MAX_S).
+        _fan_expire_parked(self)
         # A PLEDGE is a ↻ Build press, and it covers the WHOLE fan (see
         # fb_codmodels._build_fan): every piece of a pledged fan starts as the
         # click it came from, until the fan is whole.
@@ -17817,11 +20730,19 @@ class WeatherLauncherApp(QMainWindow):
         # them load automatically. i shouldn't have to tell you this."
         if getattr(self, "_runners", None):
             return                       # the user is running something
+        # On Analysis the forecast piece stays paused (_fan_unaim). It is not
+        # resumed here: the chart on that side owns the link. Idle fill runs
+        # once the reader is back on Forecast and the model there is caught up.
+        if _charts_side(self) == "Analysis":
+            return
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
             return              # the window went away under a late signal
         if spec is None:
+            # Nothing on screen to build (a product this model cannot draw):
+            # that is idle time, not a reason to sit on it.
+            _fan_idle(self)
             return
         key = spec["key"]
         if key in pledged:
@@ -17854,23 +20775,35 @@ class WeatherLauncherApp(QMainWindow):
         # definition. See _fan_aim.
         if seen_at and now - seen_at < FAN_SETTLE_S:
             return
+        _fan_note_recent(self, spec, _fan_card_model(self))
         if spec["frames"] > FAN_MAX_FRAMES:
             pledged.discard(key)
+            _fan_idle(self)              # this one will not build; others may
             return
         cool = getattr(self, "_fan_fail", {})
         if now < cool.get(key, (0, 0.0))[1]:
+            _fan_idle(self)
             return
         piece = self._fan_next_piece(spec)
         if piece is None:
             pledged.discard(key)         # whole: the press is answered
-            return                       # every hour of it is already built
+            # This model is caught up, aim or not. A paused model may use
+            # the lane; _fan_idle does nothing when pre-build is off.
+            _fan_idle(self)
+            return
+        if _fan_unpark(self, key):
+            return                       # this model was paused mid-piece
         if not asked and not _may_start_lane(who="fan"):
             return
+        if not asked and _ana_click_in_flight(self):
+            return                       # an analysis someone clicked goes first
         self._fan_build(piece)
 
     def _fan_next_piece(self, spec):
-        """The next run to make: up to FAN_CHUNK hours the fan is still
-        missing, oldest first, as a spec of its own. None when it is whole.
+        """The next run to make: the hours the fan is still missing, oldest
+        first, a piece at a time, as a spec of its own. None when it is
+        whole. FAN_CHUNK hours while the grid is empty, FAN_CHUNK_LATER
+        once it has something in it.
 
         OLDEST FIRST because that is where a person starts reading a run —
         F000 is the analysis they are checking the model against, and a grid
@@ -17885,14 +20818,49 @@ class WeatherLauncherApp(QMainWindow):
                    if h not in warm["hours"] and h not in skip]
         if not missing:
             return None
-        want = missing[:FAN_CHUNK]
+        # The first piece of an empty grid is short (it is the one being
+        # waited for); after that, longer pieces to pay the per-run startup
+        # half as often. See FAN_CHUNK_LATER.
+        chunk = FAN_CHUNK if not warm["hours"] else FAN_CHUNK_LATER
+        # ...and only as far as the next hour already BUILT: a piece is one
+        # range, and one reaching across built hours draws them all again
+        want = _fan_leading_run(missing, warm["hours"], chunk)
         a, b = want[0], want[-1]
         step = spec.get("step", 1)
         if a == b:
             b = a + step                 # --animate needs a RANGE, not an hour
         # The WHOLE fan's lead, so the piece runs the model the fan names and
         # files under the fan's own key (see _fcst_anim_spec).
-        return self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
+        piece = self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
+        # ...and THE PIECE AFTER IT, named now, as the --fhr it will be asked
+        # with. The engine's parent process idles while its pool renders, and
+        # spends that fetching this window into the on-disk caches, so the
+        # next piece opens on its data instead of on half a minute of UCAR
+        # (forecast_maps._start_next_piece_prefetch). Only a hint: a fan that
+        # is re-aimed, or a piece that comes back short, just fetches as it
+        # always did. That piece is a later one by definition, so it is
+        # FAN_CHUNK_LATER long whatever this one was — the hint has to name
+        # the window the next run will actually ask for, or it prefetches
+        # half of it.
+        after = _fan_leading_run(missing[len(want):],
+                                 set(warm["hours"]) | set(want),
+                                 FAN_CHUNK_LATER)
+        if piece is not None and after:
+            a2, b2 = after[0], after[-1]
+            if a2 == b2:
+                b2 = a2 + step
+            piece["next_fhr"] = f"{a2}-{b2}/{step}"
+        if piece is not None:
+            # What the WHOLE fan is, so a model the reader leaves can be
+            # continued later without moving the card's combos (_fan_next_of).
+            piece["fan_hours"] = list(hours)
+            piece["fan_command"] = list(spec.get("command") or [])
+            piece["fan_label"] = spec.get("label") or piece.get("label") or ""
+            try:
+                piece["model"] = self.fcst_model.currentText()
+            except (RuntimeError, AttributeError):
+                piece["model"] = spec.get("model") or ""
+        return piece
 
     def _fan_build(self, spec):
         """Run one fan in a background lane and file it when it lands.
@@ -17936,6 +20904,26 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_out = []
         self._fan_hours = []             # what the engine says it rendered
         self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
+        self._fan_tried = None           # ...and the hours it tried (ANIM_HOURS)
+        self._fan_run_at = time.time()
+        self._fan_run_s = 0.0
+        deadlines = getattr(self, "_fan_deadlines", None)
+        if deadlines is None:
+            deadlines = self._fan_deadlines = {}
+        deadlines[id(proc)] = time.time() + FAN_BUILD_DEADLINE_S
+        clock = getattr(self, "_fan_clock", None)
+        if clock is None:
+            try:
+                clock = self._fan_clock = QTimer(self)
+                clock.setInterval(5000)
+                clock.timeout.connect(lambda o=self: _fan_clock_tick(o))
+            except (RuntimeError, AttributeError):
+                clock = None
+        if clock is not None:
+            try:
+                clock.start()
+            except (RuntimeError, AttributeError):
+                pass
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._fan_read(p))
         proc.finished.connect(
@@ -17953,6 +20941,17 @@ class WeatherLauncherApp(QMainWindow):
         # 💾 Save on a frame still files it; the Saved-look dropdown governs
         # what a Generate writes, which is a different question.
         env["FB_LITE"] = "1"
+        # ...and DRAWN FOR THE PANE (fb_pane). A product is a poster, 18 inches
+        # across with ten-point town names; fit by height into a pane 630 px
+        # tall its map came out 842 px wide and those names under 8 px, by way
+        # of a JPEG shrunk twice (Evan, 2026-09-19: "its hard to read the town
+        # names"). The page's frames are laid out on 0.7 of the inches, the
+        # dead matte trimmed and the barbs halved, so the same type is half
+        # again as large against the map. Nobody's PRODUCT changes: only these
+        # lanes set this, and 💾 Save renders the hour again at full size
+        # (_save_full) because "i want to keep the big size for the rendered
+        # or saved product".
+        env["FB_PANE"] = "1"
         # ...and NO MP4: the page browses the frames, nothing plays a
         # per-piece video, and the encode was a minute of CPU and 20 MB of
         # disk beside every twelve frames (forecast_maps honors the flag).
@@ -17962,6 +20961,10 @@ class WeatherLauncherApp(QMainWindow):
         # _live_frame_move); _fan_read files each one and the page lights
         # its square then, not when the piece lands minutes later.
         env["FB_FRAMES_LIVE"] = "1"
+        # ...and THE NEXT PIECE'S WINDOW, which the engine fetches into the
+        # on-disk caches while this piece's pool renders (_fan_next_piece).
+        if spec.get("next_fhr"):
+            env["FB_FAN_NEXT"] = str(spec["next_fhr"])
         self._fan_live = {}
         _start_lane(proc, cmd[0], cmd[1:], env=env)
         self._fan_watchdog(proc, spec)
@@ -17991,6 +20994,9 @@ class WeatherLauncherApp(QMainWindow):
         Scanned as the lines arrive rather than from a kept tail: a twelve-hour
         chunk is a few hundred lines of narration and the names would fall off
         the end of any tail short enough to be worth keeping."""
+        parked = getattr(self, "_fan_parked", None) or {}
+        if any(rec.get("proc") is proc for rec in parked.values()):
+            return                       # frozen; its buffer is the park record
         try:
             chunk = bytes(proc.readAllStandardOutput()).decode(
                 "utf-8", "replace")
@@ -18016,6 +21022,13 @@ class WeatherLauncherApp(QMainWindow):
         m = re.search(r"^ANIM_RUN (\d{10})\s*$", chunk, re.M)
         if m:
             self._fan_run = m.group(1)
+        # ...and the hours it is going to TRY (ANIM_HOURS): what is left of
+        # the asked-for range once the engine has snapped it to the model's
+        # ladder. An hour outside this list was declined; one inside it that
+        # never lands was lost. _fan_register files the two differently.
+        m = re.search(r"^ANIM_HOURS ([\d,]+)\s*$", chunk, re.M)
+        if m:
+            self._fan_tried = [int(t) for t in m.group(1).split(",") if t]
         run = getattr(self, "_fan_run", "")
         landed = False
         for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
@@ -18058,27 +21071,120 @@ class WeatherLauncherApp(QMainWindow):
             logging.warning("fan rota: could not file F%03d (%s)", hour, e)
         return True
 
+    @staticmethod
+    def _fan_complaint(lines):
+        """The engine's own last complaint out of a piece's narration, or "".
+
+        The engines log "<date> <time> ERROR <sentence>" (forecast_maps and
+        weather_maps share the format), and their refusals are written to be
+        read by a person: "...Switch the model to GEFS Ensemble." So when a
+        render produced nothing, the honest thing to put in front of the
+        reader is the engine's own sentence rather than a shrug of ours.
+
+        Three shapes, in the order they deserve to be quoted. A logged ERROR
+        is the engine saying something deliberately. An argparse refusal
+        ("invalid choice: 'thetae850'") never reaches the logger at all and
+        is the shape a WRONG COMMAND takes — which is our bug, not the
+        weather's, and the most worth surfacing. A traceback's last line is
+        the worst case and still beats silence.
+
+        Shared by both rotas (_fan_say_failed, _ana_say_failed)."""
+        rows = [ln.rstrip() for ln in (lines or []) if ln.strip()]
+        for rx, group in (
+                (re.compile(r"^\S+ \S+ (?:ERROR|CRITICAL) (.+)$"), 1),
+                (re.compile(r"^\S*[\w.]+: error: (.+)$"), 1),
+                (re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception): .+)$"), 1)):
+            for ln in reversed(rows):
+                m = rx.match(ln.strip())
+                if m and m.group(group).strip():
+                    return m.group(group).strip()
+        return ""
+
+    def _fan_say_failed(self, page, spec, lines, code, aimed_away):
+        """Tell the page a piece came back with nothing, and WHY.
+
+        A failed piece used to be a log line and a cooldown: on screen the
+        squares stayed dark, the button went back to ↻ Build, and pressing
+        it again bought another silent cooling-off — "its not saying whats
+        wrong either or even letting me know it wont build, the build button
+        just resets" (Evan, 2026-09-20). Only for the fan that is ON SCREEN:
+        a rota piece for some other product failing is not news anyone asked
+        for, and the page speaks for the product it is showing.
+
+        THE JOURNAL IS NOT SELECTIVE, though: it takes every piece that came
+        back with nothing, whichever product the reader has since moved on to
+        (fb_errlog). Who is looking decides what goes on SCREEN; it does not
+        decide what a bug report is allowed to contain."""
+        said = self._fan_complaint(lines)
+        _journal(f"fan: {spec['label']}",
+                 said or f"the piece came back with no chart (exit {code})",
+                 detail="\n".join(list(lines)[-40:]), level="WARNING")
+        if page is None or aimed_away:
+            return
+        say = getattr(page, "_say", None)
+        if not callable(say):
+            return
+        try:
+            say("⚠ " + (said or f"{spec['label']} came back with no chart "
+                                f"(exit {code}) — see the log."))
+            page.refresh()
+        except RuntimeError:
+            pass                                 # the page went down under it
+
     def _fan_watchdog(self, proc, spec):
         """Kill a fan lane that has hung. The kill's own finished signal books
         the failure the way a crash does — see _globe_build_watchdog, which
         this is the same shape as and for the same reason."""
         def _reap():
-            if getattr(self, "_fan_proc", None) is proc:
-                logging.warning("fan rota watchdog: %s exceeded %d min — "
-                                "killing the hung build", spec["label"],
-                                FAN_BUILD_DEADLINE_S // 60)
-                try:
-                    proc.kill()
-                except RuntimeError:
-                    pass
+            parked = getattr(self, "_fan_parked", None) or {}
+            frozen = any(rec.get("proc") is proc for rec in parked.values())
+            if getattr(self, "_fan_proc", None) is not proc and not frozen:
+                return
+            if frozen:
+                QTimer.singleShot(60_000, _reap)
+                return
+            due = (getattr(self, "_fan_deadlines", None) or {}).get(id(proc), 0)
+            if due and time.time() < due:
+                QTimer.singleShot(int((due - time.time()) * 1000) + 500, _reap)
+                return
+            logging.warning("fan rota watchdog: %s exceeded %d min — "
+                            "killing the hung build", spec["label"],
+                            FAN_BUILD_DEADLINE_S // 60)
+            try:
+                proc.kill()
+            except RuntimeError:
+                pass
         QTimer.singleShot(FAN_BUILD_DEADLINE_S * 1000, _reap)
 
     def _fan_done(self, spec, code, finished=None):
         proc = getattr(self, "_fan_proc", None)
+        # id() is only unique among the living: a finished piece's deadline
+        # left behind would be read by whichever process gets that id next.
+        (getattr(self, "_fan_deadlines", None) or {}).pop(
+            id(finished if finished is not None else proc), None)
         if finished is not None and finished is not proc:
-            # A process that is no longer the lane's. Its finish must not
-            # clear — let alone delete — the piece that IS rendering now, nor
-            # file that piece's narration under its own name.
+            # A process that is no longer the lane's — a piece we paused and
+            # then had to drop, usually. Its finish must not clear the piece
+            # that IS rendering, and it is not a failure of that piece.
+            try:
+                import fb_limits
+                fb_limits.note_paused(finished, False)
+            except Exception:
+                pass
+            # It may have died WHILE paused (the OOM killer takes a stopped
+            # process as readily as a running one). Its record goes with it,
+            # or a later resume would reach for a deleted QProcess; the model
+            # is set aside so idle time starts its next piece clean.
+            parked = getattr(self, "_fan_parked", None) or {}
+            for k in [k for k, rec in parked.items()
+                      if rec.get("proc") is finished]:
+                gone = parked.pop(k).get("spec")
+                later = getattr(self, "_fan_later", None)
+                if later is None:
+                    later = self._fan_later = []
+                if (gone and gone.get("fan_hours")
+                        and all(x.get("key") != k for x in later)):
+                    later.append(gone)
             try:
                 finished.deleteLater()
             except (RuntimeError, AttributeError):
@@ -18091,11 +21197,13 @@ class WeatherLauncherApp(QMainWindow):
         run = getattr(self, "_fan_run", "") or next(
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
+        tried = getattr(self, "_fan_tried", None)
         self._fan_proc = None
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
         self._fan_run = ""
+        self._fan_tried = None
         self._fan_live = {}
         if proc is not None:
             try:
@@ -18146,11 +21254,12 @@ class WeatherLauncherApp(QMainWindow):
             logging.warning("fan rota: %s failed (exit %s) — cooling down "
                             "%d min (failure #%d)", spec["label"], code,
                             FAN_FAIL_COOLDOWN_S * n // 60, n)
+            self._fan_say_failed(page, spec, lines, code, aimed_away)
             return
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
                                    asked=spec.get("hours"), run=run,
-                                   frames=announced)
+                                   frames=announced, tried=tried)
         if filed is None:
             # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
             # on an hour. Announcing "Pre-built" and going straight back for
@@ -18164,6 +21273,7 @@ class WeatherLauncherApp(QMainWindow):
                             "could be matched to an hour — cooling down %d "
                             "min (failure #%d)", spec["label"],
                             FAN_FAIL_COOLDOWN_S * n // 60, n)
+            self._fan_say_failed(page, spec, lines, code, aimed_away)
             return
         if filed == "behind":
             # The piece drew an OLDER cycle than the hours already filed —
@@ -18187,6 +21297,16 @@ class WeatherLauncherApp(QMainWindow):
         # A quiet line, not a dialog and not a card: nothing was asked for, so
         # nothing may interrupt.
         self._flash_status(f"\U0001f39e Pre-built {spec['label']}")
+        # A model the reader is not looking at just finished a piece. Remember
+        # it so the next idle moment takes its next piece, without moving the
+        # card's combos. The model on screen is continued by the tick below.
+        on_key = (getattr(self, "_fan_seen", (None, 0.0)) or (None, 0.0))[0]
+        if spec.get("fan_hours") and spec.get("key") and spec.get("key") != on_key:
+            later = getattr(self, "_fan_later", None)
+            if later is None:
+                later = self._fan_later = []
+            if all(s.get("key") != spec.get("key") for s in later):
+                later.append(spec)
         # ...and straight on to the next piece, rather than waiting out a
         # minute of the tick between every twelve hours.
         QTimer.singleShot(1500, self._fan_tick)
@@ -18229,6 +21349,7 @@ class WeatherLauncherApp(QMainWindow):
         was = tcb.currentIndex()
         blocked = tcb.blockSignals(True)
         self._cmd_capture = []
+        self._cmd_refusal = ""
         lent = None
         try:
             if label is not None:
@@ -18245,6 +21366,8 @@ class WeatherLauncherApp(QMainWindow):
             got = list(self._cmd_capture)
         except Exception:                                 # noqa: BLE001
             logging.exception("analysis rota: %s would not give its command", key)
+            self._cmd_refusal = ("the row raised while being asked for its "
+                                 "command — see the log")
             got = []
         finally:
             self._cmd_capture = None
@@ -18252,7 +21375,34 @@ class WeatherLauncherApp(QMainWindow):
                 tcb.removeItem(lent)
             tcb.setCurrentIndex(was)
             tcb.blockSignals(blocked)
-        return got[0] if got else None
+        if got:
+            self._ana_why = ""
+            return got[0]
+        # NO COMMAND IS AN ANSWER, and it has a reason. The row said it (to a
+        # dialog that was never shown, because nobody pressed anything), and
+        # without it the Charts page tells the reader for ever that this
+        # chart "renders in the background and appears here" while the rota
+        # cannot even ask for it. Carried out on _ana_why, which is what
+        # _ana_state puts on the page, and journalled once here: a row that
+        # will not answer is a problem whether or not anyone is looking.
+        why = getattr(self, "_cmd_refusal", "") or ""
+        self._ana_why = why
+        # ONCE PER ROW, PER REASON. The walk asks the row for EVERY label in
+        # its catalog (_ana_candidates) and the page asks again on every
+        # refresh, so a row that always refuses would otherwise file the same
+        # line a few hundred times an hour and drown everything else in the
+        # journal. A refusal is a standing fact about the row; it is news the
+        # first time, and again if the reason changes.
+        seen = getattr(self, "_ana_refusals_seen", None)
+        if seen is None:
+            seen = self._ana_refusals_seen = set()
+        mark = (key, label, why)
+        if mark not in seen:
+            seen.add(mark)
+            _journal(f"analysis: {label or key}",
+                     why or "the row gave no command for this chart",
+                     level="REFUSED")
+        return None
 
     def _ana_row(self):
         """(region key, group, product combo) the Charts page stands on."""
@@ -18275,12 +21425,15 @@ class WeatherLauncherApp(QMainWindow):
         {key, label, region, command}; None where the row has none."""
         if fb_ana_rota is None:
             return None
+        self._ana_why = ""
         region, _group, tcb = self._ana_row()
         if region is None or tcb is None:
             return None
         name = label if label is not None else tcb.currentText()
         if not name:
             return None
+        # _ana_command sets _ana_why when it has nothing to give — the row's
+        # own sentence, which _ana_state then puts in front of the reader.
         cmd = self._ana_command(region, label)
         if not cmd:
             return None
@@ -18339,25 +21492,90 @@ class WeatherLauncherApp(QMainWindow):
         chart on screen — building / queued / cooldown / fresh / idle."""
         spec = self._ana_spec()
         if spec is None:
-            return "", ""
+            # THE ROW WOULD NOT GIVE A COMMAND. This used to be two empty
+            # strings, and the page fell through to "<product> renders in the
+            # background and appears here" — which it never would.
+            why = getattr(self, "_ana_why", "") or ""
+            return ("refused", why) if why else ("", "")
         busy = getattr(self, "_ana_spec_now", None)
         if getattr(self, "_ana_proc", None) is not None and busy:
             if busy["key"] == spec["key"]:
-                return "building", f"Rendering {spec['label']}…"
+                # HOW LONG, AND ON WHAT. A bare "Rendering…" sat on screen
+                # for ten minutes on 2026-09-21 while the engine crawled
+                # ICON off DWD over a choked link, and nothing on the page
+                # or the status bar said it was alive (Evan: "i cant tell
+                # whats happening"). The clock is kept moving by _ana_clock.
+                secs = int(time.time() - (getattr(self, "_ana_started", 0.0)
+                                          or time.time()))
+                said = _ana_last_line(self)
+                return "building", (f"Rendering {spec['label']}… "
+                                    f"{secs // 60}:{secs % 60:02d}"
+                                    + (f" — {said}" if said else ""))
             return "queued", (f"Rendering {busy['label']} first; "
                               f"{spec['label']} is next.")
         cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])
         if cool and cool[1] > time.time():
             mins = int((cool[1] - time.time()) // 60) + 1
-            return "cooldown", (f"The last render of {spec['label']} failed; "
-                                f"the rota tries again in {mins} min. "
-                                "Generate tries now.")
+            # ...and WHAT the engine said about it, where it said anything.
+            # "The last render failed" is the one fact the reader already had
+            # from the empty pane; the engine's own sentence is the one they
+            # did not (see _ana_done, which keeps it).
+            said = (getattr(self, "_ana_failed_why", None) or {}).get(spec["key"])
+            return "cooldown", ((f"{said} " if said else
+                                 f"The last render of {spec['label']} failed. ")
+                                + f"The rota tries again in {mins} min; "
+                                  "Generate tries now.")
         if self._ana_lookup(fresh=True) is not None:
             return "fresh", ""
         if getattr(self, "_runners", None):
             return "user_run", ("Your own run is in flight; this chart "
                                 "renders when it finishes.")
         return "idle", f"{spec['label']} renders in the background and appears here."
+
+    def _ana_unaim(self):
+        """The reader left the Analysis side: stop rendering for it. The
+        chart that was building is not a failure (_ana_done files the kill
+        like the switch's), and the walk resumes on its own ticks, yielding
+        to whatever the reader clicks next."""
+        self._ana_forced = None
+        proc = getattr(self, "_ana_proc", None)
+        if proc is None:
+            return
+        logging.info("analysis rota: reader left Analysis — dropping %s",
+                     (getattr(self, "_ana_spec_now", None) or {}).get("label"))
+        self._ana_switched_off = proc
+        try:
+            proc.kill()
+        except (RuntimeError, AttributeError):
+            self._ana_proc = None
+
+    def _fan_unaim(self):
+        """The reader left the Forecast side: stop using the link for the
+        fan they left.
+
+        Evan, 2026-09-21: "if i click off something then it needs to stop
+        loading that". The piece is PAUSED, not killed, so coming back — or
+        an idle moment once Analysis is not itself downloading — continues
+        the window already in flight. A process with no pid yet is killed,
+        as before, and that kill is not booked as a failure."""
+        pledged = getattr(self, "_fan_pledged", None)
+        if pledged:
+            pledged.clear()
+        seen = getattr(self, "_fan_seen", None)
+        if seen and seen[0] is not None and not seen[1]:
+            self._fan_seen = (seen[0], time.time())     # no longer an aim
+        proc = getattr(self, "_fan_proc", None)
+        if proc is None:
+            return
+        if _fan_park(self):
+            return
+        logging.info("fan rota: reader left Forecast — dropping %s",
+                     (getattr(self, "_fan_spec", None) or {}).get("label"))
+        self._fan_switched_off = proc
+        try:
+            proc.kill()
+        except (RuntimeError, AttributeError):
+            self._fan_proc = None
 
     def _ana_aim(self, force=False):
         """A pick on the page's Analysis side: build what is on screen NOW if
@@ -18435,7 +21653,10 @@ class WeatherLauncherApp(QMainWindow):
         # looking at the empty slot this chart goes in.
         if not asked and not _may_start_lane(who="analysis"):
             return
+        if not asked and _fan_click_in_flight(self):
+            return                       # a forecast someone clicked goes first
         self._ana_forced = None
+        self._ana_build_asked = bool(asked)
         self._ana_build(spec)
 
     def _ana_build(self, spec):
@@ -18455,13 +21676,24 @@ class WeatherLauncherApp(QMainWindow):
         self._ana_proc = proc
         self._ana_spec_now = spec
         self._ana_out = []
+        self._ana_started = time.time()
+        # The page's "Rendering… m:ss — <engine line>" moves on this clock:
+        # an engine waiting on a slow download prints nothing for minutes.
+        clock = getattr(self, "_ana_clock", None)
+        if clock is None:
+            clock = self._ana_clock = QTimer(self)
+            clock.setInterval(5000)
+            clock.timeout.connect(lambda o=self: _ana_clock_tick(o))
+        clock.start()
         proc.readyReadStandardOutput.connect(lambda p=proc: self._ana_read(p))
         proc.finished.connect(
             lambda code, _st, sp=spec, p=proc: self._ana_done(sp, code, p))
         cmd = list(spec["command"])
         # The scratch, always, and the slim header: this chart is read on the
         # page, and 💾 there is what files one (see _fan_build on both).
-        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT, "FB_LITE": "1"}
+        # FB_PANE: drawn for the page's pane, like the fan lane's (_fan_build).
+        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT, "FB_LITE": "1",
+               "FB_PANE": "1"}
         _start_lane(proc, cmd[0], cmd[1:], env=env)
 
         def _reap(p=proc, sp=spec):
@@ -18490,6 +21722,44 @@ class WeatherLauncherApp(QMainWindow):
             return          # the C++ half died first, or a stand-in process
         self._ana_out.append(text)
 
+    def _ana_say_failed(self, page, spec, text, code):
+        """A render that produced no chart, said out loud and written down.
+
+        The fan side's _fan_say_failed, for the Analysis half of the same
+        page. The engine's own complaint is the whole value here: the page
+        already had "the last render failed" from the cooldown line, and
+        never had the sentence that says what it failed ON. It is kept per
+        recipe so the cooldown line can go on saying it for the ten minutes
+        the reader is looking at an empty pane (_ana_state).
+
+        JOURNALLED WHATEVER IS ON SCREEN, like the fan's: who is looking
+        decides what is SAID, not what a bug report may contain."""
+        lines = str(text or "").splitlines()
+        why = self._fan_complaint(lines)
+        # `or {}` would have written into a throwaway the moment the ledger
+        # was empty, which is every FIRST failure — the one that matters.
+        said = getattr(self, "_ana_failed_why", None)
+        if said is None:
+            said = self._ana_failed_why = {}
+        said[spec["key"]] = (why or f"{spec['label']} rendered no chart "
+                                    f"(exit {code}).")
+        _journal(f"analysis: {spec['label']}",
+                 why or f"rendered no chart (exit {code})",
+                 detail="\n".join(lines[-40:]), level="WARNING")
+        say = getattr(page, "_say", None)
+        if not callable(say):
+            return
+        # Only for the chart the page is STANDING on — a walk that fails on
+        # something three groups down the list is not news anyone asked for.
+        try:
+            here = self._ana_spec()
+            if here is not None and here["key"] == spec["key"]:
+                say("⚠ " + (why or f"{spec['label']} rendered no chart "
+                                   f"(exit {code}) — see the log."))
+                page.refresh()
+        except RuntimeError:
+            pass                                 # the page went down under it
+
     def _ana_done(self, spec, code, finished=None):
         proc = getattr(self, "_ana_proc", None)
         if finished is not None and finished is not proc:
@@ -18504,6 +21774,13 @@ class WeatherLauncherApp(QMainWindow):
         self._ana_proc = None
         self._ana_spec_now = None
         self._ana_out = []
+        self._ana_build_asked = False
+        clock = getattr(self, "_ana_clock", None)
+        if clock is not None:
+            try:
+                clock.stop()
+            except RuntimeError:
+                pass        # the C++ timer went first (app teardown)
         if proc is not None:
             try:
                 proc.deleteLater()
@@ -18531,6 +21808,9 @@ class WeatherLauncherApp(QMainWindow):
             rec = fb_ana_rota.register(PREVIEW_ROOT, spec["key"],
                                        fb_ana_rota.reported(text),
                                        label=spec["label"])
+        said = getattr(self, "_ana_failed_why", None)
+        if said is None:
+            said = self._ana_failed_why = {}
         if rec is None:
             # Exit 0 with no ✅ chart on disk is a failure too: filing nothing
             # and asking again at once is the same render every lap, forever.
@@ -18539,8 +21819,10 @@ class WeatherLauncherApp(QMainWindow):
                             "down %d min", spec["label"], code,
                             "no chart reported" if code == 0 else "see log",
                             wait // 60)
+            self._ana_say_failed(page, spec, text, code)
         else:
             fails.pop(spec["key"], None)
+            said.pop(spec["key"], None)
             logging.info("analysis rota: %s ready (%s)", spec["label"],
                          rec["paths"][0])
         if page is not None:
@@ -18600,6 +21882,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         if getattr(self, "_globe_auto_proc", None) is not None:
             return                                   # one build at a time
+        if _charts_click_in_flight(self):
+            return            # a chart someone clicked has the link first
         try:
             import fb_meso_global as g
         except Exception:                            # noqa: BLE001
@@ -19376,6 +22660,8 @@ class WeatherLauncherApp(QMainWindow):
             self._trop_auto_fetch_storms()
         if getattr(self, "_trop_auto_proc", None) is not None:
             return                                   # one build at a time
+        if _charts_click_in_flight(self):
+            return            # a chart someone clicked has the link first
         try:
             jobs = self._trop_auto_plan()
         except Exception as e:                       # noqa: BLE001
@@ -19417,7 +22703,13 @@ class WeatherLauncherApp(QMainWindow):
         # keyboard to press Keep on these, the scratch is swept on a timer,
         # and writing them where saved products live is what lets the next
         # launch SEE them and skip the work.
-        _start_lane(proc, job.argv[0], [str(a) for a in job.argv[1:]])
+        #
+        # It DOES take the Saved look, though. These land in the same folder,
+        # under the same names, as the ones you make by hand -- so a rota that
+        # ignored the dropdown would leave the storm's deck half broadcast and
+        # half minimal depending on which of the two got there first.
+        _start_lane(proc, job.argv[0], [str(a) for a in job.argv[1:]],
+                    env=self._saved_look_env(job.argv))
         self._trop_auto_say(f"building {job.label} · {len(jobs) - 1} to go")
         self._trop_auto_log(f"building {job.label}  [{job.key}] "
                             f"· {len(jobs) - 1} still queued")
@@ -19710,9 +23002,9 @@ class WeatherLauncherApp(QMainWindow):
         for a key this page's CONUS row cannot draw.
 
         fb_mapwin names a sector the way the engine's flag does ("nw"); this
-        page's combo is labeled the way SPC's own nav is ("NW"). One table
-        already pairs them -- read it backwards rather than giving the browser
-        a second set of names to keep in step.
+        page's combo names the place ("Pacific Northwest"). One table already
+        pairs them -- read it backwards rather than giving the browser a
+        second set of names to keep in step.
 
         No key is the whole domain, "CONUS" (the table's None). It used to
         answer None, which the caller read as "leave the sector alone", so a
@@ -19779,9 +23071,10 @@ class WeatherLauncherApp(QMainWindow):
             return False, f"could not arm the Products page ({e})"
 
     # The analysis rows whose second picker is a DOMAIN Browse also offers
-    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key.
-    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain", "arctic": "arc_domain",
-                            "antarctica": "ant_domain"}
+    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key. Australia is
+    # the only one left: the two polar rows' sectors were deleted on
+    # 2026-09-20 and those regions are the round chart, whole.
+    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain"}
 
     def _arm_analysis_row(self, subcommand, key, code, sector,
                           boxology=None):
@@ -19812,23 +23105,26 @@ class WeatherLauncherApp(QMainWindow):
         if key == "conus":
             label_s = self._conus_sector_label(sector)
             if label_s is None:
-                # Hawaii, Alaska, Puerto Rico and the US overview are GFS
-                # sectors Browse draws with us_weather_maps. This row is the
-                # RAP CONUS engine and its SPC sectors; arming it would
-                # quietly draw some other box under the name of this one.
-                name = sector
-                try:
-                    import fb_mapwin
-                    name = next((lab for lab, _eng, k in fb_mapwin.US_SECTORS
-                                 if k == sector), sector)
-                except Exception:                             # noqa: BLE001
-                    pass
-                return False, (f"the Products page's United States row draws "
-                               f"CONUS and its SPC sectors only, so it has no "
-                               f"{name} chart.")
+                # Hawaii, Alaska, Puerto Rico and the US overview: not RAP's
+                # (no grid there) but the GFS adapter's, which this row has
+                # run since 2026-09-20 — same labels Browse uses, so the
+                # handoff is the same one line of arming as an SPC sector.
+                label_s = next((lab for lab, k in US_OCONUS_SECTORS.items()
+                                if k == sector), None)
+            if label_s is None:
+                return False, (f"the Products page's United States row has "
+                               f"no '{sector}' sector.")
             box_cb, box_value = getattr(self, "conus_sector", None), label_s
             if label_s != "CONUS":
                 where = f", {label_s} sector"
+        elif self._ana_is_polar(key):
+            # Browse's globe still has an Arctic/Antarctic sector picker (a
+            # fetch box on a globe is not a projection, so it still means
+            # something there). This row has none since 2026-09-20 — it
+            # draws the round chart, which covers every one of those boxes —
+            # so the domain does not travel, and the status line says why
+            # rather than letting the reader think it did.
+            where = " — the round chart, which is the whole region"
         elif key in self._ANALYSIS_DOMAIN_ROW and sector:
             box_cb = getattr(self, self._ANALYSIS_DOMAIN_ROW[key], None)
             box_value = str(sector)
@@ -19837,11 +23133,21 @@ class WeatherLauncherApp(QMainWindow):
                                f"{box_value} domain.")
             where = f", {box_value} domain"
         self._goto_tab("Regional Maps")
+        # THE BOX GOES FIRST. Three rows swap their product catalog when the
+        # box moves (the United States sector crossing out of the CONUS
+        # window, a polar domain crossing between the disc and a sector), so
+        # a product set before the box is a product set on the outgoing
+        # catalog — which drops it silently and leaves the row on whatever
+        # was there.
+        if box_cb is not None and box_value:
+            box_cb.setCurrentText(box_value)
+        live = self._analysis_row_groups(key)
+        if live and label not in {p for items in live.values() for p in items}:
+            return False, (f"the {code} row does not draw that product "
+                           f"over{where or ' this box'}.")
         if gcb is not None:
             gcb.setCurrentText(cat)
         pcb.setCurrentText(label)
-        if box_cb is not None and box_value:
-            box_cb.setCurrentText(box_value)
         self._ensure_visible(pcb)
         self._flash_widget(pcb)
         # Said on the status line, because the switch it set is out of sight.
@@ -19987,9 +23293,17 @@ class WeatherLauncherApp(QMainWindow):
         self._recent_pending = None
         if getattr(self, "_cmd_capture", None) is not None:
             # A row asked for its command by the analysis rota (_ana_command)
-            # and had none to give. Nobody pressed anything, so no dialog.
+            # and had none to give. Nobody pressed anything, so no dialog —
+            # but the SENTENCE is the only account of why that chart will
+            # never appear, and it used to end here as one INFO line. Kept
+            # for _ana_command to hand to the page (and the journal).
+            self._cmd_refusal = str(msg)
             logging.info("analysis rota: a row has no command — %s", msg)
             return
+        # Every refusal a person actually SEES is journalled. These are the
+        # ones that never reached logging, because showing a dialog was
+        # already telling someone — which it was, for about four seconds.
+        _journal("dialog", str(msg), level="ERROR")
         QMessageBox.critical(self, title, str(msg))
 
     def _info(self, title, msg):
@@ -20791,10 +24105,12 @@ class WeatherLauncherApp(QMainWindow):
         room for it here." It does — the region picker is a navigation aid you
         use for a second at a time, and the model page is the thing you read.
 
-        VISIBILITY-SWAPPED, not a third sub-tab: 🗺 and 📈 trade the two, the
-        same way the Satellite & Radar globe trades with its pickers. The
-        browser fronts, because reading a model run is what this half is now
-        for and the picker is one click away.
+        VISIBILITY-SWAPPED, not a third sub-tab: the picker and the page
+        trade places, the same way the Satellite & Radar globe trades with
+        its pickers. The page fronts, because reading a model run is what
+        this half is now for and the picker is one click away — 🗺 on the
+        chart itself, or M (see fb_codmodels.apply_event's "map"). A pick
+        there brings the page straight back, and so does Hide map.
 
         It owns no state — every control is a second view of the card beside
         it (see fb_codmodels), so the fan rota, the Generate button and this
@@ -20810,31 +24126,38 @@ class WeatherLauncherApp(QMainWindow):
         row = QHBoxLayout(swap)
         row.setContentsMargins(8, 4, 8, 4)
         row.setSpacing(6)
-        lab = QLabel("This half")
-        lab.setObjectName("Muted")
-        row.addWidget(lab)
-        # CHECKABLE, and wearing the parameter wall's style: which half you
-        # are looking at is a state, not an action, and a pair of flat buttons
-        # that never light up says nothing about where you are.
-        self._mb_map_btn = _btn("🗺 Region map", lambda: self._show_model_browser(False),
-                                width=126, kind="outline")
-        self._mb_page_btn = _btn("📈 Charts", lambda: self._show_model_browser(True),
-                                 width=120, kind="outline")
-        for _b in (self._mb_map_btn, self._mb_page_btn):
+        # THE HALF'S TOP-LEVEL CHOICE, which is no longer which of the two
+        # occupants is in front. Evan, 2026-09-19: the region picker opens
+        # from the chart now (🗺 there, or M), "so the button next to charts
+        # doesn't need to exist anymore being redundant... maybe Analysis and
+        # Forecast can be brought up to where the region map and charts tabs
+        # are now." They can, and they belong here: Analysis against Forecast
+        # is the widest split this half has, and it was sitting halfway down
+        # the page's own rail under the brand. One control, not two — the
+        # page's pair went with the 🗺 button (gui_web/model_page.html).
+        #
+        # CHECKABLE, and wearing the parameter wall's style: which side you
+        # are on is a state, not an action, and a pair of flat buttons that
+        # never light up says nothing about where you are.
+        self._mb_ana_btn = _btn("Analysis", lambda: self._pick_model_mode("Analysis"),
+                                width=110, kind="outline")
+        self._mb_fcst_btn = _btn("Forecast", lambda: self._pick_model_mode("Forecast"),
+                                 width=110, kind="outline")
+        for _b in (self._mb_ana_btn, self._mb_fcst_btn):
             _b.setObjectName("Param")
             _b.setCheckable(True)
-        self._mb_map_btn.setToolTip(
-            "The world region picker, in place of the Charts page — hover a "
-            "box for what that region carries, click one to put the Charts "
-            "page on that region and bring the page back.")
-        self._mb_page_btn.setToolTip(
-            "The Charts page, laid out after College of DuPage's "
+        self._mb_ana_btn.setToolTip(
+            "This region's analysis: the chart for the hour we are in, "
+            "rendered in the background and read here — no model, no run, no "
+            "hour grid. Generate renders it again now.")
+        self._mb_fcst_btn.setToolTip(
+            "The forecast fan, laid out after College of DuPage's "
             "NEXLAB page and drawn by this app's own engines: the models "
             "across the top, the parameters by level down the side, and the "
             "forecast hours as a grid. A lit hour is already built in the "
             "background — clicking it is instant.")
-        row.addWidget(self._mb_map_btn)
-        row.addWidget(self._mb_page_btn)
+        row.addWidget(self._mb_ana_btn)
+        row.addWidget(self._mb_fcst_btn)
         row.addStretch(1)
         host.layout().insertWidget(0, swap)
         # ONE PLACE TO PICK A PRODUCT. The launcher column beside this held a
@@ -20852,6 +24175,21 @@ class WeatherLauncherApp(QMainWindow):
             if split is not None:
                 split.setStretch(0, 0)
                 split.setStretch(1, 1)
+        # THE SAVED-LOOK CHOICE, back where it governs. It has always lived at
+        # the top of the launcher rail — and this page hides that rail, so the
+        # day the Charts page fronted, the one control that decides whether an
+        # Analysis or Forecast product comes out minimal or broadcast went
+        # behind ⚙ Rows with it (Evan, 2026-09-19: "put back the option to
+        # save the analysis and forecast products in mesoanalysis as minimal
+        # or broadcast style"). The same combo, not a second setting —
+        # _make_saved_look_combo registers every copy and set_saved_look syncs
+        # them, so this and the rail's read alike.
+        _mb_sl = QLabel("Saved look")
+        _mb_sl.setToolTip("How Generate styles the Analysis and Forecast "
+                          "products this page makes — see the dropdown "
+                          "beside this label.")
+        row.addWidget(_mb_sl)
+        row.addWidget(self._make_saved_look_combo())
         self._mb_rows_btn = _btn("⚙ Rows", self._toggle_product_rows,
                                  width=84, kind="outline")
         self._mb_rows_btn.setObjectName("Param")
@@ -20862,6 +24200,16 @@ class WeatherLauncherApp(QMainWindow):
             "the polar discs and the render overlays. Picking a product is "
             "this page's job either way.")
         row.addWidget(self._mb_rows_btn)
+        # THE WAY BACK, with no 📈 Charts button in this row to press: the
+        # region card's own toggle already does exactly that (see _toggle in
+        # _build_region_picker_panel), so it says so. A pick on the map comes
+        # back too — this is for a look that picked nothing.
+        tog = getattr(self, "_region_map_toggle", None)
+        if tog is not None:
+            tog.setToolTip(
+                "Back to the Charts page, leaving the region where it is. "
+                "Clicking a region box goes there and takes the page with it.")
+        self._name_region_map_toggle()
         # The picker's hint and the Products tab's tooltip were written for the
         # view before this page: a region click jumps "to the matching product
         # row below", and "the region map stays where it is". With the page
@@ -20882,11 +24230,13 @@ class WeatherLauncherApp(QMainWindow):
                 tab, "Make files, on the Charts page: Analysis or Forecast, "
                      "the region, Select Model and Select Run, a parameter, "
                      "and the forecast hours as a grid (a lit hour is one "
-                     "already built in the background). Generate this hour "
-                     "or Generate the loop + MP4, styled per the Saved-look "
+                     "already built in the background). Generate this hour, "
+                     "or Generate the loop + MP4 — which asks which frames "
+                     "to animate and how fast — styled per the Saved-look "
                      "dropdown; every chart a run makes lands on the Preview "
-                     "tab. 🗺 Region map swaps the world picker into this "
-                     "half, and ⚙ Rows brings back the launcher rows for what "
+                     "tab. 🗺 on the chart (or M) swaps the world picker "
+                     "into this half, and ⚙ Rows brings back the launcher "
+                     "rows for what "
                      "the page does not carry: the CONUS archive scroll, the "
                      "polar discs and the render overlays. Global Analysis keeps the "
                      "globe.")
@@ -20908,12 +24258,15 @@ class WeatherLauncherApp(QMainWindow):
                    ("fcst_run", "currentTextChanged"),
                    ("fcst_step", "currentTextChanged"),
                    ("fcst_au_domain", "currentTextChanged"),
-                   ("fcst_ant_domain", "currentTextChanged"),
-                   ("fcst_arc_domain", "currentTextChanged"),
                    ("fcst_fronts", "toggled"),
                    ("regional_roads", "toggled"),
                    ("regional_boxology", "toggled"),
-                   ("fan_prebuild", "toggled")]
+                   ("fan_prebuild", "toggled"),
+                   # The ANALYSIS side's own second picker: the page draws it
+                   # (_sectors reads this combo), so a sector changed from
+                   # ⚙ Rows or from Browse's 🗺 Chart in Products has to
+                   # reach the page the way the forecast one does.
+                   ("conus_sector", "currentTextChanged")]
         # The ANALYSIS rows' pickers too. On its Analysis side the page names
         # the region row's own product, and that row moves under it from ⚙
         # Rows and from Browse's 🗺 Chart in Products, not only from the page.
@@ -20930,7 +24283,7 @@ class WeatherLauncherApp(QMainWindow):
         # The page owns the keys (Space, arrows) and a QWebEngineView gets
         # them only while it has focus — which a click on these buttons
         # would take. They do not need it; the page does.
-        for _b in (self._mb_map_btn, self._mb_page_btn, self._mb_rows_btn):
+        for _b in (self._mb_ana_btn, self._mb_fcst_btn, self._mb_rows_btn):
             _b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # The range slider has no signal, only ONE callback attribute, and
         # the card already owns it (_update_fcst_hint). Chained, not
@@ -20964,6 +24317,44 @@ class WeatherLauncherApp(QMainWindow):
             split.setStretch(1, 1)
         self._mb_rows_btn.setChecked(show)
 
+    def _name_region_map_toggle(self):
+        """Name the region card's button for what it does HERE. With the page
+        built it is the way back to it, not a fold-away — and the naming is a
+        method rather than a line in the build because the fold-away branch
+        renames it as it goes (Hide map / Show map), and a host that grew a
+        page later would be left wearing that."""
+        tog = getattr(self, "_region_map_toggle", None)
+        if tog is not None and getattr(self, "model_browser", None) is not None:
+            tog.setText("📈 Charts")
+
+    def _pick_model_mode(self, name):
+        """Analysis or Forecast for the Charts page, pressed in the row above
+        it. The page is what the two sides are, so a press while the region
+        picker is in front means "show me that side", not "change a side
+        behind the map"."""
+        page = getattr(self, "model_browser", None)
+        if page is None:
+            return
+        self._show_model_browser(True)
+        page._pick_mode(name)
+        self._mb_mode_shown(name)
+
+    def _mb_mode_shown(self, mode):
+        """Light the side the Charts page is actually standing on.
+
+        Called by the page host on every refresh (fb_codmodels), because the
+        side moves without these buttons: Browse hands a region over to its
+        Analysis side (show_analysis), and the rota and the handoffs land
+        there too. A pair that only followed its own clicks would be lying
+        within one handoff."""
+        ana = getattr(self, "_mb_ana_btn", None)
+        fcst = getattr(self, "_mb_fcst_btn", None)
+        if ana is None or fcst is None:
+            return
+        on = str(mode) == "Analysis"
+        ana.setChecked(on)
+        fcst.setChecked(not on)
+
     def _show_model_browser(self, on):
         """Trade the two occupants of the Products view's right half."""
         panel = getattr(self, "model_browser", None)
@@ -20973,8 +24364,18 @@ class WeatherLauncherApp(QMainWindow):
         panel.setVisible(bool(on))
         if card is not None:
             card.setVisible(not on)
-        self._mb_page_btn.setChecked(bool(on))
-        self._mb_map_btn.setChecked(not on)
+        # WHICH ONE IS IN FRONT, kept as a flag rather than read back off a
+        # button: the 🗺/📈 pair that used to answer that is gone, and
+        # isVisible() is False for everything on a sub-tab that is not
+        # current, so the widgets cannot be asked either.
+        self._mb_on_page = bool(on)
+        # getattr, because this method is BORROWED: the stand-in hosts that
+        # prove Browse's handoff (test_mapwin_shipped) carry the real one
+        # unbound, and they have a model page and a region card and nothing
+        # else of this window.
+        name = getattr(self, "_name_region_map_toggle", None)
+        if callable(name):
+            name()
         if on:
             panel.refresh()
             focus = getattr(panel, "_focus_page", None)
@@ -21005,6 +24406,10 @@ class WeatherLauncherApp(QMainWindow):
         # _toggle is defined below the panel; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
+        # Held for _build_model_browser, which relabels it: with the page
+        # built this is not "hide", it is the way back to the page, and the
+        # row above no longer carries a 📈 Charts button of its own.
+        self._region_map_toggle = tog
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
@@ -21032,11 +24437,11 @@ class WeatherLauncherApp(QMainWindow):
         def _toggle():
             # WITH THE MODEL PAGE BUILT this card is one of the two things that
             # take turns in the right half (see _build_model_browser), and the
-            # host it would fold away also holds the model page, the 🗺/📈/⚙
-            # swap row and this button. The rows column is hidden there too,
-            # so hiding the host left an empty half and nothing on screen that
-            # could bring it back short of a restart. There, "Hide map" does
-            # what 📈 Model page does: the map goes and the page comes back.
+            # host it would fold away also holds the model page, the
+            # Analysis/Forecast row and this button. The rows column is hidden
+            # there too, so hiding the host left an empty half and nothing on
+            # screen that could bring it back short of a restart. There this
+            # button IS the way back to the page, and says so.
             if getattr(self, "model_browser", None) is not None:
                 self._show_model_browser(True)
                 return
@@ -21098,8 +24503,7 @@ class WeatherLauncherApp(QMainWindow):
         back — the launcher rows the flash below would point at are hidden
         behind it anyway."""
         page = getattr(self, "model_browser", None)
-        if page is not None and getattr(self, "_mb_map_btn", None) is not None \
-                and self._mb_map_btn.isChecked():
+        if page is not None and not getattr(self, "_mb_on_page", True):
             label = next((lab for lab, spec in self._MAPWIN_REGION_ROW.items()
                           if spec[0] == key), None)
             if label is not None:
@@ -21176,7 +24580,11 @@ class WeatherLauncherApp(QMainWindow):
         # subcommand.
         SFC_ITEMS = ["Surface Analysis (MSLP)", "1000-500 mb Thickness",
                      "Precipitable Water (PWAT)", "Surface 2 m Relative Humidity",
-                     "Surface 2 m Dewpoint"]
+                     "Surface 2 m Dewpoint", "Wind Chill / Heat Index"]
+        # NASA GEOS's dust TRACER (fb_geos): global, so every region's row
+        # and every model's -- it is keyed on the valid time, not the model.
+        GEOS_ITEMS = ["Dust Concentration (NASA GEOS)",
+                      "Dust Optical Depth (NASA GEOS)"]
         # RH ladder (925→300) is available in every region — analysis (RAP),
         # forecast (all models), and every OCONUS GFS adapter — so it lives in
         # the shared list, unlike the CONUS-only 925 wind/dew suite below.
@@ -21186,17 +24594,23 @@ class WeatherLauncherApp(QMainWindow):
         # by the builders below and folded back into the ladder by _by_level().
         UPPER_ITEMS = [
             # 925 mb
-            "925 mb Relative Humidity",
+            "925 mb Temperature", "925 mb Relative Humidity",
             # 850 mb
             "850 mb Temperature", "850 mb Dewpoint", "850 mb Wind Speed",
             "850 mb Relative Humidity", "850 mb Moisture Advection",
-            "850 mb Temp Advection",
+            "850 mb Temp Advection", "850 mb Relative Vorticity",
+            "850 mb Frontogenesis", "850 mb Vertical Velocity",
+            "850 mb Temperature Anomaly",
             # 700 mb
-            "700 mb Temperature", "700 mb Relative Humidity",
+            "700 mb Temperature", "700 mb Wind Speed",
+            "700 mb Relative Humidity", "700 mb Temp Advection",
+            "700 mb Relative Vorticity", "700 mb Vertical Velocity",
             "700 mb Frontogenesis",
             # 500 mb
             "500 mb Temperature", "500 mb Wind Speed",
-            "500 mb Relative Vorticity", "500 mb Water Vapor & Vorticity",
+            "500 mb Relative Vorticity", "500 mb Vertical Velocity",
+            "500 mb Height Anomaly",
+            "500 mb Water Vapor & Vorticity",
             "500 mb Relative Humidity",
             # 300 mb
             "300 mb Wind Speed", "300 mb Divergence/Convergence",
@@ -21209,6 +24623,9 @@ class WeatherLauncherApp(QMainWindow):
                            "925 mb Temp Advection", "925 mb Moisture Advection"]
         # Theta-E pair — CONUS engine only, same pair of scripts.
         THETAE_ITEMS = ["850 mb Theta-E", "700 mb Theta-E"]
+        # The dynamic tropopause (COD's 2PVU rows) -- the CONUS engines'
+        # chart, like the theta-e pair; Browse's globe builds it worldwide.
+        PV_ITEMS = ["2 PVU Pressure & Wind", "2 PVU Theta & Wind"]
         # CAPE suite runs everywhere (CONUS RAP / OCONUS GFS).
         CAPE_ITEMS = ["SB CAPE (Surface-Based)", "ML CAPE (Mixed-Layer)",
                       "MU CAPE (Most-Unstable)", "0-3 km CAPE (3CAPE)",
@@ -21217,7 +24634,9 @@ class WeatherLauncherApp(QMainWindow):
         # carry it (yet).
         SHEAR_ITEMS = ["Effective Bulk Shear", "Sfc-1 km Bulk Shear",
                        "Sfc-3 km Bulk Shear", "Sfc-6 km Bulk Shear",
-                       "Sfc-8 km Bulk Shear"]
+                       "Sfc-8 km Bulk Shear", "Sfc-500 mb Bulk Shear",
+                       # COD's two glyph charts (wm.PARAM_KINDS xover / hodo)
+                       "SBCAPE & Sfc/500 mb Crossover", "Hodograph Map"]
         # The rest of SPC's Wind Shear page (weather_maps' PARAM_KINDS) and
         # the rest of its Thermodynamics page. Same CONUS-engine caveat as
         # SHEAR_ITEMS: the charts are weather_maps.py's, while Browse's
@@ -21228,8 +24647,11 @@ class WeatherLauncherApp(QMainWindow):
                       "0-2 km Storm-Relative Wind",
                       "4-6 km Storm-Relative Wind",
                       "9-11 km Storm-Relative Wind",
-                      "850-300 mb Mean Wind"]
-        THERMO_EXTRA_ITEMS = ["ML CIN", "Surface Theta-E",
+                      "850-300 mb Mean Wind",
+                      "0-1 km Energy Helicity Index",
+                      "0-3 km Energy Helicity Index"]
+        THERMO_EXTRA_ITEMS = ["ML CIN", "SB CIN", "SB Lifted Index",
+                              "SB LCL Height", "Surface Theta-E",
                               "100 mb Mean Mixing Ratio", "ML LCL Height",
                               "700-500 mb Lapse Rate",
                               "850-500 mb Lapse Rate",
@@ -21253,6 +24675,11 @@ class WeatherLauncherApp(QMainWindow):
                          "WPC Excessive Rain (Day 1)",
                          "WPC Excessive Rain (Day 2)",
                          "WPC Excessive Rain (Day 3)",
+                         # the AMOUNTS the risk is drawn from: WPC's own
+                         # forecaster QPF (weather_maps.generate_wpc_qpf_map)
+                         "WPC QPF (Day 1)", "WPC QPF (Day 2)",
+                         "WPC QPF (Day 3)", "WPC QPF (Days 1-5)",
+                         "WPC QPF (Days 1-7)",
                          "SPC Fire Wx Outlook (Day 1)",
                          "CPC 6-10 Day Temp Outlook",
                          "CPC 6-10 Day Precip Outlook",
@@ -21294,7 +24721,7 @@ class WeatherLauncherApp(QMainWindow):
 
         def _analysis_groups(region):
             """Grouped analysis catalog for one region row."""
-            surface = list(SFC_ITEMS)
+            surface = list(SFC_ITEMS) + GEOS_ITEMS
             upper = list(UPPER_ITEMS)
             # MU LI + composites run everywhere (CONUS RAP / OCONUS GFS).
             severe = (list(CAPE_ITEMS) + ["MU Lifted Index + Winds"]
@@ -21304,7 +24731,7 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += THETAE_ITEMS + UPPER_925_ITEMS
+                upper += THETAE_ITEMS + UPPER_925_ITEMS + PV_ITEMS
                 # The thermodynamic ingredients join the buoyancy ladder;
                 # the shear and helicity half gets a group of its own
                 # rather than making one 35-deep combo out of the two.
@@ -21325,8 +24752,41 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Hazards (WWA)"] = ["Convective Hazards",
                                            "Non-Convective W/W",
                                            "Advisories",
-                                           "Mesoscale Discussions (SPC + WPC)"]
+                                           "Mesoscale Discussions (SPC + WPC)",
+                                           # GLM counted, not dotted
+                                           "Lightning Flash Density (GLM, 30 min)"]
+                # What the gauges measured (fb_cpcprecip): CPC's daily
+                # analysis summed, and set against the 1991-2020 normal.
+                groups["Observed Precip"] = [
+                    "Gauge Precip: Last 7 Days", "Gauge Precip: Last 30 Days",
+                    "Gauge Precip: Last 90 Days",
+                    "Percent of Normal: 30 Days",
+                    "Percent of Normal: 90 Days"]
+                # NOAA's air-quality model (fb_aqm): the hour under way,
+                # then the three days the EPA's index is forecast for.
+                groups["Air Quality"] = [
+                    "PM2.5 Now (NOAA AQM)", "Ozone Now (NOAA AQM)",
+                    "24-h PM2.5 Day 1", "24-h PM2.5 Day 2",
+                    "24-h PM2.5 Day 3", "Max 8-h Ozone Day 1",
+                    "Max 8-h Ozone Day 2", "Max 8-h Ozone Day 3"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
+                # The analysis half of COD's winter menu: the two rows that
+                # are a state of the column rather than an accumulation.
+                groups["Winter Wx"] = ["Column Max Temp (Sfc-500 mb)",
+                                       "Kuchera Ratio",
+                                       # WPC's probabilistic winter forecast
+                                       # (blank all summer: that IS the forecast)
+                                       "WPC Snow 4 in+ Probability (Day 1)",
+                                       "WPC Snow 4 in+ Probability (Day 2)",
+                                       "WPC Snow 4 in+ Probability (Day 3)",
+                                       "WPC Ice 0.25 in+ Probability (Day 1)",
+                                       "WPC Ice 0.25 in+ Probability (Day 2)",
+                                       "WPC Ice 0.25 in+ Probability (Day 3)",
+                                       # impacts, not amounts (polygons)
+                                       "Winter Storm Severity (Day 1)",
+                                       "Winter Storm Severity (Day 2)",
+                                       "Winter Storm Severity (Day 3)",
+                                       "Winter Storm Severity (Days 1-3)"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -21344,7 +24804,7 @@ class WeatherLauncherApp(QMainWindow):
                                     if not p.split()[0].isdigit()],
                         "Upper Air": [p for p in polar
                                       if p.split()[0].isdigit()]}
-            surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:]
+            surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:] + GEOS_ITEMS
             upper = list(UPPER_ITEMS)
             # MU LI + composites: CONUS gfs/nam/hrrr/nam3k via
             # forecast_maps.py (the 3 km models read their profile stack from
@@ -21358,21 +24818,65 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += (["850 mb Frontogenesis"] + THETAE_ITEMS
-                          + UPPER_925_ITEMS)
-                severe += SHEAR_ITEMS
-                surface += ["Dust / Blowing Dust", "Haboob Potential",
+                # (850 mb frontogenesis is in the shared ladder since
+                # 2026-09-19: every regional engine draws it now.)
+                upper += (THETAE_ITEMS + UPPER_925_ITEMS + PV_ITEMS
+                          + ["500 mb Height Change (12 hr)"])
+                # The forecast side carries SPC's two pages too since
+                # 2026-09-19 (forecast_maps._fcst_param), split the way the
+                # analysis row splits them.
+                severe += THERMO_EXTRA_ITEMS
+                groups["Wind Shear"] = SHEAR_ITEMS + KINE_ITEMS
+                surface += ["10 m Wind Gusts", "2 m 24-h Max Temperature",
+                            "2 m 24-h Min Temperature",
+                            "Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
-                groups["Precip & Clouds"] = list(PRECIP_ITEMS)
+                # ...and the HRRR's sub-hourly files, four quarter hours to
+                # the frame (forecast_maps._run_subh): HRRR only, F01-F18.
+                groups["Precip & Clouds"] = list(PRECIP_ITEMS) + [
+                    "15-min Reflectivity (HRRR)", "15-min Wind Gusts (HRRR)"]
+                # Mean drawn as lines, spread filled under it. GEFS Ensemble
+                # only -- every other model declines in words.
+                groups["Ensemble"] = ["500 mb Height Mean & Spread",
+                                      "MSLP Mean & Spread",
+                                      "850 mb Temp Mean & Spread",
+                                      # the RRFS Ensemble's four
+                                      "Reflectivity Paintball (40 dBZ)",
+                                      "Updraft Helicity Paintball",
+                                      "QPF Mean & Wettest Member",
+                                      "Max Gust (Any Member)"]
+                # COD's winter menu (2026-09-19): the snowfall family is
+                # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
+                # F18); the last two are one stack's arithmetic and run on
+                # every model with a profile.
                 groups["Winter Wx"] = [
                     "MSLP / Thickness / Precip",
                     "850 mb Frontogenesis",
+                    "6-h Snowfall (10:1)", "12-h Snowfall (10:1)",
+                    "24-h Snowfall (10:1)", "Total Snowfall (10:1)",
+                    "6-h Snowfall (Kuchera)", "12-h Snowfall (Kuchera)",
+                    "24-h Snowfall (Kuchera)", "Total Snowfall (Kuchera)",
+                    "Total Snowfall (Depth Change)", "Snow Depth",
+                    "Total Freezing Rain QPF",
+                    "Column Max Temp (Sfc-500 mb)", "Kuchera Ratio",
                 ]
                 groups["Aviation Wx"] = [
                     "Surface Visibility & Fog",
                     "Cloud Ceiling & Flight Category",
                 ]
+                # Keyed on the frame's valid time, not the model in the row:
+                # the AQM is its own 72-hour run (forecast_maps._fcst_aq).
+                groups["Air Quality"] = ["Hourly PM2.5 (NOAA AQM)",
+                                         "Hourly Ozone (NOAA AQM)"]
+            else:
+                # Every regional engine sums GFS snowfall over its own frame
+                # (fb_products_extra.SNOW_EXTRA -> snow_maps.accumulate_box),
+                # under the CONUS engine's subcommand names.
+                groups["Winter Wx"] = ["24-h Snowfall (10:1)",
+                                       "Total Snowfall (10:1)",
+                                       "24-h Snowfall (Kuchera)",
+                                       "Total Snowfall (Kuchera)"]
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -21383,9 +24887,37 @@ class WeatherLauncherApp(QMainWindow):
         # posts across the top of the page; this is that menu (see the MODEL
         # row below), and FrostByte Blend belongs on it because it is what
         # the browser's charts were always based on — HRRR near, GFS far.
-        self._FCST_MODEL_MAX = {self._FCST_BLEND_LABEL: 384,
+        self._FCST_MODEL_MAX = {self._FCST_BLEND_LABEL: self._RRFS_BLEND_MAX,
                                 "GFS": 384, "NAM": 84, "NAM 3km": 60,
-                                "HRRR": 48, "ECMWF": 360}
+                                "HRRR": 48,
+                                # NOAA's 3 km successor to the NAM nest,
+                                # beside it for as long as both run
+                                "RRFS": 60,
+                                # its five-member ensemble: Ensemble group only
+                                "RRFS Ensemble": 60,
+                                "ECMWF": 360,
+                                # DWD's global model on the triangular mesh
+                                "ICON": 180,
+                                # Canada's global and regional models
+                                "GDPS": 240, "RDPS": 84,
+                                # the 31-member mean (NOMADS geavg/gespr)
+                                "GEFS Ensemble": 384,
+                                # Canada's 21 members, mean and spread worked
+                                # out here from the all-members files
+                                "GEPS Ensemble": 384,
+                                # ECMWF's machine-learned forecast, off the
+                                # same open-data portal (forecast_maps 'aifs')
+                                "ECMWF AIFS": 360,
+                                # ...and NOAA's, GraphCast off the GFS analysis
+                                "AIGFS": 384,
+                                # ...and its 31-member ensemble, as the mean
+                                "AIGEFS": 384,
+                                # the NWS's National Blend: surface weather only
+                                "NBM": 264,
+                                # the seasonal model at its 6-hourly
+                                # resolution -- by far the longest reach on
+                                # the row, and the coarsest grid on it
+                                "CFS": 720}
 
         def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
@@ -21477,13 +25009,34 @@ class WeatherLauncherApp(QMainWindow):
         # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
         # shear, outlooks).
         cell = QHBoxLayout(); _rtag(cell, "CONUS")
-        self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        # Wide enough for the longest name in it ("Puerto Rico & Caribbean").
+        # It was 78 px back when the zooms were "MW" and "E Cntrl", which
+        # already clipped the four OCONUS boxes; now that every row is a
+        # place name the box has to hold one.
+        self.conus_sector = _combo(self._conus_sector_items(), "CONUS",
+                                   width=150)
         cell.addWidget(self.conus_sector)
+        self.conus_sector.setToolTip(
+            "The United States frame. CONUS and the eleven SPC mesoscale "
+            "zooms inside it — RAP, with this row's full product list — "
+            "then the four boxes outside it: Alaska, Hawaii, Puerto Rico "
+            "and the whole-country overview, drawn from the GFS, which is "
+            "the only analysis that reaches them.")
+        self.conus_sector.currentTextChanged.connect(
+            lambda _t: self._on_conus_sector_change())
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
         cs_map_b.setToolTip("Pick the SPC sector zoom on a map")
         cell.addWidget(cs_map_b)
-        self.conus_map_group, self.conus_map_type, _ = _grouped_picker(
-            _analysis_groups("CONUS"))
+        # The catalog is the RAP engine's, and it is swapped for the GFS
+        # adapter's shorter one when the sector leaves the CONUS box (see
+        # _on_conus_sector_change) — outlooks, hazards, the HRRR's smoke and
+        # the rest of the CONUS-only half have no Alaska version to draw.
+        self._conus_groups = {
+            "conus": _analysis_groups("CONUS"),
+            "us": _analysis_groups("GLOBAL"),
+        }
+        (self.conus_map_group, self.conus_map_type,
+         self._conus_set_groups) = _grouped_picker(self._conus_groups["conus"])
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
@@ -21561,47 +25114,46 @@ class WeatherLauncherApp(QMainWindow):
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 1)
         self._region_rows["mideast"] = (cw, self.mideast_map_group)
         # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
-        # run); forecasts live in the Forecast card. 🗺 opens the clickable
-        # domain map, which also carries the POLAR whole-continent pseudo-box
-        # (jumps to the S-POLAR row just below).
+        # run); forecasts live in the Forecast card.
+        #
+        # A POLE IS A DISC, AND THAT IS ALL IT IS. This row had a domain
+        # picker holding seven plate-carrée Antarctic sectors (AP, WD, DML,
+        # EA, WL, RS, MB). They are gone — Evan, 2026-09-20: "the plate
+        # carree sectors for the arctic zones need to be deleted. they're
+        # useless lol", which is the same judgment he made on 2026-09-16
+        # when a region pick landed on the Peninsula sector ("next to
+        # useless"). A rectangle cut out of a polar stereographic world is
+        # not a chart anyone reads. So the region IS the round
+        # whole-continent map (antarctica_polar.py) and there is nothing
+        # here to choose; the S-POLAR row below is the same disc with its
+        # framing knobs (forecast hour, lat edge, longitude at the top).
+        #
+        # The engine keeps its --domain flag: antarctica_weather_maps.py is
+        # still what draws the world map's Antarctic TILES
+        # (fb_mapwin.STITCH_REGIONS), and Browse's globe still fetches by
+        # box there. What went is the offer to make one as a flat chart.
         cell = QHBoxLayout(); _rtag(cell, "ANTARCTICA")
-        self.ant_domain = _combo(["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=65)
-        self.ant_domain.setToolTip(
-            "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use the S-POLAR row below (or click 🗺 and pick POLAR).")
-        cell.addWidget(self.ant_domain)
-        ant_map_b = _btn("🗺", self.on_ant_domain_map, width=32, kind="outline")
-        ant_map_b.setToolTip("Pick the Antarctic domain on a map — the big "
-                             "POLAR box jumps to the round South-Polar charts")
-        cell.addWidget(ant_map_b)
-        self.ant_map_group, self.ant_map_type, _ = _grouped_picker(
-            _analysis_groups("ANTARCTICA"))
+        (self.ant_map_group, self.ant_map_type,
+         self._ant_set_groups) = _grouped_picker(
+            self._ana_polar_groups())
         cell.addWidget(self.ant_map_group); cell.addWidget(self.ant_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 1)
-        self._region_rows["antarctica"] = (cw, self.ant_domain)
+        self._region_rows["antarctica"] = (cw, self.ant_map_group)
         # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
-        # forecasts live in the Forecast card. 🗺 opens the clickable domain
-        # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
-        # the N-POLAR row just below).
+        # forecasts live in the Forecast card. The round North-Polar
+        # whole-Arctic map, and only that — see the ANTARCTICA row above for
+        # why the seven plate-carrée sectors are gone.
         cell = QHBoxLayout(); _rtag(cell, "ARCTIC")
-        self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
-        self.arc_domain.setToolTip(
-            "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use the N-POLAR row below (or click 🗺 and pick POLAR).")
-        cell.addWidget(self.arc_domain)
-        arc_map_b = _btn("🗺", self.on_arc_domain_map, width=32, kind="outline")
-        arc_map_b.setToolTip("Pick the Arctic domain on a map — the big "
-                             "POLAR box jumps to the round North-Polar charts")
-        cell.addWidget(arc_map_b)
-        self.arc_map_group, self.arc_map_type, _ = _grouped_picker(
-            _analysis_groups("ARCTIC"))
+        (self.arc_map_group, self.arc_map_type,
+         self._arc_set_groups) = _grouped_picker(
+            self._ana_polar_groups())
         cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
-        self._region_rows["arctic"] = (cw, self.arc_domain)
+        self._region_rows["arctic"] = (cw, self.arc_map_group)
         # ARCTIC circumpolar — round North-Polar whole-Arctic overview
         # (arctic_polar.py). Sits directly beneath the ARCTIC sector row (row 9,
         # left column) as its whole-hemisphere counterpart; these were formerly
@@ -21709,7 +25261,8 @@ class WeatherLauncherApp(QMainWindow):
             "archived obs (IEM METARs / NDBC buoys) assimilated into each "
             "surface frame.")
         pastrow.addWidget(_past_lab)
-        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        self.conus_past_sector = _combo(self._conus_sector_items(), "CONUS",
+                                        width=150)
         self.conus_past_sector.setToolTip(
             "SPC mesoscale sector zoom for the archive scroll "
             "(CONUS = full domain)")
@@ -21870,15 +25423,17 @@ class WeatherLauncherApp(QMainWindow):
         # --boxology. See fb_boxology.py for the derivation.
         self.regional_boxology = _switch("Boxology (thermal advection)")
         self.regional_boxology.setToolTip(
-            "1000-500 mb Thickness charts in every region, and the CONUS "
-            "forecast MSLP/Thickness/Precip chart: fill the boxes the isobars "
-            "and the thickness lines cut the map into — red where the crossing "
-            "means warm advection, blue where it means cold, and deeper the "
-            "tighter the box. This is the classic hand-analysis 'boxology' "
-            "technique, computed exactly rather than eyeballed — see the "
-            "Theory guide for the derivation. On a forecast hour it reads the "
-            "MODEL's own advection, not an independent forecast. Ignored by "
-            "every other product.")
+            "The CONUS forecast MSLP/Thickness/Precip chart: fill the boxes "
+            "the isobars and the thickness lines cut the map into — red where "
+            "the crossing means warm advection, blue where it means cold, and "
+            "deeper the tighter the box. This is the classic hand-analysis "
+            "'boxology' technique, computed exactly rather than eyeballed — "
+            "see the Theory guide for the derivation. On a forecast hour it "
+            "reads the MODEL's own advection, not an independent forecast.\n\n"
+            "The 1000-500 mb Thickness chart needs no switch: in every region, "
+            "at analysis and at every forecast hour, it carries the boxes "
+            "together with the air-mass origin trails and codes that are read "
+            "off them. Ignored by every other product.")
         overlayrow.addWidget(self.regional_boxology)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
@@ -21908,7 +25463,8 @@ class WeatherLauncherApp(QMainWindow):
                       "region and forecast hour, then Generate. Global Analysis keeps "
                       "the globe; the flat chart is made here.")
         top = _hrow(fv, flow=True); _tag(top, "FCST")
-        # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
+        # Region picker: CONUS forecasts allow any model; elsewhere the
+        # global models (WORLD_FCST_MODELS; the polar discs are GFS only).
         # Region order mirrors the analysis card's category sections:
         # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
         # GLOBAL last, and deliberately: the Browse view opens on the whole
@@ -21921,9 +25477,15 @@ class WeatherLauncherApp(QMainWindow):
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
         # (grayed out elsewhere; the OCONUS scripts have no sectors).
-        self.fcst_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=150)
-        self.fcst_sector.setToolTip("SPC mesoscale sector zoom "
-                                    "(CONUS forecasts only)")
+        self.fcst_sector = _combo(self._conus_sector_items(), "CONUS", width=150)
+        self.fcst_sector.setToolTip(
+            "The United States frame. CONUS and the eleven SPC mesoscale "
+            "zooms inside it, then the four boxes outside it — Alaska, "
+            "Hawaii, Puerto Rico and the whole-country overview.\n\n"
+            "The zooms take every model in the row. The four outside take "
+            "the global models, and the RRFS on Alaska, Hawaii and Puerto "
+            "Rico, where it posts a grid of its own; the rest of the row is "
+            "CONUS files and goes quiet there.")
         top.addWidget(self.fcst_sector)
         # AU sub-domain — only shown when AU is the forecast region.
         self.fcst_au_domain = _combo(
@@ -21931,40 +25493,12 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_au_domain.setVisible(False)
         top.addWidget(self.fcst_au_domain)
         # Antarctica sub-domain — only shown when ANTARCTICA is the forecast region.
-        self.fcst_ant_domain = _combo(
-            ["POLAR", "AP", "WD", "DML", "EA", "WL", "RS", "MB"], "POLAR",
-            width=72)
-        self.fcst_ant_domain.setToolTip(
-            "POLAR = the round South-Polar whole-continent chart "
-            "(antarctica_polar.py); the rest are Antarctic sectors.")
-        self.fcst_ant_domain.setVisible(False)
-        top.addWidget(self.fcst_ant_domain)
-        self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
-                                   width=32, kind="outline")
-        self.fcst_ant_map_b.setToolTip(
-            "Pick the Antarctic domain on a map — POLAR jumps to the round charts")
-        self.fcst_ant_map_b.setVisible(False)
-        top.addWidget(self.fcst_ant_map_b)
-        # Arctic sub-domain — only shown when ARCTIC is the forecast region.
-        self.fcst_arc_domain = _combo(
-            ["POLAR", "GR", "GS", "BK", "LP", "CH", "BF", "CA"], "POLAR",
-            width=72)
-        self.fcst_arc_domain.setToolTip(
-            "POLAR = the round North-Polar whole-Arctic chart "
-            "(arctic_polar.py); the rest are Arctic sectors.")
-        self.fcst_arc_domain.setVisible(False)
-        top.addWidget(self.fcst_arc_domain)
-        self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
-                                   width=32, kind="outline")
-        self.fcst_arc_map_b.setToolTip(
-            "Pick the Arctic domain on a map — POLAR jumps to the round charts")
-        self.fcst_arc_map_b.setVisible(False)
-        top.addWidget(self.fcst_arc_map_b)
-        # POLAR and a sector are different engines with different menus.
-        for _dom in (self.fcst_ant_domain, self.fcst_arc_domain):
-            _dom.currentTextChanged.connect(
-                lambda _t: self._fcst_swap_catalog()
-                if hasattr(self, "fcst_map_type") else None)
+        # NO POLAR DOMAIN PICKERS. Both poles held one — POLAR first, then
+        # seven plate-carrée sectors — and the sectors were deleted on
+        # 2026-09-20 (Evan: "the plate carree sectors for the arctic zones
+        # need to be deleted. they're useless lol"). A pole is a disc; the
+        # region is the round chart and there is nothing left to choose, so
+        # there is no combo, the way Global has no sector combo.
         fcst_map_b = _btn("🗺", self.on_fcst_domain_map, width=32, kind="outline")
         fcst_map_b.setToolTip("Pick the forecast domain on a world map — "
                               "SPC sectors nested in CONUS, city domains in AU")
@@ -22132,9 +25666,15 @@ class WeatherLauncherApp(QMainWindow):
         # Run picks change the reachable horizon (hourly HRRR = F18), so the
         # run combo refreshes the slider cap + note, not just the hint.
         self.fcst_run.currentTextChanged.connect(lambda _t: self._refresh_fcst_caps())
-        self.fcst_map_type.currentTextChanged.connect(lambda _t: self._update_fcst_hint())
+        self.fcst_map_type.currentTextChanged.connect(
+            lambda _t: self._refresh_fcst_caps())
         self.fcst_rng.changed = self._update_fcst_hint
         self.fcst_region.currentTextChanged.connect(self._on_fcst_region_change)
+        # A sector is a region change inside the United States: which models
+        # can draw the frame changes with it (see _fcst_models_for), and so
+        # does how far the blend reaches.
+        self.fcst_sector.currentTextChanged.connect(
+            lambda _t: self._on_fcst_sector_change())
         self.fcst_model.currentTextChanged.connect(self._on_fcst_model_change)
         self._on_fcst_region_change("CONUS")   # set initial enabled/visible state
         self._on_fcst_mode()                   # gray the inactive output cluster
@@ -22157,8 +25697,11 @@ class WeatherLauncherApp(QMainWindow):
             key: _analysis_groups(arg) for key, arg in (
                 ("conus", "CONUS"), ("atl", "ATL"), ("epac", "EPAC"),
                 ("cpac", "CPAC"), ("eu", "EU"), ("mideast", "MIDEAST"),
-                ("wpac", "WPAC"), ("au", "AU"), ("arctic", "ARCTIC"),
-                ("antarctica", "ANTARCTICA"), ("global", "GLOBAL"))}
+                ("wpac", "WPAC"), ("au", "AU"), ("global", "GLOBAL"))}
+        # The two polar rows are the DISC, and the disc engine draws ten
+        # products, not the adapter's fifty — see _ana_polar_groups.
+        for _k in ("arctic", "antarctica"):
+            self._meso_row_groups[_k] = self._ana_polar_groups()
 
         # THE MODEL PAGE, in the half the region map was using alone. Built
         # LAST because every control it mirrors — the model row, the product
@@ -22347,6 +25890,16 @@ class WeatherLauncherApp(QMainWindow):
             frames=int(getattr(self, "_satrad_loop_frames", 6)),
             stride=int(getattr(self, "_satrad_loop_stride", 1)),
             fps=int(getattr(self, "_satrad_loop_fps", 10)))
+        # ...and back the other way for the speed, which is the one of the
+        # three that also lives on the player bar (see MapPlayerControls:
+        # depth and interval describe the product, speed describes this
+        # playback, and a popped-out map takes its bar and leaves the rail
+        # behind). One setting either way round: a nudge on the bar writes
+        # settings.json, moves the rail's number and reaches the globe.
+        for attr in ("sat_map_panel", "radar_map_panel"):
+            panel = getattr(self, attr, None)
+            if panel is not None:
+                panel.loop_fps_cb = lambda n: self._set_satrad_loop(fps=n)
 
         # --- the globe, IN these two pages (Evan: "I want the globe added
         # to the satellite and radar tabs themselves") -------------------
@@ -22383,6 +25936,11 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_show = self._nexrad_panel_reload
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         self.nexrad_viewer.on_tool = self._nexrad_tool
+        self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
+        self.nexrad_viewer.on_shape_changed = self._on_nexrad_shape
+        self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
+        self.nexrad_viewer.set_pane_h(getattr(self, "_radar_nexrad_pane_h", 650))
+        self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -22394,6 +25952,7 @@ class WeatherLauncherApp(QMainWindow):
         self._satrad_globe_btns = []
         for panel in (self.sat_map_panel, self.radar_map_panel):
             gb = QPushButton("🌍 Globe")
+            gb.setObjectName("Outline")
             gb.setCursor(Qt.CursorShape.PointingHandCursor)
             gb.setToolTip(
                 "Front the live globe instead of the flat sector picker: "
@@ -22451,24 +26010,57 @@ class WeatherLauncherApp(QMainWindow):
     # the product (bird, sector, product, style); what it no longer has is
     # the trigger, which now sits on the picture it renders.
     #
-    # ONE label, because there is one thing it makes. It briefly had two --
-    # "the full product" and "the animation", following the rail's Animate
-    # switch -- which put a third way to ask for a movie on a menu that
-    # already had two. The switch is gone (see _build_satellite_card) and so
-    # is the second wording.
+    # TWO labels on the satellite side, because there are two things it
+    # makes. The choice briefly lived on a rail switch instead, with one
+    # wording here -- which meant the menu could not say which of the two it
+    # was about to spend, and a reader had to look at a control on the far
+    # side of the page to find out. They are two items now, each saying what
+    # it costs, and the animation's line carries the numbers the dials are
+    # actually set to.
     GENERATE_LABEL = "Generate the full product…"
     GENERATE_TIP = ("Render this view properly — the full plate or the plain "
                     "picture, per the Style box — and file it in the output "
                     "tree and on the Preview tab.")
+    GENERATE_ANIM_TIP = (
+        "The same view as a loop, rendered frame by frame at full "
+        "resolution — as deep as the rail's Number of Frames and at its "
+        "Animation Speed — filed with an MP4 beside the frames. It is the "
+        "expensive one: every frame is a render, not a tile fetch.")
+
+    def _generate_anim_label(self):
+        """What the animation item says, with the dials' own numbers in it.
+
+        Re-read on every wiring rather than fixed at build: the rail's bands
+        move, and a menu offering 6 frames while the rail reads 48 is the
+        same lie the two sets of loop dials used to tell (see
+        _build_loop_dials)."""
+        return ("Generate the animation — %d frames at %d fps…"
+                % (int(getattr(self, "_satrad_loop_frames", 6)),
+                   int(getattr(self, "_satrad_loop_fps", 10))))
 
     def _wire_map_generate(self):
-        """Hand each page's Generate to its map panel's ⤓ menu."""
-        for attr, cb in (("sat_map_panel", self.on_run_sat),
-                         ("radar_map_panel", self.on_run_radar)):
+        """Hand each page's Generate to its map panel's ⤓ menu.
+
+        Idempotent, and called again whenever the loop's dials move: the
+        satellite item's wording carries their numbers.
+        """
+        anim = self._generate_anim_label()
+        # Satellite only, for now: sat.py renders a loop from the CLI and
+        # always has (--frames/--fps). The radar page's product is a single
+        # mosaic, so its menu keeps the one item rather than growing a
+        # second that would have to be grayed out.
+        for attr, cb, anim_cb in (
+                ("sat_map_panel", self.on_run_sat, self.on_run_sat_anim),
+                ("radar_map_panel", self.on_run_radar, None)):
             panel = getattr(self, attr, None)
             if panel is None or not hasattr(panel, "enable_generate"):
                 continue
-            panel.enable_generate(cb, self.GENERATE_LABEL, self.GENERATE_TIP)
+            panel.enable_generate(
+                cb, self.GENERATE_LABEL, self.GENERATE_TIP,
+                anim_callback=anim_cb,
+                anim_label=(anim if anim_cb is not None else ""),
+                anim_tip=(self.GENERATE_ANIM_TIP if anim_cb is not None
+                          else ""))
 
     def satrad_generate(self):
         """Generate for whichever page is current — the globe's door to it.
@@ -22598,18 +26190,18 @@ class WeatherLauncherApp(QMainWindow):
         # behind the open window) — started FIRST so its clock overlaps
         # every wait below rather than following them.
         self._satrad_warm_start()
-        # (status line, panel, own cap, bar milestone, detail) — a panel is
+        # (status line, panel, own cap, boot-stage key, detail) — a panel is
         # anything with warm() and imagery_landed(); a stage with no status
-        # line is warmed but not waited on.
+        # line is warmed but not waited on. The key is what fb_splash files
+        # the wait's timing under; the bar's share for it comes from there.
         stages = [("Fetching live satellite imagery…",
                    getattr(self, "sat_map_panel", None), 10.0,
-                   0.80, self._sat_boot_detail)]
+                   "sat", self._sat_boot_detail)]
         stages += self._radar_boot_stages()
-        live = [(text, panel, cap, upto, detail)
-                for text, panel, cap, upto, detail in stages]
+        live = list(stages)
         # Warm everything first so the fetches overlap; the waits below are
         # just collecting results that are already in flight.
-        for _text, panel, _cap, _upto, _detail in live:
+        for _text, panel, _cap, _key, _detail in live:
             if panel is not None:
                 try:
                     panel.warm()
@@ -22641,6 +26233,9 @@ class WeatherLauncherApp(QMainWindow):
         # its page no size — and worse, never finishes loading at all. The
         # pass makes each web tab current for a moment and builds the storm
         # globe while its own tab is up. See _layout_web_tabs.
+        boot.step("Preparing the globes…",
+                  "Global Analysis, the storm globe and the satellite globe "
+                  "get their pages", key="globes")
         self._layout_web_tabs()
 
         # THE MODEL PAGE, under the splash too. It used to make its browser
@@ -22668,7 +26263,7 @@ class WeatherLauncherApp(QMainWindow):
                 logging.warning(f"Globe landing skipped: {e}")
 
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
-        for text, panel, cap, upto, detail in live:
+        for text, panel, cap, key, detail in live:
             if panel is None or text is None:
                 continue                # nothing there, or warmed-not-waited
             left = min(cap, deadline - time.monotonic())
@@ -22677,7 +26272,7 @@ class WeatherLauncherApp(QMainWindow):
             except Exception:
                 line = ""       # a detail line is never worth failing a launch
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
-                      upto=upto, detail=line)
+                      detail=line, key=key)
 
         # The landing view is WAITED on. Evan: "the 300 mb wind chart should
         # be loaded when the splash screen of the app closes and the main app
@@ -22693,8 +26288,8 @@ class WeatherLauncherApp(QMainWindow):
         if meso is not None and hasattr(meso, "globe_ready"):
             try:
                 boot.wait(meso.globe_ready, timeout=8.0,
-                          text="Opening the mesoanalysis…", upto=0.99,
-                          detail=self._meso_boot_detail())
+                          text="Opening Global Analysis…",
+                          detail=self._meso_boot_detail(), key="meso_globe")
             except Exception as e:
                 logging.warning(f"Globe landing wait skipped: {e}")
 
@@ -22704,9 +26299,9 @@ class WeatherLauncherApp(QMainWindow):
         if model_page is not None and hasattr(model_page, "page_ready"):
             try:
                 boot.wait(model_page.page_ready, timeout=8.0,
-                          text="Opening the Charts page…", upto=0.995,
-                          detail="the forecast hours already built in the "
-                                 "background")
+                          text="Opening 📈 Charts…",
+                          detail="the analyses and forecast hours already "
+                                 "built in the background", key="charts")
             except Exception as e:                            # noqa: BLE001
                 logging.warning(f"Model page landing wait skipped: {e}")
 
@@ -22805,8 +26400,9 @@ class WeatherLauncherApp(QMainWindow):
         if globe is not None and hasattr(globe, "globe_ready"):
             try:
                 boot.wait(globe.globe_ready, timeout=8.0,
-                          text="Opening the storm globe…", upto=0.995,
-                          detail=self._storm_globe_boot_detail())
+                          text="Opening the storm globe…",
+                          detail=self._storm_globe_boot_detail(),
+                          key="storm_globe")
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Storm globe wait skipped: {e}")
         # THE GLOBE'S FIRST SKY. Evan: "why can't the splash screen just
@@ -22843,8 +26439,9 @@ class WeatherLauncherApp(QMainWindow):
         try:
             if not self.satrad_base_ready():
                 boot.wait(self.satrad_base_ready, timeout=150.0,
-                          text="Building the globe's world base…",
-                          upto=0.99, detail=self.satrad_warm_detail())
+                          text="Fetching the globe's world imagery…",
+                          detail=self.satrad_warm_detail(), key="world_base",
+                          progress=self.satrad_warm_progress)
         except Exception as e:                           # noqa: BLE001
             logging.warning(f"World-base wait skipped: {e}")
         finally:
@@ -22856,9 +26453,8 @@ class WeatherLauncherApp(QMainWindow):
                 pane.boot_fetch()
                 boot.wait(pane.sky_ready, timeout=75.0,
                           text="Draping the live sky on the globe…",
-                          upto=0.999,
-                          detail="the first look is fetched fresh — a "
-                                 "relaunch reuses the last one")
+                          detail="the newest satellite and radar composite, "
+                                 "worldwide", key="sky")
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Sky wait skipped: {e}")
             # The Browse globe landed (on the shipped sample, on a first
@@ -23017,7 +26613,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _radar_boot_stages(self):
         """The Radar page's share of the splash, in prewarm_imagery's stage
-        shape: (status line, panel, cap, bar milestone, detail line).
+        shape: (status line, panel, cap, boot-stage key, detail line).
 
         The mosaic map warms whatever the mode — it is one flip away, and its
         fetch is a few tiles — but it is only WAITED on when it is what the
@@ -23036,12 +26632,12 @@ class WeatherLauncherApp(QMainWindow):
         mosaic = getattr(self, "radar_map_panel", None)
         viewer = getattr(self, "nexrad_viewer", None)
         if getattr(self, "_radar_mode", "nexrad") != "nexrad" or viewer is None:
-            return [("Fetching live radar echoes…", mosaic, 6.0, 0.97,
+            return [("Fetching live radar echoes…", mosaic, 6.0, "radar",
                      self._radar_boot_detail)]
         pane = types.SimpleNamespace(warm=self._nexrad_boot_warm,
                                      imagery_landed=self._nexrad_panel_landed)
         return [(None, mosaic, 0.0, None, None),         # warmed, not waited on
-                ("Fetching live NEXRAD scans…", pane, 10.0, 0.97,
+                ("Fetching live NEXRAD scans…", pane, 10.0, "nexrad",
                  self._nexrad_boot_detail)]
 
     def _nexrad_boot_warm(self):
@@ -23077,7 +26673,8 @@ class WeatherLauncherApp(QMainWindow):
                key=self._current_region(), label=self.sat_sector.currentText(),
                glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
                radar=self.radar_switch.isChecked(),
-               storm=self._selected_storm_arg())
+               storm=self._selected_storm_arg(),
+               mw_platform=self._selected_mw_platform())
         # The globe's boxes are this bird's boxes, so they follow the combo
         # the same way the flat map does.
         self._push_satrad_sectors()
@@ -23461,16 +27058,6 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Atlantic": "ca_e_atlantic",
                     "Canada: Southern Ontario": "ca_e_sont",
                     "Canada: Maritimes": "ca_e_maritimes",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector /
-                    # radar); GOES-East images these 8 central+eastern sectors cleanly.
-                    "SPC: Northern Plains": "east_nplains",
-                    "SPC: Central Plains": "east_cplains",
-                    "SPC: Southern Plains": "east_splains",
-                    "SPC: Midwest": "east_mw",
-                    "SPC: Great Lakes": "east_gl",
-                    "SPC: Northeast": "east_ne",
-                    "SPC: East Central": "east_ec",
-                    "SPC: Southeast": "east_se",
                 },
             },
             "GOES-West (GOES-18)": {
@@ -23498,11 +27085,6 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Yukon & NWT": "ca_w_yukon",
                     "Canada: SW BC / Vancouver": "ca_w_swbc",
                     "Canada: Alberta Corridor": "ca_w_alberta",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector /
-                    # radar); the 3 western sectors ride West's full disk (no wedge).
-                    "SPC: Pacific Northwest": "west_nw",
-                    "SPC: Southwest": "west_sw",
-                    "SPC: Great Basin": "west_gb",
                 },
             },
             # The two composites lead with the word and END on what is blended:
@@ -23531,18 +27113,22 @@ class WeatherLauncherApp(QMainWindow):
                     "Canada: Quebec": "composite_ca_qc",
                     "Canada: Atlantic": "composite_ca_atl",
                     "Canada: North / Territories": "composite_ca_north",
-                    # SPC mesoanalysis sectors (same boxes as CONUS maps --sector)
-                    "SPC: Pacific Northwest": "composite_nw",
-                    "SPC: Southwest": "composite_sw",
-                    "SPC: Great Basin": "composite_gb",
-                    "SPC: Northern Plains": "composite_nplains",
-                    "SPC: Central Plains": "composite_cplains",
-                    "SPC: Southern Plains": "composite_splains",
-                    "SPC: Midwest": "composite_mw",
-                    "SPC: Great Lakes": "composite_gl",
-                    "SPC: Northeast": "composite_ne",
-                    "SPC: East Central": "composite_ec",
-                    "SPC: Southeast": "composite_se",
+                    # US regions, the same boxes and names the two single
+                    # birds carry above -- the blend is what the western and
+                    # straddling ones are for (the seam runs down -100, through
+                    # the Plains and Texas). Florida and North GA + North AL
+                    # are single-bird only: they sit deep in GOES-East's good
+                    # view, where blending costs a fetch and buys nothing.
+                    "Northwest US": "composite_northwest",
+                    "West Coast US": "composite_westcoast",
+                    "Southwest US": "composite_southwest",
+                    "Rocky Mountains": "composite_rockies",
+                    "Texas": "composite_texas",
+                    "Midwest": "composite_midwest",
+                    "Great Lakes": "composite_greatlakes",
+                    "Northeast US": "composite_northeast",
+                    "Gulf Coast": "composite_gulfcoast",
+                    "Southeast US": "composite_southeast",
                 },
             },
             "Composite: GOES+Meteosat": {
@@ -23755,19 +27341,18 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
-        self._SAT_STYLE_LABELS = {"Broadcast (TV)": "tv", "Simple": "simple"}
-        self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
-        f2.addWidget(QLabel("Source"))
-        self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
-        self.sat_source.setEnabled(False)
-        f2.addWidget(self.sat_source)
+        # NO SOURCE PICKER, AND NO STYLE PICKER. Both used to sit here and
+        # both are decided now -- see _selected_source and
+        # _selected_sat_style for what they settled on and why.
         self.glm_switch = _switch("GLM Lightning", width=110)
         self.glm_switch.setToolTip(
             "Overlay GOES Geostationary Lightning Mapper flashes (age-colored). "
-            "Available on the GOES sectors, and on the GOES storm floaters for the "
-            "raw IR/WV/Dvorak/RGB products (any source) plus GeoColor when "
-            "Source = FrostByte. RAMMB TC Real-Time frames and Himawari/Meteosat "
-            "floaters can't carry GLM.")
+            "Available on the GOES sectors and on the GOES storm floaters. "
+            "Himawari and Meteosat carry no Lightning Mapper, so their floaters "
+            "can't show flashes.\n\n"
+            "On the live map every frame of the loop wears its own flashes — "
+            "the ones that fell in the window ending at that frame — and the "
+            "caption says how long that window is.")
         f2.addWidget(self.glm_switch)
         self.radar_switch = _switch("Radar", width=80)
         self.radar_switch.setToolTip(
@@ -23775,31 +27360,6 @@ class WeatherLauncherApp(QMainWindow):
             "CONUS, meso sectors, and the regional crops — Southeast, Florida, "
             "Texas, etc.). Time-matched per frame in animations.")
         f2.addWidget(self.radar_switch)
-        # Which picture Generate writes. Borrows the Mesoanalysis tab's wording
-        # for the same distinction (SAVED_LOOKS' "Broadcast (TV)"), because a
-        # forecaster who has met one of these dropdowns has met both: the
-        # broadcast plate, or the picture on its own.
-        #
-        # Added at the END of the row. Saved picker state keys an
-        # attribute-bound widget by its NAME (@sat_style), so this one is safe
-        # wherever it sits -- but the handful that are bound to no attribute
-        # still fall back to a positional path, and inserting mid-row would
-        # renumber their neighbours out from under last session's snapshot.
-        f2.addWidget(QLabel("Style"))
-        self.sat_style = _combo(list(self._SAT_STYLE_LABELS.keys()),
-                                "Broadcast (TV)", width=140)
-        self.sat_style.setToolTip(
-            "How the saved satellite product is drawn.\n"
-            "Broadcast (TV) — the full plate: banner and emblem over the map, "
-            "color scale under it. The plain picture is saved beside it as "
-            "<name>_plain either way.\n"
-            "Simple — the plain picture IS the product: imagery, a thin "
-            "graticule, a slim scale up the right edge and the data bar along "
-            "the foot, the way a COD/NEXLAB frame reads. An animation saved "
-            "this way encodes a plain loop.\n"
-            "Microwave (tcweb) and RAMMB passthrough frames keep the plate — "
-            "there is no plain version of a borrowed picture.")
-        f2.addWidget(self.sat_style)
         f2.addStretch(1)
 
         # Row 2b: microwave-only controls. These used to ride along on row 2, which
@@ -23823,6 +27383,10 @@ class WeatherLauncherApp(QMainWindow):
             "the newest. Pinning a platform lets you pick a sharper sensor (AMSR2 / "
             "GMI over SSMIS) or step back to an earlier, better-centered overpass.")
         f2b.addWidget(self.sat_mw_platform)
+        # The map pane shows the pinned bird's passes, not just the render.
+        self.sat_mw_platform.currentTextChanged.connect(
+            lambda _t: getattr(self, "sat_map_panel", None) is not None
+            and self.sat_map_panel.set_mw_platform(self._selected_mw_platform()))
         # Freshness gate. Availability alone isn't enough: tcweb keeps a storm's
         # whole history, so a product whose last pass was 20 hours ago still reads
         # as "available" while showing structure the cyclone no longer has. On by
@@ -23863,10 +27427,12 @@ class WeatherLauncherApp(QMainWindow):
         #
         # Two ways to ask for a movie, three dials feeding the slower one,
         # and since the quick save started carrying the graticule and the
-        # data bar the two come out looking the same. So Generate makes the
-        # still, the player makes the loop, and the dials that chose between
-        # them are gone. sat.py keeps --frames/--fps: the rotas and the CLI
-        # still render full-resolution loops, and nothing about them changed.
+        # data bar the two come out looking the same. So the SWITCH is gone:
+        # the choice is two items on the map's own ⤓ menu, each saying what
+        # it costs, and the depth and speed they render at are the rail's
+        # loop dials below -- the same two numbers the map is playing at.
+        # sat.py keeps --frames/--fps and nothing about the rotas or the CLI
+        # changed; the menu simply reaches them now.
 
         lay.addWidget(card)
 
@@ -23874,9 +27440,8 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_bird.currentTextChanged.connect(lambda _t: self._on_sat_change())
         self.sat_sector.currentTextChanged.connect(lambda _t: self._on_sector_change())
         self.sat_basin.currentTextChanged.connect(lambda _t: self._on_basin_change())
-        # Source (FrostByte/RAMMB) and product both gate whether a GOES floater can
-        # carry GLM, so re-evaluate the toggle when either changes.
-        self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # The product gates whether a floater can carry GLM, so re-evaluate the
+        # toggle when it changes.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         # The two overlay switches drive the live map as well as the render.
         # Debounced inside the panel like a product change: a switch is one
@@ -24100,6 +27665,8 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(satrad_loop_fps=n)
             self._sync_loop_dials()
             self._push_loop_to_maps(fps=n)
+            # The animation item on the map's ⤓ menu quotes this number.
+            self._wire_map_generate()
             pane = getattr(self, "satrad_globe", None)
             if pane is not None:
                 pane.set_fps(n)
@@ -24112,6 +27679,7 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(satrad_loop_stride=int(stride))
         self._sync_loop_dials()
         self._push_loop_to_maps(frames=frames, stride=stride)
+        self._wire_map_generate()          # ...and this one quotes the depth
         pane = getattr(self, "satrad_globe", None)
         if pane is not None:
             # The ask first, the wake second. A page mid-loop has to hear
@@ -24145,6 +27713,27 @@ class WeatherLauncherApp(QMainWindow):
          (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
     )
     NEXRAD_IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)   # COD's image-count grid
+    # Single / dual / quad, and what a linked pane opens on until the reader
+    # picks otherwise: Supercell Wx's four-up (reflectivity, velocity, CC,
+    # ZDR). Pane 0 is always the rail's own product.
+    NEXRAD_PANE_COUNTS = (1, 2, 4)
+    NEXRAD_PANE_DEFAULTS = ("N0B", "N0G", "N0C", "N0X")
+    # Every panel frame is drawn over this radius (radar_nexrad --view-km),
+    # so the linked panes are the same ground pixel for pixel and one zoom
+    # fits them all. 300 km is already the tilt products' own window.
+    NEXRAD_VIEW_KM = 300
+    # The threshold, per product family: (unit, low, high, step, decimals,
+    # default). Velocity's is a speed -- gates slower than it either way go.
+    NEXRAD_THR_FAMILIES = {
+        "refl": ("dBZ", -30.0, 75.0, 1.0, 0, 20.0),
+        "vel": ("kt", 0.0, 100.0, 1.0, 0, 10.0),
+        "zdr": ("dB", -4.0, 8.0, 0.5, 1, 0.5),
+        "cc": ("ρhv", 0.20, 1.05, 0.05, 2, 0.80),
+        "kdp": ("°/km", -2.0, 10.0, 0.5, 1, 0.5),
+        "precip": ("in", 0.0, 10.0, 0.1, 2, 0.10),
+        "vil": ("kg/m²", 0.0, 80.0, 5.0, 0, 5.0),
+        "eet": ("kft", 0.0, 70.0, 5.0, 0, 10.0),
+    }
 
     # What each product actually shows, for the tilt buttons' tooltips.
     _NEXRAD_PROD_TIPS = {
@@ -24257,6 +27846,36 @@ class WeatherLauncherApp(QMainWindow):
             "own scans.")
         srow.addWidget(self.radar_site)
 
+        # Single / dual / quad: more than one product of this site at once,
+        # linked in time and zoom (NexradSiteViewer's linked panes). Click a
+        # pane to pick it; the product buttons below then load into it.
+        _band("Panes")
+        pgrid_host = QWidget()
+        pg = QGridLayout(pgrid_host)
+        pg.setContentsMargins(6, 0, 6, 2)
+        pg.setSpacing(3)
+        self._nexrad_pane_btns = {}
+        for i, (n, text, tip) in enumerate((
+                (1, "Single", "One product, the whole pane."),
+                (2, "Dual", "Two products side by side — same site, same "
+                 "time, one zoom."),
+                (4, "Quad", "Four products two by two — reflectivity, "
+                 "velocity, CC and ZDR to start; click a pane and pick "
+                 "a product to change it."))):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=n: self._pick_nexrad_panes(k))
+            pg.addWidget(b, 0, i)
+            pg.setColumnStretch(i, 1)
+            self._nexrad_pane_btns[n] = b
+        nv.addWidget(pgrid_host)
+        self.radar_nexrad_pane_hint = QLabel("")
+        self.radar_nexrad_pane_hint.setObjectName("Muted")
+        self.radar_nexrad_pane_hint.setWordWrap(True)
+        nv.addWidget(self.radar_nexrad_pane_hint)
+
         # Product bands: COD's stacked menu, checkable buttons in a 4-wide
         # grid under each band label. One selection across ALL bands, like
         # NEXLAB's table — picking a tilt IS picking the product.
@@ -24323,6 +27942,46 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # Supercell Wx's threshold: gates under the floor come off the
+        # picture, in the picked product's own unit -- dBZ on reflectivity,
+        # knots of |V| on velocity, ρhv on CC... Each family keeps its own
+        # value; the box shows the one for the pane being picked for. HHC
+        # (classes) and the VWP (a profile) have no scale to cut.
+        trow = _hrow(nv, flow=True)
+        self.radar_nexrad_thr_on = _switch("Threshold", width=110)
+        self.radar_nexrad_thr_on.setChecked(
+            bool(getattr(self, "_radar_nexrad_thr_on", False)))
+        self.radar_nexrad_thr_on.setToolTip(
+            "Hide everything below a floor — clear-air returns and bugs "
+            "under a dBZ floor, the near-zero wash under a velocity one "
+            "(by speed, so both sides of a couplet stay), non-met targets "
+            "under a CC one. On for every pane; each product family keeps "
+            "its own value. Hydrometeor type and the VWP ignore it.")
+        self.radar_nexrad_thr_val = QDoubleSpinBox()
+        self.radar_nexrad_thr_val.setFixedWidth(110)
+        self.radar_nexrad_thr_val.setKeyboardTracking(False)
+        # Drag to set it, or type the exact value: the slider walks the
+        # family's steps and the box beside it says (and takes) the number.
+        self.radar_nexrad_thr_slider = QSlider(Qt.Orientation.Horizontal)
+        self.radar_nexrad_thr_slider.setMinimumWidth(120)
+        self.radar_nexrad_thr_slider.valueChanged.connect(
+            self._on_nexrad_thr_slider)
+        # A spin box speaks on every step; the re-render waits for it to
+        # settle rather than starting one per click of the arrow.
+        self._nexrad_thr_timer = QTimer(self)
+        self._nexrad_thr_timer.setSingleShot(True)
+        self._nexrad_thr_timer.setInterval(500)
+        self._nexrad_thr_timer.timeout.connect(self._on_nexrad_threshold)
+        self.radar_nexrad_thr_on.toggled.connect(
+            lambda _on: self._nexrad_thr_timer.start(0))
+        self.radar_nexrad_thr_val.valueChanged.connect(
+            lambda _v: self._nexrad_thr_timer.start())
+        self.radar_nexrad_thr_val.valueChanged.connect(
+            self._nexrad_thr_slider_follow)
+        trow.addWidget(self.radar_nexrad_thr_on)
+        trow.addWidget(self.radar_nexrad_thr_val)
+        srow2 = _hrow(nv, flow=False)
+        srow2.addWidget(self.radar_nexrad_thr_slider, 1)
         self.radar_site.currentTextChanged.connect(
             lambda _t: self._nexrad_panel_reload())
 
@@ -24400,6 +28059,7 @@ class WeatherLauncherApp(QMainWindow):
         # widgets, so this card re-applies them itself).
         self._pick_nexrad_product(self._radar_nexrad_prod, save=False)
         self._pick_nexrad_count(self._radar_nexrad_count, save=False)
+        self._pick_nexrad_panes(self._nexrad_pane_count(), save=False)
         self._set_radar_mode(self._radar_mode, save=False)
 
         lay.addWidget(card)
@@ -24432,9 +28092,29 @@ class WeatherLauncherApp(QMainWindow):
         a tilt unchecks whatever held the selection before."""
         if code not in self._nexrad_prod_btns:
             code = "N0B"
+        prods = self._nexrad_pane_prods()
+        active = self._nexrad_active_pane()
+        self._nexrad_check_prod(code)
+        if active == 0:
+            # First: _nexrad_pane_prods() reads pane 0 back from this, and
+            # the hint below read the OLD product off it (it said N0C over
+            # an N0B pane).
+            self._radar_nexrad_prod = code
+        prods[active] = code
+        self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+        if active > 0:
+            # A linked pane is picked: the product goes there, and only
+            # that pane reloads.
+            prods[active] = code
+            if save:
+                self._nexrad_panes_reload()
+                self._nexrad_save_pane_prods()
+            return
         self._radar_nexrad_prod = code
-        for c, b in self._nexrad_prod_btns.items():
-            b.setChecked(c == code)
+        prods[0] = code
         if save:
             # save=True is the finger on the button — COD loads on click,
             # so the pick IS the request. Build-time restores (save=False)
@@ -24457,6 +28137,284 @@ class WeatherLauncherApp(QMainWindow):
                 self._update_config(radar_nexrad_count=n)
             except Exception:                            # noqa: BLE001
                 pass
+
+    def _nexrad_check_prod(self, code):
+        for c, b in getattr(self, "_nexrad_prod_btns", {}).items():
+            b.setChecked(c == code)
+
+    def _nexrad_pane_count(self):
+        n = getattr(self, "_radar_nexrad_panes", 1)
+        return n if n in self.NEXRAD_PANE_COUNTS else 1
+
+    def _nexrad_pane_prods(self):
+        """The four panes' products, pane 0 being the rail's own."""
+        prods = getattr(self, "_radar_nexrad_pane_prods", None)
+        if not isinstance(prods, list) or len(prods) != 4:
+            prods = list(self.NEXRAD_PANE_DEFAULTS)
+            self._radar_nexrad_pane_prods = prods
+        prods[0] = getattr(self, "_radar_nexrad_prod", prods[0])
+        return prods
+
+    def _nexrad_active_pane(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None or self._nexrad_pane_count() < 2:
+            return 0
+        return viewer.active_pane()
+
+    def _nexrad_save_pane_prods(self):
+        try:
+            self._update_config(
+                radar_nexrad_pane_prods=list(self._nexrad_pane_prods()))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    _PANE_NAMES = {2: ("left", "right"),
+                   4: ("top left", "top right", "bottom left", "bottom right")}
+
+    def _nexrad_pane_hint_text(self):
+        n = self._nexrad_pane_count()
+        if n < 2:
+            return ""
+        i = self._nexrad_active_pane()
+        return (f"Picking for the {self._PANE_NAMES[n][i]} pane "
+                f"({self._nexrad_pane_prods()[i]}) — click a pane to "
+                "change which.")
+
+    def _pick_nexrad_panes(self, n, save=True):
+        """Single, dual or quad view."""
+        n = n if n in self.NEXRAD_PANE_COUNTS else 1
+        self._radar_nexrad_panes = n
+        for k, b in getattr(self, "_nexrad_pane_btns", {}).items():
+            b.setChecked(k == n)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_pane_count(n)
+        self._nexrad_check_prod(
+            self._nexrad_pane_prods()[self._nexrad_active_pane()])
+        self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+            hint.setVisible(n > 1)
+        if save:
+            self._nexrad_panes_reload()
+            try:
+                self._update_config(radar_nexrad_panes=n)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _on_nexrad_pane_picked(self, i):
+        """A pane was clicked: the rail now shows (and sets) its product."""
+        self._nexrad_check_prod(self._nexrad_pane_prods()[i])
+        self._nexrad_thr_box_sync()
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+
+    @staticmethod
+    def _nexrad_family(code):
+        """Which threshold family a product is in; None for HHC and the
+        VWP, which have no scale to cut."""
+        if code in ("NVW", "HHC"):
+            return None
+        return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
+                "EET": "eet"}.get(code) or {
+            "B": "refl", "G": "vel", "U": "vel", "S": "vel", "X": "zdr",
+            "C": "cc", "K": "kdp"}.get(code[-1:])
+
+    def _nexrad_thr_vals(self):
+        vals = getattr(self, "_radar_nexrad_thr_vals", None)
+        if not isinstance(vals, dict):
+            vals = {}
+            self._radar_nexrad_thr_vals = vals
+        for fam, spec in self.NEXRAD_THR_FAMILIES.items():
+            vals.setdefault(fam, spec[5])
+        return vals
+
+    def _nexrad_thr_for(self, code):
+        """The floor for `code`, or None: switch off, or a product the
+        threshold does not touch (so flipping it never reloads those)."""
+        fam = self._nexrad_family(code)
+        if fam is None or not getattr(self, "_radar_nexrad_thr_on", False):
+            return None
+        return float(self._nexrad_thr_vals()[fam])
+
+    def _nexrad_thr_box_sync(self):
+        """Point the value box at the picked pane's product family."""
+        box = getattr(self, "radar_nexrad_thr_val", None)
+        if box is None:
+            return
+        code = self._nexrad_pane_prods()[self._nexrad_active_pane()]
+        fam = self._nexrad_family(code)
+        slider = getattr(self, "radar_nexrad_thr_slider", None)
+        box.blockSignals(True)
+        if slider is not None:
+            slider.blockSignals(True)
+        if fam is None:
+            box.setSuffix("")
+            box.setSpecialValueText("n/a")
+            box.setRange(0.0, 1.0)
+            box.setValue(0.0)
+            box.setEnabled(False)
+            box.setToolTip(f"{code} has no scale to threshold.")
+            if slider is not None:
+                slider.setRange(0, 0)
+                slider.setEnabled(False)
+        else:
+            unit, lo, hi, step, dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+            box.setSpecialValueText("")
+            box.setDecimals(dec)
+            box.setRange(lo, hi)
+            box.setSingleStep(step)
+            box.setSuffix(f" {unit}")
+            box.setValue(self._nexrad_thr_vals()[fam])
+            box.setEnabled(bool(getattr(self, "_radar_nexrad_thr_on", False)))
+            box.setToolTip(
+                f"The floor for {code}: "
+                + ("gates slower than this either way are hidden."
+                   if fam == "vel" else "anything below this is hidden."))
+            if slider is not None:
+                slider.setRange(0, int(round((hi - lo) / step)))
+                slider.setValue(int(round((box.value() - lo) / step)))
+                slider.setEnabled(box.isEnabled())
+                slider.setToolTip(box.toolTip())
+        box.blockSignals(False)
+        if slider is not None:
+            slider.blockSignals(False)
+
+    def _nexrad_thr_slider_follow(self, value):
+        slider = getattr(self, "radar_nexrad_thr_slider", None)
+        fam = self._nexrad_family(
+            self._nexrad_pane_prods()[self._nexrad_active_pane()])
+        if slider is None or fam is None:
+            return
+        _u, lo, _hi, step, _dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+        slider.blockSignals(True)
+        slider.setValue(int(round((value - lo) / step)))
+        slider.blockSignals(False)
+
+    def _on_nexrad_thr_slider(self, i):
+        """The slider moved: the box takes the step's value (and its own
+        change starts the settle timer, so a drag renders once, at the end)."""
+        code = self._nexrad_pane_prods()[self._nexrad_active_pane()]
+        fam = self._nexrad_family(code)
+        if fam is None:
+            return
+        _u, lo, hi, step, _dec, _d = self.NEXRAD_THR_FAMILIES[fam]
+        self.radar_nexrad_thr_val.setValue(min(hi, lo + i * step))
+
+    def _on_nexrad_threshold(self):
+        """The switch or the value moved: save it, and reload the panes
+        whose picture it changes (and only those)."""
+        prods = self._nexrad_pane_prods()
+        before = [self._nexrad_thr_for(c) for c in prods]
+        self._radar_nexrad_thr_on = self.radar_nexrad_thr_on.isChecked()
+        fam = self._nexrad_family(prods[self._nexrad_active_pane()])
+        if fam is not None and self.radar_nexrad_thr_val.isEnabled():
+            self._nexrad_thr_vals()[fam] = round(
+                float(self.radar_nexrad_thr_val.value()), 3)
+        self._nexrad_thr_box_sync()
+        if [self._nexrad_thr_for(c) for c in prods] == before:
+            return
+        try:
+            self._update_config(radar_nexrad_thr_on=self._radar_nexrad_thr_on,
+                                radar_nexrad_thr_vals=dict(
+                                    self._nexrad_thr_vals()))
+        except Exception:                                # noqa: BLE001
+            pass
+        # No render and no lane: the frames carry their layers, and the
+        # floor is a pixel swap as each is shown (_nexrad_frame_pixmap).
+        self._nexrad_apply_floors()
+
+    def _nexrad_apply_floors(self):
+        """Every pane's threshold, from its own product's family value."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        prods = self._nexrad_pane_prods()
+        viewer.set_floor(self._nexrad_thr_for(prods[0]))
+        for i in range(1, viewer.pane_count()):
+            viewer.pane(i).set_floor(self._nexrad_thr_for(prods[i]))
+
+    def _on_nexrad_shape(self, aspect):
+        """The pane settled into another shape step (a resize, a pop-out, a
+        switch to dual or quad): every pane re-renders at it. Remembered, so
+        the next launch's first frames are already the right shape."""
+        self._radar_nexrad_aspect = aspect
+        self._radar_nexrad_pane_h = self._nexrad_pane_h()
+        try:
+            self._update_config(radar_nexrad_aspect=aspect,
+                                radar_nexrad_pane_h=self._radar_nexrad_pane_h)
+        except Exception:                                # noqa: BLE001
+            pass
+        self._nexrad_panel_reload(force=True)
+
+    def _nexrad_aspect(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        return viewer.aspect() if viewer is not None else 1.0
+
+    def _nexrad_pane_h(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        return viewer.pane_h() if viewer is not None else 650
+
+    def _nexrad_panel_args(self, icao, code, n, wwa):
+        """radar_nexrad.py's argv for one pane's --panel lane."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["radar_nexrad"])
+        args = [script, icao, code, "--panel", "--frames", str(n),
+                "--view-km", str(self.NEXRAD_VIEW_KM),
+                "--aspect", f"{self._nexrad_aspect():g}",
+                "--pane-h", str(self._nexrad_pane_h()),
+                # Labels, polygons, rings, the scale and the bar come back as
+                # data the pane draws at its own size (fb_nexrad_view), so a
+                # zoom never blows them up or pushes them off the pane. The
+                # map's lines and towns too: sharp at any zoom, more towns
+                # named the closer the reader comes.
+                "--overlay", "--vector-map"]
+        if not wwa:
+            args.append("--no-wwa")
+        # No --threshold: the viewer applies it (see _nexrad_apply_floors).
+        return args
+
+    def _nexrad_panes_reload(self, refresh=False):
+        """Load the linked panes (dual / quad) the way _nexrad_panel_reload
+        loads the main one: only while the pane can be seen, and a pane
+        already holding exactly its selection is left alone. `refresh` is
+        the main pane's catch-up, passed on: newer scans onto each pane's
+        loop, nothing cleared."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None or getattr(self, "_radar_mode", "nexrad") != "nexrad":
+            return
+        n_panes = self._nexrad_pane_count()
+        viewer.set_pane_count(n_panes)
+        if n_panes < 2 or not viewer.isVisible():
+            return
+        icao = self._nexrad_site_now()
+        if icao not in NEXRAD_SITES:
+            return
+        n = getattr(self, "_radar_nexrad_count", 24)
+        wwa = self.radar_nexrad_wwa.isChecked()
+        prods = self._nexrad_pane_prods()
+
+        def starter(proc, program, args):
+            _start_lane(proc, program, args)
+        for i in range(1, n_panes):
+            pane = viewer.pane(i)
+            code = prods[i]
+            sig = (icao, code, n, wwa, self._nexrad_aspect(),
+                   self._nexrad_pane_h())
+            if refresh:
+                if pane.sig == sig and pane.proc is None and pane.frames:
+                    pane.refresh()
+                    pane.spawn(starter, sys.executable,
+                               self._nexrad_panel_args(icao, code, n, wwa))
+                    continue
+            elif pane.sig == sig and (pane.proc is not None or pane.frames):
+                continue
+            pane.begin(code, depth=1 if code == "NVW" else n, sig=sig)
+            pane.spawn(starter, sys.executable,
+                       self._nexrad_panel_args(icao, code, n, wwa))
+        self._nexrad_apply_floors()
 
     # Worldwide-composite region keys — MUST stay in sync with
     # radar_world.WORLD_REGIONS (hardcoded here so the GUI never imports the
@@ -24725,7 +28683,6 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.setEnabled(is_floater)
         self.sat_storm_btn.setEnabled(is_floater)
         self.sat_overpass_btn.setEnabled(is_floater)
-        self.sat_source.setEnabled(is_geo_floater)   # RAMMB/SLIDER source; unused by tcweb
         self._sync_storm_picker_visibility(selected_region)
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
@@ -25295,21 +29252,17 @@ class WeatherLauncherApp(QMainWindow):
 
     def _sync_glm_enabled(self, region=None):
         """Enable the GLM Lightning toggle only where flashes can actually render.
-        Full GOES sectors carry GLM on any band (plot_goes overlays it). On the GOES
-        storm floaters it's available on every band EXCEPT the RAMMB TC Real-Time
-        frame, which is a flat pre-rendered passthrough: the raw IR/WV/Dvorak/RGB
-        products float through plot_goes (ABI full-disk crop) and take GLM on any
-        source, while the GeoColor product only carries it on the FrostByte SLIDER
-        engine (source = FrostByte). Himawari/Meteosat have no GLM instrument at
-        all, so their floaters never qualify. Called on region/source/product change."""
+        Full GOES sectors carry GLM on any band (plot_goes overlays it), and so do
+        the GOES storm floaters: the raw IR/WV/Dvorak/RGB products float through
+        plot_goes (ABI full-disk crop) and GeoColor is drawn from SLIDER tiles,
+        which is now the only way a floater is drawn at all (see _selected_source
+        -- the RAMMB passthrough that could not carry flashes is no longer on
+        offer). Himawari/Meteosat have no GLM instrument, so their floaters never
+        qualify. Called on region/product change."""
         if region is None:
             region = self._current_region()
-        ok = region in self.glm_capable_regions
-        if not ok and region in self._GOES_FLOATER_REGIONS:
-            prod = self.sat_product.currentText().split(" - ")[0].strip()
-            # GeoColor (2) rides the RAMMB/SLIDER engine -> needs FrostByte (SLIDER)
-            # so it isn't the flat RAMMB frame; the raw bands ignore the source.
-            ok = True if prod != "2" else (self._selected_source() == "slider")
+        ok = (region in self.glm_capable_regions
+              or region in self._GOES_FLOATER_REGIONS)
         if not ok:
             self.glm_switch.setChecked(False)
         self.glm_switch.setEnabled(ok)
@@ -25347,8 +29300,15 @@ class WeatherLauncherApp(QMainWindow):
         dlg.exec()
 
     def _selected_sat_style(self):
-        """The Style dropdown as sat.py's --style value ("tv" | "simple")."""
-        return self._SAT_STYLE_LABELS.get(self.sat_style.currentText(), "tv")
+        """sat.py's --style value. Always "simple" -- there is no picker.
+
+        The plate and the plain picture were a dropdown on this row, defaulting
+        to the plate. Simple is what the tab is FOR: imagery, a thin graticule,
+        a slim scale up the right edge, the data bar along the foot and the
+        FrostByte watermark in the corner -- the way a COD/NEXLAB frame reads.
+        The broadcast plate is still what the engines can draw; it is just not
+        what a Generate from this rail asks for any more."""
+        return "simple"
 
     def _sync_storm_picker_visibility(self, region=None):
         """Basin / storm / ⟳ Storms are on the rail only when the map cannot
@@ -25462,7 +29422,17 @@ class WeatherLauncherApp(QMainWindow):
         return self._BASIN_LABELS.get(self.sat_basin.currentText(), "wpac")
 
     def _selected_source(self):
-        return self._SAT_SOURCE_LABELS.get(self.sat_source.currentText(), "auto")
+        """Which engine draws a geostationary floater: always FrostByte's own.
+
+        There was a picker for this -- Auto / TC Real-Time / FrostByte -- and
+        it is gone. 'Auto' and 'TC Real-Time' both hand back RAMMB's
+        pre-rendered storm-centered frame, which is a borrowed picture: it
+        cannot carry GLM (there is nothing to draw flashes onto but a JPEG),
+        it cannot be drawn in the simple style (there is no plain version of
+        somebody else's plate), and it is not the look the rest of the tab
+        has. Rendering the floater here from SLIDER tiles gives all three, so
+        that is what the floater is."""
+        return "slider"
 
     def _on_basin_change(self):
         self._storm_map = {}
@@ -25530,6 +29500,19 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
         "850 mb Wind Speed": "wind850", "850 mb Dewpoint": "dew850",
         "850 mb Moisture Advection": "mAdv850", "850 mb Temp Advection": "tAdv850",
+        "850 mb Frontogenesis": "fronto850",
+        # The COD-menu rows added 2026-09-19 (every region, analysis and
+        # forecast: weather_maps / forecast_maps wrappers, fb_products_extra
+        # for the regional engines).
+        "700 mb Wind Speed": "wind700", "925 mb Temperature": "temp925",
+        "700 mb Temp Advection": "tAdv700",
+        "700 mb Relative Vorticity": "vort700",
+        "850 mb Relative Vorticity": "vort850",
+        "500 mb Vertical Velocity": "omega500",
+        "700 mb Vertical Velocity": "omega700",
+        "850 mb Vertical Velocity": "omega850",
+        "500 mb Height Anomaly": "hgtanom500",
+        "850 mb Temperature Anomaly": "tanom850",
         # 200 mb jet — available in every region now (CONUS RAP / OCONUS GFS).
         "200 mb Wind Speed": "wind200",
         # MIDEAST-only product — harmless here (other regions' menus never
@@ -25559,6 +29542,9 @@ class WeatherLauncherApp(QMainWindow):
         # OCONUS GFS). Both derive from the same blended 2 m T/Td.
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
+        "Wind Chill / Heat Index": "apptemp",
+        "Dust Concentration (NASA GEOS)": "geosdust",
+        "Dust Optical Depth (NASA GEOS)": "geosaod",
         # NWS outlook charts (weather_maps.py; CONUS + --sector zooms).
         # CAPE suite (CONUS = RAP + computed; OCONUS adapters = GFS).
         "SB CAPE (Surface-Based)": "sbcape",
@@ -25597,6 +29583,15 @@ class WeatherLauncherApp(QMainWindow):
         "700-500 mb Lapse Rate": "lr75",
         "850-500 mb Lapse Rate": "lr85",
         "0-3 km Lapse Rate": "lr3",
+        # The COD instability / shear rows (2026-09-19).
+        "SB CIN": "sbcin", "SB Lifted Index": "sbli",
+        "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "SBCAPE & Sfc/500 mb Crossover": "crossover",
+        "Hodograph Map": "hodomap",
+        "0-1 km Energy Helicity Index": "ehi1",
+        "0-3 km Energy Helicity Index": "ehi3",
+        "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
+        "2 PVU Pressure & Wind": "pv2pres", "2 PVU Theta & Wind": "pv2theta",
         # MU Lifted Index + 850/500 mb winds (CONUS RAP / OCONUS GFS).
         "MU Lifted Index + Winds": "muli",
         # Supercell/sig-tornado composites (CONUS RAP / OCONUS GFS).
@@ -25618,6 +29613,19 @@ class WeatherLauncherApp(QMainWindow):
         "WPC Excessive Rain (Day 1)": "ero1",
         "WPC Excessive Rain (Day 2)": "ero2",
         "WPC Excessive Rain (Day 3)": "ero3",
+        "WPC Snow 4 in+ Probability (Day 1)": "wpcsnow1",
+        "WPC Snow 4 in+ Probability (Day 2)": "wpcsnow2",
+        "WPC Snow 4 in+ Probability (Day 3)": "wpcsnow3",
+        "WPC Ice 0.25 in+ Probability (Day 1)": "wpcice1",
+        "WPC Ice 0.25 in+ Probability (Day 2)": "wpcice2",
+        "WPC Ice 0.25 in+ Probability (Day 3)": "wpcice3",
+        "Winter Storm Severity (Day 1)": "wssi1",
+        "Winter Storm Severity (Day 2)": "wssi2",
+        "Winter Storm Severity (Day 3)": "wssi3",
+        "Winter Storm Severity (Days 1-3)": "wssi13",
+        "WPC QPF (Day 1)": "wpcqpf1", "WPC QPF (Day 2)": "wpcqpf2",
+        "WPC QPF (Day 3)": "wpcqpf3", "WPC QPF (Days 1-5)": "wpcqpf5d",
+        "WPC QPF (Days 1-7)": "wpcqpf7d",
         "SPC Fire Wx Outlook (Day 1)": "fire1",
         "SPC Tornado Outlook (Day 1)": "torn1",
         "SPC Tornado Outlook (Day 2)": "torn2",
@@ -25634,6 +29642,16 @@ class WeatherLauncherApp(QMainWindow):
         "Non-Convective W/W": "wwanc",
         "Advisories": "wwaadv",
         "Mesoscale Discussions (SPC + WPC)": "md",
+        "Lightning Flash Density (GLM, 30 min)": "glmdens",
+        "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
+        "Gauge Precip: Last 7 Days": "gauge7",
+        "Gauge Precip: Last 30 Days": "gauge30",
+        "Gauge Precip: Last 90 Days": "gauge90",
+        "Percent of Normal: 30 Days": "gaugepn30",
+        "Percent of Normal: 90 Days": "gaugepn90",
+        "24-h PM2.5 Day 1": "aqpmd1", "24-h PM2.5 Day 2": "aqpmd2",
+        "24-h PM2.5 Day 3": "aqpmd3", "Max 8-h Ozone Day 1": "aqo3d1",
+        "Max 8-h Ozone Day 2": "aqo3d2", "Max 8-h Ozone Day 3": "aqo3d3",
     }
 
     # Forecast-catalog labels -> forecast_maps subcommand. A CLASS constant
@@ -25650,17 +29668,35 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
         "850 mb Wind Speed": "wind850", "850 mb Dewpoint": "dew850",
         "850 mb Moisture Advection": "mAdv850", "850 mb Temp Advection": "tAdv850",
+        # The COD-menu rows added 2026-09-19 (every region, analysis and
+        # forecast: weather_maps / forecast_maps wrappers, fb_products_extra
+        # for the regional engines).
+        "700 mb Wind Speed": "wind700", "925 mb Temperature": "temp925",
+        "700 mb Temp Advection": "tAdv700",
+        "700 mb Relative Vorticity": "vort700",
+        "850 mb Relative Vorticity": "vort850",
+        "500 mb Vertical Velocity": "omega500",
+        "700 mb Vertical Velocity": "omega700",
+        "850 mb Vertical Velocity": "omega850",
+        "500 mb Height Anomaly": "hgtanom500",
+        "850 mb Temperature Anomaly": "tanom850",
         "850 mb Frontogenesis": "fronto850", "925 mb Wind Speed": "wind925",
         "925 mb Dewpoint": "dew925", "925 mb Temp Advection": "tAdv925",
         "925 mb Moisture Advection": "mAdv925",
         "200 mb Wind Speed": "wind200", "Dust / Shamal Potential": "dust",
         "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
         "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+        "Hourly PM2.5 (NOAA AQM)": "pm25", "Hourly Ozone (NOAA AQM)": "ozone",
+        "15-min Reflectivity (HRRR)": "refc15",
+        "15-min Wind Gusts (HRRR)": "gust15",
         "Surface Visibility & Fog": "vis",
         "Cloud Ceiling & Flight Category": "ceil",
         "Precipitable Water (PWAT)": "pwat",
         "Surface 2 m Relative Humidity": "surfrh",
         "Surface 2 m Dewpoint": "surfdew",
+        "Wind Chill / Heat Index": "apptemp",
+        "Dust Concentration (NASA GEOS)": "geosdust",
+        "Dust Optical Depth (NASA GEOS)": "geosaod",
         "SB CAPE (Surface-Based)": "sbcape", "ML CAPE (Mixed-Layer)": "mlcape",
         "MU CAPE (Most-Unstable)": "mucape", "0-3 km CAPE (3CAPE)": "cape3",
         "Normalized CAPE": "ncape",
@@ -25669,6 +29705,25 @@ class WeatherLauncherApp(QMainWindow):
         "Effective Bulk Shear": "eshear", "Sfc-1 km Bulk Shear": "shear1",
         "Sfc-3 km Bulk Shear": "shear3", "Sfc-6 km Bulk Shear": "shear6",
         "Sfc-8 km Bulk Shear": "shear8",
+        # SPC's two pages on the forecast side (forecast_maps._fcst_param).
+        "Effective SRH": "esrh",
+        "0-1 km Storm-Relative Helicity": "srh1",
+        "0-3 km Storm-Relative Helicity": "srh3",
+        "Bunkers Storm Motion": "bunkers", "Critical Angle": "critang",
+        "0-2 km Storm-Relative Wind": "srw02",
+        "4-6 km Storm-Relative Wind": "srw46",
+        "9-11 km Storm-Relative Wind": "srw911",
+        "850-300 mb Mean Wind": "mnwind",
+        "ML CIN": "mlcin", "Surface Theta-E": "thetaesfc",
+        "100 mb Mean Mixing Ratio": "mixr", "ML LCL Height": "mllcl",
+        "700-500 mb Lapse Rate": "lr75", "850-500 mb Lapse Rate": "lr85",
+        "0-3 km Lapse Rate": "lr3",
+        "SB CIN": "sbcin", "SB Lifted Index": "sbli",
+        "SB LCL Height": "sblcl", "Sfc-500 mb Bulk Shear": "shear500",
+        "SBCAPE & Sfc/500 mb Crossover": "crossover",
+        "Hodograph Map": "hodomap",
+        "0-1 km Energy Helicity Index": "ehi1",
+        "0-3 km Energy Helicity Index": "ehi3",
         "MU Lifted Index + Winds": "muli",
         "Supercell Composite (RM)": "scp", "Supercell Composite (LM)": "scplm",
         "Sig Tornado (Eff Layer)": "sigtor", "Sig Tornado (Fixed Layer)": "sigtorf",
@@ -25684,6 +29739,26 @@ class WeatherLauncherApp(QMainWindow):
         "Simulated Reflectivity (HRRR/NAM3k)": "refc",
         "Simulated IR Satellite (HRRR/NAM3k)": "simsat",
         "Simulated Mid-Level WV (HRRR)": "simwv",
+        # The winter menu (forecast_maps' WINTER WEATHER block).
+        "6-h Snowfall (10:1)": "sn6", "12-h Snowfall (10:1)": "sn12",
+        "24-h Snowfall (10:1)": "sn24", "Total Snowfall (10:1)": "sntot",
+        "6-h Snowfall (Kuchera)": "snk6", "12-h Snowfall (Kuchera)": "snk12",
+        "24-h Snowfall (Kuchera)": "snk24",
+        "Total Snowfall (Kuchera)": "snktot",
+        "Total Snowfall (Depth Change)": "snowchg", "Snow Depth": "snod",
+        "Total Freezing Rain QPF": "fzra", "10 m Wind Gusts": "gust",
+        "Reflectivity Paintball (40 dBZ)": "ensrefc",
+        "Updraft Helicity Paintball": "ensuh",
+        "QPF Mean & Wettest Member": "ensqpf",
+        "Max Gust (Any Member)": "ensgust",
+        "500 mb Height Mean & Spread": "spread500",
+        "MSLP Mean & Spread": "spreadmslp",
+        "850 mb Temp Mean & Spread": "spreadt850",
+        "2 m 24-h Max Temperature": "tmax24",
+        "2 m 24-h Min Temperature": "tmin24",
+        "500 mb Height Change (12 hr)": "hgtchg500",
+        "Column Max Temp (Sfc-500 mb)": "colmaxt", "Kuchera Ratio": "kratio",
+        "2 PVU Pressure & Wind": "pv2pres", "2 PVU Theta & Wind": "pv2theta",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -25693,22 +29768,20 @@ class WeatherLauncherApp(QMainWindow):
         "torn1", "torn2", "hail1", "hail2", "wind1", "wind2", "prob3",
         "cpc610t", "cpc610p", "cpc814t", "cpc814p"})
 
+    # The eleven mesoscale zooms inside the CONUS box, west to east, each
+    # named ONCE. Until 2026-09-20 this table carried three spellings of
+    # every one of them -- "MW", "SPC: Midwest" and "Midwest" -- all three
+    # pointing at the same --sector key, so the Analysis and Forecast sector
+    # pickers were one list of eleven places offered three times over. The
+    # full place name is what stayed; it is the only one of the three that
+    # reads without a legend, and it costs the combo no width the four
+    # OCONUS boxes below it were not already asking for. The boxes are SPC's
+    # (radar_mrms REGIONS), but the menu does not need to say so: a reader
+    # picking the Midwest wants the Midwest, and the row's tooltip already
+    # names whose zooms these are. Old spellings still restore -- see
+    # _RENAMED_SECTOR_LABELS.
     _CONUS_SECTORS = {
         "CONUS": None,
-        "NW": "nw", "SW": "sw", "GB": "gb",
-        "N Plns": "nplains", "C Plns": "cplains", "S Plns": "splains",
-        "MW": "mw", "GL": "gl", "NE": "ne", "E Cntrl": "ec", "SE": "se",
-        "SPC: Pacific Northwest": "nw",
-        "SPC: Southwest": "sw",
-        "SPC: Great Basin": "gb",
-        "SPC: Northern Plains": "nplains",
-        "SPC: Central Plains": "cplains",
-        "SPC: Southern Plains": "splains",
-        "SPC: Midwest": "mw",
-        "SPC: Great Lakes": "gl",
-        "SPC: Northeast": "ne",
-        "SPC: East Central": "ec",
-        "SPC: Southeast": "se",
         "Pacific Northwest": "nw",
         "Southwest": "sw",
         "Great Basin": "gb",
@@ -25721,6 +29794,12 @@ class WeatherLauncherApp(QMainWindow):
         "East Central": "ec",
         "Southeast": "se",
     }
+
+    @classmethod
+    def _conus_sector_items(cls):
+        """Every sector the United States row offers, in one list: the CONUS
+        domain and its SPC zooms, then the four boxes outside it."""
+        return list(cls._CONUS_SECTORS) + list(US_OCONUS_SECTORS)
 
     def _maybe_itcz(self, cmd, subcommand):
         """Append --itcz to a tropical adapter's surface-analysis command when
@@ -25875,6 +29954,17 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_conus(self):
         label = self.conus_map_type.currentText()
         hazard = self._SEV14_CMD.get(label)
+        # Read BEFORE the hazard branch: severe_outlook.py takes the SPC
+        # sector keys and nothing else, so an Alaska pick there would fall
+        # through as no --sector at all and draw the whole CONUS under an
+        # Alaska label -- the one failure with no symptom.
+        us_label = self.conus_sector.currentText()
+        us_key = us_sector_key(us_label)
+        if hazard and us_key:
+            self._error(f"SPC's 14-day severe outlooks are a CONUS product; "
+                        f"there is no {us_label} version to draw. Set the "
+                        f"sector back to CONUS, or pick another product.")
+            return
         if hazard:
             script_name = SCRIPT_FILES.get("severe14")
             if not (script_name and os.path.exists(script_name)):
@@ -25891,6 +29981,12 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
+        # Alaska, Hawaii, Puerto Rico and the whole-country overview are the
+        # GFS adapter's, not RAP's -- a different script with the same
+        # subcommand names, so the pick above carries over untouched.
+        if us_key:
+            self._run_us_sector(subcommand, us_key)
+            return
         script_name = SCRIPT_FILES.get("conus_maps")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -25912,6 +30008,26 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
+    def _run_us_sector(self, subcommand, key):
+        """One United States chart outside the CONUS box: us_weather_maps.py,
+        the GFS adapter, at `key`.
+
+        The GLOBAL row has run exactly this script all along (on_run_global,
+        --sector global); Alaska, Hawaii, Puerto Rico and the overview are
+        its other four sectors, and the subcommand names are the same, so
+        the product pick above carries over untouched."""
+        script_name = SCRIPT_FILES.get("us_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand, "--sector", key]
+        self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
+        self._maybe_roads(cmd)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS",
+                        tag="conus_meso")
+
     def on_run_conus_past(self):
         """Archive row: animate the selected product over the past-hour
         window (weather_maps.py --past B-A/step --animate), with its own
@@ -25920,6 +30036,19 @@ class WeatherLauncherApp(QMainWindow):
         step don't apply there."""
         label = self.conus_past_type.currentText()
         hazard = self._SEV14_CMD.get(label)
+        us_label = self.conus_past_sector.currentText()
+        if us_sector_key(us_label):
+            # See on_run_conus: neither engine below has a sector for these,
+            # and a dropped --sector draws CONUS under the wrong name.
+            self._error(
+                f"The archive loop walks RAP's past analyses, and RAP has no "
+                f"grid over {us_label}. Generate a single {us_label} chart "
+                f"from the row above, or loop the GFS forward from the "
+                f"Forecast card."
+                if not hazard else
+                f"SPC's 14-day severe outlooks are a CONUS product; there is "
+                f"no {us_label} version to loop.")
+            return
         if hazard:
             script_name = SCRIPT_FILES.get("severe14")
             if not (script_name and os.path.exists(script_name)):
@@ -26005,36 +30134,20 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_antarctica(self):
         # Analysis only (0-hr latest run). Antarctic forecasts run from the
         # Forecast card. Mirrors on_run_au (same product set + --itcz support).
-        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
-        subcommand = cmd_map.get(self.ant_map_type.currentText(), "mslp")
-        domain = self.ant_domain.currentText()
-        script_name = SCRIPT_FILES.get("antarctica_maps")
-        if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
-            return
-        cmd = [sys.executable, script_name, subcommand, "--domain", domain]
-        self._maybe_itcz(cmd, subcommand)
-        self._maybe_metar_plots(cmd, subcommand)
-        self._maybe_boxology(cmd, subcommand)
-        self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        # THE DISC, always. This row used to pick between the round chart
+        # and seven plate-carrée Antarctic sectors; the sectors were deleted
+        # on 2026-09-20 (see the row's own note) and the region is the
+        # round chart now, so there is one thing to run.
+        self._run_polar_disc("antarctica")
 
     def on_run_arctic(self):
         # Analysis only (0-hr latest run). Arctic forecasts run from the
         # Forecast card. Mirrors on_run_antarctica (same product set + --itcz).
-        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
-        subcommand = cmd_map.get(self.arc_map_type.currentText(), "mslp")
-        domain = self.arc_domain.currentText()
-        script_name = SCRIPT_FILES.get("arctic_maps")
-        if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
-            return
-        cmd = [sys.executable, script_name, subcommand, "--domain", domain]
-        self._maybe_itcz(cmd, subcommand)
-        self._maybe_metar_plots(cmd, subcommand)
-        self._maybe_boxology(cmd, subcommand)
-        self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        # THE DISC, always. This row used to pick between the round chart
+        # and seven plate-carrée Arctic sectors; the sectors were deleted
+        # on 2026-09-20 (see the row's own note) and the region is the
+        # round chart now, so there is one thing to run.
+        self._run_polar_disc("arctic")
 
     def on_run_global(self):
         """The whole planet, flat. Analysis only (0-hr latest run); global
@@ -26157,7 +30270,9 @@ class WeatherLauncherApp(QMainWindow):
         return str(max(lo, min(hi, v)))
 
     # Region -> forecast script. CONUS uses the multi-model forecast_maps.py;
-    # the OCONUS scripts are GFS-only and (for AU) take a --domain.
+    # the OCONUS scripts draw the GFS (and the Blend) and, for AU, take a
+    # --domain; any other global model goes to forecast_maps over the
+    # region's box (_fcst_world_sector).
     # THE BLEND, as a rule rather than a model. forecast_maps.py knows five
     # models; "FrostByte Blend" is a way of CHOOSING one by lead — the high-res
     # model while it reaches, the global after — and it is resolved to a real
@@ -26168,9 +30283,47 @@ class WeatherLauncherApp(QMainWindow):
     # is the only copy of the rule now. The numbers are the MODEL'S (HRRR
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                       "HRRR": "hrrr", "ECMWF": "ecmwf"}
+                       "HRRR": "hrrr", "RRFS": "rrfs",
+                       "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                       "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                       "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
+                       "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
+                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
-    _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
+    # THE CONUS BLEND'S HIGH-RES RUNG IS THE RRFS. Evan, 2026-09-19: "the
+    # RRFS was supposed to replace the HRRR and NAM since those are being
+    # phased out soon". It is the better rung on its own merits too --
+    # forecast_maps offers it on the 00/06/12/18Z cycles only, and those all
+    # reach F060, so the blend goes three times as far as the HRRR did
+    # without anyone having to pin a run through the refresh button.
+    #
+    # _FCST_BLEND_FAR is what the rule answers when NOTHING high-res reaches
+    # the window. It should now be unreachable from the pickers -- the hour
+    # slider is capped at the blend's own horizon (_fcst_blend_reach), which
+    # is what "the blend goes only as far as its shortest model" means on
+    # this side -- and it is kept as the answer for a window that arrives
+    # from somewhere else anyway (a preset, a restored settings file, a
+    # hand-built recipe), because a mislabeled chart beats no chart.
+    # THE BLEND IS A COMPOSITE, NOT A PICK (2026-09-19, second pass). Evan,
+    # on an F048 frame titled "RRFS 3 km Forecast" with the RRFS domain edge
+    # scarring the western Atlantic: "so what blend is the frostbyte blend
+    # for the forecast section over CONUS? this just says its the RRFS".
+    #
+    # So CONUS argv is `--model gfs --blend`: the GFS underneath the whole
+    # frame and the RRFS 3 km feathered over it wherever it reaches
+    # (forecast_maps.tiered_2d / wm.feather_tier_2d), the same shape the
+    # analysis side and the OCONUS adapters already had. WHICH model rides
+    # over the base is the engine's business; this side names the base and
+    # asks for the blend.
+    _FCST_BLEND_BASE = "gfs"          # what the blend is built on
+    _FCST_BLEND_NEAR = "rrfs"         # ...and what the engine rides over it
+    _FCST_BLEND_FAR = "gfs"           # past every tier: the base, alone
+    _RRFS_BLEND_MAX = 60
+    # What the ADAPTERS draw outside CONUS. They take no --model and never
+    # will; the blend is not one, it is the ICON tier switched on over the
+    # same GFS frame (--blend). The rest of the row reaches these regions
+    # through forecast_maps since 2026-09-21 (WORLD_FCST_MODELS).
+    _FCST_OCONUS_MODELS = ("GFS", _FCST_BLEND_LABEL)
     _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
     # The HRRR products forecast_maps reads off NCEP's own files rather than
     # the THREDDS feed, which stops at F18 on EVERY cycle. Only these reach
@@ -26180,55 +30333,303 @@ class WeatherLauncherApp(QMainWindow):
     # test_fan_rota pins the two copies together.
     _HRRR_OFF_THREDDS = frozenset({
         "simsat", "simwv", "smoke", "smokecol", "refc", "slpprecip",
-        "ptotal", "p6", "p12", "p24", "vis", "ceil",
+        "ptotal", "p6", "p12", "p24", "vis", "ceil", "gust",
         "ncape", "dcape", "cape3", "tropo", "eshear", "shear6", "shear8",
         "muli", "scp", "scplm", "sigtor", "sigtorf", "mueshear", "mleshear",
-        "sbshear", "shear1", "shear3"})
+        "sbshear", "shear1", "shear3",
+        # wm.PARAM_KINDS, on the forecast side since 2026-09-19: all of it
+        # reads the wrfprs profile stack, so all of it reaches F48.
+        "esrh", "srh1", "srh3", "bunkers", "critang", "srw02", "srw46",
+        "srw911", "mnwind", "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
+        "thetaesfc", "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
+        "colmaxt", "kratio", "pv2pres", "pv2theta", "crossover", "hodomap"})
 
-    def _fcst_blend_base(self, lead, subcommand=None):
-        """Which real model the blend resolves to at `lead` hours out.
+    # ...and the products the RRFS CANNOT draw, which are therefore the only
+    # ones the blend still sends to the HRRR.
+    #
+    # forecast_maps' MODELS['rrfs'] carries neither `profile` nor
+    # `prs_profile`, so _unsupported_products skips the whole parcel/shear
+    # family on it (_PROFILE_CMDS + wm.PARAM_KINDS), plus the NCSS layer CAPE
+    # and the two shallow shear layers that are built from the same stack.
+    # simwv / smoke / smokecol are HRRR fields outright, and the 15-minute
+    # fans are the HRRR's sub-hourly files.
+    #
+    # WHAT THE RRFS SERVES is the app's own answer, in _FCST_MODEL_NOTES:
+    # "upper air, surface, precip, reflectivity and gusts". So the rung is
+    # the RRFS for those and the ordinary charts, and stays the HRRR for
+    # everything else in this set:
+    #
+    #   * the parcel and shear family -- forecast_maps' MODELS['rrfs'] has
+    #     neither `profile` nor `prs_profile`, so _unsupported_products skips
+    #     all of it, plus the NCSS layer CAPE and the shallow shear layers;
+    #   * simwv / smoke / smokecol, which are HRRR fields outright, and the
+    #     15-minute fans, which are the HRRR's sub-hourly files;
+    #   * simsat -- forecast_maps calls the RRFS a `cam` and so WOULD let it
+    #     draw the simulated satellite, but the RRFS CONUS files carry no
+    #     synthetic brightness temperature at all (checked against the live
+    #     .idx, 2026-09-19: the 2dfld file has REFC, VIS, CEIL, GUST, APCP
+    #     and MASSDEN, and no BRTMP or SBT1xx of any kind);
+    #   * vis and ceil -- the fields ARE in that file, but the engine has no
+    #     RRFS road to them yet (run_ceil admits hrrr/gfs/nam3k/nbm by name,
+    #     and run_vis falls through to a THREDDS catalog the RRFS has none
+    #     of). A chart the engine will refuse is not a rung; when those two
+    #     learn the RRFS they come off this list.
+    #
+    # Mirrored here rather than imported, like _HRRR_OFF_THREDDS above and
+    # for the same reason: the launcher does not import the engine. Picking
+    # the wrong rung here is not a wrong-looking chart, it is NO chart -- the
+    # engine declines a product its model cannot build.
+    _BLEND_HRRR_ONLY = (
+        (_HRRR_OFF_THREDDS - {"refc", "slpprecip", "ptotal",
+                              "p6", "p12", "p24", "gust"})
+        | {"sbcape", "mlcape", "mucape"} | SUBH_FAN_CMDS)
 
-        For an ANIMATION the lead handed in is the window's FAR end, not its
-        near one: every frame in the range has to exist, and a range that
-        reaches past HRRR's horizon is a GFS range even where its first frames
-        could have been HRRR.
+    # ...and the products the blend draws as the TIER ALONE, because the base
+    # has no honest version of the field to lay it over. Simulated
+    # reflectivity is the whole list: the GFS parameterizes its convection,
+    # so the engine refuses it there outright (_need_cam), and a composite of
+    # a real 3 km storm field with a parameterized smear would be worse than
+    # either. Blank past the RRFS domain is the truth about where a
+    # convection-allowing model has something to say.
+    _BLEND_TIER_ALONE = frozenset({"refc"})
 
-        PAST F018 ONLY WHERE THE ENGINE CAN SERVE IT. This used to send
-        leads 19-48 to HRRR whenever the wall clock put the newest HRRR cycle
-        on a synoptic hour: one hour in six, for every product. forecast_maps
-        cuts HRRR at F018 for anything on the THREDDS feed, so an F036
-        vorticity chart failed ("Pick a forecast hour of 18 or less") at 02Z
-        and worked at 03Z as GFS, and a fan's recipe key flipped between
-        --model gfs and --model hrrr on the same clock, orphaning the built
-        fan. 'Latest' is no better past F018 even for the products that can
-        go further: the engine resolves it to the newest HRRR cycle, which is
-        usually an hourly one that stops at F018. So HRRR past F018 is the
-        answer only when the product is one of _HRRR_OFF_THREDDS AND a
-        00/06/12/18Z run is pinned. None of that reads the clock, so one
-        recipe is one model for as long as its pickers hold still.
+    # THE BLEND, REGION BY REGION. What "FrostByte Blend" resolves to is not
+    # one rule with a CONUS special case; it is a different high-resolution
+    # model in each part of the world, and the only thing they share is the
+    # shape: the finest model that covers the frame, over a global base,
+    # going no further than that fine model goes.
+    #
+    #   CONUS   -> GFS + RRFS 3 km (the HRRR alone for what the RRFS
+    #              cannot draw, since there is nothing to lay over anything)
+    #   EU      -> GFS + ICON-EU 6.5 km, DWD's regular-grid European model
+    #   OCONUS  -> GFS + ICON 13 km global, on its icosahedral mesh
+    #
+    # The two ICON tiers are blended INSIDE each frame by the engine (the
+    # --blend flag below; weather_maps.icon_forecast_tier), so an OCONUS
+    # blend frame is a GFS chart with ICON laid over it wherever ICON
+    # reaches, feathered at the seam -- not an average of the two. Evan
+    # decided that on 2026-09-19: an average of two deterministic runs smears
+    # every low, jet and front the feature layers are drawn from.
+    #
+    # The hours are each tier's own: ICON-EU stops at F120, ICON at F180.
+    _FCST_BLEND_OCONUS_MAX = 180        # ICON global
+    _FCST_BLEND_EU_MAX = 120            # ICON-EU
 
-        `subcommand` is the product; None reads it off the card."""
-        lead = 0 if lead is None else int(lead)
-        if lead <= self._HRRR_HOURLY_MAX:
-            return self._FCST_BLEND_NEAR
-        if lead > self._HRRR_SYNOPTIC_MAX:
-            return self._FCST_BLEND_FAR
+    def _fcst_models_for(self, region):
+        """The model names `region` may actually be drawn with.
+
+        None means ALL of them: CONUS is a multi-model engine, and the menu
+        it can honor is the menu. Elsewhere it is GFS, plus the blend where
+        there is a tier to lay over it.
+
+        CONUS is not all of the United States, though. On one of the four
+        sectors outside the CONUS box the engine is the same but the GRIDS
+        are not: the global feeds move their fetch box and follow, the RRFS
+        has its own Alaska, Hawaii and Puerto Rico domains, and every other
+        regional in the row is a CONUS file. The engine refuses the rest in
+        words (forecast_maps._apply_sector); the row not offering them is the
+        same answer one press earlier.
+
+        None rather than the menu itself because the menu (_FCST_MODEL_MAX)
+        is built with the widgets, and this is borrowed by the stand-in
+        hosts that pin the recipe (test_fan_rota, test_codmodels_host); a
+        helper of theirs that reaches for an instance attribute they have no
+        reason to own breaks a test about something else entirely."""
+        if region == "CONUS":
+            key = us_sector_key(self.fcst_sector.currentText()) \
+                if hasattr(self, "fcst_sector") else None
+            if key is None:
+                return None
+            return (US_OCONUS_MODELS + ("RRFS",)
+                    if key in US_OCONUS_CAM else US_OCONUS_MODELS)
+        # Every other region takes the global models too (WORLD_FCST_MODELS,
+        # drawn by forecast_maps over the region's box); the polar discs are
+        # a GFS program and stay GFS.
+        return (WORLD_FCST_MODELS if self._fcst_blend_region(region)
+                else ("GFS",))
+
+    def _fcst_world_sector(self, region=None):
+        """The forecast_maps --sector key when `region`'s chart is a global
+        model other than the GFS -- which makes forecast_maps the engine
+        instead of the region's own adapter -- or None when the adapter
+        draws it (the GFS, the Blend, CONUS, the polar discs)."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        if region == "CONUS" or self._fcst_is_polar(region):
+            return None
+        if self._fcst_model_for(region) in ("GFS", self._FCST_BLEND_LABEL):
+            return None
+        if region == "AU":
+            code = (self.fcst_au_domain.currentText()
+                    if hasattr(self, "fcst_au_domain") else "AU")
+            return WORLD_FCST_AU.get(code, "au")
+        return WORLD_FCST_SECTORS.get(region)
+
+    def _fcst_model_for(self, region=None):
+        """The model the pickers really mean for `region` — the pick itself
+        where the region can honor it, GFS where it cannot."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        picked = (self.fcst_model.currentText()
+                  if hasattr(self, "fcst_model") else "GFS")
+        usable = self._fcst_models_for(region)
+        return picked if (usable is None or picked in usable) else "GFS"
+
+    def _fcst_blend_note(self, region, hi):
+        """The horizon line under the slider, in the blend's own words —
+        which model is on screen out here, and how far it goes."""
+        if region == "CONUS":
+            sub = self._fcst_subcommand_now(region)
+            if sub in self._BLEND_HRRR_ONLY:
+                return (f"Blend: HRRR 2.5 km — 0–{hi} h"
+                        + ("" if hi > self._HRRR_HOURLY_MAX else
+                           " (pin a 00/06/12/18Z run via ⟳ for 48 h; the "
+                           "RRFS cannot draw this product)"))
+            key = us_sector_key(self.fcst_sector.currentText()) \
+                if hasattr(self, "fcst_sector") else None
+            if key == "us":
+                return (f"Blend: the RRFS's four grids — the lower 48, "
+                        f"Alaska, Hawaii and Puerto Rico — each feathered "
+                        f"into the GFS between them — 0–{hi} h, as far as "
+                        f"the RRFS goes")
+            if key in US_OCONUS_CAM:
+                return (f"Blend: RRFS over the GFS on this sector's own "
+                        f"grid, feathered at its edge — 0–{hi} h")
+            return (f"Blend: RRFS 3 km over the GFS, feathered at its "
+                    f"domain edge — 0–{hi} h, which is as far as the "
+                    f"RRFS goes. Past that, pick GFS or ECMWF")
+        tier = "ICON-EU 6.5 km" if region == "EU" else "ICON 13 km"
+        return (f"Blend: {tier} over GFS, feathered at its edge — "
+                f"0–{hi} h, which is as far as the {tier.split()[0]} "
+                f"goes. Past that, pick GFS")
+
+    def _fcst_blend_region(self, region=None):
+        """May `region` be drawn as the blend at all?
+
+        Everywhere the engine has a high-res tier to lay over the base: CONUS
+        (the RRFS, as a model) and every OCONUS adapter (ICON / ICON-EU, as a
+        tier inside the frame). The two circumpolar DISC engines are left out
+        -- they are a different program with a different projection and no
+        tier of their own -- so on a polar region the blend is offered for
+        the SECTOR maps and not for POLAR."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        return not self._fcst_is_polar(region)
+
+    def _fcst_blend_reach(self, region=None, subcommand=None):
+        """How far the blend goes in `region` — its cap on the hour slider.
+
+        THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL (Evan, 2026-09-19).
+        A window that reached past the high-res model would be a fan whose
+        late frames are a global under the blend's name, and — worse — a
+        visible jump mid-loop from 3 km detail to 25 km. So the horizon is
+        the tier's, and a longer forecast is a different button (GFS, ECMWF)
+        rather than the same button quietly meaning something else."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        if region != "CONUS":
+            return (self._FCST_BLEND_EU_MAX if region == "EU"
+                    else self._FCST_BLEND_OCONUS_MAX)
         if subcommand is None:
-            try:
+            subcommand = self._fcst_subcommand_now(region)
+        if subcommand not in self._BLEND_HRRR_ONLY:
+            return self._RRFS_BLEND_MAX
+        # The HRRR rung, and its own two horizons: F018 off the THREDDS feed
+        # on any cycle, F048 out of the NOMADS wrfsfc files but only for the
+        # products that read them AND only on a pinned 00/06/12/18Z run.
+        return (self._HRRR_SYNOPTIC_MAX
+                if (self._fcst_run_is_synoptic()
+                    and subcommand in self._HRRR_OFF_THREDDS)
+                else self._HRRR_HOURLY_MAX)
+
+    def _fcst_subcommand_now(self, region=None):
+        """The engine product the cards currently name, or None."""
+        try:
+            if region is None:
                 region = (self.fcst_region.currentText()
                           if hasattr(self, "fcst_region") else "CONUS")
-                subcommand = self._fcst_script_cmd(region)[1]
-            except Exception:                                 # noqa: BLE001
-                subcommand = None
+            return self._fcst_script_cmd(region)[1]
+        except Exception:                                     # noqa: BLE001
+            return None
+
+    def _fcst_run_is_synoptic(self):
+        """Is a 00/06/12/18Z cycle PINNED? 'Latest' is not: the engine
+        resolves it to the newest posted cycle, which for the HRRR is usually
+        an hourly one that stops at F018."""
         stamp = (self._fcst_run_stamps.get(self.fcst_run.currentText())
                  if hasattr(self, "fcst_run") else None)
         try:
-            synoptic = bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
+            return bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
         except ValueError:
-            synoptic = False
-        if synoptic and subcommand in self._HRRR_OFF_THREDDS:
-            return self._FCST_BLEND_NEAR
-        return self._FCST_BLEND_FAR
+            return False
+
+    def _fcst_blend_base(self, lead, subcommand=None):
+        """Which real model the CONUS blend resolves to at `lead` hours out.
+
+        The rung is the RRFS unless the product is one the RRFS cannot build
+        (_BLEND_HRRR_ONLY — the parcel and shear family, the HRRR's own smoke
+        and water-vapor fields, the 15-minute fans), and then it is the HRRR,
+        which is what those charts have always been.
+
+        For an ANIMATION the lead handed in is the window's FAR end, not its
+        near one: every frame in the range has to exist, and one recipe is one
+        model. The slider is capped at _fcst_blend_reach so that far end sits
+        inside the rung's horizon by construction; a window that arrives from
+        outside the pickers and overshoots it still gets an answer, and that
+        answer is the global, because a chart is better than an error.
+
+        None of this reads the wall clock. HRRR past F018 is the answer only
+        when the product reads NOMADS wrfsfc files AND a 00/06/12/18Z run is
+        pinned — 'Latest' resolves to the newest posted cycle, usually an
+        hourly one that stops at F018 — so a fan's recipe key does not flip
+        between --model gfs and --model hrrr on the hour and orphan a fan
+        that is already on disk. The RRFS rung needs none of that: the engine
+        offers it on the four synoptic cycles only, and all four reach F060.
+
+        `subcommand` is the product; None reads it off the card."""
+        return self._fcst_blend_argv(lead, subcommand)[0]
+
+    def _fcst_blend_argv(self, lead, subcommand=None):
+        """The CONUS blend as argv: (--model NAME, does it take --blend?).
+
+        Two shapes, because the engine has two roads. Where the RRFS can be
+        fetched the blend is a COMPOSITE — the GFS asked for with --blend,
+        and the engine lays the 3 km over it and feathers the seam. Where it
+        cannot (_BLEND_HRRR_ONLY: the parcel and shear family, the HRRR's own
+        smoke and synthetic satellite, vis/ceil, the 15-minute fans) there is
+        nothing to lay over anything, so the blend is the HRRR whole — which
+        is what those charts have always been — and the title says HRRR.
+
+        Past the tier's reach it is the base alone. The hour slider is capped
+        at _fcst_blend_reach so the pickers cannot ask for that; a window
+        that arrives from a preset or a settings file still gets a chart."""
+        lead = 0 if lead is None else int(lead)
+        if subcommand is None:
+            subcommand = self._fcst_subcommand_now()
+        beyond = lead > self._fcst_blend_reach("CONUS", subcommand)
+        # The HRRR rung is a CONUS file. On Alaska, Hawaii, Puerto Rico and
+        # the overview it would be a chart of the wrong country, so those
+        # products stay the base alone. A normal product does NOT: the blend
+        # is still GFS with the RRFS feathered over the part of the frame the
+        # RRFS actually covers (its own Alaska/Hawaii/Puerto Rico file there,
+        # the CONUS file on the overview and on every SPC zoom). Dropping
+        # --blend on the overview drew a plain GFS chart while the slider
+        # still said "RRFS 3 km over the GFS".
+        key = us_sector_key(self.fcst_sector.currentText()) \
+            if hasattr(self, "fcst_sector") else None
+        if key is not None and subcommand in self._BLEND_HRRR_ONLY:
+            return (self._FCST_BLEND_FAR, False)
+        if subcommand in self._BLEND_HRRR_ONLY:
+            return (self._FCST_BLEND_FAR, False) if beyond else ("hrrr", False)
+        if subcommand in self._BLEND_TIER_ALONE:
+            return ((self._FCST_BLEND_FAR, False) if beyond
+                    else (self._FCST_BLEND_NEAR, False))
+        return ((self._FCST_BLEND_FAR, False) if beyond
+                else (self._FCST_BLEND_BASE, True))
 
     _FCST_REGION_SCRIPT = {
         "CONUS": "fcst_maps", "ATL": "atl_maps", "EU": "eu_maps",
@@ -26255,6 +30656,9 @@ class WeatherLauncherApp(QMainWindow):
     _FCST_POLAR = "POLAR"
     _FCST_POLAR_SCRIPT = {"ARCTIC": "arctic_polar",
                           "ANTARCTICA": "antarctica_polar"}
+    # The same two engines on the ANALYSIS rows, by the row's key.
+    _ANA_POLAR_SCRIPT = {"arctic": "arctic_polar",
+                         "antarctica": "antarctica_polar"}
     # Card label -> the circumpolar engine's product. Only what the engine
     # draws: a label missing here is a chart the disc does not have, so the
     # POLAR catalog is exactly these keys (see _fcst_groups).
@@ -26271,13 +30675,56 @@ class WeatherLauncherApp(QMainWindow):
         "300 mb Divergence/Convergence": "divcon300",
     }
 
+    @classmethod
+    def _ana_polar_cmd(cls):
+        """The disc's catalog on the ANALYSIS side: the forecast card's ten
+        products (_FCST_POLAR_CMD — only what the circumpolar engine draws),
+        under the analysis row's own name for the surface chart. One table
+        derived from the other so the two sides cannot list different
+        products for one engine."""
+        return {("Surface Analysis (MSLP)" if k == "Surface Forecast (MSLP)"
+                 else k): v for k, v in cls._FCST_POLAR_CMD.items()}
+
+    @classmethod
+    def _ana_polar_groups(cls):
+        """...grouped the way every other analysis row's catalog is."""
+        polar = list(cls._ana_polar_cmd())
+        return {"Surface": [p for p in polar if not p.split()[0].isdigit()],
+                "Upper Air": [p for p in polar if p.split()[0].isdigit()]}
+
+    def _ana_is_polar(self, key):
+        """True when `key`'s ANALYSIS row draws the round chart — which, for
+        the two polar rows, is always. The plate-carrée sectors they used to
+        offer were deleted on 2026-09-20 (see the ARCTIC row's note); this
+        stayed a method because the answer is still a per-row question and
+        the callers read better for asking it."""
+        return key in self._ANA_POLAR_SCRIPT
+
+    def _run_polar_disc(self, key):
+        """One circumpolar analysis chart: the round North- or South-Polar
+        overview at hour 0, default framing. The N-POLAR / S-POLAR rows below
+        are the same engines with the knobs (forecast hour, lat edge, lon at
+        top) exposed; this is the region row reaching the disc, which is what
+        the region MEANS."""
+        gattr, tattr, _r = self._MESO_MENU_ROWS[key]
+        cb = getattr(self, tattr, None)
+        product = self._ana_polar_cmd().get(
+            cb.currentText() if cb is not None else "", "z500")
+        script_name = SCRIPT_FILES.get(self._ANA_POLAR_SCRIPT[key])
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        self._spawn_job([sys.executable, script_name, product],
+                        output_image_name="DYNAMIC_CONUS")
+
     def _fcst_is_polar(self, region):
-        """True when `region`'s forecast row is standing on the round chart."""
-        if region not in self._FCST_POLAR_SCRIPT:
-            return False
-        cb = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
-                     else "fcst_ant_domain", None)
-        return cb is None or cb.currentText() == self._FCST_POLAR
+        """True when `region`'s forecast row is standing on the round chart —
+        which, for the Arctic and Antarctica, is always. It used to ask the
+        region's domain picker; those pickers held POLAR and seven
+        plate-carrée sectors, and the sectors were deleted on 2026-09-20
+        (Evan: "the plate carree sectors for the arctic zones need to be
+        deleted. they're useless lol"). A pole is a disc."""
+        return region in self._FCST_POLAR_SCRIPT
 
     def _fcst_script_cmd(self, region):
         """(script path, subcommand) the forecast row runs for `region` —
@@ -26286,6 +30733,9 @@ class WeatherLauncherApp(QMainWindow):
         if self._fcst_is_polar(region):
             return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
                     self._FCST_POLAR_CMD.get(label, "z500"))
+        if self._fcst_world_sector(region):
+            return (SCRIPT_FILES.get("fcst_maps"),
+                    self._FCST_CMD.get(label, "vort500"))
         return (SCRIPT_FILES.get(
                     self._FCST_REGION_SCRIPT.get(region, "fcst_maps")),
                 self._FCST_CMD.get(label, "vort500"))
@@ -26329,9 +30779,26 @@ class WeatherLauncherApp(QMainWindow):
         critical dialog arriving some minutes later over whatever the reader
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                     "HRRR": "hrrr", "ECMWF": "ecmwf",
-                     "GEFS Ensemble": "gefs", "CFS": "cfs"}
-        model = model_map.get(self.fcst_model.currentText(), "gfs")
+                     "HRRR": "hrrr", "RRFS": "rrfs",
+                     "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                     "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                     "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
+                     "AIGEFS": "aigefs", "NBM": "nbm",
+                     "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
+                     "CFS": "cfs"}
+        picked = self.fcst_model.currentText()
+        if picked == self._FCST_BLEND_LABEL:
+            # ⟳ LISTS THE RUNG'S CYCLES, not the GFS this used to fall
+            # through to. Pinning a cycle is how the HRRR rung reaches F048,
+            # and an RRFS fan is pinned to an RRFS cycle -- a GFS stamp under
+            # the blend's name would be a run the chart was never drawn from.
+            try:
+                lead = int(self.fcst_rng.get()[1])
+            except Exception:                                 # noqa: BLE001
+                lead = 0
+            model = self._fcst_blend_base(lead)
+        else:
+            model = model_map.get(picked, "gfs")
         page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
         if not (script_name and os.path.exists(script_name)):
@@ -26446,9 +30913,11 @@ class WeatherLauncherApp(QMainWindow):
     # that many hours of its OWN rain (a run's precip bucket starts at zero
     # at F000 — past rainfall is observations' job, e.g. the Radar card's
     # MRMS QPE). The hint warns about this before Generate is ever clicked.
-    _FCST_MIN_FHR = {"6-h Precip Accumulation": 6,
-                     "12-h Precip Accumulation": 12,
-                     "24-h Precip Accumulation": 24}
+    # (The floor itself is WINDOW_FLOOR, at module scope and keyed by the
+    # engine's subcommand -- this hint used to carry a list of its own, which
+    # named the three precip windows and never learned about the snowfall
+    # family, the 24-hour temperature extremes or the height change that
+    # joined them later.)
 
     def _update_fcst_hint(self):
         """Live '→ what Generate will do' readout: the valid time for a
@@ -26462,7 +30931,7 @@ class WeatherLauncherApp(QMainWindow):
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                 if hasattr(self, "fcst_run") else None
             run = datetime.strptime(stamp, "%Y%m%d%H") if stamp else None
-            need = self._FCST_MIN_FHR.get(self.fcst_map_type.currentText()) \
+            need = WINDOW_FLOOR.get(self._fcst_subcommand_now()) \
                 if hasattr(self, "fcst_map_type") else None
             if self.fcst_still.isChecked():
                 hrs = [int(t) for t in self.fcst_fhr.text().split(",")
@@ -26475,8 +30944,8 @@ class WeatherLauncherApp(QMainWindow):
                 else:
                     txt = ""
                 if need and hrs and max(hrs) < need:
-                    txt += (f"  ⚠ {need}-h accum = this run's own rain; "
-                            f"first frame F{need:03d}")
+                    txt += (f"  ⚠ a {need}-h window has to fit inside the "
+                            f"run; first frame F{need:03d}")
                 hi = self._fcst_effective_max()
                 if hrs and max(hrs) > hi:
                     txt += f"  ⚠ this run tops out at F{hi:03d}"
@@ -26497,8 +30966,8 @@ class WeatherLauncherApp(QMainWindow):
                 if n >= 2:
                     txt += " to scrub"
                 if need and b < need:
-                    txt += (f"  ⚠ {need}-h accum = this run's own rain; "
-                            f"frames start F{need:03d}")
+                    txt += (f"  ⚠ a {need}-h window has to fit inside the "
+                            f"run; frames start F{need:03d}")
                 # A rota that is switched on and silently declining is worse
                 # than one that is off: nothing on screen would say why.
                 if (n > FAN_MAX_FRAMES
@@ -26514,17 +30983,23 @@ class WeatherLauncherApp(QMainWindow):
     def _on_fcst_region_change(self, region):
         is_conus = (region == "CONUS")
         is_au = (region == "AU")
-        # Model choice is CONUS-only; OCONUS forecasts are GFS-only.
-        self.fcst_model.setEnabled(is_conus)
-        if not is_conus:
+        # THE MODEL ROW OUTSIDE CONUS used to be flatly disabled and forced
+        # to GFS, because the OCONUS adapters take no --model. They still do
+        # not -- but the blend out here is not a model, it is the ICON tier
+        # laid over the same GFS frame, so two buttons stay live: GFS, and
+        # FrostByte Blend. Since 2026-09-21 the other global models are live
+        # too, drawn by forecast_maps over the region's box (see
+        # WORLD_FCST_SECTORS). The CONUS-only ones stay dead, because a row you
+        # can press that the engine will ignore is a lie.
+        self.fcst_model.setEnabled(True)
+        _usable = self._fcst_models_for(region)
+        if _usable is not None and self.fcst_model.currentText() not in _usable:
             self.fcst_model.setCurrentText("GFS")
         self._sync_fcst_model_rows()
-        # Run picker rides forecast_maps.py's --run: CONUS-only, like --model.
-        if hasattr(self, "fcst_run"):
-            self.fcst_run.setEnabled(is_conus)
-            self.fcst_run_btn.setEnabled(is_conus)
-            if not is_conus:
-                self._reset_fcst_runs()
+        # Run picker rides forecast_maps.py's --run: live where that is the
+        # engine (_sync_fcst_run_enabled, which the model-row sync above ran).
+        if hasattr(self, "fcst_run") and not is_conus:
+            self._reset_fcst_runs()
         # Sector zoom is a CONUS-engine feature too — gray it out elsewhere.
         if hasattr(self, "fcst_sector"):
             self.fcst_sector.setEnabled(is_conus)
@@ -26533,17 +31008,75 @@ class WeatherLauncherApp(QMainWindow):
         # AU sub-domain picker only applies to AU.
         self.fcst_au_domain.setVisible(is_au)
         # Antarctica sub-domain picker only applies to Antarctica.
-        self.fcst_ant_domain.setVisible(region == "ANTARCTICA")
-        self.fcst_ant_map_b.setVisible(region == "ANTARCTICA")
-        # Arctic sub-domain picker only applies to the Arctic.
-        self.fcst_arc_domain.setVisible(region == "ARCTIC")
-        self.fcst_arc_map_b.setVisible(region == "ARCTIC")
         # The --fronts overlay only exists on the CONUS forecast script.
         self.fcst_fronts.setEnabled(is_conus)
         if not is_conus and self.fcst_fronts.isChecked():
             self.fcst_fronts.setChecked(False)
         self._fcst_swap_catalog(region)
         # Re-cap the animation window for the (possibly forced) model.
+        self._on_fcst_model_change(self.fcst_model.currentText())
+
+    def _analysis_row_groups(self, key):
+        """The analysis catalog a region row is offering RIGHT NOW.
+
+        _meso_row_groups is the table of what each row CAN hold; the United
+        States row is the one whose answer moves without the region moving,
+        because its four sectors outside the CONUS box are a different
+        engine with a shorter list. One method so the row, the globe's
+        right-click menu and the Charts page cannot disagree about it."""
+        if key == "conus" and getattr(self, "_conus_groups", None):
+            return self._conus_groups[
+                "us" if us_sector_key(self.conus_sector.currentText())
+                else "conus"]
+        # ...and the two polar rows, whose domain picker leads with the DISC:
+        # the circumpolar engine draws ten products, not the adapter's fifty.
+        if self._ana_is_polar(key):
+            polar = list(self._ana_polar_cmd())
+            return {"Surface": [p for p in polar if not p.split()[0].isdigit()],
+                    "Upper Air": [p for p in polar if p.split()[0].isdigit()]}
+        return (getattr(self, "_meso_row_groups", None) or {}).get(key) or {}
+
+    def _swap_row_catalog(self, key, setter_attr, group_cb, type_cb,
+                          fallback):
+        """Put a region row's product pickers on the catalog it is offering
+        NOW, keeping the pick wherever the new list still has it. One method
+        for the three rows whose catalog moves without the region moving:
+        the United States row's sector, and the two polar rows' domain."""
+        setter = getattr(self, setter_attr, None)
+        gcb, pcb = getattr(self, group_cb, None), getattr(self, type_cb, None)
+        if setter is None or gcb is None or pcb is None:
+            return
+        groups = self._analysis_row_groups(key)
+        if not groups:
+            return
+        current = pcb.currentText()
+        setter(groups)
+        home = next((g for g, items in groups.items() if current in items),
+                    None)
+        if home is not None:
+            gcb.setCurrentText(home)
+            pcb.setCurrentText(current)
+        else:
+            gcb.setCurrentText(fallback[0])
+            pcb.setCurrentText(fallback[1])
+
+    def _on_conus_sector_change(self):
+        """The United States analysis sector changed: swap the catalog when
+        the frame crosses out of (or back into) the CONUS box."""
+        self._swap_row_catalog("conus", "_conus_set_groups",
+                               "conus_map_group", "conus_map_type",
+                               ("Surface", "Surface Analysis (MSLP)"))
+
+    def _on_fcst_sector_change(self):
+        """The United States sector changed: re-gate the model row and
+        re-cap the hour slider. A no-op outside CONUS, where the sector
+        picker is disabled and pinned to CONUS anyway."""
+        if self.fcst_region.currentText() != "CONUS":
+            return
+        usable = self._fcst_models_for("CONUS")
+        if usable is not None and self.fcst_model.currentText() not in usable:
+            self.fcst_model.setCurrentText("GFS")
+        self._sync_fcst_model_rows()
         self._on_fcst_model_change(self.fcst_model.currentText())
 
     def _fcst_swap_catalog(self, region=None):
@@ -26574,35 +31107,64 @@ class WeatherLauncherApp(QMainWindow):
         must never have, since it has no symptom: you get a picture, it is
         just not the picture the pickers describe."""
         extra = []
-        picked = self.fcst_model.currentText()
-        if region == "CONUS":
-            # The blend is a rule, not a model — resolved against the lead
-            # this run actually reaches. See _fcst_blend_base.
-            extra += ["--model",
-                      self._fcst_blend_base(lead)
-                      if picked == self._FCST_BLEND_LABEL
-                      else self._FCST_MODEL_ARG.get(picked, "gfs")]
+        picked = self._fcst_model_for(region)
+        world = self._fcst_world_sector(region)
+        if world:
+            # A global model over a region outside CONUS: forecast_maps, on
+            # the region's box (WORLD_FCST_SECTORS), with the run the picker
+            # pinned -- the same tail a CONUS run has.
+            extra += ["--model", self._FCST_MODEL_ARG.get(picked, "gfs"),
+                      "--sector", world]
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                 if hasattr(self, "fcst_run") else None
             if stamp:
                 extra += ["--run", stamp]
-            sector = self._CONUS_SECTORS.get(self.fcst_sector.currentText()) \
-                if hasattr(self, "fcst_sector") else None
+            return extra
+        if region != "CONUS" and picked == self._FCST_BLEND_LABEL:
+            # A REAL FLAG, not an environment variable. weather_maps reads
+            # FB_ICON_FORECAST too, but a fan's identity is its argv
+            # (fan_key) and so is an analysis frame's, and an env switch is
+            # invisible to both: a blend frame and a pure-GFS frame of the
+            # same product and hour would file under one key and answer for
+            # each other. --blend is in the recipe, so they cannot.
+            extra += ["--blend"]
+        if region == "CONUS":
+            # The blend is a rule, not a model — resolved against the lead
+            # this run actually reaches. _fcst_blend_argv answers with the
+            # BASE and whether the engine should lay the 3 km tier over it,
+            # and --blend goes in the argv, so it is in the recipe key and a
+            # blended fan can never be served for a plain one.
+            if picked == self._FCST_BLEND_LABEL:
+                _base, _tier = self._fcst_blend_argv(lead)
+                extra += ["--model", _base] + (["--blend"] if _tier else [])
+            else:
+                extra += ["--model",
+                          self._FCST_MODEL_ARG.get(picked, "gfs")]
+            stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
+                if hasattr(self, "fcst_run") else None
+            if stamp:
+                extra += ["--run", stamp]
+            label = (self.fcst_sector.currentText()
+                     if hasattr(self, "fcst_sector") else "CONUS")
+            # One flag for both halves of the country: forecast_maps takes
+            # the SPC zoom keys and, since 2026-09-20, the four United
+            # States boxes outside the CONUS window (its US_OCONUS_SECTORS,
+            # which is where the RRFS's Alaska and Hawaii domains are
+            # chosen). The engine refuses a model that has no grid there.
+            sector = (self._CONUS_SECTORS.get(label)
+                      or us_sector_key(label))
             if sector:
                 extra += ["--sector", sector]
         elif region == "AU":
             extra += ["--domain", self.fcst_au_domain.currentText()]
         elif self._fcst_is_polar(region):
             pass            # the circumpolar engine has no domains
-        elif region == "ANTARCTICA":
-            extra += ["--domain", self.fcst_ant_domain.currentText()]
-        elif region == "ARCTIC":
-            extra += ["--domain", self.fcst_arc_domain.currentText()]
         elif region == "GLOBAL":
             extra += ["--sector", "global"]
         return extra
 
-    def _fcst_anim_spec(self, a=None, b=None, lead=None):
+    def _fcst_anim_spec(self, a=None, b=None, lead=None, step=None,
+                        fps=None):
         """What a Browse-hours run IS, as data: ({command, key, frames, fps},
         None) or (None, why-not).
 
@@ -26619,32 +31181,96 @@ class WeatherLauncherApp(QMainWindow):
         hours of a 0-120 Blend fan said --model hrrr while the fan said
         --model gfs, so every piece filed under a key the rota never looked
         up, and the same piece rendered again for ever — HRRR frames in a GFS
-        fan, had it ever been found."""
+        fan, had it ever been found.
+
+        `step` and `fps` are the loop-maker's overrides — the Charts page's
+        Generate the loop + MP4, where the reader picks which frames to
+        animate and how fast they play. Left None they are the card's, which
+        is where every other caller reads them from."""
         region = self.fcst_region.currentText()
         script, subcommand = self._fcst_script_cmd(region)
         polar = self._fcst_is_polar(region)
         if not (script and os.path.exists(script)):
             return None, f"Script not found: {script}"
+        # A PRODUCT THIS MODEL CANNOT DRAW IS NOT A RECIPE. Said here rather
+        # than left to the engine because the engine's refusal is a log line
+        # in a background lane: the fan would render nothing, exit 0 and
+        # leave the page inviting the same press again (model_product_gap).
+        gap = model_product_gap(self.fcst_map_type.currentText(), subcommand,
+                                self._fcst_model_for(region), region)
+        if gap:
+            return None, gap
         lo, hi = self.fcst_rng.get()
-        a = lo if a is None else int(a)
-        b = hi if b is None else int(b)
+        by_min = region == "CONUS" and subcommand in SUBH_FAN_CMDS
+        if by_min:
+            # The window is still picked in HOURS (the slider's unit); the
+            # fan inside it is every quarter hour the HRRR posts, +0:15 to
+            # +18:00. A PIECE hands its own a/b back, already in minutes;
+            # `lead` stays in hours, because it is what the blend is
+            # resolved against.
+            if lead is None:
+                lead = max(1, min(int(hi), SUBH_LAST_H))
+            a = max(SUBH_STEP_MIN, int(lo) * 60) if a is None else int(a)
+            b = min(int(hi), SUBH_LAST_H) * 60 if b is None else int(b)
+            # Every quarter hour, or every Nth of them: a loop asked for at a
+            # coarser cadence skips WHOLE frames, because the HRRR posts
+            # nothing in between the quarter hours.
+            step = (SUBH_STEP_MIN if step is None else
+                    max(1, round(int(step) / SUBH_STEP_MIN)) * SUBH_STEP_MIN)
+        else:
+            a = lo if a is None else int(a)
+            b = hi if b is None else int(b)
+        if by_min and b > SUBH_LAST_H * 60:
+            # a one-frame piece is asked for as a RANGE (a, a + step); past
+            # the last quarter hour that range has to reach BACK instead
+            b = SUBH_LAST_H * 60
+            a = min(a, b - step)
         if b <= a:
             return None, ("Drag the range handles apart to pick an "
-                          "animation window.")
-        try:
-            step = max(1, int(self.fcst_step.currentText() or 6))
-        except (TypeError, ValueError):
-            step = 6
+                          "animation window."
+                          + (" The 15-minute frames run from +0:15 to "
+                             "+18:00." if by_min else ""))
+        if not by_min:
+            try:
+                step = max(1, int(self.fcst_step.currentText() or 6)
+                           if step is None else int(step))
+            except (TypeError, ValueError):
+                step = 6
+        # THE FIRST HOUR THE CHART EXISTS AT. A window product's frame covers
+        # the N hours ending at it, all of them inside this run, so F000 is
+        # not an early frame of it -- it is no frame at all (see
+        # WINDOW_FLOOR). The fan starts at the floor rather than asking for
+        # hours the engine can only decline; a window that ends before the
+        # floor is not a fan of anything, and says so.
+        floor = WINDOW_FLOOR.get(subcommand, 0) if not by_min else 0
+        if floor:
+            if b < floor:
+                return None, (
+                    f"{self.fcst_map_type.currentText()} covers the {floor} "
+                    f"hours ending at each frame, all of them inside this "
+                    f"run — which starts with nothing behind it at F000. "
+                    f"Drag the window out past F{floor:03d}.")
+            a = max(a, floor)
         lead = b if lead is None else int(lead)
         args = ([subcommand] + self._fcst_region_args(region, lead)
+                + (["--fhr-unit", "min"] if by_min else [])
                 + ["--fhr", f"{a}-{b}/{step}"])
+        if by_min and "hrrr" not in args:
+            return None, ("The 15-minute frames are the HRRR's \u2014 set the "
+                          "model to HRRR (or the Blend, which is the HRRR "
+                          "this close in).")
         if (region == "CONUS" and subcommand == "mslp"
                 and self.fcst_fronts.isChecked()):
             args.append("--fronts")
         if not polar:       # the disc engines take neither flag
             self._maybe_boxology(args, subcommand)
             self._maybe_roads(args)
-        fps = self._read_fps(self.fcst_fps, 8)
+        try:
+            fps = (self._read_fps(self.fcst_fps, 8) if fps is None
+                   else str(max(LOOP_FPS_MIN,
+                                min(LOOP_FPS_MAX, int(float(fps))))))
+        except (TypeError, ValueError):
+            fps = self._read_fps(self.fcst_fps, 8)
         return {"command": [sys.executable, script] + args
                            + ["--animate", "--fps", fps],
                 "key": fan_key([sys.executable, script] + args),
@@ -26653,8 +31279,171 @@ class WeatherLauncherApp(QMainWindow):
                 "step": step,
                 "lead": lead,
                 "fps": fps,
+                "unit": "min" if by_min else "h",
                 "label": f"{self.fcst_map_type.currentText()} — {region} "
-                         f"F{a:03d}–F{b:03d}"}, None
+                         + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
+                            if by_min else f"F{a:03d}–F{b:03d}")}, None
+
+    def _fan_blend_twin(self):
+        """The FrostByte Blend's fan of the product on screen, as a recipe:
+        what idle time builds first once the fan on screen is whole (see
+        _fan_idle_queue). Evan, 2026-09-21: the Blend "would be slow because
+        you're having to mesh multiple models together, so this should be
+        priority for any model processed during idled time".
+
+        None when the Blend IS on screen (that fan is the rota's own), when
+        this region or product has no Blend (a polar disc, a product gap),
+        for the minute fans, and while a run is PINNED: a pin is a cycle of
+        the model on the card, and picking the Blend starts it from Latest.
+
+        Read off the card with the MODEL combo lent to the Blend and put
+        back, signals blocked, the way _ana_command borrows a row: nothing
+        is started and neither the saved pickers nor the page hear of it.
+        The window is the card's, cut at the Blend's reach, which is what the
+        slider does when the Blend is picked (_refresh_fcst_caps) -- so the
+        recipe and its key are the ones the page will ask for then."""
+        blend = self._FCST_BLEND_LABEL
+        cb = getattr(self, "fcst_model", None)
+        try:
+            if cb is None or cb.currentText() == blend or cb.findText(blend) < 0:
+                return None
+            region = self.fcst_region.currentText()
+            if not self._fcst_blend_region(region):
+                return None
+            if self._fcst_script_cmd(region)[1] in SUBH_FAN_CMDS:
+                return None
+            if (hasattr(self, "fcst_run")
+                    and self._fcst_run_stamps.get(self.fcst_run.currentText())):
+                return None
+        except (AttributeError, RuntimeError):
+            return None
+        was = cb.currentIndex()
+        blocked = cb.blockSignals(True)
+        spec = None
+        try:
+            cb.setCurrentIndex(cb.findText(blend))
+            lo, hi = self.fcst_rng.get()
+            b = min(int(hi), int(self._fcst_effective_max()))
+            # a region that cannot honor the pick draws the GFS under it
+            # (_fcst_model_for); that is not the Blend's fan
+            if b > int(lo) and self._fcst_model_for(region) == blend:
+                spec, _why = self._fcst_anim_spec(b=b)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            spec = None
+        finally:
+            cb.setCurrentIndex(was)
+            cb.blockSignals(blocked)
+        if spec:
+            spec["model"] = blend
+        return spec
+
+    def _fan_generate(self, spec):
+        """Put the fan `spec` describes in front of the reader: the one the
+        rota already built, or a fresh render of it. Both the card's Generate
+        and the Charts page's loop-maker come through here, so "the fan I
+        asked for" means the same thing however it was asked for."""
+        # THE WARM FAN. If the rota (or an earlier run) already built this
+        # exact recipe and it is still inside the model's cadence, browse
+        # it now instead of rendering it again — which is the whole point
+        # of pre-building, and the only place the user ever sees it.
+        #
+        # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
+        # index is the minimal look, and the recipe key is argv, which
+        # carries no look: with Saved look on Broadcast, a Generate was
+        # answered with plate-less, watermark-less frames and no MP4. So
+        # a Broadcast Generate renders, as the dropdown says it does.
+        #
+        # Asked of the LOOK, not of _saved_look_env: that used to mean the
+        # same thing (every fan script took FB_LITE on Minimal), and
+        # stopped meaning it the day a run began writing both looks and
+        # the env went away -- a gate reading its truthiness then never
+        # opened, and every animated Generate rendered a fan it had.
+        warm = (self._fan_lookup(spec["key"])
+                if self.saved_look() == "minimal" else None)
+        # ...AND ONLY A FAN OF PRODUCTS. The rota's frames are drawn for
+        # the page's pane now (fb_pane): about 2000 px across with the
+        # type enlarged, which is not what a Generate makes and must not
+        # be handed back as if it were ("i want to keep the big size for
+        # the rendered or saved product", Evan, 2026-09-19). A frame says
+        # which it is in its own sidecar; one that does not say is the
+        # product it always was.
+        if warm:
+            import fb_model_web
+            if any(fb_model_web.look(p) == "pane"
+                   for p in warm["hours"].values()):
+                warm = None
+        # WHOLE, or not at all. A part-built fan is exactly right to
+        # browse on the model page, where the missing squares are visible
+        # and say so — and exactly wrong to hand to a player as "your
+        # animation", where the gaps would just be hours that silently
+        # are not there.
+        if warm and all(h in warm["hours"]
+                        for h in (spec.get("hours") or [])):
+            self._fan_serve(warm, spec)
+            return
+        self._spawn_job(spec["command"], want_anim=True)
+
+    def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
+        """GENERATE THE LOOP + MP4, for the frames the reader picked.
+
+        The Charts page's loop button asks with a first and last frame, a
+        cadence and a frame rate; the card's own window, step and FPS box are
+        the defaults behind it and are NOT moved by the asking — picking ten
+        frames for an MP4 must not shrink the fan the page is browsing, nor
+        re-aim the rota onto it.
+
+        `lo`/`hi` count in the fan's own unit (hours, or minutes on a
+        sub-hourly HRRR fan), which is what the page's frame numbers are.
+        The blend is resolved against the WHOLE window's lead, so a loop cut
+        out of the middle of a fan is the same model as the frames on screen
+        rather than a shorter-range one (see _fcst_anim_spec)."""
+        whole, why = self._fcst_anim_spec()
+        if whole is None:
+            self._error(why)
+            return
+        hours = [int(h) for h in (whole.get("hours") or [])] or [0]
+        try:
+            a = hours[0] if lo is None else int(lo)
+            b = hours[-1] if hi is None else int(hi)
+        except (TypeError, ValueError):
+            a, b = hours[0], hours[-1]
+        if b < a:
+            a, b = b, a
+        spec, why = self._fcst_anim_spec(a=a, b=b, lead=whole.get("lead"),
+                                         step=step, fps=fps)
+        if spec is None:
+            self._error(why)
+            return
+        # ASKED FOR THE WHOLE FAN, BY ITS OWN FRAMES. The window is a range
+        # and the fan is the frames inside it, so 0-50/6 and 0-48/6 are the
+        # same six frames under two different argvs — and two different keys,
+        # which would leave the rota's warm fan unfindable by the very loop
+        # that covers it. Same frames means the card's own recipe.
+        if list(spec.get("hours") or []) == hours:
+            cmd = list(whole["command"])
+            if "--fps" in cmd:
+                cmd[cmd.index("--fps") + 1] = str(spec.get("fps"))
+            spec = dict(whole, fps=spec.get("fps"), command=cmd)
+        # THE LOOK IS THIS LOOP'S, not the dropdown's: "tv", "minimal", or
+        # "both" (one MP4 of each). The Saved look is borrowed for the one
+        # call — the render reads it as it starts (_attach_runner) and a warm
+        # fan is only served in Minimal (_fan_generate) — and put back, so
+        # asking for a minimal MP4 does not flip every later save.
+        looks = {"tv": ["tv"], "minimal": ["minimal"],
+                 "both": ["tv", "minimal"]}.get(str(look or ""), [None])
+        for lk in looks:
+            if lk is None or lk == self.saved_look():
+                self._fan_generate(spec)
+                continue
+            had = self.__dict__.get("_saved_look_pref", None)
+            self._saved_look_pref = lk
+            try:
+                self._fan_generate(spec)
+            finally:
+                if had is None:
+                    self.__dict__.pop("_saved_look_pref", None)
+                else:
+                    self._saved_look_pref = had
 
     def on_run_fcst(self):
         region = self.fcst_region.currentText()
@@ -26664,34 +31453,20 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
+        # Before the still/animation fork, because a still of an ensemble
+        # chart drawn from one run is the same empty answer as a fan of them.
+        gap = model_product_gap(self.fcst_map_type.currentText(), subcommand,
+                                self._fcst_model_for(region), region)
+        if gap:
+            self._error(gap)
+            return
 
         if self.fcst_anim.isChecked():
             spec, why = self._fcst_anim_spec()
             if spec is None:
                 self._error(why)
                 return
-            # THE WARM FAN. If the rota (or an earlier run) already built this
-            # exact recipe and it is still inside the model's cadence, browse
-            # it now instead of rendering it again — which is the whole point
-            # of pre-building, and the only place the user ever sees it.
-            #
-            # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
-            # index is the minimal look, and the recipe key is argv, which
-            # carries no look: with Saved look on Broadcast, a Generate was
-            # answered with plate-less, watermark-less frames and no MP4. So
-            # a Broadcast Generate renders, as the dropdown says it does.
-            warm = (self._fan_lookup(spec["key"])
-                    if self._saved_look_env(spec["command"]) else None)
-            # WHOLE, or not at all. A part-built fan is exactly right to
-            # browse on the model page, where the missing squares are visible
-            # and say so — and exactly wrong to hand to a player as "your
-            # animation", where the gaps would just be hours that silently
-            # are not there.
-            if warm and all(h in warm["hours"]
-                            for h in (spec.get("hours") or [])):
-                self._fan_serve(warm, spec)
-                return
-            self._spawn_job(spec["command"], want_anim=True)
+            self._fan_generate(spec)
             return
         fhr = self._read_fhr(self.fcst_fhr)
         if fhr is None:
@@ -26714,23 +31489,104 @@ class WeatherLauncherApp(QMainWindow):
     # Horizon reminders shown next to the Output row (HRRR's is built
     # dynamically — its reach depends on WHICH cycle is pinned).
     _FCST_MODEL_NOTES = {
-        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 for its precip, "
-                            "simulated imagery and severe products on a "
-                            "pinned 00/06/12/18Z run), GFS beyond — 0–384 h"),
+        "FrostByte Blend": ("FrostByte Blend — the finest model that "
+                            "covers the frame laid OVER a global one and "
+                            "feathered at its edge, going no further than "
+                            "the fine model goes. CONUS: RRFS 3 km over the "
+                            "GFS, 0–60 h; the HRRR alone, 0–18 h "
+                            "(48 on a pinned synoptic run), for the parcel "
+                            "and shear products the RRFS cannot build. "
+                            "Europe: ICON-EU 6.5 km over the GFS, 0–120 h. "
+                            "Everywhere else: ICON 13 km over the GFS, "
+                            "0–180 h. The hour slider stops where the "
+                            "high-res model does — for a longer forecast "
+                            "pick the GFS or the ECMWF, which is what a "
+                            "blend past its own horizon would have been"),
         "GFS": "GFS: 0–384 h (3-hrly)",
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
         "ECMWF": "ECMWF: 0–360 h (3-hrly to F144, 6-hrly after; 00/12Z runs)",
+        "RRFS Ensemble": ("RRFS Ensemble — five 3 km members, 0–60 h hourly "
+                          "(00/06/12/18Z). Drawn TOGETHER, from the Ensemble "
+                          "group: reflectivity and updraft-helicity "
+                          "paintballs, QPF mean with the wettest member, max "
+                          "gust. For single-run charts pick RRFS"),
+        "RRFS": ("RRFS 3 km — NOAA's Rapid Refresh Forecast System, the "
+                 "successor to the NAM nest: 0–60 h hourly on the "
+                 "00/06/12/18Z runs. Upper air, surface, precip, "
+                 "reflectivity and gusts; no parcel or shear products yet"),
+        "GEFS Ensemble": ("GEFS — the 31-member ensemble's MEAN: 0–384 h, "
+                          "3-hrly to F240 then 6-hrly. Smoother than any one "
+                          "run by construction; pair it with the Ensemble "
+                          "group's mean-and-spread charts, which show where "
+                          "the members disagree. No parcel products"),
+        "GDPS": ("GDPS — Canada's global model, 15 km: 0–240 h, 3-hrly "
+                 "(00/12Z runs). Upper air with vertical velocity, surface, "
+                 "precip, gusts, sky, snow depth; no PWAT, visibility or "
+                 "parcel products"),
+        "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
+                 "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
+        "CFS": ("CFS v2 — NCEP's SEASONAL model at its 6-hourly resolution: "
+                "0–720 h, further than anything else on this row and on a "
+                "1° grid, which is the trade. Upper air on 37 levels, "
+                "surface, precip and snow. No gust, dust, visibility or "
+                "ceiling — its files carry none — and no parcel products. "
+                "For the monthly means, the anomalies against CFSv2's own "
+                "hindcast climatology and the Niño-3.4 plume, use the "
+                "Climate tab: those are a different suite, not this row"),
+        "ICON": ("ICON — DWD's global model on its 13 km triangular mesh: "
+                 "0–180 h, hourly to F78 then 3-hrly (00/12Z runs). Upper "
+                 "air, surface, precip, gusts, sky, PWAT, snow depth; no "
+                 "vertical velocity, visibility or parcel products"),
+        "NBM": ("NBM — the NWS National Blend of Models, 2.5 km: the "
+                "calibrated best guess at SURFACE weather. Temperature, "
+                "dewpoint, RH, heat index/wind chill, wind and gusts, sky, "
+                "ceiling, visibility, precip totals, snowfall (its own snow "
+                "ratio), FRAM ice, snow depth. Hourly to F36, 3-hrly to "
+                "F192, 6-hrly to F264. No upper air, no pressure"),
+        "GEPS Ensemble": ("GEPS — Canada's 21-member ensemble as its MEAN: "
+                          "0–384 h, 6-hrly (00/12Z runs). Works with the "
+                          "Ensemble group's mean-and-spread charts, to lay "
+                          "beside the GEFS's. No gusts, visibility or "
+                          "parcel products"),
+        "AIGEFS": ("AIGEFS — NOAA's machine-learned ENSEMBLE (31 GraphCast "
+                   "members) as its mean: 0–384 h, 6-hrly. Works with the "
+                   "Ensemble group's mean-and-spread charts, to lay beside "
+                   "the GEFS's. No surface humidity, no parcel products"),
+        "AIGFS": ("AIGFS — NOAA's machine-learned GFS (GraphCast from the GFS "
+                  "analysis): 0–384 h, 6-hrly, four runs a day. Upper air "
+                  "on 13 levels, vertical velocity, MSLP/temperature/wind "
+                  "and precip; no humidity at the surface, no clouds, no "
+                  "parcel products"),
+        "ECMWF AIFS": ("ECMWF AIFS — the machine-learned forecast: 0–360 h, "
+                       "6-hrly, four runs a day. Same 0.25° grid as the IFS; "
+                       "no parcel, shear or visibility products"),
     }
 
     def _fcst_effective_max(self):
-        """The horizon the CURRENT model + pinned run can actually reach.
-        HRRR is the interesting one: hourly cycles stop at F18, only
-        00/06/12/18Z extend to F48 — 'Latest' is capped at 18 because it
-        usually resolves to the newest hourly cycle (pin a synoptic run via
-        ⟳ to unlock 48)."""
+        """The horizon the CURRENT model + region + product + pinned run can
+        actually reach.
+
+        Two of them are interesting. The HRRR's hourly cycles stop at F18 and
+        only 00/06/12/18Z extend to F48 — 'Latest' is capped at 18 because it
+        resolves to the newest hourly cycle (pin a synoptic run via ⟳ to
+        unlock 48). And the blend's horizon is its TIER's, which is why it is
+        the one entry here that reads the region and the product as well
+        (_fcst_blend_reach)."""
         region = self.fcst_region.currentText() if hasattr(self, "fcst_region") else "CONUS"
-        model = "GFS" if region != "CONUS" else self.fcst_model.currentText()
+        model = self._fcst_model_for(region)
+        if model == self._FCST_BLEND_LABEL:
+            # THE BLEND GOES ONLY AS FAR AS ITS SHORTEST MODEL. This is the
+            # whole of Evan's answer on 2026-09-19 in one line: the horizon
+            # a Blend window may be dragged to is the high-res tier's, not
+            # the global's, so the label can never come to mean the GFS by
+            # the back door of a long fan.
+            return self._fcst_blend_reach(region)
+        if region != "CONUS":
+            # the GFS on the adapters and polar discs, the picked global
+            # model's own horizon everywhere forecast_maps draws the region
+            return self._FCST_MODEL_MAX.get(
+                model if self._fcst_world_sector(region) else "GFS", 384)
         hi = self._FCST_MODEL_MAX.get(model, 384)
         if model == "HRRR":
             stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
@@ -26751,8 +31607,10 @@ class WeatherLauncherApp(QMainWindow):
             pass
         if hasattr(self, "fcst_note"):
             region = self.fcst_region.currentText() if hasattr(self, "fcst_region") else "CONUS"
-            model = "GFS" if region != "CONUS" else self.fcst_model.currentText()
-            if model == "HRRR":
+            model = self._fcst_model_for(region)
+            if model == self._FCST_BLEND_LABEL:
+                note = self._fcst_blend_note(region, hi)
+            elif model == "HRRR":
                 stamp = self._fcst_run_stamps.get(self.fcst_run.currentText()) \
                     if hasattr(self, "fcst_run") else None
                 if stamp:
@@ -26767,19 +31625,36 @@ class WeatherLauncherApp(QMainWindow):
 
     def _sync_fcst_model_rows(self):
         """Fill the picked model's button and empty the others, and follow the
-        combo's enabled state — OCONUS and GLOBAL forecasts are GFS-only, and
-        a row you can press that the engine will ignore is a lie."""
+        combo's enabled state — outside CONUS only the global models are
+        live, and a row you can press that the engine will ignore is a lie."""
         rows = getattr(self, "fcst_model_rows", {})
         if not rows:
             return
         live = self.fcst_model.currentText()
-        on = self.fcst_model.isEnabled()
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        usable = self._fcst_models_for(region)
         for name, b in rows.items():
             b.setChecked(name == live)
-            b.setEnabled(on)
+            b.setEnabled(usable is None or name in usable)
         if hasattr(self, "_fcst_model_note"):
             self._fcst_model_note.setText(
-                "" if on else "— GFS only outside CONUS")
+                "" if region == "CONUS" or self._fcst_blend_region(region)
+                else "— GFS only on the polar discs")
+        self._sync_fcst_run_enabled()
+
+    def _sync_fcst_run_enabled(self):
+        """The run picker is forecast_maps' --run, so it is live wherever
+        forecast_maps is the engine: CONUS, and a global model over any other
+        region. An adapter picks its own cycle."""
+        if not hasattr(self, "fcst_run"):
+            return
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        live = region == "CONUS" or bool(self._fcst_world_sector(region))
+        self.fcst_run.setEnabled(live)
+        if not getattr(self, "_fcst_runs_loading", False):
+            self.fcst_run_btn.setEnabled(live)
 
     def _on_fcst_model_change(self, value):
         # The buttons are a VIEW of the combo, so every path that moves the
@@ -26788,7 +31663,7 @@ class WeatherLauncherApp(QMainWindow):
         # A different model's cycle list no longer applies.
         self._reset_fcst_runs()
         # Slider cap + horizon note follow the model (and, for HRRR, the
-        # pinned cycle; OCONUS regions are GFS-only).
+        # pinned cycle).
         if hasattr(self, "fcst_hint"):
             self._refresh_fcst_caps()
         else:   # during construction, before the Output row exists
@@ -26799,6 +31674,24 @@ class WeatherLauncherApp(QMainWindow):
                 pass
 
     def on_run_sat(self):
+        """The still: this view, rendered properly, as one picture."""
+        self._run_sat_product(animate=False)
+
+    def on_run_sat_anim(self):
+        """...and the same view as a LOOP, at the rail's depth and speed.
+
+        Generate made the still and only the still for a while: the loop was
+        the player bar's own ⤓, off the frames already on screen, and the
+        rail's Animate switch that used to choose between them was one
+        control too many. What that left out is the thing the CLI could
+        always do and the desk actually wants -- a FULL-RESOLUTION loop, at
+        the frame rate the reader picked, filed like any other product. The
+        two are separate menu items now rather than a switch somewhere else,
+        so which one you are buying is in the words you click.
+        """
+        self._run_sat_product(animate=True)
+
+    def _run_sat_product(self, animate=False):
         region = self._current_region()
         product_raw = self.sat_product.currentText().split(" - ")[0]
         # EUMETSAT/SEVIRI needs a free Data Store key. The Meteosat floaters are
@@ -26831,28 +31724,45 @@ class WeatherLauncherApp(QMainWindow):
             if plat:
                 mw_args += ["--mw-platform", plat]
 
-        # Generate makes the STILL, and only the still: the loop is the
-        # player bar's ▶ Loop (GIF / MP4) now, off the frames already on
-        # screen. See _build_satellite_card for why one of the two had to go.
+        # THREE WAYS TO END UP WITH A MOVING PICTURE, and they are not
+        # rivals. The player bar's ⤓ keeps the frames already on screen, as
+        # a GIF or an MP4, for nothing -- that is the quick one. This is the
+        # other end: every frame rendered properly, at full resolution, the
+        # way the still below is. And the globe's ▶ Loop is neither; it is
+        # the live page playing.
         #
-        # It lands in <OUTPUT>/sat/<YYYYMMDD>/ -- the same dated folder the
-        # CLI's animation run-folders go to -- stamped so nothing overwrites,
-        # so the preview's "Folder" button opens the output tree rather than
-        # the cache. sat.py would otherwise drop its own stamped archive copy
-        # there too, hence --no-archive: this IS the archive.
+        # Either way it lands in <OUTPUT>/sat/<YYYYMMDD>/ -- the same dated
+        # folder the CLI's animation run-folders go to -- stamped so nothing
+        # overwrites, so the preview's "Folder" button opens the output tree
+        # rather than the cache. For a still, sat.py would otherwise drop its
+        # own stamped archive copy there too, hence --no-archive: this IS the
+        # archive. An animation writes its own run folder and needs no such
+        # word.
         safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_file = os.path.join(self._out_dir("sat"),
-                                   f"sat_{region}_{safe_prod}_{stamp}.jpg")
+        # An animation's "output" is a DIRECTORY of frames (sat.py renames
+        # them chronologically and prints the ANIM_* manifest the job card
+        # reads); a still is one file. Both land in the same dated folder.
+        output_file = os.path.join(
+            self._out_dir("sat"),
+            (f"anim_{region}_{safe_prod}_{stamp}" if animate else
+             f"sat_{region}_{safe_prod}_{stamp}.jpg"))
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
             cmd.append("true")      # positional 'glm' -- keep before any flags
-        cmd.append("--no-archive")
+        if animate:
+            # THE DIALS ON SCREEN DECIDE. Depth off the rail's band, speed
+            # off the − N fps + that the rail and the player bar share, so
+            # the file plays at the rate the loop was being watched at
+            # rather than at a default the reader then has to go and find.
+            cmd += ["--frames", str(max(2, int(self._satrad_loop_frames))),
+                    "--fps", str(max(1, int(self._satrad_loop_fps)))]
+        else:
+            cmd.append("--no-archive")
         cmd += slider_args + mw_args
         if self.radar_switch.isChecked():
             cmd.append("--radar")
-        if self._selected_sat_style() != "tv":
-            cmd += ["--style", self._selected_sat_style()]
+        cmd += ["--style", self._selected_sat_style()]
         if region in self.storm_floater_regions:
             sid = self._selected_storm_arg()
             if not sid:
@@ -26863,7 +31773,10 @@ class WeatherLauncherApp(QMainWindow):
             cmd += ["--storm", sid, "--basin", self._selected_basin()]
             if region != "tcweb_floater":
                 cmd += ["--source", self._selected_source()]
-        self._spawn_job(cmd, output_file)
+        if animate:
+            self._spawn_job(cmd, want_anim=True)
+        else:
+            self._spawn_job(cmd, output_file)
 
     # ----------------------------------------------------------------------
     # Settings + EUMETSAT credentials
@@ -26982,6 +31895,44 @@ class WeatherLauncherApp(QMainWindow):
             cnt = 24
         self._radar_nexrad_count = (cnt if cnt in self.NEXRAD_IMAGE_COUNTS
                                     else 24)
+        # Single / dual / quad, the linked panes' products, and the
+        # threshold (a switch, and a floor per product family), and the
+        # shape step the pane was last drawn at.
+        try:
+            asp = float(data.get("radar_nexrad_aspect", 1.0))
+        except (TypeError, ValueError):
+            asp = 1.0
+        self._radar_nexrad_aspect = (asp if asp in NexradSiteViewer.ASPECTS
+                                     else 1.0)
+        try:
+            ph = int(data.get("radar_nexrad_pane_h", 650))
+        except (TypeError, ValueError):
+            ph = 650
+        self._radar_nexrad_pane_h = (ph if ph in NexradSiteViewer.HEIGHTS
+                                     else 650)
+        try:
+            panes = int(data.get("radar_nexrad_panes", 1))
+        except (TypeError, ValueError):
+            panes = 1
+        self._radar_nexrad_panes = (panes if panes in self.NEXRAD_PANE_COUNTS
+                                    else 1)
+        codes = self._nexrad_product_codes()
+        saved = data.get("radar_nexrad_pane_prods")
+        saved = saved if isinstance(saved, list) else []
+        self._radar_nexrad_pane_prods = [
+            self._radar_nexrad_prod] + [
+            (saved[k] if k < len(saved) and saved[k] in codes
+             else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
+        self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
+                                                  False))
+        vals = data.get("radar_nexrad_thr_vals")
+        self._radar_nexrad_thr_vals = {}
+        for fam, spec in self.NEXRAD_THR_FAMILIES.items():
+            try:
+                v = float((vals or {}).get(fam, spec[5]))
+            except (TypeError, ValueError, AttributeError):
+                v = spec[5]
+            self._radar_nexrad_thr_vals[fam] = max(spec[1], min(spec[2], v))
         # Which imagery the globe drapes. The Sandwich — Evan's own
         # composite, GeoColor with the IR enhancement over the cold tops —
         # is the default at his word ("doing the sandwich would be cool
@@ -27029,11 +31980,13 @@ class WeatherLauncherApp(QMainWindow):
         # maps lost their interactivity" now that static runs pop windows too.
         self._interactive_pref = bool(data.get("interactive_mode", False))
         # Saved-look dropdown (Mesoanalysis tab): how saved regional products
-        # are styled. "tv" (broadcast banner) is the historical output, so an
-        # absent or unrecognized key renders exactly what it always did.
-        self._saved_look_pref = ("minimal"
-                                 if data.get("saved_look") == "minimal"
-                                 else "tv")
+        # are styled. MINIMAL is the default now — "tv" (the broadcast banner)
+        # was the historical output and stays one keystroke away, but it is no
+        # longer what an install with no answer on file gets, so an absent or
+        # unrecognized key means the slim header the app draws on screen.
+        self._saved_look_pref = ("tv"
+                                 if data.get("saved_look") == "tv"
+                                 else "minimal")
         # Recently launched products (titles), newest first — powers the
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
@@ -27278,17 +32231,10 @@ class WeatherLauncherApp(QMainWindow):
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
-        # A polar region opens on its round chart. Last session's sector
-        # (AP/GR) would otherwise come back with the region and the model
-        # page would reopen on the plate-carree cut Evan called "next to
-        # useless" -- the region-pick override never runs on a restore.
-        region = getattr(self, "fcst_region", None)
-        region = region.currentText() if region is not None else ""
-        if region in self._FCST_POLAR_SCRIPT:
-            dom = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
-                          else "fcst_ant_domain", None)
-            if dom is not None:
-                dom.setCurrentText(self._FCST_POLAR)
+        # (A polar region used to need pinning back to its round chart here,
+        # because a restored AP/GR sector reopened the page on the
+        # plate-carrée cut. Those sectors were deleted on 2026-09-20 and
+        # there is no longer a saved pick that could do it.)
 
     @staticmethod
     def _ui_state_subtab_of(path):
@@ -27468,7 +32414,8 @@ class WeatherLauncherApp(QMainWindow):
                         # combos repopulate as earlier ones are set, so the
                         # order slots come back in (creation order) matters
                         # and stale labels are skipped instead of forced.
-                        val = _RENAMED_COMBO_LABELS.get(str(val), val)
+                        val = _RENAMED_BY_KEY.get(key, {}).get(
+                            str(val), _RENAMED_COMBO_LABELS.get(str(val), val))
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
                     elif kind == "check" and isinstance(w, QCheckBox):
@@ -27853,6 +32800,50 @@ class WeatherLauncherApp(QMainWindow):
         tb.setMinimumHeight(38)
         tv.addWidget(tb)
         lay.addWidget(tcard)
+
+        # --- Wind rose and hodograph-comparison notes (2026-07) -------------
+        # TWO PAGES EACH, NOT FOUR, and A4 portrait rather than the landscape
+        # sheets every other guide here is: they were written in July straight
+        # to PDF (their HTML drafts are still beside them in GUIDES/) and no
+        # builder in the tree regenerates them. They had no button until 0.5.3,
+        # which meant they shipped to every install and no reader could open
+        # one. Registered here as they are -- GuideDialog skips the pages that
+        # do not exist -- rather than left unreachable for another release.
+        wcard = QFrame(); wcard.setObjectName("Card")
+        wv = QVBoxLayout(wcard)
+        wv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        wv.addWidget(_section_header(
+            "Wind Rose Reading Guide",
+            "How to read the stacked wind rose — petals, the speed bins "
+            "stacked along them, calm percentage at the center, and what a "
+            "prevailing direction does and does not tell you about crosswind."))
+        wb = _btn("🧭  Wind Rose (petals · speed bins · calms)",
+                  lambda _=False: self._show_guide("windrose", "Wind Rose"),
+                  kind="outline")
+        wb.setToolTip("Two-page reference: reading the diagram, and the "
+                      "seasonal and crosswind questions it answers.")
+        wb.setMinimumHeight(38)
+        wv.addWidget(wb)
+        lay.addWidget(wcard)
+
+        hcard = QFrame(); hcard.setObjectName("Card")
+        hv = QVBoxLayout(hcard)
+        hv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        hv.addWidget(_section_header(
+            "Hodograph Comparison Note",
+            "Why a FrostByte hodograph and the same sounding drawn elsewhere "
+            "can disagree — the storm-motion estimator, the layers each tool "
+            "averages over, and which differences are method rather than "
+            "error."))
+        hb = _btn("🌀  Hodograph Differences (FrostByte vs other plotters)",
+                  lambda _=False: self._show_guide("hodograph_comparison",
+                                                   "Hodograph Comparison"),
+                  kind="outline")
+        hb.setToolTip("Two-page technical note: where the numbers come from "
+                      "and why two correct plots can differ.")
+        hb.setMinimumHeight(38)
+        hv.addWidget(hb)
+        lay.addWidget(hcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):
@@ -28171,6 +33162,22 @@ class WeatherLauncherApp(QMainWindow):
         self.frost_clicks_switch.setChecked(self.frost_clicks)
         self.frost_clicks_switch.toggled.connect(self._save_frost_pref)
         vv.addWidget(self.frost_clicks_switch)
+        # The maps' graphics card (fb_gpu): Auto runs the one-time check.
+        grow = _hrow(vv)
+        glab = QLabel("Graphics card for maps and globes")
+        grow.addWidget(glab)
+        self.gpu_maps_combo = _combo(
+            ["Auto (checked once per machine)", "On", "Off"], width=260)
+        _gmode = _fb_gpu.setting() if _fb_gpu is not None else "auto"
+        self.gpu_maps_combo.setCurrentIndex(
+            {"auto": 0, "on": 1, "off": 2}.get(_gmode, 0))
+        self.gpu_maps_combo.currentIndexChanged.connect(self._save_gpu_pref)
+        grow.addWidget(self.gpu_maps_combo)
+        grow.addStretch(1)
+        self.gpu_maps_note = QLabel(self._gpu_note())
+        self.gpu_maps_note.setObjectName("Faint")
+        self.gpu_maps_note.setWordWrap(True)
+        vv.addWidget(self.gpu_maps_note)
 
         # Emptying the scratch by hand. The automatic sweep only takes what is
         # already older than PREVIEW_KEEP_DAYS, which is no help to someone who
@@ -28284,15 +33291,20 @@ class WeatherLauncherApp(QMainWindow):
         uv.addWidget(vlab)
 
         udesc = QLabel(
-            "This beta isn't code-signed, so no app store or updater will tell "
-            "you when a new build lands. FrostByte can check its own releases "
-            "page instead — it reads the latest version number and links you to "
-            "it. It never downloads or installs anything on its own.")
+            "FrostByte checks its releases page when it starts, and every few "
+            "hours after, and tells you when there's a new version: a link "
+            "appears at the bottom right of the window. Most updates are app "
+            "updates — FrostByte downloads only the files that changed, checks "
+            "every one against the release's signature, and switches to the "
+            "new version the next time it starts. Nothing downloads until you "
+            "say so. An update that needs a new runtime still comes as an "
+            "installer from the releases page.")
         udesc.setWordWrap(True)
         udesc.setObjectName("Muted")
         uv.addWidget(udesc)
 
-        self.update_check_switch = _switch("Check for a newer version at startup")
+        self.update_check_switch = _switch("Check for new versions (at startup "
+                                           "and every few hours)")
         self.update_check_switch.setChecked(self.update_check_enabled)
         self.update_check_switch.setEnabled(fb_updates is not None)
         uv.addWidget(self.update_check_switch)
@@ -28307,16 +33319,26 @@ class WeatherLauncherApp(QMainWindow):
                                 fb_updates.releases_url() if fb_updates
                                 else "https://github.com"),
                             width=170, kind="outline"))
+        # Back to the installed version: forgets the downloaded update, so the
+        # next start runs what the installer put down (fb_appupdate.undo).
+        self.update_undo_btn = _btn("Undo update", self._undo_app_update,
+                                    width=130, kind="outline")
+        self.update_undo_btn.setToolTip(
+            "Start the installed version next time instead of the downloaded "
+            "update. The installed copy is never changed by an update.")
+        urow.addWidget(self.update_undo_btn)
         urow.addStretch(1)
         self.update_status_label = QLabel("")
         self.update_status_label.setObjectName("Muted")
+        self.update_status_label.setWordWrap(True)
         uv.addWidget(self.update_status_label)
+        self._refresh_app_update_state()
 
         # Restart lives HERE rather than on the ribbon, because this is the
-        # card that already tells the story it belongs to: FrostByte cannot
-        # install its own updates, so the user goes and installs one — and then
-        # has a running app that is still the old build. This is the missing
-        # last step, one control away from the check that told them to go.
+        # card that already tells the story it belongs to: an update -- an app
+        # update FrostByte downloaded, or an installer the user ran -- lands
+        # on disk under a running app that is still the old build. This is the
+        # last step, one control away from the check that found it.
         rdesc = QLabel(
             "\nInstalled a new build — a .deb, an .exe, or a fresh build of "
             "the dev tree? The copy you're looking at is still the old one: "
@@ -28647,6 +33669,9 @@ class WeatherLauncherApp(QMainWindow):
                 ana.kill()
             except RuntimeError:
                 pass
+        # Off means nothing resumes a paused piece (_fan_idle sits out), so
+        # it must not be left frozen behind the switch.
+        _fan_release_parked(self)
         proc = getattr(self, "_fan_proc", None)
         if proc is not None:
             # Remembered, so _fan_done files this kill as the switch's and not
@@ -28677,6 +33702,28 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._prefetch_stop.set()
         self._refresh_prefetch_status()
+
+    def _gpu_note(self):
+        """One line on what the maps are drawing with, and why."""
+        flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        now = "software" if "--disable-gpu" in flags else "the graphics card"
+        if _fb_gpu is None:
+            return f"Maps are drawing with {now}."
+        v = _fb_gpu.verdict()
+        why = ("the check found the card draws maps correctly" if v
+               else "the check found maps come out blank on the card"
+               if v is False else "the check has not run on this machine yet")
+        return (f"Maps are drawing with {now} this session ({why}). "
+                "A change takes effect after a restart.")
+
+    def _save_gpu_pref(self, idx):
+        mode = ("auto", "on", "off")[max(0, min(2, int(idx)))]
+        try:
+            self._update_config(**{"gpu_maps": mode})
+            self._flash_status("Graphics setting saved — it takes effect "
+                               "the next time FrostByte starts.")
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
 
     def _save_frost_pref(self, on):
         """The button freeze, on or off. Takes effect on the next press."""
@@ -29045,7 +34092,7 @@ class WeatherLauncherApp(QMainWindow):
 
         def _work():
             try:
-                found = fb_updates.check()
+                found = fb_updates.check(detail=True)
                 err = None
             except Exception as e:                        # noqa: BLE001
                 found, err = None, e
@@ -29055,30 +34102,30 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_update_result(self, found, err, announce):
+        if found and fb_appupdate is not None:
+            # Whether this is a small app update or an installer is one more
+            # round trip away (the release's signed manifest), so say nothing
+            # until that answers -- see _on_update_plan.
+            self._plan_app_update(found, announce)
+            return
+        self._show_update_result(found, err, announce)
+
+    def _show_update_result(self, found, err, announce, reason=""):
+        """The installer route: a notice, and a link to the releases page."""
         lbl = getattr(self, "update_status_label", None)
         if found:
             msg = f"Version {found['version']} is available."
             if lbl is not None:
-                lbl.setText(msg + "  Open the releases page to get it.")
+                lbl.setText(msg + "  " + (reason + "  " if reason else "")
+                            + "Open the releases page to get it.")
+            self._upd = {"state": "installer", "found": found, "reason": reason}
+            self._set_update_link(f"⬆ FrostByte {found['version']} is available",
+                                  tip="An installer update: click for the details.")
             self._flash_status(msg + "  See Settings › System › About.")
             # A modal on launch would be an interruption; the user asked for
             # this one, so answer it in the same breath.
             if announce:
-                box = QMessageBox(self)
-                box.setWindowTitle("Update available")
-                box.setText(f"FrostByte {found['version']} is available.\n\n"
-                            f"You're running "
-                            f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
-                box.setInformativeText(
-                    "Downloads are on the releases page. Your settings, "
-                    "presets and rendered maps are kept when you install over "
-                    "the top.")
-                open_btn = box.addButton("Open releases page",
-                                         QMessageBox.ButtonRole.AcceptRole)
-                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-                box.exec()
-                if box.clickedButton() is open_btn:
-                    webbrowser.open(found["url"])
+                self._offer_installer(found, reason)
             return
         if not announce:
             return                # startup: silence is the correct answer
@@ -29094,6 +34141,345 @@ class WeatherLauncherApp(QMainWindow):
 
     def _check_updates_clicked(self):
         self._start_update_check(announce=True)
+
+    # --- app updates (fb_appupdate) ----------------------------------------
+    # One small state machine, self._upd["state"], behind one status-bar link:
+    #   available   -> the link offers the update (_offer_app_update)
+    #   downloading -> the link shows progress; clicking offers to cancel
+    #   ready       -> the link restarts into the new version
+    #   failed      -> the link shows why, and offers to try again
+    #   installer   -> this release needs the installer (_offer_installer)
+    # Nothing downloads without a click. The work runs off the GUI thread and
+    # comes back through sig_invoke, like the check above.
+
+    def _offer_installer(self, found, reason=""):
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setText(f"FrostByte {found['version']} is available.\n\n"
+                    f"You're running "
+                    f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
+        box.setInformativeText(
+            (reason + "\n\n" if reason else "")
+            + "Downloads are on the releases page. Your settings, presets and "
+            "rendered maps are kept when you install over the top.")
+        notes = str(found.get("notes") or "").strip()
+        if notes:
+            box.setDetailedText(notes[:6000])
+        open_btn = box.addButton("Open releases page", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            webbrowser.open(found["url"])
+
+    def _plan_app_update(self, found, announce):
+        """Read the release's signed manifest off-thread, then _on_update_plan."""
+        if (getattr(self, "_upd", None) or {}).get("state") == "downloading":
+            return              # one update at a time; the next check can wait
+
+        def _work():
+            try:
+                plan, err = fb_appupdate.plan(found), None
+            except Exception as e:                        # noqa: BLE001
+                plan, err = None, e
+            self.sig_invoke.emit(
+                lambda: self._on_update_plan(found, plan, err, announce))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    @staticmethod
+    def _update_size_note(size):
+        if not size:
+            return "already downloaded"
+        mb = size / 1e6
+        return (f"{mb:.0f} MB" if mb >= 10 else f"{mb:.1f} MB") + " download"
+
+    def _on_update_plan(self, found, plan, err, announce):
+        v = found["version"]
+        if err is not None or plan is None:
+            # The release is real, but its app update could not be read -- or
+            # was refused (a bad signature is refused, never shrugged off:
+            # the message says so). Offer it the installer way.
+            why = str(err) if isinstance(err, fb_appupdate.UpdateError) else ""
+            if err is not None and not why:
+                logging.getLogger("fb_appupdate").warning(
+                    "planning the update to %s failed: %s", v, err)
+            self._show_update_result(found, None, announce, reason=why)
+            return
+        kind = plan.get("kind")
+        if kind == "ready":
+            self._upd = {"state": "ready", "found": found, "plan": plan}
+            self._refresh_app_update_state()
+            if announce:
+                self._flash_status(f"FrostByte {v} is already downloaded — "
+                                   f"restart to switch to it.", 10)
+            return
+        if kind != "app":
+            self._show_update_result(found, None, announce,
+                                     reason=plan.get("reason") or "")
+            return
+        self._upd = {"state": "available", "found": found, "plan": plan}
+        note = self._update_size_note(plan.get("size"))
+        self._set_update_link(f"⬆ FrostByte {v} is available",
+                              tip=f"An app update ({note}). Click to see "
+                                  f"what's in it and install it.")
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(f"FrostByte {v} is available as an app update ({note}). "
+                        f"Click the link at the bottom right of the window to "
+                        f"install it.")
+        self._flash_status(f"FrostByte {v} is available ({note}) — click "
+                           f"“⬆ FrostByte {v}” at the bottom right to update.", 10)
+        if announce:
+            self._offer_app_update()
+
+    def _set_update_link(self, text=None, color=None, tip=""):
+        """Show `text` as the status bar's update link, or hide it (None)."""
+        lbl = getattr(self, "_update_link", None)
+        if lbl is None:
+            return
+        rule = getattr(self, "_update_rule", None)
+        if not text:
+            lbl.setVisible(False)
+            if rule is not None:
+                rule.setVisible(False)
+            return
+        import html as _html
+        col = color or C('cyan_bright')
+        lbl.setText(f'<a href="update" style="color:{col}; text-decoration:none;">'
+                    f'{_html.escape(text, quote=False)}</a>')
+        lbl.setToolTip(tip)
+        lbl.setVisible(True)
+        if rule is not None:
+            rule.setVisible(True)
+
+    def _on_update_link(self):
+        upd = getattr(self, "_upd", None) or {}
+        st = upd.get("state")
+        if st in ("available", "failed"):
+            self._offer_app_update()
+        elif st == "downloading":
+            self._offer_cancel_update()
+        elif st == "ready":
+            self._restart_app()
+        elif st == "installer" and upd.get("found"):
+            self._offer_installer(upd["found"], upd.get("reason", ""))
+
+    def _offer_app_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        plan, found = upd.get("plan"), upd.get("found") or {}
+        if not plan:
+            return
+        v = plan["version"]
+        running = (fb_version.version() if fb_version else None) or "an unknown version"
+        size = plan.get("size") or 0
+        box = QMessageBox(self)
+        box.setWindowTitle("Update FrostByte")
+        box.setText(f"FrostByte {v} is available.\n\nYou're running {running}.")
+        how = ("It's already downloaded and checked; installing only points "
+               "FrostByte at it." if not size else
+               f"Updating downloads {size / 1e6:.1f} MB — just the files that "
+               f"changed — and checks every file against the release's "
+               f"signature before any of it is used.")
+        tried = (f"The last try didn't finish: {upd['error']}\n\n"
+                 if upd.get("state") == "failed" and upd.get("error") else "")
+        box.setInformativeText(
+            tried + how + "\n\nThe new version takes over the next time "
+            "FrostByte starts, and you can keep working while it downloads. "
+            "Your settings, presets and rendered maps are kept, and Settings › "
+            "System › About can put the installed version back.")
+        notes = str(plan.get("notes") or found.get("notes") or "").strip()
+        if notes:
+            box.setDetailedText(notes[:6000])
+        go = box.addButton("Try again" if tried else
+                           ("Download update" if size else "Install update"),
+                           QMessageBox.ButtonRole.AcceptRole)
+        page = box.addButton("Release page", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is go:
+            self._start_app_update()
+        elif box.clickedButton() is page:
+            webbrowser.open(plan.get("url") or found.get("url")
+                            or (fb_updates.releases_url() if fb_updates else "https://github.com"))
+
+    def _start_app_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        plan = upd.get("plan")
+        if fb_appupdate is None or not plan or upd.get("state") == "downloading":
+            return
+        cancel = threading.Event()
+        self._upd = dict(upd, state="downloading", cancel=cancel, shown=0.0)
+        self._upd.pop("error", None)
+        v = plan["version"]
+        self._set_update_link(f"⬇ Updating to {v}…",
+                              tip="Downloading in the background. Click to cancel.")
+        self._flash_status(f"Downloading FrostByte {v} in the background — keep working.")
+
+        def _progress(phase, done, total):
+            # From the worker thread: at most four updates a second.
+            now = time.monotonic()
+            u = self._upd if isinstance(getattr(self, "_upd", None), dict) else {}
+            if now - u.get("shown", 0.0) < 0.25 and done < total:
+                return
+            u["shown"] = now
+            self.sig_invoke.emit(
+                lambda: self._on_update_progress(v, phase, done, total))
+
+        def _work():
+            try:
+                fb_appupdate.stage(plan, progress=_progress, cancel=cancel)
+                err = None
+            except Exception as e:                        # noqa: BLE001
+                err = e
+            self.sig_invoke.emit(lambda: self._on_update_done(v, err))
+
+        threading.Thread(target=_work, daemon=True, name="fb-appupdate").start()
+
+    def _on_update_progress(self, v, phase, done, total):
+        if (getattr(self, "_upd", None) or {}).get("state") != "downloading":
+            return
+        pct = int(100 * done / total) if total else 0
+        word = {"download": "Downloading", "unpack": "Unpacking",
+                "copy": "Preparing"}.get(phase, "Updating")
+        text = f"⬇ {word} FrostByte {v}… {pct}%"
+        self._set_update_link(text, tip="Click to cancel the update.")
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(text.lstrip("⬇ "))
+
+    def _offer_cancel_update(self):
+        upd = getattr(self, "_upd", None) or {}
+        ev = upd.get("cancel")
+        if ev is None:
+            return
+        v = (upd.get("plan") or {}).get("version", "")
+        ans = QMessageBox.question(
+            self, "Update in progress",
+            f"FrostByte {v} is downloading in the background.\n\nStop it? "
+            f"Nothing changes until an update finishes, so stopping leaves "
+            f"FrostByte exactly as it is.")
+        if ans == QMessageBox.StandardButton.Yes:
+            ev.set()
+
+    def _on_update_done(self, v, err):
+        upd = getattr(self, "_upd", None) or {}
+        lbl = getattr(self, "update_status_label", None)
+        if err is None:
+            self._upd = dict(upd, state="ready")
+            self._refresh_app_update_state()
+            self._flash_status(f"FrostByte {v} is ready — click “↻ Restart to "
+                               f"finish updating” at the bottom right, or it "
+                               f"starts the next time you open FrostByte.", 12)
+            return
+        if isinstance(err, fb_appupdate.Canceled):
+            self._upd = dict(upd, state="available")
+            self._set_update_link(f"⬆ FrostByte {v} is available",
+                                  tip="Click to see what's in it and install it.")
+            self._flash_status("Update canceled — nothing was changed.")
+            if lbl is not None:
+                lbl.setText(f"Update to {v} canceled — nothing was changed.")
+            return
+        msg = str(err) if isinstance(err, fb_appupdate.UpdateError) else \
+            f"The update failed unexpectedly ({type(err).__name__}: {err})."
+        logging.getLogger("fb_appupdate").warning("update to %s failed: %s", v, msg)
+        self._upd = dict(upd, state="failed", error=msg)
+        self._set_update_link(f"⚠ Update to {v} didn't finish", color=C('warning'),
+                              tip=msg)
+        self._flash_status(f"The update to {v} didn't finish: {msg}", 12)
+        if lbl is not None:
+            lbl.setText(f"The update to {v} didn't finish: {msg}  Nothing was "
+                        f"changed; FrostByte runs as before.")
+
+    def _staged_update_version(self):
+        try:
+            return fb_appupdate.staged_version() if fb_appupdate is not None else None
+        except Exception:                                 # noqa: BLE001
+            return None
+
+    def _refresh_app_update_state(self):
+        """Bring the Undo button, the Settings note and the status-bar link in
+        line with what is on disk. A few small file reads; safe any time."""
+        btn = getattr(self, "update_undo_btn", None)
+        if fb_appupdate is None:
+            if btn is not None:
+                btn.setEnabled(False)
+            return
+        try:
+            staged = fb_appupdate.staged_version()
+            running_staged = fb_appupdate.is_staged_run()
+            base = fb_appupdate.base_version()
+            ok, why = fb_appupdate.availability()
+        except Exception:                                 # noqa: BLE001
+            return
+        if btn is not None:
+            btn.setEnabled(bool(staged or running_staged))
+        notes = []
+        if running_staged:
+            running = (fb_version.version() if fb_version else None) or "?"
+            notes.append(f"Running app update {running}; the installed version "
+                         f"is {base}.")
+        if staged:
+            notes.append(f"FrostByte {staged} is downloaded and verified — it "
+                         f"starts the next time FrostByte does.")
+            self._upd = dict(getattr(self, "_upd", None) or {}, state="ready")
+            self._set_update_link(f"↻ Restart to finish updating to {staged}",
+                                  color=C('success'),
+                                  tip="Restarts FrostByte into the new version, "
+                                      "keeping your session.")
+        elif (getattr(self, "_upd", None) or {}).get("state") == "ready":
+            # Undone since -- here, or from another FrostByte window.
+            self._upd = None
+            self._set_update_link(None)
+        if not ok:
+            notes.append(why)
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None and notes:
+            lbl.setText("  ".join(notes))
+
+    def _undo_app_update(self):
+        if fb_appupdate is None:
+            return
+        staged = self._staged_update_version()
+        running_staged = fb_appupdate.is_staged_run()
+        base = fb_appupdate.base_version() or "the installed version"
+        if not staged and not running_staged:
+            self._flash_status("Nothing to undo — FrostByte is running the "
+                               "installed version.")
+            return
+        ans = QMessageBox.question(
+            self, "Undo update",
+            f"Start FrostByte {base} — the installed version — next time, "
+            f"instead of the downloaded update?\n\nThe installed copy was "
+            f"never changed. The update stays on disk until a newer one "
+            f"replaces it, so Check now can put it back.")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        fb_appupdate.undo()
+        if (getattr(self, "_upd", None) or {}).get("state") == "ready":
+            self._upd = None
+            self._set_update_link(None)
+        self._refresh_app_update_state()
+        self._flash_status(f"FrostByte will start the installed version ({base}) "
+                           f"next time." + ("  Restart to switch now."
+                                            if running_staged else ""), 10)
+
+    def _note_rolled_back(self, version):
+        """The launcher gave up on an update that never came up (fb_launchpick)."""
+        running = (fb_version.version() if fb_version else None) or "the installed version"
+        msg = (f"The update to FrostByte {version} didn't start, so FrostByte "
+               f"opened the installed version ({running}) instead.")
+        logging.getLogger("fb_appupdate").warning(
+            "update %s never came up; the launcher fell back to %s", version, running)
+        self._flash_status(msg + "  Settings › System › About has more.", 15)
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(msg + "  Check now can offer it again; if it fails "
+                        "again, the installer on the releases page is the sure way.")
+        try:
+            fb_appupdate.undo()      # said once; not again on every launch
+        except Exception:                                 # noqa: BLE001
+            pass
 
     # --- restart ------------------------------------------------------------
     def _live_job_count(self):
@@ -29131,8 +34517,12 @@ class WeatherLauncherApp(QMainWindow):
             return
 
         lines = [f"FrostByte will close and start again from:\n{fb_relaunch.describe()}"]
+        staged = self._staged_update_version()
         bumped = fb_relaunch.newer_build_on_disk()
-        if bumped:
+        if staged:
+            lines.append(f"FrostByte {staged} is downloaded and verified — "
+                         f"restarting switches to it.")
+        elif bumped:
             was, now = bumped
             lines.append(f"A newer build is already installed — {now} is on "
                          f"disk, and this window is still running {was}. "
@@ -29207,6 +34597,12 @@ class WeatherLauncherApp(QMainWindow):
         if not path.lower().endswith(".zip"):
             path += ".zip"
         logs = self._collect_job_logs()
+        n_err = 0
+        if fb_errlog is not None:
+            try:
+                n_err = len(fb_errlog.entries())
+            except Exception:                             # noqa: BLE001
+                n_err = 0
         try:
             fb_diag.write_bundle(
                 path, job_logs=logs,
@@ -29217,9 +34613,11 @@ class WeatherLauncherApp(QMainWindow):
         self._info(
             "Diagnostics saved",
             f"Saved to:\n{path}\n\nIt contains your version and system details, "
-            f"your settings with every API key redacted, and {len(logs)} job "
-            f"log(s). Nothing was sent anywhere — open it and look before you "
-            f"pass it on.")
+            f"your settings with every API key redacted, {n_err} recorded "
+            f"error(s) and warning(s) — errors.log, which is the part worth "
+            f"reading — and {len(logs)} job log(s) from the cards still open. "
+            f"Nothing was sent anywhere; open it and look before you pass it "
+            f"on.")
 
     def _export_weather_school(self):
         """Write the one-file copy of the course wherever the user wants it."""
@@ -31002,7 +36400,11 @@ class WeatherLauncherApp(QMainWindow):
                 z, done, total = int(bits[1]), int(bits[2]), int(bits[3])
                 if z <= GO.WORLD_BASE_LEVEL:
                     self._satrad_warm_line = (
-                        "the world base — %d of %d tiles" % (done, total))
+                        "world base tiles — %d of %d in" % (done, total))
+                    # The base level's own count only: a coarser level
+                    # ahead of it would run the bar to the end early.
+                    if z == GO.WORLD_BASE_LEVEL and total > 0:
+                        self._satrad_warm_frac = done / float(total)
                 else:
                     self._satrad_warm_line = (
                         "sharpening level %d — %d of %d" % (z, done, total))
@@ -31019,8 +36421,8 @@ class WeatherLauncherApp(QMainWindow):
         boot = getattr(self, "_satrad_boot", None)
         if boot is not None and self._satrad_warm_line:
             try:
-                boot.step("Building the globe's world base…",
-                          boot.win.frac(), self._satrad_warm_line)
+                boot.detail(self._satrad_warm_line,
+                            progress=self.satrad_warm_progress())
             except Exception:                                # noqa: BLE001
                 self._satrad_boot = None
 
@@ -31032,7 +36434,15 @@ class WeatherLauncherApp(QMainWindow):
 
     def satrad_warm_detail(self):
         """The line under the splash's bar: what the warm is on right now."""
-        return getattr(self, "_satrad_warm_line", "") or "the world base"
+        return (getattr(self, "_satrad_warm_line", "")
+                or "18 tiles cover the earth — waiting for the first")
+
+    def satrad_warm_progress(self):
+        """How much of the world base has landed, 0..1 -- the tiles counted
+        off the warm's own WARM lines, so the splash's bar tracks the fetch
+        itself rather than a guess at how long it takes. None before the
+        first count."""
+        return getattr(self, "_satrad_warm_frac", None)
 
     def _satrad_warm_done(self, code=0, _st=None):
         proc = getattr(self, "_satrad_boot_warm", None)
@@ -31188,8 +36598,12 @@ class WeatherLauncherApp(QMainWindow):
             rad_panel.setVisible(not globe_up and not nexrad_up)
         for hkey, host in hosts.items():
             host.setVisible(globe_up and not (hkey == "radar" and nexrad_up))
-        if getattr(self, "nexrad_viewer", None) is not None:
-            self.nexrad_viewer.setVisible(nexrad_up)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            # Popped out, the pane's own window stays up either way; it is the
+            # stub holding its place in the tab that swaps with the mode.
+            stub = viewer.popout_stub()
+            (stub if stub is not None else viewer).setVisible(nexrad_up)
 
     def _tropical_globe_host(self, name):
         """Put the storm globe in the Tropical tab, built on first arrival.
@@ -31715,7 +37129,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
         globe = (self._tropical_globe_host(name) or self._space_sky_host(name)
-                 or self._hydro_map_host(name))
+                 or self._hydro_map_host(name)
+                 or self._damage_globe_host(name))
         # the VIEW: the picker is parented beside the map, never over the
         # Generate bar under it
         host = self._specialty_rail_hosts.get(name)
@@ -32135,7 +37550,7 @@ class WeatherLauncherApp(QMainWindow):
         # rows and several of them are wide; it wants its own pass.
         self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
                                      "Space & Astro", "Climate",
-                                     "Hydrology", "Snow")
+                                     "Hydrology", "Snow", "Damage Reports")
         # TWO REGISTRIES, and the difference matters.
         #
         #   _specialty_rail_hosts  where the map and the web pages get
@@ -32169,8 +37584,14 @@ class WeatherLauncherApp(QMainWindow):
         # streamflow map ("flood"), the same map picking a gauge ("gauge"),
         # or the interactive bathymetry page ("bathy"). See _set_hydro_view.
         self._hydro_view = "flood"
+        # DAMAGE REPORTS LAST, which is where the question belongs. Every
+        # other tab here is a forecast or an analysis -- what may happen,
+        # what the atmosphere is doing. This one is the only product in the
+        # app that answers what DID happen, and it reads as the end of that
+        # sequence rather than the middle of it.
         for name in ("Tropical", "Aviation", "Meteograms",
-                     "Space & Astro", "Climate", "Hydrology", "Snow"):
+                     "Space & Astro", "Climate", "Hydrology", "Snow",
+                     "Damage Reports"):
             sp = QWidget()
             if name in self._specialty_rail_tabs:
                 if name == "Tropical" and fb_tropmodels is not None:
@@ -32460,6 +37881,19 @@ class WeatherLauncherApp(QMainWindow):
         # just storm tracks); unsupported products fall back to static rendering.
         self.interactive_mode = self._make_interactive_switch("Interactive")
         r.addWidget(self.interactive_mode)
+        # ...and the Saved-look choice beside it, for the same reason: since
+        # 2026-09-19 it governs the tropical and specialty engines too, and a
+        # dropdown that only exists on the Mesoanalysis tab is a feature
+        # nobody finds from here. The same combo, not a second setting —
+        # _make_saved_look_combo registers every copy and set_saved_look
+        # syncs them, so this and the regional one always read alike.
+        # APPENDED after the switch: the saved-picker state file keys widgets
+        # by layout index, so everything already on this row keeps its slot.
+        _tl_lab = QLabel("Saved look")
+        _tl_lab.setToolTip("How saved files from this tab are styled — see "
+                           "the dropdown beside this label.")
+        r.addWidget(_tl_lab)
+        r.addWidget(self._make_saved_look_combo())
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Storm tracker",
                                self.on_run_tropical)
@@ -33311,7 +38745,12 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
         self.snow_product = _combo(
             ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
-             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)"],
+             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)",
+             # appended, so saved picks of the four above keep their slots
+             "Snow & ice cover (IMS)",
+             "Observed snowfall — 24 h (NOHRSC)",
+             "Observed snowfall — 72 h (NOHRSC)",
+             "Observed snowfall — season (NOHRSC)"],
             "Snow depth (SNODAS)", width=210)
         r.addWidget(self.snow_product)
         self.snow_region = _combo(
@@ -33332,6 +38771,102 @@ class WeatherLauncherApp(QMainWindow):
         self._register_run_row("Snow", r.parentWidget(), "Snow depth / SWE",
                                self.on_run_snow)
         self._specialty_named_rows["snow"] = r.parentWidget()
+
+        # --- Damage Reports: what actually happened (damage_reports.py) ---
+        #
+        # ONE picker block for the whole tab, not one per product. The four
+        # plates and the globe are five views of the SAME question -- which
+        # reports, over what window, where -- so asking it five times would
+        # be five chances for them to disagree about what is on screen. The
+        # pickers drive the globe too: a change to the source, the window or
+        # the day is a change to what the FEED is asked for, not a filter on
+        # something already fetched, so it starts a build (see
+        # _damage_sync_globe).
+        dmg = sub_pages["Damage Reports"]
+        r = _hrow(dmg, flow=True)
+        r.addWidget(_bold("Storm Reports & Damage"))
+        self.damage_source = _combo(
+            ["Local storm reports (live)", "SPC filtered (convective day)",
+             "Damage surveys (NWS)", "Damage surveys (Canada / NTP)"],
+            "Local storm reports (live)", width=228)
+        self.damage_source.setToolTip(
+            "LOCAL STORM REPORTS — every NWS office, every report type, on "
+            "the map minutes after it is filed. Preliminary by construction.\n"
+            "SPC FILTERED — tornado, hail and wind only, on the 12Z "
+            "convective day, CONUS. De-duplicated, and the set SPC verifies "
+            "its own outlooks against.\n"
+            "DAMAGE SURVEYS (NWS) — the toolkit: a meteorologist stood at "
+            "that point days later and rated what the wind did. EF ratings, "
+            "damage indicators, injuries and deaths.\n"
+            "DAMAGE SURVEYS (CANADA) — the Northern Tornadoes Project's "
+            "verified events: rated tornado points, their damage "
+            "centrelines, and the downbursts surveyed alongside them. The "
+            "only non-US feed of this kind that is open rather than "
+            "licensed.")
+        r.addWidget(self.damage_source)
+        r.addWidget(QLabel("window:"))
+        self.damage_window = _combo(
+            ["Past 6 h", "Past 12 h", "Past 24 h", "Past 48 h", "Past 7 days",
+             "Past 30 days"], "Past 24 h", width=110)
+        r.addWidget(self.damage_window)
+        self.damage_day = _entry("Day YYYYMMDD (opt)", width=160)
+        self.damage_day.setToolTip(
+            "One SPC convective day — 12Z on this date to 12Z the next. "
+            "Overrides the window. Leave it blank for a rolling window "
+            "ending now.\n"
+            "The convective day is why an overnight outbreak on the 12th is "
+            "asked for as the 11th.")
+        r.addWidget(self.damage_day)
+        self._wire_date_entry(self.damage_day, "%Y%m%d")
+        r.addWidget(self._date_btn(self.damage_day, "%Y%m%d"))
+        r.addStretch(1)
+        self._specialty_named_rows["damage"] = r.parentWidget()
+
+        r = _hrow(dmg, flow=True)
+        r.addWidget(QLabel("hazards:"))
+        self.damage_hazards = _combo(
+            ["Severe (tornado / wind / hail)", "All report types",
+             "Tornado only", "Wind only", "Hail only", "Flooding",
+             "Snow & ice", "Heavy rain"],
+            "Severe (tornado / wind / hail)", width=228)
+        r.addWidget(self.damage_hazards)
+        r.addWidget(QLabel("region:"))
+        # The region list comes off the ENGINE rather than being retyped
+        # here: same rule the model/product gates follow, so a sector added
+        # to damage_reports.REGIONS cannot go missing from the picker and a
+        # picker entry cannot name a box the engine would decline.
+        self.damage_region = _combo(_damage_region_labels(), "CONUS",
+                                    width=228)
+        r.addWidget(self.damage_region)
+        r.addWidget(QLabel("product:"))
+        self.damage_product = _combo(
+            ["Report map", "Report density", "Damage tracks (EF-rated)",
+             "Timeline & counts"], "Report map", width=190)
+        self.damage_product.setToolTip(
+            "REPORT MAP — a dot per report, colored by hazard, sized by "
+            "magnitude, ringed where it is significant severe.\n"
+            "REPORT DENSITY — how many reports fell within 25 statute miles "
+            "of each point, SPC's own verification radius. A dot map cannot "
+            "tell a squall line from scattered storms; this can.\n"
+            "DAMAGE TRACKS — the surveyed tornado paths, colored by EF "
+            "rating, over the survey points that earned it.\n"
+            "TIMELINE & COUNTS — reports by hour through the window, stacked "
+            "by hazard, with the states or offices that carried them.")
+        r.addWidget(self.damage_product)
+        gl = QLabel("the globe follows these pickers · the plate is Generate")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Damage Reports", r.parentWidget(),
+                               "Storm report plate", self.on_run_damage)
+
+        # The pickers that change WHAT IS FETCHED re-aim the globe. The ones
+        # that only change a PLATE (region, product, hazards) do not: the
+        # globe is spun to wherever the reader put it and re-framing it
+        # because they picked a sector for a PNG would take the map away
+        # from them.
+        for _w in (self.damage_source, self.damage_window):
+            _w.currentIndexChanged.connect(self._damage_sync_globe)
+        self.damage_day.editingFinished.connect(self._damage_sync_globe)
 
         # EVERY TAB THAT REGISTERED ROWS GETS ITS BAR, built here rather
         # than at the end of each tab's own block: the rows are added in
@@ -33473,53 +39008,12 @@ class WeatherLauncherApp(QMainWindow):
             self._ensure_visible(w)
             self._flash_widget(w)
 
-    def on_ant_domain_map(self, fcst=False):
-        """Antarctica rows (analysis + forecast): pick the sector on a map.
-        A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to the Products view's POLAR section (the S-POLAR row), where
-        the round whole-continent charts live (this is THE discoverable
-        path)."""
-        boxes = {code: (name, list(ext))
-                 for code, (name, ext) in load_ant_domains().items()}
-        # Big background box: clickable anywhere the sectors aren't (most of
-        # the interior). SectorBoxItem z-orders by 1/area, so it never covers
-        # the sector boxes' click targets.
-        boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Products → POLAR)", [-180.0, 180.0, -90.0, -50.0])
-        dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
-                                 boxes=boxes,
-                                 note="Sectors → antarctica charts · POLAR box "
-                                      "→ round South-Polar suite")
-        if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR" and not fcst:
-                self._goto_polar_tab(arctic=False)
-                return
-            (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
-            if dlg.generate_now:
-                (self.on_run_fcst if fcst else self.on_run_antarctica)()
-
-    def on_arc_domain_map(self, fcst=False):
-        """Arctic rows (analysis + forecast): pick the sector on a map. A
-        full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to the Products view's POLAR section (the N-POLAR row), where the round
-        whole-Arctic charts live (this is THE discoverable path)."""
-        boxes = {code: (name, list(ext))
-                 for code, (name, ext) in load_arc_domains().items()}
-        # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
-        # z-orders by 1/area, so it never covers the sector boxes' click targets.
-        boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Products → POLAR)", [-180.0, 180.0, 50.0, 90.0])
-        dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
-                                 boxes=boxes,
-                                 note="Sectors → arctic charts · POLAR box "
-                                      "→ round North-Polar suite")
-        if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR" and not fcst:
-                self._goto_polar_tab(arctic=True)
-                return
-            (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)
-            if dlg.generate_now:
-                (self.on_run_fcst if fcst else self.on_run_arctic)()
+    # (on_ant_domain_map / on_arc_domain_map are gone. They picked one of
+    # the seven plate-carrée sectors at each pole off a box map; the sectors
+    # were deleted on 2026-09-20 and the regions are the round charts, so
+    # there is nothing left to pick. The discs' own framing -- forecast hour,
+    # lat edge, longitude at the top -- is still on the N-POLAR / S-POLAR
+    # rows, which _goto_polar_tab above jumps to.)
 
     def on_fcst_domain_map(self):
         """Forecast Models card: world domain map. A domain pick sets the
@@ -34141,13 +39635,20 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         ("landfall_impacts_locations", "Impacts · locations"),
         ("navgem_ensemble_tracks", "NAVGEM tracks"),
         ("gencast_ensemble_tracks", "GenCast tracks"),
-        ("multi-model_consensus_cone", "Consensus cone"),
         ("fbyt_ensemble_tracks", "FrostByte ensemble"),
         ("sst_and_ocean_currents", "SST & currents"),
         ("model_track_guidance", "Track guidance"),
-        ("jtwc_cone_forecast", "JTWC cone"),
-        ("cphc_cone_forecast", "CPHC cone"),
-        ("nhc_cone_forecast", "NHC cone"),
+        # ONE cone, whatever the file is called. Since fa1dfee the name says
+        # whose cone it is ("..._jtwc_forecast_with_frostbyte_cone" when the
+        # office's track rides a cone drawn here), and with a label per name
+        # the old "JTWC cone" from the morning before sat on the deck beside
+        # the current one under a label this table had never met.
+        ("forecast_with_frostbyte_cone", "Cone"),
+        ("frostbyte_guidance_cone", "Cone"),
+        ("multi-model_consensus_cone", "Cone"),
+        ("jtwc_cone_forecast", "Cone"),
+        ("cphc_cone_forecast", "Cone"),
+        ("nhc_cone_forecast", "Cone"),
         ("landfall_impacts", "Landfall impacts"),
         ("shear_closeup", "Shear closeup"),
         ("geps_tracks", "GEPS tracks"),
@@ -34185,6 +39686,12 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # A bare trailing date, which the handwritten discussions carry
         # instead of a full run stamp.
         tail = re.sub(r"_\d{8}$", "", tail)
+        # A minimal twin is the SAME product wearing the other look, not a
+        # product of its own. Folded here so "Open N made" counts sixteen
+        # things and not thirty-two, and so the look the reader picked is what
+        # decides which file they get (see look_path).
+        if tail.endswith(fb_banner.MIN_SUFFIX):
+            tail = tail[:-len(fb_banner.MIN_SUFFIX)]
         tail = re.sub(r"_{2,}", "_", tail).strip("_")
         low = tail.lower()
         for suffix, label in cls._STORM_PRODUCT_KINDS:
@@ -34242,6 +39749,15 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                     continue
                 if kind not in best or mt > best[kind][0]:
                     best[kind] = (mt, path)
+        # A kind that has fallen well behind the storm's newest product is
+        # from an earlier advisory and is left out: a feed that stopped
+        # answering (NAVGEM's ensemble for DUJUAN after 2026-09-20 12Z) keeps
+        # its last plate forever, and the deck showed "Tropical Storm Dujuan"
+        # beside "Typhoon Dujuan" as if both were current.
+        if best:
+            newest = max(v[0] for v in best.values())
+            best = {k: v for k, v in best.items()
+                    if newest - v[0] <= STORM_PRODUCT_STALE_S}
         return sorted(((k, v[0], v[1]) for k, v in best.items()),
                       key=lambda r: -r[1])
 
@@ -34286,7 +39802,17 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not made:
             return
         pretty = f"{name} ({sid})" if name and name != sid else sid
-        self._open_product_popup([r[2] for r in made], f"{pretty} — already made")
+        # A product made under Minimal IS the minimal one, under its own name
+        # (_saved_look_env), so the deck shows what the rota made. look_path
+        # is still asked, for the day in 2026-09-19..20 when a run wrote a
+        # twin as well and a `_min` file may be sitting beside the plate.
+        #
+        # OLDEST FIRST onto the deck. storm_products answers newest first,
+        # which is what the button's tooltip wants, but a deck reads in save
+        # order like every finished run's does -- and the cap, which drops
+        # from the front, has to be dropping the oldest and not the newest.
+        self._open_product_popup([self.look_path(r[2]) for r in reversed(made)],
+                                 f"{pretty} — already made")
 
     def _apply_active_storm(self, sid, name=""):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
@@ -34819,6 +40345,18 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         threading.Thread(target=_probe, daemon=True).start()
 
     def on_run_meso(self):
+        """The Meso model row's own Generate. NO ARGUMENTS: it is wired to a
+        button, and a slot that takes one would be handed `checked`."""
+        self._meso_run()
+
+    def run_meso_loop(self, lo=None, hi=None, step=None, fps=None):
+        """GENERATE THE LOOP + MP4 on the Tropical Models page, for the frames
+        the reader picked — the loop maker's four numbers, made into one run
+        without moving the row's range slider or its FPS box (see
+        run_fan_loop, which does the same for the Charts page)."""
+        self._meso_run(lo=lo, hi=hi, step=step, fps=fps, animate=True)
+
+    def _meso_run(self, lo=None, hi=None, step=None, fps=None, animate=None):
         storm_id, _ = self._normalize_storm_id(self.meso_storm.text())
         if not storm_id:
             self._error("Enter a storm ID like 09W or WP092026.")
@@ -34835,11 +40373,28 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         m_cyc = re.fullmatch(r"(\d{8}) (\d{2})Z", cyc)
         if m_cyc:
             cyc = m_cyc.group(1) + m_cyc.group(2)
-        fps = self._read_fps(self.meso_fps, 8)
-        if self.meso_anim.isChecked():
+        # The row's boxes, unless the loop maker named something else.
+        try:
+            fps = (self._read_fps(self.meso_fps, 8) if fps is None
+                   else str(max(LOOP_FPS_MIN,
+                                min(LOOP_FPS_MAX, int(float(fps))))))
+        except (TypeError, ValueError):
+            fps = self._read_fps(self.meso_fps, 8)
+        if self.meso_anim.isChecked() if animate is None else animate:
             a, b = self.meso_rng.get()
+            try:
+                a = int(a if lo is None else lo)
+                b = int(b if hi is None else hi)
+            except (TypeError, ValueError):
+                a, b = self.meso_rng.get()
+            if b < a:
+                a, b = b, a
+            try:
+                every = str(max(1, int(step))) if step is not None else "6"
+            except (TypeError, ValueError):
+                every = "6"
             command = [sys.executable, script, "anim", storm_id, model, product, cyc,
-                       "6", fps, f"{a}-{b}"]
+                       every, fps, f"{a}-{b}"]
             self._spawn_job(command, want_anim=True)
             return
         fhr = (self.meso_fhr.currentText() or "0").strip() or "0"
@@ -35324,7 +40879,12 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         prod = {"Snow depth (SNODAS)": "snowdepth",
                 "Snow water equiv (SNODAS)": "swe",
                 "Snowfall — Kuchera (GFS)": "snowfall",
-                "Snowfall — 10:1 (GFS)": "snow10"}[self.snow_product.currentText()]
+                "Snowfall — 10:1 (GFS)": "snow10",
+                "Snow & ice cover (IMS)": "ims",
+                "Observed snowfall — 24 h (NOHRSC)": "obsnow24",
+                "Observed snowfall — 72 h (NOHRSC)": "obsnow72",
+                "Observed snowfall — season (NOHRSC)": "obsnowseason",
+                }[self.snow_product.currentText()]
         region = {"CONUS": "conus", "Western U.S.": "west", "Rockies": "rockies",
                   "Sierra / California": "sierra", "Pacific NW / Cascades": "cascades",
                   "Upper Midwest / Great Lakes": "midwest", "Northeast": "northeast",
@@ -35343,6 +40903,153 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if prod in ("snowfall", "snow10"):
             cmd += ["--hours", self.snow_hours.currentText().split()[0]]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    # ------------------------------------------------------------------
+    # Damage Reports
+    # ------------------------------------------------------------------
+    _DAMAGE_SOURCE = {"Local storm reports (live)": "lsr",
+                      "SPC filtered (convective day)": "spc",
+                      "Damage surveys (NWS)": "dat",
+                      "Damage surveys (Canada / NTP)": "ntp"}
+    _DAMAGE_HAZARDS = {"Severe (tornado / wind / hail)": "severe",
+                       "All report types": "all",
+                       "Tornado only": "torn", "Wind only": "wind",
+                       "Hail only": "hail", "Flooding": "flood",
+                       "Snow & ice": "winter", "Heavy rain": "rain"}
+    _DAMAGE_PRODUCT = {"Report map": "reports", "Report density": "density",
+                       "Damage tracks (EF-rated)": "tracks",
+                       "Timeline & counts": "timeline"}
+
+    def _damage_window(self):
+        """(flag, value) for the window pickers — what the engine and the
+        globe are both asked for.
+
+        A DAY WINS over the rolling window, because it is the more specific
+        of the two ways to ask and typing one is a deliberate act. Returned
+        as the flag pair rather than as hours so the caller does not have to
+        know that "Past 7 days" is --days and "Past 24 h" is --hours; the
+        two are different windows, not different units (see
+        damage_reports.resolve_window).
+        """
+        day = (self.damage_day.text() or "").strip()
+        if day:
+            return ("--day", day)
+        text = self.damage_window.currentText()
+        n = "".join(ch for ch in text if ch.isdigit()) or "24"
+        return ("--days" if "day" in text.lower() else "--hours", n)
+
+    def on_run_damage(self):
+        """One plate of whatever the pickers are pointed at."""
+        script = SCRIPT_FILES.get("damage_reports")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        product = self._DAMAGE_PRODUCT[self.damage_product.currentText()]
+        region = _damage_region_key(self.damage_region.currentText())
+        source = self._DAMAGE_SOURCE[self.damage_source.currentText()]
+        flag, value = self._damage_window()
+        out = os.path.join(self._out_dir("damage_reports"),
+                           f"damage_{product}_{region}.png")
+        cmd = [sys.executable, script, product, out,
+               "--region", region, "--source", source,
+               "--hazards", self._DAMAGE_HAZARDS[
+                   self.damage_hazards.currentText()],
+               flag, value]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def _damage_sync_globe(self, *_a):
+        """Re-aim the globe at whatever the pickers now say, and rebuild if
+        that actually changed something.
+
+        Guarded on the web-view gate for the reason every other panel here
+        is: these signals fire while the launcher is still being built (the
+        saved pickers are restored into them), and starting a subprocess and
+        a 20 MB page from a session restore is not what restoring a picker
+        should cost. The globe reads the pickers itself when the tab is
+        first opened, so nothing is lost by ignoring them until then.
+        """
+        if not getattr(self, "_damage_globe_ready", False):
+            return
+        panel = getattr(self, "_damage_globe", None)
+        if panel is None:
+            return
+        if panel.set_window(**self._damage_globe_kw()) and panel.isVisible():
+            panel.rebuild(force=True)
+
+    def _damage_globe_kw(self):
+        """The globe's build arguments, read off the pickers."""
+        flag, value = self._damage_window()
+        source = self._DAMAGE_SOURCE[self.damage_source.currentText()]
+        # The globe's REPORT half always reads a report feed. Picking a
+        # survey source on the rail says which surveys the plate should
+        # draw; it does not mean the globe should stop showing what was
+        # reported, because the globe draws both at once and the surveys
+        # are its second stage either way.
+        kw = {"source": "lsr" if source in ("dat", "ntp") else source,
+              "day": value if flag == "--day" else "",
+              # THE SURVEYS ARE THE SLOW HALF and the reader asked for them
+              # by picking that source. On the other two they are still
+              # built -- a tornado report with its rated track under it is
+              # the pair worth looking at -- but a plain hours window keeps
+              # the second stage off when it could only ever be empty.
+              "surveys": True}
+        if flag == "--hours":
+            kw["hours"] = int(value)
+        elif flag == "--days":
+            kw["hours"] = int(value) * 24
+        return kw
+
+    def _damage_globe_host(self, name):
+        """Put the damage-reports globe in its tab, built on first arrival.
+
+        The fourth sub-tab whose map wants to BE one of its own products
+        (Tropical's is the storm globe, Space & Astro's is the sky,
+        Hydrology's is the river map), and it follows their shape exactly.
+
+        Lazily, and behind the same gate: nothing may build a QWebEngineView
+        while the launcher is still constructing, and no GUI test that
+        merely stands a launcher up should pay for a 20 MB page and a web
+        process it never looks at.
+
+        Returns True when the globe owns this tab's map host, so the caller
+        knows not to send the shared picker into it as well.
+        """
+        if name != "Damage Reports" or not HAVE_WEBENGINE:
+            return False
+        if not getattr(self, "_globe_tab_ready", False):
+            return False
+        host = self._specialty_rail_hosts.get("Damage Reports")
+        if host is None:
+            return False
+        panel = getattr(self, "_damage_globe", None)
+        if panel is None:
+            panel = self._damage_globe = DamageGlobePanel(self)
+            # The pickers are authoritative from the first build, so the
+            # page that comes up is the one the rail says it is -- rather
+            # than a default window the reader then has to correct.
+            panel.set_window(**self._damage_globe_kw())
+            self._damage_globe_ready = True
+        if panel.popped_out:
+            return True
+        fresh_host = panel.parentWidget() is not host
+        if fresh_host:
+            host.layout().addWidget(panel, 1)
+            panel.show()
+            # MADE, HOSTED, LAID OUT, and only then handed its page:
+            # Chromium does not finish a load for a view with no geometry,
+            # which is the trap the storm globe documents at length.
+            QApplication.processEvents()
+        # ...and a window asked for while this tab was not on screen is
+        # honored HERE, on the way back to it. _damage_sync_globe can only
+        # rebuild a visible panel, so without this a picker moved from
+        # another sub-tab would leave the globe showing a window nobody
+        # asked for, with nothing on screen saying so.
+        if fresh_host or panel._stale_window:
+            try:
+                panel.rebuild(force=panel._stale_window and not fresh_host)
+            except Exception as e:                        # noqa: BLE001
+                logging.warning("damage globe build skipped: %s", e)
+        return True
 
     def on_run_astro(self):
         loc = self.astro_loc.text().strip()
@@ -35998,6 +41705,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if icao not in NEXRAD_SITES:
             viewer.set_status("pick a site")
             return
+        self._nexrad_panes_reload()
         if not force and sig == self._nexrad_panel_sig:
             if in_flight:
                 return                       # this very load is on its way
@@ -36019,7 +41727,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # flipped through and Save exported. Depth 1 keeps the newest wall.
         viewer.begin(f"{icao} · {self._nexrad_product_label(code)} ({code}) · "
                      f"last {n} scans", depth=1 if code == "NVW" else n,
-                     new_ground=prev is None or prev[:2] != sig[:2])
+                     new_ground=prev is None or prev[:2] != sig[:2],
+                     code=code)
+        viewer.set_floor(_nexrad_floor_of(self, code))
         viewer.set_fps(self._nexrad_fps_value())
         self._nexrad_spawn(icao, code, n, wwa)
 
@@ -36096,6 +41806,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 and listed <= held):
             viewer.finish()              # nothing newer on the feed
             return
+        self._nexrad_panes_reload(refresh=True)
         self._nexrad_spawn(*sig)
 
     # ---- COD's side buttons on the NEXRAD pane -------------------------
@@ -36155,7 +41866,18 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             picked = menu.exec(where)
             clip = QApplication.clipboard()
             if picked is a_img and cur is not None:
-                clip.setPixmap(QPixmap(cur[1]))
+                # The view, not the file: the zoom, every pane, the labels,
+                # the scale and the bar, as Save would write this frame.
+                plan = viewer.export_plan(site=icao, current=True)
+                img = None
+                if plan["frames"]:
+                    img = _nexrad_view().frame_image(
+                        plan["frames"][0], plan["size"],
+                        viewer.devicePixelRatioF() or 1.0)
+                if img is not None and not img.isNull():
+                    clip.setImage(img)
+                else:
+                    clip.setPixmap(QPixmap(cur[1]))
                 viewer.set_status("scan copied to the clipboard")
             elif picked is a_cod and link:
                 clip.setText(link)
@@ -36171,11 +41893,16 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not paths:
             viewer.set_status("nothing loaded to save yet")
             return
-        dlg = ntg.SaveDialog(self, len(paths))
+        dlg = ntg.SaveDialog(self, len(paths),
+                             size=viewer.export_plan(current=True)["size"])
         if not dlg.exec() or not dlg.kind:
             return
-        keep = paths[-dlg.frames.value():]
-        newest = viewer._frames[-1][0] if viewer._frames else ""
+        # What the reader sees, frame by frame: the zoom they are at, every
+        # pane of a dual or quad view, each pane's bar and scale.
+        plan = viewer.export_plan(dlg.frames.value(), site=icao)
+        keep = plan["frames"]
+        codes = "-".join(plan["codes"]) or code
+        newest = keep[-1]["valid"] if keep else ""
         try:
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
@@ -36185,12 +41912,19 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # rather than a sibling "nexrad" folder for the loops saved here.
         out = os.path.join(
             fb_paths.output_dir("radar_nexrad"),
-            nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
+            nexrad_tools.save_name(icao, codes, len(keep), dlg.kind, when))
         fps = self._nexrad_fps_value()
         kind = dlg.kind
+        scale = dlg.scale
         viewer.set_status(f"saving {len(keep)} scans as {kind.upper()}…")
+        step = ntg.Progress(viewer)
+        step.step.connect(lambda n, total: viewer.set_status(
+            f"saving {total} scans as {kind.upper()}… {n}/{total}"
+            if n < total else f"saving {total} scans as {kind.upper()}… "
+            "encoding"))
 
         def _done(got):
+            step.deleteLater()
             if isinstance(got, Exception):
                 logging.warning("NEXRAD loop save failed (%s): %s", out, got)
                 viewer.set_status(nexrad_tools.save_error_text(got))
@@ -36207,7 +41941,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 self._nexrad_open_saved(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
-            self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
+            self, lambda: _nexrad_save_view(plan, out, kind, fps, scale,
+                                            step.report),
+            _done)
 
     def _nexrad_open_saved(self, path):
         """Show a saved loop in the OS file browser (Explorer, Finder, or the
@@ -36251,12 +41987,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         proc.finished.connect(self._on_nexrad_panel_finished)
         self._nexrad_proc = proc
         self._nexrad_buf = ""
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              SCRIPT_FILES["radar_nexrad"])
-        args = [script, icao, code, "--panel", "--frames", str(n)]
-        if not wwa:
-            args.append("--no-wwa")
-        _start_lane(proc, sys.executable, args)
+        _start_lane(proc, sys.executable,
+                    self._nexrad_panel_args(icao, code, n, wwa))
 
     def _nexrad_fps_value(self):
         try:
@@ -37076,6 +42808,16 @@ def _run_queued_restart():
 
 
 if __name__ == "__main__":
+    # THE JOURNAL FIRST, before anything that can fail. From here on every
+    # WARNING-or-worse logging record, every unhandled exception on any
+    # thread, and Qt's own critical messages are filed under the config
+    # directory and ride out in the next diagnostics bundle (fb_errlog).
+    # The terminal still shows exactly what it always did.
+    if fb_errlog is not None:
+        try:
+            fb_errlog.install()
+        except Exception as _el:                              # noqa: BLE001
+            print(f"error journal unavailable: {_el}", file=sys.stderr)
     missing = [f for k, f in SCRIPT_FILES.items() if not os.path.exists(f)]
     if missing:
         print("Warning: Missing scripts, GUI may fail for these:")
@@ -37121,10 +42863,6 @@ if __name__ == "__main__":
             fb_watchdog.install_signals(app)
         except Exception as _wd_err:                          # noqa: BLE001
             print(f"signal handler skipped: {_wd_err}", file=sys.stderr)
-    if _BOOT:
-        _BOOT.step("Building the workspace…", 0.38,
-                   "WeatherLauncherApp · tab widgets · product catalog · "
-                   "saved settings + last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
     if _BOOT:
@@ -37144,6 +42882,9 @@ if __name__ == "__main__":
         # splash. Cleared below, and the hide/show is what re-maps it for
         # real -- toggling the attribute on a window already shown does not.
         win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        _boot_step("layout", "Laying out the window…",
+                   "every tab sized off-screen, so the globes open at full "
+                   "size")
         win.show()
         # Everything that used to load in front of the user happens here, with
         # the launcher window still invisible behind the boot box.
@@ -37167,6 +42908,10 @@ if __name__ == "__main__":
     # Came up from the Restart button rather than from a launcher. Say so, and
     # name the version: confirming the new build actually loaded is the entire
     # reason anyone presses that button.
+    # The one-time GPU check (fb_gpu), well clear of the boot's own load:
+    # a background process, off-screen, whose verdict the NEXT launch uses.
+    if _fb_gpu is not None:
+        QTimer.singleShot(30_000, _fb_gpu.start_probe)
     if fb_relaunch is not None and fb_relaunch.took_restart_marker():
         _ver = (fb_version.version() if fb_version else None) or "an unknown version"
         QTimer.singleShot(600, lambda: win._flash_status(
@@ -37176,7 +42921,50 @@ if __name__ == "__main__":
             win._start_update_check(announce=False)
         except Exception as _e:                          # noqa: BLE001
             print(f"update check skipped: {_e}")
+    # And again every six hours: a session can outlive a release by days. The
+    # switch is read when the timer fires, so turning it off mid-session holds.
+    _update_timer = QTimer(win)
+    _update_timer.setInterval(6 * 3600 * 1000)
+    _update_timer.timeout.connect(
+        lambda: win._start_update_check(announce=False)
+        if getattr(win, "update_check_enabled", False) else None)
+    _update_timer.start()
+    if fb_appupdate is not None:
+        # The launcher's boot handshake (fb_launchpick): a downloaded update
+        # is on probation until its window has been up a while. And when the
+        # launcher had to give up on one, say which -- once.
+        QTimer.singleShot(12_000, fb_appupdate.mark_booted)
+        try:
+            _rolled = fb_appupdate.rolled_back()
+        except Exception:                                # noqa: BLE001
+            _rolled = None
+        if _rolled:
+            QTimer.singleShot(1_500, lambda: win._note_rolled_back(_rolled))
+    # Closing the launcher ends the app, whatever else is on screen. Qt's own
+    # quit-on-last-window rule let a closed 0.5.4 run on invisibly for two
+    # hours; fb_watchdog.end_with has the measurements. Registered here and
+    # not before the boot: exit() outside exec() would cut the splash's
+    # waits short.
+    if fb_watchdog is not None:
+        try:
+            fb_watchdog.end_with(win, app)
+        except Exception as _ew_err:                          # noqa: BLE001
+            print(f"close hook skipped: {_ew_err}", file=sys.stderr)
     _rc = app.exec()
+    # The event loop is over, so nothing may reach a widget again. The crash
+    # handler goes quiet (a modal box now would hold the process open), and
+    # every lane still running is stopped with its signals disconnected --
+    # before Qt's teardown kills it with them still connected, into widgets
+    # it has already destroyed (a radar pane, 2026-09-21; _ana_done's QTimer
+    # on the SIGTERM that ended the closed 0.5.4).
+    if fb_watchdog is not None:
+        fb_watchdog.mark_closing()
+    try:
+        _stop_lanes(win)
+        import fb_limits as _fbl
+        _fbl.stop_lanes()             # a lane parented outside the window
+    except Exception as _sl_err:                              # noqa: BLE001
+        print(f"lane stop skipped: {_sl_err}", file=sys.stderr)
     # The pages before the profile they are built on, while this module's
     # globals still hold both -- see _release_web_profile.
     try:

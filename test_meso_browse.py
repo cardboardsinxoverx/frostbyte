@@ -178,15 +178,15 @@ def test_save_and_capture_name_the_globe_that_is_on_screen(conus,
     conus._mideast_btn.click()          # refused: no globe form (see above)
     kept = []
     monkeypatch.setattr(conus, "_keep_globe_preview", kept.append)
-    conus.saved_look.setCurrentIndex(conus.saved_look.findData("minimal"))
     conus._save_current()
     assert conus.capture_view()
     assert kept == ["300 mb Wind Speed", "300 mb Wind Speed — globe view"], kept
-    conus.saved_look.setCurrentIndex(conus.saved_look.findData("tv"))
-    conus._save_current()
-    assert conus._owner.spawned, "the broadcast save did not run"
-    assert conus._owner.spawned[-1][2] == "wind300", \
-        "Broadcast Save rendered a product nobody saw"
+    # And nothing else: the Saved-look dropdown that used to sit on this bar
+    # was removed (Evan, 2026-09-19) along with the launcher job it queued,
+    # so Save keeps the picture and never re-renders a broadcast copy.
+    assert not hasattr(conus, "saved_look")
+    assert conus._owner.spawned == [], \
+        "this view spawned a render job; broadcast belongs on Products"
 
 
 def test_chart_in_products_still_takes_the_product_the_status_offered(conus):
@@ -298,27 +298,33 @@ def test_a_rap_only_chart_is_refused_on_a_gfs_frame(region, sector):
 def test_a_rap_only_chart_still_builds_on_a_rap_sector():
     p = _panel()
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     cmd, why = p.build_command("thetae850")
     assert why is None
     assert cmd[:2] == ["/scripts/conus_maps.py", "thetae850"]
     assert cmd[2:4] == ["--sector", "splains"]
 
 
-def test_broadcast_save_of_theta_e_on_global_says_why_and_spawns_nothing(
+def test_a_save_on_global_theta_e_keeps_the_globe_and_spawns_nothing(
         tmp_path):
+    """Theta-e is a RAP product with no GFS adapter, so the Save that used to
+    re-render it as a broadcast job had to refuse it in words. There is no
+    such Save any more (the dropdown came off this bar on 2026-09-19): the
+    globe on screen is what gets kept, and no engine is asked anything."""
     owner = _Owner({"thetae850": _page_file(tmp_path, "global_te850.html")})
     p = _panel(owner)
     assert p._region() == "Global"
     _button(p, "thetae850").click()
     assert p._showing_globe()
-    p.saved_look.setCurrentIndex(p.saved_look.findData("tv"))
     p._save_current()
     assert owner.spawned == [], \
         "a job us_weather_maps rejects at argparse was spawned"
+    # It took the keep-the-globe road (this stub has no web view behind the
+    # pane, so the keep itself can only get as far as saying so). What it
+    # must NOT say is the old engine refusal, which was the broadcast
+    # re-render declining a RAP product on a GFS frame.
     said = p.status.text()
-    assert said.startswith("⚠") and "RAP" in said, said
-    assert "Minimal saves the globe" in said, said
+    assert "RAP" not in said and "globe" in said.lower(), said
 
 
 def test_a_refused_chart_does_not_stall_the_queue():
@@ -366,8 +372,7 @@ class _RailOwner(_Owner):
 
 
 @pytest.mark.parametrize("switch,painted", [
-    ("boxology", "FB_BOX(true)"), ("roads", "FB_LAYER('roads', true)"),
-    ("temp_stamps", None)])
+    ("boxology", "FB_BOX(true)"), ("roads", "FB_LAYER('roads', true)")])
 def test_a_render_switch_repaints_the_globe_and_nothing_else(
         tmp_path, switch, painted):
     thick = _page_file(tmp_path, "global_thickness.html")
@@ -449,7 +454,7 @@ def test_a_sector_change_turns_the_globe_to_the_engines_own_box(tmp_path):
     owner = _Owner({"wind300": jet})
     p = _armed(owner, jet)
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     assert _aims(owner)[-1] == ("window.FB_AIM && window.FB_AIM("
                                 "-110.000, -85.000, 25.250, 39.500);")
     p.sector.setCurrentText("Hawaii")
@@ -760,9 +765,8 @@ def test_a_save_names_the_preview_tab_it_lands_on():
     p._globe_captured(png, "300 mb Wind Speed")    # the page's own exporter answered
     said = p.status.text()
     assert said == "\U0001f4be Sent to the Preview tab — 300 mb Wind Speed", said
-    for tip in (p.save_btn.toolTip(), p.saved_look.toolTip()):
-        assert "product window" not in tip and "Preview tab" in tip
-    p.saved_look.setCurrentIndex(p.saved_look.findData("minimal"))
+    tip = p.save_btn.toolTip()
+    assert "product window" not in tip and "Preview tab" in tip
     p._save_current()                      # nothing on screen at all
     assert "Chart in Products" in p.status.text(), p.status.text()
 
@@ -783,13 +787,132 @@ def test_prefetch_is_hidden_where_no_click_can_reach_the_chart_queue():
     _kept.append(p)
     assert p.prefetch.isHidden(), \
         "Prefetch looks live in a host where no click reaches the chart queue"
-    assert not p.globe_auto.isHidden() and not p.temp_stamps.isHidden()
+    assert not p.globe_auto.isHidden() and not p.roads.isHidden()
     bare = _panel()
     assert not bare.prefetch.isHidden(), \
         "a host that still draws charts lost its Prefetch switch"
 
 
-def test_temps_says_what_it_changes_in_a_globe_panel():
-    tip = _panel().temp_stamps.toolTip()
-    assert "Broadcast" in tip and "globe" in tip.lower(), tip
-    assert "re-renders the chart from the model" not in tip
+def test_the_temps_switch_is_gone_from_a_globe_panel():
+    """It styled a chart, the globe draws no stamps, and after the Saved-look
+    dropdown left this bar there was no broadcast re-render for it to style
+    either -- a control with no reachable effect. Evan, 2026-09-19: "drop the
+    Temps switch from the rail." The stamps themselves stay ON for the charts
+    this panel does draw, which is what the switch opened on."""
+    p = _panel()
+    assert not hasattr(p, "temp_stamps")
+    argv, why = p.build_command("mslp")
+    assert why is None and "--temp-stamps" in argv, argv
+
+
+# ---------------------------------------------------------------------------
+# A CACHED GLOBE THAT HAS FALLEN BEHIND says so, the way the sample does
+#
+# The shipped sample has always announced itself. A page off the cache was in
+# exactly the same position and said nothing: a launch opens on the newest
+# globe on disk, and after a night with the machine off that is yesterday's
+# sky under a readout reading "live analysis". Evan, 2026-09-20, pointing at
+# a globe valid 19 Sep 09Z at 06Z on the 20th: "here's what the installed app
+# is showing for time and date".
+# ---------------------------------------------------------------------------
+def _valid_page(tmp_path, name, said):
+    """A built page carrying the 'valid' line fb_meso_global bakes in."""
+    return _page_file(tmp_path, name,
+                      blob='{"meta":{"valid": "' + said + '"},"tiles":[]}')
+
+
+def test_a_pages_claimed_valid_hour_is_read_off_the_page(tmp_path):
+    """Off the payload, not the mtime: an archived page says the hour it was
+    AIMED at, which the mtime gets wrong by however long ago you asked."""
+    from datetime import datetime, timezone
+    hour = _valid_page(tmp_path, "a.html", "19 Sep 2026 09Z")
+    assert fb_mapwin.page_valid_utc(hour) == \
+        datetime(2026, 9, 19, 9, tzinfo=timezone.utc)
+    # THE REGRESSION: "%H%M" reads the two digits of "09Z" as hour 0 minute
+    # 9, so the minute form tried first turns every analysis globe into one
+    # a few minutes past midnight. The storm globe's real minute form still
+    # has to parse.
+    minute = _valid_page(tmp_path, "b.html", "20 Sep 2026 0617Z")
+    assert fb_mapwin.page_valid_utc(minute) == \
+        datetime(2026, 9, 20, 6, 17, tzinfo=timezone.utc)
+    # A page that does not say, and one that is not there at all.
+    assert fb_mapwin.page_valid_utc(_page_file(tmp_path, "c.html")) is None
+    assert fb_mapwin.page_valid_utc(str(tmp_path / "gone.html")) is None
+    assert fb_mapwin.page_age_h(str(tmp_path / "gone.html")) is None
+    now = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
+    assert fb_mapwin.page_age_h(hour, now=now) == 21
+
+
+def test_a_stale_cached_globe_says_so_and_a_current_one_does_not(tmp_path):
+    """The notice is for the reader who would otherwise have to parse the
+    header to find out the map is a day old."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=21)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old)
+    said = p.status.text()
+    assert said.startswith(p._STALE_HEAD), said
+    assert "hours old" in said and "building" in said, said
+
+    # A page inside the window passes without comment -- the rota sweeping
+    # the parameter wall legitimately leaves the last product an hour or two
+    # behind, and flagging that would be crying wolf.
+    fresh = _valid_page(tmp_path, "fresh.html",
+                        (now - timedelta(hours=1)).strftime("%d %b %Y %HZ"))
+    p2 = _panel(_Owner())
+    assert p2.show_globe(fresh)
+    assert not p2.status.text().startswith(p2._STALE_HEAD), p2.status.text()
+
+
+def test_the_warning_comes_down_when_the_fresh_build_lands(tmp_path):
+    """...and only our own warning does. Anything said since is newer news,
+    the rule refresh_seed_note already follows."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=30)).strftime("%d %b %Y %HZ"))
+    new = _valid_page(tmp_path, "new.html", now.strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old) and p.status.text().startswith(p._STALE_HEAD)
+    assert p.show_globe(new)
+    assert p.status.text() == "", p.status.text()
+
+    assert p.show_globe(old) and p.status.text().startswith(p._STALE_HEAD)
+    p.status.setText("something newer")
+    assert p.show_globe(new)
+    assert p.status.text() == "something newer"
+
+
+def test_the_rail_readout_carries_the_age_of_a_stale_page(tmp_path):
+    """"Live" is about WHERE THE RAIL IS PARKED, not how fresh the page under
+    it is -- it read the same over a four-minute globe and a four-day one."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=21)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    assert p.show_globe(old)
+    said = p._globe_time_lab.text()
+    assert said.startswith("⦿ live analysis · "), said
+    assert "21 h old" in said, said
+
+    fresh = _valid_page(tmp_path, "fresh.html", now.strftime("%d %b %Y %HZ"))
+    assert p.show_globe(fresh)
+    assert p._globe_time_lab.text() == "⦿ live analysis"
+
+
+def test_an_archived_page_is_old_on_purpose_and_is_not_flagged(tmp_path):
+    """Browsing the archive IS asking for an older hour, and the readout
+    already names the hour it went to. A warning there would fire on every
+    step of the rail."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = _valid_page(tmp_path, "old.html",
+                      (now - timedelta(hours=30)).strftime("%d %b %Y %HZ"))
+    p = _panel(_Owner())
+    p._globe_when = now - timedelta(hours=30)          # parked, on purpose
+    assert p.show_globe(old)
+    assert not p.status.text().startswith(p._STALE_HEAD), p.status.text()
+    assert not p._globe_time_lab.text().startswith("⦿ live analysis")

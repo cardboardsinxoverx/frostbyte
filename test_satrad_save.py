@@ -132,6 +132,108 @@ def test_a_rendered_frame_carries_the_data_bar_and_the_degrees():
         > 10, "no right-margin degrees"
 
 
+def _diff_box(a, b):
+    """The bounding box of where two same-size renders differ, or None."""
+    x0 = y0 = None
+    x1 = y1 = -1
+    for y in range(a.height()):
+        for x in range(0, a.width(), 2):        # every other column is plenty
+            if a.pixel(x, y) != b.pixel(x, y):
+                if x0 is None or x < x0:
+                    x0 = x
+                if y0 is None or y < y0:
+                    y0 = y
+                x1, y1 = max(x1, x), max(y1, y)
+    return None if x0 is None else (x0, y0, x1, y1)
+
+
+# --- the FrostByte mark ----------------------------------------------------
+def test_a_saved_frame_is_signed():
+    """A frame that leaves the app carries the mark. The rendered products
+    stamp it through sat._frost_title_header; the panels had nothing, so a
+    PNG saved off the map -- or every frame of a GIF or an MP4 -- went out
+    unsigned."""
+    p = _panel()
+    mp = _loaded(p)
+    assert mp._wm_item is not None, "the panel drew no watermark"
+    signed = p._render_panel(mp)
+    mp.clear_watermark()
+    bare = p._render_panel(mp)
+    box = _diff_box(signed, bare)
+    assert box is not None, "the mark is on the panel but not in the render"
+
+    # ...in the corner the simple-look render puts it in (sat.save_product):
+    # the bottom LEFT is where the provider attribution and the GLM
+    # strike-time stamps land.
+    x0, y0, x1, y1 = box
+    assert x0 > signed.width() * 0.5, box
+    assert y0 > signed.height() * 0.5, box
+    # and clear of the data bar, which lands in the same corner
+    scale = signed.width() / float(mp.width)
+    assert y1 < signed.height() - mp._BAR_H * scale, box
+
+
+def test_every_frame_of_a_loop_is_signed():
+    """The mark is scene furniture, so it rides the walk the GIF and MP4
+    writers make rather than being stamped per frame -- which is what gets it
+    onto every sector of every bird with no call site each."""
+    p = _panel()
+    mp = _loaded(p, n=4)
+    got = list(p._iter_save_images(mp, range(4)))
+    assert len(got) == 4
+    mp.clear_watermark()
+    bare = p._render_panel(mp)
+    for i, img in enumerate(got):
+        assert _diff_box(img, bare) is not None, f"frame {i} went out unsigned"
+
+
+def test_the_fallback_save_is_signed_and_labelled_too():
+    """The one save that cannot render the scene: a rebuild has taken the
+    panels, so no rectangle left matches the frames the player is holding.
+    It used to hand back the bare drape -- weather with no bird, no channel,
+    no minute and no mark -- which is exactly what the save was changed to
+    stop writing."""
+    p = _panel()
+    mp = _loaded(p)
+    mp._cancelled = True                    # the scene went out from under it
+    assert p._save_panel() is None, "this test is not exercising the fallback"
+    got = p._frame_images()
+    assert got, "the fallback wrote nothing"
+    img = got[0]
+
+    # NOT the frame the player is still showing -- a copy.
+    assert img is not p._anim_frames[0][0][0][1]
+
+    # the bar along the foot...
+    bar_top = img.height() - sector_map._STAMP_BAR_MAX - 2
+    assert _cyan_pixels(img, 0, img.width(), bar_top, img.height()) > 30, \
+        "the fallback frame went out with no data bar"
+    # ...and the mark stamped into the raster, over on the right
+    plain = QImage(img.width(), img.height(), QImage.Format.Format_RGB32)
+    plain.fill(QColor(200, 40, 40))         # _loaded's own fill, unstamped
+    box = _diff_box(img, plain)
+    assert box is not None, "nothing was stamped onto the fallback frame"
+    assert box[2] > img.width() * 0.5, box
+
+
+def test_the_degrees_step_around_the_mark():
+    """Every latitude is labelled on BOTH margins, so the copy that would be
+    set half under the emblem is dropped and nothing is lost."""
+    p = _panel()
+    mp = _loaded(p)
+    wm = mp._wm_rect()
+    assert wm is not None
+    img = p._render_panel(mp)
+    scale = img.width() / float(mp.width)
+    # the emblem's own band on the right margin carries no cyan numbers
+    gut = int(44 * scale) + 2
+    top = int((wm.top() - mp.y0) * scale)
+    bot = int((wm.bottom() - mp.y0) * scale)
+    assert _cyan_pixels(img, img.width() - gut, img.width() - 2, top, bot)         <= 2, "a number was set over the mark"
+    # ...and the left margin still has them, so no latitude went missing
+    assert _cyan_pixels(img, 2, gut, 0, img.height()) > 10
+
+
 def test_the_aiming_furniture_stays_behind():
     """Sector boxes are how you PICK a view, not part of the view — and the
     save must put back whatever visibility they had."""

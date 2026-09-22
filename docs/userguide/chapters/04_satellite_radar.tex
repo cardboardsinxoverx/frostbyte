@@ -215,7 +215,9 @@ In \uikey{NEXRAD Site (Dual-Pol)} mode the page is a single WSR-88D, browsed til
 and rendered by FrostByte from the Unidata Level III feed. Choose the \textbf{site}---any of
 the 158 radars on that feed, CONUS plus Alaska, Hawaii, Guam, San Juan, and the DoD sites in
 Korea---then a product from the bands under it. There is one selection across all of the
-bands, so picking a tilt \emph{is} picking the product.
+bands, so picking a tilt \emph{is} picking the product. Velocity wears the RadarOmega
+table: inbound dark green through green, lavender and blue, outbound dark red through red
+to yellow, black at 120\,kt either way, and purple where the scan is range-folded.
 
 \begin{optbox}[Product bands]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -231,6 +233,20 @@ bands, so picking a tilt \emph{is} picking the product.
 \end{optbox}
 
 \noindent
+\textbf{Panes.} \uikey{Single}, \uikey{Dual} and \uikey{Quad} split the pane into one, two
+or four views of the same site. Each has its own product and follows the main pane's
+time---the latest scan at or before it---and all of them share one zoom, so a couplet
+on the velocity pane sits under the hook on the reflectivity pane beside it. \uikey{Quad}
+starts on reflectivity, velocity, correlation coefficient and differential
+reflectivity. Click a pane, and the product buttons load into it.
+
+\textbf{Threshold.} The \emph{Threshold} switch, its slider and the value box beside it
+hide everything under a floor, in the picked product's own unit: dBZ on reflectivity,
+knots on velocity (cut by speed, so both sides of a couplet stay), $\rho_{hv}$ on
+correlation coefficient. Each product family keeps its own floor. Moving it does not
+render anything: the scans already carry what they need, and the picture changes as you
+drag. The hydrometeor classification and the VWP have no scale and ignore it.
+
 \menu{Select Number of Images} sets how many scans the loop holds---$6$, $12$, $24$, $48$,
 $96$ or $200$, at roughly six minutes a scan; for VWP, how many volume scans wide the wall
 is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default, draws the
@@ -244,7 +260,11 @@ replays from cache straight away. Under the scan are back, play/pause, forward a
 buttons, a scrub track, and the frame count. Scroll to zoom, drag to pan, double-click to
 reset; the zoom holds while the loop plays, while new scans land, and when you change only
 the image count or \emph{Warnings}. While the pane is on screen it checks for new scans
-every five minutes.
+every five minutes. The bar under the scan names the volume coverage pattern and the
+operating mode, and the scans are drawn for the pane's own shape: a wide pane gets more
+map east and west rather than black bars, with town names and the scale at true size.
+The pop-out button in the player row takes the radar out into its own window, the way a quad view
+wants a whole screen; closing that window puts it back.
 
 \begin{optbox}[The buttons down the scan's left edge]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -253,7 +273,7 @@ every five minutes.
 \uikey{?} & A description of the product on screen and how to read it.\\
 \uikey{!} & The radar's latest status message---an NWS outage or free-text notice.\\
 \textbf{Share} & Copy the scan on screen as an image, or copy the College of DuPage link for the same view.\\
-\textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} for one animated loop or \uikey{ZIP} for the scans as PNGs. This is the one thing in this mode that writes a file to the output tree.\\
+\textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} or \uikey{MP4} for one animated loop, or \uikey{ZIP} for the scans as PNGs. A threshold you have set rides along. This is the one thing in this mode that writes a file to the output tree.\\
 \end{tabularx}
 \end{optbox}
 

@@ -40,6 +40,8 @@ class _Owner:
     _fan_aim = W._fan_aim
     _fan_tick = W._fan_tick
     _fan_done = W._fan_done
+    _fan_say_failed = W._fan_say_failed
+    _fan_complaint = staticmethod(W._fan_complaint)
 
     def __init__(self, enabled):
         self.fan_prebuild_enabled = enabled

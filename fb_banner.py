@@ -19,7 +19,9 @@ Opt in with FB_BANNER_THEME=1; every product that routes through the two
 headers above switches together.
 """
 
+import logging
 import os as _os
+import fb_pane as _fb_pane
 import re
 
 import numpy as np
@@ -27,6 +29,7 @@ import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
 import matplotlib.lines as _mlines
 from matplotlib.patches import FancyBboxPatch
+import matplotlib.patches as _mpatches
 
 # House accent: FrostByte's GLASS_ACCENT deep-sky blue, NOT the state maps'
 # #00AEEF. The two render differently on purpose — #00AEEF hits the hand-tuned
@@ -112,10 +115,97 @@ def lite():
     return bool(LITE)
 
 
+# A forecast hour written into a chart TITLE: "CONUS Surface F108 Forecast",
+# "GFS 500mb F006 Forecast", "HAFS-A - Nari - 10 m wind (F048)". Always three
+# digits -- every producer formats it :03d -- which keeps this off anything
+# else a title might say.
+_TITLE_HOUR = re.compile(r'\s*\(F\d{3}\)|\s*\bF\d{3}\b')
+
+
+def strip_forecast_hour(title):
+    """The title minus its forecast hour, for a header whose blue row says it.
+
+    The minimal header puts the hour in the accent row (FHxxx, see
+    weather_maps.draw_glass_map_header), and Evan, 2026-09-19: "i decided to
+    put the forecast hour in the blue text part, can you remove it from the
+    white text part of the title". Said once is enough, and the title is the
+    half that shrinks and ellipsizes when the row is full -- so the title is
+    the half that gives the characters up.
+
+    ONLY for the minimal look. The broadcast plate has no blue row and no
+    other place that carries the hour, so its title keeps it.
+    """
+    return re.sub(r'\s{2,}', ' ', _TITLE_HOUR.sub('', title or '')).strip()
+
+
 # Figure-fraction the slim header occupies. fb_figcapture._reclaim_header_space
 # leaves this much when it grows the map upward, so the two agree about where
 # the top of the map is instead of the title landing on the data.
 LITE_BAND = 0.055
+
+# Background kept under the foot of a whole-figure product in the minimal look
+# (see _draw_top_lite's crop anchor). Figure fraction, sized to read like the
+# clear air the header leaves above the title, so the chart sits IN a frame
+# rather than running off the bottom of one.
+LITE_FOOT = 0.018
+
+
+def _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y,
+                     keep=0.85, gap_frac=0.02):
+    """Break the minimal row's title onto two rows when one row would have to
+    shrink below `keep` of its size to fit beside the stamp. Breaks after a
+    " — " or ": " when there is one near the middle (the product and its
+    region read as two phrases), else at the word that best balances the
+    rows. Leaves the title alone when one row fits, when there is nothing to
+    break, or when there is no renderer to measure with; _fit_header_row
+    still shrinks or trims whatever is left over."""
+    try:
+        r = fig.canvas.get_renderer()
+        inv = fig.transFigure.inverted()
+
+        def _w(t):
+            bb = t.get_window_extent(renderer=r)
+            return abs(inv.transform((bb.x1, 0))[0]
+                       - inv.transform((bb.x0, 0))[0])
+
+        text = t_title.get_text()
+        words = text.split(" ")
+        if len(words) < 2:
+            return
+        span = float(x1) - float(x0)
+        avail = span * (1 - gap_frac) - (_w(t_right) if t_right is not None
+                                         else 0.0)
+        if avail <= 0 or _w(t_title) <= avail / keep:
+            return
+        fs = t_title.get_fontsize()
+        probe = fig.text(0, -1, "", fontsize=fs, fontweight='bold')
+        try:
+            best = None
+            for i in range(1, len(words)):
+                a, b = " ".join(words[:i]), " ".join(words[i:])
+                probe.set_text(a)
+                wa = _w(probe)
+                probe.set_text(b)
+                wb = _w(probe)
+                score = max(wa, wb)
+                if a.endswith(("\u2014", ":", " -")) or b.startswith("\u2014"):
+                    score *= 0.85          # a phrase break reads better
+                if best is None or score < best[0]:
+                    best = (score, a, b)
+        finally:
+            probe.remove()
+        _score, a, b = best
+        if b.startswith("\u2014 "):
+            a, b = a + " \u2014", b[2:]
+        # Two rows fill the band from the top to just above the rule.
+        fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
+        room_pt = (min(float(top), 1.0) - rule_y) * fh_pt - 3.0
+        t_title.set_fontsize(min(fs, max(6.0, room_pt / 2.4)))
+        t_title.set_linespacing(1.1)
+        t_title.set_text(a + "\n" + b)
+        t_title.set_y((min(float(top), 1.0) + rule_y) / 2.0)
+    except Exception:
+        return
 
 
 def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
@@ -185,16 +275,30 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
             w = _w(t_title)
         # Still over at the floor: trim, with an ellipsis so it reads as
         # trimmed rather than as a title someone forgot to finish.
+        #
+        # All the way down, including to a bare ellipsis. There used to be a
+        # six-character floor, which sounds like restraint and is really a
+        # promise this function cannot keep: on a row narrow enough that the
+        # stamp at ITS floor leaves a fifth of an inch, six characters are
+        # wider than the gap and the two print through each other -- which is
+        # the one thing this exists to stop. An ellipsis alone says the row is
+        # full, which is true, and is legible in a way an overprint is not.
         txt = t_title.get_text()
-        while len(txt) > 6 and _w(t_title) > avail:
+        while txt and _w(t_title) > avail:
             txt = txt[:-2]
-            t_title.set_text(txt.rstrip() + "\u2026")
+            t_title.set_text((txt.rstrip() + "\u2026") if txt.strip()
+                             else "\u2026")
     except Exception:
         return
 
 
+# The clear air the minimal row keeps between its type and the image edge.
+LITE_GUTTER_IN = 0.22
+
+
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
-                     accent=BANNER_ACCENT, top=0.995):
+                     accent=BANNER_ACCENT, top=0.995, brand=None,
+                     exact_span=False):
     """The on-screen header: a title, a valid time, and a hairline.
 
     The broadcast plate is right for a file that leaves the app -- it is what
@@ -211,20 +315,51 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     Aligned to the MAP's edges rather than the figure's where it can be, so the
     title starts where the data starts. A title flush to the figure edge while
     the map is inset by 6% reads as a mistake even when nobody can say why.
+
+    ``exact_span`` keeps `left`..`right` as given instead of snapping to the
+    largest axes -- for a panel grid with no one map to line up with (the
+    Skew-T spans its diagram through its hodograph).
+
+    ``brand`` is a second row under the valid time, in the same accent type at
+    the same size, regular weight, flush with the map's right edge (Evan,
+    2026-09-19, of the charts the Charts page pre-builds in this look: "i want
+    FROSTBYTE written in the light blue text at the top right ... on a new row
+    below the existing blue text. same text size, no bold"). The plate that
+    used to say whose chart this is went with the broadcast look; a word is
+    what is left of it, and it costs no height -- the band under the first row
+    was empty. None draws nothing, which is every caller that does not ask.
     """
     fw = float(fig.get_figwidth()) or 1.0
     # One size that holds across an 18-inch product and a 6-inch inset, capped
-    # so a wide figure does not turn the title back into a headline.
-    fs = max(8.0, min(13.0, 0.72 * fw))
+    # so a wide figure does not turn the title back into a headline. In the
+    # pane look the plate has 0.7 of its inches and the rest of the type kept
+    # its points, so this row -- the one size reckoned from the WIDTH -- is
+    # given the same boost, or the header would be the only small print left.
+    fs = max(8.0, min(13.0, 0.72 * fw * _fb_pane.type_boost()))
     x0, x1 = float(left), float(right)
-    try:
-        boxes = [a.get_position() for a in fig.axes if a.get_visible()]
-        if boxes:
-            main = max(boxes, key=lambda p: p.width * p.height)
-            if main.width > 0.4:            # a real map, not a colorbar
-                x0, x1 = main.x0, main.x1
-    except Exception:
-        pass
+    if not exact_span:
+        try:
+            boxes = [a.get_position() for a in fig.axes if a.get_visible()]
+            # ...but never a full-bleed backdrop. The anti-tamper texture is an
+            # axes across the whole figure, so where it is drawn it IS "the
+            # largest", and the row lined up with the image edges instead of the
+            # map -- see fb_watermark.set_visible, which hides it for this look.
+            boxes = [p for p in boxes if not (p.x0 <= 0.002 and p.x1 >= 0.998)]
+            if boxes:
+                main = max(boxes, key=lambda p: p.width * p.height)
+                if main.width > 0.4:            # a real map, not a colorbar
+                    x0, x1 = main.x0, main.x1
+        except Exception:
+            pass
+    # A MARGIN, whatever happened above. Falling back to the figure's own
+    # edges puts the title's first letter and the stamp's last one hard
+    # against the border, with their ink shaved by the crop -- Evan,
+    # 2026-09-20: "you could just put in a tiny indention or margin in between
+    # the edge of the product and the text itself". Quoted in inches so it
+    # looks the same on an 18-inch product and a 7-inch inset, and it only
+    # ever pulls the row IN.
+    gut = min(0.04, max(0.006, LITE_GUTTER_IN / fw))
+    x0, x1 = max(x0, gut), min(x1, 1.0 - gut)
 
     y = top - LITE_BAND * 0.62
     t_title = fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
@@ -235,12 +370,40 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
         t_right = fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
                            fontsize=fs * 0.86, ha='right', va='center',
                            zorder=40)
+    rule_y = y - LITE_BAND * 0.42
+    # A long title takes TWO ROWS before it takes an ellipsis (Evan,
+    # 2026-09-21: "give the white text two rows instead of letting it get
+    # truncated at the end"). The band has the height -- the blue side
+    # already stacks two rows in it.
+    _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y)
     # Both are placed; now make sure they do not occupy the same inch.
     _fit_header_row(fig, t_title, t_right, x0, x1)
+    if (brand or "").strip():
+        # AFTER the fit, so "same size" means the size the first row ended up
+        # at and not the one it started with. The row goes one line under the
+        # first; on a short figure, where a line is more of the band than
+        # that, both rows ride up together until the second clears the rule
+        # -- and where even that is more than the band holds (two rows need
+        # about 2.4 lines of it), both shrink together, because the one thing
+        # asked of the second row is that it match the first.
+        fs_r = t_right.get_fontsize() if t_right is not None else fs * 0.86
+        fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
+        room = (min(float(top), 1.0) - rule_y) * fh_pt - 2.0
+        if t_right is not None and 2.44 * fs_r > room:
+            fs_r = max(6.0, room / 2.44)
+            t_right.set_fontsize(fs_r)
+        step, clear = 1.32 * fs_r / fh_pt, 0.62 * fs_r / fh_pt
+        y_brand = (y - step) if t_right is not None else y
+        lift = max(0.0, rule_y + clear - y_brand)
+        if lift and t_right is not None:
+            t_right.set_y(y + lift)
+        fig.text(x1, y_brand + lift, brand.strip(), color=accent,
+                 fontsize=fs_r, fontweight='normal', ha='right', va='center',
+                 zorder=40)
     # Hairline. Low alpha on purpose: it is there to separate the title from
     # the map, not to draw attention to itself.
     line = fig.add_artist(_mlines.Line2D(
-        [x0, x1], [y - LITE_BAND * 0.42, y - LITE_BAND * 0.42],
+        [x0, x1], [rule_y, rule_y],
         transform=fig.transFigure, color=accent, alpha=0.45, lw=0.9,
         zorder=40))
     return line
@@ -332,7 +495,7 @@ def _wrap_rows(fig, text, avail, sizes):
 def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 accent=BANNER_ACCENT, map_top=None, top=0.995,
                 byline="created by: Evan J. Lane", h_in=None, min_in=0.95,
-                inner_left=None, inner_right=None):
+                inner_left=None, inner_right=None, lite_brand=None):
     """Draw the broadcast banner spanning `left`..`right` (figure fractions),
     hanging from `top`.
 
@@ -351,6 +514,10 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 drawn text so a missing emblem can't blank the corner.
     map_top  -- top edge of the content below (a map's drawn y1). The banner
                 shrinks rather than overrunning it.
+    lite_brand
+             -- the MINIMAL look only: a word for draw_lite_banner's second
+                row (see its `brand`). The broadcast plate carries the emblem
+                and never reads this.
 
     h_in     -- banner height. Default: H_PER_WIDTH of the figure's WIDTH, so a
                 30-inch Skew-T canvas gets the same-looking banner as an 18-inch
@@ -361,7 +528,8 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     and the banner shrinks rather than overrunning `map_top`."""
     if lite():
         return draw_lite_banner(fig, title, sub_text, left, right,
-                                stamp=stamp, accent=accent, top=top)
+                                stamp=stamp, accent=accent, top=top,
+                                brand=lite_brand)
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)
@@ -589,6 +757,398 @@ def content_top(fig):
     return top
 
 
+# The word the minimal look's second blue row carries. The map family reads it
+# off draw_glass_map_header's badge_text, which every caller sets to this; the
+# specialty family has no badge to read, so it is named here once.
+LITE_BRAND = "FROSTBYTE"
+
+
+def _draw_top_lite(fig, title, sub, *, stamp=None, accent=BANNER_ACCENT):
+    """The minimal header for a WHOLE-FIGURE product — the specialty family's
+    half of what draw_glass_map_header does for the maps.
+
+    The map family has had a minimal look since the Saved-look dropdown; this
+    family had nothing. Worse than nothing, in fact: draw_title_plate and the
+    other legacy headers hand off to draw_top_banner as soon as the banner is
+    enabled, and under FB_LITE this returned None, so a tropical track, an
+    intensity chart or a landfall board saved in the minimal look came out
+    with NO header at all — no title, no valid time, no mark of whose it was.
+
+    Same row the maps wear (Evan, 2026-09-19, of the surface forecast chart:
+    "build a minimal option for these products too, base it on this here"):
+    title left in white, run and valid time right in the accent, FROSTBYTE on
+    its own row under them, hairline across.
+
+    The band it needs is the one the product already reserved for the plate,
+    so the content is grown INTO it first, exactly as the capture path does.
+    A figure whose content reaches the top instead GROWS by the band, which is
+    what the broadcast path does with its own height — a hand-tuned panel grid
+    survives being slid down and does not survive being rescaled.
+    """
+    try:
+        import fb_figcapture
+        fb_figcapture._reclaim_header_space(fig)
+    except Exception:
+        pass
+    fh = float(fig.get_size_inches()[1]) or 1.0
+    band_in = LITE_BAND * fh
+    try:
+        c_top = content_top(fig)
+    except Exception:
+        c_top = 0.0
+    room_in = (1.0 - c_top) * fh
+    if room_in < band_in:
+        try:
+            make_room_on_top(fig, band_in - room_in)
+        except Exception:
+            pass
+    # ANCHOR THE CROP. This family saves itself with bbox_inches='tight' and
+    # pad_inches=0, so whatever sits furthest out BECOMES the image edge: the
+    # row is placed with 3% of clear air above it and 4% to its right, and the
+    # tight box trims every pixel of both, printing the title and FROSTBYTE
+    # hard against the border with their ink shaved. The broadcast plate never
+    # showed it because its BARS run to the figure edges and the crop lands on
+    # them. So the minimal look gets the same thing in the figure's own color:
+    # invisible where it is drawn, and the one artist that says where the edges
+    # of the image are.
+    #
+    # It reaches under the FOOT of the chart as well (Evan, 2026-09-19: "the
+    # legend's bottom boundary is flush with the edge of the product, give it
+    # a little bit of extra background space below the legend"). Same trim,
+    # other end: the intensity chart pulls its legend up until an eighth of an
+    # inch of figure is left below it, and the tight box took every pixel of
+    # that too. The broadcast look never showed it because its background
+    # texture and watermark run the full figure and stop the crop; drop those
+    # and the legend's own border becomes the border of the product.
+    #
+    # Measured off what is actually drawn, not off y=0: this runs after the
+    # products have placed their legends and footers, and a footer hanging
+    # below the figure would otherwise take the gutter back with it.
+    try:
+        _foot = 0.0
+        try:
+            _tb = fig.get_tightbbox(fig.canvas.get_renderer())
+            _foot = min(0.0, float(_tb.y0) / fh)
+        except Exception:
+            pass
+        _foot -= LITE_FOOT
+        _band = _mpatches.Rectangle(
+            (0.0, _foot), 1.0, 1.0 - _foot,
+            transform=fig.transFigure, facecolor=fig.get_facecolor(),
+            edgecolor='none', zorder=-5)
+        fig.add_artist(_band)
+    except Exception:
+        pass
+    return draw_lite_banner(fig, title, sub, 0.0, 1.0, stamp=stamp,
+                            accent=accent, top=1.0, brand=LITE_BRAND)
+
+
+# ---------------------------------------------------------------------------
+# BOTH LOOKS, ONE RUN
+#
+# Evan, 2026-09-19: "I'd like for both of them to already exist and have the
+# option of choosing". The two looks differ by a header, not by a datum, so
+# rendering the storm twice to get them would be paying four minutes for seven
+# hundredths of a second of work: the fetch, the merge and the plotting are the
+# cost, and they are already done by the time the first save happens.
+#
+# So a product saves ONCE and gets two files. The broadcast plate keeps the
+# name the product chose -- every watcher, rota, deck and scan already reads it
+# -- and the minimal twin lands beside it wearing MIN_SUFFIX.
+#
+# What makes the swap safe is that the drawers hand over the two things needed
+# to undo themselves: a marker taken BEFORE the header went on (see mark), and
+# a closure that draws the OTHER look from the same arguments. Nothing is
+# reconstructed by guesswork, and after the twin is written the figure is put
+# back the way the product left it, so a product that saves again gets what it
+# drew rather than what this did to it.
+MIN_SUFFIX = '_min'
+
+# OFF by default since 2026-09-20. For a day, a run wrote both looks and the
+# dropdown picked which was OPENED -- which meant every product cost twice the
+# disk, a product made before the twin existed still opened in the look you did
+# not ask for, and "make me the minimal one" was answered by making both and
+# choosing afterwards. Evan: "whats up with this twin crap when it should only
+# be making what I'm requesting, the minimal version."
+#
+# So the look is a property of the RENDER again: the GUI puts FB_LITE=1 on the
+# child when the Saved look is Minimal (_saved_look_env) and the product comes
+# out minimal, under its own name, alone. FB_BOTH_LOOKS=1 still turns the twin
+# machinery on for anything that genuinely wants both from one fetch.
+#
+# Also off inside fb_figcapture: an in-app render is a view, not a deliverable,
+# and writes no file to have a twin of.
+_BOTH = _os.environ.get('FB_BOTH_LOOKS', '') in ('1', 'true', 'True')
+
+
+def both_looks():
+    return bool(_BOTH) and not lite()
+
+
+def set_both_looks(on):
+    """Turn the twin save off (or on) for THIS process.
+
+    The GUI holds this module too -- every engine it renders in-process
+    imports it -- and its own figures are views, not deliverables: 💾 Save
+    re-renders at full size in a lane of its own, and that child is where the
+    twin belongs. Children read FB_BOTH_LOOKS from the environment, so
+    switching it off here does not follow them out."""
+    global _BOTH
+    _BOTH = bool(on)
+
+
+def _counts(fig):
+    return (len(fig.texts), len(fig.artists), len(fig.patches),
+            len(fig.lines), len(fig.axes))
+
+
+def _added_since(fig, before):
+    """The artists this figure gained since `before` — the objects, not a
+    position.
+
+    A position is what mark()/replace_legacy_header use, and it is right for
+    them: they lift the legacy header the instant after it is drawn, when
+    nothing else has been added yet. A TWIN is lifted at SAVE time, after the
+    product has drawn its cone, its panel and its legend on top, and "remove
+    everything after index n" would take all of that with it. It did, and
+    test_tropical_core caught it: the invest panel vanished from the figure
+    the moment the twin was written."""
+    n_t, n_a, n_p, n_l, n_ax = before
+    return (list(fig.texts[n_t:]), list(fig.artists[n_a:]),
+            list(fig.patches[n_p:]), list(fig.lines[n_l:]),
+            list(fig.axes[n_ax:]))
+
+
+def note_look(fig, before, draw_lite, draw_plate):
+    """Record how to redraw this figure's header in either look.
+
+    `before` is a _counts() reading from just before the header was drawn; the
+    header's own artists are worked out from it here, once, while nothing else
+    has landed on the figure yet. The two callables each draw one look onto a
+    figure those artists have been taken off. Called by the drawers themselves
+    -- a header nobody recorded simply does not get a twin, which is the right
+    answer for one this module does not own.
+
+    Only the HEADER. The other thing the two looks disagree about -- the
+    anti-tamper texture and the ghost watermark -- is drawn by the products
+    rather than by a header, in a hundred places, so it registers itself where
+    it is drawn and _wear toggles it (fb_watermark.set_visible)."""
+    if not before:
+        # mark() declines under FB_BANNER_THEME=0, which asks for the legacy
+        # header on purpose. With nothing to lift, a swap would stack a second
+        # header on the first -- so that figure gets no twin.
+        return
+    try:
+        fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
+    except Exception:
+        pass
+
+
+def _lift(fig, owned):
+    """Remove the recorded header artists, and only those."""
+    for coll in owned or ():
+        for art in list(coll):
+            try:
+                art.remove()
+            except Exception:
+                pass
+
+
+def _wear(fig, want_lite):
+    """Put the other look on `fig`. True if it changed."""
+    global LITE
+    rec = getattr(fig, '_fb_look', None)
+    if not rec:
+        return False
+    owned, draw_lite, draw_plate = rec
+    was, LITE = LITE, bool(want_lite)
+    try:
+        _lift(fig, owned)
+        # The anti-tamper furniture is part of the look too, and it is drawn
+        # by the PRODUCTS rather than by a header, all over the family -- so
+        # it is toggled here, where every swap passes, instead of being
+        # recorded at a hundred call sites. Before the redraw, because a look
+        # that reclaims the header's band has to be able to SEE past the
+        # texture axes to do it (fb_watermark.set_visible).
+        try:
+            import fb_watermark as _fb_wm
+            _fb_wm.set_visible(fig, not want_lite)
+        except Exception:
+            pass
+        before = _counts(fig)
+        fig._fb_look = None
+        (draw_lite if want_lite else draw_plate)(fig)
+        # The look now on the figure owns a different set of artists, and it
+        # is the one the NEXT swap has to take off. A drawer that records its
+        # own (note_look from inside the callable) has already said which,
+        # and it knows about the ones this diff cannot see -- so it wins.
+        if getattr(fig, '_fb_look', None) is None:
+            fig._fb_look = (_added_since(fig, before), draw_lite, draw_plate)
+    except Exception:
+        logging.debug("fb_banner: look swap failed", exc_info=True)
+        return False
+    finally:
+        LITE = was
+    return True
+
+
+def _geo_snapshot(fig):
+    """Figure size and every laid-out position on it.
+
+    Both looks pay for their header out of the LAYOUT -- the plate grows the
+    figure to make room (make_room_on_top), the slim row grows the content
+    into the band it does not need. Run a swap cycle without putting that
+    back and the figure ends the save taller than the product built it, so a
+    product that saves twice gets a second image that does not match its
+    first. Cheap to take, and it is the only thing that makes the twin
+    invisible to the code around it."""
+    try:
+        return (tuple(fig.get_size_inches()),
+                [(a, a.get_position().frozen()) for a in fig.axes],
+                [(t, t.get_position()) for t in fig.texts],
+                [(a, a.get_position()) for a in fig.artists
+                 if hasattr(a, 'get_position') and hasattr(a, 'set_position')])
+    except Exception:
+        return None
+
+
+def _geo_restore(fig, snap):
+    if not snap:
+        return
+    size, axes, texts, arts = snap
+    try:
+        fig.set_size_inches(*size, forward=False)
+    except Exception:
+        pass
+    for coll, live in ((axes, set(map(id, fig.axes))),
+                       (texts, set(map(id, fig.texts))),
+                       (arts, set(map(id, fig.artists)))):
+        for obj, pos in coll:
+            if id(obj) not in live:
+                continue                  # the swap removed it; nothing to put back
+            try:
+                obj.set_position(pos)
+            except Exception:
+                pass
+
+
+def twin_path(path):
+    """Where this product's minimal twin goes: the same name plus MIN_SUFFIX.
+    None for anything that is not an image path we should be doubling."""
+    try:
+        stem, ext = _os.path.splitext(str(path))
+    except Exception:
+        return None
+    if ext.lower() not in ('.png', '.jpg', '.jpeg', '.webp'):
+        return None
+    if stem.endswith(MIN_SUFFIX):
+        return None                       # already a twin; do not spiral
+    return stem + MIN_SUFFIX + ext
+
+
+# Set by an engine whose SIDECAR belongs to the look as much as the picture
+# does: called with (figure, twin path) right after the twin is written, while
+# the figure still wears it. weather_maps registers one for the map family's
+# .geo.json, whose pixel box is a property of the layout and so differs
+# between the two looks. The path is None for a buffered save, where the twin
+# has no name yet -- see take_twin_buf.
+TWIN_SAVED_HOOK = None
+
+# The twin of a BUFFERED save, waiting for the name its plate ends up under.
+# The map family renders into memory and decides the filename afterwards, by
+# which point the figure -- the only thing that can draw the other look -- is
+# usually closed. So the swap happens here, where the figure still is, and the
+# bytes wait here until the writer says where they go (weather_maps drains
+# this from its post-save hook, which is the one thing every one of its save
+# sites runs).
+_TWIN_BUF = None
+
+
+def take_twin_buf():
+    """The pending buffered twin's bytes, once. None if there is none."""
+    global _TWIN_BUF
+    buf, _TWIN_BUF = _TWIN_BUF, None
+    return buf
+
+
+def _is_buffer(fname):
+    return hasattr(fname, 'write') and not isinstance(fname, (str, bytes))
+
+
+def install_dual_save():
+    """Make Figure.savefig write the minimal twin alongside the plate.
+
+    A wrapper rather than a helper every engine has to call: there are
+    twenty-seven modules in this family and well over a hundred save sites,
+    and a rule that has to be remembered at each of them is a rule that will
+    be missed at some of them. The wrapper does nothing at all to a figure
+    with no recorded header, a non-image path, or a twin being written -- so
+    the blast radius is exactly "products that wear a FrostByte header".
+    """
+    try:
+        from matplotlib.figure import Figure
+    except Exception:
+        return
+    if getattr(Figure.savefig, '_fb_dual', False):
+        return
+    _orig = Figure.savefig
+
+    def savefig(self, fname, *args, **kwargs):
+        global _TWIN_BUF
+        # A pending twin belongs to the save that made it. Cleared here so a
+        # buffered one whose plate never reached disk cannot be picked up by
+        # the next product's post-save hook and written under ITS name.
+        _TWIN_BUF = None
+        out = _orig(self, fname, *args, **kwargs)
+        if getattr(self, '_fb_twinning', False) or not both_looks():
+            return out
+        if getattr(self, '_fb_look', None) is None:
+            return out
+        twin = twin_path(fname)
+        # A buffered save gets a buffered twin: the map family renders into
+        # memory and names the file afterwards, and the figure -- the only
+        # thing that can draw the other look -- is usually closed by then.
+        buffered = twin is None and _is_buffer(fname)
+        if twin is None and not buffered:
+            return out
+        self._fb_twinning = True
+        snap = _geo_snapshot(self)
+        try:
+            if _wear(self, True):
+                if buffered:
+                    import io as _io
+                    _b = _io.BytesIO()
+                    _orig(self, _b, *args, **kwargs)
+                    _TWIN_BUF = _b.getvalue()
+                else:
+                    _orig(self, twin, *args, **kwargs)
+                if TWIN_SAVED_HOOK is not None:
+                    try:
+                        TWIN_SAVED_HOOK(self, None if buffered else twin)
+                    except Exception:
+                        logging.debug("fb_banner: twin sidecar hook failed",
+                                      exc_info=True)
+                # The layout goes back BEFORE the first look does, because a
+                # look is SIZED against the layout it finds: the plate reads
+                # the content's top edge to work out how tall a bar will fit,
+                # and redrawn over the minimal look's reclaimed map it finds
+                # no room and comes back a stubby version of itself. Restored
+                # first, it measures exactly what it measured the first time
+                # and draws itself the same. (Then again afterwards, for the
+                # clearance the redraw may buy back out of the map.)
+                _geo_restore(self, snap)
+                _wear(self, False)        # hand the figure back as it was
+                _geo_restore(self, snap)  # ...at the size it was, too
+        except Exception:
+            logging.debug("fb_banner: twin save failed", exc_info=True)
+        finally:
+            self._fb_twinning = False
+        return out
+
+    savefig._fb_dual = True
+    Figure.savefig = savefig
+
+
 def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
                     accent=BANNER_ACCENT, gap_in=0.14, split=True,
                     byline="created by: Evan J. Lane"):
@@ -603,14 +1163,40 @@ def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
     `sub` defaults to the tail of a separator-style title (see
     split_legacy_title), then to the generation time — the same thing the map
     family's sub-bar carries."""
-    if lite():
-        return None
     from datetime import datetime, timezone
     if split and not sub:
         title, sub = split_legacy_title(title)
     if not sub:
         sub = datetime.now(timezone.utc).strftime('%d %B %Y %H:%MZ')
 
+    # How to put EITHER look on this figure, from the arguments in hand, so a
+    # save can write both (see note_look). Recorded before a single artist
+    # goes on, because the marker is what the other look is lifted back to.
+    _m = _counts(fig) if mark(fig) else None
+    if lite():
+        out = _draw_top_lite(fig, title, sub, stamp=stamp, accent=accent)
+    else:
+        out = _draw_top_plate(fig, title, sub, stamp=stamp, icon=icon,
+                              accent=accent, gap_in=gap_in, byline=byline)
+    # AFTER the look is on the figure, not before: note_look works out which
+    # artists the header owns by diffing against `_m`, and asked too early it
+    # owns none of them -- so the twin kept the plate AND wore the slim row.
+    note_look(
+        fig, _m,
+        lambda f, t=title, s_=sub, st=stamp, ac=accent:
+            _draw_top_lite(f, t, s_, stamp=st, accent=ac),
+        lambda f, t=title, s_=sub, st=stamp, ic=icon, ac=accent, g=gap_in,
+        by=byline: _draw_top_plate(f, t, s_, stamp=st, icon=ic, accent=ac,
+                                   gap_in=g, byline=by))
+    return out
+
+
+def _draw_top_plate(fig, title, sub, *, stamp=None, icon=None,
+                    accent=BANNER_ACCENT, gap_in=0.14,
+                    byline="created by: Evan J. Lane"):
+    """The broadcast plate across the top of a whole-figure product. Split out
+    of draw_top_banner so the look can be re-drawn on a figure it has been
+    lifted off -- see note_look."""
     h_in = min(default_h_in(fig), 0.22 * fig.get_size_inches()[1])
     top_in = h_in + gap_in
     try:
@@ -636,9 +1222,12 @@ def mark(fig):
     the plate, fit the text, place the emblem and derive layout values that later
     code uses (badge_left, credit_cy, ...). Letting that code run untouched and
     then removing only what it DREW keeps every downstream calculation valid and
-    keeps FB_BANNER_THEME=0 rendering exactly as before."""
-    if lite():
-        return None
+    keeps FB_BANNER_THEME=0 rendering exactly as before.
+
+    The minimal look marks too. It used to decline, which left the legacy
+    plate on the figure with the slim row nowhere — and now that the row is
+    drawn, declining would leave BOTH. Only FB_BANNER_THEME=0, which asks for
+    the legacy header on purpose, still gets a no-op marker."""
     if not banner_enabled():
         return None
     return (len(fig.texts), len(fig.artists), len(fig.patches),
@@ -652,9 +1241,10 @@ def replace_legacy_header(fig, title, sub=None, marker=None, stamp=None,
 
     Pass byline=None for the families that stamp their credit at the BOTTOM of
     the chart (the tropical tracks, shear and outlook products): the banner
-    would otherwise put a second one in the sub-bar."""
-    if lite():
-        return None
+    would otherwise put a second one in the sub-bar.
+
+    In the minimal look the lift is the same and the byline is moot — that row
+    has no byline to put one in."""
     if not banner_enabled():
         return
     if marker:
@@ -757,6 +1347,14 @@ def set_stamp(text):
     _STAMP = (str(text).strip() or None) if text else None
 
 
+def stamp_pending():
+    """True when a product has already set an explicit stamp for the NEXT
+    banner. The engine's generic run stamp checks this before filling the slot:
+    a center's own clock ('ISSUED 19Z') outranks the cycle a frame came out
+    of, and the two would not fit on one chip anyway."""
+    return _STAMP is not None
+
+
 def note_source(label):
     """Record one dataset this figure is drawn from ('METAR', 'NDBC BUOY',
     'GOES-19 CH9 WV', 'WPC FRONTS', 'HRRR RUN 12Z').
@@ -855,3 +1453,12 @@ def take_stamp():
     _SOURCES = []
     _SOURCE_USES = {}
     return ' · '.join(parts) or None
+
+
+# Installed at import, which is the only place that reaches every engine: they
+# all import this module to get their header, and the ones that do not have no
+# header to twin. A no-op under FB_BOTH_LOOKS=0 and during an in-app capture
+# (both_looks() is False while LITE is on), so the interactive renderer and the
+# GUI's own figures are untouched.
+if _BOTH:
+    install_dual_save()

@@ -10,7 +10,10 @@ Launching FrostByte opens a small \textbf{loading window} with a progress bar be
 main window appears. It is doing real work: importing the plotting stack, building the
 tabs, and fetching the live satellite and radar imagery the sector maps are drawn on---so
 the launcher opens already warm instead of assembling itself in front of you. Each step
-is named as it runs. The imagery fetches are on a short leash, so a slow or unresponsive
+is named as it runs, in plain words, with a percentage beside it. The bar is sized off how
+long each step took on your machine the last few times, so the minutes spent drawing the
+globe's world base get most of the bar rather than the last sliver, and it only ever moves
+forward. The imagery fetches are on a short leash, so a slow or unresponsive
 provider delays the launch by seconds rather than minutes; anything that misses the leash
 keeps loading quietly behind the open window. Closing the loading window cancels the
 launch.
@@ -122,7 +125,8 @@ strip along the bottom holds the toggles that apply across rows.}{fig:picker}
 
 On \menu{Mesoanalysis} $\rightarrow$ \menu{Products} that card sits behind \uikey{Rows}:
 the sub-tab opens on the model page, which drives the same rows from one picker of its own
-(Section~\ref{sec:products}). If you would rather point at a map, \uikey{Region map} there
+(Section~\ref{sec:products}). If you would rather point at a map, \uikey{Region map} in the
+chart's top-left corner there (or \uikey{M})
 brings up the \menu{World Region Picker}, which draws every region as a box on a world
 chart---hover a box to see what that region carries, click it to put the model page on that
 region.

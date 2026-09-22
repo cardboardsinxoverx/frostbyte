@@ -475,6 +475,14 @@ function run(html, opts) {
       return (winHandlers[type] || []).length;
     },
     settle: settle,
+    // Run the animation frames already queued, and nothing else: a motion
+    // frame the page deferred to the next frame (meso_globe motionDraw)
+    // lands here, so a test can clear the ops and read the SETTLED frame
+    // alone after it.
+    frames: function () {
+      var f = raf.splice(0, raf.length);
+      f.forEach(function (fn) { fn(); });
+    },
     canvas: function (id) {
       var el = doc.getElementById(id);
       return {size: [el.width, el.height], ops: (el._ctx || {ops: []}).ops};

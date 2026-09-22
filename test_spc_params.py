@@ -29,7 +29,7 @@ for f in ['_svp_pa', '_mix_ratio', '_dewpoint_K', '_dewpoint_from_r_K',
           '_moist_lapse_dTdp', '_moist_step',
           '_parcel_areas', '_cape_below', '_lift_parcel', '_ascent_profile',
           '_eff_layer_scan', '_sorted_stack', '_interp_uv_at_z',
-          '_layer_mean_wind', '_srh_layer',
+          '_layer_mean_wind', '_srh_layer', 'crossover_angle',
           'compute_parcel_fields', 'compute_kinematics',
           'compute_lapse_rates']:
     m = re.search(rf'^def {f}\(.*?(?=^def |^# -|^# =|\Z)', src, re.M | re.S)

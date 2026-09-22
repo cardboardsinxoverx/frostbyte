@@ -561,6 +561,59 @@ def test_a_failed_inset_leaves_the_world_tile_standing(monkeypatch):
         "the source line claimed a tier that never landed"
 
 
+def test_an_anomaly_asks_the_climatology_before_it_asks_the_models(monkeypatch):
+    """The normals are the one input to an anomaly that can be missing for
+    good, and the derivation asks for them LAST — after the blend has pulled
+    GFS, an RRFS nest and ICON-EU down the wire. On 2026-09-20 NOAA PSL
+    answered 503 for hours, and every rota tick and every Refresh press paid
+    a full model fetch to learn what a cache read knew at the start."""
+    _no_pointing(monkeypatch)
+    import fb_climo
+    monkeypatch.setattr(fb_climo, "available", lambda var, lev: False)
+    asked = []
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda *a, **k: asked.append(a))
+    with pytest.raises(RuntimeError, match="climatology"):
+        fb_meso_global.build_product_tile("hgtanom500")
+    assert asked == [], \
+        "the models were fetched for a chart that could not be drawn"
+
+
+def test_an_upper_air_inset_that_can_be_built_is_built(monkeypatch):
+    """The mirror of the test above, and the one that was missing. Every
+    inset is built inside a `try` that logs and moves on, so a fault in
+    _inset_tiles' OWN body reads on screen exactly like a late model: the
+    world tile draws, the page looks right, and the two regions are simply
+    not on it. Pinned on the anomaly, the one product whose derivation
+    reads the blend's HEIGHT field inside the inset — the argument that
+    was dropped on the floor from 2026-09-19 until this test, taking both
+    insets of every upper-air product with it, anomaly or not."""
+    _no_pointing(monkeypatch)
+    import fb_climo
+    monkeypatch.setattr(fb_climo, "available", lambda var, lev: True)
+    monkeypatch.setattr(
+        fb_climo, "normal_on_grid",
+        lambda var, lev, when, gx, gy: np.full(np.shape(gx), 5500.0))
+
+    def fake_blend(level, extent):
+        lon = np.linspace(extent[0], extent[1], 41)
+        lat = np.linspace(extent[2], extent[3], 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        # heights that DEPART from the normal above, or anomaly_display
+        # empties the field at its first rung and every tile ships blank
+        hgt = 5500.0 + 200.0 * np.cos(np.deg2rad(gy))
+        return gx, gy, hgt, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_product_tile("hgtanom500")
+    assert [i["name"] for i in t["_insets"]] == ["CONUS", "Europe"], \
+        "the planet stopped sharpening where it can"
+    for ins in t["_insets"]:
+        assert ins["fld"] is not None, \
+            f"the {ins['name']} inset shipped without a field"
+
+
 def test_hrrr_tiers_only_where_it_posts_the_field(monkeypatch):
     """HRRR is a 3 km convection-allowing model and its CAPE has storms in
     it, which is why it is the top tier — but its isobaric stack carries
@@ -881,7 +934,7 @@ def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
     monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 70.0), np.full(gx.shape, 70.0),
              np.zeros(gx.shape), np.zeros(gx.shape),
              np.full(gx.shape, 1013.0)))
@@ -1005,7 +1058,7 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
                         lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.full(gx.shape, 10.0 * KT), np.zeros_like(gx),
              np.full(gx.shape, 1013.0) - 30.0 * np.exp(
@@ -1082,7 +1135,7 @@ def test_the_surface_source_line_names_the_fringe_that_arrived(monkeypatch):
                         lambda e, buffer=0.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.zeros_like(gx), np.zeros_like(gx),
              np.full(gx.shape, 1013.0)))
@@ -1766,7 +1819,7 @@ def _clock(monkeypatch):
 
     monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", _fake_resolve)
     monkeypatch.setattr(fb_meso_global, "_resolve_ecmwf", _fake_resolve)
-    # the forecast consensus is a TRY that reaches data.ecmwf.int — a unit
+    # the forecast consensus is a TRY that reaches ECMWF's open data — a unit
     # test answers it "unavailable" and the blend degrades to GFS alone;
     # the consensus tests below override this with their own fake fields
     monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_upper",
@@ -1903,7 +1956,7 @@ def test_a_forecast_surface_frame_has_no_trio_and_no_obs(
         lambda *a, **k: called.__setitem__("gfs", called["gfs"] + 1))
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
         (gy, gx, flat, flat - 10.0, flat * 0.0, flat * 0.0, flat + 953.0))
     monkeypatch.setattr(
         wm, "ingest_surface_obs",
@@ -2248,6 +2301,259 @@ def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The open data, fetched through fb_ecmwf_open
+#
+# _ec_msgs and the cycle probe used to be forecast_maps' OLD idiom restated:
+# the .index, then one bare requests.get per message on a fresh connection,
+# all of it against data.ecmwf.int, nothing kept. Measured in forecast_maps on
+# 2026-09-19 that was 96 s of wall clock for 14 s of work, because the portal
+# throttles by address. Both ride fb_ecmwf_open now (the cloud mirrors before
+# the portal, one kept-alive session, every message kept on disk), and what
+# the globe draws must not have changed for it:
+#
+#   * _ec_msgs hands the engine's reader the same bytes -- the matching
+#     messages, whole, in index order -- and still answers None, with a
+#     warning, instead of raising;
+#   * the probe still asks about the LANDING STEP. fb_ecmwf_open.posted()
+#     asks about step 0, and a cycle that has started is not a cycle that has
+#     reached this lead: the resolver has to walk on to the run before it.
+#
+# No network: a fake session stands in for the three mirrors (the pattern is
+# test_ecmwf_open's), and a bare `requests` call is a failure.
+# ---------------------------------------------------------------------------
+_EC_T = datetime(2026, 9, 18, 6, tzinfo=timezone.utc)   # lands on 00Z F006
+_EC_RUN = datetime(2026, 9, 18, 0, tzinfo=timezone.utc)
+_EC_RUN_BEFORE = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+
+# one step's file: (param, levtype, levelist, offset, length)
+_EC_FILE = [("gh", "pl", "500", 0, 300), ("t", "pl", "500", 300, 200),
+            ("msl", "sfc", "", 200_000, 180), ("gh", "pl", "850", 400_000, 220)]
+
+
+def _ec_grib(n, fill):
+    """A well-formed GRIB2 message of n bytes (magic, edition, own length)."""
+    import struct
+    head = b"GRIB" + b"\x00\x00\x00\x02" + struct.pack(">Q", n)
+    return head + fill * (n - len(head) - 4) + b"7777"
+
+
+def _ec_message(i):
+    return _ec_grib(_EC_FILE[i][4], bytes([65 + i]))
+
+
+class _EcResp:
+    def __init__(self, status, content=b""):
+        self.status_code, self.content, self.headers = status, content, {}
+
+    @property
+    def text(self):
+        return self.content.decode("utf-8")
+
+
+class _EcMirrors:
+    """The three open-data mirrors. ``has(run_stamp, step)`` says whether a
+    step is posted; ``dead`` makes every request raise, as a dead link does."""
+    def __init__(self, has=lambda stamp, step: True, dead=False):
+        self.has, self.dead = has, dead
+        self.calls = []                     # (verb, host, step, range)
+        self.headers = {}
+        size = max(off + ln for *_x, off, ln in _EC_FILE)
+        buf = bytearray(size)
+        for i, (*_x, off, ln) in enumerate(_EC_FILE):
+            buf[off:off + ln] = _ec_message(i)
+        self.file = bytes(buf)
+
+    def _ask(self, verb, url, rng=None):
+        m = re.search(r"/(\d{10})0000-(\d+)h-oper-fc\.", url)
+        stamp, step = m.group(1), int(m.group(2))
+        self.calls.append((verb, url.split("/")[2], step, rng))
+        if self.dead:
+            raise OSError("the link is down")
+        return stamp, step
+
+    def head(self, url, **_kw):
+        stamp, step = self._ask("HEAD", url)
+        return _EcResp(200 if self.has(stamp, step) else 404)
+
+    def get(self, url, headers=None, **_kw):
+        rng = (headers or {}).get("Range")
+        stamp, step = self._ask("GET", url, rng)
+        if not self.has(stamp, step):
+            return _EcResp(404)
+        if url.endswith(".index"):
+            lines = []
+            for p, lt, lev, off, ln in _EC_FILE:
+                e = {"param": p, "levtype": lt, "_offset": off, "_length": ln}
+                if lev:
+                    e["levelist"] = lev
+                lines.append(json.dumps(e))
+            return _EcResp(200, ("\n".join(lines) + "\n").encode())
+        lo, hi = (int(x) for x in rng[len("bytes="):].split("-"))
+        return _EcResp(206, self.file[lo:hi + 1])
+
+
+@pytest.fixture()
+def _ec_net(tmp_path, monkeypatch):
+    """fb_ecmwf_open with a clean memory, a disk cache of its own and the fake
+    mirrors for a session -- and `requests` itself wired to fail, so the old
+    portal-only road cannot come back unnoticed."""
+    import fb_ecmwf_open as eo
+    import fb_fcst_cache
+    import requests
+    monkeypatch.setattr(fb_fcst_cache, "CACHE_ROOT", str(tmp_path / "fc"))
+    monkeypatch.setattr(fb_fcst_cache, "DISABLED", False)
+    monkeypatch.setattr(eo, "_INDEX", {})
+    monkeypatch.setattr(eo, "_GOOD_BASE", None)
+    monkeypatch.setattr(eo, "REQUESTS", [])
+    monkeypatch.setattr(eo.time, "sleep", lambda s: None)
+
+    bare = []
+
+    def _bare(*a, **_k):
+        bare.append(a)
+        raise AssertionError("a bare requests call")
+    monkeypatch.setattr(requests, "get", _bare)
+    monkeypatch.setattr(requests, "head", _bare)
+
+    def use(**kw):
+        s = _EcMirrors(**kw)
+        monkeypatch.setattr(eo, "_session", lambda: s)
+        return s
+    yield use
+    # checked HERE, not only raised above: _ec_msgs and the probe fail soft,
+    # and would swallow the raise along with everything else
+    assert not bare, f"the globe reached past fb_ecmwf_open: {bare}"
+
+
+def _ec_reader(monkeypatch, seen):
+    """The engine's small-GRIB reader, standing in: it records the bytes it
+    was handed (and from where) and answers a decode on ECMWF's 0..360 grid."""
+    def read(path):
+        with open(path, "rb") as fh:
+            seen.append((path, fh.read()))
+        return _hourly_msgs_360({"gh": lambda lo, la: lo * 1.0,
+                                 "t": lambda lo, la: np.full_like(lo, 250.0)})
+    monkeypatch.setattr(wm, "_read_grib_msgs_small", read)
+
+
+_EC_SEL_500 = [dict(param=p, levtype="pl", levelist="500")
+               for p in ("gh", "t", "u", "v", "r", "q")]
+
+
+def test_ec_msgs_rides_the_mirrors_and_keeps_its_shape(_ec_net, monkeypatch):
+    import os
+    s = _ec_net()
+    seen = []
+    _ec_reader(monkeypatch, seen)
+    msgs = fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500)
+    # the reader got the matching messages, whole, in index order -- the very
+    # bytes the old per-message loop concatenated
+    assert [b for _p, b in seen] == [_ec_message(0) + _ec_message(1)]
+    assert not os.path.exists(seen[0][0]), "the temp GRIB was left behind"
+    # ...off a bucket, never the throttled portal, and the step it was asked
+    assert {c[1] for c in s.calls} == {"storage.googleapis.com"}
+    assert {c[2] for c in s.calls} == {6}
+    # the return shape is unchanged: {shortName: (vals, lats, lons)}, folded
+    # onto one ascending -180..180 run with the values rolled along
+    assert set(msgs) == {"gh", "t"}
+    vals, _lats, lons = msgs["gh"]
+    row = lons[0]
+    assert row[0] == -180.0 and np.all(np.diff(row) > 0)
+    assert np.array_equal(vals[0] % 360.0, row % 360.0), \
+        "the fold moved the longitudes without the values"
+
+
+def test_ec_msgs_pays_for_a_message_once(_ec_net, monkeypatch):
+    """The old road kept nothing: the index came down on every call and every
+    message on every build. A second ask is answered from disk, and a second
+    level off the same step does not read the index again."""
+    s = _ec_net()
+    _ec_reader(monkeypatch, [])
+    assert fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500)
+    n = len(s.calls)
+    assert fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500)
+    assert len(s.calls) == n, "a message that was already paid for was re-asked"
+    assert fb_meso_global._ec_msgs(
+        (_EC_RUN, 6), [dict(param="gh", levtype="pl", levelist="850")])
+    assert [c[3] for c in s.calls[n:]] == ["bytes=400000-400219"]
+
+
+def test_ec_msgs_fails_soft(_ec_net, monkeypatch, caplog):
+    """None and a warning, never a raise: the consensus degrades to GFS
+    alone and the ecmwf pick refuses in words, both on a None."""
+    import logging as _logging
+    seen = []
+    _ec_reader(monkeypatch, seen)
+    caplog.set_level(_logging.WARNING)
+    _ec_net(has=lambda stamp, step: False)               # not posted anywhere
+    assert fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500) is None
+    _ec_net(dead=True)                                   # no network at all
+    assert fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500) is None
+    _ec_net()                                            # nothing matches
+    assert fb_meso_global._ec_msgs(
+        (_EC_RUN, 6), [dict(param="zz", levtype="pl", levelist="500")]) is None
+    assert seen == [], "a failed fetch must not reach the GRIB reader"
+    warned = [r.getMessage() for r in caplog.records
+              if r.name == "root" and r.levelno == _logging.WARNING]
+    assert len(warned) == 3 and all(
+        w.startswith("ECMWF open-data fetch failed") for w in warned), warned
+
+    def torn(_path):                                     # a decode that fails
+        raise RuntimeError("no GRIB messages in the file")
+    monkeypatch.setattr(wm, "_read_grib_msgs_small", torn)
+    assert fb_meso_global._ec_msgs((_EC_RUN, 6), _EC_SEL_500) is None
+
+
+def test_the_cycle_probe_asks_the_landing_step_off_a_bucket(_ec_net):
+    s = _ec_net()
+    assert fb_meso_global._resolve_ecmwf(_EC_T) == (_EC_RUN, 6)
+    assert [(c[1], c[2]) for c in s.calls] == [("storage.googleapis.com", 6)]
+    # the index the probe read is the fetch's index: it is not asked for twice
+    assert fb_meso_global._ec_step_posted(_EC_RUN, 6)
+    assert len(s.calls) == 1
+
+
+def test_a_cycle_that_has_started_is_not_one_that_has_this_lead(_ec_net):
+    """The 00Z run is posting: F000 is up, F006 is not yet. Step 0 says
+    'posted' (fb_ecmwf_open.posted asks exactly that), and a resolver that
+    believed it would hand the build a step nobody has -- an ecmwf page that
+    fails, a consensus that silently drops out. It walks on to the run
+    before, whose F018 lands on the same hour."""
+    import fb_ecmwf_open as eo
+    posting = _EC_RUN.strftime("%Y%m%d%H")
+    s = _ec_net(has=lambda stamp, step: not (stamp == posting and step > 0))
+    assert eo.posted(_EC_RUN), "the fixture must tempt a step-0 probe"
+    s.calls.clear()
+    assert fb_meso_global._resolve_ecmwf(_EC_T) == (_EC_RUN_BEFORE, 18)
+    # every mirror was asked about 00Z's OWN F006 before it was given up on
+    assert [(c[1], c[2]) for c in s.calls[:3]] == [
+        ("storage.googleapis.com", 6),
+        ("ecmwf-forecasts.s3.eu-central-1.amazonaws.com", 6),
+        ("data.ecmwf.int", 6)]
+    assert [c[2] for c in s.calls[3:]] == [18]
+
+
+def test_the_cycle_probe_fails_soft(_ec_net):
+    """Nothing posted, or no network: None, and the callers say so in words
+    (set_valid_time raises its ValueError, the consensus logs and rides the
+    GFS alone). Never an exception out of the resolver."""
+    _ec_net(has=lambda stamp, step: False)
+    assert fb_meso_global._resolve_ecmwf(_EC_T) is None
+    _ec_net(dead=True)
+    assert fb_meso_global._resolve_ecmwf(_EC_T) is None
+    fb_meso_global.set_model("ecmwf")
+    try:
+        t = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                               microsecond=0)
+        t -= timedelta(hours=24 + t.hour % 3)             # a 3-hourly rung
+        with pytest.raises(ValueError, match="no posted ECMWF open-data"):
+            fb_meso_global.set_valid_time(t)
+    finally:
+        fb_meso_global.set_valid_time(None)
+        fb_meso_global.set_model("blend")
+
+
+# ---------------------------------------------------------------------------
 # The lag under the ocean
 #
 # Evan, with the mesoanalysis surface page and the tropical globe side by
@@ -2377,7 +2683,7 @@ def test_the_source_line_names_the_hour_that_filled_the_ring(monkeypatch):
     monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: fringe)
     monkeypatch.setattr(
         wm, "blend_surface_models",
-        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
             (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
              np.zeros_like(gx), np.zeros_like(gx),
              np.full(gx.shape, 1013.0)))

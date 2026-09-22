@@ -7,16 +7,18 @@ buttons; this answers them. Qt-free and plotting-free on purpose, the same
 reason nexrad_sites is its own module: the GUI process asks these questions
 and must not pay for the render stack to do it.
 
-    active_warnings()        TOR / SVR / FFW / SQW out now, with the radars that see them
+    active_warnings()        TOR / SVR / FFW / SQW (and storm SPS) out now, with the radars that see them
     radar_status(icao)       the site's latest FTM (radar status / outage notice)
     product_note(code)       what the product is and how to read it
     cod_link(icao, code, n)  the same view on weather.cod.edu (None off COD)
-    save_loop(paths, ...)    the loaded scans as a GIF or a ZIP
+    save_loop(paths, ...)    the loaded scans as a GIF, an MP4 or a ZIP
 """
 import contextlib
 import errno
 import math
 import os
+import shutil
+import subprocess
 import zipfile
 from datetime import datetime, timezone
 
@@ -30,10 +32,22 @@ UA = "FrostByte (weather desktop app)"
 # are storm-based polygons too, and a radar is how both get warned.
 WARNING_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning",
                   "Flash Flood Warning", "Snow Squall Warning")
+# ...and the storm-based Special Weather Statement, listed after them. The
+# pane draws every SPS polygon (chartreuse, dashed, its gust and hail on a
+# chip), and a list of what is out that leaves off half the boxes on the map
+# had Evan asking what the green ones were (2026-09-21). Only the ones with
+# a polygon: a zone-wide fog or wind SPS has no storm and no radar.
+STATEMENT_EVENTS = ("Special Weather Statement",)
+LISTED_EVENTS = WARNING_EVENTS + STATEMENT_EVENTS
 # How far a radar can be from a warning and still count as "available" for
 # it: the Level III products' own 230 km reach.
 RADAR_REACH_KM = 230.0
 MAX_RADARS = 4
+# How long the newest scan is held at the end of a saved loop, in frames
+# at the loop's own rate. The GIF writer spells the same pause as a 4x
+# frame duration; a video has no per-frame duration to stretch, so it
+# gets the frame four times.
+MP4_HOLD_FRAMES = 4
 
 
 # --- product descriptions ---------------------------------------------------
@@ -251,16 +265,19 @@ def office_icao(node):
 
 def parse_warning(feature):
     """One alerts-API feature -> the row the warnings table shows, or None
-    for anything that is not one of WARNING_EVENTS."""
+    for anything that is not one of WARNING_EVENTS -- or a storm-based
+    statement (STATEMENT_EVENTS with a polygon)."""
     p = (feature or {}).get("properties") or {}
     event = (p.get("event") or "").strip()
-    if event not in WARNING_EVENTS:
+    if event not in LISTED_EVENTS:
         return None
     par = p.get("parameters") or {}
     sender = _first(par.get("AWIPSidentifier"))[-3:] or ""
     hail = _first(par.get("maxHailSize"))
     wind = _first(par.get("maxWindGust"))
     ring = _ring(feature.get("geometry"))
+    if event in STATEMENT_EVENTS and not ring:
+        return None
     return {
         "id": p.get("id") or feature.get("id") or "",
         "event": event,
@@ -284,7 +301,8 @@ def parse_warning(feature):
 
 
 def active_warnings(timeout=15):
-    """Every active TOR/SVR/FFW/SQW, tornado first then newest first.
+    """Every active TOR/SVR/FFW/SQW, tornado first then newest first, and
+    after them every storm-based Special Weather Statement.
 
     Returns a list of parse_warning rows, or None when the feed could not
     be reached -- which is a different answer from "nothing is out"."""
@@ -292,7 +310,7 @@ def active_warnings(timeout=15):
     try:
         r = requests.get(f"{NWS_API}/alerts/active",
                          params={"status": "actual",
-                                 "event": ",".join(WARNING_EVENTS)},
+                                 "event": ",".join(LISTED_EVENTS)},
                          timeout=timeout,
                          headers={"User-Agent": UA,
                                   "Accept": "application/geo+json"})
@@ -303,7 +321,7 @@ def active_warnings(timeout=15):
         return None
     rows = [w for w in (parse_warning(f) for f in feats or []) if w]
     epoch = datetime.min.replace(tzinfo=timezone.utc)
-    rows.sort(key=lambda w: (WARNING_EVENTS.index(w["event"]),
+    rows.sort(key=lambda w: (LISTED_EVENTS.index(w["event"]),
                              -(w["issued"] or epoch).timestamp()))
     return rows
 
@@ -391,10 +409,10 @@ def save_name(icao, code, n, kind, when=None):
 
 
 def save_loop(paths, out_path, kind="gif", fps=8):
-    """Write the scans in `paths` (oldest first) as an animated GIF or a ZIP
-    of the PNGs. Returns the path written: `out_path`, or a numbered
-    neighbor of it (kvwx_n0b_24f_..._2.gif) when `out_path` is held open by
-    another program.
+    """Write the scans in `paths` (oldest first) as an animated GIF, an H.264
+    MP4, or a ZIP of the PNGs. Returns the path written: `out_path`, or a
+    numbered neighbor of it (kvwx_n0b_24f_..._2.gif) when `out_path` is held
+    open by another program.
 
     The GIF shares one palette, so the colorbar and the map do not shimmer
     from frame to frame the way per-frame quantizing makes them. It is built
@@ -402,10 +420,16 @@ def save_loop(paths, out_path, kind="gif", fps=8):
     echo only the older scans carry would otherwise snap to the nearest
     color the newest one had.
 
+    The MP4 keeps every color the scans have — a GIF has 256 for the whole
+    loop, and dual-pol CC and ZDR spend them fast — in about half the file
+    (48 KILN scans: 13 MB against the GIF's 28), and it is the format that
+    plays in a slide, a post or a phone's video roll. It needs ffmpeg; the
+    GIF and the ZIP do not.
+
     Everything is written to a .part file first and moved into place at the
     end; a write that fails for any reason removes it, rather than leaving
     tens of megabytes of half a GIF in the reader's output folder."""
-    if kind not in ("gif", "zip"):
+    if kind not in ("gif", "mp4", "zip"):
         raise ValueError(f"unknown kind {kind!r}")
     paths = [p for p in paths if p and os.path.exists(p)]
     if not paths:
@@ -417,6 +441,8 @@ def save_loop(paths, out_path, kind="gif", fps=8):
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
                 for p in paths:
                     z.write(p, os.path.basename(p))
+        elif kind == "mp4":
+            _write_mp4(paths, tmp, fps)
         else:
             _write_gif(paths, tmp, fps)
         return _move_into_place(tmp, out_path)
@@ -483,6 +509,100 @@ def _write_gif(paths, tmp, fps):
         fp.write(b";")
 
 
+class FFmpegMissing(RuntimeError):
+    """No ffmpeg on the machine, so there is nothing to encode an MP4 with.
+    Its own class so the pane can say the one sentence that fixes it instead
+    of relaying an OS error, and so the Save dialog can gray the button
+    before the reader spends a save on it."""
+
+
+_FFMPEG = None
+
+
+def ffmpeg_exe():
+    """The ffmpeg binary, or "" — a system install first, then the one
+    imageio_ffmpeg ships with the app (the order the map modules' own
+    _find_ffmpeg uses). Probed rather than assumed, so a missing encoder is
+    said up front instead of at the end of a 200-scan walk.
+
+    Answered once per process and remembered: the Save dialog asks on every
+    open to decide whether its MP4 button is live, and imageio_ffmpeg's
+    lookup RUNS its binary (`ffmpeg -version`) to validate it — a fork on the
+    GUI thread is not what a button's enabled state is worth."""
+    global _FFMPEG
+    if _FFMPEG is None:
+        _FFMPEG = shutil.which("ffmpeg") or ""
+        if not _FFMPEG:
+            try:
+                import imageio_ffmpeg
+                _FFMPEG = imageio_ffmpeg.get_ffmpeg_exe() or ""
+            except Exception:                                # noqa: BLE001
+                _FFMPEG = ""
+    return _FFMPEG
+
+
+def _write_mp4(paths, tmp, fps):
+    """The loop as H.264, fed to ffmpeg one raw frame at a time on a pipe.
+
+    Piped rather than staged as a renamed, numbered folder of PNGs: the scans
+    already exist in the cache under names ffmpeg's image sequencer cannot
+    read, and copying 200 of them to give it a %03d pattern spends most of a
+    gigabyte of disk for a file about to be a few megabytes. The pipe also
+    holds the same memory line the GIF writer does — one decoded frame at a
+    time, never the loop.
+
+    Dimensions are forced EVEN: yuv420p halves both axes for chroma, and
+    libx264 refuses an odd width outright. The newest scan is held at the
+    end, as the GIF does and as COD's loop does, so the video reads as
+    "now" rather than snapping back to the oldest scan.
+
+    `-f mp4` is explicit because the file being written is the .part, and
+    ffmpeg would otherwise have no extension to guess the container from."""
+    from PIL import Image
+    exe = ffmpeg_exe()
+    if not exe:
+        raise FFmpegMissing("ffmpeg not found")
+    with Image.open(paths[0]) as im:
+        size = im.size
+    w, h = size[0] & ~1, size[1] & ~1
+    if w < 2 or h < 2:
+        raise ValueError("the scans are too small to encode")
+    rate = max(1, min(60, int(fps)))
+    cmd = [exe, "-y", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{w}x{h}", "-r", str(rate), "-i", "-",
+           "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+           "-f", "mp4", tmp]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    broke = False
+    try:
+        for k, path in enumerate(paths):
+            with Image.open(path) as im:
+                frame = im.convert("RGB")
+            if frame.size != size:
+                raise ValueError("the scans are not all the same size")
+            raw = frame.crop((0, 0, w, h)).tobytes()
+            # The newest scan four times over: HOLD_FRAMES at `rate` is the
+            # same half-second pause the GIF writer gives it.
+            for _ in range(MP4_HOLD_FRAMES if k == len(paths) - 1 else 1):
+                proc.stdin.write(raw)
+    except BrokenPipeError:
+        # ffmpeg died partway; its stderr below says why, and that reads far
+        # better than "broken pipe".
+        broke = True
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            proc.stdin.close()
+        err = proc.stderr.read().decode("utf-8", "replace")
+        proc.stderr.close()
+        proc.wait()
+    if proc.returncode != 0 or broke:
+        raise RuntimeError(err.strip()[-300:] or "ffmpeg failed")
+
+
 def _move_into_place(tmp, out_path, tries=20):
     """os.replace, except that a file of the same name held open elsewhere --
     the last save still up in a viewer, a sync client uploading it -- makes
@@ -509,6 +629,9 @@ def _move_into_place(tmp, out_path, tries=20):
 def save_error_text(e):
     """A failed save, in a sentence for the pane's status line rather than
     the OS's own wording."""
+    if isinstance(e, FFmpegMissing):
+        return ("MP4 needs ffmpeg — install it, or: pip install "
+                "imageio-ffmpeg. GIF and ZIP work without it")
     if isinstance(e, PermissionError):
         return ("save failed — the file is open in another program, or the "
                 "folder is read-only; close it and save again")
@@ -518,4 +641,104 @@ def save_error_text(e):
         return "save failed — the file could not be written"
     if isinstance(e, ValueError) and "no frames" in str(e):
         return "save failed — none of the loaded scans are on disk any more"
+    if isinstance(e, RuntimeError):
+        return f"save failed — the encoder stopped: {e}"
     return f"save failed — {e}"
+
+
+# --------------------------------------------------------------------------
+# The reader's threshold, applied to a finished frame. radar_nexrad --panel
+# saves every scan with two layers beside it (render_ppi's layers_to): the
+# frame with its echoes hidden, and an index image whose gray is each echo
+# pixel's color bin. A floor is a pixel swap -- bins under it take the
+# echo-free pixel -- so changing it redraws nothing: no render, no lane.
+# --------------------------------------------------------------------------
+def layer_paths(frame):
+    """(echo-free frame, bin index) beside `frame`."""
+    base = frame[:-4] if frame.endswith(".png") else frame
+    return base + ".clear.png", base + ".idx.png"
+
+
+_TABLES = {}
+
+
+def frame_table(frame):
+    """The product's color bins for a panel frame (its dir's table.json),
+    or None."""
+    path = os.path.join(os.path.dirname(frame), "table.json")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    hit = _TABLES.get(path)
+    if hit is None or hit[0] != mtime:
+        import json
+        try:
+            with open(path) as f:
+                hit = (mtime, json.load(f))
+        except (OSError, ValueError):
+            return None
+        _TABLES[path] = hit
+    return hit[1]
+
+
+def floor_lut(table, floor):
+    """256 booleans: which index grays a floor hides. Gray g (1..254) holds
+    values lo + (g - 1) * step up to one step more (radar_nexrad.index_scale);
+    it goes when its middle is under the floor -- by magnitude for velocity,
+    so both sides of a couplet stay. 0 (no echo) and 255 (past the top)
+    never do."""
+    import numpy as np
+    lo, step = float(table["lo"]), float(table["step"])
+    v = lo + (np.arange(256) - 0.5) * step
+    if table.get("symmetric"):
+        v = np.abs(v)
+    lut = v < float(floor)
+    lut[0] = lut[255] = False
+    return lut
+
+
+def can_floor(frame):
+    return (frame_table(frame) is not None
+            and all(os.path.exists(p) for p in layer_paths(frame)))
+
+
+def apply_floor(frame, floor):
+    """`frame` with everything under `floor` taken off, as an RGB uint8
+    array; None when the frame has no layers (drawn before they existed, or
+    a product with no scale) -- the caller shows it as it is."""
+    if floor is None or not can_floor(frame):
+        return None
+    import numpy as np
+    from PIL import Image
+    table = frame_table(frame)
+    clear_p, idx_p = layer_paths(frame)
+    with Image.open(frame) as im:
+        out = np.array(im.convert("RGB"))
+    with Image.open(idx_p) as im:
+        idx = np.asarray(im.convert("L"))
+    with Image.open(clear_p) as im:
+        clear = np.asarray(im.convert("RGB"))
+    if idx.shape != out.shape[:2] or clear.shape != out.shape:
+        return None
+    hide = floor_lut(table, floor)[idx]
+    out[hide] = clear[hide]
+    return out
+
+
+def floored_frames(paths, floor, tmpdir):
+    """Save's copy of a loop with the floor applied: PNGs in `tmpdir` in the
+    same order (a frame with no layers goes as it is)."""
+    if floor is None:
+        return list(paths)
+    from PIL import Image
+    out = []
+    for k, p in enumerate(paths):
+        arr = apply_floor(p, floor)
+        if arr is None:
+            out.append(p)
+            continue
+        q = os.path.join(tmpdir, f"{k:04d}_{os.path.basename(p)}")
+        Image.fromarray(arr).save(q)
+        out.append(q)
+    return out

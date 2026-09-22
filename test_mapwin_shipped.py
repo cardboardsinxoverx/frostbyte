@@ -51,7 +51,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest                                              # noqa: E402
 from PyQt6.QtCore import QEvent, QProcess, pyqtSignal      # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QCheckBox,      # noqa: E402
-                             QComboBox, QPushButton, QWidget)
+                             QComboBox, QWidget)
 
 import fb_mapwin                                           # noqa: E402
 import fb_meso_global                                      # noqa: E402
@@ -191,10 +191,6 @@ class ShippedOwner(QWidget):
         self.regional_boxology = QCheckBox(self)
         self.model_browser = StubModelPage(self)
         self._region_map_card = QWidget(self)
-        self._mb_page_btn = QPushButton(self)
-        self._mb_page_btn.setCheckable(True)
-        self._mb_map_btn = QPushButton(self)
-        self._mb_map_btn.setCheckable(True)
         self._show_model_browser(False)
 
     # --- recorded, not run -------------------------------------------------
@@ -263,6 +259,11 @@ _REAL_HOOKS = (
     "_conus_sector_label", "_ensure_visible", "_show_model_browser",
     "_MAPWIN_REGION_ROW", "_MESO_MENU_ROWS", "_ANALYSIS_CMD",
     "_CONUS_SECTORS",
+    # The handoff asks the row what it is drawing NOW: a United States
+    # sector outside the CONUS box, or a polar row, answers differently
+    # from the table of what the row can hold.
+    "_analysis_row_groups", "_ana_is_polar", "_ana_polar_cmd",
+    "_ana_polar_groups", "_ANA_POLAR_SCRIPT", "_FCST_POLAR_CMD",
 )
 for _name in _REAL_HOOKS:
     # getattr_static keeps a staticmethod a staticmethod.
@@ -550,7 +551,7 @@ def test_a_region_or_sector_change_under_the_globe_draws_no_chart(browse):
     p.region.setCurrentText("Europe")
     browse.check()
     p.region.setCurrentText("United States")
-    p.sector.setCurrentText("SPC: Southern Plains")
+    p.sector.setCurrentText("Southern Plains")
     browse.check()
     assert browse.web.urls == [jet] and browse.web.reloads == 0
     assert p._showing_globe() and p._globe_path == jet
@@ -624,7 +625,7 @@ def test_a_parked_rail_keeps_its_hour_across_a_product_click_and_now_goes_home(
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("region, sector, row, sector_label", [
     ("Europe", None, "eu", None),
-    ("United States", "SPC: Midwest", "conus", "MW"),
+    ("United States", "Midwest", "conus", "Midwest"),
 ])
 def test_chart_in_products_arms_the_row_and_fronts_the_model_page(
         browse, region, sector, row, sector_label):
@@ -667,7 +668,7 @@ def test_chart_in_products_arms_the_row_and_fronts_the_model_page(
     assert "500 mb Relative Vorticity" in said
     assert p.status.text().endswith(" " + said), \
         "Browse and the model page say different things"
-    assert mb.isVisibleTo(o) and o._mb_page_btn.isChecked(), \
+    assert mb.isVisibleTo(o) and o._mb_on_page, \
         "the model page is not in front"
     assert not o._region_map_card.isVisibleTo(o)
     assert not p._globe_playing, "the loop kept running under the handoff"
@@ -718,7 +719,7 @@ def test_save_and_capture_print_the_globe_under_the_product_on_it(browse):
         "the label below would name a product that is not on screen"
     browse.page.answer("window.FB_PRINT",
                        '{"png": "data:image/png;base64,AAAA", "keys": []}')
-    assert p.saved_look.currentData() == "minimal"
+    assert not hasattr(p, "saved_look"), "this view saves minimal, always"
     p.save_btn.click()
     browse.check()
     assert p.capture_view()

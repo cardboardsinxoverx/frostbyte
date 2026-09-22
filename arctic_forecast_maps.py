@@ -97,6 +97,10 @@ def _apply_patches(domain, model):
     arc._apply_region_patches(domain)      # Arctic extent + NH physics + stations
     fm.MODEL = model
     fm._apply_model_patches()              # fm reclaims all forecast data fetchers
+    # Every chart says which CYCLE it came out of, beside its valid time -- the
+    # same stamp fm.main() installs, which this driver never reaches because it
+    # runs fm's products directly (see weather_maps.RUN_STAMP_HOOK).
+    wm.RUN_STAMP_HOOK = fm._run_stamp_text
 
     # CRITICAL: fm's fetchers pull a hardcoded CONUS `BOX` for the NCSS/grib
     # request (wm.EXTENT only crops the DISPLAY — that's why apply_sector works

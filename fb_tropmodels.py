@@ -172,15 +172,16 @@ class TropicalModelBrowser(ModelBrowser):
         fhr = self._w("meso_fhr")
         return {
             "key": (spec["key"] + "|" + (self._run_shown or "-")) if spec else "tropical|none",
-            "mode": "Forecast", "modes": False, "map": False, "light_png": True,
+            "mode": "Forecast", "map": False, "light_png": True,
             "labels": {
                 "brand": "Tropical Models", "region": "Storm",
                 "quiet": "On demand · broadcast version",
                 "genhour": ("The broadcast version of this hour — the full "
                             "FrostByte plate, emblem and byline — as a file "
                             "of its own. It lands on the Preview tab."),
-                "genloop": ("The broadcast version of the hour window as a "
-                            "loop with an MP4. It lands on the Preview tab."),
+                "genloop": ("Pick the frames and the frame rate, then make "
+                            "the broadcast version of them as a loop with an "
+                            "MP4. It lands on the Preview tab."),
                 "build": ("Render the missing hours now, in the background; "
                           "the squares light as they land.")},
             "regions": regions,
@@ -201,6 +202,11 @@ class TropicalModelBrowser(ModelBrowser):
             "product": spec["product_label"] if spec else "",
             "hours": hours, "built": built, "skip": [],
             "step": self._step, "steps": list(fb_tm_rota.STEPS),
+            # the loop maker's two starting points: the fan's own cadence
+            # (multiples of it are what it offers) and the row's frame rate
+            "fan_step": int(self._step or 6),
+            "fps": ((self._w("meso_fps").text() if self._w("meso_fps") is not None
+                     else "") or "8"),
             "window": spec["window"] if spec else [0, fb_tm_rota.MAX_HOUR],
             "max_hour": fb_tm_rota.MAX_HOUR,
             "geo": None,
@@ -320,7 +326,9 @@ class TropicalModelBrowser(ModelBrowser):
                 self._pledged.add(spec["key"])
             self._aim(force=True)
         elif kind == "generate":
-            self._generate(str(ev.get("what") or ""), ev.get("hour"))
+            self._generate(str(ev.get("what") or ""), ev.get("hour"),
+                           lo=ev.get("lo"), hi=ev.get("hi"),
+                           step=ev.get("step"), fps=ev.get("fps"))
         elif kind == "save":
             self._save_hour(ev.get("hour"))
         elif kind == "fan":
@@ -363,9 +371,15 @@ class TropicalModelBrowser(ModelBrowser):
             return                   # _done carries on with an asked tick
         QTimer.singleShot(0, lambda: self.tick(asked=True))
 
-    def _generate(self, what="", hour=None):
+    def _generate(self, what="", hour=None, lo=None, hi=None, step=None,
+                  fps=None):
         """ON DEMAND: the launcher's own Meso Model run, aimed at what the
-        page shows. It makes a file (or a loop + MP4) on the Preview tab."""
+        page shows. It makes a file (or a loop + MP4) on the Preview tab.
+
+        A loop carries the reader's own pick — first frame, last frame,
+        cadence and frame rate, from the page's loop maker. That goes to
+        run_meso_loop, which makes it without moving the row's range slider;
+        the page is browsing the window the slider holds."""
         owner = self._owner
         run = getattr(owner, "on_run_meso", None)
         if not callable(run):
@@ -380,6 +394,12 @@ class TropicalModelBrowser(ModelBrowser):
         anim, fhr = self._w("meso_anim"), self._w("meso_fhr")
         if anim is not None:
             anim.setChecked(what == "fan")
+        if what == "fan" and (lo is not None or hi is not None
+                              or step is not None or fps is not None):
+            loop = getattr(owner, "run_meso_loop", None)
+            if callable(loop):
+                loop(lo=lo, hi=hi, step=step, fps=fps)
+                return
         if what != "fan" and fhr is not None:
             try:
                 h = int(hour) if hour is not None else self._hour

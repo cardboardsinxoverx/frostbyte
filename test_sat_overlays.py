@@ -94,9 +94,26 @@ def test_a_flash_lands_where_its_lon_lat_says():
     SM.paint_glm_on_image(img, _glm([-97.5], [37.5], [10]), ext, NOW)
     ptr = img.bits(); ptr.setsize(img.sizeInBytes())
     a = np.frombuffer(ptr, np.uint8).reshape(200, img.bytesPerLine() // 3, 3)[:, :200]
-    ys, xs = np.where((a != bg).any(axis=2))
+    # The strike clock sits in the bottom-left corner; the cross is up here.
+    ys, xs = np.where((a[:120] != bg).any(axis=2))
     assert abs(xs.mean() - 50) <= 4, xs.mean()      # 1/4 across from the west
     assert abs(ys.mean() - 50) <= 4, ys.mean()      # 1/4 down from the north
+
+
+def test_frames_carry_the_products_strike_clock():
+    """Earliest / mid / latest flash in the window, purple over red over
+    yellow, bottom left -- the column sat.py's rendered product carries."""
+    ext = [-100.0, -90.0, 30.0, 40.0]
+    bg = 60
+    img = SM._qimage_from_array(np.full((400, 600, 3), bg, np.uint8))
+    SM.paint_glm_on_image(img, _glm([-97.5, -96.0], [37.5, 38.0], [10, 200]),
+                          ext, NOW)
+    ptr = img.bits(); ptr.setsize(img.sizeInBytes())
+    a = np.frombuffer(ptr, np.uint8).reshape(400, img.bytesPerLine() // 3, 3)[:, :600]
+    corner = a[300:, :200].reshape(-1, 3).astype(int)
+    yellow = ((corner[:, 0] > 200) & (corner[:, 1] > 180) & (corner[:, 2] < 80)).sum()
+    purple = ((corner[:, 0] > 100) & (corner[:, 1] < 60) & (corner[:, 2] > 180)).sum()
+    assert yellow > 20 and purple > 20, (yellow, purple)
 
 
 def test_no_flashes_is_not_a_failure():
@@ -215,3 +232,169 @@ def test_the_overlays_are_part_of_what_is_showing():
     import inspect
     src = inspect.getsource(SM.SatSectorMapDialog._refresh_imagery)
     assert "glm_on, radar_on)" in src, "overlays are not in the fetch key"
+
+
+# --- a loop's worth of lightning, not a frame's ----------------------------
+# The flashes used to be ONE 300 s pull ending at the newest frame, handed to
+# every frame in the loop — and paint_glm_on_image draws only what fell in the
+# window ending at the frame it is drawing. So a 48-frame animation played four
+# hours of cloud with lightning on the last picture and nowhere else.
+def _loop_times(n, step_min=5, end=NOW):
+    return [end - dt.timedelta(minutes=step_min * (n - 1 - i)) for i in range(n)]
+
+
+def test_a_shallow_loop_keeps_the_products_own_window():
+    """Twelve frames is the default depth, and it costs few enough granules
+    that nothing has to be given up: the live map and the rendered product
+    draw the same 300 s of strikes."""
+    assert SM.glm_window_for(_loop_times(12)) == SM.GLM_PANEL_WINDOW_S
+    assert SM.glm_window_for(_loop_times(1)) == SM.GLM_PANEL_WINDOW_S
+
+
+def test_the_window_narrows_as_the_loop_deepens_and_then_stops():
+    """GLM granules are 20 s each, so full coverage of a deep loop is hundreds
+    of them. The window gives way before the coverage does — a minute of
+    strikes on EVERY frame beats five minutes on one — and it stops narrowing
+    at the floor rather than thinning away to nothing."""
+    w24 = SM.glm_window_for(_loop_times(24))
+    w48 = SM.glm_window_for(_loop_times(48))
+    assert SM.GLM_PANEL_WINDOW_S > w24 > w48 >= SM.GLM_PANEL_MIN_WINDOW_S
+    assert SM.glm_window_for(_loop_times(96)) == SM.GLM_PANEL_MIN_WINDOW_S
+    # and the budget is honoured on the way down
+    assert 24 * w24 / 20.0 <= SM.GLM_PANEL_GRANULES * 1.05
+
+
+def test_every_frame_of_a_loop_is_fetched_for(monkeypatch):
+    """The regression itself: the granules pulled have to reach the OLDEST
+    frame, not sit in the window ending at the newest one."""
+    times = _loop_times(24)
+    asked = {}
+
+    def _listing(name, end_dt, window_seconds):
+        asked["end"], asked["span"] = end_dt, window_seconds
+        # every granule the span covers, at the real 20 s cadence
+        out, t = [], end_dt - dt.timedelta(seconds=window_seconds)
+        while t <= end_dt:
+            out.append("s3://b/OR_GLM-L2-LCFA_G19_s%s0_e_c.nc"
+                       % t.strftime("%Y%j%H%M%S"))
+            t += dt.timedelta(seconds=20)
+        return out
+
+    got = {}
+    monkeypatch.setattr(SM, "_load_glm_granules",
+                        lambda urls, extent=None, keep_going=None:
+                        got.update(urls=list(urls)) or {"lon": [], "lat": [],
+                                                        "time": []})
+    import sat
+    monkeypatch.setattr(sat, "get_glm_files_window", _listing)
+
+    flashes, win = SM.fetch_glm_flashes_loop("GOES-East (GOES-19)", times)
+    assert flashes is not None
+    # the listing reaches the oldest frame...
+    assert asked["end"] == times[-1]
+    assert asked["span"] >= (times[-1] - times[0]).total_seconds()
+    # ...and every frame has granules of its own inside its window
+    starts = sorted(SM._glm_granule_start(u) for u in got["urls"])
+    for t in times:
+        assert any(t - dt.timedelta(seconds=win + 20) <= s <= t
+                   for s in starts), f"no GLM granule for the frame at {t}"
+
+
+def test_the_gaps_between_frames_are_not_downloaded(monkeypatch):
+    """A loop stepping five minutes with a one-minute window touches a fifth
+    of its span; reading the rest is four times the download for flashes no
+    frame draws."""
+    times = _loop_times(48)                     # window is at the floor here
+
+    def _listing(name, end_dt, window_seconds):
+        out, t = [], end_dt - dt.timedelta(seconds=window_seconds)
+        while t <= end_dt:
+            out.append("s3://b/OR_GLM-L2-LCFA_G19_s%s0_e_c.nc"
+                       % t.strftime("%Y%j%H%M%S"))
+            t += dt.timedelta(seconds=20)
+        return out
+
+    got = {}
+    monkeypatch.setattr(SM, "_load_glm_granules",
+                        lambda urls, extent=None, keep_going=None:
+                        got.update(n=len(urls)) or None)
+    import sat
+    monkeypatch.setattr(sat, "get_glm_files_window", _listing)
+    SM.fetch_glm_flashes_loop("GOES-East (GOES-19)", times)
+    whole_span = (times[-1] - times[0]).total_seconds() / 20.0
+    assert got["n"] < whole_span / 2, got["n"]
+    assert got["n"] <= SM.GLM_PANEL_GRANULES * 1.2
+
+
+def test_a_bird_with_no_lightning_mapper_still_reports_a_window():
+    """The caption needs the number whether or not there were flashes to draw."""
+    flashes, win = SM.fetch_glm_flashes_loop("Himawari-9", _loop_times(24))
+    assert flashes is None and win > 0
+
+
+def test_the_granule_stamp_is_read_the_way_sat_writes_it():
+    assert SM._glm_granule_start(
+        "s3://b/OR_GLM-L2-LCFA_G19_s20262440600000_e_c.nc") == dt.datetime(
+            2026, 9, 1, 6, 0, tzinfo=dt.timezone.utc)
+    assert SM._glm_granule_start("nonsense.nc") is None
+
+
+# --- echoes that track the loop -------------------------------------------
+def test_the_sweeps_are_chosen_nearest_the_frames_own_times(monkeypatch):
+    """The mosaics publish every two minutes, so the newest dozen reach back
+    twenty-four minutes. Under a four-hour satellite loop that is the same
+    recent echo field on every frame — radar that is not moving."""
+    import radar_mrms as RM
+
+    base = dt.datetime(2026, 9, 1, 4, 0, tzinfo=dt.timezone.utc)
+    names = ["MRMS_MergedReflectivityQCComposite_00.50_%s.grib2.gz"
+             % (base + dt.timedelta(minutes=2 * i)).strftime("%Y%m%d-%H%M%S")
+             for i in range(61)]           # 04:00 -> 06:00, every 2 minutes
+
+    class _R:
+        text = " ".join(names)
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(RM.requests, "get", lambda *a, **k: _R())
+    frames = _loop_times(24)                            # 04:05 -> 06:00
+    got = RM.mrms_files_near("MergedReflectivityQCComposite", frames, "")
+    stamps = [RM._parse_valid_time(n) for _u, n in got]
+    assert stamps == sorted(stamps), "sweeps came back out of order"
+    assert stamps[0] <= frames[0] + dt.timedelta(minutes=2)
+    assert stamps[-1] >= frames[-1] - dt.timedelta(minutes=2)
+    for f in frames:
+        assert min(abs((s - f).total_seconds()) for s in stamps) <= 120
+
+
+def test_a_capped_sweep_set_is_thinned_across_the_loop_not_off_its_end(monkeypatch):
+    """Each scan is a download and a ~98 MB decode, so the count is capped —
+    but a cap taken off the old end would put the whole loop back where it
+    started, with echoes bunched at the newest frames."""
+    import radar_mrms as RM
+
+    base = dt.datetime(2026, 9, 1, 2, 0, tzinfo=dt.timezone.utc)
+    names = ["MRMS_MergedReflectivityQCComposite_00.50_%s.grib2.gz"
+             % (base + dt.timedelta(minutes=2 * i)).strftime("%Y%m%d-%H%M%S")
+             for i in range(121)]                       # 02:00 -> 06:00
+
+    class _R:
+        text = " ".join(names)
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(RM.requests, "get", lambda *a, **k: _R())
+    frames = _loop_times(48)                            # 02:05 -> 06:00
+    got = RM.mrms_files_near("MergedReflectivityQCComposite", frames, "", limit=12)
+    stamps = [RM._parse_valid_time(n) for _u, n in got]
+    assert len(stamps) <= 12
+    assert stamps[0] <= frames[0] + dt.timedelta(minutes=4), stamps[0]
+    assert stamps[-1] >= frames[-1] - dt.timedelta(minutes=4), stamps[-1]
+
+
+def test_an_empty_time_list_is_not_a_listing(monkeypatch):
+    import radar_mrms as RM
+    monkeypatch.setattr(RM.requests, "get", lambda *a, **k: 1 / 0)
+    assert RM.mrms_files_near("MergedReflectivityQCComposite", [], "") == []

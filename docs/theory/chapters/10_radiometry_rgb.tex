@@ -83,7 +83,7 @@ and SEVIRI with the appropriate native band tokens and EUMETSAT ranges.
 
 The ``sandwich'' modulates a gamma-stretched visible image by an infrared
 color-table, so that cold convective tops are tinted while warm/clear scenes stay
-grey. With brightness temperature $T_c$ (\degC) and visible reflectance $v$,
+gray. With brightness temperature $T_c$ (\degC) and visible reflectance $v$,
 \begin{equation}
   w=\operatorname{clip}\!\Bigl(\frac{-20-T_c}{15},\,0,\,1\Bigr),\qquad
   \text{RGB}=v'\bigl[(1-w)+w\,\vv{C}_{\text{IR}}(T_c)\bigr],

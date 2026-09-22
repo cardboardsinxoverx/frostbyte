@@ -87,6 +87,147 @@ MODES = {
 
 ISOTHERM_C = 26.0        # the tropical-cyclone threshold, drawn on every mode
 
+# --- the fourth chart: MUR, the same ocean at 1 km -----------------------
+# The three above are departures, and OISST's quarter degree is the right
+# grain for a departure. It is the wrong grain for the OCEAN ITSELF: the Gulf
+# Stream's north wall, a Loop Current eddy, a cold wake two days old and an
+# upwelling front along a coast are all narrower than one OISST cell. JPL's
+# MUR analysis (GHRSST L4, 0.01 degree, daily) resolves them, and NOAA's
+# CoastWatch ERDDAP serves it openly and already subset -- so a basin plate
+# asks for every Nth point (a whole basin at 1 km is fifty million cells and
+# more pixels than the plate has), and says on the chart what N came to.
+# Evan picked it over the OSTIA on the wishlist, which needs a Copernicus
+# login, and over NOAA's two 5 km analyses.
+MUR_ERDDAP = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/jplMURSST41"
+MUR_MAX_COLS = 1800
+MODES["mur"] = {
+    "stem": "sst_mur_1km",
+    "title": "Sea Surface Temperature (MUR 1 km)",
+    "bar": "Sea surface temperature (°C)",
+}
+# atl_sst_currents' own SST palette (the surface-temperature ramp, read in
+# degrees C), copied rather than imported: that module builds it inside its
+# render, and the two absolute-SST charts have to be the same colors.
+_SST_STOPS = [
+    (-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"),
+    (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"),
+    (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"),
+    (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"),
+    (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"),
+    (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"),
+    (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"),
+    (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"),
+    (125, "#FFDDC1"), (130, "#FFFFFF")]
+
+
+def mur_stride(extent, max_cols=MUR_MAX_COLS):
+    """Every how-many 0.01 degree points a frame this wide can use."""
+    return max(1, int(np.ceil((extent[1] - extent[0]) / 0.01 / max_cols)))
+
+
+def mur_url(extent, stride):
+    w, e, so, no = extent
+    return (f"{MUR_ERDDAP}.nc?analysed_sst[(last)]"
+            f"[({so:.2f}):{stride}:({no:.2f})][({w:.2f}):{stride}:({e:.2f})]")
+
+
+def fetch_mur(extent):
+    """(lon1d, lat1d, sst2d in C, day string, stride) for a frame, or None."""
+    import tempfile
+    import netCDF4
+    import requests
+    stride = mur_stride(extent)
+    # MUR's grid ends at 179.99: a plate that runs to the dateline asks for
+    # what is there
+    ext = (max(extent[0], -179.99), min(extent[1], 179.99),
+           max(extent[2], -89.99), min(extent[3], 89.99))
+    try:
+        r = requests.get(mur_url(ext, stride), timeout=300)
+        r.raise_for_status()
+    except Exception as e:                                     # noqa: BLE001
+        log.error("MUR SST is not reachable on CoastWatch ERDDAP (%s).", e)
+        return None
+    tf = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
+    tf.write(r.content); tf.close()
+    try:
+        ds = netCDF4.Dataset(tf.name)
+        try:
+            sst = np.ma.filled(ds.variables["analysed_sst"][0].astype("float64"),
+                               np.nan)
+            lat = np.asarray(ds.variables["latitude"][:], dtype="float64")
+            lon = np.asarray(ds.variables["longitude"][:], dtype="float64")
+            tv = ds.variables["time"]
+            day = netCDF4.num2date(tv[0], tv.units)
+        finally:
+            ds.close()
+    finally:
+        os.unlink(tf.name)
+    if np.nanmax(sst) > 100.0:                  # kelvin, if a server ever sends it
+        sst = sst - 273.15
+    return lon, lat, sst, f"{day.year:04d}-{day.month:02d}-{day.day:02d}", stride
+
+
+def render_mur(output_path, basin="atl"):
+    """Today's ocean at the grain its features have, on the basin plate."""
+    import matplotlib.colors as mcolors
+    spec = MODES["mur"]
+    slug = plate_mod.basin_slug(basin)
+    rec = plate_mod.BASINS[slug]
+    got = fetch_mur(rec["extent"])
+    if got is None:
+        raise RuntimeError("MUR SST is not reachable, so there is no field "
+                           "to draw.")
+    lon, lat, sst, day, stride = got
+    plate = BasinPlate(slug, note_room=True)
+    ax = plate.ax
+    stops = [((v + 100.0) / 230.0, c) for v, c in _SST_STOPS]
+    full = mcolors.LinearSegmentedColormap.from_list("ga_temp_cmap", stops)
+    full_norm = mcolors.Normalize(vmin=-73.333, vmax=54.444)
+    # The SAME colors at the same temperatures, but only the ocean's stretch
+    # of the ramp (0-34 C): drawn on the whole -73..54 ramp the colorbar spent
+    # three quarters of its length on temperatures no sea has.
+    lo_c, hi_c = 0.0, 34.0
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        "ga_temp_ocean", full(full_norm(np.linspace(lo_c, hi_c, 256))))
+    norm = mcolors.Normalize(vmin=lo_c, vmax=hi_c)
+    # pcolormesh, not contourf: the point of this chart is the fronts, and a
+    # contour fill rounds a 3 degree jump across ten kilometres into bands
+    fill = ax.pcolormesh(lon, lat, np.ma.masked_invalid(sst), cmap=cmap,
+                         norm=norm, shading="nearest", zorder=1,
+                         rasterized=True)
+    have_iso = False
+    try:
+        iso = ax.contour(lon, lat, plate_mod.smooth(np.nan_to_num(sst, nan=0.0),
+                                                    sigma=2.0),
+                         levels=[ISOTHERM_C], colors="black", linewidths=1.6,
+                         zorder=3)
+        for lb in ax.clabel(iso, inline=True, fontsize=9,
+                            fmt=lambda v: f"{v:.0f}°C", colors="white"):
+            lb.set_path_effects(plate.text_outline)
+            lb.set_fontweight("bold")
+        have_iso = True
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("26 C isotherm not drawn (%s).", e)
+    plate.features()
+    plate.box(rec["ref_box"], label=rec["ref_name"])
+    notes = []
+    box_mean = plate_mod.ref_box_mean(sst, lon, lat, rec["ref_box"])
+    if box_mean is not None:
+        notes.append(f"{rec['ref_name']} mean {box_mean:.2f} °C.")
+    notes.append(f"JPL MUR analysis, a 0.01° (1 km) grid, shown every "
+                 f"{stride} km for a plate this wide: fronts, eddies, cold "
+                 f"wakes and coastal upwelling that a quarter-degree analysis "
+                 f"averages away.")
+    if have_iso:
+        notes.append("Black line: the 26 °C isotherm.")
+    plate.colorbar(fill, 0.065, 0.55, spec["bar"],
+                   ticks=np.arange(0, 35, 4), extend="both")
+    plate.note(" ".join(notes), x_frac=0.065, w_frac=0.87)
+    return plate.finish(f"{spec['title']} — {rec['pretty']}",
+                        "JPL MUR v4.1 (GHRSST L4) via NOAA CoastWatch ERDDAP",
+                        [f"MUR analysis {day}"], output_path)
+
+
 
 def _field(mode, extent, slug):
     """(field, stamps, note_bits, sst, day) for one mode, or (None, ...).
@@ -138,6 +279,8 @@ def render(mode, output_path, basin="atl"):
     """Draw one mode for one basin. Returns the path written."""
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; try: {', '.join(MODES)}")
+    if mode == "mur":
+        return render_mur(output_path, basin=basin)
     spec = MODES[mode]
     slug = plate_mod.basin_slug(basin)
     rec = plate_mod.BASINS[slug]

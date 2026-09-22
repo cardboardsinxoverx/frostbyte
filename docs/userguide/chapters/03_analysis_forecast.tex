@@ -65,14 +65,14 @@ globe still builds the product---which is what a click here does anyway.
 \menu{Region} and \menu{Sector} sit at the top of the rail. \menu{Region} opens on
 \menu{Global}; \menu{United States} carries the SPC sectors and the offshore boxes, and
 \menu{Australia}, \menu{Arctic} and \menu{Antarctica} carry their domains. The pair decides
-what \uikey{Chart in Products} arms and what a \menu{Broadcast (TV)} save renders.
+what \uikey{Chart in Products} arms.
 
 \begin{optbox}[Browse controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Global}         & Build a fresh global blend of the checked parameter now. With \emph{Auto} on you seldom need to (Section~\ref{sec:globe}).\\
-\uikey{Chart in Products} & Make the flat chart of what is on screen. It arms the \menu{Products} page's analysis row on this region, sector and parameter, puts the model page on that region's \menu{Analysis} side, and takes you there, one press of \uikey{Generate} away. It never presses \uikey{Generate} for you. On \menu{1000-500 mb Thickness} your \emph{Boxology} switch goes along, on or off.\\
+\uikey{Chart in Products} & Make the flat chart of what is on screen. It arms the \menu{Products} page's analysis row on this region, sector and parameter, puts the model page on that region's \menu{Analysis} side, and takes you there, one press of \uikey{Generate} away. It never presses \uikey{Generate} for you. On \menu{1000-500 mb Thickness} your \emph{Boxology} switch goes along, though the flat chart no longer needs it: it shades the boxes either way, with its air-mass origin layers.\\
 \uikey{Last}           & Reopen the newest globe on disk, whatever its parameter, with no refetch and no wait.\\
-\menu{Saved look} \; \uikey{Save} & How \uikey{Save} keeps the view. \menu{Minimal} sends a picture of the globe as it stands to the \menu{Preview} tab, where the deck's own \uikey{Save} files it. \menu{Broadcast (TV)} re-renders the checked parameter as a flat chart through the launcher, exactly as a \menu{Products} \uikey{Generate} would; watch the \menu{Jobs} bar. The view on screen is always the minimal one---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map.\\
+\uikey{Save} & Send a picture of the globe as it stands to the \menu{Preview} tab, where the deck's own \uikey{Save} files it. Always the minimal look, on screen and in what it keeps---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map. For the broadcast plate, \uikey{Generate} the chart on \menu{Products}, where the \menu{Saved look} dropdown lives.\\
 \uikey{Save to output folder} & At the right end of the time rail: keep the globe itself, as a page you can open and spin later, with whichever live layers were showing folded into the copy. It reads \uikey{$\checkmark$ Saved} afterward.\\
 \uikey{Fit}            & Put a drawn chart back to its framing. The globe is not a chart, so over it the button stays grayed out; double-click the globe to refit it instead.\\
 \uikey{Hide controls}  & Fold the parameter tabs away. \menu{Region}, \menu{Sector} and the live layers stay.\\
@@ -255,10 +255,15 @@ The \menu{Products} sub-tab is where maps are made: pick a region and a product,
 after the College of DuPage forecast page---a sidebar of choices down the left, the chart
 beside it with a player bar underneath. It opens on its \menu{Forecast} side.
 
-A row above the page, \menu{This half}, trades what the view shows. \uikey{Charts}
-is the page; \uikey{Region map} swaps in the \menu{World Region Picker}, where hovering a
-box says what that region carries and clicking one puts the model page on that region and
-brings it back (\uikey{Hide map} on the picker brings the page back too). \uikey{Rows}
+A row above the page holds the two sides, \uikey{Analysis} and \uikey{Forecast}, and the
+side you press is the side the page comes to. \menu{Analysis} shows the current analysis
+of the product you pick, already made and waiting on the page: no model, no run and no
+hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the
+hour window and the hour grid. The \menu{World Region Picker} takes the
+same half when you ask for it---\uikey{M}, or the \uikey{Region map} button in the
+chart's top-left corner---and there, hovering a box says what that region carries and
+clicking one puts the model page on that region and brings it back (\uikey{Charts} on the
+picker brings the page back without picking anything). \uikey{Rows}
 unfolds the per-region launcher column beside the page for what the page does not carry:
 the CONUS archive scroll, the round polar discs and the render overlays
 (Section~\ref{sec:analysismaps}). The \menu{Saved look} dropdown sits at the top of that
@@ -266,15 +271,14 @@ column.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Analysis} \; \uikey{Forecast} & Which side of the page you are on. \menu{Analysis} shows the current analysis of the product you pick, already made and on the page: no model, run or hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the hour window and the hour grid.\\
-\menu{Select Model} & Six models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}), and \menu{FrostByte Blend}. Each names its last forecast hour, and the same six ride as buttons across the top of the chart. The choice is CONUS-only; every other region's forecast is GFS.\\
-\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. CONUS-only, like the model.\\
+\menu{Select Model} & Grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why.\\
+\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
 \menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach.\\
-Product groups & The catalog as accordions, one group open at a time---the same menus the launcher rows carry.\\
+Product groups & The catalog laid out the way \menu{Global Analysis} lays out its parameters: every category on screen at once as a picker, and one list of products under it---the same menus the launcher rows carry. A list that runs by level is broken up by level headings (925, 850, 700\,mb\dots).\\
 Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now.\\
 \uikey{Generate this hour} & Render the hour on screen as a file, styled per \menu{Saved look}. Once an hour is up it names it: \uikey{Generate F024 as a file}.\\
-\uikey{Generate the loop + MP4} & Render the whole hour window as a loop with an MP4.\\
+\uikey{Generate the loop + MP4} & Asks which frames to animate---the first and the last of them, and every one in between or every second, third or fourth---and how many frames a second the loop plays and the MP4 is encoded at, typed into a box (a whole number, 1 to 10), and its \menu{Look}: \uikey{Broadcast}, \uikey{Minimal}, or \uikey{Both}, which makes one MP4 of each. The \menu{Look} row starts on your \menu{Saved look} and changes only this loop; the dropdown stays where you left it. It says how many frames that is and how long they run before you make them. The pick is the loop's alone: the hour window on the left, and what the background is building in it, do not move.\\
 \end{tabularx}
 \end{optbox}
 
@@ -302,7 +306,12 @@ only when one of them is on screen.
 
 While there is nothing to show yet, the sentence under the button says why: the chart is
 rendering, another chart is rendering first and yours is next, your own run is in flight,
-or the last render failed and the lane will try again in so many minutes.
+or the last render failed and the lane will try again in so many minutes. While a chart
+renders, the sentence counts the seconds and shows the engine's latest line, so a long
+render is visibly moving. A chart you click goes first: the background lanes hold their
+next start until it is on the page. Switching between \menu{Analysis} and
+\menu{Forecast} stops the side you left from loading, and a region picked on one side
+does not aim the other.
 \uikey{Render again} renders the chart on screen now, whatever its age, and the new one
 replaces it on the page. \uikey{Save this chart} (\uikey{D}) files the chart on screen in
 your output folder. The lane follows the same \menu{Auto-update} switch in
@@ -315,8 +324,8 @@ Timer bar & Drag the handle, or press anywhere on the bar, to move through the b
 \uikey{|$\blacktriangleleft$} \; \uikey{$\blacktriangleright$|} & Step to the previous or next built hour, wrapping at the ends (\uikey{$\leftarrow$} \uikey{$\rightarrow$}). \uikey{Home} and \uikey{End} go to the first and last built hour.\\
 \uikey{$\blacktriangleright$} & Play or stop the loop (\uikey{Space}).\\
 \uikey{$\ll$} \; \uikey{$\gg$} & Slower and faster (\uikey{$-$} \uikey{+}).\\
-The chart & The wheel zooms on the cursor, a drag pans, a double-click fits (\uikey{[} \uikey{]} zoom from the keyboard). The latitude and longitude under the cursor follow the pointer.\\
-Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which keeps the full-resolution frame on screen in your output folder.\\
+The chart & Always fitted to the pane: it does not zoom or pan, and the \menu{Sector} list is the way in closer. The charts on this page are drawn \emph{for} the pane---the same plate on fewer inches, so town names, contour labels and the header read at its size, with the empty matte trimmed away. The latitude and longitude under the cursor follow the pointer.\\
+Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which renders the hour on screen again as the full-size product (about fifteen seconds; its data is already on disk) and files it in your output folder. What you save is the 3600-pixel chart \uikey{Generate} makes, in your \menu{Saved look}, off the same model run---not the smaller picture drawn for the pane.\\
 \menu{Feature settings} & Loop rate, a dwell on the last frame, \menu{Auto-update} (the background pre-build, below), \menu{Fronts on the surface chart}, how many frames are kept decoded around the hour on screen, fading the corner buttons, and the hour window's start, end and step.\\
 \end{tabularx}
 \end{optbox}
@@ -325,7 +334,7 @@ Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{
 the \menu{World Region Picker}. Each region has its own row---category, product,
 \protect\uikey{Generate}---and the picker is live: hover a box to see what that region
 carries, click it to put the model page on that region. The \menu{Saved look} dropdown at
-the top is the same control the \menu{Global Analysis} panel carries.}{fig:products}
+the top decides how every file these rows generate is styled.}{fig:products}
 
 \section{Analysis maps by region}
 \label{sec:analysismaps}
@@ -353,14 +362,14 @@ planet, which is where \uikey{Chart in Products} lands from a \menu{Global} glob
 \begin{tipbox}
 \textbf{Eastern-Pacific basins.} \menu{EPAC} (the East Pacific out to $140\degree$W) and
 \menu{CPAC} (the Central Pacific, $140\degree$W to the dateline) draw the same product
-catalogue as the other ocean basins over the National Hurricane Center and Central Pacific
+catalog as the other ocean basins over the National Hurricane Center and Central Pacific
 Hurricane Center windows, using GOES-West water vapor for the $500\,$mb imagery. They are
 the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropical}.
 \end{tipbox}
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. On CONUS the thickness analysis also carries \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high, and hatching where the technique declines to say. It is transport, not a forecast, and a forecast hour never draws it. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. In every region, at analysis and at every forecast hour, the thickness chart also carries the boxology's shaded boxes and \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high (a high that is off the chart is an H over an italic \emph{u}; an air mass with no high to hang on goes unlabeled, and the census in the corner still counts it), and hatching where the technique declines to say. Its isobars run every 2\,mb (4 on the whole-planet frame), and an H or an L is stamped only where an isobar closes around it; one the edge of the image cuts off still counts. The surface chart stamps its own centers by the same rule, on the isobars it draws. Neither stamps a center over ground too high for a sea-level pressure to mean much: nothing above 2,500\,m, and between 1,500 and 2,500\,m only a system whose closed isobars reach four degrees across, which keeps a Great Basin high and drops a ring the size of the range it sits on. It is transport, not a forecast: on a forecast hour it is read off the model's own isobars and thickness lines, so it diagnoses that forecast and adds none of its own, and the key under the map says so. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
 \menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
@@ -405,8 +414,8 @@ Picking a new product aims it there at once. The rota is on unless you turn off
 
 The rota's frames are scratch in the minimal look, for browsing; none of them lands in
 your output folder. When you want a file, \uikey{Generate this hour}
-renders the hour on screen, and \uikey{Generate the loop + MP4} renders the whole window
-as a loop; both land on the \menu{Preview} tab. The \menu{Forecast Models} card behind
+renders the hour on screen, and \uikey{Generate the loop + MP4} renders the frames you
+pick, at the frame rate you pick; both land on the \menu{Preview} tab. The \menu{Forecast Models} card behind
 \uikey{Rows} holds the same recipe---the page is a second view of its pickers, not a copy.
 
 \begin{tipbox}

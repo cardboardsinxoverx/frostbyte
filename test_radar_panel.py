@@ -74,12 +74,15 @@ def test_dbz_bins_match_the_rendered_colortable():
 
 
 def test_echoes_above_the_top_bound_saturate_instead_of_wrapping():
-    """A 90 dBZ return is off the table's top. It must read as the strongest
-    color, not fall off the end into transparent or wrap to the bottom."""
-    top = rm.colorize_field(np.array([[74.0, 80.0, 200.0]], dtype='float32'))
-    assert tuple(top[0, 1]) == tuple(top[0, 0])
-    assert tuple(top[0, 2]) == tuple(top[0, 0])
-    assert top[0, 2, 3] == 255
+    """A 90 dBZ return is off the table's top. It must read as the over
+    color -- black past 75 dBZ since 2026-09-21 (Evan: "anything thats over 75
+    is black"), the colorbar's pointed end -- not fall off the end into
+    transparent or wrap to the bottom."""
+    top = rm.colorize_field(np.array([[74.0, 75.0, 80.0, 200.0]], dtype='float32'))
+    purple = tuple(int(rm._DBZ_COLORS[-1].lstrip('#')[j:j + 2], 16) for j in (0, 2, 4))
+    assert tuple(top[0, 0, :3]) == purple, "the top bin itself is still the top color"
+    for i in (1, 2, 3):
+        assert tuple(top[0, i]) == (0, 0, 0, 255), (i, top[0, i])
 
 
 def test_qpe_is_converted_to_inches_before_the_lookup():

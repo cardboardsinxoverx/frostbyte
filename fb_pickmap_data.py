@@ -111,8 +111,11 @@ def regions_at(lon, lat):
 
 
 WORLD_EXTENT = (-180, 180, -85, 85)
-REGION_IDLE = ("world region picker — hover a box, click to jump to that "
-               "product row · scroll to zoom, drag to pan")
+# "that product row" was this map's first job, before the Charts page took
+# the half and hid the launcher rows: a click lands on the page now (see the
+# window's _on_region_picked), and the card's own hint has said so since.
+REGION_IDLE = ("world region picker — hover a box, click to put the Charts "
+               "page on that region · scroll to zoom, drag to pan")
 
 # --------------------------------------------------------------------------
 # State Maps — the state picker
@@ -412,4 +415,7 @@ CHIP_TIPS = {
     "Hydrology": "NWM/NWPS river flood status · streamflow · single-gauge "
                  "hydrographs · seabed bathymetry",
     "Snow": "SNODAS depth / SWE analysis · GFS Kuchera & 10:1 snowfall",
+    "Damage Reports": "what actually happened · local storm reports · SPC's "
+                      "filtered set · NWS damage surveys and rated tornado "
+                      "tracks",
 }

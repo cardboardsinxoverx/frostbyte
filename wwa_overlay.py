@@ -1479,11 +1479,15 @@ def _tag_polygon(ax, alert, color, extent, zorder, placed=None):
             else:
                 return False     # boxed in -- yield, the panel still has it
             placed.append((x, y, cw, ch))
-        ax.text(x, y, alert["tag"], ha="center", va="center",
-                fontsize=7, fontweight="bold", color="black", zorder=zorder,
-                transform=ccrs.PlateCarree(),
-                bbox=dict(boxstyle="round,pad=0.18", facecolor=color,
-                          edgecolor="black", linewidth=0.8, alpha=0.9))
+        t = ax.text(x, y, alert["tag"], ha="center", va="center",
+                    fontsize=7, fontweight="bold", color="black",
+                    zorder=zorder, transform=ccrs.PlateCarree(),
+                    bbox=dict(boxstyle="round,pad=0.18", facecolor=color,
+                              edgecolor="black", linewidth=0.8, alpha=0.9))
+        # The ground the chip names, whichever rung of the ladder it took:
+        # a viewer that keeps labels their size as it zooms holds the chip
+        # this far from the centroid on SCREEN (radar_nexrad's overlay).
+        t._fb_tie = (float(cen.x), float(cen.y))
         return True
     except Exception:
         return False
@@ -1629,6 +1633,8 @@ def _stamp_warning(ax, alert, color, extent, zorder, placed):
                                 edgecolor="black", linewidth=0.9, alpha=0.95))
         txt.set_path_effects([pe.withStroke(
             linewidth=1.8, foreground="white" if ink == "black" else "black")])
+        # The box edge the stamp stands on (see _tag_polygon's _fb_tie).
+        txt._fb_tie = (float(x), float(maxy if va == "bottom" else miny))
     except Exception:
         pass
 

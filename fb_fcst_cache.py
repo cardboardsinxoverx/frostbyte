@@ -1,5 +1,6 @@
 """Persistent on-disk cache of RAW forecast replies — the NCSS netCDF the
-THREDDS models answer with, and the GRIB2 the NOMADS filter returns.
+THREDDS models answer with, the GRIB2 the NOMADS filter returns, and (since
+2026-09-19) ECMWF's open-data messages, one entry each (fb_ecmwf_open).
 
 forecast_maps.py already caches within a process (_S2D_CACHE and friends), so
 one animation downloads each field once. Nothing survived the process, though:
@@ -47,7 +48,41 @@ CACHE_ROOT = ("" if DISABLED
               else (_ENV if _ENV else os.path.join(_CACHE_DIR, "forecast")))
 
 MAX_AGE_HOURS = 48.0      # a cycle older than this is not worth the disk
+# ...and A CEILING, since 2026-09-19. The age rule was enough while an entry
+# was a box NCSS had already cut (a few MB a window). fb_ecmwf_open keeps
+# ECMWF's messages, and open data has no server-side subsetting: every one is
+# the whole planet, about a megabyte, 1.2 GB for one thickness fan -- a few
+# products over a few cycles would be tens of GB inside the 48 hours. Past the
+# ceiling the least recently USED entries go first (lookup() touches what it
+# serves) until the tree is back under PRUNE_TO of it.
+# FROSTBYTE_FCST_CACHE_GB overrides; 0 or less means no ceiling.
+try:
+    MAX_BYTES = int(float(os.environ.get("FROSTBYTE_FCST_CACHE_GB", "8"))
+                    * 1e9)
+except ValueError:
+    MAX_BYTES = int(8e9)
+PRUNE_TO = 0.8
+# ...and SHORT LIVES for the analysis engines' entries (fb_ncss_cache), whose
+# top folders all start "ana-". A forecast cycle is replayed for two days; an
+# ANALYSIS is of the present hour and of no use once the hour has gone, and
+# the globe's whole-planet replies run to 368 MB apiece (2026-09-20). An entry
+# is never consulted outside its own hour, so two is already generous.
+# Hours, by folder-name prefix.
+SHORT_LIVED = {"ana-": 2.0}
 _pruned = False           # once-per-process opportunistic sweep
+
+
+def _cutoff_for(root, now, cutoff):
+    """The age cutoff for entries under `root`: the tree's own, or a short
+    life where the top folder's name asks for one."""
+    try:
+        top = os.path.relpath(root, CACHE_ROOT).split(os.sep)[0]
+    except ValueError:
+        return cutoff
+    for prefix, hours in SHORT_LIVED.items():
+        if top.startswith(prefix):
+            return max(cutoff, now - hours * 3600.0)
+    return cutoff
 
 
 def key(model, run, kind, parts, ext="bin"):
@@ -121,22 +156,40 @@ def prune(max_age_hours=MAX_AGE_HOURS):
     now = time.time()
     cutoff = now - max_age_hours * 3600.0
     n = freed = 0
+    kept = []                                       # (mtime, size, path)
     for root, _dirs, files in os.walk(CACHE_ROOT, topdown=False):
+        cut = _cutoff_for(root, now, cutoff)
         for fn in files:
             f = os.path.join(root, fn)
             try:
                 st = os.stat(f)
                 stale = (st.st_mtime < (now - 3600.0) if ".part-" in fn
-                         else st.st_mtime < cutoff)
+                         else st.st_mtime < cut)
                 if stale:
                     os.remove(f)
                     n += 1
                     freed += st.st_size
+                elif ".part-" not in fn:
+                    kept.append((st.st_mtime, st.st_size, f))
             except OSError:
                 pass
         if root != CACHE_ROOT:
             try:
                 os.rmdir(root)                      # only succeeds when empty
+            except OSError:
+                pass
+    total = sum(sz for _m, sz, _f in kept)
+    if MAX_BYTES > 0 and total > MAX_BYTES:
+        # least recently used first, and never what the last ten minutes
+        # touched: that is a fan being built right now
+        for mtime, sz, f in sorted(kept):
+            if total <= MAX_BYTES * PRUNE_TO or mtime > now - 600.0:
+                break
+            try:
+                os.remove(f)
+                n += 1
+                freed += sz
+                total -= sz
             except OSError:
                 pass
     return n, freed
@@ -153,7 +206,9 @@ def prune_once():
         n, freed = prune()
         if n:
             logging.info(f"    Forecast cache: dropped {n} entry(s) past "
-                         f"{MAX_AGE_HOURS:.0f} h ({freed / 1e6:.0f} MB).")
+                         f"{MAX_AGE_HOURS:.0f} h or over the "
+                         f"{MAX_BYTES / 1e9:.0f} GB ceiling "
+                         f"({freed / 1e6:.0f} MB).")
     except Exception:
         pass
 

@@ -203,6 +203,10 @@ class BasinPlate:
         self.ax.set_facecolor(SEA_FILL)
         self.ax.set_extent(self.extent, crs=ccrs.PlateCarree())
 
+        # What lands in the bottom margin, so finish() can centre it under
+        # the map (see _centre_bottom_furniture).
+        self._bar_items = []
+        self._note_items = []
         self.text_outline = [patheffects.Stroke(linewidth=2.5, foreground="black"),
                              patheffects.Normal()]
         self.line_outline = [patheffects.Stroke(linewidth=1.5, foreground="black"),
@@ -290,15 +294,21 @@ class BasinPlate:
         base = 0.30 + self.note_in
         panel_y, panel_h = base / fh, 0.90 / fh
         cax_y, cax_h = (base + 0.35) / fh, 0.19 / fh
-        fig.add_artist(FancyBboxPatch(
+        # NO CYAN RING (Evan, 2026-09-20: "the colorbar doesnt need the cyan
+        # ring/box around it"). The panel stays -- it is what keeps the tick
+        # labels off the map's own background -- but edgeless, so what reads
+        # as a bar is the bar. The note panel below keeps its outline: it is
+        # a block of prose and wants an edge to be a block.
+        panel = FancyBboxPatch(
             (self.x0 + (x_frac - 0.017) * self.w, panel_y),
             (w_frac + 0.034) * self.w, panel_h,
             boxstyle="round,pad=0,rounding_size=0.008",
             transform=fig.transFigure, facecolor=GLASS_FILL, alpha=0.85,
-            edgecolor=GLASS_ACCENT, linewidth=1.5, zorder=30.5,
-            mutation_aspect=0.5))
+            edgecolor="none", zorder=30.5, mutation_aspect=0.5)
+        fig.add_artist(panel)
         cax = fig.add_axes([self.x0 + x_frac * self.w, cax_y,
                             w_frac * self.w, cax_h], zorder=31)
+        self._bar_items += [panel, cax]
         kw = {}
         if extend:
             kw["extend"] = extend
@@ -307,8 +317,7 @@ class BasinPlate:
         if fmt is not None:
             kw["format"] = fmt
         cb = fig.colorbar(mappable, cax=cax, orientation="horizontal", **kw)
-        cb.outline.set_edgecolor(GLASS_ACCENT)
-        cb.outline.set_linewidth(1.2)
+        cb.outline.set_visible(False)      # ...nor a rim on the bar itself
         cax.tick_params(colors="white", labelsize=9)
         for t in cax.get_xticklabels():
             t.set_fontweight("bold")
@@ -349,19 +358,73 @@ class BasinPlate:
         lines = lines[:max_lines]
         panel_h = (0.46 if len(lines) < 2 else 0.70) / fh
         panel_y = 0.26 / fh
-        fig.add_artist(FancyBboxPatch(
+        panel = FancyBboxPatch(
             (self.x0 + (x_frac - 0.012) * self.w, panel_y),
             (w_frac + 0.024) * self.w, panel_h,
             boxstyle="round,pad=0,rounding_size=0.008",
             transform=fig.transFigure, facecolor=GLASS_FILL, alpha=0.85,
             edgecolor=GLASS_ACCENT, linewidth=1.2, zorder=30.5,
-            mutation_aspect=0.5))
+            mutation_aspect=0.5)
+        fig.add_artist(panel)
+        self._note_items.append(panel)
         step = panel_h / (len(lines) + 1)
         for i, line in enumerate(lines):
-            fig.text(self.x0 + x_frac * self.w,
-                     panel_y + panel_h - (i + 1) * step, line, color="white",
-                     fontsize=fs, fontweight="bold", va="center", ha="left",
-                     path_effects=self.text_outline, zorder=31)
+            self._note_items.append(fig.text(
+                self.x0 + x_frac * self.w,
+                panel_y + panel_h - (i + 1) * step, line, color="white",
+                fontsize=fs, fontweight="bold", va="center", ha="left",
+                path_effects=self.text_outline, zorder=31))
+
+    # --- bottom margin ----------------------------------------------------
+    @staticmethod
+    def _xspan(obj):
+        """(left, right) of one piece of bottom furniture, in figure x."""
+        pos = getattr(obj, "get_position", None)
+        if pos is not None and hasattr(obj, "set_position"):
+            p = pos()
+            if hasattr(p, "x0"):                 # an Axes' Bbox
+                return float(p.x0), float(p.x1)
+            return float(p[0]), float(p[0])      # a Text
+        return float(obj.get_x()), float(obj.get_x() + obj.get_width())
+
+    @staticmethod
+    def _xshift(obj, dx):
+        pos = getattr(obj, "get_position", None)
+        if pos is not None and hasattr(obj, "set_position"):
+            p = pos()
+            if hasattr(p, "x0"):
+                obj.set_position([p.x0 + dx, p.y0, p.width, p.height])
+            else:
+                obj.set_position((p[0] + dx, p[1]))
+            return
+        obj.set_x(obj.get_x() + dx)
+
+    def _centre_bottom_furniture(self):
+        """Centre the colorbar(s), and the note, under the MAP.
+
+        The bars are placed by fractions of the map width that each product
+        chose, and a product asking for one 38%-wide bar at 6.5% got it hard
+        against the left edge with half the strip empty beside it -- which is
+        what the eye reads as a chart that was not finished (Evan, 2026-09-20:
+        "center in the colorbar and legend"). Both looks, because the bottom
+        margin is the same in both; only the header differs.
+
+        The GROUP moves, not each piece: a two-bar plate keeps the order and
+        the spacing it laid out, and the note's lines travel with the panel
+        they sit in."""
+        mid = self.x0 + self.w / 2.0
+        for group in (self._bar_items, self._note_items):
+            if not group:
+                continue
+            spans = [self._xspan(o) for o in group]
+            dx = mid - (min(a for a, _ in spans) + max(b for _, b in spans)) / 2.0
+            if abs(dx) < 1e-4:
+                continue
+            for o in group:
+                try:
+                    self._xshift(o, dx)
+                except Exception:                 # noqa: BLE001
+                    pass
 
     # --- header + save --------------------------------------------------
     def finish(self, title, subtitle, stamps, output_path, dpi=150,
@@ -374,6 +437,7 @@ class BasinPlate:
         so a day of runs does not overwrite itself.
         """
         fig = self.fig
+        self._centre_bottom_furniture()
         now = datetime.now()
         now_utc = datetime.now(timezone.utc)
         stamps = [s for s in (stamps or []) if s]

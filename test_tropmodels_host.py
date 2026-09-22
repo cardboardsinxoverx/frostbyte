@@ -40,17 +40,22 @@ class Owner(QWidget):
         self.meso_cycle = combo(["latest"])
         self.meso_fhr = combo([str(h) for h in range(0, 127, 6)], editable=True)
         self.meso_rng = G.RangeSlider(0, 126, 6)
+        self.meso_fps = QLineEdit("8", self)
         self.meso_anim = G._switch("Animate")
         self._trop_auto_storms = [("WP242026", "DUJUAN", 60), ("AL072026", "GRETA", 45)]
         self._trop_auto_storms_at = 1.0
         self._runners = set()
         self.trop_models_prebuild = True
         self.ran = []
+        self.loops = []
         self.kept = []
 
     def on_run_meso(self):
         self.ran.append((self.meso_cycle.currentText(), self.meso_fhr.currentText(),
                          self.meso_anim.isChecked()))
+
+    def run_meso_loop(self, lo=None, hi=None, step=None, fps=None):
+        self.loops.append((lo, hi, step, fps))
 
     def _update_config(self, **kv):
         self.saved = kv
@@ -81,7 +86,9 @@ def _land(tm, tmp_path, run, hours, product="mslp_wind10"):
 
 def test_the_page_is_the_charts_page_with_its_furniture_renamed(host):
     s = host.payload()
-    assert s["modes"] is False and s["map"] is False and s["light_png"] is True
+    assert s["map"] is False and s["light_png"] is True
+    assert "modes" not in s, \
+        "the Analysis/Forecast pair left the page; there is nothing to hide"
     assert s["labels"]["brand"] == "Tropical Models" and s["labels"]["region"] == "Storm"
     assert s["region"] == "DUJUAN (WP242026)"
     assert [r["label"] for r in s["regions"]] == ["DUJUAN (WP242026)", "GRETA (AL072026)"]
@@ -133,6 +140,27 @@ def test_on_demand_runs_the_launchers_own_meso_model(host, tmp_path):
     host.apply_event({"kind": "generate", "what": "still", "hour": 6})
     host.apply_event({"kind": "generate", "what": "fan"})
     assert host._owner.ran == [("20260918 06Z", "6", False), ("20260918 06Z", "6", True)]
+
+
+def test_a_picked_loop_is_made_as_asked_and_moves_nothing(host, tmp_path):
+    """The loop maker on this page is the Charts page's — the same web page
+    with its furniture renamed — so a pick here goes the same way: to a run
+    of its own, not through the row's range slider, which is the window the
+    page is browsing."""
+    _land(host, tmp_path, "2026091806", [0, 6])
+    host.payload()
+    host.apply_event({"kind": "generate", "what": "fan", "lo": 12, "hi": 48,
+                      "step": 12, "fps": 5})
+    assert host._owner.loops == [(12, 48, 12, 5)]
+    assert host._owner.ran == [], "the row's own Generate ran as well"
+    assert host._owner.meso_rng.get() == (0, 126), "the page's window moved"
+
+
+def test_the_loop_maker_is_told_this_pages_cadence_and_rate(host):
+    host._step = "3"
+    host._owner.meso_fps.setText("15")
+    st = host.payload()
+    assert st["fan_step"] == 3 and st["fps"] == "15"
 
 
 def test_save_keeps_the_frame_on_screen(host, tmp_path):
@@ -278,3 +306,23 @@ def test_the_engine_draws_the_slim_header_only_when_lite(monkeypatch):
     meso_wpac._header(ax, "t", "b")
     assert plated, "the broadcast version lost its plate"
     plt.close(fig)
+
+
+def test_the_slim_header_moves_the_hour_into_the_blue_row(monkeypatch):
+    """Evan, 2026-09-19: "i decided to put the forecast hour in the blue text
+    part, can you remove it from the white text part of the title"."""
+    import meso_wpac
+    top, bottom = meso_wpac._hour_to_blue_row(
+        "HAFS-A \u2014 DUJUAN \u00b7 Sfc MSLP + 10-m wind (F012)",
+        "init 06z Sep 18 \u00b7 valid 1800Z Sep 18 2026")
+    assert "F012" not in top and top.endswith("10-m wind")
+    assert bottom == ("init 06z Sep 18 \u00b7 FH012 \u00b7 "
+                      "valid 1800Z Sep 18 2026"), "after the init it counts from"
+    # the cross section says more after the valid time, and keeps saying it
+    _, xs = meso_wpac._hour_to_blue_row(
+        "HAFS-A \u2014 DUJUAN W-E cross section (F108)",
+        "init 06z \u00b7 valid 1800Z \u00b7 RH fill \u00b7 \u03b8e contours")
+    assert xs.startswith("init 06z \u00b7 FH108 \u00b7 valid") and xs.endswith("contours")
+    # an analysis frame has no hour to move and is left exactly as it was
+    assert meso_wpac._hour_to_blue_row("HAFS-A \u2014 DUJUAN (analysis)", "init 06z") \
+        == ("HAFS-A \u2014 DUJUAN (analysis)", "init 06z")

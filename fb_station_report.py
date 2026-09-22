@@ -182,16 +182,18 @@ def taf_window(raw, now=None):
     from datetime import datetime, timezone
     if not raw:
         return None
+    # ONE clock for the parse and the reading: the header names a day of the
+    # month, and which month that is depends on when you are asking.
+    now = now or datetime.now(timezone.utc)
     try:
         import fb_taf
-        dec = fb_taf.decode_taf(raw)
+        dec = fb_taf.decode_taf(raw, ref=now)
     except Exception as e:                                    # noqa: BLE001
         print(f"[WARN] station report: TAF header unread ({e}).")
         return None
     if not dec or not dec.get("valid"):
         return None
     t0, t1 = dec["valid"]
-    now = now or datetime.now(timezone.utc)
     bits = []
     issued = dec.get("issued")
     if issued:

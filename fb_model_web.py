@@ -83,6 +83,13 @@ THEME_TOKEN = "__FB_THEME_CSS__"
 PROXY_WIDTH = 1600
 PROXY_QUALITY = 88
 PROXY_SUFFIX = ".web.jpg"
+# FULL CHROMA (4:4:4), since 2026-09-19. Pillow's default halves the color
+# resolution both ways, and a chart's type is exactly what that costs: a gold
+# town name with a dark halo on a red fill is three colors changing inside
+# two pixels, and at 4:2:0 the name came out smeared into the fill before the
+# canvas had shrunk it once more (Evan: "its hard to read the town names").
+# About a quarter more bytes; the decode time is the same.
+PROXY_SUBSAMPLING = 0
 
 # The page's palette, as CSS custom properties, from the SAME file the Qt
 # chrome reads (frostbyte_theme.json's "FrostByte" block). The page sits
@@ -198,6 +205,24 @@ def geo(png_path):
     return g
 
 
+def look(png_path):
+    """The look a frame says it was drawn in, off its own sidecar: 'pane' for
+    one drawn for the Charts page's pane (fb_pane: 0.7 of the plate's inches,
+    about 2000 px across), '' for a product -- which is every frame made before
+    that look, every engine that does not know it, and every chart with no map.
+
+    WHY ANYONE ASKS. A pane frame is a picture for a 630 px pane and must never
+    be handed out as the product: Save renders the hour again at full size
+    instead of copying it, and a Generate is never answered with a fan of
+    them. A frame that does not say is taken for the product it always was."""
+    try:
+        with open(str(png_path) + ".geo.json", "r", encoding="utf-8") as f:
+            g = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    return str(g.get("look") or "") if isinstance(g, dict) else ""
+
+
 def _neighbor_geo(path):
     """The fallback for a frame without a sidecar of its own; see geo()."""
     folder = os.path.dirname(path)
@@ -303,6 +328,17 @@ def has_proxy(png_path):
         return False
 
 
+def frame_label(h, unit="h"):
+    """What a fan's frame is CALLED: 'F024' for an hour, '+2:15' for a frame
+    of a sub-hourly fan, whose number counts minutes (forecast_maps
+    --fhr-unit min). One spelling for the host's status line, the saved
+    file's tag and -- mirrored in model_page.html's frameLabel -- the rail."""
+    h = int(h)
+    if unit == "min":
+        return f"+{h // 60}:{h % 60:02d}"
+    return f"F{h:03d}"
+
+
 def frame_url(png_path):
     """The file:// URL the page should draw for this frame — the proxy when
     it is ready, the full PNG until then (heavy, but a chart; the page's
@@ -331,7 +367,15 @@ def make_proxy(png_path, width=PROXY_WIDTH, quality=PROXY_QUALITY):
             rgb = im.convert("RGB")
         out = proxy_path(png_path)
         tmp = out + ".part"
-        rgb.save(tmp, "JPEG", quality=quality, optimize=True, progressive=True)
+        # An optimized progressive save is encoded into ONE buffer, and at
+        # full chroma a busy frame can outgrow Pillow's default for it
+        # ("broken data stream when writing image file"): room for the worst
+        # case, which is the raw pixels.
+        from PIL import ImageFile
+        ImageFile.MAXBLOCK = max(ImageFile.MAXBLOCK,
+                                 rgb.width * rgb.height * 3)
+        rgb.save(tmp, "JPEG", quality=quality, optimize=True, progressive=True,
+                 subsampling=PROXY_SUBSAMPLING)
         os.replace(tmp, out)
         return out
     except Exception as e:                                     # noqa: BLE001

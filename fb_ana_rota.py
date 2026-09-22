@@ -25,7 +25,13 @@ import os
 import re
 import time
 
-INDEX_NAME = "_analysis.json"
+# ".pane" since 2026-09-19: the charts filed here are drawn for the page's
+# pane (fb_pane, FB_PANE=1 in the lane) -- 0.7 of the plate's inches, so the
+# town names can be read at 630 px of height. The 3600 px frames the older
+# "_analysis.json" names are a different picture under the same argv, and a
+# new file is how they stop answering for it without a word added to any key.
+# frostbyte_gui._fan_index_path does the same for the forecast fans.
+INDEX_NAME = "_analysis.pane.json"
 
 # How long a built chart answers for its product. The CONUS row reads the
 # hourly RAP and the surface obs; every other row reads GFS, whose analysis
@@ -45,19 +51,168 @@ NO_WALK_GROUPS = ("Severe 14-Day",)
 
 _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 
+# CHARTS WHOSE PICTURE CHANGED UNDER AN UNCHANGED COMMAND LINE.
+#
+# Both rotas key what they built on the command that built it, which is right
+# for as long as the command is the whole recipe. It stops being the whole
+# recipe the day an ENGINE changes what a subcommand draws: the argv is the
+# same, so the frames rendered before the change answer for the chart after
+# it. For the analysis side that is an hour or three of the old picture; for a
+# forecast fan it is until the model's next cycle, and for a fan pinned to one
+# run (--run in the recipe, kept for ever) it is for good. From the desk that
+# is a change that "did nothing".
+#
+# So a subcommand listed here carries its epoch in BOTH keys (key() below and
+# frostbyte_gui.fan_key), and bumping it retires every frame of that chart at
+# once: the old records are simply never looked up again and leave with the
+# preview sweep. It says nothing about the command and is never passed to an
+# engine.
+#
+#   thickness  2026-09-19  the boxology boxes and the air-mass origin layers on
+#                          every region's analysis and at every forecast hour,
+#                          and H/L stamps only inside a closed isobar
+#              2026-09-19b the terrain guard took the plateau highs off it
+#              2026-09-19c the upwind margin is anchored at the seam: no more
+#                          trails racing along the frame edge on a chart whose
+#                          model and GFS disagree there
+#   mslp       2026-09-19  the surface chart's H/L stamps: closed isobar and
+#                          terrain guard (fb_pressure_centers)
+#   slpprecip, cprecip, ceil, vis
+#              2026-09-19  the same two rules on forecast_maps' stamped MSLP
+#                          overlay, which all four draw
+#   forecast_maps.py:mslp
+#              2026-09-19b the CONUS surface FORECAST had no H/L at all, so the
+#                          entry above retired its frames for a chart that had
+#                          not changed; now it stamps, by the same rule
+#   wind300, wind200
+#              2026-09-21  the jet cores wear the globe's colors (PFJ
+#                          yellow, STJ salmon), the weak-wind fade, and a
+#                          blended upper-air title no longer says ICON twice
+#              2026-09-21b the STJ floors came down from winter numbers (100
+#                          kt core at 300, 110 at 200) to 50 kt membership
+#                          and a 60/70 kt max, so an autumn STJ is marked
+#              2026-09-21c a jet max is RELATIVE: 10 kt above its col on the
+#                          membership floor, no core floor (shoulder bumps
+#                          lose their stars, bare 60-75 kt maxima gain them);
+#                          no dateline double stars; the PFJ/STJ ordering
+#                          veto stays in its own hemisphere
+#   wind500, wind700, wind850, wind925
+#              2026-09-21  a ramp of each level's own and the weak-wind fade
+#   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
+#              2026-09-21b same relative jet max
+#
+# A "script:subcommand" entry is ONE engine's chart and wins over the bare
+# subcommand for that engine. The bare word is every engine that answers to
+# it -- twelve of them answer to "mslp" -- and bumping it for a change to one
+# retires the other eleven's frames, which are already right, at up to an
+# hour and a half of rendering a fan.
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
+               "forecast_maps.py:mslp": "2026-09-19b",
+               "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
+               "ceil": "2026-09-19", "vis": "2026-09-19",
+               "wind300": "2026-09-21c", "wind200": "2026-09-21c",
+               "jet300": "2026-09-21b",
+               "wind500": "2026-09-21", "wind700": "2026-09-21",
+               "wind850": "2026-09-21", "wind925": "2026-09-21"}
+
+# ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
+#
+# Between a single product and the entire app sits the case that actually
+# keeps happening: an engine changes what it is BUILT FROM, and every chart it
+# draws moves at once while no other engine's does. Listing forty subcommands
+# would be forty chances to forget one, and EPOCH_ALL would re-render the
+# world to fix North America.
+#
+#   weather_maps.py 2026-09-19  the CONUS blend's high-res rung became the
+#                               RRFS 3 km -- aloft in place of the NAM nest,
+#                               at the surface in place of the HRRR -- so
+#                               every native CONUS analysis is drawn off a
+#                               different model than the frames on disk.
+#   forecast_maps.py 2026-09-19  the FrostByte Blend became a COMPOSITE --
+#                                 the RRFS 3 km feathered over the GFS rather
+#                                 than one model picked by lead -- so every
+#                                 blended frame is different DATA, and the
+#                                 ones built in the hour before that landed
+#                                 also carry the wrong model in their title
+#                                 (the title string was built before the
+#                                 fetch; see weather_maps.FRAME_MODEL_SWAP).
+#                                 The argv did not change with it, so without
+#                                 this they would answer for the new chart
+#                                 for ever -- and on a --run-pinned fan,
+#                                 literally for ever.
+#   forecast_maps.py 2026-09-20  every forecast product now says WHICH RUN
+#                                 drew it -- 'GFS INIT 00Z' ahead of the hour
+#                                 and the valid time, on the blue row and on
+#                                 the plate's chip. Only the surface chart
+#                                 carried it before, so every other frame on
+#                                 disk says when it is FOR and never when it
+#                                 was MADE. Furniture, not data -- but
+#                                 furniture on ONE engine's catalog, which is
+#                                 what this table is for rather than EPOCH_ALL.
+#   arctic/antarctica_forecast_maps.py
+#                    2026-09-20  the same stamp, on the two polar drivers that
+#                                 run fm's products without going through
+#                                 fm.main().
+SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
+                "forecast_maps.py": "2026-09-20-runstamp",
+                "arctic_forecast_maps.py": "2026-09-20-runstamp",
+                "antarctica_forecast_maps.py": "2026-09-20-runstamp"}
+
+# ...AND THE CHANGE THAT IS NOT ONE CHART.
+#
+# Some of what a frame shows is not the product at all -- it is the frame
+# around it. The minimal header is drawn for every chart this rota and the fan
+# rota build, so a change to it lands on all of them at once, and there is no
+# subcommand to list. EPOCH_ALL is that: a mark every key carries, bumped when
+# the furniture changes rather than the data.
+#
+# It is the expensive one. A per-chart bump retires one product's frames; this
+# retires the whole catalog and every fan, which is the rest of a day of
+# rendering -- so it is for a change you can see on every chart, and Evan says
+# so (2026-09-19, of the forecast hour leaving the white title: "re render them
+# now").
+#
+#   2026-09-19 the forecast hour reads once, in the blue row (FHxxx), and no
+#              longer in the title beside it
+EPOCH_ALL = "2026-09-19"
+
 
 def refresh_s(region_key):
     return REFRESH_S.get(region_key, DEFAULT_REFRESH_S)
 
 
+def epoch(argv):
+    """The epoch marks a command's key carries: the one every chart carries
+    (EPOCH_ALL) and this chart's own, if it has one (see CHART_EPOCH).
+
+    ``argv`` is the whole command, interpreter first; the subcommand is the
+    first argument after the script. An engine-wide mark (SCRIPT_EPOCH) rides
+    alongside them both, because "everything this program draws changed" is
+    its own kind of change. One engine's own entry ("script.py:subcommand")
+    wins over the subcommand's. A command too short to name a script is not a
+    chart and carries nothing."""
+    if len(argv) < 2:
+        return []
+    sub = str(argv[2]) if len(argv) > 2 else ""
+    script = os.path.basename(str(argv[1]))
+    marks = [f"@all-{EPOCH_ALL}"] if EPOCH_ALL else []
+    engine = SCRIPT_EPOCH.get(script)
+    if engine:
+        marks.append(f"@{script}-{engine}")
+    mark = CHART_EPOCH.get(f"{script}:{sub}") or CHART_EPOCH.get(sub)
+    if mark:
+        marks.append(f"@{mark}")
+    return marks
+
+
 def key(command):
     """The chart a command describes: the script and every argument, without
     the interpreter in front (the dev tree and the installed app run the same
-    chart with different pythons)."""
+    chart with different pythons), and the chart's epoch when it has one."""
     argv = [str(a) for a in (command or [])]
     if len(argv) < 2:
         return ""
-    return " ".join([os.path.basename(argv[1])] + argv[2:])
+    return " ".join([os.path.basename(argv[1])] + argv[2:] + epoch(argv))
 
 
 def reported(log_text):

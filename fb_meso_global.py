@@ -59,9 +59,10 @@ UA_PRODUCTS = {
     # plotting 925 at SECTOR scale on a chart — GFS carries the level fine,
     # and a world view is read at synoptic scale anyway. "If 925 is capable
     # keep it" — Evan, 2026-08-29.
+    # one ramp per level, the charts' own (weather_maps.WIND_LEVEL_CMAPS)
     "wind500":   (50000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 180),
-    "wind850":   (85000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 140),
-    "wind925":   (92500, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "wind850":   (85000, "wind_speed", "GnBu", "Wind Speed (kt)", 20, 140),
+    "wind925":   (92500, "wind_speed", "BuPu", "Wind Speed (kt)", 20, 120),
     "dew925":    (92500, "dewpoint", "BuGn", "Dewpoint (°C)", -30, 32),
     "tAdv925":   (92500, "temp_advection", "RdBu_r",
                   "Temperature Advection (K/hr)", -3, 3),
@@ -96,6 +97,33 @@ UA_PRODUCTS = {
                   "Temperature Advection (K/hr)", -3, 3),
     "divcon300": (30000, "divergence", "RdBu_r",
                   "Divergence (10⁻⁵/s)", -15, 15),
+    # The COD-menu rows (2026-09-19): same fills as their neighbors a level
+    # away, so the stack reads as one family.
+    "wind700":   (70000, "wind_speed", "YlGn", "Wind Speed (kt)", 20, 120),
+    "temp925":   (92500, "temperature", "RdYlBu_r",
+                  "Temperature (°C)", -24, 36),
+    "tAdv700":   (70000, "temp_advection", "RdBu_r",
+                  "Temperature Advection (K/hr)", -3, 3),
+    "vort700":   (70000, "vorticity", "seismic",
+                  "Vorticity (10⁻⁵/s)", -20, 20),
+    "vort850":   (85000, "vorticity", "seismic",
+                  "Vorticity (10⁻⁵/s)", -20, 20),
+    "fronto850": (85000, "frontogenesis", "RdBu_r",
+                  "Frontogenesis (K/100km/3hr)", -8, 8),
+    # The model's own omega, off the engine's side channel (wm.UA_WANT_OMEGA);
+    # RdBu so ascent is the red end. World tile only: the regional tiers
+    # carry no omega, so these ship no insets.
+    # The field minus the 1991-2020 normal for the date (fb_climo).
+    "hgtanom500": (50000, "height_anomaly", "RdBu_r",
+                   "Height Anomaly (dam vs 1991-2020)", -30, 30),
+    "tanom850":  (85000, "temp_anomaly", "RdBu_r",
+                  "Temperature Anomaly (°C vs 1991-2020)", -20, 20),
+    "omega500":  (50000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
+    "omega700":  (70000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
+    "omega850":  (85000, "vertical_velocity", "RdBu",
+                  "Vertical Velocity (μb/s, − = ascent)", -30, 30),
 }
 
 # The chart ladders' steps, for the colorbar ticks (arange(lo, hi, step)
@@ -108,6 +136,10 @@ UA_TICK_STEPS = {
     "fronto700": 0.3, "dew850": 2, "dew925": 2,
     "mAdv850": 0.2, "mAdv925": 0.25, "tAdv850": 0.25, "tAdv925": 0.25,
     "divcon300": 1,
+    "wind700": 10, "temp925": 3, "tAdv700": 0.25, "vort700": 1, "vort850": 1,
+    "fronto850": 0.4,
+    "omega500": 5, "omega700": 5, "omega850": 5,
+    "hgtanom500": 6, "tanom850": 4,
 }
 
 # The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
@@ -137,7 +169,9 @@ def supports(subcommand):
             or subcommand in SFC_EXTRA_PRODUCTS
             or subcommand in MISC_PRODUCTS
             or subcommand in SHEAR_PRODUCTS
-            or subcommand in PARAM_PRODUCTS)
+            or subcommand in PARAM_PRODUCTS
+            or subcommand in DUST_PRODUCTS
+            or subcommand in AQ_PRODUCTS)
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +257,7 @@ _TIME_TARGET = None       # aware target hour, or None = live (path untouched)
 _TIME_LEAD_H = 0          # hours ahead of NOW; 0 = the observed/archive side
 _TIME_HOURLY = None       # off-grid target's (cycle_dt, fhr) on NOMADS
 _TIME_MODEL = "blend"     # "blend" | "gfs" | "ecmwf" — see the block above
-_TIME_ECMWF = None        # ecmwf pick's (run_dt, fhr) on data.ecmwf.int
+_TIME_ECMWF = None        # ecmwf pick's (run_dt, fhr) in ECMWF's open data
 _EC_CONSENSUS = None      # blend-forecast consensus (run_dt, fhr) | False
 _EC_USED = False          # did the LAST blend actually mix ECMWF in?
 
@@ -237,11 +271,11 @@ _GFS_HOURLY_PUB = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/"
 _GFS_HOURLY_FILE = "gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}"
 _GFS_HOURLY_CYCLES = (0, 6, 12, 18)
 
-# ECMWF IFS open data (CC-BY-4.0): forecast_maps' own endpoints, restated
-# here because that module's URL builders read ITS model registry through a
-# process global this subprocess never sets. Byte-range fetch off the
-# .index sidecar — the whole global message costs ~1-2 MB, no filter CGI.
-_EC_BASE = "https://data.ecmwf.int/forecasts"
+# ECMWF IFS open data (CC-BY-4.0). The endpoints and the fetching are
+# fb_ecmwf_open's (the cloud mirrors before the throttled portal, one
+# kept-alive session, every message kept on disk); what stays here is the
+# posting grid the resolver walks. Byte-range fetch off the .index sidecar —
+# the whole global message costs ~1-2 MB, no filter CGI.
 _EC_CYCLES = (0, 12)
 _EC_STEP_H = 3            # posting grid to +144...
 _EC_COARSE_H = 6          # ...then this to +360
@@ -493,18 +527,27 @@ def _fetch_gfs_pwat_hourly(_extent):
 
 # ---------------------------------------------------------------------------
 # ECMWF IFS open data — the picker's second model, and the blend's forecast
-# consensus partner. forecast_maps' byte-range idiom (its URL builders read
-# that module's process globals, so the mechanics are restated here), the
-# engine's own small-GRIB decode, the hourly road's fold.
-def _ec_url(run, fhr):
-    return (f"{_EC_BASE}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/oper/"
-            f"{run:%Y%m%d%H}0000-{int(fhr)}h-oper-fc.grib2")
-
-
-def _ec_index_url(run, fhr):
-    """The open-data index sidecar REPLACES the '.grib2' suffix —
-    forecast_maps learned the other spelling 404s (2026-07-15)."""
-    return _ec_url(run, fhr)[: -len(".grib2")] + ".index"
+# consensus partner. The fetching is fb_ecmwf_open's, the module forecast_maps
+# reads the same files through: this used to be that module's OLD idiom
+# restated — the index, then one fresh connection per message, all of it
+# against data.ecmwf.int, nothing kept — which was measured there at 96 s of
+# wall clock for 14 s of work (2026-09-19; the portal throttles by address).
+# Here it is the engine's own small-GRIB decode and the hourly road's fold.
+def _ec_step_posted(run, fhr):
+    """Is step `fhr` of cycle `run` up on ANY open-data mirror? Asked of the
+    step's OWN index, not the cycle's step 0 (fb_ecmwf_open.posted): a cycle
+    posts its hours in order, and one that has started is not one that has
+    reached this lead — the resolver below has to walk on to the cycle
+    before it, as it always did. The index read here is kept (memory, then
+    disk), so the fetch that follows does not ask for it again. False on any
+    failure: an unreachable step is not a posted one."""
+    try:
+        import fb_ecmwf_open
+        return bool(fb_ecmwf_open.index(run, fhr))
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug("ECMWF posting probe: %s F%03d is not up (%s)",
+                      f"{run:%Y%m%d%H}", int(fhr), e)
+        return False
 
 
 def _resolve_ecmwf(target):
@@ -513,7 +556,6 @@ def _resolve_ecmwf(target):
     on the 3-hourly grid (6-hourly past +144), probed by the .index
     sidecar. None when no posted cycle lands there — the callers refuse in
     words rather than snap, exactly the hourly road's rule."""
-    import requests
     from datetime import datetime, timedelta, timezone
     key = target.replace(minute=0, second=0, microsecond=0)
     if key.tzinfo is None:
@@ -531,57 +573,28 @@ def _resolve_ecmwf(target):
                 continue
             if fhr > _EC_FINE_MAX_FHR and fhr % _EC_COARSE_H:
                 continue
-            try:
-                if requests.head(_ec_index_url(run, fhr), timeout=20,
-                                 allow_redirects=True).status_code == 200:
-                    return run, fhr
-            except Exception:                                  # noqa: BLE001
-                continue
+            if _ec_step_posted(run, fhr):
+                return run, fhr
     return None
 
 
 def _ec_msgs(run_fhr, selectors):
     """Selected messages of one open-data file, decoded and folded:
-    match `selectors` (param/levtype/levelist dicts) against the .index
-    sidecar, byte-range only those messages (~1-2 MB each, global 0.25°),
-    read with the engine's own small-GRIB reader, fold 0..360 onto the
-    blend's −180..180 run. None on any failure — callers degrade or
-    refuse, never guess."""
-    import json
+    `selectors` (param/levtype/levelist dicts) are matched against the
+    step's .index and only those messages come down (~1-2 MB each, global
+    0.25°) — fb_ecmwf_open's work, in index order, each one checked whole
+    and kept on disk — then read with the engine's own small-GRIB reader
+    and folded 0..360 onto the blend's −180..180 run. None on any failure,
+    a selector list the index does not answer included — callers degrade
+    or refuse, never guess."""
     import os
     import tempfile
-    import requests
     import weather_maps as wm
     run, fhr = run_fhr
-    url = _ec_url(run, fhr)
     path = None
     try:
-        idx = requests.get(_ec_index_url(run, fhr), timeout=60)
-        idx.raise_for_status()
-        picks = []
-        for line in idx.text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            for sel in selectors:
-                if all(str(e.get(k, "")) == str(v) for k, v in sel.items()):
-                    picks.append((int(e["_offset"]), int(e["_length"])))
-                    break
-        if not picks:
-            logging.warning("ECMWF open data: nothing in the index matched "
-                            "%s", selectors)
-            return None
-        blob = b""
-        for off, length in picks:
-            r = requests.get(url, timeout=180,
-                             headers={"Range":
-                                      f"bytes={off}-{off + length - 1}"})
-            r.raise_for_status()
-            blob += r.content
+        import fb_ecmwf_open
+        blob = fb_ecmwf_open.fetch(run, fhr, selectors)
         tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
         tf.write(blob)
         tf.close()
@@ -700,7 +713,8 @@ def _fetch_ecmwf_pwat_browse(_extent):
 def _ec_consensus_run():
     """The consensus partner's landing cycle, resolved once per build and
     remembered — including the answer 'no' (False), so a five-level
-    thickness build does not probe data.ecmwf.int five times to hear it."""
+    thickness build does not probe the open-data mirrors five times to
+    hear it."""
     global _EC_CONSENSUS
     if _EC_CONSENSUS is None:
         r = None
@@ -1000,7 +1014,12 @@ def _meta_valid():
     return t.strftime("%d %b %Y %HZ")
 
 
-def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
+NO_CLIMO = ("no climatology to subtract at this level (it is not one of the "
+            "normals that ship, and the one-time fetch from NOAA PSL has not "
+            "gone through — the Engine log says why)")
+
+
+def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh, hgt=None):
     """The chart's own variable dispatch, function for function — every
     branch mirrors generate_upper_air_map's `variable ==` ladder and calls
     the same engine function (pinned by test_meso_global's tripwire)."""
@@ -1022,6 +1041,32 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
         return temp - 273.15
     if variable == "theta_e":
         return wm.compute_theta_e(temp, rh, level_pa)
+    if variable in ("height_anomaly", "temp_anomaly"):
+        import fb_climo
+        from datetime import datetime, timezone
+        when = _TIME_TARGET or datetime.now(timezone.utc)
+        norm = fb_climo.normal_on_grid(
+            "hgt" if variable == "height_anomaly" else "air",
+            level_pa / 100.0, when, grid_x, grid_y)
+        # TWO WAYS THIS CHART HAS NOTHING TO SUBTRACT, AND THEY ARE NOT THE
+        # SAME TROUBLE. One is ours to wait out (the climatology is fetched
+        # once, ever, and that fetch has not gone through); the other is the
+        # model, which posted no heights at this level. Said as one message
+        # they sent a reader to NOAA PSL over a model's missing field.
+        if variable == "height_anomaly" and hgt is None:
+            raise RuntimeError("this frame's model posts no height field at "
+                               "this level, so there is no anomaly")
+        if norm is None:
+            raise RuntimeError(NO_CLIMO)
+        return wm.anomaly_display(
+            hgt, temp, norm, variable,
+            grid_res=abs(float(np.asarray(grid_x)[0, 1]
+                               - np.asarray(grid_x)[0, 0])))
+    if variable == "vertical_velocity":
+        if wm._UA_OMEGA is None:
+            raise RuntimeError("this frame's model posts no vertical "
+                               "velocity at this level")
+        return wm.omega_display(wm._UA_OMEGA)
     if variable == "divergence":
         return wm.compute_divergence(u, v, grid_y, grid_x)
     if variable == "frontogenesis":
@@ -1096,7 +1141,7 @@ def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
     for label, ext in INSETS:
         try:
             wm.EXTENT[:] = list(ext)
-            grid_x, grid_y, _h, u, v, temp, rh = wm.blend_upper_air_models(
+            grid_x, grid_y, hgt, u, v, temp, rh = wm.blend_upper_air_models(
                 level_pa, list(ext))
             if grid_x is None or u is None:
                 continue
@@ -1108,7 +1153,7 @@ def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
                 fm = dict(fmeta or {})
             elif variable is not None:
                 fld = _derive(variable, level_pa, grid_x, grid_y,
-                              u, v, temp, rh)
+                              u, v, temp, rh, hgt=hgt)
                 fm = dict(fmeta or {})
             src = getattr(wm, "_UA_SOURCE_TAG", "") or "GFS"
             out.append(_tile(
@@ -1654,22 +1699,43 @@ def build_product_tile(subcommand):
     import weather_maps as wm
     import us_weather_maps as us
     level_pa, variable, cmap, label, lo, hi = UA_PRODUCTS[subcommand]
+    # THE CLIMATOLOGY IS ASKED FIRST. It is the one input that can be missing
+    # for good (fetched once from NOAA PSL, and that server has its bad days),
+    # and _derive asks for it LAST — after the blend has pulled GFS, the RRFS
+    # nest and ICON-EU down the wire. An anomaly that cannot be drawn should
+    # cost a cache read to find out about, not a model fetch; the answer is
+    # memoized, so _derive's own ask a minute later is free.
+    if variable in ("height_anomaly", "temp_anomaly"):
+        import fb_climo
+        if not fb_climo.available(
+                "hgt" if variable == "height_anomaly" else "air",
+                level_pa / 100.0):
+            raise RuntimeError(NO_CLIMO)
     _release_engine(wm)
     try:
         _point_global(wm, us)
         when = _apply_time(wm, us)
-        grid_x, grid_y, hgt, u, v, temp, rh = _blend_upper(level_pa)
+        wm.UA_WANT_OMEGA = (variable == "vertical_velocity")
+        try:
+            grid_x, grid_y, hgt, u, v, temp, rh = _blend_upper(level_pa)
+        finally:
+            wm.UA_WANT_OMEGA = False
         if grid_x is None or u is None or v is None:
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
                 "unavailable)")
-        fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh)
+        fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh,
+                      hgt=hgt)
         src = _ua_source(when)
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
         step = UA_TICK_STEPS.get(subcommand, 0)
         fm = {"label": label, "lo": float(lo), "hi": float(hi),
               "ramp": _sample_cmap(cmap),
+              # which ends of the viewer's colorbar are pointed: the chart
+              # extends both, but RH is bounded 0-100 and has nowhere to go
+              "extend": ("neither" if variable == "relative_humidity"
+                         else "both"),
               "ticks": ([float(t) for t in
                          np.arange(lo, hi + step / 2.0, step)]
                         if step else [])}
@@ -1687,7 +1753,8 @@ def build_product_tile(subcommand):
             iso=iso, iso_unit=iso_unit, iso_step=iso_step,
             swax=_trace_shortwaves(grid_x, grid_y, u, v, hgt, level_pa))
         # single-model frames ship no insets (see build_tile)
-        t["_insets"] = ([] if _single_model() else
+        t["_insets"] = ([] if (_single_model()
+                               or variable == "vertical_velocity") else
                         _inset_tiles(level_pa, variable=variable, fmeta=fm))
         return t
     finally:
@@ -2047,7 +2114,7 @@ def _sfc_fringe(wm, ext, solo):
 
 def build_sfc_tile():
     """The surface analysis on the globe, the way the CONUS chart builds it:
-    RAP + HRRR + RTMA blended with GFS filling every ring beyond them
+    RAP + RRFS + RTMA blended with GFS filling every ring beyond them
     (blend_surface_models — the chart's own call, on the global extent), the
     measured obs folded INTO the grids by ingest_surface_obs exactly as the
     chart folds them, then shipped as: the GA temperature fill, 2-mb
@@ -2075,7 +2142,8 @@ def build_sfc_tile():
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
-            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
+                                    hires=not solo)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_p is None:
             raise RuntimeError(
@@ -2095,11 +2163,11 @@ def build_sfc_tile():
         v_ms = np.asarray(g_v, dtype="float64") / KT
         src = (f"{_model_sfc_base()} · no observations folded in"
                if solo else
-               f"RAP · HRRR · RTMA blended, {fringe} beyond · NDBC + METAR "
-               "assimilated") + when
+               f"{wm._SFC_BLEND_TAG} blended, {fringe} beyond · NDBC + "
+               "METAR assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
-        fm = {"label": "2 m Temperature (°F)",
+        fm = {"label": "2 m Temperature (°F)", "extend": "both",
               "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
               "ramp": _ga_temp_ramp(),
               "ticks": [float(t) for t in range(-40, 121, 10)]}
@@ -2131,7 +2199,7 @@ def build_sfc_tile():
                 t["_insets"] = [_tile(
                     gx2, gy2, np.asarray(u2, dtype="float64") / KT,
                     np.asarray(v2, dtype="float64") / KT,
-                    name="CONUS", source="RAP · HRRR · RTMA",
+                    name="CONUS", source=wm._SFC_BLEND_TAG,
                     field=t2, fmeta=fm, step_deg=0.1)]
         except Exception as e:                                 # noqa: BLE001
             logging.warning("surface CONUS inset skipped (%s)", e)
@@ -2171,8 +2239,11 @@ def emit_for(out_dir, subcommand):
                   "valid": _meta_valid()}))
     if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
                       + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS
-                      + SHEAR_PRODUCTS + PARAM_PRODUCTS):
+                      + SHEAR_PRODUCTS + PARAM_PRODUCTS + DUST_PRODUCTS
+                      + AQ_PRODUCTS):
         build = (build_thermo_tile if subcommand in THERMO_PRODUCTS else
+                 build_dust_tile if subcommand in DUST_PRODUCTS else
+                 build_aq_tile if subcommand in AQ_PRODUCTS else
                  build_composite_tile if subcommand in COMPOSITE_PRODUCTS
                  else build_shear_tile if subcommand in SHEAR_PRODUCTS
                  else build_param_tile if subcommand in PARAM_PRODUCTS
@@ -2232,8 +2303,30 @@ THERMO_PRODUCTS = ("sbcape", "mlcape", "mucape", "ncape", "dcape", "cape3",
                    "muli", "tropo")
 COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
                       "mueshear", "mleshear", "sbshear")
-SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh")
+SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh", "apptemp")
 MISC_PRODUCTS = ("pwat", "thickness")
+# NASA GEOS's dust TRACER (fb_geos): the one product here that is no model in
+# the rail's picker. It is keyed on the hour alone -- whichever of GFS or
+# ECMWF the page is on, the dust is GEOS's, and the tile's source line says
+# so. sub -> (fb_geos var, label, first rung (masked below), top of the ramp,
+# ticks).
+DUST_PRODUCTS = ("geosdust", "geosaod")
+_DUST_SPEC = {
+    "geosdust": ("dusmass", "Surface Dust (\u00b5g/m\u00b3)", 5.0, 500.0,
+                 [20, 50, 100, 200, 300, 400, 500]),
+    "geosaod": ("duexttau", "Dust Optical Depth", 0.05, 1.5,
+                [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]),
+}
+# NOAA's air-quality model (fb_aqm), the hour's PM2.5 and ozone. It is a
+# 5 km Lambert grid over North America and nothing else, so the WORLD tile is
+# shipped clear and the model rides as a 0.1 degree inset -- the same two-tile
+# shape the severe products use for their RAP half. sub -> (fb_aqm kind, top
+# of the viewer's linear ramp; anything past it wears the last color).
+AQ_PRODUCTS = ("aqpm", "aqo3")
+_AQ_SPEC = {"aqpm": ("pm25", 150.0), "aqo3": ("ozone", 120.0)}
+AQ_INSET_STEP = 0.1
+_DUST_RAMP = ("#f3ead2", "#e2c78a", "#d29d50", "#bb6c2e", "#96411d",
+              "#672315", "#3a110f")
 # AIR-MASS ORIGIN IS NOT ITS OWN GLOBE PRODUCT any more -- it is two layers on
 # the thickness page, switched in the viewer's own rack (_origin_layers). It
 # was a separate product for one afternoon, which bought two nearly identical
@@ -2259,7 +2352,17 @@ SHEAR_PRODUCTS = ("eshear", "shear1", "shear3", "shear6", "shear8")
 PARAM_PRODUCTS = ("esrh", "srh1", "srh3", "bunkers", "critang",
                   "srw02", "srw46", "srw911", "mnwind",
                   "lr75", "lr85", "lr3", "mixr", "mllcl", "mlcin",
-                  "thetaesfc")
+                  "thetaesfc",
+                  # the COD instability / shear rows, 2026-09-19
+                  "sbcin", "sblcl", "sbli", "shear500", "ehi1", "ehi3",
+                  # ...and the winter rows that are one stack's arithmetic
+                  "colmaxt", "kratio",
+                  # ...and the dynamic tropopause
+                  "pv2pres", "pv2theta",
+                  # COD's two glyph charts. The globe can carry their FILLS
+                  # (SBCAPE, 0-6 km shear) and no glyphs, so they are listed
+                  # here for the engine's sake and are not on Browse's menu.
+                  "crossover", "hodomap")
 
 
 def _ladder_fmeta(spec, cm):
@@ -2273,7 +2376,9 @@ def _ladder_fmeta(spec, cm):
     return {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
             "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                      for t in np.linspace(0.0, 1.0, 48)],
-            "ticks": lv}
+            "ticks": lv,
+            # masked below the first rung, open above the last
+            "extend": "max"}
 
 
 def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
@@ -2445,9 +2550,9 @@ def _severe_field(wm, sub, ext, catalog, layers_only=False):
 
     else:                                    # PARAM_PRODUCTS
         fam = spec["family"]
+        _thermo, _winds = wm.param_needs(fam)
         prof = _severe_stack(wm, ext, catalog, stride,
-                             thermo=(fam != "kine"),
-                             winds=fam.startswith("kine"))
+                             thermo=_thermo, winds=_winds)
         gx, gy = prof["lon"], prof["lat"]
         fld, du, dv, _src = wm._param_fields(sub, spec, prof, "GFS")
         if fld is None:
@@ -2790,7 +2895,8 @@ def build_sfc_extra_tile(sub):
         hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
-        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
+                                    hires=not solo)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_dp is None:
             raise RuntimeError(
@@ -2802,9 +2908,21 @@ def build_sfc_extra_tile(sub):
             fld = g_dp
             cm = wm.get_dewpoint_cmap()
             fm = {"label": "2 m Dewpoint (°F)", "lo": -20.0, "hi": 84.0,
+                  "extend": "both",
                   "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                            for t in np.linspace(0.0, 1.0, 48)],
                   "ticks": [float(t) for t in range(-20, 86, 10)]}
+        elif sub == "apptemp":
+            # Wind chill / heat index: the chart's own function over the
+            # same blend, on the surface analysis's temperature ramp.
+            fld = wm.apparent_temperature_f(g_temp, g_dp, g_u, g_v)
+            cm = wm.get_ga_temp_cmap()
+            fm = {"label": "Wind Chill / Heat Index (°F)", "lo": -40.0,
+                  "extend": "both",
+                  "hi": 120.0,
+                  "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                           for t in np.linspace(0.0, 1.0, 48)],
+                  "ticks": [float(t) for t in range(-40, 121, 20)]}
         else:
             fld = wm.rh_from_temp_dewpoint(g_temp, g_dp)
             fm = {"label": "2 m Relative Humidity (%)", "lo": 0.0,
@@ -2819,12 +2937,135 @@ def build_sfc_extra_tile(sub):
             name=GLOBAL_TILE_NAME,
             source=(f"{_model_sfc_base()} · no observations folded in"
                     if solo else
-                    f"RAP · HRRR · RTMA blended, {fringe} beyond · obs "
+                    f"{wm._SFC_BLEND_TAG} blended, {fringe} beyond · obs "
                     "assimilated") + when,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
             field=fld, fmeta=fm, step_deg=0.25)
     finally:
         _release_engine(wm)
+
+
+def dust_ramp(n=48):
+    """The chart's tan-to-umber scale as `n` stops for the viewer, which
+    paints LINEARLY from lo to hi. Dust is not linear -- most of a plume is
+    its faint end -- so the stops are taken at the SQUARE ROOT of the way
+    along: half the colors are spent on the first quarter of the range."""
+    from matplotlib.colors import LinearSegmentedColormap
+    cm = LinearSegmentedColormap.from_list("fb_dust", list(_DUST_RAMP), N=256)
+    return [[int(round(c * 255)) for c in cm(float(np.sqrt(t)))[:3]]
+            for t in np.linspace(0.0, 1.0, n)]
+
+
+def build_dust_tile(sub):
+    """GEOS dust over the whole planet at the page's hour: one OPeNDAP read
+    at every other node (0.5 x 0.625 degrees -- a dust plume is a synoptic
+    thing), resampled onto the 0.5 degree wire, clear below the first rung."""
+    from datetime import datetime, timezone
+    import fb_geos
+    var, label, floor, top, ticks = _DUST_SPEC[sub]
+    when = _TIME_TARGET or datetime.now(timezone.utc)
+    f = fb_geos.fetch(var, when, [-180.0, 180.0, -90.0, 90.0], stride=2,
+                      want_slp=False)
+    if f is None:
+        raise RuntimeError(
+            "NASA GEOS has no run on its server that reaches "
+            f"{when:%d %b %HZ} (it keeps about two weeks, and forecasts "
+            "240 hours from 00Z)")
+    gx, gy = _regular_mesh([-180.0, 180.0, -89.5, 89.5], 0.5)
+    # close the seam: GEOS's last column is 179.6875 E, the wire's is 180
+    lon = np.concatenate([f["lon2d"][0, :], [f["lon2d"][0, 0] + 360.0]])
+    vals = np.concatenate([f["vals"], f["vals"][:, :1]], axis=1)
+    sx, sy = np.meshgrid(lon, f["lat2d"][:, 0])
+    fld = _sample_regular(sx, sy, vals, gx, gy)
+    fld = np.where(np.isfinite(fld) & (fld >= floor), fld, np.nan)
+    fm = {"label": label, "lo": 0.0, "hi": float(top), "ramp": dust_ramp(),
+          "ticks": [float(t) for t in ticks]}
+    src = (f"{fb_geos.CREDIT} \u00b7 run {f['run']:%d %b %HZ} "
+           f"F{f['fhr']:03d} \u00b7 valid {f['valid']:%d %b %HZ}")
+    logging.info("global %s: field ready", sub)
+    return _tile(gx, gy, None, None, name=GLOBAL_TILE_NAME, source=src,
+                 field=fld, fmeta=fm, step_deg=0.5)
+
+
+def aq_ramp(pol, top, n=48):
+    """The EPA index's colors as the viewer's linear ramp: each stop wears
+    the color of the category its VALUE falls in, so the breakpoints land
+    where the index puts them rather than where an even ramp would."""
+    import fb_aqm
+    from matplotlib.colors import to_rgb
+    br = fb_aqm.AQI_BREAKS[pol]
+    out = []
+    for t in np.linspace(0.0, 1.0, n):
+        k = int(np.searchsorted(br, t * top, side="left"))
+        out.append([int(round(c * 255)) for c in to_rgb(fb_aqm.AQI_COLORS[k])])
+    return out
+
+
+def lambert_to_mesh(lon2d, lat2d, vals, step, reach=None):
+    """A curvilinear field onto the regular mesh a tile ships on: nearest
+    node, and NaN where no node is within `reach` degrees -- the mesh's
+    corners lie outside a Lambert domain and must stay clear."""
+    from scipy.spatial import cKDTree
+    lon2d, lat2d = np.asarray(lon2d), np.asarray(lat2d)
+    ext = [float(np.floor(lon2d.min())), float(np.ceil(lon2d.max())),
+           float(np.floor(lat2d.min())), float(np.ceil(lat2d.max()))]
+    gx, gy = _regular_mesh(ext, step)
+    coslat = np.cos(np.radians(lat2d))
+    tree = cKDTree(np.column_stack((lon2d.ravel() * coslat.ravel(),
+                                    lat2d.ravel())))
+    d, i = tree.query(np.column_stack((gx.ravel() * np.cos(np.radians(
+        gy.ravel())), gy.ravel())))
+    out = np.asarray(vals, dtype="float64").ravel()[i]
+    out[d > (reach if reach is not None else 1.5 * step)] = np.nan
+    return gx, gy, out.reshape(gx.shape)
+
+
+def build_aq_tile(sub):
+    from datetime import datetime, timedelta, timezone
+    import fb_aqm
+    kind, top = _AQ_SPEC[sub]
+    pol = fb_aqm.pollutant(kind)
+    when = _TIME_TARGET
+    if when is not None:
+        # the AQM's hour ENDS at its stamp; the page's hour is that stamp
+        when = when.replace(minute=0, second=0, microsecond=0)
+        if when <= datetime.now(timezone.utc) - timedelta(days=3):
+            raise RuntimeError("NOAA keeps about two days of its air-quality "
+                               "model online; this hour has left the server")
+    f = fb_aqm.hourly(kind, valid=when)
+    if f is None:
+        raise RuntimeError("NOAA's air-quality model has no posted run that "
+                           "reaches this hour (06Z and 12Z runs, 72 hours)")
+    # PM2.5 clears the lower half of Good, as the chart does. OZONE clears all
+    # of it: background ozone is 30-50 ppb everywhere, every hour, and on a
+    # globe (one opaque fill, no wash) that is a continent painted green.
+    good = fb_aqm.AQI_BREAKS[pol][0]
+    floor = good / 2.0 if pol == "pm25" else good
+    gx, gy, fld = lambert_to_mesh(f["lon2d"], f["lat2d"], f["vals"],
+                                  AQ_INSET_STEP)
+    fld = np.where(np.isfinite(fld) & (fld >= floor), fld, np.nan)
+    units = fb_aqm.KINDS[kind][2]
+    fm = {"label": f"{'PM2.5' if pol == 'pm25' else 'Ozone'} ({units})",
+          "lo": 0.0, "hi": float(top), "ramp": aq_ramp(pol, top),
+          "ticks": [0.0] + [float(b) for b in fb_aqm.AQI_BREAKS[pol]
+                            if b <= top],
+          "alpha": 0.8}
+    src = (f"{fb_aqm.CREDIT} \u00b7 run {f['run']:%d %b %HZ} "
+           f"F{f['fhr']:02d} \u00b7 the hour ending {f['valid']:%d %b %HZ} "
+           f"\u00b7 EPA index colors (an hour, not an AQI) \u00b7 North "
+           f"America only"
+           + ("" if pol == "pm25" else " \u00b7 Good air left clear"))
+    # The world tile carries the SAME field at the world's 0.5 degrees (clear
+    # everywhere the model is not): a tile with no finite node ships no
+    # fmeta, and the page would lose its title and its color bar with it.
+    wx, wy = _regular_mesh([-180.0, 180.0, -89.5, 89.5], 0.5)
+    world = _tile(wx, wy, None, None, name=GLOBAL_TILE_NAME, source=src,
+                  field=_sample_regular(gx, gy, fld, wx, wy), fmeta=fm,
+                  step_deg=0.5)
+    world["_insets"] = [_tile(gx, gy, None, None, name="AQM", source=src,
+                              field=fld, fmeta=fm, step_deg=AQ_INSET_STEP)]
+    logging.info("global %s: field ready", sub)
+    return world
 
 
 def build_pwat_tile():
@@ -2861,6 +3102,7 @@ def build_pwat_tile():
         pwat_in = np.asarray(pwat_mm, dtype="float64") / 25.4
         cm = wm.get_pwat_cmap()
         fm = {"label": "Precipitable Water (in)", "lo": 0.0, "hi": 3.0,
+              "extend": "max",
               "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
                        for t in np.linspace(0.0, 1.0, 48)],
               "ticks": [round(0.25 * k, 2) for k in range(0, 13)]}

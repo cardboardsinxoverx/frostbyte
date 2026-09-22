@@ -826,7 +826,10 @@ def save_bare_image(ax, title_top, title_bottom, out_path, required=False,
         key_h = _bare_rgb_key(ax, floor=h)
         xlocs, ylocs = _bare_graticule(ax)
         _bare_edge_labels(ax, xlocs, ylocs, floor=h + key_h + 0.02)
-        _bare_scale(ax, floor=h + key_h)
+        # The scale runs up the same edge the watermark now stands in, so it
+        # starts above the emblem rather than through it.
+        _bare_scale(ax, floor=max(h + key_h,
+                                  h + getattr(ax, "_fb_watermark_band", 0.0)))
         fig.canvas.draw()               # settle the narrowed box before cropping
         from matplotlib.transforms import Bbox
         fw, fh = fig.get_size_inches()
@@ -870,7 +873,11 @@ def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
     try:
         from fb_watermark import draw_map_watermark
         if draw_map_watermark:
-            draw_map_watermark(ax)
+            # The same corner rule the header stamps by (see
+            # _frost_title_header) -- this is the fallback for a product that
+            # never went through it, and the two must not disagree about which
+            # corner the mark is in.
+            draw_map_watermark(ax, corner=('br' if simple_style() else 'bl'))
     except Exception:
         pass
 
@@ -1003,13 +1010,25 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # stands 10% of the axes tall on 2.5% of padding, and the bar is deeper than
     # that padding -- so the mark was being cut off at the ankles. pad_frac is
     # in units of the emblem's own height, hence the divide.
+    #
+    # BOTTOM RIGHT IN THE SIMPLE LOOK. That picture IS the product -- it is the
+    # one that travels -- and its bottom left is the busiest corner it has: the
+    # provider attribution sits there (a licence term, not decoration) and the
+    # GLM strike-time stamps land there too. The right is clear below the
+    # colour scale, which _bare_scale then starts above so the two never share
+    # the corner. The plate keeps the mark on the left, where its own furniture
+    # leaves room.
     try:
         from fb_watermark import draw_map_watermark
         _wm_frac = 0.10
+        _wm_corner = 'br' if simple_style() else 'bl'
         # Kept on the axes: save_bare_image draws the strip after this and has
         # to lift the emblem off it, and by then this is the only handle on it.
         ax._fb_watermark = draw_map_watermark(
-            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac)
+            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac,
+            corner=_wm_corner)
+        # What the emblem takes out of the right edge, for the scale to clear.
+        ax._fb_watermark_band = (_wm_frac * 1.25 if _wm_corner == 'br' else 0.0)
     except Exception:
         pass
 
@@ -1186,13 +1205,50 @@ logging.basicConfig(level=logging.INFO,
 # Resolve relative to this file/bundle, not the (unknown) working directory.
 INTERSTATES_SHP = resource_path('shapefiles', 'tl_2023_us_primaryroads.shp')
 
-# --- Pre-load Shapefiles (Optimization) ---
-try:
-    _road_reader = shpreader.Reader(INTERSTATES_SHP)
-    GLOBAL_ROAD_GEOMS = list(_road_reader.geometries())
-except Exception as e:
-    logging.warning(f"Could not load interstate shapefile: {e}")
-    GLOBAL_ROAD_GEOMS = []
+# --- Road shapefiles, read WHEN A ROAD IS FIRST DRAWN ---
+# These two lists used to be filled here, at import: 17,000 interstate
+# segments and the 56,000 records of Natural Earth's world roads, 1.5 s in
+# every process that imports this module. weather_maps imports it for the city
+# list, so that was 1.5 s of every analysis chart and of the first frame of
+# every block of a forecast fan -- and the Charts page renders all of them
+# with --no-roads (measured 2026-09-20: a 9.4 s forecast frame, 1.6 s of it
+# here). They are still lists and still these names; they fill themselves the
+# first time anything asks what is in them.
+class _LazyGeoms(list):
+    """A list that reads its shapefile the first time it is looked at."""
+
+    def __init__(self, loader, what):
+        super().__init__()
+        self._loader, self._what, self._loaded = loader, what, False
+
+    def _load(self):
+        if not self._loaded:
+            self._loaded = True
+            try:
+                super().extend(self._loader())
+            except Exception as e:
+                logging.warning(f"Could not load {self._what}: {e}")
+
+    def __bool__(self):
+        self._load()
+        return super().__len__() > 0
+
+    def __len__(self):
+        self._load()
+        return super().__len__()
+
+    def __iter__(self):
+        self._load()
+        return super().__iter__()
+
+    def __getitem__(self, i):
+        self._load()
+        return super().__getitem__(i)
+
+
+GLOBAL_ROAD_GEOMS = _LazyGeoms(
+    lambda: list(shpreader.Reader(INTERSTATES_SHP).geometries()),
+    "interstate shapefile")
 
 # --- International major-road overlay (Natural Earth 10m) -------------------
 # The TIGER file above is US-only, so on the international satellite sectors
@@ -1202,17 +1258,15 @@ except Exception as e:
 # Beltway / expressway) -- the interstate equivalent -- cached once as
 # (geometry, bounds) tuples so each view is a cheap bbox filter, not a re-read.
 INTL_ROADS_SHP = resource_path('shapefiles', 'ne_10m_roads.shp')
-try:
-    GLOBAL_MAJOR_ROAD_GEOMS = [
+GLOBAL_MAJOR_ROAD_GEOMS = _LazyGeoms(
+    lambda: [
         (r.geometry, r.geometry.bounds)
         for r in shpreader.Reader(INTL_ROADS_SHP).records()
         if r.geometry is not None
         and (r.attributes.get('type') in ('Major Highway', 'Beltway')
              or r.attributes.get('expressway') == 1)
-    ]
-except Exception as e:
-    logging.warning(f"Could not load international roads shapefile: {e}")
-    GLOBAL_MAJOR_ROAD_GEOMS = []
+    ],
+    "international roads shapefile")
 
 
 def draw_major_roads_intl(ax, bounds=None, white_lw=0.5, black_lw=1.0, max_span=120.0):
@@ -2084,7 +2138,14 @@ CUSTOM_REGIONS = {
     # GOES-East images cleanly on its CONUS (CMIPC) scan -- all lie east of -110.5,
     # well inside East's good view -- and get the full-native-res + MRMS radar
     # treatment via US_REGIONAL_CROPS below. The 3 WESTERN SPC sectors (nw/sw/gb)
-    # go to GOES-West instead (see WEST_HEMI_REGIONS); the composite covers all 11.
+    # go to GOES-West instead (see WEST_HEMI_REGIONS).
+    #
+    # CLI ONLY since 2026-09-20. The Satellite page used to list these beside the
+    # COD regions above, which meant two overlapping sets of the same places under
+    # names a menu could not tell apart ("Midwest" and "SPC: Midwest", half a state
+    # apart). The page kept the COD set; --region still takes these, and they are
+    # what to reach for when a crop has to line up pixel-for-pixel with a
+    # mesoanalysis chart.
     'east_nplains': [-110.50, -83.50, 38.00, 51.00],
     'east_cplains': [-108.50, -86.00, 31.75, 44.00],
     'east_splains': [-110.00, -85.00, 25.25, 39.50],
@@ -2182,7 +2243,8 @@ WEST_HEMI_REGIONS = {
     'west_alaska': [-170, -134, 51, 71],         # Alaska + Aleutians (limb-distorted N.)
 
     # SPC mesoanalysis sectors, GOES-West single-bird: the 3 WESTERN SPC sectors
-    # (same boxes as weather_maps.py SPC_SECTORS nw/sw/gb). They extend east PAST
+    # (same boxes as weather_maps.py SPC_SECTORS nw/sw/gb). CLI only since
+    # 2026-09-20, for the reason above the east_ block. They extend east PAST
     # the GOES-West PACUS scan's tilted limb (~-105/-108), so rather than a no-data
     # wedge they ride the GOES-West FULL DISK feed and index-crop to the exact SPC
     # box in native geostationary projection -- same mechanism as Hawaii/E.Pac/
@@ -5364,7 +5426,28 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 # overlap across the interior, so we hand the western third to GOES-West and the
 # eastern two-thirds to GOES-East, feathered across a seam near 100°W where both
 # are still well-resolved and the ABI IR/WV bands are cross-calibrated.
-COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
+# WHICH BIRD OWNS A PIXEL IS GEOMETRY. It used to be a longitude per sector --
+# a hand-set `seam` with a four-degree feather either side of it -- and that was
+# wrong twice over. The lines were east of the meridian where the two views
+# actually cross (100 W against 106 W for East+West), so a strip the eastern
+# bird saw better was being handed to the western one; and eight degrees of
+# crossfade is eight degrees of ground where the same cloud is drawn TWICE,
+# because at these view angles a 10 km top is thrown some 15 km off its ground
+# position, in opposite directions by the two birds. That is what read as double
+# vision on the map the same blend feeds (2026-09-19, see sector_map's
+# _VIEW_FEATHER, which this now matches).
+#
+# So each cell goes to whichever bird is looking closer to straight down on it,
+# and the crossfade is only as long as the eye needs to read a handoff rather
+# than an edge -- which at the crossover is short, because that is by definition
+# where the two are equally good and there is no step left to hide.
+COMPOSITE_FEATHER = 0.0085                 # half-width, in fractions of the disk
+                                           # radius: about 1.5 deg at 40 N
+# The per-sector `seam` longitude survives for the two things it is still the
+# right answer to: the band the birds are gain-matched and offset-matched over
+# (a wide strip both of them resolve well, which is the opposite of what the
+# crossfade wants), and the meridian the GLM flashes are split on.
+COMPOSITE_MATCH_DEG = 4.0                  # half-width of the calibration band
 
 # --- how finely a composite is blended ---------------------------------------
 # Two knobs used to be set by hand, per sector, and they fought each other: a
@@ -5479,13 +5562,50 @@ COMPOSITE_SECTORS = {
                            'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
 
     # --- SPC mesoanalysis sectors (match weather_maps.py SPC_SECTORS; keys are
-    # 'composite_' + the --sector key). All ride the East+West CONUS-scan blend:
+    # 'composite_' + the --sector key). OFF THE SATELLITE PAGE'S MENU since
+    # 2026-09-20 -- it offers the COD regions above instead -- but kept here,
+    # like the east_/west_ SPC crops in CUSTOM_REGIONS, because --region is a
+    # CLI too and these are the boxes the mesoanalysis charts use. All ride
+    # the East+West CONUS-scan blend:
     # the boxes reach ~-100E, past the GOES-West PACUS limb, and the western ones
     # sit in GOES-East's far limb, so neither single bird covers any of them
     # cleanly. Sectors wholly east of PACUS coverage just get an all-NaN West
     # side from _resample_geos_to_lonlat and blend to pure GOES-East (same as
     # composite_conus's eastern third). res 0.02: ~half the CONUS box span at
     # the same output pixel count. ---
+    # --- US regional sectors, the COD-menu boxes (same extents as the
+    # single-bird crops in CUSTOM_REGIONS, so a region means the same place
+    # whichever bird is picked). These are the tier the Satellite page offers
+    # on the composite since 2026-09-20, in place of the SPC sectors below --
+    # one set of regions across all three birds rather than two overlapping
+    # ones. Same mechanism as those: East+West CONUS-scan blend, seam at
+    # -100, a box wholly east of the PACUS limb getting an all-NaN West side
+    # and blending to pure GOES-East.
+    #
+    # The tight drill-downs (Florida, North GA + North AL) are NOT here on
+    # purpose: they sit deep inside GOES-East's good view, where a blend
+    # costs a second fetch and buys nothing. They stay single-bird.
+    'composite_northwest':  {'label': 'Northwest US',    'extent': [-127, -108, 40, 51],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_westcoast':  {'label': 'West Coast US',   'extent': [-129, -108, 32, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_southwest':  {'label': 'Southwest US',    'extent': [-125, -102, 30, 42],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_rockies':    {'label': 'Rocky Mountains', 'extent': [-117, -101, 35, 49],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_texas':      {'label': 'Texas',           'extent': [-107,  -93, 25, 37],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_midwest':    {'label': 'Midwest',         'extent': [-104,  -82, 36, 49],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_greatlakes': {'label': 'Great Lakes',     'extent': [ -93,  -74, 40, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_northeast':  {'label': 'Northeast US',    'extent': [ -85,  -65, 35, 50],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_gulfcoast':  {'label': 'Gulf Coast',      'extent': [-100,  -80, 20, 35],
+                             'scan': 'CONUS', 'seam': -100.0},
+    'composite_southeast':  {'label': 'Southeast US',    'extent': [-100,  -70, 25, 40],
+                             'scan': 'CONUS', 'seam': -100.0},
+
     'composite_nw':      {'label': 'Pacific Northwest', 'extent': [-129.00, -100.75, 36.75, 52.00],
                           'scan': 'CONUS', 'seam': -100.0},
     'composite_sw':      {'label': 'Southwest',         'extent': [-126.75, -100.50, 27.75, 43.75],
@@ -5514,12 +5634,20 @@ COMPOSITE_SECTORS = {
 # tuple: (x_m, y_m, pyproj_geos_proj, values2d, timestamp_str, channel_num) with
 # values in °C (IR/WV) or ~0-1 reflectance (VIS). A sector picks its pair via
 # 'birds': (west_side, east_side); default is the original GOES East+West pair.
+# `lon`/`sweep` are the ABI/SEVIRI FIXED GRID's projection origin, not where the
+# spacecraft happens to be parked this month -- the imagery is resampled onto
+# that grid before it is published, so it is the right sub-point to reason about
+# a view angle from. They are what decides which bird owns a pixel (see
+# _composite_view_radius).
 COMPOSITE_BIRDS = {
     'goes_west':  {'kind': 'goes',   'sat_id': '18', 'bucket': 'noaa-goes18',
-                   'short': 'West', 'name': 'GOES-West'},
+                   'short': 'West', 'name': 'GOES-West',
+                   'lon': -137.0, 'sweep': 'x'},
     'goes_east':  {'kind': 'goes',   'sat_id': '19', 'bucket': 'noaa-goes19',
-                   'short': 'East', 'name': 'GOES-East'},
-    'meteosat_0': {'kind': 'seviri', 'short': 'Meteosat-0°', 'name': 'Meteosat-0°'},
+                   'short': 'East', 'name': 'GOES-East',
+                   'lon': -75.0, 'sweep': 'x'},
+    'meteosat_0': {'kind': 'seviri', 'short': 'Meteosat-0°', 'name': 'Meteosat-0°',
+                   'lon': 0.0, 'sweep': 'y'},
 }
 
 
@@ -6405,7 +6533,7 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     ext = list(extent) if extent is not None else list(cfg['extent'])
     lon0, lon1, lat0, lat1 = ext
     res = composite_res_for(ext, product_code)
-    seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
+    seam, fw_ = cfg['seam'], COMPOSITE_MATCH_DEG
     skip = composite_skip_for(res, product_code)
     logging.info(f"Composite grid: {res:.4f}deg (~{res * KM_PER_DEG:.1f} km), "
                  f"source stride {skip}")
@@ -6519,16 +6647,54 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
             logging.info(f"Composite BT offset-match: {birds[1]} {off:+.2f}°C "
                          f"-> {birds[0]} reference ({int(band.sum())} px)")
 
-    blended = _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_)
+    w_rad, e_rad = _composite_view_pair(birds, tgt_lon, tgt_lat)
+    blended = _composite_blend_pair(wgrid, egrid, w_rad, e_rad)
     return tgt_lon, tgt_lat, blended, chn, wts, ets, ext
 
 
-def _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_):
-    """Feather-blend two co-gridded planes at the seam: East weight ramps 0 -> 1
-    across the seam band; both grids share the same target lon axis, so this is
-    a clean per-column linear blend. Where only one bird sees a pixel, use it."""
-    w_e = np.clip((tgt_lon - (seam - fw_)) / (2 * fw_), 0.0, 1.0)[None, :]   # (1, nx)
-    w_e = np.broadcast_to(w_e, wgrid.shape)
+GEOS_ORBIT_M = 35786023.0        # geostationary height above the ellipsoid
+GEOS_LIMB_RAD = 0.151844         # scan angle to the limb, asin(Re / (Re + h))
+
+
+def _composite_view_radius(sat_lon, sweep, tgt_lon, tgt_lat):
+    """How far off nadir a bird over `sat_lon` is looking, for every cell of the
+    target grid: 0 straight down, 1 at the limb, inf past it. Pure geometry --
+    no files, no network.
+
+    Normalized DISK RADIUS rather than the ground angle it stands for, because
+    it is monotonic in that angle (so it orders the two birds identically) and
+    because it is the same measure the sector map's crossfade is tuned in --
+    one number, COMPOSITE_FEATHER, means the same thing in both places."""
+    from pyproj import Proj
+    lons, lats = np.meshgrid(np.asarray(tgt_lon, float),
+                             np.asarray(tgt_lat, float))
+    p = Proj(proj='geos', h=GEOS_ORBIT_M, lon_0=float(sat_lon),
+             sweep=(sweep or 'x'), ellps='WGS84')
+    gx, gy = p(lons, lats)
+    gx, gy = np.asarray(gx, float), np.asarray(gy, float)
+    ok = (np.isfinite(gx) & np.isfinite(gy)
+          & (np.abs(gx) < 1e12) & (np.abs(gy) < 1e12))
+    rad = np.full(gx.shape, np.inf)
+    rad[ok] = np.hypot(gx[ok], gy[ok]) / (GEOS_ORBIT_M * GEOS_LIMB_RAD)
+    return rad
+
+
+def _composite_view_pair(birds, tgt_lon, tgt_lat):
+    """(radius of bird 1, radius of bird 2) on the target grid -- the pair
+    _composite_blend_pair apportions on."""
+    return tuple(_composite_view_radius(COMPOSITE_BIRDS[b].get('lon', 0.0),
+                                        COMPOSITE_BIRDS[b].get('sweep', 'x'),
+                                        tgt_lon, tgt_lat)
+                 for b in birds[:2])
+
+
+def _composite_blend_pair(wgrid, egrid, w_rad, e_rad):
+    """Blend two co-gridded planes BY VIEW GEOMETRY: each cell goes to whichever
+    bird is looking closer to straight down on it, crossfaded over
+    COMPOSITE_FEATHER so the handoff has no edge. Where only one bird reaches a
+    cell, that one is used whatever its angle -- a smeared limb cell still beats
+    a hole in the mosaic."""
+    w_e = np.clip(0.5 + (w_rad - e_rad) / (2.0 * COMPOSITE_FEATHER), 0.0, 1.0)
     both = np.isfinite(wgrid) & np.isfinite(egrid)
     return np.where(both, (1.0 - w_e) * wgrid + w_e * egrid,
                     np.where(np.isfinite(egrid), egrid, wgrid))
@@ -6560,7 +6726,7 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
     # MCMIP carries every band on the one 2 km grid, so the recipe's channels
     # do not change the floor -- ask for the default rather than a band's.
     res = composite_res_for(ext)
-    seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
+    seam, fw_ = cfg['seam'], COMPOSITE_MATCH_DEG
     skip = composite_skip_for(res)
     logging.info(f"Composite RGB grid: {res:.4f}deg "
                  f"(~{res * KM_PER_DEG:.1f} km), source stride {skip}")
@@ -6583,6 +6749,9 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
     eidx = _resample_geos_indices(ex, ey, eproj, tgt_lon, tgt_lat)
 
     progress(0.68, "Blending mosaic bands...")
+    # One geometry for every band of the recipe: the two birds look where they
+    # look whatever channel is being read off them.
+    w_rad, e_rad = _composite_view_pair(birds, tgt_lon, tgt_lat)
     planes = {}
     for tok in chans:
         wgrid = _resample_geos_apply(wvals[tok], *widx)
@@ -6599,7 +6768,7 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
                 wgrid = wgrid * gain
                 logging.info(f"Composite RGB gain-match C{tok}: {birds[0]} x{gain:.3f} "
                              f"({int(band.sum())} seam-band px)")
-        planes[tok] = _composite_blend_pair(wgrid, egrid, tgt_lon, seam, fw_)
+        planes[tok] = _composite_blend_pair(wgrid, egrid, w_rad, e_rad)
     del wvals, evals
     return tgt_lon, tgt_lat, planes, wts, ets, ext
 

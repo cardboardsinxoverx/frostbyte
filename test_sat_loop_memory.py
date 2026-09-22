@@ -23,6 +23,11 @@ class _SatMapStandIn:
     the fetch worker, which the test then runs where it likes."""
     _STALE_S = sector_map._MapImageryMixin._STALE_S
     _PARTIAL_EMIT_S = sector_map._MapImageryMixin._PARTIAL_EMIT_S
+    # The real ones: the loop bank is part of what _refresh_imagery
+    # builds now, and a stand-in that stubbed it out would be testing
+    # a worker the app does not run.
+    _bank_loop = sector_map._MapImageryMixin._bank_loop
+    _banked_loop = sector_map._MapImageryMixin._banked_loop
     _RADAR_OVERLAY_FRAMES = sector_map.SatSectorMapDialog._RADAR_OVERLAY_FRAMES
     _overlay_glm = False
     _overlay_radar = False
@@ -128,6 +133,177 @@ def test_frames_landing_together_are_each_built_once_and_drawn_once(
     assert sorted(during["built"]) == [40, 41, 42, 43], during["built"]
     assert len(during["drapes"]) <= 1, len(during["drapes"])
 
+
+# --- a refresh costs one scan, not the whole loop ----------------------------
+
+
+def test_a_refresh_keeps_the_frames_already_on_screen(monkeypatch):
+    """The five-minute tick exists to pick up ONE new scan, and one scan is
+    what it costs.
+
+    It used to cost the whole loop: the cache pass read all 48 slots back off
+    disk, decoded them, warped them onto the panel's grid and built 48 fresh
+    QImages -- to hand 47 of them back looking exactly as they already did on
+    screen. The finished frames are banked instead (see _bank_loop), so the
+    next build puts them straight up, hands them to the fetch as `reuse`, and
+    never opens the disk cache at all.
+    """
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+    slots = list(_STAMPS)
+    cache_passes, fetched = [], []
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        """fetch_map_imagery_loop_multi's bargain: a slot one of the caller's
+        held frames answers is handed back as it stands."""
+        if cache_only:
+            cache_passes.append(1)
+            return []
+        held = {f[1]: f for f in reuse or ()}
+        out = []
+        for ts in slots[-num_frames:]:
+            if ts in held:
+                out.append(held[ts])
+                continue
+            fetched.append(ts)
+            fr = (np.full((h, w, 4), 40 + slots.index(ts), np.uint8), ts,
+                  "GeoColor", None)
+            out.append(hold(fr) if hold is not None else fr)
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert fetched == slots, "the first build pays for every frame"
+
+    # Five minutes on: a new scan, and the oldest slot walks off the end.
+    slots = _STAMPS[1:] + ["2026-09-16 12:40 UTC"]
+    del fetched[:], cache_passes[:], m.emitted[:]
+    token, work = m.build()
+    out = work(token)
+
+    assert len(out) == 4
+    assert fetched == ["2026-09-16 12:40 UTC"], fetched
+    assert not cache_passes, "the disk cache was read for frames already held"
+    # ...and the loop went back up whole, before the fetch, rather than the
+    # animation collapsing to a still and counting back up from 1.
+    drapes = [e for e in m.emitted if len(e[1]) > 1]
+    assert drapes and len(drapes[0][1]) == 4, \
+        [len(e[1]) for e in m.emitted]
+    # The three frames that stayed are the SAME PICTURES -- the very QImage
+    # objects, not copies of them. Nothing was drawn again, which is the
+    # whole of what this saves.
+    assert ([f[0][0][1] for f in out[:3]]
+            == [f[0][0][1] for f in drapes[0][1][1:]])
+
+
+def test_a_refresh_only_reads_lightning_for_the_scan_it_fetched(monkeypatch):
+    """Lightning covers the whole loop now — the flashes used to be one 300 s
+    pull ending at the newest frame, which is why an animation wore them on
+    its last picture and nowhere else. Covering four hours is hundreds of GLM
+    granules, so the five-minute tick must not pay for it twice: a banked
+    frame already has its own flashes drawn on, and only the new scan is
+    fetched for.
+    """
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    m._overlay_glm = True
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+    slots = list(_STAMPS)
+    asked = []
+
+    def _glm(bird, times, extent=None, window_s=None, budget=None,
+             keep_going=None):
+        asked.append(list(times))
+        return None, sector_map.GLM_PANEL_WINDOW_S
+
+    monkeypatch.setattr(sector_map, "fetch_glm_flashes_loop", _glm)
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        held = {f[1]: f for f in reuse or ()}
+        out = []
+        for ts in slots[-num_frames:]:
+            if ts in held:
+                out.append(held[ts])
+                continue
+            out.append((np.full((h, w, 4), 40 + slots.index(ts), np.uint8),
+                        ts, "GeoColor", None))
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert len(asked[0]) == 4, "the first build reads the whole loop"
+
+    slots = _STAMPS[1:] + ["2026-09-16 12:40 UTC"]
+    del asked[:]
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert len(asked) == 1 and len(asked[0]) == 1, asked
+    assert asked[0][0] == sector_map._ts_to_dt("2026-09-16 12:40 UTC")
+
+
+def test_a_composite_may_reuse_its_own_finished_frames(monkeypatch):
+    """A cache-pass seed is not reusable on a composite: it may have been
+    blended out of the disk cache alone, with its fill bird's mate missing.
+    A BANKED frame has no such doubt -- it was blended by a live pass and is
+    the frame this call would draw -- so `reuse_blended` lets it through, and
+    an East+West loop refreshes for one scan like any other.
+    """
+    seen = {}
+
+    def _loop(sat_id, extent, ow, oh, product=None, reuse=(), **_k):
+        seen[sat_id] = list(reuse)
+        return [(np.zeros((4, 4, 4), np.uint8), "2026-09-16 12:00 UTC",
+                 "GeoColor", None)]
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop", _loop)
+    held = [(None, "2026-09-16 12:00 UTC", "GeoColor", None)]
+    ids, ext = ["goes-19", "goes-18"], [-100.0, -80.0, 25.0, 40.0]
+
+    sector_map.fetch_map_imagery_loop_multi(ids, ext, 64, 48, reuse=held)
+    assert seen["goes-19"] == [], "a cache seed was offered to a composite"
+
+    sector_map.fetch_map_imagery_loop_multi(ids, ext, 64, 48, reuse=held,
+                                            reuse_blended=True)
+    assert seen["goes-19"] == held
+
+def test_a_reframed_map_drops_the_bank_instead_of_adapting_it(monkeypatch):
+    """A frame drawn for another extent is not a saving, it is the wrong
+    picture -- and holding it while its replacement is built doubles what the
+    panel costs at its peak. So the bank is dropped the moment a build asks
+    it for a key it does not have."""
+    w, h = 64, 48
+    m = _SatMapStandIn("goes-19", [-100.0, -80.0, 25.0, 40.0], w, h, frames=4)
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_multi",
+                        lambda *a, **k: None)
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        assert not reuse, "a frame from the old extent was offered for reuse"
+        out = []
+        for i, ts in enumerate(_STAMPS):
+            fr = (np.full((h, w, 4), 40 + i, np.uint8), ts, "GeoColor", None)
+            out.append(hold(fr) if hold is not None else fr)
+        return out
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    assert len(work(token)) == 4
+    assert m._loop_bank is not None
+
+    m._geo_panel.extent = [-90.0, -70.0, 25.0, 40.0]
+    token, work = m.build()
+    assert len(work(token)) == 4
 
 # --- the warp's geometry is projected once per view --------------------------
 
@@ -424,10 +600,14 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     m = _SatMapStandIn("goes-19", ext, 400, 300, frames=frames)
     m._overlay_radar = True
     fake = _FakeSlider(monkeypatch)
-    asked = []
+    asked, asked_times = [], []
 
-    def _mrms(extent, ow, oh, n_frames=1):
+    def _mrms(extent, ow, oh, n_frames=1, times=None):
         asked.append((ow, oh))
+        # The sweeps are asked for the loop's OWN frame times now -- the
+        # newest dozen reach back twenty-four minutes, which under a loop
+        # this deep is the same echoes on every frame.
+        asked_times.append(list(times or ()))
         echo = np.zeros((oh, ow, 4), np.uint8)
         echo[..., 0], echo[..., 3] = 250, 255
         return [(sector_map._ts_to_dt(_stamp(_SLOTS_10[0])), echo)]
@@ -439,7 +619,11 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     lw, lh = sector_map._loop_raster(400, 300, frames)
     assert (lw, lh) != (400, 300) and lw * lh * 4 * frames <= 4 << 20
     assert set(fake.sizes) == {(lw, lh)}
-    assert asked == [(lw, lh)]
+    # Every ask on the loop's grid: the loop's own pass, and the newest
+    # frame's early one that runs alongside the loop (see _early).
+    assert asked and set(asked) == {(lw, lh)}, asked
+    assert [len(t) for t in asked_times].count(frames) == 1, \
+        "the sweeps did not cover the loop"
     assert len(out) == frames
     drawn = sector_map._qimage_to_array(out[-1][0][0][1])
     assert drawn.shape[:2] == (lh, lw)
@@ -548,3 +732,64 @@ def test_the_row_by_row_digest_is_the_whole_raster_digest():
     b = a.copy()
     b[..., 3] = 0                                   # alpha is not the picture
     assert sector_map._rgb_digest(b) == whole
+
+
+def test_the_newest_frame_gets_its_lightning_before_the_loop_lands(
+        monkeypatch):
+    """The loop's overlays wait for the whole loop (they are chosen by the
+    frames' own times), which on a deep loop left the lightning switch doing
+    visibly nothing for a couple of minutes. The newest frame's time is known
+    as soon as the still lands, so its flashes are fetched alongside the loop
+    -- on the LOOP's window, so it does not change look when the full pass
+    redraws it -- and that frame is redrawn while the loop is still coming.
+    """
+    w, h = 64, 48
+    ext = [-100.0, -80.0, 25.0, 40.0]
+    m = _SatMapStandIn("goes-19", ext, w, h, frames=48)
+    m._overlay_glm = True
+    newest = _STAMPS[-1]
+    when = sector_map._ts_to_dt(newest)
+    monkeypatch.setattr(
+        sector_map, "fetch_map_imagery_multi",
+        lambda *a, **k: (None if k.get("cache_only") else
+                         (np.full((h, w, 4), 90, np.uint8), newest,
+                          "GeoColor", None)))
+    asked, early_drawn = [], threading.Event()
+    flash = {"lon": np.array([-90.0]), "lat": np.array([32.0]),
+             "time": np.array([np.datetime64(when.replace(tzinfo=None), "ns")
+                               - np.timedelta64(5, "s")])}
+
+    def _glm(bird, times, extent=None, window_s=None, budget=None,
+             keep_going=None):
+        asked.append((list(times), window_s))
+        return flash, window_s
+
+    monkeypatch.setattr(sector_map, "fetch_glm_flashes_loop", _glm)
+    real_emit = m._emit_imagery
+
+    def _emit(pairs, caption, token):
+        real_emit(pairs, caption, token)
+        if any("GLM flash" in p[1] for p in pairs):
+            early_drawn.set()
+
+    m._emit_imagery = _emit
+
+    def _loop(ids, extent, ow, oh, product=None, num_frames=6,
+              cache_only=False, progress=None, reuse=(), hold=None, **_k):
+        if cache_only:
+            return []
+        # The loop does not land until the newest frame has its flashes.
+        assert early_drawn.wait(10), "no lightning before the loop landed"
+        return [(np.full((h, w, 4), 40 + i, np.uint8), ts, "GeoColor", None)
+                for i, ts in enumerate(_STAMPS)]
+
+    monkeypatch.setattr(sector_map, "fetch_map_imagery_loop_multi", _loop)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    first_times, first_window = asked[0]
+    assert first_times == [when]
+    assert first_window == sector_map.glm_window_for([None] * 48)
+    # and the finished loop's own pass still covers every frame
+    assert len(asked[-1][0]) == 4
+    assert "GLM flash" in frames[-1][1]

@@ -517,6 +517,11 @@ class _Proc:
     def setProcessChannelMode(self, m):
         self.mode = m
 
+    def setProcessEnvironment(self, env):
+        # fb_limits.start_lane sets the child's env here, which is the only
+        # place a lane's Saved look can be read back from.
+        self.env = env
+
     def readAllStandardOutput(self):
         buf, self.out = self.out, b""
         return buf
@@ -576,7 +581,7 @@ def win(tmp_path, monkeypatch):
     for name in ("_trop_auto_tick", "_trop_auto_done", "_trop_auto_toggled",
                  "_trop_auto_say", "_trop_auto_ledger", "_trop_auto_output",
                  "_trop_auto_credit", "_trop_auto_credit_command",
-                 "_trop_auto_book_killed"):
+                 "_trop_auto_book_killed", "_saved_look_env"):
         setattr(_Win, name, getattr(G.WeatherLauncherApp, name))
     # Rebound as a staticmethod, which is what it is on the real class —
     # plain setattr would hand it `self` as the storm id.
@@ -584,6 +589,10 @@ def win(tmp_path, monkeypatch):
         G.WeatherLauncherApp._normalize_storm_id)
 
     w = _Win()
+    # The rota's lane takes the Saved look, so the stand-in has to be able to
+    # answer for it the way the launcher does.
+    w._look = "tv"
+    w.saved_look = lambda: w._look
     w.trop_auto = _Box()
     w.trop_auto_status = _Lbl()
     w.trop_storm_id = _Entry("AL052026")
@@ -1579,3 +1588,22 @@ def test_the_stamp_writer_never_raises_on_a_bad_path():
     """It runs after the product is already saved; it may never be the thing that
     fails a render."""
     assert T.write_advisory_stamp("/nonexistent/nope", "EP122026", "29") is None
+
+
+def test_the_rota_builds_in_the_look_the_dropdown_asks_for(win):
+    """The rota's products land in the SAME folder, under the same names, as
+    the ones you make by hand -- so they have to come out the same way.
+
+    That means the lane takes the Saved look: FB_LITE on Minimal, nothing on
+    Broadcast. A lane that ignored the dropdown would leave a storm's deck
+    half broadcast and half minimal depending on which got there first --
+    which is what "Open N made" shows you."""
+    for look, want in (("minimal", "1"), ("tv", "")):
+        win._trop_auto_plan = lambda **k: [_job()]
+        win._look = look
+        win._trop_auto_tick()
+        proc = win._trop_auto_proc
+        assert proc.args, "nothing was launched"
+        assert proc.env.value("FB_LITE") == want, \
+            f"{look}: the lane built in the wrong look"
+        win._trop_auto_done(_job().key, 0)

@@ -87,32 +87,36 @@ RAIL_W = 250
 # because that is the first thing you choose between. (heading, [model label]).
 # Labels are the Products card's own, so a click here is a click there.
 MODEL_GROUPS = (
-    ("Short Range", ("HRRR", "NAM 3km")),
-    ("Medium Range", ("NAM",)),
-    ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
+    ("Short Range", ("HRRR", "RRFS", "RRFS Ensemble", "NAM 3km")),
+    ("Medium Range", ("NAM", "RDPS")),
+    ("Long Range", ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+                    "GEPS Ensemble")),
+    ("AI", ("ECMWF AIFS", "AIGFS", "AIGEFS")),
     ("Climate", ("CFS",)),
-    ("Blend", ("FrostByte Blend",)),
+    ("Blend", ("NBM", "FrostByte Blend")),
 )
 
 # The page's step choices — the card's own combo items, restated so the page
 # can offer them before the card is asked.
 STEPS = ("1", "3", "6", "12", "24")
 
-# How many frames one proxy lane takes: a landed piece is FAN_CHUNK (12)
-# hours, and a lane per piece keeps the proxies a minute behind the frames
-# rather than an afternoon. A batch that fails is tried once more, after a
-# pause, and then left as PNG frames — the page can draw those too.
+# How many frames one proxy lane takes: a landed piece is a dozen hours and
+# then two dozen (frostbyte_gui's FAN_CHUNK / FAN_CHUNK_LATER), so a piece is
+# one lane or two — which keeps the proxies a minute behind the frames rather
+# than an afternoon. A batch that fails is tried once more, after a pause, and
+# then left as PNG frames — the page can draw those too.
 PROXY_BATCH = 16
 PROXY_RETRY_S = 30
 
 # The regions whose second picker is a DOMAIN on the card rather than an SPC
 # sector: the card's combo attribute, by the card's own region code.
-_DOMAIN_COMBOS = {"AU": "fcst_au_domain", "ANTARCTICA": "fcst_ant_domain",
-                  "ARCTIC": "fcst_arc_domain"}
+# Australia is the only one left: the Arctic's and Antarctica's held POLAR
+# and seven plate-carrée sectors each, and the sectors were deleted on
+# 2026-09-20 -- a pole is the round chart, whole, with nothing to pick.
+_DOMAIN_COMBOS = {"AU": "fcst_au_domain"}
 # The same picker on the ANALYSIS rows, by the row's key — the launcher's own
 # table (_ANALYSIS_DOMAIN_ROW) where the window has one.
-_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain", "arctic": "arc_domain",
-                           "antarctica": "ant_domain"}
+_ANALYSIS_DOMAIN_COMBOS = {"au": "au_domain"}
 
 
 def _state_key(spec, mode, region, product, sector=""):
@@ -125,6 +129,26 @@ def _state_key(spec, mode, region, product, sector=""):
     if sector:
         return f"{mode}:{region}:{sector}:{product}"
     return f"{mode}:{region}:{product}"
+
+
+def _still_argv(spec, hour, run=""):
+    """ONE frame of the fan `spec` describes, as argv: the fan's own command
+    with its window swapped for the frame and the loop flags taken out. The
+    launcher's _still_of_fan does this and pins the cycle too; this is the
+    floor under it for a host that has none."""
+    cmd, out, i = [str(a) for a in (spec or {}).get("command") or []], [], 0
+    while i < len(cmd):
+        if cmd[i] == "--animate":
+            i += 1
+        elif cmd[i] == "--fps":
+            i += 2
+        elif cmd[i] == "--fhr":
+            out += ["--fhr", str(int(hour))]
+            i += 2
+        else:
+            out.append(cmd[i])
+            i += 1
+    return out if len(out) >= 3 else None
 
 
 class ModelBrowser(QWidget):
@@ -203,6 +227,15 @@ class ModelBrowser(QWidget):
         self._poll.timeout.connect(self._poll_events)
 
     # -- reading the card -------------------------------------------------
+    def _unit(self):
+        """'h' or 'min': what this page's frame numbers count."""
+        spec, _why = self._spec()
+        return str((spec or {}).get("unit") or "h")
+
+    def _label(self, h):
+        import fb_model_web
+        return fb_model_web.frame_label(h, self._unit())
+
     def _spec(self):
         """(recipe, why-not): the Products card's current fan recipe, or None
         and the sentence that says why the card cannot make one. One source
@@ -263,7 +296,12 @@ class ModelBrowser(QWidget):
             if self._mode == "Forecast":
                 groups = owner._fcst_groups(fcst)
             else:
-                groups = owner._meso_row_groups.get(key) or {}
+                # The row's LIVE catalog, not the table of what it can hold:
+                # the United States row's list is the GFS adapter's shorter
+                # one while the sector is outside the CONUS box.
+                live = getattr(owner, "_analysis_row_groups", None)
+                groups = (live(key) if callable(live)
+                          else owner._meso_row_groups.get(key) or {})
         except Exception:                                     # noqa: BLE001
             return []
         return [{"group": g, "items": list(items)}
@@ -286,10 +324,59 @@ class ModelBrowser(QWidget):
                 getattr(owner, spec[2], None))
 
     def _models(self):
-        """The model menu: COD's groups, with the card's horizon notes."""
+        """The model menu: COD's groups, with the card's horizon notes, and
+        which of them THIS region can actually be drawn with.
+
+        `off` is per model rather than one flag for the whole row, because the
+        row is no longer all-or-nothing outside CONUS. The global models are
+        live everywhere (forecast_maps over the region's box, or the
+        region's own adapter for the GFS and the Blend); the CONUS-gridded
+        ones go dim, and on the polar discs all but the GFS do. A button you can
+        press that the engine will ignore is a lie; a whole row you cannot
+        press when two of its choices work is a different one."""
         owner = self._owner
         known = getattr(owner, "_FCST_MODEL_MAX", None) or {}
         notes = getattr(owner, "_FCST_MODEL_NOTES", None) or {}
+        usable = None
+        fn = getattr(owner, "_fcst_models_for", None)
+        if callable(fn):
+            region_cb = getattr(owner, "fcst_region", None)
+            try:
+                usable = fn(region_cb.currentText() if region_cb is not None
+                            else "CONUS")
+            except Exception:                                 # noqa: BLE001
+                usable = None
+        # ...and which of them can draw THIS PRODUCT, which is a separate
+        # question from which can draw this region. The Ensemble group is two
+        # different ensembles' work: a mean-and-spread chart comes from the
+        # GEFS, the GEPS or the AIGEFS, the paintballs from the RRFS
+        # Ensemble, and the RRFS Ensemble draws nothing but those four
+        # (frostbyte_gui.model_product_gap). Dimming the rest is the same rule
+        # this row already keeps for the OCONUS adapters -- a button you can
+        # press that the engine will ignore is a lie -- and it puts the
+        # answer on screen before anything is pressed, which is the half of
+        # Evan's 2026-09-20 report the refusal does not cover: "its not
+        # saying whats wrong either or even letting me know it wont build".
+        # The refused model also says WHY, in its own tip.
+        gap = None
+        if self._mode == "Forecast":
+            fn = getattr(_gui(owner), "model_product_gap", None)
+            sub = getattr(owner, "_fcst_subcommand_now", None)
+            cb = getattr(owner, "fcst_map_type", None)
+            region_cb = getattr(owner, "fcst_region", None)
+            if callable(fn) and callable(sub) and cb is not None:
+                try:
+                    product, subcommand = cb.currentText(), sub()
+                    code = (region_cb.currentText()
+                            if region_cb is not None else "CONUS")
+                    if subcommand:
+                        # No subcommand is no opinion: a row that cannot say
+                        # what it would run must not dim the model that runs
+                        # it (see _fcst_subcommand_now, which answers None).
+                        gap = (lambda m:                       # noqa: E731
+                               fn(product, subcommand, m, code))
+                except Exception:                             # noqa: BLE001
+                    gap = None
         out = []
         for group, names in MODEL_GROUPS:
             for name in names:
@@ -298,10 +385,13 @@ class ModelBrowser(QWidget):
                 note = notes.get(name, "")
                 if isinstance(note, (tuple, list)):
                     note = " ".join(str(x) for x in note)
+                why = gap(name) if gap is not None else None
                 out.append({"group": group, "name": name,
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
-                            "tip": str(note)})
+                            "off": bool((usable is not None
+                                         and name not in usable) or why),
+                            "tip": str(why or note)})
         return out
 
     def _runs(self):
@@ -365,6 +455,16 @@ class ModelBrowser(QWidget):
         return ([{"label": lab, "key": lab} for lab in items],
                 cb.currentText(), caption)
 
+    def _lane_sentence(self):
+        """What the fan lane is actually downloading, from the launcher."""
+        try:
+            fn = getattr(_gui(self._owner), "_fan_activity", None)
+            if callable(fn):
+                return fn(self._owner) or ""
+        except Exception:                                     # noqa: BLE001
+            return ""
+        return ""
+
     def _rota(self, spec, hours, building):
         """What the rota is doing about this fan, in one word and one
         sentence — the same gates _fan_tick keeps, read off the same
@@ -376,11 +476,20 @@ class ModelBrowser(QWidget):
                            "this whole fan; the switch in ⚙ turns the "
                            "background rota on.")
         if building:
-            return "building", "The rota is on this fan — the squares light as the hours land."
+            act = self._lane_sentence()
+            return "building", (act or "Downloading this model — the squares "
+                                "light as the hours land.")
         if getattr(owner, "_fan_proc", None) is not None:
             busy = getattr(owner, "_fan_spec", None) or {}
-            return "busy", (f"The rota is on {busy.get('label') or 'another fan'}; "
-                            "↻ Build takes the lane for this one.")
+            act = self._lane_sentence()
+            missing_now = [h for h in hours
+                           if h not in self._frames and h not in self._skip]
+            if spec and not missing_now:
+                tail = "This model is complete. That download is the idle fill."
+            else:
+                tail = "↻ Build pauses that and downloads this model."
+            who = act or (f"Downloading {busy.get('label') or 'another model'}")
+            return "busy", f"{who}. {tail}"
         missing = [h for h in hours if h not in self._frames and h not in self._skip]
         if spec and not missing:
             return "whole", "Every hour of this fan is built."
@@ -512,6 +621,8 @@ class ModelBrowser(QWidget):
         group = _g.currentText() if _g is not None else ""
         model_cb = getattr(owner, "fcst_model", None)
         model = model_cb.currentText() if model_cb is not None else ""
+        # The row responds as long as ANY model on it does; which ones is
+        # each entry's own `off` (see _models).
         model_on = bool(model_cb.isEnabled()) if model_cb is not None else True
         run_cb = getattr(owner, "fcst_run", None)
         stamps = getattr(owner, "_fcst_run_stamps", None) or {}
@@ -519,6 +630,7 @@ class ModelBrowser(QWidget):
         if pinned:
             run_stamp = str(pinned)
         step_cb = getattr(owner, "fcst_step", None)
+        fps_e = getattr(owner, "fcst_fps", None)
         rng = getattr(owner, "fcst_rng", None)
         try:
             window = list(rng.get()) if rng is not None else [0, 0]
@@ -533,8 +645,10 @@ class ModelBrowser(QWidget):
         busy = getattr(owner, "_fan_spec", None)
         if (getattr(owner, "_fan_proc", None) is not None and busy and spec
                 and busy.get("key") == spec.get("key")):
+            model = str(busy.get("model") or "")
             n = len(busy.get("hours") or [])
-            building = f"building {n} hours…" if n else "building…"
+            building = (f"downloading {model}…" if model
+                        else (f"building {n} hours…" if n else "downloading…"))
         if self._mode == "Forecast":
             rota, rota_hint = self._rota(spec, hours, building)
             if rota == "queued":
@@ -558,7 +672,19 @@ class ModelBrowser(QWidget):
             "catalog": self._catalog(), "group": group, "product": product,
             "hours": hours, "built": built, "skip": sorted(self._skip),
             "step": (step_cb.currentText() if step_cb is not None else "6"),
+            # what the numbers in hours/built/skip COUNT: "h", or "min" for
+            # a sub-hourly fan (the page labels a frame +2:15, not F135)
+            "unit": str((spec or {}).get("unit") or "h"),
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
+            # the card's frame rate — where the loop-maker's FPS box starts
+            "fps": ((fps_e.text() if fps_e is not None else "") or "8"),
+            # the Saved look — where the loop-maker's Look buttons start
+            "look": (owner.saved_look() if callable(getattr(owner, "saved_look",
+                                                            None)) else "minimal"),
+            # the fan's OWN cadence in the unit above (the loop-maker offers
+            # multiples of it); the step combo counts hours even where the
+            # frames count minutes
+            "fan_step": int((spec or {}).get("step") or 0),
             "geo": geo_,
             "run_stamp": run_stamp,
             "why": why if (self._mode == "Forecast" and spec is None) else "",
@@ -609,6 +735,22 @@ class ModelBrowser(QWidget):
 
     def _refresh_now(self):
         state = self.payload()
+        # ANALYSIS OR FORECAST IS A QT CONTROL NOW (the row above this panel;
+        # see the window's _mb_mode_shown), so the side has to be pushed to
+        # the window as well as to the page. Here and not in _pick_mode,
+        # because the side also moves from Browse's handoff (show_analysis)
+        # and from anything else that puts this page on a region's analysis.
+        # ...and only from THIS page. The Tropical Models page is this same
+        # class over the hurricane models, hosted by the same window, with no
+        # Analysis side and no row to light — its refreshes must not reach
+        # into the Products view and answer for a side it does not have.
+        fn = getattr(self._owner, "_mb_mode_shown", None)
+        if callable(fn) and getattr(self._owner, "model_browser", None) is self:
+            try:
+                fn(self._mode)
+            except Exception:                              # noqa: BLE001
+                logger.exception("model page: the mode row refused %r",
+                                 self._mode)
         if self._ensure_web() is not None:
             self._sync_web(state)
             self._ensure_proxies()
@@ -1088,7 +1230,10 @@ class ModelBrowser(QWidget):
         elif kind == "build":
             self._build_fan()
         elif kind == "generate":
-            self._generate(str(ev.get("what") or ""), ev.get("hour"))
+            self._generate(str(ev.get("what") or ""), ev.get("hour"),
+                           lo=ev.get("lo"), hi=ev.get("hi"),
+                           step=ev.get("step"), fps=ev.get("fps"),
+                           look=ev.get("look"))
         elif kind == "save":
             self._save_hour(ev.get("hour"))
         elif kind == "fan":
@@ -1111,7 +1256,14 @@ class ModelBrowser(QWidget):
     def _aim(self, force=False):
         """Tell the rota that what is on screen just changed. A click is not
         a picker burst — it does not wait out the settle, and it outranks a
-        piece still rendering for the product you just left."""
+        piece still rendering for the product you just left.
+
+        FORECAST SIDE ONLY. The region and product controls are shared by
+        both sides, and a region picked on Analysis used to aim the forecast
+        fan as well -- which then built past the budget, unseen, over the
+        chart that was on screen (2026-09-21)."""
+        if self._mode != "Forecast":
+            return
         fn = getattr(self._owner, "_fan_aim", None)
         if callable(fn):
             try:
@@ -1120,9 +1272,25 @@ class ModelBrowser(QWidget):
                 fn()
 
     def _pick_mode(self, name):
+        """Analysis | Forecast. The side LEFT stops rendering (Evan,
+        2026-09-21: "if i click off something then it needs to stop loading
+        that"): its build in flight is killed, not booked as a failure, and
+        a fan left behind is no longer aimed (the owner's _fan_unaim /
+        _ana_unaim)."""
         self._mode = "Analysis" if name == "Analysis" else "Forecast"
+        owner = self._owner
         if self._mode == "Analysis":
+            drop = getattr(owner, "_fan_unaim", None)
+            if callable(drop):
+                drop()
             self._auto_generate_analysis()
+        else:
+            # Aim first, so the analysis walk the kill below re-ticks finds a
+            # forecast click in flight and waits behind it.
+            self._aim()
+            drop = getattr(owner, "_ana_unaim", None)
+            if callable(drop):
+                drop()
         self.refresh()
 
     def _pick_region(self, label):
@@ -1145,13 +1313,10 @@ class ModelBrowser(QWidget):
         cb = getattr(self._owner, "fcst_region", None)
         if cb is not None and cb.currentText() != fcst:
             cb.setCurrentText(fcst)
-        # A polar region picked whole is the round chart, never whichever
-        # sector the domain combo was last left on (see the window's
-        # _FCST_POLAR note). The sectors stay on the page's Domain picker.
-        polar = getattr(self._owner, "_FCST_POLAR", None)
-        dom = getattr(self._owner, _DOMAIN_COMBOS.get(fcst, ""), None)
-        if polar and dom is not None and dom.findText(polar) >= 0:
-            dom.setCurrentText(polar)
+        # (A polar region picked whole used to need pinning back to POLAR
+        # here, because the domain combo could be left on a sector. The
+        # polar sectors were deleted on 2026-09-20 and those combos are
+        # gone -- a pole is the round chart and nothing else.)
         self._runs_for = None        # the card resets its cycle list per region
         return True
 
@@ -1197,11 +1362,18 @@ class ModelBrowser(QWidget):
             self._aim()
         self.refresh()
 
-    def _generate(self, what="", hour=None):
+    def _generate(self, what="", hour=None, lo=None, hi=None, step=None,
+                  fps=None, look=None):
         """ONE Generate, running whichever row this page is standing on —
         and saying what it makes. The card's hidden Output radio used to
         decide still-or-loop behind the page's back; the page's two buttons
-        set it: this hour as a chart, or the window as a loop with an MP4."""
+        set it: this hour as a chart, or the window as a loop with an MP4.
+
+        A loop comes with the reader's own pick of frames — first, last,
+        every Nth, and the frame rate (`lo`/`hi` count in the page's unit).
+        Those go to the launcher's run_fan_loop, which makes that one recipe
+        WITHOUT moving the card's window: the fan on the page stays the fan
+        on the page, and the rota goes on filling it."""
         owner = self._owner
         if self._mode != "Forecast" and callable(getattr(owner, "_ana_aim", None)):
             # The Analysis side's Generate renders the chart again NOW and it
@@ -1216,8 +1388,34 @@ class ModelBrowser(QWidget):
         if self._mode == "Forecast":
             still = getattr(owner, "fcst_still", None)
             anim = getattr(owner, "fcst_anim", None)
+            if what == "fan" and (lo is not None or hi is not None
+                                  or step is not None or fps is not None):
+                loop = getattr(owner, "run_fan_loop", None)
+                if callable(loop):
+                    if anim is not None:
+                        anim.setChecked(True)   # the card says what it made
+                    if look:
+                        loop(lo=lo, hi=hi, step=step, fps=fps, look=look)
+                    else:
+                        loop(lo=lo, hi=hi, step=step, fps=fps)
+                    return
             if what == "fan" and anim is not None:
                 anim.setChecked(True)
+            elif what == "still" and self._unit() == "min":
+                # A quarter-hour frame is not something the card's F-hr box
+                # can ask for (it counts hours): the still is the FAN'S OWN
+                # command for that one minute, as 💾 Save's is.
+                spec, _why = self._spec()
+                mk = getattr(owner, "_still_of_fan", None) or _still_argv
+                spawn = getattr(owner, "_spawn_job", None)
+                try:
+                    h = int(hour if hour is not None else self._hour)
+                    cmd = mk(spec, h, (self._fan(spec) or {}).get("run") or "")
+                except Exception:                         # noqa: BLE001
+                    cmd = None
+                if cmd and callable(spawn):
+                    spawn(cmd, output_image_name="DYNAMIC_CONUS")
+                return
             elif what == "still" and still is not None:
                 still.setChecked(True)
                 try:
@@ -1342,6 +1540,8 @@ class ModelBrowser(QWidget):
         except (TypeError, ValueError):
             h = self._hour
         path = self._frames.get(h)
+        if path and self._save_full_size(h, path):
+            return
         if self._mode != "Forecast":
             # An analysis chart is a file of its own in the scratch, not a
             # frame of a loop: it is kept at its matching place in the output
@@ -1354,6 +1554,14 @@ class ModelBrowser(QWidget):
             try:
                 dest = keep(path)
                 self._say(f"💾 Saved · {os.path.dirname(dest)}")
+                # Docked on Preview like the other two saves: a chart that
+                # is not drawn for the pane (the polar disc, the OCONUS
+                # adapters) is copied, not re-rendered, and the copy used to
+                # land in the tree without ever showing up there.
+                if dest and os.path.exists(dest):
+                    pop = getattr(self._owner, "_open_product_popup", None)
+                    if callable(pop):
+                        pop([dest], "Analysis chart")
             except Exception as e:                            # noqa: BLE001
                 self._say(f"⚠ Could not save the chart — {e}")
             self.refresh()
@@ -1364,15 +1572,70 @@ class ModelBrowser(QWidget):
             self.refresh()
             return
         try:
-            dest = keep(path, f"F{h:03d}")
-            self._say(f"💾 Saved F{h:03d} · {os.path.dirname(dest)}")
+            dest = keep(path, self._label(h).replace(":", "h").lstrip("+"))
+            self._say(f"💾 Saved {self._label(h)} · {os.path.dirname(dest)}")
             if dest and os.path.exists(dest):
                 pop = getattr(self._owner, "_open_product_popup", None)
                 if callable(pop):
-                    pop([dest], f"Model Frame (F{h:03d})")
+                    pop([dest], f"Model Frame ({self._label(h)})")
         except Exception as e:                                # noqa: BLE001
-            self._say(f"⚠ Could not save F{h:03d} — {e}")
+            self._say(f"⚠ Could not save {self._label(h)} — {e}")
         self.refresh()
+
+    def _save_full_size(self, h, path):
+        """A frame DRAWN FOR THE PANE is not the thing to keep (fb_pane: about
+        2000 px across, its type enlarged to be read at 630 px of height). The
+        hour is rendered again as the full-size product, into the output tree,
+        and the page says so while that takes its fifteen seconds. True when
+        this took the save; False for a frame that IS a product -- one made
+        before the pane look, or by an engine that does not draw it -- which
+        is copied the way it always was.
+
+        The Forecast still is the FAN'S OWN command for one hour, pinned to
+        the cycle the frame on screen came out of: what is saved has to be
+        what was being looked at, and 'Latest' may have moved since."""
+        import fb_model_web
+        owner = self._owner
+        full = getattr(owner, "_save_full", None)
+        if fb_model_web.look(path) != "pane" or not callable(full):
+            return False
+        forecast = self._mode == "Forecast"
+        what = self._label(h) if forecast else "the chart"
+        cmd = None
+        try:
+            if forecast:
+                spec, _why = self._spec()
+                still = getattr(owner, "_still_of_fan", None)
+                if spec and callable(still):
+                    run = (self._fan(spec) or {}).get("run") or ""
+                    cmd = still(spec, h, run)
+            else:
+                ana = getattr(owner, "_ana_spec", None)
+                cmd = (ana() or {}).get("command") if callable(ana) else None
+        except Exception:                                 # noqa: BLE001
+            logger.exception("model page: no full-size command for %s", what)
+        if not cmd:
+            return False
+
+        def done(dest, why):
+            if dest:
+                self._say(f"💾 Saved {what} at full size · "
+                          f"{os.path.dirname(dest)}")
+                pop = getattr(owner, "_open_product_popup", None)
+                if callable(pop):
+                    pop([dest], f"Model Frame ({what})" if forecast
+                        else "Analysis chart")
+            else:
+                self._say(f"⚠ Could not save {what} — {why}.")
+            self.refresh()
+
+        if full(cmd, done):
+            self._say(f"💾 Rendering {what} at full size to save it "
+                      f"(about 15 s)…")
+        else:
+            self._say("💾 Still rendering the last save — one at a time.")
+        self.refresh()
+        return True
 
     def _build_fan(self):
         """Ask the rota for the NEXT PIECE of this fan now, through the
@@ -1393,6 +1656,15 @@ class ModelBrowser(QWidget):
         owner = self._owner
         spec, why = self._spec()
         if spec is None:
+            # A press that could not become a build. Journalled as well as
+            # said, because "I pressed Build and nothing happened" is the
+            # report this refusal exists to answer (fb_errlog).
+            try:
+                import fb_errlog
+                fb_errlog.record("charts: ↻ Build",
+                                 why or "nothing to build", level="REFUSED")
+            except Exception:                             # noqa: BLE001
+                pass
             self._say(f"⚠ {why}" if why else "⚠ Nothing to build.")
             self.refresh()
             return

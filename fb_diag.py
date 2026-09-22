@@ -11,7 +11,15 @@ private business:
 
   * report.txt      — version, OS, Python, Qt, the fb_platform capability line,
                       which optional features are configured (as yes/no, never
-                      values), and what the installed dependency versions are
+                      values), what the installed dependency versions are, and
+                      a tally of what has gone wrong
+  * errors.log       — THE ERROR JOURNAL (fb_errlog): every warning, failure,
+                      refusal and traceback the app has recorded, across this
+                      session and the ones before it. This is the part a bug
+                      report is actually made of; the job logs below only ever
+                      covered the cards that happened to still be on screen.
+  * errors.jsonl     — the same journal unformatted, one JSON object per line,
+                      for anyone who wants to sort or filter it
   * settings.json    — REDACTED (see below)
   * recipes.json     — presets and batches, so a batch that misbehaves is visible
   * batch.log        — the scheduled-run log, if there is one
@@ -47,6 +55,11 @@ try:
     import fb_platform
 except ImportError:                                    # noqa: BLE001
     fb_platform = None
+
+try:
+    import fb_errlog
+except ImportError:                                    # noqa: BLE001
+    fb_errlog = None
 
 
 # Anything whose key matches is replaced with a length note. Broad on purpose:
@@ -154,10 +167,16 @@ def build_report(extra=None):
         "Library versions",
         "-" * 60,
         _module_versions(),
+        "",
+        "What has gone wrong  (the full journal is errors.log)",
+        "-" * 60,
+        (fb_errlog.summary() if fb_errlog else "  fb_errlog not importable"),
     ]
     if extra:
         lines += ["", "Notes from the app", "-" * 60, str(extra)]
     lines += ["", "Contents of this bundle", "-" * 60,
+              "  errors.log     every error, warning and traceback recorded",
+              "  errors.jsonl   the same journal, one JSON object per line",
               "  settings.json  your settings, with every credential redacted",
               "  recipes.json   saved presets and scheduled batches",
               "  batch.log      scheduled-run log, if any",
@@ -184,6 +203,21 @@ def write_bundle(dest_zip, job_logs=None, extra=None):
 
     with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("report.txt", build_report(extra=extra))
+
+        # THE JOURNAL, and it goes in FIRST after the report because it is
+        # what the bundle is for now. Both shapes: the readable one for
+        # whoever opens the zip, the raw one for whoever wants to sort it.
+        # Already scrubbed of credentials on the way in (fb_errlog.scrub).
+        if fb_errlog is not None:
+            try:
+                zf.writestr("errors.log", fb_errlog.as_text())
+            except Exception as e:                     # noqa: BLE001
+                zf.writestr("errors.log.error.txt", f"could not read: {e}")
+            try:
+                if os.path.exists(fb_errlog.path()):
+                    zf.write(fb_errlog.path(), "errors.jsonl")
+            except OSError as e:
+                zf.writestr("errors.jsonl.error.txt", f"could not read: {e}")
 
         try:
             zf.writestr("settings.json",

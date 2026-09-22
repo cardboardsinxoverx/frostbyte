@@ -431,13 +431,133 @@ def quit_requested():
 
 def _ask_qt_to_quit(app):
     """Thread-safe quit request. invokeMethod queues it onto the GUI thread;
-    calling app.quit() from here directly would not be safe."""
+    calling app.quit() from here directly would not be safe.
+
+    With a main window registered (end_with) the request CLOSES that window
+    instead, and end_with ends the app. In Qt 6, quit() closes the windows in
+    no set order and gives up at the first one that refuses, and a popped-out
+    radar pane refuses every close (it goes back to its tab instead). With the
+    pane closed ahead of the launcher, a logout sat out the whole grace period
+    and was SIGKILLed with the session unsaved. The launcher's own closeEvent
+    runs first this way, and it is the one that saves."""
     try:
         from PyQt6.QtCore import QMetaObject, Qt
-        QMetaObject.invokeMethod(app, "quit", Qt.ConnectionType.QueuedConnection)
+        win = main_window()
+        if win is not None:
+            QMetaObject.invokeMethod(win, "close",
+                                     Qt.ConnectionType.QueuedConnection)
+        else:
+            QMetaObject.invokeMethod(app, "quit",
+                                     Qt.ConnectionType.QueuedConnection)
         return True
     except Exception:
         return False
+
+
+# The window whose close ends FrostByte, and the filter watching it. Kept at
+# module scope: an event filter nobody references is collected, and then it
+# watches nothing.
+_END_WITH = None
+_CLOSING = threading.Event()
+
+
+def end_with(window, app):
+    """Closing `window` ends FrostByte: always, at once, whatever else is up.
+
+    Qt's own rule (quitOnLastWindowClosed) is the wrong thing for a launcher
+    to trust. On 2026-09-21 an installed 0.5.4 ran for two hours after Evan
+    closed its window, invisible, building storm trackers, globe refreshes and
+    forecast frames until a SIGTERM ended it. Measured on Qt 6.11
+    (test_app_exit.py):
+
+    * it never fires while a window WITHOUT a parent is visible, even a
+      minimized one, or the crash handler's own "Something went wrong" box;
+    * the quit it arranges is a POSTED event, and Qt throws it away again if
+      any window at all is shown before it is delivered: a tooltip, a message
+      box, a pane popping back into its tab. Nothing asks a second time. Qt
+      only checks when a top-level window closes, and none is left to close.
+
+    So the window's own Close decides. An event filter sees it, and one turn
+    of the event loop later -- closeEvent can still refuse (a folder move asks
+    first) -- a window that is no longer visible means the close went through.
+    Every other window is then closed through its own closeEvent (a
+    popped-out pane goes home, the Live Sky stops its render thread) and the
+    event loop is told to exit. exit(), never quit(): in Qt 6 quit() is a
+    request that any window's closeEvent can turn down.
+
+    Call it just before app.exec(), not while the boot splash is up: exit()
+    outside exec() makes every nested event loop return at once until exec()
+    starts (measured), which would cut the boot's waits short.
+    """
+    global _END_WITH
+    try:
+        import weakref
+        from PyQt6.QtCore import QObject, QEvent, QTimer
+    except Exception:
+        return False
+
+    class _EndWith(QObject):
+        def __init__(self):
+            super().__init__()
+            self.window = weakref.ref(window)
+            self.app = app
+
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Type.Close and not _CLOSING.is_set():
+                QTimer.singleShot(0, self._after_close)
+            return False
+
+        def _after_close(self):
+            win = self.window()
+            try:
+                if win is not None and win.isVisible():
+                    return                  # closeEvent said no
+            except RuntimeError:
+                pass                        # already destroyed: closed
+            _CLOSING.set()
+            try:
+                self.app.closeAllWindows()
+            except Exception:
+                pass
+            self.app.exit(0)
+
+    try:
+        watcher = _EndWith()
+        window.installEventFilter(watcher)
+    except Exception:
+        return False
+    _END_WITH = watcher
+    return True
+
+
+def main_window():
+    """The window end_with was given, while it exists; else None."""
+    watcher = _END_WITH
+    if watcher is None:
+        return None
+    return watcher.window()
+
+
+def closing():
+    """True once FrostByte is on its way out: the main window is closed (or
+    gone), a watched signal asked it to close, or the event loop has returned
+    (mark_closing). The crash handler reads it, because a modal box that late
+    is the one thing that can hold the process open. GUI thread only."""
+    if _CLOSING.is_set() or _QUIT.is_set():
+        return True
+    win = main_window()
+    try:
+        # Hidden means closed: end_with is registered after the boot, and
+        # nothing in the app hides the launcher any other way. This covers
+        # the one event-loop turn between the close and end_with's exit.
+        return win is not None and not win.isVisible()
+    except RuntimeError:
+        return True                         # the launcher is already gone
+
+
+def mark_closing():
+    """Say the event loop is over. Called by __main__ once app.exec() returns."""
+    _CLOSING.set()
 
 
 def install_signals(app, grace=8.0):

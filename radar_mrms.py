@@ -282,11 +282,16 @@ _DBZ_COLORS = [
     '#fd0000', '#d40000', '#bc0000',   # 50-65  reds
     '#f800fd', '#9854c6',              # 65-75  magenta / purple
 ]
+# Past the top of the scale: black, not more purple (Evan, 2026-09-21: "make
+# the pointy end of the dbz bar black, so anything thats over 75 is black").
+# The colorbar's pointed end wears it, and so does every pixel it stands for.
+_DBZ_OVER = '#000000'
 
 
 def _make_dbz_cmap():
     cmap = ListedColormap(_DBZ_COLORS)
     cmap.set_under((0, 0, 0, 0))   # < 5 dBZ -> transparent
+    cmap.set_over(_DBZ_OVER)       # >= 75 dBZ -> black
     cmap.set_bad((0, 0, 0, 0))     # NaN / sentinels -> transparent
     norm = BoundaryNorm(_DBZ_BOUNDS, cmap.N)
     return cmap, norm
@@ -572,6 +577,51 @@ def recent_mrms_files(product, n, domain=""):
         raise RuntimeError(f"No MRMS files found at {base}")
     names = sorted(set(names))[-n:]          # newest n, chronological
     return [(base + nm, nm) for nm in names]
+
+
+def mrms_files_near(product, times, domain="", limit=None):
+    """The listed scans closest to each of `times`, as (url, filename),
+    oldest -> newest and deduplicated.
+
+    `times` are aware UTC datetimes -- typically a satellite loop's frame
+    times. This is the other way of asking for a loop's worth of echoes, and
+    for anything deeper than the last half hour it is the right one: the
+    mosaics publish every two minutes, so `recent_mrms_files(n)` reaches back
+    2n minutes and no further. A 48-frame ABI loop spans four HOURS, and
+    decorating it with the dozen newest sweeps hands every frame but the last
+    few an echo field from long after the cloud tops under it -- which reads,
+    frame to frame, as radar that is not moving.
+
+    `limit` caps how many distinct scans come back (each one is a download and
+    a ~98 MB decode, see panel_frames). The requested times are thinned EVENLY
+    across their own span rather than trimmed from the old end, so a capped
+    loop still carries echoes from end to end, just at a coarser step.
+    """
+    want = sorted(t for t in (times or ()) if t is not None)
+    if not want:
+        return []
+    if limit and len(want) > int(limit):
+        n = max(1, int(limit))
+        step = (len(want) - 1) / float(max(1, n - 1)) if n > 1 else 0.0
+        want = [want[int(round(i * step))] for i in range(n)] if n > 1 else [want[-1]]
+    base = _product_base(product, domain)
+    r = requests.get(base, timeout=25)
+    r.raise_for_status()
+    names = sorted(set(re.findall(
+        rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz', r.text)))
+    if not names:
+        raise RuntimeError(f"No MRMS files found at {base}")
+    stamped = [(nm, _parse_valid_time(nm)) for nm in names]
+    stamped = [(nm, ts) for nm, ts in stamped if ts is not None]
+    if not stamped:
+        return [(base + nm, nm) for nm in names[-(limit or len(names)):]]
+    picked = []
+    for when in want:
+        nm = min(stamped, key=lambda p: abs((p[1] - when).total_seconds()))[0]
+        if nm not in picked:
+            picked.append(nm)
+    picked.sort()
+    return [(base + nm, nm) for nm in picked]
 
 
 def nearest_mrms_url(product, when, domain=""):
@@ -937,7 +987,7 @@ def _panel_palette(product):
     if _is_qpe(product):
         bounds, colors, scale = _QPE_BOUNDS, _QPE_COLORS, 0.0393701   # mm -> in
     else:
-        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS, 1.0
+        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS + [_DBZ_OVER], 1.0
     table = np.zeros((len(colors) + 1, 4), dtype=np.uint8)
     for i, hexc in enumerate(colors):
         h = hexc.lstrip('#')
@@ -951,7 +1001,9 @@ def colorize_field(sub, product=DEFAULT_PRODUCT):
     Anything under the first bound -- including the -999 / -99 no-coverage
     sentinels and any NaN -- comes out fully transparent, which is what lets
     the panel drape this straight over its basemap. Values above the last bound
-    saturate into the top color, matching the colorbar's extend='max'.
+    take the over color: black for reflectivity (_DBZ_OVER, a row of its own at
+    the end of the table), the top color for QPE -- each matching its
+    colorbar's extend='max' point.
     """
     bounds, table, scale = _panel_palette(product)
     v = np.asarray(sub, dtype='float32')
@@ -1030,7 +1082,7 @@ def _panel_cache_put(key, lon_c, lat_c, rgba, ts):
 
 def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
                  product=DEFAULT_PRODUCT, domain=None, workers=4,
-                 on_frame=None, keep_going=None):
+                 on_frame=None, keep_going=None, times=None):
     """Recent MRMS scans over `extent`, oldest -> newest, as a list of
     (lon_centres, lat_centres, rgba, ts_str).
 
@@ -1041,6 +1093,11 @@ def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
     scan is a 98 MB float array while it is being cropped, so four decodes at
     once is 400 MB of transient churn inside the GUI process to save about two
     seconds -- the network is the part worth overlapping, and it is.
+
+    `times` (aware UTC datetimes) asks for the scans nearest those moments
+    instead of the newest `n_frames`, capped at `n_frames` distinct scans --
+    how a caller time-matches a loop of its own that reaches further back than
+    2 * n_frames minutes (see mrms_files_near).
 
     `on_frame(lon, lat, rgba, ts)` is called with the NEWEST scan as soon as it
     is decoded, before the rest of the loop is built, so a caller can paint a
@@ -1056,7 +1113,11 @@ def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
     n_frames = max(1, int(n_frames))
     ext = tuple(round(float(v), 3) for v in extent[:4])
 
-    files = recent_mrms_files(product, n_frames, domain)      # oldest -> newest
+    # `times` asks for the scans that MATCH a caller's own frames (a satellite
+    # loop reaching hours back); without it, the n most recent. See
+    # mrms_files_near for why the difference matters past half an hour.
+    files = (mrms_files_near(product, times, domain, limit=n_frames) if times
+             else recent_mrms_files(product, n_frames, domain))   # oldest -> newest
     if not files:
         raise RuntimeError(f"No MRMS {product} files listed for '{domain or 'CONUS'}'.")
 
