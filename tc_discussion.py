@@ -1858,6 +1858,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25,
         return None
 
     out = dict(res["data"])
+    out['engine'] = res.get("engine")
     out['observation_time'] = f"{used[-1].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1)
     out['passes'] = len(used) if pair else 1
@@ -2086,6 +2087,7 @@ def _geo_vision(images, ir_used, wv, age_h, gap_h, label, when, storm_name,
         return None
 
     out = dict(res["data"])
+    out['engine'] = res.get("engine")
     out['observation_time'] = f"{ir_used[-1].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1) if age_h is not None else None
     out['frames'] = len(ir_used)
@@ -3430,6 +3432,20 @@ def provenance(disc):
     return f"{eng} · EDITED BY HUMAN" if disc.get('human_edited') else eng
 
 
+def engines(data, disc):
+    """'text: <writer>  ·  imagery: <reader>' -- the reader named only when an
+    image read actually ran. The writer and the reader are usually different
+    models (see fb_llm's text/vision ranks), and a card that names only the
+    writer credits it with reading imagery it never saw."""
+    seen = []
+    for k in ('microwave_structure', 'infrared_structure'):
+        e = (data.get(k) or {}).get('engine')
+        if e and e not in seen:
+            seen.append(e)
+    txt = f"text: {provenance(disc)}"
+    return txt + (f"  ·  imagery: {' + '.join(seen)}" if seen else "")
+
+
 def render_discussion_text(data, disc, output_name="discussion.txt"):
     """The editable discussion as a STRING, in the labelled round-trip format.
 
@@ -3467,8 +3483,8 @@ def _render_discussion_text(data, disc, output):
         f"  ·  advisory {st.get('advisory_number') or '—'}"
         f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb",
         f"guidance {data.get('guidance_cycle', '')}"
-        f"  ·  {provenance(disc)}"
         f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}",
+        engines(data, disc),
         _TXT_RULE, "",
         "Edit the prose below, then rebuild the card from this file:",
         f"    {os.path.basename(__file__)} --from-text "
@@ -3649,7 +3665,7 @@ def write_x_pack(data, disc, output):
 
     lines = [
         f"FrostByte — X post pack: {name} ({st['id']})",
-        f"guidance {data.get('guidance_cycle', '')}  ·  {provenance(disc)}",
+        f"guidance {data.get('guidance_cycle', '')}  ·  {engines(data, disc)}",
         "=" * 72, "",
         f"POST 1 / {1 + len(thread)}   [{len(lead)}/{X_POST_CHARS} chars]",
         lead, "",
@@ -3723,7 +3739,8 @@ def render_card(data, disc, output):
             blocks.append((label, _wrap(body, wrap_w)))
     total_lines = sum(2 + len(b) for _l, b in blocks)
 
-    W, line_in, top_pad, bot_pad = 13.0, 0.205, 1.7, 0.5
+    # top_pad makes room for the two-row source block under the header plate.
+    W, line_in, top_pad, bot_pad = 13.0, 0.205, 2.0, 0.5
     H = top_pad + bot_pad + total_lines * line_in
     fig = plt.figure(figsize=(W, H), facecolor=FIG_BG_COLOR)
 
@@ -3739,14 +3756,18 @@ def render_card(data, disc, output):
                           badge_align='center', main_fontsize=title_fs)
 
     cur = data['current_from_advisory']
-    src = (f"{s['id']}  ·  {s['basin']}  ·  {s.get('agency', 'NHC')}"
-           f"  ·  advisory {s.get('advisory_number') or '—'}"
-           f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb"
-           f"  ·  guidance {data['guidance_cycle']}"
-           f"  ·  {provenance(disc)}"
-           f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}")
-    fig.text(0.045, 1.0 - 1.25 / H, src, fontsize=9.5, color=GLASS_ACCENT,
-             fontweight='bold', path_effects=TEXT_OUTLINE, ha='left', va='center')
+    # Two rows: the storm and its guidance, then who wrote and who read. As
+    # one row it ran off the right edge once the engine names got long.
+    rows = (f"{s['id']}  ·  {s['basin']}  ·  {s.get('agency', 'NHC')}"
+            f"  ·  advisory {s.get('advisory_number') or '—'}"
+            f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb"
+            f"  ·  guidance {data['guidance_cycle']}",
+            f"{engines(data, disc)}"
+            f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}")
+    for i, row in enumerate(rows):
+        fig.text(0.045, 1.0 - (1.30 + 0.25 * i) / H, row, fontsize=9.5,
+                 color=GLASS_ACCENT, fontweight='bold',
+                 path_effects=TEXT_OUTLINE, ha='left', va='center')
 
     y, dy = 1.0 - top_pad / H, line_in / H
     for label, body in blocks:

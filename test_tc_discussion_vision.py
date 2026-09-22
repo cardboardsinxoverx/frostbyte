@@ -224,3 +224,18 @@ def test_fresher_slider_beats_lagging_nrl(monkeypatch):
 def test_slider_takes_a_tie(monkeypatch):
     out = _two_sources(monkeypatch, slider_age=0.6, nrl_age=0.5)
     assert "SLIDER" in out["imagery_source"]
+
+
+def test_card_credits_the_image_reader():
+    """The writer and the reader are different models; the card names both,
+    and names no reader when no image read ran."""
+    disc = {"engine": "Local (Qwen3-30B-A3B-Instruct)"}
+    data = {"microwave_structure": {"engine": "Local (Gemma-4-26B-A4B-it)"},
+            "infrared_structure": {"engine": "Local (Gemma-4-26B-A4B-it)"}}
+    assert td.engines(data, disc) == (
+        "text: Local (Qwen3-30B-A3B-Instruct)  ·  "
+        "imagery: Local (Gemma-4-26B-A4B-it)")
+    assert td.engines({"microwave_structure": None}, disc) == \
+        "text: Local (Qwen3-30B-A3B-Instruct)"
+    disc["human_edited"] = True
+    assert "EDITED BY HUMAN" in td.engines(data, disc)

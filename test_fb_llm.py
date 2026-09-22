@@ -465,7 +465,7 @@ def test_local_vision():
           fb_llm._image_tokens(img[0]) == 20 * 10 + 8)
     sent = {}
     real_es, real_pj = fb_llm.ensure_server, fb_llm._post_json
-    fb_llm.ensure_server = lambda: True
+    fb_llm.ensure_server = lambda *a, **k: True
     fb_llm._post_json = lambda path, payload, timeout: (
         sent.update(payload) or {"choices": [{"message": {"content": "{}"},
                                               "finish_reason": "stop"}]})
@@ -619,7 +619,7 @@ def test_spawn_race_ownership():
                 fb_llm.server_healthy, fb_llm.pick_device)
         fb_llm.subprocess.Popen = lambda cmd, **kw: loser
         fb_llm.server_bin = lambda: "/bin/true"
-        fb_llm.model_path = lambda: "/x.gguf"
+        fb_llm.model_path = lambda *a, **k: "/x.gguf"
         fb_llm.server_healthy = lambda: True
         fb_llm.pick_device = lambda: None
         try:
@@ -655,6 +655,116 @@ def test_spawn_race_ownership():
             except OSError:
                 pass
         fb_llm.PORT = old_port
+
+
+def test_split_text_and_vision():
+    """Writing and reading imagery go to different models (EP172026 bake-off:
+    Gemma 4 read the frames right, the Qwen text model wrote tighter). The one
+    server swaps between them, and a lock makes the swap wait for a request in
+    flight instead of stopping the server under it."""
+    print("\nsplit text / vision models")
+    import tempfile
+    import subprocess
+    reg = fb_llm.LOCAL_MODELS
+    with tempfile.TemporaryDirectory() as d:
+        old = fb_llm.MODEL_DIR
+        real_sb = fb_llm.server_bin
+        try:
+            fb_llm.MODEL_DIR = d
+            fb_llm.server_bin = lambda: "/bin/true"
+
+            def _put(key, projector=True):
+                open(os.path.join(d, reg[key]["file"]), "wb").close()
+                if projector and reg[key].get("mmproj"):
+                    open(os.path.join(d, reg[key]["mmproj"]), "wb").close()
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=None,
+                      FROSTBYTE_LLM_VISION_MODEL=None):
+                for k in reg:
+                    _put(k)
+                check("text goes to the Qwen text model",
+                      fb_llm.local_model_key() == "qwen3-30b-a3b")
+                check("vision goes to Gemma 4",
+                      fb_llm.local_model_key("vision") == "gemma-4-26b-a4b")
+                check("each task gets its own weights",
+                      fb_llm.model_path("vision").endswith(
+                          reg["gemma-4-26b-a4b"]["file"])
+                      and fb_llm.model_path().endswith(
+                          reg["qwen3-30b-a3b"]["file"]))
+                check("the text model is served without a projector",
+                      fb_llm.mmproj_path() is None)
+                with _Env(FROSTBYTE_LLM_VISION_MODEL="qwen3-vl-30b-a3b"):
+                    check("FROSTBYTE_LLM_VISION_MODEL pins the reader",
+                          fb_llm.local_model_key("vision")
+                          == "qwen3-vl-30b-a3b")
+                with _Env(FROSTBYTE_LLM_MODEL_NAME="gemma-4-26b-a4b"):
+                    check("one model for both when text is pinned to it",
+                          fb_llm.local_model_key() == "gemma-4-26b-a4b"
+                          and fb_llm.mmproj_path() is not None,
+                          "served with its projector: no swap needed")
+                os.unlink(os.path.join(d, reg["gemma-4-26b-a4b"]["mmproj"]))
+                check("a reader without its projector is not a reader",
+                      fb_llm.local_model_key("vision") == "qwen3-vl-30b-a3b")
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=None,
+                      FROSTBYTE_LLM_VISION_MODEL=None):
+                for k in reg:
+                    os.unlink(os.path.join(d, reg[k]["file"]))
+                _put("qwen3-30b-a3b")
+                check("text-only install: no local vision",
+                      not fb_llm.have_local_vision()
+                      and fb_llm.local_model_key("vision") is None)
+
+                # ensure_server("vision") on a server holding the text model
+                # must swap it, and ask for the vision model's weights.
+                _put("gemma-4-26b-a4b")
+                calls = []
+                real = (fb_llm.server_healthy, fb_llm._get_json,
+                        fb_llm.stop_server, fb_llm._spawn_server,
+                        fb_llm._update_registry)
+                fb_llm.server_healthy = lambda: True
+                fb_llm._get_json = lambda path: {
+                    "model_path": fb_llm.model_path(),
+                    "modalities": {"vision": False}}
+                fb_llm.stop_server = lambda force=False: calls.append("stop")
+                fb_llm._spawn_server = lambda task="text": (
+                    calls.append(("spawn", task)) or False)
+                fb_llm._update_registry = lambda **k: set()
+                try:
+                    fb_llm.ensure_server("vision")
+                    check("an image request swaps the text model out",
+                          calls[:2] == ["stop", ("spawn", "vision")], calls)
+                    calls.clear()
+                    fb_llm.ensure_server("text")
+                    check("a text request keeps the text model",
+                          calls == [], calls)
+                finally:
+                    (fb_llm.server_healthy, fb_llm._get_json,
+                     fb_llm.stop_server, fb_llm._spawn_server,
+                     fb_llm._update_registry) = real
+        finally:
+            fb_llm.MODEL_DIR = old
+            fb_llm.server_bin = real_sb
+
+    # The lock is held across the model check AND the request.
+    probe = ("import fcntl,sys; f=open(sys.argv[1],'a')\n"
+             "try:\n fcntl.flock(f.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB); "
+             "print('free')\nexcept OSError: print('held')")
+    seen = {}
+
+    def _held():
+        return subprocess.run([sys.executable, "-c", probe,
+                               fb_llm._lock_path()], capture_output=True,
+                              text=True, timeout=30).stdout.strip()
+    real_es, real_lr = fb_llm.ensure_server, fb_llm._local_request
+    fb_llm.ensure_server = lambda task="text": seen.update(check=_held()) or True
+    fb_llm._local_request = lambda *a: seen.update(req=_held()) or "ok"
+    try:
+        fb_llm._local_complete("s", "u", None, 100, 5)
+    finally:
+        fb_llm.ensure_server, fb_llm._local_request = real_es, real_lr
+    check("another process cannot swap the server during the model check",
+          seen.get("check") == "held", str(seen))
+    check("or during the request", seen.get("req") == "held", str(seen))
+    check("and it is released afterwards", _held() == "free")
 
 
 def test_complete_returns_none_without_backend():
@@ -732,6 +842,7 @@ def main():
     test_local_vision()
     test_vision_install()
     test_spawn_race_ownership()
+    test_split_text_and_vision()
     if live:
         test_live()
     else:

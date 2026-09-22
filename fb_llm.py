@@ -26,10 +26,14 @@ choice is made per task kind rather than globally:
 Setting it to `claude` restores exactly the pre-local behavior.
 
 WHICH LOCAL MODEL.  `LOCAL_MODELS` is the registry of installable weights, and
-more than one may be installed at once — see `--models`. The largest installed
-model wins by default; `FROSTBYTE_LLM_MODEL_NAME` pins one by key. Each entry
-carries its own context window and server flags, because the small dense model
-and the big MoE one do not want the same ones.
+more than one may be installed at once — see `--models`. Text and vision are
+picked SEPARATELY, each by its own rank (`text_rank` / `vision_rank`), because
+the best writer and the best image reader are different models.
+`FROSTBYTE_LLM_MODEL_NAME` pins the text model, `FROSTBYTE_LLM_VISION_MODEL`
+the vision one. When they differ, the one server swaps between them (one
+resident at a time), and a file lock makes a swap wait for any request in
+flight rather than stopping the server under it. Each entry carries its own
+context window and server flags.
 
 SERVER LIFECYCLE.  The local backend talks HTTP to `llama-server`, which this
 module starts on demand and reuses. It is deliberately NOT one process per
@@ -158,6 +162,7 @@ LOCAL_MODELS = {
         download_gb=4.9,
         ctx=16384,
         args=[],
+        text_rank=4,
         vram_gb=8, ram_gb=4,
         blurb=("Small and fully GPU-resident — the fast one. Fits an 8 GB "
                "card with room to spare and answers in a couple of seconds."),
@@ -187,6 +192,7 @@ LOCAL_MODELS = {
         # Speed knob: lower `-ncmoe N` (N < 48) via FROSTBYTE_LLM_ARGS to pull
         # expert layers back onto the card while VRAM lasts.
         args=["-cmoe", "--no-mmap"],
+        text_rank=1,
         vram_gb=8, ram_gb=24,
         blurb=("Far better reasoning — 30B total, ~3.3B active per token, with "
                "the experts in system RAM. Much slower per token, and wants "
@@ -210,17 +216,25 @@ LOCAL_MODELS = {
         download_gb=19.6,
         ctx=32768,
         args=["-cmoe", "--no-mmap"],
+        # Qwen's recommended sampling for the VL Instruct models. Without the
+        # presence penalty, at FrostByte's default 0.3, both structured image
+        # reads looped inside a JSON string until max_tokens (EP172026 bake-off).
+        sampling=dict(temperature=0.7, top_p=0.8, top_k=20,
+                      presence_penalty=1.5),
+        # Writes well (2nd for text) but misreads imagery: on EP172026 it
+        # called a single-eyewall Cat 5 a concentric eyewall and its growing
+        # canopy "warming". Last for vision, behind Gemma.
+        text_rank=2, vision_rank=2,
         vram_gb=8, ram_gb=26,
-        blurb=("The 30B with eyes — same speed and RAM as the text 30B, and it "
-               "also reads satellite imagery (microwave, infrared) locally, so "
-               "the TC discussion's structure reads need no API key."),
+        blurb=("Qwen's 30B with a vision projector. Writes nearly as well as "
+               "the text 30B, but its satellite reads were unreliable in "
+               "testing — Gemma 4 is the pick for imagery."),
     ),
     # Google's own quantization-aware Q4_0: MoE, 26B total and ~4B active, so
-    # it runs the same way as the Qwen MoEs above with ~4 GB less RAM. Added as
-    # the other side of a head-to-head on satellite reads -- nobody publishes
-    # how either model does on eyewall structure, so it is measured, not
-    # assumed. Smaller than the Qwen VL, so largest-wins leaves that selected;
-    # pin this one with FROSTBYTE_LLM_MODEL_NAME to use it.
+    # it runs the same way as the Qwen MoEs above with ~4 GB less RAM. The
+    # image reader: it does the TC discussion's microwave and infrared reads,
+    # and the text model writes from its findings (the server swaps between
+    # them, one model resident at a time).
     "gemma-4-26b-a4b": dict(
         label="Gemma-4-26B-A4B-it",
         file="gemma-4-26B_q4_0-it.gguf",
@@ -232,6 +246,9 @@ LOCAL_MODELS = {
         download_gb=15.6,
         ctx=32768,
         args=["-cmoe", "--no-mmap"],
+        # Won the EP172026 imagery bake-off; its prose repeated a stale NHC
+        # line, so it is third for text.
+        text_rank=3, vision_rank=1,
         vram_gb=8, ram_gb=20,
         blurb=("Google's MoE with vision — 26B total, ~4B active per token, "
                "experts in system RAM like the Qwen 30Bs, and a little lighter "
@@ -316,16 +333,36 @@ def installed_models():
     return sorted(out, key=lambda k: LOCAL_MODELS[k]["download_gb"], reverse=True)
 
 
-def local_model_key():
-    """Which registry model to use, or None when none of them is installed.
+def _candidates(task):
+    """Installed registry models that can serve `task`, best first.
 
-    FROSTBYTE_LLM_MODEL_NAME pins one by key. Otherwise the largest INSTALLED
-    model wins, on the theory that nobody downloads 17 GB in order not to use
-    it — and 'largest' rather than 'newest file' so the choice is stable across
-    a re-download instead of flipping on an mtime.
+    Ranked by `text_rank` / `vision_rank` rather than size: the EP172026
+    bake-off (2026-09-22) split the jobs -- Gemma 4 read the imagery right
+    where Qwen3-VL invented a double eyewall, and the Qwen text model wrote
+    the tighter discussion. A vision candidate needs its projector on disk.
+    Unranked models sort after ranked ones, largest first.
     """
-    want = os.environ.get("FROSTBYTE_LLM_MODEL_NAME", "").strip().lower()
     have = installed_models()
+    if task == "vision":
+        have = [k for k in have if LOCAL_MODELS[k].get("mmproj")
+                and os.path.isfile(os.path.join(MODEL_DIR,
+                                                LOCAL_MODELS[k]["mmproj"]))]
+    rank = "vision_rank" if task == "vision" else "text_rank"
+    return sorted(have, key=lambda k: LOCAL_MODELS[k].get(rank, 99))
+
+
+def local_model_key(task="text"):
+    """Which registry model serves `task`, or None when none is installed.
+
+    FROSTBYTE_LLM_MODEL_NAME pins the text model by key and
+    FROSTBYTE_LLM_VISION_MODEL the vision one. Otherwise the best-ranked
+    installed model for the task wins (see _candidates). Text and vision may
+    resolve to different models; the one server swaps between them.
+    """
+    env = ("FROSTBYTE_LLM_VISION_MODEL" if task == "vision"
+           else "FROSTBYTE_LLM_MODEL_NAME")
+    want = os.environ.get(env, "").strip().lower()
+    have = _candidates(task)
     if want:
         if want in have:
             return want
@@ -333,8 +370,8 @@ def local_model_key():
         # and model_path() all land here on every single completion, and three
         # identical lines per request buries a cron log.
         if want not in LOCAL_MODELS:
-            msg = ("FROSTBYTE_LLM_MODEL_NAME={!r} is not a known model ({})"
-                   .format(want, ", ".join(LOCAL_MODELS)))
+            msg = ("{}={!r} is not a known model ({})"
+                   .format(env, want, ", ".join(LOCAL_MODELS)))
         else:
             msg = ("{} is selected but not installed — falling back"
                    .format(LOCAL_MODELS[want]["label"]))
@@ -344,13 +381,13 @@ def local_model_key():
     return have[0] if have else None
 
 
-def local_model():
+def local_model(task="text"):
     """The selected model's registry entry, or None for an unknown .gguf."""
-    key = local_model_key()
+    key = local_model_key(task)
     return LOCAL_MODELS[key] if key else None
 
 
-def model_ctx():
+def model_ctx(task="text"):
     """Context window for the selected model. Prompt and response share it."""
     env = os.environ.get("FROSTBYTE_LLM_CTX", "").strip()
     if env:
@@ -358,27 +395,29 @@ def model_ctx():
             return int(env)
         except ValueError:
             pass
-    spec = local_model()
+    spec = local_model(task)
     return int(spec["ctx"]) if spec else CTX
 
 
-def model_args():
+def model_args(task="text"):
     """Server flags the selected model needs (MoE offload and the like)."""
-    spec = local_model()
+    spec = local_model(task)
     return list(spec["args"]) if spec else []
 
 
-def model_path():
+def model_path(task="text"):
     """The .gguf to serve, or None.
 
     An explicit FROSTBYTE_LLM_MODEL path wins, then whichever registry model
     local_model_key() picked. The old 'newest .gguf in the dir' rule survives
     as the last resort so a hand-dropped model nobody told us about still runs.
     """
+    key = local_model_key(task)
+    if task == "vision":
+        return os.path.join(MODEL_DIR, LOCAL_MODELS[key]["file"]) if key else None
     env = os.environ.get("FROSTBYTE_LLM_MODEL", "").strip()
     if env:
         return env if os.path.isfile(env) else None
-    key = local_model_key()
     if key:
         return os.path.join(MODEL_DIR, LOCAL_MODELS[key]["file"])
     try:
@@ -386,8 +425,9 @@ def model_path():
         # is renamed on completion, so a half-fetched 5 GB model is never
         # reported as an installed backend (it would advertise itself as
         # available and then fail to load).
+        # Never a projector: it is a .gguf too, and cannot be served alone.
         ggufs = [os.path.join(MODEL_DIR, f) for f in os.listdir(MODEL_DIR)
-                 if f.endswith(".gguf")]
+                 if f.endswith(".gguf") and "mmproj" not in f.lower()]
     except OSError:
         return None
     if not ggufs:
@@ -406,9 +446,11 @@ def have_local():
     return bool(server_bin()) and bool(model_path())
 
 
-def mmproj_path():
-    """The selected model's projector .gguf when it is installed, else None."""
-    spec = local_model()
+def mmproj_path(task="text"):
+    """The task's model's projector .gguf when it is installed, else None.
+    A text model that has one is served with it too, so a box whose text and
+    vision picks are the same model never swaps."""
+    spec = local_model(task)
     if not spec or not spec.get("mmproj"):
         return None
     p = os.path.join(MODEL_DIR, spec["mmproj"])
@@ -416,8 +458,8 @@ def mmproj_path():
 
 
 def have_local_vision():
-    """True when the local model can read images (served with its projector)."""
-    return have_local() and mmproj_path() is not None
+    """True when an installed local model can read images."""
+    return bool(server_bin()) and mmproj_path("vision") is not None
 
 
 def have_claude():
@@ -468,8 +510,8 @@ def unavailable_reason(task="text"):
     if task == "vision":
         return ("Reading an image needs a vision-capable engine, and the "
                 "text-only local models cannot see. Install the local "
-                "Qwen3-VL-30B-A3B in Settings (python3 fb_llm.py --fetch "
-                "qwen3-vl-30b-a3b), or add an Anthropic API key.")
+                "Gemma-4-26B-A4B in Settings (python3 fb_llm.py --fetch "
+                "gemma-4-26b-a4b), or add an Anthropic API key.")
     choice = (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto").strip().lower()
     if choice == "local":
         return ("The local AI model isn't installed. Download it from Settings, "
@@ -522,16 +564,16 @@ def _fail(msg, *args):
     return None
 
 
-def engine_label_local():
+def engine_label_local(task="text"):
     """Name of the local model, for a footer or a status line.
 
     A known model gets its registry label; an unknown hand-dropped .gguf falls
     back to its filename, which is all we can honestly say about it.
     """
-    spec = local_model()
+    spec = local_model(task)
     if spec:
         return "Local ({})".format(spec["label"])
-    p = model_path()
+    p = model_path(task)
     return "Local ({})".format(os.path.basename(p).replace(".gguf", "")
                                if p else "llama.cpp")
 
@@ -540,7 +582,7 @@ def engine_label(task="text"):
     """Human-readable name of the engine that would serve this task."""
     be = resolve_backend(task)
     if be == "local":
-        return engine_label_local()
+        return engine_label_local(task)
     if be == "claude":
         return "Claude ({})".format(claude_model())
     return "unavailable"
@@ -625,10 +667,10 @@ def pick_device():
     return max(discrete, key=lambda d: d[2])[0]
 
 
-def _spawn_server():
+def _spawn_server(task="text"):
     """Start llama-server and block until it answers /health. Returns bool."""
     global _proc
-    binary, mdl = server_bin(), model_path()
+    binary, mdl = server_bin(), model_path(task)
     if not binary or not mdl:
         return False
 
@@ -636,7 +678,7 @@ def _spawn_server():
         binary,
         "-m", mdl,
         "--host", HOST, "--port", str(PORT),
-        "--ctx-size", str(model_ctx()),
+        "--ctx-size", str(model_ctx(task)),
         # Offload every layer; the whole point of this build is the GPU. On a
         # card too small for the model llama.cpp spills to host RAM by itself
         # rather than failing, so this stays safe on smaller hardware.
@@ -660,7 +702,7 @@ def _spawn_server():
         # Pin to one real GPU. Without this llama.cpp offloads across every
         # Vulkan device it can see, including the CPU's integrated one.
         cmd += ["-dev", dev, "-sm", "none"]
-    mm = mmproj_path()
+    mm = mmproj_path(task)
     if mm:
         # Serve the projector so this one process reads images too. Capped per
         # image: a 1024 px frame is ~1k tokens to Qwen3-VL, and three of them
@@ -669,7 +711,7 @@ def _spawn_server():
                 os.environ.get("FROSTBYTE_LLM_IMAGE_TOKENS", "1280")]
     # Model-specific flags (MoE expert offload) before the user's, so
     # FROSTBYTE_LLM_ARGS can still override them — that is the -ncmoe knob.
-    cmd.extend(model_args())
+    cmd.extend(model_args(task))
     extra = os.environ.get("FROSTBYTE_LLM_ARGS", "").split()
     cmd.extend(extra)
 
@@ -744,6 +786,32 @@ def _spawn_server():
 # and the file is flock'd because two jobs starting together would otherwise
 # read-modify-write over each other.
 # ---------------------------------------------------------------------------
+def _lock_path():
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "fb_llm_serve.{}.lock".format(PORT))
+
+
+class _server_lock:
+    """Cross-process exclusive lock around one local request (flock). Where
+    flock does not exist the old unlocked behavior stands."""
+
+    def __enter__(self):
+        self._f = None
+        try:
+            import fcntl
+            self._f = open(_lock_path(), "a")
+            fcntl.flock(self._f.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            if self._f is not None:
+                self._f.close()
+            self._f = None
+        return self
+
+    def __exit__(self, *a):
+        if self._f is not None:
+            self._f.close()                  # closing releases the flock
+
+
 def _registry_path():
     import tempfile
     return os.path.join(tempfile.gettempdir(), "fb_llm_users.{}".format(PORT))
@@ -845,7 +913,7 @@ def loaded_model_path():
     return (_get_json("/props") or {}).get("model_path")
 
 
-def ensure_server():
+def ensure_server(task="text"):
     """Make sure a local server is up, serving the model we actually want.
 
     Adopts one already listening — but only after checking WHICH model it has.
@@ -858,20 +926,20 @@ def ensure_server():
     getting the right model. Batches that mix models will thrash; pin one with
     FROSTBYTE_LLM_MODEL_NAME for the run if that ever bites.
     """
-    if not have_local():
+    if not (have_local_vision() if task == "vision" else have_local()):
         return False
 
     def _mismatch():
         """The live server is serving something other than what we want."""
         props = _get_json("/props") or {}
-        want, got = model_path(), props.get("model_path")
+        want, got = model_path(task), props.get("model_path")
         if want and got and os.path.abspath(want) != os.path.abspath(got):
             return True
         # Right weights, but started without the projector (by an older
         # FrostByte, or before the mmproj finished downloading): every image
         # request would fail, so it counts as the wrong server.
         vis = (props.get("modalities") or {}).get("vision")
-        return bool(mmproj_path()) and vis is False
+        return bool(mmproj_path(task)) and vis is False
 
     if server_healthy():
         if not _mismatch():
@@ -879,10 +947,10 @@ def ensure_server():
             return True
         log.info("restarting llama-server: have %s, want %s%s",
                  os.path.basename(loaded_model_path() or "?"),
-                 os.path.basename(model_path() or "?"),
-                 " with vision" if mmproj_path() else "")
+                 os.path.basename(model_path(task) or "?"),
+                 " with vision" if mmproj_path(task) else "")
         stop_server(force=True)
-    ok = _spawn_server()
+    ok = _spawn_server(task)
     # A lost spawn race (GUI and cron starting together) shows up as a dead
     # child on a port that is now healthy. That is a success, not a failure.
     ok = ok or server_healthy()
@@ -896,7 +964,7 @@ def ensure_server():
                     "the wrong model. Stop that server (fb_llm.py --stop) or "
                     "set FROSTBYTE_LLM_PORT.", PORT,
                     os.path.basename(loaded_model_path() or "?"),
-                    os.path.basename(model_path() or "?"))
+                    os.path.basename(model_path(task) or "?"))
         return False
     if ok:
         _update_registry(add=os.getpid())
@@ -999,7 +1067,7 @@ def _image_tokens(img):
         return cap + 8
 
 
-def _budget_local_tokens(system, user, max_tokens, images=None):
+def _budget_local_tokens(system, user, max_tokens, images=None, task="text"):
     """Clamp max_tokens to what is left of the local context after the prompt.
 
     Callers size max_tokens for Claude, where 32k output is ordinary. Here the
@@ -1010,7 +1078,7 @@ def _budget_local_tokens(system, user, max_tokens, images=None):
     """
     approx_prompt = ((len(system) + len(user)) / 3.5
                      + sum(_image_tokens(i) for i in (images or [])))
-    ctx = model_ctx()
+    ctx = model_ctx(task)
     room = int(ctx - approx_prompt - 128)
     if room < 256:
         log.warning("local context (%d) is nearly full from a %d-char prompt — "
@@ -1021,9 +1089,20 @@ def _budget_local_tokens(system, user, max_tokens, images=None):
 
 
 def _local_complete(system, user, schema, max_tokens, timeout, images=None):
-    if not ensure_server():
-        return None
-    max_tokens = _budget_local_tokens(system, user, max_tokens, images)
+    task = "vision" if images else "text"
+    # Held from the model check to the answer: with text and vision on
+    # different models, a sibling process swapping the server would otherwise
+    # stop it under this request. The server answers one request at a time
+    # (--parallel 1), so waiting here costs nothing it was not already paying.
+    with _server_lock():
+        if not ensure_server(task):
+            return None
+        return _local_request(system, user, schema, max_tokens, timeout,
+                              images, task)
+
+
+def _local_request(system, user, schema, max_tokens, timeout, images, task):
+    max_tokens = _budget_local_tokens(system, user, max_tokens, images, task)
     if images:
         # OpenAI-style parts; llama-server decodes data URIs itself. Images
         # first, text last -- the same order the Claude path sends.
@@ -1043,6 +1122,7 @@ def _local_complete(system, user, schema, max_tokens, timeout, images=None):
         "top_p": 0.9,
         "stream": False,
     }
+    payload.update((local_model(task) or {}).get("sampling") or {})
     if schema is not None:
         payload["response_format"] = {
             "type": "json_schema",
@@ -1242,7 +1322,9 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
             if data is not None:
                 # Same naming as engine_label(), so the card footer and the
                 # Settings line cannot disagree about which model wrote this.
-                return {"data": data, "engine": engine_label_local()}
+                return {"data": data,
+                        "engine": engine_label_local(
+                            "vision" if images else "text")}
             log.info("local backend failed; trying next")
         elif be == "claude":
             data = _claude_complete(system, user, schema, max_tokens, effort,
@@ -1396,12 +1478,15 @@ def main(argv=None):
 
     if a.models:
         have, sel = set(installed_models()), local_model_key()
+        vsel = local_model_key("vision")
         for key, spec in LOCAL_MODELS.items():
-            mark = ("* " if key == sel else
-                    "  " if key in have else "  ")
+            mark = "* " if key in (sel, vsel) else "  "
+            roles = [r for r, k in (("text", sel), ("vision", vsel))
+                     if k == key]
             print("{}{:<16} {:<26} {:>6.1f} GB  {}".format(
                 mark, key, spec["label"], spec["download_gb"],
-                "installed" + (" (selected)" if key == sel else "")
+                "installed" + (" (selected for {})".format(" + ".join(roles))
+                               if roles else "")
                 if key in have else "not installed"))
             print("      {}".format(spec["blurb"]))
             print("      ctx {}  |  needs ~{} GB RAM  |  {}{}".format(
@@ -1410,7 +1495,8 @@ def main(argv=None):
                 "  |  server args: " + " ".join(spec["args"])
                 if spec["args"] else ""))
         print("\nInstall one with:  python3 fb_llm.py --fetch <name>")
-        print("Pin one with:      FROSTBYTE_LLM_MODEL_NAME=<name>")
+        print("Pin one with:      FROSTBYTE_LLM_MODEL_NAME=<name>  (text)")
+        print("                   FROSTBYTE_LLM_VISION_MODEL=<name>  (vision)")
         return 0
 
     if a.fetch:
@@ -1448,6 +1534,10 @@ def main(argv=None):
         print("local backend : {}".format("yes" if b["local"] else "no"))
         print("  server bin  : {}".format(server_bin() or "-- not found --"))
         print("  model       : {}".format(model_path() or "-- not found --"))
+        vspec = local_model("vision")
+        print("  vision      : {}".format(
+            vspec["label"] if vspec and have_local_vision() else
+            "-- no local vision model --"))
         spec, others = local_model(), installed_models()
         if spec:
             print("  selected    : {} (ctx {}{})".format(

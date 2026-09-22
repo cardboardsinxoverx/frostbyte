@@ -197,8 +197,9 @@ def test_the_stamp():
     check("a draft with no engine still says something",
           td.provenance({}) == "template")
     check("and the stamp reaches the file a forecaster reads",
-          "EDITED BY HUMAN" in td.render_discussion_text(
-              DATA, {**DRAFT, "human_edited": True}).splitlines()[2])
+          "EDITED BY HUMAN" in "\n".join(td.render_discussion_text(
+              DATA, {**DRAFT, "human_edited": True}).split("=" * 72)[0]
+              .splitlines()))
 
 
 def test_the_two_files_find_each_other():
