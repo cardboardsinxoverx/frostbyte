@@ -27,7 +27,8 @@ DATA (all public, no credentials):
   * NHC public advisory     — watches/warnings text
   * NRL tcweb (sat_tcweb)   — passive-microwave imagery, read by a small vision
                               call for eyewall structure. Optional in every
-                              sense: Claude-only, intermittent, and skipped
+                              sense: needs a vision engine (Claude, or the
+                              local Qwen3-VL), intermittent, and skipped
                               entirely with --no-microwave.
 
 OUTPUT — one run writes four files off the same stem:
@@ -1494,9 +1495,9 @@ def fetch_env_derived(ofcl, cycle, progress=None):
 # moat, outer ring — is directly visible where IR shows one featureless shield.
 #
 # This is deliberately a SEPARATE, small call rather than an image attached to
-# the discussion itself. Vision is Claude-only (the bundled local model is
-# text-only), and folding the image into the main request would force the whole
-# discussion onto Claude on installs that run local-first. Instead the image is
+# the discussion itself. Not every engine can see (the text-only local models
+# cannot), and folding the image into the main request would tie the whole
+# discussion to whichever engine can. Instead the image is
 # read here, and its finding enters the discussion as one more data field that
 # either backend can reason over — absent, like SHIPS or the derived fields,
 # whenever it cannot be had.
@@ -1518,6 +1519,12 @@ def fetch_env_derived(ofcl, cycle, progress=None):
 # late, but it does mean the read can get coarser as well as newer. The
 # `resolution` note in the payload is what tells the discussion which it got.
 _MW_HIGH = ('color89', 'color91', '89pct', '91pct', '89V', '89H')
+# Cross-track sounders: 89V/89H also come off conical imagers (MWI), at several
+# times the resolution, so the sensor -- not the product name -- says which.
+_MW_SOUNDERS = ('atms', 'mhs')
+# How much older a clean matched pair may be than the freshest clean imager
+# pass and still win. Past this, the fresh frame leads on its own.
+_MW_PAIR_SLACK_H = 3.0
 _MW_LOW = ('color37', '37pct')                          # low-level ring
 
 _MW_SYS = (
@@ -1685,7 +1692,12 @@ def _mw_pick(tcw, tid, max_age_h, back=6):
     newest = passes[0]
 
     def _fam(rec):
-        return '91' if '91' in rec['product'] else '89'
+        # Same PRODUCT and same instrument class. Frequency alone let GPM's
+        # color89 (GMI, ~5 km) pair with Suomi-NPP's 89V (ATMS, ~16 km, a
+        # single-channel Tb scale) on EP172026 at Cat 5: the coarse newer frame
+        # cannot resolve the eye, so the pair read as an eye that vanished.
+        sounder = (rec.get('sensor') or '').lower() in _MW_SOUNDERS
+        return (rec['product'], 'sounder' if sounder else 'imager')
 
     # SAME FREQUENCY FIRST, and accept an older pair to get it. 89 GHz (AMSR2,
     # GMI) and 91 GHz (SSMIS) render the same storm differently enough that a
@@ -1709,8 +1721,33 @@ def _mw_pick(tcw, tid, max_age_h, back=6):
         except (TypeError, ValueError):
             return 0.0
 
+    def _with_37(rec):
+        """`rec` plus 37 GHz from the same overpass, where the outer ring
+        often closes before it does at 89."""
+        out = [rec]
+        for prod in _MW_LOW:
+            low = tcw.latest_product(tid, prod, platform=rec.get('platform'))
+            age = _age(low)
+            if age is not None and abs(age - rec['_age']) < 0.5:
+                out.append(dict(low, product=prod))
+                break
+        return out
+
+    # ...but only while the pair is not much older than the freshest CLEAN
+    # imager pass. The rule above exists for a fresh frame that is clipped; a
+    # fresh frame that is fine but has no clean partner is a different case.
+    # EP172026 at Cat 5: GMI 05:53Z covered the core (72) and showed the eye,
+    # its only partner was a 24-coverage MWI pass, and the picker dropped GMI
+    # for an SSMIS pair 4.4 h older.
+    lead = next((p for p in passes
+                 if _cov(p) >= 70.0 and _fam(p)[1] == 'imager'), None)
+
     for min_cov in (70.0, 0.0):
+        if min_cov == 0.0 and lead is not None:
+            return _with_37(lead), lead['_age'], None
         for i, newer in enumerate(passes):
+            if lead is not None and newer['_age'] - lead['_age'] > _MW_PAIR_SLACK_H:
+                break                      # sorted: every later pair is staler
             if _cov(newer) < min_cov:
                 continue
             for older in passes[i + 1:]:
@@ -1721,25 +1758,46 @@ def _mw_pick(tcw, tid, max_age_h, back=6):
                         and _cov(older) >= min_cov):
                     return [older, newer], newer['_age'], gap
 
-    # No matched pair. Any two passes still beat one, if they are close enough.
-    prev = next((p for p in passes[1:] if 0.5 <= p['_age'] - newest['_age'] <= 14.0),
-                None)
+    # No matched pair inside 8 h. A matched pair up to 14 h apart still beats
+    # one frame; an unmatched pair does not -- it reads as change that never
+    # happened, which is worse than no trend at all.
+    prev = next((p for p in passes[1:]
+                 if 0.5 <= p['_age'] - newest['_age'] <= 14.0
+                 and _fam(p) == _fam(newest)), None)
     if prev is not None:
         return [prev, newest], newest['_age'], prev['_age'] - newest['_age']
 
-    # Only one pass. Fall back to the old behavior and pair it with 37 GHz from
-    # the same overpass, where the outer ring often closes before it does at 89.
-    recs = [newest]
-    for prod in _MW_LOW:
-        rec = tcw.latest_product(tid, prod, platform=newest.get('platform'))
-        age = _age(rec)
-        if age is not None and abs(age - newest['_age']) < 0.5:
-            recs.append(dict(rec, product=prod))
-            break
-    return recs, newest['_age'], None
+    # Only one pass: pair it with its own 37 GHz.
+    return _with_37(newest), newest['_age'], None
 
 
-def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
+def _clear_ai_error():
+    if fb_llm is not None:
+        fb_llm.clear_last_error()
+
+
+def _skip_reason(default, backend=None):
+    """Why an image read came back empty: the AI's own failure when there was
+    one, else `default` (the imagery was the missing piece)."""
+    if fb_llm is None:
+        return "skipped — the AI layer (fb_llm) did not import"
+    if not _vision_ok(backend):
+        return "skipped — " + (fb_llm.unavailable_reason("vision")
+                               or "the chosen AI engine cannot read images")
+    return f"skipped — {fb_llm.last_error() or default}"
+
+
+def _vision_ok(backend=None):
+    """Can `backend` (None = fb_llm's own choice) read an image right now?"""
+    if backend == "local":
+        return fb_llm.have_local_vision()
+    if backend == "claude":
+        return fb_llm.have_claude()
+    return fb_llm.available("vision")
+
+
+def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25,
+                        backend=None):
     """Read the newest microwave overpass for eyewall structure, or None.
 
     None whenever anything is missing — no vision engine, no recent pass, the
@@ -1747,7 +1805,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
     outcome (microwave passes are intermittent, and a storm can go 12 h between
     them), so this never raises and the discussion simply proceeds without it.
     """
-    if fb_llm is None or not fb_llm.available("vision"):
+    if fb_llm is None or not _vision_ok(backend):
         return None
     try:
         import sat_tcweb as tcw
@@ -1795,7 +1853,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
               + f", centered on {st.get('name') or storm_id}. Report the "
                 f"convective structure."),
         schema=_MW_SCHEMA, max_tokens=4000, images=images, task="vision",
-        model_id=model_id)
+        model_id=model_id, backend=backend)
     if res is None:
         return None
 
@@ -1846,6 +1904,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
 # viewing geometries would read as a structure change that never happened.
 _GEO_PRODUCTS = ('IR-BD', 'Infrared', 'GeoColor')
 _GEO_BACK_OFFSET = 18                       # ~3 h at the 10-minute cadence
+_GEO_TIE_H = 0.25                           # SLIDER wins inside this margin
 # Water vapor, added because the window channels above cannot answer the
 # question they kept being asked. A warm gap in an IR shield looks the same
 # whether it is dry air or the moat of an eyewall replacement, and on Dolphin
@@ -2001,7 +2060,7 @@ def _geo_pair(tcw, tid, max_age_h):
 
 
 def _geo_vision(images, ir_used, wv, age_h, gap_h, label, when, storm_name,
-                source_note, model_id, wv_label=None):
+                source_note, model_id, wv_label=None, backend=None):
     """Shared tail for both frame sources: run the vision read and assemble the
     result. `ir_used` / `wv` are plain dicts carrying product_date, whatever the
     source was, so nothing below reaches back into tcweb or SLIDER."""
@@ -2022,7 +2081,7 @@ def _geo_vision(images, ir_used, wv, age_h, gap_h, label, when, storm_name,
                  " \u2014 only one infrared frame, so `convective_trend` must be "
                  "`indeterminate`.")),
         schema=_GEO_SCHEMA, max_tokens=4000, images=images, task="vision",
-        model_id=model_id)
+        model_id=model_id, backend=backend)
     if res is None:
         return None
 
@@ -2055,30 +2114,31 @@ def _geo_vision(images, ir_used, wv, age_h, gap_h, label, when, storm_name,
 
 
 def infrared_structure(storm_id, max_age_h=8, model_id=None, timeout=25,
-                       lat=None, lon=None, storm_name=None):
+                       lat=None, lon=None, storm_name=None, backend=None):
     """Read the newest geostationary IR frames for cloud-top structure, or None.
 
-    Two sources, in order:
+    Two sources, and the FRESHER one is read (SLIDER on a tie):
 
-      1. CIRA SLIDER, cropped on the storm center by fb_slider. This is the live
-         tile feed the outlook maps already use, so the frames are as new as the
-         satellite: 0.6 h old for WP122026 where tcweb's newest was 4.9 h.
-         Requires a position from the caller.
-      2. NRL tcweb (sat_tcweb), the ready-made storm-centered products. Kept as
-         the fallback -- SLIDER only covers the geostationary fleet this module
-         knows about, and it can be down like anything else.
+      1. CIRA SLIDER, cropped on the storm center by fb_slider -- the live tile
+         feed the outlook maps use. Requires a position from the caller.
+      2. NRL tcweb (sat_tcweb), the ready-made storm-centered products.
+
+    Neither is reliably ahead: NRL's republish has run hours behind SLIDER,
+    and SLIDER freezes whenever NOAA's public GOES feed does, while NRL's
+    Navy path keeps going. So both are asked and their newest frames compared.
 
     `max_age_h` applies to the tcweb path, where the constraint is NRL's
     republish lag rather than the satellite; fb_slider enforces its own, tighter
     window. Same contract as microwave_structure: None on any missing piece,
     never raises.
     """
-    if fb_llm is None or not fb_llm.available("vision"):
+    if fb_llm is None or not _vision_ok(backend):
         return None
 
     name = storm_name or storm_id
 
     # --- 1. SLIDER: build the frames ourselves --------------------------------
+    sl = None                      # (ir frames, wv frame or None)
     if lat is not None and lon is not None:
         try:
             import fb_slider
@@ -2088,50 +2148,62 @@ def infrared_structure(storm_id, max_age_h=8, model_id=None, timeout=25,
                 wv_list = fb_slider.storm_frames(
                     lat, lon, product=fb_slider.WV_PRODUCT, n_frames=1,
                     timeout=timeout, sat=ir[-1]['platform'])
-                wv = wv_list[0] if wv_list else None
-                images = [_mw_encode(f['image']) for f in ir]
-                if wv is not None:
-                    images.append(_mw_encode(wv['image']))
-                if not any(i is None for i in images):
-                    gap = (round(ir[0]['age_hours'] - ir[-1]['age_hours'], 2)
-                           if len(ir) > 1 else None)
-                    lbl = "{} from {}".format(
-                        fb_slider.PRODUCT_LABELS.get(ir[-1]['product'],
-                                                     ir[-1]['product']),
-                        ir[-1]['label'])
-                    when = ", then ".join(f"{f['product_date']}Z" for f in ir)
-                    log.info("infrared: SLIDER %s, newest %.1f h old%s",
-                             ir[-1]['platform'], ir[-1]['age_hours'],
-                             f", {gap:.1f} h trend window" if gap else "")
-                    return _geo_vision(
-                        images, ir, wv, ir[-1]['age_hours'], gap, lbl, when,
-                        name,
-                        "CIRA SLIDER geostationary tiles, cropped on the storm "
-                        "center by FrostByte (not a pre-made product feed)",
-                        model_id,
-                        wv_label=fb_slider.PRODUCT_LABELS.get(
-                            wv['product'], wv.get('product')) if wv else None)
+                sl = (ir, wv_list[0] if wv_list else None)
         except Exception as e:                            # noqa: BLE001
             log.info("infrared: SLIDER path failed (%s: %s); trying tcweb",
                      type(e).__name__, e)
 
-    # --- 2. tcweb fallback ----------------------------------------------------
+    # --- 2. tcweb's storm-centered crops ----------------------------------------
+    # Asked every time, not only when SLIDER comes back empty: whichever source
+    # is FRESHER wins. Either one lags the other on its day -- NRL's republish
+    # ran 4.9 h behind SLIDER on WP122026 (2026-08-05), and on 2026-09-22 NOAA's
+    # GOES feed stopped at 09:40Z, freezing SLIDER, while NRL's own path had
+    # 12:10Z frames. SLIDER takes ties: its crops carry no burned-in labels.
+    tcw = st = recs = None
+    age_h = gap_h = None
     try:
         import sat_tcweb as tcw
+        st = tcw.resolve_storm(storm_id)
+        if st:
+            recs, age_h, gap_h = _geo_pair(tcw, st['id'], max_age_h)
+        else:
+            log.info("infrared: %s is not on the tcweb active list", storm_id)
     except Exception as e:                                # noqa: BLE001
-        log.warning("infrared: sat_tcweb unavailable (%s: %s)",
+        log.warning("infrared: tcweb lookup failed (%s: %s)",
                     type(e).__name__, e)
+        recs = None
+
+    if sl is not None and (not recs or sl[0][-1]['age_hours']
+                           <= age_h + _GEO_TIE_H):
+        ir, wv = sl
+        images = [_mw_encode(f['image']) for f in ir]
+        if wv is not None:
+            images.append(_mw_encode(wv['image']))
+        if not any(i is None for i in images):
+            gap = (round(ir[0]['age_hours'] - ir[-1]['age_hours'], 2)
+                   if len(ir) > 1 else None)
+            lbl = "{} from {}".format(
+                fb_slider.PRODUCT_LABELS.get(ir[-1]['product'],
+                                             ir[-1]['product']),
+                ir[-1]['label'])
+            when = ", then ".join(f"{f['product_date']}Z" for f in ir)
+            log.info("infrared: SLIDER %s, newest %.1f h old%s",
+                     ir[-1]['platform'], ir[-1]['age_hours'],
+                     f", {gap:.1f} h trend window" if gap else "")
+            return _geo_vision(
+                images, ir, wv, ir[-1]['age_hours'], gap, lbl, when, name,
+                "CIRA SLIDER geostationary tiles, cropped on the storm "
+                "center by FrostByte (not a pre-made product feed)",
+                model_id,
+                wv_label=fb_slider.PRODUCT_LABELS.get(
+                    wv['product'], wv.get('product')) if wv else None,
+                backend=backend)
+
+    if not recs:
+        log.info("infrared: no frame newer than %d h for %s from either "
+                 "source", max_age_h, storm_id)
         return None
     try:
-        st = tcw.resolve_storm(storm_id)
-        if not st:
-            log.info("infrared: %s is not on the tcweb active list", storm_id)
-            return None
-        recs, age_h, gap_h = _geo_pair(tcw, st['id'], max_age_h)
-        if not recs:
-            log.info("infrared: no tcweb frame newer than %d h for %s",
-                     max_age_h, storm_id)
-            return None
         wv = None
         for prod in _GEO_WV:
             cand = tcw.latest_product(st['id'], prod,
@@ -2173,10 +2245,13 @@ def infrared_structure(storm_id, max_age_h=8, model_id=None, timeout=25,
     return _geo_vision(
         images, ir_used, wv if has_wv else None, age_h, gap_h, label, when,
         st.get('name') or name,
-        "NRL tcweb pre-made storm-centered product (SLIDER unavailable)",
+        "NRL tcweb pre-made storm-centered product ("
+        + ("SLIDER's newest was older" if sl is not None else
+           "SLIDER had nothing recent") + ")",
         model_id,
         wv_label=(tcw.PRODUCT_CATALOG.get(wv['product'], {}).get(
-            'label', wv['product']) if has_wv else None))
+            'label', wv['product']) if has_wv else None),
+        backend=backend)
 
 
 def fetch_advisory_text(url, timeout=20):
@@ -2398,7 +2473,7 @@ def _watches_warnings(advisory_text):
 # ===========================================================================
 # GATHER
 # ===========================================================================
-def gather(storm, microwave=True, infrared=True):
+def gather(storm, microwave=True, infrared=True, backend=None):
     """Everything the discussion reasons over, for one storm."""
     sid = storm['id']
     P.step(0.08, f"Downloading the ATCF decks for {sid}")
@@ -2704,9 +2779,10 @@ def gather(storm, microwave=True, infrared=True):
     mw = None
     if microwave:
         P.step(0.44, "Checking microwave imagery for eyewall structure")
-        mw = microwave_structure(sid)
+        _clear_ai_error()
+        mw = microwave_structure(sid, backend=backend)
         P.note(f"read {mw.get('products')} — {mw.get('age_hours')} h old" if mw
-               else "no recent enough microwave pass — skipped")
+               else _skip_reason("no recent enough microwave pass", backend))
     else:
         P.note("microwave read switched off for this run")
     ir = None
@@ -2714,11 +2790,13 @@ def gather(storm, microwave=True, infrared=True):
         P.step(0.47, "Reading infrared imagery for the convective trend")
         # Position drives the SLIDER crop; without it that path cannot run and
         # this silently falls back to tcweb's lagging republish.
+        _clear_ai_error()
         ir = infrared_structure(sid, lat=_ir_lat, lon=_ir_lon,
-                                storm_name=storm.get('name') or sid)
+                                storm_name=storm.get('name') or sid,
+                                backend=backend)
         P.note(f"read {ir.get('product')} — {ir.get('pattern')}, "
                f"{ir.get('convective_trend')}" if ir
-               else "no usable infrared frames — skipped")
+               else _skip_reason("no usable infrared frames", backend))
     else:
         P.note("infrared read switched off for this run")
 
@@ -2801,10 +2879,10 @@ def gather(storm, microwave=True, infrared=True):
         #   core_structure       — b-deck RMW / eye / wind radii and their
         #                          trends. Every basin, no extra fetch.
         #   microwave_structure  — a vision read of the newest 89/37 GHz
-        #                          overpass. Claude-only, intermittent by
-        #                          nature, and often several hours old.
+        #                          overpass. Needs a vision engine,
+        #                          intermittent, often several hours old.
         #   infrared_structure   — a vision read of two geostationary IR
-        #                          frames. Claude-only, but always current;
+        #                          frames. Needs a vision engine; current;
         #                          this is what covers the gap between
         #                          microwave passes, and the only source of a
         #                          convective TREND.
@@ -3146,8 +3224,11 @@ _SYS = (
     "that as the primary limitation of the discussion.\n\n"
     "Name models the way the data names them (GFS, ECMWF, HWRF, HAFS-A). Quote "
     "distances in nautical miles and intensities in knots, with the "
-    "Saffir-Simpson category on first mention. Refer to forecast times by tau "
-    "(24 h, 48 h). Use US spelling.\n\n"
+    "Saffir-Simpson category on first mention. USE THE CATEGORY LABEL EXACTLY "
+    "AS GIVEN in `current_from_advisory.category` (e.g. 'category 5 hurricane') "
+    "— do not derive it yourself from the knot value; the Cat 4/5 boundary is "
+    "easy to misremember and the payload has already done that arithmetic. "
+    "Refer to forecast times by tau (24 h, 48 h). Use US spelling.\n\n"
     "headline: one sentence — the storm, its current intensity, and the single "
     "most consequential thing about the forecast. "
     "current_state: intensity, motion and the recent trend, including whether it "
@@ -3794,11 +3875,12 @@ def main(argv=None):
                          "1 if it cannot")
     ap.add_argument("--no-microwave", action="store_true",
                     help="skip the passive-microwave eyewall read (one image "
-                         "fetch plus a small vision call; Claude-only, and "
+                         "fetch plus a small vision call on a vision engine, "
+                         "and "
                          "already skipped when no pass is recent enough)")
     ap.add_argument("--no-infrared", action="store_true",
                     help="skip the geostationary infrared read (two frames "
-                         "plus a small vision call; Claude-only). This is the "
+                         "plus a small vision call on a vision engine). This is the "
                          "convective trend and the cover between microwave "
                          "passes, so expect a thinner discussion without it.")
     ap.add_argument("--json", action="store_true",
@@ -3925,7 +4007,7 @@ def main(argv=None):
         storm.get('vmax_kt') or '—', storm.get('mslp_mb') or '—',
         storm.get('agency', 'NHC'), storm.get('advisory') or '—'))
     data = gather(storm, microwave=not args.no_microwave,
-                  infrared=not args.no_infrared)
+                  infrared=not args.no_infrared, backend=args.engine)
     if args.json:
         print(json.dumps(data, indent=1, default=str, ensure_ascii=False))
         return 0

@@ -15,10 +15,10 @@ treat None as "not available" and fall back. Nothing here raises.
 WHICH BACKEND, AND WHY IT IS PER-TASK.  There is no single right answer, so the
 choice is made per task kind rather than globally:
 
-  * task="vision"  — Claude only. EVERY local model here is text-only; none of
-    them can read a rendered product PNG, and no amount of RAM changes that.
-    `available("vision")` is honest about it so the GUI can keep greying out
-    the one control that genuinely needs a key.
+  * task="vision"  — local when the selected model carries a projector
+    (`mmproj`, e.g. qwen3-vl-30b-a3b) and it is installed; Claude otherwise.
+    The text-only models cannot read an image at all, and `available("vision")`
+    is honest about which case this is so the GUI can gray the control out.
   * task="text"    — local preferred, Claude as fallback. Local is free,
     offline and unmetered, which is what a per-cycle cron discussion wants.
 
@@ -192,6 +192,51 @@ LOCAL_MODELS = {
                "the experts in system RAM. Much slower per token, and wants "
                "~24 GB of free RAM."),
     ),
+    # The vision sibling of the entry above: same MoE shape, same -cmoe/no-mmap
+    # footprint, plus a projector (mmproj) that lets the one server read images.
+    # One model for text AND vision is the point -- a second vision server does
+    # not fit beside the 30B on an 8 GB card, and alternating two 18 GB models
+    # between the text and image calls of one discussion would reload each time.
+    # Qwen's own GGUFs. The F16 projector over Q8_0: it is the part that turns
+    # pixels into tokens, and 0.4 GB is cheap insurance on what it sees.
+    "qwen3-vl-30b-a3b": dict(
+        label="Qwen3-VL-30B-A3B-Instruct",
+        file="Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf",
+        url=("https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF"
+             "/resolve/main/Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf"),
+        mmproj="mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf",
+        mmproj_url=("https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF"
+                    "/resolve/main/mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf"),
+        download_gb=19.6,
+        ctx=32768,
+        args=["-cmoe", "--no-mmap"],
+        vram_gb=8, ram_gb=26,
+        blurb=("The 30B with eyes — same speed and RAM as the text 30B, and it "
+               "also reads satellite imagery (microwave, infrared) locally, so "
+               "the TC discussion's structure reads need no API key."),
+    ),
+    # Google's own quantization-aware Q4_0: MoE, 26B total and ~4B active, so
+    # it runs the same way as the Qwen MoEs above with ~4 GB less RAM. Added as
+    # the other side of a head-to-head on satellite reads -- nobody publishes
+    # how either model does on eyewall structure, so it is measured, not
+    # assumed. Smaller than the Qwen VL, so largest-wins leaves that selected;
+    # pin this one with FROSTBYTE_LLM_MODEL_NAME to use it.
+    "gemma-4-26b-a4b": dict(
+        label="Gemma-4-26B-A4B-it",
+        file="gemma-4-26B_q4_0-it.gguf",
+        url=("https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf"
+             "/resolve/main/gemma-4-26B_q4_0-it.gguf"),
+        mmproj="gemma-4-26B-it-mmproj.gguf",
+        mmproj_url=("https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-"
+                    "gguf/resolve/main/gemma-4-26B-it-mmproj.gguf"),
+        download_gb=15.6,
+        ctx=32768,
+        args=["-cmoe", "--no-mmap"],
+        vram_gb=8, ram_gb=20,
+        blurb=("Google's MoE with vision — 26B total, ~4B active per token, "
+               "experts in system RAM like the Qwen 30Bs, and a little lighter "
+               "on memory. Reads satellite imagery locally."),
+    ),
 }
 DEFAULT_LOCAL_MODEL = "qwen3-8b"
 
@@ -361,6 +406,20 @@ def have_local():
     return bool(server_bin()) and bool(model_path())
 
 
+def mmproj_path():
+    """The selected model's projector .gguf when it is installed, else None."""
+    spec = local_model()
+    if not spec or not spec.get("mmproj"):
+        return None
+    p = os.path.join(MODEL_DIR, spec["mmproj"])
+    return p if os.path.isfile(p) else None
+
+
+def have_local_vision():
+    """True when the local model can read images (served with its projector)."""
+    return have_local() and mmproj_path() is not None
+
+
 def have_claude():
     """True when the Anthropic path is usable (SDK importable + key set)."""
     try:
@@ -377,13 +436,16 @@ def backends():
 def resolve_backend(task="text"):
     """Which backend to use for this task kind, or None if none can serve it.
 
-    Vision is Claude-only because the local model is text-only — reporting a
-    local backend for it would produce a control that can only fail.
+    Vision goes local only when the selected model has its projector installed;
+    a text-only model reported as a vision backend is a control that can only
+    fail. With a text-only model a `local` setting falls through to Claude for
+    images rather than graying the control out -- the caller that must stay
+    local passes backend="local" to complete() instead.
     """
     choice = (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto").strip().lower()
     if task == "vision":
-        # An explicit `local` cannot be honored here; fall through to Claude
-        # rather than pretending, and let availability reporting say why.
+        if choice != "claude" and have_local_vision():
+            return "local"
         return "claude" if have_claude() else None
     if choice == "local":
         return "local" if have_local() else None
@@ -404,8 +466,10 @@ def unavailable_reason(task="text"):
     if available(task):
         return ""
     if task == "vision":
-        return ("Reading a map image needs Claude — the built-in local model is "
-                "text-only. Add an Anthropic API key in Settings to turn this on.")
+        return ("Reading an image needs a vision-capable engine, and the "
+                "text-only local models cannot see. Install the local "
+                "Qwen3-VL-30B-A3B in Settings (python3 fb_llm.py --fetch "
+                "qwen3-vl-30b-a3b), or add an Anthropic API key.")
     choice = (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto").strip().lower()
     if choice == "local":
         return ("The local AI model isn't installed. Download it from Settings, "
@@ -443,6 +507,12 @@ def last_error():
     Empty when this thread's last call succeeded, or when none has run yet.
     """
     return getattr(_ERR, "msg", "")
+
+
+def clear_last_error():
+    """Forget this thread's last failure, so a later `last_error()` read cannot
+    report a reason that belongs to an earlier, unrelated call."""
+    _ERR.msg = ""
 
 
 def _fail(msg, *args):
@@ -590,6 +660,13 @@ def _spawn_server():
         # Pin to one real GPU. Without this llama.cpp offloads across every
         # Vulkan device it can see, including the CPU's integrated one.
         cmd += ["-dev", dev, "-sm", "none"]
+    mm = mmproj_path()
+    if mm:
+        # Serve the projector so this one process reads images too. Capped per
+        # image: a 1024 px frame is ~1k tokens to Qwen3-VL, and three of them
+        # must leave the 32k window room for the prompt and the JSON answer.
+        cmd += ["--mmproj", mm, "--image-max-tokens",
+                os.environ.get("FROSTBYTE_LLM_IMAGE_TOKENS", "1280")]
     # Model-specific flags (MoE expert offload) before the user's, so
     # FROSTBYTE_LLM_ARGS can still override them — that is the -ncmoe knob.
     cmd.extend(model_args())
@@ -618,6 +695,20 @@ def _spawn_server():
     deadline = time.time() + SPAWN_TIMEOUT_S
     while time.time() < deadline:
         if server_healthy():
+            if not _child_owns_port(_proc):
+                # Lost a spawn race: the healthy server is a sibling's, and our
+                # child is dying on the busy port. Writing OUR pid to the
+                # pidfile here orphaned the real server for 22 h on 2026-09-22 --
+                # the last user out "stopped" this dead child and deleted the
+                # file, leaving ~23 GB pinned with nobody able to reclaim it.
+                log.info("llama-server on %s:%s belongs to a sibling; adopting",
+                         HOST, PORT)
+                try:
+                    _proc.terminate()
+                except Exception:                          # noqa: BLE001
+                    pass
+                _proc = None
+                return True
             log.info("llama-server ready on %s:%s", HOST, PORT)
             # Record ownership somewhere every process can see, so whoever
             # happens to be last out can shut it down.
@@ -694,6 +785,20 @@ def _server_pid():
     return pid if ("llama-server" in cmd and str(PORT) in cmd) else None
 
 
+def _child_owns_port(proc):
+    """True when `proc` is alive and is the process listening on PORT."""
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        import psutil
+        conns = psutil.Process(proc.pid).net_connections(kind="tcp")
+    except Exception:                                      # noqa: BLE001
+        # Cannot tell; a live child is the old assumption and still usually right.
+        return True
+    return any(c.status == psutil.CONN_LISTEN and c.laddr
+               and c.laddr.port == PORT for c in conns)
+
+
 def _alive(pid):
     try:
         os.kill(pid, 0)
@@ -758,17 +863,24 @@ def ensure_server():
 
     def _mismatch():
         """The live server is serving something other than what we want."""
-        want, got = model_path(), loaded_model_path()
-        return bool(want and got
-                    and os.path.abspath(want) != os.path.abspath(got))
+        props = _get_json("/props") or {}
+        want, got = model_path(), props.get("model_path")
+        if want and got and os.path.abspath(want) != os.path.abspath(got):
+            return True
+        # Right weights, but started without the projector (by an older
+        # FrostByte, or before the mmproj finished downloading): every image
+        # request would fail, so it counts as the wrong server.
+        vis = (props.get("modalities") or {}).get("vision")
+        return bool(mmproj_path()) and vis is False
 
     if server_healthy():
         if not _mismatch():
             _update_registry(add=os.getpid())
             return True
-        log.info("restarting llama-server: have %s, want %s",
+        log.info("restarting llama-server: have %s, want %s%s",
                  os.path.basename(loaded_model_path() or "?"),
-                 os.path.basename(model_path() or "?"))
+                 os.path.basename(model_path() or "?"),
+                 " with vision" if mmproj_path() else "")
         stop_server(force=True)
     ok = _spawn_server()
     # A lost spawn race (GUI and cron starting together) shows up as a dead
@@ -807,8 +919,13 @@ def stop_server(force=False):
         _proc = None
         return
 
-    pid = _proc.pid if _proc is not None else _server_pid()
+    # A dead _proc (a child that lost a spawn race) must not stand in for the
+    # pidfile: killing it is a no-op, and the unlink below would then orphan
+    # the real server.
+    pid = (_proc.pid if _proc is not None and _proc.poll() is None
+           else _server_pid())
     if pid is None:
+        _proc = None
         return
     try:
         # SIGTERM/SIGKILL do not exist on Windows; psutil maps terminate()
@@ -868,7 +985,21 @@ def _strip_think(text):
     return text.strip()
 
 
-def _budget_local_tokens(system, user, max_tokens):
+def _image_tokens(img):
+    """Context an image costs Qwen3-VL: one token per 32x32 px patch, capped
+    by --image-max-tokens. Unreadable dimensions assume the cap."""
+    cap = int(os.environ.get("FROSTBYTE_LLM_IMAGE_TOKENS", "1280"))
+    try:
+        import base64
+        import io
+        from PIL import Image
+        w, h = Image.open(io.BytesIO(base64.b64decode(img["data"]))).size
+        return min(cap, -(-w // 32) * -(-h // 32)) + 8
+    except Exception:                                      # noqa: BLE001
+        return cap + 8
+
+
+def _budget_local_tokens(system, user, max_tokens, images=None):
     """Clamp max_tokens to what is left of the local context after the prompt.
 
     Callers size max_tokens for Claude, where 32k output is ordinary. Here the
@@ -877,7 +1008,8 @@ def _budget_local_tokens(system, user, max_tokens):
     under-estimate of prompt length (it over-reserves rather than under-), and
     128 tokens of slack covers the chat template's own wrapper.
     """
-    approx_prompt = (len(system) + len(user)) / 3.5
+    approx_prompt = ((len(system) + len(user)) / 3.5
+                     + sum(_image_tokens(i) for i in (images or [])))
     ctx = model_ctx()
     room = int(ctx - approx_prompt - 128)
     if room < 256:
@@ -888,13 +1020,22 @@ def _budget_local_tokens(system, user, max_tokens):
     return min(max_tokens, room)
 
 
-def _local_complete(system, user, schema, max_tokens, timeout):
+def _local_complete(system, user, schema, max_tokens, timeout, images=None):
     if not ensure_server():
         return None
-    max_tokens = _budget_local_tokens(system, user, max_tokens)
+    max_tokens = _budget_local_tokens(system, user, max_tokens, images)
+    if images:
+        # OpenAI-style parts; llama-server decodes data URIs itself. Images
+        # first, text last -- the same order the Claude path sends.
+        content = [{"type": "image_url",
+                    "image_url": {"url": "data:{};base64,{}".format(
+                        i["media_type"], i["data"])}} for i in images]
+        content.append({"type": "text", "text": user})
+    else:
+        content = user
     payload = {
         "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
+                     {"role": "user", "content": content}],
         "max_tokens": max_tokens,
         # Low but not zero: greedy decoding on a quantized model has a habit of
         # locking into repetition loops mid-paragraph.
@@ -1089,14 +1230,15 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
     # instruction, not a preference.
     if not backend and (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto"
                         ).strip().lower() == "auto":
-        if chosen == "local" and have_claude() and not images:
+        if chosen == "local" and have_claude():
             order.append("claude")
 
     for be in order:
         if be == "local":
-            if images:                     # text-only model; never attempt it
-                continue
-            data = _local_complete(system, user, schema, max_tokens, tmo)
+            if images and not have_local_vision():
+                continue                   # text-only model; never attempt it
+            data = _local_complete(system, user, schema, max_tokens, tmo,
+                                   images=images)
             if data is not None:
                 # Same naming as engine_label(), so the card footer and the
                 # Settings line cannot disagree about which model wrote this.
@@ -1134,7 +1276,11 @@ def fetch_model(url=None, progress=None, name=None):
     Downloads to `<name>.part` and renames only on success, so an interrupted
     fetch can never look like an installed model. Resumes with a Range request
     when a partial file is already there.
+
+    A registry model with a projector (`mmproj`) gets that file too, after the
+    weights; `progress` then reports across both as one download.
     """
+    spec = None
     if url is None and name:
         spec = LOCAL_MODELS.get(str(name).strip().lower())
         if spec is None:
@@ -1143,6 +1289,30 @@ def fetch_model(url=None, progress=None, name=None):
             return None
         url = spec["url"]
     url = url or os.environ.get("FROSTBYTE_LLM_MODEL_URL") or DEFAULT_MODEL_URL
+    if not (spec and spec.get("mmproj_url")):
+        return _fetch_gguf(url, progress)
+
+    # Weights are ~95% of the bytes; scale each file's progress into one bar.
+    mm_share = 0.06
+
+    tot = int(spec["download_gb"] * 1e9)
+
+    def _part(lo, hi):
+        if not progress:
+            return None
+        return lambda done, total: progress(
+            int((lo + (hi - lo) * done / total) * tot), tot)
+    got = _fetch_gguf(url, _part(0.0, 1.0 - mm_share))
+    if not got:
+        return None
+    if not _fetch_gguf(spec["mmproj_url"], _part(1.0 - mm_share, 1.0)):
+        log.warning("weights installed but the vision projector did not "
+                    "download; image reads stay unavailable until it does")
+    return got
+
+
+def _fetch_gguf(url, progress=None):
+    """Download one .gguf into MODEL_DIR. Returns its path, or None."""
     name = url.split("/")[-1].split("?")[0]
     if not name.endswith(".gguf"):
         name += ".gguf"
@@ -1234,8 +1404,9 @@ def main(argv=None):
                 "installed" + (" (selected)" if key == sel else "")
                 if key in have else "not installed"))
             print("      {}".format(spec["blurb"]))
-            print("      ctx {}  |  needs ~{} GB RAM{}".format(
+            print("      ctx {}  |  needs ~{} GB RAM  |  {}{}".format(
                 spec["ctx"], spec["ram_gb"],
+                "text + vision" if spec.get("mmproj") else "text only",
                 "  |  server args: " + " ".join(spec["args"])
                 if spec["args"] else ""))
         print("\nInstall one with:  python3 fb_llm.py --fetch <name>")

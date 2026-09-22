@@ -70,19 +70,24 @@ class _Env:
 
 
 class _Backends:
-    """Force have_local/have_claude, restoring the real ones afterwards."""
+    """Force have_local/have_claude/have_local_vision, restoring the real ones
+    afterwards. `vision` defaults off: the real answer reads the models dir,
+    and a test must not change meaning when the VL model gets installed."""
 
-    def __init__(self, local, claude):
-        self.local, self.claude = local, claude
+    def __init__(self, local, claude, vision=False):
+        self.local, self.claude, self.vision = local, claude, vision
 
     def __enter__(self):
         self._hl, self._hc = fb_llm.have_local, fb_llm.have_claude
+        self._hv = fb_llm.have_local_vision
         fb_llm.have_local = lambda: self.local
         fb_llm.have_claude = lambda: self.claude
+        fb_llm.have_local_vision = lambda: self.local and self.vision
         return self
 
     def __exit__(self, *a):
         fb_llm.have_local, fb_llm.have_claude = self._hl, self._hc
+        fb_llm.have_local_vision = self._hv
 
 
 # ===========================================================================
@@ -113,7 +118,8 @@ def test_tuning_is_model_gated():
 
 
 def test_backend_resolution():
-    """The routing matrix. Vision must never resolve to the local model."""
+    """The routing matrix. Vision must never resolve to a TEXT-ONLY local model
+    (see test_local_vision for the one that can see)."""
     print("\nresolve_backend() matrix")
     with _Env(FROSTBYTE_AI_BACKEND=None):
         with _Backends(local=True, claude=True):
@@ -407,6 +413,250 @@ def test_user_registry():
         fb_llm.PORT = old_port
 
 
+def test_local_vision():
+    """A local model with a projector reads images; one without never tries.
+
+    The failure this guards: an image request sent to a text-only server comes
+    back as fluent text about a picture the model never saw.
+    """
+    print("\nlocal vision routing")
+    with _Env(FROSTBYTE_AI_BACKEND=None):
+        with _Backends(local=True, claude=True, vision=True):
+            check("auto sends vision to a vision-capable local model",
+                  fb_llm.resolve_backend("vision") == "local",
+                  "free and offline beats paid, same as text")
+            with _Env(FROSTBYTE_AI_BACKEND="claude"):
+                check("explicit claude still wins for vision",
+                      fb_llm.resolve_backend("vision") == "claude")
+        with _Backends(local=True, claude=False, vision=True):
+            check("keyless install with the VL model can read images",
+                  fb_llm.available("vision"))
+
+    # complete(): a pinned local call on a text-only model must not reach it.
+    calls = []
+    real_lc = fb_llm._local_complete
+    fb_llm._local_complete = lambda *a, **k: calls.append(k) or {"ok": 1}
+    img = [{"media_type": "image/jpeg", "data": "AAAA"}]
+    try:
+        with _Env(FROSTBYTE_AI_BACKEND=None), \
+                _Backends(local=True, claude=False, vision=False):
+            out = fb_llm.complete("s", "u", images=img, backend="local")
+            check("text-only local model is never handed an image",
+                  out is None and not calls)
+            check("and the reason says why",
+                  "text-only" in fb_llm.last_error(), fb_llm.last_error())
+        with _Env(FROSTBYTE_AI_BACKEND=None), \
+                _Backends(local=True, claude=False, vision=True):
+            out = fb_llm.complete("s", "u", images=img, backend="local")
+            check("a vision-capable local model gets the images",
+                  out is not None and calls and calls[-1].get("images") == img)
+    finally:
+        fb_llm._local_complete = real_lc
+
+    # The request body: OpenAI-style parts, images first, text last.
+    import base64
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 320)).save(buf, format="JPEG")
+    img = [{"media_type": "image/jpeg",
+            "data": base64.b64encode(buf.getvalue()).decode()}]
+    check("image cost follows the 32 px patch grid",
+          fb_llm._image_tokens(img[0]) == 20 * 10 + 8)
+    sent = {}
+    real_es, real_pj = fb_llm.ensure_server, fb_llm._post_json
+    fb_llm.ensure_server = lambda: True
+    fb_llm._post_json = lambda path, payload, timeout: (
+        sent.update(payload) or {"choices": [{"message": {"content": "{}"},
+                                              "finish_reason": "stop"}]})
+    try:
+        with _Env(FROSTBYTE_LLM_CTX="4096"):
+            fb_llm._local_complete("sys", "look", {"type": "object"}, 4000, 5,
+                                   images=img)
+            no_img = {}
+            fb_llm._post_json = lambda path, payload, timeout: (
+                no_img.update(payload) or {"choices": [{"message": {
+                    "content": "{}"}, "finish_reason": "stop"}]})
+            fb_llm._local_complete("sys", "look", {"type": "object"}, 4000, 5)
+    finally:
+        fb_llm.ensure_server, fb_llm._post_json = real_es, real_pj
+    parts = sent["messages"][1]["content"]
+    check("images ride as data-URI image_url parts, text last",
+          isinstance(parts, list) and parts[0]["type"] == "image_url"
+          and parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+          and parts[-1] == {"type": "text", "text": "look"})
+    check("the image's tokens come out of the answer's budget",
+          sent["max_tokens"] < no_img["max_tokens"],
+          f"{sent['max_tokens']} vs {no_img['max_tokens']}")
+    check("a text call still sends a plain string",
+          no_img["messages"][1]["content"] == "look")
+
+
+def test_vision_install():
+    """The projector is part of the install: served with the weights, fetched
+    with the weights, and its absence means no vision rather than a failure."""
+    print("\nvision model install / serve")
+    import tempfile
+    key = "qwen3-vl-30b-a3b"
+    spec = fb_llm.LOCAL_MODELS[key]
+    check("the VL entry names its projector",
+          spec.get("mmproj") and spec.get("mmproj_url", "").endswith(
+              spec["mmproj"]))
+    with tempfile.TemporaryDirectory() as d:
+        old = fb_llm.MODEL_DIR
+        real_hl = fb_llm.have_local
+        try:
+            fb_llm.MODEL_DIR = d
+            fb_llm.have_local = lambda: True
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=key):
+                open(os.path.join(d, spec["file"]), "wb").close()
+                check("weights without the projector: no vision",
+                      not fb_llm.have_local_vision()
+                      and fb_llm.mmproj_path() is None)
+                open(os.path.join(d, spec["mmproj"]), "wb").close()
+                check("with the projector: vision",
+                      fb_llm.have_local_vision())
+
+                # The server command carries --mmproj.
+                seen = []
+
+                class _NoPopen:
+                    def __init__(self, cmd, **kw):
+                        seen.append(cmd)
+                        raise OSError("not in a test")
+                real = (fb_llm.subprocess.Popen, fb_llm.server_bin,
+                        fb_llm.pick_device)
+                fb_llm.subprocess.Popen = _NoPopen
+                fb_llm.server_bin = lambda: "/bin/true"
+                fb_llm.pick_device = lambda: None
+                try:
+                    fb_llm._spawn_server()
+                finally:
+                    (fb_llm.subprocess.Popen, fb_llm.server_bin,
+                     fb_llm.pick_device) = real
+                cmd = seen[0] if seen else []
+                check("the server is started with the projector",
+                      "--mmproj" in cmd and cmd[cmd.index("--mmproj") + 1]
+                      == os.path.join(d, spec["mmproj"]))
+                check("and a per-image token cap", "--image-max-tokens" in cmd)
+                with _Env(FROSTBYTE_LLM_MODEL_NAME="qwen3-30b-a3b"):
+                    open(os.path.join(d, fb_llm.LOCAL_MODELS[
+                        "qwen3-30b-a3b"]["file"]), "wb").close()
+                    check("a text-only model has no projector to serve",
+                          fb_llm.mmproj_path() is None)
+        finally:
+            fb_llm.MODEL_DIR = old
+            fb_llm.have_local = real_hl
+
+    # fetch_model: weights, then projector, one monotone progress bar.
+    got, bar = [], []
+    real_fg = fb_llm._fetch_gguf
+
+    def _fake(url, progress=None):
+        got.append(url)
+        if progress:
+            progress(50, 100)
+            progress(100, 100)
+        return "/models/" + url.rsplit("/", 1)[-1]
+    fb_llm._fetch_gguf = _fake
+    try:
+        out = fb_llm.fetch_model(name=key, progress=lambda d, t: bar.append(
+            (d, t)))
+    finally:
+        fb_llm._fetch_gguf = real_fg
+    check("fetch_model downloads the weights, then the projector",
+          got == [spec["url"], spec["mmproj_url"]])
+    check("and returns the weights' path", out.endswith(spec["file"]))
+    check("one progress bar across both files, ending full",
+          all(b[0] <= a[0] for b, a in zip(bar, bar[1:]))
+          and bar[-1][0] == bar[-1][1], str(bar))
+
+
+def test_spawn_race_ownership():
+    """The 2026-09-22 leak: a spawn-race loser wrote its dead child's pid over
+    the winner's, the last user out 'stopped' that dead child and deleted the
+    pidfile, and the real server sat on ~23 GB for 22 h with nobody able to
+    reclaim it."""
+    print("\nspawn race / server ownership")
+    import socket
+    import subprocess
+    import tempfile
+    old_port = fb_llm.PORT
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        fb_llm.PORT = sk.getsockname()[1]
+    children = []
+    try:
+        check("no child owns nothing", not fb_llm._child_owns_port(None))
+        idle = subprocess.Popen([sys.executable, "-c",
+                                 "import time; time.sleep(30)"])
+        children.append(idle)
+        check("a live child that is not listening does not own the port",
+              not fb_llm._child_owns_port(idle))
+        lis = subprocess.Popen([sys.executable, "-c", (
+            "import socket,time; s=socket.socket(); "
+            "s.bind(('127.0.0.1', %d)); s.listen(); time.sleep(30)")
+            % fb_llm.PORT])
+        children.append(lis)
+        for _ in range(50):
+            if fb_llm._child_owns_port(lis):
+                break
+            import time
+            time.sleep(0.1)
+        check("the child listening on the port owns it",
+              fb_llm._child_owns_port(lis))
+
+        # The loser: healthy port, our child is not the listener.
+        for p in (fb_llm._pidfile_path(),):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        loser = subprocess.Popen([sys.executable, "-c",
+                                  "import time; time.sleep(30)"])
+        children.append(loser)
+        real = (fb_llm.subprocess.Popen, fb_llm.server_bin, fb_llm.model_path,
+                fb_llm.server_healthy, fb_llm.pick_device)
+        fb_llm.subprocess.Popen = lambda cmd, **kw: loser
+        fb_llm.server_bin = lambda: "/bin/true"
+        fb_llm.model_path = lambda: "/x.gguf"
+        fb_llm.server_healthy = lambda: True
+        fb_llm.pick_device = lambda: None
+        try:
+            ok = fb_llm._spawn_server()
+        finally:
+            (fb_llm.subprocess.Popen, fb_llm.server_bin, fb_llm.model_path,
+             fb_llm.server_healthy, fb_llm.pick_device) = real
+        loser.wait(timeout=10)
+        check("the loser adopts the sibling's server", ok)
+        check("and does NOT claim it in the pidfile",
+              not os.path.exists(fb_llm._pidfile_path()),
+              "this overwrite is what orphaned the real server")
+        check("its own child is stopped", loser.poll() is not None)
+        check("and forgotten", fb_llm._proc is None)
+
+        # Shutdown with a dead child must leave the pidfile for whoever can
+        # actually stop the server.
+        with open(fb_llm._pidfile_path(), "w") as f:
+            f.write("999999999")
+        fb_llm._proc = loser                         # already exited
+        fb_llm.stop_server(force=True)
+        check("a dead child never stands in for the pidfile",
+              os.path.exists(fb_llm._pidfile_path()))
+    finally:
+        fb_llm._proc = None
+        for c in children:
+            if c.poll() is None:
+                c.kill()
+                c.wait()
+        for p in (fb_llm._pidfile_path(), fb_llm._registry_path()):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        fb_llm.PORT = old_port
+
+
 def test_complete_returns_none_without_backend():
     print("\ncomplete() with no engine")
     with _Backends(local=False, claude=False):
@@ -479,6 +729,9 @@ def main():
     test_fb_ai_surface()
     test_user_registry()
     test_complete_returns_none_without_backend()
+    test_local_vision()
+    test_vision_install()
+    test_spawn_race_ownership()
     if live:
         test_live()
     else:

@@ -83,6 +83,7 @@ GLASS_ACCENT = "#00BFFF"
 
 API_BASE = "https://science.nrlmry.navy.mil/geoips/prod_api/tcweb4"
 USER_AGENT = "Mozilla/5.0 Frostbyte/1.0"
+REJECT_BACKOFF_S = 4.0            # NRL rate-limit page: wait this long, retry once
 DEFAULT_ARCHIVE_DIR = os.path.join(fb_paths.OUTPUT_DIR, "mw")
 _TLE_CACHE = os.path.join("data", "tcweb_tle_cache.json")
 _TLE_URL = "https://celestrak.org/NORAD/elements/gp.php?CATNR={norad}&FORMAT=TLE"
@@ -265,7 +266,11 @@ def _session(session=None):
 
 
 def _get_json(url, session=None, timeout=20, **params):
-    """Fetch JSON with one fast retry on connection-level failures."""
+    """Fetch JSON with one retry on connection-level failures, and on NRL's
+    rate-limit page: a burst of queries is answered 200 with an HTML 'Request
+    Rejected' body, and the same query succeeds a few seconds later. Unretried,
+    that cost a TC discussion its GMI 89 GHz pass (EP172026, 2026-09-22) and
+    the read fell back to an older, coarser one."""
     s = _session(session)
     last_exc = None
     for attempt in range(2):
@@ -277,6 +282,12 @@ def _get_json(url, session=None, timeout=20, **params):
         except (requests.ConnectionError, requests.Timeout) as e:
             last_exc = e
             logging.debug("_get_json attempt %d failed (%s): %s", attempt, url, e)
+            continue
+        except ValueError as e:                    # HTML where JSON belongs
+            last_exc = e
+            logging.debug("_get_json attempt %d got non-JSON (%s)", attempt, url)
+            if attempt == 0:
+                time.sleep(REJECT_BACKOFF_S)
             continue
         except Exception:
             raise
