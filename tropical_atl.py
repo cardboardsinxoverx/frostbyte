@@ -77,6 +77,7 @@ from tropical_core import (COAST_RES, COUNTY_LINE_COLOR,
     _INTENSITY_MEMBER_EXCLUDE_RE, _KML_NUM, _KML_PAIR_RE, _NHC_MONTHS,
     _NHC_TEXT_MEMO, _NHC_TEXT_TTL, _NHC_TZ_OFFSETS, _OFFICE_NAME,
     _TCP_TZ_TO_UTC, _adv_sort_key, _advisory_office, _advisory_valid_str,
+    cone_office_credit,
     _capture_label, _city_pop_floor, _clean_forecast_track, _derive_motion,
     _draw_base_features, _dtg_to_dt, _fb_aslist, _fb_build_line_points,
     _fb_build_obs_points, _fb_build_radii_points, _fb_build_track_points,
@@ -3601,7 +3602,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _office_line = ((f'FrostByte Consensus Guidance  \u00b7  Invest (no {_office} advisories)'
                          if _invest else
                          f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast')
-                        if (cone_is_consensus or track_unofficial) else 'National Hurricane Center Miami, FL')
+                        if (cone_is_consensus or track_unofficial) else
+                        cone_office_credit(_OFFICE_NAME[_office]))
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\n{_time_field}'
     else:
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n'

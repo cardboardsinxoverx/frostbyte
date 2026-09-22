@@ -325,9 +325,12 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     2026-09-19, of the charts the Charts page pre-builds in this look: "i want
     FROSTBYTE written in the light blue text at the top right ... on a new row
     below the existing blue text. same text size, no bold"). The plate that
-    used to say whose chart this is went with the broadcast look; a word is
-    what is left of it, and it costs no height -- the band under the first row
-    was empty. None draws nothing, which is every caller that does not ask.
+    used to say whose chart this is went with the broadcast look; the default
+    carries both halves of that credit back in one short row -- Evan,
+    2026-09-22: "put my credentials to the left of the FROSTBYTE text with
+    those separating dots" -- and it costs no height: the band under the
+    first row was empty. None draws nothing, which is every caller that does
+    not ask.
     """
     fw = float(fig.get_figwidth()) or 1.0
     # One size that holds across an 18-inch product and a 6-inch inset, capped
@@ -379,27 +382,37 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     # Both are placed; now make sure they do not occupy the same inch.
     _fit_header_row(fig, t_title, t_right, x0, x1)
     if (brand or "").strip():
+        if brand.strip() == "FROSTBYTE":
+            brand = LITE_BRAND
         # AFTER the fit, so "same size" means the size the first row ended up
         # at and not the one it started with. The row goes one line under the
         # first; on a short figure, where a line is more of the band than
         # that, both rows ride up together until the second clears the rule
-        # -- and where even that is more than the band holds (two rows need
-        # about 2.4 lines of it), both shrink together, because the one thing
-        # asked of the second row is that it match the first.
+        # -- and where even that is more than the band holds, both shrink
+        # together, because the one thing asked of the brand row is that it
+        # match the first. Multi-line brand strings (e.g. LITE_BRAND_THICKNESS
+        # with its DOI citation on row 3) stack each line down from the first.
+        brand_lines = [b.strip() for b in brand.strip().split('\n') if b.strip()]
         fs_r = t_right.get_fontsize() if t_right is not None else fs * 0.86
         fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
         room = (min(float(top), 1.0) - rule_y) * fh_pt - 2.0
-        if t_right is not None and 2.44 * fs_r > room:
-            fs_r = max(6.0, room / 2.44)
+        n_rows = (1 if t_right is not None else 0) + len(brand_lines)
+        ratio = 1.0 + (n_rows - 1) * 1.28 + 0.50
+        if t_right is not None and ratio * fs_r > room:
+            fs_r = max(5.0, room / ratio)
             t_right.set_fontsize(fs_r)
-        step, clear = 1.32 * fs_r / fh_pt, 0.62 * fs_r / fh_pt
-        y_brand = (y - step) if t_right is not None else y
-        lift = max(0.0, rule_y + clear - y_brand)
+        step = 1.28 * fs_r / fh_pt
+        clear = 0.50 * fs_r / fh_pt
+        y_lowest = y - len(brand_lines) * step if t_right is not None else y - (len(brand_lines) - 1) * step
+        lift = max(0.0, rule_y + clear - y_lowest)
         if lift and t_right is not None:
             t_right.set_y(y + lift)
-        fig.text(x1, y_brand + lift, brand.strip(), color=accent,
-                 fontsize=fs_r, fontweight='normal', ha='right', va='center',
-                 zorder=40)
+        y_top = y + lift
+        for i, b_line in enumerate(brand_lines):
+            y_line = y_top - (i + 1) * step if t_right is not None else y_top - i * step
+            fig.text(x1, y_line, b_line, color=accent,
+                     fontsize=fs_r, fontweight='normal', ha='right', va='center',
+                     zorder=40)
     # Hairline. Low alpha on purpose: it is there to separate the title from
     # the map, not to draw attention to itself.
     line = fig.add_artist(_mlines.Line2D(
@@ -495,7 +508,8 @@ def _wrap_rows(fig, text, avail, sizes):
 def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 accent=BANNER_ACCENT, map_top=None, top=0.995,
                 byline="created by: Evan J. Lane", h_in=None, min_in=0.95,
-                inner_left=None, inner_right=None, lite_brand=None):
+                inner_left=None, inner_right=None,
+                lite_brand="Chart by Evan J. Lane  ·  FROSTBYTE"):
     """Draw the broadcast banner spanning `left`..`right` (figure fractions),
     hanging from `top`.
 
@@ -527,9 +541,16 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     bezel shrinks the banner rather than running off the figure's left edge,
     and the banner shrinks rather than overrunning `map_top`."""
     if lite():
+        if lite_brand and str(lite_brand).strip() == "FROSTBYTE":
+            lite_brand = LITE_BRAND
+        _brand = lite_brand
+        if _brand is None or _brand == LITE_BRAND:
+            t_low = str(title or "").lower()
+            if "thickness" in t_low or "1000-500" in t_low or "1000–500" in t_low or "1000 - 500" in t_low:
+                _brand = LITE_BRAND_THICKNESS
         return draw_lite_banner(fig, title, sub_text, left, right,
                                 stamp=stamp, accent=accent, top=top,
-                                brand=lite_brand)
+                                brand=_brand)
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)
@@ -757,10 +778,22 @@ def content_top(fig):
     return top
 
 
-# The word the minimal look's second blue row carries. The map family reads it
-# off draw_glass_map_header's badge_text, which every caller sets to this; the
-# specialty family has no badge to read, so it is named here once.
-LITE_BRAND = "FROSTBYTE"
+# The text the minimal look's second blue row carries: Evan's byline, then the
+# brand, in one row with the house dot separator (Evan, 2026-09-22: "put my
+# credentials to the left of the FROSTBYTE text with those separating dots").
+# Both the map family and the specialty family (tropical, meteograms, ...)
+# read this brand for their minimal charts.
+LITE_BRAND = "Chart by Evan J. Lane  ·  FROSTBYTE"
+
+# Evan, 2026-09-22: on the 1000 - 500 mb thickness chart (the boxology chart),
+# the brand row carries the academic citation to the Zenodo preprint archive.
+# The FROSTBYTE brand stays on the second row with Evan's name, and the year
+# and DOI get their own third row.
+LITE_BRAND_THICKNESS = (
+    "Chart by Evan J. Lane  ·  FROSTBYTE\n"
+    "2026 · doi:10.5281/zenodo.22844862"
+)
+LITE_BRAND_BOXOLOGY = LITE_BRAND_THICKNESS
 
 
 def _draw_top_lite(fig, title, sub, *, stamp=None, accent=BANNER_ACCENT):

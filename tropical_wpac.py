@@ -70,7 +70,7 @@ import xml.etree.ElementTree as ET
 import fb_softfail            # records a layer this file draws but loses
 # fetch_ocean_currents is the shared one: every basin writes and reads the same
 # cache/rtofs_today.nc, so one writer has to be the careful one for all of them.
-from tropical_core import fetch_ocean_currents, invest_label, invest_parts
+from tropical_core import cone_office_credit, fetch_ocean_currents, invest_label, invest_parts
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -5313,7 +5313,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _office_line = (('FrostByte Consensus Guidance  \u00b7  Invest (no JTWC warnings)'
                          if _invest else
                          'FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast')
-                        if (cone_is_consensus or track_unofficial) else 'Joint Typhoon Warning Center Pearl Harbor, HI')
+                        if (cone_is_consensus or track_unofficial) else
+                        cone_office_credit('Joint Typhoon Warning Center  Pearl Harbor, HI'))
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\n{_time_field}'
     else:
         title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n'

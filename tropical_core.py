@@ -903,6 +903,20 @@ _ADVISORY_TZ = {'AL': 'America/New_York', 'EP': 'America/Los_Angeles',
 _OFFICE_NAME = {'CPHC': 'Central Pacific Hurricane Center  Honolulu, HI',
                 'NHC': 'National Hurricane Center  Miami, FL'}
 
+def cone_office_credit(office_name):
+    """The cone chart's office-credit line -- names the issuing office as the
+    DATA the chart is built from, not its author.
+
+    The centerline and cone polygon are the office's official forecast, but
+    everything else on the chart -- wind-radii drawn in a convention borrowed
+    from the OTHER agency, the 34-kt wind risk zone, watches/warnings, county
+    detail -- is FrostByte's own composite. A bare office name (what this line
+    used to be: 'National Hurricane Center Miami, FL') reads as if that office
+    had made the whole product, which it didn't (Evan, 2026-09-22). The
+    chart's own byline rides the minimal look's brand row instead -- see
+    fb_banner.LITE_BRAND -- so this line stays a plain data credit."""
+    return f'Data: {office_name}'
+
 def _advisory_office(storm_id, pub_adv=None):
     """'CPHC' or 'NHC' -- who is responsible for this storm's advisories RIGHT NOW.
 

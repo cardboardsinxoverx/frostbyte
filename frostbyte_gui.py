@@ -6312,11 +6312,54 @@ class PopsOut:
             self._shot_captured(None, None)
             return
         self._set_status("capturing the globe…")
+        if callable(getattr(self._owner, "_keep_globe_print", None)):
+            run("window.FB_PRINT ? window.FB_PRINT() : null",
+                self._shot_printed)
+            return
         run("JSON.stringify({"
             "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
             "title: ((document.getElementById('title')||{}).textContent||''),"
-            "sub: ((document.getElementById('sub')||{}).textContent||'')})",
+            "sub: ((document.getElementById('sub')||{}).textContent||'')"
+            "+ ((document.getElementById('valid')||{}).textContent"
+            "? '  ·  ' + document.getElementById('valid').textContent : '')})",
             self._shot_reply)
+
+    def _shot_printed(self, text):
+        import json
+        bundle = None
+        if isinstance(text, str) and text:
+            try:
+                bundle = json.loads(text)
+            except ValueError:
+                bundle = None
+        keep = getattr(self._owner, "_keep_globe_print", None)
+        if isinstance(bundle, dict) and bundle.get("png") and callable(keep):
+            label = (bundle.get("title") or "Tropical Systems").strip()
+            where = ("  ·  ".join(p for p in (
+                        (bundle.get("sub") or "").strip(),
+                        (bundle.get("valid") or "").strip()) if p)
+                     or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
+            path = keep(bundle, label, where)
+            if path:
+                self._set_status(f"📸 sent to the Preview tab — {label}, in the Minimal plate")
+                if self.popped_out:
+                    self.uncover_owner()
+                return
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if callable(run):
+            try:
+                run("JSON.stringify({"
+                    "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
+                    "title: ((document.getElementById('title')||{}).textContent||''),"
+                    "sub: ((document.getElementById('sub')||{}).textContent||'')"
+                    "+ ((document.getElementById('valid')||{}).textContent"
+                    "? '  ·  ' + document.getElementById('valid').textContent : '')})",
+                    self._shot_reply)
+                return
+            except Exception:
+                pass
+        self._shot_captured(None, None)
 
     def _shot_reply(self, blob):
         """Unpack what the page sent back. A page that answered with
@@ -6357,18 +6400,30 @@ class PopsOut:
         # here that reads "capturing the globe…", which is not a where.
         where = ((sub or "").strip()
                  or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
-        keep = getattr(self._owner, "_keep_globe_capture", None)
+        keep = getattr(self._owner, "_keep_globe_print", None)
         if not callable(keep):
             self._set_status("nowhere to save the screenshot into")
             return
-        # product="globe": the interactive page this is a picture OF is
-        # already filed under globe/<YYYYMMDD>/, and the capture belongs
-        # beside it rather than in the mesoanalysis tree.
-        # The keeper DOCKS it too (_keep_globe_capture ends in
-        # _route_preview_batch, captioned "<label> — <where>"), so there is
-        # nothing to route from here: a second call put the one screenshot
-        # on the deck twice, once with the advisory time and once without.
-        path = keep(pm, label, where, product="globe")
+        
+        # QByteArray is already imported at module level (line 174); importing
+        # it again HERE, locally, made Python treat the name as local to this
+        # whole function -- which shadowed the module-level one for the
+        # EARLIER use of QByteArray.fromBase64() above, raising
+        # UnboundLocalError every time a page answered with real pixel data
+        # (ruff F823 caught it: "referenced before assignment").
+        from PyQt6.QtCore import QBuffer, QIODevice
+        ba = QByteArray()
+        buffer = QBuffer(ba)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        pm.save(buffer, "PNG")
+        b64 = ba.toBase64().data().decode()
+        bundle = {
+            "png": f"data:image/png;base64,{b64}",
+            "title": title,
+            "sub": sub
+        }
+        
+        path = keep(bundle, label, where)
         if path:
             self._set_status(f"📸 sent to the Preview tab — {label}")
             if self.popped_out:
@@ -6416,7 +6471,7 @@ class HtmlWindow(QDialog):
             # No Enlarge: this IS its own window already, and a button that
             # would do nothing is worse than no button.
             self._bar = ProductBar(
-                bar, on_save=self._keep_clicked,
+                bar, on_save=self.screenshot,
                 save_tip=("Closing this window does not delete it, but the "
                           "sweep eventually will."))
             lay.addLayout(bar)
@@ -7965,7 +8020,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=lambda: self.show_page(self._kind, force=True),
-            on_save=self._keep_clicked,
+            on_save=self.screenshot,
             on_enlarge=self.toggle_popout,
             now_tip=("The sky already covers ±24 h on its own rail; this "
                      "is for when it has been open long enough that 'now' has "
@@ -8778,7 +8833,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=self.force_refresh,
-            on_save=self._keep_clicked,
+            on_save=self.screenshot,
             on_enlarge=self.toggle_popout,
             now_tip=("The pane already refreshes itself every few minutes; "
                      "this is for the moment you want the newest scan and "
@@ -18846,10 +18901,25 @@ class WeatherLauncherApp(QMainWindow):
             # The run line grows the weekday and the local clock exactly
             # the way every chart header does — fb_valid_time.enrich is
             # that formatter, and it leaves a sub with no Z time alone.
+            _lbl = f"{bundle.get('title') or ''} {label or ''}".lower()
+            _is_thk = "thickness" in _lbl or "1000-500" in _lbl or "1000–500" in _lbl or "1000 - 500" in _lbl
+            _brand = fb_banner.LITE_BRAND_THICKNESS if _is_thk else fb_banner.LITE_BRAND
+            # The globe's own sub-line used to carry the source list AND the
+            # valid time crammed onto the title's row, which on a worldwide
+            # product (four feeds named) ran the row straight into the brand
+            # underneath it. Evan, 2026-09-22: "everything from the day of
+            # the week and to the right of that needs its own row, then the
+            # standard 'Chart by Evan J. Lane · FROSTBYTE' on a third row
+            # below that" -- so the valid time joins the brand block as ITS
+            # OWN line, ahead of the credit, using draw_lite_banner's
+            # existing multi-line brand support (see LITE_BRAND_THICKNESS).
+            _valid = fb_valid_time.enrich((bundle.get("valid") or "").strip())
+            if _valid:
+                _brand = f"{_valid}\n{_brand}"
             fb_banner.draw_lite_banner(
                 fig, (bundle.get("title") or label or "").strip(),
-                fb_valid_time.enrich((bundle.get("sub") or "").strip()),
-                x0, x0 + mwf, accent=bright)
+                (bundle.get("sub") or "").strip(),
+                x0, x0 + mwf, accent=bright, brand=_brand)
 
             note = str(bundle.get("barb_note") or "").strip()
             if note:
@@ -34770,9 +34840,10 @@ class WeatherLauncherApp(QMainWindow):
                 "Write the forecast reasoning behind this storm's cone — model "
                 "spread by tau, who's left/right of the official track, what the "
                 "intensity aids support. Uses your Anthropic API key."))
-            # Both satellite reads are vision calls, and vision is Claude-only.
-            # Without a key they are silent no-ops, so say that on the control
-            # rather than leaving two switches that appear to do something.
+            # Both satellite reads are vision calls: Claude, or a local model
+            # with a projector (qwen3-vl-30b-a3b). With neither they are silent
+            # no-ops, so say that on the control rather than leaving two
+            # switches that appear to do something.
             vis = bool(fb_llm and fb_llm.available("vision"))
             for sw in (self.tcdisc_microwave, self.tcdisc_infrared):
                 sw.setEnabled(vis)
@@ -40040,8 +40111,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
 
         def _gather():
             s = TD.resolve_storm(storm)
-            return TD.gather(s, microwave=want_mw,
-                             infrared=want_ir) if s else None
+            return TD.gather(s, microwave=want_mw, infrared=want_ir,
+                             backend=engine) if s else None
 
         self._review_discussion(
             f"TC Discussion — {storm}", TD.SECTIONS,

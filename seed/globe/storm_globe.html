@@ -242,7 +242,12 @@ tr.pick:hover td{background:rgba(255,255,255,.06)}
           background:rgba(8,19,31,.86); max-width:50%;
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   #title{ font-size:13px; font-weight:bold; color:#aee6ff; }
-  #sub  { font-size:11px; color:#7f97ad; margin-top:2px; }
+  #sub, #valid { font-size:11px; color:#7f97ad; margin-top:2px; }
+  /* The map's own byline, its own row under the valid time -- same size and
+     weight as the row above it (Evan, 2026-09-22: "Chart by Evan J. Lane
+     · FROSTBYTE" on a third row, matching the credit every other minimal
+     product now carries; see fb_banner.LITE_BRAND). */
+  #brand{ font-size:11px; color:#7f97ad; margin-top:2px; }
   /* The selected system's vitals. The hover line answers "what is this?"
      for whatever the cursor is over and is gone the moment it moves; this
      answers "what am I working on?" and stays until you pick something
@@ -393,6 +398,8 @@ tr.pick:hover td{background:rgba(255,255,255,.06)}
   <div id="tl">
     <div id="title"></div>
     <div id="sub"></div>
+    <div id="valid"></div>
+    <div id="brand">Chart by Evan J. Lane  &middot;  FROSTBYTE</div>
   </div>
   <div id="vitals"></div>
   <div id="gcard"></div>
@@ -1128,6 +1135,8 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       hudEl.style.color = TH.text;
       document.getElementById("title").style.color = TH.accent_bright;
       document.getElementById("sub").style.color = TH.muted;
+      document.getElementById("valid").style.color = TH.muted;
+      document.getElementById("brand").style.color = TH.muted;
       /* the top plates take the theme's surface, same as the hud */
       var tlEl = document.getElementById("tl");
       var keysEl = document.getElementById("keys");
@@ -1139,8 +1148,8 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     }
     META = D.meta || {};
     document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
-    document.getElementById("sub").textContent =
-      [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
+    document.getElementById("sub").textContent = D.meta.source || "";
+    document.getElementById("valid").textContent = D.meta.valid || "";
   }
 
   /* ---- decode a quantized field back to physical units ---------------- */
@@ -12285,7 +12294,13 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                 '"></span>' + CAT[ci][2] + "</span>");
       keysEl.style.right = "auto";
       keysEl.style.left = "12px";
-      keysEl.style.top = "66px";
+      // Under the title PLATE, whatever height it settled on -- fixed at
+      // 66px, this sat right below the old two-row plate and started
+      // drawing through the valid time and brand rows the day those grew
+      // it taller (Evan, 2026-09-22: the html products "look sloppy" next
+      // to the chart-style Minimal header). #tl's own box, not a guess.
+      var tlEl = document.getElementById("tl");
+      keysEl.style.top = (tlEl.offsetTop + tlEl.offsetHeight + 6) + "px";
       keysEl.style.bottom = "auto";
       keysEl.style.maxWidth = "330px";
       keysEl.style.textAlign = "left";
@@ -12558,6 +12573,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
         png: png,
         title: (document.getElementById("title") || {}).textContent || "",
         sub: (document.getElementById("sub") || {}).textContent || "",
+        valid: (document.getElementById("valid") || {}).textContent || "",
         spec: LY.fill ? colorbarSpec() : null,
         keys: keys, kind: kind,
         theme: TH || null,

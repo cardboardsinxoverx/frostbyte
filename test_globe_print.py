@@ -267,14 +267,21 @@ def test_the_header_is_fb_banners_own(sandboxed, monkeypatch):
     calls = []
     real = fb_banner.draw_lite_banner
     monkeypatch.setattr(fb_banner, "draw_lite_banner",
-                        lambda *a, **k: calls.append(a) or real(*a, **k))
-    win._keep_globe_print(_bundle(), "x", "Global")
+                        lambda *a, **k: calls.append((a, k)) or real(*a, **k))
+    win._keep_globe_print(_bundle(valid="06 Sep 2026 0400Z"), "x", "Global")
     assert calls, "the brand header is no longer the Minimal banner"
-    assert calls[0][1] == "Global 1000-500 mb Thickness"
+    args, kwargs = calls[0]
+    assert args[1] == "Global 1000-500 mb Thickness"
+    assert args[2] == "GFS 0.25° · 06 Sep 2026 04Z"
     # fb_valid_time.enrich grew the weekday (and this machine's local
     # clock) out of the page's bare Z time, the way every chart header
     # does. The UTC halves are stable whatever zone the suite runs in.
-    assert "Sun 06 Sep 2026" in calls[0][2] and "0400Z" in calls[0][2]
+    # The valid time rides the brand block now, ahead of the credit line
+    # (Evan, 2026-09-22: its own row, then "Chart by Evan J. Lane ·
+    # FROSTBYTE" on a third row below that) -- see _keep_globe_print.
+    brand = kwargs.get("brand") or ""
+    assert "Sun 06 Sep 2026" in brand and "0400Z" in brand
+    assert brand.strip().endswith(fb_banner.LITE_BRAND_THICKNESS)
 
 
 def test_edge_labels_widen_the_frame_margin(sandboxed):
