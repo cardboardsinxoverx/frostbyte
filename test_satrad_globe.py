@@ -1494,7 +1494,10 @@ def test_the_colorbars_and_watermark_ride_the_canvas(satpage):
     texts = got["texts"]
     assert any("FrostByte" in t for t in texts), "the watermark is missing"
     assert "-100" in texts and "-20" in texts, "the key's ticks never drew"
-    assert "°C" in texts, "the key's title never drew"
+    # the ramp lies along the BOTTOM since 2026-09-22, over the radar
+    # ladder, and a bar down there says what it is in full
+    assert any("Cloud-Top Temperature" in t and "°C" in t for t in texts), (
+        "the key's title never drew")
 
 
 def test_the_loop_plays_the_back_frames_and_the_stamp_follows(satpage):

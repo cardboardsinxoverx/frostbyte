@@ -46,6 +46,7 @@ Standalone demo:
 """
 
 import ast
+import contextlib
 import hashlib
 import json
 import math
@@ -6196,6 +6197,73 @@ _EUMETVIEW_LAYERS = {
 }
 _EUMETVIEW_SLOTS = 8      # how far back to walk for a populated frame
 
+# WHAT A LIVE PANE IS WILLING TO WAIT FOR.
+#
+# This WMS is the slowest upstream in the suite and the only one that fails
+# by HANGING rather than refusing: a bad slot reads for the full 60 s, and
+# _eumetview_walk may ask for eight of them. A product render can afford
+# that -- it is building a file nobody is watching -- but the satellite
+# globe put it in front of a reader: a cold pass measured 94 s, 60 of them
+# spent on one IODC read that timed out and was thrown away (Evan,
+# 2026-09-22: "this is taking a long time to load").
+#
+# So an interactive caller declares a BUDGET (eumetview_budget) and this
+# half of the module works to a deadline: no request is issued that cannot
+# finish inside it, and the slot walk stops when it is spent. A bird that
+# does not answer in time is simply absent from the picture -- which is
+# what the map already does with any bird it cannot reach, and a world
+# sheet missing its Indian Ocean half NOW beats a whole one two minutes
+# from now (it comes back on the next pass, from cache, in seconds).
+#
+# The budget also arms a COOLDOWN: a host that just timed out is not asked
+# again by a budgeted caller for ten minutes, so the next pass spends its
+# seconds on birds that are answering. Unbudgeted callers -- every product
+# render in the suite -- are untouched by all of this and still wait the
+# full 60 s, eight slots deep, because a chart that quietly drops Meteosat
+# is a worse outcome than a slow chart.
+_EUMETVIEW_COOLDOWN_S = 600
+_eumetview_down_until = 0.0         # monotonic; set when a read times out
+_EUMETVIEW_TL = threading.local()   # per-thread deadline: the globe's birds
+                                    # are fetched on threads of their own
+
+
+_eumetview_deadline_all = None      # a whole process working to one clock
+
+
+def eumetview_budget_process(seconds):
+    """Every EUMETView read in THIS PROCESS works to one deadline from now.
+
+    The thread-local budget cannot reach the globe builder's bird threads
+    (they are started deep inside the sheet fetch, and a thread does not
+    inherit its parent's locals), and the builder is a one-shot subprocess
+    whose entire job is one live pane's picture -- so it sets the clock
+    once, for everything it will do."""
+    global _eumetview_deadline_all
+    _eumetview_deadline_all = time.monotonic() + float(seconds)
+
+
+def _eumetview_deadline():
+    """Seconds left in the budget in force here, or None when there is
+    none. The tighter of this thread's and the process's."""
+    dl = getattr(_EUMETVIEW_TL, "deadline", None)
+    if _eumetview_deadline_all is not None:
+        dl = (_eumetview_deadline_all if dl is None
+              else min(dl, _eumetview_deadline_all))
+    return None if dl is None else dl - time.monotonic()
+
+
+@contextlib.contextmanager
+def eumetview_budget(seconds):
+    """Wait no more than `seconds` on EUMETView inside this block, on this
+    thread. Nested budgets keep the tighter deadline."""
+    prev = getattr(_EUMETVIEW_TL, "deadline", None)
+    want = time.monotonic() + float(seconds)
+    _EUMETVIEW_TL.deadline = want if prev is None else min(prev, want)
+    try:
+        yield
+    finally:
+        _EUMETVIEW_TL.deadline = prev
+
 # Satellite card product code -> EUMETView layer, per bird. The Meteosat
 # equivalent of _SLIDER_BY_CODE: the same card codes, resolved against what
 # this WMS actually publishes, which is a different (smaller) menu per bird.
@@ -6290,7 +6358,25 @@ def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60,
     if blob is None:
         if cache_only:
             return None                  # the instant pass never waits on a WMS
-        r = _slider_http().get(_EUMETVIEW, timeout=timeout, params=params)
+        global _eumetview_down_until
+        left = _eumetview_deadline()
+        if left is not None:
+            # A BUDGETED CALLER NEVER STARTS A READ IT CANNOT FINISH. Under
+            # 3 s there is no point asking -- this server has never
+            # answered that fast cold -- so the bird is left out and the
+            # picture ships without it.
+            if time.monotonic() < _eumetview_down_until or left < 3:
+                return None
+            timeout = min(timeout, left)
+        try:
+            r = _slider_http().get(_EUMETVIEW, timeout=timeout, params=params)
+        except Exception:                                    # noqa: BLE001
+            # A hang is this server's usual failure. Remember it, so the
+            # rest of THIS pass and the next few minutes of passes spend
+            # their seconds on birds that are answering.
+            if left is not None:
+                _eumetview_down_until = time.monotonic() + _EUMETVIEW_COOLDOWN_S
+            raise
         if not r.headers.get("Content-Type", "").startswith("image"):
             return None                  # GeoServer answers errors in XML
         blob = r.content
@@ -6489,6 +6575,13 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None, cache_only=False):
     want = _eumetview_cov.get(key)
     best = None
     for i in range(_EUMETVIEW_SLOTS):
+        left = _eumetview_deadline()
+        if left is not None and (left <= 0
+                                 or time.monotonic() < _eumetview_down_until):
+            # the budget is spent, or this host just hung: stop walking and
+            # answer with the best frame the walk already has (often None,
+            # which is a bird missing from one pass, not a broken map)
+            break
         when = now - _dt.timedelta(minutes=step_min * i)
         got = _eumetview_frame(cfg, extent, out_w, out_h, when,
                                cache_only=cache_only)

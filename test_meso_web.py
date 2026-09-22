@@ -550,7 +550,12 @@ def test_the_colorbar_sits_clear_of_the_hud():
     # stacks on it), so pin the number there AND that the bar reads it.
     geom = js[js.index("function cbarGeom()"):]
     geom = geom[:geom.index("\n  }")]
-    assert "by: H - 84" in geom, "the colorbar is back under the HUD overlay"
+    # ...measured since 2026-09-22, and on the same line the FrostByte
+    # mark signs on (markY), so the two bottom corners read as one row
+    assert "by: markY() - 48" in geom, (
+        "the colorbar is back under the HUD overlay")
+    assert "Math.max(HUD_BAND, BOTTOM_PX)" in js, (
+        "the bottom band no longer floors at the hud")
     bar = js[js.index("function drawColorbar()"):]
     bar = bar[:bar.index("\n  }")]
     assert "cbarGeom()" in bar, "the colorbar stopped using its shared geometry"

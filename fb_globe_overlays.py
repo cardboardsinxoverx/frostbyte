@@ -3941,9 +3941,26 @@ def main(argv=None):
     ap.add_argument("--frame-cache", default=None,
                     help="directory the per-bucket loop frames are memoized "
                          "in, so a refresh only builds the newest bucket")
+    ap.add_argument("--eumetview-budget", type=float, default=30.0,
+                    help="seconds this pass will wait on EUMETView in total "
+                         "(0 = wait as long as it takes, the product "
+                         "renders' own behaviour)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(message)s")
+    # A READER IS WAITING ON THIS PASS. Everything this builder makes goes
+    # straight onto a live pane, so the slowest upstream gets a clock: see
+    # sector_map.eumetview_budget_process. A Meteosat that does not answer
+    # inside it is left out of this picture and comes back on the next
+    # pass, from cache, in seconds -- which is the trade the world sheet
+    # wants (measured: a cold pass was 94 s, 60 of them a single IODC read
+    # that timed out and was thrown away).
+    if a.eumetview_budget > 0:
+        try:
+            import sector_map as _SM
+            _SM.eumetview_budget_process(a.eumetview_budget)
+        except Exception:                                    # noqa: BLE001
+            pass                      # an older sector_map: the old patience
 
     def _write(payload):
         tmp = a.out + ".part"

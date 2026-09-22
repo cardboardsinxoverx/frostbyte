@@ -3509,9 +3509,36 @@
      always, plus the colorbar's plate when the bar cannot sit clear to
      the disc's left. CYg is that center, refreshed with W and H. */
   var HUD_BAND = 28, CBAR_BAND = 96, CBAR_MIN_W = 260;
+  /* ...and "the hud's height" is MEASURED, not 28. The imagery pages
+     stack the loop bar (#animbar, a product line and a scrub row) on top
+     of the hud, and the flat 28 let the disc and both colorbars run
+     under it the moment the sky arrived (Evan, 2026-09-22: "cut off at
+     the bottom again", "colorbars jacked up too"). BOTTOM_PX is
+     bottomChromePx() cached by bottomBandSync, because globeCY runs every
+     frame and a layout read per frame is not free. */
+  var BOTTOM_PX = 0;
+  function hudBand() { return Math.max(HUD_BAND, BOTTOM_PX); }
+  /* How tall the bottom-left stack of legends actually stands: the
+     field's bar, and a rung for each overlay key lying over it. CBAR_BAND
+     was one bar's worth, which was right when there was one bar; the
+     cloud-top ramp joining the radar ladder made it three, and a disc
+     reserving 96 px runs over the top two. */
+  function cbarStackH() {
+    var n = 0;
+    try {
+      if (LY.radar && OV && OV.radar && OV.radar.key) n++;
+      if (LY.sat && OV && OV.sat && OV.sat.key) n++;
+    } catch (e) { n = 0; }            /* before the first payload */
+    /* CBAR_BAND is the FLOOR, not the answer: it is one bar's worth, and
+       it stays the reserve for every page that has ever had one, so no
+       existing globe changes size. Each overlay key lying over that bar
+       adds its own rung (barRung: 8 + 12 + 32, and 6 of air). */
+    return CBAR_BAND + n * 58;
+  }
   function globeBand(w, h) {
-    var r = 0.46 * Math.min(w, h - HUD_BAND);
-    return cbarBeside(w, r) ? HUD_BAND : HUD_BAND + CBAR_BAND;
+    var hb = hudBand();
+    var r = 0.46 * Math.min(w, h - hb);
+    return cbarBeside(w, r) ? hb : hb + cbarStackH();
   }
   /* the room the colorbar has left of a disc of radius r (0 if too tight) */
   function cbarBeside(w, r) {
@@ -8301,6 +8328,7 @@
         drawColorbar();
         drawOvKeys();
         drawRadarBar();
+        drawSatBar();
         drawWatermark();
         animBarSync();
         trDayStrip();
@@ -8316,6 +8344,7 @@
     drawColorbar();
     drawOvKeys();
     drawRadarBar();
+    drawSatBar();
     drawWatermark();
     animBarSync();
     trDayStrip();
@@ -9462,9 +9491,13 @@
   function drawOvKeys() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     var slots = [];
-    if (LY.sat && OV && OV.sat && OV.sat.key) slots.push(OV.sat.key);
-    /* the radar's ladder is not in this stack: it lies along the bottom,
-       over the field's bar (drawRadarBar) */
+    /* NOTHING is in this stack any more. The sandwich's cloud-top ramp
+       hung vertically off the right edge, across the pane from the radar
+       ladder it is read with; both now lie along the bottom, stacked over
+       the field's bar (satBarRect / radarBarRect), which is where Evan
+       asked for the temperature bar: "placed horizontally over the temp
+       color bar". The right edge stays empty and the function stays --
+       the next layer that ships a key hangs it here. */
     if (!slots.length) return;
     var kh = Math.min(230, Math.round(H * 0.36));
     var total = kh * slots.length + 30 * (slots.length - 1);
@@ -9524,6 +9557,15 @@
     if (!r0.height) return 0;
     var sy = cv.height / r0.height;
     var most = 0;
+    /* A BAND IS A STRIP, NEVER A THIRD OF THE PANE. (r0.bottom - r.top) is
+       the plate's height only for a plate that really is parked on the
+       bottom; an element that reports no layout at all measures from the
+       canvas's own top and answers the WHOLE pane, which -- once the disc
+       started fitting inside what this leaves -- collapsed the globe to a
+       dot (caught by the headless viewer tests, whose stub gives every
+       element a 0x0 box at the origin). Anything that large is not a
+       measurement, so it is not believed. */
+    var cap = 0.4 * cv.height;
     var ids = ["animbar", "hud", "timerail"];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
@@ -9531,7 +9573,9 @@
       /* display:none plates measure 0x0, so the height test covers both */
       var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       if (!r || !r.height) continue;
-      most = Math.max(most, (r0.bottom - r.top) * sy);
+      var band = (r0.bottom - r.top) * sy;
+      if (band > cap) continue;
+      most = Math.max(most, band);
     }
     return most;
   }
@@ -9547,6 +9591,46 @@
      lives in the bottom-right corner -- the overlay keys hang off the
      right edge but are centred on it -- so that is where a mark can be
      read. */
+  /* Re-measure the bottom bars; when they moved, a globe standing at the
+     whole-planet fit refits to the room that is left (a zoomed-in view
+     keeps its zoom -- the reader chose it) and the frame redraws. */
+  function bottomBandSync() {
+    var atFit = mode === "ortho" && O.R <= orthoFitR() + 0.5;
+    var was = BOTTOM_PX;
+    BOTTOM_PX = bottomChromePx();
+    if (Math.abs(BOTTOM_PX - was) < 1) return;
+    if (atFit) fitOrtho();
+    draw();
+  }
+  (function () {
+    if (typeof ResizeObserver === "undefined") return;
+    var ro = new ResizeObserver(function () {
+      try { bottomBandSync(); } catch (e) { /* before the first payload */ }
+    });
+    ["animbar", "hud", "timerail"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) ro.observe(el);
+    });
+  })();
+
+  /* THE LINE THE PAGE SIGNS ON -- where the FrostByte mark's baseline sits,
+     and, since 2026-09-22, the floor the bottom-left legend stack stands on
+     too, so the two corners read as one row (Evan: the colorbars "flush
+     with the same level that frostbyte is on"). Both were measured off the
+     bottom plates already; they just used different amounts of air, and
+     the stack additionally kept an empty slot for a field colorbar that a
+     satellite page never has -- which is what left it floating some sixty
+     pixels above the mark. */
+  function markPx() {
+    var r0 = cv.getBoundingClientRect();
+    var sy = (r0.height ? cv.height / r0.height : 1);
+    return Math.max(11, Math.round(15 * sy));
+  }
+  function markY() {
+    /* 1.5x the text size of air over the plates -- see drawWatermark */
+    return H - Math.max(HUD_BAND, BOTTOM_PX) - Math.round(markPx() * 1.5);
+  }
+
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     ctx.save();
@@ -9555,9 +9639,7 @@
        px only at 1x and shrinks to seven and a half at 2x -- the same
        units confusion as the placement below, just in the other
        direction, where it made the mark tiny instead of buried. */
-    var r0 = cv.getBoundingClientRect();
-    var sy = (r0.height ? cv.height / r0.height : 1);
-    var px = Math.max(11, Math.round(15 * sy));
+    var px = markPx();
     ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "alphabetic";
@@ -9571,7 +9653,7 @@
        the same on a normal display and stops being swallowed on a HiDPI
        one. Floored at the text height so a pane too short to hold both
        still shows the mark rather than drawing it off the top. */
-    var y = H - bottomChromePx() - Math.round(px * 1.5);
+    var y = markY();
     ctx.fillText("FrostByte", W - Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
@@ -9596,9 +9678,11 @@
     }
     /* the colorbar is drawn, not DOM: same rectangle drawColorbar uses */
     if (T.length && (T[0].fmeta || T[0].spd))
-      out.push([6, H - 100, Math.min(0.5 * W, 560) + 16, 64]);
+      out.push([6, cbarGeom().by - 16, Math.min(0.5 * W, 560) + 16, 64]);
     var rb = radarBarRect();
     if (rb) out.push([rb.px, rb.py, rb.pw, rb.ph]);
+    var sb = satBarRect();
+    if (sb) out.push([sb.px, sb.py, sb.pw, sb.ph]);
     return out;
   }
 
@@ -9642,7 +9726,8 @@
     var bw = Math.min(0.5 * W, 560);
     var side = mode === "flat" ? 0 : cbarBeside(W, O.R);
     if (side) bw = Math.min(bw, side);
-    return {bx: 14, by: H - 84, bw: bw};
+    /* the plate runs by-8 .. by+48, and its floor is the mark's line */
+    return {bx: 14, by: markY() - 48, bw: bw};
   }
   function cbarShown() {
     return !PRINTING && !!LY.fill && !!colorbarSpec();
@@ -9656,23 +9741,62 @@
      dBZ on top, so it is drawn turned a quarter: low on the left. The
      point says the scale runs on past its top rung. With no field bar up
      it takes the bar's own place. */
-  function radarBarRect() {
-    if (typeof PRINTING !== "undefined" && PRINTING) return null;
-    if (!(LY.radar && OV && OV.radar && OV.radar.key)) return null;
-    var g = cbarGeom(), bh = 12;
-    /* plate: 8 above the bar, the bar, ticks and title under it */
-    var ph = 8 + bh + 32;
-    var top = cbarShown() ? (g.by - 8) - 6 - ph : (g.by - 8);
+  /* One rung of the bottom stack: a plate of height ph whose floor is
+     `floor`, the bar 8 px in from its top with the ticks and title under
+     it. The stack is read upward -- the field's bar on the bottom, the
+     radar ladder over it, the cloud-top ramp over that -- so each rung
+     asks what is already below it. */
+  function barRung(floor, bh) {
+    var g = cbarGeom(), ph = 8 + bh + 32;
+    var top = floor - ph;
     return {bx: g.bx, by: top + 8, bw: g.bw, bh: bh, px: g.bx - 8, py: top,
             pw: g.bw + 16, ph: ph};
   }
+  /* the top of whatever the stack already holds -- the field's plate, or
+     the canvas floor the field's plate would have stood on */
+  function barFloor() {
+    return cbarShown() ? (cbarGeom().by - 8) - 6 : markY();
+  }
+  function radarBarRect() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return null;
+    if (!(LY.radar && OV && OV.radar && OV.radar.key)) return null;
+    return barRung(barFloor(), 12);
+  }
+  /* THE SANDWICH'S CLOUD-TOP RAMP, lying flat over the radar ladder --
+     the coldest tops on the right, the way the strip is baked (index 0 is
+     -110 C) and the way the radar bar beside it runs its own high end
+     right. */
+  function satBarRect() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return null;
+    if (!(LY.sat && OV && OV.sat && OV.sat.key)) return null;
+    var rb = radarBarRect();
+    return barRung(rb ? rb.py - 6 : barFloor(), 12);
+  }
+  function drawSatBar() {
+    var R = satBarRect();
+    /* BOTH ends point. The ramp is the span the sandwich tints and no
+       more -- there is colder sky than its top rung and warmer cloud than
+       its bottom one, and the map goes on painting both (the warm end
+       hands over to GeoColor) -- so neither end is the end of the
+       weather. The radar ladder points at its high end only: its low end
+       IS the floor, below which nothing is drawn at all. */
+    if (R) drawKeyBar(R, OV.sat.key, "Cloud-Top Temperature ("
+                      + (OV.sat.key.title || "\u00b0C") + ")", true);
+  }
   function drawRadarBar() {
     var R = radarBarRect();
-    if (!R) return;
-    var key = OV.radar.key, im = ovKeyImage(key);
+    if (R) drawKeyBar(R, OV.radar.key, "Radar Reflectivity ("
+                      + (OV.radar.key.title || "dBZ") + ")", false);
+  }
+  /* The drawing both bottom keys share: the baked strip turned a quarter,
+     a point on the high end when the key names an over color, the ticks
+     under it and the title under those. */
+  function drawKeyBar(R, key, title, pointLo) {
+    var im = ovKeyImage(key);
     if (!im) return;
     var bx = R.bx, by = R.by, bw = R.bw, bh = R.bh;
-    var tri = Math.round(bh * 0.9), x1 = bx + bw - tri, span = x1 - bx;
+    var tri = Math.round(bh * 0.9), x1 = bx + bw - tri;
+    var x0 = bx + (pointLo ? tri : 0), span = x1 - x0;
     ctx.save();
     ctx.fillStyle = TH ? hexA(TH.surface, 0.9) : "rgba(8,19,31,.9)";
     ctx.fillRect(R.px, R.py, R.pw, R.ph);
@@ -9697,11 +9821,29 @@
       catch (e) { /* a stub without the 9-argument form: the outline still points */ }
     }
     ctx.restore();
+    /* ...and the low end's point, the same way round: the key's under
+       colour where it names one, else the strip's LAST row stretched */
+    if (pointLo) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x0, by); ctx.lineTo(bx, by + bh / 2); ctx.lineTo(x0, by + bh);
+      ctx.closePath();
+      if (key.under) { ctx.fillStyle = key.under; ctx.fill(); }
+      else {
+        ctx.clip();
+        try {
+          ctx.drawImage(im, 0, (im.height || 2) - 1, im.width || 8, 1,
+                        bx, by, tri + 2, bh);
+        } catch (e) { /* a stub without the 9-argument form */ }
+      }
+      ctx.restore();
+    }
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.55)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(bx, by); ctx.lineTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2);
-    ctx.lineTo(x1, by + bh); ctx.lineTo(bx, by + bh);
+    ctx.moveTo(x0, by); ctx.lineTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2);
+    ctx.lineTo(x1, by + bh); ctx.lineTo(x0, by + bh);
+    if (pointLo) ctx.lineTo(bx, by + bh / 2);
     ctx.closePath(); ctx.stroke();
     ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
     ctx.fillStyle = TH ? TH.text : "#e6e9f0";
@@ -9711,8 +9853,7 @@
       ctx.fillText(String(t[j][1]), x1 - t[j][0] * span, by + bh + 13);
     ctx.font = "bold 13px 'DejaVu Sans Mono',monospace";
     ctx.fillStyle = TH ? (TH.accent_bright || TH.accent) : "#aee6ff";
-    ctx.fillText("Radar Reflectivity (" + (key.title || "dBZ") + ")",
-                 bx + bw / 2, by + bh + 29);
+    ctx.fillText(title, bx + bw / 2, by + bh + 29);
     ctx.textAlign = "left";
     ctx.restore();
   }
@@ -10251,6 +10392,7 @@
       drawColorbar();
       drawOvKeys();
       drawRadarBar();
+      drawSatBar();
       drawWatermark();
       ctx = hold;
       FLOW.inkCam = FLOW.cam;
@@ -11901,19 +12043,31 @@
                    || "#aee6ff";
       var muted = (typeof TH === "object" && TH && TH.muted) || "#7f97ad";
       x.textBaseline = "top";
-      /* the title block, left */
+      /* the title block, left -- every row the screen's #tl carries: the
+         title, the source line, the valid time and the credit (Evan,
+         2026-09-22: "Chart by Evan J. Lane · FROSTBYTE" belongs on every
+         product; this copy used to stop after the source line, so a raw
+         capture was the one picture of the page without it) */
       var t1 = (document.getElementById("title") || {}).textContent || "";
-      var t2 = (document.getElementById("sub") || {}).textContent || "";
-      x.font = f1; var w1 = x.measureText(t1).width;
-      x.font = f2; var w2 = x.measureText(t2).width;
+      var rows = [], ids = ["sub", "valid", "brand"], ri;
+      for (ri = 0; ri < ids.length; ri++) {
+        var rt = ((document.getElementById(ids[ri]) || {}).textContent
+                  || "").trim();
+        if (rt) { rows.push(rt); }
+      }
+      x.font = f1; var w1 = x.measureText(t1).width, w2 = 0;
+      x.font = f2;
+      for (ri = 0; ri < rows.length; ri++) {
+        w2 = Math.max(w2, x.measureText(rows[ri]).width);
+      }
       var bw = Math.max(w1, w2) + pad * 2;
-      var bh = padY * 2 + 17 * s + (t2 ? 13 * s : 0);
+      var bh = padY * 2 + 17 * s + rows.length * 13 * s;
       plate(12 * s, top, bw, bh);
       x.font = f1; x.fillStyle = accent;
       x.fillText(t1, 12 * s + pad, top + padY);
-      if (t2) {
-        x.font = f2; x.fillStyle = muted;
-        x.fillText(t2, 12 * s + pad, top + padY + 17 * s);
+      x.font = f2; x.fillStyle = muted;
+      for (ri = 0; ri < rows.length; ri++) {
+        x.fillText(rows[ri], 12 * s + pad, top + padY + 17 * s + ri * 13 * s);
       }
       /* the key -- the meteorological half of #keys, whichever one this
          page is wearing.
@@ -12047,7 +12201,9 @@
         cv.height === Math.round(Math.max(1, Math.round(_r.height)) * _d))
       return;
     rackTopSoon();          /* the key plate rewraps; the rack follows it */
-    if (mode !== "flat") { FB.fit(cv); fitOrtho(); draw(); return; }
+    if (mode !== "flat") {
+      FB.fit(cv); BOTTOM_PX = bottomChromePx(); fitOrtho(); draw(); return;
+    }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
     FB.fit(cv);
