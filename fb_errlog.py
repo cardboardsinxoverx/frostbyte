@@ -174,14 +174,26 @@ def _append(entry):
         pass                        # a journal is never worth a second error
 
 
-def note_exception(exc_type, exc, tb, where="unhandled"):
+def note_exception(exc_type, exc, tb, where="unhandled", level="CRASH"):
     """File a traceback the way record() files a sentence."""
     try:
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
     except Exception:                                  # noqa: BLE001
         detail = ""
     record(where, f"{getattr(exc_type, '__name__', exc_type)}: {exc}",
-           detail=detail, level="CRASH")
+           detail=detail, level=level)
+
+
+def is_teardown_race(exc_type, exc):
+    """A callback that reached a Qt object mid-destruction: the RuntimeError
+    PyQt raises for "wrapped C/C++ object of type X has been deleted". At
+    shutdown that is expected. Closing the window deletes its children, a
+    QProcess child's destructor kills the lane and emits finished, and the
+    lane's handler calls back into a window that is half gone. It still gets
+    filed, but as a WARNING, so Export Diagnostics does not call a clean
+    close a crash."""
+    return (isinstance(exc_type, type) and issubclass(exc_type, RuntimeError)
+            and "has been deleted" in str(exc))
 
 
 # --- reading it back -------------------------------------------------------

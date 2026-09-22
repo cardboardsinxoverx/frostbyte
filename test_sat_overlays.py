@@ -116,6 +116,26 @@ def test_frames_carry_the_products_strike_clock():
     assert yellow > 20 and purple > 20, (yellow, purple)
 
 
+def test_thinning_merges_marks_not_the_count_or_the_clock(monkeypatch):
+    """An eyewall stacks flashes in one cell and the overlay draws one cross
+    for them -- but the caption's "+N GLM flashes" is the lightning, and the
+    clock's purple row is the window's EARLIEST flash, which is exactly the
+    one a newer strike in its cell displaces."""
+    ext = [-100.0, -90.0, 30.0, 40.0]
+    img = SM._qimage_from_array(np.full((400, 600, 3), 60, np.uint8))
+    seen = []
+    monkeypatch.setattr(SM, "_paint_glm_times",
+                        lambda painter, w, h, t, **kw: seen.append(t))
+    n = SM.paint_glm_on_image(
+        img, _glm([-97.50, -97.51, -97.52], [37.5, 37.5, 37.51], [10, 100, 200]),
+        ext, NOW)
+    assert n == 3, "the caption counted crosses, not flashes"
+    first = (NOW - dt.timedelta(seconds=200)).replace(tzinfo=None)
+    assert seen and len(seen[0]) == 3
+    assert np.asarray(seen[0]).min() == np.datetime64(first, "ns"), \
+        "the strike clock lost the window's earliest flash to thinning"
+
+
 def test_the_strike_clock_stands_on_the_data_bar():
     """The live panel lays its black data bar over the drape's foot (a scene
     item, not pixels), and the clock painted 1.2% up from the bottom sat

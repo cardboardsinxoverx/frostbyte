@@ -66,6 +66,9 @@ def _config_dir():
     """settings.json's directory -- fb_recipes.config_dir(), inlined read-only
     for the reason fb_paths._settings_output gives: this runs before anything
     else is imported and must not create directories as a side effect."""
+    cfg = os.path.expanduser(os.environ.get("FROSTBYTE_CONFIG_DIR", "").strip())
+    if cfg:
+        return cfg
     if sys.platform.startswith("win"):
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
     elif sys.platform == "darwin":

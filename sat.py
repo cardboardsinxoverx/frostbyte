@@ -4797,7 +4797,7 @@ def _draw_glm_overlay(ax, ds_glm):
             # underneath. Thin to at most one mark per grid cell, keeping the
             # most recent strike in each -- the recency coloring still reads
             # correctly, it's just no longer opaque.
-            GLM_THIN_CELL_DEG = 0.05   # ~5 km, below GLM's own flash footprint
+            GLM_THIN_CELL_DEG = 0.12   # ~13 km, above GLM's own flash footprint
             if lons.size > 1:
                 gx = np.round(lons / GLM_THIN_CELL_DEG).astype(np.int64)
                 gy = np.round(lats / GLM_THIN_CELL_DEG).astype(np.int64)
@@ -4810,9 +4810,15 @@ def _draw_glm_overlay(ax, ds_glm):
             glm_cmap = LinearSegmentedColormap.from_list(
                 'glm_age', ['#8B00FF', '#FF2020', '#FFE600'])  # purple->red->yellow
             order = np.argsort(recency)                        # newest drawn on top
+            # A single real strike right at the eye was still enough to blot
+            # it out even after thinning -- the eye pinhole on a strong
+            # cyclone is a handful of pixels, and the old "+" (s=12) was
+            # nearly that big on its own. Shrunk to a fine tick mark instead
+            # of a bold crosshair, so it flags the strike without covering
+            # the feature it's sitting next to.
             ax.scatter(lons[order], lats[order],
                        c=recency[order], cmap=glm_cmap, vmin=0.0, vmax=1.0,
-                       marker='+', s=12, linewidths=0.7, alpha=0.65,
+                       marker='+', s=2, linewidths=0.3, alpha=0.75,
                        transform=ccrs.PlateCarree(), zorder=10)
 
             # --- Bottom-left corner: 3-row timestamp column --------------
@@ -4850,7 +4856,7 @@ def _draw_glm_overlay(ax, ds_glm):
             lons = ds_glm.variables['flash_lon'][:]
             lats = ds_glm.variables['flash_lat'][:]
             ax.scatter(lons, lats,
-                       color='magenta', marker='+', s=10, linewidths=0.5, alpha=0.65,
+                       color='magenta', marker='+', s=2, linewidths=0.3, alpha=0.75,
                        transform=ccrs.PlateCarree(), zorder=10)
             return "GLM Flashes"
     except Exception as e:

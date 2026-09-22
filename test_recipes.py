@@ -33,6 +33,25 @@ def store(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_every_copy_of_the_config_dir_honors_the_override(tmp_path,
+                                                          monkeypatch):
+    """FROSTBYTE_CONFIG_DIR is how conftest keeps the suite off the
+    developer's saved settings. fb_paths (the Settings output folder) and
+    fb_gpu (the GPU verdict) inline config_dir() read-only instead of
+    importing it, so each copy has to honor the override itself -- one that
+    does not reads the real settings.json while the rest of the run reads
+    the throwaway one."""
+    import fb_gpu
+    import fb_paths
+    monkeypatch.setenv("FROSTBYTE_CONFIG_DIR", str(tmp_path))
+    assert fb_recipes.config_dir() == str(tmp_path)
+    assert fb_gpu._config_dir() == str(tmp_path)
+    picked = tmp_path / "picked"
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"output_dir": str(picked)}), encoding="utf-8")
+    assert fb_paths._settings_output() == str(picked)
+
+
 # ---------------------------------------------------------------------------
 # fb_recipes — presets
 # ---------------------------------------------------------------------------

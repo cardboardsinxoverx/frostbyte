@@ -55,15 +55,22 @@ def config_dir():
 
     frostbyte_gui._config_path() delegates here so the GUI and the headless
     batch runner can never disagree about where a user's files are.
+
+    FROSTBYTE_CONFIG_DIR, when set, IS the directory (no "frostbyte" joined
+    on): conftest points it at a throwaway one so the suite never reads the
+    developer's saved pickers. fb_paths and fb_gpu inline this rule
+    read-only, and honor the same variable.
     """
-    if sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":
-        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME") or \
-            os.path.join(os.path.expanduser("~"), ".config")
-    d = os.path.join(base, "frostbyte")
+    d = os.path.expanduser(os.environ.get("FROSTBYTE_CONFIG_DIR", "").strip())
+    if not d:
+        if sys.platform.startswith("win"):
+            base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        elif sys.platform == "darwin":
+            base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        else:
+            base = os.environ.get("XDG_CONFIG_HOME") or \
+                os.path.join(os.path.expanduser("~"), ".config")
+        d = os.path.join(base, "frostbyte")
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:

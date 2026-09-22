@@ -18,6 +18,7 @@ def _helper_env(tmp_path, **extra):
     env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "xdg"),
                QT_QPA_PLATFORM="offscreen")
     env.pop("QT_FORCE_STDERR_LOGGING", None)
+    env.pop("FROSTBYTE_CONFIG_DIR", None)     # it would outrank the XDG dir
     env.update(extra)
     return env
 

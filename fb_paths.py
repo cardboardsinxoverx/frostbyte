@@ -159,17 +159,19 @@ def _settings_output():
     a side effect, and because fb_paths is imported by everything and stays
     dependency-free.
     """
-    if sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":
-        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME") or \
-            os.path.join(os.path.expanduser("~"), ".config")
+    cfg = os.path.expanduser(os.environ.get("FROSTBYTE_CONFIG_DIR", "").strip())
+    if not cfg:
+        if sys.platform.startswith("win"):
+            base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        elif sys.platform == "darwin":
+            base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        else:
+            base = os.environ.get("XDG_CONFIG_HOME") or \
+                os.path.join(os.path.expanduser("~"), ".config")
+        cfg = os.path.join(base, "frostbyte")
     try:
         import json
-        with open(os.path.join(base, "frostbyte", "settings.json"),
-                  encoding="utf-8") as f:
+        with open(os.path.join(cfg, "settings.json"), encoding="utf-8") as f:
             picked = json.load(f).get("output_dir", "")
         return os.path.expanduser(str(picked).strip()) if picked else ""
     except Exception:

@@ -142,3 +142,6 @@ GUIDES/drafts/
 
 # tectonic build outputs in docs/guides — the shipped copies live in GUIDES/
 docs/guides/*.pdf
+
+# meso web viewer refresh stamp
+.viewer_swept

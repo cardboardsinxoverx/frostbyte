@@ -112,6 +112,15 @@ if not os.environ.get("FROSTBYTE_CACHE"):
     os.environ["FROSTBYTE_CACHE"] = _SUITE_CACHE
     atexit.register(shutil.rmtree, _SUITE_CACHE, ignore_errors=True)
 
+# The user config directory (settings.json, recipes.json), isolated so the
+# suite never reads from or mutates the developer's live settings. Only when
+# unset: an explicit FROSTBYTE_CONFIG_DIR is honored.
+if not os.environ.get("FROSTBYTE_CONFIG_DIR"):
+    _SUITE_CONFIG = tempfile.mkdtemp(prefix="frostbyte-test-config-")
+    os.environ["FROSTBYTE_CONFIG_DIR"] = _SUITE_CONFIG
+    atexit.register(shutil.rmtree, _SUITE_CONFIG, ignore_errors=True)
+
+
 
 def _top_level_body(tree):
     """Module-level statements, descending into `if`/`try`/`with`/loops but NOT

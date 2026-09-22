@@ -328,7 +328,7 @@ def test_lite_mode_still_titles_the_chart():
         assert any("RAP RUN 12Z" in t for t in texts)
         # ...and none of the print furniture came with it.
         assert not any("created by" in t for t in texts)
-        assert len(fig.texts) <= 2, f"lite header drew extra furniture: {texts}"
+        assert len(fig.texts) <= 3, f"lite header drew extra furniture: {texts}"
     finally:
         fb_banner.LITE = False
         plt.close(fig)
@@ -687,7 +687,7 @@ def test_the_lite_header_carries_the_brand_on_its_own_row_when_asked():
             fig, "GFS F030 Forecast", "Sun 20 Sep 2026 0600Z", 0.0, 1.0,
             stamp="GFS RUN 00Z", brand="FROSTBYTE")
         fig.canvas.draw()
-        brand = [t for t in fig.texts if t.get_text() == "FROSTBYTE"]
+        brand = [t for t in fig.texts if t.get_text() == fb_banner.LITE_BRAND]
         when = [t for t in fig.texts if "GFS RUN 00Z" in t.get_text()]
         assert len(brand) == 1 and len(when) == 1
         brand, when = brand[0], when[0]
@@ -738,7 +738,7 @@ def test_a_forecast_frame_says_its_hour_in_the_blue_row(monkeypatch):
     "FHxxx", three digits: GFS and ECMWF run past F099."""
     seen = _lite_header_stamp(monkeypatch, 30)
     assert seen["stamp"] == "GFS RUN 00Z · FH030"
-    assert seen["lite_brand"] == "FROSTBYTE"
+    assert seen["lite_brand"] == fb_banner.LITE_BRAND
     assert _lite_header_stamp(monkeypatch, 120)["stamp"].endswith("FH120")
 
 

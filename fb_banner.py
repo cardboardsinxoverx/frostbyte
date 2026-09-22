@@ -295,6 +295,13 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
 # The clear air the minimal row keeps between its type and the image edge.
 LITE_GUTTER_IN = 0.22
 
+# How far the lowest blue row's CENTER must sit above the hairline, in ems of
+# its own size. Measured in DejaVu Sans: the descenders of the byline ("y",
+# "J") reach 0.46 em below the center, so the 0.50 that suited an all-caps
+# "FROSTBYTE" left under half a point over a 0.9 pt rule, and on a short
+# figure the rule ran through them. 0.58 leaves about a point of air.
+LITE_BRAND_CLEAR_EM = 0.58
+
 
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
                      accent=BANNER_ACCENT, top=0.995, brand=None,
@@ -397,12 +404,12 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
         fh_pt = (float(fig.get_figheight()) or 1.0) * 72.0
         room = (min(float(top), 1.0) - rule_y) * fh_pt - 2.0
         n_rows = (1 if t_right is not None else 0) + len(brand_lines)
-        ratio = 1.0 + (n_rows - 1) * 1.28 + 0.50
+        ratio = 1.0 + (n_rows - 1) * 1.28 + LITE_BRAND_CLEAR_EM
         if t_right is not None and ratio * fs_r > room:
             fs_r = max(5.0, room / ratio)
             t_right.set_fontsize(fs_r)
         step = 1.28 * fs_r / fh_pt
-        clear = 0.50 * fs_r / fh_pt
+        clear = LITE_BRAND_CLEAR_EM * fs_r / fh_pt
         y_lowest = y - len(brand_lines) * step if t_right is not None else y - (len(brand_lines) - 1) * step
         lift = max(0.0, rule_y + clear - y_lowest)
         if lift and t_right is not None:

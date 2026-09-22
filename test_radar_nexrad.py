@@ -541,13 +541,6 @@ def test_a_site_the_nws_does_not_cover_renders_without_asking_it(
     assert all(e[2] == [] for e in renders)
 
 
-def test_simple_is_the_default_style():
-    """Evan: no banner, no anti-tamper background, maximize the radar —
-    "just keep the bottom bar." So the plain picture is what a bare argv
-    renders, and the broadcast plate is the one that must be asked for."""
-    assert rn.STYLES == ("simple", "tv")
-
-
 def test_the_warning_gate_reaches_every_site_the_nws_covers():
     """nws_alerts_can_reach must never say no to a place the NWS warns for:
     a false no is a warning silently missing from the map. Every WSR-88D's

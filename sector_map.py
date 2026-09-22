@@ -7285,8 +7285,10 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S,
     Newest drawn last, so a fresh strike is never hidden under a stale one --
     the same ordering sat.py's scatter gets from sorting on recency.
 
-    Returns the number of flashes drawn (0 for none, which is not a failure:
-    most frames of most sectors have no lightning in them).
+    Returns the number of flashes in the window on this frame (0 for none,
+    which is not a failure: most frames of most sectors have no lightning in
+    them). That is the lightning, not the marks: thinning merges crosses,
+    and neither the count nor the strike clock may shrink with it.
     """
     import numpy as _np
     if img is None or not glm or end_dt is None:
@@ -7307,6 +7309,25 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S,
         # seconds apart do not shimmer through slightly different colors.
         binned = _np.floor(age / GLM_PANEL_BIN_S) * GLM_PANEL_BIN_S
         recency = 1.0 - _np.clip(binned / max(window_s, 1.0), 0.0, 1.0)
+        # A violent core (a major hurricane's eyewall) can stack dozens of
+        # flashes on the same few square km over the window, and the black
+        # casing below means those crosses paint the eye solid rather than
+        # just standing off the cloud. Thin to one cross per grid cell,
+        # keeping the most recent -- same cell size and rule as sat.py's
+        # _draw_glm_overlay, which draws the same window for the rendered
+        # product. The strike clock and the returned count keep the FULL
+        # set, as sat.py's clock does: the earliest flash is usually the one
+        # a newer strike in its cell displaced.
+        n_flashes, t_all = int(lon.size), t
+        if lon.size > 1:
+            cell_deg = 0.12   # ~13 km
+            gx = _np.round(lon / cell_deg).astype(_np.int64)
+            gy = _np.round(lat / cell_deg).astype(_np.int64)
+            cell_id = gx * _np.int64(1_000_003) + gy
+            newest_first = _np.argsort(-recency)
+            _, first_pos = _np.unique(cell_id[newest_first], return_index=True)
+            thin = newest_first[first_pos]
+            lon, lat, recency = lon[thin], lat[thin], recency[thin]
         w, h = img.width(), img.height()
         px = (lon - lon0) / max(lon1 - lon0, 1e-9) * w
         py = (lat1 - lat) / max(lat1 - lat0, 1e-9) * h
@@ -7320,7 +7341,10 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S,
         # every cross gets a black casing to stand off the cloud it sits in.
         arm = max(2.5, w * 0.006)
         stroke = max(1.1, arm * 0.4)
-        casing = QPen(QColor(0, 0, 0, 200))
+        # Both semi-transparent, not just the casing: opaque crosses over a
+        # thinned-but-still-busy eyewall were still enough to blot the eye
+        # out on a storm as strong as Polo.
+        casing = QPen(QColor(0, 0, 0, 150))
         casing.setWidthF(stroke + max(1.0, stroke * 0.8))
         casing.setCapStyle(Qt.PenCapStyle.SquareCap)
         pen = QPen()
@@ -7330,17 +7354,17 @@ def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S,
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         for i in order:
             r, g, b = _glm_color(float(recency[i]))
-            pen.setColor(QColor(r, g, b))
+            pen.setColor(QColor(r, g, b, 190))
             x, y = float(px[i]), float(py[i])
             for p in (casing, pen):
                 painter.setPen(p)
                 painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
                 painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
-        _paint_glm_times(painter, w, h, t,
+        _paint_glm_times(painter, w, h, t_all,
                          floor=h * max(0.0, float(floor_frac or 0.0)),
                          left=w * max(0.0, float(left_frac or 0.0)))
         painter.end()
-        return int(order.size)
+        return n_flashes
     except Exception as e:
         print(f"[sector_map] GLM overlay failed ({type(e).__name__}: {e})",
               file=sys.stderr)
@@ -9817,8 +9841,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 data = sat.live_meso_sectors(side)
             except Exception as e:          # network/S3/import failure -> silent
                 data = {"_error": str(e)}
-            if self._alive:
-                self._meso_sig.ready.emit(bird, data)
+            try:
+                if getattr(self, "_alive", False):
+                    sig = getattr(self, "_meso_sig", None)
+                    if sig is not None:
+                        sig.ready.emit(bird, data)
+            except (RuntimeError, AttributeError):
+                pass
 
         threading.Thread(target=_work, daemon=True).start()
 

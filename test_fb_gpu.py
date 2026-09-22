@@ -19,6 +19,9 @@ _real_open = open
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
+    # conftest's suite-wide FROSTBYTE_CONFIG_DIR outranks XDG_CONFIG_HOME;
+    # this fixture wants the XDG road, so it takes the override off.
+    monkeypatch.delenv("FROSTBYTE_CONFIG_DIR", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
     monkeypatch.setenv("DISPLAY", ":0")

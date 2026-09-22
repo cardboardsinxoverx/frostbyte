@@ -234,3 +234,20 @@ def test_each_launch_is_marked_in_the_journal(journal):
         root = logging.getLogger()
         for h in list(root.handlers):
             root.removeHandler(h)
+
+
+def test_a_callback_into_a_deleted_window_at_close_is_not_a_crash(journal):
+    """Closing the window deletes its children; a lane QProcess's destructor
+    emits finished, and the handler reaches into the half-destroyed window.
+    That RuntimeError is teardown. It is still journaled, as a WARNING, so an
+    exported bundle does not report every clean close as a CRASH. Any other
+    RuntimeError, or the same one outside teardown, is left to the caller."""
+    gone = RuntimeError("wrapped C/C++ object of type WeatherLauncherApp "
+                        "has been deleted")
+    assert journal.is_teardown_race(RuntimeError, gone)
+    assert not journal.is_teardown_race(RuntimeError, RuntimeError("boom"))
+    assert not journal.is_teardown_race(KeyError, KeyError("has been deleted"))
+    journal.note_exception(RuntimeError, gone, None, where="teardown",
+                           level="WARNING")
+    journal.note_exception(KeyError, KeyError("mslp"), None, where="slot")
+    assert _levels(journal.entries()) == ["WARNING", "CRASH"]

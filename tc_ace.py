@@ -140,7 +140,7 @@ _BASIN_LETTER_TO_ATCF = {"W": "WP", "L": "AL", "E": "EP", "C": "CP",
 # tropical/subtropical metric. JTWC decks carry 'XX' for every row, so a
 # deck with no meaningful state anywhere falls back to the vmax gate alone.
 ACE_STATES = {"TS", "SS", "HU", "TY", "ST"}
-KNOWN_STATES = {"TD", "TS", "HU", "TY", "ST", "SS", "EX", "SD", "SS",
+KNOWN_STATES = {"TD", "TS", "HU", "TY", "ST", "SS", "EX", "SD",
                 "LO", "WV", "DB", "MD", "IN", "DS", "ET", "PT"}
 
 

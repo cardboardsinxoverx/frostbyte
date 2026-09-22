@@ -971,8 +971,23 @@ class _UiPolish(QObject):
             return False
         try:
             if kind == self._POLISH:
-                if isinstance(obj, QComboBox):
-                    _style_combo_popup(obj)
+                if (isinstance(obj, QComboBox)
+                        and not obj.property("fbPopupStyled")):
+                    # A tick later, off the polish stack: swapping the item
+                    # delegate from inside the Polish event is what a
+                    # SIGSEGV in QStyleSheetStyle::polish was traced to.
+                    # On a timer PARENTED to the combo rather than a
+                    # singleShot closure: a combo Qt built in C++ (inside a
+                    # file or color dialog) dies without telling sip, so
+                    # sip.isdeleted cannot see it go -- and a timer that is
+                    # its child dies with it instead of firing into it. The
+                    # slot is a method of this long-lived filter, not a
+                    # lambda: a lambda holding the timer's wrapper is a
+                    # cycle the garbage collector clears before it fires.
+                    t = QTimer(obj)
+                    t.setSingleShot(True)
+                    t.timeout.connect(self._style_polished_combo)
+                    t.start(0)
             elif (self.enabled and isinstance(obj, QPushButton)
                   and obj.isEnabled()
                   and ev.button() == Qt.MouseButton.LeftButton
@@ -982,6 +997,20 @@ class _UiPolish(QObject):
         except Exception:                                      # noqa: BLE001
             pass           # decoration must never cost a click
         return False
+
+    def _style_polished_combo(self):
+        """The deferred half of the Polish branch: the timer that fired is
+        a child of the combo it was armed for."""
+        t = self.sender()
+        if t is None:
+            return
+        cb = t.parent()
+        t.deleteLater()
+        if isinstance(cb, QComboBox):
+            try:
+                _style_combo_popup(cb)
+            except Exception:                                  # noqa: BLE001
+                pass
 
     @classmethod
     def install(cls, app):
@@ -5392,7 +5421,13 @@ def install_qt_excepthook():
         # useless to someone reporting it a day later (see fb_errlog).
         if fb_errlog is not None:
             try:
-                fb_errlog.note_exception(exc_type, exc, tb, where="slot")
+                # A lane finishing INTO the window as it is destroyed is
+                # teardown, not a crash: journaled, one level down.
+                late = (_wd is not None and _wd.closing()
+                        and fb_errlog.is_teardown_race(exc_type, exc))
+                fb_errlog.note_exception(
+                    exc_type, exc, tb, where="teardown" if late else "slot",
+                    level="WARNING" if late else "CRASH")
             except Exception:                        # noqa: BLE001
                 pass
         try:
@@ -11076,7 +11111,10 @@ def _style_combo_popup(cb):
     with a private QItemDelegate that ignores ::item rules outright, so the
     row height, padding and rounded highlight in build_stylesheet only show
     on a combo that has been handed a QStyledItemDelegate."""
+    from PyQt6 import sip
     from PyQt6.QtWidgets import QStyledItemDelegate
+    if cb is None or sip.isdeleted(cb):
+        return cb
     if not cb.property("fbPopupStyled"):
         cb.setProperty("fbPopupStyled", True)
         cb.setItemDelegate(QStyledItemDelegate(cb))
@@ -26173,8 +26211,23 @@ class WeatherLauncherApp(QMainWindow):
         # a saved map out here would open it over the splash box instead of
         # after the launcher, so re-arm for the next tick until we are
         # actually on screen.
-        if not self.isVisible():
-            QTimer.singleShot(0, self._restore_map_popouts)
+        #
+        # isVisible() alone does not catch this: main() shows the window with
+        # WA_DontShowOnScreen set so the warm-up can lay tabs out off-screen,
+        # and isVisible() goes True the instant show() runs, attribute or
+        # not -- only the attribute says whether anything actually landed on
+        # the display. A popout is a real top-level window of its own, so it
+        # was never covered by the main window staying unmapped, and it
+        # opened right over the splash. Wait out the attribute too.
+        #
+        # Re-armed on a short delay, not 0: a zero timer that keeps re-arming
+        # never lets the event loop sleep, so for the whole warm-up (and for
+        # the life of a window a test builds and never shows) it spun a core
+        # on the GUI thread the warm-up needs. A quarter second after the
+        # window lands is still "with the launcher".
+        if not self.isVisible() or self.testAttribute(
+                Qt.WidgetAttribute.WA_DontShowOnScreen):
+            QTimer.singleShot(250, self._restore_map_popouts)
             return
         saved = getattr(self, "_map_popout", None) or {}
         for attr, key in self._MAP_POPOUT_KEYS.items():
@@ -31886,13 +31939,15 @@ class WeatherLauncherApp(QMainWindow):
         """
         if fb_recipes is not None:
             return fb_recipes.config_dir()
-        if sys.platform.startswith("win"):
-            base = os.environ.get("APPDATA") or os.path.expanduser("~")
-        elif sys.platform == "darwin":
-            base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-        else:
-            base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-        d = os.path.join(base, "frostbyte")
+        d = os.path.expanduser(os.environ.get("FROSTBYTE_CONFIG_DIR", "").strip())
+        if not d:
+            if sys.platform.startswith("win"):
+                base = os.environ.get("APPDATA") or os.path.expanduser("~")
+            elif sys.platform == "darwin":
+                base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+            else:
+                base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+            d = os.path.join(base, "frostbyte")
         try:
             os.makedirs(d, exist_ok=True)
         except OSError:

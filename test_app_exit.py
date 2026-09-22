@@ -277,6 +277,33 @@ def test_the_crash_box_stays_down_once_frostbyte_is_closing(hook):
     assert len(hook) == 1
 
 
+def test_a_lane_finishing_into_the_closed_window_is_filed_as_teardown(
+        hook, monkeypatch):
+    """Closing deletes the window's children; a lane QProcess's destructor
+    emits finished into a window that is half gone. Journaled as a WARNING
+    once closing -- the same error before the close is still a CRASH."""
+    import fb_errlog
+    filed = []
+
+    class _Journal:
+        is_teardown_race = staticmethod(fb_errlog.is_teardown_race)
+
+        @staticmethod
+        def note_exception(exc_type, exc, tb, where="", level="CRASH"):
+            filed.append((where, level))
+
+    monkeypatch.setattr(frostbyte_gui, "fb_errlog", _Journal)
+    err = RuntimeError("wrapped C/C++ object of type WeatherLauncherApp "
+                       "has been deleted")
+    monkeypatch.setattr(fb_watchdog, "closing", lambda: False)
+    sys.excepthook(RuntimeError, err, None)
+    monkeypatch.setattr(fb_watchdog, "closing", lambda: True)
+    sys.excepthook(RuntimeError, err, None)
+    sys.excepthook(ValueError, ValueError("x"), None)
+    assert filed == [("slot", "CRASH"), ("teardown", "WARNING"),
+                     ("slot", "CRASH")]
+
+
 def test_the_crash_box_sits_over_the_launcher(hook, monkeypatch):
     """Not a window of its own: a parentless box is exactly the kind of window
     Qt will not quit behind."""
