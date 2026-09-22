@@ -1785,10 +1785,8 @@ def main(argv=None):
         if len(hours) < 2:
             logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
             return
-        frames_dir = os.path.join(
-            wm.OUTPUT_DIR, f"anim_ant_{code.lower()}_{args.command}_"
-            f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
-        os.makedirs(frames_dir, exist_ok=True)
+        frames_dir = wm.new_frames_dir(
+            wm.OUTPUT_DIR, f"anim_ant_{code.lower()}_{args.command}")
         # Concurrent-loop guard: render every frame into a PRIVATE staging
         # dir. The old scheme diffed the SHARED output dir by name+mtime, so
         # two animations running at once stole each other's freshly written

@@ -1325,6 +1325,42 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
     return results
 
 
+def new_frames_dir(parent, stem):
+    """This run's animation folder, shared with no other run -- not even one
+    that started in the SAME SECOND, which a timestamp alone handed to both.
+
+    Every animation puts everything it owns inside this one folder: the
+    per-hour staging dirs (.stage-NNN), the collected frame_NNN.png, and
+    anim.mp4. So two engine processes that agree on the name do not merely
+    sit side by side -- the first to finish parks every still out of the
+    staging dirs and removes them, and the second then dies copying a frame
+    that is no longer there (FileNotFoundError on shutil.copy2).
+
+    Which is not a theoretical race. Asking the Charts loop for BOTH looks
+    spawns the two runs back to back with IDENTICAL argv -- only FB_LITE in
+    the child env differs (_saved_look_env) -- so they reach this line in the
+    same second by construction, and the minimal one, spawned second, was
+    always the one robbed (Evan, 2026-09-22: "one of them craps out and it's
+    always been the minimal product").
+
+    Claiming the folder with a bare makedirs() is the whole guard: the loser
+    of the race gets FileExistsError rather than a folder someone else is
+    already writing into, and takes the next second's name."""
+    now = datetime.now(timezone.utc)
+    for k in range(120):
+        d = os.path.join(parent, f"{stem}_{now + timedelta(seconds=k):%Y%m%d%H%M%S}")
+        try:
+            os.makedirs(d)
+            return d
+        except FileExistsError:
+            continue
+    # Two minutes of names all taken is not a race any more; fall back to
+    # something that cannot collide at all.
+    d = os.path.join(parent, f"{stem}_{now:%Y%m%d%H%M%S}_{os.getpid()}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def place_fan_frame(frames_dir, idx, hour, stage_dir, names, keep_dir,
                     run=None):
     """One rendered hour of a REGIONAL ADAPTER's --animate run, into its
@@ -24600,10 +24636,8 @@ def main(argv=None):
     if len(hours_ago) < 2:
         logging.error("--animate needs a RANGE of past hours, e.g. --past 24-0/1.")
         sys.exit(2)
-    frames_dir = os.path.join(
-        OUTPUT_DIR, f"anim_past_{args.command}_"
-        f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
-    os.makedirs(frames_dir, exist_ok=True)
+    frames_dir = new_frames_dir(
+        OUTPUT_DIR, f"anim_past_{args.command}")
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     # Concurrent-loop guard: render every frame into a PRIVATE staging dir.
     # The old scheme diffed the SHARED output dir by name+mtime, so two

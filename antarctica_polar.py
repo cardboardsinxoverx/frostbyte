@@ -1481,18 +1481,12 @@ _DRAW_OBS = True   # SYNOP obs overlay on mslp (--no-obs disables; forecast
 
 def _new_frames_dir(parent, stem):
     """A frames folder no other run shares -- not even one started in the same
-    second, which the timestamp alone would have handed to both."""
-    now = datetime.now(timezone.utc)
-    for k in range(120):
-        d = os.path.join(parent, f"{stem}_{now + timedelta(seconds=k):%Y%m%d%H%M%S}")
-        try:
-            os.makedirs(d)
-            return d
-        except FileExistsError:
-            continue
-    d = os.path.join(parent, f"{stem}_{now:%Y%m%d%H%M%S}_{os.getpid()}")
-    os.makedirs(d, exist_ok=True)
-    return d
+    second, which the timestamp alone would have handed to both. The rule lives
+    in weather_maps now, because every adapter needs it: the regional engines
+    were still taking the bare timestamp, and a Charts loop asked for BOTH
+    looks spawns two runs with identical argv that land in the same second by
+    construction (2026-09-22)."""
+    return wm.new_frames_dir(parent, stem)
 
 
 def _park_stage(stage, real_out):
