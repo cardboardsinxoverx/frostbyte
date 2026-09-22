@@ -51,6 +51,22 @@ same colors, and in a loop each frame takes the radar sweep nearest its \emph{ow
 hour of moving cloud tops over one frozen instant of echoes reads as a storm that stopped
 raining.
 
+\begin{findbox}
+\textbf{Lightning you can still see the eye through.} A violent core piles hundreds of
+flashes onto the same few square kilometres inside the overlay's five-minute window, which
+used to paint a major hurricane's eyewall solid and hide the very structure you opened the
+frame for. Marks are now capped at one per roughly $5$\,km cell---keeping the most recent
+strike in each---and drawn at $65$\,\% opacity, so the strikes read \emph{over} the infrared
+field instead of replacing it.
+
+The overlay also got much faster, which matters most on a loop: an $88$-frame build spent
+about $105$ seconds on lightning before a single flash was drawn, and paid it again every
+time. Each granule is now read once and cached on disk, so a cold build is about $27$
+seconds---limited by your link rather than by FrostByte---and a warm one under a second.
+The five-minute window's clock sits inside the panel's black data bar rather than being
+painted over the map's own latitude and longitude labels.
+\end{findbox}
+
 \section{The globe}
 \label{sec:satradglobe}
 
@@ -77,13 +93,43 @@ double-click refits the whole planet.
 \uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
 \uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
 \uikey{Generate} & The same render the flat map's \uikey{Generate} makes, from the same rail.\\
-\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a page with this moment's imagery, echoes and hazards baked in, which opens anywhere; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
+\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a \textbf{picture}---a credited plate of what is on screen, the same as every other \uikey{Save} on a product bar; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
 Picking a box on the flat sector map aims the globe too, so it is already facing that
 ground the next time you bring it forward.
+
+\begin{tipbox}
+\textbf{A globe you come back to is the globe you left.} Leaving the tab, or popping the
+globe out and putting it back, used to be able to bring it back as a black pane---chrome,
+legend and rack all present, nothing drawn---until a click happened to wake it, and zoomed
+all the way out when it did. The browser marks a hidden page's canvas as disposable, so the
+picture could be thrown away while the surrounding page survived. The globe now redraws
+itself on the way back in and keeps its camera, so the view you return to is the view you
+had.
+\end{tipbox}
+
+\begin{findbox}
+\textbf{The live globe works to a clock; a product still waits.} Meteosat's live service is
+the slowest upstream in the suite and the only one that fails by \emph{hanging} rather than
+refusing---a $60$-second read timeout, asked up to eight times over. A cold first sky
+measured $94$ seconds, sixty of them one read that timed out and was thrown away, with the
+pane showing nothing throughout.
+
+The interactive globe now keeps a time budget: it will not start a read that cannot finish
+inside it, it stops walking for more once the budget is spent, and if the host hangs it is
+set aside for ten minutes so the next pass spends its seconds on birds that are answering.
+A cold pass is about $31$ seconds now. \textbf{Product renders deliberately do not take the
+budget}---they still wait the full sixty seconds, eight slots deep---because a chart quietly
+missing Meteosat is worse than a chart that took a while.
+
+The globe also no longer runs under its own bars: the height of the stacked loop bar and hud
+is measured rather than assumed, so a globe sitting at the zoom-out floor refits when a bar
+comes or goes. The cloud-top ramp and the radar ladder now lie together along the bottom,
+and the ramp points at both ends---there is colder sky above it and warmer cloud below.
+\end{findbox}
 
 \section{The live sector map}
 \label{sec:sectormap}
@@ -180,6 +226,20 @@ locks any product whose newest pass is more than $12$ hours old---$3$ for the ge
 passthroughs---so a stale swath never masquerades as current structure. If a storm has gone
 quiet and nothing is current, the gate stands down rather than emptying the menu.
 \end{tipbox}
+
+\begin{findbox}
+\textbf{Which bird watches a storm.} A storm-centered frame is normally cut from whichever
+geostationary satellite has the storm nearest its sub-satellite point, because that is where
+the pixels are squarest. The \textbf{eastern and central Pacific are named to GOES-18}
+instead. Those basins sit far enough east that a plain nearest test hands the eastern half
+of EPAC to GOES-19, which sees it at a steep angle from $75.2\degree$W: the pixels stretch
+along the line of sight, and the eye, the notch, and which side of the shield is colder all
+read mushy---well before the view-angle limit would reject the frame outright. GOES-18 is
+the operational West bird those basins are forecast from and holds them much closer to
+nadir, so EP and CP take it whenever it can see the storm at all, falling back to the
+nearest satellite only once the storm is past its limb. The Atlantic, the Gulf included, is
+unchanged.
+\end{findbox}
 
 \begin{tipbox}
 \textbf{Reading the RGBs.} The multispectral recipes are powerful but their colors take

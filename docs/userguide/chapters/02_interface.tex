@@ -62,11 +62,13 @@ and the \menu{Preview} tab shows \emph{what came out}.
   \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt, inner sep=3pt,
         minimum height=5.5mm, anchor=west] at (1.35,2.2) {Parent product folder};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
-        minimum height=5.5mm, anchor=west] at (5.55,2.2) {User Guide};
+        minimum height=5.5mm, anchor=west] at (5.55,2.2) {FrostByte School};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
-        minimum height=5.5mm, anchor=west] at (8.2,2.2) {Theory \& Math};
+        minimum height=5.5mm, anchor=west] at (8.6,2.2) {User Guide};
+  \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
+        minimum height=5.5mm, anchor=west] at (11.2,2.2) {Theory \& Math};
   \node[anchor=north west, text=frostslate, font=\itshape\scriptsize] at (0,1.45)
-        {The Jobs bar (and the two doc buttons) stay visible on every tab.};
+        {The Jobs bar, and the ribbon's Reference group, stay visible on every tab.};
 \end{tikzpicture}}
 \caption{The anatomy of the window: the global search bar, the tab bar, the active
 product card, and the always-visible \menu{Jobs} bar with the two documentation
@@ -168,8 +170,11 @@ has not published yet---rather than a stack trace.
 The long jobs also \textbf{say what they are doing}. An AI discussion spends minutes
 gathering soundings, forecast discussions, and model parameters before it writes a single
 word, and rather than sit on a spinner through all of it, the card names each step as it
-starts and notes what it found---or what it could not get---as it goes. The bar's buttons
-are:
+starts and notes what it found---or what it could not get---as it goes. \emph{And only its
+own steps}: a card used to fill up with whatever else the app happened to be doing at the
+time---the tropical auto-build's progress, another lane downloading model data---because a
+render drawn inside the app shares one output stream with everything else in the process. A
+card now carries that product's narration and no one else's. The bar's buttons are:
 
 \begin{optbox}[Jobs-bar controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -179,7 +184,20 @@ output tree. With nothing on screen it uses the product of your most recent save
 the map itself use \uikey{Folder} on the Preview tab's product bar; to browse the whole tree, or to put
 it somewhere else, use \menu{Settings $\rightarrow$ Output folder} (Chapter~\ref{ch:settings}).\\
 \uikey{Clear finished}     & Removes completed job cards from the bar.\\
-\uikey{User Guide} \; \uikey{Theory \& Math} & Open this guide and the mathematical reference (Chapter~\ref{ch:settings}).\\
+\end{tabularx}
+\end{optbox}
+
+\subsection{The Reference group}
+
+The ribbon's own \menu{Reference} group sits at the right of every tab, so the written
+material is one click away wherever you are rather than only on the \menu{Guides} tab:
+
+\begin{optbox}[Reference]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{FrostByte School} & The course, in the app---the one reference somebody reads end to end. It leads the group. Same page the \menu{Guides} tab opens.\\
+\uikey{User Guide} & This guide.\\
+\uikey{Theory \& Math} & The mathematical reference: what each diagnostic actually computes (Chapter~\ref{ch:settings}).\\
+\uikey{Shortcuts} & The keyboard map.\\
 \end{tabularx}
 \end{optbox}
 

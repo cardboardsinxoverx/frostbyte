@@ -291,12 +291,14 @@ The last panel names the version you are running and holds three housekeeping to
 
 An API key is not the only way to get AI-written prose. FrostByte can download a language
 model that runs entirely on your own machine---no key, no account, no per-word cost, and
-nothing leaving the computer. Two are offered:
+nothing leaving the computer. Four are offered, and more than one may be installed at once:
 
 \begin{optbox}[Installable local models]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Qwen3-8B} & $4.9$\,GB download. Small and fully GPU-resident---the fast one. Fits an $8$\,GB card with room to spare and answers in a couple of seconds.\\
-\textbf{Qwen3-30B-A3B} & $17.3$\,GB download. Far better reasoning: $30$\,B parameters total but only about $3.3$\,B active per word, so the bulk of it sits in system RAM while the card handles the rest. Wants roughly $24$\,GB of RAM, and reads a $32$k context against the $8$\,B's $16$k.\\
+\textbf{Qwen3-8B} & $4.9$\,GB download. Small and fully GPU-resident---the fast one. Fits an $8$\,GB card with room to spare and answers in a couple of seconds. Reads a $16$k context; the other three read $32$k.\\
+\textbf{Qwen3-30B-A3B} & $17.3$\,GB. The best writer of the four: $30$\,B parameters total but only about $3.3$\,B active per word, so the bulk of it sits in system RAM while the card handles the rest. Much slower per word, and wants roughly $24$\,GB of free RAM.\\
+\textbf{Gemma-4-26B-A4B} & $15.6$\,GB. Google's mixture-of-experts, $26$\,B total and about $4$\,B active per word, and the only one whose satellite reads held up in testing---\textbf{the pick for imagery}. Wants roughly $20$\,GB of RAM.\\
+\textbf{Qwen3-VL-30B-A3B} & $19.6$\,GB. The vision sibling of the text $30$\,B: writes nearly as well, but its satellite reads were unreliable, so it is the fallback reader rather than the choice. Wants roughly $26$\,GB of RAM.\\
 \end{tabularx}
 \end{optbox}
 
@@ -306,10 +308,26 @@ local model installed it uses that even when an API key is configured. Individua
 (the TC discussion, the city discussion) carry their own engine picker to override this per
 run. The job terminal names the engine it used before it starts writing.
 
+\begin{findbox}
+\textbf{One model reads, another writes.} Writing prose and reading a satellite picture are
+different jobs, and since $0.5.7$ FrostByte picks a model for each one separately rather
+than using whichever is installed for both. Gemma~4 reads; the text Qwen~$30$\,B writes.
+Only the two models carrying a \emph{projector}---Gemma~4 and Qwen3-VL---can look at an
+image at all, so with neither installed the reading half falls back to Claude and needs an
+API key. A discussion card names both halves, as \emph{text:~$\langle$writer$\rangle$ $\cdot$
+imagery:~$\langle$reader$\rangle$}, so you can always see which model said what.
+
+One local server holds one model at a time, so when the reader and the writer differ it
+swaps between them mid-run. That is expected and costs a few seconds; a swap waits for the
+request already in flight rather than interrupting it.
+\end{findbox}
+
 \begin{tipbox}
-\textbf{Vision stays with Claude.} Reading a satellite image---the microwave and infrared
-passes behind the TC discussion---requires an API key. No local model can look at a
-picture, so those switches are unavailable without one.
+\textbf{Reading imagery locally is new, and second-best.} Claude still reads a satellite
+image more reliably than any of these do. If you have a key, leaving \menu{AI engine} on
+\emph{Auto} with no vision model installed gets you local prose and Claude's eyes, which
+is the better pairing. The local reader exists so that a machine with no key and no
+account can still produce a complete discussion.
 \end{tipbox}
 
 \noindent

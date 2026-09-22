@@ -98,11 +98,25 @@ lands.
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Storm tracker} & Every live system's spaghetti run, which also draws its cone. Rebuilt after $3$\,h.\\
 \textbf{Shear trend}   & Every live system's shear-history plot. $6$\,h.\\
-\textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. $6$\,h.\\
+\textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. \textbf{$20$\,min while an aircraft is on station}, $6$\,h once nothing is flying.\\
 \textbf{AI discussion} & Every system but the invests, and only when an AI engine is ready: an invest has no official forecast to reason about, so it gets the tracker, the shear trend and recon but never a discussion. $12$\,h---twice a day per storm, because every run is billed.\\
 \textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
 \end{tabularx}
 \end{optbox}
+
+\begin{findbox}
+\textbf{Why recon has a clock of its own.} Every other row here reads something that is
+\emph{reissued}---an advisory, a model cycle, a daily analysis---so a window measured in
+hours asks the right question: is there a newer one out yet? A recon mission is not
+reissued. HDOB is \emph{appended to} while the aircraft flies, so the same mission number
+keeps growing and a six-hour hold meant the plot on disk could be hours behind the
+aeroplane. Measured live on one afternoon's POLO: the plot had been drawn from HDOB~$16$,
+through $1816$Z, while the same aircraft was transmitting HDOB~$42$ through $2246$Z---four
+and a half hours of the pattern missing, including every eyewall pass and the $889.2$\,hPa
+fix, which is the part you open the plot for. So recon refreshes on twenty minutes while an
+aircraft is on station, and falls back to six hours only once there is nothing flying to
+follow.
+\end{findbox}
 
 \noindent
 Named systems are worked before invests, strongest first, and every row of one storm is
@@ -424,11 +438,20 @@ track-only aid, and the two products must not quote different suites for the sam
 Both satellite reads default on and cost an image fetch and a vision call each. Turn
 \uikey{Microwave} off for a weak or disorganized system---with no eyewall to find it spends
 the call to learn nothing---but \uikey{Infrared} is worth keeping on regardless, since
-pattern and trend still read fine on a storm with no core. Both require an API key: vision
-is Claude-only, and no local model can read an image. The microwave read counts the
-sounder passes as well as the conical imagers, so a recent NOAA-20/21 ATMS $89$\,GHz swath
-is used rather than passed over in favor of a composite half a day older---at that
-footprint it can say whether a secondary ring is there, not measure the moat.
+pattern and trend still read fine on a storm with no core. Since $0.5.7$ a satellite read can
+be done \textbf{locally}: with a vision-capable local model installed (Gemma~4 or
+Qwen3-VL---see Chapter~\ref{ch:settings}) \menu{--engine local} reads the imagery itself
+instead of quietly ignoring the setting and calling Claude. Without one, vision still needs
+an API key. Claude remains the more reliable reader of the two.
+
+The microwave read counts the sounder passes as well as the conical imagers, so a recent
+NOAA-20/21 ATMS $89$\,GHz swath is used rather than passed over in favor of a composite half
+a day older---at that footprint it can say whether a secondary ring is there, not measure
+the moat. It will not, however, \emph{pair} a sounder against an imager and call the
+difference a change in the storm: an ATMS $89$V beside a GMI colour-$89$ once read as an eye
+that had vanished, when what changed was the footprint. A clean, fresh pass is also no
+longer dropped in favour of an older pairing. And when a read fails, the card says the AI
+call failed---it no longer blames the satellite for it.
 
 \subsection{The words are yours to change}
 
