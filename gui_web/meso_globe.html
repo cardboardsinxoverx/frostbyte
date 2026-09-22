@@ -12200,9 +12200,30 @@
     if (cv.width === Math.round(Math.max(1, Math.round(_r.width)) * _d) &&
         cv.height === Math.round(Math.max(1, Math.round(_r.height)) * _d))
       return;
+    /* A BOX OF NOTHING IS NOT A BOX. A pane that is hidden -- the tab
+       switched away from, a globe widget in flight between two hosts --
+       reports a 0x0 canvas, and FB.fit would answer that with a 1x1
+       backing store: the camera refits to a single pixel, and the box
+       that comes back when the reader returns refits it AGAIN, from the
+       marble, so a zoomed-in view came back zoomed all the way out
+       (Evan, 2026-09-22: "always zoomed out"). Nothing can be drawn into
+       no pixels anyway, and the observer fires again the moment the
+       element HAS a box, which is when the refit belongs. */
+    if (_r.width < 2 || _r.height < 2) return;
     rackTopSoon();          /* the key plate rewraps; the rack follows it */
     if (mode !== "flat") {
-      FB.fit(cv); BOTTOM_PX = bottomChromePx(); fitOrtho(); draw(); return;
+      /* KEEP THE ZOOM ACROSS A RESIZE. The flat branch below has always
+         kept its span; the sphere refitted to the whole planet instead,
+         so every pane resize -- a splitter drag, a pop-out, the widget
+         being rehomed between tabs -- threw away a zoom the reader
+         chose. The zoom is held as a RATIO to the fitted radius, which
+         is the one number that means the same thing in both boxes. */
+      var _z = (cv.width > 2 && cv.height > 2)
+                 ? O.R / Math.max(1, orthoFitR())   /* a real old box */
+                 : 1;                               /* a 1x1 boot store */
+      FB.fit(cv); BOTTOM_PX = bottomChromePx(); fitOrtho();
+      if (_z > 1.0005) O.R = Math.max(orthoFitR(), O.R * _z);
+      draw(); return;
     }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
@@ -12211,6 +12232,31 @@
     view = {lon0: cx - dlon / 2, lon1: cx + dlon / 2,
             lat0: cy - dlat / 2, lat1: cy + dlat / 2};
     draw();
+  });
+
+  /* ---- BACK FROM BEHIND ANOTHER TAB ----------------------------------
+     A canvas is not a picture the window keeps: it is a backing store the
+     compositor owns, and a page Chromium has marked hidden -- which is
+     what a QWebEngineView gets the moment its tab is switched away from,
+     or while it is being reparented from one host to another -- may come
+     back with that store empty. The chrome is DOM and returns intact; the
+     globe, the colorbars and the keys are all canvas, so what the reader
+     saw was a black pane wearing its own furniture, and it stayed black
+     until some event -- a click, a drag -- happened to redraw it (Evan,
+     2026-09-22: "randomly turn into a black screen, and you have to click
+     on the screen to get the globe back").
+
+     So draw on the way back in. Twice, a frame apart: the first repaint
+     can land before the widget's new surface is live, and the second one
+     is the cheap insurance that it is not the last word. Neither touches
+     the camera -- coming back from another tab is not a resize. */
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) return;
+    function repaint() { try { draw(); } catch (e) { /* no payload yet */ } }
+    if (typeof requestAnimationFrame === "function")
+      requestAnimationFrame(function () { requestAnimationFrame(repaint); });
+    repaint();
+    setTimeout(repaint, 120);
   });
   /* ---- load: first boot and every product swap ------------------------
      `first` fits the camera; a swap keeps whatever stand the user has --

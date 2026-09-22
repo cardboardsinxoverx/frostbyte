@@ -246,3 +246,89 @@ def test_a_swapped_payload_brings_its_own_ground(tmp_path):
         "the globe is still drawing the seed's ground: %r" % got
     assert got["afterSame"] == got["afterLive"], \
         "the same ground was decoded twice: %r" % got
+
+
+# ---------------------------------------------------------------------------
+# Back from behind another tab
+# ---------------------------------------------------------------------------
+# Two more rules, from a globe that went black on a tab switch and came back
+# at the wrong size (Evan, 2026-09-22: "randomly turn into a black screen,
+# and you have to click on the screen to get the globe back, but its always
+# zoomed out"). The launcher flies ONE globe widget per surface and moves it
+# -- tabs hide it, _rehome_satrad_globe reparents it, PopsOut takes it into
+# a window of its own -- and each of those is a box change, a hidden page,
+# or both.
+#
+# 5. A HIDDEN PANE IS NOT A RESIZE. A canvas with no box measures 0x0, and
+#    refitting to that (a 1x1 backing store) is what threw the camera away:
+#    the box that comes back refits from the marble, so a zoomed view
+#    returned zoomed all the way out.
+#
+# 6. A RESIZE KEEPS THE ZOOM, ON THE SPHERE AS ON THE FLAT VIEW. The flat
+#    branch always kept its span; the sphere refitted to the whole planet.
+
+
+def test_a_hidden_pane_does_not_move_the_camera(tmp_path):
+    got = _run(_page(tmp_path), _BURST + """
+      const cv = r.el('cv');
+      burst(12, 640, 400, -120);
+      const zoomed = r.window.FB_VIEW();
+      // the tab is switched away from: every element measures 0x0
+      cv.box = {x: 0, y: 0, width: 0, height: 0};
+      r.settle();
+      console.log(JSON.stringify({zoomed: zoomed, hidden: r.window.FB_VIEW(),
+                                  size: r.canvas('cv').size}));
+    """)
+    assert got["zoomed"]["span"] < 60, got["zoomed"]
+    assert got["hidden"] == got["zoomed"], (
+        "being hidden refitted the camera: %r" % (got,))
+    assert got["size"][0] > 1 and got["size"][1] > 1, (
+        "the backing store collapsed to a pixel while the pane was hidden: "
+        "%r" % (got["size"],))
+
+
+def test_the_sphere_keeps_its_zoom_across_a_resize(tmp_path):
+    got = _run(_page(tmp_path), _BURST + """
+      const cv = r.el('cv');
+      burst(12, 640, 400, -120);
+      const before = r.window.FB_VIEW();
+      // hidden, then back in a host of a different size (a pop-out, a
+      // rehome, a splitter drag)
+      cv.box = {x: 0, y: 0, width: 0, height: 0};
+      r.settle();
+      cv.box = {x: 0, y: 0, width: 980, height: 620};
+      r.settle();
+      console.log(JSON.stringify({before: before, after: r.window.FB_VIEW(),
+                                  size: r.canvas('cv').size}));
+    """)
+    assert got["size"] == [980, 620], (
+        "the canvas never took the new box: %r" % (got,))
+    before, after = got["before"]["span"], got["after"]["span"]
+    assert after < 60, (
+        "the globe came back zoomed all the way out: %r" % (got,))
+    assert abs(after - before) < 0.05 * before, (
+        "the zoom drifted across the resize: %r" % (got,))
+
+
+def test_coming_back_into_view_repaints_the_globe(tmp_path):
+    """A page Chromium has marked hidden can come back with an empty canvas
+    backing store: the DOM chrome returns intact and the globe does not,
+    which is the black pane. Nothing redrew it until the reader happened to
+    click, so the page draws itself back on the way in."""
+    got = _run(_page(tmp_path), _BURST + """
+      const cv = r.el('cv');
+      r.reset();
+      r.doc.hidden = true;
+      const heard = r.docFire('visibilitychange');
+      const whileHidden = r.ops('cv').length;
+      r.doc.hidden = false;
+      r.docFire('visibilitychange');
+      console.log(JSON.stringify({heard: heard, hidden: whileHidden,
+                                  shown: r.ops('cv').length}));
+    """)
+    assert got["heard"] >= 1, "the page listens for nothing on the way back in"
+    assert got["hidden"] == 0, (
+        "the page drew itself while it was hidden: %r" % (got,))
+    assert got["shown"] > 50, (
+        "coming back into view drew nothing — the pane stays black until "
+        "something else happens to repaint it: %r" % (got,))
