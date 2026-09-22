@@ -4791,12 +4791,28 @@ def _draw_glm_overlay(ax, ds_glm):
             binned = np.floor(age / GLM_AGE_BIN_SEC) * GLM_AGE_BIN_SEC
             recency = 1.0 - (binned / window)                  # 0 old .. 1 new
 
+            # A violent core (e.g. a major hurricane's eyewall) can pile up
+            # hundreds of flashes on the same few square km over the 5-minute
+            # window, which paints the eye solid and hides the storm structure
+            # underneath. Thin to at most one mark per grid cell, keeping the
+            # most recent strike in each -- the recency coloring still reads
+            # correctly, it's just no longer opaque.
+            GLM_THIN_CELL_DEG = 0.05   # ~5 km, below GLM's own flash footprint
+            if lons.size > 1:
+                gx = np.round(lons / GLM_THIN_CELL_DEG).astype(np.int64)
+                gy = np.round(lats / GLM_THIN_CELL_DEG).astype(np.int64)
+                cell_id = gx * np.int64(1_000_003) + gy
+                newest_first = np.argsort(-recency)
+                _, first_pos = np.unique(cell_id[newest_first], return_index=True)
+                keep = newest_first[first_pos]
+                lons, lats, recency = lons[keep], lats[keep], recency[keep]
+
             glm_cmap = LinearSegmentedColormap.from_list(
                 'glm_age', ['#8B00FF', '#FF2020', '#FFE600'])  # purple->red->yellow
             order = np.argsort(recency)                        # newest drawn on top
             ax.scatter(lons[order], lats[order],
                        c=recency[order], cmap=glm_cmap, vmin=0.0, vmax=1.0,
-                       marker='+', s=12, linewidths=0.7,
+                       marker='+', s=12, linewidths=0.7, alpha=0.65,
                        transform=ccrs.PlateCarree(), zorder=10)
 
             # --- Bottom-left corner: 3-row timestamp column --------------
@@ -4834,7 +4850,7 @@ def _draw_glm_overlay(ax, ds_glm):
             lons = ds_glm.variables['flash_lon'][:]
             lats = ds_glm.variables['flash_lat'][:]
             ax.scatter(lons, lats,
-                       color='magenta', marker='+', s=10, linewidths=0.5,
+                       color='magenta', marker='+', s=10, linewidths=0.5, alpha=0.65,
                        transform=ccrs.PlateCarree(), zorder=10)
             return "GLM Flashes"
     except Exception as e:
