@@ -2934,11 +2934,19 @@ class _ReadoutLabel(QLabel):
 
 
 class _ColorbarStrip(QWidget):
-    """The legend beside the flat map, for single-band imagery only (IR, WV,
-    ozone, and the solar-reflective channels). A composite (Sandwich,
-    GeoColor, the RGB recipes) is blended out of two or three bands at once
-    -- there is no one scale to hang a legend on, so those leave this
-    hidden (see _MapImageryMixin._update_colorbar / _flat_colorbar_spec).
+    """The legend beside the flat map. Two kinds, because the products are
+    two kinds (see _flat_colorbar_spec):
+
+      * a BAR, for anything with one number behind the pixels -- the single
+        bands (IR, WV, ozone, the solar-reflective channels) and the
+        Sandwich, whose tint is the IR window over the span it paints.
+      * a CHIP KEY, for the RGB recipes, where the colors are a scene
+        vocabulary rather than a scale. The chips are the house ones the
+        full renders already draw (sat.ABI_RGB_RECIPES[...]["legend"]), so
+        the map and the product agree on what a color means.
+
+    GeoColor alone gets neither: it is a true-color picture, and neither a
+    ladder nor a chip set says anything the eye does not already have.
 
     The SLIDER tile underneath is CIRA's own color table, not FrostByte's --
     a LIKENESS, the same spirit as the rest of this picker (see
@@ -2950,70 +2958,152 @@ class _ColorbarStrip(QWidget):
     import for its cost, and every other legend/gradient in this GUI
     (fb_pickmap, fb_splash) is drawn the same way."""
 
-    _WIDTH = 92
+    _WIDTH = 92          # the bar: a ladder and two or three digits
+    _CHIP_WIDTH = 188    # the chip key: a swatch and a phrase per row
     _BAR_W = 20
     _MARGIN_TOP = 30
     _MARGIN_BOTTOM = 16
     _GRAD_STEPS = 32
+    _CAP = 8             # the bar's over/under points
+    _CHIP = 13           # swatch side
+    _CHIP_GAP = 7        # between rows
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(self._WIDTH)
+        self._mode = None            # "bar" | "chips"
         self._cmap = None
         self._norm = None
         self._ticks = ()
         self._ticklabels = ()
+        self._chips = ()
         self._title = ""
         self.setVisible(False)
 
     def set_scale(self, cmap, norm, ticks, ticklabels, title):
+        self._mode = "bar"
         self._cmap = cmap
         self._norm = norm
         self._ticks = list(ticks)
         self._ticklabels = [str(t) for t in ticklabels]
         self._title = title or ""
+        self.setFixedWidth(self._WIDTH)
         self.update()
 
+    def set_chips(self, entries, title):
+        """`entries` is sat.py's own legend shape: (text, color), where color
+        is one (r, g, b) in 0-1 or a LIST of them for a gradient chip (the
+        NT-Micro convection row runs developing -> deep cold core)."""
+        self._mode = "chips"
+        self._chips = list(entries)
+        self._title = title or ""
+        self.setFixedWidth(self._CHIP_WIDTH)
+        self.update()
+
+    @staticmethod
+    def _qcolor(rgb):
+        r, g, b = rgb[:3]
+        return QColor(int(r * 255), int(g * 255), int(b * 255))
+
     def paintEvent(self, ev):
-        if self._cmap is None or self._norm is None:
+        if self._mode is None:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bar_x = 10
-        bar_top = self._MARGIN_TOP
-        bar_bottom = self.height() - self._MARGIN_BOTTOM
-        bar_h = max(1, bar_bottom - bar_top)
-
-        p.setPen(QColor(PAL["muted"]))
         f = p.font()
         f.setPointSize(9)
         p.setFont(f)
-        p.drawText(QRectF(2, 2, self._WIDTH - 4, self._MARGIN_TOP - 4),
+        p.setPen(QColor(PAL["muted"]))
+        p.drawText(QRectF(2, 2, self.width() - 4, self._MARGIN_TOP - 4),
                    Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
                    self._title)
+        if self._mode == "chips":
+            self._paint_chips(p)
+        else:
+            self._paint_bar(p)
+
+    def _paint_bar(self, p):
+        """The ladder, pointed at both ends the way the rendered products'
+        own bars are (plot_goes draws its colorbar with extend='both'): the
+        scales here are FIXED ranges, and a cloud top colder than the
+        coldest level or a scene brighter than the top of the stretch is
+        ordinary -- a squared-off end would claim the data stops there.
+
+        The gradient is laid over the BODY only and Qt pads past its end
+        stops, so each point comes out the flat over/under color, which is
+        what matplotlib's extension triangles show too."""
+        if self._cmap is None or self._norm is None:
+            return
+        x0 = 10.0
+        x1 = x0 + self._BAR_W
+        cx = (x0 + x1) / 2.0
+        top = float(self._MARGIN_TOP)
+        bottom = float(self.height() - self._MARGIN_BOTTOM)
+        cap = float(self._CAP)
+        body_top = top + cap
+        body_bottom = max(body_top + 1.0, bottom - cap)
+        body_h = body_bottom - body_top
 
         vmin, vmax = self._norm.vmin, self._norm.vmax
-        grad = QLinearGradient(0, bar_top, 0, bar_bottom)
+        grad = QLinearGradient(0, body_top, 0, body_bottom)
         for i in range(self._GRAD_STEPS + 1):
             frac = i / self._GRAD_STEPS
             value = vmax - frac * (vmax - vmin)   # top of the bar = highest value
             r, g, b, _a = self._cmap(self._norm(value))
             grad.setColorAt(frac, QColor(int(r * 255), int(g * 255), int(b * 255)))
-        p.fillRect(QRectF(bar_x, bar_top, self._BAR_W, bar_h), grad)
-        p.setPen(QColor(PAL["border"]))
-        p.drawRect(QRectF(bar_x, bar_top, self._BAR_W, bar_h))
+
+        shape = QPainterPath()
+        shape.moveTo(cx, top)                 # over-range point
+        shape.lineTo(x1, body_top)
+        shape.lineTo(x1, body_bottom)
+        shape.lineTo(cx, bottom)              # under-range point
+        shape.lineTo(x0, body_bottom)
+        shape.lineTo(x0, body_top)
+        shape.closeSubpath()
+        p.fillPath(shape, grad)
+        p.strokePath(shape, QPen(QColor(PAL["border"])))
 
         p.setPen(QColor(PAL["text"]))
         for tick, label in zip(self._ticks, self._ticklabels):
             frac = 0.0 if vmax == vmin else (tick - vmin) / (vmax - vmin)
             frac = min(1.0, max(0.0, frac))
-            y = bar_bottom - frac * bar_h
-            p.drawLine(QPointF(bar_x + self._BAR_W, y),
-                       QPointF(bar_x + self._BAR_W + 4, y))
-            p.drawText(QRectF(bar_x + self._BAR_W + 6, y - 7,
-                              self._WIDTH - bar_x - self._BAR_W - 8, 14),
+            y = body_bottom - frac * body_h
+            p.drawLine(QPointF(x1, y), QPointF(x1 + 4, y))
+            p.drawText(QRectF(x1 + 6, y - 7, self.width() - x1 - 8, 14),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        label)
+
+    def _paint_chips(self, p):
+        f = p.font()
+        f.setPointSize(8)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        x = 8
+        text_x = x + self._CHIP + 7
+        text_w = max(20.0, self.width() - text_x - 6)
+        y = float(self._MARGIN_TOP)
+        for text, color in self._chips:
+            box = QRectF(x, y + 1, self._CHIP, self._CHIP)
+            if isinstance(color, (list, tuple)) and color \
+                    and isinstance(color[0], (list, tuple)):
+                grad = QLinearGradient(box.left(), 0, box.right(), 0)
+                last = max(1, len(color) - 1)
+                for i, c in enumerate(color):
+                    grad.setColorAt(i / last, self._qcolor(c))
+                p.fillRect(box, grad)
+            else:
+                p.fillRect(box, self._qcolor(color))
+            p.setPen(QColor(PAL["border"]))
+            p.drawRect(box)
+
+            rect = QRectF(text_x, y, text_w, 200.0)
+            flags = int(Qt.TextFlag.TextWordWrap)
+            need = fm.boundingRect(rect, flags, str(text)).height()
+            p.setPen(QColor(PAL["text"]))
+            p.drawText(QRectF(text_x, y, text_w, need), flags, str(text))
+            y += max(float(self._CHIP + 2), need) + self._CHIP_GAP
+            if y > self.height():
+                break
 
 
 class _BaseMapDialog(QDialog):
@@ -4509,43 +4599,102 @@ def _slider_product_for(sat_id, code):
     return pid, label, None
 
 
-def _flat_colorbar_spec(pid, label):
-    """(cmap, norm, ticks, ticklabels, title) for a single-band SLIDER
-    product `pid` (one of the "band_XX" ids _slider_product_for hands back),
-    or None for anything with no one scale to show -- which composites
-    (Sandwich, GeoColor, the RGB recipes) always are, since none of them
-    starts with "band_".
+# Scene keys for the two products that arrive with no house legend of their
+# own. The RGB recipes each have one in sat.py (_LEGEND_DCP and friends,
+# drawn on the full renders); GeoColor and Natural Color are the upstream's
+# products rather than a FrostByte recipe, so theirs are written here, in
+# the same shape and the same quick-guide spirit: chips representative of
+# what the picture actually shows, not an exact sample of it.
+_LEGEND_GEOCOLOR = [("day · cloud", (0.95, 0.96, 0.98)),
+                    ("day · vegetated land", (0.30, 0.40, 0.24)),
+                    ("day · ocean", (0.04, 0.10, 0.22)),
+                    ("night · cloud (IR)", (0.66, 0.69, 0.74)),
+                    ("night · low cloud / fog", (0.35, 0.74, 0.88)),
+                    ("city lights", (1.00, 0.84, 0.42))]
+# R 1.6µm · G 0.8µm · B 0.6µm -- ice takes the red out, so ice reads cyan
+# while water cloud stays white.
+_LEGEND_NATURAL = [("ice cloud / snow", (0.35, 0.85, 0.92)),
+                   ("water cloud", (0.93, 0.94, 0.96)),
+                   ("vegetation", (0.24, 0.55, 0.22)),
+                   ("bare ground / desert", (0.72, 0.60, 0.40)),
+                   ("ocean", (0.04, 0.07, 0.13))]
 
-    Reuses FrostByte's OWN fixed scales -- engine.sat._goes_ir_wv_cmap for
-    IR/WV (the same palette the composite's IR tint already borrows, see
-    _SANDWICH_PARTS), the same fixed range plot_goes draws for ozone -- so
-    the legend says something concrete even though the tile it is next to
-    is CIRA's color table, not this one (see _SLIDER_BY_CODE)."""
+# label token -> the sat.py legend constant that reads it. Matched on the
+# LABEL rather than the product code because the same code is not the same
+# product on every bird: 203 is Day Fire on GOES and Natural Color on MSG
+# (see _SLIDER_BY_CODE vs _EUMETVIEW_BY_CODE). The labels are already one
+# set of house strings across both, so they are the thing to key on.
+_CHIP_KEYS = (("day cloud phase", "_LEGEND_DCP"),
+              ("microphysics", "_LEGEND_NTM"),
+              ("fire", "_LEGEND_FIRE"),
+              ("airmass", "_LEGEND_AIRMASS"),
+              ("air mass", "_LEGEND_AIRMASS"),
+              ("dust", "_LEGEND_DUST"),
+              ("convection", "_LEGEND_DAYCONV"))
+
+
+def _flat_colorbar_spec(pid, label):
+    """The legend for whatever the flat map is draped in, as one of
+
+        ("bar",   cmap, norm, ticks, ticklabels, title)
+        ("chips", entries, title)
+
+    or None when the drape is something no key describes.
+
+    Keyed on the product LABEL, so it answers for the SLIDER birds and the
+    EUMETView ones off one table (see _CHIP_KEYS). The numbers are
+    FrostByte's own fixed scales -- engine.sat._goes_ir_wv_cmap for IR/WV,
+    the ranges plot_goes draws for ozone -- and the chips are the house
+    ones the full renders already carry, so the map and the product agree
+    on what a color means even though the tile itself is the upstream's
+    color table (see _SLIDER_BY_CODE)."""
     from matplotlib.colors import Normalize
     from matplotlib import colormaps as _mpl_colormaps
+    import sat as _sat
+    pid = pid or ""
     lbl = (label or "").lower()
-    if pid in ("band_13", "band_14") or "ir window" in lbl:
-        import sat as _sat
+
+    # FIRST, because its label names two other products: the Sandwich is
+    # GeoColor with an IR tint laid over the cold tops, so the only thing
+    # with a scale is that tint -- and only over the span it paints. Warmer
+    # than the cold start the picture IS GeoColor, and a bar running on
+    # past it would be describing pixels it does not color (the same span
+    # the globe's own key uses).
+    if pid == _SLIDER_SANDWICH or "sandwich" in lbl:
+        cmap, norm = _sat._goes_ir_wv_cmap('ch 14')[:2]
+        cold = float(_sat.SANDWICH_COLD_START_C)
+        ticks = list(range(-100, int(cold) + 1, 20))
+        return ("bar", cmap, Normalize(vmin=-110.0, vmax=cold), ticks,
+                [str(t) for t in ticks], "IR tint (°C)")
+    if pid in ("band_13", "band_14") or "ir window" in lbl or "dvorak" in lbl:
         cmap, norm, cb_label, ticks, ticklabels = _sat._goes_ir_wv_cmap('ch 14')[:5]
-        return cmap, norm, ticks, ticklabels, cb_label
+        return ("bar", cmap, norm, ticks, ticklabels, cb_label)
     if pid in ("band_08", "band_09", "band_10") or "wv" in lbl or "water vapor" in lbl:
-        import sat as _sat
         cmap, norm, cb_label, ticks, ticklabels = _sat._goes_ir_wv_cmap('wv 6.9')[:5]
-        return cmap, norm, ticks, ticklabels, cb_label
+        return ("bar", cmap, norm, ticks, ticklabels, cb_label)
     if pid == "band_12" or "ozone" in lbl:
-        norm = Normalize(vmin=-85.0, vmax=5.0)
         ticks = list(range(-85, 6, 10))
-        return (_mpl_colormaps["turbo_r"], norm, ticks,
-                [str(t) for t in ticks], "9.6µm Temp (°C)")
-    if pid.startswith("band_"):
-        # Every other solar-reflective band (Visible, Cirrus, Snow/Ice,
-        # Particle Size): CIRA's tiles are true- or false-color, not this
-        # GUI's own grayscale stretch, so the legend reads as relative
+        return ("bar", _mpl_colormaps["turbo_r"], Normalize(vmin=-85.0, vmax=5.0),
+                ticks, [str(t) for t in ticks], "9.6µm Temp (°C)")
+    # Clipped mid-word on purpose: the house label says Natural Color and
+    # EUMETSAT's own layer says Natural Colour. One token reads both.
+    if "natural col" in lbl:
+        return ("chips", _LEGEND_NATURAL, "Scene key")
+    for token, const in _CHIP_KEYS:
+        if token in lbl:
+            entries = getattr(_sat, const, None)
+            if entries:
+                return ("chips", entries, "Scene key")
+    if "geocolor" in lbl or "geocolour" in lbl or pid == _SLIDER_DEFAULT_PRODUCT:
+        return ("chips", _LEGEND_GEOCOLOR, "Scene key")
+    if pid.startswith("band_") or "visible" in lbl or "cirrus" in lbl \
+            or "snow" in lbl or "particle size" in lbl:
+        # The solar-reflective bands. The tiles are the upstream's own
+        # stretch, not this GUI's, so the ladder reads as relative
         # brightness rather than a claimed reflectance value.
-        norm = Normalize(vmin=0.0, vmax=1.0)
         ticks = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-        return (_mpl_colormaps["gray"], norm, ticks,
-                [f"{t:.1f}" for t in ticks], "Relative brightness")
+        return ("bar", _mpl_colormaps["gray"], Normalize(vmin=0.0, vmax=1.0),
+                ticks, [f"{t:.1f}" for t in ticks], "Relative brightness")
     return None
 
 
@@ -9538,12 +9687,16 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                          debounce_ms=debounce_ms)
 
     def _update_colorbar(self):
-        """The flat map's legend: FrostByte's own fixed scale for whatever
-        single-band channel `_img_want` says is draped, or hidden for a
-        composite (Sandwich, GeoColor, an RGB recipe) -- see
-        _flat_colorbar_spec. `_img_want` is set in _refresh_imagery
-        alongside the fetch this callback is answering, so by the time
-        _on_imagery_ready calls this it names the frame just drawn."""
+        """The flat map's legend for whatever `_img_want` says is draped: a
+        scale for the channels and the Sandwich, a scene key for the RGB
+        recipes and GeoColor (see _flat_colorbar_spec). `_img_want` is set
+        in _refresh_imagery alongside the fetch this callback is answering,
+        so by the time _on_imagery_ready calls this it names the frame just
+        drawn.
+
+        Never fatal: this runs on every landed frame, and a legend that
+        cannot be built is a legend not shown, not a frame the reader
+        loses."""
         strip = getattr(self, "colorbar_strip", None)
         if strip is None:
             return
@@ -9559,13 +9712,30 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             strip.setVisible(False)
             return
         sat_id, product = want[0][0], want[2]
-        pid, label, _unavail = _slider_product_for(sat_id, product)
-        spec = _flat_colorbar_spec(pid, label)
+        try:
+            if sat_id in _EUMETVIEW_LAYERS:
+                # A EUMETView bird is draped in WMS layers, not SLIDER
+                # tiles, and asking _slider_product_for about its codes
+                # would answer GeoColor for every one of them.
+                hit = _EUMETVIEW_BY_CODE.get(sat_id, {}).get(
+                    (product or "").strip())
+                pid, label = hit if hit else ("", _EUMETVIEW_LAYERS[sat_id][2])
+            else:
+                pid, label, unavail = _slider_product_for(sat_id, product)
+                if unavail:
+                    # The ask could not be served and GeoColor is up in its
+                    # place; the key must describe what is DRAWN.
+                    label = "GeoColor"
+            spec = _flat_colorbar_spec(pid, label)
+        except Exception:                                      # noqa: BLE001
+            spec = None
         if spec is None:
             strip.setVisible(False)
             return
-        cmap, norm, ticks, ticklabels, title = spec
-        strip.set_scale(cmap, norm, ticks, ticklabels, title)
+        if spec[0] == "chips":
+            strip.set_chips(spec[1], spec[2])
+        else:
+            strip.set_scale(*spec[1:])
         strip.setVisible(True)
 
     def set_product(self, code, refresh=True):
