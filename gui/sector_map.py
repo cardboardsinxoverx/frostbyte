@@ -3000,29 +3000,73 @@ class _ColorbarStrip(QWidget):
         self.setFixedWidth(self._CHIP_WIDTH)
         self.update()
 
+    def clear(self):
+        """No key for what is draped. Cleared rather than just hidden, so
+        `has_key` answers the same whether or not the panel is on screen --
+        a save from a tab the reader has since switched away from must not
+        stamp the last product's legend (see _stamp_legend)."""
+        self._mode = None
+        self.setVisible(False)
+        self.update()
+
+    def has_key(self):
+        return self._mode is not None
+
     @staticmethod
     def _qcolor(rgb):
         r, g, b = rgb[:3]
         return QColor(int(r * 255), int(g * 255), int(b * 255))
 
+    def natural_size(self, scale=1.0, bar_height=340.0):
+        """What this legend wants to be at `scale`, in pixels. The bar
+        takes whatever height it is given; a chip key's is its rows."""
+        w = (self._CHIP_WIDTH if self._mode == "chips" else self._WIDTH) * scale
+        if self._mode != "chips":
+            return w, bar_height * scale
+        f = QFont(self.font())
+        f.setPointSizeF(8.0 * scale)
+        fm = QFontMetricsF(f)
+        text_x = (8 + self._CHIP + 7) * scale
+        text_w = max(20.0, w - text_x - 6 * scale)
+        flags = int(Qt.TextFlag.TextWordWrap)
+        y = self._MARGIN_TOP * scale
+        for text, _c in self._chips:
+            need = fm.boundingRect(QRectF(0, 0, text_w, 400 * scale), flags,
+                                   str(text)).height()
+            y += max((self._CHIP + 2) * scale, need) + self._CHIP_GAP * scale
+        return w, y + self._MARGIN_BOTTOM * scale
+
     def paintEvent(self, ev):
-        if self._mode is None:
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.paint_into(p, QRectF(0, 0, self.width(), self.height()))
+
+    def paint_into(self, p, rect, scale=1.0):
+        """Draw the legend into `rect` of any painter.
+
+        The widget on screen and the legend stamped into a saved frame both
+        come through here, so what leaves the building is the key the reader
+        was looking at rather than a second one that can drift from it.
+        `scale` multiplies every metric AND the type, so a legend on a
+        2400 px frame is drawn at that size instead of blown up from screen
+        resolution."""
+        if self._mode is None:
+            return
         f = p.font()
-        f.setPointSize(9)
+        f.setPointSizeF(9.0 * scale)
         p.setFont(f)
         p.setPen(QColor(PAL["muted"]))
-        p.drawText(QRectF(2, 2, self.width() - 4, self._MARGIN_TOP - 4),
+        p.drawText(QRectF(rect.left() + 2 * scale, rect.top() + 2 * scale,
+                          rect.width() - 4 * scale,
+                          (self._MARGIN_TOP - 4) * scale),
                    Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
                    self._title)
         if self._mode == "chips":
-            self._paint_chips(p)
+            self._paint_chips(p, rect, scale)
         else:
-            self._paint_bar(p)
+            self._paint_bar(p, rect, scale)
 
-    def _paint_bar(self, p):
+    def _paint_bar(self, p, rect, scale=1.0):
         """The ladder, pointed at both ends the way the rendered products'
         own bars are (plot_goes draws its colorbar with extend='both'): the
         scales here are FIXED ranges, and a cloud top colder than the
@@ -3034,12 +3078,12 @@ class _ColorbarStrip(QWidget):
         what matplotlib's extension triangles show too."""
         if self._cmap is None or self._norm is None:
             return
-        x0 = 10.0
-        x1 = x0 + self._BAR_W
+        x0 = rect.left() + 10.0 * scale
+        x1 = x0 + self._BAR_W * scale
         cx = (x0 + x1) / 2.0
-        top = float(self._MARGIN_TOP)
-        bottom = float(self.height() - self._MARGIN_BOTTOM)
-        cap = float(self._CAP)
+        top = rect.top() + self._MARGIN_TOP * scale
+        bottom = rect.bottom() - self._MARGIN_BOTTOM * scale
+        cap = self._CAP * scale
         body_top = top + cap
         body_bottom = max(body_top + 1.0, bottom - cap)
         body_h = body_bottom - body_top
@@ -3061,29 +3105,33 @@ class _ColorbarStrip(QWidget):
         shape.lineTo(x0, body_top)
         shape.closeSubpath()
         p.fillPath(shape, grad)
-        p.strokePath(shape, QPen(QColor(PAL["border"])))
+        pen = QPen(QColor(PAL["border"]))
+        pen.setWidthF(max(1.0, scale))
+        p.strokePath(shape, pen)
 
         p.setPen(QColor(PAL["text"]))
         for tick, label in zip(self._ticks, self._ticklabels):
             frac = 0.0 if vmax == vmin else (tick - vmin) / (vmax - vmin)
             frac = min(1.0, max(0.0, frac))
             y = body_bottom - frac * body_h
-            p.drawLine(QPointF(x1, y), QPointF(x1 + 4, y))
-            p.drawText(QRectF(x1 + 6, y - 7, self.width() - x1 - 8, 14),
+            p.drawLine(QPointF(x1, y), QPointF(x1 + 4 * scale, y))
+            p.drawText(QRectF(x1 + 6 * scale, y - 7 * scale,
+                              rect.right() - x1 - 8 * scale, 14 * scale),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        label)
 
-    def _paint_chips(self, p):
+    def _paint_chips(self, p, rect, scale=1.0):
         f = p.font()
-        f.setPointSize(8)
+        f.setPointSizeF(8.0 * scale)
         p.setFont(f)
         fm = QFontMetricsF(f)
-        x = 8
-        text_x = x + self._CHIP + 7
-        text_w = max(20.0, self.width() - text_x - 6)
-        y = float(self._MARGIN_TOP)
+        chip = self._CHIP * scale
+        x = rect.left() + 8 * scale
+        text_x = x + chip + 7 * scale
+        text_w = max(20.0, rect.right() - text_x - 6 * scale)
+        y = rect.top() + self._MARGIN_TOP * scale
         for text, color in self._chips:
-            box = QRectF(x, y + 1, self._CHIP, self._CHIP)
+            box = QRectF(x, y + scale, chip, chip)
             if isinstance(color, (list, tuple)) and color \
                     and isinstance(color[0], (list, tuple)):
                 grad = QLinearGradient(box.left(), 0, box.right(), 0)
@@ -3096,13 +3144,13 @@ class _ColorbarStrip(QWidget):
             p.setPen(QColor(PAL["border"]))
             p.drawRect(box)
 
-            rect = QRectF(text_x, y, text_w, 200.0)
             flags = int(Qt.TextFlag.TextWordWrap)
-            need = fm.boundingRect(rect, flags, str(text)).height()
+            need = fm.boundingRect(QRectF(text_x, y, text_w, 400.0 * scale),
+                                   flags, str(text)).height()
             p.setPen(QColor(PAL["text"]))
             p.drawText(QRectF(text_x, y, text_w, need), flags, str(text))
-            y += max(float(self._CHIP + 2), need) + self._CHIP_GAP
-            if y > self.height():
+            y += max((self._CHIP + 2) * scale, need) + self._CHIP_GAP * scale
+            if y > rect.bottom():
                 break
 
 
@@ -8068,7 +8116,7 @@ class _MapImageryMixin:
         keeps this no-op."""
         strip = getattr(self, "colorbar_strip", None)
         if strip is not None:
-            strip.setVisible(False)
+            strip.clear()
 
     def _imagery_init(self):
         """Idempotent, and called lazily: the dialog __init__ this mixin rides
@@ -8536,7 +8584,7 @@ class _MapImageryMixin:
                 continue
             strip = fr[2] if len(fr) > 2 else None
             line = _databar_line(*strip) if strip else ""
-            out.append(stamp_frame_furniture(img, line))
+            out.append(self._stamp_legend(stamp_frame_furniture(img, line)))
         return out
 
     # -- what a saved frame is made of -------------------------------------
@@ -8585,6 +8633,62 @@ class _MapImageryMixin:
     # into a GIF.
     _SAVE_MAX_PX = 2_400_000
 
+    # How big the stamped key is against the frame it goes on, and how far
+    # it sits off the edge. The divisor is the height a 1.0 scale suits, so
+    # a screen-sized frame gets the legend at screen size and a 2400 px
+    # export gets one drawn for 2400 px.
+    _SAVE_LEGEND_DIV = 760.0
+    _SAVE_LEGEND_MAX_SCALE = 3.2
+    _SAVE_LEGEND_PAD = 14.0
+
+    def _stamp_legend(self, img):
+        """Put the legend on a frame on its way out of the building.
+
+        A SAVED FRAME IS THE FRAME ON THE SCREEN, FURNITURE AND ALL (see
+        _render_panel): the key is READING furniture, like the graticule and
+        the data bar, not the aiming furniture that is deliberately left
+        out. A colored map mailed to somebody with no scale beside it is
+        the same anonymous picture that comment is about.
+
+        Over the imagery on its own plate rather than in a margin, because
+        the frame has to keep the pixel grid it was fetched on -- the loop
+        writers hold one size across every frame, and widening the raster
+        for a legend would be a second thing that can disagree with it.
+
+        Never fatal: a frame that cannot be captioned is still the frame."""
+        strip = getattr(self, "colorbar_strip", None)
+        if img is None or strip is None or not strip.has_key():
+            return img
+        try:
+            pad = self._SAVE_LEGEND_PAD
+            scale = max(1.0, min(self._SAVE_LEGEND_MAX_SCALE,
+                                 img.height() / self._SAVE_LEGEND_DIV))
+            for _ in range(5):
+                w_px, h_px = strip.natural_size(scale)
+                if h_px <= img.height() - 2 * pad * scale or scale <= 0.45:
+                    break
+                scale *= 0.8
+            if w_px >= img.width() or h_px >= img.height():
+                return img
+            plate = QRectF(img.width() - w_px - pad * scale,
+                           (img.height() - h_px) / 2.0, w_px, h_px)
+            p = QPainter(img)
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                back = QColor(PAL["bg"])
+                back.setAlpha(214)      # legible over cloud top AND night ocean
+                p.setBrush(QBrush(back))
+                p.setPen(QPen(QColor(PAL["border"])))
+                p.drawRoundedRect(plate, 5 * scale, 5 * scale)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                strip.paint_into(p, plate, scale)
+            finally:
+                p.end()
+        except Exception as e:                                 # noqa: BLE001
+            print("[sector_map] legend stamp failed:", e, file=sys.stderr)
+        return img
+
     def _render_panel(self, panel):
         """`panel`'s own rectangle as a QImage, everything in it.
 
@@ -8618,7 +8722,7 @@ class _MapImageryMixin:
                     it.setVisible(True)
                 except RuntimeError:
                     pass
-        return img
+        return self._stamp_legend(img)
 
     def _save_panel(self):
         """The map a save is about: the first panel the newest frame names,
@@ -9705,11 +9809,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # stale value from the last fixed-geography look must not paint a
         # leftover legend over an NRL pass it has nothing to do with.
         if getattr(self, "_geo_panel", None) is None:
-            strip.setVisible(False)
+            strip.clear()
             return
         want = getattr(self, "_img_want", None)
         if not want:
-            strip.setVisible(False)
+            strip.clear()
             return
         sat_id, product = want[0][0], want[2]
         try:
@@ -9730,7 +9834,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         except Exception:                                      # noqa: BLE001
             spec = None
         if spec is None:
-            strip.setVisible(False)
+            strip.clear()
             return
         if spec[0] == "chips":
             strip.set_chips(spec[1], spec[2])
