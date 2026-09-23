@@ -161,3 +161,25 @@ def test_storm_matches_is_exact_on_id_designation_or_name():
     assert storm_matches(_DUJUAN, "wp242026")
     assert storm_matches(_DUJUAN, "24W") and storm_matches(_DUJUAN, "Dujuan")
     assert not storm_matches(_DUJUAN, "24") and not storm_matches(_DUJUAN, "")
+
+
+def test_a_storm_is_called_by_its_name_td_number_or_invest_number():
+    """The satellite caption and data bar name a storm floater by the storm
+    alone: the b-decks spell an unnamed depression's number out ('SEVENTEEN',
+    truncated 'SEVENTEE'), and that is not a name."""
+    label = sector_map.storm_short_label
+    assert label(_DUJUAN) == "DUJUAN"
+    assert label(_ATLANTIC) == "Invest 99L"
+    for raw in ("SEVENTEEN", "SEVENTEE", "SEVENTEEN-E", "17E", ""):
+        assert label(_storm("EP172026", raw, "17E", 15.5, -101.7,
+                            "epac")) == "TD 17E"
+    assert label(_storm("EP092026", "IONE", "09E", 15.0, -120.0,
+                        "epac")) == "IONE"
+
+
+def test_the_drilled_in_storm_rides_behind_the_bird(sat):
+    it = next(i for i in _items(sat) if i.storm["id"] == "WP242026")
+    assert sat.enter_zoom(it.key)
+    assert sat._view_label("Himawari-9") == "DUJUAN"
+    sat.exit_zoom()
+    assert sat._view_label("Himawari-9") != "DUJUAN"

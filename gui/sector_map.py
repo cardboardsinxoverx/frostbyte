@@ -1043,6 +1043,29 @@ def storm_matches(storm, arg):
                              str(storm.get("name", "")).upper())
 
 
+_NUMBER_WORDS = re.compile(
+    r"(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN|ELEVEN|TWELVE|"
+    r"THIRTEEN|FIFTEEN|EIGHTEEN|TEEN|TEE|TWENTY|THIRTY|FORTY)+[A-Z]?")
+
+
+def storm_short_label(storm):
+    """What a storm is called in one word or two: its name once it has one,
+    'TD 17E' while it is still a numbered depression, 'Invest 97E' before
+    that. The b-decks carry an unnamed system as its number spelled out
+    ('SEVENTEEN', 'SEVENTEE' truncated) or, via sat._norm_system, as the
+    designation itself, and neither is a name."""
+    desig = str(storm.get("desig") or "").strip()
+    name = str(storm.get("name") or "").strip()
+    if storm.get("kind") == "invest":
+        return f"Invest {desig or name or storm.get('id', '')}".strip()
+    bare = re.sub(r"[^A-Z]", "", name.upper())
+    if (not name or not bare or name.upper() == desig.upper()
+            or bare in ("TD", "DEPRESSION", "INVEST")
+            or _NUMBER_WORDS.fullmatch(bare)):
+        return f"TD {desig or name or storm.get('id', '')}".strip()
+    return name
+
+
 class StormFootprintItem(QGraphicsRectItem):
     """Where a storm floater would point right now: the +/- box the render
     crops to, centered on the dead-reckoned best-track fix. One per active
@@ -9631,6 +9654,28 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         else:
             self.crumb.setText(bird)
 
+    def _view_label(self, bird):
+        """Which piece of the sky the map is showing, for the captions: the
+        drilled-in sector, the open region, or the bird's whole disk -- and a
+        storm floater by the storm alone ('POLO', 'TD 17E', 'Invest 97E'),
+        since "floater" is already what the crumb says it is."""
+        if self._zoom is not None:
+            # Off the storm list, not _storm_boxes: a drilled-in frame draws
+            # no footprints, so the rebuild that opened it emptied that map.
+            sid = self._zoom[0].partition("@")[2]
+            for st in (getattr(self, "_storm_data", None) or [] if sid
+                       else []):
+                if str(st.get("id")) == sid:
+                    return storm_short_label(st)
+            lbl = self._zoom[1]
+            return lbl[:-len(" floater")] if sid and lbl.endswith(
+                " floater") else lbl
+        if self._region:
+            return self._region
+        if len(self._imagery_ids_for_bird(bird)) == 1:
+            return "Full Disk"
+        return ""
+
     def region_of(self, key):
         """Which region view holds `key`, or None if it's a top-level pick."""
         for name, members in getattr(self, "_regions", {}).items():
@@ -9904,7 +9949,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # is fetched behind it. That also keeps the two honest with each other:
         # the frames the player scrubs always came from one fetch.
         hit = self._cached_frame(want)
-        loading = (f"Loading {bird} · "
+        # The piece of sky this is, riding right behind the bird on both the
+        # caption and the data bar ('GOES-West (GOES-18) · POLO · Sandwich').
+        # (Looked up, not called outright: the preview tests borrow this
+        # method onto stand-in hosts that carry no sector list.)
+        label_of = getattr(self, "_view_label", None)
+        where = label_of(bird) if callable(label_of) else ""
+        who = f"{bird} \u00b7 {where}" if where else bird
+        loading = (f"Loading {who} · "
                    f"{preview_product_label(ids[0], product)}…")
         if hit is not None:
             self._drape_cached([(panel, hit[0])], hit[1], hit[2])
@@ -9930,7 +9982,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             the caption grows notes ("night side", "+ 12 GLM flashes", "loading
             the loop") and a second line for the EUMETSAT credit, and none of
             that belongs on a strip whose whole job is what and when."""
-            cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
+            cap = f"{who} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
             if no_prod:
                 cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
             elif _mostly_dark(arr):
@@ -9954,7 +10006,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # they warp (_MAP_MAX_PX, and a deep loop's _LOOP_BYTES), and the
             # strip's number is what the drape was actually sampled at.
             return ([(panel, img)], cap,
-                    (f"{bird} \u00b7 {source}", ts,
+                    (f"{who} \u00b7 {source}", ts,
                      _res_note(ext, arr.shape[1])))
 
         def _overlays(loop, grid=None, keep_going=None, need=None,
@@ -10198,7 +10250,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # drape re-emits that dict's values in slot order. Rebuilding
             # the whole list per tick would be quadratic in a loop this
             # long, and the QImage copy is the expensive half.
-            base_cap = (f"{bird} · "
+            base_cap = (f"{who} · "
                         f"{preview_product_label(ids[0], product)}")
             last_emit = [0.0]
             # ONE TICK AT A TIME. _tick is the loop's progress callback and
