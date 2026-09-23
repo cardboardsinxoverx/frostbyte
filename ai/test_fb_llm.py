@@ -637,6 +637,11 @@ def test_spawn_race_ownership():
         finally:
             (fb_llm.subprocess.Popen, fb_llm.server_bin, fb_llm.model_path,
              fb_llm.server_healthy, fb_llm.pick_device) = real
+        # Read .returncode directly: poll() and wait() would do the
+        # reaping themselves and hide the bug this is here for.
+        check("the loser's own child is reaped, not left defunct",
+              loser.returncode is not None,
+              "terminate() without wait() leaves one zombie per attempt")
         loser.wait(timeout=10)
         check("the loser adopts the sibling's server", ok)
         check("and does NOT claim it in the pidfile",
@@ -777,6 +782,93 @@ def test_split_text_and_vision():
     check("and it is released afterwards", _held() == "free")
 
 
+def test_failures_name_themselves():
+    """Every way the local server can refuse has to leave a reason behind.
+
+    A silent None out of _local_complete is how a box with Gemma 4 installed,
+    its projector on disk and llama-server already running got told "no AI
+    engine could serve this request" (2026-09-23). ensure_server had refused
+    to answer an image request from the text model sitting on the port, and
+    that sentence — the only one naming the real problem — reached the log and
+    nowhere else. tc_discussion prints last_error() verbatim into the run
+    narration, so these strings are what actually gets read.
+    """
+    print("\nfailures name themselves")
+
+    with _Backends(local=False, claude=False):
+        fb_llm.clear_last_error()
+        check("an uninstalled engine refuses with a reason",
+              not fb_llm.ensure_server() and fb_llm.last_error(),
+              fb_llm.last_error())
+
+    # The port is up and healthy, holding the text model, and will not give it
+    # up — the exact shape of the 2026-09-23 failure.
+    real = (fb_llm.server_healthy, fb_llm._get_json, fb_llm.stop_server,
+            fb_llm._spawn_server, fb_llm._update_registry, fb_llm.model_path,
+            fb_llm.mmproj_path)
+    fb_llm.server_healthy = lambda: True
+    fb_llm._get_json = lambda path: {"model_path": "/m/qwen-text.gguf",
+                                     "modalities": {"vision": False}}
+    fb_llm.stop_server = lambda force=False: None
+    fb_llm._spawn_server = lambda task="text": False
+    fb_llm._update_registry = lambda **k: set()
+    fb_llm.model_path = lambda task="text": "/m/gemma-vision.gguf"
+    fb_llm.mmproj_path = lambda task="text": "/m/gemma-mmproj.gguf"
+    try:
+        with _Backends(local=True, claude=False, vision=True):
+            fb_llm.clear_last_error()
+            ok = fb_llm.ensure_server("vision")
+            msg = fb_llm.last_error()
+        check("a port held by the wrong model refuses with a reason",
+              not ok and msg, msg)
+        check("and the reason names both models",
+              "qwen-text.gguf" in msg and "gemma-vision.gguf" in msg, msg)
+    finally:
+        (fb_llm.server_healthy, fb_llm._get_json, fb_llm.stop_server,
+         fb_llm._spawn_server, fb_llm._update_registry, fb_llm.model_path,
+         fb_llm.mmproj_path) = real
+
+    # A refusal that says nothing still must not reach the caller as silence.
+    real_es = fb_llm.ensure_server
+    fb_llm.ensure_server = lambda task="text": False
+    try:
+        fb_llm.clear_last_error()
+        out = fb_llm._local_complete("s", "u", None, 100, 5)
+        check("a server that will not come up is never a silent None",
+              out is None and fb_llm.last_error(), fb_llm.last_error())
+    finally:
+        fb_llm.ensure_server = real_es
+
+    # The whole way through, on the real code path: an image read against a
+    # port holding the text model is what tc_discussion actually asked for,
+    # and complete() must hand back the refusal's own words rather than paper
+    # over them with the sentence that sent an afternoon hunting for a missing
+    # engine on a box that had one.
+    fb_llm.server_healthy = lambda: True
+    fb_llm._get_json = lambda path: {"model_path": "/m/qwen-text.gguf",
+                                     "modalities": {"vision": False}}
+    fb_llm.stop_server = lambda force=False: None
+    fb_llm._spawn_server = lambda task="text": False
+    fb_llm._update_registry = lambda **k: set()
+    fb_llm.model_path = lambda task="text": "/m/gemma-vision.gguf"
+    fb_llm.mmproj_path = lambda task="text": "/m/gemma-mmproj.gguf"
+    try:
+        with _Backends(local=True, claude=False, vision=True):
+            out = fb_llm.complete(
+                "s", "u", backend="local",
+                images=[{"media_type": "image/png", "data": "x"}])
+    finally:
+        (fb_llm.server_healthy, fb_llm._get_json, fb_llm.stop_server,
+         fb_llm._spawn_server, fb_llm._update_registry, fb_llm.model_path,
+         fb_llm.mmproj_path) = real
+    check("complete() keeps the refusal's own words",
+          out is None and "qwen-text.gguf" in fb_llm.last_error(),
+          fb_llm.last_error())
+    check("and never replaces them with the no-engine sentence",
+          "no AI engine could serve" not in fb_llm.last_error(),
+          fb_llm.last_error())
+
+
 def test_complete_returns_none_without_backend():
     print("\ncomplete() with no engine")
     with _Backends(local=False, claude=False):
@@ -849,6 +941,7 @@ def main():
     test_fb_ai_surface()
     test_user_registry()
     test_complete_returns_none_without_backend()
+    test_failures_name_themselves()
     test_local_vision()
     test_vision_install()
     test_spawn_race_ownership()

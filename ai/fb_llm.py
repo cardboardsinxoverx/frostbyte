@@ -275,6 +275,10 @@ DEFAULT_MODEL_URL = LOCAL_MODELS[DEFAULT_LOCAL_MODEL]["url"]
 # MoE model loads far more than that from disk, so the ceiling is generous.
 SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "300"))
 REQUEST_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_TIMEOUT", "600"))
+# How long to wait on a child we have just terminated, only so the OS can
+# clear it out of the process table. A model server that ignores SIGTERM for
+# this long is not worth blocking a render on.
+REAP_TIMEOUT_S = 5.0
 
 _proc = None            # llama-server we started (None if adopted or not running)
 _WARNED = set()         # one-shot config warnings, so hot paths don't spam
@@ -740,7 +744,8 @@ def _spawn_server(task="text"):
         _proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_kw)
     except Exception as e:                                 # noqa: BLE001
-        log.warning("could not start llama-server (%s: %s)", type(e).__name__, e)
+        _fail("the local model server would not start (%s: %s)",
+              type(e).__name__, e)
         _proc = None
         return False
 
@@ -757,6 +762,11 @@ def _spawn_server(task="text"):
                          HOST, PORT)
                 try:
                     _proc.terminate()
+                    # And reap it. terminate() alone leaves a <defunct> entry
+                    # on whoever spawned it: the GUI collected one per refused
+                    # model swap on 2026-09-23, and a launcher that stays up
+                    # for days would collect one per attempt forever.
+                    _proc.wait(timeout=REAP_TIMEOUT_S)
                 except Exception:                          # noqa: BLE001
                     pass
                 _proc = None
@@ -772,12 +782,16 @@ def _spawn_server(task="text"):
             return True
         if _proc.poll() is not None:
             # Died during load — almost always out of VRAM or a corrupt gguf.
-            log.warning("llama-server exited during startup (rc=%s)",
-                        _proc.returncode)
+            # poll() has already reaped it; nothing is left to wait on.
+            _fail("the local model server died while loading %s (rc=%s) — "
+                  "usually not enough memory, or a damaged .gguf",
+                  os.path.basename(mdl), _proc.returncode)
             _proc = None
             return False
         time.sleep(0.5)
-    log.warning("llama-server did not become ready within %.0fs", SPAWN_TIMEOUT_S)
+    _fail("the local model server did not finish loading %s within %.0fs — "
+          "raise FROSTBYTE_LLM_SPAWN_TIMEOUT if this model is simply slow off "
+          "a cold disk", os.path.basename(mdl), SPAWN_TIMEOUT_S)
     return False
 
 
@@ -937,6 +951,8 @@ def ensure_server(task="text"):
     FROSTBYTE_LLM_MODEL_NAME for the run if that ever bites.
     """
     if not (have_local_vision() if task == "vision" else have_local()):
+        _fail("%s", unavailable_reason(task)
+              or "no local model is installed for this task")
         return False
 
     def _mismatch():
@@ -970,11 +986,11 @@ def ensure_server(task="text"):
         # kill — so the restart above was a no-op and the port still belongs to
         # someone else's model. Serving it silently is the one outcome worth
         # refusing: the caller would get fluent output from the wrong model.
-        log.warning("port %s is serving %s, not %s — refusing to answer from "
-                    "the wrong model. Stop that server (fb_llm.py --stop) or "
-                    "set FROSTBYTE_LLM_PORT.", PORT,
-                    os.path.basename(loaded_model_path() or "?"),
-                    os.path.basename(model_path(task) or "?"))
+        _fail("port %s is serving %s and would not give it up for %s — "
+              "refusing to answer from the wrong model. Stop that server "
+              "(fb_llm.py --stop) or set FROSTBYTE_LLM_PORT.", PORT,
+              os.path.basename(loaded_model_path() or "?"),
+              os.path.basename(model_path(task) or "?"))
         return False
     if ok:
         _update_registry(add=os.getpid())
@@ -1106,7 +1122,13 @@ def _local_complete(system, user, schema, max_tokens, timeout, images=None):
     # (--parallel 1), so waiting here costs nothing it was not already paying.
     with _server_lock():
         if not ensure_server(task):
-            return None
+            # Every refusal above records its own reason, so the caller's
+            # narration line can name the one that happened. The catch-all is
+            # for a path that grows one later without one: silence here is what
+            # told a box whose vision engine was installed and running that
+            # "no AI engine could serve this request" (2026-09-23).
+            return None if last_error() else _fail(
+                "the local model server could not be made ready")
         return _local_request(system, user, schema, max_tokens, timeout,
                               images, task)
 
