@@ -22299,6 +22299,12 @@ def fetch_precip_rate(extent):
         extent)
 
 
+# The thickness chart's isobar smoothing. One number because two calls read
+# it: draw_isobars, and the boxology shading, whose boxes are cut from the
+# same field and must stop on the drawn lines.
+_THK_ISO_SIGMA = 1.5
+
+
 def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     """MSLP & 1000–500 hPa thickness — the classic rain/snow-line panel.
 
@@ -22464,11 +22470,13 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 # technique -- and at chart scale it read as a faint wash.
                 # elev_m feeds the terrain taper off the same ETOPO cache the
                 # hillshade fills; a None (offline first render) skips the
-                # taper, not the shading.
+                # taper, not the shading. mslp_sigma matches the sigma the
+                # isobars below are drawn at, so each box's color stops on
+                # the line the reader sees rather than on a rounder one.
                 _boxology_adv = fb_boxology.shade_boxes(
                     ax, grid_x, grid_y, mslp, thk,
                     elev_m=fb_boxology.sample_dem(grid_x, grid_y),
-                    dp_hpa=_iso_hpa)
+                    dp_hpa=_iso_hpa, mslp_sigma=_THK_ISO_SIGMA)
             except Exception as _e:
                 logging.warning(f"Thickness: boxology shading skipped ({_e}).")
 
@@ -22560,7 +22568,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # lines: the field beneath is already the engine's own smoothed
         # MSLP, so a second heavy pass just rounded off real structure.
         _iso = draw_isobars(ax, grid_x, grid_y, mslp,
-                            np.arange(940, 1081, _iso_hpa), fmt='%d mb', sigma=1.5)
+                            np.arange(940, 1081, _iso_hpa), fmt='%d mb',
+                            sigma=_THK_ISO_SIGMA)
         # NO mark_pressure_centers here: this pipeline has stamped its own H/L
         # since long before that helper existed (just below, with a window
         # sized in degrees rather than cells). Adding the shared one printed a

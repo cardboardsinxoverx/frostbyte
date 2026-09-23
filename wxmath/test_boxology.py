@@ -441,6 +441,28 @@ def test_the_switch_survives_reset_engine():
         wm.reset_engine()
 
 
+def test_the_analysis_boxes_are_cut_at_the_isobars_own_sigma():
+    """f608496 drew the thickness chart's isobars at sigma 1.5 while the
+    shading went on cutting its boxes from MSLP at shade_boxes' default 3.0,
+    so the color stopped short of or past the line it is meant to stop on.
+    Both calls must read the one constant."""
+    import ast
+    tree = ast.parse(open(wm.__file__, encoding="utf-8").read())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+              and n.name == "run_thickness_pipeline")
+    seen = {}
+    for call in ast.walk(fn):
+        if not isinstance(call, ast.Call):
+            continue
+        name = getattr(call.func, "attr", getattr(call.func, "id", None))
+        want = {"draw_isobars": "sigma", "shade_boxes": "mslp_sigma"}.get(name)
+        for kw in call.keywords if want else ():
+            if kw.arg == want:
+                seen[name] = ast.unparse(kw.value)
+    assert seen == {"draw_isobars": "_THK_ISO_SIGMA",
+                    "shade_boxes": "_THK_ISO_SIGMA"}
+
+
 # --------------------------------------------------------------------------
 # The boxes themselves (shade_boxes -- what the product actually draws)
 # --------------------------------------------------------------------------
