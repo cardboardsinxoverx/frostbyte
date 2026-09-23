@@ -696,6 +696,40 @@ def test_the_readout_carries_the_office_own_words(reports_page):
     assert "ZZ" not in hud
 
 
+def test_a_right_click_on_a_report_opens_the_whole_report(reports_page):
+    """Evan: right-clicking a report "just says explaining lat/lon". The
+    click fell through to the Mesoanalysis's explain-this-point ask, which
+    only the Mesoanalysis pane ever collects -- so the damage globe waited
+    on it forever. A report page answers with the report itself."""
+    got = _drive(reports_page, """
+      const ops = paint();
+      const hit = ops.filter(o => o.op === 'arc' && String(o.fill) === '#FF2D2D')[0];
+      cv.dispatch('contextmenu', {clientX: hit.args[0], clientY: hit.args[1],
+                                 preventDefault() {}});
+      const card = W.FB_GENESIS_CARD();
+      const hud = String(r.el('hud').textContent || '');
+      const asked = W.FB_TAKE_DETAIL();
+      const ringed = paint().filter(o => o.op === 'stroke'
+          && String(o.stroke) === 'rgba(0,191,255,.95)').length;
+      cv.dispatch('contextmenu', {clientX: 5, clientY: 5, preventDefault() {}});
+      console.log(JSON.stringify({card: card, hud: hud, asked: asked,
+          ringed: ringed, after: W.FB_GENESIS_CARD(),
+          hudAfter: String(r.el('hud').textContent || '')}));
+    """)
+    assert got["card"], "no card opened"
+    html = got["card"]["html"]
+    for want in ("TORNADO", "3 N Foo", "Bar Co", "WFO JAN",
+                 "Trained Spotter", "TREES DOWN ON HWY 45"):
+        assert want in html, want
+    assert "explaining" not in got["hud"]
+    assert got["asked"] is None, "a report page queued a point ask"
+    assert got["ringed"] == 1, "the carded report is not ringed on the map"
+    # empty ground puts it away and says what to click instead
+    assert got["after"] is None
+    assert "explaining" not in got["hudAfter"]
+    assert "right-click a report" in got["hudAfter"]
+
+
 def test_the_rack_is_built_from_the_payloads_own_hazard_table(reports_page):
     """A family added in fb_lsr appears with its label and its count without
     a second edit in the viewer — and a family with no reports in the window

@@ -555,7 +555,12 @@ def test_the_meso_right_click_does_not_disturb_the_storm_one():
     src = open(os.path.join(HERE, "gui_web", "meso_globe.html"),
                encoding="utf-8").read()
     assert "FB_TAKE_DETAIL" in src and "FB_TAKE_TEXT" in src
-    body = src.split('cv.addEventListener("contextmenu"', 1)[1][:1400]
+    # 3000, not the handler's old length: the damage globe's report branch
+    # sits ahead of both now, and it must stay ahead of the point ask (a
+    # report page has no one collecting FB_TAKE_DETAIL).
+    body = src.split('cv.addEventListener("contextmenu"', 1)[1][:3000]
+    assert body.index("reportsAt") < body.index("_pendingDetail"), \
+        "the report branch must answer before the point ask is queued"
     assert re.search(r"if\s*\(!SG\)\s*\{", body), \
         "the point branch is no longer gated to non-storm mode"
     assert body.index("_pendingDetail") < body.index("stormAt"), \
