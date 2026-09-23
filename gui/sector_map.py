@@ -70,9 +70,9 @@ from io import BytesIO
 
 from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
                           pyqtSignal)
-from PyQt6.QtGui import (QAction, QBrush, QColor, QImage, QPainter, QPen,
-                        QPixmap, QFont, QFontMetricsF, QCursor, QPainterPath,
-                        QPolygonF, QTransform)
+from PyQt6.QtGui import (QAction, QBrush, QColor, QImage, QLinearGradient,
+                        QPainter, QPen, QPixmap, QFont, QFontMetricsF,
+                        QCursor, QPainterPath, QPolygonF, QTransform)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
@@ -2933,6 +2933,89 @@ class _ReadoutLabel(QLabel):
         super().setText(text)
 
 
+class _ColorbarStrip(QWidget):
+    """The legend beside the flat map, for single-band imagery only (IR, WV,
+    ozone, and the solar-reflective channels). A composite (Sandwich,
+    GeoColor, the RGB recipes) is blended out of two or three bands at once
+    -- there is no one scale to hang a legend on, so those leave this
+    hidden (see _MapImageryMixin._update_colorbar / _flat_colorbar_spec).
+
+    The SLIDER tile underneath is CIRA's own color table, not FrostByte's --
+    a LIKENESS, the same spirit as the rest of this picker (see
+    _SLIDER_BY_CODE) -- so this reads as a scale to interpret the picture
+    by, not a pixel-exact one.
+
+    Hand-drawn with QPainter/QLinearGradient rather than an embedded
+    matplotlib canvas: this module already avoids a module-scope matplotlib
+    import for its cost, and every other legend/gradient in this GUI
+    (fb_pickmap, fb_splash) is drawn the same way."""
+
+    _WIDTH = 92
+    _BAR_W = 20
+    _MARGIN_TOP = 30
+    _MARGIN_BOTTOM = 16
+    _GRAD_STEPS = 32
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(self._WIDTH)
+        self._cmap = None
+        self._norm = None
+        self._ticks = ()
+        self._ticklabels = ()
+        self._title = ""
+        self.setVisible(False)
+
+    def set_scale(self, cmap, norm, ticks, ticklabels, title):
+        self._cmap = cmap
+        self._norm = norm
+        self._ticks = list(ticks)
+        self._ticklabels = [str(t) for t in ticklabels]
+        self._title = title or ""
+        self.update()
+
+    def paintEvent(self, ev):
+        if self._cmap is None or self._norm is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bar_x = 10
+        bar_top = self._MARGIN_TOP
+        bar_bottom = self.height() - self._MARGIN_BOTTOM
+        bar_h = max(1, bar_bottom - bar_top)
+
+        p.setPen(QColor(PAL["muted"]))
+        f = p.font()
+        f.setPointSize(9)
+        p.setFont(f)
+        p.drawText(QRectF(2, 2, self._WIDTH - 4, self._MARGIN_TOP - 4),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
+                   self._title)
+
+        vmin, vmax = self._norm.vmin, self._norm.vmax
+        grad = QLinearGradient(0, bar_top, 0, bar_bottom)
+        for i in range(self._GRAD_STEPS + 1):
+            frac = i / self._GRAD_STEPS
+            value = vmax - frac * (vmax - vmin)   # top of the bar = highest value
+            r, g, b, _a = self._cmap(self._norm(value))
+            grad.setColorAt(frac, QColor(int(r * 255), int(g * 255), int(b * 255)))
+        p.fillRect(QRectF(bar_x, bar_top, self._BAR_W, bar_h), grad)
+        p.setPen(QColor(PAL["border"]))
+        p.drawRect(QRectF(bar_x, bar_top, self._BAR_W, bar_h))
+
+        p.setPen(QColor(PAL["text"]))
+        for tick, label in zip(self._ticks, self._ticklabels):
+            frac = 0.0 if vmax == vmin else (tick - vmin) / (vmax - vmin)
+            frac = min(1.0, max(0.0, frac))
+            y = bar_bottom - frac * bar_h
+            p.drawLine(QPointF(bar_x + self._BAR_W, y),
+                       QPointF(bar_x + self._BAR_W + 4, y))
+            p.drawText(QRectF(bar_x + self._BAR_W + 6, y - 7,
+                              self._WIDTH - bar_x - self._BAR_W - 8, 14),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       label)
+
+
 class _BaseMapDialog(QDialog):
     """Shared chrome: readout bar, graphics view, side-sector column,
     generate-now checkbox. Subclasses fill the scene via _rebuild()."""
@@ -3068,6 +3151,13 @@ class _BaseMapDialog(QDialog):
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding,
                                 QSizePolicy.Policy.Expanding)
         mid.addWidget(self.view, stretch=1)
+
+        # Legend for single-band imagery (IR, WV, …). Hidden until a
+        # subclass that knows how to read its own product code populates it
+        # (see _MapImageryMixin._update_colorbar) -- most _BaseMapDialog
+        # subclasses (the station/route/hydro pickers) never touch it.
+        self.colorbar_strip = _ColorbarStrip(self)
+        mid.addWidget(self.colorbar_strip)
 
         # Side column: whole-disk / floating sectors (no fixed geography).
         self.side_box = QVBoxLayout()
@@ -4417,6 +4507,46 @@ def _slider_product_for(sat_id, code):
     if pid is None:
         return _SLIDER_DEFAULT_PRODUCT, "GeoColor", label
     return pid, label, None
+
+
+def _flat_colorbar_spec(pid, label):
+    """(cmap, norm, ticks, ticklabels, title) for a single-band SLIDER
+    product `pid` (one of the "band_XX" ids _slider_product_for hands back),
+    or None for anything with no one scale to show -- which composites
+    (Sandwich, GeoColor, the RGB recipes) always are, since none of them
+    starts with "band_".
+
+    Reuses FrostByte's OWN fixed scales -- engine.sat._goes_ir_wv_cmap for
+    IR/WV (the same palette the composite's IR tint already borrows, see
+    _SANDWICH_PARTS), the same fixed range plot_goes draws for ozone -- so
+    the legend says something concrete even though the tile it is next to
+    is CIRA's color table, not this one (see _SLIDER_BY_CODE)."""
+    from matplotlib.colors import Normalize
+    from matplotlib import colormaps as _mpl_colormaps
+    lbl = (label or "").lower()
+    if pid in ("band_13", "band_14") or "ir window" in lbl:
+        import sat as _sat
+        cmap, norm, cb_label, ticks, ticklabels = _sat._goes_ir_wv_cmap('ch 14')[:5]
+        return cmap, norm, ticks, ticklabels, cb_label
+    if pid in ("band_08", "band_09", "band_10") or "wv" in lbl or "water vapor" in lbl:
+        import sat as _sat
+        cmap, norm, cb_label, ticks, ticklabels = _sat._goes_ir_wv_cmap('wv 6.9')[:5]
+        return cmap, norm, ticks, ticklabels, cb_label
+    if pid == "band_12" or "ozone" in lbl:
+        norm = Normalize(vmin=-85.0, vmax=5.0)
+        ticks = list(range(-85, 6, 10))
+        return (_mpl_colormaps["turbo_r"], norm, ticks,
+                [str(t) for t in ticks], "9.6µm Temp (°C)")
+    if pid.startswith("band_"):
+        # Every other solar-reflective band (Visible, Cirrus, Snow/Ice,
+        # Particle Size): CIRA's tiles are true- or false-color, not this
+        # GUI's own grayscale stretch, so the legend reads as relative
+        # brightness rather than a claimed reflectance value.
+        norm = Normalize(vmin=0.0, vmax=1.0)
+        ticks = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+        return (_mpl_colormaps["gray"], norm, ticks,
+                [f"{t:.1f}" for t in ticks], "Relative brightness")
+    return None
 
 
 _LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
@@ -7782,6 +7912,15 @@ class _MapImageryMixin:
         until first show — a dialog is only built when it's about to appear."""
         thunk()
 
+    def _update_colorbar(self):
+        """Default: no legend. SatSectorMapDialog overrides this -- its flat
+        channels (IR, WV, …) have one FrostByte scale to show, via
+        _flat_colorbar_spec; RadarMapDialog has no such per-code scale and
+        keeps this no-op."""
+        strip = getattr(self, "colorbar_strip", None)
+        if strip is not None:
+            strip.setVisible(False)
+
     def _imagery_init(self):
         """Idempotent, and called lazily: the dialog __init__ this mixin rides
         on already kicks off a fetch (via _rebuild), so there is no window in
@@ -8737,6 +8876,7 @@ class _MapImageryMixin:
                     self._anim_idx = i
                     break
         self._show_anim_frame(self._anim_idx)
+        self._update_colorbar()
         # Pick playback back up if a fetch interrupted it (_cancel_pending).
         # Only once there is a loop to run: a cached single frame is the bridge
         # to one, not one, and starting on it would just tick in place.
@@ -9396,6 +9536,37 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         self._fetch_soon(_worker, f"Fetching {product} passes over {storm}…",
                          debounce_ms=debounce_ms)
+
+    def _update_colorbar(self):
+        """The flat map's legend: FrostByte's own fixed scale for whatever
+        single-band channel `_img_want` says is draped, or hidden for a
+        composite (Sandwich, GeoColor, an RGB recipe) -- see
+        _flat_colorbar_spec. `_img_want` is set in _refresh_imagery
+        alongside the fetch this callback is answering, so by the time
+        _on_imagery_ready calls this it names the frame just drawn."""
+        strip = getattr(self, "colorbar_strip", None)
+        if strip is None:
+            return
+        # Microwave floater passes (_refresh_mw) never touch _img_want -- it
+        # is only _refresh_imagery's, for the fixed-geography panel -- so a
+        # stale value from the last fixed-geography look must not paint a
+        # leftover legend over an NRL pass it has nothing to do with.
+        if getattr(self, "_geo_panel", None) is None:
+            strip.setVisible(False)
+            return
+        want = getattr(self, "_img_want", None)
+        if not want:
+            strip.setVisible(False)
+            return
+        sat_id, product = want[0][0], want[2]
+        pid, label, _unavail = _slider_product_for(sat_id, product)
+        spec = _flat_colorbar_spec(pid, label)
+        if spec is None:
+            strip.setVisible(False)
+            return
+        cmap, norm, ticks, ticklabels, title = spec
+        strip.set_scale(cmap, norm, ticks, ticklabels, title)
+        strip.setVisible(True)
 
     def set_product(self, code, refresh=True):
         """Drape the map in `code` (a satellite-card product code). Returns
