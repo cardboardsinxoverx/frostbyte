@@ -271,6 +271,21 @@ def _imagery_resolve(product):
         import sector_map as SM
         return (SM._SLIDER_SANDWICH, IMAGERY_SANDWICH,
                 "Sandwich (Vis + IR)", "imgsw")
+    # Every other channel the flat map's Satellite card knows — the RGB
+    # recipes and the raw bands — off the SAME code -> label table it
+    # reads (sector_map._SLIDER_BY_CODE), so this page's dropdown can
+    # never show a name the flat map wouldn't. The CODE rides through as
+    # `product` unchanged, not a resolved SLIDER id: which real product a
+    # code means is per-bird (Himawari's own band numbering, a Meteosat's
+    # narrower EUMETView menu), and that resolution now happens downstream
+    # in _imagery_mosaic, once per bird, rather than once here for every
+    # bird alike.
+    code = str(product)
+    import sector_map as SM
+    hit = getattr(SM, "_SLIDER_BY_CODE", {}).get(code)
+    if hit is not None:
+        return code, code, hit[1], "img" + "".join(c for c in code
+                                                    if c.isalnum())
     return product, str(product), "Imagery · " + str(product), \
         "img" + "".join(c for c in str(product) if c.isalnum())
 
@@ -1774,10 +1789,26 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         if w is None:
             continue
         win, wpx, hpx = w
+        # THE PER-BIRD RESOLVE. `product` is a card CODE now (or the
+        # Sandwich sentinel, or plain GeoColor), and which SLIDER product
+        # a code means can differ by bird -- Himawari's own band numbers,
+        # a code with no equivalent anywhere falling back to GeoColor
+        # (_slider_product_for, the flat map's own router). The Sandwich
+        # sentinel is left untouched: it is not a card code to look up,
+        # it is what _slider_warp itself special-cases into the blend.
+        # getattr rather than a plain call: a test double standing in for
+        # sector_map (gui/test_satrad_globe.py's _FakeSM) answers for the
+        # SLIDER/EUMETView calls this function already made and has no
+        # reason to also carry the flat map's own routing table, so it
+        # keeps passing `product` straight through, exactly as every
+        # caller here did before this router existed.
+        resolve_pid = getattr(SM, "_slider_product_for", None)
+        slider_pid = (product if sandwich or resolve_pid is None
+                     else resolve_pid(sat_id, product)[0])
         ts_override = None
         if at is not None:
             try:
-                ts_override = _slider_slot_at(SM, sat_id, product, at)
+                ts_override = _slider_slot_at(SM, sat_id, slider_pid, at)
             except Exception as e:                             # noqa: BLE001
                 log.warning("imagery: %s slot list unavailable (%s)",
                             sat_id, e)
@@ -1800,7 +1831,7 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                 if slots is None:
                     try:
                         slots = SM._slider_latest_ts(
-                            sat_id, product=product,
+                            sat_id, product=slider_pid,
                             sector="full_disk") or []
                     except Exception:                          # noqa: BLE001
                         slots = []
@@ -1811,7 +1842,8 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                 ts_try = slots[attempt]
             try:
                 got2 = SM._slider_warp(sat_id, win, wpx, hpx,
-                                       max_tiles=max_tiles, product=product,
+                                       max_tiles=max_tiles,
+                                       product=slider_pid,
                                        ts_override=ts_try,
                                        sector="full_disk")
             except Exception as e:                             # noqa: BLE001
@@ -1864,6 +1896,20 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     for sat_id, cfg in SM._EUMETVIEW_LAYERS.items():
         if want is not None and sat_id not in want:
             continue
+        # A code with an EUMETView equivalent for THIS bird routes to it
+        # (_eumetview_cfg_for, the flat map's own per-code router); one
+        # with none falls back to the bird's default day/night view, same
+        # as it always has. Left alone under the Sandwich, which is not a
+        # code to route -- _met_sandwich below reads this bird's default
+        # view and tints it itself. getattr for the same reason as the
+        # SLIDER loop's own resolve: a lighter test double for sector_map
+        # need not carry this router to keep answering for what it always
+        # answered for.
+        router = getattr(SM, "_eumetview_cfg_for", None)
+        if not sandwich and router is not None:
+            routed, _unavail = router(sat_id, product)
+            if routed is not None:
+                cfg = routed
         w = _bird_window(SM, sat_id, ext, ppd_x, ppd_y)
         if w is None:
             continue
@@ -2313,6 +2359,42 @@ def _sandwich_colorbar():
         ticks = [[round((t - top) / (bottom - top), 4), str(int(t))]
                  for t in range(-100, int(bottom) + 1, 20)]
         return {"img": img, "ticks": ticks, "title": "°C"}
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery key unavailable (%s)", e)
+        return None
+
+
+def _flat_colorbar_key(pid, label):
+    """{img, ticks, title} for the wire, for a raw band or a calibrated
+    RGB pick -- the imagery twin of _sandwich_colorbar, baked off
+    sector_map._flat_colorbar_spec instead of a hand-kept scale, so a
+    channel the flat map already draws a key for (band_13's IR ramp,
+    band_12's ozone ladder, the reflective bands' brightness bar) gets
+    the identical one here rather than this page inventing its own.
+
+    Only the "bar" readings translate: a scene-key legend (the RGB
+    recipes' color chips) has no bar to bake a strip out of, and this
+    page has no chip-legend widget to draw one in, so those quietly ship
+    without a key -- exactly how GeoColor itself has always shipped
+    without one. None on any failure, same as _sandwich_colorbar."""
+    try:
+        import sector_map as SM
+        spec = SM._flat_colorbar_spec(pid, label)
+        if spec is None or spec[0] != "bar":
+            return None
+        _kind, cmap, norm, ticks, ticklabels, title = spec
+        lo, hi = float(norm.vmin), float(norm.vmax)
+        vals = np.linspace(lo, hi, 256)
+        col = (np.asarray(cmap(norm(vals)))[:, :3] * 255.0 + 0.5).astype("uint8")
+        strip = np.dstack([np.repeat(col[:, None, :], 8, axis=1),
+                           np.full((256, 8, 1), 255, dtype="uint8")])
+        img = _png_b64(strip)
+        if img is None:
+            return None
+        span = (hi - lo) or 1.0
+        wire_ticks = [[round((float(t) - lo) / span, 4), str(tl)]
+                      for t, tl in zip(ticks, ticklabels)]
+        return {"img": img, "ticks": wire_ticks, "title": title}
     except Exception as e:                                     # noqa: BLE001
         log.warning("imagery key unavailable (%s)", e)
         return None
@@ -3032,6 +3114,15 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token}
         if product == "fb_sandwich":
             key = _sandwich_colorbar()
+            if key:
+                out["key"] = key
+        elif product != IMAGERY_PRODUCT:
+            # A card code past Sandwich/GeoColor: a raw band or a
+            # calibrated RGB gets the flat map's own key when it has one
+            # (see _flat_colorbar_key); a chip-legend recipe or an
+            # unrecognized code simply ships without one, same as
+            # GeoColor always has.
+            key = _flat_colorbar_key(product, label)
             if key:
                 out["key"] = key
         if frames and int(frames) > 1 and not focus_cached_only:

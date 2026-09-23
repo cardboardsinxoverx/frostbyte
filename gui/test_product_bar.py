@@ -29,8 +29,10 @@ WHAT IS DELIBERATELY NOT UNIFORM, so a later reader does not "fix" it:
     Both are in the family.
   * The Satellite & Radar globe's Save is not a file copy: its page carries
     no weather (the imagery is pushed in from Qt), so a copy would save an
-    empty globe. It WRITES a page with this moment's sky baked in, and keeps
-    that one.
+    empty globe. Its Save opens a menu instead of acting on one click --
+    Screenshot (a PNG of what is on screen, the family's usual Save), or a
+    proper render, still or looping, off the flat picker's own rail dials --
+    folding in what used to be a separate ⤓ Generate button beside it.
 """
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -547,15 +549,22 @@ def test_a_storm_globe_capture_that_fails_says_so(scratch, press):
 
 def test_the_satrad_save_writes_a_picture_of_the_globe(scratch, press,
                                                        monkeypatch):
-    """Save here is a PICTURE, like every other Save on the bar (Evan,
-    2026-09-22: "wait the save button saves to an interactive thing? thats
-    awfully redundant. yeah png of course"). The pane flies the shared
-    viewer, so the press takes FB_PRINT's frame and hands it to the
-    launcher's composer, which dresses it as a Minimal chart -- credit and
-    all. It used to bake a standalone page instead (_bake_standalone, still
-    tested below, no longer on the bar), and before that it raised
-    AttributeError on a status line this panel does not have: its label is
-    `status`, where the storm globe's is `_status`."""
+    """Save's Screenshot choice is a PICTURE, like every other Save on the
+    bar started out (Evan, 2026-09-22: "wait the save button saves to an
+    interactive thing? thats awfully redundant. yeah png of course").
+    Screenshot flies the shared viewer, so picking it takes FB_PRINT's
+    frame and hands it to the launcher's composer, which dresses it as a
+    Minimal chart -- credit and all. It used to bake a standalone page
+    instead (_bake_standalone, still tested below, no longer on the bar),
+    and before that it raised AttributeError on a status line this panel
+    does not have: its label is `status`, where the storm globe's is
+    `_status`.
+
+    Save opens a menu now (Screenshot / Full-res product / Full-res
+    animation -- see _fill_save_menu), so this drives the Screenshot
+    QAction directly rather than clicking the button: the same way
+    test_satrad_rail.py already reads the flat picker's own save menu,
+    and the one that sidesteps a live popup blocking an offscreen test."""
     if not G.HAVE_WEBENGINE:
         pytest.skip("no QtWebEngine in this environment")
     panel = G.SatRadGlobePanel()
@@ -576,7 +585,11 @@ def test_the_satrad_save_writes_a_picture_of_the_globe(scratch, press,
                               "sub": "GOES-East · 1200Z",
                               "valid": "22 Sep 2026 1200Z"})
         panel._view.page().runJavaScript = lambda _src, cb: cb(bundle)
-        press(panel._bar.save)
+        panel._fill_save_menu()
+        shots = [a for a in panel._save_menu.actions()
+                if "screenshot" in a.text().lower()]
+        assert len(shots) == 1, "no Screenshot choice on the Save menu"
+        shots[0].trigger()
         assert len(owner.prints) == 1, "Save never reached the composer"
         got, label, where = owner.prints[0]
         assert got["png"].startswith("data:image/png"), "no pixels"

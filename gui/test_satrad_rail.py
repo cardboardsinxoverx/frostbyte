@@ -355,7 +355,7 @@ def test_the_globe_can_generate_the_page_it_is_sitting_on():
     Generate that only existed on the picker would vanish for anyone
     working the globe. Its button asks the owner which page it is on."""
     win = window()
-    assert hasattr(frostbyte_gui.SatRadGlobePanel, "sync_generate")
+    assert hasattr(frostbyte_gui.SatRadGlobePanel, "_fill_save_menu")
     sub = win.satrad_subtabs
     calls = []
     sat_was, rad_was = win.on_run_sat, win.on_run_radar

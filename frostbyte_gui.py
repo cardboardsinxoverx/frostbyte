@@ -8843,6 +8843,17 @@ class SatRadGlobePanel(QWidget, PopsOut):
     # zoom has to start sharpening while the reader is still looking at it.
     # The storm globe polls its picks at 200 ms for the same reason.
     WATCH_MS = 250
+    # Every channel the style picker offers PAST Sandwich and GeoColor,
+    # which stay first and keep their own hand-written labels (Evan's
+    # named default and the plain true-color pick). The rest are read
+    # straight off sector_map._SLIDER_BY_CODE — the flat map's own
+    # code -> (SLIDER product, label) table — so a label here can never
+    # drift from what Generate and the flat map's Satellite card call the
+    # same code. 13 is left out: it and 14 resolve to the identical SLIDER
+    # product and label on every bird but Himawari, where only 14 has a
+    # dedicated entry, so the flat map's own picker offers just the one.
+    _STYLE_BAND_CODES = ("2", "4", "5", "6", "9", "12", "14", "114")
+    _STYLE_RGB_CODES = ("201", "202", "203", "205", "206", "207")
 
     def __init__(self, owner=None):
         super().__init__()
@@ -8919,21 +8930,38 @@ class SatRadGlobePanel(QWidget, PopsOut):
             bar.addWidget(sw)
         # WHICH IMAGERY the globe wears: the house Sandwich (GeoColor
         # with the IR enhancement over cold tops — the same blend the
-        # sector map builds for card code 204) or plain GeoColor. A fetch
-        # modifier like the loop: changing it marks the bundle stale and
-        # the next fetch drapes the other product, from its own tile
-        # cache so the two never hand each other stale ground.
+        # sector map builds for card code 204), plain GeoColor, or any of
+        # the RGB recipes and single-channel bands the flat map's own
+        # Satellite card already offers (sector_map._SLIDER_BY_CODE) — one
+        # picker, the same code vocabulary Generate's --sat-product flag
+        # takes, so a code never means two different things in the same
+        # app. A fetch modifier like the loop: changing it marks the
+        # bundle stale and the next fetch drapes the newly-picked product,
+        # from its own tile cache so no two products ever hand each other
+        # stale ground.
+        import sector_map as SM
         self.style_combo = QComboBox()
-        self.style_combo.addItems(["🥪 Sandwich (Vis + IR)", "🎨 GeoColor"])
+        self.style_combo.addItem("🥪 Sandwich (Vis + IR)", "sandwich")
+        self.style_combo.addItem("🎨 GeoColor", "geocolor")
+        for code in self._STYLE_RGB_CODES + self._STYLE_BAND_CODES:
+            self.style_combo.addItem(SM._SLIDER_BY_CODE[code][1], code)
         self.style_combo.setToolTip(
             "What the imagery layer shows. The Sandwich is FrostByte's "
             "own composite — GeoColor with the Clean IR enhancement over "
-            "the cold tops, the same blend the sector map builds — and "
-            "GeoColor is the plain true-color view. GOES and Himawari "
-            "wear it; the Meteosats have no IR counts to tint with and "
-            "keep their own day/night views either way.")
-        if getattr(owner, "_satrad_imgstyle", "sandwich") == "geocolor":
-            self.style_combo.setCurrentIndex(1)
+            "the cold tops, the same blend the sector map builds; the "
+            "rest are the same RGB recipes and single-channel bands the "
+            "flat map's Satellite card offers. GOES and Himawari wear "
+            "every pick; a Meteosat with no equivalent for one falls "
+            "back to its own default day/night view.")
+        # A saved code that no longer matches anything the picker offers
+        # (a hand-edited config, or one from before this widened) lands on
+        # GeoColor rather than raising or silently sticking on whatever
+        # the combo happened to open on; no saved code at all keeps the
+        # Sandwich default Evan asked for.
+        saved = getattr(owner, "_satrad_imgstyle", "sandwich")
+        idx = self.style_combo.findData(saved)
+        self.style_combo.setCurrentIndex(
+            idx if idx >= 0 else self.style_combo.findData("geocolor"))
         self.style_combo.currentIndexChanged.connect(self._on_style_changed)
         bar.addWidget(self.style_combo)
         # The loop is a FETCH MODIFIER, not a fourth layer: on, the bundle
@@ -8982,24 +9010,6 @@ class SatRadGlobePanel(QWidget, PopsOut):
             lambda _c=False: getattr(self._owner, "_set_satrad_view",
                                      lambda m: None)("map"))
         bar.addWidget(self._map_btn)
-        # ⤓ Generate — the SAME render the flat picker's ⤓ menu makes, from
-        # the same rail dials. It is here because the globe and the picker
-        # take turns fronting these pages: with Generate off the rail, a
-        # reader who fronts the globe would otherwise have to go back to the
-        # flat map to render anything. One button, not the picker's menu:
-        # the globe's frames live in the browser, so there is no "keep what
-        # is on screen" half to offer beside it.
-        self._gen_btn = QPushButton("⤓ Generate")
-        self._gen_btn.setObjectName("NexGo")
-        # No sheet of its own: off the rail, a plain QPushButton already IS
-        # the accent, and a private padding here is what stood this button
-        # four pixels shorter than the two beside it.
-        self._gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._gen_btn.clicked.connect(
-            lambda _c=False: getattr(self._owner, "satrad_generate",
-                                     lambda: None)())
-        bar.addWidget(self._gen_btn)
-        self.sync_generate()
         # THE STANDARD THREE, of which this panel can honestly offer one.
         #
         # ⧉ Enlarge had to wait for PopsOut.move_home. ONE panel serves both
@@ -9010,23 +9020,35 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=self.force_refresh,
-            # A PICTURE, like every other Save on the bar (Evan, 2026-09-22:
-            # "wait the save button saves to an interactive thing? thats
-            # awfully redundant. yeah png of course"). This pane flies the
-            # shared viewer, so screenshot() gets FB_PRINT's chrome-free
-            # frame and the launcher composes the credited Minimal plate
-            # around it. The page bake (_keep_clicked / _bake_standalone) is
-            # still here and still tested; nothing on the bar calls it.
-            on_save=self.screenshot,
+            # Evan, 2026-09-22, of Save being a PNG only: "wait the save
+            # button saves to an interactive thing? thats awfully
+            # redundant. yeah png of course" -- and then, once ⤓ Generate
+            # sat right beside it asking the same question a second way
+            # ("is the save button... awfully redundant" of the OTHER
+            # button too): fold Generate in as a Save CHOICE instead of a
+            # second control. Save now opens a menu -- see _fill_save_menu
+            # -- and the screenshot he asked for is still the first item,
+            # instant, no different than before. The page bake
+            # (_keep_clicked / _bake_standalone) is still here and still
+            # tested; nothing on the bar calls it. The callback itself is
+            # a no-op: setMenu() below is what actually answers the
+            # click, same as _menu_btn's own buttons.
+            on_save=lambda: None,
             on_enlarge=self.toggle_popout,
             now_tip=("The pane already refreshes itself every few minutes; "
                      "this is for the moment you want the newest scan and "
                      "not the one from four minutes ago."),
-            save_tip=("This page is chrome and the sky is live, so the save "
-                      "WRITES one: the globe with this moment's imagery, "
-                      "echoes and hazards baked in, opening anywhere."),
+            save_tip=("Three ways off this screen: a screenshot, right "
+                      "now, of exactly what is on screen -- or a proper "
+                      "render, still or looping, filed in the output tree "
+                      "and on the Preview tab, from the flat picker's own "
+                      "rail dials."),
             enlarge_tip=("It keeps refreshing out there, and it follows you "
                          "between the Satellite and Radar pages."))
+        self._save_menu = QMenu(self)
+        self._save_menu.setToolTipsVisible(True)
+        self._save_menu.aboutToShow.connect(self._fill_save_menu)
+        self._bar.save.setMenu(self._save_menu)
         self._kept = False
         self._bar.set_saved(False, False)
         lay.addLayout(bar)
@@ -9052,23 +9074,42 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._watch.timeout.connect(self._poll_view)
         self._watch.start(self.WATCH_MS)
 
-    def sync_generate(self):
-        """Word ⤓ Generate the way the flat pickers' menus word it.
+    def _fill_save_menu(self):
+        """Rebuild Save's menu right before it opens.
 
-        Asked of the owner rather than hardcoded here so the globe's button
-        and the two players' menu items cannot drift apart — they spend the
-        same render.
+        Read fresh on every open rather than built once: this one panel
+        serves both the Satellite and Radar page (see _rehome_satrad_globe),
+        rehomed between them as the reader switches tabs, and a menu built
+        at construction would still be offering Radar's Full-res animation
+        item — which does not exist, sat.py's loop render is a satellite
+        thing — after a swap to Satellite, or the reverse. The wording
+        itself is asked of the owner so it cannot drift from what the flat
+        pickers' own ⤓ menus say about the same render (_wire_map_generate).
         """
-        btn = getattr(self, "_gen_btn", None)
-        if btn is None:
-            return
-        tip = ("Render this view properly and file it in the output tree "
-               "and on the Preview tab.")
-        try:
-            tip = self._owner.GENERATE_TIP
-        except Exception:                                     # noqa: BLE001
-            pass                       # built before the cards; the default
-        btn.setToolTip(tip)
+        menu = self._save_menu
+        menu.clear()
+        owner = self._owner
+        shot = menu.addAction("📷 Screenshot")
+        shot.setToolTip("The globe exactly as it looks on screen, right "
+                        "now, as a PNG — instant, no render spent.")
+        shot.triggered.connect(lambda _c=False: self.screenshot())
+        prod = menu.addAction("⤓ Full-res product")
+        prod.setToolTip(getattr(owner, "GENERATE_TIP",
+                                "Render this view properly and file it in "
+                                "the output tree and on the Preview tab."))
+        prod.triggered.connect(
+            lambda _c=False: getattr(owner, "satrad_generate",
+                                     lambda: None)())
+        key = getattr(owner, "_satrad_page_key", lambda: "sat")()
+        if key != "radar":
+            anim = menu.addAction("⤓ Full-res animation")
+            anim.setToolTip(getattr(
+                owner, "GENERATE_ANIM_TIP",
+                "The same view as a loop, rendered frame by frame at full "
+                "resolution, filed with an MP4 beside the frames."))
+            anim.triggered.connect(
+                lambda _c=False: getattr(owner, "satrad_generate_anim",
+                                         lambda: None)())
 
     # -- paths --------------------------------------------------------------
     @staticmethod
@@ -9285,9 +9326,10 @@ class SatRadGlobePanel(QWidget, PopsOut):
 
     def product_wanted(self):
         """Which imagery the style picker asks for, as the builder's own
-        token."""
-        return ("geocolor" if self.style_combo.currentIndex() == 1
-                else "sandwich")
+        token — whatever code sits under the current pick, straight off
+        the combo's own data so this can never drift from what populated
+        it (see __init__)."""
+        return self.style_combo.currentData() or "geocolor"
 
     def _on_style_changed(self, _i):
         """The style moved: remember it, and let the tick notice the
@@ -9299,9 +9341,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 owner._update_config(satrad_imgstyle=self.product_wanted())
             except Exception:                                # noqa: BLE001
                 pass
-        self.status.setText("🥪 Blending the Sandwich…"
-                            if self.product_wanted() == "sandwich"
-                            else "🎨 Switching to GeoColor…")
+        self.status.setText("Switching to %s…" % self.style_combo.currentText())
         self.wake()
 
     def frames_wanted(self):
@@ -26427,6 +26467,14 @@ class WeatherLauncherApp(QMainWindow):
         fn = self.on_run_radar if key == "radar" else self.on_run_sat
         fn()
 
+    def satrad_generate_anim(self):
+        """The loop twin of satrad_generate — Satellite only, same as the
+        flat picker's own menu (_wire_map_generate): the radar page's
+        product is a single mosaic with no loop to render, so its Save
+        menu never offers this item and this is never reached for it."""
+        if self._satrad_page_key() != "radar":
+            self.on_run_sat_anim()
+
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
     def _restore_map_popouts(self):
@@ -32307,10 +32355,14 @@ class WeatherLauncherApp(QMainWindow):
         # Which imagery the globe drapes. The Sandwich — Evan's own
         # composite, GeoColor with the IR enhancement over the cold tops —
         # is the default at his word ("doing the sandwich would be cool
-        # for default"); GeoColor stays one pick away.
-        self._satrad_imgstyle = ("geocolor"
-                                 if data.get("satrad_imgstyle") == "geocolor"
-                                 else "sandwich")
+        # for default") when nothing was saved yet; any saved code rides
+        # through as-is (SatRadGlobePanel.__init__ is what actually
+        # validates it against the picker's current offering and falls
+        # back to GeoColor if the code no longer matches anything — this
+        # used to collapse every saved value but the literal "geocolor"
+        # back to Sandwich, which quietly discarded a saved pick the
+        # moment the picker offered more than two).
+        self._satrad_imgstyle = data.get("satrad_imgstyle") or "sandwich"
         # The globe loop's shape, NEXLAB's two dials: how many frames and
         # how many scans apart ("please put the loop options in the side
         # bar" / "it can go to 96"). Clamped to the offered rungs so a
@@ -36922,11 +36974,11 @@ class WeatherLauncherApp(QMainWindow):
             host.layout().addWidget(panel, 1)
             panel.show()
         # The boxes belong to the INSTRUMENT, so they follow the page even
-        # when the widget did not have to move. So does what ⤓ Generate
-        # would render — the two pages make different products.
+        # when the widget did not have to move. So does what Save's ⤓
+        # Full-res choices would render — the two pages make different
+        # products, and the menu reads which one fresh on every open (see
+        # _fill_save_menu), so nothing here needs resyncing.
         self._push_satrad_sectors()
-        if hasattr(panel, "sync_generate"):
-            panel.sync_generate()
 
     def _set_satrad_view(self, mode, save=True):
         """'globe' or 'map': which instrument fronts the Satellite and

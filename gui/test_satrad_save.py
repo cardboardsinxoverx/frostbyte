@@ -11,10 +11,12 @@ TWO RULES, ONE CONTROL.
    the top, the quick saves under it. The rail keeps every dial that
    DESCRIBES the product; the trigger sits on the picture it renders.
 
-   The globe carries its own ⤓ Generate for the same reason it carries its
-   own 🗺 door: the globe and the flat picker take turns fronting these
-   pages, and a Generate that only exists on the picker would vanish for
-   anyone working the globe.
+   The globe reaches the same render through its own 💾 Save menu (Save's
+   Screenshot choice sits beside Full-res product/animation there — see
+   SatRadGlobePanel._fill_save_menu in frostbyte_gui.py), for the reason it
+   carries its own 🗺 door too: the globe and the flat picker take turns
+   fronting these pages, and a Generate that only existed on the picker
+   would vanish for anyone working the globe.
 
 2. A SAVED FRAME IS THE FRAME ON THE SCREEN. The save used to reach past
    the scene for the QImage the fetch handed in -- imagery and nothing
