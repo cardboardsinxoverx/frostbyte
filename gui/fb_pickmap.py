@@ -234,6 +234,14 @@ class Feature:
     # belongs to once you are over a state, so density is revealed by
     # zooming rather than by a switch nobody finds. 0 = always.
     min_zoom = 0.0
+    # And the other end of the same idea. A region box is NAVIGATION -- it
+    # says "the chart for this quarter of the world" -- and it stops meaning
+    # anything once the wheel is over one state: what a click wants there is
+    # the place under the cursor, not the quarter it sits in. A box that
+    # went on being pickable at depth ate that click, because pick_at
+    # resolves features before it will read bare map (see point mode), so a
+    # map carrying both could only ever offer one of them. 0 = no ceiling.
+    max_zoom = 0.0
 
     def __init__(self, key, label, tip="", payload=None):
         self.key = key
@@ -242,7 +250,9 @@ class Feature:
         self.payload = payload
 
     def visible_at(self, zoom):
-        return zoom >= self.min_zoom
+        if zoom < self.min_zoom:
+            return False
+        return not self.max_zoom or zoom <= self.max_zoom
 
 
 class Box(Feature):
@@ -252,11 +262,12 @@ class Box(Feature):
     kind = "box"
 
     def __init__(self, key, label, lon0, lon1, lat0, lat1, tip="",
-                 payload=None, glyph=None):
+                 payload=None, glyph=None, max_zoom=0.0):
         super().__init__(key, label, tip, payload)
         self.lon0, self.lon1 = lon0, lon1
         self.lat0, self.lat1 = lat0, lat1
         self.glyph = glyph          # "tc" draws a cyclone mark in the middle
+        self.max_zoom = float(max_zoom or 0.0)
 
     def area(self):
         return (self.lon1 - self.lon0) * (self.lat1 - self.lat0)
@@ -839,6 +850,23 @@ class PickMap(QWidget):
     def _zoom(self):
         return (self._full[1] - self._full[0]) / (self._view[1] - self._view[0])
 
+    def _boxes_live(self, zoom):
+        """True while some region box would still take a click at `zoom`.
+
+        Only the readout asks: a map with no boxes at all (Meteograms' old
+        mode, Space & Astro) has none live at any depth, which is exactly
+        the answer that makes the strip say "click drops a point" from the
+        first turn of the wheel."""
+        return any(f.kind == "box" and f.visible_at(zoom)
+                   for f in self._features)
+
+    def _zoom_now(self):
+        """How deep the map is, in the one number every `visible_at` gate is
+        written against — the globe keeps its own zoom, and a feature table
+        must not have to know which projection is up to say when its rows
+        appear."""
+        return self._gzoom if self._proj == "globe" else self._zoom()
+
     def _grat_step(self):
         if self._grat:
             return self._grat
@@ -938,6 +966,8 @@ class PickMap(QWidget):
         best, best_area = None, float("inf")
         for f in self._features:
             if f.kind == "box" and f.lon0 <= lon <= f.lon1 and f.lat0 <= lat <= f.lat1:
+                if not f.visible_at(zoom):
+                    continue      # past its ceiling: the click is the place
                 if f.area() < best_area:
                     best, best_area = f, f.area()
         return best
@@ -1139,9 +1169,19 @@ class PickMap(QWidget):
                         '<span style="color:#63798f"> &#183; drag to spin'
                         '</span>')
             zt = "%d" % round(z) if z >= 3 else "%.1f" % z
-            return ('<span style="color:#00bfff;font-weight:bold">'
-                    'zoom &#215;%s</span> &#8212; drag to spin, scroll to '
-                    'zoom, double-click for the whole globe' % zt)
+            head = ('<span style="color:#00bfff;font-weight:bold">'
+                    'zoom &#215;%s</span> &#8212; ' % zt)
+            # WHAT THE CLICK MEANS NOW, where that changed on the way in.
+            # A map carrying both region boxes and point mode hands the
+            # click to the boxes until they hit their ceiling (see
+            # Feature.max_zoom) and to the place under the cursor after --
+            # a silent handover is a map that behaves differently at two
+            # zooms for no stated reason, so the strip states it.
+            if self._point_tip is not None and not self._boxes_live(z):
+                return head + ('click drops a point · double-click for the '
+                               'whole globe')
+            return head + ('drag to spin, scroll to zoom, double-click for '
+                           'the whole globe')
         z = self._zoom()
         if not self._zoomable or z <= 1.01:
             return _esc(self._idle)
@@ -1498,6 +1538,12 @@ class PickMap(QWidget):
             p.drawPath(path)
 
     def _paint_feature(self, p, r, f, hot, glow):
+        # The zoom gate, once, for every kind. It used to live inside
+        # _paint_dot alone because dots were the only thing that had one;
+        # a box with a ceiling that still DREW at depth would be a shape
+        # the cursor walks over without it ever lighting up.
+        if not f.visible_at(self._zoom_now()):
+            return
         if f.kind == "box":
             self._paint_box(p, r, f, hot, glow)
         elif f.kind == "disc":
@@ -2032,7 +2078,7 @@ class PickMap(QWidget):
         active) -- a third meaning on one hue is not a distinction anyone can
         read at a glance."""
         f = next((x for x in self._features if x.key == self._armed), None)
-        if f is None:
+        if f is None or not f.visible_at(self._zoom_now()):
             return
         pen = QPen(_c(AMBER, 0.95), 2.0)
         pen.setDashPattern([5, 3])

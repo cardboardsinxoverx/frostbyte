@@ -1,7 +1,7 @@
 """The specialty hub's rail layout: controls in a left column, the shared
 map beside them, sections that fold.
 
-The map is ONE panel for eight sub-tabs, so each tab borrows it in turn —
+The map is ONE panel for seven sub-tabs, so each tab borrows it in turn —
 most of these tests are about that hand-off, because a map left behind in
 the wrong host is a tab with a blank right half.
 """
@@ -27,7 +27,9 @@ from PyQt6.QtGui import QMouseEvent                            # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel,     # noqa: E402
                              QPushButton, QWidget)
 
-ALL = ("Tropical", "Aviation", "Meteograms", "Space & Astro",
+# Meteograms is not here because it is not a tab any more -- its four rows
+# are Aviation's "Station Time Series" section now (see test_specialty_merge).
+ALL = ("Tropical", "Aviation", "Space & Astro",
        "Climate", "Hydrology", "Snow")
 
 
@@ -273,10 +275,31 @@ def test_the_dense_tab_folds_all_but_its_first_section(win):
 
 def test_a_sparse_tab_is_left_open(win):
     """Four rows fit the column with room over; folding them would hide
-    something for no reason."""
-    for name in ("Space & Astro", "Climate", "Aviation"):
+    something for no reason.
+
+    Aviation was on this list until the Meteograms rows moved in and took
+    it to seven blocks. It is pinned by the test below instead — which is
+    the same promise, kept the only way a dense tab can keep it."""
+    for name in ("Space & Astro", "Climate"):
         for _h, b in _sections(win._specialty_rail_cards[name]):
             assert not b.isHidden(), name
+
+
+def test_the_merge_folded_only_what_it_brought(win):
+    """Aviation went from three blocks to seven when Meteograms folded into
+    it, which is over the line where _collapsify_rail starts closing
+    sections. Where that fold LANDS is the whole question: a merge that
+    hides a row somebody was already using every day has charged the people
+    who were here first for a convenience they did not ask for. So the
+    rows Aviation already had are one open section, and the four that
+    arrived are the one that starts closed."""
+    secs = _sections(win._specialty_rail_cards["Aviation"])
+    assert len(secs) == 2, "Aviation is two sections: what flies, and what logs"
+    assert not secs[0][1].isHidden(), \
+        "the rows Aviation already had must not start folded"
+    assert secs[1][1].isHidden(), "the arrivals start folded"
+    labels = [lab for _row, lab, _fn, _gate in win._run_rows["Aviation"]]
+    assert labels[:3] == ["Skew-T", "Cross-section", "AIR/SIGMETs"], labels
 
 
 def test_a_section_folds_and_unfolds_on_click(win):

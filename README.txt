@@ -144,9 +144,9 @@ docs/userguide/frostbyte_userguide.pdf.
                       background for every live NHC and JTWC storm.
                     - Aviation : Skew-T soundings (analysis, observed and
                       forecast), cross-sections along a route you type or
-                      draw on a map, and the AIRMET/SIGMET hazard map.
-                    - Meteograms : observed and forecast meteograms, the GEFS
-                      ensemble plume, and wind roses.
+                      draw on a map, the AIRMET/SIGMET hazard map, and one
+                      station along the clock -- observed and forecast
+                      meteograms, the GEFS ensemble plume, and wind roses.
                     - Space & Astro : sun and moon, aurora, the space-weather
                       dashboard, and HF radio propagation.
                     - Climate : MJO, ENSO, AO/NAO/PNA, and anomaly maps.

@@ -155,9 +155,25 @@ SPECIALTY_EXTENT = WORLD_EXTENT
 _CONUS_VIEW = (-127, -64, 22, 52)
 
 
-def _set(label, box, combo, value, rows, tip):
+# WHERE A REGION BOX STOPS BEING THE ANSWER.
+#
+# Aviation's map carries both kinds of question at once: four region boxes
+# that aim the AIR/SIGMET chart at a quarter of the world, and a point mode
+# that fills the meteogram rows with the spot under the cursor. pick_at
+# resolves features before it will read bare map, so without a ceiling the
+# boxes would eat every click inside CONUS, the Atlantic, the W Pacific and
+# the EPAC -- which is most of the places you would ever want a meteogram.
+#
+# The ceiling is the SAME number the sounding dots come in at
+# (WeatherLauncherApp._RAOB_ZOOM), so the map has one threshold rather than
+# two: out here it is a chart of regions, and from the moment the stations
+# appear it is a chart of places. test_specialty_merge pins them together.
+STATION_ZOOM = 1.8
+
+
+def _set(label, box, combo, value, rows, tip, max_zoom=0.0):
     """A box that aims one combo at one value."""
-    return dict(label=label, box=box, tip=tip,
+    return dict(label=label, box=box, tip=tip, max_zoom=max_zoom,
                 payload={"kind": "set", "combo": combo, "value": value,
                          "rows": rows})
 
@@ -281,37 +297,39 @@ SPECIALTY_MODES = {
         projection="globe", center=(30, -90),
         boxes=[
             _set("CONUS", (-125, -66, 24, 50), "airsig_region", "conus",
-                 ["airsig"], "AIR/SIGMET region → conus"),
+                 ["airsig"], "AIR/SIGMET region → conus", STATION_ZOOM),
             _set("ATLANTIC", (-70, 0, 8, 50), "airsig_region", "atlantic",
-                 ["airsig"], "AIR/SIGMET region → atlantic"),
+                 ["airsig"], "AIR/SIGMET region → atlantic", STATION_ZOOM),
             # The product's own frame (airsigmet_map REGIONS['pacific'] is
             # the W Pacific, 100E–180). This box once sat over Alaska and
             # the NE Pacific — a click there launched a chart of the other
             # side of the ocean.
             _set("PACIFIC", (100, 180, -20, 55), "airsig_region", "pacific",
-                 ["airsig"], "AIR/SIGMET region → pacific (W Pacific chart)"),
+                 ["airsig"], "AIR/SIGMET region → pacific (W Pacific chart)",
+                 STATION_ZOOM),
             _set("EPAC", (-140, -80, 0, 30), "airsig_region", "epac",
-                 ["airsig"], "AIR/SIGMET region → epac"),
+                 ["airsig"], "AIR/SIGMET region → epac", STATION_ZOOM),
         ],
         discs=[],
         badges=[dict(label="GLOBAL", tip="AIR/SIGMET region → global",
                      payload={"kind": "set", "combo": "airsig_region",
                               "value": "global", "rows": ["airsig"]})],
-        point=None,
+        # THE METEOGRAM HALF, since the two tabs became one. Zoom in past
+        # the region boxes (STATION_ZOOM) and bare map fills the two rows
+        # that take any point on earth; a sounding dot fills the rest of
+        # them by name. The targets are the same two the Meteograms mode
+        # carried when it was its own tab, so nothing about what a dropped
+        # point MEANS changed -- only where the rows it fills now live.
+        point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],
+                   rows=["fcst_meteo", "gefs_plume"],
+                   tip="drop a point → fills Fcst Meteo + Ens Plume lat/lon"),
         # Tightened to the strip's own width. Naming the station plots cost
         # this line 235 px more than the narrowest window that ships can
         # show, and the tail is the half that gets clipped — so the map's
         # newest trick was the part nobody would have read.
         idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click aims "
-             "the row, right-click the bulletin; zoom for soundings and "
-             "station plots, a region to fly there"),
-    "Meteograms": dict(
-        view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
-        point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],
-                   rows=["fcst_meteo", "gefs_plume"],
-                   tip="drop a point → fills Fcst Meteo + Ens Plume lat/lon"),
-        idle="METEOGRAMS — click anywhere to fill Fcst Meteo + Ens Plume with "
-             "that lat/lon"),
+             "the row, right-click the bulletin; zoom for soundings, "
+             "station plots and meteogram points"),
     "Space & Astro": dict(
         view=WORLD_EXTENT, grat=30, boxes=[],
         discs=[dict(label="AURORA N", lat=75.5,
@@ -417,8 +435,8 @@ SPECIALTY_MODES = {
 CHIP_TIPS = {
     "Tropical": "storm tracker · TC diagnostics · recon · outlook / shear / SST "
                 "· waves · meso models",
-    "Aviation": "Skew-T soundings · route cross-sections · AIR/SIGMET hazard map",
-    "Meteograms": "observed & forecast meteograms · GEFS 31-member ensemble plume",
+    "Aviation": "Skew-T soundings · route cross-sections · AIR/SIGMET hazard "
+                "map · station meteograms, ensemble plumes and wind roses",
     "Space & Astro": "sun & moon · aurora discs · space-weather dashboard · HF "
                      "propagation",
     "Climate": "MJO phase · ENSO monitor · AO/NAO/PNA · anomaly maps",

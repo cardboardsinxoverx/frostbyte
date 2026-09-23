@@ -2214,10 +2214,10 @@ SPECIALTY_SUBTAB_HINTS = {
                 "not a re-rendered product — and sends it to the Preview "
                 "tab, where \U0001f4be Save files it.",
     "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
-                "model forecast) and model cross-sections along a route.",
-    "Meteograms": "Meteograms — time series for one point: observed history, model "
-                  "forecast, GEFS ensemble plumes, and the wind-rose "
-                  "climatology for a station.",
+                "model forecast), model cross-sections along a route, the "
+                "AIR/SIGMET hazard map, and one station along the clock: "
+                "observed history, model forecast, GEFS ensemble plumes and "
+                "the wind-rose climatology.",
     "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
                      "disc, space weather and HF propagation.",
     "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
@@ -16267,7 +16267,7 @@ class WeatherLauncherApp(QMainWindow):
                    "radar mosaics")
         self.setup_sat_radar_tab()
         _boot_step("tab:specialty", "Building Specialty Plots…",
-                   "Tropical, Aviation, Meteograms, Space & Astro, Climate, "
+                   "Tropical, Aviation, Space & Astro, Climate, "
                    "Hydrology, Snow, Damage Reports")
         self.setup_specialty_plots_tab()
         _boot_step("tab:rest", "Building Utilities, Guides and Settings…",
@@ -35361,7 +35361,8 @@ class WeatherLauncherApp(QMainWindow):
         features = [fb_pickmap.Box(b.get("key", b["label"]), b["label"],
                                    *b["box"], tip=b["tip"],
                                    payload=b["payload"],
-                                   glyph=b.get("glyph"))
+                                   glyph=b.get("glyph"),
+                                   max_zoom=b.get("max_zoom", 0.0))
                     for b in mode["boxes"]]
         features += [fb_pickmap.Disc(d["label"], d["label"], d["lat"],
                                      tip=d["tip"], payload=d["payload"],
@@ -35492,6 +35493,12 @@ class WeatherLauncherApp(QMainWindow):
     # ~1350 BUFKIT sites are the NWS BUFR list -- an airport apiece, soup at
     # any scale wider than a state. Both stay off the world view, which is
     # about the hazards.
+    #
+    # _RAOB_ZOOM is also the depth at which the region boxes hand the click
+    # over to the place under the cursor -- one threshold for the whole map,
+    # not two (fb_pickmap_data.STATION_ZOOM, pinned by test_specialty_merge).
+    # Kept as a literal rather than read from that module because the module
+    # is an optional import: the tab is meant to survive without it.
     _RAOB_ZOOM = 1.8
     _BUFKIT_ZOOM = 4.0
 
@@ -35541,13 +35548,86 @@ class WeatherLauncherApp(QMainWindow):
                     continue
                 dots.append(fb_pickmap.Dot(
                     "sk:" + code, code, lon, lat, color=rgb, min_zoom=zoom,
-                    tip="%s · %s — click for a %s sounding · right-click "
-                        "for the current obs" % (place, what, kind.lower()),
+                    tip="%s · %s — click for a %s sounding and the time "
+                        "series · right-click for the current obs"
+                        % (place, what, kind.lower()),
                     payload={"kind": "skewt", "code": code, "type": kind,
                              "icao": (row[3] if len(row) > 3 else "") or code,
                              "lat": lat, "lon": lon, "place": place}))
         self._skewt_dots = dots
         return dots
+
+    # -- one dot, four rows -----------------------------------------------
+    def _metar_station_codes(self):
+        """The ICAOs that can answer for a station's OBSERVED history, as a
+        set — the same US/CA catalog that fills the meteogram and wind-rose
+        completers, so the map can only put a code in those fields that the
+        field itself would have offered you.
+
+        Built once. It is a list of a few thousand strings and the answer
+        does not change while the app is up."""
+        codes = getattr(self, "_metar_codes", None)
+        if codes is not None:
+            return codes
+        try:
+            import sector_map as SM
+            codes = frozenset(c.strip().upper()
+                              for c in SM._airport_catalog()[0] if c)
+        except Exception:                                     # noqa: BLE001
+            codes = frozenset()
+        self._metar_codes = codes
+        return codes
+
+    def _aim_time_series(self, d):
+        """Fill the Station Time Series rows from a picked sounding site.
+
+        WHY THIS IS NOT ONE setText FOR ALL FOUR. The rows do not take the
+        same kind of answer, and the difference is the same one the Skew-T
+        type combo already respects: a BUFKIT site is a point NCEP writes
+        model profiles for, and asking it for an observed METAR history
+        comes back empty. So:
+
+          Fcst Meteo / Ens Plume   gridded products, so ANY point on earth
+                                   is a real answer. They get the ICAO when
+                                   it is a station you could have typed, and
+                                   the dot's own lat/lon when it is not.
+          Meteogram / Windrose     read a station's archive by name. They
+                                   are filled ONLY for a code in the METAR
+                                   catalog, and left alone otherwise —
+                                   leaving a field as it was is honest;
+                                   filling it with a code whose history does
+                                   not exist is a run that fails later for a
+                                   reason the map caused.
+
+        Nothing is launched and no row is flashed here: this is the quiet
+        half of a click whose loud half is the Skew-T row lighting up. It
+        does UNFOLD, though — these four sit in the section _collapsify_rail
+        starts closed, and a click that fills four fields nobody can see is
+        the app's oldest complaint back again ("I searched for it, it took
+        me to the tab, and it is not there").
+        """
+        icao = str(d.get("icao") or d.get("code") or "").strip().upper()
+        known = icao and icao in self._metar_station_codes()
+        try:
+            here = "%g/%g" % (float(d["lat"]), float(d["lon"]))
+        except (KeyError, TypeError, ValueError):
+            here = ""
+        point = icao if known else here
+        if point:
+            for name in ("fcst_meteo_loc", "gefs_plume_loc"):
+                entry = getattr(self, name, None)
+                if entry is not None:
+                    entry.setText(point)
+        if known:
+            for name in ("meteogram_icao", "windrose_icao"):
+                entry = getattr(self, name, None)
+                if entry is not None:
+                    entry.setText(icao)
+        for name in ("meteogram_icao", "windrose_icao", "fcst_meteo_loc",
+                     "gefs_plume_loc"):
+            entry = getattr(self, name, None)
+            if entry is not None:
+                self._unfold_sections(entry)
 
     # -- what the airports are reporting ----------------------------------
     def _specialty_station_obs(self):
@@ -36587,6 +36667,7 @@ class WeatherLauncherApp(QMainWindow):
             want = d.get("type", "")
             if combo is not None and combo.findText(want) >= 0:
                 combo.setCurrentText(want)
+            self._aim_time_series(d)
             row = getattr(self, "_specialty_named_rows", {}).get("skewt")
             if row is not None:
                 self._flash_row(row)
@@ -37972,7 +38053,7 @@ class WeatherLauncherApp(QMainWindow):
         # Space & Astro first because it is the worst offender for wasted
         # height and small enough to prove the reflow. Tropical is thirteen
         # rows and several of them are wide; it wants its own pass.
-        self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
+        self._specialty_rail_tabs = ("Tropical", "Aviation",
                                      "Space & Astro", "Climate",
                                      "Hydrology", "Snow", "Damage Reports")
         # TWO REGISTRIES, and the difference matters.
@@ -38013,7 +38094,10 @@ class WeatherLauncherApp(QMainWindow):
         # what the atmosphere is doing. This one is the only product in the
         # app that answers what DID happen, and it reads as the end of that
         # sequence rather than the middle of it.
-        for name in ("Tropical", "Aviation", "Meteograms",
+        # SEVEN, NOT EIGHT. Meteograms folded into Aviation -- see the
+        # "Station Time Series" section there for why the four rows moved
+        # and why the tab they came from did not survive the move.
+        for name in ("Tropical", "Aviation",
                      "Space & Astro", "Climate", "Hydrology", "Snow",
                      "Damage Reports"):
             sp = QWidget()
@@ -38061,8 +38145,39 @@ class WeatherLauncherApp(QMainWindow):
             sub.addTab(sp, name.replace("&", "&&"))
             sub_pages[name] = spl
 
-        # --- Aviation: Skew-T + Cross-section ---
+        # --- Aviation: soundings, routes, hazards, station time series ----
+        #
+        # WHY THE METEOGRAMS TAB IS IN HERE. It was its own sub-tab, four
+        # rows beside a world map that could do one thing: drop a point.
+        # Everything that would have made that map worth its half of the
+        # screen -- a station network you zoom into, live obs riding the
+        # dots, right-click for the raw report -- already existed HERE,
+        # built for the soundings. Two tabs were asking the same question
+        # ("which station, and where is it?") and only one of them had been
+        # given an instrument to answer it with.
+        #
+        # Kept under the name AVIATION rather than something broader, at
+        # Evan's call: "only aviation people would really know a windrose
+        # is useful for them, other than a military intelligence
+        # battalion." The people who want these plots are the people who
+        # already look here.
+        #
+        # TWO sections, and the split is where it is for a reason that has
+        # nothing to do with taxonomy. Seven blocks in a 268px column is
+        # past _collapsify_rail's threshold, so the tab now folds every
+        # section but the first -- and if the fold landed anywhere higher,
+        # the merge would have taken a row that was on screen yesterday
+        # (the AIR/SIGMET map) and put it behind a click. So everything
+        # Aviation already had stays in section one, together and open, and
+        # the four rows that arrived are the section that starts folded.
+        # They open themselves the moment the map aims one of them -- see
+        # _flash_row and _aim_time_series, both of which unfold.
         avn = sub_pages["Aviation"]
+        avn.addWidget(_section_header(
+            "Flight Weather",
+            "The vertical slice and what is advised against: a station's "
+            "sounding, a cross-section cut along a route, and the AWC's "
+            "active AIRMETs and SIGMETs."))
         r = _hrow(avn, flow=True)
         r.addWidget(_bold("Skew-T"))
         # Analysis leads and is the default: it plots forecast hour 0 of the
@@ -38179,6 +38294,89 @@ class WeatherLauncherApp(QMainWindow):
         self._register_run_row("Aviation", r.parentWidget(), "AIR/SIGMETs",
                                self.on_run_airsigmet)
         self._specialty_named_rows["airsig"] = r.parentWidget()
+
+        # --- Station Time Series (was the Meteograms sub-tab) -------------
+        # All four are "one station, plotted over time" and all four are
+        # aimed by the same map beside them: a sounding dot fills the ICAO
+        # rows by name, bare map past STATION_ZOOM fills the two that take
+        # any point on earth. See _on_specialty_action's "skewt" branch for
+        # which of them a dot can honestly fill.
+        avn.addWidget(_section_header(
+            "Station Time Series",
+            "One place, along the clock — what a station has observed, what "
+            "the models say next, how much the ensemble disagrees, and the "
+            "wind climatology behind all of it."))
+        met = sub_pages["Aviation"]
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Meteogram"))
+        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
+        _LazyCompleter(self.meteogram_icao, _airport_items, self)
+        met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
+        met_map_b.setToolTip("Pick the station on a map — nearest site to the "
+                             "cursor lights up, click to select")
+        r.addWidget(met_map_b)
+        self.meteogram_hours = _entry("Hours (0=latest)", width=120); r.addWidget(self.meteogram_hours)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Meteogram",
+                               self.on_run_meteogram)
+
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Fcst Meteo"))
+        self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.fcst_meteo_loc)
+        _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
+        self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Forecast meteogram",
+                               self.on_run_fcst_meteogram)
+        self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
+
+        # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
+        # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
+        # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Ens Plume"))
+        self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.gefs_plume_loc)
+        _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
+        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
+        r.addWidget(self.gefs_plume_hours)
+        gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Ensemble plume",
+                               self.on_run_gefs_plume)
+        self._specialty_named_rows["gefs_plume"] = r.parentWidget()
+
+        # --- Windrose ---
+        # It had a whole sub-tab to itself once, then joined the meteograms
+        # (all four are "one station, plotted over time", and the wind rose
+        # is simply the climatological end of that range), and came here
+        # with them. It is the row that argues hardest for the AVIATION
+        # name over a broader one -- Evan: "only aviation people would
+        # really know a windrose is useful for them, other than a military
+        # intelligence battalion." Kept as its own titled block through
+        # both moves, so nothing about the row itself has ever changed.
+        wind = sub_pages["Aviation"]
+        r = _hrow(wind, flow=True)
+        r.addWidget(_bold("Windrose"))
+        self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
+        _LazyCompleter(self.windrose_icao, _airport_items, self)
+        wr_map_b = _btn("🗺", self.on_windrose_map, width=32, kind="outline")
+        wr_map_b.setToolTip("Pick the station on a map")
+        r.addWidget(wr_map_b)
+        self.windrose_start = _entry("Start YYYY-MM-DD", width=110); r.addWidget(self.windrose_start)
+        self._wire_date_entry(self.windrose_start, "%Y-%m-%d")
+        r.addWidget(self._date_btn(self.windrose_start, "%Y-%m-%d"))
+        self.windrose_end = _entry("End YYYY-MM-DD", width=110); r.addWidget(self.windrose_end)
+        self._wire_date_entry(self.windrose_end, "%Y-%m-%d")
+        r.addWidget(self._date_btn(self.windrose_end, "%Y-%m-%d"))
+        self.windrose_source = _combo(["asos", "model", "era5", "blend"], "asos", width=90)
+        r.addWidget(self.windrose_source)
+        self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
+        self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Windrose",
+                               self.on_run_windrose)
 
         # --- Tropical --------------------------------------------------
         # Three titled sections, in workflow order: products aimed at ONE
@@ -38767,78 +38965,6 @@ class WeatherLauncherApp(QMainWindow):
                                self.on_run_gfswave)
         self._specialty_basin_rows.append(r.parentWidget())
         self._specialty_named_rows["waves"] = r.parentWidget()
-
-        # --- Meteograms ---
-        met = sub_pages["Meteograms"]
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Meteogram"))
-        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
-        _LazyCompleter(self.meteogram_icao, _airport_items, self)
-        met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
-        met_map_b.setToolTip("Pick the station on a map — nearest site to the "
-                             "cursor lights up, click to select")
-        r.addWidget(met_map_b)
-        self.meteogram_hours = _entry("Hours (0=latest)", width=120); r.addWidget(self.meteogram_hours)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Meteogram",
-                               self.on_run_meteogram)
-
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Fcst Meteo"))
-        self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.fcst_meteo_loc)
-        _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
-        self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Forecast meteogram",
-                               self.on_run_fcst_meteogram)
-        self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
-
-        # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
-        # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
-        # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Ens Plume"))
-        self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.gefs_plume_loc)
-        _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
-        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
-        r.addWidget(self.gefs_plume_hours)
-        gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Ensemble plume",
-                               self.on_run_gefs_plume)
-        self._specialty_named_rows["gefs_plume"] = r.parentWidget()
-
-        # --- Windrose (lives on Meteograms) ---
-        # A whole sub-tab for one row, and the only one of the eight whose
-        # map mode was empty -- no boxes, no discs, no point mode -- so the
-        # tab was a single row of pickers beside a world map that did
-        # nothing. It belongs with the meteograms: all four are "one station,
-        # plotted over time", and the wind rose is simply the climatological
-        # end of that range. Kept as its own titled block, so nothing about
-        # the row itself changed.
-        wind = sub_pages["Meteograms"]
-        r = _hrow(wind, flow=True)
-        r.addWidget(_bold("Windrose"))
-        self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
-        _LazyCompleter(self.windrose_icao, _airport_items, self)
-        wr_map_b = _btn("🗺", self.on_windrose_map, width=32, kind="outline")
-        wr_map_b.setToolTip("Pick the station on a map")
-        r.addWidget(wr_map_b)
-        self.windrose_start = _entry("Start YYYY-MM-DD", width=110); r.addWidget(self.windrose_start)
-        self._wire_date_entry(self.windrose_start, "%Y-%m-%d")
-        r.addWidget(self._date_btn(self.windrose_start, "%Y-%m-%d"))
-        self.windrose_end = _entry("End YYYY-MM-DD", width=110); r.addWidget(self.windrose_end)
-        self._wire_date_entry(self.windrose_end, "%Y-%m-%d")
-        r.addWidget(self._date_btn(self.windrose_end, "%Y-%m-%d"))
-        self.windrose_source = _combo(["asos", "model", "era5", "blend"], "asos", width=90)
-        r.addWidget(self.windrose_source)
-        self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
-        self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Windrose",
-                               self.on_run_windrose)
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
         # arctic_polar.py) moved to the regional launcher's POLAR section
