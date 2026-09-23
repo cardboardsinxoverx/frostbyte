@@ -5043,6 +5043,13 @@ class RangeSlider(QWidget):
         super().__init__()
         self._lo, self._hi, self._step = lo, hi, step
         self._a, self._b = lo, hi
+        # The hour the top handle was PUT on, or None for "the end of the
+        # run". A handle sitting on the cap means the whole run, and it rides
+        # the cap when the model changes: browsing RRFS (F060) and then
+        # picking the GFS used to leave the window at 60 until 384 was typed
+        # by hand. Any other hour is remembered, so a 0-48 window that a
+        # short model clamped to 18 comes back as 48 on a longer one.
+        self._want_b = None
         self._pad = 12
         self._accent = accent or C("cyan")
         self.setFixedSize(width, height)
@@ -5078,6 +5085,7 @@ class RangeSlider(QWidget):
             self._a = min(v, self._b)
         else:
             self._b = max(v, self._a)
+        self._note_want()
         self.update()
         if callable(self.changed):
             try:
@@ -5123,13 +5131,17 @@ class RangeSlider(QWidget):
     def get(self):
         return self._a, self._b
 
+    def _note_want(self):
+        self._want_b = None if self._b >= self._hi else self._b
+
     def set_range(self, lo, hi, step=None):
         self._lo, self._hi = lo, hi
         if step:
             self._step = step
         snap = lambda v: int(round(v / self._step)) * self._step
         self._a = max(lo, min(snap(self._a), hi))
-        self._b = max(self._a, min(snap(self._b), hi))
+        self._b = max(self._a, hi if self._want_b is None
+                      else min(snap(self._want_b), hi))
         self.update()
 
     def set_handles(self, a, b, step=None):
@@ -5158,6 +5170,7 @@ class RangeSlider(QWidget):
             else:
                 a = max(lo, b - self._step)
         self._a, self._b = a, b
+        self._note_want()
         self.update()
         if callable(self.changed):
             try:

@@ -1517,6 +1517,29 @@ def test_the_range_slider_setter_snaps_clamps_and_tells_the_card(win):
         rng.set_handles(0, 48)
 
 
+def test_a_full_run_window_follows_the_model_to_a_longer_one(win):
+    """Evan, 2026-09-23: browse RRFS, pick the GFS, and the window still
+    stopped at F060 until 384 was typed. A handle on the cap means the whole
+    run and rides it; any other hour is kept, up to the new cap."""
+    win.fcst_region.setCurrentText("CONUS")
+    model, rng = win.fcst_model.currentText(), win.fcst_rng
+    try:
+        rng.set_range(0, 384, 6)
+        rng.set_handles(0, 384)
+        win.fcst_model.setCurrentText("RRFS")
+        assert rng.get() == (0, 60)
+        win.fcst_model.setCurrentText("GFS")
+        assert rng.get() == (0, 384), "the window stayed at the short model's end"
+        rng.set_handles(0, 48)
+        win.fcst_model.setCurrentText("HRRR")          # Latest: F018
+        assert rng.get() == (0, 18)
+        win.fcst_model.setCurrentText("GFS")
+        assert rng.get() == (0, 48), "a picked hour is not the end of the run"
+    finally:
+        win.fcst_model.setCurrentText(model)
+        rng.set_handles(0, 48)
+
+
 def test_saving_an_hour_keeps_the_full_frame(page, tmp_path, monkeypatch):
     """💾 on the page keeps the hour on screen — the PNG the engine wrote,
     never the proxy the page draws."""
