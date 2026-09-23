@@ -791,7 +791,7 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
             _add(f"recon:{sid}", f"Aircraft recon · {pretty}", "recon",
                  "tc_recon",
                  ["plot", "--basin", "atl" if basin == "AL" else "epac",
-                  "--product", "both", "--storm", sid],
+                  "--product", "live", "--storm", sid],
                  [], REFRESH_RECON_S, band + 5,
                  nothing_refresh_s=REFRESH_RECON_NOTHING_S)
 

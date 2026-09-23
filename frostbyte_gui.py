@@ -38472,7 +38472,8 @@ class WeatherLauncherApp(QMainWindow):
         self.recon_storm = _entry("storm filter (opt.: ERIN, AL05)", width=170)
         r.addWidget(self.recon_storm)
         self.recon_product = _combo(["Track Map + Time Series", "Track Map",
-                                     "Time Series", "Dropsonde Skew-Ts",
+                                     "Time Series", "Close-in Recent Obs",
+                                     "Dropsonde Skew-Ts",
                                      "Drop Composite Sheet", "Everything"],
                                     "Track Map + Time Series", width=180)
         self.recon_product.setToolTip(
@@ -38481,6 +38482,12 @@ class WeatherLauncherApp(QMainWindow):
             "Saffir-Simpson scale, vortex fixes, dropsonde splash points.\n"
             "Time series — FL/peak/SFMR winds, extrap pressure/D-value + height, "
             "T/Td + rain rate.\n"
+            "Close-in Recent Obs — the aircraft's last 30 min up close: a barb "
+            "every minute tagged with its extrap sfc pressure (lowest boxed "
+            "red), peak wind called out, aircraft position/heading/ground "
+            "speed, range to the last fix, and a wind/pressure strip chart of "
+            "the same half hour. The rota rebuilds it every 20 min while a "
+            "plane is on station.\n"
             "Dropsonde Skew-Ts — themed sounding per drop (newest 8).\n"
             "Drop Composite Sheet — every sonde of the mission as mini skew-Ts "
             "on one page, common frame (built for ~30-drop G-IV flights).\n"
@@ -40637,6 +40644,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         basin = {"Atlantic": "atl", "E. Pacific": "epac"}.get(
             self.recon_basin.currentText(), "both")
         product = {"Track Map": "map", "Time Series": "ts",
+                   "Close-in Recent Obs": "closeup",
                    "Dropsonde Skew-Ts": "drops", "Drop Composite Sheet": "sheet",
                    "Everything": "all"}.get(
             self.recon_product.currentText(), "both")

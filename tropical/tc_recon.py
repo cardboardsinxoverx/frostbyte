@@ -14,10 +14,13 @@ transmit every 10 minutes while on station:
   plot                 Render the products for one mission (default: the most
                        recently reporting one): a storm-centered FLIGHT-TRACK
                        MAP (wind barbs + SFMR dots colored on the house
-                       Saffir-Simpson palette, vortex-fix markers) and a
+                       Saffir-Simpson palette, vortex-fix markers), a
                        TIME-SERIES dashboard (FL/peak/SFMR winds, extrapolated
                        surface pressure or D-value + geopotential height,
-                       temp/dewpoint + SFMR rain rate).
+                       temp/dewpoint + SFMR rain rate), and a CLOSE-IN of the
+                       aircraft's last half hour (every-minute barbs, each
+                       tagged with its extrapolated surface pressure, the
+                       lowest boxed red, plus a wind/pressure strip chart).
 
 Data sources (all public, no auth -- same host the NHC recon page reads):
   - HDOB:  https://www.nhc.noaa.gov/archive/recon/<YYYY>/AHONT1/  (Atlantic, URNT15)
@@ -1943,30 +1946,8 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
                           alpha=0.80, edgecolor=GLASS_ACCENT, linewidth=1.4))
 
     # Wind colorbar along the bottom margin with category labels above it.
-    cb_x_in, cb_w_in = left_in, 5.6
-    cb_y_in, cb_h_in = 0.50, 0.18
-    cax = fig.add_axes([cb_x_in / fig_width, cb_y_in / fig_height,
-                        cb_w_in / fig_width, cb_h_in / fig_height])
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
-    cb = fig.colorbar(sm, cax=cax, orientation="horizontal", extend="max",
-                      extendfrac=0.05)
-    cb.set_ticks(WIND_BOUNDS)
-    cb.set_ticklabels([f"{b:g}" for b in WIND_BOUNDS])
-    cb.ax.tick_params(colors="white", labelsize=9, length=3)
-    for t in cb.ax.get_xticklabels():
-        t.set_fontweight("bold"); t.set_path_effects(LINE_OUTLINE)
-    cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(1.4)
-    cax.set_xlabel("Wind speed (kt) — FL barbs & SFMR surface dots", fontsize=9.5,
-                   fontweight="bold", color=GLASS_ACCENT, labelpad=4)
-    cax.xaxis.label.set_path_effects(TEXT_OUTLINE)
-    nb = len(WIND_COLORS)
-    for i, lab in enumerate(WIND_LABELS):
-        if not lab:
-            continue
-        fig.text((cb_x_in + cb_w_in * (i + 0.5) / nb) / fig_width,
-                 (cb_y_in + cb_h_in + 0.09) / fig_height, lab, ha="center",
-                 va="bottom", fontsize=8, fontweight="bold", color=WIND_COLORS[i],
-                 path_effects=LINE_OUTLINE)
+    _draw_wind_colorbar(fig, left_in, 0.50, 5.6, 0.18,
+                        "Wind speed (kt) — FL barbs & SFMR surface dots")
 
     fig.text(ax_x0 + ax_w, 0.16 / fig_height,
              "Data: NOAA / USAF 53rd WRS aircraft reconnaissance — "
@@ -1988,6 +1969,639 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
             pass
     out = os.path.join(_mission_outdir(mi, out_dir),
                        f"recon_map_{mi.slug}_{mi.t1:%Y%m%d_%H%M}Z.png")
+    fig.savefig(out, dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"✅ Generated {out}")
+    return out
+
+
+def _draw_wind_colorbar(fig, x_in, y_in, w_in, h_in, label):
+    """The house wind colorbar (Saffir-Simpson bins, category names above it)
+    at an inch-anchored slot along the bottom margin. Shared by the track map
+    and the close-in so the two read off one key."""
+    fig_width, fig_height = fig.get_size_inches()
+    cmap, norm = wind_cmap()
+    cax = fig.add_axes([x_in / fig_width, y_in / fig_height,
+                        w_in / fig_width, h_in / fig_height])
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    cb = fig.colorbar(sm, cax=cax, orientation="horizontal", extend="max",
+                      extendfrac=0.05)
+    cb.set_ticks(WIND_BOUNDS)
+    cb.set_ticklabels([f"{b:g}" for b in WIND_BOUNDS])
+    cb.ax.tick_params(colors="white", labelsize=9, length=3)
+    for t in cb.ax.get_xticklabels():
+        t.set_fontweight("bold"); t.set_path_effects(LINE_OUTLINE)
+    cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(1.4)
+    cax.set_xlabel(label, fontsize=9.5, fontweight="bold", color=GLASS_ACCENT,
+                   labelpad=4)
+    cax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+    nb = len(WIND_COLORS)
+    for i, lab in enumerate(WIND_LABELS):
+        if not lab:
+            continue
+        fig.text((x_in + w_in * (i + 0.5) / nb) / fig_width,
+                 (y_in + h_in + 0.09) / fig_height, lab, ha="center",
+                 va="bottom", fontsize=8, fontweight="bold", color=WIND_COLORS[i],
+                 path_effects=LINE_OUTLINE)
+    return cax
+
+
+# =============================================================================
+#  Product 1b: close-in of the aircraft's recent observations
+# =============================================================================
+# The track map answers "what did the whole flight see"; this answers "what is
+# the aircraft looking at RIGHT NOW". A window a few tenths of a degree across
+# holds the last CLOSEUP_MINUTES of obs, a barb every minute (the full map keeps
+# one in ten), and each barb carries its extrapolated surface pressure -- the
+# number that falls, bottoms out and rises again as the plane crosses the eye.
+# The lowest pressure in the window is boxed in red: on a P-3 that box is the
+# center crossing, minutes before the vortex message is composed. A strip chart
+# under the map runs the same half hour as wind and pressure against time, so
+# the RATE of the fall is visible and not just the labels.
+CLOSEUP_MINUTES = 30
+CLOSEUP_MAX_BARBS = 32          # ~one a minute over a 30-min window of 30-s obs
+CLOSEUP_FLOOR_DEG = 0.35        # narrowest window; a P-3 covers ~1.7° in 30 min
+
+
+def _bearing_deg(lat1, lon1, lat2, lon2):
+    """Initial great-circle bearing, degrees true, from point 1 to point 2."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
+
+
+def _gc_nmi(lat1, lon1, lat2, lon2):
+    """Great-circle distance in nautical miles."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    h = (math.sin((p2 - p1) / 2.0) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2)
+    return 2.0 * 3440.065 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _closeup_window(mi, minutes=CLOSEUP_MINUTES):
+    """Pick the obs of the close-in.
+
+    Returns {"idx": indices into mi.obs, "left_station": bool} or
+    {"why": reason}. The window is the last `minutes` of position-good obs
+    ending at the newest ob -- or, once the aircraft has left station, at its
+    last on-station ob, so an archived flight shows its final pass and not the
+    descent into base. A ground check has nothing to close in on."""
+    a = mi.arrays()
+    ok = a["pos_ok"] & np.isfinite(a["lat"]) & np.isfinite(a["lon"])
+    if ok.sum() < 3:
+        return {"why": "has too few positioned obs for a close-in"}
+    if mission_is_ground_check(mi):
+        return {"why": "is a ground check on deck, nothing to close in on"}
+    good = np.where(ok)[0]
+    onstn = _onstation_mask(mi, a["lat"][ok], a["lon"][ok])
+    end = int(good[-1])
+    left_station = False
+    if onstn is not None and not onstn[-1]:
+        end = int(good[np.where(onstn)[0][-1]])
+        left_station = True
+    t_end = a["t"][end]
+    t_start = t_end - timedelta(minutes=minutes)
+    idx = np.array([i for i in good if t_start <= a["t"][i] <= t_end], dtype=int)
+    if len(idx) < 3:
+        return {"why": f"has too few obs in its last {minutes} min"}
+    return {"idx": idx, "left_station": left_station}
+
+
+def _closeup_extent(lats, lons, floor_deg=CLOSEUP_FLOOR_DEG):
+    """([x0, x1, y0, y1], lon_unwrapped, ref) hugging the window's obs: 14 %
+    padding, a span floor for a plane that has barely moved, and a display
+    aspect held between 0.75 and 1.25 so the frame stays near-square."""
+    ref = float(np.median(lons))
+    lon_u = _unwrap_lon(lons, ref)
+    x0, x1 = float(lon_u.min()), float(lon_u.max())
+    y0, y1 = float(lats.min()), float(lats.max())
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    sx = max((x1 - x0) * 1.28, floor_deg)
+    sy = max((y1 - y0) * 1.28, floor_deg)
+    asp = sx / sy
+    if asp < 0.75:
+        sx = sy * 0.75
+    elif asp > 1.25:
+        sy = sx / 1.25
+    return ([cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2], lon_u, ref)
+
+
+def _local_heading(lats, lons, i, reach=2):
+    """Degrees true the track is running at ob i, from its neighbors."""
+    j0, j1 = max(0, i - reach), min(len(lats) - 1, i + reach)
+    if j1 == j0:
+        return float("nan")
+    return _bearing_deg(lats[j0], lons[j0], lats[j1], lons[j1])
+
+
+def plot_recon_closeup(mi, out_dir=OUTPUT_DIR, minutes=CLOSEUP_MINUTES):
+    """Close-in of the aircraft's last `minutes` of obs: every-minute FL wind
+    barbs on the Saffir-Simpson scale, each tagged with its extrapolated
+    surface pressure (D-value above 550 hPa), the lowest pressure boxed red,
+    the peak wind called out, SFMR dots, 5-min time ticks along the track, the
+    aircraft's position + heading + ground speed, fixes and sondes that fall in
+    the frame, a 10 n mi scale bar, and a wind/pressure strip chart of the same
+    window under the map."""
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+
+    win = _closeup_window(mi, minutes)
+    if "idx" not in win:
+        _dbg(f"{mi.key}: {win['why']}; skipping close-in")
+        return None
+    idx = win["idx"]
+    a = mi.arrays()
+    lats = a["lat"][idx]; lons = a["lon"][idx]
+    wspd, wdir = a["wspd"][idx], a["wdir"][idx]
+    peak, sfmr = a["peak"][idx], a["sfmr"][idx]
+    p_sfc, d_val, p_stat = a["p_sfc"][idx], a["d_val"][idx], a["p_stat"][idx]
+    times = [a["t"][i] for i in idx]
+    t0w, t1w = times[0], times[-1]
+    n = len(idx)
+    _dbg(f"{mi.key}: close-in on {n} obs {t0w:%H:%M}Z–{t1w:%H:%M:%S}Z"
+         + (" (aircraft has left station; final pass)" if win["left_station"] else ""))
+
+    # What the labels say. Below the 550-hPa surface the XXXX group is the
+    # extrapolated surface pressure; above it (G-IV, ferry) it is the D-value.
+    # One mode per chart, decided by which the window mostly carries.
+    n_p, n_d = int(np.isfinite(p_sfc).sum()), int(np.isfinite(d_val).sum())
+    if n_p >= max(3, n // 2):
+        lab_mode, lab_vals = "mslp", p_sfc
+    elif n_d >= 3:
+        lab_mode, lab_vals = "dval", d_val
+    else:
+        lab_mode, lab_vals = None, np.full(n, np.nan)
+
+    extent, lon_u, lon_ref = _closeup_extent(lats, lons)
+    cross_dateline = extent[0] < -180.0 or extent[1] > 180.0
+    proj = ccrs.PlateCarree(central_longitude=(180.0 if cross_dateline else 0.0))
+    data_crs = ccrs.PlateCarree()
+    if cross_dateline:
+        extent = [extent[0] - 180.0, extent[1] - 180.0, extent[2], extent[3]]
+    span_x, span_y = extent[1] - extent[0], extent[3] - extent[2]
+
+    # --- figure: map on top, strip chart under it, key along the bottom ---
+    fig_width = 12.0
+    left_in, right_in, top_in = 0.55, 0.55, 1.55
+    strip_h_in, strip_gap_in, bot_in = 2.05, 0.62, 1.15
+    ax_w_in = fig_width - left_in - right_in
+    ax_h_in = ax_w_in / (span_x / span_y)
+    fig_height = top_in + ax_h_in + strip_gap_in + strip_h_in + bot_in
+    if fig_height > 17.0:
+        scale = (17.0 - top_in - strip_gap_in - strip_h_in - bot_in) / ax_h_in
+        ax_h_in *= scale; ax_w_in *= scale
+        left_in = right_in = (fig_width - ax_w_in) / 2.0
+        fig_height = 17.0
+    fig = plt.figure(figsize=(fig_width, fig_height), facecolor=FIG_BG_COLOR)
+    ax_x0 = left_in / fig_width
+    ax_y0 = (bot_in + strip_h_in + strip_gap_in) / fig_height
+    ax_w, ax_h = ax_w_in / fig_width, ax_h_in / fig_height
+    ax = fig.add_axes([ax_x0, ax_y0, ax_w, ax_h], projection=proj)
+    ax.set_facecolor(AXES_BG_COLOR)
+    ax.set_extent(extent, crs=proj)
+
+    try:
+        ax.add_feature(cfeature.OCEAN.with_scale("10m"), facecolor=AXES_BG_COLOR,
+                       edgecolor="none", zorder=0.4)
+        ax.add_feature(cfeature.LAND.with_scale("10m"), facecolor="#3A3A3A",
+                       edgecolor="none", zorder=0.5)
+    except Exception:
+        fb_softfail.note_current('map feature (recon close-in)')
+    ax.add_feature(cfeature.COASTLINE.with_scale("10m"), linewidth=1.2,
+                   edgecolor=GLASS_ACCENT, zorder=2)
+    gl = ax.gridlines(draw_labels=True, alpha=0.45, color="#8FA6FF",
+                      linestyle=(0, (4, 4)), linewidth=0.6, zorder=3,
+                      path_effects=LINE_OUTLINE)
+    gl.top_labels = gl.right_labels = False
+    gl.xlabel_style = {"size": 10, "color": "white", "path_effects": TEXT_OUTLINE}
+    gl.ylabel_style = {"size": 10, "color": "white", "path_effects": TEXT_OUTLINE}
+
+    cmap, norm = wind_cmap()
+
+    # The track through the window, plus a faint tail of where the aircraft
+    # came from, so the first barb doesn't float in from nowhere.
+    ax.plot(lon_u, lats, transform=data_crs, color="#C8D2DC", lw=1.3,
+            alpha=0.8, zorder=4.4, path_effects=LINE_OUTLINE)
+    tail = np.arange(max(0, idx[0] - 60), idx[0] + 1)
+    tail = tail[a["pos_ok"][tail] & np.isfinite(a["lat"][tail])]
+    if len(tail) > 1:
+        ax.plot(_unwrap_lon(a["lon"][tail], lon_ref), a["lat"][tail],
+                transform=data_crs, color="#C8D2DC", lw=1.0, alpha=0.3,
+                linestyle=(0, (3, 3)), zorder=4.3)
+
+    # Label geometry: pressure on the LEFT of the direction of travel, time
+    # ticks on the RIGHT, both offset a fixed fraction of the frame.
+    off = 0.040 * span_x
+    headings = np.array([_local_heading(lats, lon_u, i) for i in range(n)])
+
+    # Label ledger. Where the aircraft slows and turns in the eye, one-minute
+    # obs sit a few pixels apart and their tags would print over each other;
+    # a tag is skipped when it would land on one already placed. The order of
+    # placement below is the order of importance.
+    placed = []
+
+    def _claim(x, y, w=0.036, h=0.013):
+        fx = (x - extent[0]) / span_x if not cross_dateline else 0.5
+        fy = (y - extent[2]) / span_y
+        for px_, py_, pw_, ph_ in placed:
+            if abs(fx - px_) < (w + pw_) / 2.0 and abs(fy - py_) < (h + ph_) / 2.0:
+                return False
+        placed.append((fx, fy, w, h))
+        return True
+
+    def _perp_left(i, k=1.0):
+        h = headings[i]
+        if not np.isfinite(h):
+            return -off * k, 0.0
+        r = math.radians(h)
+        return -math.cos(r) * off * k, math.sin(r) * off * k
+
+    # SFMR surface-wind dots at every ob that has one.
+    sf_ok = np.isfinite(sfmr)
+    if sf_ok.any():
+        ax.scatter(lon_u[sf_ok], lats[sf_ok], c=sfmr[sf_ok], cmap=cmap, norm=norm,
+                   s=22, marker="o", edgecolors="black", linewidths=0.4,
+                   transform=data_crs, zorder=4.8)
+
+    # Barbs about once a minute; the lowest-pressure and peak-wind obs are
+    # always among them so their call-outs sit on a barb.
+    wb_ok = np.isfinite(wspd) & np.isfinite(wdir)
+    n_barbs = int(wb_ok.sum())
+    i_minp = int(np.nanargmin(lab_vals)) if (lab_mode == "mslp" and np.isfinite(lab_vals).any()) else None
+    i_maxw = int(np.nanargmax(wspd)) if np.isfinite(wspd).any() else None
+    if n_barbs:
+        step = max(1, int(math.ceil(n_barbs / CLOSEUP_MAX_BARBS)))
+        sel = set(np.where(wb_ok)[0][::step].tolist())
+        for i in (i_minp, i_maxw, n - 1):
+            if i is not None and wb_ok[i]:
+                sel.add(i)
+        bi = np.array(sorted(sel), dtype=int)
+        th = np.deg2rad(wdir[bi])
+        u = -wspd[bi] * np.sin(th)
+        v = -wspd[bi] * np.cos(th)
+        bb = ax.barbs(lon_u[bi], lats[bi], u, v, wspd[bi], cmap=cmap, norm=norm,
+                      length=6.4, linewidth=1.3, transform=data_crs, zorder=5.2,
+                      sizes=dict(emptybarb=0.20))
+        try:
+            bb.set_path_effects([pe.withStroke(linewidth=2.4, foreground="black"),
+                                 pe.Normal()])
+        except Exception:
+            pass
+    else:
+        bi = np.array([], dtype=int)
+        _dbg(f"{mi.key}: no finite flight-level winds in the close-in window")
+
+    # Pressure / D-value labels on the labeled obs.
+    lab_idx = set(bi.tolist())
+    if i_minp is not None:
+        lab_idx.add(i_minp)
+    if lab_mode:
+        order = ([i_minp] if i_minp is not None else []) + \
+            [i for i in sorted(lab_idx) if i != i_minp]
+        for i in order:
+            if not np.isfinite(lab_vals[i]):
+                continue
+            dx, dy = _perp_left(i)
+            txt = (f"{lab_vals[i]:.1f}" if lab_mode == "mslp"
+                   else f"D{lab_vals[i]:+.0f}")
+            if i == i_minp:
+                _claim(lon_u[i] + dx, lats[i] + dy, w=0.05, h=0.02)
+                ax.text(lon_u[i] + dx, lats[i] + dy, txt, transform=data_crs,
+                        color="white", fontsize=9.5, fontweight="bold",
+                        ha="center", va="center", zorder=7.2,
+                        path_effects=TEXT_OUTLINE,
+                        bbox=dict(boxstyle="round,pad=0.28", facecolor=GLASS_FILL,
+                                  alpha=0.9, edgecolor="#FF3B3B", linewidth=1.8))
+                ax.scatter(lon_u[i], lats[i], s=150, facecolor="none",
+                           edgecolor="#FF3B3B", linewidths=1.8,
+                           transform=data_crs, zorder=7.1)
+            elif _claim(lon_u[i] + dx, lats[i] + dy):
+                ax.text(lon_u[i] + dx, lats[i] + dy, txt, transform=data_crs,
+                        color="white", fontsize=7.8, fontweight="bold",
+                        ha="center", va="center", zorder=6.8,
+                        path_effects=TEXT_OUTLINE)
+
+    # Peak flight-level wind of the window, called out in its own color.
+    if i_maxw is not None and np.isfinite(wspd[i_maxw]):
+        dx, dy = _perp_left(i_maxw, k=-1.35)
+        _claim(lon_u[i_maxw] + dx, lats[i_maxw] + dy, w=0.045, h=0.016)
+        ax.text(lon_u[i_maxw] + dx, lats[i_maxw] + dy, f"{wspd[i_maxw]:.0f} kt",
+                transform=data_crs, color=cmap(norm(wspd[i_maxw])), fontsize=9,
+                fontweight="bold", ha="center", va="center", zorder=7.0,
+                path_effects=TEXT_OUTLINE)
+
+    # Time ticks every 5 min on the right-hand side of the track.
+    for i in range(n):
+        t = times[i]
+        if t.minute % 5 or t.second:
+            continue
+        if i == i_maxw:
+            continue
+        dx, dy = _perp_left(i, k=-1.0)
+        if not _claim(lon_u[i] + dx, lats[i] + dy, w=0.04):
+            continue
+        ax.text(lon_u[i] + dx, lats[i] + dy, f"{t:%H:%M}Z", transform=data_crs,
+                color="#C8D2DC", fontsize=6.8, ha="center", va="center",
+                zorder=6.5, path_effects=TEXT_OUTLINE)
+
+    # The aircraft: a triangle pointing along its heading at the newest ob,
+    # with heading + ground speed over the last few minutes of track.
+    j0 = 0
+    for j in range(n - 1, -1, -1):
+        if (t1w - times[j]).total_seconds() >= 180.0:
+            j0 = j; break
+    hdg = gs = float("nan")
+    dt_s = (t1w - times[j0]).total_seconds()
+    if j0 < n - 1 and dt_s > 0:
+        hdg = _bearing_deg(lats[j0], lons[j0], lats[-1], lons[-1])
+        gs = _gc_nmi(lats[j0], lons[j0], lats[-1], lons[-1]) / (dt_s / 3600.0)
+    ax.scatter(lon_u[-1], lats[-1], marker=(3, 0, -(hdg if np.isfinite(hdg) else 0.0)),
+               s=300, facecolor="white", edgecolor="black", linewidths=1.4,
+               transform=data_crs, zorder=8.6)
+    _claim(lon_u[-1], lats[-1] - 0.055 * span_y, w=0.12, h=0.03)
+    ax.text(lon_u[-1], lats[-1] - 0.045 * span_y,
+            f"{mi.callsign}  {t1w:%H:%M:%S}Z", transform=data_crs, color="white",
+            fontsize=8.5, fontweight="bold", ha="center", va="top", zorder=8.6,
+            path_effects=TEXT_OUTLINE)
+
+    def _in_frame(x, y):
+        if cross_dateline:
+            return True
+        return extent[0] <= x <= extent[1] and extent[2] <= y <= extent[3]
+
+    # Sondes released in the window; fixes anywhere in the frame (their tag
+    # carries the time, so an older fix reads as what it is).
+    drew_drops = drew_fix = False
+    for d in mi.drops:
+        if d.get("lat") is None or d.get("lon") is None or d.get("time") is None:
+            continue
+        if not (t0w <= d["time"] <= t1w):
+            continue
+        dx = float(_unwrap_lon(d["lon"], lon_ref))
+        if not _in_frame(dx, d["lat"]):
+            continue
+        ax.scatter(dx, d["lat"], marker="v", s=64, facecolor="white",
+                   edgecolor="black", linewidths=0.9, transform=data_crs,
+                   zorder=6.2)
+        ax.text(dx + 0.012 * span_x, d["lat"] + 0.012 * span_y, f"{d['ob']:02d}",
+                transform=data_crs, color="white", fontsize=7, fontweight="bold",
+                ha="left", va="bottom", zorder=6.3, path_effects=TEXT_OUTLINE)
+        drew_drops = True
+    in_frame = [v for v in mi.vdms
+                if v.get("lat") is not None and v.get("lon") is not None
+                and _in_frame(float(_unwrap_lon(v["lon"], lon_ref)), v["lat"])]
+    # A slow-moving storm stacks every fix of the flight on one spot; the
+    # newest carries the tag and the earlier ones show as small dim Ls.
+    for k, v in enumerate(in_frame):
+        vx = float(_unwrap_lon(v["lon"], lon_ref))
+        newest = (k == len(in_frame) - 1)
+        ax.text(vx, v["lat"], "L", transform=data_crs, color="white",
+                fontsize=(24 if newest else 13), alpha=(1.0 if newest else 0.55),
+                fontweight="bold", ha="center", va="center", zorder=7,
+                path_effects=[pe.withStroke(linewidth=3.5, foreground="black"), pe.Normal()])
+        if not newest:
+            continue
+        tag = []
+        if v.get("t"):
+            tag.append(f"fix {v['t']:%H:%M}Z")
+        if v.get("mslp"):
+            tag.append(f"{v['mslp']:.0f} hPa" + ("*" if v.get("extrap") else ""))
+        if tag:
+            # Below the L if that spot is free, else out to the right, else
+            # the L stands alone (the stats box names the fix anyway).
+            for tx, ty, ha, va in ((vx, v["lat"] - 0.05 * span_y, "center", "top"),
+                                   (vx + 0.045 * span_x, v["lat"] - 0.02 * span_y,
+                                    "left", "top")):
+                cx_ = tx + (0.03 * span_x if ha == "left" else 0.0)
+                if _claim(cx_, ty - 0.015 * span_y, w=0.07, h=0.03):
+                    ax.text(tx, ty, "\n".join(tag), transform=data_crs,
+                            color="white", fontsize=7.5, fontweight="bold",
+                            ha=ha, va=va, zorder=7, path_effects=TEXT_OUTLINE)
+                    break
+        drew_fix = True
+
+    # 10 n mi scale bar, bottom-left inside the frame.
+    bar_deg = 10.0 / (60.0 * max(0.2, math.cos(math.radians(float(np.mean(lats))))))
+    bx0 = extent[0] + 0.05 * span_x
+    by = extent[2] + 0.05 * span_y
+    ax.plot([bx0, bx0 + bar_deg], [by, by], transform=proj, color="white", lw=3.0,
+            solid_capstyle="butt", zorder=8, path_effects=LINE_OUTLINE)
+    ax.text(bx0 + bar_deg / 2.0, by + 0.012 * span_y, "10 n mi", transform=proj,
+            color="white", fontsize=8, fontweight="bold", ha="center", va="bottom",
+            zorder=8, path_effects=TEXT_OUTLINE)
+
+    # Cyan frame hugging the map.
+    mx0, mx1 = ax.get_xlim(); my0, my1 = ax.get_ylim()
+    ax.add_patch(Rectangle((mx0, my0), mx1 - mx0, my1 - my0, transform=ax.transData,
+                           fill=False, edgecolor=GLASS_ACCENT, linewidth=2.5,
+                           zorder=30, clip_on=False))
+
+    # --- header (legacy plate, lifted for the house header like the map) ---
+    _gap_in, _plate_h_in = 0.14, 0.95
+    plate_top = 1.0 - _gap_in / fig_height
+    plate_bot = 1.0 - (_gap_in + _plate_h_in) / fig_height
+    title_y = 0.5 * (plate_top + plate_bot)
+    _hdr_mark = fb_banner.mark(fig)
+    fig.add_artist(FancyBboxPatch((ax_x0 - 0.006, plate_bot), 0.62, plate_top - plate_bot,
+                   boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
+                   facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT,
+                   linewidth=2.0, zorder=8, mutation_aspect=0.5))
+    storm_disp = mi.storm.title() if mi.storm else "Unknown"
+    what = ("FL winds & extrap. sfc pressure" if lab_mode == "mslp"
+            else "FL winds & D-value" if lab_mode == "dval" else "FL winds")
+    _title = (f"Recon Close-in — {storm_disp}  ·  {mi.callsign} {mi.mission_id}"
+              f"  ·  last {minutes} min, {what}")
+    prof = mission_profile(mi)
+    bits = [aircraft_label(mi.callsign), f"{prof['kind']} · {_profile_level_str(prof)}",
+            f"ending {t1w:%d %b %H:%M:%S}Z", f"{n} obs"]
+    if win["left_station"]:
+        bits.append("left station · final pass")
+    _sub = "  ·  ".join(bits)
+    fig.text(ax_x0 + 0.005, title_y + 0.21 / fig_height, _title,
+             fontsize=14.5, fontweight="bold", color="white", va="center", ha="left",
+             path_effects=TEXT_OUTLINE, zorder=9)
+    fig.text(ax_x0 + 0.005, title_y - 0.28 / fig_height, _sub,
+             fontsize=11, fontweight="bold", color=GLASS_ACCENT, va="center",
+             ha="left", path_effects=TEXT_OUTLINE, zorder=9)
+    badge_left = ax_x0 + ax_w
+    try:
+        from tropical_outlook_wpac import draw_frostbyte_icon, BADGE_SIZE
+        bsz = min(BADGE_SIZE, 1.05 / fig_height)
+        got = draw_frostbyte_icon(fig, ax_x0 + ax_w, plate_top - bsz, bsz)
+        if got is not None:
+            badge_left = got
+    except Exception:
+        pass
+    fb_banner.replace_legacy_header(fig, _title, _sub, marker=_hdr_mark,
+                                    byline=None)
+
+    # Legend: only what this frame drew.
+    handles = [Line2D([0], [0], color="#C8D2DC", lw=1.3, label="Flight track")]
+    if n_barbs:
+        handles.append(Line2D([0], [0], color="#00FA9A", lw=1.6, marker=(2, 0, -55),
+                              markersize=9, markeredgewidth=1.6,
+                              label="FL wind barb (colored by kt)"))
+    if lab_mode == "mslp":
+        handles.append(Line2D([0], [0], color="white", lw=0, marker="s",
+                              markerfacecolor=GLASS_FILL, markeredgecolor="#FF3B3B",
+                              markersize=8, markeredgewidth=1.6,
+                              label="Extrap. sfc pressure (hPa) · red = lowest"))
+    elif lab_mode == "dval":
+        handles.append(Line2D([0], [0], color="white", lw=0, marker="s",
+                              markerfacecolor=GLASS_FILL, markeredgecolor="white",
+                              markersize=8, label="D-value (m)"))
+    if sf_ok.any():
+        handles.append(Line2D([0], [0], color="white", lw=0, marker="o",
+                              markerfacecolor="#00FA9A", markeredgecolor="black",
+                              markersize=6, label="SFMR sfc wind (kt)"))
+    handles.append(Line2D([0], [0], color="white", lw=0, marker="^",
+                          markerfacecolor="white", markeredgecolor="black",
+                          markersize=9, label="Aircraft now (points along heading)"))
+    if drew_fix:
+        handles.append(Line2D([0], [0], color="white", lw=0, marker=r"$\mathrm{L}$",
+                              markersize=9, label="Vortex fix (VDM)"))
+    if drew_drops:
+        handles.append(Line2D([0], [0], color="white", lw=0, marker="v",
+                              markerfacecolor="white", markeredgecolor="black",
+                              markersize=7, label="Dropsonde splash"))
+    leg = ax.legend(handles=handles, loc="upper right",
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.010, plate_top)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure), fontsize=8,
+                    facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
+                    fancybox=True, labelspacing=0.55, borderpad=0.55,
+                    handletextpad=0.5, handlelength=1.1)
+    style_glass_legend(leg)
+
+    # Stats panel, bottom-right inside the map: the aircraft right now, then
+    # the extremes of the window (not of the whole flight -- that's the map).
+    lines = [f"Aircraft      {mi.callsign} · {_profile_short(mi)}",
+             f"Last ob       {t1w:%H:%M:%S}Z  {_fmt_latlon(lats[-1], lons[-1])}"]
+    if np.isfinite(hdg) and np.isfinite(gs):
+        lines.append(f"Track / GS    {hdg:03.0f}° · {gs:.0f} kt")
+    if np.isfinite(p_stat[-1]):
+        lines.append(f"Flight level  {p_stat[-1]:.0f} hPa  ~{_pressure_alt_ft(p_stat[-1]):,.0f} ft")
+    if i_maxw is not None and np.isfinite(wspd[i_maxw]):
+        lines.append(f"Max FL wind   {wspd[i_maxw]:.0f} kt   {times[i_maxw]:%H:%M:%S}Z")
+    if np.isfinite(peak).any():
+        k = int(np.nanargmax(peak))
+        if i_maxw is None or peak[k] > wspd[i_maxw]:
+            lines.append(f"Peak (10 s)   {peak[k]:.0f} kt   {times[k]:%H:%M:%S}Z")
+    if sf_ok.any():
+        k = int(np.nanargmax(sfmr))
+        lines.append(f"Max SFMR sfc  {sfmr[k]:.0f} kt   {times[k]:%H:%M:%S}Z")
+    if i_minp is not None:
+        lines.append(f"Min extrap P  {lab_vals[i_minp]:.1f} hPa  {times[i_minp]:%H:%M:%S}Z  "
+                     f"{_fmt_latlon(lats[i_minp], lons[i_minp])}")
+    elif lab_mode == "dval" and np.isfinite(d_val).any():
+        k = int(np.nanargmin(d_val))
+        lines.append(f"Min D-value   {d_val[k]:+.0f} m   {times[k]:%H:%M:%S}Z")
+    # Range and bearing to the newest fix, so "how far from the center" is on
+    # the chart rather than left to the reader.
+    fixes = [v for v in mi.vdms if v.get("lat") is not None and v.get("lon") is not None
+             and v.get("t") is not None and v["t"] <= t1w + timedelta(hours=1)]
+    if fixes:
+        v = fixes[-1]
+        rng = _gc_nmi(lats[-1], lons[-1], v["lat"], v["lon"])
+        brg = _bearing_deg(lats[-1], lons[-1], v["lat"], v["lon"])
+        ptxt = f"{v['mslp']:.0f} hPa" + ("*" if v.get("extrap") else "") if v.get("mslp") else "—"
+        lines.append(f"Last fix      {ptxt} {v['t']:%H:%M}Z · {rng:.0f} nmi/{brg:03.0f}° from a/c")
+    if not n_barbs:
+        lines.append("FL winds not transmitted in this window")
+    ax.text(0.982, 0.02, "\n".join(lines), transform=ax.transAxes, ha="right",
+            va="bottom", multialignment="left", fontsize=7.9, fontweight="bold",
+            color="white", family="DejaVu Sans Mono", zorder=9,
+            path_effects=TEXT_OUTLINE,
+            bbox=dict(boxstyle="round,pad=0.45", facecolor=GLASS_FILL,
+                      alpha=0.80, edgecolor=GLASS_ACCENT, linewidth=1.4))
+
+    # --- strip chart: the same window as wind and pressure against time ---
+    sx0 = ax_x0
+    sy0 = bot_in / fig_height
+    sax = fig.add_axes([sx0, sy0, ax_w, strip_h_in / fig_height])
+    sax.set_facecolor(AXES_BG_COLOR)
+    x = mdates.date2num(times)
+    brk = _gap_break_idx(times)
+    if np.isfinite(wspd).any():
+        xb, yb = _with_breaks(x, wspd, brk)
+        sax.plot(xb, yb, color=GLASS_ACCENT, lw=2.0, label="FL wind",
+                 path_effects=LINE_OUTLINE, zorder=4)
+    if np.isfinite(peak).any():
+        xb, yb = _with_breaks(x, peak, brk)
+        sax.plot(xb, yb, color="white", lw=1.1, linestyle=(0, (2, 2)),
+                 label="Peak 10-s", zorder=3.5)
+    if sf_ok.any():
+        sax.scatter(x[sf_ok], sfmr[sf_ok], c=sfmr[sf_ok], cmap=cmap, norm=norm,
+                    s=16, edgecolors="black", linewidths=0.3, label="SFMR sfc",
+                    zorder=4.5)
+    sax.set_ylabel("kt", color="white", fontsize=9, fontweight="bold")
+    sax.grid(True, color=GRID_COLOR, alpha=0.5, linestyle=(0, (3, 3)), linewidth=0.6)
+    sax.tick_params(colors="white", labelsize=8.5)
+    sax.xaxis.set_major_locator(mdates.MinuteLocator(byminute=range(0, 60, 5)))
+    sax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%MZ"))
+    sax.set_xlim(x[0], x[-1] + (x[-1] - x[0]) * 0.01)
+    sax.set_ylim(bottom=0)
+    for s in sax.spines.values():
+        s.set_edgecolor(GLASS_ACCENT); s.set_linewidth(1.6)
+    handles2 = [Line2D([0], [0], color=GLASS_ACCENT, lw=2.0, label="FL wind (kt)")]
+    if np.isfinite(peak).any():
+        handles2.append(Line2D([0], [0], color="white", lw=1.1, linestyle=(0, (2, 2)),
+                               label="Peak 10-s (kt)"))
+    if sf_ok.any():
+        handles2.append(Line2D([0], [0], color="white", lw=0, marker="o",
+                               markerfacecolor="#00FA9A", markeredgecolor="black",
+                               markersize=5, label="SFMR sfc (kt)"))
+    if lab_mode and np.isfinite(lab_vals).any():
+        pax = sax.twinx()
+        xb, yb = _with_breaks(x, lab_vals, brk)
+        pax.plot(xb, yb, color="#FFD700", lw=2.0, path_effects=LINE_OUTLINE, zorder=4.2)
+        pax.set_ylabel("hPa" if lab_mode == "mslp" else "D-value (m)",
+                       color="#FFD700", fontsize=9, fontweight="bold")
+        pax.tick_params(colors="#FFD700", labelsize=8.5)
+        for s in pax.spines.values():
+            s.set_edgecolor(GLASS_ACCENT); s.set_linewidth(1.6)
+        pax.set_xlim(sax.get_xlim())
+        handles2.append(Line2D([0], [0], color="#FFD700", lw=2.0,
+                               label=("Extrap. sfc pressure (hPa)" if lab_mode == "mslp"
+                                      else "D-value (m)")))
+        if i_minp is not None:
+            sax.axvline(x[i_minp], color="#FF3B3B", lw=1.4, linestyle=(0, (4, 2)),
+                        zorder=3, alpha=0.9)
+            pax.annotate(f"{lab_vals[i_minp]:.1f}", (x[i_minp], lab_vals[i_minp]),
+                         xytext=(8, 10), textcoords="offset points", color="white",
+                         fontsize=8.5, fontweight="bold", path_effects=TEXT_OUTLINE,
+                         zorder=9,
+                         bbox=dict(boxstyle="round,pad=0.25", facecolor=GLASS_FILL,
+                                   alpha=0.9, edgecolor="#FF3B3B", linewidth=1.4))
+    leg2 = sax.legend(handles=handles2, loc="lower right", bbox_to_anchor=(1.0, 1.0),
+                      fontsize=7.5, ncol=len(handles2), facecolor=GLASS_FILL,
+                      framealpha=0.82, edgecolor=GLASS_ACCENT, fancybox=True,
+                      borderpad=0.4, handlelength=1.2, columnspacing=1.0)
+    style_glass_legend(leg2)
+    sax.set_title(f"The same {minutes} minutes against time", color="white",
+                  fontsize=9.5, fontweight="bold", loc="left", pad=4,
+                  path_effects=TEXT_OUTLINE)
+
+    _draw_wind_colorbar(fig, left_in, 0.50, 5.6, 0.18,
+                        "Wind speed (kt) — FL barbs & SFMR surface dots")
+    fig.text(ax_x0 + ax_w, 0.16 / fig_height,
+             "Data: NOAA / USAF 53rd WRS aircraft recon — HDOB & VDM via NHC",
+             ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
+    if not fb_banner.lite():
+        fig.text(ax_x0 + ax_w, 0.03 / fig_height, "created by: Evan J. Lane",
+                 ha="right", va="bottom", fontsize=7.5, color=BYLINE_GRAY)
+
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
+    if draw_map_watermark:
+        try:
+            draw_map_watermark(ax)
+        except Exception:
+            pass
+    out = os.path.join(_mission_outdir(mi, out_dir),
+                       f"recon_closeup_{mi.slug}_{t1w:%Y%m%d_%H%M}Z.png")
     fig.savefig(out, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Generated {out}")
@@ -3100,16 +3714,24 @@ def _render_mission(mi, args):
     and matters when we're walking every mission in the window and must not let
     one dry flight sink the run."""
     made, why = [], None
-    if args.product in ("both", "map", "all"):
+    if args.product in ("both", "live", "map", "all"):
         p = plot_recon_map(mi, out_dir=args.outdir,
                            full_track=getattr(args, "full_track", False))
         if p:
             made.append(p)
-    if args.product in ("both", "ts", "all"):
+    if args.product in ("both", "live", "ts", "all"):
         p = plot_recon_timeseries(mi, out_dir=args.outdir,
                                   full_track=getattr(args, "full_track", False))
         if p:
             made.append(p)
+    if args.product in ("closeup", "live", "all"):
+        p = plot_recon_closeup(mi, out_dir=args.outdir,
+                               minutes=getattr(args, "closeup_minutes",
+                                               CLOSEUP_MINUTES))
+        if p:
+            made.append(p)
+        elif args.product == "closeup":
+            why = "has no window to close in on (ground check or too few obs)"
     if args.product in ("drops", "all"):
         drops = plot_recon_drops(mi, out_dir=args.outdir,
                                  max_drops=args.max_drops)
@@ -3254,10 +3876,17 @@ def _main(argv=None):
                              "every mission in the window, 'newest' (default) "
                              "for the last one to transmit")
     p_plot.add_argument("--product",
-                        choices=["both", "map", "ts", "drops", "sheet", "all"],
+                        choices=["both", "map", "ts", "closeup", "live", "drops",
+                                 "sheet", "all"],
                         default="both",
-                        help="both = map+series; drops = per-drop skew-Ts; "
-                             "sheet = all-drops composite page; all = everything")
+                        help="both = map+series; closeup = close-in of the "
+                             "aircraft's last half hour; live = map+series+"
+                             "closeup (what the rota builds); drops = per-drop "
+                             "skew-Ts; sheet = all-drops composite page; "
+                             "all = everything")
+    p_plot.add_argument("--closeup-minutes", type=int, default=CLOSEUP_MINUTES,
+                        help="how many minutes of obs the close-in covers "
+                             f"(default {CLOSEUP_MINUTES})")
     p_plot.add_argument("--max-drops", type=int, default=8,
                         help="max dropsonde skew-Ts to render, newest first "
                              "(0 = all; default 8)")

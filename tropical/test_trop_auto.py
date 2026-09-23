@@ -677,7 +677,7 @@ def _recon_job(sid="AL982026"):
     that leans on the hold is testing what actually ships."""
     return T.Job(f"recon:{sid}", f"Aircraft recon · INVEST ({sid})", "recon",
                  ["python3", "tc_recon.py", "plot", "--basin", "atl",
-                  "--product", "both", "--storm", sid], [], T.REFRESH_RECON_S, 5,
+                  "--product", "live", "--storm", sid], [], T.REFRESH_RECON_S, 5,
                  nothing_refresh_s=T.REFRESH_RECON_NOTHING_S)
 
 

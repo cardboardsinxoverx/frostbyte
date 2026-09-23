@@ -326,6 +326,19 @@ pick a product, and use \uikey{Planned} or \uikey{Check Active} to find the late
 missions. It plots high-density observations (HDOB) as maps and time series, and decodes
 dropsondes into skew-$T$ profiles.
 
+\textbf{Close-in Recent Obs} is the aircraft's last thirty minutes up close. The track map
+keeps one barb in ten so a whole pattern fits; the close-in draws one a minute and tags
+each with the extrapolated surface pressure from the same ob (the D-value above
+$550$\,hPa), so the fall, the bottom and the rise of a center crossing read straight off
+the chart. The lowest pressure in the window is boxed in red, the peak flight-level wind
+is called out in its own color, and the aircraft's present position, track and ground
+speed sit at the head of the line with the range and bearing to the newest vortex fix in
+the stats box. A strip chart under the map runs the same half hour as wind and pressure
+against time. The auto-build refreshes it with the map and series every twenty minutes
+while an aircraft is on station; once the aircraft has left station the window ends at its
+last on-station ob, so an archived flight shows the final pass rather than the descent
+into base. \texttt{--closeup-minutes} on the command line widens or narrows the window.
+
 \shot[0.9]{recon.png}{Decoded dropsonde soundings from a reconnaissance mission---the
 vertical temperature, moisture, and wind structure through the storm.}{fig:recon}
 
