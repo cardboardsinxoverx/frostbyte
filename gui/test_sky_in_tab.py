@@ -1442,7 +1442,10 @@ def _sky_on_screen(win, tmp_path, loc="KVPC"):
     page = tmp_path / "live_sky.html"
     page.write_text("<html>sky</html>")
     calls = []
-    panel._real_set_url = getattr(panel, "_real_set_url", panel._view.setUrl)
+    # an INSTANCE attribute over the class's method, taken off again with
+    # del -- never by storing the bound method: a view holding its own
+    # bound method is a reference cycle that is only broken at interpreter
+    # exit, after QApplication, and the process segfaults leaving
     panel._view.setUrl = lambda u: calls.append(u.toLocalFile())
     panel.aim(force=True)
     rec = panel._built["sky"]
@@ -1469,7 +1472,7 @@ def test_a_pin_moved_on_the_earth_lands_in_the_where_box(win, tmp_path,
         assert len(no_real_builds) == n and not calls, (no_real_builds[n:],
                                                         calls)
     finally:
-        panel._view.setUrl = panel._real_set_url
+        del panel._view.setUrl
 
 
 def test_the_way_home_gives_the_box_its_words_back(win, tmp_path,
@@ -1483,7 +1486,7 @@ def test_the_way_home_gives_the_box_its_words_back(win, tmp_path,
         assert "KVPC" in panel.windowTitle(), panel.windowTitle()
         assert panel._moved_to is None
     finally:
-        panel._view.setUrl = panel._real_set_url
+        del panel._view.setUrl
 
 
 def test_typing_the_station_back_reloads_rather_than_rebuilds(
@@ -1501,7 +1504,7 @@ def test_typing_the_station_back_reloads_rather_than_rebuilds(
         assert calls, "the moved page was left on screen"
         assert panel._moved_to is None
     finally:
-        panel._view.setUrl = panel._real_set_url
+        del panel._view.setUrl
 
 
 def test_generate_builds_the_sky_at_the_moved_pin(win, tmp_path,
@@ -1520,7 +1523,7 @@ def test_generate_builds_the_sky_at_the_moved_pin(win, tmp_path,
         assert kind == "sky" and loc == "47.62/-121.06", no_real_builds[-1]
         assert where and abs(where[0] - 47.62) < 0.01, where
     finally:
-        panel._view.setUrl = panel._real_set_url
+        del panel._view.setUrl
 
 
 def test_each_astronomy_generate_makes_what_it_is_named_for(win):
@@ -1546,3 +1549,25 @@ def test_the_sun_map_reads_the_boxes_as_local_time(win):
     win.astro_loc.setText("KVPC")
     assert win._sun_map_utc("20260923", "20:00") == ("20260924", "00:00")
     assert win._sun_map_utc("", "") == ("", "")
+
+
+def test_the_page_tells_the_panel_by_a_console_line(win, tmp_path,
+                                                    no_real_builds):
+    """The page SAYS a move ("FB_OBS {...}" on its console) and the app's
+    page class hands it to the panel -- pushed, so nothing is left pending
+    when the app closes, which a polled runJavaScript was."""
+    panel, calls = _sky_on_screen(win, tmp_path)
+    try:
+        page = panel._view.page()
+        assert "FB_OBS" in getattr(page, "fb_messages", {}), \
+            "the panel never asked its page for pin moves"
+        page.javaScriptConsoleMessage(
+            0, 'FB_OBS {"lat": 64.13, "lon": -21.9, "home": false}', 1,
+            "live_sky.html")
+        assert win.astro_loc.text() == "64.13/-21.90", win.astro_loc.text()
+        page.javaScriptConsoleMessage(
+            0, 'FB_OBS {"lat": 34.12, "lon": -84.85, "home": true}', 1,
+            "live_sky.html")
+        assert win.astro_loc.text() == "KVPC", win.astro_loc.text()
+    finally:
+        del panel._view.setUrl

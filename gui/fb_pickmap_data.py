@@ -322,7 +322,7 @@ SPECIALTY_MODES = {
         # point MEANS changed -- only where the rows it fills now live.
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],
                    rows=["fcst_meteo", "gefs_plume"],
-                   tip="drop a point → fills Fcst Meteo + Ens Plume lat/lon"),
+                   tip="drop a point → fills the Forecast Meteogram + Ensemble Plume point"),
         # Tightened to the strip's own width. Naming the station plots cost
         # this line 235 px more than the narrowest window that ships can
         # show, and the tail is the half that gets clipped — so the map's

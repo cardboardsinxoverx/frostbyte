@@ -5694,6 +5694,11 @@ function observerMoved() {
              Math.abs(OBS.lon - D.observer.lon) < 1e-6;
   _obsMoved = {lat: +OBS.lat.toFixed(4), lon: +OBS.lon.toFixed(4),
                home: home};
+  /* and SAID, for a host that listens rather than asks: FrostByte's page
+     class hands "FB_OBS {...}" console lines to the panel. A page opened
+     in a plain browser logs one line per move and nothing else. */
+  try { console.info("FB_OBS " + JSON.stringify(_obsMoved)); }
+  catch (e) { /* no console: the held copy is still there to be taken */ }
 }
 window.FB_TAKE_OBS = function () {
   var o = _obsMoved;

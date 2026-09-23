@@ -752,3 +752,82 @@ def test_the_picker_still_serves_the_other_tabs(hydro):
         win._specialty_rail_hosts["Snow"]
     _goto(win, "Hydrology")
     assert panel.parentWidget() is win._specialty_rail_hosts["Hydrology"]
+
+
+# ---------------------------------------------------------------------------
+# The rail reads plainly (2026-09-23): fields say what they are, a field
+# shows only for the choice that reads it, and menus show words, not argv.
+# ---------------------------------------------------------------------------
+def _shown(w):
+    """Shown as far as the rail is concerned: neither it nor the line it was
+    laid out on is hidden. (isVisible also asks whether the TAB is current.)"""
+    p = w.parentWidget()
+    return not w.isHidden() and not (
+        p is not None and p.objectName() == "Row" and p.isHidden())
+
+
+def test_the_wind_rose_asks_for_a_storm_only_when_it_needs_one(win):
+    src = win.windrose_source
+    was = src.currentIndex()
+    try:
+        src.setCurrentIndex(src.findData("asos"))
+        assert not _shown(win.windrose_storm) and not _shown(win.windrose_year)
+        assert win.windrose_storm._fb_caption.isHidden(), \
+            "the caption outlived its field"
+        src.setCurrentIndex(src.findData("blend"))
+        assert _shown(win.windrose_storm) and _shown(win.windrose_year)
+        assert G._combo_code(src) == "blend", "the engine still gets its code"
+    finally:
+        src.setCurrentIndex(was)
+
+
+def test_a_skew_t_shows_only_the_fields_its_type_reads(win):
+    t = win.skewt_type
+    was = t.currentText()
+    try:
+        t.setCurrentText("Analysis")
+        assert not any(_shown(w) for w in (win.skewt_time, win.skewt_model,
+                                           win.skewt_fhr))
+        t.setCurrentText("Observed")
+        assert _shown(win.skewt_time) and not _shown(win.skewt_fhr)
+        t.setCurrentText("Forecast")
+        assert _shown(win.skewt_model) and _shown(win.skewt_fhr)
+        assert not _shown(win.skewt_time)
+    finally:
+        t.setCurrentText(was)
+
+
+def test_menus_show_words_and_hand_the_engine_its_code(win):
+    for combo, code in ((win.spacewx_chart, "bands"),
+                        (win.radiohf_product, "grayline"),
+                        (win.spacewx_hemi, "south")):
+        was = combo.currentIndex()
+        try:
+            combo.setCurrentIndex(combo.findData(code))
+            assert combo.currentText() != code, combo.currentText()
+            assert G._combo_code(combo) == code
+        finally:
+            combo.setCurrentIndex(was)
+    # a menu of one is not a choice
+    assert win.spacewx_product.isHidden()
+
+
+def test_an_old_saved_code_restores_onto_its_new_words(win):
+    """A settings file from before the menus had words holds "grayline"."""
+    combo = win.radiohf_product
+    was = combo.currentIndex()
+    try:
+        win._apply_ui_state({"Specialty Plots": {
+            "@radiohf_product": ["combo", "grayline"]}})
+        assert G._combo_code(combo) == "grayline", combo.currentText()
+    finally:
+        combo.setCurrentIndex(was)
+
+
+def test_every_caption_lines_its_field_up(win):
+    """A captioned field starts where its neighbors do, block by block."""
+    for name, card in win._specialty_rail_cards.items():
+        for cap in card.findChildren(QLabel):
+            if cap.minimumWidth() == G.CAPTION_MIN_W:
+                assert cap.text() and not cap.text().endswith(":"), \
+                    (name, cap.text())

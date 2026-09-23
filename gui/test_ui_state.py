@@ -532,6 +532,14 @@ RENAMED_040 = {
         "@conus_past_sector": "Southeast",
         "@fcst_sector": "Southeast",
     },
+    # 2026-09-23: menus that were the engine's argv ("bands", "grayline")
+    # show words now and carry the code as item data (_code_combo).
+    "Specialty Plots": {
+        "@spacewx_hemi": "Both",
+        "@spacewx_chart": "HF band conditions",
+        "@radiohf_product": "Gray line",
+        "@windrose_source": "Blend",
+    },
 }
 
 

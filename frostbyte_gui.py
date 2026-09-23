@@ -5902,6 +5902,11 @@ if QWebEnginePage is not None:
             super().__init__(*args)
             self.fb_reload = None            # owner hook: bring this page back
             self.fb_reload_on_crash = True   # False: the owner handles it
+            # owner hook: {tag: fn(payload)} for "FB_<TAG> <json>" console
+            # lines -- a page TELLING its host something, with nothing left
+            # pending the way a polled runJavaScript is (see
+            # SpaceViewPanel._got_obs)
+            self.fb_messages = {}
             self._fb_deaths = []             # monotonic, inside the window
             self._fb_gave_up = False
             self._fb_wait_for_show = False
@@ -6002,6 +6007,16 @@ if QWebEnginePage is not None:
             return False
 
         def javaScriptConsoleMessage(self, level, message, line, source):
+            msg = str(message or "")
+            if msg.startswith("FB_") and " " in msg:
+                tag, _sp, body = msg.partition(" ")
+                fn = (getattr(self, "fb_messages", None) or {}).get(tag)
+                if fn is not None:
+                    try:
+                        fn(json.loads(body))
+                    except Exception as e:                     # noqa: BLE001
+                        logging.warning("web page %s message: %s", tag, e)
+                    return
             try:
                 lv = int(getattr(level, "value", level))
             except (TypeError, ValueError):
@@ -8139,29 +8154,17 @@ class SpaceViewPanel(QWidget, PopsOut):
 
         self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
-        # THE PIN COMES BACK BY POLLING, the storm globe's road for the
-        # storm globe's reason (see GlobePanel's docstring): the page holds
-        # a move in FB_TAKE_OBS until it is collected, so none is lost to a
-        # page-ready race and none is applied twice.
-        self._obs_timer = QTimer(self)
-        self._obs_timer.setInterval(self.OBS_POLL_MS)
-        self._obs_timer.timeout.connect(self._poll_obs)
-        self._obs_timer.start()
-
-    OBS_POLL_MS = 300
+        # THE PIN COMES BACK AS A CONSOLE LINE ("FB_OBS {...}"), which
+        # _FBWebPage hands to _got_obs. Pushed, not polled: a move happens
+        # after the page has loaded by definition, so there is no page-ready
+        # race to guard, and a 300 ms runJavaScript poll left callbacks
+        # pending at shutdown -- the test process segfaulted leaving about
+        # one run in two.
+        hooks = getattr(self._page, "fb_messages", None)
+        if isinstance(hooks, dict):
+            hooks["FB_OBS"] = self._got_obs
 
     # -- the observer, moved on the page's own earth ------------------------
-    def _poll_obs(self):
-        if self._shown_kind != "sky" or not self.isVisible():
-            return
-        run = getattr(self._view.page(), "runJavaScript", None)
-        if run is None:
-            return
-        try:
-            run("window.FB_TAKE_OBS ? window.FB_TAKE_OBS() : null",
-                self._got_obs)
-        except Exception:                                      # noqa: BLE001
-            pass
 
     def _got_obs(self, got):
         """The reader moved the observer on the sky's earth: say so in the
@@ -11417,6 +11420,81 @@ def _combo(values=None, default=None, width=None, editable=False, on_change=None
     if on_change:
         cb.currentTextChanged.connect(on_change)
     return cb
+
+
+def _code_combo(pairs, default=None, width=None):
+    """A combo that SHOWS words and HANDS OVER a code.
+
+    For the rail's menus that were the engine's argv spelled out -- "swx",
+    "muf", "asos" -- which a reader had to decode from a footnote. Each item
+    is (label, code); _combo_code reads the code back. The saved-picker state
+    stores the label, and restores an older saved code through findData, so a
+    menu that gains words does not lose anybody's pick.
+    """
+    cb = _combo(None, None, width)
+    for label, code in pairs:
+        cb.addItem(label, code)
+    if default is not None:
+        cb.setCurrentIndex(max(0, cb.findData(default)))
+    return cb
+
+
+def _combo_code(cb):
+    """The code behind a _code_combo's pick (its text, for a plain combo)."""
+    d = cb.currentData()
+    return str(d) if d is not None else cb.currentText()
+
+
+def _show_only_when(signal, test, widgets):
+    """Show `widgets` only while `test()` is true, re-asked whenever `signal`
+    fires -- for the rail fields that apply to one choice of the menu beside
+    them (the wind rose's storm and year, a point forecast's lat/lon). A
+    field shown and ignored is a question the reader answers for nothing.
+
+    Each widget's CAPTION goes with it. fb_railform lays a caption and its
+    field on one line, and that line (a "Row" widget) is hidden too once
+    nothing on it is left showing, so no empty gap stays behind. Returns the
+    sync function, which the rail calls again after blockify has laid the
+    lines out."""
+    def sync(*_a):
+        on = bool(test())
+        lines = set()
+        for w in widgets:
+            try:
+                w.setVisible(on)
+                cap = getattr(w, "_fb_caption", None)
+                if cap is not None:
+                    cap.setVisible(on)
+                p = w.parentWidget()
+                if p is not None and p.objectName() == "Row":
+                    lines.add(p)
+            except RuntimeError:
+                continue
+        for line in lines:
+            try:
+                kids = [c for c in line.findChildren(QWidget)
+                        if c.parentWidget() is line]
+                line.setVisible(any(not c.isHidden() for c in kids))
+            except RuntimeError:
+                continue
+    signal.connect(sync)
+    sync()
+    return sync
+
+
+def _caption(text, field):
+    """A caption for `field`, remembered on it so _show_only_when can hide
+    the two together. One word where one will do, capitalized, no colon --
+    the rail's labels all read the same way."""
+    lab = QLabel(text)
+    # ONE left edge for the fields of a block: without it "To" and "From"
+    # start their boxes 20 px apart and the column reads as ragged.
+    lab.setMinimumWidth(CAPTION_MIN_W)
+    field._fb_caption = lab
+    return lab
+
+
+CAPTION_MIN_W = 52
 
 
 def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300,
@@ -15922,6 +16000,20 @@ _RENAMED_BY_KEY = {
     "@conus_sector": _RENAMED_SECTOR_LABELS,
     "@conus_past_sector": _RENAMED_SECTOR_LABELS,
     "@fcst_sector": _RENAMED_SECTOR_LABELS,
+    # 2026-09-23: the Specialty rail's menus that listed the engine's own
+    # arguments now show words (see _code_combo). A session saved before
+    # that holds the code, which is also each item's data, so the restore's
+    # findData fallback finds it -- these name the rename out loud.
+    "@spacewx_hemi": {"north": "Northern", "south": "Southern",
+                      "both": "Both"},
+    "@spacewx_chart": {"swx": "Solar wind · Kp · X-ray",
+                       "bands": "HF band conditions"},
+    "@radiohf_product": {"muf": "Highest usable frequency (MUF)",
+                         "fof2": "Critical frequency (foF2)",
+                         "drap": "HF blackout (D-RAP)",
+                         "grayline": "Gray line"},
+    "@windrose_source": {"asos": "Airport obs (ASOS)", "model": "Model",
+                         "era5": "ERA5 reanalysis", "blend": "Blend"},
 }
 _SAT_BIRD_TIPS = {
     "Composite: GOES East+West":
@@ -32932,6 +33024,10 @@ class WeatherLauncherApp(QMainWindow):
                             str(val), _RENAMED_COMBO_LABELS.get(str(val), val))
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
+                        elif val and w.findData(str(val)) >= 0:
+                            # a _code_combo saved before its codes were given
+                            # words: "swx" is still the item it always was
+                            w.setCurrentIndex(w.findData(str(val)))
                     elif kind == "check" and isinstance(w, QCheckBox):
                         w.setChecked(bool(val))
                     elif kind == "line" and isinstance(w, QLineEdit):
@@ -36823,8 +36919,8 @@ class WeatherLauncherApp(QMainWindow):
             hemi = d.get("hemi", "north")
             self._specialty_goto("Space & Astro")
             combo = getattr(self, "spacewx_hemi", None)
-            if combo is not None and combo.findText(hemi) >= 0:
-                combo.setCurrentText(hemi)
+            if combo is not None and combo.findData(hemi) >= 0:
+                combo.setCurrentIndex(combo.findData(hemi))
                 combo.setFocus(Qt.FocusReason.OtherFocusReason)
             row = getattr(self, "_specialty_aurora_row", None)
             if row is not None:
@@ -38132,6 +38228,9 @@ class WeatherLauncherApp(QMainWindow):
         # Rows the hub's "set"/"point" payloads flash, by name (filled in as
         # the rows are built below); keep the hub map in step with the tabs.
         self._specialty_named_rows = {}
+        # Fields shown only for the menu choice that reads them (see
+        # _show_only_when); run again once the rail has laid its lines out.
+        self._rail_conditionals = []
         sub.currentChanged.connect(self._apply_specialty_mode)
         sub_pages = {}
         # Rail-style sub-tabs: controls in a narrow left column, the hub map
@@ -38288,7 +38387,9 @@ class WeatherLauncherApp(QMainWindow):
             "Analysis — 0-hour model sounding at the nearest BUFKIT site\n"
             "Observed — the last radiosonde at a launch site\n"
             "Forecast — a model sounding at a chosen forecast hour")
-        self.skewt_icao = _entry("ICAO", width=60); r.addWidget(self.skewt_icao)
+        self.skewt_icao = _entry("ICAO", width=60)
+        r.addWidget(_caption("Station", self.skewt_icao))
+        r.addWidget(self.skewt_icao)
         _LazyCompleter(self.skewt_icao, _sounding_items, self)
         skewt_map_b = _btn("🗺 Map", self.on_skewt_map_pick, width=66, kind="outline")
         skewt_map_b.setToolTip("Pick the sounding site on a map — hover for "
@@ -38298,14 +38399,31 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(skewt_map_b)
         self.skewt_time = _combo(["00Z", "06Z", "12Z", "18Z"], "12Z", width=70)
         self.skewt_time.setEnabled(False)
+        self.skewt_time.setToolTip("Which launch: the balloon cycle to plot.")
+        r.addWidget(_caption("Launch", self.skewt_time))
         r.addWidget(self.skewt_time)
         self.skewt_model = _combo(["GFS", "HRRR", "NAM", "NAMM", "RAP"], "NAM", width=80)
         self.skewt_model.setEnabled(False)
+        r.addWidget(_caption("Model", self.skewt_model))
         r.addWidget(self.skewt_model)
-        self.skewt_fhr = _entry("FHR", width=50); self.skewt_fhr.setEnabled(False)
+        self.skewt_fhr = _entry("0", width=50); self.skewt_fhr.setEnabled(False)
+        self.skewt_fhr.setToolTip("Forecast hour: 0 is the model's analysis, "
+                                  "24 is a day out.")
+        r.addWidget(_caption("Hour", self.skewt_fhr))
         r.addWidget(self.skewt_fhr)
         r.addStretch(1)
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
+        # SHOWN, not greyed: three disabled boxes reading "12Z  HRRR  0" on
+        # an Analysis sounding looked like settings it was using. Only the
+        # type that reads a field shows it.
+        self._rail_conditionals.append(_show_only_when(
+            self.skewt_type.currentTextChanged,
+            lambda: self.skewt_type.currentText() == "Observed",
+            [self.skewt_time]))
+        self._rail_conditionals.append(_show_only_when(
+            self.skewt_type.currentTextChanged,
+            lambda: self.skewt_type.currentText() == "Forecast",
+            [self.skewt_model, self.skewt_fhr]))
         # Runs from the shared bar under the display like the other 28 rail
         # rows. It used to be the one exception -- an inline 50px button
         # saying "Plot", the only place in the app that word was a run verb --
@@ -38320,16 +38438,25 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_named_rows["skewt"] = r.parentWidget()
 
         r = _hrow(avn, flow=True)
-        r.addWidget(_bold("Cross-Sect"))
-        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start)
+        r.addWidget(_bold("Cross-Section"))
+        self.cross_start = _entry("ICAO or lat,lon")
+        r.addWidget(_caption("From", self.cross_start))
+        r.addWidget(self.cross_start)
         _LazyCompleter(self.cross_start, _route_airport_items, self)
-        self.cross_via = _entry("Via waypoint(s), space-separated (opt)")
+        self.cross_via = _entry("optional waypoints")
+        r.addWidget(_caption("Via", self.cross_via))
         self.cross_via.setToolTip("Optional intermediate waypoints (ICAO or lat,lon), separated "
                                   "by spaces, e.g. 'KMEM 32.9,-97.0'. Legs follow great circles.")
         r.addWidget(self.cross_via)
-        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end)
+        self.cross_end = _entry("ICAO or lat,lon")
+        r.addWidget(_caption("To", self.cross_end))
+        r.addWidget(self.cross_end)
         _LazyCompleter(self.cross_end, _route_airport_items, self)
-        self.cross_steps = _entry("Steps", width=60); r.addWidget(self.cross_steps)
+        self.cross_steps = _entry("auto", width=60)
+        self.cross_steps.setToolTip("How many points the route is sampled at "
+                                    "(blank = automatic).")
+        r.addWidget(_caption("Points", self.cross_steps))
+        r.addWidget(self.cross_steps)
         route_b = _btn("🗺 Route", self.on_cross_route_map, width=76, kind="outline")
         route_b.setToolTip("Draw the route on a map — click waypoints in order "
                            "(snaps to airports), then ✓ Use route")
@@ -38337,28 +38464,35 @@ class WeatherLauncherApp(QMainWindow):
 
         r = _hrow(avn, flow=True)
         self.cross_model = _combo(["GFS", "RAP", "HRRR"], "GFS", width=80)
+        r.addWidget(_caption("Model", self.cross_model))
         self.cross_model.setToolTip("GFS: global, ~1 week archive, 16-day forecast. RAP 13km: CONUS, "
                                     "~1 month archive. HRRR 2.5km: CONUS, ~4 days; its feed only has "
                                     "isobaric data up to 500 hPa, so the chart caps at FL180.")
         r.addWidget(self.cross_model)
-        self.cross_date = _entry("Date YYYYMMDD (opt)", width=145)
+        self.cross_date = _entry("today", width=145)
+        self.cross_date.setClearButtonEnabled(True)
+        r.addWidget(_caption("Date", self.cross_date))
         self.cross_date.setToolTip("Valid date, UTC. Blank = today. Future dates use "
                                    "the latest run's forecast.")
         r.addWidget(self.cross_date)
         self._wire_date_entry(self.cross_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.cross_date, "%Y%m%d"))
-        self.cross_time = _entry("Time HHMM Z (opt)", width=125)
+        self.cross_time = _entry("now (HHMM Z)", width=125)
+        self.cross_time.setClearButtonEnabled(True)
+        r.addWidget(_caption("Time", self.cross_time))
         self.cross_time.setToolTip("Valid time in zulu, e.g. 0600. Blank = now "
                                    "(or 0000Z if a date is given). Snaps to nearest output hour.")
         r.addWidget(self.cross_time)
         self._wire_time_entry(self.cross_time, colon=False)
         self.cross_animate = _switch("Animate"); r.addWidget(self.cross_animate)
-        self.cross_anim_hours = _entry("Hrs", width=50)
+        self.cross_anim_hours = _entry("24", width=50)
         self.cross_anim_hours.setToolTip("Animation span in hours forward from the target time "
                                          "(default 24).")
+        r.addWidget(_caption("Hours", self.cross_anim_hours))
         r.addWidget(self.cross_anim_hours)
-        self.cross_anim_step = _entry("Step", width=50)
+        self.cross_anim_step = _entry("auto", width=50)
         self.cross_anim_step.setToolTip("Hours between frames (default: 3 for GFS, 1 for RAP/HRRR).")
+        r.addWidget(_caption("Every", self.cross_anim_step))
         r.addWidget(self.cross_anim_step)
         self.cross_anim_info = QLabel("")
         self.cross_anim_info.setObjectName("Faint")
@@ -38371,20 +38505,26 @@ class WeatherLauncherApp(QMainWindow):
         self.cross_model.currentTextChanged.connect(self._update_cross_anim_info)
         self.cross_animate.toggled.connect(self._update_cross_anim_info)
         self._update_cross_anim_info()
+        # the loop's span and step mean nothing to a single chart
+        self._rail_conditionals.append(_show_only_when(
+            self.cross_animate.toggled, self.cross_animate.isChecked,
+            [self.cross_anim_hours, self.cross_anim_step]))
 
         # AIR/SIGMET hazard map (airsigmet_map.py) — active AIRMET/SIGMET polygons
         # from the NWS AWC (ADDS) feed, color-coded by hazard. Area product, so it
         # lives here as a map; the per-station text view is `mets` under Utilities.
         r = _hrow(avn, flow=True)
-        r.addWidget(_bold("AIR/SIGMET Map"))
+        r.addWidget(_bold("AIRMETs / SIGMETs"))
         self.airsig_region = _combo(
             ["conus", "global", "atlantic", "pacific", "epac"], "conus", width=100)
+        r.addWidget(_caption("Region", self.airsig_region))
         r.addWidget(self.airsig_region)
         self.airsig_hazard = _combo(
             ["all", "convective", "turb", "ice", "ifr", "ash"], "all", width=110)
         self.airsig_hazard.setToolTip(
             "Filter to one hazard class, or 'all'. Source: NWS Aviation Weather "
             "Center (ADDS) — free, no key.")
+        r.addWidget(_caption("Hazard", self.airsig_hazard))
         r.addWidget(self.airsig_hazard)
         r.addStretch(1)
         self._register_run_row("Aviation", r.parentWidget(), "AIR/SIGMETs",
@@ -38405,23 +38545,32 @@ class WeatherLauncherApp(QMainWindow):
         met = sub_pages["Aviation"]
         r = _hrow(met, flow=True)
         r.addWidget(_bold("Meteogram"))
-        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
+        self.meteogram_icao = _entry("ICAO")
+        r.addWidget(_caption("Station", self.meteogram_icao))
+        r.addWidget(self.meteogram_icao)
         _LazyCompleter(self.meteogram_icao, _airport_items, self)
         met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
         met_map_b.setToolTip("Pick the station on a map — nearest site to the "
                              "cursor lights up, click to select")
         r.addWidget(met_map_b)
-        self.meteogram_hours = _entry("Hours (0=latest)", width=120); r.addWidget(self.meteogram_hours)
+        self.meteogram_hours = _entry("0 = latest", width=120)
+        self.meteogram_hours.setToolTip("How many hours of observations to "
+                                        "plot, ending now.")
+        r.addWidget(_caption("Hours", self.meteogram_hours))
+        r.addWidget(self.meteogram_hours)
         r.addStretch(1)
         self._register_run_row("Aviation", r.parentWidget(), "Meteogram",
                                self.on_run_meteogram)
 
         r = _hrow(met, flow=True)
-        r.addWidget(_bold("Fcst Meteo"))
-        self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(_bold("Forecast Meteogram"))
+        self.fcst_meteo_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.fcst_meteo_loc))
         r.addWidget(self.fcst_meteo_loc)
         _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
-        self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
+        self.fcst_meteo_hours = _entry("72", width=120)
+        r.addWidget(_caption("Hours", self.fcst_meteo_hours))
+        r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
         self._register_run_row("Aviation", r.parentWidget(), "Forecast meteogram",
                                self.on_run_fcst_meteogram)
@@ -38431,13 +38580,20 @@ class WeatherLauncherApp(QMainWindow):
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
         # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
         r = _hrow(met, flow=True)
-        r.addWidget(_bold("Ens Plume"))
-        self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(_bold("Ensemble Plume"))
+        self.gefs_plume_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.gefs_plume_loc))
         r.addWidget(self.gefs_plume_loc)
         _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
-        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
+        self.gefs_plume_hours = _entry("120", width=140)
+        self.gefs_plume_hours.setToolTip("How far out: a horizon in hours "
+                                         "(120), or a range with a step "
+                                         "(0-240/6).")
+        r.addWidget(_caption("Hours", self.gefs_plume_hours))
         r.addWidget(self.gefs_plume_hours)
-        gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
+        gl = QLabel("All 31 GEFS members, so the spread shows how sure the "
+                    "forecast is.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Aviation", r.parentWidget(), "Ensemble plume",
                                self.on_run_gefs_plume)
@@ -38454,23 +38610,47 @@ class WeatherLauncherApp(QMainWindow):
         # both moves, so nothing about the row itself has ever changed.
         wind = sub_pages["Aviation"]
         r = _hrow(wind, flow=True)
-        r.addWidget(_bold("Windrose"))
-        self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
+        r.addWidget(_bold("Wind Rose"))
+        self.windrose_icao = _entry("ICAO", width=70)
+        r.addWidget(_caption("Station", self.windrose_icao))
+        r.addWidget(self.windrose_icao)
         _LazyCompleter(self.windrose_icao, _airport_items, self)
         wr_map_b = _btn("🗺", self.on_windrose_map, width=32, kind="outline")
         wr_map_b.setToolTip("Pick the station on a map")
         r.addWidget(wr_map_b)
-        self.windrose_start = _entry("Start YYYY-MM-DD", width=110); r.addWidget(self.windrose_start)
+        self.windrose_start = _entry("YYYY-MM-DD", width=110)
+        r.addWidget(_caption("From", self.windrose_start))
+        r.addWidget(self.windrose_start)
         self._wire_date_entry(self.windrose_start, "%Y-%m-%d")
         r.addWidget(self._date_btn(self.windrose_start, "%Y-%m-%d"))
-        self.windrose_end = _entry("End YYYY-MM-DD", width=110); r.addWidget(self.windrose_end)
+        self.windrose_end = _entry("YYYY-MM-DD", width=110)
+        r.addWidget(_caption("To", self.windrose_end))
+        r.addWidget(self.windrose_end)
         self._wire_date_entry(self.windrose_end, "%Y-%m-%d")
         r.addWidget(self._date_btn(self.windrose_end, "%Y-%m-%d"))
-        self.windrose_source = _combo(["asos", "model", "era5", "blend"], "asos", width=90)
+        self.windrose_source = _code_combo(
+            [("Airport obs (ASOS)", "asos"), ("Model", "model"),
+             ("ERA5 reanalysis", "era5"), ("Blend", "blend")], "asos",
+            width=170)
+        self.windrose_source.setToolTip(
+            "Airport obs — the station's own measured winds.\n"
+            "Model / ERA5 / Blend — the winds a storm brought, from model "
+            "or reanalysis data; these need the storm's name and year.")
+        r.addWidget(_caption("Source", self.windrose_source))
         r.addWidget(self.windrose_source)
-        self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
-        self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
+        self.windrose_storm = _entry("e.g. melissa", width=85)
+        r.addWidget(_caption("Storm", self.windrose_storm))
+        r.addWidget(self.windrose_storm)
+        self.windrose_year = _entry("2025", width=55)
+        r.addWidget(_caption("Year", self.windrose_year))
+        r.addWidget(self.windrose_year)
         r.addStretch(1)
+        # a storm and a year are what the model sources are ABOUT, and
+        # nothing at all to the airport's own observations
+        self._rail_conditionals.append(_show_only_when(
+            self.windrose_source.currentIndexChanged,
+            lambda: _combo_code(self.windrose_source) != "asos",
+            [self.windrose_storm, self.windrose_year]))
         self._register_run_row("Aviation", r.parentWidget(), "Windrose",
                                self.on_run_windrose)
 
@@ -38588,7 +38768,8 @@ class WeatherLauncherApp(QMainWindow):
 
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("Storm Tracker"))
-        self.trop_storm_id = _entry("Storm ID (e.g. AL08 or WP95)", width=150)
+        self.trop_storm_id = _entry("AL08, WP95", width=150)
+        r.addWidget(_caption("Storm", self.trop_storm_id))
         r.addWidget(self.trop_storm_id)
         self.trop_action = _combo(["Spaghetti Tracks", "Marine Key Messages"],
                                   "Spaghetti Tracks", width=160)
@@ -38685,7 +38866,8 @@ class WeatherLauncherApp(QMainWindow):
         # in the FrostByte theme (tc_diagnostics.py). See sat_tcweb / NRL notes.
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Diagnostics"))
-        self.tcdiag_storm = _entry("TC (09W, WP092026)", width=140)
+        self.tcdiag_storm = _entry("09W, WP092026", width=140)
+        r.addWidget(_caption("Storm", self.tcdiag_storm))
         r.addWidget(self.tcdiag_storm)
         self.tcdiag_product = _combo(
             ["Vertical Shear Trend", "Satellite Intensity Consensus",
@@ -38710,7 +38892,11 @@ class WeatherLauncherApp(QMainWindow):
         # Kept as its own handle: the hub's JTWC-region boxes aim THIS row
         # and nothing else, so it is the only thing that may flash for them.
         self._specialty_ace_row = r.parentWidget()
-        self.tcace_target = _entry("Basin (WP) or TC (12W)", width=140)
+        self.tcace_target = _entry("WP, or a storm (12W)", width=140)
+        self.tcace_target.setToolTip(
+            "A basin for the season chart — AL, EP, CP, WP, IO, SH — or one "
+            "storm's id (12W, AL05) for its own running ACE.")
+        r.addWidget(_caption("For", self.tcace_target))
         r.addWidget(self.tcace_target)
         self.tcace_product = _combo(["Season ACE (Basin)", "Storm ACE"],
                                     "Season ACE (Basin)", width=240)
@@ -38730,8 +38916,9 @@ class WeatherLauncherApp(QMainWindow):
         # is gated on one being configured.
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Discussion"))
-        self.tcdisc_storm = _entry("storm (Erin, AL05, WP12) — blank = pick",
+        self.tcdisc_storm = _entry("Erin, AL05 — blank to pick",
                                    width=210)
+        r.addWidget(_caption("Storm", self.tcdisc_storm))
         r.addWidget(self.tcdisc_storm)
         self.tcdisc_pick_btn = _btn("Active storms…", self.on_pick_tc_storm,
                                     width=120, kind="outline")
@@ -38753,6 +38940,7 @@ class WeatherLauncherApp(QMainWindow):
             "Pick a Claude entry here to pin it for this product regardless "
             "of that setting. The job terminal names the engine it used "
             "before it starts writing.")
+        r.addWidget(_caption("Written by", self.tcdisc_engine))
         r.addWidget(self.tcdisc_engine)
         self.tcdisc_review = _switch("Review first")
         self.tcdisc_review.setToolTip(
@@ -38814,8 +39002,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_bold("Aircraft Recon"))
         self.recon_basin = _combo(["Both basins", "Atlantic", "E. Pacific"],
                                   "Both basins", width=120)
+        r.addWidget(_caption("Basin", self.recon_basin))
         r.addWidget(self.recon_basin)
-        self.recon_storm = _entry("storm filter (opt.: ERIN, AL05)", width=170)
+        self.recon_storm = _entry("any — or ERIN, AL05", width=170)
+        r.addWidget(_caption("Storm", self.recon_storm))
         r.addWidget(self.recon_storm)
         self.recon_product = _combo(["Track Map + Time Series", "Track Map",
                                      "Time Series", "Close-in Recent Obs",
@@ -38839,6 +39029,7 @@ class WeatherLauncherApp(QMainWindow):
             "on one page, common frame (built for ~30-drop G-IV flights).\n"
             "Storm filter accepts a name (ERIN), ATCF id (AL05/EP052026) or "
             "callsign (AF308, NOAA2).")
+        r.addWidget(_caption("Draw", self.recon_product))
         r.addWidget(self.recon_product)
         # Which FLIGHT. Storms under real coverage get a fix pass, a
         # surveillance leg and the next tasking all inside the scan window, so
@@ -38859,6 +39050,7 @@ class WeatherLauncherApp(QMainWindow):
             "eyewall pass or the G-IV surveillance leg deliberately. Honors the "
             "basin + storm filters, and changing either clears the list.")
         self._fill_recon_missions()
+        r.addWidget(_caption("Flight", self.recon_mission))
         r.addWidget(self.recon_mission)
         self.recon_find_btn = _btn("⟳", self.on_recon_find_missions, width=28,
                                    kind="outline")
@@ -38907,11 +39099,12 @@ class WeatherLauncherApp(QMainWindow):
             "what would tear it apart, what would dry it out, and where it "
             "would be taken. A hub basin box aims all of these at once."))
         r = _hrow(trop, flow=True)
-        r.addWidget(_bold("Trop Outlook"))
+        r.addWidget(_bold("Tropical Outlook"))
         self.trop_outlook_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
                                          "Atlantic", width=130)
         r.addWidget(self.trop_outlook_basin)
-        gl = QLabel("Tropical Genesis"); gl.setObjectName("Muted"); r.addWidget(gl)
+        gl = QLabel("Where a tropical cyclone could form in the coming week.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Tropical outlook",
                                self.on_run_7day_outlook)
@@ -39046,16 +39239,36 @@ class WeatherLauncherApp(QMainWindow):
         self.wave_product = _combo(
             ["Sig wave height", "Primary swell", "Wind-sea", "Swell trains",
              "Point forecast"], "Sig wave height", width=140)
+        self.wave_product.setToolTip(
+            "Sig wave height — the average of the highest third of waves.\n"
+            "Primary swell / Wind-sea — the two halves of that sea, swell "
+            "from far away and waves raised by the local wind.\n"
+            "Swell trains — each swell system separately.\n"
+            "Point forecast — every wave field over time at one spot.")
         r.addWidget(self.wave_product)
         self.wave_region = _combo(
             ["Global", "Atlantic", "E. Pacific", "W. Pacific", "US East",
              "US West", "Mideast"], "Atlantic", width=105)
         r.addWidget(self.wave_region)
-        self.wave_fhr = _entry("fhr / hours", width=78, text="0")
+        self.wave_fhr = _entry("0", width=78, text="0")
+        self.wave_fhr.setToolTip(
+            "Forecast hour — 0 is now. For a point forecast, a range with a "
+            "step (0-120/6).")
+        r.addWidget(_caption("Hour", self.wave_fhr))
         r.addWidget(self.wave_fhr)
-        self.wave_pt = _entry("lat/lon (point)", width=110)
+        self.wave_pt = _entry("34.0/-73.0", width=110)
+        r.addWidget(_caption("Point", self.wave_pt))
         r.addWidget(self.wave_pt)
         gl = QLabel("GFS-Wave / WW3"); gl.setObjectName("Muted"); r.addWidget(gl)
+        # a map has a region, a point forecast has a point -- never both
+        self._rail_conditionals.append(_show_only_when(
+            self.wave_product.currentTextChanged,
+            lambda: self.wave_product.currentText() == "Point forecast",
+            [self.wave_pt]))
+        self._rail_conditionals.append(_show_only_when(
+            self.wave_product.currentTextChanged,
+            lambda: self.wave_product.currentText() != "Point forecast",
+            [self.wave_region]))
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Waves / swell",
                                self.on_run_gfswave)
@@ -39103,10 +39316,8 @@ class WeatherLauncherApp(QMainWindow):
         # window. on_run_live_sky is still in Ctrl+K search.
         r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Astronomy"))
-        # one width for the three captions, so the three boxes line up
-        cap = lambda t: (lambda l: (l.setFixedWidth(40), l)[1])(QLabel(t))
-        r.addWidget(cap("Where"))
         self.astro_loc = _entry("ICAO, place, or lat/lon")
+        r.addWidget(_caption("Where", self.astro_loc))
         self.astro_loc.setToolTip(
             "Where the sky is seen from: an airport code (KVPC), a place "
             "name, or a latitude/longitude like 34.1/-84.8.\n\n"
@@ -39123,16 +39334,16 @@ class WeatherLauncherApp(QMainWindow):
         self.astro_loc.editingFinished.connect(
             lambda: (getattr(self, "_sky_panel", None)
                      and self._sky_panel.aim()))
-        r.addWidget(cap("Date"))
         self.astro_date = _entry("today", width=150)
+        r.addWidget(_caption("Date", self.astro_date))
         self.astro_date.setClearButtonEnabled(True)
         self.astro_date.setToolTip(
             "Leave blank for today. YYYYMMDD, or pick it on the calendar.")
         r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))
-        r.addWidget(cap("Time"))
         self.astro_time = _entry("now", width=96)
+        r.addWidget(_caption("Time", self.astro_time))
         self.astro_time.setClearButtonEnabled(True)
         self.astro_time.setToolTip(
             "Leave blank for now. HH:MM, local time at the Where location.")
@@ -39193,15 +39404,32 @@ class WeatherLauncherApp(QMainWindow):
 
         # Row 1 — OVATION polar aurora disc (space_wx.py aurora).
         r = _hrow(spacewx, flow=True)
-        r.addWidget(_bold("Aurora (polar disc)"))
+        r.addWidget(_bold("Aurora"))
+        # A menu of one ("aurora") is the engine's product argument and not a
+        # choice. Kept -- on_run_space_wx and the saved pickers read it --
+        # and never shown.
         self.spacewx_product = _combo(["aurora"], "aurora", width=96)
+        self.spacewx_product.hide()
         r.addWidget(self.spacewx_product)
-        self.spacewx_hemi = _combo(["north", "south", "both"], "north", width=90)
+        self.spacewx_hemi = _code_combo(
+            [("Northern", "north"), ("Southern", "south"), ("Both", "both")],
+            "north", width=110)
+        r.addWidget(_caption("Pole", self.spacewx_hemi))
         r.addWidget(self.spacewx_hemi)
-        self.spacewx_latmax = _entry("Lat edge (dflt 40)", width=140)
+        self.spacewx_latmax = _entry("40°", width=64)
+        self.spacewx_latmax.setToolTip("The latitude at the disc's edge "
+                                       "(default 40°).")
+        r.addWidget(_caption("Edge", self.spacewx_latmax))
         r.addWidget(self.spacewx_latmax)
-        self.spacewx_lon0 = _entry("Lon at top (dflt auto)", width=150)
+        self.spacewx_lon0 = _entry("auto", width=64)
+        self.spacewx_lon0.setToolTip("The longitude at the top of the disc "
+                                     "(default: turned to face the night "
+                                     "side).")
+        r.addWidget(_caption("Top", self.spacewx_lon0))
         r.addWidget(self.spacewx_lon0)
+        gl = QLabel("Generate draws the OVATION oval as a polar disc; Globe "
+                    "puts it on a spinnable earth with the HF layers.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         # The polar discs, on a sphere you can spin off. The same OVATION
         # grid the PNG projects — plus MUF, foF2 and D-RAP as switchable
@@ -39224,14 +39452,17 @@ class WeatherLauncherApp(QMainWindow):
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
         r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Space Weather"))
-        self.spacewx_chart = _combo(["swx", "bands"], "swx", width=96)
+        self.spacewx_chart = _code_combo(
+            [("Solar wind · Kp · X-ray", "swx"),
+             ("HF band conditions", "bands")], "swx", width=200)
         r.addWidget(self.spacewx_chart)
-        r.addWidget(QLabel("swx = solar-wind/Kp/X-ray dashboard · "
-                           "bands = HF band conditions"))
+        gl = QLabel("Generate makes a picture; Live dashboard puts every "
+                    "feed on one clock on the map, to hover and zoom.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Space & Astro", r.parentWidget(),
                                "Space weather", self.on_run_space_wx_chart)
-        swxweb_b = _btn("📈 Dashboard (web)", self.on_run_space_dash,
+        swxweb_b = _btn("📈 Live dashboard", self.on_run_space_dash,
                         width=156, kind="outline")
         swxweb_b.setToolTip(
             "Every feed on ONE clock: X-ray, Kp, solar wind and protons "
@@ -39244,11 +39475,18 @@ class WeatherLauncherApp(QMainWindow):
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("HF Propagation"))
-        self.radiohf_product = _combo(["muf", "fof2", "drap", "grayline"],
-                                      "muf", width=110)
+        self.radiohf_product = _code_combo(
+            [("Highest usable frequency (MUF)", "muf"),
+             ("Critical frequency (foF2)", "fof2"),
+             ("HF blackout (D-RAP)", "drap"),
+             ("Gray line", "grayline")], "muf", width=200)
+        self.radiohf_product.setToolTip(
+            "MUF — the highest frequency that makes a 3000 km hop.\n"
+            "foF2 — the highest that comes straight back down (NVIS).\n"
+            "D-RAP — where a solar flare is absorbing HF on the day side.\n"
+            "Gray line — the day/night terminator, where long-distance "
+            "contacts open up.")
         r.addWidget(self.radiohf_product)
-        r.addWidget(QLabel("muf/fof2 = usable freq · drap = HF blackout · "
-                           "grayline = terminator DX"))
         r.addStretch(1)
         self._register_run_row("Space & Astro", r.parentWidget(),
                                "HF propagation", self.on_run_radio_hf)
@@ -39261,11 +39499,18 @@ class WeatherLauncherApp(QMainWindow):
             ["MJO phase diagram", "ENSO monitor", "Teleconnections (AO/NAO/PNA)"],
             "MJO phase diagram", width=245)
         r.addWidget(self.climate_product)
-        self.climate_days = _entry("MJO days (dflt 60)", width=150)
+        self.climate_days = _entry("60", width=150)
+        self.climate_days.setToolTip("How many days of the MJO's path to draw.")
+        r.addWidget(_caption("Days", self.climate_days))
         r.addWidget(self.climate_days)
-        gl = QLabel("MJO (OMI) · ENSO/ONI · AO/NAO/PNA — CPC/NOAA indices")
+        gl = QLabel("CPC/NOAA index charts: the MJO, ENSO, and the AO, NAO "
+                    "and PNA.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        self._rail_conditionals.append(_show_only_when(
+            self.climate_product.currentTextChanged,
+            lambda: self.climate_product.currentText().startswith("MJO"),
+            [self.climate_days]))
         self._register_run_row("Climate", r.parentWidget(), "Teleconnections",
                                self.on_run_climate)
 
@@ -39303,17 +39548,22 @@ class WeatherLauncherApp(QMainWindow):
              "North America", "Europe", "Tropical Pacific", "Atlantic"],
             "Global", width=150)
         r.addWidget(self.cfs_region)
-        r.addWidget(QLabel("lead:"))
         self.cfs_lead = _combo([f"+{k} mo" for k in range(0, 9)], "+1 mo",
-                               width=78)
+                               width=96)
+        self.cfs_lead.setToolTip("How many months ahead the outlook starts.")
+        r.addWidget(_caption("Lead", self.cfs_lead))
         r.addWidget(self.cfs_lead)
         self.cfs_span = _combo(["1 month", "3-month season"], "1 month",
                                width=132)
+        r.addWidget(_caption("Span", self.cfs_span))
         r.addWidget(self.cfs_span)
-        self.cfs_members = _entry("members (dflt 16)", width=132)
+        self.cfs_members = _entry("16", width=64)
+        self.cfs_members.setToolTip("How many CFS runs to average (default "
+                                    "16). More is steadier and slower.")
+        r.addWidget(_caption("Runs", self.cfs_members))
         r.addWidget(self.cfs_members)
-        gl = QLabel("CFSv2 vs its own 1992–2019 hindcast normal · first run "
-                    "fetches (~1 min)")
+        gl = QLabel("CFSv2 against its own 1992–2019 normal. The first run "
+                    "downloads for about a minute.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Climate", r.parentWidget(), "CFS seasonal",
@@ -39329,13 +39579,18 @@ class WeatherLauncherApp(QMainWindow):
              "Niño-1+2 plume", "Point seasonal outlook"],
             "Niño-3.4 plume", width=185)
         r.addWidget(self.cfs_plume_product)
-        self.cfs_meteo_loc = _entry("point outlook: ICAO or lat/lon "
-                                    "(e.g. KATL or 34.1/-84.8)")
+        self.cfs_meteo_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.cfs_meteo_loc))
         r.addWidget(self.cfs_meteo_loc)
         _LazyCompleter(self.cfs_meteo_loc, _airport_items, self)
-        gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
+        gl = QLabel("A Niño plume is nine months of ENSO forecasts; the point "
+                    "outlook is monthly temperature and rain for one place.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        self._rail_conditionals.append(_show_only_when(
+            self.cfs_plume_product.currentTextChanged,
+            lambda: self.cfs_plume_product.currentText().startswith("Point"),
+            [self.cfs_meteo_loc]))
         self._register_run_row("Climate", r.parentWidget(), "CFS ENSO / point",
                                self.on_run_cfs_plume)
         self._specialty_named_rows["cfs_plume"] = r.parentWidget()
@@ -39352,7 +39607,8 @@ class WeatherLauncherApp(QMainWindow):
             ["CONUS", "Northeast", "Southeast", "Midwest / Ohio Valley",
              "Southern Plains", "West"], "CONUS", width=170)
         r.addWidget(self.hydro_region)
-        gl = QLabel("NOAA NWM / NWPS gauges — first run fetches ~12k (≈40 s)")
+        gl = QLabel("NOAA river gauges. The first run downloads about 12,000 "
+                    "of them (≈40 s).")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Hydrology", r.parentWidget(), "River flood",
@@ -39365,10 +39621,12 @@ class WeatherLauncherApp(QMainWindow):
         # "River gauge here" menu produces).
         r = _hrow(hyd, flow=True)
         r.addWidget(_bold("Single River Gauge"))
-        self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
+        self.hydro_gauge_loc = _entry("gauge id, ICAO or lat/lon")
+        self.hydro_gauge_loc.setToolTip(
+            "A gauge id (LWRG1) or county code (GAC117) plots that gauge; an "
+            "airport or a lat/lon plots the gauge nearest it.")
+        r.addWidget(_caption("Gauge", self.hydro_gauge_loc))
         r.addWidget(self.hydro_gauge_loc)
-        gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
-        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         gauge_b = _btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline")
         gauge_b.setToolTip(
@@ -39403,7 +39661,7 @@ class WeatherLauncherApp(QMainWindow):
             "Profile (route) — depth cross-section along a track\n"
             "Spot depth — one location, with a GMRT cross-check")
         r.addWidget(self.bathy_product)
-        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
+        self.bathy_loc = _entry("place or lat/lon", width=260)
         self.bathy_loc.setToolTip(
             "Anything the location parser understands:\n"
             "  Monterey Bay · Mariana Trench        (marine place names)\n"
@@ -39413,13 +39671,16 @@ class WeatherLauncherApp(QMainWindow):
             "  @track.gpx · @area.geojson           (a file)\n"
             "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
             "Ambiguous input is reported on the map, never silently guessed.")
+        r.addWidget(_caption("Where", self.bathy_loc))
         r.addWidget(self.bathy_loc)
-        self.bathy_span = _entry("span °", width=64)
+        self.bathy_span = _entry("0.5°", width=64)
         self.bathy_span.setToolTip("Box size in degrees when the location is a "
                                    "single point (default 0.5, or 0.2 for a spot "
                                    "depth). Ignored for a bbox or a file.")
+        r.addWidget(_caption("Size", self.bathy_span))
         r.addWidget(self.bathy_span)
-        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
+        bl = QLabel("NOAA NCEI seafloor depth. Hover the box for the other "
+                    "ways to name a place."); bl.setObjectName("Muted"); r.addWidget(bl)
         r.addStretch(1)
         # The other half of the product: a live map you click, rather than a
         # rendered image. It takes the map slot beside the rail, on its own
@@ -39458,13 +39719,19 @@ class WeatherLauncherApp(QMainWindow):
              "Northern Hemisphere"],
             "CONUS", width=210)
         r.addWidget(self.snow_region)
-        r.addWidget(QLabel("forecast length:"))
         self.snow_hours = _combo(["24 h", "48 h", "72 h", "96 h", "120 h"],
                                  "72 h", width=80)
+        r.addWidget(_caption("Next", self.snow_hours))
         r.addWidget(self.snow_hours)
-        gl = QLabel("SNODAS = analysis (today) · GFS Kuchera/10:1 = forecast accum")
+        gl = QLabel("SNODAS and IMS are today's analysis, NOHRSC what has "
+                    "fallen, GFS what is forecast to.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        # the forecast length is the GFS snowfall's and nobody else's
+        self._rail_conditionals.append(_show_only_when(
+            self.snow_product.currentTextChanged,
+            lambda: "(GFS)" in self.snow_product.currentText(),
+            [self.snow_hours]))
         self._register_run_row("Snow", r.parentWidget(), "Snow depth / SWE",
                                self.on_run_snow)
         self._specialty_named_rows["snow"] = r.parentWidget()
@@ -39501,12 +39768,14 @@ class WeatherLauncherApp(QMainWindow):
             "only non-US feed of this kind that is open rather than "
             "licensed.")
         r.addWidget(self.damage_source)
-        r.addWidget(QLabel("window:"))
         self.damage_window = _combo(
             ["Past 6 h", "Past 12 h", "Past 24 h", "Past 48 h", "Past 7 days",
              "Past 30 days"], "Past 24 h", width=110)
+        r.addWidget(_caption("Window", self.damage_window))
         r.addWidget(self.damage_window)
-        self.damage_day = _entry("Day YYYYMMDD (opt)", width=160)
+        self.damage_day = _entry("YYYYMMDD, optional", width=160)
+        self.damage_day.setClearButtonEnabled(True)
+        r.addWidget(_caption("Day", self.damage_day))
         self.damage_day.setToolTip(
             "One SPC convective day — 12Z on this date to 12Z the next. "
             "Overrides the window. Leave it blank for a rolling window "
@@ -39520,22 +39789,21 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_named_rows["damage"] = r.parentWidget()
 
         r = _hrow(dmg, flow=True)
-        r.addWidget(QLabel("hazards:"))
         self.damage_hazards = _combo(
             ["Severe (tornado / wind / hail)", "All report types",
              "Tornado only", "Wind only", "Hail only", "Flooding",
              "Snow & ice", "Heavy rain"],
             "Severe (tornado / wind / hail)", width=228)
+        r.addWidget(_caption("Hazards", self.damage_hazards))
         r.addWidget(self.damage_hazards)
-        r.addWidget(QLabel("region:"))
         # The region list comes off the ENGINE rather than being retyped
         # here: same rule the model/product gates follow, so a sector added
         # to damage_reports.REGIONS cannot go missing from the picker and a
         # picker entry cannot name a box the engine would decline.
         self.damage_region = _combo(_damage_region_labels(), "CONUS",
                                     width=228)
+        r.addWidget(_caption("Region", self.damage_region))
         r.addWidget(self.damage_region)
-        r.addWidget(QLabel("product:"))
         self.damage_product = _combo(
             ["Report map", "Report density", "Damage tracks (EF-rated)",
              "Timeline & counts"], "Report map", width=190)
@@ -39549,8 +39817,10 @@ class WeatherLauncherApp(QMainWindow):
             "rating, over the survey points that earned it.\n"
             "TIMELINE & COUNTS — reports by hour through the window, stacked "
             "by hazard, with the states or offices that carried them.")
+        r.addWidget(_caption("Draw", self.damage_product))
         r.addWidget(self.damage_product)
-        gl = QLabel("the globe follows these pickers · the plate is Generate")
+        gl = QLabel("The globe beside this shows the reports live and follows "
+                    "these choices; Generate makes a picture of them.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Damage Reports", r.parentWidget(),
@@ -39575,6 +39845,10 @@ class WeatherLauncherApp(QMainWindow):
 
         # Every row now exists, so the rail tabs can be shrunk to their column.
         self._fit_specialty_rails()
+        # ...and blockify has put each caption and field on a line of its
+        # own, so a hidden field can take its whole line with it now.
+        for sync in self._rail_conditionals:
+            sync()
 
     def on_run_space_wx(self):
         # Standalone SWPC polar renderer (OVATION aurora; keyless JSON feed).
@@ -39584,7 +39858,7 @@ class WeatherLauncherApp(QMainWindow):
             self._error(f"Script not found: {script_name}")
             return
         cmd = [sys.executable, script_name, product,
-               "--hemisphere", self.spacewx_hemi.currentText()]
+               "--hemisphere", _combo_code(self.spacewx_hemi)]
         latmax = self.spacewx_latmax.text().strip()
         if latmax:
             cmd += ["--latmax", latmax]
@@ -39596,7 +39870,7 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_space_wx_chart(self):
         # space_wx.py time-series/status products (swx dashboard, bands panel);
         # these ignore the hemisphere/lat/lon disc args.
-        product = self.spacewx_chart.currentText()
+        product = _combo_code(self.spacewx_chart)
         script_name = SCRIPT_FILES.get("space_wx")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -39628,7 +39902,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def on_run_radio_hf(self):
         # Global HF propagation nowcast maps (radio_hf.py; keyless kc2g/SWPC).
-        product = self.radiohf_product.currentText()
+        product = _combo_code(self.radiohf_product)
         script_name = SCRIPT_FILES.get("radio_hf")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -39887,7 +40161,7 @@ class WeatherLauncherApp(QMainWindow):
         if not icao or not start or not end:
             self._error("ICAO, start, and end dates required.")
             return
-        source = (self.windrose_source.currentText().strip() or "asos")
+        source = (_combo_code(self.windrose_source).strip() or "asos")
         cmd = [sys.executable, SCRIPT_FILES["windrose"], icao, start, end, "--source", source]
         if source != "asos":
             storm = self.windrose_storm.text().strip()

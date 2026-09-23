@@ -365,3 +365,24 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("live") is not None:
             item.add_marker(skip)
+
+
+def pytest_unconfigure(config):
+    """Let the web views go before the interpreter does, the way the app's
+    own __main__ does once app.exec() returns (frostbyte_gui
+    ._release_web_profile).
+
+    A GUI suite keeps its launcher in a module global until the process
+    ends, and interpreter shutdown then destroys it in whatever order sip
+    visits the wrappers: a view could reach its page after the shared
+    profile had gone, and the process segfaulted in QWebEnginePage
+    ::setVisible AFTER every test had passed -- test_sky_in_tab exited 139
+    about one run in two (2026-09-23, gdb). Only when the app module was
+    actually imported, so a pure-engine run pays nothing."""
+    G = sys.modules.get("frostbyte_gui")
+    release = getattr(G, "_release_web_profile", None) if G else None
+    if callable(release):
+        try:
+            release()
+        except Exception:                                      # noqa: BLE001
+            pass
