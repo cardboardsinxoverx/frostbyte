@@ -98,7 +98,8 @@ def _stub_builds():
             # place AND the moment (the Astro row's Date/Time boxes), so a
             # double that only remembers the place makes every dated page
             # look like a different page and rebuild on sight.
-            "when": tuple(getattr(self, "_want_when", ("", "")))}
+            "when": tuple(getattr(self, "_want_when", ("", ""))),
+            "loc": loc}
         self._kept.discard(kind)
         self._load(path, kind, where)
 
@@ -1279,7 +1280,7 @@ def test_a_pinned_sky_says_so_on_the_qt_side(win):
     try:
         panel.aim("KVPC", force=True)
         assert "pinned to 20260930" in panel.status.text(), panel.status.text()
-        assert "Astro row" in panel.status.text()
+        assert "Astronomy Date/Time" in panel.status.text()
         assert "pinned to 20260930" in panel.windowTitle(), panel.windowTitle()
     finally:
         win.astro_date.setText("")
@@ -1420,3 +1421,128 @@ def test_a_page_that_credits_itself_is_captured_as_it_stands(win, tmp_path,
         assert QImage(shot).height() > 300, "the dashboard got no credit"
     finally:
         panel.deleteLater()
+
+
+# ---------------------------------------------------------------------------
+# The Astronomy block: the earth's pin and the Where box say the same thing
+# ---------------------------------------------------------------------------
+# Evan, 2026-09-23: "you can click a point on the globe under sky (web) and
+# it'll jump to that position, while nothing in the sidebar changes. then,
+# its almost (if not completely) impossible to get back to the original
+# ICAO without restarting the app. clicking generate does something else
+# which starts up a python job".
+def _sky_on_screen(win, tmp_path, loc="KVPC"):
+    """The sky built for `loc` and loaded, with setUrl recorded rather than
+    navigating a real view to a stub file."""
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_date.setText("")
+    win.astro_time.setText("")
+    win.astro_loc.setText(loc)
+    page = tmp_path / "live_sky.html"
+    page.write_text("<html>sky</html>")
+    calls = []
+    panel._real_set_url = getattr(panel, "_real_set_url", panel._view.setUrl)
+    panel._view.setUrl = lambda u: calls.append(u.toLocalFile())
+    panel.aim(force=True)
+    rec = panel._built["sky"]
+    rec["path"] = str(page)
+    panel._load(str(page), "sky", (34.12, -84.85,
+                                   "KVPC (Cartersville Airport)"))
+    del calls[:]
+    return panel, calls
+
+
+def test_a_pin_moved_on_the_earth_lands_in_the_where_box(win, tmp_path,
+                                                         no_real_builds):
+    panel, calls = _sky_on_screen(win, tmp_path)
+    try:
+        n = len(no_real_builds)
+        panel._got_obs({"lat": 47.6213, "lon": -121.0588, "home": False})
+        assert win.astro_loc.text() == "47.62/-121.06"
+        assert "47.62°N 121.06°W" in panel.windowTitle(), panel.windowTitle()
+        assert "moved on the earth" in panel.status.text()
+        # arriving at the tab, or finishing an edit elsewhere in the block,
+        # must not throw away the sky the reader is looking at
+        panel.aim()
+        panel.aim()
+        assert len(no_real_builds) == n and not calls, (no_real_builds[n:],
+                                                        calls)
+    finally:
+        panel._view.setUrl = panel._real_set_url
+
+
+def test_the_way_home_gives_the_box_its_words_back(win, tmp_path,
+                                                   no_real_builds):
+    panel, calls = _sky_on_screen(win, tmp_path)
+    try:
+        panel._got_obs({"lat": 47.62, "lon": -121.06, "home": False})
+        # the page's ↩ KVPC
+        panel._got_obs({"lat": 34.12, "lon": -84.85, "home": True})
+        assert win.astro_loc.text() == "KVPC", win.astro_loc.text()
+        assert "KVPC" in panel.windowTitle(), panel.windowTitle()
+        assert panel._moved_to is None
+    finally:
+        panel._view.setUrl = panel._real_set_url
+
+
+def test_typing_the_station_back_reloads_rather_than_rebuilds(
+        win, tmp_path, no_real_builds):
+    """The other road home: type KVPC into Where. The page for KVPC is the
+    one on screen, so it is reloaded -- it opens on its own spot -- at no
+    cost of a build."""
+    panel, calls = _sky_on_screen(win, tmp_path)
+    try:
+        panel._got_obs({"lat": 47.62, "lon": -121.06, "home": False})
+        n = len(no_real_builds)
+        win.astro_loc.setText("KVPC")
+        panel.aim()
+        assert len(no_real_builds) == n, no_real_builds[n:]
+        assert calls, "the moved page was left on screen"
+        assert panel._moved_to is None
+    finally:
+        panel._view.setUrl = panel._real_set_url
+
+
+def test_generate_builds_the_sky_at_the_moved_pin(win, tmp_path,
+                                                  no_real_builds):
+    """Generate is the explicit ask: the box names the pin, so the page is
+    built THERE -- with that spot's own terrain horizon, which a moved pin
+    on the old page cannot have."""
+    panel, calls = _sky_on_screen(win, tmp_path)
+    try:
+        panel._got_obs({"lat": 47.62, "lon": -121.06, "home": False})
+        n = len(no_real_builds)
+        win.on_run_space_sky()
+        QApplication.processEvents()
+        assert len(no_real_builds) == n + 1, no_real_builds[n:]
+        kind, loc, where = no_real_builds[-1]
+        assert kind == "sky" and loc == "47.62/-121.06", no_real_builds[-1]
+        assert where and abs(where[0] - 47.62) < 0.01, where
+    finally:
+        panel._view.setUrl = panel._real_set_url
+
+
+def test_each_astronomy_generate_makes_what_it_is_named_for(win):
+    """The block's Generate shows the SKY; the poster and the Sun Map are
+    blocks of their own, each with its own Generate. The Qt Live Sky window
+    and the Sky (web) button are gone from the rail."""
+    rows = {label: fn for _row, label, fn, _g in win._run_rows[TAB]}
+    assert rows.get("Astronomy") == win.on_run_space_sky, rows
+    assert rows.get("Sky Poster") == win.on_run_astro, rows
+    assert rows.get("Sun Map") == win.on_run_sun_map, rows
+    assert "Astro" not in rows
+    from PyQt6.QtWidgets import QPushButton
+    block = win._specialty_named_rows["astro"]
+    texts = [b.text() for b in block.findChildren(QPushButton)]
+    assert not any("Live Sky" in t or "Sky (web)" in t or "Sun Map" in t
+                   for t in texts), texts
+
+
+def test_the_sun_map_reads_the_boxes_as_local_time(win):
+    """One set of boxes, one meaning: 20:00 on 23 Sep at KVPC is EDT, so the
+    Sun Map is drawn for 00:00Z on the 24th -- the same instant the sky and
+    the poster use."""
+    win.astro_loc.setText("KVPC")
+    assert win._sun_map_utc("20260923", "20:00") == ("20260924", "00:00")
+    assert win._sun_map_utc("", "") == ("", "")

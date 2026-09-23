@@ -4128,3 +4128,122 @@ def test_the_sky_page_carries_the_house_credit_in_its_data_bar():
     # One line, and the credit is last on it.
     assert 'barWhen(T)).toUpperCase() +' in src
     assert '"  |  " + FB_CREDIT;' in src
+
+
+# ---------------------------------------------------------------------------
+# THE PIN TELLS THE APP WHERE IT IS, and there is a way back.
+#
+# Evan, 2026-09-23: a click on the earth moved the sky "while nothing in the
+# sidebar changes. then, its almost (if not completely) impossible to get
+# back to the original ICAO". The page now holds each move for the app to
+# collect (FB_TAKE_OBS -- SpaceViewPanel._got_obs writes it into the Where
+# box), names the moved spot in its own header, and offers ↩ <station>.
+# Under the real engine, because it is a pointer gesture and a DOM rewrite.
+# ---------------------------------------------------------------------------
+_PAGE_DRIVER = r'''
+import json, os, sys
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView    # before QApplication
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import QUrl, QTimer, QEventLoop
+except Exception as e:                                      # noqa: BLE001
+    print("no QtWebEngine: %s" % e)
+    sys.exit(77)
+
+page, asks = sys.argv[1], json.loads(sys.argv[2])
+app = QApplication(["fb-page"])
+view = QWebEngineView()
+view.resize(1546, 640)
+view.show()
+
+
+def spin(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def js(code):
+    got, loop = {}, QEventLoop()
+
+    def done(v):
+        got["v"] = v
+        loop.quit()
+    view.page().runJavaScript(code, done)
+    QTimer.singleShot(20000, loop.quit)
+    loop.exec()
+    return got.get("v")
+
+
+view.load(QUrl.fromLocalFile(os.path.abspath(page)))
+for _ in range(400):
+    spin(50)
+    if js("!!(window.FB_SKY && window.FB_TAKE_OBS)"):
+        break
+else:
+    print("the page never came up")
+    sys.exit(3)
+spin(500)
+print("PAGE " + json.dumps([json.loads(js(a)) for a in asks]))
+'''
+
+# A click on the earth: down and up at a point right of and above the pin
+# (the pin is always at the globe's centre). setPointerCapture is stubbed
+# because a synthetic pointer id is not one the engine will capture.
+_EARTH_CLICK = """(function () {
+  var el = document.getElementById('earthwrap');
+  el.setPointerCapture = function () {};
+  var r = document.getElementById('earthcv').getBoundingClientRect();
+  var R = 0.42 * Math.min(r.width, r.height);
+  var o = {clientX: r.left + r.width / 2 + 0.35 * R,
+           clientY: r.top + r.height / 2 - 0.25 * R,
+           pointerId: 1, bubbles: true};
+  el.dispatchEvent(new PointerEvent('pointerdown', o));
+  el.dispatchEvent(new PointerEvent('pointerup', o));
+  return JSON.stringify({took: FB_TAKE_OBS(), again: FB_TAKE_OBS(),
+    title: document.getElementById('h-title').textContent,
+    back: (document.getElementById('obs-home') || {}).textContent || null});
+})()"""
+
+_GO_HOME = """(function () {
+  document.getElementById('obs-home').click();
+  return JSON.stringify({took: FB_TAKE_OBS(),
+    title: document.getElementById('h-title').textContent,
+    back: !!document.getElementById('obs-home')});
+})()"""
+
+
+def test_a_moved_pin_is_handed_to_the_app_and_can_go_home(tmp_path, sky_at):
+    import sys
+    pay = dict(sky_at(SKY_SEP12))
+    pay["observer"] = {"lat": 34.12, "lon": -84.85,
+                       "label": "KVPC (Cartersville Airport)"}
+    page = _emit_sky(tmp_path, pay)
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    env.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+    run = subprocess.run(
+        [sys.executable, "-c", _PAGE_DRIVER, str(page),
+         json.dumps([_EARTH_CLICK, _GO_HOME])],
+        capture_output=True, text=True, timeout=180, env=env)
+    if run.returncode == 77:
+        pytest.skip(run.stdout.strip())
+    lines = [ln for ln in run.stdout.splitlines() if ln.startswith("PAGE ")]
+    assert run.returncode == 0 and lines, (run.returncode, run.stdout[-2000:],
+                                           run.stderr[-2000:])
+    moved, home = json.loads(lines[-1][len("PAGE "):])
+
+    took = moved["took"]
+    assert took and not took["home"], moved
+    # right of and above the pin: east and north of Cartersville
+    assert took["lat"] > 34.12 + 1 and took["lon"] > -84.85 + 1, took
+    assert moved["again"] is None, "one move was handed over twice"
+    # the header names where the sky IS, and the way back names the station
+    assert "KVPC" not in moved["title"] and "°N" in moved["title"], moved
+    assert moved["back"] and "KVPC" in moved["back"], moved
+    assert "Cartersville" not in moved["back"], "the link should be short"
+
+    back = home["took"]
+    assert back and back["home"], home
+    assert abs(back["lat"] - 34.12) < 1e-3 and abs(back["lon"] + 84.85) < 1e-3
+    assert "KVPC" in home["title"], home
+    assert not home["back"], "the ↩ link outlived the trip home"

@@ -8091,6 +8091,8 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._shown_kind = None    # the page actually on screen (see _restore_shown)
         self._shown_at = None      # the spot the page on screen is drawn for
         self._want_when = ("", "")  # and the instant, when one was asked for
+        self._home_at = None       # the label of the spot the sky was BUILT for
+        self._moved_to = None      # the Where text a pin move wrote (_got_obs)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -8137,6 +8139,68 @@ class SpaceViewPanel(QWidget, PopsOut):
 
         self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
+        # THE PIN COMES BACK BY POLLING, the storm globe's road for the
+        # storm globe's reason (see GlobePanel's docstring): the page holds
+        # a move in FB_TAKE_OBS until it is collected, so none is lost to a
+        # page-ready race and none is applied twice.
+        self._obs_timer = QTimer(self)
+        self._obs_timer.setInterval(self.OBS_POLL_MS)
+        self._obs_timer.timeout.connect(self._poll_obs)
+        self._obs_timer.start()
+
+    OBS_POLL_MS = 300
+
+    # -- the observer, moved on the page's own earth ------------------------
+    def _poll_obs(self):
+        if self._shown_kind != "sky" or not self.isVisible():
+            return
+        run = getattr(self._view.page(), "runJavaScript", None)
+        if run is None:
+            return
+        try:
+            run("window.FB_TAKE_OBS ? window.FB_TAKE_OBS() : null",
+                self._got_obs)
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _got_obs(self, got):
+        """The reader moved the observer on the sky's earth: say so in the
+        Astronomy block's Where box.
+
+        Evan, 2026-09-23: a click on the earth moved the sky "while nothing
+        in the sidebar changes", and then the ICAO could not be got back.
+        The box is the tab's one idea of "here" -- the poster, the Sun Map
+        and every rebuild read it -- so it follows the pin. setText, not a
+        keystroke: editingFinished does not fire, so the page the reader is
+        looking at is not rebuilt under them. Back home (the page's ↩), the
+        box gets back the words the page was built from."""
+        if not isinstance(got, dict) or self._shown_kind != "sky":
+            return
+        try:
+            lat, lon = float(got.get("lat")), float(got.get("lon"))
+        except (TypeError, ValueError):
+            return
+        rec = self._built.get("sky") or {}
+        if got.get("home"):
+            text = rec.get("loc") or f"{lat:.2f}/{lon:.2f}"
+            self._moved_to = None
+            self._shown_at = self._home_at
+            say = (self._home_at or text) + " · back where it was built"
+        else:
+            text = f"{lat:.2f}/{lon:.2f}"
+            self._moved_to = text
+            self._shown_at = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'} "
+                              f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+            say = (self._shown_at + " · moved on the earth · Generate "
+                   "rebuilds it here with this spot's own terrain")
+        box = getattr(self._owner, "astro_loc", None)
+        try:
+            if box is not None and box.text().strip() != text:
+                box.setText(text)
+        except RuntimeError:
+            pass
+        self.status.setText(say + self._pinned_text("sky"))
+        self._sync_title()
 
     # -- keeping one ------------------------------------------------------
     def _keep_clicked(self):
@@ -8491,7 +8555,8 @@ class SpaceViewPanel(QWidget, PopsOut):
         return out[0], out[1]
 
     def aim(self, location=None, force=False):
-        """Re-aim the SKY at `location`. What arriving at the tab calls."""
+        """Re-aim the SKY at `location`. What arriving at the tab calls,
+        and what editing the Astronomy block's boxes calls."""
         if self._kind != "sky" and not force:
             # showing one of the other two; the location box does not move
             # a globe of the whole planet or a page of time series -- but
@@ -8503,12 +8568,17 @@ class SpaceViewPanel(QWidget, PopsOut):
             return
         self.show_page("sky", location=location, force=force)
 
-    def show_page(self, kind, location=None, force=False):
+    def show_page(self, kind, location=None, force=False, explicit=False):
         """Put `kind` on screen, building it if it must.
 
         Cheap when nothing has moved: the same page for the same spot
         inside its freshness window is already loaded, and arriving at the
         tab must not cost a rebuild every time.
+
+        `explicit` is a Generate press. It builds for the pin the reader
+        moved the observer to (see _got_obs), where arriving at the tab
+        leaves the moved sky alone -- that page is already over the spot the
+        Where box names.
         """
         if not HAVE_WEBENGINE or kind not in self.PAGES:
             return
@@ -8531,7 +8601,7 @@ class SpaceViewPanel(QWidget, PopsOut):
                          or (time.time() - had["at"]) < spec["max_age"])
         # THE INSTANT IS PART OF WHAT THE PAGE IS OF, so it has to be part of
         # what "the same page" means. Without it, typing a date into the Astro
-        # row and pressing Sky (web) hands back the page already on screen --
+        # row and pressing Generate hands back the page already on screen --
         # built for now, at the same spot, inside its hour -- and the two
         # boxes read as decorative because nothing happens.
         #
@@ -8541,15 +8611,30 @@ class SpaceViewPanel(QWidget, PopsOut):
         # that changes shape underneath it is a double that quietly stops
         # matching. A missing slot reads as "no instant asked for", which is
         # what a page built before this existed was.
-        if (not force and fresh and had["for"] == key
-                and tuple(had.get("when", ("", ""))) == tuple(when)):
+        same_when = bool(had) and \
+            tuple(had.get("when", ("", ""))) == tuple(when)
+        if (kind == "sky" and not force and not explicit and fresh
+                and same_when and self._moved_to is not None
+                and loc == self._moved_to and self._shown_kind == "sky"
+                and self._on_screen(had["path"])):
+            # the pin is already there: the box names it BECAUSE the page
+            # wrote it, and rebuilding would throw away the view it is on
+            self._kind = kind
+            return
+        if not force and fresh and had["for"] == key and same_when:
             self._kind = kind
             # ALREADY ON SCREEN, exactly as the reader left it. setUrl on the
             # same file is a full reload -- camera, mode, clock and selection
             # all back to where the page opens -- and arriving at the tab
             # asks for the sky every time. A page that has not changed on
             # disk since it was loaded is left alone.
-            if self._on_screen(had["path"]):
+            #
+            # UNLESS THE PIN HAS MOVED: then the page on screen is over
+            # somewhere else, and asking for the spot it was built for (the
+            # station typed back into Where) is a reload of the same file --
+            # which opens on its own spot -- never a rebuild.
+            if self._on_screen(had["path"]) and not (
+                    kind == "sky" and self._moved_to is not None):
                 return
             self._load(had["path"], kind, where)
             return
@@ -8557,6 +8642,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             self._pending = (kind, loc)   # one at a time; see _done
             return
         self._kind = kind
+        self._want_loc = loc
         # ON THE INSTANCE, not through the signature. `where` already travels
         # this way, _done needs the instant to key what it stored, and
         # _build's argument list is stubbed by the tab's own tests -- a
@@ -8709,7 +8795,10 @@ class SpaceViewPanel(QWidget, PopsOut):
                 "path": path, "at": time.time(),
                 "for": ((round(self._want[0], 3), round(self._want[1], 3))
                         if self._want else None),
-                "when": tuple(getattr(self, "_want_when", ("", "")))}
+                "when": tuple(getattr(self, "_want_when", ("", ""))),
+                # the words it was built from, which the page's ↩ hands back
+                # to the Where box (see _got_obs)
+                "loc": getattr(self, "_want_loc", "")}
             # A REBUILD IS A NEW DOCUMENT. The file on disk has been
             # overwritten with a different hour, so whatever was saved
             # earlier is not what is on screen now and the button has to
@@ -8761,7 +8850,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         rec = self._built.get(kind) or {}
         when = [a for a in tuple(rec.get("when", ("", ""))) if a]
         return (" · pinned to " + " ".join(when) +
-                " (the Astro row's Date/Time)") if when else ""
+                " (the Astronomy Date/Time boxes)") if when else ""
 
     def _load(self, path, kind, where):
         spec = self.PAGES[kind]
@@ -8779,6 +8868,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             (where[2] if (where and spec["located"]) else spec["label"]) +
             self._pinned_text(kind) + built + hint.get(kind, ""))
         self._shown_at = where[2] if (where and spec["located"]) else None
+        self._home_at = self._shown_at
+        self._moved_to = None           # a fresh load opens on its own spot
         self._shown_kind = kind
         self._sync_title()
         self._sync_keep()
@@ -37387,7 +37478,7 @@ class WeatherLauncherApp(QMainWindow):
         panel = getattr(self, "_sky_panel", None)
         if panel is None:
             return
-        panel.show_page(kind)
+        panel.show_page(kind, explicit=True)
         if panel.popped_out:
             panel.raise_()
             panel.activateWindow()
@@ -38017,12 +38108,17 @@ class WeatherLauncherApp(QMainWindow):
                 logging.warning("specialty rail form skipped: %s", e)
             try:
                 # Fold all but the first section on the tabs dense enough to
-                # need it. Six rows is where a stacked rail stops fitting the
-                # column it is in; only Tropical (twelve blocks) is over it.
+                # need it. Six PRODUCTS is where a stacked rail stops fitting
+                # the column it is in; Tropical (fifteen) and Aviation (seven)
+                # are over it. Products, not children: a section header is a
+                # one-line title, and counting the two on Space & Astro folded
+                # its aurora and HF rows away the day Astronomy split into
+                # three blocks.
                 rows = [w for w in card.findChildren(QWidget)
                         if w.parentWidget() is card]
                 card._fb_rail_rows = rows
-                self._collapsify_rail(card, fold_extra=len(rows) > 6)
+                blocks = sum(1 for w in rows if w.objectName() == "RailBlock")
+                self._collapsify_rail(card, fold_extra=blocks > 6)
             except Exception as e:                       # noqa: BLE001
                 logging.warning("specialty rail fold skipped: %s", e)
 
@@ -38982,23 +39078,85 @@ class WeatherLauncherApp(QMainWindow):
             "What you can see from a spot on the ground — sun, moon, "
             "twilight."))
 
-        # Row 0 — Astro: sun/moon rise-set, twilight, moon phase (astro.py).
+        # THREE BLOCKS, EACH WHOSE GENERATE MAKES THE THING IT IS NAMED FOR.
+        #
+        # This was one "Astro" row with ten controls and four ways to run
+        # something, and its Generate did the least obvious of them -- it
+        # spawned the astro.py poster as a job while the tab's own map was
+        # already showing the sky. Evan, 2026-09-23: "clicking generate does
+        # something else which starts up a python job in the bottom, not
+        # sure what that is". So:
+        #
+        #   Astronomy   Where / Date / Time, and Generate puts THE SKY for
+        #               them on the map beside the rail. The earth beside the
+        #               sky moves the observer and the Where box follows it
+        #               (SpaceViewPanel._got_obs), so the box is never naming
+        #               a place the sky is not over.
+        #   Sky Poster  the astro.py picture (the old Generate), with the
+        #               two switches that only ever applied to it.
+        #   Sun Map     the whole-world daylight picture.
+        #
+        # Both pictures read the Where/When above: one set of boxes, one
+        # meaning -- times are LOCAL to Where, for the Sun Map too (see
+        # on_run_sun_map). The Qt Live Sky window lost its button here; the
+        # sky on the map does everything it did and ⧉ Enlarge gives it a
+        # window. on_run_live_sky is still in Ctrl+K search.
         r = _hrow(spacewx, flow=True)
-        r.addWidget(_bold("Astro"))
-        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc)
+        r.addWidget(_bold("Astronomy"))
+        # one width for the three captions, so the three boxes line up
+        cap = lambda t: (lambda l: (l.setFixedWidth(40), l)[1])(QLabel(t))
+        r.addWidget(cap("Where"))
+        self.astro_loc = _entry("ICAO, place, or lat/lon")
+        self.astro_loc.setToolTip(
+            "Where the sky is seen from: an airport code (KVPC), a place "
+            "name, or a latitude/longitude like 34.1/-84.8.\n\n"
+            "Clicking the earth beside the sky moves the observer and this "
+            "box follows it. To go back, type the place again or click "
+            "↩ under the Observer on the map.")
+        r.addWidget(self.astro_loc)
         _LazyCompleter(self.astro_loc, _world_airport_items, self)
         # The tab's map is the sky over this spot, so it follows this box.
         # editingFinished and not textChanged: the latter fires on every
-        # keystroke and would spawn a build per character of "KVPC".
+        # keystroke and would spawn a build per character of "KVPC". It also
+        # does NOT fire for setText, which is how the earth's pin writes the
+        # box back without the sky rebuilding under the reader's hand.
         self.astro_loc.editingFinished.connect(
             lambda: (getattr(self, "_sky_panel", None)
                      and self._sky_panel.aim()))
-        self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
+        r.addWidget(cap("Date"))
+        self.astro_date = _entry("today", width=150)
+        self.astro_date.setClearButtonEnabled(True)
+        self.astro_date.setToolTip(
+            "Leave blank for today. YYYYMMDD, or pick it on the calendar.")
+        r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))
-        self.astro_time = _entry("Time HH:MM (opt)", width=120); r.addWidget(self.astro_time)
+        r.addWidget(cap("Time"))
+        self.astro_time = _entry("now", width=96)
+        self.astro_time.setClearButtonEnabled(True)
+        self.astro_time.setToolTip(
+            "Leave blank for now. HH:MM, local time at the Where location.")
+        r.addWidget(self.astro_time)
         self._wire_time_entry(self.astro_time, colon=True)
+        for box in (self.astro_date, self.astro_time):
+            box.editingFinished.connect(
+                lambda: (getattr(self, "_sky_panel", None)
+                         and self._sky_panel.aim()))
+        note = QLabel("Generate shows the sky here on the map. Click its "
+                      "earth to move; the Where box follows. Blank date and "
+                      "time mean now, in local time.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
+        r.addStretch(1)
+        self._specialty_named_rows["astro"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Astronomy",
+                               self.on_run_space_sky)
+
+        # The astro.py poster: one picture of the day at Where/When.
+        r = _hrow(spacewx, flow=True)
+        r.addWidget(_bold("Sky Poster"))
         self.astro_light = _switch("Light"); r.addWidget(self.astro_light)
+        self.astro_light.setToolTip("A light background instead of dark.")
         self.astro_interactive = _switch("Interactive")
         self.astro_interactive.setToolTip(
             "Render the poster as a live figure in the app — pan, zoom and hover "
@@ -39006,45 +39164,27 @@ class WeatherLauncherApp(QMainWindow):
             "phase, magnitude and distance — instead of writing a PNG. Nothing is "
             "saved: press 💾 in the viewer, or turn this off, to get a file.")
         r.addWidget(self.astro_interactive)
+        note = QLabel("A picture of the day at the place and time above: Sun "
+                      "and Moon paths, rise and set, twilight, the Moon's "
+                      "phase and the planets.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
         r.addStretch(1)
-        # Generate lives under the product display now (see _build_run_bar).
-        # The same sky, running: one dome panel on a clock instead of a poster
-        # of one instant. Ignores the Date/Time boxes — it opens on now, and the
-        # window's own transport is what moves it.
-        live_b = _btn("🌌 Live Sky", self.on_run_live_sky, width=104,
-                      kind="outline")
-        live_b.setToolTip(
-            "Open the sky over this location as a live panel: the Sun, Moon, "
-            "planets and stars moving as time passes. Real time, or compressed "
-            "up to a day every ten seconds; scrub ±24 h and come back to now.")
-        r.addWidget(live_b)
-        # Global daylight/twilight world map — ignores the location field; the
-        # Date/Time boxes above are reused as UTC when set.
-        sunmap_b = _btn("🌍 Sun Map", self.on_run_sun_map, width=96,
-                        kind="outline")
-        sunmap_b.setToolTip(
-            "Whole-globe daylight and twilight: where the Sun is up, with the "
-            "civil / nautical / astronomical tiers on the night side. It covers "
-            "the world, so it IGNORES the Location box — and the Date/Time "
-            "boxes are read as UTC, not local.")
-        r.addWidget(sunmap_b)
-        # The same sky in a browser pane, and the one thing the Qt panel
-        # cannot do: MOVE. Click the earth beside the dome and the whole sky
-        # re-solves for that spot, and the horizon view puts you on the
-        # ground looking at it rather than over it.
-        skyweb_b = _btn("🔭 Sky (web)", self.on_run_space_sky,
-                        width=118, kind="outline")
-        skyweb_b.setToolTip(
-            "The sky as a page: a first-person HORIZON you pan with the "
-            "mouse (drag to look around, scroll to zoom) or the whole-sky "
-            "DOME, an earth beside it you click to move the observer, and "
-            "one time rail that drives both. It opens on the Location box "
-            "and re-aims when you change it; from there the earth is the "
-            "picker.")
-        r.addWidget(skyweb_b)
-        self._specialty_named_rows["astro"] = r.parentWidget()
-        self._register_run_row("Space & Astro", r.parentWidget(), "Astro",
+        self._specialty_named_rows["sky_poster"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Sky Poster",
                                self.on_run_astro)
+
+        # Global daylight/twilight world map (astro.py sunmap).
+        r = _hrow(spacewx, flow=True)
+        r.addWidget(_bold("Sun Map"))
+        note = QLabel("Where the Sun is up across the whole world, with "
+                      "twilight on the night side, at the time above.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
+        r.addStretch(1)
+        self._specialty_named_rows["sun_map"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Sun Map",
+                               self.on_run_sun_map)
 
         spacewx.addWidget(_section_header(
             "Space Weather & Radio",
@@ -41684,8 +41824,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
         # where the Sun is up, with the civil/nautical/astronomical twilight
-        # tiers on the night side. No location; the Date/Time boxes (if set)
-        # are interpreted as UTC.
+        # tiers on the night side.
         date_str = self.astro_date.text().strip()
         time_str = self.astro_time.text().strip()
         script_name = SCRIPT_FILES.get("astro", "astro.py")
@@ -41694,15 +41833,40 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             if not (re.match(r'^\d{8}$', date_str) or re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', date_str)):
                 self._error("Date must be YYYYMMDD (e.g., 20260628).")
                 return
-            cmd.append(date_str)
         if time_str:
             if not re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', time_str):
-                self._error("Time must be HH:MM (UTC).")
+                self._error("Time must be HH:MM.")
                 return
-            cmd.append(time_str)
+        date_str, time_str = self._sun_map_utc(date_str, time_str)
+        cmd += [a for a in (date_str, time_str) if a]
         # Same dated-dir story as on_run_astro: scrape the real saved path from
         # the "✅ Saved: <path>" log line instead of a bare basename in the CWD.
         self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def _sun_map_utc(self, date_str, time_str):
+        """The Astronomy block's Date/Time as the UTC pair astro.py's sunmap
+        takes.
+
+        ONE MEANING FOR ONE SET OF BOXES. The sky and the poster read them
+        as local time at Where; the Sun Map used to read the same two boxes
+        as UTC, so "20:00" drew a different instant depending on which
+        Generate was pressed. A map of the whole planet has no local zone of
+        its own, so it borrows Where's -- through fb_space_sky.when, the rule
+        the sky itself uses. With no Where (or one that will not resolve)
+        the boxes are UTC, which is what that function falls back to.
+        """
+        if not (date_str or time_str):
+            return "", ""
+        try:
+            import fb_space_sky
+            utc = fb_space_sky.when(self.astro_loc.text().strip() or None,
+                                    date_str or None, time_str or None)
+        except Exception as e:                                 # noqa: BLE001
+            logging.info("sun map: boxes read as UTC (%s)", e)
+            return date_str, time_str
+        if utc is None:
+            return date_str, time_str
+        return utc.strftime("%Y%m%d"), utc.strftime("%H:%M")
 
     def on_run_antarctica_polar(self):
         # Standalone SouthPolarStereo circumpolar overview (not a --domain adapter).

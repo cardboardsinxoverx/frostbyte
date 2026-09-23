@@ -97,6 +97,9 @@ main{position:relative}
 #obs .nm{min-width:0; overflow:hidden; text-overflow:ellipsis;
          margin-right:.5em}
 #obs .ll{flex:0 0 auto}
+#obs .home{margin-left:auto; padding-left:.8em; color:var(--accent);
+           cursor:pointer; text-decoration:none; font-weight:600}
+#obs .home:hover{text-decoration:underline}
 #card{flex:1 1 0; min-height:96px; overflow-y:auto; padding:8px 10px;
       scrollbar-width:thin; scrollbar-color:var(--rule) transparent}
 /* ---------- what is still upstream ---------- */
@@ -5470,10 +5473,22 @@ function redraw() {
      #obs in the CSS) and the hover still reads the whole of it */
   var named = home && D.observer.label;
   var obsEl = document.getElementById("obs");
+  /* THE WAY BACK. Moved off the station, the row has room -- the name is
+     gone and the coordinates are short -- and it is the one place a reader
+     who clicked the earth by accident looks for how to undo it. Before
+     this the only road home was a rebuild nobody knew to ask for. */
+  var back = (!home && D.observer)
+    ? '<a class="home" id="obs-home" title="Put the observer back where ' +
+      'this page was built">↩ ' + FB.esc(homeName()) + "</a>" : "";
   obsEl.innerHTML =
     (named ? '<span class="nm">' + FB.esc(D.observer.label) + "</span>" : "") +
-    '<span class="ll">' + ll + "</span>";
+    '<span class="ll">' + ll + "</span>" + back;
   obsEl.title = (named ? D.observer.label + "  " : "") + ll;
+  /* the header names the place the sky is OVER, which is the pin -- a
+     title still reading "KVPC" over the sky of Seattle was the page
+     contradicting itself */
+  document.getElementById("h-title").textContent =
+    "Live Sky — " + (named ? D.observer.label : ll.replace("  ", " "));
   var sa = sunAlt(T, OBS);
   document.getElementById("suninfo").textContent =
     "Sun " + sa.toFixed(1) + "° " +
@@ -5658,6 +5673,33 @@ document.addEventListener("visibilitychange", function () {
 })();
 
 /* ---- moving the observer -------------------------------------------- */
+/* The short name of where the page was built: the station code out of
+   "KVPC (Cartersville Airport)", which is what the reader typed. */
+function homeName() {
+  var s = String((D.observer && D.observer.label) || "home");
+  var i = s.indexOf(" (");
+  s = i > 0 ? s.slice(0, i) : s;
+  return s.length > 18 ? s.slice(0, 17) + "…" : s;
+}
+/* THE APP WANTS TO KNOW WHERE THE PIN IS. Its Location box is the tab's
+   one idea of "here" -- the poster, the Sun Map and the next rebuild all
+   read it -- and a pin moved only inside the page left the box naming a
+   place the sky was no longer over. Held until the app comes for it, the
+   way the globes hand over FB_TAKE_PICK: a move made before the app is
+   polling is still here when it starts, and each move is taken once. */
+var _obsMoved = null;
+function observerMoved() {
+  var home = !!D.observer &&
+             Math.abs(OBS.lat - D.observer.lat) < 1e-6 &&
+             Math.abs(OBS.lon - D.observer.lon) < 1e-6;
+  _obsMoved = {lat: +OBS.lat.toFixed(4), lon: +OBS.lon.toFixed(4),
+               home: home};
+}
+window.FB_TAKE_OBS = function () {
+  var o = _obsMoved;
+  _obsMoved = null;
+  return o;
+};
 (function wireEarth() {
   var el = document.getElementById("earthwrap");
   function move(ev) {
@@ -5683,8 +5725,29 @@ document.addEventListener("visibilitychange", function () {
     move(ev);
   });
   el.addEventListener("pointermove", function (ev) { if (down) move(ev); });
-  el.addEventListener("pointerup", function () { down = false; });
-  el.addEventListener("pointercancel", function () { down = false; });
+  /* told on LETTING GO, not per pointermove: a drag across an ocean is one
+     move, and the app writing forty coordinates into its Location box on
+     the way would be forty things for it to react to */
+  el.addEventListener("pointerup", function () {
+    if (down) observerMoved();
+    down = false;
+  });
+  el.addEventListener("pointercancel", function () {
+    if (down) observerMoved();
+    down = false;
+  });
+  /* ↩ <station>: the pin goes back to where the page was built. Delegated
+     off the row because the row is rewritten every frame. */
+  document.getElementById("where").addEventListener("click", function (ev) {
+    var a = ev.target && ev.target.closest && ev.target.closest("#obs-home");
+    if (!a || !D.observer) return;
+    ev.preventDefault();
+    OBS.lat = +D.observer.lat;
+    OBS.lon = +D.observer.lon;
+    _stripKey = "";
+    redraw();
+    observerMoved();
+  });
 })();
 
 /* ---- the rail -------------------------------------------------------- */
