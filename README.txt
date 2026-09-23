@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.5.7 (Beta)
+                              Version 0.5.8 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -147,12 +147,18 @@ docs/userguide/frostbyte_userguide.pdf.
                       draw on a map, the AIRMET/SIGMET hazard map, and one
                       station along the clock -- observed and forecast
                       meteograms, the GEFS ensemble plume, and wind roses.
-                    - Space & Astro : sun and moon, aurora, the space-weather
-                      dashboard, and HF radio propagation.
+                    - Space & Astro : the live sky over any place
+                      (Astronomy), a picture of the day there (Sky Poster),
+                      the world daylight map (Sun Map), aurora, the
+                      space-weather dashboard, and HF radio propagation.
                     - Climate : MJO, ENSO, AO/NAO/PNA, and anomaly maps.
                     - Hydrology : river flood status, streamflow, single-gauge
                       hydrographs, and seabed bathymetry.
                     - Snow : SNODAS snow depth and SWE, and GFS snowfall.
+                    - Damage Reports : live NWS local storm reports, SPC's
+                      filtered set, and the NWS and Canadian damage surveys,
+                      on a globe (right-click a dot for the whole report) and
+                      as report, density, EF-track and timeline charts.
 
   PREVIEW         Where every finished product lands; the tab comes to the
                   front when a run finishes, showing the newest result. Page

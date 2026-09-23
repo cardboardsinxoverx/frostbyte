@@ -53,7 +53,7 @@ raining.
 
 \begin{findbox}
 \textbf{Lightning you can still see the eye through.} A violent core piles hundreds of
-flashes onto the same few square kilometres inside the overlay's five-minute window, which
+flashes onto the same few square kilometers inside the overlay's five-minute window, which
 used to paint a major hurricane's eyewall solid and hide the very structure you opened the
 frame for. Marks are now capped at one per roughly $5$\,km cell---keeping the most recent
 strike in each---and drawn at $65$\,\% opacity, so the strikes read \emph{over} the infrared
@@ -87,7 +87,7 @@ double-click refits the whole planet.
 \begin{optbox}[The globe's bar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Imagery} & The full-color satellite mosaic---GeoColor from GOES-East, GOES-West and Himawari, and each Meteosat's own full-color view---merged at the seam where two birds are equally foreshortened. On by default.\\
-\textbf{Style} & \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), or plain \menu{GeoColor}. The Meteosats keep their own day and night views either way.\\
+\textbf{Style} & The flat map's whole product menu: \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), plain \menu{GeoColor}, the RGB recipes, and the single bands. Each bird draws its own version of the pick---Himawari by its own band numbers, a Meteosat from its narrower menu---and a bird with no equivalent falls back to GeoColor.\\
 \uikey{Radar} & Live reflectivity over the imagery: NOAA MRMS over the US, RainViewer's worldwide composite everywhere else, one color table for both. On by default.\\
 \uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
 \uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
@@ -140,7 +140,20 @@ weather, with the sectors drawn on it. Live imagery is warped onto the map's own
 resampled to match), coastlines go back on top, and a caption line under the map names
 the source, the frame's timestamp, and the attribution. Hovering a box means hovering
 the actual sky you are about to render, and a frame that is hours behind says so rather
-than passing for current.
+than passing for current. The caption and the black data bar both name the piece of sky
+right behind the bird---``GOES-West (GOES-18) \textperiodcentered{} POLO
+\textperiodcentered{} Sandwich''---the sector you drilled into, the region you opened, or the
+full disk. A storm floater goes by the storm alone: its name once it has one, ``TD~17E''
+while it is a numbered depression, ``Invest~97E'' before that.
+
+\textbf{Every product carries its key.} A strip beside the map reads the colors for whatever
+is showing. The single bands---IR, water vapor, ozone, visible, cirrus, snow/ice, particle
+size---and the Sandwich get a temperature or reflectance ladder on FrostByte's own fixed
+scale, the same palette the rendered product uses, with pointed ends because a top colder
+than the coldest step is ordinary, not the edge of the data. The RGB recipes get a chip key
+of what each color means in the scene. And the key is \emph{on} every frame, GIF and MP4
+you save from the player, drawn at the export's size over the imagery rather than in a
+margin, so a picture that leaves FrostByte can still be read.
 
 \subsection{Finding a sector: index, then region}
 

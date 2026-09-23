@@ -25,13 +25,28 @@ systems from being stretched the way a rectangular projection would.}{fig:polar}
 
 \section{Astronomy and the sun}
 
-The \menu{Space \& Astro} sub-tab opens with the \menu{Astro} tools: sun and moon rise/set,
-twilight, solar position and panel tilt, and the moon phase. The \uikey{Sun Map} button
-draws a global day/night terminator map.
+The \menu{Space \& Astro} sub-tab opens with three blocks that share one place and one
+time, and each block's \uikey{Generate} makes the thing it is named for:
 
-The location field takes \textbf{any ICAO on the planet}---it completes against the full
+\begin{optbox}[Sky and sun]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Astronomy}  & The live sky over the \menu{Where} location, drawn on the map beside the rail: sun and moon, planets and stars, rise/set and twilight, on a dome and a horizon.\\
+\menu{Sky Poster} & A picture of the day at that place and time---sun and moon paths, rise and set, twilight, the moon's phase---saved as a product like any other chart.\\
+\menu{Sun Map}    & Where the sun is up across the whole world, with the twilight tiers on the night side, at the time above.\\
+\end{tabularx}
+\end{optbox}
+
+\menu{Where} takes \textbf{any ICAO on the planet}---it completes against the full
 $28{,}000$-airport catalog with city and country in the dropdown, so LEPA, YSSY, and EGLL
-resolve as readily as a US code.
+resolve as readily as a US code---as well as a place name or a latitude/longitude.
+\menu{Date} and \menu{Time} are local to that place; left blank they mean today and now.
+All three blocks read them, the \menu{Sun Map} included.
+
+\textbf{Move the observer by clicking the earth.} The live sky carries a small earth; a
+click on it moves the observer there, and the \menu{Where} box, the page header and the
+status line all follow. A ``$\hookleftarrow$~\emph{station}'' link under the observer puts
+the pin back, and typing the station again reopens its cached page rather than building a
+new one.
 
 \subsection{Eclipses}
 
@@ -63,7 +78,7 @@ terminator.}{fig:sunmap}
 \begin{optbox}[Space-weather products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{Aurora}       & The SWPC OVATION auroral-oval forecast on a polar disc, with the ``overhead'' viewline.\\
-\menu{Space Weather}& A dashboard of solar wind, the $K_p$ index, X-ray flux, and HF band conditions.\\
+\menu{Space Weather}& Solar wind, the $K_p$ index and X-ray flux on one chart, or the HF band conditions; \uikey{Live dashboard} puts every feed on one clock in a page of its own.\\
 \end{tabularx}
 \end{optbox}
 

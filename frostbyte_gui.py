@@ -39777,7 +39777,7 @@ class WeatherLauncherApp(QMainWindow):
             "damage indicators, injuries and deaths.\n"
             "DAMAGE SURVEYS (CANADA) — the Northern Tornadoes Project's "
             "verified events: rated tornado points, their damage "
-            "centrelines, and the downbursts surveyed alongside them. The "
+            "centerlines, and the downbursts surveyed alongside them. The "
             "only non-US feed of this kind that is open rather than "
             "licensed.")
         r.addWidget(self.damage_source)

@@ -320,6 +320,12 @@ imagery:~$\langle$reader$\rangle$}, so you can always see which model said what.
 One local server holds one model at a time, so when the reader and the writer differ it
 swaps between them mid-run. That is expected and costs a few seconds; a swap waits for the
 request already in flight rather than interrupting it.
+
+When a swap cannot happen, the job card says why rather than reporting that no AI engine
+is available. The usual cause is a model server left over from an earlier session that
+still holds the port: the card names the model it is serving and the one the run wanted,
+and stopping the stray server (\texttt{fb\_llm.py --stop}) clears it. A model that died or
+timed out while loading, or a server that would not start, is named the same way.
 \end{findbox}
 
 \begin{tipbox}
