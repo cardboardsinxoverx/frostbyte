@@ -13757,7 +13757,8 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
                  linewidth=1.4, casing_lw=2.6,
                  fontsize=CONTOUR_LABEL_FS,
                  label_stroke_lw=CONTOUR_LABEL_STROKE,
-                 label_weight=CONTOUR_LABEL_WEIGHT):
+                 label_weight=CONTOUR_LABEL_WEIGHT,
+                 sigma=3.0):
     """Black-on-white (NCEP style) is the suite-wide default for every
     isobar/height family: white lines vanished on pale fill ends (dry-white
     BuGn, seismic's center) and read as one more road among the white
@@ -13782,8 +13783,13 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
     extended here to cover the smoothed field. Every product passes a fixed
     climatological band, and any center deeper (or higher) than the band's end
     simply lost its inner contours -- a sub-980 typhoon core drew as a blank
-    eye on the WPac surface chart."""
-    smoothed_p = gaussian_filter(grid_p, sigma=3.0)
+    eye on the WPac surface chart.
+
+    ``sigma`` is the pre-contour Gaussian smoothing radius (default 3.0, the
+    house value since the family's introduction). Lower it for a chart that
+    wants the line to hug the raw field more closely; the label ladder and
+    every other weight are unaffected."""
+    smoothed_p = gaussian_filter(grid_p, sigma=sigma)
 
     levels = np.asarray(levels, dtype=float)
     if levels.size >= 2 and np.isfinite(smoothed_p).any():
@@ -21607,7 +21613,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         h_levels = upper_air_height_levels(level)
 
         if h_levels is not None:
-            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')
+            # Sharper than the house 3.0: an upper-air height line reads as
+            # one clean ridge/trough shape, not a texture, and a sigma sized
+            # for the noisier surface pressure field over-rounded it.
+            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam', sigma=1.5)
 
         # The fill's OWN contour family on the charts that read by rung —
         # mirroring the globe (fb_meso_global._field_isolines): isotachs
@@ -22547,8 +22556,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 logging.warning(f"Thickness: boxology key skipped ({_e}).")
 
         # House white isobars over the top (draw_isobars smooths internally).
+        # Sharper than the house 3.0 sigma, matching the upper-air height
+        # lines: the field beneath is already the engine's own smoothed
+        # MSLP, so a second heavy pass just rounded off real structure.
         _iso = draw_isobars(ax, grid_x, grid_y, mslp,
-                            np.arange(940, 1081, _iso_hpa), fmt='%d mb')
+                            np.arange(940, 1081, _iso_hpa), fmt='%d mb', sigma=1.5)
         # NO mark_pressure_centers here: this pipeline has stamped its own H/L
         # since long before that helper existed (just below, with a window
         # sized in degrees rather than cells). Adding the shared one printed a

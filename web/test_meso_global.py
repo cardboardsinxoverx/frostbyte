@@ -1549,7 +1549,10 @@ def test_the_isobar_band_extends_like_the_chart_does():
     would run past 8 lines; so does the globe."""
     import inspect
     src = inspect.getsource(wm.draw_isobars)
-    for needle in ("gaussian_filter(grid_p, sigma=3.0)", "while gap / s > 8:",
+    sig = inspect.signature(wm.draw_isobars)
+    assert sig.parameters['sigma'].default == 3.0, (
+        "draw_isobars' house sigma changed — retune _isobar_band")
+    for needle in ("gaussian_filter(grid_p, sigma=sigma)", "while gap / s > 8:",
                    "if lo < levels[0]:", "if hi > levels[-1]:"):
         assert needle in src, (
             f"draw_isobars changed ({needle!r}) — retune _isobar_band")
