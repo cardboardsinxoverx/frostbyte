@@ -529,6 +529,42 @@ MODELS = {
         step_note='every hour from hour 1 to hour 48 (00Z, 06Z, 12Z and 18Z '
                   'runs), ten members as NCEP\'s own mean, PMM and '
                   'probability products'),
+    # THE SREF (v7.1): NCEP's 26-member short-range ensemble (13 FV3 + 13
+    # ARW, 03/09/15/21Z), and the HREF's elder -- the same idea, NCEP's own
+    # ENSPROD statistics and one .idx record per chart, but ONE FILE PER
+    # RUN: every hour F00-F87 of a statistic is in the same grib2, 300-650 MB
+    # of it, so a record is picked by the .idx TIME column as well as by
+    # variable and level (`idx_all_hours`, _nomads_idx_blob). The 16 km CONUS
+    # grid (pgrb132, 3-hourly); the 40 km one (pgrb212) adds hours between,
+    # at a resolution no chart here wants. Checked against the live listing
+    # 2026-09-24:
+    #   mean    'wt ens mean' (winds, heights, T/Td, CAPE/CIN, APCP, SNOL)
+    #   spread  'ens std dev' of the same (the Ensemble group's spread charts)
+    #   prob    point probabilities, the share of the 26 members
+    #   max     the member maximum (NCEP labels it 'wt ens mean' too)
+    # APCP and SNOL post 3-, 6-, 12- and 24-h windows ending at every hour.
+    # The p10-p90, min and mode files, the _SPC probabilities (NCEP-local
+    # codes this suite cannot name honestly), and the Alaska/Pacific grids
+    # are left off. Like the HREF it draws its own charts -- plus the mean-
+    # and-spread three, off its own spread file (sref_only, _SREF_CMDS).
+    'sref': dict(
+        kind='nomads_filter', label='SREF 16 km ensemble', max_fhr=87,
+        cycles=(3, 9, 15, 21), step_h=3, ens=True, sref_only=True,
+        idx_all_hours=True, n_members=26, idx_extra=r'^wt ens mean$',
+        idx=dict(prs='sref.t{hh:02d}z.pgrb132.mean_3hrly.grib2',
+                 sfc='sref.t{hh:02d}z.pgrb132.mean_3hrly.grib2'),
+        idx_alt={k: dict(prs=f'sref.t{{hh:02d}}z.pgrb132.{f}_3hrly.grib2',
+                         sfc=f'sref.t{{hh:02d}}z.pgrb132.{f}_3hrly.grib2',
+                         extra=x)
+                 for k, f, x in (('spr', 'spread', r'^ens std dev$'),
+                                 ('prob', 'prob', r'^prob '),
+                                 ('max', 'max', r'^wt ens mean$'))},
+        file_tpl='sref.t{hh:02d}z.pgrb132.mean_3hrly.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/sref/prod/'
+            'sref.{ymd}/{hh:02d}/ensprod/',
+        step_note='every 3 hours out to hour 87 (03Z, 09Z, 15Z and 21Z '
+                  'runs), 26 members as NCEP\'s own mean, spread and '
+                  'probability products'),
     # NOAA's MACHINE-LEARNED ENSEMBLE (AIGEFS: 31 GraphCast members), as its
     # MEAN, with the spread files beside it. Nothing here is new: the AIGFS's
     # files (13 levels, q for humidity, omega, no 2 m moisture) posted the
@@ -1998,7 +2034,12 @@ def _nomads_idx_blob(extra_params, fhr):
             wanted.update(_IDX_VAR_ALIASES.get(k[4:], (k[4:],)))
     # '_time_re' narrows by the index's time column, for the one case a
     # variable and a level are not enough: APCP's bucket vs its run total.
+    # A model whose file holds EVERY hour (the SREF) needs it always: left
+    # open, the request is the record at all thirty hours, and the decoder
+    # keys by name -- the last hour in would be drawn as this one.
     time_re = extra_params.get('_time_re')
+    if not time_re and md.get('idx_all_hours'):
+        time_re = '^anl$' if int(fhr) == 0 else rf'^{int(fhr)} hour fcst$'
     # '_file' names an alternate file set of the same model (the GEFS's
     # spread files beside its mean files), with its own record marking.
     alt = md.get('idx_alt', {}).get(extra_params.get('_file')) or {}
@@ -8029,7 +8070,7 @@ def _href_field(file, var, level, thr=None, window=None, what='field'):
     try:
         return _nam3k_field(params, (), what=what)
     except Exception as e:                                    # noqa: BLE001
-        logging.error(f"HREF {what} for F{FHR:03d}: {e}"
+        logging.error(f"{_md()['label']}: {what} for F{FHR:03d}: {e}"
                       f"{_beyond_run_hint(str(e))}")
         return None
 
@@ -8171,6 +8212,199 @@ def _run_href_field(cmd):
 
 _HREF_RUNS = {c: (lambda c=c: _run_href_field(c)) for c in _HREF_FIELDS}
 _HREF_RUNS.update({c: (lambda c=c: _run_href_prob(c)) for c in _HREF_PROB})
+
+
+# --- the SREF: the same road, 26 members at 16 km, every hour in one file --
+# Each chart is one record of one ensprod file (the 'sref' entry in MODELS),
+# fetched by _href_field -- the time column picks the hour. The probabilities
+# are POINT probabilities: the share of the 26 members past the threshold,
+# no neighborhood, so at 16 km they read as what the ensemble thinks of a
+# place rather than of a storm.
+
+# cmd -> (file, VAR, level, window h or None, title)
+_SREF_FIELDS = {
+    'sreft2m': ('mean', 'TMP', '2 m above ground', None,
+                'Mean 2 m Temperature'),
+    'sreftd2m': ('mean', 'DPT', '2 m above ground', None,
+                 'Mean 2 m Dewpoint'),
+    'srefcape': ('mean', 'CAPE', 'surface', None, 'Mean SBCAPE & CIN'),
+    'srefqpf3': ('mean', 'APCP', 'surface', 3, 'Mean 3-h QPF'),
+    'srefqpf6': ('mean', 'APCP', 'surface', 6, 'Mean 6-h QPF'),
+    'srefqpf12': ('mean', 'APCP', 'surface', 12, 'Mean 12-h QPF'),
+    'srefqpf24': ('mean', 'APCP', 'surface', 24, 'Mean 24-h QPF'),
+    'srefqpfmax24': ('max', 'APCP', 'surface', 24,
+                     'Wettest-Member 24-h QPF'),
+    'srefsnow24': ('mean', 'SNOL', 'surface', 24, 'Mean 24-h Snowfall'),
+}
+
+# cmd -> (VAR, level, threshold as the .idx writes it, window h or None,
+#         title). The file's own thresholds in its own units (SNOL is snow
+# DEPTH in mm: 101.6 is 4 in; 12.89 m/s is 25 kt; 273 K is freezing).
+_SREF_PROB = {
+    'srefp_qpf3h01': ('APCP', 'surface', '>0.25', 3, '3-h QPF ≥ 0.01 in'),
+    'srefp_qpf6h05': ('APCP', 'surface', '>12.7', 6, '6-h QPF ≥ 0.5 in'),
+    'srefp_qpf12h1': ('APCP', 'surface', '>25.4', 12, '12-h QPF ≥ 1 in'),
+    'srefp_qpf24h1': ('APCP', 'surface', '>25.4', 24, '24-h QPF ≥ 1 in'),
+    'srefp_qpf24h2': ('APCP', 'surface', '>50.8', 24, '24-h QPF ≥ 2 in'),
+    'srefp_sn12h1': ('SNOL', 'surface', '>25.4', 12, '12-h Snowfall ≥ 1 in'),
+    'srefp_sn24h4': ('SNOL', 'surface', '>101.6', 24,
+                     '24-h Snowfall ≥ 4 in'),
+    'srefp_sn24h8': ('SNOL', 'surface', '>203.2', 24,
+                     '24-h Snowfall ≥ 8 in'),
+    'srefp_cape1000': ('CAPE', 'surface', '>1000', None,
+                       'SBCAPE ≥ 1000 J/kg'),
+    'srefp_cape2000': ('CAPE', 'surface', '>2000', None,
+                       'SBCAPE ≥ 2000 J/kg'),
+    'srefp_srh200': ('HLCY', '3000-0 m above ground', '>200', None,
+                     '0-3 km SRH ≥ 200 m²/s²'),
+    'srefp_li4': ('PLI', '30-0 mb above ground', '<-4', None,
+                  'Lifted Index ≤ −4'),
+    'srefp_wind25': ('WIND', '10 m above ground', '>12.89', None,
+                     '10 m Wind ≥ 25 kt'),
+    'srefp_wind34': ('WIND', '10 m above ground', '>17.5', None,
+                     '10 m Wind ≥ 34 kt'),
+    'srefp_frz': ('TMP', '2 m above ground', '<273', None,
+                  '2 m Temperature Below 32 °F'),
+    'srefp_t850frz': ('TMP', '850 mb', '<273', None,
+                      '850 mb Temperature Below 0 °C'),
+    'srefp_rain': ('CRAIN', 'surface', '=1', None, 'Rain'),
+    'srefp_snow': ('CSNOW', 'surface', '=1', None, 'Snow'),
+    'srefp_fzra': ('CFRZR', 'surface', '=1', None, 'Freezing Rain'),
+    'srefp_icep': ('CICEP', 'surface', '=1', None, 'Sleet'),
+    'srefp_vis1': ('VIS', 'surface', '<1609', None, 'Visibility < 1 mi'),
+    'srefp_ceil1k': ('HGT', 'cloud ceiling', '<305', None,
+                     'Ceiling < 1000 ft'),
+    'srefp_ceil500': ('HGT', 'cloud ceiling', '<152.5', None,
+                      'Ceiling < 500 ft'),
+}
+_SREF_CMDS = frozenset(_SREF_FIELDS) | frozenset(_SREF_PROB)
+# Every window ends at every one of the model's own 3-hourly steps, so a
+# window has a FLOOR (its width) and no cadence of its own.
+_WINDOW_FLOOR.update({c: (row[3], f'SREF {row[3]}-h window')
+                      for c, row in (*_SREF_FIELDS.items(),
+                                     *_SREF_PROB.items())
+                      if row[3]})
+
+
+def _sref_ok(product):
+    if _md().get('sref_only'):
+        return True
+    logging.error(f"{product} is one of NCEP's own SREF ensemble products "
+                  f"(its mean, member-max and probability files), and the "
+                  f"{_md()['label']} is not the SREF. Switch the model to "
+                  f"SREF.")
+    return False
+
+
+def _sref_window_says(w):
+    """None when this hour carries a w-hour window, or the skip line."""
+    if w and FHR < w:
+        return f"F{FHR:03d} skipped — a {w}-h window needs F ≥ {w:03d}."
+    return None
+
+
+def _sref_src(what):
+    return f"{_label()} · 26 members · {what} · NCEP SREF ensemble products"
+
+
+def _run_sref_prob(cmd):
+    var, level, thr, w, title = _SREF_PROB[cmd]
+    if not _sref_ok(f"SREF probability of {title}"):
+        return
+    skip = _sref_window_says(w)
+    if skip:
+        logging.info(f"    {skip}")
+        return
+    got = _href_field('prob', var, level, thr, w, what=f"P({title})")
+    if got is None:
+        return
+    p, la, lo = got
+    p = np.clip(np.asarray(p, dtype='float64'), 0.0, 100.0)
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_HREF_PROB_COLORS, _HREF_PROB_BOUNDS)
+    pf = ax.contourf(lo, la, np.ma.masked_less(np.nan_to_num(p, nan=0.0),
+                                               _HREF_PROB_BOUNDS[0]),
+                     levels=_HREF_PROB_BOUNDS, cmap=cmap, norm=norm,
+                     alpha=0.88, transform=ccrs.PlateCarree(), zorder=1.6)
+    if (np.nan_to_num(p) >= 50).any():
+        ax.contour(lo, la, np.nan_to_num(p, nan=0.0), levels=[50],
+                   colors='black', linewidths=1.3,
+                   transform=ccrs.PlateCarree(), zorder=2.4)
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+    _glass_cbar(fig, ax, pf, 'Probability (%)', ticks=_HREF_PROB_BOUNDS[1:],
+                extend='neither')
+    _finish_chart(fig, ax, tray, _title(f"Probability: {title}"
+                                        f"{_href_span(w)}"),
+                  f"fcst_{MODEL}_{cmd}_f{FHR:03d}",
+                  src_line=_sref_src(
+                      f"share of members · black: 50 % · white: mean MSLP · "
+                      f"max {_frame_max(p, la, lo):.0f} % in frame"))
+
+
+def _run_sref_field(cmd):
+    file, var, level, w, title = _SREF_FIELDS[cmd]
+    if not _sref_ok(f"The SREF {title}"):
+        return
+    skip = _sref_window_says(w)
+    if skip:
+        logging.info(f"    {skip}")
+        return
+    got = _href_field(file, var, level, window=w, what=title)
+    if got is None:
+        return
+    fld, la, lo = got
+    tag = f"fcst_{MODEL}_{cmd}_f{FHR:03d}"
+    if var in ('APCP', 'SNOL'):
+        mm = np.clip(np.nan_to_num(np.asarray(fld, dtype='float64'),
+                                   nan=0.0), 0.0, None)
+        how = 'member maximum' if file == 'max' else 'weighted mean'
+        if var == 'SNOL':
+            bounds, colors, ticks = (_SNOW_BOUNDS, _SNOW_COLORS,
+                                     [1, 2, 4, 6, 8, 12, 18, 24])
+        else:
+            bounds, colors, ticks = (_QPF_BOUNDS, _QPF_COLORS,
+                                     [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0])
+        _draw_inches(mm, la, lo, bounds, colors, f'{title} (in)', ticks,
+                     f"{title}{_href_span(w)}", tag,
+                     _sref_src(f"{how} · max "
+                               f"{_frame_max(mm, la, lo) / 25.4:.2f}\" in "
+                               f"frame"))
+        return
+    if var == 'CAPE':
+        cin = _href_field('mean', 'CIN', level, what='mean SBCIN')
+        wm.render_cape_chart(lo, la, _phys(fld, 0.0, 12000.0), 'sbcape',
+                             VALID_DT or datetime.now(timezone.utc),
+                             _title(title), tag,
+                             cin=(None if cin is None
+                                  else _phys(cin[0], -2000.0, 0.0)),
+                             src_line=_sref_src('weighted mean, surface-'
+                                                'based parcel'))
+        return
+    fig, ax, tray = _open_chart()
+    f_ = (np.asarray(fld, dtype='float64') - 273.15) * 1.8 + 32.0
+    if var == 'TMP':
+        levels, cmap = np.arange(-40, 122, 2), wm.get_ga_temp_cmap()
+        norm = mcolors.Normalize(vmin=-100.0, vmax=130.0)
+    else:
+        levels, cmap = np.arange(-20, 86, 2), wm.get_dewpoint_cmap()
+        norm = mcolors.Normalize(vmin=-20.0, vmax=85.0)
+    pf = ax.contourf(lo, la, f_, levels=levels, cmap=cmap, norm=norm,
+                     extend='both', alpha=0.85,
+                     transform=ccrs.PlateCarree(), zorder=1.6)
+    if var == 'TMP' and np.nanmin(f_) < 32.0 < np.nanmax(f_):
+        ax.contour(lo, la, f_, levels=[32.0], colors='#1e5bff',
+                   linewidths=1.6, transform=ccrs.PlateCarree(), zorder=2.3)
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+    _glass_cbar(fig, ax, pf, f"{title} (°F)", ticks=list(levels[::10]),
+                extend='both')
+    _finish_chart(fig, ax, tray, _title(title), tag,
+                  src_line=_sref_src('weighted mean · white: mean MSLP'
+                                     + (' · blue: 32 °F' if var == 'TMP'
+                                        else '')))
+
+
+_SREF_RUNS = {c: (lambda c=c: _run_sref_field(c)) for c in _SREF_FIELDS}
+_SREF_RUNS.update({c: (lambda c=c: _run_sref_prob(c)) for c in _SREF_PROB})
 
 
 def run_spread500(): _run_spread('spread500')
@@ -10543,6 +10777,7 @@ COMMANDS = {
     'ensrefc': run_ensrefc, 'ensuh': run_ensuh, 'ensqpf': run_ensqpf,
     'ensgust': run_ensgust,
     **_HREF_RUNS,
+    **_SREF_RUNS,
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
@@ -11192,6 +11427,9 @@ def main(argv=None):
         *((_c, f'HREF {_row[4]} (href)') for _c, _row in _HREF_FIELDS.items()),
         *((_c, f'HREF probability: {_row[5]} (href)')
           for _c, _row in _HREF_PROB.items()),
+        *((_c, f'SREF {_row[4]} (sref)') for _c, _row in _SREF_FIELDS.items()),
+        *((_c, f'SREF probability: {_row[4]} (sref)')
+          for _c, _row in _SREF_PROB.items()),
         ('spread500', '500 hPa height ensemble mean + spread (gefs/geps/'
                       'aigefs/ecens/aifsens)'),
         ('spreadmslp', 'MSLP ensemble mean + spread (same ensembles)'),
@@ -11313,6 +11551,16 @@ def main(argv=None):
                       f"means and probabilities (the HREF group). For "
                       f"'{args.command}' from one run, switch the model to "
                       f"HRRR, RRFS or NAM 3 km.")
+        sys.exit(1)
+    if _md().get('sref_only') and args.command not in (_SREF_CMDS
+                                                      | set(_SPREAD)
+                                                      | {'runs'}):
+        logging.error(f"The {_md()['label']} is drawn from NCEP's own "
+                      f"ensemble products \u2014 its mean, member maximum, "
+                      f"spread and probabilities (the SREF group, and the "
+                      f"Ensemble group's mean-and-spread charts). For "
+                      f"'{args.command}' from one run, switch the model to "
+                      f"NAM, RDPS or GFS.")
         sys.exit(1)
     if _md().get('ens_system') and args.command not in (_ECENS_CMDS
                                                        | {'runs'}):

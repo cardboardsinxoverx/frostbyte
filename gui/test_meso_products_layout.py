@@ -1251,7 +1251,8 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
     # `name not in known` for as long as the card's own row had no CFS in it,
     # which it gained on 2026-09-20.
     assert [m["name"] for m in st["models"]] == \
-        ["HRRR", "RRFS", "RRFS Ensemble", "HREF", "NAM 3km", "NAM", "RDPS",
+        ["HRRR", "RRFS", "RRFS Ensemble", "HREF", "SREF", "NAM 3km", "NAM",
+         "RDPS",
          "GFS",
          "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "GEPS Ensemble",
          "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS", "NBM", "FrostByte Blend"]

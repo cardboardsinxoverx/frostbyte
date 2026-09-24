@@ -1521,3 +1521,50 @@ def test_an_href_fan_starts_at_f001_and_a_window_on_its_cadence(card):
     assert spec["command"][spec["command"].index("--fhr") + 1] == "6-48/6"
     _ens_card(card, "HREF Prob 24-h QPF ≥ 3 in", "HREF")
     assert card._fcst_anim_spec()[0]["hours"] == [24, 30, 36, 42, 48]
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-24 — the SREF: the HREF's elder, NCEP's own products at 16 km
+# ---------------------------------------------------------------------------
+def test_the_sref_group_is_the_engines_own():
+    """The launcher offers exactly the commands forecast_maps draws for the
+    SREF, and its windows are floors, not cadences."""
+    import forecast_maps as F
+    assert frozenset(G.SREF_PRODUCTS.values()) == F._SREF_CMDS
+    assert not G.SREF_CMDS & set(G.FAN_CADENCE)
+    assert W._FCST_MODEL_ARG[G.SREF_MODEL] == "sref"
+    assert G.SREF_MODEL in G.ENS_SPREAD_MODELS
+    for label, sub in G.SREF_PRODUCTS.items():
+        assert W._FCST_CMD[label] == sub
+
+
+def test_sref_charts_draw_on_the_sref_and_its_spread_too(card):
+    _ens_card(card, "SREF Prob SBCAPE ≥ 1000", "NAM")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None and "Set the model to SREF." in why, why
+    _ens_card(card, "500 mb Relative Vorticity", "SREF")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None and "NAM, RDPS or GFS" in why, why
+    # the HREF's charts stay the HREF's
+    _ens_card(card, "HREF Prob Updraft Helicity ≥ 75", "SREF")
+    assert "Set the model to HREF." in card._fcst_anim_spec()[1]
+    # ...and the mean & spread draws off the SREF's own spread file
+    _ens_card(card, "500 mb Height Mean & Spread", "SREF")
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 48)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "sref" in spec["command"]
+
+
+def test_an_sref_window_starts_at_its_width(card):
+    """A 24-h window has nothing behind it before F024; a plain field starts
+    at the analysis."""
+    _ens_card(card, "SREF Prob 24-h QPF ≥ 1 in", "SREF")
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 48)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"][0] == 24 and spec["hours"][-1] == 48
+    _ens_card(card, "SREF Mean 2 m Temperature", "SREF")
+    assert card._fcst_anim_spec()[0]["hours"][0] == 0
