@@ -173,6 +173,56 @@ _NOTES = {
 }
 
 
+# Level II (nexrad_l2): the radar's base data, every tilt of the volume.
+_L2_WHAT = ("Level II is the radar's own base data off the AWS NEXRAD "
+            "buckets: every tilt the VCP scans, not just the four the RPG "
+            "sends as Level III, on the native gates (0.25 km, and 0.5° "
+            "radials on the super-res cuts). The tilt picker goes to the "
+            "volume's nearest cut; the bar names the angle drawn and the gate "
+            "size. The newest volume shows each cut as soon as the radar "
+            "finishes it.")
+_L2_NOTES = {
+    "REF": ("Level II Reflectivity",
+            "Returned power in dBZ at the picked tilt, read from the "
+            "surveillance cut where the VCP splits one (it reaches 460 km). "
+            "Stepping up through the tilts shows how deep a core goes and "
+            "where the overhang and bounded weak echo sit.\n\n" + _L2_WHAT),
+    "VEL": ("Level II Radial Velocity",
+            "Radial velocity in kt from the Doppler cut, green inbound and "
+            "red outbound, purple where the gate is range folded. It is not "
+            "dealiased: speeds past the Nyquist velocity (Vn, in the bar) "
+            "wrap to the other color. Upper tilts show the mid-level "
+            "mesocyclone the lowest one undercuts.\n\n" + _L2_WHAT),
+    "SW": ("Level II Spectrum Width",
+           "The spread of radial velocities inside a gate, in kt. Wide "
+           "spectra mark turbulence, shear across the beam, a couplet's core "
+           "and boundaries; quiet stratiform rain reads narrow. Noisy where "
+           "the signal is weak.\n\n" + _L2_WHAT),
+    "ZDR": ("Level II Differential Reflectivity",
+            "Horizontal over vertical reflectivity in dB: big oblate drops "
+            "read high, tumbling hail near zero, and a ZDR column above the "
+            "melting level on the upper tilts marks an updraft lofting "
+            "drops.\n\n" + _L2_WHAT),
+    "RHO": ("Level II Correlation Coefficient",
+            "How alike the horizontal and vertical returns are gate to gate: "
+            "near 1.0 in uniform rain or snow, lower in hail mixtures and the "
+            "melting layer, and well down in debris, birds, insects and "
+            "clutter.\n\n" + _L2_WHAT),
+    "KDP": ("Level II Specific Differential Phase",
+            "Degrees per km, derived here as half the range slope of ΦDP "
+            "fit over 5 km, kept where CC is 0.90 or more and reflectivity "
+            "20 dBZ or more. High KDP is heavy liquid water, and it is "
+            "immune to attenuation and hail contamination. Smoother in cores "
+            "and noisier at the fringes than the RPG's own N0K.\n\n"
+            + _L2_WHAT),
+    "PHI": ("Level II Differential Phase",
+            "ΦDP in degrees, the phase lag the vertical wave builds up "
+            "against the horizontal through liquid water. It starts near "
+            "the system's own offset and climbs with range behind heavy "
+            "rain; its slope is KDP.\n\n" + _L2_WHAT),
+}
+
+
 def _note_key(code):
     code = str(code or "").upper()
     if code in _NOTES:
@@ -183,6 +233,10 @@ def _note_key(code):
 
 def product_note(code):
     """(title, text) describing the product `code`, or None if unknown."""
+    import nexrad_l2
+    got = nexrad_l2.parse_code(code)
+    if got is not None:
+        return _L2_NOTES.get(got[0])
     return _NOTES.get(_note_key(code))
 
 
@@ -204,6 +258,8 @@ def cod_link(icao, code, n=24):
     for a radar COD does not carry."""
     if str(icao or "").upper() in COD_MISSING:
         return None
+    if str(code or "").upper().startswith("L2"):
+        return None                  # COD's page is Level III only
     return ("https://weather.cod.edu/satrad/nexrad/?parms="
             f"{site3(icao)}-{_COD_CODE.get(code, code)}-1-{int(n)}-100-usa-rad")
 
@@ -389,6 +445,11 @@ def newest_scan(icao, code, now=None, timeout=15):
     import re
     from datetime import timedelta
     import requests
+    import nexrad_l2
+    if nexrad_l2.is_l2(code):
+        # Level II: the newest volume either AWS bucket lists (archive, or
+        # the one the radar is scanning now).
+        return nexrad_l2.newest_volume(icao, now=now)
     now = now or datetime.now(timezone.utc)
     s3 = site3(icao)
     for back in (0, 1):
@@ -415,6 +476,8 @@ def newest_scan(icao, code, now=None, timeout=15):
 def save_name(icao, code, n, kind, when=None):
     """kvwx_n0b_24f_20260917_0023.gif -- site, product, depth, newest scan."""
     stamp = (when or datetime.now(timezone.utc)).strftime("%Y%m%d_%H%M")
+    # A Level II code carries its tilt (L2VEL@0.5): no '@' in a file name.
+    code = str(code).replace("@", "_")
     return f"{icao.lower()}_{code.lower()}_{int(n)}f_{stamp}.{kind}"
 
 

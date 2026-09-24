@@ -140,7 +140,8 @@ class _Owner:
                   "_nexrad_thr_box_sync", "_nexrad_aspect",
                   "_nexrad_pane_h", "_nexrad_apply_floors",
                   "_on_nexrad_threshold",
-                  "_nexrad_panes_reload", "_nexrad_site_now"):
+                  "_nexrad_panes_reload", "_nexrad_site_now",
+                  "_nexrad_tilt", "_pick_nexrad_l2", "_pick_nexrad_tilt"):
         locals()[_name] = getattr(W, _name)
     _nexrad_family = staticmethod(W._nexrad_family)
     for _name in ("NEXRAD_PANE_COUNTS", "NEXRAD_PANE_DEFAULTS",
@@ -260,6 +261,54 @@ def test_the_floor_is_a_pixel_swap_against_the_frames_layers(tmp_path):
     assert nt.apply_floor(frame, None) is None
     os.remove(idx_p)
     assert nt.apply_floor(frame, 10.0) is None, "no layers: shown as is"
+
+
+def test_level_ii_loads_at_the_rail_tilt_and_the_tilt_moves_only_level_ii(
+        monkeypatch):
+    """The Level II band: a moment button is a product pick at the rail's
+    tilt (L2VEL@1.3) into the picked pane; the tilt picker moves every
+    Level II pane together, reloads only those, and never touches a Level
+    III pane."""
+    started = _lanes(monkeypatch)
+    o = _Owner()
+    o._pick_nexrad_panes(4)                     # N0B | N0G / N0C | N0X
+    o._radar_nexrad_tilt = 1.3
+    started.clear()
+    o.nexrad_viewer.pick_pane(1)
+    o._pick_nexrad_l2("VEL")
+    o.nexrad_viewer.pick_pane(2)
+    o._pick_nexrad_l2("RHO")
+    assert [a[2] for a in started] == ["L2VEL@1.3", "L2RHO@1.3"]
+    assert o.saved["radar_nexrad_pane_prods"] == [
+        "N0B", "L2VEL@1.3", "L2RHO@1.3", "N0X"]
+    started.clear()
+    o._pick_nexrad_tilt(3.1)
+    assert [a[2] for a in started] == ["L2VEL@3.1", "L2RHO@3.1"]
+    assert o._radar_nexrad_prod == "N0B" and o.main_reloads == 0
+    assert o.saved["radar_nexrad_tilt"] == 3.1
+    started.clear()
+    o._pick_nexrad_tilt(3.1)
+    assert started == [], "the same tilt again reloads nothing"
+    # On the main pane a Level II pick is the rail's own product, and the
+    # tilt then reloads the main pane (which takes the linked ones along).
+    o.nexrad_viewer.pick_pane(0)
+    o._pick_nexrad_l2("REF")
+    assert o._radar_nexrad_prod == "L2REF@3.1" and o.main_reloads == 1
+    o._pick_nexrad_tilt(0.5)
+    assert o._radar_nexrad_prod == "L2REF@0.5" and o.main_reloads == 2
+    assert o.saved["radar_nexrad_prod"] == "L2REF@0.5"
+
+
+def test_level_ii_moments_threshold_by_their_own_family():
+    o = _Owner()
+    for code, fam in (("L2REF@0.5", "refl"), ("L2VEL@1.3", "vel"),
+                      ("L2SW@0.5", "sw"), ("L2ZDR@0.5", "zdr"),
+                      ("L2RHO@0.5", "cc"), ("L2KDP@0.5", "kdp"),
+                      ("L2PHI@0.5", "phi")):
+        assert W._nexrad_family(code) == fam
+        assert fam in W.NEXRAD_THR_FAMILIES
+    assert o._nexrad_thr_for("L2VEL@0.5") == 15.0, "velocity's own value"
+    assert o._nexrad_thr_for("L2SW@0.5") == W.NEXRAD_THR_FAMILIES["sw"][5]
 
 
 def test_every_menu_product_has_a_family_or_is_classes():

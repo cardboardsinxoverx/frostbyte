@@ -15151,6 +15151,33 @@ def _place_pane_tag(img, tag):
     tag.raise_()
 
 
+# The rail's Level II band (nexrad_l2): moment buttons and the tilt picker.
+# Hardcoded like NEXRAD_PRODUCT_MENU, and module-level rather than on the
+# launcher because the rail's helpers are borrowed onto test stand-ins;
+# engine/test_nexrad_l2.py pins both tables to nexrad_l2.
+NEXRAD_L2_MOMENTS = (("REF", "Refl"), ("VEL", "Vel"), ("SW", "SW"),
+                     ("ZDR", "ZDR"), ("RHO", "CC"), ("KDP", "KDP"),
+                     ("PHI", "ΦDP"))
+NEXRAD_L2_TILTS = (0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0,
+                   12.0, 14.0, 16.7, 19.5)
+# A Level II moment's threshold family (NEXRAD_THR_FAMILIES).
+_NEXRAD_L2_FAMILY = {"REF": "refl", "VEL": "vel", "SW": "sw", "ZDR": "zdr",
+                     "RHO": "cc", "KDP": "kdp", "PHI": "phi"}
+
+
+def _nexrad_l2(code):
+    """(moment, tilt) of a Level II pane code (L2VEL@0.5), else None. The
+    grammar is nexrad_l2's -- Qt-free and numpy-light, never the render
+    stack."""
+    if not str(code or "").upper().startswith("L2"):
+        return None
+    try:
+        import nexrad_l2
+    except Exception:                                    # noqa: BLE001
+        return None
+    return nexrad_l2.parse_code(code)
+
+
 def _nexrad_render_jobs(panes):
     """Workers each pane's lane forks for the loop behind its newest frame
     (radar_nexrad --jobs): half the cores, shared by the panes loading at
@@ -27591,7 +27618,9 @@ class WeatherLauncherApp(QMainWindow):
         icao = self.radar_site.currentText().split("—")[0].strip().upper()
         code = getattr(self, "_radar_nexrad_prod", "N0B")
         n = getattr(self, "_radar_nexrad_count", 24)
-        return (f"Unidata Level III · {icao} · "
+        wire = ("AWS Level II" if _nexrad_l2(code) is not None
+                else "Unidata Level III")
+        return (f"{wire} · {icao} · "
                 f"{self._nexrad_product_label(code)} ({code}) · last {n} scans")
 
     def _radar_boot_stages(self):
@@ -28783,6 +28812,9 @@ class WeatherLauncherApp(QMainWindow):
         "precip": ("in", 0.0, 10.0, 0.1, 2, 0.10),
         "vil": ("kg/m²", 0.0, 80.0, 5.0, 0, 5.0),
         "eet": ("kft", 0.0, 70.0, 5.0, 0, 10.0),
+        # Level II only: spectrum width and differential phase.
+        "sw": ("kt", 0.0, 40.0, 1.0, 0, 4.0),
+        "phi": ("°", 0.0, 360.0, 5.0, 0, 0.0),
     }
 
     # What each product actually shows, for the tilt buttons' tooltips.
@@ -28949,6 +28981,65 @@ class WeatherLauncherApp(QMainWindow):
             for col in range(4):
                 g.setColumnStretch(col, 1)
             nv.addWidget(grid_host)
+
+        # Level II (nexrad_l2): the radar's own base data off the AWS
+        # buckets -- every tilt of the volume on its native super-res gates,
+        # plus spectrum width and ΦDP, which Level III never sends. A moment
+        # loads into the picked pane at the tilt below, as a product button
+        # does; a tilt moves every Level II pane at once (GR's linked tilt).
+        # The pick is one code, L2VEL@0.5, so the panes, their cache slots
+        # and the saved settings carry it like any Level III code.
+        _band("Level II (AWS): Select Moment")
+        l2_host = QWidget()
+        g = QGridLayout(l2_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        self._nexrad_l2_btns = {}
+        for i, (moment, blabel) in enumerate(NEXRAD_L2_MOMENTS):
+            b = QPushButton(blabel)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            try:
+                import nexrad_tools
+                title = nexrad_tools.product_note(f"L2{moment}@0.5")[0]
+            except Exception:                            # noqa: BLE001
+                title = f"Level II {moment}"
+            b.setToolTip(
+                f"{title} at the tilt picked below, off the AWS Level II "
+                "buckets: every tilt the radar scans, native 0.5° × 250 m "
+                "gates on the super-res cuts, the scan in progress as soon as "
+                "its cut is done."
+                + (" Derived here from ΦDP (5 km fit)." if moment == "KDP"
+                   else ""))
+            b.clicked.connect(
+                lambda _c=False, m=moment: self._pick_nexrad_l2(m))
+            g.addWidget(b, i // 4, i % 4)
+            self._nexrad_l2_btns[moment] = b
+        for col in range(4):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(l2_host)
+        _band("Level II: Select Tilt (°)")
+        tilt_host = QWidget()
+        g = QGridLayout(tilt_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        self._nexrad_tilt_btns = {}
+        for i, tilt in enumerate(NEXRAD_L2_TILTS):
+            b = QPushButton(f"{tilt:g}")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(
+                f"Level II at {tilt:g}° — every Level II pane moves to the "
+                "volume's nearest cut (the bar names the angle drawn). A tilt "
+                "above what the radar is scanning shows nothing: clear-air "
+                "VCP 35 stops at 6.4°.")
+            b.clicked.connect(
+                lambda _c=False, t=tilt: self._pick_nexrad_tilt(t))
+            g.addWidget(b, i // 5, i % 5)
+            self._nexrad_tilt_btns[tilt] = b
+        for col in range(5):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(tilt_host)
 
         _band("Select Number of Images")
         cgrid_host = QWidget()
@@ -29117,6 +29208,7 @@ class WeatherLauncherApp(QMainWindow):
         # Last session's mode, product and count come back checked (their
         # values were read in _load_settings; buttons are not picker-state
         # widgets, so this card re-applies them itself).
+        self._pick_nexrad_tilt(self._nexrad_tilt(), save=False)
         self._pick_nexrad_product(self._radar_nexrad_prod, save=False)
         self._pick_nexrad_count(self._radar_nexrad_count, save=False)
         self._pick_nexrad_panes(self._nexrad_pane_count(), save=False)
@@ -29149,8 +29241,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _pick_nexrad_product(self, code, save=True):
         """One selection across every band, like NEXLAB's table — checking
-        a tilt unchecks whatever held the selection before."""
-        if code not in self._nexrad_prod_btns:
+        a tilt unchecks whatever held the selection before. A Level II code
+        (L2VEL@0.5, the Level II band's) is a product like any other."""
+        if code not in self._nexrad_prod_btns and _nexrad_l2(code) is None:
             code = "N0B"
         prods = self._nexrad_pane_prods()
         active = self._nexrad_active_pane()
@@ -29201,6 +29294,65 @@ class WeatherLauncherApp(QMainWindow):
     def _nexrad_check_prod(self, code):
         for c, b in getattr(self, "_nexrad_prod_btns", {}).items():
             b.setChecked(c == code)
+        l2 = _nexrad_l2(code)
+        for m, b in getattr(self, "_nexrad_l2_btns", {}).items():
+            b.setChecked(l2 is not None and l2[0] == m)
+        if l2 is not None:
+            # The picked pane's own tilt; a Level III pane leaves the
+            # picker where it was (the tilt the next Level II pick takes).
+            for t, b in getattr(self, "_nexrad_tilt_btns", {}).items():
+                b.setChecked(abs(t - l2[1]) < 0.05)
+
+    def _nexrad_tilt(self):
+        """The rail's Level II tilt."""
+        try:
+            t = float(getattr(self, "_radar_nexrad_tilt", 0.5))
+        except (TypeError, ValueError):
+            t = 0.5
+        return t if t in NEXRAD_L2_TILTS else 0.5
+
+    def _pick_nexrad_l2(self, moment):
+        """A Level II moment button: that moment at the rail's tilt, into
+        the picked pane."""
+        self._pick_nexrad_product(f"L2{moment}@{self._nexrad_tilt():.1f}")
+
+    def _pick_nexrad_tilt(self, tilt, save=True):
+        """The tilt picker: every Level II pane steps to `tilt` together,
+        and the panes that changed reload (a Level III pane is untouched)."""
+        tilt = tilt if tilt in NEXRAD_L2_TILTS else 0.5
+        self._radar_nexrad_tilt = tilt
+        for t, b in getattr(self, "_nexrad_tilt_btns", {}).items():
+            b.setChecked(t == tilt)
+        if not save:
+            return
+        try:
+            self._update_config(radar_nexrad_tilt=tilt)
+        except Exception:                                # noqa: BLE001
+            pass
+        prods = self._nexrad_pane_prods()
+        moved = []
+        for i, code in enumerate(prods):
+            l2 = _nexrad_l2(code)
+            if l2 is not None and abs(l2[1] - tilt) >= 0.05:
+                prods[i] = f"L2{l2[0]}@{tilt:.1f}"
+                moved.append(i)
+        if not moved:
+            return
+        self._radar_nexrad_prod = prods[0]
+        self._nexrad_check_prod(prods[self._nexrad_active_pane()])
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+        self._nexrad_save_pane_prods()
+        if 0 in moved:
+            try:
+                self._update_config(radar_nexrad_prod=prods[0])
+            except Exception:                            # noqa: BLE001
+                pass
+            # The main pane's reload takes the linked panes with it.
+            self._nexrad_panel_reload()
+        else:
+            self._nexrad_panes_reload()
 
     def _nexrad_pane_count(self):
         n = getattr(self, "_radar_nexrad_panes", 1)
@@ -29275,6 +29427,9 @@ class WeatherLauncherApp(QMainWindow):
     def _nexrad_family(code):
         """Which threshold family a product is in; None for HHC and the
         VWP, which have no scale to cut."""
+        l2 = _nexrad_l2(code)
+        if l2 is not None:
+            return _NEXRAD_L2_FAMILY.get(l2[0])
         if code in ("NVW", "HHC"):
             return None
         return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
@@ -33214,7 +33369,15 @@ class WeatherLauncherApp(QMainWindow):
         if prod == "DSP":
             prod = "DTA"            # Storm Total's old code; DSP sat idle
         self._radar_nexrad_prod = (prod if prod in
-                                   self._nexrad_product_codes() else "N0B")
+                                   self._nexrad_product_codes()
+                                   or _nexrad_l2(prod) else "N0B")
+        # The Level II tilt picker (NEXRAD_L2_TILTS), shared by every
+        # Level II pane.
+        try:
+            tilt = float(data.get("radar_nexrad_tilt", 0.5))
+        except (TypeError, ValueError):
+            tilt = 0.5
+        self._radar_nexrad_tilt = tilt if tilt in NEXRAD_L2_TILTS else 0.5
         try:
             cnt = int(data.get("radar_nexrad_count", 24))
         except (TypeError, ValueError):
@@ -33247,7 +33410,8 @@ class WeatherLauncherApp(QMainWindow):
         saved = saved if isinstance(saved, list) else []
         self._radar_nexrad_pane_prods = [
             self._radar_nexrad_prod] + [
-            (saved[k] if k < len(saved) and saved[k] in codes
+            (saved[k] if k < len(saved) and (saved[k] in codes
+                                              or _nexrad_l2(saved[k]))
              else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
@@ -43620,6 +43784,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             # page would open on Chicago without a word.
             a_cod = menu.addAction(
                 "Copy the COD link for this view" if link else
+                "Copy the COD link — COD's page is Level III only"
+                if _nexrad_l2(code) is not None else
                 f"Copy the COD link — COD does not carry {icao}")
             a_cod.setEnabled(link is not None)
             where = (button.mapToGlobal(button.rect().topRight())

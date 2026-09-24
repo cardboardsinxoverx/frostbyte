@@ -398,3 +398,33 @@ def test_a_stale_loop_is_caught_up_on_show_and_on_the_tick():
             except AttributeError:
                 pass
         _nexrad_reset(win)
+
+
+def test_the_level_ii_band_rides_under_the_level_iii_menu():
+    """The Level II band (nexrad_l2): a moment row and a tilt picker in the
+    NEXRAD box, one selection shared with COD's menu -- a Level II pane
+    lights its moment and its tilt, a Level III one only its own button."""
+    win = window()
+    assert list(win._nexrad_l2_btns) == \
+        [m for m, _b in frostbyte_gui.NEXRAD_L2_MOMENTS]
+    assert tuple(win._nexrad_tilt_btns) == frostbyte_gui.NEXRAD_L2_TILTS
+    for b in (*win._nexrad_l2_btns.values(), *win._nexrad_tilt_btns.values()):
+        assert win.radar_nexrad_box.isAncestorOf(b)
+    was = win._nexrad_tilt()
+    try:
+        win._pick_nexrad_tilt(1.3, save=False)
+        assert win._nexrad_tilt_btns[1.3].isChecked()
+        win._nexrad_check_prod("L2VEL@2.4")
+        assert win._nexrad_l2_btns["VEL"].isChecked()
+        assert not any(b.isChecked() for b in win._nexrad_prod_btns.values())
+        assert win._nexrad_tilt_btns[2.4].isChecked()
+        assert not win._nexrad_tilt_btns[1.3].isChecked()
+        win._nexrad_check_prod("N0B")
+        assert win._nexrad_prod_btns["N0B"].isChecked()
+        assert not any(b.isChecked() for b in win._nexrad_l2_btns.values())
+        assert win._nexrad_family("L2SW@0.5") in win.NEXRAD_THR_FAMILIES
+        assert win._nexrad_product_label("L2RHO@0.5") == \
+            "Level II Correlation Coefficient"
+    finally:
+        win._pick_nexrad_tilt(was, save=False)
+        win._nexrad_check_prod(win._radar_nexrad_prod)

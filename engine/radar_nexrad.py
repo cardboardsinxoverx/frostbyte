@@ -63,6 +63,7 @@ import cartopy.crs as ccrs
 from metpy.io import Level3File
 
 from nexrad_sites import SITES, site3, resolve as resolve_site
+import nexrad_l2
 
 # The MRMS module is this frame's older sibling: theme, terrain, counties,
 # the WWA overlay plumbing and the animation pool sizing all come from there
@@ -146,6 +147,34 @@ PRODUCTS = {
     "HHC": ("Hybrid Hydrometeor Classification", "", "hhc"),
 }
 
+# Level II (nexrad_l2): one row per moment, whatever the tilt -- the code
+# carries it (L2VEL@0.5). Velocity and width are drawn in knots like the
+# Level III velocities; KDP is derived from PHI (nexrad_l2.kdp_from_phi).
+L2_PRODUCTS = {
+    "REF": ("Level II Reflectivity", "dBZ", "refl"),
+    "VEL": ("Level II Radial Velocity", "kt", "vel"),
+    "SW": ("Level II Spectrum Width", "kt", "sw"),
+    "ZDR": ("Level II Differential Reflectivity", "dB", "zdr"),
+    "RHO": ("Level II Correlation Coefficient", "ρhv", "cc"),
+    "KDP": ("Level II Specific Differential Phase", "°/km", "kdp"),
+    "PHI": ("Level II Differential Phase", "°", "phi"),
+}
+
+
+def product_row(code):
+    """(label, unit, style key) for a Level III code or a Level II one."""
+    row = PRODUCTS.get(str(code or "").upper())
+    if row is not None:
+        return row
+    got = nexrad_l2.parse_code(code)
+    if got is None:
+        raise KeyError(code)
+    return L2_PRODUCTS[got[0]]
+
+
+def known_code(code):
+    return str(code or "").upper() in PRODUCTS or nexrad_l2.is_l2(code)
+
 
 # --------------------------------------------------------------------------
 # Colortables. Reflectivity extends the house dBZ ramp downward with faint
@@ -214,6 +243,20 @@ _VIL_COLORS = ['#209a9a', '#28b48c', '#30c85a', '#64d228', '#b4dc28',
                '#f0dc28', '#f0b428', '#f08c28', '#f05a28', '#e62828',
                '#c81e50', '#b41e96', '#d228d2', '#f064f0', '#ffffff']
 
+# Spectrum width (kt): quiet grays under 6 kt, then the house dual-pol ramp
+# -- wide spectra (shear, turbulence, a couplet's core) run hot.
+_SW_BOUNDS = [0., 2., 4., 6., 8., 10., 12., 14., 16., 18., 20., 24., 28., 32.]
+_SW_COLORS = ['#303030', '#4c4c4c', '#6c6c6c', '#2a5cbc', '#25a4e0',
+              '#28d0a0', '#3ee23e', '#c8e63c', '#eec832', '#f08c22',
+              '#e6501e', '#d21eb4', '#f08cf0']
+
+# Differential phase (deg): the system phase sits near 60, and rain adds to
+# it with range, so the ramp walks the whole circle in 10-degree bins.
+_PHI_STOPS = ((0., (49, 40, 120)), (60., (42, 92, 188)), (120., (40, 208, 160)),
+              (180., (62, 226, 62)), (240., (238, 200, 50)),
+              (300., (230, 80, 30)), (360., (210, 30, 180)))
+_PHI_BOUNDS, _PHI_COLORS = _gradient_table(_PHI_STOPS, 10.0)
+
 _EET_BOUNDS = [1., 5., 10., 15., 20., 25., 30., 35., 40., 45., 50., 55., 60., 70.]
 _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
                '#28c85a', '#78d228', '#c8dc28', '#f0c828', '#f08c28',
@@ -259,7 +302,7 @@ def _listed(bounds, colors, over=None):
 def product_style(code):
     """cmap/norm/bounds/ticks for one product code — same dict shape as
     radar_mrms._product_style so a colorbar builds the same way."""
-    label, unit, key = PRODUCTS[code]
+    label, unit, key = product_row(code)
     tables = {
         "refl": (_REFL_BOUNDS, _REFL_COLORS),
         "vel": (_VEL_BOUNDS, _VEL_COLORS),
@@ -269,6 +312,8 @@ def product_style(code):
         "precip": (list(rm._QPE_BOUNDS), list(rm._QPE_COLORS)),
         "vil": (_VIL_BOUNDS, _VIL_COLORS),
         "eet": (_EET_BOUNDS, _EET_COLORS),
+        "sw": (_SW_BOUNDS, _SW_COLORS),
+        "phi": (_PHI_BOUNDS, _PHI_COLORS),
     }
     if key in ("vad", "hhc"):
         return dict(label=label, unit=unit, key=key, cmap=None, norm=None,
@@ -586,6 +631,68 @@ def vcp_text(vcp, op_mode=None):
     return f"VCP {n} ({mode})" if mode else f"VCP {n}"
 
 
+# --------------------------------------------------------------------------
+# Level II: a sweep read off a volume's cache file (nexrad_l2) into the same
+# dict read_level3 gives, so render_ppi draws either without knowing which.
+# --------------------------------------------------------------------------
+class L2Job:
+    """One Level II sweep to draw: the volume and what to read from it.
+    render_ppi takes one wherever it takes a NIDS path. The decode happens
+    when the frame is drawn -- in the lane's fork workers too -- from records
+    already on disk (panel() fetched them first), one moment of one cut."""
+
+    def __init__(self, volume, moment, tilt):
+        self.volume = volume
+        self.moment = moment
+        self.tilt = float(tilt)
+
+    def __repr__(self):
+        return f"L2Job({os.path.basename(self.volume.path)}, {self.moment}, {self.tilt:g})"
+
+    def decoded(self):
+        sw = self.volume.read_sweep(self.moment, self.tilt)
+        if sw is None:
+            return dict(kind='empty', valid=None, el=None, lat=None,
+                        lon=None, vcp=None, op_mode=None)
+        return l2_decoded(sw)
+
+
+# Clear-air VCPs; everything else the radar runs is a precipitation mode.
+_CLEAR_AIR_VCPS = (31, 32, 35)
+
+
+def l2_decoded(sw):
+    """read_level3's dict for a nexrad_l2.Sweep. Velocity and width go to
+    knots (the page's velocity scale); the gates are the radar's own, never
+    recombined, so a super-res cut draws at 0.5 deg x 250 m."""
+    data = sw.values()
+    if sw.moment in ("VEL", "SW"):
+        data = data * np.float32(MS_TO_KT)
+    rf = sw.fold()
+    bar = sw.resolution
+    if sw.moment == "VEL" and np.isfinite(sw.nyquist_ms):
+        bar += f"  ·  Vn {sw.nyquist_ms * MS_TO_KT:.0f} kt"
+    if sw.derived:
+        bar += f"  ·  {sw.derived}"
+    op = None
+    if sw.vcp:
+        op = 1 if sw.vcp in _CLEAR_AIR_VCPS else 2
+    return dict(kind='radial', az=sw.az_edges().astype(float),
+                rng=sw.range_edges_km().astype(float),
+                data=np.ma.masked_invalid(data),
+                rf=rf if rf.any() else None, el=sw.elevation, valid=sw.t0,
+                lat=sw.lat if np.isfinite(sw.lat) else None,
+                lon=sw.lon if np.isfinite(sw.lon) else None,
+                vcp=sw.vcp or None, op_mode=op, bar=bar)
+
+
+def decode_source(src):
+    """A NIDS path (Level III) or an L2Job (Level II), decoded."""
+    if isinstance(src, L2Job):
+        return src.decoded()
+    return read_level3(src)
+
+
 _VAD_ROW = re.compile(
     r'^\s*(\d{3})\s+(-?[\d.]+|NA)\s+(-?[\d.]+|NA)\s+(-?[\d.]+|NA)\s+'
     r'(\d{3})\s+(\d{3})')
@@ -721,7 +828,7 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     simple = style != "tv"
     icao = icao.upper()
     name, st, slat, slon = SITES[icao]
-    decoded = read_level3(nids_path)
+    decoded = decode_source(nids_path)
     lat = decoded.get('lat') or slat
     lon = decoded.get('lon') or slon
     pstyle = product_style(code)
@@ -883,7 +990,9 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         pieces["wwa"] = _added(ax, snap)
         pieces["alerts"] = alerts
 
-    valid = decoded.get('valid') or _parse_valid(os.path.basename(nids_path))
+    valid = decoded.get('valid')
+    if valid is None and not isinstance(nids_path, L2Job):
+        valid = _parse_valid(os.path.basename(nids_path))
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
     el = decoded.get('el')
     el_str = f" {el:.1f}°" if isinstance(el, (int, float)) and el else ""
@@ -893,6 +1002,10 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     title_bot = f"{vstr}  ·  {code}"
     if vcp:
         title_bot += f"  ·  {vcp}"
+    if decoded.get('bar'):
+        # Level II: the gate size (super-res or not), velocity's Nyquist,
+        # how a derived moment was made.
+        title_bot += f"  ·  {decoded['bar']}"
     if n_wwa:
         title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
 
@@ -1422,31 +1535,38 @@ PANE_SCREEN_DPI = 96     # what an inch of a pane-drawn frame is on screen
 
 def panel_dir(icao, code):
     import fb_paths
+    name = (nexrad_l2.slug(code) if nexrad_l2.is_l2(code)
+            else code.upper())
     d = os.path.join(fb_paths.CACHE_DIR, "nexrad_l3", "panel",
-                     icao.upper(), code.upper())
+                     icao.upper(), name)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 # The style keys a threshold applies to: every product drawn on a scale.
 # HHC is classes, not a scale, and the VWP is a wind profile.
-THRESHOLD_KEYS = ("refl", "vel", "zdr", "cc", "kdp", "precip", "vil", "eet")
+THRESHOLD_KEYS = ("refl", "vel", "zdr", "cc", "kdp", "precip", "vil", "eet",
+                  "sw", "phi")
 
 # The style keys whose products carry a range-fold level (_range_fold_level).
-_FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
+_FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc", "sw")
 
 
 def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
                      aspect=1.0, pane_h=None, overlay=False,
-                     vector_map=False):
+                     vector_map=False, stamp=None):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
     wrong one. So, for the same reason, are a dictated window (the linked
     panes all draw one) and a reflectivity threshold."""
-    stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
+    if stamp is None:
+        stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
-    key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
+    try:
+        key = product_row(code)[2]
+    except KeyError:
+        key = ""
     # Velocity frames cached before read_level3 converted m/s to knots were
     # painted at half speed; a new name means they are never replayed.
     # (_bv: the RadarOmega BV table replaced the AWIPS one, 2026-09-21.)
@@ -1479,8 +1599,9 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
         # pane's live GLM flashes are placed by; an _ovm frame from before
         # has none, and a replayed loop of them would never wear lightning.
         tag += "_ovmg" if vector_map else "_ov"
+    name = (nexrad_l2.slug(code) if nexrad_l2.is_l2(code) else code).lower()
     return os.path.join(panel_dir(icao, code),
-                        f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
+                        f"{icao.lower()}_{name}_{stamp}_{tag}.png")
 
 
 def _say(tag, *parts):
@@ -1512,6 +1633,11 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
+    if nexrad_l2.is_l2(code):
+        return _panel_l2(icao, code, n, wwa=wwa, counties=counties,
+                         view_km=view_km, threshold=threshold, aspect=aspect,
+                         pane_h=pane_h, overlay=overlay,
+                         vector_map=vector_map, jobs=jobs)
     try:
         files = recent_nexrad_files(icao, code, n)
     except FeedUnreachable as e:
@@ -1760,12 +1886,183 @@ def _panel_window_km(nids_path):
     let render_ppi decide per file. None on anything unreadable: a window is
     a nicety and a render is not, so this never costs a frame."""
     try:
-        decoded = read_level3(nids_path)
+        decoded = decode_source(nids_path)
         if decoded.get('kind') == 'radial':
             return min(float(decoded['rng'][-1]), 300.0)
     except Exception as e:                               # noqa: BLE001
         log.warning("panel window undecided (%s); per-frame ranges.", e)
     return None
+
+
+def _l2_cut_time(vol, moment, tilt):
+    """When the cut a Level II frame shows began, off the volume's index
+    (no decode), or None."""
+    try:
+        idx = vol.index()
+        el = nexrad_l2.choose_cut(idx, moment, tilt)
+        c = idx["cuts"].get(str(el)) if el is not None else None
+        if c:
+            return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return None
+
+
+def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
+              threshold=None, aspect=1.0, pane_h=None, overlay=False,
+              vector_map=False, jobs=1):
+    """panel() for a Level II code (L2VEL@0.5): the last N volumes off the
+    AWS buckets, each fetched from its front only as far as the cut that
+    holds the moment at that tilt, and drawn by the same render_ppi, cache
+    slots, overlay and threshold layers as a Level III loop.
+
+    A frame's time is its cut's own start, not the volume's: a 19.5 deg
+    cut comes four minutes after the volume's 0.5, and the linked panes
+    pair frames by time. The volume the radar is still scanning (the chunks
+    bucket) gives a frame as soon as its cut is complete; one not there
+    yet is left for the next catch-up, not drawn half."""
+    moment, tilt = nexrad_l2.parse_code(code)
+    try:
+        vols = nexrad_l2.recent_volumes(icao, n)
+    except nexrad_l2.L2Unreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
+    if not vols:
+        _say("PANEL_ERROR", f"no Level II volumes for {icao} in three days "
+             "— the radar may be down; its status message (!) says why")
+        _say("PANEL_DONE", 0)
+        return 0
+
+    todo, served = [], []
+    for ref in vols:
+        vol = nexrad_l2.Volume(ref)
+        out = panel_frame_path(icao, code, ref.valid, bool(wwa),
+                               view_km=view_km, threshold=threshold,
+                               aspect=aspect, pane_h=pane_h, overlay=overlay,
+                               vector_map=vector_map,
+                               stamp=ref.valid.strftime('%Y%m%d_%H%M%S'))
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            valid = _l2_cut_time(vol, moment, tilt) or ref.valid
+            _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
+            served.append(out)
+        else:
+            todo.append((ref, vol, out))
+
+    wwa_job = None
+    no_cut = []
+    failed = []
+    n_ready = 0
+
+    def get(item):
+        _ref, vol, _out = item
+        el, idx = vol.ensure_cut(moment, tilt)
+        if el is None:
+            return None, idx
+        c = idx["cuts"].get(str(el))
+        if not c or not (c["end"] or idx.get("complete")):
+            return None, None              # live: the radar is not there yet
+        return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc), idx
+
+    def collect(pairs):
+        """(item, future-or-result) -> ready tuples, newest last."""
+        nonlocal wwa_job
+        got = []
+        for (ref, vol, out), res in pairs:
+            try:
+                valid, idx = res.result() if hasattr(res, "result") else res
+            except Exception as e:                       # noqa: BLE001
+                log.warning("Level II fetch %s failed: %s", ref.key, e)
+                failed.append(e)
+                continue
+            if valid is None:
+                if idx is not None:
+                    no_cut.append(idx)
+                continue
+            got.append((valid, L2Job(vol, moment, tilt), out))
+            if wwa_job is None and wwa and _HAVE_WWA:
+                wwa_job = _start_wwa_fetch(icao)
+        return sorted(got, key=lambda r: r[0])
+
+    def draw(ready, wwa_alerts, jobs):
+        with _loop_caches():
+            return _panel_render(icao, code, ready, view_km, wwa, wwa_alerts,
+                                 counties, threshold, aspect, pane_h, overlay,
+                                 vector_map, jobs=jobs)
+
+    if todo:
+        _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes…")
+        # The newest volume first, and drawn while the rest come in: it is
+        # the picture the pane is waiting on (a 24-volume fetch is ~10 s).
+        # A live volume not yet at the tilt gives nothing; the next newest
+        # is then the first picture.
+        first, rest = [], list(todo)
+        while rest and not first:
+            item = rest.pop()
+            try:
+                res = get(item)
+            except Exception as e:                       # noqa: BLE001
+                res = e
+            first = collect([(item, _Done(res))])
+        ex = ThreadPoolExecutor(max_workers=min(6, max(1, len(rest))))
+        futs = [(item, ex.submit(get, item)) for item in rest]
+        wwa_alerts = None
+        try:
+            if first:
+                with contextlib.suppress(OSError):
+                    write_table(icao, code)
+                wwa_alerts = wwa_job() if wwa_job is not None else None
+                got = draw(first, wwa_alerts, 1)
+                served += got
+                n_ready += len(first)
+            ready = collect(futs)
+        finally:
+            ex.shutdown(wait=True)
+        n_ready += len(ready)
+        if ready:
+            if wwa_alerts is None and wwa_job is not None:
+                wwa_alerts = wwa_job()
+            if not first:
+                with contextlib.suppress(OSError):
+                    write_table(icao, code)
+            served += draw(ready, wwa_alerts if wwa_alerts is not None
+                           else ([] if wwa else None), jobs)
+        if not n_ready and not served:
+            if no_cut:
+                _say("PANEL_ERROR", _l2_no_tilt_note(icao, tilt, no_cut))
+            elif failed:
+                _say("PANEL_ERROR", "the AWS Level II bucket listed "
+                     f"{len(todo)} volumes but would not serve them "
+                     f"({_fetch_why(failed[0])})")
+    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
+    with contextlib.suppress(Exception):
+        nexrad_l2.prune(icao, protect={r.key for r in vols})
+    _say("PANEL_DONE", len(served))
+    return len(served)
+
+
+class _Done:
+    """A result (or an exception) dressed as a finished future."""
+
+    def __init__(self, res):
+        self.res = res
+
+    def result(self):
+        if isinstance(self.res, BaseException):
+            raise self.res
+        return self.res
+
+
+def _l2_no_tilt_note(icao, tilt, idxs):
+    """Why a Level II loop came back empty: the tilt is above what the
+    radar is scanning (clear-air VCP 35 stops at 6.4 deg)."""
+    tops = sorted({(i.get("vcp"), max(a for a, _k in i["plan"]))
+                   for i in idxs if i.get("plan")})
+    if tops:
+        vcp, top = tops[-1]
+        return (f"no {tilt:g}° cut in {icao}'s recent volumes — VCP {vcp} "
+                f"tops out at {top:.1f}°")
+    return f"no {tilt:g}° cut in {icao}'s recent volumes"
 
 
 def _panel_vwp(icao, n):
@@ -1812,6 +2109,16 @@ def _panel_vwp(icao, n):
 # --------------------------------------------------------------------------
 def render_frame(icao, code, out_path, wwa=True, counties=True,
                  style="simple", threshold=None):
+    if nexrad_l2.is_l2(code):
+        moment, tilt = nexrad_l2.parse_code(code)
+        for ref in reversed(nexrad_l2.recent_volumes(icao, 3)):
+            vol = nexrad_l2.Volume(ref)
+            if vol.read_sweep(moment, tilt) is not None:
+                return render_ppi(L2Job(vol, moment, tilt), icao, code,
+                                  out_path, wwa=wwa, counties=counties,
+                                  style=style, threshold=threshold)
+        raise RuntimeError(f"no {tilt:g}° {moment} in {icao}'s newest "
+                           "Level II volumes")
     files = recent_nexrad_files(icao, code, 1)
     if not files:
         raise RuntimeError(_no_files_note(icao, code))
@@ -1981,7 +2288,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description="FrostByte NEXRAD Level III dual-pol frame/loop")
     p.add_argument('site', help="WSR-88D site (KLOT, LOT, 'KLOT — Chicago, IL')")
-    p.add_argument('product', help="NIDS product code (N0B, N0C, DVL, NVW, ...)")
+    p.add_argument('product', help="NIDS product code (N0B, N0C, DVL, NVW, "
+                   "...) or a Level II one: L2REF@0.5, or L2VEL with --tilt")
     p.add_argument('--out', default=None, help="Output PNG path (single frame) "
                    "or directory stem (--animate)")
     p.add_argument('--animate', action='store_true',
@@ -2037,6 +2345,10 @@ def main(argv=None):
                         "at any zoom")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
+    p.add_argument('--tilt', type=float, default=None,
+                   help="Level II: the elevation angle (deg) for a code given "
+                        "without one (L2VEL --tilt 1.3); the volume's nearest "
+                        "cut is drawn")
     p.add_argument('--jobs', type=int, default=1,
                    help="--panel: render the loop behind its newest frame in "
                         "this many forked workers (1: one at a time)")
@@ -2049,9 +2361,19 @@ def main(argv=None):
     if icao is None:
         p.error(f"Unknown NEXRAD site {args.site!r}")
     code = args.product.strip().upper()
-    if code not in PRODUCTS:
-        p.error(f"Unknown Level III product {args.product!r} "
-                f"(one of: {' '.join(sorted(PRODUCTS))})")
+    if (code.startswith("L2") and "@" not in code
+            and code[2:] in nexrad_l2.MOMENTS):
+        code = nexrad_l2.make_code(code[2:], args.tilt
+                                   if args.tilt is not None else 0.5)
+    elif args.tilt is not None and nexrad_l2.is_l2(code):
+        code = nexrad_l2.with_tilt(code, args.tilt)
+    if not known_code(code):
+        p.error(f"Unknown product {args.product!r} (Level III: "
+                f"{' '.join(sorted(PRODUCTS))}; Level II: L2<moment>@<tilt>, "
+                f"moment one of {' '.join(nexrad_l2.MOMENTS)})")
+    if args.animate and nexrad_l2.is_l2(code):
+        p.error("--animate is Level III only; a Level II loop is the pane's "
+                "(--panel), and its Save writes the GIF/MP4")
 
     try:
         import fb_paths
@@ -2087,7 +2409,9 @@ def main(argv=None):
             return 0
         out = args.out or os.path.join(
             fb_paths.output_dir("radar_nexrad"),
-            f"radar_nexrad_{icao.lower()}_{code.lower()}.png")
+            f"radar_nexrad_{icao.lower()}_"
+            f"{(nexrad_l2.slug(code) if nexrad_l2.is_l2(code) else code).lower()}"
+            ".png")
         render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
                      style=args.style, threshold=args.threshold)
     except Exception as e:                               # noqa: BLE001
