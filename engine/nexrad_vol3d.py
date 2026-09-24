@@ -605,15 +605,34 @@ def page_dir(icao):
     return os.path.join(fb_paths.CACHE_DIR, "nexrad_vol3d", icao.upper())
 
 
+_VIEWER_TAG = None
+
+
+def viewer_tag(template=None):
+    """Eight hex digits of the viewer template's hash. A baked page carries
+    the viewer it was baked with, so the tag is in its name: a changed
+    viewer bakes new pages instead of reopening old ones."""
+    global _VIEWER_TAG
+    if template is None and _VIEWER_TAG is not None:
+        return _VIEWER_TAG
+    import hashlib
+    with open(template or template_path(), "rb") as f:
+        tag = hashlib.sha1(f.read()).hexdigest()[:8]
+    if template is None:
+        _VIEWER_TAG = tag
+    return tag
+
+
 def page_path(vol, moment, radius_km, root=None):
-    """Where the baked page for (volume, moment, radius) lives. A partial
-    volume's page is named for how far the radar had got, so the complete
-    volume later gets a page of its own."""
+    """Where the baked page for (volume, moment, radius, viewer) lives. A
+    partial volume's page is named for how far the radar had got, so the
+    complete volume later gets a page of its own."""
     idx = vol.index()
     stem = os.path.basename(vol.path)
     tag = "" if idx.get("complete") else f"_p{len(idx.get('cuts', {}))}"
     d = root or page_dir(stem[:4])
-    return os.path.join(d, f"{stem}{tag}_{moment}_R{int(radius_km)}.html")
+    return os.path.join(d, f"{stem}{tag}_{moment}_R{int(radius_km)}"
+                           f"_{viewer_tag()}.html")
 
 
 def prune_pages(icao, keep=KEEP_PAGES, protect=()):

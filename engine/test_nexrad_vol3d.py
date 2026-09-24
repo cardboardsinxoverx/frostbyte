@@ -279,7 +279,16 @@ def test_a_partial_volume_gets_its_own_page_name(tmp_path):
     whole = V.page_path(vol, "REF", 150, root=str(tmp_path))
     vol._idx = dict(vol.index(), complete=False)
     part = V.page_path(vol, "REF", 150, root=str(tmp_path))
-    assert whole != part and whole.endswith("_REF_R150.html")
+    assert whole != part
+    assert whole.endswith(f"_REF_R150_{V.viewer_tag()}.html")
+
+
+def test_a_changed_viewer_bakes_a_new_page(tmp_path):
+    a, b = tmp_path / "a.html", tmp_path / "b.html"
+    a.write_text("viewer one " + V.PLACEHOLDER)
+    b.write_text("viewer two " + V.PLACEHOLDER)
+    assert V.viewer_tag(str(a)) != V.viewer_tag(str(b))
+    assert len(V.viewer_tag()) == 8
 
 
 def test_the_cli_bakes_and_says_where(tmp_path, capsys):
@@ -389,3 +398,71 @@ def test_the_windows_pickers_mirror_the_engine():
 def test_the_window_opens_on_what_the_pane_shows(code, moment):
     import fb_radar3d_gui as G
     assert G.moment_for(code) == moment
+
+
+_SOFT_HARNESS = r"""
+const vm = require('vm');
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+let src = scripts[scripts.length - 1].replace(/\nboot\(\);\s*$/, '\n');
+const stub = () => ({style: {}, classList: {toggle() {}, add() {}, remove() {}},
+                     addEventListener() {}, textContent: '', innerHTML: '',
+                     clientWidth: 64, clientHeight: 48});
+const ctx = {document: {getElementById: stub, querySelectorAll: () => [],
+                        createElement: stub, body: {appendChild() {}}},
+             window: {}, atob: s => Buffer.from(s, 'base64').toString('binary'),
+             Math, JSON, Float32Array, Uint8Array, Int16Array,
+             Uint8ClampedArray, console, performance: {now: () => 0}};
+vm.createContext(ctx);
+vm.runInContext(src, ctx);
+/* a 32 x 32 x 16 cube: a 50 dBZ block in the middle, nothing else */
+vm.runInContext(`
+  M = {moment: 'REF', lo: -30, hi: 97, n: 32, nz: 16, dxy: 2, dz: 0.5,
+       radius_km: 32, z0_km: 0, filter: 'linear', unit: 'dBZ'};
+  VOL = new Uint8Array(32 * 32 * 16);
+  for (var k = 4; k < 12; k++) for (var j = 12; j < 20; j++)
+    for (var i = 12; i < 20; i++) VOL[(k * 32 + j) * 32 + i] = valueCode(50);
+  LUT = new Uint8Array(768); for (var q = 3; q < 768; q++) LUT[q] = 200;
+  S.thr = 20; S.sense = 'ge'; S.ex = 3;
+  CANVAS = document.getElementById('gl');
+  SOFT = {nb: [4, 4, 2]};
+  buildAlpha();
+  S.yaw = 0; S.pitch = 0.6; S.dist = 110; S.target = [0, 0, 6];
+  camera();
+`, ctx);
+const out = {occ: Array.from(vm.runInContext('SOFT.occ', ctx))};
+for (const mode of [0, 1, 2]) {
+  vm.runInContext('S.mode = ' + mode, ctx);
+  const px = new Uint8ClampedArray(40 * 30 * 4);
+  ctx.PX = px;
+  vm.runInContext('softMarch(PX, 40, 30)', ctx);
+  const a = []; for (let q = 3; q < px.length; q += 4) a.push(px[q]);
+  out['m' + mode] = {center: px[(15 * 40 + 20) * 4 + 3],
+                     corner: px[3], lit: a.filter(v => v > 0).length};
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_cpu_path_draws_every_look_where_the_gpu_is_off(tmp_path):
+    """Chromium gives no WebGL at all under --disable-gpu, which is how
+    FrostByte runs on a machine that failed its GPU probe (and offscreen):
+    the page ray-marches on the CPU instead. A block of echo in the middle
+    of the box must show at the center of the picture, in each look, and
+    nowhere near the corner; empty blocks are marked skippable."""
+    html_path = os.path.join(_fb_sources.ROOT, "gui_web", V.TEMPLATE_NAME)
+    js = tmp_path / "soft.js"
+    js.write_text(_SOFT_HARNESS)
+    got = json.loads(subprocess.run(
+        [NODE, str(js), html_path], check=True, capture_output=True,
+        text=True, timeout=120).stdout)
+    # 4 x 4 x 2 blocks of 8: the echo spans the middle four columns, both
+    # layers; the rest are empty and get stepped over
+    assert sum(got["occ"]) == 8 and len(got["occ"]) == 32
+    for mode in ("m0", "m1", "m2"):
+        assert got[mode]["center"] > 0, mode
+        assert got[mode]["corner"] == 0, mode
+        assert 0 < got[mode]["lit"] < 40 * 30, mode
+    assert got["m1"]["center"] == 255 and got["m2"]["center"] == 255
