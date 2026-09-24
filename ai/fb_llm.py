@@ -273,7 +273,12 @@ DEFAULT_MODEL_URL = LOCAL_MODELS[DEFAULT_LOCAL_MODEL]["url"]
 
 # Cold start is dominated by moving the weights across PCIe to the card. The
 # MoE model loads far more than that from disk, so the ceiling is generous.
-SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "300"))
+# Quiet, the 30B is up in about a minute (a wake from sleep measured 58 s,
+# 2026-09-24). While the GUI was starting its first builds, a spawn went past
+# the old 300 s ceiling, and the TC discussion lost its write after gathering
+# every piece of guidance. So the ceiling matches REQUEST_TIMEOUT_S: waiting
+# costs a background lane minutes, and giving up costs the whole product.
+SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "600"))
 REQUEST_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_TIMEOUT", "600"))
 # Idle seconds after which llama-server unloads its model and sleeps. Awake,
 # the 30B MoE holds ~19 GB of host RAM (-cmoe with --no-mmap is anonymous
@@ -691,6 +696,70 @@ def pick_device():
     return max(discrete, key=lambda d: d[2])[0]
 
 
+def server_log_path():
+    """Where llama-server's own output goes: <cache>/llm/llama-server.log, and
+    the previous start's at .1. It used to go to /dev/null, which left a spawn
+    that ran past SPAWN_TIMEOUT_S with nothing to say why (2026-09-24)."""
+    try:
+        import fb_paths
+        d = os.path.join(fb_paths.CACHE_DIR, "llm")
+    except Exception:                                      # noqa: BLE001
+        import tempfile
+        d = tempfile.gettempdir()
+    return os.path.join(d, "llama-server.log")
+
+
+def _mem_note():
+    """One line of what the machine had to spare -- the usual reason a load
+    is slow. Linux reads /proc; elsewhere psutil if it is there."""
+    try:
+        with open("/proc/meminfo") as f:
+            kb = {k: int(v.split()[0]) for k, v in
+                  (ln.split(":", 1) for ln in f if ":" in ln)}
+        load = os.getloadavg()
+        return ("RAM available %.1f GB of %.1f, swap used %.1f GB, load %.1f %.1f %.1f"
+                % (kb["MemAvailable"] / 1048576, kb["MemTotal"] / 1048576,
+                   (kb["SwapTotal"] - kb["SwapFree"]) / 1048576, *load))
+    except Exception:                                      # noqa: BLE001
+        pass
+    try:
+        import psutil
+        vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+        return ("RAM available %.1f GB of %.1f, swap used %.1f GB"
+                % (vm.available / 2**30, vm.total / 2**30, sw.used / 2**30))
+    except Exception:                                      # noqa: BLE001
+        return "memory: unknown"
+
+
+def _open_server_log(cmd):
+    """Rotate the last start's log to .1 and open a fresh one with a header.
+    None when it cannot be written -- the server then logs nowhere, as before,
+    rather than not starting."""
+    path = server_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path):
+            os.replace(path, path + ".1")
+        fh = open(path, "ab", 0)                           # O_APPEND: shared
+        fh.write(("=== %s  started by pid %d\n=== %s\n=== %s\n" % (
+            time.strftime("%Y-%m-%d %H:%M:%S %Z"), os.getpid(),
+            " ".join(cmd), _mem_note())).encode("utf-8", "replace"))
+        return fh
+    except OSError:
+        return None
+
+
+def _server_log_note(fh, msg):
+    """Append FrostByte's own line (ready / gave up) under the server's."""
+    if fh is None:
+        return
+    try:
+        fh.write(("=== %s  %s; %s\n" % (time.strftime("%H:%M:%S"), msg,
+                                        _mem_note())).encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
 _FLAG_CACHE = {}
 
 
@@ -758,6 +827,7 @@ def _spawn_server(task="text"):
     cmd.extend(extra)
 
     log.info("starting llama-server: %s", " ".join(cmd))
+    slog = None
     try:
         # Own process group, so killing the GUI's job group cannot take the
         # shared server down under a cron run that is still using it. On
@@ -769,15 +839,31 @@ def _spawn_server(task="text"):
         else:
             _kw["creationflags"] = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
                                     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        _proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_kw)
+        slog = _open_server_log(cmd)
+        sink = slog if slog is not None else subprocess.DEVNULL
+        _proc = subprocess.Popen(cmd, stdout=sink, stderr=sink, **_kw)
     except Exception as e:                                 # noqa: BLE001
         _fail("the local model server would not start (%s: %s)",
               type(e).__name__, e)
+        _server_log_note(slog, "would not start (%s: %s)" % (type(e).__name__, e))
+        if slog is not None:
+            slog.close()
         _proc = None
         return False
 
-    deadline = time.time() + SPAWN_TIMEOUT_S
+    t0 = time.time()
+    deadline = t0 + SPAWN_TIMEOUT_S
+    try:
+        return _await_server(mdl, deadline, t0, slog)
+    finally:
+        # The child has its own copy of the descriptor; ours only writes notes.
+        if slog is not None:
+            slog.close()
+
+
+def _await_server(mdl, deadline, t0, slog):
+    """_spawn_server's wait for the child it just started to answer /health."""
+    global _proc
     while time.time() < deadline:
         if server_healthy():
             if not _child_owns_port(_proc):
@@ -788,6 +874,8 @@ def _spawn_server(task="text"):
                 # file, leaving ~23 GB pinned with nobody able to reclaim it.
                 log.info("llama-server on %s:%s belongs to a sibling; adopting",
                          HOST, PORT)
+                _server_log_note(slog, "port already served by a sibling; "
+                                       "this start stood down")
                 try:
                     _proc.terminate()
                     # And reap it. terminate() alone leaves a <defunct> entry
@@ -799,7 +887,9 @@ def _spawn_server(task="text"):
                     pass
                 _proc = None
                 return True
-            log.info("llama-server ready on %s:%s", HOST, PORT)
+            log.info("llama-server ready on %s:%s after %.0f s", HOST, PORT,
+                     time.time() - t0)
+            _server_log_note(slog, "ready after %.0f s" % (time.time() - t0))
             # Record ownership somewhere every process can see, so whoever
             # happens to be last out can shut it down.
             try:
@@ -811,15 +901,20 @@ def _spawn_server(task="text"):
         if _proc.poll() is not None:
             # Died during load — almost always out of VRAM or a corrupt gguf.
             # poll() has already reaped it; nothing is left to wait on.
+            _server_log_note(slog, "died while loading (rc=%s) after %.0f s"
+                             % (_proc.returncode, time.time() - t0))
             _fail("the local model server died while loading %s (rc=%s) — "
                   "usually not enough memory, or a damaged .gguf",
                   os.path.basename(mdl), _proc.returncode)
             _proc = None
             return False
         time.sleep(0.5)
+    _server_log_note(slog, "gave up waiting after %.0f s (still loading)"
+                     % (time.time() - t0))
     _fail("the local model server did not finish loading %s within %.0fs — "
           "raise FROSTBYTE_LLM_SPAWN_TIMEOUT if this model is simply slow off "
-          "a cold disk", os.path.basename(mdl), SPAWN_TIMEOUT_S)
+          "a cold disk (its log: %s)", os.path.basename(mdl), SPAWN_TIMEOUT_S,
+          server_log_path())
     return False
 
 

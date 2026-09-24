@@ -243,6 +243,19 @@ def write_bundle(dest_zip, job_logs=None, extra=None):
             except OSError as e:
                 zf.writestr(f"{name}.error.txt", f"could not read: {e}")
 
+        # The local model server's own output, this start and the one before
+        # (fb_llm). What it says while loading is the only record of why a
+        # start ran slow or died.
+        try:
+            import fb_llm
+            slog = fb_llm.server_log_path()
+            for src, name in ((slog, "llama-server.log"),
+                              (slog + ".1", "llama-server.previous.log")):
+                if os.path.exists(src):
+                    zf.write(src, name)
+        except Exception as e:                            # noqa: BLE001
+            zf.writestr("llama-server.log.error.txt", f"could not read: {e}")
+
         seen = {}
         for title, text in job_logs:
             safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(title or "job"))[:60] or "job"
