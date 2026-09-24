@@ -346,14 +346,22 @@ for _wevar, _wecands in (
         ("lib", "qt6", "plugins", "platforms"),
         ("Library", "lib", "qt6", "plugins", "platforms"),
         ("Library", "plugins", "platforms"))),
+    # Windows: conda-forge's qt6-webengine 6.11 puts these under Library\lib
+    # and Library\share, the same shape as Linux; the Library\bin spellings
+    # matched nothing. Nothing was set, Qt searched the empty pip layout, and
+    # the installed .exe aborted at the first web view -- found by
+    # build-windows' launch check on 2026-09-24.
     ("QTWEBENGINEPROCESS_PATH", (
         ("lib", "qt6", "QtWebEngineProcess"),
+        ("Library", "lib", "qt6", "QtWebEngineProcess.exe"),
         ("Library", "bin", "QtWebEngineProcess.exe"))),
     ("QTWEBENGINE_RESOURCES_PATH", (
         ("share", "qt6", "resources"),
+        ("Library", "share", "qt6", "resources"),
         ("Library", "resources"))),
     ("QTWEBENGINE_LOCALES_PATH", (
         ("share", "qt6", "translations", "qtwebengine_locales"),
+        ("Library", "share", "qt6", "translations", "qtwebengine_locales"),
         ("Library", "translations", "qtwebengine_locales"))),
 ):
     if _wevar not in os.environ:

@@ -23,4 +23,4 @@
 # Epoch 3 -- Windows starts the app as env\FrostByte.exe (make_app_exe.ps1), a
 # stamped copy of pythonw.exe that only the installer lays down, and
 # launch.bat now asks for it. It arrives as an installer.
-3  a6ee28f0fb5787f6
+3  2aba735d070a4eff

@@ -57,6 +57,17 @@ jobs:
           python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('libs import OK')"
           python -s -c "import PyQt6.QtWebEngineWidgets; print('QtWebEngine bindings load')"
           QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "import frostbyte_gui; print('GUI module imports OK')"
+          # The pip bindings look for QtWebEngineProcess in the empty pip layout;
+          # frostbyte_gui points them at conda's copy. If it finds none, the
+          # first web view aborts the app (every Windows build from 2026-09-17
+          # to the 0.5.8 installer did), so a layout change fails here, early.
+          QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "
+          import os, frostbyte_gui
+          for v in ('QTWEBENGINEPROCESS_PATH', 'QTWEBENGINE_RESOURCES_PATH', 'QTWEBENGINE_LOCALES_PATH'):
+              p = os.environ.get(v)
+              assert p and os.path.exists(p), '%s not found (got %r)' % (v, p)
+              print(v, '=', p)
+          "
           # Every product script's third-party imports must resolve (user-site
           # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
           python -s packaging/check_env_imports.py
