@@ -70,6 +70,7 @@ dependencies:
   - herbie-data
   - erddapy
   - tropycal
+  - pyhdf                 # HDF4: NOAA CoastWatch's keyless ASCAT winds (engine/mw_ascat.py)
 
   # --- astronomy / space weather ---
   - astropy

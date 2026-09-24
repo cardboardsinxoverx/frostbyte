@@ -27723,6 +27723,10 @@ class WeatherLauncherApp(QMainWindow):
             "37H": "37 GHz H (GMI/AMSR3/MWI/SSMIS)",
             "37pct": "37 GHz PCT — low-level ring (GMI/AMSR3/MWI/SSMIS)",
             "color37": "37 GHz color — RI ring (GMI/AMSR3/MWI/SSMIS)",
+            # Scatterometer winds (engine/mw_ascat.py): 12.5 km from the
+            # EUMETSAT Data Store with the key, NOAA CoastWatch's keyless
+            # 37 km grids without it.
+            "ascat": "ASCAT 10 m winds — MetOp-B/C",
         }
 
         self.SATELLITES = {
@@ -33863,7 +33867,9 @@ class WeatherLauncherApp(QMainWindow):
         title = QLabel("EUMETSAT Data Store credentials")
         title.setStyleSheet("font-size:15px; font-weight:bold;")
         v.addWidget(title)
-        desc = QLabel("Required only for SEVIRI imagery (Europe, Africa, Middle East / IODC).\n"
+        desc = QLabel("Required only for SEVIRI imagery (Europe, Africa, Middle East / IODC),\n"
+                      "and it sharpens FrostByte Microwave's ASCAT winds to 12.5 km (without it\n"
+                      "they come keyless from NOAA CoastWatch at ~37 km).\n"
                       "GOES and Himawari work with no key. Get a free account + API key at\n"
                       "https://api.eumetsat.int/api-key  (login via https://eoportal.eumetsat.int).")
         desc.setObjectName("Muted")

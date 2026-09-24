@@ -132,6 +132,10 @@ PRODUCTS = {
     "37H": dict(label="37 GHz H", kind="rain", atms=None,
                 desc="37 GHz horizontal: rain emission over the cold ocean "
                      "-- the low-level rainbands and eyewall."),
+    "ascat": dict(label="ASCAT 10 m winds", kind="wind", atms=None,
+                  desc="Scatterometer ocean-surface wind vectors at 12.5 km "
+                       "(MetOp-B/C, OSI SAF / KNMI): wind radii, the "
+                       "low-level center. Saturates low in a hurricane core."),
 }
 # What the conical imagers (GMI / AMSR2 / SSMIS via NASA PPS, mw_gpm.py) can
 # make: a true V/H pair at 89 (SSMIS: 91) and 37 GHz.
@@ -183,6 +187,20 @@ _TABLES = {
         (262, "#1fc4e8"), (272, "#2f6fe0"), (282, "#1d2f8f"),
         (290, "#262b38")]),
 }
+
+
+# 10 m wind in knots: the house table (tropical/meso_wpac.py's), with the
+# breaks a forecaster reads wind radii by (34 / 50 / 64 kt).
+WIND_KT_BREAKS = [0, 20, 34, 50, 64, 83, 96, 113, 137, 170]
+WIND_KT_COLORS = ['#3B4A5A', '#5C7A99', '#00FA9A', '#7FE07F', '#FFD700',
+                  '#FFA500', '#FF4500', '#DA70D6', '#FF00FF']
+
+
+def wind_colormap():
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    cmap = ListedColormap(WIND_KT_COLORS)
+    cmap.set_bad((0, 0, 0, 0))
+    return cmap, BoundaryNorm(WIND_KT_BREAKS, len(WIND_KT_COLORS))
 
 
 def colormap(kind):
@@ -352,7 +370,19 @@ def find_passes(sid, hours=30, platforms=None, now=None, margin_km=150.0,
         if gpm_ready():
             import mw_gpm
             platforms += list(mw_gpm.PLATFORMS)
-    plats = platforms
+        if ascat_ready():
+            import mw_ascat
+            platforms += list(mw_ascat.PLATFORMS)
+    # ASCAT rides MetOp: predict the MetOp, then hand the pass to each
+    # instrument asked for (MHS via PPS, ASCAT via the Data Store).
+    ascat_of = {}
+    try:
+        import mw_ascat
+        ascat_of = {v[0]: k for k, v in mw_ascat.PLATFORMS.items()
+                    if k in platforms}
+    except ImportError:
+        pass
+    plats = sorted({p for p in platforms if not _is_ascat(p)} | set(ascat_of))
     # The storm moves over the window; predict against where it was halfway
     # and widen the swath test by how far it can have gone either side.
     mid = center_at(track, now - timedelta(hours=hours / 2), fallback=here)
@@ -371,13 +401,20 @@ def find_passes(sid, hours=30, platforms=None, now=None, margin_km=150.0,
         # re-measure against where it was at the pass. A pass that could not
         # reach the core is dropped here rather than downloaded to find out.
         d = _pass_miss_km(T, tles, p["platform"], t, track, (lat, lon))
-        half = (T.PLATFORM_TLE.get(p["platform"]) or {}).get("swath_km", 1500) / 2
-        if d is not None and d > half + margin_km:
-            continue
-        out.append(dict(platform=p["platform"], closest=t, lat=lat, lon=lon,
-                        min_dist_km=round(d, 1) if d is not None
-                        else p["min_dist_km"],
-                        label=platform_label(p["platform"])))
+        dist = round(d, 1) if d is not None else p["min_dist_km"]
+        uses = [x for x in ([p["platform"]] if p["platform"] in platforms
+                            else []) + ([ascat_of[p["platform"]]]
+                                        if p["platform"] in ascat_of else [])]
+        for plat in uses:
+            if _is_ascat(plat):
+                import mw_ascat
+                half = mw_ascat.SWATH_HALF_KM
+            else:
+                half = (T.PLATFORM_TLE.get(plat) or {}).get("swath_km", 1500) / 2
+            if d is not None and d > half + margin_km:
+                continue
+            out.append(dict(platform=plat, closest=t, lat=lat, lon=lon,
+                            min_dist_km=dist, label=platform_label(plat)))
     out.sort(key=lambda p: p["closest"], reverse=True)
     return out
 
@@ -653,6 +690,19 @@ def _is_gpm(sw):
     return "bands" in sw
 
 
+def ascat_ready():
+    """Is the EUMETSAT key set up (so ASCAT winds can be fetched)?"""
+    try:
+        import mw_ascat
+        return mw_ascat.available()
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _is_ascat(platform):
+    return str(platform).startswith("ascat-")
+
+
 def gpm_ready():
     """Is NASA PPS set up (so the conical imagers can be fetched)?"""
     try:
@@ -665,6 +715,9 @@ def gpm_ready():
 def platform_label(platform):
     if platform in ATMS_PLATFORMS:
         return ATMS_PLATFORMS[platform][2]
+    if _is_ascat(platform):
+        import mw_ascat
+        return mw_ascat.PLATFORMS[platform][2]
     try:
         import mw_gpm
         return mw_gpm.PLATFORMS[platform][2]
@@ -675,6 +728,8 @@ def platform_label(platform):
 def sensor_of(platform):
     if platform in ATMS_PLATFORMS:
         return "ATMS"
+    if _is_ascat(platform):
+        return "ASCAT"
     try:
         import mw_gpm
         s = mw_gpm.PLATFORMS[platform][0]
@@ -686,6 +741,10 @@ def sensor_of(platform):
 def can_make(platform, product):
     if platform in ATMS_PLATFORMS:
         return bool((PRODUCTS.get(product) or {}).get("atms"))
+    if _is_ascat(platform):
+        return product == "ascat"
+    if product == "ascat":
+        return False
     try:
         import mw_gpm
         return product in mw_gpm.makes(mw_gpm.PLATFORMS[platform][0])
@@ -699,6 +758,15 @@ def load_pass(p, half_deg=7.0):
     if p["platform"] in ATMS_PLATFORMS:
         return load_atms_pass(p["platform"], p["closest"], p["lat"], p["lon"],
                               half_deg=half_deg)
+    if _is_ascat(p["platform"]):
+        import mw_ascat
+        sw = mw_ascat.load_pass(p["platform"], p["closest"], p["lat"],
+                                p["lon"], half_deg=half_deg)
+        if sw is None and datetime.now(UTC) - p["closest"] < timedelta(
+                hours=mw_ascat.not_yet_hours()):
+            raise NotYet(f"{p['platform']} {p['closest']:%H:%M}Z winds are "
+                         f"not posted yet")
+        return sw
     import mw_gpm
     sw = mw_gpm.load_pass(p["platform"], p["closest"], p["lat"], p["lon"],
                           half_deg=half_deg)
@@ -711,7 +779,16 @@ def load_pass(p, half_deg=7.0):
 
 def product_grid(sw, product, lats, lons):
     """`product` from this pass on the grid: (ny, nx) K, (ny, nx, 4) RGBA for
-    a color composite, or None when this sensor does not make it."""
+    a color composite, or None when this sensor does not make it. ASCAT's
+    is its wind speed in knots."""
+    if "winds" in sw:
+        if product != "ascat":
+            return None
+        w = sw["winds"]
+        gap = 20.0 if sw.get("resolution_km", 12.5) <= 13 else 45.0
+        return regrid(w, w["speed"] * 1.943844, lats, lons, gap)
+    if product == "ascat":
+        return None
     if _is_gpm(sw):
         import mw_gpm
         return mw_gpm.gridded(sw, product, lats, lons, regrid)
@@ -731,6 +808,8 @@ def has_data(field):
 
 def product_label(sw, product):
     """The product as this sensor makes it: SSMIS's '89' is its 91 GHz."""
+    if "winds" in sw:
+        return PRODUCTS[product]["label"]
     if _is_gpm(sw):
         import mw_gpm
         single = mw_gpm.SINGLES.get(sw.get("pps_sensor", sw["sensor"]), {})
@@ -747,6 +826,8 @@ def product_label(sw, product):
 
 
 def channel_label(sw, product):
+    if "winds" in sw:
+        return "ASCAT 10 m wind"
     if _is_gpm(sw):
         return product_label(sw, product)
     meta = PRODUCTS[product]
@@ -800,19 +881,20 @@ SOURCES = {
     "MWI": "USSF WSF-M · NASA PPS",
     "AMSR2": "JAXA GCOM-W1 · NASA PPS",
     "MHS": "EUMETSAT MetOp · NASA PPS",
+    "ASCAT": "EUMETSAT OSI SAF / KNMI",
     "SSMIS": "DMSP · NASA PPS",
 }
 
 
 def pass_title(storm_name, sid, platform_label, sensor, product, when,
-               underlay="", label=None):
+               underlay="", label=None, source=None):
     """(title_top, title_bottom) for one pass: what and where in white, when
     and from what in the blue row -- including the IR scan under it."""
     meta = PRODUCTS[product]
     who = f"{storm_name} ({sid.upper()})" if storm_name else sid.upper()
     top = f"{who} — {platform_label} {sensor} · {label or meta['label']}"
     bottom = (f"{when:%Y-%m-%d %H:%M} UTC pass · "
-              f"{SOURCES.get(sensor, sensor)}")
+              f"{source or SOURCES.get(sensor, sensor)}")
     if underlay:
         bottom += f" · under it: {underlay}"
     return top, bottom
@@ -869,7 +951,13 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
             except Exception:                                # noqa: BLE001
                 pass
 
-    cmap, vmin, vmax = (None, None, None) if rgb else colormap(meta["kind"])
+    winds = sw.get("winds") if product == "ascat" else None
+    if winds is not None:
+        cmap, wnorm = wind_colormap()
+        vmin = vmax = None
+    else:
+        cmap, vmin, vmax = (None, None, None) if rgb else colormap(meta["kind"])
+        wnorm = None
     fig = plt.figure(figsize=(11.5, 11.5), facecolor="#262626")
     # The plate's map is a touch narrower than meso_wpac's so the colorbar's
     # label clears the right edge (the channel names here are long).
@@ -894,9 +982,13 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
                        zorder=1.5)
     else:
         im = ax.imshow(np.ma.masked_invalid(field), cmap=cmap, vmin=vmin,
-                       vmax=vmax, extent=extent, origin="upper",
-                       transform=ccrs.PlateCarree(), interpolation="bilinear",
-                       zorder=1.5)
+                       vmax=vmax, norm=wnorm, extent=extent, origin="upper",
+                       transform=ccrs.PlateCarree(),
+                       interpolation="nearest" if wnorm is not None
+                       else "bilinear",
+                       alpha=0.82 if wnorm is not None else None, zorder=1.5)
+    if winds is not None:
+        _draw_barbs(ax, winds, extent, ccrs, pe)
     ax.add_feature(cfeature.COASTLINE.with_scale("10m"),
                    edgecolor="#0A141D", linewidth=2.6, zorder=2.9)
     ax.add_feature(cfeature.COASTLINE.with_scale("10m"),
@@ -916,12 +1008,25 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
         draw_geo_labels(ax, fence=False)
     except Exception:                                        # noqa: BLE001
         pass
-    coldest = float("nan") if rgb else float(np.nanmin(field))
+    coldest = float("nan") if (rgb or winds is not None) \
+        else float(np.nanmin(field))
     if rgb:
         stat = f"storm core {cov * 100:.0f}% in the swath"
         ax.text(0.5, 0.985, RGB_KEY[product], transform=ax.transAxes,
                 color="white", fontsize=9.5, fontweight="bold", ha="center",
                 va="top", zorder=6.6,
+                bbox=dict(boxstyle="round,pad=0.35", fc=GLASS_FILL,
+                          ec=GLASS_ACCENT, lw=1.2, alpha=0.88))
+    elif winds is not None:
+        good = ~winds["bad"]
+        peak = float(np.nanmax(winds["speed"][good])) * 1.943844 \
+            if good.any() else float("nan")
+        stat = (f"max wind {peak:.0f} kt (QC-passed cells)  ·  storm core "
+                f"{cov * 100:.0f}% in the swath")
+        ax.text(0.5, 0.985, "barbs: ASCAT 10 m wind (kt)  ·  gray barbs: "
+                "failed KNMI quality control (often heavy rain)",
+                transform=ax.transAxes, color="white", fontsize=9.5,
+                fontweight="bold", ha="center", va="top", zorder=6.6,
                 bbox=dict(boxstyle="round,pad=0.35", fc=GLASS_FILL,
                           ec=GLASS_ACCENT, lw=1.2, alpha=0.88))
     else:
@@ -941,8 +1046,11 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
     if not rgb:
         mp = ax.get_position()
         cax = fig.add_axes([mp.x1 + 0.012, mp.y0, 0.018, mp.height])
-        cb = fig.colorbar(im, cax=cax, ticks=colortable_ticks(meta["kind"]))
-        cb.set_label(f"{channel_label(sw, product)} brightness temp (K)",
+        ticks = WIND_KT_BREAKS if winds is not None \
+            else colortable_ticks(meta["kind"])
+        cb = fig.colorbar(im, cax=cax, ticks=ticks)
+        cb.set_label(f"{channel_label(sw, product)} (kt)" if winds is not None
+                     else f"{channel_label(sw, product)} brightness temp (K)",
                      color=GLASS_ACCENT, weight="bold",
                      path_effects=TEXT_OUTLINE)
         cb.ax.tick_params(labelcolor="white", labelsize=9)
@@ -956,7 +1064,8 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
     top, bottom = pass_title(storm_name, sid, plabel, sw.get("sensor", ""),
                              product, sw["time"],
                              underlay=ir_label if ir is not None else "",
-                             label=product_label(sw, product))
+                             label=product_label(sw, product),
+                             source=sw.get("source_label"))
     if lite:
         import fb_banner
         pos = ax.get_position()
@@ -982,9 +1091,36 @@ def render_pass(sw, product, out_path, sid, storm_name="", lat0=None,
                 platform_label=plabel, sensor=sw.get("sensor", ""),
                 time=sw["time"].strftime("%Y-%m-%dT%H:%M:%S"),
                 coverage=round(cov, 3),
-                coldest=None if rgb else round(coldest, 1),
+                coldest=None if (rgb or winds is not None)
+                else round(coldest, 1),
                 look="minimal" if lite else "broadcast",
-                underlay=ir_label if ir is not None else "")
+                underlay=ir_label if ir is not None else "",
+                source=sw.get("source", ""))
+
+
+def _draw_barbs(ax, winds, extent, ccrs, pe):
+    """ASCAT's vectors as barbs in knots, thinned to one per ~40 km: white
+    where the cell passed quality control, gray where KNMI's QC failed it
+    (often the rain in the core -- shown, not hidden)."""
+    import mw_ascat
+    lon0 = (extent[0] + extent[1]) / 2.0
+    lon = ((winds["lon"] - lon0 + 180.0) % 360.0) - 180.0 + lon0
+    lat = winds["lat"]
+    ok = (lon >= extent[0]) & (lon <= extent[1]) \
+        & (lat >= extent[2]) & (lat <= extent[3])
+    if not ok.any():
+        return
+    idx = np.where(ok)[0]
+    idx = idx[mw_ascat.thin(lat[idx], lon[idx], 40.0)]
+    u, v = mw_ascat.uv_knots(winds["speed"][idx], winds["dir"][idx])
+    bad = winds["bad"][idx]
+    for sel, color, z in ((~bad, "white", 4.2), (bad, "#8A93A6", 4.1)):
+        if sel.any():
+            ax.barbs(lon[idx][sel], lat[idx][sel], u[sel], v[sel],
+                     length=5.2, color=color, linewidth=0.75,
+                     path_effects=[pe.withStroke(linewidth=1.8,
+                                                 foreground="black")],
+                     transform=ccrs.PlateCarree(), zorder=z)
 
 
 # =============================================================================
@@ -1213,6 +1349,12 @@ def _mark_miss(path, why, t_pass):
 def _landed(p):
     """Are pass `p`'s files posted? Listings only, nothing downloaded."""
     t = p["closest"]
+    if _is_ascat(p["platform"]):
+        try:
+            import mw_ascat
+            return mw_ascat.landed(p["platform"], t)
+        except Exception:                                    # noqa: BLE001
+            return False
     if p["platform"] in ATMS_PLATFORMS:
         bucket = ATMS_PLATFORMS[p["platform"]][0]
         return bool(_granules(bucket, "ATMS-SDR", t - timedelta(minutes=2),
@@ -1268,7 +1410,11 @@ def availability(sid, hours=36, products=None):
                 if x not in out and can_make(p["platform"], x)]
         if not todo:
             continue
-        half = (T.PLATFORM_TLE.get(p["platform"]) or {}).get("swath_km", 1500) / 2
+        if _is_ascat(p["platform"]):
+            import mw_ascat
+            half = mw_ascat.SWATH_HALF_KM
+        else:
+            half = (T.PLATFORM_TLE.get(p["platform"]) or {}).get("swath_km", 1500) / 2
         if p["min_dist_km"] > half or not _landed(p):
             continue
         stem = _pass_stem(p)

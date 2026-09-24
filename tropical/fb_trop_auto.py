@@ -121,7 +121,7 @@ REFRESH_RECON_S = 20 * 60
 REFRESH_MICROWAVE_S = 60 * 60
 # Built ahead: the products the Satellite page's FrostByte Microwave bird opens
 # on. The rest render when they are picked.
-MICROWAVE_PRODUCTS = "89,165,37,89pct,color37"
+MICROWAVE_PRODUCTS = "89,165,37,89pct,color37,ascat"
 
 # ...but only while there is a mission to follow. The common case by far is a
 # storm no aircraft has flown, where the run correctly writes nothing, and

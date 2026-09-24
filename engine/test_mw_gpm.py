@@ -226,7 +226,7 @@ def test_nrl_drops_the_conical_passes_only_with_pps(monkeypatch):
     assert not T.frostbyte_draws(rec("mwi", "windspeed"))
     assert not T.frostbyte_draws(rec("mhs", "190V"))
     assert not T.frostbyte_draws(rec("ssmis", "150H"))
-    assert not T.frostbyte_draws(rec("ascat", "windspeed"))
+    assert not T.frostbyte_draws(rec("ascatuhr", "windspeed"))
     monkeypatch.setattr(G, "available", lambda: False)
     assert not T.frostbyte_draws(rec("mwi", "color37")), "no PPS: NRL keeps it"
     assert T.frostbyte_draws(rec("atms", "89V")), "ATMS needs no account"

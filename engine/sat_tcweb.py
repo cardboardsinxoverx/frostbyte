@@ -592,6 +592,15 @@ def frostbyte_draws(record):
     if sensor in FROSTBYTE_DRAWS_SENSORS \
             or record.get("product") in FROSTBYTE_DRAWS_PRODUCTS:
         return True
+    if sensor == "ascat" and record.get("product") == "windspeed":
+        # FrostByte draws ASCAT itself (mw_ascat.py) -- keyless from NOAA
+        # CoastWatch, 12.5 km with the EUMETSAT key. NOAA's ultra-high-res
+        # "ascatuhr" is not that product and stays.
+        try:
+            import mw_ascat
+            return mw_ascat.available()
+        except Exception:                                    # noqa: BLE001
+            return False
     ours = NRL_TO_FROSTBYTE.get(record.get("product"))
     return bool(ours) and ours in _pps_makes(sensor)
 
