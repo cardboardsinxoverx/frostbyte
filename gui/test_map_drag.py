@@ -67,7 +67,6 @@ class _Owner:
         self.picked = []
         self.regions = []
         self.hovered = []
-        self.cancelled = 0
 
     def on_pick(self, key, label):
         self.picked.append((key, label))
@@ -77,9 +76,6 @@ class _Owner:
 
     def on_hover(self, item):
         self.hovered.append(item)
-
-    def cancel_hover_preview(self):
-        self.cancelled += 1
 
 
 def _map(with_region=False):
@@ -222,29 +218,6 @@ def test_a_drag_on_a_fitted_map_leaves_it_fitted():
         _move(v, 300 - 20 * step, 200)
     _release(v, 220, 200)
     assert v._fitted, "a drag that moved nothing un-fitted the view"
-
-
-def test_a_pan_does_not_leave_a_dwell_drill_armed():
-    """The hover drill is armed by the cursor coming to rest on a box, and it
-    was armed before the button went down -- no hover events reach the scene
-    during a drag, so nothing disarms it on the way. Left standing, the map
-    drills into whatever the hand finished over and throws the pan away."""
-    owner, v, box = _map()
-    _wheel(v, up=True, n=4)
-    c = _box_center(v, box)
-    _press(v, c.x(), c.y())
-    for step in range(1, 5):
-        _move(v, c.x() - 20 * step, c.y())
-    _release(v, c.x() - 80, c.y())
-    assert owner.cancelled == 1, "the drill stayed armed through a pan"
-
-
-def test_a_click_leaves_the_drill_alone():
-    owner, v, box = _map()
-    c = _box_center(v, box)
-    _press(v, c.x(), c.y())
-    _release(v, c.x(), c.y())
-    assert owner.cancelled == 0
 
 
 def test_the_middle_button_still_pans():

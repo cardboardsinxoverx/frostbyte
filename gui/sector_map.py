@@ -2360,17 +2360,7 @@ class SectorMapView(QGraphicsView):
             self._press_at, self._press_dragged = None, False
             self._pan_last = QPointF()
             self.unsetCursor()
-            if dragged:
-                # A PAN IS NOT A DWELL. The hover drill is armed by the cursor
-                # coming to rest on a box, and it was armed before the button
-                # went down -- no hover events reach the scene during a drag,
-                # so nothing disarms it on the way. Letting it stand means the
-                # map drills into whatever the hand happened to finish over,
-                # about half a second later, throwing the pan away.
-                cancel = getattr(self.owner, "cancel_hover_preview", None)
-                if callable(cancel):
-                    cancel()
-            else:
+            if not dragged:
                 self._activate_at(at)
             return
         super().mouseReleaseEvent(ev)
@@ -12679,14 +12669,6 @@ class _EmbeddedMixin:
         self.__dict__.setdefault("_sel", None)
         self.__dict__.setdefault("_last_preview_at", 0.0)
         self.cancel_btn.hide()
-        self.hover_chk = QCheckBox("Preview sector on hover")
-        self.hover_chk.setChecked(True)
-        self.hover_chk.setToolTip(
-            "On: rest the cursor on a sector box and the map drills into it —\n"
-            "reframed on that box, with the loop refetched at its own extent.\n"
-            "← steps back out. Off: hovering only lights the box up.")
-        # First on the row: Generate-on-pick used to hold that slot.
-        self.bottom_row.insertWidget(0, self.hover_chk)
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
@@ -13041,138 +13023,6 @@ class _EmbeddedMixin:
             return
         super().closeEvent(ev)
 
-    # -- resting on a box previews it --------------------------------------
-    # College of DuPage's sector map fades a highlight onto whichever box the
-    # cursor is over, and that is as far as it can go: their map is a picture of
-    # coastlines, so the highlight IS the answer to "what would that sector give
-    # me". Ours is not. The map here is the live imagery, which means the same
-    # gesture can answer the question properly — rest on a box and the panel
-    # drills into it: reframed on that box, the loop refetched at its own extent
-    # (see enter_zoom), which is exactly what a click does. You get the
-    # sector, not a rectangle over the sector.
-    #
-    # It earns its keep on the small boxes. A CONUS frame is ~7000 km wide and
-    # the eleven SPC mesoanalysis sectors stack across the middle of it; each one
-    # is a couple hundred pixels of a picture drawn for a domain thirty times its
-    # size, and no amount of highlighting tells you whether the convection you
-    # care about is inside it. The floaters are worse — a 1000-km meso box, drawn
-    # where it happens to be pointing this minute.
-    #
-    # DWELL, NOT TWITCH. A cursor crossing the stack on its way to the side list
-    # must cost nothing at all; only one that stops on a box has said anything.
-    # Every guard below exists to keep an accidental fetch from happening:
-    #
-    #   * the cursor must be over the MAP. on_hover also fires for the side list
-    #     (on_side_hover lights the row's box through it), and scrolling a list
-    #     of 22 rows is not 22 requests.
-    #   * the frame must not move under a still cursor. A drill rebuilds the
-    #     scene, which can drop a new, smaller box under a cursor that never
-    #     moved -- and that box would dwell, and drill, and so on down. So a
-    #     hover drill arms the next one only once the cursor has actually gone
-    #     somewhere.
-    #   * enter_zoom itself declines a box that is most of the frame already
-    #     (zoom_is_worth_it), so the last step of any chain is a no-op.
-    #
-    # The way back out is the one that was already there: ← , which the crumb
-    # row shows for a drilled-in frame however it was entered.
-    _HOVER_PREVIEW_MS = 450
-    _HOVER_DRILLABLE = (SectorBoxItem, MesoFootprintItem, StormFootprintItem)
-    # A region tile is deliberately NOT in that list. Opening a region is a
-    # navigation act with a menu behind it -- the index exists to be read -- and
-    # a cursor resting on the map while its owner reads the side list would
-    # otherwise walk into a region on its own.
-
-    @property
-    def hover_preview(self):
-        chk = getattr(self, "hover_chk", None)
-        return bool(chk is not None and chk.isChecked())
-
-    def _cursor_on_map(self):
-        """Is the pointer over the map view right now? The hover callbacks
-        don't say where they came from, and the side list uses the same one."""
-        try:
-            vp = self.view.viewport()
-            return vp.rect().contains(vp.mapFromGlobal(QCursor.pos()))
-        except RuntimeError:
-            return False                # view torn down under a queued timer
-
-    _HOVER_SLOP_PX = 3        # a hand resting on a mouse is not perfectly still
-
-    def _cursor_moved_from(self, attr, pos):
-        """Has the pointer left the position stashed at `attr`? An unset slot
-        counts as moved — nothing is pinning the cursor there."""
-        was = getattr(self, attr, None)
-        return was is None or (abs(pos.x() - was.x())
-                               + abs(pos.y() - was.y())) > self._HOVER_SLOP_PX
-
-    def on_hover(self, item):
-        super().on_hover(item)
-        if not self.hover_preview:
-            return
-        t = getattr(self, "_hover_preview_timer", None)
-        if isinstance(item, self._HOVER_DRILLABLE) and self._cursor_on_map():
-            # The label matters for the caption; the extent does not (the
-            # satellite enter_zoom takes the sector's own box either way) but
-            # the radar panel's drawn and quadrant boxes ARE the item's, and
-            # they all share the key '__custom__'.
-            self._hover_want = (item.key, getattr(item, "label", None),
-                                list(getattr(item, "extent", None) or ()) or None)
-            self._hover_armed_at = QCursor.pos()
-            self._debounce("_hover_preview_timer", self._HOVER_PREVIEW_MS,
-                           self._hover_preview_fire)
-        else:
-            self._hover_want = None
-            if t is not None:
-                t.stop()
-
-    def cancel_hover_preview(self):
-        """Forget any armed dwell-drill. Called by the view when a drag ends
-        (SectorMapView.mouseReleaseEvent): the pointer finishing at rest over
-        a box is an artifact of where the hand stopped panning, not somebody
-        asking to go into that sector."""
-        self._hover_want = None
-        t = getattr(self, "_hover_preview_timer", None)
-        if t is not None:
-            try:
-                t.stop()
-            except RuntimeError:
-                pass                    # torn down under a queued timer
-
-    def _hover_preview_fire(self):
-        """The cursor has been still on a box long enough to mean it."""
-        want = getattr(self, "_hover_want", None)
-        if not want or not self.hover_preview or not self._cursor_on_map():
-            self._hover_want = None
-            return
-        pos = QCursor.pos()
-        # STOPPED, not merely still inside. hoverEnterEvent fires once, on the
-        # way in, so the dwell is otherwise "time since crossing the edge" --
-        # and a slow sweep across a CONUS-sized box clears 450 ms without ever
-        # pausing. Keep re-arming while the pointer is still travelling.
-        if self._cursor_moved_from("_hover_armed_at", pos):
-            self._hover_armed_at = pos
-            self._debounce("_hover_preview_timer", self._HOVER_PREVIEW_MS,
-                           self._hover_preview_fire)
-            return
-        self._hover_want = None
-        if not self._cursor_moved_from("_hover_drilled_at", pos):
-            return          # the map moved under a cursor that hasn't; see above
-        self._hover_drilling = True
-        try:
-            drilled = self.enter_zoom(*want)
-        finally:
-            self._hover_drilling = False
-        if drilled:
-            self._hover_drilled_at = pos
-            # Which frame the cursor put us in. show_sector reads it to tell a
-            # preview apart from a chosen frame; it stays true only while this
-            # sector IS the frame, so nothing has to clear it.
-            self._hover_frame_key = want[0]
-            # The scene the hovered box lived on is gone, so no hoverLeaveEvent
-            # is coming for it -- clear the readout by hand rather than leave it
-            # naming a sector the map has already moved off.
-            self.on_hover(None)
-
     # -- a pick zooms the live loop into the zone ---------------------------
     def _zoom_to_pick(self, key, extent=None, label=None):
         """Frame the picked box in the running loop.
@@ -13390,10 +13240,6 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         (enter_zoom) when the combo moves to something that frame doesn't draw
         -- otherwise selecting Texas while drilled into Florida lit a box the
         map wasn't showing."""
-        # What the LAST sync carried, so an unchanged selection can be told
-        # apart from a real move. Every product change re-syncs the whole card
-        # state through here, and those must not disturb a hover frame.
-        prev, self._last_sync_key = getattr(self, "_last_sync_key", None), key
         self._sel = (key, label)
         region = self.region_of(key)
         # region None + a box on the index = a top-level sector: go back out to
@@ -13407,13 +13253,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             self.enter_region(region)     # rebuild re-highlights on the way out
         elif self._zoom is not None \
                 and key not in getattr(self, "_drawn_keys", ()):
-            # ...unless the frame is a HOVER preview and the selection has not
-            # actually moved. A product change re-syncs the same sector through
-            # here, and popping the frame on that would make the map jump back
-            # to the region every time you stepped the channel.
-            if key != prev or getattr(self, "_hover_frame_key",
-                                      None) != self._zoom[0]:
-                self.exit_zoom()          # the drilled-in frame can't show it
+            self.exit_zoom()              # the drilled-in frame can't show it
         self._highlight(key)
         self._set_caption(note=self._sel_note(key, label))
 
@@ -13425,9 +13265,8 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         Recomputed on every rebuild (via _start_bird_preview), which is what
         keeps the drilled-in line below in step with the frame."""
         if self._zoom is not None:
-            # The FRAME, not the selection: a hover drill puts you in one
-            # without moving _sel (see enter_zoom), and "drilled in" has to name
-            # the sector the loop is actually being fetched for either way.
+            # The FRAME, not the selection: "drilled in" has to name the
+            # sector the loop is actually being fetched for.
             zkey, zlabel = self._zoom[0], self._zoom[1]
             # A floater's frame is ONE SCAN of a moving target. The footprint
             # item redraws where the meso is now, so the valid time here is the
@@ -13503,12 +13342,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         # the side-list row, not from the catalog), so take its answer rather
         # than looking the key up again and coming back with the bare key.
         lbl = self._zoom[1]
-        # A HOVER drill frames a sector without picking it. The selection is
-        # what Generate renders and what the card's combos hold, and a cursor
-        # passing over a box has said nothing about either -- so it frames the
-        # sector, captions it, and leaves _sel where the last real pick put it.
-        if not getattr(self, "_hover_drilling", False):
-            self._sel = (key, lbl)
+        self._sel = (key, lbl)
         self._set_caption(note=self._sel_note(key, lbl))
         return True
 
@@ -15113,22 +14947,11 @@ class HydroMapPanel(_EmbeddedMixin, HydroMapDialog):
     (set_product / set_region), picks fire a callback instead of closing --
     {"kind": "region"|"gauge", "key", "label"} -- and the gauge load waits
     for first show, so a launch that never opens the tab never reads 12k
-    gauges, let alone fetches them.
-
-    Hover-drill is OFF by default here, unlike the satellite panel. There
-    the dwell fetches sharper imagery; here the cursor's job while it rests
-    is reading the gauge under it, and a map that jumps into a region every
-    time the hand stops would make that impossible on the CONUS frame."""
+    gauges, let alone fetches them."""
 
     def __init__(self, parent=None, on_picked=None, product="floodstatus"):
         super().__init__(parent, product=product, boxes=True)
         self._embed_init(on_picked)
-        self.hover_chk.setChecked(False)
-        self.hover_chk.setText("Frame region on hover")
-        self.hover_chk.setToolTip(
-            "On: rest the cursor on a region box and the map frames it "
-            "(← CONUS steps back out).\nOff: hovering lights the box up "
-            "and reads the nearest gauge; a click frames the region.")
         # The rail's Region combo is the one that counts; hide the panel's.
         for i in range(self.top_row.count()):
             w = self.top_row.itemAt(i).widget()
@@ -15141,7 +14964,7 @@ class HydroMapPanel(_EmbeddedMixin, HydroMapDialog):
         Never a render order: Generate is on the bar under the map.
 
         A region pick goes through enter_zoom, whose _frame_changed is what
-        tells the owner -- the same road a hover drill and ← CONUS take, so
+        tells the owner -- the same road ← CONUS takes, so
         the rail's Region combo says what the map shows whichever way the
         map got there. Only a click on the region already framed has to
         speak for itself."""

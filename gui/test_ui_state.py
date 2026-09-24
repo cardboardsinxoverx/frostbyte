@@ -440,6 +440,8 @@ _RAIL_ANIMATION = ("6979e6b removed the rail's Animate / Frames / FPS row: "
                    "Generate makes the still, the player makes the loop")
 _GENERATE_ON_PICK = ("6979e6b removed Generate-on-pick from the map panels: "
                      "Generate is one press on the map itself")
+_HOVER_PREVIEW = ("'Preview sector on hover' left the map panels on "
+                  "2026-09-24: it drilled in exactly as a click does")
 _SAT_SOURCE = ("the rail's Source picker is gone: a geostationary floater is "
                "drawn from SLIDER tiles, always -- the RAMMB passthrough the "
                "other two settings chose could carry neither GLM nor the "
@@ -466,6 +468,8 @@ RETIRED_040 = {
         "@radar_fps": _RAIL_ANIMATION,
         f"{_SAT_PANEL}/QCheckBox@6.0": _GENERATE_ON_PICK,
         f"{_RADAR_PANEL}/QCheckBox@6.0": _GENERATE_ON_PICK,
+        f"{_SAT_PANEL}/QCheckBox@6.1": _HOVER_PREVIEW,
+        f"{_RADAR_PANEL}/QCheckBox@6.1": _HOVER_PREVIEW,
     },
 }
 
@@ -571,8 +575,7 @@ def _loop_interval(win):
 
 # What each 0.4.0 path key named, found in this build by something that does
 # not move with the layout. A map-panel checkbox is found by its own words,
-# which is how a key restoring onto the wrong box shows up: the box that reads
-# 'Preview sector on hover' holds the value saved for Generate-on-pick.
+# so a retired one comes back None rather than naming whatever took its slot.
 PATHS_040 = {
     ("Regional Maps", "QCheckBox@0.0"): lambda win: _checkbox_saying(
         win._tab_pages["Regional Maps"],

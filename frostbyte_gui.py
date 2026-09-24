@@ -33270,45 +33270,6 @@ class WeatherLauncherApp(QMainWindow):
             out[key] = list(ent)
         return out
 
-    # A map panel's second bottom-row checkbox, as a v0.4.0 snapshot keys it.
-    _UI_STATE_MAP_TOGGLE = re.compile(r"^(.*MapPanel@[^/]+)/QCheckBox@6\.1$")
-
-    @classmethod
-    def _ui_state_migrate_map_toggles(cls, entries, keys):
-        """Put a v0.4.0 snapshot's hover-preview choice back on hover_chk.
-
-        In 0.4.0 the Satellite and Radar map panels' bottom row started with
-        "Generate immediately on pick" (QCheckBox@6.0) and then "Preview sector
-        on hover" (@6.1). Generate-on-pick has since left the panels (6979e6b)
-        and hover_chk took the first slot. Those checkboxes belong to the
-        panel, not the window, so they are keyed by layout path -- which made
-        Generate's old key hover's new one. Replayed as it stood, a 0.4.0 file
-        put the Generate choice on hover (switch Generate off, lose hover
-        preview; switch hover off, get it back) and dropped the real hover
-        choice, and the first close then saved the wrong one for good.
-
-        A 0.4.0 snapshot is known by its @6.1 entry, which no later build
-        writes: that slot holds no checkbox now (`keys`, the slots this layout
-        has, says so). The hover choice moves to @6.0 and the Generate choice
-        is dropped. A snapshot this layout wrote has no @6.1 and comes back
-        untouched, so a hover choice made since the upgrade is never
-        overwritten. Entry order is kept for the positional replay
-        (_ui_state_migrate_paths)."""
-        rename = {}
-        for key in entries:
-            m = cls._UI_STATE_MAP_TOGGLE.match(key)
-            if m and key not in keys:
-                rename[key] = f"{m.group(1)}/QCheckBox@6.0"
-        if not rename:
-            return entries
-        generate = set(rename.values())
-        out = {}
-        for key, ent in entries.items():
-            if key in generate:
-                continue                  # Generate-on-pick: no widget now
-            out[rename.get(key, key)] = ent
-        return out
-
     def _apply_ui_state(self, saved):
         """Push a captured picker snapshot back onto the widgets.
 
@@ -33320,9 +33281,6 @@ class WeatherLauncherApp(QMainWindow):
         for tab in self._UI_STATE_TABS:
             slots = self._ui_state_slots(tab)
             entries = saved.get(tab)
-            if isinstance(entries, dict):
-                entries = self._ui_state_migrate_map_toggles(
-                    entries, {key for _w, key in slots})
             if isinstance(entries, list):     # snapshot from before the keys
                 entries = self._ui_state_from_positional(tab, entries, slots)
             elif isinstance(entries, dict) and not any(
