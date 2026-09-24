@@ -938,16 +938,65 @@ def _lock_path():
     return os.path.join(tempfile.gettempdir(), "fb_llm_serve.{}.lock".format(PORT))
 
 
+def _lock_file(f):
+    """Block until this process holds the exclusive lock on open file `f`.
+
+    flock where it exists. Windows has no fcntl, and a bare `import fcntl`
+    there used to throw out of every exit's stop_server, so the registry was
+    never updated and the server outlived the app. There the lock is a
+    one-byte msvcrt lock at offset 0. Windows byte locks are mandatory, but
+    only against OTHER handles, so the holder still reads and writes the file
+    freely. LK_LOCK gives up after about 10 s of retries, and a sibling's
+    request can hold the lock longer than that, so retry to get flock's
+    wait-forever. Raises ImportError where neither lock exists.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        return
+    import errno
+    import msvcrt
+    while True:
+        os.lseek(f.fileno(), 0, os.SEEK_SET)   # msvcrt locks from the fd position
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            return
+        except OSError as e:
+            if e.errno not in (errno.EDEADLK, errno.EACCES):
+                raise
+
+
+def _unlock_file(f):
+    """Release _lock_file's lock. flock needs nothing, because closing releases
+    it. Windows releases a byte lock at close only "eventually", so the msvcrt
+    lock is dropped explicitly, after a flush so that the next holder reads
+    what we wrote."""
+    try:
+        import fcntl                                   # noqa: F401
+        return
+    except ImportError:
+        pass
+    try:
+        import msvcrt
+        f.flush()
+        os.lseek(f.fileno(), 0, os.SEEK_SET)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 class _server_lock:
-    """Cross-process exclusive lock around one local request (flock). Where
-    flock does not exist the old unlocked behavior stands."""
+    """Cross-process exclusive lock around one local request (flock, or msvcrt
+    on Windows). Where neither exists the old unlocked behavior stands."""
 
     def __enter__(self):
         self._f = None
         try:
-            import fcntl
             self._f = open(_lock_path(), "a")
-            fcntl.flock(self._f.fileno(), fcntl.LOCK_EX)
+            _lock_file(self._f)
         except (ImportError, OSError):
             if self._f is not None:
                 self._f.close()
@@ -956,6 +1005,7 @@ class _server_lock:
 
     def __exit__(self, *a):
         if self._f is not None:
+            _unlock_file(self._f)
             self._f.close()                  # closing releases the flock
 
 
@@ -1015,6 +1065,16 @@ def _child_owns_port(proc):
 
 
 def _alive(pid):
+    if os.name != "posix":
+        # os.kill(pid, 0) is not a probe on Windows: TerminateProcess ends the
+        # process. The registry sweep would kill every FrostByte user,
+        # including this app. When psutil cannot answer, assume the process is
+        # alive: a user left in the list only keeps the server up.
+        try:
+            import psutil
+            return psutil.pid_exists(pid)
+        except Exception:                                  # noqa: BLE001
+            return True
     try:
         os.kill(pid, 0)
     except (OSError, ProcessLookupError, PermissionError) as e:
@@ -1025,30 +1085,32 @@ def _alive(pid):
 
 def _update_registry(add=None, drop=None):
     """Rewrite the user list, dropping dead PIDs. Returns the live list."""
-    import fcntl
     path = _registry_path()
     try:
         with open(path, "a+") as f:
             try:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            except OSError:
+                _lock_file(f)
+            except (ImportError, OSError):
                 pass                                   # no locking: still works
-            f.seek(0)
-            pids = set()
-            for line in f.read().split():
-                try:
-                    pids.add(int(line))
-                except ValueError:
-                    continue
-            pids = {p for p in pids if _alive(p)}
-            if add is not None:
-                pids.add(add)
-            if drop is not None:
-                pids.discard(drop)
-            f.seek(0)
-            f.truncate()
-            f.write("\n".join(str(p) for p in sorted(pids)))
-            return pids
+            try:
+                f.seek(0)
+                pids = set()
+                for line in f.read().split():
+                    try:
+                        pids.add(int(line))
+                    except ValueError:
+                        continue
+                pids = {p for p in pids if _alive(p)}
+                if add is not None:
+                    pids.add(add)
+                if drop is not None:
+                    pids.discard(drop)
+                f.seek(0)
+                f.truncate()
+                f.write("\n".join(str(p) for p in sorted(pids)))
+                return pids
+            finally:
+                _unlock_file(f)
     except OSError:
         # Registry unavailable (read-only tmp, etc.) — fall back to the old
         # single-owner behavior rather than failing the completion.

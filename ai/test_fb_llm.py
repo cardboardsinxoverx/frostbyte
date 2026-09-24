@@ -423,6 +423,120 @@ def test_user_registry():
         fb_llm.PORT = old_port
 
 
+class _FakeMsvcrt:
+    """Enough of Windows' msvcrt for the lock helpers. Records each call and
+    what the registry file held on disk when it happened."""
+    LK_LOCK, LK_UNLCK = 1, 0
+
+    def __init__(self, path=None):
+        self.path, self.calls = path, []
+
+    def locking(self, fd, mode, nbytes):
+        on_disk = None
+        if self.path and os.path.exists(self.path):
+            with open(self.path) as f:
+                on_disk = f.read()
+        self.calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes, on_disk))
+
+
+def test_registry_without_fcntl():
+    """Windows has no fcntl. A bare `import fcntl` in _update_registry made
+    every exit's stop_server throw (build-windows run 35978142674), so the
+    registry never updated and last-user-out never stopped llama-server."""
+    print("\nuser registry without fcntl (Windows)")
+    saved = {k: sys.modules.get(k, _MISSING) for k in ("fcntl", "msvcrt")}
+    old_port, old_proc = fb_llm.PORT, fb_llm._proc
+    me, other = os.getpid(), os.getppid()        # the parent is alive and not us
+
+    def _clean():
+        for p in (fb_llm._registry_path(), fb_llm._pidfile_path(),
+                  fb_llm._lock_path()):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    try:
+        fb_llm.PORT = 59998                        # a registry nothing else uses
+        fb_llm._proc = None
+        _clean()
+        sys.modules["fcntl"] = None                # `import fcntl` -> ImportError
+        ms = _FakeMsvcrt(fb_llm._registry_path())
+        sys.modules["msvcrt"] = ms
+
+        check("registers without fcntl",
+              me in fb_llm._update_registry(add=me))
+        modes = [c[0] for c in ms.calls]
+        check("msvcrt lock taken and released",
+              modes == [ms.LK_LOCK, ms.LK_UNLCK], str(ms.calls))
+        check("lock is one byte at offset 0",
+              all(c[1] == 0 and c[2] == 1 for c in ms.calls), str(ms.calls))
+        check("write is flushed before the unlock",
+              ms.calls[-1][3] == str(me),
+              "otherwise the next holder reads a stale list: %r" % ms.calls)
+
+        # A live sibling keeps the server up; our exit must not throw.
+        fb_llm._update_registry(add=other)
+        fb_llm.stop_server()
+        left = fb_llm._update_registry()
+        check("stop_server drops us and keeps the sibling",
+              me not in left and other in left, str(left))
+
+        # Last one out, and no pidfile of ours, so nothing to kill.
+        fb_llm._update_registry(drop=other)
+        fb_llm._update_registry(add=me)
+        fb_llm.stop_server()
+        check("last-user stop_server empties the registry",
+              fb_llm._update_registry() == set())
+
+        ms.calls.clear()
+        with fb_llm._server_lock() as lk:
+            check("request lock is held via msvcrt", lk._f is not None)
+        check("request lock is released",
+              [c[0] for c in ms.calls] == [ms.LK_LOCK, ms.LK_UNLCK],
+              str(ms.calls))
+
+        # Neither lock at all: still works, just unlocked.
+        sys.modules["msvcrt"] = None
+        check("registers with no lock module at all",
+              me in fb_llm._update_registry(add=me))
+        fb_llm.stop_server()
+        check("stop_server works with no lock module",
+              me not in fb_llm._update_registry())
+        with fb_llm._server_lock() as lk:
+            check("request lock falls back to unlocked", lk._f is None)
+
+        # On Windows os.kill(pid, 0) runs TerminateProcess, so the sweep would
+        # kill every registered user, this app included.
+        kills = []
+        real_kill, real_name = fb_llm.os.kill, fb_llm.os.name
+        import psutil
+        real_exists = psutil.pid_exists
+        try:
+            fb_llm.os.kill = lambda *a: kills.append(a)
+            psutil.pid_exists = lambda pid: pid == me
+            fb_llm.os.name = "nt"
+            alive_me, alive_dead = fb_llm._alive(me), fb_llm._alive(0x7FFFFFFF)
+        finally:
+            fb_llm.os.name = real_name
+            fb_llm.os.kill = real_kill
+            psutil.pid_exists = real_exists
+        check("Windows liveness asks psutil",
+              alive_me is True and alive_dead is False)
+        check("Windows liveness never calls os.kill", kills == [], str(kills))
+    finally:
+        for k, v in saved.items():
+            if v is _MISSING:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+        _clean()
+        fb_llm.PORT, fb_llm._proc = old_port, old_proc
+
+
+_MISSING = object()
+
+
 def test_local_vision():
     """A local model with a projector reads images; one without never tries.
 
@@ -982,6 +1096,7 @@ def main():
     test_model_registry()
     test_fb_ai_surface()
     test_user_registry()
+    test_registry_without_fcntl()
     test_complete_returns_none_without_backend()
     test_failures_name_themselves()
     test_local_vision()
