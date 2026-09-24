@@ -55,6 +55,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SEED = os.path.join(REPO, "seed", "globe")
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+import fb_sources                              # noqa: E402  (REPO is on the path)
+fb_sources.install()                           # ...now the source folders are too
 
 # The landing product. MesoPanel opens on the checked parameter, which is the
 # 300 mb jet -- "where a synoptic look starts" -- so that is the one page that
@@ -73,7 +77,6 @@ def _log(msg):
 def build_meso():
     """The Mesoanalysis tab's landing globe -> seed/globe/global_300mb.html."""
     os.environ["FB_RELIEF_PX"] = RELIEF_PX
-    sys.path.insert(0, REPO)
     import fb_meso_global
 
     t0 = time.time()
@@ -96,7 +99,6 @@ def build_storm():
     when the environment fields have been folded in. We wait for the full
     one -- a seed with no ocean underneath it is half the point.
     """
-    sys.path.insert(0, REPO)
     import fb_storm_globe
 
     script = os.path.abspath(fb_storm_globe.__file__)
