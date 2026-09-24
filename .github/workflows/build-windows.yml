@@ -95,10 +95,12 @@ jobs:
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\frostbyte.iss'
 
       # Install what was just built, the way a user would, start it through the
-      # Start-menu launcher, and look at it the way Task Manager does. Offscreen
-      # because the runner has no desktop to draw on; app updates off so the
-      # installed tree is the one that runs. A GUI that dies on start fails
-      # here instead of on somebody's machine.
+      # Start-menu launcher, and look at it the way Task Manager does. The
+      # runner has a desktop session, so the app draws normally; QtWebEngine
+      # has no offscreen mode on Windows. App updates are off so the installed
+      # tree is the one that runs. A GUI that dies on start fails here instead
+      # of on somebody's machine, and says why: the app's error journal, and
+      # the same start through console python.exe, whose output can be read.
       - name: Install the .exe and start the app
         shell: pwsh
         run: |
@@ -107,7 +109,6 @@ jobs:
           Start-Process $setup -Wait -ArgumentList `
             '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$dir"
           if (-not (Test-Path "$dir\env\FrostByte.exe")) { throw "the installer did not lay down env\FrostByte.exe" }
-          $env:QT_QPA_PLATFORM = "offscreen"
           $env:FROSTBYTE_NO_APP_UPDATES = "1"
           Start-Process "$dir\launch.bat" -WorkingDirectory $dir
           Start-Sleep -Seconds 90
@@ -115,7 +116,26 @@ jobs:
             Where-Object { $_.Name -in 'FrostByte.exe', 'pythonw.exe', 'python.exe' }
           $all | ForEach-Object { "{0,-14} {1,6}  {2}" -f $_.Name, $_.ProcessId, $_.CommandLine } | Write-Host
           $gui = $all | Where-Object { $_.Name -eq 'FrostByte.exe' -and $_.CommandLine -like '*frostbyte_gui.py*' }
-          if (-not $gui) { throw "no FrostByte.exe running frostbyte_gui.py after 90 s" }
+          if (-not $gui) {
+            $env:FROSTBYTE_HOME = "$dir\app"
+            $env:FROSTBYTE_BASE_HOME = "$dir\app"
+            $env:PYTHONNOUSERSITE = "1"
+            $env:PYTHONUTF8 = "1"
+            $e = "$dir\env"
+            $env:PATH = "$e;$e\Library\mingw-w64\bin;$e\Library\usr\bin;$e\Library\bin;$e\Scripts;$e\bin;$env:PATH"
+            Write-Host "---- the app's error journal"
+            & "$e\python.exe" -s -c "import sys; sys.path.insert(0, r'$dir\app'); import fb_sources, fb_errlog; print(fb_errlog.path()); print(fb_errlog.as_text()[-8000:])"
+            Write-Host "---- the same start through python.exe (60 s)"
+            $o = Join-Path $env:RUNNER_TEMP "gui.out"; $r = Join-Path $env:RUNNER_TEMP "gui.err"
+            $p = Start-Process "$e\python.exe" -ArgumentList '-s', "`"$dir\app\frostbyte_gui.py`"" `
+              -WorkingDirectory "$dir\app" -RedirectStandardOutput $o -RedirectStandardError $r -PassThru
+            Start-Sleep -Seconds 60
+            Write-Host "python.exe still running after 60 s: $(-not $p.HasExited)  exit code: $(if ($p.HasExited) { $p.ExitCode })"
+            Write-Host "---- stdout"; Get-Content $o -Tail 80 -ErrorAction SilentlyContinue
+            Write-Host "---- stderr"; Get-Content $r -Tail 120 -ErrorAction SilentlyContinue
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+            throw "no FrostByte.exe running frostbyte_gui.py after 90 s"
+          }
           Get-Process -Name FrostByte | Format-Table Id, ProcessName, Description, WorkingSet64 -AutoSize | Out-String | Write-Host
           $desc = (Get-Process -Id $gui[0].ProcessId).Description
           if ($desc -ne 'FrostByte') { throw "Task Manager would call it '$desc'" }
