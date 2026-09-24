@@ -61,7 +61,8 @@ import cartopy.crs as ccrs
 
 from metpy.io import Level3File
 
-from nexrad_sites import SITES, site3, resolve as resolve_site
+from nexrad_sites import (SITES, site3, resolve as resolve_site,
+                          is_tdwr, site_product, TDWR_CODES)
 
 # The MRMS module is this frame's older sibling: theme, terrain, counties,
 # the WWA overlay plumbing and the animation pool sizing all come from there
@@ -143,6 +144,16 @@ PRODUCTS = {
     "EET": ("Enhanced Echo Tops", "kft", "eet"),
     "NVW": ("VAD Wind Profile", "kt", "vad"),
     "HHC": ("Hybrid Hydrometeor Classification", "", "hhc"),
+    # The TDWRs' own (nexrad_sites.TDWR_SITES): 8-bit reflectivity and
+    # velocity, drawn on the WSR-88D tables. The rail reaches them through
+    # its tilt buttons (nexrad_sites.site_product).
+    "TZ0": ("TDWR Base Reflectivity", "dBZ", "refl"),
+    "TZ1": ("TDWR Base Reflectivity", "dBZ", "refl"),
+    "TZ2": ("TDWR Base Reflectivity", "dBZ", "refl"),
+    "TZL": ("TDWR Long-Range Reflectivity", "dBZ", "refl"),
+    "TV0": ("TDWR Base Velocity", "kt", "vel"),
+    "TV1": ("TDWR Base Velocity", "kt", "vel"),
+    "TV2": ("TDWR Base Velocity", "kt", "vel"),
 }
 
 
@@ -337,6 +348,52 @@ def _day_files(code, icao, day, timeout=30):
             for n in names]
 
 
+# The same Level III feed, as Unidata also writes it to AWS (keyless): what a
+# day THREDDS lists nothing for is looked up in. THREDDS keeps a directory
+# for what it was set up to keep, and the bucket keeps everything the LDM
+# feed brings -- the TDWR products and the storm-attribute ones among it.
+AWS_L3 = "https://unidata-nexrad-level3.s3.amazonaws.com"
+_AWS_KEY_RE = re.compile(r"<Key>([A-Z0-9]{3})_([A-Z0-9]{3})_(\d{4})_(\d\d)_"
+                         r"(\d\d)_(\d\d)_(\d\d)_(\d\d)</Key>")
+
+
+def _aws_day_files(code, icao, day, timeout=30, max_pages=4):
+    """[(filename, url)] for one UTC day from the AWS copy, oldest -> newest,
+    named the way THREDDS names them so the cache and _parse_valid treat the
+    two alike. Scans in the same minute (a TDWR scans every minute or so)
+    keep the last. [] on any failure: this is only ever a second opinion."""
+    s3 = site3(icao)
+    prefix = f"{s3}_{code}_{day[:4]}_{day[4:6]}_{day[6:8]}"
+    got = {}
+    token = None
+    for _ in range(max_pages):
+        params = {"list-type": "2", "prefix": prefix}
+        if token:
+            params["continuation-token"] = token
+        r = requests.get(AWS_L3, params=params, timeout=timeout)
+        if r.status_code != 200:
+            break
+        for m in _AWS_KEY_RE.finditer(r.text):
+            site, prod, y, mo, d, hh, mm, _ss = m.groups()
+            fname = f"Level3_{site}_{prod}_{y}{mo}{d}_{hh}{mm}.nids"
+            got[fname] = f"{AWS_L3}/{m.group(0)[5:-6]}"
+        t = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>",
+                      r.text)
+        if not t:
+            break
+        token = t.group(1)
+    return sorted(got.items())
+
+
+def _second_opinion(code, icao, day):
+    try:
+        return _aws_day_files(code, icao, day)
+    except Exception as e:                               # noqa: BLE001
+        log.info("AWS Level III listing %s/%s/%s: %s", code, site3(icao),
+                 day, e)
+        return []
+
+
 def recent_nexrad_files(icao, code, n, max_days=4):
     """The N most recent NIDS files for one site+product, oldest -> newest,
     walking back day by day until the count is met (a 200-image loop spans
@@ -345,7 +402,11 @@ def recent_nexrad_files(icao, code, n, max_days=4):
     The walk stops at the first listing THREDDS fails: a feed that is down
     for today is down for yesterday too, and every step of the walk is
     another timeout. With nothing listed yet that raises FeedUnreachable;
-    with some days already listed, the loop is what they hold."""
+    with some days already listed, the loop is what they hold.
+
+    A day THREDDS answers with nothing (no directory) is asked of the AWS
+    copy of the same feed (_aws_day_files): that is where a TDWR's products
+    and the storm attributes are when THREDDS does not keep them."""
     now = datetime.now(timezone.utc)
     files = []
     for back in range(max_days):
@@ -356,6 +417,8 @@ def recent_nexrad_files(icao, code, n, max_days=4):
             if not files:
                 raise
             break
+        if not got:
+            got = _second_opinion(code, icao, day)
         files = got + files
         if len(files) >= n:
             break
@@ -375,6 +438,15 @@ def _no_files_note(icao, code):
                 "idle at this site")
     return (f"no {code} files for {icao} in four days — the radar may be "
             "down; its status message (!) says why")
+
+
+def _no_product_note(icao, code):
+    """Why radar `icao` has no product `code` (site_product said None)."""
+    if is_tdwr(icao):
+        return (f"{icao} is a TDWR -- single-polarization, and it makes no "
+                f"{code}. It has reflectivity tilts 1-3 (tilt 4 is its "
+                "long-range scan), velocity tilts 1-3 and the VWP")
+    return f"{code} is a TDWR product; {icao} is a WSR-88D"
 
 
 def download_nids(url, fname, icao, code, timeout=60):
@@ -1373,8 +1445,17 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     every product. `threshold` is render_ppi's floor. `overlay` asks for
     frames whose labels, polygons, scale and bar ride beside them as data
     (render_ppi's overlay_to) -- for a GUI that draws them itself, and
-    `vector_map` the map's lines and towns as well (render_ppi's)."""
+    `vector_map` the map's lines and towns as well (render_ppi's).
+
+    At a TDWR the rail's WSR-88D code is translated (nexrad_sites.
+    site_product): tilt 1 reflectivity is TZ0, and so on."""
     icao = icao.upper()
+    asked = code.upper()
+    code = site_product(icao, asked)
+    if code is None:
+        _say("PANEL_ERROR", _no_product_note(icao, asked))
+        _say("PANEL_DONE", 0)
+        return 0
     if code == "NVW":
         return _panel_vwp(icao, n)
     try:
@@ -1801,6 +1882,9 @@ def main(argv=None):
                   aspect=args.aspect, pane_h=args.pane_h,
                   overlay=args.overlay, vector_map=args.vector_map)
             return 0
+        if site_product(icao, code) is None:
+            raise RuntimeError(_no_product_note(icao, code))
+        code = site_product(icao, code)
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —
             # looping it frame by frame would just wiggle the newest column.

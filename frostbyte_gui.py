@@ -2724,6 +2724,7 @@ SCRIPT_FILES = {
     "radar": "engine/radar_mrms.py",
     "radar_world": "engine/radar_world.py",
     "radar_nexrad": "engine/radar_nexrad.py",
+    "nexrad_storms": "engine/nexrad_storms.py",
     "main_cli": "products/frostbyte.py",
     "fcst_meteogram": "products/forecast_meteogram.py",
     "obs_meteogram": "products/obs_meteogram.py",
@@ -14550,6 +14551,9 @@ class ZoomPanImage(QWidget):
         # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
         # or None for a picture that carries all of it baked in.
         self._ov = None
+        # The radar's storm attributes for the scan up (fb_nexrad_view.
+        # storm_layer), drawn over the overlay at their own size; None: off.
+        self._storms = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14648,7 +14652,19 @@ class ZoomPanImage(QWidget):
     def clear_frame(self):
         self._pix = None
         self._ov = None
+        self._storms = None
         self.update()
+
+    def set_storms(self, layer):
+        """The storm attributes over the frame (fb_nexrad_view.storm_layer),
+        or None. The pane sets them after each frame it shows."""
+        if layer is self._storms:
+            return
+        self._storms = layer
+        self.update()
+
+    def storms(self):
+        return self._storms
 
     def overlay(self):
         """The overlay drawn over the frame on screen, or None."""
@@ -14754,11 +14770,13 @@ class ZoomPanImage(QWidget):
         if self._placement() is not None:
             # The frame's visible slice, then whatever rides over it at its
             # own size -- the one painter Save uses too (fb_nexrad_view).
-            _nexrad_view().paint(
+            pl = _nexrad_view().paint(
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
                 moving=self.moving)
+            if self._storms is not None:
+                _nexrad_view().paint_storms(painter, self._storms, pl)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -14916,8 +14934,9 @@ class ZoomPanImage(QWidget):
         # Point at a warning, statement or watch and the pane says what it
         # is: the product, its id and expiry, what it warns of. Anywhere
         # else, the pane's own tooltip (the house gesture).
-        if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
-            text = self.hazards_at(ev.pos())
+        if ev.type() == QEvent.Type.ToolTip and (
+                self._ov is not None or self._storms is not None):
+            text = self.storm_text_at(ev.pos()) or self.hazards_at(ev.pos())
             if text:
                 from PyQt6.QtWidgets import QToolTip
                 QToolTip.showText(ev.globalPos(), text, self,
@@ -14925,6 +14944,14 @@ class ZoomPanImage(QWidget):
                                         8, 8))
                 return True
         return super().event(ev)
+
+    def storm_text_at(self, pos):
+        """The storm cell under pane point `pos`, as tooltip text, or ""."""
+        if self._storms is None:
+            return ""
+        cell = _nexrad_view().storm_at(self._storms, self._placement(),
+                                       QPointF(pos))
+        return _nexrad_view().storm_tip(cell) if cell else ""
 
     def hazards_at(self, pos):
         """What the polygons under pane point `pos` are, as tooltip text,
@@ -15160,6 +15187,8 @@ class _NexradLinkedPane:
         first = self.shown is None and self.img._pix is None
         self.shown = path
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+        if self.owner.storms_enabled():
+            self.img.set_storms(self.owner._storm_layer(self.img, got))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -15267,7 +15296,25 @@ class NexradSiteViewer(QWidget):
         self._grid.setSpacing(2)
         self._grid.addWidget(self._img, 0, 0)
         self._img_tag = _nexrad_pane_tag(self._img)
-        v.addWidget(self._grid_host, 1)
+        # The storm cell table rides beside the scan while the rail's Storms
+        # switch is on (fb_nexrad_storms_gui), in a splitter so the reader
+        # sets how much of the pane it takes.
+        from PyQt6.QtWidgets import QSplitter
+        from fb_nexrad_storms_gui import StormPanel
+        self._storms_on = False
+        self._storm_vols = []          # [(valid_iso, json path)] oldest -> newest
+        self._storm_bodies = {}        # json path -> volume, capped
+        self._storm_problem = ""
+        self._storm_panel = StormPanel()
+        self._storm_panel.on_select = lambda _cid: self._apply_storms()
+        self._storm_panel.hide()
+        self._body_split = QSplitter(Qt.Orientation.Horizontal)
+        self._body_split.setChildrenCollapsible(False)
+        self._body_split.addWidget(self._grid_host)
+        self._body_split.addWidget(self._storm_panel)
+        self._body_split.setStretchFactor(0, 1)
+        self._body_split.setStretchFactor(1, 0)
+        v.addWidget(self._body_split, 1)
         # The pane's SHAPE, in the steps the renderer draws (radar_nexrad
         # --aspect): frames are made wider than tall to match it instead of
         # a square scan letterboxed in a wide pane. A resize that crosses a
@@ -15961,8 +16008,15 @@ class NexradSiteViewer(QWidget):
                 else:
                     rect = (0, 0) + tuple(size)
                     view, fill = (1.0, 0.5, 0.5), True
-                cells.append({"rect": rect, "path": fpath, "floor": floor,
-                              "view": view, "fill": fill})
+                cell = {"rect": rect, "path": fpath, "floor": floor,
+                        "view": view, "fill": fill}
+                if self._storms_on:
+                    # Saved the way it is seen: the scan's own volume, the
+                    # picked cell ringed (fb_nexrad_view.frame_image).
+                    fvalid = valid if pane is None else got[0]
+                    cell["storms"] = self.storm_volume_at(fvalid)
+                    cell["storm_sel"] = self._storm_panel.selected()
+                cells.append(cell)
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
             except (TypeError, ValueError):
@@ -16012,10 +16066,115 @@ class NexradSiteViewer(QWidget):
             self._img_tag.setText(f"{self._code}  {self._when}".strip())
             _place_pane_tag(self._img, self._img_tag)
             self._sync_panes()
+        self._apply_storms()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
     # whole scan.)
+
+    # ---- storm attributes (nexrad_storms) --------------------------------
+    # The storms lane speaks one json per volume; each scan on screen, in
+    # every pane, shows the volume it belongs to -- the newest at or before
+    # its time, no older than _STORM_SLOP_S -- and the table beside the main
+    # pane lists that volume's cells.
+    _STORM_SLOP_S = 12 * 60
+    _STORM_KEEP = 300
+
+    def storms_enabled(self):
+        return self._storms_on
+
+    def set_storms_enabled(self, on):
+        on = bool(on)
+        if on == self._storms_on:
+            return
+        self._storms_on = on
+        self._storm_panel.setVisible(on)
+        self._apply_storms()
+
+    def storm_panel(self):
+        return self._storm_panel
+
+    def clear_storms(self):
+        """Forget every volume (a new site)."""
+        self._storm_vols = []
+        self._storm_bodies.clear()
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def add_storm_volumes(self, vols):
+        """[(valid_iso, path)] the storms lane spoke."""
+        have = {p for _v, p in self._storm_vols}
+        new = [(v or "", p) for v, p in vols if p not in have]
+        if not new:
+            return
+        self._storm_vols.extend(new)
+        self._storm_vols.sort(key=lambda vp: vp[0])
+        del self._storm_vols[:-self._STORM_KEEP]
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def show_storm_problem(self, text):
+        """Why the storms lane brought nothing (STORMS_ERROR)."""
+        self._storm_problem = str(text or "").strip()
+        self._apply_storms()
+
+    def _storm_body(self, path):
+        body = self._storm_bodies.get(path)
+        if body is None:
+            import nexrad_storms
+            body = nexrad_storms.read_volume(path) or {}
+            if len(self._storm_bodies) >= 64:
+                self._storm_bodies.pop(next(iter(self._storm_bodies)))
+            self._storm_bodies[path] = body
+        return body or None
+
+    def storm_volume_at(self, valid_iso):
+        """The volume that goes with a scan valid at `valid_iso`, or None."""
+        if not self._storm_vols or not valid_iso:
+            return None
+        try:
+            t = datetime.fromisoformat(valid_iso)
+        except (TypeError, ValueError):
+            return None
+        pick = None
+        for v, p in self._storm_vols:
+            try:
+                tv = datetime.fromisoformat(v)
+            except (TypeError, ValueError):
+                continue
+            # A volume's products carry its start time; a scan's file can
+            # be stamped a minute past it.
+            if tv <= t + timedelta(seconds=90):
+                pick = (tv, p)
+        if pick is None or (t - pick[0]).total_seconds() > self._STORM_SLOP_S:
+            return None
+        return self._storm_body(pick[1])
+
+    def _storm_layer(self, img, frame):
+        if not self._storms_on or frame is None or img._pix is None \
+                or img._pix.isNull():
+            return None
+        return _nexrad_view().storm_layer(
+            self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
+            self._storm_panel.selected())
+
+    def _apply_storms(self):
+        """Put each pane's volume over its scan, and the main pane's in the
+        table."""
+        cur = self.current_frame()
+        self._img.set_storms(self._storm_layer(self._img, cur))
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_storms(self._storm_layer(p.img, got))
+        if not self._storms_on:
+            return
+        body = self.storm_volume_at(cur[0]) if cur else None
+        note = self._storm_problem
+        if body is None and not note and cur is not None and self._storm_vols:
+            note = "no storm-tracking volume goes with this scan"
+        elif body is None and not note:
+            note = "loading the radar's storm attributes…"
+        self._storm_panel.set_volume(body, note if body is None else "")
 
     # ---- the loop --------------------------------------------------------
     # Pausing, stepping and scrubbing all PARK the reader on a scan: from
@@ -26695,10 +26854,16 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
         self.nexrad_viewer.set_pane_h(getattr(self, "_radar_nexrad_pane_h", 650))
         self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
+        self.nexrad_viewer.set_storms_enabled(
+            getattr(self, "_radar_nexrad_storms_on", False))
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
         self._nexrad_panel_sig = None
+        self._nexrad_storms_proc = None
+        self._nexrad_storms_buf = ""
+        self._nexrad_storms_sig = None
+        self._nexrad_storms_at = 0.0
 
         # 🌍 on each map's own header row, beside ⧉ Pop out (added below,
         # so Pop out keeps the right edge): the flat picker's door to the
@@ -28621,10 +28786,12 @@ class WeatherLauncherApp(QMainWindow):
             nexrad_site_label("KFFC") if "KFFC" in NEXRAD_SITES else None,
             width=210)
         self.radar_site.setToolTip(
-            "Which WSR-88D to browse — all 158 radars on the Unidata Level "
+            "Which radar to browse — all 158 WSR-88Ds on the Unidata Level "
             "III feed, CONUS + Alaska/Hawaii/Guam/San Juan and the Korea "
-            "DoD sites. Every product band below renders from this site's "
-            "own scans.")
+            "DoD sites, and the 45 airport TDWRs (the T sites: TATL, TDFW, "
+            "…). Every product band below renders from this site's own "
+            "scans. A TDWR is single-polarization: its reflectivity tilts "
+            "are 1-3 plus 4 = long range (TZL), its velocity tilts 1-3.")
         srow.addWidget(self.radar_site)
 
         # Single / dual / quad: more than one product of this site at once,
@@ -28723,6 +28890,21 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # The radar's storm attributes over the scan and a cell table beside
+        # it (nexrad_storms): tracks, mesocyclones, TVSs, hail, and when each
+        # cell reaches the towns in its path. A lane of its own -- the scans
+        # are not re-rendered for it.
+        self.radar_nexrad_storms = _switch("Storms", width=84)
+        self.radar_nexrad_storms.setChecked(
+            bool(getattr(self, "_radar_nexrad_storms_on", False)))
+        self.radar_nexrad_storms.setToolTip(
+            "Storm attributes from the radar itself: each cell's track (past "
+            "positions and the 15-60 min forecast), MDA mesocyclones, TVSs "
+            "and hail, and a sortable cell table beside the scan — dBZ max, "
+            "top, hail, motion — with each cell's arrival times at the "
+            "towns in its path and your saved places.")
+        self.radar_nexrad_storms.toggled.connect(self._on_nexrad_storms)
+        orow.addWidget(self.radar_nexrad_storms)
         # Supercell Wx's threshold: gates under the floor come off the
         # picture, in the picked product's own unit -- dBZ on reflectivity,
         # knots of |V| on velocity, ρhv on CC... Each family keeps its own
@@ -32764,6 +32946,8 @@ class WeatherLauncherApp(QMainWindow):
              else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
+        self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
+                                                     False))
         vals = data.get("radar_nexrad_thr_vals")
         self._radar_nexrad_thr_vals = {}
         for fam, spec in self.NEXRAD_THR_FAMILIES.items():
@@ -43086,6 +43270,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             viewer.set_status("pick a site")
             return
         self._nexrad_panes_reload()
+        self._nexrad_storms_reload()
         if not force and sig == self._nexrad_panel_sig:
             if in_flight:
                 return                       # this very load is on its way
@@ -43134,6 +43319,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if sig is None or not viewer.frame_count():
             self._nexrad_panel_reload()
             return
+        self._nexrad_storms_reload()
         if getattr(self, "_nexrad_probe", None) is not None:
             return                       # the last check has not answered yet
         icao, code, _n, _wwa = sig
@@ -43369,6 +43555,103 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._nexrad_buf = ""
         _start_lane(proc, sys.executable,
                     self._nexrad_panel_args(icao, code, n, wwa))
+
+    # ---- the storms lane (nexrad_storms --panel) -------------------------
+    def _on_nexrad_storms(self, on):
+        """The rail's Storms switch."""
+        self._radar_nexrad_storms_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_storms=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_storms_enabled(on)
+        if on:
+            self._nexrad_storms_reload(force=True)
+        else:
+            self._nexrad_storms_stop()
+
+    def _nexrad_storms_reload(self, force=False):
+        """Start the storms lane for the rail's site, the way the scans'
+        own lane is started: only while the pane can be seen, never on top
+        of one in flight for the same site, and again only once what it
+        brought is past the pane's stale mark (a volume is ~5 minutes)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if (viewer is None or not getattr(self, "_radar_nexrad_storms_on",
+                                          False)
+                or getattr(self, "_radar_mode", "nexrad") != "nexrad"
+                or not viewer.isVisible()):
+            return
+        icao = self._nexrad_site_now()
+        if icao not in NEXRAD_SITES:
+            return
+        n = getattr(self, "_radar_nexrad_count", 24)
+        sig = (icao, n)
+        prev = getattr(self, "_nexrad_storms_sig", None)
+        if sig == prev and getattr(self, "_nexrad_storms_proc", None):
+            return                       # this very load is on its way
+        fresh = (time.monotonic() - getattr(self, "_nexrad_storms_at", 0.0)
+                 < viewer._STALE_S)
+        if not force and sig == prev and fresh:
+            return
+        if prev is None or prev[0] != icao:
+            viewer.clear_storms()
+        self._nexrad_storms_sig = sig
+        self._nexrad_storms_at = time.monotonic()
+        self._nexrad_storms_stop()
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_nexrad_storms_output)
+        proc.finished.connect(self._on_nexrad_storms_finished)
+        self._nexrad_storms_proc = proc
+        self._nexrad_storms_buf = ""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["nexrad_storms"])
+        # A couple past the loop's depth: the oldest scan still gets its
+        # volume when the two feeds' newest are a scan apart.
+        _start_lane(proc, sys.executable,
+                    [script, icao, "--panel", "--frames", str(n + 2)])
+
+    def _nexrad_storms_stop(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        self._nexrad_storms_proc = None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _on_nexrad_storms_output(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if proc is None or viewer is None:
+            return
+        try:
+            self._nexrad_storms_buf += bytes(
+                proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        vols = []
+        while "\n" in self._nexrad_storms_buf:
+            line, self._nexrad_storms_buf = self._nexrad_storms_buf.split(
+                "\n", 1)
+            line = line.strip()
+            if line.startswith("STORMS_VOLUME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    vols.append((parts[1], parts[2]))
+            elif line.startswith("STORMS_ERROR "):
+                viewer.show_storm_problem(line[len("STORMS_ERROR "):])
+        if vols:
+            viewer.add_storm_volumes(vols)
+
+    def _on_nexrad_storms_finished(self, _code=0, _status=None):
+        self._nexrad_storms_proc = None
 
     def _nexrad_fps_value(self):
         try:

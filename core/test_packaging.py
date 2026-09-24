@@ -159,7 +159,10 @@ def _dev_only(path):
                 and os.path.basename(path).startswith(_CIRA_SOURCES))
             # The boxology preprint's release: manuscript, figures, per-run
             # results, the typhoon track. Nothing the app runs opens it.
-            or path.startswith("docs/boxology/"))
+            or path.startswith("docs/boxology/")
+            # Saved Level III files the NEXRAD tests decode (nexrad_storms,
+            # the TDWR products). Only test_*.py modules read them.
+            or path.startswith("engine/testdata/"))
 
 
 @functools.lru_cache(maxsize=1)

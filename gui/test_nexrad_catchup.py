@@ -72,6 +72,9 @@ class _Owner:
     def _nexrad_panes_reload(self, refresh=False):
         pass                           # single view: no linked panes here
 
+    def _nexrad_storms_reload(self, force=False):
+        pass                           # Storms off: no storms lane here
+
     def _nexrad_fps_value(self):
         return 8
 
