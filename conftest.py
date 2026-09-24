@@ -92,10 +92,15 @@ import pytest                                                   # noqa: E402
 # test module that builds a QApplication at import (test_job_cancel.py) does not
 # raise when Qt can find no platform plugin -- it SIGABRTs the interpreter, so
 # one GUI test file with no display takes down collection for the whole suite.
-# Pick the offscreen plugin when there is plainly no display to use. setdefault,
-# and only when unset, so an explicit QT_QPA_PLATFORM still wins and running the
-# GUI tests against a real display behaves exactly as before.
-if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+# Pick the offscreen plugin.
+#
+# This used to happen only when there was no display, which is exactly wrong on
+# Evan's desktop: the sessions that run the suite there inherit his DISPLAY, so
+# every GUI test put real "frostbyte-tests" windows and sector-map dialogs on
+# top of whatever he was doing. Offscreen is now the default everywhere. An
+# explicit QT_QPA_PLATFORM still wins (test_fb_gpu sets its own), and
+# FB_TESTS_ON_SCREEN=1 puts the windows back for watching a test by eye.
+if os.environ.get("FB_TESTS_ON_SCREEN") != "1":
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # ...and the same problem from a third direction, with a quieter symptom.
