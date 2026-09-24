@@ -19054,8 +19054,22 @@ class WeatherLauncherApp(QMainWindow):
             else:
                 out.append(a)
                 i += 1
+        return WeatherLauncherApp._pin_cycle(out, run)
+
+    @staticmethod
+    def _pin_cycle(cmd, run):
+        """`cmd` pinned to model cycle `run` (YYYYMMDDHH) when it says Latest
+        -- no --run of its own -- and the engine is one that takes --run
+        (forecast_maps only). Anything else comes back as it was.
+
+        What the page's Generate buttons and 💾 Save ask for: a chart made
+        FROM the frames on screen has to be the cycle those frames came out
+        of. Left on Latest, a loop of the 00Z GFS being browsed was rendered
+        off the 06Z that had posted since (Evan, 2026-09-24)."""
+        out = list(cmd or [])
         if (re.fullmatch(r"\d{10}", str(run or "")) and "--run" not in out
-                and os.path.basename(out[1]) == "forecast_maps.py"):
+                and len(out) > 1
+                and os.path.basename(str(out[1])) == "forecast_maps.py"):
             out += ["--run", str(run)]
         return out
 
@@ -32335,6 +32349,15 @@ class WeatherLauncherApp(QMainWindow):
             if "--fps" in cmd:
                 cmd[cmd.index("--fps") + 1] = str(spec.get("fps"))
             spec = dict(whole, fps=spec.get("fps"), command=cmd)
+        # THE CYCLE ON THE PAGE. The page is browsing the fan filed under
+        # the card's recipe, and that fan is one model cycle; a loop that
+        # has to be RENDERED (the page's frames are pane-sized, not products)
+        # is pinned to it. Left on Latest, the loop of the 00Z GFS on screen
+        # came back as the 06Z that had posted since (Evan, 2026-09-24).
+        # Only the command: the key stays the recipe's, so a warm fan of
+        # these very frames is still found.
+        shown = (self._fan_lookup(whole.get("key")) or {}).get("run") or ""
+        spec = dict(spec, command=self._pin_cycle(spec["command"], shown))
         # THE LOOK IS THIS LOOP'S, not the dropdown's: "tv", "minimal", or
         # "both" (one MP4 of each). The Saved look is borrowed for the one
         # call — the render reads it as it starts (_attach_runner) and a warm

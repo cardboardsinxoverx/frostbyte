@@ -65,7 +65,7 @@ class Card(QWidget):
                "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
-               "on_run_fcst", "_fan_generate", "run_fan_loop",
+               "on_run_fcst", "_fan_generate", "run_fan_loop", "_pin_cycle",
                "_fan_index_path", "_fan_index", "_fan_on_run",
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
@@ -1067,6 +1067,31 @@ def test_the_whole_fan_picked_frame_by_frame_is_still_the_warm_fan(card, tmp_pat
     args, _kw = card.served[-1]
     assert not card.spawned, "changing the frame rate threw away a warm fan"
     assert str(args[2]) == "4", "the served loop plays at the rota's rate, not the reader's"
+
+
+def test_a_rendered_loop_is_the_cycle_the_page_is_showing(card, tmp_path):
+    """2026-09-24: "im viewing 00z GFS here and went to make an mp4... and it
+    gave me an mp4 of the 06Z GFS instead". The page's frames are the pane
+    look, so a loop off them is RENDERED -- and the card's recipe says Latest,
+    which had moved on. The render is pinned to the cycle the fan on the page
+    came out of; with nothing filed there is no cycle to pin, and it stays
+    Latest."""
+    card.fcst_anim.setChecked(True)
+    card.run_fan_loop(lo=12, hi=36, step=6, fps=8)
+    cmd, _anim = card.spawned[-1]
+    assert "--run" not in cmd, "a loop with no fan behind it was pinned"
+
+    spec = _whole_fan(card, tmp_path)                   # filed off 2026091700
+    assert "--run" not in spec["command"], "the card's recipe is not Latest"
+    card._saved_look_pref = "tv"                        # so it has to render
+    for lo, hi in ((12, 36), (spec["hours"][0], spec["hours"][-1])):
+        card.spawned.clear()
+        card.run_fan_loop(lo=lo, hi=hi, step=6, fps=8)
+        cmd, anim = card.spawned[-1]
+        assert anim and cmd[cmd.index("--run") + 1] == "2026091700", \
+            f"the F{lo:03d}-F{hi:03d} loop was not the cycle on the page"
+    assert "--run" not in card._fcst_anim_spec()[0]["command"], \
+        "pinning one loop pinned the card's recipe"
 
 
 def test_a_backwards_or_out_of_range_pick_is_made_sense_of(card, tmp_path):

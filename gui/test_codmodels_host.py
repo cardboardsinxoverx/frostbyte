@@ -807,6 +807,34 @@ def test_generate_says_what_it_makes(host, tmp_path):
     assert owner.fcst_fhr.text() == "12"
 
 
+def test_a_still_off_the_page_is_the_cycle_the_page_is_showing(host, tmp_path):
+    """2026-09-24: a loop made off the 00Z GFS on the page came back as the
+    06Z, because the card's recipe is Latest. "Generate F255 as a file" went
+    the same road. With the fan on the page naming its cycle, the still is
+    the fan's own command for that hour pinned to it (as 💾 Save's is); with
+    no cycle named it is the card's still, as it always was."""
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(),
+                  "fps": 8, "age": 1, "run": "2026092400"}
+    owner._still_of_fan = staticmethod(G.WeatherLauncherApp._still_of_fan)
+    spawned = []
+    owner._spawn_job = lambda cmd, **kw: spawned.append(cmd)
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "generate", "what": "still", "hour": 18})
+    assert owner.generated == 0, "the card's Latest still ran"
+    assert len(spawned) == 1
+    cmd = spawned[0]
+    assert cmd[cmd.index("--run") + 1] == "2026092400"
+    assert cmd[cmd.index("--fhr") + 1] == "18" and "--animate" not in cmd
+    assert owner.fcst_still.isChecked() and owner.fcst_fhr.text() == "18", \
+        "the card no longer says what was made"
+
+    owner.warm = dict(owner.warm, run="")
+    mb.apply_event({"kind": "generate", "what": "still", "hour": 12})
+    assert owner.generated == 1 and len(spawned) == 1
+
+
 def test_a_picked_loop_is_asked_for_as_a_loop_of_its_own(host, tmp_path):
     """The page's loop maker names the frames and the frame rate. That goes
     to the launcher's run_fan_loop — one recipe, made once — and NOT through

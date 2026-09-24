@@ -1409,33 +1409,51 @@ class ModelBrowser(QWidget):
                     else:
                         loop(lo=lo, hi=hi, step=step, fps=fps)
                     return
-            if what == "fan" and anim is not None:
+            if what == "still":
+                minutes = self._unit() == "min"
+                if not minutes and still is not None:
+                    # the card says what was made, whichever road makes it
+                    still.setChecked(True)
+                    try:
+                        h = int(hour if hour is not None else self._hour)
+                        fhr = getattr(owner, "fcst_fhr", None)
+                        if fhr is not None:
+                            fhr.setText(str(h))
+                    except (TypeError, ValueError):
+                        pass
+                # The FAN'S OWN command for that one frame, as 💾 Save's is,
+                # pinned to the cycle the page is showing. A quarter-hour
+                # frame has no other road (the card's F-hr box counts hours).
+                # An hour does, but the card's is Latest: "Generate F255 as a
+                # file" off the 00Z on screen drew the 06Z that had posted
+                # since (Evan, 2026-09-24).
+                if self._still_of_page(hour, any_run=minutes) or minutes:
+                    return
+            elif what == "fan" and anim is not None:
                 anim.setChecked(True)
-            elif what == "still" and self._unit() == "min":
-                # A quarter-hour frame is not something the card's F-hr box
-                # can ask for (it counts hours): the still is the FAN'S OWN
-                # command for that one minute, as 💾 Save's is.
-                spec, _why = self._spec()
-                mk = getattr(owner, "_still_of_fan", None) or _still_argv
-                spawn = getattr(owner, "_spawn_job", None)
-                try:
-                    h = int(hour if hour is not None else self._hour)
-                    cmd = mk(spec, h, (self._fan(spec) or {}).get("run") or "")
-                except Exception:                         # noqa: BLE001
-                    cmd = None
-                if cmd and callable(spawn):
-                    spawn(cmd, output_image_name="DYNAMIC_CONUS")
-                return
-            elif what == "still" and still is not None:
-                still.setChecked(True)
-                try:
-                    h = int(hour if hour is not None else self._hour)
-                    fhr = getattr(owner, "fcst_fhr", None)
-                    if fhr is not None:
-                        fhr.setText(str(h))
-                except (TypeError, ValueError):
-                    pass
         run()
+
+    def _still_of_page(self, hour, any_run=False):
+        """Render ONE frame of the fan on the page, as the fan's own command
+        pinned to the cycle its frames came out of; True when it was started.
+        Unless `any_run`, only a fan that names its cycle is taken this road
+        -- one that does not is no different from the card's own still."""
+        owner = self._owner
+        spec, _why = self._spec()
+        shown = ((self._fan(spec) or {}).get("run") or "") if spec else ""
+        if not spec or not (shown or any_run):
+            return False
+        mk = getattr(owner, "_still_of_fan", None) or _still_argv
+        spawn = getattr(owner, "_spawn_job", None)
+        try:
+            h = int(hour if hour is not None else self._hour)
+            cmd = mk(spec, h, shown)
+        except Exception:                                 # noqa: BLE001
+            cmd = None
+        if not (cmd and callable(spawn)):
+            return False
+        spawn(cmd, output_image_name="DYNAMIC_CONUS")
+        return True
 
     def _load_runs(self, force=False):
         """Ask the launcher to list this model's cycles — when the list has
