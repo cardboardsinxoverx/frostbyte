@@ -159,7 +159,14 @@ def test_a_gmi_pass_draws_its_products(pps, tmp_path, monkeypatch):
         assert g.ndim == 2 and M.has_data(g), prod
     rgb = M.product_grid(sw, "color37", lats, lons)
     assert rgb.shape == (240, rgb.shape[1], 4)
-    assert M.product_grid(sw, "165", lats, lons) is None, "not a GMI product"
+    assert M.product_grid(sw, "183-1", lats, lons) is None, "not a GMI channel"
+    g166 = M.product_grid(sw, "165", lats, lons)          # GMI's 166 GHz V
+    assert g166.ndim == 2 and abs(np.nanmean(g166) - 260.0) < 1e-3
+    assert M.product_label(sw, "165") == "166 GHz V"
+    gh = M.product_grid(sw, "89H", lats, lons)
+    gv = M.product_grid(sw, "89", lats, lons)
+    assert np.nanmean(gh) < np.nanmean(gv), "H is the colder polarization"
+    assert M.product_label(sw, "89H") == "89 GHz H"
     assert M.product_label(sw, "89pct") == "89 GHz PCT"
     out = str(tmp_path / "c37.png")
     info = M.render_pass(sw, "color37", out, "ep172026", "POLO", 16.0,
@@ -189,5 +196,37 @@ def test_without_pps_the_composites_say_what_they_need(monkeypatch, capsys):
 
 def test_which_birds_make_what():
     assert M.can_make("noaa-20", "89") and not M.can_make("noaa-20", "89pct")
-    assert M.can_make("GPM", "color37") and not M.can_make("GPM", "165")
+    assert M.can_make("GPM", "color37") and M.can_make("GPM", "165")
+    assert not M.can_make("GPM", "183-1") and M.can_make("F17", "183-1")
+    assert M.can_make("metop-c", "89") and not M.can_make("metop-c", "89pct")
+    assert M.can_make("wsfm", "color37") and not M.can_make("wsfm", "165")
     assert M.sensor_of("F17") == "SSMIS" and M.sensor_of("npp") == "ATMS"
+
+
+def test_the_scan_ends_are_trimmed(pps):
+    """The outermost footprints of a conical scan come in warm and noisy
+    and drew a line down the swath edge; two are dropped off each end."""
+    t = datetime(2026, 9, 23, 8, 37, tzinfo=UTC)
+    raw = G.fetch(_GMI)
+    lat, lon, v, h = G.read_band(raw, "GMI", "89", 16.0, -102.0, 30.0)
+    assert len(v) == 180 * (221 - 2 * G.EDGE_TRIM)
+
+
+def test_nrl_drops_the_conical_passes_only_with_pps(monkeypatch):
+    """With a PPS registration FrostByte draws GMI / AMSR3 / MWI / SSMIS /
+    MHS itself, so NRL's page drops those -- product by product, keeping
+    what FrostByte does not make (MWI wind speed, MHS 190 GHz)."""
+    import sat_tcweb as T
+    monkeypatch.setattr(G, "available", lambda: True)
+    rec = lambda sensor, prod: {"sensor": sensor, "product": prod}
+    assert T.frostbyte_draws(rec("mwi", "color37"))
+    assert T.frostbyte_draws(rec("gmi", "89H-Physical"))
+    assert T.frostbyte_draws(rec("ssmis", "color91"))
+    assert T.frostbyte_draws(rec("mhs", "157V"))
+    assert not T.frostbyte_draws(rec("mwi", "windspeed"))
+    assert not T.frostbyte_draws(rec("mhs", "190V"))
+    assert not T.frostbyte_draws(rec("ssmis", "150H"))
+    assert not T.frostbyte_draws(rec("ascat", "windspeed"))
+    monkeypatch.setattr(G, "available", lambda: False)
+    assert not T.frostbyte_draws(rec("mwi", "color37")), "no PPS: NRL keeps it"
+    assert T.frostbyte_draws(rec("atms", "89V")), "ATMS needs no account"

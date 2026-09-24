@@ -318,3 +318,36 @@ def test_the_cache_prunes_itself(tmp_path, monkeypatch):
     old_g.write_bytes(b"x")
     os.utime(old_g, (now - 5 * 86400, now - 5 * 86400))
     assert M.prune_cache(now=now + 60) == 0, "ran twice inside the hour"
+
+
+# --- the NRL page steps aside for what FrostByte makes (sat_tcweb) ---------
+def test_the_nrl_page_drops_what_frostbyte_draws(monkeypatch):
+    """ATMS passes (FrostByte Microwave draws those) and the geostationary
+    passthroughs the storm floaters make are left off the NRL page -- but
+    only when it asks: the AI discussion still reads everything."""
+    import sat_tcweb as T
+    summary = {"platforms": [
+        {"platform": "noaa-20", "sensors": [{"sensor": "atms", "products": [
+            {"product": "165H", "count": 3, "latest_datetime": "2026-09-24T08:21"}]}]},
+        {"platform": "wsfm", "sensors": [{"sensor": "mwi", "products": [
+            {"product": "89V", "count": 5, "latest_datetime": "2026-09-24T00:44"}]}]},
+        {"platform": "goes-18", "sensors": [{"sensor": "abi", "products": [
+            {"product": "GeoColor", "count": 9, "latest_datetime": "2026-09-24T08:30"},
+            {"product": "WV-Upper", "count": 9, "latest_datetime": "2026-09-24T08:30"}]}]},
+    ]}
+    monkeypatch.setattr(T, "product_summary", lambda *a, **k: summary)
+    kept = {r["product"] for r in T.available_products("ep172026",
+                                                       skip_frostbyte=True)}
+    assert kept == {"89V", "WV-Upper"}
+    assert len(T.available_products("ep172026")) == 4
+    recs = [{"product": "89V", "sensor": s, "platform": p, "product_url": u,
+             "product_date": d}
+            for s, p, u, d in (("atms", "npp", "a", "2026-09-24T08:02"),
+                               ("mwi", "wsfm", "b", "2026-09-24T00:44"),
+                               ("gmi", "GPM", "c", "2026-09-23T16:42"))]
+    monkeypatch.setattr(T, "_get_json", lambda *a, **k: {"products": list(recs)})
+    got = T.recent_products("ep172026", "89V", limit=2, skip_frostbyte=True)
+    assert [r["platform"] for r in got] == ["wsfm", "GPM"]
+    assert T.latest_product("ep172026", "89V", skip_frostbyte=True)["platform"] == "wsfm"
+    assert T.latest_product("ep172026", "89V", offset=1,
+                            skip_frostbyte=True)["platform"] == "GPM"

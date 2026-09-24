@@ -244,8 +244,11 @@ PLATFORM_TLE = {
                     note="ASCAT is a dual ~550 km swath with a ~700 km nadir GAP -- center may be missed even on a pass."),
     "smap":    dict(norad=40376, swath_km=1000, sensors="SMAP radiometer", sunsync=True),
     "smos":    dict(norad=36036, swath_km=1200, sensors="SMOS (MIRAS)", sunsync=True),
-    "wsfm":    dict(norad=None,  swath_km=1700, sensors="MWI", sunsync=True,
-                    note="WSF-M TLE not reliably available -- skipped in predictions."),
+    # WSF-M 1 and GOSAT-GW (AMSR3, GCOM-W1's successor): NORAD ids off
+    # Celestrak's name lookup, 2026-09-24. Both are on NASA PPS's NRT server,
+    # so FrostByte Microwave draws them too (mw_gpm.py).
+    "wsfm":    dict(norad=59481, swath_km=1700, sensors="MWI", sunsync=True),
+    "gosat-gw": dict(norad=64694, swath_km=1450, sensors="AMSR3", sunsync=True),
 }
 
 
@@ -537,14 +540,71 @@ def _storm_year(storm_id):
     return m.group(1) if m else str(dt.now(timezone.utc).year)
 
 
+# What FrostByte now makes itself, so the NRL microwave page drops it:
+#  * every ATMS pass (NOAA-20/21, Suomi-NPP) -- the FrostByte Microwave bird
+#    draws those from NOAA's brightness temperatures (mw_raw.py);
+#  * the storm-centered geostationary passthroughs the GOES / Himawari /
+#    Meteosat storm floaters already render from their own data.
+# Opt-in (skip_frostbyte=True) on the three calls below: the NRL page, its
+# menu gating and its Generate ask for it; the AI discussion, which reads
+# whatever imagery exists, does not.
+FROSTBYTE_DRAWS_SENSORS = frozenset({"atms"})
+FROSTBYTE_DRAWS_PRODUCTS = frozenset({"GeoColor", "Infrared", "IR-BD", "WV"})
+
+
+# With a NASA PPS registration FrostByte also draws the conical imagers and
+# MHS (mw_gpm.py). NRL's name for each of those sensors -> the PPS one, and
+# each NRL product -> the FrostByte product that replaces it. NRL's own
+# enhancements of one channel (-Physical, W(eighted), -Legacy) are the same
+# data under FrostByte's colortable, so they go with it; what FrostByte does
+# not make (MWI wind speed, MHS 190 GHz, SSMIS 150 GHz, ...) stays.
+PPS_SENSORS = {"gmi": "GMI", "amsr2": "AMSR2", "amsr3": "AMSR3", "mwi": "WSFM",
+               "ssmis": "SSMIS", "mhs": "MHS"}
+NRL_TO_FROSTBYTE = {
+    "89V": "89", "89H": "89H", "89H-Physical": "89H", "89HW": "89H",
+    "89pct": "89pct", "color89": "color89",
+    "91H": "89H", "91H-Physical": "89H", "91HW": "89H",
+    "91pct": "89pct", "color91": "color89",
+    "37V": "37", "37H": "37H", "37H-Physical": "37H", "37H-Legacy": "37H",
+    "37pct": "37pct", "color37": "color37",
+    "165H": "165", "166H": "165", "166V": "165", "157V": "165",
+    "183-1H": "183-1", "183-3H": "183-3", "183-7H": "183-7",
+    "183-3V": "183-3", "183-7V": "183-7",
+}
+
+
+def _pps_makes(sensor):
+    """What FrostByte draws from this NRL sensor via NASA PPS -- nothing
+    without a registration (the products would then exist only here)."""
+    pps = PPS_SENSORS.get(sensor)
+    if not pps:
+        return set()
+    try:
+        import mw_gpm
+        return mw_gpm.makes(pps) if mw_gpm.available() else set()
+    except Exception:                                        # noqa: BLE001
+        return set()
+
+
+def frostbyte_draws(record):
+    """Does FrostByte make this NRL record (or availability row) itself?"""
+    sensor = str(record.get("sensor") or "").lower()
+    if sensor in FROSTBYTE_DRAWS_SENSORS \
+            or record.get("product") in FROSTBYTE_DRAWS_PRODUCTS:
+        return True
+    ours = NRL_TO_FROSTBYTE.get(record.get("product"))
+    return bool(ours) and ours in _pps_makes(sensor)
+
+
 def product_summary(storm_id, session=None):
     """Raw tcweb4 availability tree (platforms -> sensors -> products)."""
     return _get_json(f"{API_BASE}/products/summary/{storm_id}", session=session)
 
 
-def available_products(storm_id, session=None):
+def available_products(storm_id, session=None, skip_frostbyte=False):
     """Flattened availability: list of dicts with product/platform/sensor/count/latest,
-    newest first. Handy for 'what's fresh' and the GUI product picker."""
+    newest first. Handy for 'what's fresh' and the GUI product picker.
+    skip_frostbyte drops what FrostByte makes itself (frostbyte_draws)."""
     try:
         summ = product_summary(storm_id, session=session)
     except Exception as e:
@@ -554,21 +614,31 @@ def available_products(storm_id, session=None):
     for plat in summ.get("platforms", []):
         for sens in plat.get("sensors", []):
             for prod in sens.get("products", []):
-                rows.append({
+                row = {
                     "product": prod.get("product"),
                     "platform": plat.get("platform"),
                     "sensor": sens.get("sensor"),
                     "count": prod.get("count"),
                     "latest": prod.get("latest_datetime"),
-                })
+                }
+                if not (skip_frostbyte and frostbyte_draws(row)):
+                    rows.append(row)
     rows.sort(key=lambda r: (r["latest"] or ""), reverse=True)
     return rows
 
 
-def latest_product(storm_id, product, platform=None, sensor=None, offset=0, session=None):
+def latest_product(storm_id, product, platform=None, sensor=None, offset=0,
+                   session=None, skip_frostbyte=False):
     """Newest tcweb image record for `product` (optionally pinned to a platform/
     sensor), skipping `offset` newer frames. Records come back newest-first;
-    returns None if there's nothing. Auto-picks the freshest platform otherwise."""
+    returns None if there's nothing. Auto-picks the freshest platform otherwise.
+    skip_frostbyte passes over what FrostByte makes itself (frostbyte_draws)."""
+    if skip_frostbyte:
+        recs = [r for r in recent_products(storm_id, product, platform=platform,
+                                           limit=int(offset) + 1,
+                                           session=session, skip_frostbyte=True)
+                if not sensor or r.get("sensor") == sensor]
+        return recs[int(offset)] if len(recs) > int(offset) else None
     year = _storm_year(storm_id)
     params = dict(storm_id=storm_id, product=product, offset=int(offset), limit=1)
     if platform:
@@ -586,14 +656,18 @@ def latest_product(storm_id, product, platform=None, sensor=None, offset=0, sess
     return recs[0]
 
 
-def recent_products(storm_id, product, platform=None, limit=12, session=None):
+def recent_products(storm_id, product, platform=None, limit=12, session=None,
+                    skip_frostbyte=False):
     """The newest `limit` image records for `product`, newest first, in ONE
     query. Walking them by offset costs a slow round trip each (8-11 s), and
     an offset past the end is answered by NRL's firewall with an HTML
-    'Request Rejected' page rather than an empty list. [] on any failure."""
+    'Request Rejected' page rather than an empty list. [] on any failure.
+    skip_frostbyte drops what FrostByte makes itself (frostbyte_draws) --
+    asking for a few more so the page still fills."""
     year = _storm_year(storm_id)
+    ask = int(limit) + (12 if skip_frostbyte else 0)
     params = dict(storm_id=storm_id, product=product, offset=0,
-                  limit=max(1, int(limit)))
+                  limit=max(1, ask))
     if platform:
         params["platform"] = platform
     try:
@@ -601,9 +675,10 @@ def recent_products(storm_id, product, platform=None, limit=12, session=None):
     except Exception as e:
         logging.error(f"tcweb product query failed ({product}/{storm_id}): {e}")
         return []
-    recs = [r for r in j.get("products", []) if r.get("product_url")]
+    recs = [r for r in j.get("products", []) if r.get("product_url")
+            and not (skip_frostbyte and frostbyte_draws(r))]
     recs.sort(key=lambda r: r.get("product_date") or "", reverse=True)
-    return recs
+    return recs[:max(1, int(limit))]
 
 
 def download_bytes(record, session=None, timeout=30):
@@ -835,9 +910,11 @@ def render(product, storm_query, basin="wpac", output_path="sat_preview.jpg",
 
     _dbg(f"resolved -> {storm['name']} ({storm['id']}) at {storm['lat']:.1f},{storm['lon']:.1f}")
     _p(0.30, f"Finding latest {product} for {storm['name']} ({storm['id']})...")
-    rec = latest_product(storm["id"], product, platform=platform, offset=offset, session=session)
+    rec = latest_product(storm["id"], product, platform=platform, offset=offset,
+                         session=session, skip_frostbyte=True)
     if rec is None:
-        avail = available_products(storm["id"], session=session)
+        avail = available_products(storm["id"], session=session,
+                                   skip_frostbyte=True)
         hint = ", ".join(sorted({r["product"] for r in avail})[:24])
         print(f"SCRIPT FAILED: no '{product}' imagery for {storm['name']} ({storm['id']}). "
               f"Available products include: {hint}")

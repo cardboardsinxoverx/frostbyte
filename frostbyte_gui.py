@@ -27691,9 +27691,11 @@ class WeatherLauncherApp(QMainWindow):
             "TB325-1": "325±1 GHz Tb (sub-mm)",
             "windspeed": "Surface wind speed", "nrcs": "Radar cross-section (ASCAT)",
             "Rain": "Rain (IMERG)", "RainRate": "Rain rate (AMSU/MHS)",
-            "GeoColor": "GeoColor (true color/IR)", "Infrared": "Infrared (color)",
-            "Infrared-Gray": "Infrared (gray)", "IR-BD": "IR — Dvorak BD",
-            "Visible": "Visible", "WV": "Water vapor (mid)", "WV-Upper": "Water vapor (upper)",
+            # GeoColor, color Infrared, IR-BD and mid-level WV are gone from
+            # this menu: the GOES / Himawari / Meteosat storm floaters make
+            # them from FrostByte's own data (sat_tcweb.FROSTBYTE_DRAWS_*).
+            "Infrared-Gray": "Infrared (gray)",
+            "Visible": "Visible", "WV-Upper": "Water vapor (upper)",
             "WV-Lower": "Water vapor (lower)", "Overshooting-Top": "Overshooting tops",
             "TrueColor": "True color", "Night-Vis": "Night visible (DNB)",
             "Night-Vis-IR": "Night visible + IR", "Lunar-Ref": "Lunar reflectance",
@@ -27709,15 +27711,18 @@ class WeatherLauncherApp(QMainWindow):
             "165": "165 GHz — deep convection (ATMS)",
             "183-7": "183±7 GHz — low WV / convection",
             "183-3": "183±3 GHz — mid WV",
-            "37": "31 GHz — rain emission (ATMS)",
+            "183-1": "183±1 GHz — upper WV",
+            "37": "37 GHz — rain emission (ATMS: 31 GHz)",
             "23": "23.8 GHz — moisture / heavy rain",
-            # The conical imagers' V/H products: GMI, AMSR2, SSMIS through
-            # NASA PPS (Settings › Keys & AI). Without that registration they
-            # say so on the page rather than draw nothing.
-            "89pct": "89 GHz PCT — ice scattering (GMI/AMSR2/SSMIS)",
-            "color89": "89 GHz color (GMI/AMSR2/SSMIS)",
-            "37pct": "37 GHz PCT — low-level ring (GMI/AMSR2/SSMIS)",
-            "color37": "37 GHz color — RI ring (GMI/AMSR2/SSMIS)",
+            # The conical imagers' V/H products: GMI, AMSR3, WSF-M MWI and SSMIS
+            # through NASA PPS (Settings › Keys & AI). Without that registration
+            # they say so on the page rather than draw nothing.
+            "89H": "89 GHz H (GMI/AMSR3/MWI/SSMIS)",
+            "89pct": "89 GHz PCT — ice scattering (GMI/AMSR3/MWI/SSMIS)",
+            "color89": "89 GHz color (GMI/AMSR3/MWI/SSMIS)",
+            "37H": "37 GHz H (GMI/AMSR3/MWI/SSMIS)",
+            "37pct": "37 GHz PCT — low-level ring (GMI/AMSR3/MWI/SSMIS)",
+            "color37": "37 GHz color — RI ring (GMI/AMSR3/MWI/SSMIS)",
         }
 
         self.SATELLITES = {
@@ -32594,7 +32599,7 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
         # NASA PPS registration (the e-mail is the user AND the password) for
-        # FrostByte Microwave's conical imagers -- GMI, AMSR2, SSMIS. Named
+        # FrostByte Microwave's conical imagers -- GMI, AMSR3, MWI, SSMIS. Named
         # "credential" so fb_diag's denylist redacts it from a bundle.
         self.pps_credential = str(data.get("pps_credential", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
@@ -33406,7 +33411,7 @@ class WeatherLauncherApp(QMainWindow):
         if self.pps_credential:
             self.pps_status_label.setText(
                 "NASA PPS: ✓ registered — FrostByte Microwave can fetch "
-                "GMI, AMSR2 and SSMIS passes")
+                "GMI, AMSR3, MWI, SSMIS and MHS passes")
             self.pps_status_label.setStyleSheet(f"color:{C('success')};")
         else:
             self.pps_status_label.setText(
@@ -33760,7 +33765,8 @@ class WeatherLauncherApp(QMainWindow):
         pdesc = QLabel(
             "FrostByte draws its own microwave imagery from the satellites' "
             "brightness temperatures.\nATMS (NOAA-20/21, Suomi-NPP) needs no "
-            "account. The sharper conical imagers — GMI, AMSR2, SSMIS, with the\n"
+            "account. The sharper conical imagers — GMI, AMSR3, WSF-M MWI, SSMIS "
+            "(and MHS), with the\n"
             "89/37 GHz PCTs and color composites — come from NASA's Precipitation "
             "Processing System. Register free at\n"
             "https://registration.pps.eosdis.nasa.gov  and TICK \"Near-Realtime "

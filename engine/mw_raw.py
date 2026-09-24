@@ -20,7 +20,7 @@ Sources
          (noaa-nesdis-{snpp,n20,n21}-pds, ATMS-SDR + ATMS-SDR-GEO). No key;
          granules land ~6 min after the scan. 88.2 / 165.5 / 183 GHz at
          ~16 km, 23.8 / 31.4 GHz at ~74 km.
-  GPM 1C NASA PPS near-real-time 1C (common-calibrated Tb): GMI, AMSR2,
+  GPM 1C NASA PPS near-real-time 1C (common-calibrated Tb): GMI, AMSR3, MWI,
          SSMIS, ATMS, MHS. The sharp 89/91 and 37 GHz imagers. Needs a free
          PPS registration (the registered e-mail is both user and password);
          see mw_gpm.py.
@@ -123,17 +123,27 @@ PRODUCTS = {
                        "punch through as cold spots."),
     "23": dict(label="23.8 GHz", kind="rain", atms="23",
                desc="Water-vapor line: total column moisture and heavy rain."),
+    "183-1": dict(label="183±1 GHz", kind="wv", atms="183-1",
+                  desc="Upper-tropospheric water vapor; only the tallest "
+                       "convective towers reach it."),
+    "89H": dict(label="89 GHz H", kind="ice", atms=None,
+                desc="89 GHz horizontal: the ocean is radiatively cold, so "
+                     "ice scattering and low-level rain both stand out."),
+    "37H": dict(label="37 GHz H", kind="rain", atms=None,
+                desc="37 GHz horizontal: rain emission over the cold ocean "
+                     "-- the low-level rainbands and eyewall."),
 }
 # What the conical imagers (GMI / AMSR2 / SSMIS via NASA PPS, mw_gpm.py) can
 # make: a true V/H pair at 89 (SSMIS: 91) and 37 GHz.
-GPM_PRODUCTS = ("89", "89pct", "color89", "37", "37pct", "color37")
+GPM_PRODUCTS = ("89", "89H", "89pct", "color89", "37", "37H", "37pct",
+                "color37", "165", "183-1", "183-3", "183-7")
 RGB_PRODUCTS = ("color89", "color37")
 # The composites' key, in words: there is no scale for an RGB.
 RGB_KEY = {
     "color89": "red: deep convection (ice)  ·  cyan / green: low cloud, "
                "land  ·  blue: clear ocean",
     "color37": "cyan: rain, the low-level eyewall ring  ·  pink: deep "
-               "convection  ·  dark: clear ocean",
+               "convection  ·  dark: clear ocean  ·  white: land",
 }
 
 
@@ -634,7 +644,8 @@ def sensor_of(platform):
         return "ATMS"
     try:
         import mw_gpm
-        return mw_gpm.PLATFORMS[platform][0]
+        s = mw_gpm.PLATFORMS[platform][0]
+        return mw_gpm.SENSOR_NAME.get(s, s)
     except (ImportError, KeyError):
         return ""
 
@@ -642,7 +653,11 @@ def sensor_of(platform):
 def can_make(platform, product):
     if platform in ATMS_PLATFORMS:
         return bool((PRODUCTS.get(product) or {}).get("atms"))
-    return product in GPM_PRODUCTS
+    try:
+        import mw_gpm
+        return product in mw_gpm.makes(mw_gpm.PLATFORMS[platform][0])
+    except (ImportError, KeyError):
+        return False
 
 
 def load_pass(p, half_deg=7.0):
@@ -656,7 +671,7 @@ def load_pass(p, half_deg=7.0):
                           half_deg=half_deg)
     if sw is None and datetime.now(UTC) - p["closest"] < timedelta(hours=6):
         # NRT 1C files lag the pass by an hour or more (whole orbits for
-        # AMSR2 and SSMIS): not there yet is not a miss.
+        # AMSR3 and SSMIS): not there yet is not a miss.
         raise NotYet(f"{p['platform']} {p['closest']:%H:%M}Z is not on PPS yet")
     return sw
 
@@ -685,13 +700,16 @@ def product_label(sw, product):
     """The product as this sensor makes it: SSMIS's '89' is its 91 GHz."""
     if _is_gpm(sw):
         import mw_gpm
-        band = mw_gpm.PRODUCT_BAND[product]
+        single = mw_gpm.SINGLES.get(sw.get("pps_sensor", sw["sensor"]), {})
+        band = mw_gpm.PRODUCT_BAND.get(product)
+        if product in single and (band is None or band not in sw["bands"]):
+            return single[product][2]
         base = mw_gpm.BAND_LABEL[sw["sensor"]][band]
         tail = {"pct": " PCT", "color": " color"}
         for k, t in tail.items():
             if k in product:
                 return base + t
-        return base + " V"
+        return base + (" H" if product.endswith("H") else " V")
     return PRODUCTS[product]["label"]
 
 
@@ -745,7 +763,10 @@ def set_look(look):
 SOURCES = {
     "ATMS": "NOAA/NESDIS JPSS · NOAA Open Data",
     "GMI": "NASA/JAXA GPM · NASA PPS",
+    "AMSR3": "JAXA GOSAT-GW · NASA PPS",
+    "MWI": "USSF WSF-M · NASA PPS",
     "AMSR2": "JAXA GCOM-W1 · NASA PPS",
+    "MHS": "EUMETSAT MetOp · NASA PPS",
     "SSMIS": "DMSP · NASA PPS",
 }
 
@@ -1004,7 +1025,7 @@ def build(sid, products, hours=36, max_passes=18, half_deg=6.0,
     if not passes and products and not any(
             (PRODUCTS[x] or {}).get("atms") for x in products) \
             and not gpm_ready():
-        why = ("the PCTs and color composites come from GMI, AMSR2 and "
+        why = ("the PCTs and color composites come from GMI, AMSR3, MWI and "
                "SSMIS -- add a NASA PPS registration in Settings > Keys & AI")
         _emit("MWPLAN", [])
         _emit("MWDONE", {"n": 0, "why": why})
@@ -1018,17 +1039,20 @@ def build(sid, products, hours=36, max_passes=18, half_deg=6.0,
         if stop is not None and stop():
             break
         stem = _pass_stem(p)
-        miss = os.path.join(CACHE_DIR, "renders", sid, f"{stem}.miss")
-        if os.path.isfile(miss):
-            _emit("MWSKIP", {"platform": p["platform"],
-                             "time": p["closest"].strftime("%Y-%m-%dT%H:%M:%S"),
+        plan_t = p["closest"].strftime("%Y-%m-%dT%H:%M:%S")
+        # Misses are remembered PER PRODUCT: a pass can have one product and
+        # not another (DMSP F17's 37 GHz V channel is dead; its 91 GHz is
+        # fine), and a pass-wide marker once wrote off the good ones too.
+        def _miss(prod):
+            return os.path.join(CACHE_DIR, "renders", sid, f"{stem}.{prod}.miss")
+        wanted = [x for x in products if can_make(p["platform"], x)]
+        live = [x for x in wanted if not os.path.isfile(_miss(x))]
+        if wanted and not live:
+            _emit("MWSKIP", {"platform": p["platform"], "time": plan_t,
                              "why": "cached miss"})
             continue
-        plan_t = p["closest"].strftime("%Y-%m-%dT%H:%M:%S")
         todo, have = [], []
-        for prod in products:
-            if not can_make(p["platform"], prod):
-                continue
+        for prod in live:
             png = os.path.join(render_dir(sid, look, prod), stem + ".png")
             meta = png[:-4] + ".json"
             hit = _cached_render(render_dir(sid, look, prod), p)
@@ -1058,21 +1082,21 @@ def build(sid, products, hours=36, max_passes=18, half_deg=6.0,
                              "why": f"{type(e).__name__}: {e}"})
             continue
         if sw is None:
-            _mark_miss(miss, "no granules crossed the box", p["closest"])
+            for x in live:
+                _mark_miss(_miss(x), "no granules crossed the box", p["closest"])
             _emit("MWSKIP", {"platform": p["platform"], "time": when,
                              "why": "no granules crossed the box"})
             continue
         lats, lons = grid_box(p["lat"], p["lon"], half_deg)
         under = ir_underlay(lats, lons, sw["time"])
+        drew = False
         for prod, png, meta in todo:
             field = product_grid(sw, prod, lats, lons)
             if field is None:
                 continue                    # this sensor does not make it
             if not has_data(field) or coverage(field) < MIN_CORE_COVERAGE:
-                _mark_miss(miss, "the swath missed the storm", p["closest"])
-                _emit("MWSKIP", {"platform": p["platform"], "time": when,
-                                 "why": "the swath missed the storm"})
-                break
+                _mark_miss(_miss(prod), "no data over the storm", p["closest"])
+                continue
             info = render_pass(sw, prod, png, sid, name, p["lat"], p["lon"],
                                half_deg, grid=(lats, lons, field),
                                underlay=under)
@@ -1085,6 +1109,10 @@ def build(sid, products, hours=36, max_passes=18, half_deg=6.0,
             info["plan_time"] = plan_t
             _emit("MWPASS", info)
             done.append(info)
+            drew = True
+        if not drew and not have:
+            _emit("MWSKIP", {"platform": p["platform"], "time": when,
+                             "why": "the swath missed the storm"})
     _emit("MWDONE", {"n": len(done)})
     prune_cache()
     return done
@@ -1159,7 +1187,7 @@ def render_latest(sid, product, out_path, hours=36, min_core=0.5,
         print(f"SCRIPT FAILED: unknown microwave product '{product}'.")
         return None
     if not (PRODUCTS[product] or {}).get("atms") and not gpm_ready():
-        print(f"SCRIPT FAILED: '{product}' comes from GMI, AMSR2 and SSMIS "
+        print(f"SCRIPT FAILED: '{product}' comes from GMI, AMSR3, MWI and SSMIS "
               f"(ATMS has no V/H pair) -- add a NASA PPS registration in "
               f"Settings > Keys & AI.")
         return None

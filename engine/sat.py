@@ -9485,7 +9485,7 @@ if __name__ == "__main__":
         if not st:
             print(f"No active NRL tcweb storm matches '{args.storm}'.")
             sys.exit(1)
-        rows = sat_tcweb.available_products(st["id"])
+        rows = sat_tcweb.available_products(st["id"], skip_frostbyte=True)
         print(f"MWSTORM {st['id']}|{st.get('name', '')}", flush=True)
         for r in rows:
             print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"

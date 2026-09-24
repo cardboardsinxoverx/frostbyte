@@ -10383,7 +10383,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         if hit is not None and time.monotonic() - hit[0] < self._MW_LIST_TTL_S:
             return hit[1]
         recs = T.recent_products(sid, product, platform=platform,
-                                 limit=self._MW_MAX_PASSES)
+                                 limit=self._MW_MAX_PASSES,
+                                 skip_frostbyte=True)
         if recs:                          # a failed query is not an answer
             cache[key] = (time.monotonic(), recs)
         return recs
@@ -10407,7 +10408,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _run():
             try:
-                rows = T.available_products(sid)
+                rows = T.available_products(sid, skip_frostbyte=True)
             except Exception:                                # noqa: BLE001
                 return
             prods = []
