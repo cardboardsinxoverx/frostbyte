@@ -14654,6 +14654,8 @@ class ZoomPanImage(QWidget):
         self._ov = None
         # The frame's GLM flashes (fb_nexrad_glm.frame_flashes), or None.
         self._glm = None
+        # GR placefiles over the frame (fb_placefile_paint layers), or None.
+        self._places = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14753,7 +14755,37 @@ class ZoomPanImage(QWidget):
         self._pix = None
         self._ov = None
         self._glm = None
+        self._places = None
         self.update()
+
+    def set_places(self, layers):
+        """The placefiles drawn over the frame on screen (None/[]: none)."""
+        layers = layers or None
+        if layers is self._places:
+            return
+        self._places = layers
+        self.update()
+
+    def places(self):
+        return self._places
+
+    def places_at(self, pos):
+        """The hover text of the placefile items under pane point `pos`, or
+        "" -- GR's hover notes (a spotter's name and report time, a storm's
+        attributes, a warning track's id)."""
+        if not self._places or self._ov is None or self._pix is None \
+                or self._pix.isNull():
+            return ""
+        p = self._placement()
+        if p is None:
+            return ""
+        scale, ox, oy, _dw, _dh = p
+        s = scale * (self._pix.width() / self._ov.W if self._ov.W else 1.0)
+        import fb_placefile_paint
+        from PyQt6.QtGui import QTransform
+        return fb_placefile_paint.hover_at(
+            self._places, QTransform(s, 0.0, 0.0, s, ox, oy),
+            float(pos.x()), float(pos.y()))
 
     def set_glm(self, glm):
         """The lightning drawn over the frame on screen (None: none)."""
@@ -14873,7 +14905,7 @@ class ZoomPanImage(QWidget):
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
-                moving=self.moving, glm=self._glm)
+                moving=self.moving, glm=self._glm, places=self._places)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15032,7 +15064,8 @@ class ZoomPanImage(QWidget):
         # is: the product, its id and expiry, what it warns of. Anywhere
         # else, the pane's own tooltip (the house gesture).
         if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
-            text = self.hazards_at(ev.pos())
+            text = "\n\n".join(t for t in (self.places_at(ev.pos()),
+                                           self.hazards_at(ev.pos())) if t)
             if text:
                 from PyQt6.QtWidgets import QToolTip
                 QToolTip.showText(ev.globalPos(), text, self,
@@ -15265,6 +15298,7 @@ class _NexradLinkedPane:
         _place_pane_tag(self.img, self.tag)
         if path == self.shown:
             self.img.set_glm(self.owner.glm_for(path, valid))
+            self.img.set_places(self.owner.places_for(path, valid))
             return
         pm = self.pix.get(path)
         if pm is None:
@@ -15278,6 +15312,7 @@ class _NexradLinkedPane:
         self.shown = path
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self.img.set_glm(self.owner.glm_for(path, valid))
+        self.img.set_places(self.owner.places_for(path, valid))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -15410,6 +15445,13 @@ class NexradSiteViewer(QWidget):
         self._glm_timer.setInterval(600)
         self._glm_timer.timeout.connect(self._glm_kick)
         self._glm_landed.connect(self._glm_arrived)
+        # GR placefiles over every pane (fb_placefile): each file read again
+        # on its own Refresh, only while this pane is on screen, and laid on
+        # live like the lightning. The launcher hands over the saved list.
+        import fb_placefile_gui
+        self._pf = fb_placefile_gui.PlacefileFeeds(visible=self.isVisible,
+                                                   parent=self)
+        self._pf.updated.connect(self._pf_repaint)
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
         self._auto_timer.timeout.connect(self._tick)
@@ -15540,6 +15582,11 @@ class NexradSiteViewer(QWidget):
                                      "font-size:10px; background:#000;")
         self._glm_note.hide()
         row.addWidget(self._glm_note)
+        self._pf_note = QLabel("")
+        self._pf_note.setStyleSheet("color:#7fdbff; font-family:monospace;"
+                                    "font-size:10px; background:#000;")
+        self._pf_note.hide()
+        row.addWidget(self._pf_note)
         bv.addLayout(row)
         v.addWidget(bar)
 
@@ -16147,7 +16194,8 @@ class NexradSiteViewer(QWidget):
                     view, fill = (1.0, 0.5, 0.5), True
                 cells.append({"rect": rect, "path": fpath, "floor": floor,
                               "view": view, "fill": fill,
-                              "glm": self.glm_for(fpath, fvalid)})
+                              "glm": self.glm_for(fpath, fvalid),
+                              "places": self.places_for(fpath, fvalid)})
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
             except (TypeError, ValueError):
@@ -16296,6 +16344,35 @@ class NexradSiteViewer(QWidget):
             if n else f"⚡ GLM {bird} · no flashes in the loop")
         self._glm_repaint()
 
+    # ---- GR placefiles ---------------------------------------------------
+    def placefile_feeds(self):
+        """The fb_placefile_gui.PlacefileFeeds behind the panes."""
+        return self._pf
+
+    def set_placefiles(self, entries):
+        """The manager's list ([{"url", "title", "on"}]): what is drawn."""
+        self._pf.set_entries(entries)
+
+    def places_for(self, path, valid_iso):
+        """A frame's placefile layers (fb_placefile_paint), or None."""
+        if not path or not self._pf.active():
+            return None
+        ov = _nexrad_view().Overlay.for_frame(path)
+        geo = getattr(ov, "geo", None) if ov is not None else None
+        return self._pf.layers_for(geo, valid_iso) or None
+
+    def _pf_repaint(self):
+        """A placefile landed (or the list changed): every pane redrawn with
+        what its frame shows now, and the bar's note."""
+        note = self._pf.note()
+        self._pf_note.setText(note)
+        self._pf_note.setVisible(bool(note))
+        cur = self.current_frame()
+        self._img.set_places(self.places_for(cur[1], cur[0]) if cur else None)
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_places(self.places_for(got[1], got[0]) if got else None)
+
     def _glm_repaint(self):
         """Hand every pane the flashes for the frame it has up."""
         cur = self.current_frame()
@@ -16339,6 +16416,7 @@ class NexradSiteViewer(QWidget):
             # own size over whatever the zoom does to the map.
             self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
             self._img.set_glm(self.glm_for(path, valid))
+            self._img.set_places(self.places_for(path, valid))
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
@@ -27096,6 +27174,10 @@ class WeatherLauncherApp(QMainWindow):
         _glm_sw = getattr(self, "radar_nexrad_glm", None)
         if _glm_sw is not None:
             self.nexrad_viewer.set_glm(_glm_sw.isChecked())
+        self.nexrad_viewer.set_placefiles(
+            getattr(self, "_radar_placefiles", None) or [])
+        self.nexrad_viewer.placefile_feeds().updated.connect(
+            self._nexrad_placefiles_status)
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -29261,6 +29343,19 @@ class WeatherLauncherApp(QMainWindow):
             "the pane's foot. On every pane; saved loops carry it.")
         self.radar_nexrad_glm.toggled.connect(self._on_nexrad_glm)
         orow.addWidget(self.radar_nexrad_glm)
+        # GRLevelX placefiles (fb_placefile): Spotter Network, IEM's storm
+        # attributes and warning tracks, any chaser or station feed, laid
+        # over every pane live like the lightning. The manager adds, flips
+        # and removes them; the list is saved with the other settings.
+        self.radar_nexrad_pf_btn = _btn("📍 Placefiles…",
+                                        self._open_nexrad_placefiles,
+                                        width=110, kind="outline")
+        self.radar_nexrad_pf_btn.setToolTip(
+            "GR placefiles over the scans: add one by URL (or pick a public "
+            "feed), switch it on or off, remove it. Each is read again on its "
+            "own refresh interval while the pane is on screen; point at an "
+            "item for its note.")
+        orow.addWidget(self.radar_nexrad_pf_btn)
         # Supercell Wx's threshold: gates under the floor come off the
         # picture, in the picked product's own unit -- dBZ on reflectivity,
         # knots of |V| on velocity, ρhv on CC... Each family keeps its own
@@ -29766,6 +29861,62 @@ class WeatherLauncherApp(QMainWindow):
         viewer = getattr(self, "nexrad_viewer", None)
         if viewer is not None:
             viewer.set_glm(on)
+
+    def _open_nexrad_placefiles(self):
+        """The placefile manager (fb_placefile_gui), one window, raised if
+        it is already open."""
+        dlg = getattr(self, "_nexrad_pf_dlg", None)
+        if dlg is not None:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        import fb_placefile_gui
+        viewer = getattr(self, "nexrad_viewer", None)
+        feeds = viewer.placefile_feeds() if viewer is not None else None
+        dlg = fb_placefile_gui.PlacefileManager(
+            getattr(self, "_radar_placefiles", None) or [],
+            status_fn=feeds.status if feeds is not None else None,
+            parent=self)
+        dlg.changed.connect(self._on_nexrad_placefiles)
+        dlg.finished.connect(
+            lambda _r: setattr(self, "_nexrad_pf_dlg", None))
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._nexrad_pf_dlg = dlg
+        if feeds is not None:
+            dlg.refresh_status(feeds.titles())
+        dlg.show()
+
+    def _on_nexrad_placefiles(self, entries):
+        """The manager changed the list: the pane takes it, settings keep
+        it (titles learned from the files ride along for next time)."""
+        import fb_placefile
+        entries = fb_placefile.clean_entries(entries)
+        self._radar_placefiles = entries
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_placefiles(entries)
+        self._nexrad_save_placefiles()
+
+    def _nexrad_save_placefiles(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        titles = (viewer.placefile_feeds().titles()
+                  if viewer is not None else {})
+        out = [dict(e, title=e.get("title") or titles.get(e["url"], ""))
+               for e in getattr(self, "_radar_placefiles", None) or []]
+        try:
+            self._update_config(radar_placefiles=out)
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def _nexrad_placefiles_status(self):
+        dlg = getattr(self, "_nexrad_pf_dlg", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if dlg is not None and viewer is not None:
+            try:
+                dlg.refresh_status(viewer.placefile_feeds().titles())
+            except RuntimeError:
+                self._nexrad_pf_dlg = None     # closed under us
 
     def _nexrad_panes_reload(self, refresh=False):
         """Load the linked panes (dual / quad) the way _nexrad_panel_reload
@@ -33631,6 +33782,16 @@ class WeatherLauncherApp(QMainWindow):
             (saved[k] if k < len(saved) and (saved[k] in codes
                                               or _nexrad_l2(saved[k]))
              else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
+        # GR placefiles over the NEXRAD pane (fb_placefile): the manager's
+        # list, [{"url", "title", "on"}].
+        try:
+            import fb_placefile
+            self._radar_placefiles = fb_placefile.clean_entries(
+                data.get("radar_placefiles"))
+        except Exception:                                # noqa: BLE001
+            self._radar_placefiles = []
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_placefiles(self._radar_placefiles)
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
         vals = data.get("radar_nexrad_thr_vals")

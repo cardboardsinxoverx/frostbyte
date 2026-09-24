@@ -969,12 +969,13 @@ _SCREEN_SPRITES = SpriteCache()
 
 def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
           smooth=True, sprites=None, slack=FILL_SLACK, moving=False,
-          glm=None):
+          glm=None, places=None):
     """Paint the pane: black, the frame's visible slice at the view, then the
     overlay. `pix` is a QPixmap on screen or a QImage in a save. `moving`:
     the view is mid-glide or mid-drag, so the map's lines and the towns are
     carried over from the last settled view rather than worked out again.
     `glm`: the frame's lightning (fb_nexrad_glm.frame_flashes), or None.
+    `places`: GR placefile layers (fb_placefile_paint), or None.
     Returns the frame's placement, or None when there was no frame."""
     p.fillRect(QRectF(0.0, 0.0, w, h), QColor("#000000"))
     if pix is None or pix.isNull():
@@ -1009,6 +1010,9 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
     if ov.basemap is not None:
         _paint_map(p, ov.basemap, tr, w, h, sprites, zoom, moving)
     _paint_items(p, ov, tr, w, h, sprites, zoom, moving)
+    if places:
+        import fb_placefile_paint
+        fb_placefile_paint.paint(p, places, tr, w, h)
     if glm is not None:
         _paint_glm(p, glm, tr, w, h)
     _paint_chrome(p, ov, w, h, sprites)
@@ -1039,7 +1043,7 @@ def load_base(path, floor=None):
 
 def compose(cells, size, k=1.0, sprites=None):
     """One saved frame: `cells` are (x, y, w, h, base QImage, Overlay or
-    None, (zoom, cx, cy), fill[, glm]) in the layout's logical px, `size`
+    None, (zoom, cx, cy), fill[, glm[, places]]) in the layout's logical px, `size`
     the layout's (w, h). Drawn at device pixel ratio `k`."""
     lw, lh = size
     img = QImage(max(2, int(round(lw * k))), max(2, int(round(lh * k))),
@@ -1052,12 +1056,13 @@ def compose(cells, size, k=1.0, sprites=None):
     for cell in cells:
         x, y, w, h, base, ov, view, fill = cell[:8]
         glm = cell[8] if len(cell) > 8 else None
+        places = cell[9] if len(cell) > 9 else None
         p.save()
         p.translate(x, y)
         p.setClipRect(QRectF(0.0, 0.0, w, h))
         z, cx, cy = view
         paint(p, w, h, base, ov, z, cx, cy, fill,
-              smooth=z <= 4.0, sprites=sprites, glm=glm)
+              smooth=z <= 4.0, sprites=sprites, glm=glm, places=places)
         p.restore()
     p.end()
     return img
@@ -1086,7 +1091,8 @@ def frame_image(frame, size, k=1.0, sprites=None):
         x, y, w, h = c["rect"]
         cells.append((x, y, w, h, base, Overlay.for_frame(c["path"]),
                       tuple(c.get("view") or (1.0, 0.5, 0.5)),
-                      bool(c.get("fill", True)), c.get("glm")))
+                      bool(c.get("fill", True)), c.get("glm"),
+                      c.get("places")))
     if not cells:
         return None
     return compose(cells, size, k, sprites)
