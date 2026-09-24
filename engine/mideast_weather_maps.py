@@ -611,8 +611,11 @@ def fetch_meteosat_wv():
                         "falling back to RH-simulated WV.", e)
         return None, None
     try:
-        logging.info("Fetching real Meteosat IODC 6.2µm WV (SEVIRI WV_062) for "
-                     "the Middle East background overlay...")
+        # SEVIRI has no 6.9 um: the mid chart has always drawn WV_062, the
+        # lower-band chart (500wvlo) draws WV_073.
+        chan = wm.wv_seviri_channel()
+        logging.info("Fetching real Meteosat IODC WV (SEVIRI %s) for "
+                     "the Middle East background overlay...", chan)
         # Same slot arithmetic as sat.py's EUMETSAT dispatcher: EUMETSAT posts
         # with latency, so target the 15-min repeat cycle ~65 min ago.
         # fetch_seviri itself searches a (slot-25min, slot+5min) window.
@@ -620,7 +623,7 @@ def fetch_meteosat_wv():
         slot = safe_time.replace(minute=(safe_time.minute // 15) * 15,
                                  second=0, microsecond=0)
         try:
-            ds, var, valid = sat.fetch_seviri(slot, 'WV_062', is_iodc=True)
+            ds, var, valid = sat.fetch_seviri(slot, chan, is_iodc=True)
         except RuntimeError as e:
             # One retry a slot earlier ONLY for an empty catalog window
             # (publication lag). A 403 is already handled INSIDE fetch_seviri
@@ -630,7 +633,7 @@ def fetch_meteosat_wv():
                 logging.warning("No IODC product in the newest slot; trying "
                                 "one repeat cycle earlier...")
                 ds, var, valid = sat.fetch_seviri(slot - timedelta(minutes=15),
-                                                  'WV_062', is_iodc=True)
+                                                  chan, is_iodc=True)
             else:
                 raise
 
@@ -656,13 +659,13 @@ def fetch_meteosat_wv():
         x_m = x_full[::2][:arr.shape[1]]
         y_m = y_full[::2][:arr.shape[0]]
 
-        # Radiance -> brightness temperature (°C) with the same SEVIRI WV_062
+        # Radiance -> brightness temperature (°C) with the same SEVIRI
         # Planck constants sat.py uses. Magnitude-triggered: fetch_seviri stamps
         # units='K' onto radiance when units are missing, so trusting units
         # would skip the calibration and hand the map ~-196°C fields.
         if np.nanmax(arr) < 200:
             c1, c2 = 1.19104e-5, 1.43877
-            nu, a, b = 1598.566, 0.9991, 1.321     # WV_062
+            nu, a, b = sat.SEVIRI_PLANCK[chan]
             arr_safe = np.where(arr <= 0.01, np.nan, arr)
             tb_k = ((c2 * nu) / np.log((c1 * nu ** 3) / arr_safe + 1) - b) / a
             arr_c = tb_k - 273.15
@@ -682,7 +685,7 @@ def fetch_meteosat_wv():
                      valid.strftime('%Y-%m-%d %H%MZ'), sublon)
         # EUMETSAT pixels are going on the map -> engine draws the para. 6 credit.
         wm._EUMETSAT_IN_FRAME = True
-        wm.fb_banner.note_source('METEOSAT IODC WV_062')
+        wm.fb_banner.note_source(f'METEOSAT IODC {chan}')
         return sat_ds, sat_var
     except Exception as e:
         logging.warning("Meteosat WV fetch failed (%s); falling back to "

@@ -502,13 +502,13 @@ def fetch_himawari_wv():
                         "falling back to RH-simulated WV.", e)
         return None, None
     try:
-        logging.info("Fetching real Himawari-9 6.9µm WV (ISatSS M1C09) for "
-                     "the West Pacific background overlay...")
-        arr_c, extent_m, tslot = sat.load_himawari_isatss(9)
+        logging.info("Fetching real Himawari-9 WV (ISatSS M1C%02d) for "
+                     "the West Pacific background overlay...", wm.WV_BAND)
+        arr_c, extent_m, tslot = sat.load_himawari_isatss(wm.WV_BAND)
         ds, var = sat.isatss_to_dataarray(arr_c, extent_m, tslot=tslot)
         logging.info("✅ Himawari-9 WV fetched (@ %s).",
                      tslot.strftime('%Y-%m-%d %H%MZ'))
-        wm.fb_banner.note_source('HIMAWARI-9 WV')
+        wm.fb_banner.note_source(f'HIMAWARI-9 B{wm.WV_BAND:02d} WV')
         return ds, var
     except Exception as e:
         logging.warning("Himawari WV fetch failed (%s); falling back to "

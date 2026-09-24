@@ -4209,6 +4209,8 @@ HIMAWARI_ISATSS_BUCKET = "noaa-himawari9/AHI-L2-FLDK-ISatSS"
 # product_code -> (ISatSS channel token, human wavelength). Tokens follow NATIVE
 # AHI band numbering (M1C03=0.64um vis, M1C09=6.9um WV, M1C13=10.4, M1C14=11.2).
 HIMAWARI_ISATSS_CHAN = {2: ("M1C03", "0.64\u00b5m"), 9: ("M1C09", "6.9\u00b5m"), 14: ("M1C14", "11.2\u00b5m"),
+                        # the upper and lower WV bands, for weather_maps' 500wvup / 500wvlo
+                        8: ("M1C08", "6.2\u00b5m"), 10: ("M1C10", "7.3\u00b5m"),
                         13: ("M1C13", "10.4\u00b5m"), 114: ("M1C14", "11.2\u00b5m"),  # 114 = Dvorak BD IR
                         5: ("M1C05", "1.6\u00b5m"),   # Snow/Ice (reflective)
                         6: ("M1C06", "2.3\u00b5m"),   # Cloud Particle Size (reflective)
@@ -6466,10 +6468,12 @@ def _composite_fetch_seviri(product_code, offset=0, anchor_time=None):
     except ImportError:
         raise ImportError("eumdac required for the Meteosat composite side. "
                           "Run 'pip install eumdac' (and set EUMETSAT_KEY/SECRET).")
-    channel = {2: 'VIS006', 5: 'IR_016', 9: 'WV_062', 12: 'IR_097',
-               14: 'IR_108', 114: 'IR_108'}.get(product_code)   # 114 = Dvorak BD
+    # SEVIRI has no 6.9 um band: ABI's mid WV (9) has always been matched to
+    # WV_062, and the upper (8) takes it too; the lower (10) is WV_073.
+    channel = {2: 'VIS006', 5: 'IR_016', 8: 'WV_062', 9: 'WV_062', 10: 'WV_073',
+               12: 'IR_097', 14: 'IR_108', 114: 'IR_108'}.get(product_code)   # 114 = Dvorak BD
     if channel is None:
-        raise ValueError(f"Meteosat composite side supports products 2/5/9/12/14/114, "
+        raise ValueError(f"Meteosat composite side supports products 2/5/8/9/10/12/14/114, "
                          f"not {product_code} (RGB composites are GOES-GOES only).")
 
     # SEVIRI full disk repeats every 15 min; steer the catalog search back per
@@ -6551,11 +6555,11 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     overrides the sector's default framing (e.g. to match a caller's map extent);
     it must stay within the sector's feed coverage. Returned `extent` is
     [lon_min, lon_max, lat_min, lat_max]."""
-    goes_channels = {2: "02", 4: "04", 5: "05", 6: "06", 9: "09", 12: "12",
-                     14: "14", 114: "14"}      # 114 = Dvorak BD (ch 14 data)
+    goes_channels = {2: "02", 4: "04", 5: "05", 6: "06", 8: "08", 9: "09",
+                     10: "10", 12: "12", 14: "14", 114: "14"}   # 114 = Dvorak BD (ch 14 data)
     channel_str = goes_channels.get(product_code)
     if channel_str is None:
-        raise ValueError(f"Composite single-band supports 2/4/5/6/9/12/14/114, "
+        raise ValueError(f"Composite single-band supports 2/4/5/6/8/9/10/12/14/114, "
                          f"not {product_code} (RGBs go through build_composite_rgb_grid).")
     cfg = COMPOSITE_SECTORS.get(sector, COMPOSITE_SECTORS['composite_conus'])
     scan = cfg['scan']

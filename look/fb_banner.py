@@ -522,6 +522,14 @@ def _wrap_rows(fig, text, avail, sizes):
     return [text], sizes[-1]
 
 
+
+def _caps(text):
+    """Upper-case for the banner, keeping micrometers as µm: 'µ'.upper() is
+    the Greek capital Mu, which prints as an M -- '(7.3µm)' came out
+    '(7.3MM)'."""
+    return ((text or '').upper().replace('\u039cM', '\u00b5m')
+            .replace('\u039c', '\u00b5'))
+
 def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
                 accent=BANNER_ACCENT, map_top=None, top=0.995,
                 byline="created by: Evan J. Lane", h_in=None, min_in=0.95,
@@ -621,7 +629,7 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
 
     # --- Title bar (cyan gloss) ---
     _bar(fig, bar_x0, title_y, bar_w, title_h, accent, shine_alpha=0.60, shine_y=0.97)
-    main = (title or '').upper()
+    main = _caps(title)
     avail = (in_r - gap_x) - text_x
     ts_full = max(9, int(round(min(0.41 * 0.62 * full_pt, 0.62 * title_h * fh * 72))))
     ts = ts_full
@@ -659,7 +667,7 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     #     than the list being truncated: a six-source chip is wide and small, a
     #     one-source chip looks exactly as it always did. ---
     byline_x = in_r - gap_x
-    sub = (sub_text or '').upper()
+    sub = _caps(sub_text)
     if stamp:
         chip = str(stamp).upper()
         cs = max(8, min(ss, int(round(0.29 * 0.38 * full_pt))))

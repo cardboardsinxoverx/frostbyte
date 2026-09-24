@@ -165,6 +165,22 @@ def _snow_runner(pipe, prefix, sub):
     return run
 
 
+# The 500wv chart in the other two water-vapor bands (weather_maps.WV_BANDS):
+# the engine's OWN run_500wv, with the band switched for the one chart, so
+# each region keeps its bird, its title and its file tag.
+WV_EXTRA = {
+    '500wvup': (8, 'Upper-level WV (6.2 um) + 500mb heights / vort max'),
+    '500wvlo': (10, 'Low-level WV (7.3 um) + 500mb heights / vort max'),
+}
+
+
+def _wv_runner(run_500wv, band):
+    def run():
+        import weather_maps as wm
+        return wm.run_wv_band(band, run_500wv)
+    return run
+
+
 def _runner(pipe, prefix, spec):
     level, variable, cmap, tail, cb_label, levels, _help = spec
 
@@ -188,6 +204,10 @@ def register(commands, pipe, prefix):
     for sub in SNOW_EXTRA:
         if sub not in commands:
             commands[sub] = _snow_runner(pipe, prefix, sub)
+    if '500wv' in commands:
+        for sub, (band, _help) in WV_EXTRA.items():
+            if sub not in commands:
+                commands[sub] = _wv_runner(commands['500wv'], band)
     return commands
 
 
@@ -199,4 +219,6 @@ def parser_entries(have=()):
             + [(sub, spec[1]) for sub, spec in GEOS_EXTRA.items()
                if sub not in set(have)]
             + [(sub, spec[3]) for sub, spec in SNOW_EXTRA.items()
+               if sub not in set(have)]
+            + [(sub, spec[1]) for sub, spec in WV_EXTRA.items()
                if sub not in set(have)])

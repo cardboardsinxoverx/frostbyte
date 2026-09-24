@@ -491,18 +491,18 @@ def fetch_goes_ch9_atl():
     covers the tropical Atlantic / MDR that the engine's CONUS-sector fetch
     misses. Returns (ds, var) in the same shape as ``wm.fetch_goes_ch9`` so
     ``generate_upper_air_map`` can plot it unchanged."""
-    logging.info("Fetching real GOES-East Ch 9 Water Vapor (Full Disk)...")
+    logging.info(f"Fetching real GOES-East Ch {wm.WV_BAND} Water Vapor (Full Disk)...")
     try:
         import metpy  # noqa: F401  (parse_cf accessor)
         cat = TDSCatalog('https://thredds.ucar.edu/thredds/catalog/satellite/goes/'
-                         'east/products/CloudAndMoistureImagery/FullDisk/Channel09/'
+                         f'east/products/CloudAndMoistureImagery/FullDisk/Channel{wm.wv_goes_channel()}/'
                          'current/catalog.xml')
         datasets = sorted(list(cat.datasets.values()), key=lambda d: d.name)
         latest_url = datasets[-1].access_urls['OPeNDAP']
         ds = xr.open_dataset(latest_url).metpy.parse_cf()
         var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
         logging.info("✅ GOES-East Full Disk WV fetched.")
-        wm.fb_banner.note_source('GOES-EAST CH9 WV')
+        wm.fb_banner.note_source(f'GOES-EAST CH{wm.WV_BAND} WV')
         return ds, var
     except Exception as e:
         logging.error(f"Failed to fetch GOES-East Full Disk WV: {e}")

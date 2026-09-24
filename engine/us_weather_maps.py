@@ -771,17 +771,17 @@ def fetch_goes_wv():
     try:
         import metpy  # noqa: F401  (parse_cf accessor)
         import xarray as xr
-        logging.info("Fetching real %s Ch 9 Water Vapor (Full Disk) for the "
-                     "%s background overlay...", name, SECTOR_LABEL)
+        logging.info("Fetching real %s Ch %d Water Vapor (Full Disk) for the "
+                     "%s background overlay...", name, wm.WV_BAND, SECTOR_LABEL)
         cat = TDSCatalog(f'https://thredds.ucar.edu/thredds/catalog/satellite/goes/'
                          f'{side}/products/CloudAndMoistureImagery/FullDisk/'
-                         f'Channel09/current/catalog.xml')
+                         f'Channel{wm.wv_goes_channel()}/current/catalog.xml')
         datasets = sorted(list(cat.datasets.values()), key=lambda d: d.name)
         latest_url = datasets[-1].access_urls['OPeNDAP']
         ds = xr.open_dataset(latest_url).metpy.parse_cf()
         var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
         logging.info("✅ %s Full Disk WV fetched.", name)
-        wm.fb_banner.note_source(f'{name.upper()} CH9 WV')
+        wm.fb_banner.note_source(f'{name.upper()} CH{wm.WV_BAND} WV')
         return ds, var
     except Exception as e:
         logging.warning("%s WV fetch failed (%s); falling back to "

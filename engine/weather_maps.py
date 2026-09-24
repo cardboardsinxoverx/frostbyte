@@ -9835,9 +9835,103 @@ def _finish_composite(sector, result):
     # a grid actually came back, since every bail-out above returns None and the
     # chart then falls through to the single bird or the RH simulation.
     if result is not None:
-        fb_banner.note_source('GOES + METEOSAT CH9 WV' if _EUMETSAT_IN_FRAME
-                              else 'GOES CH9 WV COMPOSITE')
+        fb_banner.note_source(f'GOES + METEOSAT CH{WV_BAND} WV' if _EUMETSAT_IN_FRAME
+                              else f'GOES CH{WV_BAND} WV COMPOSITE')
     return result
+
+
+# THE WATER-VAPOR BAND the 500wv chart's satellite background is drawn in
+# (Evan, 2026-09-24: "i wanted upper and lower water vapor options on the
+# satellite product"). ABI numbering, which AHI shares: 8 = upper (6.2 um),
+# 9 = mid (6.9 um, the chart it always was), 10 = lower (7.3 um). Every WV
+# fetcher -- the composite, the single bird, each region's own fetch_goes_ch9
+# -- reads this, so ONE subcommand (500wvup / 500wvlo) picks the band for all
+# of them; run_wv_band sets it for the length of one chart.
+#
+# The last column is the level whose RH stands in for the band when no bird
+# is in the frame (forecast hours, archive hours, the polar/EU regions): about
+# where each band's weighting function peaks in a moist column.
+#
+# The last column is the CLEAR-AIR half of the enhancement (the red, yellow,
+# blue and white nodes, °C). Clear sky reads about 9 °C colder at 6.2 um and
+# about 9 °C warmer at 7.3 um than at 6.9 um (GOES-18 over the EPac,
+# 2026-09-24), so on the 6.9 table the lower band was a sheet of yellow and
+# orange with its dry slots gone. Each band's nodes sit where its own moist
+# and dry air fall; the cloud-top half (-75/-100/-109) is the same for all.
+WV_BAND = 9
+WV_BANDS = {
+    8: ('Upper-Level WV', '6.2µm', 30000, '_up', (-10, -24.5, -39, -56)),
+    9: ('Mid-Level WV', '6.9µm', 50000, '', (0, -15.5, -30, -47)),
+    10: ('Low-Level WV', '7.3µm', 70000, '_lo', (3, -6.5, -21, -40)),
+}
+
+
+def wv_palette():
+    """(node temps high->low, colormap, norm) for the band on the chart."""
+    wv_levels = np.array(list(WV_BANDS.get(WV_BAND, WV_BANDS[9])[4])
+                         + [-75, -100, -109], dtype=float)
+    C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
+    C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
+    span = wv_levels.max() - wv_levels.min()
+    nodes = np.flip((wv_levels - wv_levels.min()) / span)
+    node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
+    nodes[0] = 0.0; nodes[-1] = 1.0
+    wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
+    norm = mcolors.Normalize(vmin=wv_levels.min(), vmax=wv_levels.max())
+    return wv_levels, wv_cmap, norm
+WV_SUBCOMMANDS = {'500wv': 9, '500wvup': 8, '500wvlo': 10}
+
+
+def wv_goes_channel():
+    """'08' / '09' / '10': the band as THREDDS and the S3 file names spell it."""
+    return f"{WV_BAND:02d}"
+
+
+def wv_seviri_channel():
+    """SEVIRI's nearest band. It has no 6.9 um, and the mid chart has always
+    used WV_062, so only the lower band changes."""
+    return 'WV_073' if WV_BAND == 10 else 'WV_062'
+
+
+def wv_band_title(title, simulated=False, sim_level=None):
+    """The chart title with its water-vapor source naming the band. Every
+    region's 500wv title reads '<...>: <source> / Heights / Vort Max' (the
+    CONUS one '<...> — Water Vapor / Heights ...', the Mideast's '<source>
+    / Vort Max'), so the source is the segment before either. The mid band keeps the title it always had,
+    unless `simulated` says no bird made it into the frame after all.
+    `sim_level` names the level a simulation was really drawn from, when its
+    band's own level could not be had."""
+    import re
+    m = re.search(r'([:—]\s)([^/:—]*?)(\s/\s(?:Heights|Vort Max))', title)
+    if m is None:
+        return title
+    src = m.group(2)
+    sim_level_used = sim_level
+    name, wl, sim_level = WV_BANDS.get(WV_BAND, WV_BANDS[9])[:3]
+    is_sim = simulated or src.startswith('Sim')
+    if WV_BAND == 9:
+        if not is_sim or src.startswith('Sim'):
+            return title
+        new = 'Simulated WV'
+    elif is_sim:
+        new = f'Simulated {name} ({int((sim_level_used or sim_level) / 100)} mb RH)'
+    else:
+        base = re.sub(r'\s*\([^)]*\)\s*$', '', src)
+        base = re.sub(r'\s*(WV|Water Vapor)$', '', base).strip()
+        new = f'{base} {name} ({wl})'.strip()
+    return title[:m.start(2)] + new + title[m.end(2):]
+
+
+def run_wv_band(band, run):
+    """Run one 500wv chart with its background in `band`, then put the
+    band back: Interactive mode runs engines inside the GUI process, so a
+    band left set would follow the next chart."""
+    global WV_BAND
+    prev, WV_BAND = WV_BAND, band
+    try:
+        return run()
+    finally:
+        WV_BAND = prev
 
 
 def fetch_composite_wv(extent=None, sector='composite_conus'):
@@ -9891,7 +9985,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
     lon0, lon1 = max(-180.0, lon0 - _PAD), min(180.0, lon1 + _PAD)
     lat0, lat1 = max(-70.0, lat0 - _PAD), min(70.0, lat1 + _PAD)
 
-    _key = hashlib.sha1(f"wv09|{sector}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
+    _key = hashlib.sha1(f"wv{wv_goes_channel()}|{sector}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
                         .encode()).hexdigest()[:12]
     cache_path = os.path.join(temp_dir, f"fb_comp_wv_{_key}.npz")
     try:
@@ -9905,21 +9999,22 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
     except Exception as e:
         logging.info(f"Composite WV: unreadable grid cache ({e}); refetching.")
 
-    logging.info(f"Fetching composite Ch 9 WV background ({sector}, isolated)...")
+    logging.info(f"Fetching composite Ch {WV_BAND} WV background ({sector}, isolated)...")
     proj_dir = _fb_sources.ROOT
     out_path = None
     prog = (
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2]; sec = sys.argv[3];"
-        "lon, lat, wv, chn, wts, ets, e = sat.build_composite_grid(9, sec, extent=ext);"
+        "lon, lat, wv, chn, wts, ets, e = sat.build_composite_grid(int(sys.argv[4]), sec, extent=ext);"
         "np.savez_compressed(out, lon=lon, lat=lat, wv=wv, ets=np.array(str(ets)))"
     )
     try:
         with tempfile.NamedTemporaryFile(suffix='.npz', delete=False) as tf:
             out_path = tf.name
         r = subprocess.run([sys.executable, '-c', prog,
-                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sector],
+                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sector,
+                            str(WV_BAND)],
                            cwd=proj_dir, timeout=420, capture_output=True, text=True)
         if r.returncode != 0:
             logging.error(f"The water-vapor composite step failed: "
@@ -10010,7 +10105,7 @@ def fetch_goes_wv_single(extent, bird):
     _RES = 0.02          # ~native 2 km Ch9 for a zoomed sub-sector
 
     temp_dir = tempfile.gettempdir()
-    _key = hashlib.sha1(f"wv09|{bird}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
+    _key = hashlib.sha1(f"wv{wv_goes_channel()}|{bird}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
                         .encode()).hexdigest()[:12]
     cache_path = os.path.join(temp_dir, f"fb_goes_wv_{_key}.npz")
     try:
@@ -10020,12 +10115,12 @@ def fetch_goes_wv_single(extent, bird):
             res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
             d.close()
             logging.info(f"GOES-single WV: grid cache hit ({os.path.basename(cache_path)}).")
-            fb_banner.note_source(f"GOES-{sat_id} CH9 WV")
+            fb_banner.note_source(f"GOES-{sat_id} CH{WV_BAND} WV")
             return res
     except Exception as e:
         logging.info(f"GOES-single WV: unreadable grid cache ({e}); refetching.")
 
-    logging.info(f"Fetching single-bird {bird} Ch 9 WV background (isolated)...")
+    logging.info(f"Fetching single-bird {bird} Ch {WV_BAND} WV background (isolated)...")
     proj_dir = _fb_sources.ROOT
     out_path = None
     prog = (
@@ -10034,7 +10129,7 @@ def fetch_goes_wv_single(extent, bird):
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"
         "sid = sys.argv[3]; bkt = sys.argv[4];"
         "lon0, lon1, lat0, lat1 = ext;"
-        "x, y, proj, val, ts, chn = sat._composite_fetch_side(sid, bkt, '09', 'FullDisk', ext, 0, 1);"
+        "x, y, proj, val, ts, chn = sat._composite_fetch_side(sid, bkt, sys.argv[5], 'FullDisk', ext, 0, 1);"
         f"tlon = np.arange(lon0, lon1, {_RES}); tlat = np.arange(lat0, lat1, {_RES});"
         "wv = sat._resample_geos_to_lonlat(x, y, val, proj, tlon, tlat);"
         "np.savez_compressed(out, lon=tlon, lat=tlat, wv=wv.astype(np.float32), ets=np.array(str(ts)))"
@@ -10043,7 +10138,8 @@ def fetch_goes_wv_single(extent, bird):
         with tempfile.NamedTemporaryFile(suffix='.npz', delete=False) as tf:
             out_path = tf.name
         r = subprocess.run([sys.executable, '-c', prog,
-                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sat_id, bucket],
+                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sat_id, bucket,
+                            wv_goes_channel()],
                            cwd=proj_dir, timeout=300, capture_output=True, text=True)
         if r.returncode != 0:
             logging.error(f"The GOES water-vapor step failed: "
@@ -10064,7 +10160,7 @@ def fetch_goes_wv_single(extent, bird):
         except OSError:
             pass
         logging.info(f"✅ Single-bird {bird} WV fetched (valid {res[3]}).")
-        fb_banner.note_source(f"GOES-{sat_id} CH9 WV")
+        fb_banner.note_source(f"GOES-{sat_id} CH{WV_BAND} WV")
         return res
     except Exception as e:
         logging.error(f"GOES-single WV fetch failed: {e}")
@@ -10086,10 +10182,11 @@ def fetch_goes_ch9():
         logging.info("Archive hour requested: real GOES imagery is current-only; "
                      "the 500wv product falls back to its RH-simulated WV.")
         return None, None
-    logging.info("Fetching real GOES-16 Ch 9 Water Vapor for background overlay...")
+    logging.info(f"Fetching real GOES-East Ch {WV_BAND} Water Vapor for background overlay...")
     try:
         import metpy
-        cat = TDSCatalog('https://thredds.ucar.edu/thredds/catalog/satellite/goes/east/products/CloudAndMoistureImagery/CONUS/Channel09/current/catalog.xml')
+        cat = TDSCatalog('https://thredds.ucar.edu/thredds/catalog/satellite/goes/east/products/'
+                         f'CloudAndMoistureImagery/CONUS/Channel{wv_goes_channel()}/current/catalog.xml')
         datasets = sorted(list(cat.datasets.values()), key=lambda d: d.name)
         latest_url = datasets[-1].access_urls['OPeNDAP']
         
@@ -10097,7 +10194,7 @@ def fetch_goes_ch9():
         ds = ds.metpy.parse_cf()
         var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
         logging.info("✅ GOES-16 Data Fetched Successfully.")
-        fb_banner.note_source('GOES-EAST CH9 WV')
+        fb_banner.note_source(f'GOES-EAST CH{WV_BAND} WV')
         return ds, var
     except ImportError:
         logging.error("MetPy is required for real GOES overlays. Run: pip install metpy")
@@ -21355,7 +21452,7 @@ def wind_fill_cmap(level, cmap, levels, alpha=0.85):
     return out
 
 
-def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None):
+def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None, wv_rh=None):
     try:
         _faded = False
         if variable == 'wind_speed' and not wv_background:
@@ -21450,15 +21547,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                          f"WV overlay (lon/lat grid)...")
             comp_lon, comp_lat, comp_wv, _comp_ts = wv_composite
 
-            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
-            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
-            span = wv_levels.max() - wv_levels.min()
-            nodes = np.flip((wv_levels - wv_levels.min()) / span)
-            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
-            nodes[0] = 0.0; nodes[-1] = 1.0
-            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
-            norm = mcolors.Normalize(vmin=-109, vmax=0)
+            wv_levels, wv_cmap, norm = wv_palette()
 
             # Composite is already a regular lon/lat grid -> a plain PlateCarree
             # imshow (no geostationary reprojection needed). origin='lower' since
@@ -21510,16 +21599,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             if getattr(sat_var.metpy, 'units', None) == 'K' or np.nanmax(sat_data) > 150:
                 sat_data = sat_data - 273.15
 
-            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
-            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
-
-            span = wv_levels.max() - wv_levels.min()
-            nodes = np.flip((wv_levels - wv_levels.min()) / span)
-            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
-            nodes[0] = 0.0; nodes[-1] = 1.0
-            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
-            norm = mcolors.Normalize(vmin=-109, vmax=0)
+            wv_levels, wv_cmap, norm = wv_palette()
             
             # imshow (inverse-warp resampling), NOT pcolormesh. Reprojecting a
             # geostationary grid onto this PlateCarree axis with pcolormesh makes
@@ -21559,18 +21639,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         elif wv_background and rh is not None:
             logging.warning("Satellite overlay failed. Falling back to RH simulation...")
             rh_points = [0, 15, 30, 50, 70, 85, 100]
+            # the mid band's nodes (fb_meso_global's globe copies these), or
+            # the upper/lower band's own from WV_BANDS
             temp_points = [0, -15.5, -30, -47, -75, -100, -109]
-            sim_wv_temp = np.interp(np.clip(rh, 0, 100), rh_points, temp_points)
+            if WV_BAND != 9:
+                temp_points = list(wv_palette()[0])
+            # the band's own level when the caller fetched it (run_upper_air_pipeline)
+            _wv_src_rh = wv_rh if wv_rh is not None else rh
+            sim_wv_temp = np.interp(np.clip(_wv_src_rh, 0, 100), rh_points, temp_points)
 
-            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
-            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
-            span = wv_levels.max() - wv_levels.min()
-            nodes = np.flip((wv_levels - wv_levels.min()) / span)
-            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
-            nodes[0] = 0.0; nodes[-1] = 1.0
-            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
-            norm = mcolors.Normalize(vmin=-109, vmax=0)
+            wv_levels, wv_cmap, norm = wv_palette()
             
             main_cf = ax.pcolormesh(grid_x, grid_y, sim_wv_temp, cmap=wv_cmap, norm=norm, alpha=0.85, transform=ccrs.PlateCarree(), shading='auto', zorder=1.5)
 
@@ -22114,6 +22192,28 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
         if wv_composite is None:
             sat_ds, sat_var = fetch_goes_ch9()
 
+    wv_rh = None
+    if wv_background:
+        no_bird = wv_composite is None and (sat_ds is None or sat_var is None)
+        # The upper and lower bands simulate from THEIR level's humidity (see
+        # WV_BANDS), not the chart's 500 mb: a 7.3 um picture drawn off 500 mb
+        # RH would be the mid band under another name.
+        sim_level = WV_BANDS.get(WV_BAND, WV_BANDS[9])[2]
+        if no_bird and grid_x is not None and sim_level != level:
+            _r = blend_upper_air_models(sim_level, EXTENT)[6]
+            if _r is not None and np.shape(_r) == np.shape(rh):
+                wv_rh = _r
+            else:
+                logging.warning(f"No {int(sim_level / 100)} mb RH for the "
+                                f"band's simulation; drawing it off "
+                                f"{int(level / 100)} mb and saying so.")
+        title = wv_band_title(
+            title, simulated=no_bird,
+            sim_level=None if wv_rh is not None or sim_level == level else level)
+        if file_tag and WV_BAND != 9:
+            file_tag = file_tag.replace(
+                'vorticity_wv', 'vorticity_wv' + WV_BANDS[WV_BAND][3])
+
     if grid_x is not None:
         # WV products (every region -- CONUS + all adapters route through here)
         # draw geography RED over a black halo: the usual theme colors disappear
@@ -22125,7 +22225,8 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
         buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
                                      level, variable, cmap, title, cb_label, levels,
                                      wv_background=wv_background, plot_vort_max=plot_vort_max,
-                                     sat_ds=sat_ds, sat_var=sat_var, wv_composite=wv_composite)
+                                     sat_ds=sat_ds, sat_var=sat_var, wv_composite=wv_composite,
+                                     wv_rh=wv_rh)
         if buf:
             os.makedirs(OUTPUT_DIR, exist_ok=True)
             stem = file_tag if file_tag else variable
@@ -22215,6 +22316,14 @@ def run_500wv():
                            'RAP 500mb Analysis — Water Vapor / Heights / Vort Max',
                            'Vorticity (10⁻⁵ s⁻¹)', np.linspace(-25, 25, 51),
                            wv_background=True, plot_vort_max=True, file_tag='vorticity_wv')
+
+
+def run_500wvup():
+    run_wv_band(8, run_500wv)
+
+
+def run_500wvlo():
+    run_wv_band(10, run_500wv)
 
 
 def _fetch_precip_rate_ncss(catalog_url, extent, fhr_hook=None):
@@ -24268,6 +24377,8 @@ def main(argv=None):
     subparsers.add_parser('wind200', parents=[sector_parent], help='200 hPa Wind Speed / Jet')
     subparsers.add_parser('wind500', parents=[sector_parent], help='500 hPa Wind Speed')
     subparsers.add_parser('500wv', parents=[sector_parent], help='500mb Water Vapor + Heights + Vort Max')
+    subparsers.add_parser('500wvup', parents=[sector_parent], help='Upper-level WV (6.2 um) + 500mb Heights + Vort Max')
+    subparsers.add_parser('500wvlo', parents=[sector_parent], help='Low-level WV (7.3 um) + 500mb Heights + Vort Max')
     subparsers.add_parser('vort500', parents=[sector_parent], help='500 hPa Relative Vorticity')
     subparsers.add_parser('temp500', parents=[sector_parent], help='500 hPa Temperature')
     subparsers.add_parser('temp700', parents=[sector_parent], help='700 hPa Temperature')
@@ -24532,6 +24643,8 @@ def main(argv=None):
         'thetae850': run_thetae850,
         'thetae700': run_thetae700,
         '500wv': run_500wv,
+        '500wvup': run_500wvup,
+        '500wvlo': run_500wvlo,
         'rh925': run_rh925,
         'rh850': run_rh850,
         'rh700': run_rh700,
