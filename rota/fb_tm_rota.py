@@ -38,6 +38,7 @@ import time
 # built gets a new name, and the old ledger's frames stop answering. v2: the storm
 # star (2026-09-24) -- smaller, on the model's low instead of the box middle --
 # plus pointed open-ended colorbars and a black 700-mb contour.
+# Bump meso_wpac.FAN_LOOK with it, or the fan re-announces the old PNGs.
 INDEX = "_trop_models_v2.json"
 
 MODELS = (("HAFS-A", "hfsa"), ("HAFS-B", "hfsb"),

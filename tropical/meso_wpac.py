@@ -1947,6 +1947,13 @@ def parse_hours(tok, max_tau=126):
     return sorted({h for h in hrs if 0 <= h <= max_tau})
 
 
+# The frames' look, in the fan's folder name. fan() skips any hour already on
+# disk, so a renderer change that must redraw built frames bumps this -- the
+# rota's index rename alone just re-announced the old PNGs (2026-09-24).
+# Bump fb_tm_rota.INDEX with it.
+FAN_LOOK = 2
+
+
 def fan(storm_id, model, product, cycle, hours, output_dir=OUTPUT_DIR,
         domain='storm'):
     """Render a set of forecast hours as a BROWSABLE stack, for the Tropical
@@ -1963,7 +1970,7 @@ def fan(storm_id, model, product, cycle, hours, output_dir=OUTPUT_DIR,
     md = MODELS[model]
     _mtag = f"{model}_parent" if domain == 'parent' else model
     run_dir = os.path.join(output_dir,
-                           f"tm_{storm_id}_{_mtag}_{product}_{cycle:%Y%m%d%H}")
+                           f"tm_{storm_id}_{_mtag}_{product}_{cycle:%Y%m%d%H}_look{FAN_LOOK}")
     os.makedirs(run_dir, exist_ok=True)
     print(f"FAN_RUN {cycle:%Y%m%d%H}", flush=True)
     print(f"FAN_DIR {os.path.abspath(run_dir)}", flush=True)
