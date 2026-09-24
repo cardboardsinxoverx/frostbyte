@@ -659,6 +659,82 @@ def test_the_pickers_come_back_when_the_map_cannot_aim():
     assert not win.sat_storm.isHidden() and not win.sat_basin.isHidden()
 
 
+def test_the_microwave_floater_has_no_loop_dials():
+    """The microwave floater is NRL's pass gallery -- stills, newest first
+    (sector_map.PassPanel) -- so depth / interval / speed leave the rail with
+    it, and come back on the next bird."""
+    win = window()
+    bands = win._sat_loop_band_widgets
+    assert len(bands) == 6                      # three labels, three rows
+    for i in range(win.sat_bird.count()):
+        bird = win.sat_bird.itemText(i)
+        if "tcweb_floater" in win.SATELLITES[bird]["sectors"].values():
+            win.sat_bird.setCurrentText(bird)
+            break
+    _settle(50)
+    assert win._current_region() == "tcweb_floater"
+    assert all(w.isHidden() for w in bands)
+    win.sat_bird.setCurrentText("Himawari-9")
+    _settle(50)
+    assert not any(w.isHidden() for w in bands)
+
+
+def test_the_microwave_menus_wear_nrls_stoplight():
+    """Every product and platform entry carries NRL tcweb's age dot -- green
+    under 3 h, amber 3-6 h, red past 6 h -- the same colors as the pass
+    gallery's cards (sector_map.mw_age_color)."""
+    import sector_map as SM
+    from datetime import datetime, timedelta, timezone
+    from PyQt6.QtCore import Qt
+    win = window()
+    for i in range(win.sat_bird.count()):
+        bird = win.sat_bird.itemText(i)
+        if "tcweb_floater" in win.SATELLITES[bird]["sectors"].values():
+            win.sat_bird.setCurrentText(bird)
+            break
+    _settle(50)
+    win.sat_storm.setCurrentText("EP172026")
+
+    def ago(h):
+        t = datetime.now(timezone.utc) - timedelta(hours=h)
+        return t.strftime("%Y-%m-%d %H:%M:%S")
+
+    def row(plat, sensor, h):
+        return {"platform": plat, "sensor": sensor, "latest": ago(h),
+                "count": 3}
+    fresh, older = row("GPM", "gmi", 1), row("wsfm", "mwi", 5)
+    win._mw_avail = {
+        "89H": dict(fresh, platforms=[fresh, older]),
+        "37V": dict(older, platforms=[older]),
+        "89pct": dict(row("F17", "ssmis", 9),
+                      platforms=[row("F17", "ssmis", 9)]),
+    }
+    win.sat_mw_fresh.setChecked(False)
+    win._apply_mw_availability()
+
+    def dot(combo, idx):
+        img = combo.itemIcon(idx).pixmap(16, 16).toImage()
+        return img.pixelColor(8, 8).name().upper() if not img.isNull() else None
+
+    def at(code):
+        return win.sat_product.findText(f"{code} - ",
+                                        Qt.MatchFlag.MatchStartsWith)
+    want = {c: SM.mw_age_color(h).upper()
+            for c, h in (("89H", 1), ("37V", 5), ("89pct", 9))}
+    assert {c: dot(win.sat_product, at(c)) for c in want} == want
+    assert len(set(want.values())) == 3, "three distinct lights"
+    # A product with no pass has no light at all.
+    none = next(i for i in range(win.sat_product.count())
+                if "[no pass]" in win.sat_product.itemText(i))
+    assert dot(win.sat_product, none) is None
+    # The platform pin: Auto wears the freshest bird's light, each bird its own.
+    win.sat_product.setCurrentIndex(at("89H"))
+    win._sync_mw_platforms()
+    assert [dot(win.sat_mw_platform, k) for k in range(3)] == \
+        [want["89H"], want["89H"], want["37V"]]
+    win.sat_mw_fresh.setChecked(True)
+
+
 def test_a_storm_pick_off_the_map_aims_the_whole_card():
     win = window()
     win._sat_storm_locator_failed = False

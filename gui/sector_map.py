@@ -75,8 +75,8 @@ from PyQt6.QtGui import (QAction, QBrush, QColor, QImage, QLinearGradient,
                         QCursor, QPainterPath, QPolygonF, QTransform)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-    QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
-    QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
+    QGraphicsEllipseItem, QGraphicsItem, QGraphicsPixmapItem,
+    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSlider,
     QVBoxLayout, QWidget,
 )
@@ -2225,6 +2225,9 @@ class SectorMapView(QGraphicsView):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        cb = getattr(self.owner, "on_view_resized", None)
+        if cb is not None:
+            cb()                        # before the refit: it may reshape
         if self._fitted:
             self.fit_all()
 
@@ -2395,6 +2398,15 @@ class SectorMapView(QGraphicsView):
         it = self._target_at(pos)
         if it is not None:
             it.activate(self.mapToScene(pos.toPoint()))
+
+    def keyPressEvent(self, ev):
+        """Offered to the owner first (the microwave pass page steps with
+        ← →); anything it passes on scrolls the view as before."""
+        cb = getattr(self.owner, "on_view_key", None)
+        if cb is not None and cb(ev.key()):
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
 
     def mouseDoubleClickEvent(self, ev):
         """Double-click the MAP to fit it again -- the house reset, and the
@@ -2692,6 +2704,13 @@ class MapPlayerControls(QFrame):
         self.frame_label = QLabel("1 / 1")
         self.frame_label.setStyleSheet(f"color:{PAL['text']}; font-size:11px; font-weight:bold;")
         lay.addWidget(self.frame_label)
+        # Still mode's stand-in for the scrubber's stretch: without it the
+        # keys that remain (⤢ Fit above all) grow to fill the whole bar.
+        self._still_gap = QWidget()
+        self._still_gap.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                      QSizePolicy.Policy.Preferred)
+        self._still_gap.setVisible(False)
+        lay.addWidget(self._still_gap, 1)
 
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_first.clicked.connect(lambda: self.sig_frame_changed.emit(0))
@@ -2770,6 +2789,8 @@ class MapPlayerControls(QFrame):
         self._save_menu.insertSection(first, "Keep what's on screen")
         self._save_menu.insertSection(act, "Make the product")
         self.act_generate = act
+        if getattr(self, "_still", False):
+            self.set_still_mode(True)     # the loop item is born hidden there
         # The button says so too. An unlabeled ⤓ was fine while the menu
         # held three ways to save a screenshot; it is not fine as the only
         # door to Generate, which is the one control on this page a
@@ -2910,7 +2931,41 @@ class MapPlayerControls(QFrame):
     def _on_scrubber_changed(self, val):
         self.sig_frame_changed.emit(val)
 
+    # -- a page of stills (the microwave pass gallery) ----------------------
+    def set_still_mode(self, on):
+        """Drop the transport for a page with nothing to play.
+
+        The microwave floater is a gallery of passes, not a loop (see
+        PassPanel), so play, the steppers, the scrubber, the speed and the
+        loop saves all go; ⤢ Fit, ⤓ (Generate, and this pass as a PNG) and
+        the readout stay. Off puts every one of them back."""
+        on = bool(on)
+        self._still = on
+        for w in (self.btn_first, self.btn_prev, self.btn_play, self.btn_next,
+                  self.btn_last, self.scrubber, self.combo_frames,
+                  self.combo_stride, self.btn_fps_down, self.lbl_fps,
+                  self.btn_fps_up, self.btn_mode):
+            if w is not None:
+                w.setVisible(not on)
+        for a in (self.act_save_gif, self.act_save_mp4,
+                  self.act_generate_anim):
+            if a is not None:
+                a.setVisible(not on)
+        self.act_save_frame.setText("This pass (PNG)" if on
+                                    else "This frame (PNG)")
+        self._still_gap.setVisible(on)
+        if on:
+            self.set_playing(False)
+            self.frame_label.setText("")
+
+    def set_still_readout(self, text):
+        """The readout, in still mode -- the page writes it (update_state is
+        the loop's and says 'Frame 1 / 1' about a gallery)."""
+        self.frame_label.setText(text or "")
+
     def update_state(self, index, total, ts_str=""):
+        if getattr(self, "_still", False):
+            return
         self.scrubber.blockSignals(True)
         self.scrubber.setRange(0, max(0, total - 1))
         self.scrubber.setValue(index)
@@ -9224,35 +9279,292 @@ def bird_preview_is_slow(bird):
 # ---------------------------------------------------------------------------
 # Satellite picker
 # ---------------------------------------------------------------------------
-class PassPanel:
-    """The microwave floater's stand-in for a MapPanel: one storm-centered NRL
-    pass per frame, letterboxed onto a fixed canvas.
+# NRL tcweb's own age buckets and colors -- the ones on its Platforms /
+# Sensors / Products buttons: fresh under 3 h, recent 3-6 h, older past that.
+_MW_AGE_BUCKETS = ((3.0, "#2FB86A"), (6.0, "#E7B34D"), (float("inf"), "#E0525E"))
 
-    The polar orbiters have no disk and no fixed sector to drape, so the map
-    machinery has nothing to hold -- but the player does not care what a panel
-    IS, only that it takes set_imagery / set_databar. Each pass is its own
-    projection (NRL centers every one on the storm), so the image is shown as
-    NRL drew it, scaled to fit, never warped."""
+
+def mw_age_color(hrs):
+    """NRL's stoplight for a pass `hrs` old. Public: the Satellite rail's
+    product and platform menus wear the same dots as the gallery's cards."""
+    if hrs is None:
+        return PAL["muted"]
+    return next(c for top, c in _MW_AGE_BUCKETS if hrs < top)
+
+
+def _mw_age_words(hrs):
+    """'42 min ago' / '5.3 h ago' / '3 days ago', or '' when unknown."""
+    if hrs is None:
+        return ""
+    if hrs < 1.0:
+        return f"{max(0.0, hrs) * 60:.0f} min ago"
+    if hrs < 48.0:
+        return f"{hrs:.1f} h ago"
+    return f"{hrs / 24:.0f} days ago"
+
+
+def _mw_pass_age_h(p):
+    """Hours since pass `p` (a PassPanel pass dict), or None."""
+    when = p.get("when")
+    if when is None:
+        return None
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+    return (now - when).total_seconds() / 3600.0
+
+
+class _MwPassSet(list):
+    """The microwave floater's one player frame: every pass of the product
+    over the storm, NEWEST FIRST, and what they are passes of. A list of its
+    own type so PassPanel.set_imagery can tell it from a note."""
+
+    def __init__(self, passes=(), sid="", product=""):
+        super().__init__(passes)
+        self.sid, self.product = sid, product
+
+
+def _mw_text(parent, text, pt, color, bold=False):
+    it = QGraphicsSimpleTextItem(text, parent)
+    f = QFont()
+    f.setPointSizeF(pt)
+    f.setBold(bold)
+    it.setFont(f)
+    it.setBrush(QBrush(QColor(color)))
+    return it
+
+
+class _PassTile(QGraphicsRectItem):
+    """One pass as a card: NRL's thumbnail, who flew it and when, and an age
+    chip in NRL's colors. A click opens it. `compact` is the same card with
+    no words, for the strip under an open pass."""
+
+    def __init__(self, panel, idx, rect, p, compact=False, current=False):
+        super().__init__(rect)
+        self._panel, self._idx, self._p = panel, idx, p
+        self._current = current
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setBrush(QBrush(QColor(PAL["surface"])))
+        self._edge(False)
+        pad = 3.0 if compact else 6.0
+        text_h = 0.0 if compact else 50.0
+        area = rect.adjusted(pad, pad, -pad, -pad - text_h)
+        thumb = p.get("thumb")
+        if thumb is not None and not thumb.isNull():
+            # Drawn at twice the scene size and halved: the view sits a little
+            # past 1:1 on a wide pane, and a pixmap cut at exactly its scene
+            # size goes soft the moment it is magnified at all.
+            pm = QPixmap.fromImage(thumb).scaled(
+                int(area.width() * 2), int(area.height() * 2),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            pi = QGraphicsPixmapItem(pm, self)
+            pi.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            pi.setScale(0.5)
+            pi.setPos(area.x() + (area.width() - pm.width() / 2) / 2,
+                      area.y() + (area.height() - pm.height() / 2) / 2)
+        hrs = _mw_pass_age_h(p)
+        ident = f"{p.get('platform', '').upper()} · {p.get('sensor', '').upper()}"
+        self._readout = "  ·  ".join(x for x in (
+            ident, p.get("product", ""), p.get("ts", ""), _mw_age_words(hrs),
+            (f"coverage {p['coverage']:.0f}%" if p.get("coverage") is not None
+             else "")) if x) + "  —  click to open"
+        if compact:
+            return
+        x0, y0 = rect.x() + 8, rect.bottom() - text_h
+        _mw_text(self, ident, 10.5, PAL["text"], bold=True).setPos(x0, y0 + 2)
+        when = p.get("when")
+        _mw_text(self, when.strftime("%m-%d %H:%MZ") if when else p.get("ts", ""),
+                 10, PAL["muted"]).setPos(x0, y0 + 24)
+        if hrs is not None:
+            label = f"{hrs:.1f} h" if hrs < 48 else f"{hrs / 24:.0f} d"
+            chip = QGraphicsRectItem(0, 0, 58, 20, self)
+            chip.setBrush(QBrush(QColor(mw_age_color(hrs))))
+            chip.setPen(QPen(Qt.PenStyle.NoPen))
+            chip.setPos(rect.right() - 8 - 58, y0 + 24)
+            t = _mw_text(chip, label, 9.5, "#0B0D12", bold=True)
+            r = t.boundingRect()
+            t.setPos((58 - r.width()) / 2, (20 - r.height()) / 2)
+
+    def _edge(self, lit):
+        if self._current:
+            pen = QPen(QColor(PAL["cyan_hi"]), 3.0)
+        elif lit:
+            pen = QPen(QColor(PAL["cyan"]), 2.0)
+        else:
+            pen = QPen(QColor(PAL["border"]), 1.0)
+        self.setPen(pen)
+
+    def activate(self, _scene_pos=None):
+        self._panel.open(self._idx)
+
+    def readout_text(self):
+        return self._readout
+
+    def hoverEnterEvent(self, ev):
+        self._edge(True)
+        self._panel._hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self._edge(False)
+        self._panel._hover(None)
+        super().hoverLeaveEvent(ev)
+
+
+class _PassButton(QGraphicsRectItem):
+    """A key drawn on the canvas (◄ ► and ▦ All passes): the page's controls
+    live on the page, beside what they move, the way NRL's viewer has them."""
+
+    def __init__(self, rect, text, action, tip="", pt=13.0, enabled=True):
+        super().__init__(rect)
+        self._action, self._tip, self._enabled = action, tip, enabled
+        self.setAcceptHoverEvents(True)
+        if enabled:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._paint(False)
+        t = _mw_text(self, text, pt,
+                     PAL["cyan"] if enabled else PAL["border"], bold=True)
+        r = t.boundingRect()
+        t.setPos(rect.x() + (rect.width() - r.width()) / 2,
+                 rect.y() + (rect.height() - r.height()) / 2)
+
+    def _paint(self, lit):
+        self.setBrush(QBrush(QColor(PAL["hover"] if lit else PAL["surface"])))
+        self.setPen(QPen(QColor(PAL["cyan"] if lit else PAL["border"]), 1.2))
+
+    def activate(self, _scene_pos=None):
+        if self._enabled:
+            self._action()
+
+    def readout_text(self):
+        return self._tip
+
+    def hoverEnterEvent(self, ev):
+        if self._enabled:
+            self._paint(True)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self._paint(False)
+        super().hoverLeaveEvent(ev)
+
+
+class PassPanel:
+    """The microwave floater's page, laid out the way the Navy lays it out.
+
+    Passive microwave is not a movie. Each pass is a different satellite on
+    its own swath and resolution, hours from the one before it, so playing
+    them as a loop just strobes the storm between sensors -- and nobody who
+    shows this imagery does that. NRL's Tropical Cyclone Web
+    (science.nrlmry.navy.mil/geoips/tcweb) shows a storm's passes as a
+    newest-first gallery of stills, each tagged with its age in the site's
+    fresh / recent / older colors; click one and it opens large, with ◄ ►
+    to step and a strip of the others under it. This is that page.
+
+    The player still hands it ONE frame (a _MwPassSet holding every pass),
+    so there is nothing for the loop machinery to animate; the dialog puts
+    the bar in still mode while this panel is up. Each pass is shown as NRL
+    drew it -- its own storm-centered projection, colorbar and all -- scaled,
+    never warped. The canvas is 1000 tall and as wide as the pane's shape
+    (fit_to_view), so the gallery fills a wide pane with more columns rather
+    than shrinking to fit a fixed box, and the fit does not move between the
+    gallery and an open pass."""
 
     W, H = 1400, 1000
+    COLS, ROWS = 6, 3            # NRL's default page is 18 images
+    _TILE_W = 218.0              # a card's width; the columns follow the pane
+    _M, _G = 14.0, 12.0          # canvas margin, card gap
+    _SIDE = 200.0                # open pass: the info column either side
+    _KEEP_DECODED = 3            # full-size passes held decoded at once
 
-    def __init__(self, scene):
-        self.scene = scene
+    def __init__(self, scene, owner=None):
+        self.scene, self.owner = scene, owner
         self.extent = [0.0, 0.0, 0.0, 0.0]
         self.width, self.height = self.W, self.H
         self._cancelled = False
-        self._img_item = None
-        bg = scene.addRect(QRectF(0, 0, self.W, self.H),
-                           QPen(Qt.PenStyle.NoPen),
-                           QBrush(QColor(PAL["m_ocean"])))
-        bg.setZValue(-1.1e9)
+        self._passes = _MwPassSet()
+        self._sel = None          # index of the open pass; None = the gallery
+        self._sel_url = None      # ...and which pass it is, across a refresh
+        self._items = []
+        self._decoded = OrderedDict()     # url -> full-size QImage
+        self._bg = scene.addRect(QRectF(0, 0, self.W, self.H),
+                                 QPen(Qt.PenStyle.NoPen),
+                                 QBrush(QColor(PAL["m_ocean"])))
+        self._bg.setZValue(-1.1e9)
         self._note = QGraphicsSimpleTextItem("")
         self._note.setBrush(QBrush(QColor(PAL["muted"])))
         f = QFont(); f.setPointSizeF(22); self._note.setFont(f)
         scene.addItem(self._note)
+        self.fit_to_view(redraw=False)
 
+    def fit_to_view(self, redraw=True):
+        """Match the canvas to the view's shape. Returns whether it changed.
+
+        Called on build and on every view resize (SatSectorMapDialog.
+        on_view_resized); a nudge under 4% is ignored so dragging a splitter
+        does not rebuild the page on every pixel."""
+        view = getattr(self.owner, "view", None)
+        vp = view.viewport().size() if view is not None else None
+        if vp is None or vp.width() < 50 or vp.height() < 50:
+            return False
+        w = max(1000.0, min(2600.0, self.H * vp.width() / vp.height()))
+        if abs(w - self.W) / self.W < 0.04:
+            return False
+        self.W = self.width = w
+        self.COLS = max(3, int((w - 2 * self._M + self._G)
+                               // (self._TILE_W + self._G)))
+        try:
+            self._bg.setRect(QRectF(0, 0, self.W, self.H))
+        except RuntimeError:
+            return False
+        if redraw:
+            if self._passes:
+                self._draw()
+            else:
+                self.set_note(self._note.text())
+        return True
+
+    # -- what the dialog asks ------------------------------------------------
+    def has_passes(self):
+        return bool(self._passes)
+
+    def current_pass(self):
+        """The open pass, or the newest when the gallery is up (None if
+        there are none) -- what ⤓ saves."""
+        if not self._passes:
+            return None
+        return self._passes[self._sel if self._sel is not None else 0]
+
+    def full_image(self, p):
+        """Pass `p` at NRL's full size, decoded on demand from the bytes the
+        fetch kept. The last few are held so stepping back is instant."""
+        url = p.get("url")
+        img = self._decoded.get(url)
+        if img is not None:
+            self._decoded.move_to_end(url)
+            return img
+        raw = p.get("raw")
+        if raw:
+            try:
+                from PIL import Image as _PIL
+                import numpy as _np
+                img = _qimage_from_array(_np.asarray(
+                    _PIL.open(BytesIO(raw)).convert("RGB")))
+            except Exception as e:                           # noqa: BLE001
+                print(f"[sector_map] microwave pass decode failed: {e}",
+                      file=sys.stderr)
+                img = None
+        if img is None:
+            return p.get("thumb")
+        self._decoded[url] = img
+        while len(self._decoded) > self._KEEP_DECODED:
+            self._decoded.popitem(last=False)
+        return img
+
+    # -- the player's contract (set_imagery / set_databar) -------------------
     def set_note(self, text):
-        """Centered text on the empty canvas (cleared by the first pass)."""
+        """Centered text on the canvas (the gallery clears it)."""
         try:
             self._note.setText(text or "")
             r = self._note.boundingRect()
@@ -9261,35 +9573,197 @@ class PassPanel:
         except RuntimeError:
             pass                          # scene.clear() got there first
 
-    def set_imagery(self, qimg):
-        """A pass (QImage), or a line of text in place of one (str)."""
-        if self._cancelled or qimg is None:
+    def set_imagery(self, payload):
+        """Every pass (a _MwPassSet), or a line of text in place of them."""
+        if self._cancelled or payload is None:
             return
-        if isinstance(qimg, str):
-            if self._img_item is not None:
-                try:
-                    self.scene.removeItem(self._img_item)
-                except RuntimeError:
-                    pass
-                self._img_item = None
-            self.set_note(qimg)
+        if isinstance(payload, str):
+            self._passes, self._sel, self._sel_url = _MwPassSet(), None, None
+            self._clear_items()
+            self.set_note(payload)
+            self._announce()
             return
-        pm = QPixmap.fromImage(qimg).scaled(
-            self.W, self.H, Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation)
-        try:
-            self.set_note("")
-            if self._img_item is None:
-                self._img_item = self.scene.addPixmap(pm)
-            else:
-                self._img_item.setPixmap(pm)
-            self._img_item.setPos((self.W - pm.width()) / 2,
-                                  (self.H - pm.height()) / 2)
-        except RuntimeError:
-            self._img_item = None
+        if not isinstance(payload, _MwPassSet):
+            return
+        self._passes = payload
+        # The five-minute refresh brings the list back with any new pass on
+        # the front: whoever was reading pass 4 stays on THAT pass, wherever
+        # it now sits, rather than being thrown back to the gallery.
+        self._sel = next((i for i, p in enumerate(payload)
+                          if self._sel_url and p.get("url") == self._sel_url),
+                         None)
+        if self._sel is None:
+            self._sel_url = None
+        live = {p.get("url") for p in payload}
+        for url in [u for u in self._decoded if u not in live]:
+            del self._decoded[url]
+        self._draw()
 
     def set_databar(self, *_a, **_k):
-        """The pass carries NRL's own title; the caption names it too."""
+        """Each pass carries NRL's own title; the caption names it too."""
+
+    # -- moving around -------------------------------------------------------
+    def open(self, idx):
+        if not self._passes:
+            return
+        idx = max(0, min(len(self._passes) - 1, int(idx)))
+        self._sel, self._sel_url = idx, self._passes[idx].get("url")
+        self._draw()
+        view = getattr(self.owner, "view", None)
+        if view is not None:
+            view.setFocus()               # so ← → work straight after a click
+
+    def back(self):
+        self._sel = self._sel_url = None
+        self._draw()
+
+    def step(self, d):
+        """Along the strip: -1 is toward the newest (left), +1 older."""
+        if self._sel is None:
+            self.open(0)
+        else:
+            self.open(self._sel + d)
+
+    def key(self, k):
+        """A key pressed on the view. True when it was ours."""
+        if not self._passes or self._cancelled:
+            return False
+        K = Qt.Key
+        if k in (K.Key_Left, K.Key_Up):
+            self.step(-1)
+        elif k in (K.Key_Right, K.Key_Down):
+            self.step(1)
+        elif k == K.Key_Home:
+            self.open(0)
+        elif k == K.Key_End:
+            self.open(len(self._passes) - 1)
+        elif k in (K.Key_Return, K.Key_Enter) and self._sel is None:
+            self.open(0)
+        elif k in (K.Key_Escape, K.Key_Backspace) and self._sel is not None:
+            self.back()
+        else:
+            return False
+        return True
+
+    # -- drawing -------------------------------------------------------------
+    def _clear_items(self):
+        for it in self._items:
+            try:
+                self.scene.removeItem(it)
+            except RuntimeError:
+                pass
+        self._items = []
+
+    def _add(self, it):
+        self.scene.addItem(it)
+        self._items.append(it)
+        return it
+
+    def _hover(self, item):
+        cb = getattr(self.owner, "on_hover", None)
+        if cb is not None:
+            try:
+                cb(item)
+            except RuntimeError:
+                pass
+
+    def _announce(self):
+        cb = getattr(self.owner, "_mw_announce", None)
+        if cb is not None:
+            cb(self)
+
+    def _draw(self):
+        if self._cancelled:
+            return
+        self._hover(None)                 # the card under the cursor may go
+        self._clear_items()
+        try:
+            self.set_note("")
+            if self._sel is None:
+                self._draw_gallery()
+            else:
+                self._draw_open()
+        except RuntimeError:
+            self._items = []              # scene.clear() got there first
+        self._announce()
+
+    def _draw_gallery(self):
+        m, g, cols = self._M, self._G, self.COLS
+        tw = (self.W - 2 * m - (cols - 1) * g) / cols
+        th = min((self.H - 2 * m - (self.ROWS - 1) * g) / self.ROWS,
+                 tw * 1.12 + 58)
+        for i, p in enumerate(self._passes[:PassPanel.COLS * self.ROWS]):
+            r, c = divmod(i, cols)
+            self._add(_PassTile(self, i, QRectF(m + c * (tw + g),
+                                                m + r * (th + g), tw, th), p))
+
+    def _draw_open(self):
+        n, i = len(self._passes), self._sel
+        p = self._passes[i]
+        m = self._M
+        # The strip along the bottom, newest on the left like the gallery,
+        # centered the way NRL's viewer centers its own.
+        g = 6.0
+        per = min(84.0, (self.W - 2 * m - (n - 1) * g) / max(1, n))
+        sh = per * 1.12
+        sy = self.H - m - sh
+        sx = (self.W - (n * per + (n - 1) * g)) / 2
+        for k, q in enumerate(self._passes):
+            self._add(_PassTile(self, k, QRectF(sx + k * (per + g), sy, per, sh),
+                                q, compact=True, current=(k == i)))
+        # The pass itself, at full size and scaled down on the canvas, so a
+        # wheel zoom reads NRL's own pixels rather than a resampled copy.
+        area = QRectF(m + self._SIDE, m, self.W - 2 * (m + self._SIDE),
+                      sy - 12 - m)
+        img = self.full_image(p)
+        if img is not None and not img.isNull():
+            it = QGraphicsPixmapItem(QPixmap.fromImage(img))
+            it.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            s = min(area.width() / img.width(), area.height() / img.height())
+            it.setScale(s)
+            iw, ih = img.width() * s, img.height() * s
+            left = area.x() + (area.width() - iw) / 2
+            it.setPos(left, area.y() + (area.height() - ih) / 2)
+            self._add(it)
+        else:
+            iw, left = area.width() * 0.8, area.x() + area.width() * 0.1
+        mid = area.y() + area.height() / 2
+        self._add(_PassButton(QRectF(left - 58, mid - 48, 46, 96), "◄",
+                              lambda: self.step(-1), "Newer pass  (←)",
+                              pt=18, enabled=i > 0))
+        self._add(_PassButton(QRectF(left + iw + 12, mid - 48, 46, 96), "►",
+                              lambda: self.step(1), "Older pass  (→)",
+                              pt=18, enabled=i < n - 1))
+        # The left column: back to the gallery, then what this pass is.
+        self._add(_PassButton(QRectF(m, m, self._SIDE - 16, 40),
+                              "▦  All passes", self.back,
+                              "Back to the gallery  (Esc)", pt=11))
+        hrs = _mw_pass_age_h(p)
+        y = m + 60
+        for text, pt, color, bold in (
+                (f"{p.get('platform', '').upper()} · "
+                 f"{p.get('sensor', '').upper()}", 13, PAL["text"], True),
+                (p.get("product", ""), 12, PAL["cyan"], True),
+                ((p["when"].strftime("%Y-%m-%d") if p.get("when") else ""),
+                 11, PAL["text"], False),
+                ((p["when"].strftime("%H:%M:%S UTC") if p.get("when")
+                  else p.get("ts", "")), 11, PAL["text"], False),
+                (_mw_age_words(hrs), 11, mw_age_color(hrs), True),
+                ((f"Coverage {p['coverage']:.0f}%"
+                  if p.get("coverage") is not None else ""),
+                 10, PAL["muted"], False),
+                ("", 6, PAL["muted"], False),
+                (f"Pass {i + 1} of {n}", 11, PAL["text"], True),
+                ("newest first", 10, PAL["muted"], False)):
+            if text:
+                t = _mw_text(None, text, pt, color, bold)
+                t.setPos(m, y)
+                self._add(t)
+            y += pt * 2.1
+        keys = _mw_text(None, "← →  step\nHome / End\n   newest / oldest\n"
+                              "Esc  all passes", 9.5, PAL["muted"])
+        keys.setPos(m, sy - 12 - keys.boundingRect().height())
+        self._add(keys)
 
 
 class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
@@ -9489,8 +9963,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                                       self._geo_panel.rect_for(rext), self))
         elif self._is_mw_bird(info):
             # The polar orbiters: no disk, no sectors, one storm-centered pass
-            # at a time. The canvas holds the newest passes as the loop.
-            self._mw_panel = PassPanel(self.scene)
+            # at a time. The canvas is NRL's pass gallery, not a loop.
+            self._mw_panel = PassPanel(self.scene, self)
         else:
             note = QGraphicsSimpleTextItem(
                 "No fixed-geography sectors for this bird —\n"
@@ -9498,6 +9972,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             note.setBrush(QBrush(QColor(PAL["muted"])))
             f = QFont(); f.setPointSizeF(12); note.setFont(f)
             self.scene.addItem(note)
+        self._set_still_page(self._mw_panel is not None)
 
         # Which meso floaters does this bird carry? (east_meso1/2 or west_meso1/2)
         self._meso_labels = {key: label
@@ -9738,9 +10213,18 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         return tuple(self._imagery_ids_for_bird(bird)), self._product_code
 
     # -- the microwave floater: NRL passes instead of a map -----------------
-    # A pass is a whole download (a few hundred kB) and a storm gets one every
-    # few hours, so a dozen already reaches back a day or two.
-    _MW_MAX_PASSES = 12
+    # One page of NRL's gallery (18 is its default). A pass is a whole
+    # download (a few hundred kB) and a storm gets one every few hours, so
+    # a page reaches back a day or two. Fixed rather than read off the rail's
+    # loop depth: there is no loop here, and the rail hides those dials.
+    _MW_MAX_PASSES = PassPanel.COLS * PassPanel.ROWS
+    # Passes already downloaded, by NRL URL (the URL names one image for
+    # good). The five-minute refresh re-asks NRL for the list and only
+    # downloads what is new -- usually nothing -- instead of the whole page.
+    _MW_CACHE_KEEP = 96
+
+    _MW_HINT = ("Click a pass to open it · ◄ ► or ← → step through the passes"
+                " · Esc back to all passes · scroll to zoom, drag to pan")
 
     @staticmethod
     def _is_mw_bird(info):
@@ -9755,19 +10239,112 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._mw_platform = platform
         self._refresh_mw()
 
+    def _set_still_page(self, on):
+        """The pass page up (or down): the player bar drops its transport, and
+        the line over the map says how this page is worked. Stops a loop that
+        was playing on the page before -- there is nothing here to play."""
+        on = bool(on)
+        if on:
+            self._resume_play = False
+            t = getattr(self, "_anim_timer", None)
+            if t is not None:
+                t.stop()
+        bar = getattr(self, "player_bar", None)
+        if bar is not None:
+            bar.set_still_mode(on)
+        want = self._MW_HINT if on else _HINT
+        if self._hint != want:
+            self._hint = want
+            self.readout.setText(want)
+
+    def _save_mw_pass(self, panel):
+        """⤓ on the pass page: the pass itself, at NRL's full size, as NRL
+        drew it -- not a screenshot of the gallery around it."""
+        p = panel.current_pass()
+        if p is None:
+            self._set_caption(note="Nothing to save yet — no pass has landed.")
+            return
+        try:
+            import fb_paths
+            start = fb_paths.output_dir("sector_map")
+        except Exception:                                    # noqa: BLE001
+            start = os.path.expanduser("~")
+        when = p.get("when")
+        stem = "_".join(re.sub(r"[^A-Za-z0-9]", "", x) for x in (
+            getattr(panel._passes, "sid", "") or "mw", p.get("product", ""),
+            p.get("platform", ""), p.get("sensor", ""),
+            when.strftime("%Y%m%d_%H%M") if when else "") if x)
+        path, _f = QFileDialog.getSaveFileName(
+            self, "Save this pass", os.path.join(start, stem + ".png"),
+            "PNG image (*.png)")
+        if not path:
+            return
+        img = panel.full_image(p)
+        ok = bool(img is not None and img.save(path, "PNG"))
+        self._set_caption(note=(f"Saved {os.path.basename(path)}" if ok
+                                else "Could not write that file."))
+
+    def _on_player_save_requested(self, kind):
+        panel = getattr(self, "_mw_panel", None)
+        if panel is not None and not panel._cancelled:
+            self._save_mw_pass(panel)
+            return
+        super()._on_player_save_requested(kind)
+
+    def on_view_resized(self):
+        """The pass page takes the pane's shape (PassPanel.fit_to_view)."""
+        panel = getattr(self, "_mw_panel", None)
+        if panel is not None and not panel._cancelled:
+            panel.fit_to_view()
+
+    def on_view_key(self, key):
+        """The view's key channel: ← → Home End Esc drive the pass gallery."""
+        panel = getattr(self, "_mw_panel", None)
+        if panel is None or panel._cancelled:
+            return False
+        return panel.key(key)
+
+    def _mw_announce(self, panel):
+        """Caption and bar readout for what the pass page is showing."""
+        passes = panel._passes
+        bar = getattr(self, "player_bar", None)
+        n = len(passes)
+        if not n:
+            if bar is not None:
+                bar.set_still_readout("")
+            return
+        sid = (passes.sid or "").upper()
+        if panel._sel is None:
+            p = passes[0]
+            base = (f"{sid} · {passes.product} · {n} pass"
+                    f"{'es' if n != 1 else ''}, newest first · newest "
+                    f"{p.get('ts', '')}")
+            readout = f"{n} pass{'es' if n != 1 else ''}"
+        else:
+            i = panel._sel
+            p = passes[i]
+            base = (f"{sid} · {p.get('platform', '').upper()} "
+                    f"{p.get('sensor', '').upper()} · {passes.product} · "
+                    f"{p.get('ts', '')} · pass {i + 1} of {n}")
+            readout = f"Pass {i + 1} / {n}"
+        self._set_caption(base=base + _frame_age_note(p.get("ts", ""),
+                                                      stale_h=6.0)
+                          + "  ·  NRL tcweb")
+        if bar is not None:
+            bar.set_still_readout(readout)
+
     def _refresh_mw(self, force=False, debounce_ms=0):
         """Fetch the newest passes of the picked product over the picked storm
-        and hand them to the player, newest last. Nothing to fetch without a
-        storm: the canvas says so instead."""
+        and hand them to the pass page as ONE frame, newest first. Nothing to
+        fetch without a storm: the canvas says so instead."""
         panel = getattr(self, "_mw_panel", None)
         if panel is None:
             return
         storm = getattr(self, "_storm_sel", None)
         product = self._product_code
         platform = self._mw_platform
-        n = max(1, min(int(getattr(self, "_num_frames", 12)),
-                       self._MW_MAX_PASSES))
-        want = (storm, product, platform, n)
+        n = self._MW_MAX_PASSES
+        want = (storm, product, platform)
         if not force and want == getattr(self, "_mw_want", None):
             return
         self._mw_want = want
@@ -9776,15 +10353,19 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             self._imagery_init()
             self._img_token += 1              # drops a fetch still in flight
             self._anim_frames = []
-            panel.set_note("Pick a storm on the rail (⟳ Storms)\n"
-                           "to see its microwave passes.")
+            panel.set_imagery("Pick a storm on the rail (⟳ Storms)\n"
+                              "to see its microwave passes.")
             self._settle_imagery("Passive microwave — no storm picked.")
             return
-        panel.set_note(f"Fetching {product} passes over {storm}…")
+        if not panel.has_passes():
+            panel.set_note(f"Fetching {product} passes over {storm}…")
+        cache = self.__dict__.setdefault("_mw_pass_cache", OrderedDict())
+        lock = self.__dict__.setdefault("_mw_pass_lock", threading.Lock())
 
         def _worker(token):
             import datetime as _dt
             import numpy as _np
+            from PIL import Image as _PIL
             import sat_tcweb as T
 
             def _live():
@@ -9792,8 +10373,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         and token == getattr(self, "_img_token", None))
 
             def _said(text):
-                """A one-frame 'loop' that writes `text` on the canvas: a
-                text frame, so the big 'Fetching…' does not outlive it."""
+                """A one-frame answer that writes `text` on the canvas."""
                 cap = "Passive microwave — " + text.replace("\n", " ")
                 return [([(panel, text)], cap)]
             sid = str(storm).strip()
@@ -9806,31 +10386,57 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                                      limit=n)
             if not _live():
                 return []
+            with lock:
+                todo = [r for r in recs if r["product_url"] not in cache]
+
+            def _fetch(rec):
+                raw = T.download_bytes(rec)
+                if not raw or not _live():
+                    return None
+                try:
+                    im = _PIL.open(BytesIO(raw)).convert("RGB")
+                    im.thumbnail((440, 500))
+                    thumb = _qimage_from_array(_np.asarray(im))
+                except Exception:                            # noqa: BLE001
+                    return None
+                when = None
+                try:
+                    when = _dt.datetime.fromisoformat(
+                        str(rec.get("product_date", "")).replace("Z", ""))
+                    ts = when.strftime("%Y-%m-%d %H:%M UTC")
+                except ValueError:
+                    ts = str(rec.get("product_date") or "")
+                try:
+                    cov = float(rec.get("coverage"))
+                    cov = cov * 100.0 if cov <= 1.0 else cov
+                except (TypeError, ValueError):
+                    cov = None
+                return {"url": rec["product_url"], "raw": raw, "thumb": thumb,
+                        "platform": str(rec.get("platform") or ""),
+                        "sensor": str(rec.get("sensor") or ""),
+                        "product": str(rec.get("product") or product),
+                        "when": when, "ts": ts, "coverage": cov}
             # The downloads are the quick part and independent: a few at once.
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=4) as pool:
-                imgs = list(pool.map(T.download_image, recs))
-            frames = []
-            for rec, img in zip(recs, imgs):
-                if img is None:
-                    continue
-                try:
-                    t = _dt.datetime.fromisoformat(
-                        str(rec.get("product_date", "")).replace("Z", ""))
-                    ts = t.strftime("%Y-%m-%d %H:%M UTC")
-                except ValueError:
-                    ts = str(rec.get("product_date") or "")
-                ident = (f"{str(rec.get('platform') or '').upper()} "
-                         f"{str(rec.get('sensor') or '').upper()} · {product}")
-                cap = (f"{sid.upper()} · {ident} · {ts}"
-                       f"{_frame_age_note(ts, stale_h=6.0)}  ·  NRL tcweb")
-                qimg = _qimage_from_array(_np.asarray(img))
-                frames.insert(0, ([(panel, qimg)], cap, (ident, ts, "")))
-            if not frames:
+                got = [g for g in pool.map(_fetch, todo) if g is not None]
+            if not _live():
+                return []
+            with lock:
+                for g in got:
+                    cache[g["url"]] = g
+                    cache.move_to_end(g["url"])
+                while len(cache) > self._MW_CACHE_KEEP:
+                    cache.popitem(last=False)
+                passes = [cache[r["product_url"]] for r in recs
+                          if r["product_url"] in cache]
+            if not passes:
                 plat = f" from {platform.upper()}" if platform else ""
                 return _said(f"No {product} pass{plat} for {sid.upper()}\n"
                              f"in the NRL tcweb archive.")
-            return frames
+            # ONE frame, caption left to the page (_mw_announce): it knows
+            # whether the gallery or a single pass is up.
+            return [([(panel, _MwPassSet(passes, sid, product))], "")]
 
         self._fetch_soon(_worker, f"Fetching {product} passes over {storm}…",
                          debounce_ms=debounce_ms)

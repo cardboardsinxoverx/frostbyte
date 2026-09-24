@@ -28038,6 +28038,14 @@ class WeatherLauncherApp(QMainWindow):
         # overpasses happened to deliver, so the product menu is gated per storm
         # (see _refresh_mw_availability). Last on the row and free to grow, since
         # it's the one control here whose text length isn't known up front.
+        # NRL's key for the dots on the product and platform menus.
+        import sector_map as _SM
+        key = QLabel(" ".join(
+            f"<span style='color:{_SM.mw_age_color(h)}'>●</span>&nbsp;{t}"
+            for h, t in ((0.0, "&lt;3 h"), (4.0, "3–6 h"), (7.0, "&gt;6 h"))))
+        key.setObjectName("Muted")
+        key.setToolTip("Age of the newest pass, in NRL tcweb's colors.")
+        f2b.addWidget(key)
         self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
         f2b.addWidget(self.sat_mw_status)
         f2b.addStretch(1)
@@ -28137,12 +28145,15 @@ class WeatherLauncherApp(QMainWindow):
         from PyQt6.QtWidgets import QButtonGroup
         sets = self.__dict__.setdefault("_loop_dial_sets", [])
         frame_btns, stride_btns = {}, {}
+        band_widgets = []       # every label and row, to hide them as one
 
         def _band(text):
             lab = _bold(text)
             lab.setProperty("nexband", True)
             v.addWidget(lab)
-            return _hrow(v, flow=True)
+            row = _hrow(v, flow=True)
+            band_widgets.extend((lab, row.parentWidget()))
+            return row
 
         row = _band("Choose Number of Frames:")
         grp_f = QButtonGroup(card)
@@ -28239,6 +28250,7 @@ class WeatherLauncherApp(QMainWindow):
             self._loop_frame_btns = frame_btns
             self._loop_stride_btns = stride_btns
             self._loop_fps_label = fps_label
+            self._sat_loop_band_widgets = band_widgets
 
     def _sync_loop_dials(self):
         """Put every rail's bands where the setting actually is."""
@@ -29314,6 +29326,12 @@ class WeatherLauncherApp(QMainWindow):
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
         self.sat_mw_row.setVisible(selected_region == "tcweb_floater")
+        # ...and the loop bands go the other way. The microwave floater is
+        # NRL's pass gallery, stills newest first, not an animation (see
+        # sector_map.PassPanel), so depth / interval / speed have nothing
+        # to set there.
+        for w in getattr(self, "_sat_loop_band_widgets", ()):
+            w.setVisible(selected_region != "tcweb_floater")
         # Offer only the basins this floater's satellite can actually see, and
         # default to its home ocean (Atlantic for East, E-Pac for West, W-Pac for
         # the Himawari raw floater). Global floaters keep the full basin list.
@@ -29523,6 +29541,7 @@ class WeatherLauncherApp(QMainWindow):
             code = self.sat_product.itemText(i).split(" - ")[0].strip()
             if needs_storm:
                 self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(False)
                     item.setForeground(QColor(C("text_faint")))
@@ -29537,6 +29556,7 @@ class WeatherLauncherApp(QMainWindow):
                 # behind (tcweb only -- other menus are never rewritten).
                 if is_mw:
                     self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                    self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(True)
                     item.setForeground(QColor(C("text")))
@@ -29548,6 +29568,7 @@ class WeatherLauncherApp(QMainWindow):
 
             if row is None:
                 self.sat_product.setItemText(i, f"{base}   [no pass]")
+                self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(False)
                     item.setForeground(QColor(C("text_faint")))
@@ -29571,13 +29592,13 @@ class WeatherLauncherApp(QMainWindow):
                 i, f"{base}   [{self._mw_age_str(row['latest'])} · {plat_tag}"
                    f"{' · STALE' if stale else ''}"
                    f"{' · newest there is' if quiet else ''}]")
+            # NRL's stoplight, on the dot rather than the words: one color
+            # scale on the rail, the same one the pass cards wear.
+            self.sat_product.setItemIcon(i, self._mw_dot(row["latest"]))
             if item is not None:
                 item.setEnabled(ok)
-                item.setForeground(QColor(
-                    C("text_faint") if not ok
-                    else C("text") if cls == "fresh"
-                    else C("warning") if cls == "aging"
-                    else C("danger")))
+                item.setForeground(QColor(C("text_faint") if not ok
+                                          else C("text")))
                 item.setToolTip(
                     (f"{desc}\n\n" if desc else "") +
                     f"Newest: {row['platform']}/{row['sensor']} at {row['latest']} UTC "
@@ -29643,8 +29664,10 @@ class WeatherLauncherApp(QMainWindow):
                                 + (" · kept, nothing newer" if fresh_only else ""))
                 self.sat_mw_status.setText(" · ".join(bits))
             self.sat_mw_status.setToolTip(
+                "The dots are NRL tcweb's own stoplight for the newest pass: "
+                "green under 3 h, amber 3–6 h, red over 6 h.\n\n"
                 "Grayed-out products have no pass for this storm in the NRL tcweb "
-                "archive; red 'STALE' ones have a pass, but one too old to reflect "
+                "archive; 'STALE' ones have a pass, but one too old to reflect "
                 "the current structure (microwave >12 h, geostationary >3 h).\n\n"
                 "'Fresh only' hides those — unless the storm has gone quiet and "
                 "they're the newest it has, in which case they stay selectable and "
@@ -29714,6 +29737,11 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_mw_platform.blockSignals(True)
         self.sat_mw_platform.clear()
         self.sat_mw_platform.addItems(labels)
+        # Stoplight dots: 'Auto' wears the freshest bird's, each pin its own.
+        if row is not None:
+            self.sat_mw_platform.setItemIcon(0, self._mw_dot(row.get("latest")))
+        for k, p in enumerate(rows, start=1):
+            self.sat_mw_platform.setItemIcon(k, self._mw_dot(p.get("latest")))
         keep = next((lab for lab, plat in self._mw_platform_map.items()
                      if plat == prev), None)
         self.sat_mw_platform.setCurrentText(keep or labels[0])
@@ -29820,6 +29848,28 @@ class WeatherLauncherApp(QMainWindow):
         else:
             return None
         return max(0.0, (datetime.now(timezone.utc) - t).total_seconds() / 60.0)
+
+    def _mw_dot(self, latest):
+        """NRL tcweb's stoplight for a pass as a menu icon: green under 3 h,
+        amber 3-6 h, red past 6 h (sector_map.mw_age_color, which the pass
+        gallery's cards use too). Its own scale, not _mw_age_class's: that
+        one decides what 'Fresh only' hides; this one only says how old."""
+        import sector_map as _SM
+        mins = self._mw_age_min(latest)
+        color = _SM.mw_age_color(None if mins is None else mins / 60.0)
+        cache = self.__dict__.setdefault("_mw_dot_cache", {})
+        icon = cache.get(color)
+        if icon is None:
+            pm = QPixmap(16, 16)
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(3, 3, 10, 10)
+            painter.end()
+            icon = cache[color] = QIcon(pm)
+        return icon
 
     @classmethod
     def _mw_age_str(cls, latest):
@@ -32336,6 +32386,9 @@ class WeatherLauncherApp(QMainWindow):
             return
         is_slider_sector = region in self.slider_sector_regions
         is_tcweb = region == "tcweb_floater"
+        # A microwave pass is a still. The page does not offer the loop, but
+        # the globe's ⤓ reaches this without asking which page is up.
+        animate = animate and not is_tcweb
         prod_pos = "2" if (is_slider_sector or is_tcweb) else product_raw
         slider_args = ["--slider-product", product_raw] if is_slider_sector else []
         mw_args = ["--mw-product", product_raw] if is_tcweb else []

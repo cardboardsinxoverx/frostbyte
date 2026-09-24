@@ -606,15 +606,32 @@ def recent_products(storm_id, product, platform=None, limit=12, session=None):
     return recs
 
 
-def download_image(record, session=None, timeout=30):
-    """Fetch a record's image (webp/png) as a PIL RGB image, or None on failure."""
+def download_bytes(record, session=None, timeout=30):
+    """A record's image exactly as NRL served it (webp/png bytes), or None.
+
+    For callers holding a whole storm's worth of passes: the encoded file is
+    a few hundred kB where the decoded 1600x1800 raster is 8 MB, so the
+    microwave gallery keeps these and decodes a pass only when it is opened."""
     url = record["product_url"] if isinstance(record, dict) else record
     try:
         r = _session(session).get(url, timeout=timeout)
         r.raise_for_status()
-        return PILImage.open(io.BytesIO(r.content)).convert("RGB")
+        return r.content
     except Exception as e:
         logging.error(f"tcweb image download failed ({url}): {e}")
+        return None
+
+
+def download_image(record, session=None, timeout=30):
+    """Fetch a record's image (webp/png) as a PIL RGB image, or None on failure."""
+    raw = download_bytes(record, session=session, timeout=timeout)
+    if raw is None:
+        return None
+    try:
+        return PILImage.open(io.BytesIO(raw)).convert("RGB")
+    except Exception as e:
+        url = record["product_url"] if isinstance(record, dict) else record
+        logging.error(f"tcweb image decode failed ({url}): {e}")
         return None
 
 
