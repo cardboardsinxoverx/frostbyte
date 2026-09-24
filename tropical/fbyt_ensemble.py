@@ -51,6 +51,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import fb_nomads
 from fbyt import Environment, run_model, FCST_HOURS, STEER_LEVELS, _fmt_lon, mpi_coeffs_for_basin
 
 # ------------------------------- knobs -------------------------------------------------
@@ -66,16 +67,25 @@ def _env_num(name, default, cast=float):
         return cast(default)
 
 
-# Concurrency: 31 members x 13 frames = ~400 small NOMADS filter requests. The pool
+# Concurrency: 31 members x 11 frames = ~340 small NOMADS filter requests. The pool
 # width and the request RATE are separate knobs on purpose -- workers alone do nothing
 # if every thread is queued behind the same pacing. _RateGate holds the aggregate rate
 # at REQ_PER_SEC no matter how wide the pool is, and halves it on the first 403/429/5xx,
 # so a wide pool degrades into a polite one instead of earning an IP block.
+# NOMADS throttles at ~120 hits/min per IP (2 req/s). The old 6 req/s default tripped
+# it within seconds EVERY run: a 302 to the holding page on nearly every frame, and
+# the block outlasts a 1 req/s retry, so members were lost wholesale. Pacing only this
+# run wasn't enough either -- a storm fan lane shares the IP -- so every hit also books
+# a slot from fb_nomads, the machine-wide budget. Alone, 340 requests take ~190 s.
 MAX_WORKERS = int(_env_num('FB_FBYT_ENS_WORKERS', 10, int))
-REQ_PER_SEC = _env_num('FB_FBYT_ENS_RPS', 6.0)   # aggregate ceiling across all workers
+REQ_PER_SEC = _env_num('FB_FBYT_ENS_RPS', 1.8)   # aggregate ceiling across all workers
 MIN_RPS = 1.0              # adaptive backoff floor
+COOLDOWN_S = _env_num('FB_FBYT_ENS_COOLDOWN', 30.0)   # whole-pool hold after a throttle
 MIN_MEMBERS = 8            # emit nothing below this -- a 3-member "ensemble" misleads
-BUDGET_S = _env_num('FB_FBYT_ENS_BUDGET', 300.0)
+# ~340 hits at 1.8 req/s is ~190 s alone, but the rate is shared machine-wide: with a
+# chart lane on NOMADS too the ensemble gets about half, ~380 s. 300 s cut that off at
+# 26 members; 600 lets all 31 finish and still bounds a night NOMADS won't answer.
+BUDGET_S = _env_num('FB_FBYT_ENS_BUDGET', 600.0)
 _GEFS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gefs_atmos_0p50a.pl"
 _GFS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 _GEFS_LEVELS = (850, 700, 500, 250, 200)                  # pgrb2a wind levels we request
@@ -92,7 +102,10 @@ class _RateGate:
     sleep interval and left the pool starved, so widening it changed nothing. With the
     gate, N threads stay saturated up to a fixed aggregate requests/sec. `penalize()`
     halves the rate on a throttle response (floor MIN_RPS): the run backs itself down
-    instead of hammering NOMADS into blocking us."""
+    instead of hammering NOMADS into blocking us. Each token then waits its turn in
+    fb_nomads' machine-wide budget, and a throttle HOLDS every NOMADS client for
+    COOLDOWN_S: a block is a window on the IP, not a per-request verdict, so a retry
+    sent a second later just lands in the same block and costs the member."""
 
     def __init__(self, rps, burst=None):
         self._rps = max(MIN_RPS, float(rps))
@@ -114,15 +127,21 @@ class _RateGate:
                 self._t = now
                 if self._tokens >= 1.0:
                     self._tokens -= 1.0
-                    return
+                    break
                 nap = (1.0 - self._tokens) / self._rps
             time.sleep(min(nap, 1.0))
+        fb_nomads.acquire()
 
     def penalize(self):
+        """-> (new rps, True if this call started a fresh hold). Throttle answers
+        arrive in clusters from the in-flight requests; only the first starts a hold,
+        so the rate halves once per block, not once per straggler."""
+        fresh = fb_nomads.hold(COOLDOWN_S)
         with self._lock:
-            self._rps = max(MIN_RPS, self._rps * 0.5)
-            self._burst = max(1.0, self._rps)
-            return self._rps
+            if fresh:
+                self._rps = max(MIN_RPS, self._rps * 0.5)
+                self._burst = max(1.0, self._rps)
+            return self._rps, fresh
 
 
 def _box(center_lat, center_lon):
@@ -168,7 +187,7 @@ def _decode_grib(content, want_surface=False):
             pass
 
 
-def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=1):
+def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=2, failed=None):
     import requests
     lev_q = "".join(f"&lev_{l}_mb=on" for l in sorted(set(_GEFS_LEVELS) | {700}))
     q = (f"?dir=%2Fgefs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos%2Fpgrb2ap5"
@@ -177,6 +196,12 @@ def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=1):
     for attempt in range(retries + 1):
         if gate is not None:
             gate.wait()
+        else:
+            fb_nomads.acquire()
+        if failed is not None and mem in failed:
+            # One lost frame already dropped this member -- don't spend a NOMADS hit
+            # on the rest of it.
+            raise RuntimeError("member already dropped")
         # allow_redirects=False: when NOMADS rate-limits, it answers 302 -> an HTML
         # holding page. Followed silently, that reads as a short/HTML body below and the
         # frame gets mislabeled 'not posted' -- and cycles get walked back for nothing.
@@ -189,11 +214,14 @@ def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=1):
             # (now slower) gate -- a wider pool trades a few more transient 5xx for
             # speed, and one member frame lost drops a whole member.
             if gate is not None:
-                new_rps = gate.penalize()
+                new_rps, fresh = gate.penalize()
                 if attempt < retries:
-                    print(f"[DEBUG] FBYT-ens: HTTP {r.status_code} on {mem} f{fhr:03d}; "
-                          f"pacing down to {new_rps:.1f} req/s and retrying once.")
+                    if fresh:
+                        print(f"[DEBUG] FBYT-ens: HTTP {r.status_code} on {mem} f{fhr:03d}; "
+                              f"holding the pool {COOLDOWN_S:.0f}s, then {new_rps:.1f} req/s.")
                     continue
+            else:
+                fb_nomads.hold(COOLDOWN_S)
             raise ConnectionError(f"HTTP {r.status_code}")
         if r.status_code != 200 or len(r.content) < 3000 or r.content[:1] == b'<':
             raise RuntimeError(f"{r.status_code}")           # genuinely not posted / malformed
@@ -213,6 +241,7 @@ def _fetch_static(cyc_hint_lat, cyc_hint_lon, hdrs):
              f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000"
              f"&var_TMP=on&var_LAND=on&lev_surface=on{boxq}")
         try:
+            fb_nomads.acquire()
             r = requests.get(_GFS_FILTER + q, headers=hdrs, timeout=45)
             if r.status_code == 200 and len(r.content) > 3000 and r.content[:1] != b'<':
                 d = _decode_grib(r.content, want_surface=True)
@@ -359,7 +388,7 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
             for m in MEMBERS:
                 for fh in fhrs:
                     futs[pool.submit(_fetch_member_frame, chosen, m, fh,
-                                     boxq, hdrs, gate)] = (m, fh)
+                                     boxq, hdrs, gate, failed=failed)] = (m, fh)
             for fut in as_completed(futs):
                 m, fh = futs[fut]
                 if m in failed:

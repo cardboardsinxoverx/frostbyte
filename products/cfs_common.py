@@ -59,6 +59,7 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
+import fb_nomads
 import os
 import time
 import logging
@@ -140,13 +141,18 @@ _SESSION_LOCK = threading.Lock()
 # A cold 12-member Niño plume is ~200 requests, which sails past that limit if
 # fired as fast as the pool allows, so every request goes through this token
 # gate. First runs are paced; the idx and record caches make re-runs nearly free.
+# NOMADS hits book their slot in fb_nomads' machine-wide budget (other FrostByte
+# processes share the IP); the other hosts keep this process-local spacing.
 MAX_RPS = 1.8
 _RATE_LOCK = threading.Lock()
 _last_req = [0.0]
 
 
-def _throttle():
+def _throttle(url=''):
     """Space requests out to MAX_RPS across every worker thread."""
+    if 'nomads.ncep.noaa.gov' in url:
+        fb_nomads.acquire()
+        return
     with _RATE_LOCK:
         gap = 1.0 / MAX_RPS
         wait = _last_req[0] + gap - time.monotonic()
@@ -193,7 +199,7 @@ def _get(url, headers=None, tries=3, timeout=90):
     last = None
     for i in range(tries):
         try:
-            _throttle()
+            _throttle(url)
             r = _session().get(url, headers=hdrs, timeout=timeout)
             if r.status_code in (200, 206):
                 return r.content

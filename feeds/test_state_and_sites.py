@@ -224,6 +224,9 @@ class _SiteHost(QWidget):
     def _flash_row(self, w):
         pass
 
+    def _aim_time_series(self, d):     # the Aviation merge's third target; not this test's
+        pass
+
 
 def _dots():
     G = _gui()

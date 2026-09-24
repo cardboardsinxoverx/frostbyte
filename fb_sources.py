@@ -74,6 +74,13 @@ def install():
             sys.path.insert(0, folder)
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
+    # Every process that reaches our modules comes through here, so this is where
+    # all NOMADS traffic gets one machine-wide pace (see core/fb_nomads.py).
+    try:
+        import fb_nomads
+        fb_nomads.install_hooks()
+    except Exception:
+        pass
 
 
 def source(name):

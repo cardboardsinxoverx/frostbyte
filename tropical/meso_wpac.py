@@ -52,6 +52,7 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 import fb_paths
+import fb_nomads
 # --- end FrostByte paths ---
 import re
 import shutil
@@ -308,19 +309,16 @@ _HDRS = {'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,text/plain,*/*'}
 
 # NOMADS enforces a hard request-rate limit (~120 hits/min) and temporarily BLOCKS
 # clients that exceed it -- which shows up as 403 on everything, exactly like an
-# auth problem. Defenses: (1) a global throttle keeps this process far under the
-# limit; (2) a circuit breaker stops all probing after a few consecutive 403s with
-# ONE clear banner, instead of extending the block by hammering on.
-_NOMADS_MIN_INTERVAL = 0.6            # seconds between any two NOMADS hits
-_last_hit = [0.0]
+# auth problem. Defenses: (1) every hit books a slot in fb_nomads' machine-wide
+# budget -- this module's old 0.6 s spacing (100/min) kept THIS process under the
+# limit, but a fan lane beside the GEFS ensemble put the IP well over it; (2) a
+# circuit breaker stops all probing after a few consecutive 403s with ONE clear
+# banner, instead of extending the block by hammering on.
 _f403 = [0]
 _blocked = [False]
 
 def _throttle():
-    dt = _NOMADS_MIN_INTERVAL - (time.monotonic() - _last_hit[0])
-    if dt > 0:
-        time.sleep(dt)
-    _last_hit[0] = time.monotonic()
+    fb_nomads.acquire()
 
 _akamai_403_is_404 = [False]
 
