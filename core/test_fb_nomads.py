@@ -125,3 +125,35 @@ def test_hooks_do_not_import_requests(tmp_path):
     out = subprocess.run([sys.executable, '-c', code, os.path.dirname(HERE)],
                          env=_env(tmp_path, 10), capture_output=True, text=True, timeout=30)
     assert out.stdout.split() == ['False', 'False'], out.stderr
+
+
+_NOTICE = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import fb_nomads
+fb_nomads._notice(10, 0, False)      # 10 s, nothing of ours ahead: someone else's doing
+fb_nomads._notice(11, 0, False)      # the same stretch: already said
+fb_nomads._notice(10, 40, False)     # 40 of ours ahead at 4/s = our own queue: silent
+fb_nomads._notice(30, 0, True)       # a throttle hold, past the earlier line
+"""
+
+
+def test_only_outside_delays_are_announced(tmp_path):
+    out = subprocess.run([sys.executable, '-c', _NOTICE, HERE], env=_env(tmp_path, 4),
+                         capture_output=True, text=True, timeout=30)
+    lines = [ln for ln in out.stderr.splitlines() if ln.strip()]
+    assert len(lines) == 2, out.stderr
+    assert lines[0].startswith("Waiting on NOAA: about 10 s \u2014 other FrostByte jobs")
+    assert "2 requests a second" in lines[0]          # the explanation, once
+    assert lines[1].startswith("Waiting on NOAA: about 30 s \u2014 NOAA asked FrostByte")
+    assert "2 requests a second" not in lines[1]
+
+
+def test_wait_seconds_reads_only_its_own_line():
+    import importlib
+    sys.path.insert(0, HERE)
+    fb_nomads = importlib.import_module('fb_nomads')
+    assert fb_nomads.wait_seconds("Waiting on NOAA: about 12 s \u2014 other jobs.") == 12.0
+    assert fb_nomads.wait_seconds("  Waiting on NOAA: about 3 s\n") == 3.0
+    assert fb_nomads.wait_seconds("Waiting on NOAA's reply") is None
+    assert fb_nomads.wait_seconds("[DEBUG] FBYT-ens: HTTP 302") is None

@@ -4970,6 +4970,44 @@ class JobCard(QFrame):
             self.log.ensureCursorVisible()
         except RuntimeError:
             pass
+        if "Waiting on NOAA" in text:
+            self._noaa_wait_status(text)
+
+    def _noaa_wait_status(self, text):
+        """A job held up by NOAA's download limit says so in its output
+        (fb_nomads: "Waiting on NOAA: about 12 s — ..."). Put that on the
+        status line, where a stalled-looking job gets read, and hand the line
+        back to whatever it said before once the wait is over -- unless the
+        job has moved on and set a newer status itself."""
+        try:
+            import fb_nomads
+        except Exception:                                      # noqa: BLE001
+            return
+        secs = None
+        for ln in str(text).splitlines():
+            secs = fb_nomads.wait_seconds(ln)
+            if secs is not None:
+                break
+        if secs is None:
+            return
+        shown = f"Waiting on NOAA's download limit \u00b7 about {secs:.0f} s"
+        try:
+            before = self.status_label.text()
+            if not before.startswith("Waiting on NOAA"):
+                self._status_before_noaa = before
+            self.status_label.setText(shown)
+        except RuntimeError:
+            return
+
+        def _restore():
+            try:
+                if (not getattr(self, "cancelled", False)
+                        and self.status_label.text() == shown):
+                    self.status_label.setText(
+                        getattr(self, "_status_before_noaa", "") or "Working…")
+            except RuntimeError:
+                pass
+        QTimer.singleShot(int(secs * 1000) + 500, _restore)
 
     def clear_log(self):
         if getattr(self, "cancelled", False):

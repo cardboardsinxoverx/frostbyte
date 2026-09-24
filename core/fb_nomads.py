@@ -23,8 +23,12 @@ took a slot itself (FBYT-ens' gate, meso_wpac, cfs_common) isn't charged twice: 
 acquire() pre-pays the thread's next request. The GUI's main thread books a slot but
 never sleeps on it -- a frozen window is worse than a rare throttle.
 
-A wait long enough to notice prints one plain-English line to stderr (job logs merge
-it), so a paused build says why instead of looking hung.
+A job held up by SOMEONE ELSE -- another FrostByte job on the wire, or a throttle hold
+-- prints one plain-English line to stderr: "Waiting on NOAA: about 12 s — ...".
+Subprocess job cards merge stderr and the in-process tee catches it, so both reach
+JobCard.append_log, which turns it into the card's status (wait_seconds() is the
+parser) and puts the old status back when the wait is over. A job's own queue (ten
+ensemble workers lined up at 1.8/s) is ordinary pacing and says nothing.
 
 Never raises. If the gate file can't be opened or locked it degrades to pacing this
 process alone, which is what every caller did before.
@@ -154,12 +158,16 @@ def _locked(update):
 
 
 _tls = threading.local()
-NOTICE_S = 8.0                       # a wait this long gets a line in the job log
-_noticed = [False]
+NOTICE_S = 4.0                       # an outside delay this long is worth telling the user
+WAIT_PREFIX = "Waiting on NOAA: about "
+_note_lock = threading.Lock()
+_pending = [0]                       # this process's callers queued for a slot right now
+_announced_until = [0.0]
+_explained = [False]
 
 
 def _book():
-    """Reserve the next machine-wide slot. -> seconds until it (0 if now)."""
+    """Reserve the next machine-wide slot. -> (seconds until it, True if a hold set it)."""
     gap = 1.0 / _rps()
 
     def book(ns, hu, now):
@@ -168,21 +176,59 @@ def _book():
         if hu > now + _MAX_AHEAD_S:
             hu = 0.0
         slot = max(now, ns, hu)
-        return slot + gap, hu, slot
+        return slot + gap, hu, (slot, hu >= slot > now)
 
-    return max(0.0, _locked(book) - time.time())
+    slot, held = _locked(book)
+    return max(0.0, slot - time.time()), held
 
 
-def _notice(wait):
-    if wait >= NOTICE_S and not _noticed[0]:
-        _noticed[0] = True
-        try:
-            print(f"[NOMADS] Waiting {wait:.0f}s for a download slot: NOAA's NOMADS server "
-                  f"allows about 2 requests a second per computer, and other FrostByte "
-                  f"jobs are downloading too. This job continues on its own.",
-                  file=sys.stderr, flush=True)
-        except Exception:
-            pass
+def _queue_in():
+    with _note_lock:
+        ahead = _pending[0]
+        _pending[0] += 1
+    return ahead
+
+
+def _queue_out():
+    with _note_lock:
+        _pending[0] = max(0, _pending[0] - 1)
+
+
+def _notice(wait, ahead, held):
+    """Say so when the wait is someone else's doing: more than this process's own
+    queue (`ahead` callers before it) explains, or a throttle hold."""
+    own = ahead / _rps()
+    if wait - own < NOTICE_S:
+        return
+    now = time.time()
+    with _note_lock:
+        if now + wait <= _announced_until[0] + NOTICE_S:
+            return                   # an earlier line already covers this wait
+        _announced_until[0] = now + wait
+        first = not _explained[0]
+        _explained[0] = True
+    why = ("NOAA asked FrostByte to slow down, so every download is paused"
+           if held else "other FrostByte jobs are downloading from NOAA too")
+    line = f"{WAIT_PREFIX}{wait:.0f} s \u2014 {why}."
+    if first:
+        line += (" NOAA's NOMADS server allows about 2 requests a second per computer;"
+                 " this job carries on by itself.")
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def wait_seconds(text):
+    """The seconds a "Waiting on NOAA" line announces, or None if `text` isn't one.
+    For whatever shows a job's output (JobCard) to turn the line into a status."""
+    t = (text or '').strip()
+    if not t.startswith(WAIT_PREFIX):
+        return None
+    try:
+        return float(t[len(WAIT_PREFIX):].split(None, 1)[0])
+    except (IndexError, ValueError):
+        return None
 
 
 def _on_gui_thread():
@@ -193,23 +239,31 @@ def _on_gui_thread():
 def acquire():
     """Block until this caller may send one NOMADS request. Returns seconds waited.
     Pre-pays this thread's next hooked request, so it isn't charged a second slot."""
-    wait = _book()
-    _tls.prepaid = True
-    if wait > 0 and not _on_gui_thread():
-        _notice(wait)
-        time.sleep(wait)
-        return wait
-    return 0.0
+    ahead = _queue_in()
+    try:
+        wait, held = _book()
+        _tls.prepaid = True
+        if wait > 0 and not _on_gui_thread():
+            _notice(wait, ahead, held)
+            time.sleep(wait)
+            return wait
+        return 0.0
+    finally:
+        _queue_out()
 
 
 async def acquire_async():
     """acquire() for coroutines: waits with asyncio.sleep, never blocks the loop."""
     import asyncio
-    wait = _book()
-    if wait > 0:
-        _notice(wait)
-        await asyncio.sleep(wait)
-    return wait
+    ahead = _queue_in()
+    try:
+        wait, held = _book()
+        if wait > 0:
+            _notice(wait, ahead, held)
+            await asyncio.sleep(wait)
+        return wait
+    finally:
+        _queue_out()
 
 
 def hold(seconds):
