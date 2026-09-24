@@ -515,9 +515,13 @@ def test_vision_install():
     with tempfile.TemporaryDirectory() as d:
         old = fb_llm.MODEL_DIR
         real_hl = fb_llm.have_local
+        real_sb = fb_llm.server_bin
         try:
             fb_llm.MODEL_DIR = d
             fb_llm.have_local = lambda: True
+            # Vision also needs a llama-server binary; this test is about the
+            # projector file, so it must not depend on one being installed.
+            fb_llm.server_bin = lambda: "/bin/true"
             with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=key):
                 open(os.path.join(d, spec["file"]), "wb").close()
                 check("weights without the projector: no vision",
@@ -557,6 +561,7 @@ def test_vision_install():
         finally:
             fb_llm.MODEL_DIR = old
             fb_llm.have_local = real_hl
+            fb_llm.server_bin = real_sb
 
     # fetch_model: weights, then projector, one monotone progress bar.
     got, bar = [], []
