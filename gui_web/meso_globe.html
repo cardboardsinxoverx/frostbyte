@@ -7337,11 +7337,22 @@
 
   /* Everything the page can say about one pixel, as plain data for Python.
      The window on the other side does the wording; this hands over facts.  */
+  /* Is the Precip layer actually up: the switch on AND a tile carrying
+     gauges. A page baked before the gauges existed, or on a frame with none
+     (a forecast hour), must keep its station plots with the switch on --
+     hiding them for a layer with nothing in it left a blank map. */
+  function gaugesShown() {
+    if (!LY.gauges) return false;
+    for (var ti = 0; ti < T.length; ti++)
+      if (T[ti].gauges && T[ti].gauges.length) return true;
+    return false;
+  }
+
   /* The gauge under a right-click, while the Precip switch is up (a
      hidden layer must not answer). [lon, lat, inches, flags, id] plus the
      morning it was read, which the tile's meta carries. */
   function gaugeAt(px, py) {
-    if (!LY.gauges) return null;
+    if (!gaugesShown()) return null;
     var best = null, bd = 12 * 12, bm = null;
     for (var ti = 0; ti < T.length; ti++) {
       var GG = T[ti].gauges || [];
@@ -7386,7 +7397,7 @@
     if (gz) out.gauge = gz;
     /* with the gauges up the station obs are not drawn, so they are not
        there to be hit either */
-    var o = LY.gauges ? null : obsAt(px, py);
+    var o = gaugesShown() ? null : obsAt(px, py);
     if (o) out.obs = o;
     /* The drawn discussions under the click: the one polygon family on a
        FIELD page with a document behind it, so the point's menu can offer
@@ -8044,7 +8055,9 @@
            bulletin's hour and TAFB's), and they belong on the key line
            only while something that reads them is switched on */
         key === "fronts" || key === "hl" || key === "waves" ||
-        key === "itcz" || key === "itczgfs" || key === "frontsgfs") {
+        key === "itcz" || key === "itczgfs" || key === "frontsgfs" ||
+        /* the gauges' credit and morning ride the same line */
+        key === "gauges") {
       setKeys();
       rackTopSoon();
     }
@@ -9528,7 +9541,8 @@
        zooms; 0 and 1 are the new coarse end. Nothing is invented at any
        tier -- each one stops drawing what there is no room to read. */
     var obTier = vspan < 25 ? 3 : vspan < 45 ? 2 : vspan < 110 ? 1 : 0;
-    if (!LY.gauges) {
+    var gShown = gaugesShown();
+    if (!gShown) {
       var taken = {};
       var OGAP = obTier >= 2 ? 84 : obTier === 1 ? 52 : 34;
       for (var ob = 0; ob < T.length; ob++) {
@@ -9632,7 +9646,7 @@
        dealt out HEAVIEST first into screen cells, so every storm's core
        gets its number before its fringe does, and zooming in reveals the
        rest. */
-    if (LY.gauges) {
+    if (gShown) {
       var gTaken = {}, GGAP = vspan < 12 ? 30 : vspan < 25 ? 38
                              : vspan < 45 ? 48 : 64;
       var gr0 = vspan < 25 ? 3.2 : vspan < 60 ? 2.4 : 1.7;
@@ -12248,7 +12262,20 @@
      one time off the other. Only the layers actually SWITCHED ON get a
      stamp: an overlay nobody asked for is not a caveat. */
   function ovStamp() {
-    if (!OV) return "";
+    /* The morning's gauges are the one layer here that is not a live
+       overlay (they ride in the surface tile), so they are credited before
+       the no-overlay bail-out: CoCoRaHS asks to be named wherever its
+       observers' numbers are shown, and the line says which morning. */
+    var gcred = "";
+    if (gaugesShown()) {
+      for (var gti = 0; gti < T.length; gti++)
+        if (T[gti].gmeta && T[gti].gauges && T[gti].gauges.length) {
+          gcred = "CoCoRaHS + ASOS gauges, 24 h to 12Z " +
+                  (T[gti].gmeta.day || "");
+          break;
+        }
+    }
+    if (!OV) return gcred ? "<br>" + hEsc(gcred) : "";
     var bits = [];
     /* through ovValid, not the layer's own stamp: while the loop plays,
        what is on the map is the active FRAME, and its time is the one the
@@ -12296,6 +12323,7 @@
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
+    if (gcred) bits.push(gcred);
     /* plain words, but the valid strings in them are the overlay wire's,
        and setKeys sets this line as markup */
     return bits.length ? "<br>" + bits.map(hEsc).join(" · ") : "";
