@@ -5,19 +5,20 @@ Which obs those are is the whole product: a live flight ends at the newest ob,
 a flight that has left station ends at its last on-station ob (the final pass,
 not the descent into base), and a ground check has nothing to close in on.
 Synthetic missions, no network, no rendering."""
-
-import os
-import sys
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(_HERE)
-for d in (_ROOT, _HERE):
-    if d not in sys.path:
-        sys.path.insert(0, d)
 
 import tc_recon  # noqa: E402
 
