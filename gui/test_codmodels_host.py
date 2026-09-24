@@ -1011,6 +1011,46 @@ def test_a_failed_cycle_listing_is_said_in_the_run_panel_not_a_dialog(app, tmp_p
     assert card.fcst_run_btn.isEnabled()
 
 
+class StepCard(Owner):
+    """The stub card with the launcher's REAL step-follows-the-model rule."""
+    W = G.WeatherLauncherApp
+    _FCST_MODEL_STEP = W._FCST_MODEL_STEP
+    _fcst_native_step = W._fcst_native_step
+    _follow_fcst_step = W._follow_fcst_step
+
+    def __init__(self):
+        super().__init__()
+        self.fcst_model.addItems(["ECMWF", "AIGFS"])
+        self._fcst_step_model = ("GFS", 3)
+        self.fcst_step.setCurrentText("3")
+        self.fcst_model.currentTextChanged.connect(lambda _t: self._follow_fcst_step())
+
+
+def test_a_model_switch_puts_step_on_the_new_models_cadence(app):
+    """Evan, 2026-09-24: GFS on Step 3 → HRRR left Step on 3, so the hourly
+    model played every third hour — the same bug as the hour cap that did
+    not follow a short model to a long one. The step follows the model both
+    ways; a region switch that keeps the model keeps the reader's step."""
+    card = StepCard()
+    mb = fb_codmodels.ModelBrowser(card)
+    mb.apply_event({"kind": "model", "value": "HRRR"})
+    assert card.fcst_step.currentText() == "1", "3-hourly GFS → HRRR kept Step 3"
+    assert mb.payload()["step"] == "1", "the page's Step box did not follow"
+    mb.apply_event({"kind": "model", "value": "AIGFS"})
+    assert card.fcst_step.currentText() == "6"
+    mb.apply_event({"kind": "model", "value": "GFS"})
+    assert card.fcst_step.currentText() == "3"
+    card.fcst_step.setCurrentText("12")              # the reader's own pick
+    card._follow_fcst_step()                         # a region/sector pass
+    assert card.fcst_step.currentText() == "12", "a pass with no model change moved the step"
+    # the Blend is its fine tier: hourly over CONUS, 3-hourly on the ICON tiers
+    mb.apply_event({"kind": "model", "value": "FrostByte Blend"})
+    assert card.fcst_step.currentText() == "1"
+    card.fcst_region.setCurrentText("EU")
+    card._follow_fcst_step()
+    assert card.fcst_step.currentText() == "3"
+
+
 def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]

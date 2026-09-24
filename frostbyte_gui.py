@@ -26434,6 +26434,10 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_sector.currentTextChanged.connect(
             lambda _t: self._on_fcst_sector_change())
         self.fcst_model.currentTextChanged.connect(self._on_fcst_model_change)
+        # the step the card is built on belongs to the model it is built on,
+        # so the first pass below is not a switch (_follow_fcst_step)
+        self._fcst_step_model = (self._fcst_model_for("CONUS"),
+                                 self._fcst_native_step("CONUS"))
         self._on_fcst_region_change("CONUS")   # set initial enabled/visible state
         self._on_fcst_mode()                   # gray the inactive output cluster
 
@@ -32339,8 +32343,10 @@ class WeatherLauncherApp(QMainWindow):
         back, signals blocked, the way _ana_command borrows a row: nothing
         is started and neither the saved pickers nor the page hear of it.
         The window is the card's, cut at the Blend's reach, which is what the
-        slider does when the Blend is picked (_refresh_fcst_caps) -- so the
-        recipe and its key are the ones the page will ask for then."""
+        slider does when the Blend is picked (_refresh_fcst_caps), and the
+        step is the Blend's own, which is what Step does then
+        (_follow_fcst_step) -- so the recipe and its key are the ones the page
+        will ask for then."""
         blend = self._FCST_BLEND_LABEL
         cb = getattr(self, "fcst_model", None)
         try:
@@ -32365,8 +32371,11 @@ class WeatherLauncherApp(QMainWindow):
             b = min(int(hi), int(self._fcst_effective_max()))
             # a region that cannot honor the pick draws the GFS under it
             # (_fcst_model_for); that is not the Blend's fan
+            # ...and at the Blend's cadence, which picking it puts on Step
+            # (_follow_fcst_step)
             if b > int(lo) and self._fcst_model_for(region) == blend:
-                spec, _why = self._fcst_anim_spec(b=b)
+                spec, _why = self._fcst_anim_spec(
+                    b=b, step=self._fcst_native_step(region))
         except (AttributeError, RuntimeError, TypeError, ValueError):
             spec = None
         finally:
@@ -32704,12 +32713,57 @@ class WeatherLauncherApp(QMainWindow):
         if not getattr(self, "_fcst_runs_loading", False):
             self.fcst_run_btn.setEnabled(live)
 
+    # THE CADENCE EACH MODEL POSTS ACROSS ITS WHOLE RUN — the Step a model
+    # switch lands on. Hourly only where the model is hourly all the way out:
+    # the NAM, ICON and NBM go hourly for a day or three and then coarsen, and
+    # a 1-h fan over their full window is mostly hours they never posted.
+    _FCST_MODEL_STEP = {"HRRR": 1, "RRFS": 1, "RRFS Ensemble": 1,
+                        "NAM 3km": 1,
+                        "GFS": 3, "NAM": 3, "ECMWF": 3, "ICON": 3,
+                        "GDPS": 3, "RDPS": 3, "GEFS Ensemble": 3, "NBM": 3,
+                        "GEPS Ensemble": 6, "ECMWF AIFS": 6, "AIGFS": 6,
+                        "AIGEFS": 6, "CFS": 6}
+
+    def _fcst_native_step(self, region=None):
+        """The model's own cadence (_FCST_MODEL_STEP) for what the pickers
+        mean right now. The Blend's is its fine tier's: hourly over CONUS
+        (RRFS/HRRR), 3-hourly on the ICON tiers everywhere else."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        model = self._fcst_model_for(region)
+        if model == self._FCST_BLEND_LABEL:
+            return 1 if region == "CONUS" else 3
+        return self._FCST_MODEL_STEP.get(model, 3)
+
+    def _follow_fcst_step(self):
+        """A model switch puts Step on the new model's cadence, the way it
+        puts the slider's cap on the new model's horizon. Evan, 2026-09-24:
+        GFS at 3 h → HRRR left Step on 3, so an hourly model played every
+        third hour. Only on a CHANGE of model (or of the Blend's tier) — a
+        region switch that keeps the model keeps the step the reader picked,
+        and a restore sets the model before the step, so a saved step still
+        wins."""
+        cb = getattr(self, "fcst_step", None)
+        if cb is None:
+            return
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        native = self._fcst_native_step(region)
+        key = (self._fcst_model_for(region), native)
+        if getattr(self, "_fcst_step_model", None) == key:
+            return
+        self._fcst_step_model = key
+        cb.setCurrentText(str(native))
+
     def _on_fcst_model_change(self, value):
         # The buttons are a VIEW of the combo, so every path that moves the
         # value repaints them here rather than each doing it themselves.
         self._sync_fcst_model_rows()
         # A different model's cycle list no longer applies.
         self._reset_fcst_runs()
+        # ...nor its cadence.
+        self._follow_fcst_step()
         # Slider cap + horizon note follow the model (and, for HRRR, the
         # pinned cycle).
         if hasattr(self, "fcst_hint"):
