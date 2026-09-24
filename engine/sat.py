@@ -17,6 +17,7 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 import fb_paths
+import fb_wv
 # --- end FrostByte paths ---
 import sys
 import logging
@@ -3683,29 +3684,12 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
             cbar_ticks = np.array([-110, -75, -65, -55, -45, -28, -15, 26, 56])
             cbar_ticklabels = [str(int(l)) for l in cbar_ticks]
         elif is_wv_channel:
-            levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-            C_RED = (1.0, 0.0, 0.0)
-            C_YELLOW = (1.0, 1.0, 0.0)
-            C_BLUE = (0.0, 0.0, 1.0)
-            C_WHITE = (1.0, 1.0, 1.0)
-            C_GREEN = (0.0, 0.5, 0.0)
-            C_TEAL = (0.0, 1.0, 1.0)
-            C_LB = (0.5, 0.5, 1.0)
-            vmin_data = levels.min()
-            vmax_data = levels.max()
-            span = vmax_data - vmin_data
-            normalized_nodes = (levels - vmin_data) / span
-            nodes = np.flip(normalized_nodes)
-            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB]
-            node_colors = node_colors[::-1]
-            nodes[0] = 0.0
-            nodes[-1] = 1.0
-            cmap_data = list(zip(nodes, node_colors))
-            cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', cmap_data)
-            norm = Normalize(vmin=vmin_data, vmax=vmax_data)
+            # WV_073 wears the lower band's enhancement; WV_062 keeps the one
+            # this map has always drawn it in (fb_wv)
+            levels, cmap, norm = fb_wv.palette(10 if channel == 'WV_073' else 9)
             colorbar_label = "Temp (°C)"
             cbar_ticks = np.sort(levels)
-            cbar_ticklabels = [f'{l:.1f}' if abs(l + 15.5) < 1e-6 else str(int(l)) for l in cbar_ticks]
+            cbar_ticklabels = fb_wv.tick_labels(cbar_ticks)
     else:
         arr_plot = arr - 273.15 if units_str.lower().startswith('k') else arr
         levels = np.linspace(-70, 10, 17)
@@ -4206,6 +4190,9 @@ def load_glm_flashes(glm_urls, end_dt, window_seconds=GLM_WINDOW_SEC):
 # one full-disk array + geostationary extent that plot_goes can color.
 # ---------------------------------------------------------------------------
 HIMAWARI_ISATSS_BUCKET = "noaa-himawari9/AHI-L2-FLDK-ISatSS"
+# The upper and lower water-vapor bands (product codes 8 and 10, ABI and AHI
+# numbering alike): title words plot_goes keys its enhancement on (fb_wv).
+_WV_BAND_TAGS = {8: "Upper-Level WV (6.2\u00b5m)", 10: "Lower-Level WV (7.3\u00b5m)"}
 # product_code -> (ISatSS channel token, human wavelength). Tokens follow NATIVE
 # AHI band numbering (M1C03=0.64um vis, M1C09=6.9um WV, M1C13=10.4, M1C14=11.2).
 HIMAWARI_ISATSS_CHAN = {2: ("M1C03", "0.64\u00b5m"), 9: ("M1C09", "6.9\u00b5m"), 14: ("M1C14", "11.2\u00b5m"),
@@ -4978,8 +4965,8 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         _vn = var_name.lower()
         is_ir_channel = ('ch 14' in _vn or 'cloud top temperature' in _vn
                          or 'ir 11.2' in _vn or 'ir 10.4' in _vn or 'ir (' in _vn)
-        is_wv_channel = ('ch 9' in _vn or 'wv 6.9' in _vn or 'water vapor' in _vn
-                         or 'wv (' in _vn)
+        _wv_band = fb_wv.band_of_name(_vn)     # 8 / 9 / 10, or None
+        is_wv_channel = _wv_band is not None
         is_bd = ('dvorak' in _vn or 'bd-enh' in _vn)
         if is_bd:
             # Dvorak "BD" enhanced-IR curve: a stepped GRAYSCALE with the classic
@@ -5024,29 +5011,10 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
             cbar_ticks = np.array([-110, -75, -65, -55, -45, -28, -15, 26, 56])
             cbar_ticklabels = [str(int(l)) for l in cbar_ticks]
         elif is_wv_channel:
-            levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-            C_RED = (1.0, 0.0, 0.0)
-            C_YELLOW = (1.0, 1.0, 0.0)
-            C_BLUE = (0.0, 0.0, 1.0)
-            C_WHITE = (1.0, 1.0, 1.0)
-            C_GREEN = (0.0, 0.5, 0.0)
-            C_TEAL = (0.0, 1.0, 1.0)
-            C_LB = (0.5, 0.5, 1.0)
-            vmin_data = levels.min()
-            vmax_data = levels.max()
-            span = vmax_data - vmin_data
-            normalized_nodes = (levels - vmin_data) / span
-            nodes = np.flip(normalized_nodes)
-            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB]
-            node_colors = node_colors[::-1]
-            nodes[0] = 0.0
-            nodes[-1] = 1.0
-            cmap_data = list(zip(nodes, node_colors))
-            cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', cmap_data)
-            norm = Normalize(vmin=vmin_data, vmax=vmax_data)
+            levels, cmap, norm = fb_wv.palette(_wv_band)
             colorbar_label = "Temp (°C)"
             cbar_ticks = np.sort(levels)
-            cbar_ticklabels = [f'{l:.1f}' if abs(l + 15.5) < 1e-6 else str(int(l)) for l in cbar_ticks]
+            cbar_ticklabels = fb_wv.tick_labels(cbar_ticks)
         elif 'ozone' in _vn:
             # Ch12 9.6um: senses stratospheric ozone + upper-trop temperature.
             # Fixed range so dynamics (lows/jet streaks = warm anomalies) pop.
@@ -5687,20 +5655,11 @@ def _goes_ir_wv_cmap(var_name):
     and WV (Ch9) products, mirroring plot_goes' inline palettes so the composite
     matches the single-satellite maps exactly. Data-independent (fixed °C levels)."""
     _vn = (var_name or '').lower()
-    is_wv = ('ch 9' in _vn or 'wv 6.9' in _vn or 'water vapor' in _vn or 'wv (' in _vn)
-    if is_wv:
-        levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
-        C_RED, C_YELLOW, C_BLUE = (1., 0., 0.), (1., 1., 0.), (0., 0., 1.)
-        C_WHITE, C_GREEN, C_TEAL, C_LB = (1., 1., 1.), (0., .5, 0.), (0., 1., 1.), (.5, .5, 1.)
-        vmin_data, vmax_data = levels.min(), levels.max()
-        nodes = np.flip((levels - vmin_data) / (vmax_data - vmin_data))
-        node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
-        nodes[0], nodes[-1] = 0.0, 1.0
-        cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
-        norm = Normalize(vmin=vmin_data, vmax=vmax_data)
+    band = fb_wv.band_of_name(_vn)
+    if band is not None:
+        levels, cmap, norm = fb_wv.palette(band)
         ticks = np.sort(levels)
-        labels = [f'{l:.1f}' if abs(l + 15.5) < 1e-6 else str(int(l)) for l in ticks]
-        return cmap, norm, "Temp (°C)", ticks, labels, False, True
+        return cmap, norm, "Temp (°C)", ticks, fb_wv.tick_labels(ticks), False, True
     # default: IR (Ch14)
     levels = np.array([-110, -75, -65, -55, -45, -28, -20, -15, 26, 56])
     C_WHITE, C_BLACK, C_RED, C_ORANGE = (1., 1., 1.), (0., 0., 0.), (1., 0., 0.), (1., .5, 0.)
@@ -6901,7 +6860,10 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
             var_name = "Ozone 9.6µm (Brightness Temp)"
         else:
             arr_plot = blended
-            var_name = "Ch 9 Brightness Temperature" if chn == 9 else "Ch 14 Brightness Temperature"
+            var_name = {8: f"Ch 8 {_WV_BAND_TAGS[8]} Brightness Temperature",
+                        9: "Ch 9 Brightness Temperature",
+                        10: f"Ch 10 {_WV_BAND_TAGS[10]} Brightness Temperature"}.get(
+                            chn, "Ch 14 Brightness Temperature")
             cmap, norm, colorbar_label, cbar_ticks, cbar_ticklabels, is_ir, is_wv = _goes_ir_wv_cmap(var_name)
 
     fig = plt.figure(figsize=(15, 10))
@@ -8134,7 +8096,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                             anchor_time=anchor_time, progress=progress)
         progress(1.0, "Done")
         if announce:
-            _pc = product_codes.get(region, {}).get(product_code, f"Product {product_code}")
+            _pc = (product_codes.get(region, {}).get(product_code)
+                   or _WV_BAND_TAGS.get(product_code, f"Product {product_code}"))
             print(f"Success: {_pc} for {region.upper()} saved to {output_path_preview}"
                   f"{_arch_note}")
         logging.info("=== SAT.PY END ===")
@@ -8178,7 +8141,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
     
     if region in eumetsat_regions:
         logging.info(f"Fetching EUMETSAT SEVIRI data for region: {region}")
-        channel_map = { 2: "VIS006", 9: "WV_062", 14:"IR_108", 114: "IR_108",
+        channel_map = { 2: "VIS006", 9: "WV_062", 10: "WV_073", 14:"IR_108", 114: "IR_108",
                         5: "IR_016",   # Snow/Ice (1.6µm, solar)
                         12: "IR_097" } # Ozone (9.7µm)
         _sev_rgb = int(product_code) in SEVIRI_RGB_RECIPES
@@ -8462,6 +8425,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     elif product_code == 9:
                         var_name = "WV 6.9\u00b5m (Brightness Temp)"
                         units_str = "degC"
+                    elif product_code in (8, 10):
+                        var_name = f"{_WV_BAND_TAGS[product_code]} (Brightness Temp)"
+                        units_str = "degC"
                     elif product_code in (13, 14, 114):
                         var_name = "IR 11.2\u00b5m (Brightness Temp)"
                         units_str = "degC"
@@ -8503,7 +8469,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
 
             goes_channels = {
                 2: {"channel": "02", "product": "CloudAndMoistureImagery"},
+                8: {"channel": "08", "product": "CloudAndMoistureImagery"},   # Upper WV 6.2µm
                 9: {"channel": "09", "product": "CloudAndMoistureImagery"},
+                10: {"channel": "10", "product": "CloudAndMoistureImagery"},  # Lower WV 7.3µm
                 14: {"channel": "14", "product": "CloudAndMoistureImagery"},
                 114: {"channel": "14", "product": "CloudAndMoistureImagery"},  # Dvorak BD-enhanced IR
                 4: {"channel": "04", "product": "CloudAndMoistureImagery"},   # Cirrus 1.37µm
@@ -8767,7 +8735,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         # Name the new single bands in the title (and key plot_goes' cirrus/ozone
         # enhancements, which match on these words).
         _BAND_TAGS = {4: "Cirrus (1.37µm)", 5: "Snow/Ice (1.61µm)",
-                      6: "Cloud Particle Size (2.24µm)", 12: "Ozone (9.6µm)"}
+                      6: "Cloud Particle Size (2.24µm)", 12: "Ozone (9.6µm)",
+                      **_WV_BAND_TAGS}
         if product_code in _BAND_TAGS:
             var_name = var_name.replace(f"Ch {int(product_code)} ",
                                         f"Ch {int(product_code)} {_BAND_TAGS[product_code]} ")
@@ -8792,7 +8761,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         logging.info("=== SAT.PY END ===")
         
         pc_dict = product_codes.get(region, {})
-        product_desc = pc_dict.get(product_code, f"Product {product_code}")
+        product_desc = pc_dict.get(product_code) or _WV_BAND_TAGS.get(
+            product_code, f"Product {product_code}")
         progress(1.0, "Done")
         if announce:
             print(f"Success: {product_desc} for {region.upper()} saved to {output_path_preview}{_arch_note} (GLM: {'On' if ds_glm else 'Off'})")
@@ -9035,7 +9005,7 @@ def _seviri_prefetch_plan(region, product_code, n_frames, anchor=None):
     enough to cross a repeat cycle leaves the workers requesting slots nobody
     warmed. Returns [] when the region has no SEVIRI dependency (pure GOES /
     Himawari), which makes the pre-fetch a no-op for those animations."""
-    channel = {2: 'VIS006', 9: 'WV_062', 14: 'IR_108', 114: 'IR_108',
+    channel = {2: 'VIS006', 9: 'WV_062', 10: 'WV_073', 14: 'IR_108', 114: 'IR_108',
                5: 'IR_016', 12: 'IR_097'}.get(int(product_code))
     # RGB composites (201-205) pre-warm EVERY recipe channel per slot.
     chans = list(SEVIRI_RGB_RECIPES[int(product_code)]['channels']) \

@@ -4657,7 +4657,9 @@ _SLIDER_BY_CODE = {          # GOES/ABI numbering
     "4":   ("band_04", "Cirrus (1.37 µm)"),
     "5":   ("band_05", "Snow/Ice (1.6 µm)"),
     "6":   ("band_06", "Cloud Particle Size (2.2 µm)"),
+    "8":   ("band_08", "Upper-Level WV (6.2 µm)"),
     "9":   ("band_09", "Mid-Level WV (6.9 µm)"),
+    "10":  ("band_10", "Lower-Level WV (7.3 µm)"),
     "12":  ("band_12", "Ozone (9.6 µm)"),
     "13":  ("band_13", "Clean IR Window (10.3 µm)"),
     "14":  ("band_13", "Clean IR Window (10.3 µm)"),
@@ -6834,7 +6836,8 @@ _EUMETVIEW_BY_CODE = {
 # What the card calls the codes EUMETView can't serve, for the caption.
 _PRODUCT_CARD_LABELS = {
     "2": "Visible", "4": "Cirrus", "5": "Snow/Ice", "6": "Cloud Particle Size",
-    "9": "Water Vapor", "12": "Ozone", "13": "IR Window", "14": "IR Window",
+    "8": "Upper-Level WV", "9": "Water Vapor", "10": "Lower-Level WV",
+    "12": "Ozone", "13": "IR Window", "14": "IR Window",
     "114": "Dvorak BD-Enhanced IR", "201": "Day Cloud Phase RGB",
     "202": "Nighttime Microphysics RGB", "203": "Natural Color RGB",
     "204": "Sandwich (Vis + IR)", "205": "Airmass RGB", "206": "Dust RGB",

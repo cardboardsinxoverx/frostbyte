@@ -9009,7 +9009,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
     # same code. 13 is left out: it and 14 resolve to the identical SLIDER
     # product and label on every bird but Himawari, where only 14 has a
     # dedicated entry, so the flat map's own picker offers just the one.
-    _STYLE_BAND_CODES = ("2", "4", "5", "6", "9", "12", "14", "114")
+    _STYLE_BAND_CODES = ("2", "4", "5", "6", "8", "9", "10", "12", "14", "114")
     _STYLE_RGB_CODES = ("201", "202", "203", "205", "206", "207")
 
     def __init__(self, owner=None):
@@ -27612,7 +27612,9 @@ class WeatherLauncherApp(QMainWindow):
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         goes_prods = {"2": "Red Visible (0.64µm)", "14": "Clean LW IR Window (10.3µm)",
-                      "9": "Mid-level WV (6.9µm)", "114": "Dvorak BD-Enhanced IR (10.3µm)",
+                      "9": "Mid-level WV (6.9µm)",
+                      "8": "Upper-level WV (6.2µm)", "10": "Lower-level WV (7.3µm)",
+                      "114": "Dvorak BD-Enhanced IR (10.3µm)",
                       "4": "Cirrus (1.37µm)", "5": "Snow/Ice (1.61µm)",
                       "6": "Cloud Particle Size (2.24µm)", "12": "Ozone (9.6µm)",
                       "201": "Day Cloud Phase RGB", "202": "Nighttime Microphysics RGB",
@@ -27627,12 +27629,15 @@ class WeatherLauncherApp(QMainWindow):
         # equivalent (RGBs would cost one Data Tailor job per channel per bird),
         # so the engine refuses RGBs there. 5/12/114 map to IR_016/IR_097/IR_108.
         atl_comp_prods = {"2": "Red Visible (0.64µm)", "14": "Clean LW IR Window (10.3µm)",
-                          "9": "Mid-level WV (6.9µm)", "114": "Dvorak BD-Enhanced IR",
+                          "9": "Mid-level WV (6.9µm)",
+                          "8": "Upper-level WV (6.2µm)", "10": "Lower-level WV (7.3µm)",
+                          "114": "Dvorak BD-Enhanced IR",
                           "5": "Snow/Ice (1.6µm)", "12": "Ozone (9.6µm)"}
         # SEVIRI has no 2.2µm channel (no Particle Size / true fire RGB -> Natural
         # Colour instead) and no 1.37µm cirrus band. RGB composites cost one Data
         # Tailor download PER CHANNEL (3-4 per frame) -- flagged in the labels.
-        eum_prods = {"2": "Red Visible", "9": "Water Vapor", "14": "Infrared",
+        eum_prods = {"2": "Red Visible", "9": "Water Vapor",
+                     "10": "Water Vapor — Lower (7.3µm)", "14": "Infrared",
                      "5": "Snow/Ice (1.6µm)", "12": "Ozone (9.7µm)",
                      "201": "Day Cloud Phase RGB (3× fetch)",
                      "202": "Nighttime Microphysics RGB (3× fetch)",
@@ -27642,6 +27647,8 @@ class WeatherLauncherApp(QMainWindow):
                      "206": "Dust RGB (3× fetch — day & night)",
                      "207": "Day Convection RGB (6× fetch)"}
         him_prods = {"14": "IR Window (11.2µm) — custom", "9": "Mid-Level WV (6.9µm) — custom",
+                     "8": "Upper-Level WV (6.2µm) — custom",
+                     "10": "Lower-Level WV (7.3µm) — custom",
                      "114": "Dvorak BD-Enhanced IR (11.2µm)",
                      "5": "Snow/Ice (1.6µm)", "6": "Cloud Particle Size (2.3µm)",
                      "12": "Ozone (9.6µm)",
@@ -27662,6 +27669,8 @@ class WeatherLauncherApp(QMainWindow):
             "2": "GeoColor (True Color)",
             "14": "IR Window — custom",
             "9": "Mid-Level WV — custom",
+            "8": "Upper-Level WV — custom",
+            "10": "Lower-Level WV — custom",
             "114": "Dvorak BD-Enhanced IR",
             # Multi-band RGBs ride the raw-band floater engine (GOES: MCMIP full
             # disk cropped to the storm; Himawari: ISatSS mosaics).
@@ -27683,6 +27692,7 @@ class WeatherLauncherApp(QMainWindow):
             "2": "GeoColor (True Color)",
             "14": "IR Window (10.8µm) — custom",
             "9": "Water Vapor (6.2µm) — custom",
+            "10": "Water Vapor — Lower (7.3µm) — custom",
             "114": "Dvorak BD-Enhanced IR",
             "5": "Snow/Ice (1.6µm)",
             "12": "Ozone (9.7µm)",

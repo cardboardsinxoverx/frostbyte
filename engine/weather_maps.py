@@ -9848,37 +9848,25 @@ def _finish_composite(sector, result):
 # -- reads this, so ONE subcommand (500wvup / 500wvlo) picks the band for all
 # of them; run_wv_band sets it for the length of one chart.
 #
-# The last column is the level whose RH stands in for the band when no bird
+# The third column is the level whose RH stands in for the band when no bird
 # is in the frame (forecast hours, archive hours, the polar/EU regions): about
-# where each band's weighting function peaks in a moist column.
-#
-# The last column is the CLEAR-AIR half of the enhancement (the red, yellow,
-# blue and white nodes, °C). Clear sky reads about 9 °C colder at 6.2 um and
-# about 9 °C warmer at 7.3 um than at 6.9 um (GOES-18 over the EPac,
-# 2026-09-24), so on the 6.9 table the lower band was a sheet of yellow and
-# orange with its dry slots gone. Each band's nodes sit where its own moist
-# and dry air fall; the cloud-top half (-75/-100/-109) is the same for all.
+# where each band's weighting function peaks in a moist column. The fourth is
+# the file-tag suffix. The colors are look/fb_wv's, shared with the Satellite
+# page.
 WV_BAND = 9
 WV_BANDS = {
-    8: ('Upper-Level WV', '6.2µm', 30000, '_up', (-10, -24.5, -39, -56)),
-    9: ('Mid-Level WV', '6.9µm', 50000, '', (0, -15.5, -30, -47)),
-    10: ('Low-Level WV', '7.3µm', 70000, '_lo', (3, -6.5, -21, -40)),
+    8: ('Upper-Level WV', '6.2µm', 30000, '_up'),
+    9: ('Mid-Level WV', '6.9µm', 50000, ''),
+    10: ('Low-Level WV', '7.3µm', 70000, '_lo'),
 }
 
 
 def wv_palette():
     """(node temps high->low, colormap, norm) for the band on the chart."""
-    wv_levels = np.array(list(WV_BANDS.get(WV_BAND, WV_BANDS[9])[4])
-                         + [-75, -100, -109], dtype=float)
-    C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
-    C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
-    span = wv_levels.max() - wv_levels.min()
-    nodes = np.flip((wv_levels - wv_levels.min()) / span)
-    node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
-    nodes[0] = 0.0; nodes[-1] = 1.0
-    wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
-    norm = mcolors.Normalize(vmin=wv_levels.min(), vmax=wv_levels.max())
-    return wv_levels, wv_cmap, norm
+    import fb_wv
+    return fb_wv.palette(WV_BAND)
+
+
 WV_SUBCOMMANDS = {'500wv': 9, '500wvup': 8, '500wvlo': 10}
 
 
