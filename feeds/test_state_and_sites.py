@@ -220,12 +220,15 @@ class _SiteHost(QWidget):
     def __init__(self):
         super().__init__()
         self._specialty_named_rows = {}
+        self.aimed_series = []
 
     def _flash_row(self, w):
         pass
 
-    def _aim_time_series(self, d):     # the Aviation merge's third target; not this test's
-        pass
+    def _aim_time_series(self, d):
+        # The quiet half of a pick (the Time Series rows); only that it was
+        # handed the site is this file's business.
+        self.aimed_series.append(d.get("code"))
 
 
 def _dots():
@@ -321,6 +324,8 @@ def test_picking_a_site_aims_the_row_and_the_type():
         assert host.skewt_icao.text() == code
         assert host.skewt_type.currentText() == want, \
             "a BUFKIT airport asked for an observed sounding comes back empty"
+    assert host.aimed_series == ["ABQ", "06D"], \
+        "a picked site should aim the Time Series rows too"
 
 
 def test_the_row_is_named_so_a_pick_can_flash_it():

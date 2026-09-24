@@ -11,6 +11,11 @@ to ask a question without paying for a plotting stack. The overlay owns the
 geometry and the styling; this owns the words.
 
     https://api.weather.gov/alerts/active?area=<ST>&status=actual
+    https://api.weather.gov/alerts/active?point=<LAT>,<LON>&status=actual
+
+The point form is what location_watch polls to notify on a warning over a
+watched place; it is parsed by the same parse_features, so a state list and
+a watch notification never disagree about what an alert says.
 """
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -45,28 +50,61 @@ def active_alerts(area, timeout=15):
     sender}, or None when the feed could not be reached — which is a
     different answer from "nothing is out" and must stay distinguishable.
     """
-    import requests
     code = str(area or "").strip().upper()
     if not (len(code) == 2 and code.isalpha()):
         return None
+    feats = _fetch({"area": code, "status": "actual"}, code, timeout)
+    return None if feats is None else parse_features(feats)
+
+
+def point_alerts(lat, lon, timeout=15):
+    """Every active alert whose area contains one point, loudest first.
+
+    Same shape and the same None-vs-[] contract as active_alerts. The API
+    takes at most four decimals (about 11 m), so the point is rounded to that
+    rather than refused."""
     try:
-        r = requests.get(ALERTS_URL,
-                         params={"area": code, "status": "actual"},
-                         timeout=timeout,
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    where = f"{lat:.4f},{lon:.4f}"
+    feats = _fetch({"point": where, "status": "actual"}, where, timeout)
+    return None if feats is None else parse_features(feats)
+
+
+def _fetch(params, label, timeout):
+    """The feature list for one query, or None when the feed could not be
+    reached."""
+    import requests
+    try:
+        r = requests.get(ALERTS_URL, params=params, timeout=timeout,
                          headers={"User-Agent": UA,
                                   "Accept": "application/geo+json"})
         r.raise_for_status()
-        feats = r.json().get("features", [])
+        return r.json().get("features", []) or []
     except Exception as e:                                    # noqa: BLE001
-        print(f"[WARN] alerts: {code} fetch failed ({e}).")
+        print(f"[WARN] alerts: {label} fetch failed ({e}).")
         return None
+
+
+def parse_features(feats):
+    """GeoJSON features -> the alert dicts this module hands out, loudest
+    first. `id` is the CAP identifier, and `references` the identifiers of
+    the earlier messages this one updates -- which is how a watch tells a
+    continued warning from a new one."""
     out = []
     for f in feats or []:
         p = (f or {}).get("properties") or {}
         event = (p.get("event") or "").strip()
         if not event:
             continue
+        refs = [str((r or {}).get("identifier") or "").strip()
+                for r in (p.get("references") or [])
+                if isinstance(r, dict)]
         out.append({
+            "id": str(p.get("id") or (f or {}).get("id") or "").strip(),
             "event": event,
             "severity": (p.get("severity") or "").strip(),
             "urgency": (p.get("urgency") or "").strip(),
@@ -74,6 +112,8 @@ def active_alerts(area, timeout=15):
             "area": (p.get("areaDesc") or "").strip(),
             "expires": (p.get("expires") or "").strip(),
             "sender": (p.get("senderName") or "").strip(),
+            "message_type": (p.get("messageType") or "").strip(),
+            "references": [r for r in refs if r],
         })
     out.sort(key=lambda a: (severity_rank(a["severity"]), a["event"]))
     return out

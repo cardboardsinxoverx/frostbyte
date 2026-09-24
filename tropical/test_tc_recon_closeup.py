@@ -15,19 +15,10 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
-
-import os
-import sys
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(_HERE)
-for d in (_ROOT, _HERE):
-    if d not in sys.path:
-        sys.path.insert(0, d)
 
 import tc_recon  # noqa: E402
 
