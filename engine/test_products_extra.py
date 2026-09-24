@@ -733,6 +733,52 @@ def test_the_canadian_models_are_named_files_on_a_dated_path(monkeypatch):
         fm._MSC_FIELDS.clear()
 
 
+def test_a_pinned_run_is_checked_on_the_models_own_feed(monkeypatch):
+    """--run on ICON asks DWD, on the Canadian models the Datamart (at the
+    hour being drawn, snapped to the model's step), never ECMWF's mirrors: a
+    cycle ECMWF skipped is not ICON's problem, and one ECMWF has is no sign
+    the Datamart has posted."""
+    import datetime as dt
+    import forecast_maps as fm
+    run = dt.datetime(2026, 9, 19, 12, tzinfo=dt.timezone.utc)
+    keep = (fm.MODEL, fm.RUN_DT, fm.RUN_PIN)
+    heads, status = [], {"code": 200}
+
+    class R:
+        @property
+        def status_code(self):
+            return status["code"]
+
+    def head(url, timeout=0, allow_redirects=True):
+        heads.append(url)
+        return R()
+
+    def ecmwf(_run):
+        raise AssertionError("pin probed ECMWF's mirrors")
+
+    monkeypatch.setattr(fm.requests, "head", head)
+    monkeypatch.setattr(fm, "_ecmwf_posted", ecmwf)
+    try:
+        fm.RUN_PIN = run
+        for model, host, want in (("icon", "opendata.dwd.de", "_2026091912_000_"),
+                                  ("gdps", "dd.weather.gc.ca", "PT048H"),
+                                  ("rdps", "dd.weather.gc.ca", "PT048H"),
+                                  ("geps", "dd.weather.gc.ca", "P048_")):
+            fm.MODEL, fm.RUN_DT = model, None
+            heads.clear()
+            status["code"] = 200
+            fm._apply_run_pin(need_fhr=50)
+            assert fm.RUN_DT == run
+            assert heads and host in heads[0] and want in heads[0], (model, heads)
+            status["code"] = 404                   # not posted yet
+            fm.RUN_DT = None
+            with pytest.raises(RuntimeError, match="isn't reachable"):
+                fm._apply_run_pin(need_fhr=50)
+            assert fm.RUN_DT is None
+    finally:
+        fm.MODEL, fm.RUN_DT, fm.RUN_PIN = keep
+
+
 def test_flash_density_means_the_same_thing_at_every_latitude():
     """Flashes per 100 km2 per hour, on the cell's TRUE area: the same ten
     flashes in one 0.1 degree cell are a denser storm in Minnesota (a smaller

@@ -875,6 +875,12 @@ def _apply_run_pin(command=None, need_fhr=0):
         ok = _retry(lambda: requests.head(url, timeout=20,
                                           allow_redirects=True).status_code,
                     'run-pin probe', tries=2) == 200
+    elif md['kind'] == 'icon':      # DWD's own tree, not ECMWF's mirrors
+        ok = _icon_posted(RUN_PIN)
+    elif md['kind'] == 'msc':       # the Datamart fills a run hour by hour
+        step = int(md.get('step_h') or 1)
+        ok = _msc_posted(RUN_PIN, min(int(need_fhr or 0) // step * step,
+                                      md['max_fhr']))
     else:   # ecmwf: any mirror, the throttled portal last
         ok = _ecmwf_posted(RUN_PIN)
     if not ok:
