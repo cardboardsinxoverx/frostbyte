@@ -880,7 +880,6 @@ def test_complete_returns_none_without_backend():
 
 
 # ===========================================================================
-@live
 def test_idle_sleep_flag():
     """The server unloads its model when idle, but only a build that knows
     the flag is told to: an unknown flag stops llama-server before it listens."""
@@ -921,6 +920,7 @@ def test_idle_sleep_flag():
           "--sleep-idle-seconds" not in _cmd(True, 0))
 
 
+@live
 def test_live():
     """Actually load the model and complete once, free-text and schema."""
     print("\nLIVE: local model")
