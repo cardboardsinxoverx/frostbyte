@@ -13,8 +13,18 @@ name: build-windows
 # Bump VERSION at the repo root FIRST -- the app is staged with `git archive
 # HEAD` and the .iss reads VERSION at compile time, so the bump has to be
 # committed and pushed before the run, or the installer carries the old number.
+#
+# PUBLISH OFF is a test build. Everything is built and checked the same way, but
+# the installer goes only to the `installer-test-windows` pre-release, which the
+# update check never reads, so the real version release and the rolling page
+# keep the build they have. Set it off for anything short of a release.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to the version release (off = test build, goes to installer-test-windows only)"
+        type: boolean
+        default: true
 
 jobs:
   windows-installer:
@@ -68,6 +78,14 @@ jobs:
           cp packaging/windows/launch.bat build/FrostByte/
           cp packaging/windows/finalize_env.bat build/FrostByte/
 
+      # pythonw.exe renamed and stamped, so Task Manager says "FrostByte" (see
+      # the script for why that has to be a file and not a runtime call).
+      - name: Make FrostByte.exe
+        shell: pwsh
+        run: |
+          packaging\windows\make_app_exe.ps1 -EnvDir build\FrostByte\env `
+            -Icon icons\app\frostbyte.ico -Version (Get-Content VERSION -Raw)
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
@@ -75,6 +93,35 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\frostbyte.iss'
+
+      # Install what was just built, the way a user would, start it through the
+      # Start-menu launcher, and look at it the way Task Manager does. Offscreen
+      # because the runner has no desktop to draw on; app updates off so the
+      # installed tree is the one that runs. A GUI that dies on start fails
+      # here instead of on somebody's machine.
+      - name: Install the .exe and start the app
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\FrostByte-*-Setup.exe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP "FrostByte"
+          Start-Process $setup -Wait -ArgumentList `
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$dir"
+          if (-not (Test-Path "$dir\env\FrostByte.exe")) { throw "the installer did not lay down env\FrostByte.exe" }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:FROSTBYTE_NO_APP_UPDATES = "1"
+          Start-Process "$dir\launch.bat" -WorkingDirectory $dir
+          Start-Sleep -Seconds 90
+          $all = Get-CimInstance Win32_Process |
+            Where-Object { $_.Name -in 'FrostByte.exe', 'pythonw.exe', 'python.exe' }
+          $all | ForEach-Object { "{0,-14} {1,6}  {2}" -f $_.Name, $_.ProcessId, $_.CommandLine } | Write-Host
+          $gui = $all | Where-Object { $_.Name -eq 'FrostByte.exe' -and $_.CommandLine -like '*frostbyte_gui.py*' }
+          if (-not $gui) { throw "no FrostByte.exe running frostbyte_gui.py after 90 s" }
+          Get-Process -Name FrostByte | Format-Table Id, ProcessName, Description, WorkingSet64 -AutoSize | Out-String | Write-Host
+          $desc = (Get-Process -Id $gui[0].ProcessId).Description
+          if ($desc -ne 'FrostByte') { throw "Task Manager would call it '$desc'" }
+          $strays = $all | Where-Object { $_.Name -ne 'FrostByte.exe' -and $_.CommandLine -like "*$dir*" }
+          if ($strays) { Write-Host "::warning::app processes still starting as Python: $($strays.Name -join ', ')" }
+          Get-Process -Name FrostByte -ErrorAction SilentlyContinue | Stop-Process -Force
 
       # VERSION is the one place the number is written, and both publish steps
       # below derive from it -- see fb_version.py.
@@ -89,6 +136,7 @@ jobs:
       # a legitimate thing to do -- but then move the tag (or bump VERSION) so
       # the release's source archive is the tree that was built.
       - name: Check an existing version tag is on this commit
+        if: inputs.publish
         run: |
           tag="v${{ steps.ver.outputs.v }}"
           # An annotated tag lists twice; its peeled ^{} line (the commit) is last.
@@ -112,6 +160,7 @@ jobs:
       # No `body:` on purpose: the linux run would clobber whatever the windows
       # run wrote. Release notes are written by hand on the release itself.
       - name: Publish the .exe to the versioned release
+        if: inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.v }}
@@ -130,6 +179,7 @@ jobs:
       # older installers before publishing the new one. No-op on the first run
       # (release doesn't exist yet -> empty list). contents:write covers this.
       - name: Prune old installers from the rolling release
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -149,12 +199,37 @@ jobs:
       # this one qualified it won that race and handed fb_updates a tag no
       # version parser can read. Flagging it keeps it out of the running.
       - name: Publish the .exe to the rolling installer release
+        if: inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: installer-latest-windows
           target_commitish: ${{ github.sha }}
           name: FrostByte Windows installer (latest build)
           body: Windows .exe built from ${{ github.ref_name }} at ${{ github.sha }} by a manual build-windows run.
+          files: dist/FrostByte-*-Setup.exe
+          fail_on_unmatched_files: true
+          prerelease: true
+
+      # A test build (publish off) lands here and nowhere else. Pruned first so
+      # the page holds only the newest test; prerelease for the same reason the
+      # rolling release is.
+      - name: Prune the previous test build
+        if: ${{ !inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for a in $(gh release view installer-test-windows --json assets -q '.assets[].name' 2>/dev/null); do
+            gh release delete-asset installer-test-windows "$a" --yes || true
+          done
+
+      - name: Publish the .exe as a test build
+        if: ${{ !inputs.publish }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: installer-test-windows
+          target_commitish: ${{ github.sha }}
+          name: FrostByte Windows test build (not a release)
+          body: Test build of ${{ github.ref_name }} at ${{ github.sha }}. Not a release; the update check does not read this page.
           files: dist/FrostByte-*-Setup.exe
           fail_on_unmatched_files: true
           prerelease: true

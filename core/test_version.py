@@ -127,6 +127,9 @@ WORKFLOWS = [
 ]
 
 VERSION_TAG = "v${{ steps.ver.outputs.v }}"
+# Pre-releases a workflow may publish besides the version and rolling ones: a
+# test build's page, which fb_updates never reads.
+TEST_TAGS = {"installer-test-windows"}
 
 
 def _publish_steps(path):
@@ -141,7 +144,7 @@ def _publish_steps(path):
 @pytest.mark.parametrize("path,rolling", WORKFLOWS)
 def test_workflow_publishes_a_version_tagged_release(path, rolling):
     published = _publish_steps(path)
-    versioned = [t for t in published if t != rolling]
+    versioned = [t for t in published if t != rolling and t not in TEST_TAGS]
     assert versioned, (
         f"{path} publishes only {rolling!r} -- that tag does not parse as a "
         "version, so fb_updates has nothing to compare and stays silent")
@@ -164,6 +167,15 @@ def test_rolling_installer_release_is_flagged_prerelease(path, rolling):
         f"{rolling} in {path} is not marked prerelease -- it will take the "
         "/releases/latest slot from the versioned release and silence the "
         "update check")
+
+
+@pytest.mark.parametrize("path,_rolling", WORKFLOWS)
+def test_test_builds_are_flagged_prerelease(path, _rolling):
+    """A test build's page must never take /releases/latest either."""
+    for tag, step in _publish_steps(path).items():
+        if tag in TEST_TAGS:
+            assert step.get("prerelease") is True, (
+                f"{tag} in {path} is not marked prerelease")
 
 
 @pytest.mark.parametrize("path,_rolling", WORKFLOWS)

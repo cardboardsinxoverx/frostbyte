@@ -65,4 +65,9 @@ set "APP=%FROSTBYTE_APP_VERSIONS%\%PICK%"
 set "FROSTBYTE_HOME=%APP%"
 REM GUI launches products by relative name -> run from the app dir.
 cd /d "%FROSTBYTE_HOME%"
-start "" "%ENV%\pythonw.exe" -s "%FROSTBYTE_HOME%\frostbyte_gui.py" %*
+REM FrostByte.exe is pythonw.exe renamed and stamped (make_app_exe.ps1), so Task
+REM Manager shows "FrostByte" rather than "Python" -- lanes too, since they start
+REM with sys.executable. pythonw.exe is the fallback for an env built without it.
+set "PYEXE=%ENV%\FrostByte.exe"
+if not exist "%PYEXE%" set "PYEXE=%ENV%\pythonw.exe"
+start "" "%PYEXE%" -s "%FROSTBYTE_HOME%\frostbyte_gui.py" %*
