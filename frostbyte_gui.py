@@ -13598,6 +13598,80 @@ class AddWatchDialog(QDialog):
         ManageWatchesDialog(self).exec()
 
 
+class WatchAlertPrefsDialog(QDialog):
+    """Which NWS alerts over a watched point raise a notification: by kind
+    (the last word of the event), by NWS severity, or by name. Any one match
+    is enough. The app polls while it is open; the hourly cron, when
+    enabled, covers the time it is closed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("NWS alerts at watched points")
+        self.resize(520, 340)
+        import location_watch as lw
+        self._lw = lw
+        prefs = lw.alert_prefs()
+        g = QGridLayout(self)
+        row = 0
+        self.enabled = _switch("Notify when an NWS alert covers a watched point")
+        self.enabled.setChecked(prefs["enabled"])
+        g.addWidget(self.enabled, row, 0, 1, 5); row += 1
+        g.addWidget(QLabel("Any"), row, 0)
+        self.kind_boxes = {}
+        plural = {"Watch": "Watches", "Advisory": "Advisories",
+                  "Emergency": "Emergencies"}
+        for i, k in enumerate(lw.ALERT_KINDS):
+            cb = QCheckBox(plural.get(k, k + "s"))
+            cb.setChecked(k in prefs["kinds"])
+            self.kind_boxes[k] = cb
+            g.addWidget(cb, row + i // 3, 1 + i % 3)
+        row += (len(lw.ALERT_KINDS) + 2) // 3
+        g.addWidget(QLabel("Any severity of"), row, 0)
+        self.sev_boxes = {}
+        for i, s in enumerate(lw.ALERT_SEVERITIES):
+            cb = QCheckBox(s)
+            cb.setChecked(s in prefs["severities"])
+            self.sev_boxes[s] = cb
+            g.addWidget(cb, row, 1 + i)
+        row += 1
+        g.addWidget(QLabel("Plus these events"), row, 0)
+        self.events_edit = QLineEdit(", ".join(prefs["events"]))
+        self.events_edit.setPlaceholderText("e.g. Tornado Watch, Heat Advisory")
+        g.addWidget(self.events_edit, row, 1, 1, 4); row += 1
+        note = QLabel("Default: every Warning, plus Tornado, Severe Thunderstorm "
+                      "and Flash Flood watches. Each alert notifies once.")
+        note.setObjectName("Muted"); note.setWordWrap(True)
+        g.addWidget(note, row, 0, 1, 5); row += 1
+        btns = QHBoxLayout()
+        btns.addWidget(_btn("Defaults", self._defaults, width=90, kind="outline"))
+        btns.addStretch(1)
+        btns.addWidget(_btn("Cancel", self.reject, width=80, kind="outline"))
+        btns.addWidget(_btn("Save", self._save, width=90))
+        g.addLayout(btns, row, 0, 1, 5)
+
+    def _defaults(self):
+        d = self._lw.DEFAULT_ALERT_PREFS
+        self.enabled.setChecked(d["enabled"])
+        for k, cb in self.kind_boxes.items():
+            cb.setChecked(k in d["kinds"])
+        for s, cb in self.sev_boxes.items():
+            cb.setChecked(s in d["severities"])
+        self.events_edit.setText(", ".join(d["events"]))
+
+    def _save(self):
+        try:
+            self._lw.set_alert_prefs(
+                enabled=self.enabled.isChecked(),
+                kinds=[k for k, cb in self.kind_boxes.items() if cb.isChecked()],
+                severities=[s for s, cb in self.sev_boxes.items()
+                            if cb.isChecked()],
+                events=self.events_edit.text().split(","))
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "NWS alerts", str(e))
+            return
+        self.accept()
+
+
 class ManageWatchesDialog(QDialog):
     """List / remove saved watches, run a check now, and enable or disable the
     hourly cron that fires notifications."""
@@ -13624,6 +13698,8 @@ class ManageWatchesDialog(QDialog):
         v.addWidget(self._cron_lbl)
         row = QHBoxLayout()
         row.addWidget(_btn("Check now", self._check_now, width=100, kind="outline"))
+        row.addWidget(_btn("NWS alerts…", lambda: WatchAlertPrefsDialog(self).exec(),
+                           width=110, kind="outline"))
         row.addStretch(1)
         self._cron_btn = _btn("Enable hourly alerts", self._toggle_cron, width=170)
         row.addWidget(self._cron_btn)
@@ -21419,6 +21495,29 @@ class WeatherLauncherApp(QMainWindow):
         if getattr(self, "fan_prebuild_enabled", False) or force:
             self._fan_tick(asked=True)
 
+    def _watch_alerts_tick(self):
+        """Heartbeat step: notify on a new NWS warning at a watched point.
+
+        location_watch decides whether a poll is due and whether any watch
+        exists; this only keeps its blocking request off the GUI thread,
+        one at a time. The worker is short-lived -- it returns when the poll
+        does -- so nothing runs between polls."""
+        if getattr(self, "_watch_alerts_busy", False):
+            return
+        self._watch_alerts_busy = True
+
+        def _work():
+            try:
+                import location_watch as lw
+                lw.alerts_tick(notify=True)
+            except Exception:                            # noqa: BLE001
+                logging.exception("location watch: alerts poll failed")
+            finally:
+                self._watch_alerts_busy = False
+
+        threading.Thread(target=_work, daemon=True,
+                         name="fb-watch-alerts").start()
+
     def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
         a build, and each is load-bearing:
@@ -27135,6 +27234,10 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_timer.timeout.connect(_tm.tick)
             QTimer.singleShot(40_000, _tm.tick)
             QTimer.singleShot(40_000 + 25_000, _tm.tick)
+        # NWS warnings over a Location Watch point ride it as well: the
+        # module keeps its own ~90 s schedule and does nothing (no request)
+        # while no watch is saved. See _watch_alerts_tick.
+        self._fan_timer.timeout.connect(self._watch_alerts_tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
