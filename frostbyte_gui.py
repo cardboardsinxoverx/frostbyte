@@ -214,6 +214,43 @@ try:
 except Exception:
     fb_recipes = None
 try:
+    import fb_user_products
+except Exception:
+    fb_user_products = None
+
+# MY PRODUCTS (fb_user_products): formula charts the reader defined, listed
+# on the forecast Charts picker under their own group. The mark keeps a
+# reader's "850 mb Temperature" from ever colliding with the built-in label
+# of the same name in _FCST_CMD. Module-level, not methods, so the stand-in
+# hosts the tests build from WeatherLauncherApp's own methods (test_fan_rota,
+# test_codmodels_host) reach them without being told their names.
+USER_PRODUCT_MARK = "✎ "
+
+
+def user_fcst_items():
+    """{picker label: stored record} for every saved My Product."""
+    if fb_user_products is None:
+        return {}
+    try:
+        return {USER_PRODUCT_MARK + p["name"]: p
+                for p in fb_user_products.list_products()}
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def user_fcst_args(label):
+    """The options that follow forecast_maps' 'user' subcommand for a My
+    Products label, [] for any other label. --user-rev is the definition's
+    fingerprint: it goes into the fan / frame key, so an edited product is
+    a new chart rather than one answering from frames of the old recipe."""
+    rec = user_fcst_items().get(label) if str(label).startswith(
+        USER_PRODUCT_MARK) else None
+    if rec is None:
+        return []
+    return fb_user_products.command_args(rec)[1:]
+
+
+try:
     import fb_updates
 except Exception:
     fb_updates = None
@@ -25569,6 +25606,13 @@ class WeatherLauncherApp(QMainWindow):
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
+            # The reader's own formula charts (★ Presets → My Products…).
+            # forecast_maps draws them, so they list where it is the engine
+            # whatever the model: CONUS (and its sectors), not the regional
+            # adapters, which a world-sector model only sometimes hands over.
+            mine = list(user_fcst_items())
+            if mine and region == "CONUS":
+                groups["My Products"] = mine
             return groups
         self._fcst_groups = _fcst_groups
 
@@ -31449,6 +31493,10 @@ class WeatherLauncherApp(QMainWindow):
         if self._fcst_is_polar(region):
             return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
                     self._FCST_POLAR_CMD.get(label, "z500"))
+        if label.startswith(USER_PRODUCT_MARK) and region == "CONUS":
+            # a My Product: forecast_maps' 'user' subcommand, its name and
+            # revision following it (user_fcst_args)
+            return (SCRIPT_FILES.get("fcst_maps"), "user")
         if self._fcst_world_sector(region):
             return (SCRIPT_FILES.get("fcst_maps"),
                     self._FCST_CMD.get(label, "vort500"))
@@ -31968,7 +32016,10 @@ class WeatherLauncherApp(QMainWindow):
                     f"Drag the window out past F{floor:03d}.")
             a = max(a, floor)
         lead = b if lead is None else int(lead)
-        args = ([subcommand] + self._fcst_region_args(region, lead)
+        args = ([subcommand]
+                + (user_fcst_args(self.fcst_map_type.currentText())
+                   if subcommand == "user" else [])
+                + self._fcst_region_args(region, lead)
                 + (["--fhr-unit", "min"] if by_min else [])
                 + ["--fhr", f"{a}-{b}/{step}"])
         if by_min and "hrrr" not in args:
@@ -32192,6 +32243,8 @@ class WeatherLauncherApp(QMainWindow):
         # FURTHEST of them — one argv, one model, every frame reachable.
         _leads = [int(t) for t in str(fhr).split(",") if t.strip().isdigit()]
         command = ([sys.executable, script_name, subcommand]
+                   + (user_fcst_args(self.fcst_map_type.currentText())
+                      if subcommand == "user" else [])
                    + self._fcst_region_args(region,
                                             max(_leads) if _leads else 0)
                    + ["--fhr", fhr])
@@ -33172,6 +33225,9 @@ class WeatherLauncherApp(QMainWindow):
             return
         act = menu.addAction("Save current setup as a preset…")
         act.triggered.connect(self._save_preset_dialog)
+        if fb_user_products is not None:
+            menu.addAction("My Products (formula charts)…").triggered.connect(
+                self._my_products_dialog)
         try:
             presets = fb_recipes.list_presets()
         except Exception as e:                          # noqa: BLE001
@@ -33288,6 +33344,152 @@ class WeatherLauncherApp(QMainWindow):
         row.addStretch(1)
         close = _btn("Close", dlg.accept, width=90, kind="outline")
         row.addWidget(close)
+        dlg.exec()
+
+    def _my_products_dialog(self):
+        """Define, edit and remove My Products: a formula over named model
+        fields plus the colormap, levels, units and title to draw it with.
+        Saved products list on the forecast Charts picker (CONUS) under
+        "My Products" and draw through forecast_maps' 'user' subcommand.
+
+        The formula is checked as it is typed (fb_user_products.validate):
+        errors block Save, a unit that disagrees with the formula is only a
+        warning. Nothing here evaluates it -- that happens in the engine,
+        on the model's fields, through the same whitelist."""
+        if fb_user_products is None or fb_recipes is None:
+            return
+        up = fb_user_products
+        dlg = QDialog(self)
+        dlg.setWindowTitle("My Products")
+        dlg.resize(880, 560)
+        outer = QHBoxLayout(dlg)
+        left = QVBoxLayout()
+        outer.addLayout(left, 2)
+        left.addWidget(QLabel("Saved products"))
+        lst = QListWidget()
+        left.addWidget(lst, 1)
+        right = QVBoxLayout()
+        outer.addLayout(right, 5)
+        form = QGridLayout()
+        right.addLayout(form)
+        e_name, e_formula = QLineEdit(), QLineEdit()
+        e_levels, e_units, e_title = QLineEdit(), QLineEdit(), QLineEdit()
+        e_cmap = QComboBox()
+        e_cmap.setEditable(True)
+        e_cmap.addItems(["viridis", "plasma", "magma", "inferno", "cividis",
+                         "RdBu_r", "RdYlBu_r", "coolwarm", "seismic",
+                         "YlOrRd", "YlGnBu", "BuPu", "Greens", "Blues",
+                         "Reds", "turbo", "Spectral_r"])
+        e_formula.setPlaceholderText("e.g.  t850 - t500     or     "
+                                     "max(0, cape) * srh01 / 1e5")
+        e_levels.setPlaceholderText("start:stop:step  (0:100:10)  or  0, 5, 10, 20")
+        e_units.setPlaceholderText("left blank: worked out from the formula")
+        e_title.setPlaceholderText("left blank: the name")
+        for r, (lab, w) in enumerate((("Name", e_name), ("Formula", e_formula),
+                                      ("Colormap", e_cmap), ("Levels", e_levels),
+                                      ("Units", e_units), ("Title", e_title))):
+            form.addWidget(QLabel(lab), r, 0)
+            form.addWidget(w, r, 1)
+        check = QLabel("")
+        check.setWordWrap(True)
+        right.addWidget(check)
+        ref = QTextBrowser()
+        ref.setPlainText(
+            "Fields (only the ones a formula names are fetched):\n"
+            + "\n".join(f"  {n:<9} {u:<6} {d}" for n, u, d in up.field_help())
+            + "\n\nAlso: cape = sbcape, cin = sbcin, srh1 = srh01, "
+              "srh3 = srh03.\n\nFunctions: "
+            + ", ".join(sorted(up.FUNCTIONS))
+            + ".  Operators: + - * / **, comparisons < <= > >= == !=, "
+              "and / or.\nCAPE, CIN and helicity are computed from the "
+              "model's pressure-level profile (GFS, NAM, HRRR, NAM 3 km).")
+        right.addWidget(ref, 1)
+        editing = {"name": None}
+
+        def _defn():
+            return {"name": e_name.text(), "formula": e_formula.text(),
+                    "cmap": e_cmap.currentText(), "levels": e_levels.text(),
+                    "units": e_units.text(), "title": e_title.text()}
+
+        def _recheck(*_):
+            rec, errors, warns = up.validate(_defn())
+            lines = [f"✖ {e}" for e in errors] + [f"⚠ {w}" for w in warns]
+            if not errors:
+                lines.insert(0, f"✔ Uses {', '.join(rec['fields'])} · "
+                                f"units {rec['units'] or 'none'}")
+            check.setText("\n".join(lines))
+            check.setStyleSheet(f"color: {'#ff8080' if errors else '#9fe6a0'};")
+            return rec, errors, warns
+
+        for w in (e_name, e_formula, e_levels, e_units, e_title):
+            w.textChanged.connect(_recheck)
+        e_cmap.currentTextChanged.connect(_recheck)
+
+        def _fill():
+            lst.clear()
+            for p in up.list_products():
+                item = QListWidgetItem(p["name"])
+                item.setData(Qt.ItemDataRole.UserRole, p["name"])
+                lst.addItem(item)
+
+        def _load(item):
+            if item is None:
+                return
+            p = up.get_product(item.data(Qt.ItemDataRole.UserRole)) or {}
+            editing["name"] = p.get("name")
+            e_name.setText(p.get("name", ""))
+            e_formula.setText(p.get("formula", ""))
+            e_cmap.setCurrentText(p.get("cmap", up.DEFAULT_CMAP))
+            e_levels.setText(up.levels_text(p.get("levels")))
+            e_units.setText(p.get("units", ""))
+            e_title.setText(p.get("title", ""))
+
+        def _new():
+            editing["name"] = None
+            lst.clearSelection()
+            for w in (e_name, e_formula, e_levels, e_units, e_title):
+                w.clear()
+            e_cmap.setCurrentText(up.DEFAULT_CMAP)
+
+        def _save():
+            try:
+                rec, warns = up.save_product(_defn(), old_name=editing["name"])
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Not saved:\n{e}")
+                return
+            editing["name"] = rec["name"]
+            _fill()
+            self._fcst_swap_catalog()
+            self._flash_status(f"My Product “{rec['name']}” saved — pick it "
+                               f"under My Products on the forecast Charts page.")
+
+        def _remove():
+            name = editing["name"]
+            if not name:
+                return
+            if QMessageBox.question(dlg, "Remove product",
+                                    f"Remove “{name}”?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                up.delete_product(name)
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Could not remove it:\n{e}")
+                return
+            _new()
+            _fill()
+            self._fcst_swap_catalog()
+
+        lst.currentItemChanged.connect(lambda cur, _prev: _load(cur))
+        row = _hrow(right)
+        row.addWidget(_btn("New", _new, width=90, kind="outline"))
+        row.addWidget(_btn("Save", _save, width=90))
+        row.addWidget(_btn("Remove", _remove, width=100, kind="outline"))
+        row.addStretch(1)
+        row.addWidget(_btn("Close", dlg.accept, width=90, kind="outline"))
+        _fill()
+        _new()
+        _recheck()
         dlg.exec()
 
     def _save_settings(self):

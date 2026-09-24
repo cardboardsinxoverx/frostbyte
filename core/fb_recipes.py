@@ -13,6 +13,11 @@ has to be set up by hand, every time. They differ in what gets replayed.
   BATCH — a named list of RECORDED COMMAND LINES, replayed headless.
     Runs with no GUI, so cron or Task Scheduler can drive it (fb_batch.py).
 
+  USER PRODUCTS ride in the same file: a name, a formula over model fields,
+    a colormap, levels, units and a title (fb_user_products). This module
+    only keeps their text; parsing and drawing them is fb_user_products'
+    and forecast_maps' job.
+
 WHY A BATCH RECORDS COMMANDS AND NOT PICKER STATE. Picker state only means
 something to a running GUI: the argv for a run is assembled inside each
 on_run_* handler by reading widgets. Replaying a batch from widget values would
@@ -55,6 +60,7 @@ SCHEMA = 1
 
 _PRESET_LIMIT = 200          # a guard against unbounded growth, not a UI limit
 _BATCH_LIMIT = 50
+_PRODUCT_LIMIT = 100         # user-defined Charts products (fb_user_products)
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +102,7 @@ def recipes_path():
 # Load / save
 # ---------------------------------------------------------------------------
 def _empty():
-    return {"schema": SCHEMA, "presets": [], "batches": []}
+    return {"schema": SCHEMA, "presets": [], "batches": [], "products": []}
 
 
 def load():
@@ -113,6 +119,8 @@ def load():
         out["presets"] = [p for p in data["presets"] if _valid_preset(p)]
     if isinstance(data.get("batches"), list):
         out["batches"] = [b for b in data["batches"] if _valid_batch(b)]
+    if isinstance(data.get("products"), list):
+        out["products"] = [p for p in data["products"] if _valid_product(p)]
     return out
 
 
@@ -126,7 +134,8 @@ def save(data):
     path = recipes_path()
     payload = {"schema": SCHEMA,
                "presets": list(data.get("presets", []))[:_PRESET_LIMIT],
-               "batches": list(data.get("batches", []))[:_BATCH_LIMIT]}
+               "batches": list(data.get("batches", []))[:_BATCH_LIMIT],
+               "products": list(data.get("products", []))[:_PRODUCT_LIMIT]}
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".recipes-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -160,6 +169,15 @@ def _valid_batch(b):
             and b["name"].strip()):
         return False
     return isinstance(b.get("steps"), list) and all(_valid_step(s) for s in b["steps"])
+
+
+def _valid_product(p):
+    """A user product's SHAPE only. Whether its formula is safe and drawable
+    is fb_user_products' question, asked again every time one is drawn --
+    this store never runs anything, it only keeps text."""
+    return (isinstance(p, dict) and isinstance(p.get("name"), str)
+            and p["name"].strip() and isinstance(p.get("formula"), str)
+            and p["formula"].strip())
 
 
 # ---------------------------------------------------------------------------
@@ -264,3 +282,41 @@ def describe_schedule(schedule):
                                                int(schedule["minute"]))
     except (KeyError, TypeError, ValueError):
         return "not scheduled"
+
+
+# ---------------------------------------------------------------------------
+# User-defined Charts products (validated by fb_user_products.save_product)
+# ---------------------------------------------------------------------------
+def list_products():
+    return load()["products"]
+
+
+def get_product(name):
+    for p in list_products():
+        if p["name"] == name:
+            return p
+    return None
+
+
+def upsert_product(record, old_name=None):
+    """Save (or overwrite by name) one product record. `old_name` is the name
+    it was saved under before a rename, so renaming does not leave the old
+    entry behind. Callers pass a record fb_user_products.validate cleaned."""
+    if not _valid_product(record):
+        raise ValueError("a product needs a name and a formula")
+    record = dict(record)
+    record["name"] = record["name"].strip()
+    drop = {record["name"], str(old_name or "").strip()}
+    data = load()
+    data["products"] = [p for p in data["products"] if p["name"] not in drop]
+    data["products"].insert(0, record)
+    save(data)
+    return record
+
+
+def delete_product(name):
+    data = load()
+    before = len(data["products"])
+    data["products"] = [p for p in data["products"] if p["name"] != name]
+    save(data)
+    return len(data["products"]) != before

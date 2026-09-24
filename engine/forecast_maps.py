@@ -9276,6 +9276,215 @@ def _param_runner(kind):
     return run
 
 
+# --------------------------------------------------------------------------
+# USER PRODUCTS -- a formula over named model fields (fb_user_products)
+# --------------------------------------------------------------------------
+# Deliberately NOT in COMMANDS: 'all' runs every key there with no options,
+# and a user product means nothing without --user-product. main() dispatches
+# 'user' itself.
+USER_PRODUCT = None      # (name, rev) from --user-product / --user-rev
+
+
+def _user_regrid(field, lat, lon, tx, ty):
+    """One field onto the target display mesh (tx, ty: 2-D lon / lat).
+
+    The upper-air and surface paths already hand back regular 0.1-ish degree
+    meshes, which RegularGridInterpolator reads directly; the profile stack
+    of a Lambert model (HRRR, NAM) is curvilinear and goes through griddata.
+    Same shape and same mesh is a no-op."""
+    f = np.asarray(field, dtype='float64')
+    lat, lon = np.asarray(lat, dtype='float64'), np.asarray(lon, dtype='float64')
+    if lon.ndim == 1 and lat.ndim == 1:
+        lon, lat = np.meshgrid(lon, lat)
+    if f.shape == tx.shape and np.allclose(lon, tx) and np.allclose(lat, ty):
+        return f
+    from scipy.interpolate import RegularGridInterpolator
+    regular = (lon.ndim == 2 and np.allclose(lon, lon[:1, :])
+               and np.allclose(lat, lat[:, :1]))
+    if regular:
+        xs, ys = lon[0, :], lat[:, 0]
+        if xs[0] > xs[-1]:
+            xs, f = xs[::-1], f[:, ::-1]
+        if ys[0] > ys[-1]:
+            ys, f = ys[::-1], f[::-1, :]
+        it = RegularGridInterpolator((ys, xs), f, bounds_error=False,
+                                     fill_value=np.nan)
+        return it(np.column_stack((ty.ravel(), tx.ravel()))).reshape(tx.shape)
+    pts = np.column_stack((lon.ravel(), lat.ravel()))
+    vals = f.ravel()
+    ok = np.isfinite(vals) & np.isfinite(pts).all(axis=1)
+    return griddata(pts[ok], vals[ok], (tx, ty), method='linear')
+
+
+def _user_fetch(names):
+    """Fetch ONLY the fields `names` refers to -> ({name: array}, tx, ty)
+    on one display mesh, or (None, message) when this model cannot supply
+    them. Each group rides the path the built-in charts use, so a user
+    product reads the same numbers the temp850 or srh1 chart would."""
+    import fb_user_products as up
+    need = up.requirements(names)
+    md = _md()
+    got, grids = {}, []          # grids: (lon2d, lat2d, {name: field})
+
+    if need['ua_levels'] and not _level_ok(*need['ua_levels']):
+        return None, None          # _level_ok has said why
+    for lev in need['ua_levels']:
+        gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(lev, wm.EXTENT)
+        if gx is None:
+            return None, f"no {lev // 100} hPa data from the {md['label']} at F{FHR:03d}"
+        here = {}
+        for n in names:
+            s = up.FIELDS[n]
+            if s['source'] != 'ua' or s['level'] != lev:
+                continue
+            k = s['key']
+            here[n] = {'t': lambda: temp - 273.15,
+                       'td': lambda: wm.compute_dewpoint(temp, rh),
+                       'rh': lambda: rh,
+                       'z': lambda: hgt / 10.0,
+                       'u': lambda: u * 1.94384,
+                       'v': lambda: v * 1.94384,
+                       'wspd': lambda: np.hypot(u, v) * 1.94384}[k]()
+        grids.append((gx, gy, here))
+
+    if need['surface']:
+        extent = list(wm.EXTENT)
+        fetch = {'thredds': _thredds_surface, 'nomads_filter': _nomads_surface,
+                 'ecmwf': _ecmwf_surface, 'icon': _icon_surface,
+                 'msc': _msc_surface}.get(md['kind'])
+        if fetch is None:
+            return None, f"the {md['label']} has no surface fields here"
+        try:
+            raw = fetch(extent)
+        except Exception as e:
+            msg = str(e)
+            if 'does not intersect' in msg:
+                return None, (f"F{FHR:03d} is beyond this cycle's posted range"
+                              f"{_beyond_run_hint(msg)}")
+            return None, f"the surface fetch failed: {msg}"
+        if not raw or raw.get('t_k') is None:
+            return None, f"the {md['label']} returned no surface fields"
+        if ('td2m' in names and raw.get('dp_k') is None
+                and raw.get('rh') is None):
+            # _surface_to_display stands a flat 60 % in for missing moisture;
+            # a dewpoint made from that placeholder would BE the chart
+            return None, f"the {md['label']} posts no 2 m dewpoint or humidity"
+        if 'mslp' in names and raw.get('p_pa') is None:
+            return None, f"the {md['label']} posts no sea-level pressure"
+        gy, gx, tf, dpf, ukt, vkt, p, _cover = _surface_to_display(raw, extent)
+        tf, dpf, ukt, vkt, p = blend_surface_over(extent, (tf, dpf, ukt, vkt, p))
+        sfc = {'t2m': lambda: (tf - 32.0) * 5.0 / 9.0,
+               'td2m': lambda: (dpf - 32.0) * 5.0 / 9.0,
+               'u10': lambda: ukt, 'v10': lambda: vkt,
+               'wspd10': lambda: np.hypot(ukt, vkt), 'mslp': lambda: p}
+        grids.append((gx, gy, {n: sfc[up.FIELDS[n]['key']]()
+                               for n in names
+                               if up.FIELDS[n]['source'] == 'sfc'}))
+
+    if need['profile']:
+        if not _profile_ok("This product's CAPE / helicity"):
+            return None, None      # _profile_ok has said why
+        fams = need['profile']
+        stride = 2 if (wm.EXTENT[1] - wm.EXTENT[0]) > 40 else 1
+        prof = wm.fetch_profile_stack(wm.EXTENT, catalog=_active_catalog(),
+                                      valid_dt=VALID_DT, stride=stride,
+                                      want_thermo='parcel' in fams,
+                                      want_winds='kine' in fams)
+        if not prof:
+            return None, f"no profile stack from the {md['label']} at F{FHR:03d}"
+        out = {}
+        if 'parcel' in fams:
+            if not wm._profile_reaches(prof, 30000.0, 'user product'):
+                return None, None
+            out.update(wm.compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                                prof['Z'], prof['psfc']))
+        if 'kine' in fams:
+            out.update(wm.compute_kinematics(prof['p'], prof['U'], prof['V'],
+                                             prof['Z'], prof['psfc'],
+                                             lat=prof['lat']))
+        here = {}
+        for n in names:
+            s = up.FIELDS[n]
+            if s['source'] != 'prof':
+                continue
+            if s['key'] not in out:
+                return None, f"the profile engine made no '{n}' ({s['desc']})"
+            here[n] = out[s['key']]
+        plon, plat = np.asarray(prof['lon']), np.asarray(prof['lat'])
+        if plon.ndim == 1:
+            plon, plat = np.meshgrid(plon, plat)
+        grids.append((plon, plat, here))
+
+    # the first group's mesh is the chart's; the rest are laid onto it
+    tx, ty = grids[0][0], grids[0][1]
+    for lon, lat, fields in grids:
+        for n, f in fields.items():
+            got[n] = _user_regrid(f, lat, lon, tx, ty)
+    return got, (tx, ty)
+
+
+def _user_ticks(levels, most=12):
+    """Colorbar ticks: every level when there are few, an even thinning
+    (ends kept) when there are many."""
+    if len(levels) <= most:
+        return list(levels)
+    step = int(np.ceil((len(levels) - 1) / (most - 1)))
+    t = list(levels[::step])
+    if t[-1] != levels[-1]:
+        t.append(levels[-1])
+    return t
+
+
+def run_user():
+    """Draw one user product (fb_user_products) at the forecast hour, on the
+    same scaffold, header, credit line and file naming as every chart here."""
+    import fb_user_products as up
+    name, rev = USER_PRODUCT or (None, None)
+    rec = up.get_product(name) if name else None
+    if rec is None:
+        logging.error(f"There is no saved product called '{name}'. It may have "
+                      f"been renamed or deleted -- check My Products.")
+        return
+    rec, errors, _warn = up.validate(rec)
+    if errors:
+        logging.error(f"'{name}' can't be drawn: " + " ".join(errors))
+        return
+    if rev and rev != up.revision(rec):
+        logging.info(f"'{name}' has been edited since this command was "
+                     f"recorded; drawing it as it is saved now.")
+    names = rec['fields']
+    got, grid = _user_fetch(names)
+    if got is None:
+        if grid:                       # grid holds the message on a miss
+            logging.error(f"'{name}' needs {', '.join(names)}, but {grid}.")
+        return
+    try:
+        val = up.evaluate(rec['formula'], got)
+    except up.FormulaError as e:
+        logging.error(f"'{name}': {e}")
+        return
+    if not np.isfinite(val).any():
+        logging.error(f"'{name}' came out blank everywhere on the "
+                      f"{_md()['label']} at F{FHR:03d}.")
+        return
+    tx, ty = grid
+    levels = rec['levels']
+    try:
+        cmap = plt.get_cmap(rec['cmap'])
+    except ValueError:
+        cmap = plt.get_cmap(up.DEFAULT_CMAP)
+    fig, ax, tray = _open_chart()
+    pf = ax.contourf(tx, ty, val, levels=levels, cmap=cmap,
+                     norm=mcolors.BoundaryNorm(levels, cmap.N, extend='both'),
+                     extend='both', transform=ccrs.PlateCarree(),
+                     alpha=0.88, zorder=1.6)
+    label = rec['title'] + (f" ({rec['units']})" if rec['units'] else '')
+    _glass_cbar(fig, ax, pf, label, ticks=_user_ticks(levels), extend='both')
+    _finish_chart(fig, ax, tray, _title(rec['title']),
+                  f"fcst_{MODEL}_user_{up.slug(name)}_f{FHR:03d}",
+                  src_line=f"{_label()} · My Product: {rec['formula']}")
+
+
 COMMANDS = {
     'wind300': run_wind300,
     'wind200': run_wind200,
@@ -10008,6 +10217,15 @@ def main(argv=None):
     ] + [(_k, wm._PARAM_TITLES[_k] + ' (gfs/nam/hrrr/nam3k)')
          for _k in wm.PARAM_KINDS]:
         sub.add_parser(name, help=help_text, parents=[common])
+    # A user product (fb_user_products) is named, not listed: its recipe is
+    # read from recipes.json when it is drawn. --user-rev is the definition's
+    # fingerprint, carried so a frame key changes when the recipe does.
+    user_p = sub.add_parser('user', parents=[common],
+                            help='A saved My Products formula chart')
+    user_p.add_argument('--user-product', dest='user_product', required=True,
+                        metavar='NAME', help='the saved product to draw')
+    user_p.add_argument('--user-rev', dest='user_rev', default='',
+                        metavar='REV', help=argparse.SUPPRESS)
 
     # argv is None on the command line and a list from the GUI's
     # interactive hook, so both paths dispatch through this one parser.
@@ -10025,8 +10243,10 @@ def main(argv=None):
     wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
-    global BLEND, COMMAND
+    global BLEND, COMMAND, USER_PRODUCT
     COMMAND = args.command
+    USER_PRODUCT = ((args.user_product, getattr(args, 'user_rev', '') or '')
+                    if args.command == 'user' else None)
     BLEND = bool(getattr(args, 'blend', False))
     MODEL = str(args.model).lower().strip()
     if BLEND and COMMAND in _BLEND_TIER_ALONE and MODEL != BLEND_TIER_MODEL:
@@ -10241,6 +10461,8 @@ def main(argv=None):
             _dispatch_all()
         elif args.command in COMMANDS:
             COMMANDS[args.command]()
+        elif args.command == 'user':
+            run_user()
         else:
             logging.error(f"Command '{args.command}' is invalid.")
 
