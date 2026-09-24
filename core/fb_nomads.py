@@ -159,6 +159,7 @@ def _locked(update):
 
 _tls = threading.local()
 NOTICE_S = 4.0                       # an outside delay this long is worth telling the user
+REPEAT_S = 60.0                      # ...and once said, not again for this long
 WAIT_PREFIX = "Waiting on NOAA: about "
 _note_lock = threading.Lock()
 _pending = [0]                       # this process's callers queued for a slot right now
@@ -202,8 +203,12 @@ def _notice(wait, ahead, held):
         return
     now = time.time()
     with _note_lock:
-        if now + wait <= _announced_until[0] + NOTICE_S:
-            return                   # an earlier line already covers this wait
+        # A busy stretch is one condition, not one per request: an ensemble that
+        # shared the wire for five minutes printed the same line every ten seconds.
+        if now < _announced_until[0] + REPEAT_S and not held:
+            return
+        if held and now + wait <= _announced_until[0]:
+            return                   # the hold is already covered by what we said
         _announced_until[0] = now + wait
         first = not _explained[0]
         _explained[0] = True

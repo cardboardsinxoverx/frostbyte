@@ -24,6 +24,12 @@ Engineering choices (each with a reason):
   NOMADS-polite) under a wall-clock budget; a slow night degrades to FEWER MEMBERS,
   never a hang. A product is emitted only if >= MIN_MEMBERS members completed.
 - 12-hourly frames to 120 h (the deterministic FBYT cadence) at GEFS's native 0.5 deg.
+- Frames are CACHED on disk per GEFS cycle (cache/fbyt_ens/<cycle>/<box>/). GEFS changes
+  every 6 h but the tropical build reruns far more often, and two storms in one basin
+  ran two full ensembles side by side -- ~680 NOMADS hits splitting one 2/s budget for
+  data they mostly shared. The box is snapped to a 10-degree grid (and widened so the
+  storm is still >= HALF_DEG from every edge), and a run reuses any cached box of its
+  cycle that covers it: a rebuild, or a neighbor storm, costs no NOMADS hits at all.
 
 Contract mirrors the other fetchers: fetch_fbyt_ens_atcf(storm_id, init) -> ATCF text
 or '' and NEVER raises.
@@ -59,6 +65,8 @@ MEMBERS = ['c00'] + [f'p{i:02d}' for i in range(1, 31)]   # gec00 + gep01..gep30
 TECH_MEAN = 'FEMN'
 GRIB_STEP_H = 12
 HALF_DEG = 27.5
+SNAP_DEG = 10.0                      # box centers snap to this grid so reruns share a key
+KEEP_CYCLES = 2                      # cached GEFS cycles kept (older ones pruned per run)
 
 def _env_num(name, default, cast=float):
     try:
@@ -144,12 +152,128 @@ class _RateGate:
             return self._rps, fresh
 
 
-def _box(center_lat, center_lon):
-    lo0 = max(0.0, (center_lon % 360.0) - HALF_DEG)
-    lo1 = min(359.5, (center_lon % 360.0) + HALF_DEG)
-    la0, la1 = max(-85.0, center_lat - HALF_DEG), min(85.0, center_lat + HALF_DEG)
+def _bounds(center_lat, center_lon, half=HALF_DEG):
+    """(lo0, lo1, la0, la1): lon in 0..360 (clamped, no wrap), lat clamped to +-85."""
+    lo = center_lon % 360.0
+    return (max(0.0, lo - half), min(359.5, lo + half),
+            max(-85.0, center_lat - half), min(85.0, center_lat + half))
+
+
+def _snapped(center_lat, center_lon):
+    """The cacheable box: center on the SNAP_DEG grid, half-width grown by half a snap
+    so the storm's own HALF_DEG box always fits inside."""
+    c_la = round(center_lat / SNAP_DEG) * SNAP_DEG
+    c_lo = round((center_lon % 360.0) / SNAP_DEG) * SNAP_DEG
+    return _bounds(c_la, c_lo, HALF_DEG + SNAP_DEG / 2.0)
+
+
+def _contains(outer, inner):
+    return (outer[0] <= inner[0] and outer[1] >= inner[1]
+            and outer[2] <= inner[2] and outer[3] >= inner[3])
+
+
+def _box(bounds):
+    lo0, lo1, la0, la1 = bounds
     return (f"&subregion=&leftlon={lo0:.2f}&rightlon={lo1:.2f}"
             f"&toplat={la1:.2f}&bottomlat={la0:.2f}")
+
+
+# ------------------------------- frame cache --------------------------------------------
+def _cache_root():
+    try:
+        import fb_paths
+        base = fb_paths.CACHE_DIR
+    except Exception:
+        base = os.path.join(os.path.expanduser('~'), '.cache', 'frostbyte')
+    return os.environ.get('FB_FBYT_ENS_CACHE') or os.path.join(base, 'fbyt_ens')
+
+
+def _box_key(b):
+    return "lo{:.1f}-{:.1f}_la{:.1f}-{:.1f}".format(*b)
+
+
+def _parse_key(key):
+    m = re.fullmatch(r'lo([\d.]+)-([\d.]+)_la(-?[\d.]+)-(-?[\d.]+)', key)
+    return tuple(float(g) for g in m.groups()) if m else None
+
+
+def _pick_box(cyc, need, want):
+    """A cached box of this cycle that covers `need` (the fullest one), else `want`."""
+    best, best_n = None, 0
+    root = os.path.join(_cache_root(), f"{cyc:%Y%m%d%H}")
+    try:
+        for key in os.listdir(root):
+            b = _parse_key(key)
+            if b is None or not _contains(b, need):
+                continue
+            n = sum(1 for f in os.listdir(os.path.join(root, key)) if f.endswith('.grib2'))
+            if n > best_n:
+                best, best_n = b, n
+    except OSError:
+        pass
+    return best or want
+
+
+def _frame_path(cyc, box, name):
+    return os.path.join(_cache_root(), f"{cyc:%Y%m%d%H}", _box_key(box), name)
+
+
+def _read_cached(path):
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+        return data if len(data) >= 3000 and data[:4] == b'GRIB' else None
+    except OSError:
+        return None
+
+
+def _write_cached(path, content):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, 'wb') as f:
+            f.write(content)
+        os.replace(tmp, path)            # readers never see half a file
+    except OSError:
+        pass
+
+
+class _FrameLock:
+    """Cross-process lock per cached frame: when two storms want the same frame at
+    once, the second waits for the first's download and reads it from disk."""
+
+    def __init__(self, path):
+        self._path, self._fd = path + '.lock', None
+
+    def __enter__(self):
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except Exception:                # Windows / odd filesystem: no dedupe, still works
+            if self._fd is not None:
+                os.close(self._fd)
+            self._fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)       # closing releases the flock
+            except OSError:
+                pass
+
+
+def _prune_cache(keep=KEEP_CYCLES):
+    import shutil
+    root = _cache_root()
+    try:
+        cycles = sorted(d for d in os.listdir(root) if re.fullmatch(r'\d{10}', d))
+    except OSError:
+        return
+    for d in cycles[:-keep] if keep > 0 else cycles:
+        shutil.rmtree(os.path.join(root, d), ignore_errors=True)
 
 
 def _decode_grib(content, want_surface=False):
@@ -187,12 +311,43 @@ def _decode_grib(content, want_surface=False):
             pass
 
 
-def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=2, failed=None):
+def _fetch_member_frame(cyc, mem, fhr, box, hdrs, gate=None, retries=2, failed=None):
+    """One member frame: from the cycle's cache if any run already fetched it, else
+    NOMADS (then cached). `box` is a _bounds tuple."""
+    path = _frame_path(cyc, box, f"{mem}_f{fhr:03d}.grib2")
+    got = _from_cache(path)
+    if got is not None:
+        return got
+    with _FrameLock(path):
+        got = _from_cache(path)          # fetched by another run while we waited
+        if got is not None:
+            return got
+        content = _download_member_frame(cyc, mem, fhr, box, hdrs, gate, retries, failed)
+        out = _decode_grib(content)
+        _write_cached(path, content)
+        return out
+
+
+def _from_cache(path):
+    data = _read_cached(path)
+    if data is None:
+        return None
+    try:
+        return _decode_grib(data)
+    except Exception:
+        try:
+            os.unlink(path)              # unreadable: fetch it again
+        except OSError:
+            pass
+        return None
+
+
+def _download_member_frame(cyc, mem, fhr, box, hdrs, gate, retries, failed):
     import requests
     lev_q = "".join(f"&lev_{l}_mb=on" for l in sorted(set(_GEFS_LEVELS) | {700}))
     q = (f"?dir=%2Fgefs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos%2Fpgrb2ap5"
          f"&file=ge{mem}.t{cyc:%H}z.pgrb2a.0p50.f{fhr:03d}"
-         f"&var_UGRD=on&var_VGRD=on&var_RH=on{lev_q}{boxq}")
+         f"&var_UGRD=on&var_VGRD=on&var_RH=on{lev_q}{_box(box)}")
     for attempt in range(retries + 1):
         if gate is not None:
             gate.wait()
@@ -225,18 +380,26 @@ def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=2, failed=
             raise ConnectionError(f"HTTP {r.status_code}")
         if r.status_code != 200 or len(r.content) < 3000 or r.content[:1] == b'<':
             raise RuntimeError(f"{r.status_code}")           # genuinely not posted / malformed
-        return _decode_grib(r.content)
+        return r.content
 
 
-def _fetch_static(cyc_hint_lat, cyc_hint_lon, hdrs):
+def _fetch_static(gefs_cyc, box, hdrs):
     """One small GFS-0.25 f000 file: surface TMP (SST proxy) + LAND mask, shared by
-    every member (GEFS members share the ocean/land boundary at these leads)."""
+    every member (GEFS members share the ocean/land boundary at these leads). On the
+    run's own box, so it covers every member grid cell; cached beside the frames."""
     import requests
     now = datetime.now(timezone.utc)
     cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
     cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
-    boxq = _box(cyc_hint_lat, cyc_hint_lon)
+    boxq = _box(box)
     for _ in range(4):
+        path = _frame_path(gefs_cyc, box, f"static_gfs{cyc:%Y%m%d%H}.grib2")
+        data = _read_cached(path)
+        if data is not None:
+            try:
+                return _decode_grib(data, want_surface=True)
+            except Exception:
+                pass
         q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
              f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000"
              f"&var_TMP=on&var_LAND=on&lev_surface=on{boxq}")
@@ -245,6 +408,7 @@ def _fetch_static(cyc_hint_lat, cyc_hint_lon, hdrs):
             r = requests.get(_GFS_FILTER + q, headers=hdrs, timeout=45)
             if r.status_code == 200 and len(r.content) > 3000 and r.content[:1] != b'<':
                 d = _decode_grib(r.content, want_surface=True)
+                _write_cached(path, r.content)
                 print(f"[DEBUG] FBYT-ens: static SST/land from GFS {cyc:%Y%m%d/%Hz} f000.")
                 return d
         except Exception as e:
@@ -338,23 +502,20 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
             return ''
         hdrs = {'User-Agent': 'FrostByte-FBYT-ens/1.0'}
         la0, lo0 = float(init['lat']), float(init['lon'])
-
-        static = _fetch_static(la0, lo0, hdrs)
-        if static is None:
-            print("[DEBUG] FBYT-ens: no static SST/land; aborting.")
-            return ''
+        need = _bounds(la0, lo0)
+        _prune_cache()
 
         # newest GEFS cycle whose control f120 exists (walk back up to 4 cycles)
         now = datetime.now(timezone.utc)
         cyc = (now - timedelta(hours=5)).replace(minute=0, second=0, microsecond=0)
         cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
-        boxq = _box(la0, lo0)
         fhrs = list(range(0, FCST_HOURS + 1, GRIB_STEP_H))
-        chosen = None
+        chosen = box = None
         _throttled_once = False
         for _ in range(4):
             try:
-                _fetch_member_frame(cyc, 'c00', FCST_HOURS, boxq, hdrs)
+                box = _pick_box(cyc, need, _snapped(la0, lo0))
+                _fetch_member_frame(cyc, 'c00', FCST_HOURS, box, hdrs)
                 chosen = cyc
                 break
             except ConnectionError as e:
@@ -376,9 +537,19 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
         if chosen is None:
             print("[DEBUG] FBYT-ens: no complete GEFS cycle reachable.")
             return ''
-        print(f"[DEBUG] FBYT-ens: GEFS {chosen:%Y%m%d/%Hz} -- fetching "
-              f"{len(MEMBERS)} members x {len(fhrs)} frames "
-              f"({MAX_WORKERS} workers, <={REQ_PER_SEC:.1f} req/s)...")
+        static = _fetch_static(chosen, box, hdrs)
+        if static is None:
+            print("[DEBUG] FBYT-ens: no static SST/land; aborting.")
+            return ''
+        _dir = os.path.dirname(_frame_path(chosen, box, 'x'))
+        try:
+            cached = sum(1 for f in os.listdir(_dir) if f[:1] in 'cp' and f.endswith('.grib2'))
+        except OSError:
+            cached = 0
+        total = len(MEMBERS) * len(fhrs)
+        print(f"[DEBUG] FBYT-ens: GEFS {chosen:%Y%m%d/%Hz} -- {len(MEMBERS)} members x "
+              f"{len(fhrs)} frames; {min(cached, total)} already cached, fetching "
+              f"{max(0, total - cached)} ({MAX_WORKERS} workers, <={REQ_PER_SEC:.1f} req/s)...")
 
         frames = {m: {} for m in MEMBERS}
         failed = set()
@@ -388,7 +559,7 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
             for m in MEMBERS:
                 for fh in fhrs:
                     futs[pool.submit(_fetch_member_frame, chosen, m, fh,
-                                     boxq, hdrs, gate, failed=failed)] = (m, fh)
+                                     box, hdrs, gate, failed=failed)] = (m, fh)
             for fut in as_completed(futs):
                 m, fh = futs[fut]
                 if m in failed:
