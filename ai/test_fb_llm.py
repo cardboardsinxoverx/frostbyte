@@ -544,7 +544,9 @@ def test_vision_install():
                 finally:
                     (fb_llm.subprocess.Popen, fb_llm.server_bin,
                      fb_llm.pick_device) = real
-                cmd = seen[0] if seen else []
+                # The server line, not the --help probe that asks whether
+                # the binary knows --sleep-idle-seconds.
+                cmd = next((c for c in seen if "-m" in c), [])
                 check("the server is started with the projector",
                       "--mmproj" in cmd and cmd[cmd.index("--mmproj") + 1]
                       == os.path.join(d, spec["mmproj"]))
@@ -879,6 +881,46 @@ def test_complete_returns_none_without_backend():
 
 # ===========================================================================
 @live
+def test_idle_sleep_flag():
+    """The server unloads its model when idle, but only a build that knows
+    the flag is told to: an unknown flag stops llama-server before it listens."""
+    print("\n== idle sleep flag ==")
+
+    def _cmd(supported, sleep_s):
+        seen = []
+
+        class _NoPopen:
+            def __init__(self, cmd, **kw):
+                seen.append(cmd)
+                raise OSError("not in a test")
+        real = (fb_llm.subprocess.Popen, fb_llm.server_bin, fb_llm.model_path,
+                fb_llm.pick_device, fb_llm.mmproj_path, fb_llm._supports_flag,
+                fb_llm.SLEEP_IDLE_S)
+        fb_llm.subprocess.Popen = _NoPopen
+        fb_llm.server_bin = lambda: "/bin/true"
+        fb_llm.model_path = lambda task="text": "/nowhere/m.gguf"
+        fb_llm.pick_device = lambda: None
+        fb_llm.mmproj_path = lambda task="text": None
+        fb_llm._supports_flag = lambda binary, flag: supported
+        fb_llm.SLEEP_IDLE_S = sleep_s
+        try:
+            fb_llm._spawn_server()
+        finally:
+            (fb_llm.subprocess.Popen, fb_llm.server_bin, fb_llm.model_path,
+             fb_llm.pick_device, fb_llm.mmproj_path, fb_llm._supports_flag,
+             fb_llm.SLEEP_IDLE_S) = real
+        return seen[0] if seen else []
+
+    cmd = _cmd(True, 300)
+    check("a build that knows it sleeps after SLEEP_IDLE_S",
+          "--sleep-idle-seconds" in cmd
+          and cmd[cmd.index("--sleep-idle-seconds") + 1] == "300", cmd)
+    check("an older build is not handed the flag",
+          "--sleep-idle-seconds" not in _cmd(False, 300))
+    check("0 keeps the model resident",
+          "--sleep-idle-seconds" not in _cmd(True, 0))
+
+
 def test_live():
     """Actually load the model and complete once, free-text and schema."""
     print("\nLIVE: local model")
@@ -946,6 +988,7 @@ def main():
     test_vision_install()
     test_spawn_race_ownership()
     test_split_text_and_vision()
+    test_idle_sleep_flag()
     if live:
         test_live()
     else:

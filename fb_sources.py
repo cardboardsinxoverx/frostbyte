@@ -34,7 +34,7 @@ holds the rest of the tree to one file per name.
 import os
 import sys
 
-__all__ = ["ROOT", "FOLDERS", "install", "source"]
+__all__ = ["ROOT", "FOLDERS", "install", "source", "name_process"]
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -118,4 +118,37 @@ def source(name):
     return origin
 
 
+def name_process(stem):
+    """Name this process for the system monitor, by script stem.
+
+    Linux names a process after the program it runs, and every FrostByte
+    process runs the Python interpreter -- so the app, each lane and each
+    render all showed as a wall of `python3`, the installed app no less than
+    the dev tree. The main window becomes `frostbyte`; everything else
+    `fb:` plus the script (`fb:weather_maps`, `fb:warm`), cut to the 15
+    characters the kernel keeps. The command line is untouched; this is
+    only the short name. Linux only, and silent anywhere it cannot."""
+    if not sys.platform.startswith("linux"):
+        return
+    if stem == "frostbyte_gui":
+        name = "frostbyte"
+    else:
+        name = "fb:" + (stem[3:] if stem.startswith("fb_") else stem)
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, ctypes.c_char_p(name[:15].encode()),
+                                0, 0, 0)                  # 15 = PR_SET_NAME
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
+def _name_main():
+    """name_process() for a FrostByte script run as __main__ -- never for
+    pytest, a shell, or anything else that merely imported us."""
+    main = getattr(sys.modules.get("__main__"), "__file__", None)
+    if main and os.path.dirname(os.path.abspath(main)) in _SOURCE_DIRS:
+        name_process(os.path.splitext(os.path.basename(main))[0])
+
+
 install()
+_name_main()

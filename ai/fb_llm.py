@@ -275,6 +275,16 @@ DEFAULT_MODEL_URL = LOCAL_MODELS[DEFAULT_LOCAL_MODEL]["url"]
 # MoE model loads far more than that from disk, so the ceiling is generous.
 SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "300"))
 REQUEST_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_TIMEOUT", "600"))
+# Idle seconds after which llama-server unloads its model and sleeps. Awake,
+# the 30B MoE holds ~19 GB of host RAM (-cmoe with --no-mmap is anonymous
+# memory, and most of it never shows in the server's RSS) plus the card, and a
+# server orphaned by a killed app held all of it for hours (2026-09-24).
+# Asleep it is ~170 MB. /health stays "ok", /props still names the model (with
+# is_sleeping), and the next request wakes it by itself -- a reload well inside
+# REQUEST_TIMEOUT_S -- so nothing here has to know it slept. A discussion batch
+# sends requests seconds apart and never trips it. 0 or less keeps the model
+# resident, as before.
+SLEEP_IDLE_S = int(float(os.environ.get("FROSTBYTE_LLM_SLEEP", "300")))
 # How long to wait on a child we have just terminated, only so the OS can
 # clear it out of the process table. A model server that ignores SIGTERM for
 # this long is not worth blocking a render on.
@@ -681,6 +691,23 @@ def pick_device():
     return max(discrete, key=lambda d: d[2])[0]
 
 
+_FLAG_CACHE = {}
+
+
+def _supports_flag(binary, flag):
+    """Whether this llama-server knows `flag`. A build off PATH can predate a
+    flag, and an unknown one makes the server exit before it ever listens --
+    a missing idle sleep is a far smaller loss than no local model at all."""
+    if binary not in _FLAG_CACHE:
+        try:
+            out = subprocess.run([binary, "--help"], capture_output=True,
+                                 text=True, timeout=15)
+            _FLAG_CACHE[binary] = out.stdout + out.stderr
+        except Exception:                                  # noqa: BLE001
+            _FLAG_CACHE[binary] = ""
+    return flag in _FLAG_CACHE[binary]
+
+
 def _spawn_server(task="text"):
     """Start llama-server and block until it answers /health. Returns bool."""
     global _proc
@@ -700,7 +727,6 @@ def _spawn_server(task="text"):
         # One slot. Concurrent requests would split the KV cache into
         # per-slot shards, and half a context is not enough for a discussion.
         "--parallel", "1",
-        # Keep the model resident between requests.
         "--no-warmup",
         # q8_0 KV halves the cache against the f16 default at no quality cost
         # worth measuring, and on an 8 GB card that headroom is the difference
@@ -711,6 +737,8 @@ def _spawn_server(task="text"):
         "-ctk", os.environ.get("FROSTBYTE_LLM_KV", "q8_0"),
         "-ctv", os.environ.get("FROSTBYTE_LLM_KV", "q8_0"),
     ]
+    if SLEEP_IDLE_S > 0 and _supports_flag(binary, "--sleep-idle-seconds"):
+        cmd += ["--sleep-idle-seconds", str(SLEEP_IDLE_S)]
     dev = pick_device()
     if dev:
         # Pin to one real GPU. Without this llama.cpp offloads across every

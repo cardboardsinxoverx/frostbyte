@@ -755,6 +755,9 @@ def _be_the_chart(engine, engine_path, req, fds, conn, srv, jobs):
                 except OSError:
                     pass
         _become_stdio()
+        # Show as the engine it now is, not as the parent it forked from.
+        _fb_sources.name_process(
+            os.path.splitext(os.path.basename(engine_path))[0])
         try:
             conn.close()
         except OSError:
