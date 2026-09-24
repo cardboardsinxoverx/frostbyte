@@ -189,7 +189,7 @@ _US_BOX_CUSHION = 2.0
 # not read. The RRFS is here because it posts the domain (see above).
 _US_OCONUS_MODELS = frozenset({
     'gfs', 'ecmwf', 'icon', 'gdps', 'geps', 'gefs', 'aigfs', 'aigefs',
-    'aifs', 'cfs', 'rrfs',
+    'aifs', 'cfs', 'rrfs', 'ecens', 'aifsens',
 })
 
 
@@ -553,6 +553,36 @@ MODELS = {
         cycles=(0, 6, 12, 18),
         base='https://data.ecmwf.int/forecasts',
         step_note='every 6 hours out to hour 360 (00Z, 06Z, 12Z and 18Z runs)'),
+    # ECMWF'S TWO ENSEMBLES, off the same open data as the two runs above,
+    # read MEMBER BY MEMBER (fb_ecmwf_ens). Unlike the GEFS, ECMWF posts no
+    # ready-made mean or spread file -- only the members, each field of each
+    # one its own 0.4-0.9 MB message -- so every chart here streams fifty
+    # messages of the one field it shows through running float32
+    # accumulators (mean, variance, exceedance counts) and keeps only that.
+    # Which is also why these two draw the ENSEMBLE charts and nothing else
+    # (`ens_system`, _ECENS_CMDS): a thickness chart off the mean would be
+    # five fields of fifty members a frame, ~8 GB for one fan, for a picture
+    # smoother than the deterministic run beside it.
+    #   IFS ENS   50 perturbed members (the open data carries no control), 3-h
+    #             to F144 and 6-h to F360 on 00/12Z (06/18Z stop at F144 and
+    #             are left off, as the oper run's are).
+    #   AIFS ENS  control + 50, 6-hourly to F360 on all four cycles.
+    'ecens': dict(
+        kind='ecmwf', product='ifs', ens_system='ifs', ens=True,
+        n_members=50, latency_h=8,
+        label='ECMWF ENS 0.25° (IFS, 50 members)', max_fhr=360,
+        cycles=(0, 12),
+        base='https://data.ecmwf.int/forecasts',
+        step_note='every 3 hours out to hour 144, then every 6 hours out to '
+                  'hour 360 (00Z and 12Z runs), 50 members'),
+    'aifsens': dict(
+        kind='ecmwf', product='aifs-ens', ens_system='aifs-ens', ens=True,
+        n_members=51, step_h=6, latency_h=6,
+        label='ECMWF AIFS ENS 0.25° (AI, 51 members)', max_fhr=360,
+        cycles=(0, 6, 12, 18),
+        base='https://data.ecmwf.int/forecasts',
+        step_note='every 6 hours out to hour 360 (00Z, 06Z, 12Z and 18Z '
+                  'runs), 51 members'),
     # THE GEFS, AS ITS MEAN. UCAR's Global_1p0deg_Ensemble collection this
     # entry used to read is gone (404 on every catalog under grib/NCEP/GEFS,
     # found 2026-09-19), so "GEFS Ensemble" drew nothing. NCEP posts the 31
@@ -2599,8 +2629,12 @@ def _ecmwf_resolve_run():
 
 
 def _ecmwf_posted(run):
-    """Is this cycle's step 0 up on ANY open-data mirror?"""
+    """Is this cycle's step 0 up on ANY open-data mirror? (For an ensemble,
+    its own enfo file's.)"""
     try:
+        if _md().get('ens_system'):
+            import fb_ecmwf_ens
+            return fb_ecmwf_ens.posted(run, _md()['ens_system'])
         import fb_ecmwf_open
         return fb_ecmwf_open.posted(run)
     except Exception as e:                                    # noqa: BLE001
@@ -6224,7 +6258,14 @@ _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
                  'snk24': (24, '24-h Kuchera snowfall'),
                  'tmax24': (24, '24-h max temperature'),
                  'tmin24': (24, '24-h min temperature'),
-                 'hgtchg500': (12, '12-h height change')}
+                 'hgtchg500': (12, '12-h height change'),
+                 # ECMWF's ensembles: a 24-h window of each member's rain
+                 # (not named '... accumulation': that sentence sends the
+                 # reader to MRMS and ptotal, which an ensemble has neither of)
+                 'spreadqpf': (24, '24-h ensemble QPF'),
+                 'probqpf05': (24, '24-h QPF probability'),
+                 'probqpf1': (24, '24-h QPF probability'),
+                 'probqpf2': (24, '24-h QPF probability')}
 
 
 # Products computed off the full isobaric T/RH profile stack — gated by
@@ -6369,7 +6410,8 @@ def _cprecip_gap():
                 f"precipitation is explicit, so there is no convective share "
                 f"to separate out. Use slpprecip/ptotal for the QPF, or refc "
                 f"for the storms themselves.")
-    if MODEL == 'ecmwf':
+    if MODEL in ('ecmwf', 'ecens'):
+        # (the IFS ENS files carry no 'cp' either -- checked 2026-09-24)
         # THE MODEL, NOT THE KIND. The two ECMWF entries differ here and
         # nowhere else in this function: the IFS open data posts no 'cp' at
         # any step, and the AIFS beside it posts one at every step it posts a
@@ -6412,7 +6454,9 @@ def _cprecip_gap():
 #   cfs     no gust at any level in either of its two files
 #   aifs    ECMWF's machine-learned run posts no 10fg, where the IFS does
 _NO_GUST_MODELS = frozenset({'nam', 'gefs', 'aigfs', 'aigefs', 'geps',
-                             'cfs', 'aifs'})
+                             'cfs', 'aifs',
+                             # the AIFS ENS files: no 10fg either (2026-09-24)
+                             'aifsens'})
 # ...and the reach of the COLLECTOR, which is a different sentence: the field
 # is in the files and this suite has no road to it -- the gap _CEIL_NO_ROAD
 # names for the RRFS ceiling. EMPTY since 2026-09-20: the ECMWF was the one
@@ -7220,13 +7264,24 @@ _SPREAD = {
 def _run_spread(kind):
     md = _md()
     geps = md.get('msc', {}).get('style') == 'geps'
-    if not geps and not md.get('idx_alt', {}).get('spr'):
+    ecens = bool(md.get('ens_system'))
+    if not (geps or ecens) and not md.get('idx_alt', {}).get('spr'):
         logging.error(f"A mean-and-spread chart needs an ensemble, and the "
                       f"{md['label']} is one forecast. Switch the model to "
                       f"GEFS Ensemble.")
         return
     sp = _SPREAD[kind]
-    if geps:
+    n_members = md.get('n_members', 31)
+    if ecens:
+        # ECMWF's members, streamed one at a time into a mean and a spread
+        # (fb_ecmwf_ens) -- in the units the GEFS's own files post, so
+        # everything below is the same chart.
+        red = _ecens_reduce(kind, _snap_ecmwf(FHR))
+        if red is None:
+            return
+        mean, spr = _ecens_crop(red, red.mean), _ecens_crop(red, red.std)
+        n_members = red.n
+    elif geps:
         # the members' own mean and std dev, off one all-members file
         var, lev = sp['msc']
         mean = _msc_field(var, lev)
@@ -7273,7 +7328,7 @@ def _run_spread(kind):
     _glass_cbar(fig, ax, pf, sp['label'], extend='max')
     _finish_chart(fig, ax, tray, _title(sp['title']),
                   f"fcst_{MODEL}_{kind}_f{FHR:03d}",
-                  src_line=f"{md['label']} \u00b7 {md.get('n_members', 31)} "
+                  src_line=f"{md['label']} \u00b7 {n_members} "
                            f"members \u00b7 mean as lines, "
                            f"spread filled \u00b7 max spread in frame "
                            f"{_frame_max(s2, la, lo):.1f}")
@@ -7726,6 +7781,204 @@ _HREF_RUNS.update({c: (lambda c=c: _run_href_prob(c)) for c in _HREF_PROB})
 def run_spread500(): _run_spread('spread500')
 def run_spreadmslp(): _run_spread('spreadmslp')
 def run_spreadt850(): _run_spread('spreadt850')
+
+
+# --- ECMWF's ensembles, member by member ------------------------------------
+# The IFS ENS and the AIFS ENS post MEMBERS and nothing reduced, so each chart
+# here streams the fifty-odd messages of the one quantity it shows through
+# fb_ecmwf_ens (float32 mean and variance, a uint8 count per threshold; a few
+# members in memory at a time, only the reduction kept on disk). What each
+# quantity is, member by member:
+#   * a spread chart's posted field (gh 500, msl, t 850);
+#   * 'qpf24', the 24 hours ending at F -- each member's own run total
+#     differenced, because the spread of a difference is not the difference
+#     of two spreads;
+#   * 't2m', the 2 m temperature;
+#   * 'wind10', the speed of each member's own 10 m vector (the mean of the
+#     speeds, not the speed of the mean wind, which calms where members
+#     disagree on direction).
+# Every chart off one quantity asks for that quantity's WHOLE threshold set,
+# so they share a single pass: the QPF mean-and-spread chart and its three
+# probability charts are one download between them.
+_ECENS_SPREAD_FIELD = {'spread500': ('gh', 'pl', 500),
+                       'spreadmslp': ('msl', 'sfc', None),
+                       'spreadt850': ('t', 'pl', 850)}
+_KT_MS = 0.514444
+_ECENS_THRESHOLDS = {
+    'qpf24': (('ge', 12.7), ('ge', 25.4), ('ge', 50.8)),          # mm
+    't2m': (('le', 273.15), ('ge', 305.372)),                     # 32, 90 F
+    'wind10': (('ge', 25 * _KT_MS), ('ge', 34 * _KT_MS)),         # m/s
+}
+# subcommand -> (quantity, which of its thresholds, what it asks)
+_ECENS_PROB = {
+    'probqpf05': ('qpf24', 0, '24-h Precip \u2265 0.50 in'),
+    'probqpf1': ('qpf24', 1, '24-h Precip \u2265 1.00 in'),
+    'probqpf2': ('qpf24', 2, '24-h Precip \u2265 2.00 in'),
+    'probt32': ('t2m', 0, '2 m Temperature \u2264 32\u00b0F'),
+    'probt90': ('t2m', 1, '2 m Temperature \u2265 90\u00b0F'),
+    'probwind25': ('wind10', 0, '10 m Wind \u2265 25 kt'),
+    'probwind34': ('wind10', 1, '10 m Wind \u2265 34 kt'),
+}
+# What the two ensembles draw, and all they draw (main() refuses the rest).
+_ECENS_CMDS = set(_SPREAD) | {'spreadqpf'} | set(_ECENS_PROB)
+
+
+def _ecens_needs(qty, F):
+    """fb_ecmwf_ens needs and the per-member derivation for one quantity."""
+    if qty == 'qpf24':
+        now, then = (F, 'tp', None), (F - 24, 'tp', None)
+        return ([(F, 'tp', 'sfc', None), (F - 24, 'tp', 'sfc', None)],
+                lambda d: np.maximum(d[now] - d[then], 0.0))
+    if qty == 't2m':
+        return [(F, '2t', 'sfc', None)], lambda d: d[(F, '2t', None)]
+    if qty == 'wind10':
+        return ([(F, '10u', 'sfc', None), (F, '10v', 'sfc', None)],
+                lambda d: np.hypot(d[(F, '10u', None)], d[(F, '10v', None)]))
+    p, lt, lv = _ECENS_SPREAD_FIELD[qty]
+    key = (F, p, None if lv is None else str(lv))
+    return [(F, p, lt, lv)], lambda d: d[key]
+
+
+def _ecens_reduce(qty, F):
+    """The active ECMWF ensemble's reduction of ``qty`` at step F, or None
+    (having said why)."""
+    md = _md()
+    import fb_ecmwf_ens
+    needs, derive = _ecens_needs(qty, F)
+    logging.info(f"Streaming the {md['label']} members for {qty} at "
+                 f"F{F:03d}...")
+    try:
+        return fb_ecmwf_ens.reduce(RUN_DT, md['ens_system'], needs, derive,
+                                   tag=qty,
+                                   thresholds=_ECENS_THRESHOLDS.get(qty, ()))
+    except Exception as e:                                    # noqa: BLE001
+        logging.error(f"{md['label']} {qty} F{F:03d} failed: {e}")
+        return None
+
+
+def _ecens_crop(red, field):
+    """A reduced global field, cut to the fetch box -> (vals, lat2d, lon2d)."""
+    return _grib_subset(field, red.lat, red.lon,
+                        [BOX['west'], BOX['east'], BOX['south'], BOX['north']])
+
+
+def _ecens_ok(name):
+    if _md().get('ens_system'):
+        return True
+    logging.error(f"{name} is counted member by member, and the "
+                  f"{_md()['label']} posts no members this suite reads. "
+                  f"Switch the model to ECMWF ENS or ECMWF AIFS ENS.")
+    return False
+
+
+def _ecens_window(F):
+    """False (having said why) when a 24-h window does not fit before F."""
+    if F >= 24:
+        return True
+    logging.info(f"    F{F:03d} skipped \u2014 a 24-h window needs F \u2265 024.")
+    return False
+
+
+def _dark_lines(ax, cs, fmt):
+    """The spread chart's dark contour with a white halo, labelled."""
+    halo = [pe.Stroke(linewidth=3.4, foreground='white'), pe.Normal()]
+    if hasattr(cs, 'set_path_effects'):
+        cs.set_path_effects(halo)
+    for c in getattr(cs, 'collections', []) or []:
+        c.set_path_effects(halo)
+    for t in ax.clabel(cs, fmt=fmt, fontsize=9, inline=True) or []:
+        t.set_color('#10141c')
+        t.set_fontweight('bold')
+        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
+                            pe.Normal()])
+
+
+def run_spreadqpf():
+    """24-h QPF: the members' mean filled (the amount to expect over an
+    area), their spread as lines over it (how far apart they are about it).
+    """
+    if not _ecens_ok('24-h QPF Mean & Spread'):
+        return
+    F = _snap_ecmwf(FHR)
+    if not _ecens_window(F):
+        return
+    red = _ecens_reduce('qpf24', F)
+    if red is None:
+        return
+    mm, la, lo = _ecens_crop(red, red.mean)
+    sd_in = _ecens_crop(red, red.std)[0] / 25.4
+    fig, ax, tray = _open_chart()
+    mm_s, la_s, lo_s = _smooth_for_display(mm, la, lo)
+    cmap, norm = _listed_cmap(_QPF_COLORS, _QPF_BOUNDS)
+    pf = ax.contourf(lo_s, la_s, np.ma.masked_less(mm_s / 25.4, _QPF_BOUNDS[0]),
+                     levels=_QPF_BOUNDS, cmap=cmap, norm=norm, alpha=0.9,
+                     transform=ccrs.PlateCarree(), zorder=1.6, extend='max')
+    s_s = wm._nan_gaussian(np.asarray(sd_in, dtype='float64'), 1.0)
+    lines = [v for v in (0.25, 0.5, 1.0, 2.0, 4.0) if (s_s >= v).any()]
+    if lines:
+        cs = ax.contour(lo, la, s_s, levels=lines, colors='#10141c',
+                        linewidths=1.5, transform=ccrs.PlateCarree(),
+                        zorder=2.2)
+        _dark_lines(ax, cs, '%g')
+    _glass_cbar(fig, ax, pf, 'Ensemble-Mean 24-h Precip (in)',
+                ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
+    _finish_chart(fig, ax, tray,
+                  _title(f'24-h QPF: Ensemble Mean & Spread '
+                         f'(F{F - 24:03d}\u2192F{F:03d})'),
+                  f"fcst_{MODEL}_spreadqpf_f{F:03d}",
+                  src_line=f"{_md()['label']} \u00b7 {red.n} members \u00b7 "
+                           f"fill: mean \u00b7 lines: spread (1 std dev, in) "
+                           f"\u00b7 max mean "
+                           f"{_frame_max(mm / 25.4, la, lo):.2f}\" \u00b7 max "
+                           f"spread {_frame_max(sd_in, la, lo):.2f}\"")
+
+
+def _run_ecens_prob(cmd):
+    """The share of the members past one threshold, in percent: filled,
+    with the 50% and 90% lines over it."""
+    qty, k, what = _ECENS_PROB[cmd]
+    if not _ecens_ok(f'Probability of {what}'):
+        return
+    F = _snap_ecmwf(FHR)
+    if qty == 'qpf24' and not _ecens_window(F):
+        return
+    red = _ecens_reduce(qty, F)
+    if red is None:
+        return
+    pr, la, lo = _ecens_crop(red, red.prob(k))
+    fig, ax, tray = _open_chart()
+    # the WPC probability ramp (its ten colours), last bin 90-100%
+    bounds = [b for b in wm._WPC_PROB_BOUNDS if b < 95] + [100]
+    cmap, norm = _listed_cmap(wm._WPC_PROB_COLORS, bounds)
+    # a light smooth: a count out of fifty is a staircase at 0.25 deg
+    p_s = np.clip(gaussian_filter(np.asarray(pr, dtype='float64'), 0.8),
+                  0.0, 100.0)
+    pf = ax.contourf(lo, la, np.ma.masked_less(p_s, bounds[0]),
+                     levels=bounds, cmap=cmap, norm=norm, alpha=0.88,
+                     transform=ccrs.PlateCarree(), zorder=1.6)
+    lines = [v for v in (50, 90) if (p_s >= v).any()]
+    if lines:
+        cs = ax.contour(lo, la, p_s, levels=lines, colors='#10141c',
+                        linewidths=1.5, linestyles=['--', '-'][:len(lines)],
+                        transform=ccrs.PlateCarree(), zorder=2.2)
+        _dark_lines(ax, cs, '%d%%')
+    _glass_cbar(fig, ax, pf, f'Probability of {what} (% of members)',
+                ticks=[5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+    when = (f' (F{F - 24:03d}\u2192F{F:03d})' if qty == 'qpf24' else '')
+    _finish_chart(fig, ax, tray, _title(f'Probability of {what}{when}'),
+                  f"fcst_{MODEL}_{cmd}_f{F:03d}",
+                  src_line=f"{_md()['label']} \u00b7 share of {red.n} "
+                           f"members \u00b7 dashed 50%, solid 90% \u00b7 max "
+                           f"{_frame_max(pr, la, lo):.0f}% in frame")
+
+
+def run_probqpf05(): _run_ecens_prob('probqpf05')
+def run_probqpf1(): _run_ecens_prob('probqpf1')
+def run_probqpf2(): _run_ecens_prob('probqpf2')
+def run_probt32(): _run_ecens_prob('probt32')
+def run_probt90(): _run_ecens_prob('probt90')
+def run_probwind25(): _run_ecens_prob('probwind25')
+def run_probwind34(): _run_ecens_prob('probwind34')
 
 
 def _snow_depth_at(h):
@@ -9666,7 +9919,10 @@ COMMANDS = {
     'gust': run_gust,
     'tmax24': run_tmax24, 'tmin24': run_tmin24, 'hgtchg500': run_hgtchg500,
     'spread500': run_spread500, 'spreadmslp': run_spreadmslp,
-    'spreadt850': run_spreadt850,
+    'spreadt850': run_spreadt850, 'spreadqpf': run_spreadqpf,
+    'probqpf05': run_probqpf05, 'probqpf1': run_probqpf1,
+    'probqpf2': run_probqpf2, 'probt32': run_probt32, 'probt90': run_probt90,
+    'probwind25': run_probwind25, 'probwind34': run_probwind34,
     'ensrefc': run_ensrefc, 'ensuh': run_ensuh, 'ensqpf': run_ensqpf,
     'ensgust': run_ensgust,
     **_HREF_RUNS,
@@ -10311,9 +10567,20 @@ def main(argv=None):
         *((_c, f'HREF {_row[4]} (href)') for _c, _row in _HREF_FIELDS.items()),
         *((_c, f'HREF probability: {_row[5]} (href)')
           for _c, _row in _HREF_PROB.items()),
-        ('spread500', '500 hPa height ensemble mean + spread (gefs)'),
-        ('spreadmslp', 'MSLP ensemble mean + spread (gefs)'),
-        ('spreadt850', '850 hPa temperature ensemble mean + spread (gefs)'),
+        ('spread500', '500 hPa height ensemble mean + spread (gefs/geps/'
+                      'aigefs/ecens/aifsens)'),
+        ('spreadmslp', 'MSLP ensemble mean + spread (same ensembles)'),
+        ('spreadt850', '850 hPa temperature ensemble mean + spread (same '
+                       'ensembles)'),
+        ('spreadqpf', '24-h QPF ensemble mean + spread ending at F '
+                      '(ecens/aifsens)'),
+        ('probqpf05', 'Probability of 24-h QPF >= 0.5 in (ecens/aifsens)'),
+        ('probqpf1', 'Probability of 24-h QPF >= 1 in (ecens/aifsens)'),
+        ('probqpf2', 'Probability of 24-h QPF >= 2 in (ecens/aifsens)'),
+        ('probt32', 'Probability of 2 m temperature <= 32 F (ecens/aifsens)'),
+        ('probt90', 'Probability of 2 m temperature >= 90 F (ecens/aifsens)'),
+        ('probwind25', 'Probability of 10 m wind >= 25 kt (ecens/aifsens)'),
+        ('probwind34', 'Probability of 10 m wind >= 34 kt (ecens/aifsens)'),
         ('snowchg', 'Total snowfall as snow-depth gain since F000'),
         ('p6', '6-h precip accumulation ending at F'),
         ('p12', '12-h precip accumulation ending at F'),
@@ -10410,6 +10677,15 @@ def main(argv=None):
                       f"means and probabilities (the HREF group). For "
                       f"'{args.command}' from one run, switch the model to "
                       f"HRRR, RRFS or NAM 3 km.")
+        sys.exit(1)
+    if _md().get('ens_system') and args.command not in (_ECENS_CMDS
+                                                       | {'runs'}):
+        det = 'ECMWF AIFS' if MODEL == 'aifsens' else 'ECMWF'
+        logging.error(f"The {_md()['label']} is its members, read one at a "
+                      f"time, and this suite draws them as ENSEMBLE charts: "
+                      f"mean & spread (500 mb, MSLP, 850 mb, 24-h QPF) and "
+                      f"the probability charts. For '{args.command}' from "
+                      f"one run, switch the model to {det}.")
         sys.exit(1)
     if _md()['kind'] == 'ecmwf':
         # IFS or AIFS: the reader is told once, and keys its cache by it

@@ -1405,6 +1405,79 @@ def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
 
 
 # ---------------------------------------------------------------------------
+# 2026-09-24 — ECMWF's two ensembles, read member by member (backlog item 8)
+# ---------------------------------------------------------------------------
+_ECENS_MODELS = (("ECMWF Ensemble", "ecens"), ("ECMWF AIFS Ensemble", "aifsens"))
+_ECENS_PRODUCTS = (("24-h QPF Mean & Spread", "spreadqpf"),
+                   ("24-h QPF ≥ 1 in Probability", "probqpf1"),
+                   ("2 m Temp ≤ 32°F Probability", "probt32"),
+                   ("10 m Wind ≥ 34 kt Probability", "probwind34"))
+
+
+def test_the_ecmwf_ensembles_draw_the_ensemble_group(card):
+    """Both are on the model row as ensembles, the way the GEFS and GEPS
+    means are: they build the three mean-and-spread charts and the charts
+    counted member by member, and the recipe carries their --model."""
+    import forecast_maps as F
+    for label, arg in _ECENS_MODELS:
+        assert W._FCST_MODEL_ARG[label] == arg and arg in F.MODELS
+        assert label in G.ENS_SPREAD_MODELS and label in G.ENS_MEMBER_MODELS
+        assert label in G.FCST_MODEL_ORDER and label in G.US_OCONUS_MODELS
+        for product, sub in ((("MSLP Mean & Spread", "spreadmslp"),)
+                             + _ECENS_PRODUCTS):
+            assert W._FCST_CMD[product] == sub
+            _ens_card(card, product, label)
+            spec, why = card._fcst_anim_spec()
+            assert spec is not None, f"{product} on {label}: {why}"
+            assert sub in spec["command"] and arg in spec["command"]
+    # ...and every one of those charts is the engine's to draw on them
+    assert G.ENS_MEMBER_CMDS | G.ENS_SPREAD_CMDS == set(F._ECENS_CMDS)
+
+
+def test_a_chart_counted_by_member_needs_the_members(card):
+    """The GEFS and the GEPS post a mean and a spread and nothing this suite
+    reads member by member; a single run has neither. Refused in words that
+    point at the two that can."""
+    for product, sub in _ECENS_PRODUCTS:
+        for model in ("GFS", "ECMWF", "GEFS Ensemble", "RRFS Ensemble"):
+            _ens_card(card, product, model)
+            spec, why = card._fcst_anim_spec()
+            assert spec is None, f"{product} on {model} should not build"
+            assert "ECMWF Ensemble" in why and product in why, why
+
+
+def test_the_ecmwf_ensembles_draw_nothing_outside_the_group(card):
+    """A thickness chart off fifty members' means is every field of every
+    member every frame: refused, pointing at the deterministic run beside
+    each ensemble -- or, where that run cannot draw it either, saying why."""
+    for label, arg in _ECENS_MODELS:
+        det = "ECMWF AIFS" if "AIFS" in label else "ECMWF"
+        _ens_card(card, "500 mb Relative Vorticity", label)
+        spec, why = card._fcst_anim_spec()
+        assert spec is None
+        assert f"set the model to {det}." in why, why
+        _ens_card(card, "SB CAPE (Surface-Based)", label)
+        spec, why = card._fcst_anim_spec()
+        assert spec is None and "parcel" in why, why
+        _ens_card(card, "Updraft Helicity Paintball", label)
+        assert "RRFS Ensemble" in card._fcst_anim_spec()[1]
+
+
+def test_the_plume_row_picks_its_ensemble():
+    cmd = G.plume_command("KATL", "0-240/12", "ECMWF ENS")
+    assert cmd[1] == G.SCRIPT_FILES["ecmwf_plume"]
+    assert cmd[2:] == ["KATL", "--model", "ifs", "--hours", "0-240/12"]
+    assert G.plume_command("KATL", "", "AIFS ENS")[-2:] == ["--model",
+                                                           "aifs-ens"]
+    gefs = G.plume_command("34/-84", "120", "GEFS")
+    assert gefs[1] == G.SCRIPT_FILES["gefs_plume"] and "--model" not in gefs
+    for label, sysn in G.PLUME_MODELS.items():
+        if sysn:
+            import fb_ecmwf_ens
+            assert sysn in fb_ecmwf_ens.SYSTEMS, label
+
+
+# ---------------------------------------------------------------------------
 # 2026-09-24 — the HREF: NCEP's own ensemble products, a model of their own
 # ---------------------------------------------------------------------------
 def test_the_href_group_is_the_engines_own():

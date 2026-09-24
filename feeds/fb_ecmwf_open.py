@@ -95,7 +95,12 @@ _SESSION = None
 _SESSION_PID = None
 _SESSION_LOCK = threading.Lock()
 _GOOD_BASE = None         # the mirror that answered last; tried first
-_INDEX = {}               # (run stamp, step) -> [index entries]
+_INDEX = {}               # (run stamp, step, stream, type) -> [index entries]
+# ...the newest few only. An ensemble step's index is 8,500 entries (fifty
+# members of 170 records), and a fan that walked the whole run holding every
+# one it had parsed would carry a few hundred MB of dicts it never reads
+# again. A step dropped here comes back off disk (fb_fcst_cache) in a blink.
+INDEX_KEPT = 12
 # What this process has asked for, as (step, selectors): forecast_maps replays
 # frame 0's list over the next piece's hours (see _start_next_piece_prefetch).
 REQUESTS = []
@@ -116,7 +121,8 @@ def _stamp(run):
 
 # WHICH of ECMWF's open-data systems this process reads: 'ifs' (the physical
 # model) or 'aifs-single' (the AIFS, ECMWF's machine-learned forecast, posted
-# under the same roof since 2025 with the same file naming). One per process,
+# under the same roof since 2025 with the same file naming) -- or 'aifs-ens',
+# its 51-member ensemble (fb_ecmwf_ens). One per process,
 # set by whoever owns the run (forecast_maps sets it from its model table);
 # it is part of every cache key, because an IFS and an AIFS message for the
 # same run, step and parameter are different forecasts with the same name.
@@ -131,9 +137,14 @@ def set_product(name):
         _INDEX.clear()
 
 
-def step_url(base, run, fhr, stream='oper'):
+# THE FILE TYPE is the last word of a file's name: 'fc' for the one forecast
+# (oper, and the AIFS single run), and for the ENSEMBLE stream 'ef' (the IFS's
+# fifty perturbed members in one file per step) or 'cf' / 'pf' (the AIFS ENS,
+# which posts its control and its fifty members as two files). fb_ecmwf_ens
+# reads those; everything else asks for 'fc' and keeps the keys it had.
+def step_url(base, run, fhr, stream='oper', ftype='fc'):
     return (f"{base}/{run:%Y%m%d}/{run:%H}z/{PRODUCT}/0p25/{stream}/"
-            f"{run:%Y%m%d%H}0000-{int(fhr)}h-{stream}-fc.grib2")
+            f"{run:%Y%m%d%H}0000-{int(fhr)}h-{stream}-{ftype}.grib2")
 
 
 def index_url(url):
@@ -214,23 +225,30 @@ def _cache_put(k, blob, min_bytes):
         pass
 
 
-def index(run, fhr, stream='oper'):
+def _memo_index(memo, ents):
+    _INDEX[memo] = ents
+    while len(_INDEX) > INDEX_KEPT:
+        _INDEX.pop(next(iter(_INDEX)))
+
+
+def index(run, fhr, stream='oper', ftype='fc'):
     """The step's index entries (dicts with _offset/_length). From memory,
     then disk, then the first mirror that has the file. NotPosted when every
     mirror answers 404."""
-    memo = (_stamp(run), int(fhr), stream)
+    memo = (_stamp(run), int(fhr), stream, ftype)
     if memo in _INDEX:
         return _INDEX[memo]
-    k = _cache_key(run, 'index', [stream, int(fhr)], 'json')
+    k = _cache_key(run, 'index', [stream, int(fhr)]
+                   + ([ftype] if ftype != 'fc' else []), 'json')
     hit = _cache_get(k, 100)
     if hit:
         ents = _parse_index(hit.decode('utf-8', 'replace'))
         if ents:
-            _INDEX[memo] = ents
+            _memo_index(memo, ents)
             return ents
     last, missing = None, 0
     for base in mirror_order():
-        url = index_url(step_url(base, run, fhr, stream))
+        url = index_url(step_url(base, run, fhr, stream, ftype))
         try:
             r = _get(base, url, timeout=45)
         except Exception as e:                           # noqa: BLE001
@@ -249,7 +267,7 @@ def index(run, fhr, stream='oper'):
             continue
         _note_good(base)
         _cache_put(k, r.content, 100)
-        _INDEX[memo] = ents
+        _memo_index(memo, ents)
         return ents
     if missing == len(MIRRORS):
         raise NotPosted(f"404 Client Error: ECMWF open data has no "
@@ -258,13 +276,14 @@ def index(run, fhr, stream='oper'):
     raise RuntimeError(f"ECMWF index for F{int(fhr):03d} unreachable ({last})")
 
 
-def posted(run, stream='oper', timeout=15):
+def posted(run, stream='oper', timeout=15, ftype='fc'):
     """Is this cycle up? True when any mirror answers for its step-0 index.
     (A cycle posts F000 first, so this says 'started', as the probe it
     replaces always did.)"""
     for base in mirror_order():
         try:
-            r = _session().head(index_url(step_url(base, run, 0, stream)),
+            r = _session().head(index_url(step_url(base, run, 0, stream,
+                                                   ftype)),
                                 timeout=timeout, allow_redirects=True)
         except Exception:                                # noqa: BLE001
             continue
@@ -335,7 +354,7 @@ def _fetch_span(base, url, off, ln):
     return body
 
 
-def _download(run, fhr, stream, picks):
+def _download(run, fhr, stream, picks, ftype='fc'):
     """{(offset, length): message bytes} for every pick, off the first mirror
     that serves each one whole. Raises when a message cannot be had."""
     want = {(int(e['_offset']), int(e['_length'])) for e in picks}
@@ -344,7 +363,7 @@ def _download(run, fhr, stream, picks):
         left = sorted(want - set(got))
         if not left:
             break
-        url = step_url(base, run, fhr, stream)
+        url = step_url(base, run, fhr, stream, ftype)
         spans = coalesce(left)
         n_thr = 1 if base == PORTAL else min(RANGE_THREADS, len(spans))
 
@@ -399,8 +418,9 @@ def select(entries, selectors):
     return picks
 
 
-def _msg_key(run, fhr, stream, e):
+def _msg_key(run, fhr, stream, e, ftype='fc'):
     return _cache_key(run, 'msg', {
+        **({'type': ftype} if ftype != 'fc' else {}),
         'stream': stream, 'step': int(fhr), 'param': str(e.get('param', '')),
         'levtype': str(e.get('levtype', '')),
         'levelist': str(e.get('levelist', '')),
@@ -410,13 +430,20 @@ def _msg_key(run, fhr, stream, e):
         'at': [int(e['_offset']), int(e['_length'])]}, 'grib2')
 
 
-def fetch(run, fhr, selectors, stream='oper'):
+def fetch(run, fhr, selectors, stream='oper', ftype='fc', keep=True):
     """Concatenated GRIB bytes of every message in step ``fhr`` of cycle
     ``run`` that matches a selector. Disk first; only what is missing is
-    asked for. Raises RuntimeError (NotPosted when the step is not up)."""
-    if len(REQUESTS) < REQUESTS_KEPT:
+    asked for. Raises RuntimeError (NotPosted when the step is not up).
+
+    ``keep=False`` is the ensemble's road (fb_ecmwf_ens): fifty members of a
+    field are fifty messages that are read once, reduced to a mean, a spread
+    and a few counts, and dropped -- keeping them would be 25-40 MB of disk
+    per field per step for bytes nothing asks for twice (the REDUCTION is
+    what fb_ecmwf_ens keeps). Such a fetch is not recorded for the next
+    piece's prefetch either: that replays oper selectors."""
+    if keep and len(REQUESTS) < REQUESTS_KEPT:
         REQUESTS.append((int(fhr), [dict(s) for s in selectors]))
-    entries = index(run, fhr, stream)
+    entries = index(run, fhr, stream, ftype)
     picks = select(entries, selectors)
     if not picks:
         raise RuntimeError(f"No index entries matched {selectors} in the "
@@ -424,7 +451,8 @@ def fetch(run, fhr, selectors, stream='oper'):
     have, missing = {}, []
     for e in picks:
         span = (int(e['_offset']), int(e['_length']))
-        hit = _cache_get(_msg_key(run, fhr, stream, e), 20)
+        hit = (_cache_get(_msg_key(run, fhr, stream, e, ftype), 20)
+               if keep else None)
         if hit and len(hit) == span[1] and whole_message(hit):
             have[span] = hit
         else:
@@ -432,11 +460,11 @@ def fetch(run, fhr, selectors, stream='oper'):
     STATS['disk_msgs'] += len(have)
     if missing:
         t0 = time.time()
-        fresh = _download(run, fhr, stream, missing)
+        fresh = _download(run, fhr, stream, missing, ftype)
         STATS['net_msgs'] += len(fresh)
-        for e in missing:
+        for e in missing if keep else ():
             span = (int(e['_offset']), int(e['_length']))
-            _cache_put(_msg_key(run, fhr, stream, e), fresh[span], 20)
+            _cache_put(_msg_key(run, fhr, stream, e, ftype), fresh[span], 20)
         have.update(fresh)
         log.info(f"    ECMWF F{int(fhr):03d}: {len(fresh)} message(s), "
                  f"{sum(len(b) for b in fresh.values()) / 1e6:.1f} MB in "

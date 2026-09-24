@@ -2704,6 +2704,8 @@ SCRIPT_FILES = {
     "fcst_meteogram": "products/forecast_meteogram.py",
     "obs_meteogram": "products/obs_meteogram.py",
     "gefs_plume": "products/gefs_plume_meteogram.py",
+    # ...and ECMWF's two ensembles, member by member (fb_ecmwf_ens)
+    "ecmwf_plume": "products/ecmwf_ens_plume.py",
     "climate_indices": "products/climate_indices.py",
     "anomaly_maps": "products/anomaly_maps.py",
     # CFSv2 seasonal outlooks — maps + Hovmoller (cfs_maps) and the ENSO plume
@@ -3698,7 +3700,10 @@ SUBH_LAST_H = 18
 #
 #   * mean-and-spread needs a model that posts a SPREAD file beside its mean
 #     (forecast_maps' idx_alt['spr'], or the GEPS's all-members file) -- the
-#     GEFS, the AIGEFS and the GEPS, and nothing else;
+#     GEFS, the AIGEFS and the GEPS -- or ECMWF's two ensembles, whose members
+#     are streamed into one (forecast_maps ecens / aifsens); those two alone
+#     also draw the charts COUNTED member by member, the 24-h QPF spread and
+#     the probabilities (ENS_MEMBER_CMDS), and nothing outside the group;
 #   * the paintballs need the MEMBERS of a convection-allowing ensemble,
 #     which in this app is the RRFS Ensemble alone.
 #
@@ -3740,7 +3745,9 @@ SUBH_LAST_H = 18
 WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
                 "sn6": 6, "sn12": 12, "sn24": 24,
                 "snk6": 6, "snk12": 12, "snk24": 24,
-                "tmax24": 24, "tmin24": 24, "hgtchg500": 12}
+                "tmax24": 24, "tmin24": 24, "hgtchg500": 12,
+                "spreadqpf": 24, "probqpf05": 24, "probqpf1": 24,
+                "probqpf2": 24}
 
 # --- and what a model simply has no road to --------------------------------
 # forecast_maps._unsupported_products() is where this is decided, off the
@@ -3920,17 +3927,26 @@ del _m
 MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
                        | CEIL_CMDS | VIS_CMDS | GUST_CMDS | DUST_CMDS)
 
+# ECMWF'S TWO ENSEMBLES carry their deterministic twins' gaps (the IFS ENS
+# files have 10fg and no cp, the AIFS ENS files no 10fg -- checked against
+# the live indexes 2026-09-24), which is what the engine's table says and
+# what test_fan_rota pins. Moot in practice: both draw the Ensemble group's
+# charts and nothing else (ENS_MEMBER_MODELS below), and model_can_draw asks
+# that first.
 # The HREF's traits are the RRFS Ensemble's (a 3 km `cam`, no profile stack,
 # no ceiling road), so the engine's table gives it the same set. Moot in the
 # same way: model_can_draw asks HREF_CMDS first.
 MODEL_CANNOT["HREF"] = MODEL_CANNOT["RRFS Ensemble"]
+MODEL_CANNOT["ECMWF Ensemble"] = MODEL_CANNOT["ECMWF"]
+MODEL_CANNOT["ECMWF AIFS Ensemble"] = MODEL_CANNOT["ECMWF AIFS"]
 
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
                     "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
-                    "ECMWF AIFS", "RRFS Ensemble", "HREF",
+                    "ECMWF AIFS", "ECMWF Ensemble", "ECMWF AIFS Ensemble",
+                    "RRFS Ensemble", "HREF",
                     # last: it reaches furthest of anything here and resolves
                     # least, so it is the model to offer once the others have
                     # run out rather than the one to reach for first.
@@ -4075,17 +4091,31 @@ def model_can_draw(subcommand, model):
         return False                 # NCEP's own ensemble products, or nothing
     if subcommand in ENS_SPREAD_CMDS:
         return model in ENS_SPREAD_MODELS
+    if subcommand in ENS_MEMBER_CMDS:
+        return model in ENS_MEMBER_MODELS
     if subcommand in ENS_CAM_CMDS:
         return model == ENS_CAM_MODEL
     if model == ENS_CAM_MODEL:
         return False                 # five runs drawn together, or nothing
+    if model in ENS_MEMBER_MODELS:
+        return False                 # the ensemble charts, or nothing
     return subcommand not in MODEL_CANNOT.get(model, ())
 
 ENS_SPREAD_CMDS = frozenset({"spread500", "spreadmslp", "spreadt850"})
 ENS_CAM_CMDS = frozenset({"ensrefc", "ensuh", "ensqpf", "ensgust"})
-# The model row's own labels: the three ensembles that post a spread, and the
-# one convection-allowing ensemble.
-ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS")
+# ...and the charts that are COUNTED member by member: the 24-h QPF mean and
+# spread (the spread of each member's own 24 hours, which no posted spread
+# file can give) and the probability charts. Only ECMWF's two ensembles, read
+# a member at a time off the open data (forecast_maps._ECENS_CMDS).
+ENS_MEMBER_CMDS = frozenset({"spreadqpf", "probqpf05", "probqpf1",
+                             "probqpf2", "probt32", "probt90", "probwind25",
+                             "probwind34"})
+# The model row's own labels: the ensembles that post (or, for ECMWF's, are
+# read into) a spread, the two that are read member by member, and the one
+# convection-allowing ensemble.
+ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS",
+                     "ECMWF Ensemble", "ECMWF AIFS Ensemble")
+ENS_MEMBER_MODELS = ("ECMWF Ensemble", "ECMWF AIFS Ensemble")
 ENS_CAM_MODEL = "RRFS Ensemble"
 
 # THE HREF, which is the other storm-scale ensemble and the opposite shape to
@@ -4145,6 +4175,26 @@ WINDOW_FLOOR.update({"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
                      "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6,
                      "hrefp_qpf24h3": 24, "hrefp_sn6h3": 6})
 
+# The Ensemble Plume row's own picker: label -> the ECMWF plume's --model, or
+# None for the GEFS plume. Module scope so a stand-in host can borrow
+# plume_command without the window.
+PLUME_MODELS = {"GEFS": None, "ECMWF ENS": "ifs", "AIFS ENS": "aifs-ens"}
+
+
+def plume_command(loc, hours, model="GEFS"):
+    """The argv for the plume row. The ECMWF plumes' Hours box means what
+    the GEFS one does, except that a lone horizon steps 12-hourly there
+    (ecmwf_ens_plume.plume_hours) -- the same number, half the download."""
+    sysn = PLUME_MODELS.get(model)
+    if sysn is None:
+        cmd = [sys.executable, SCRIPT_FILES["gefs_plume"], loc]
+    else:
+        cmd = [sys.executable, SCRIPT_FILES["ecmwf_plume"], loc,
+               "--model", sysn]
+    if hours:
+        cmd.extend(["--hours", hours])
+    return cmd
+
 
 def _name_list(names):
     """['A', 'B', 'C'] -> 'A, B or C' -- a model list as a sentence."""
@@ -4187,6 +4237,26 @@ def model_product_gap(product, subcommand, model, region="CONUS"):
                 f"drawn over how far apart they are. The {model} is one "
                 f"forecast and posts no spread to fill under it. Set the "
                 f"model to {_name_list(ENS_SPREAD_MODELS)}.")
+    if subcommand in ENS_MEMBER_CMDS and model not in ENS_MEMBER_MODELS:
+        return (f"{product} is counted member by member, so it needs an "
+                f"ensemble's own members. The {model} "
+                + ("posts its mean and spread ready-made, and no members "
+                   "this suite reads" if model in ENS_SPREAD_MODELS
+                   else "is one forecast")
+                + f". Set the model to {_name_list(ENS_MEMBER_MODELS)}.")
+    det = "ECMWF AIFS" if "AIFS" in model else "ECMWF"
+    if (model in ENS_MEMBER_MODELS
+            and subcommand not in (ENS_SPREAD_CMDS | ENS_MEMBER_CMDS
+                                   | ENS_CAM_CMDS)
+            # ...and where the run beside it cannot draw it either, the
+            # general sentence below says why (their gaps are the same)
+            and model_can_draw(subcommand, det)):
+        return (f"The {model} is fifty-odd members read one at a time, and "
+                f"this suite draws them as the Ensemble group's charts — "
+                f"mean & spread and the probabilities. A {product} chart off "
+                f"the mean would be every field of every member, every "
+                f"frame. For {product} from one run, set the model to "
+                f"{det}.")
     if subcommand in ENS_CAM_CMDS and model != ENS_CAM_MODEL:
         return (f"{product} paints every member's own footprint, so it needs "
                 f"the members of a convection-allowing ensemble. The {model} "
@@ -4246,6 +4316,7 @@ US_OCONUS_SECTORS = {
 # it in words -- see forecast_maps._apply_sector.
 US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
                     "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
+                    "ECMWF Ensemble", "ECMWF AIFS Ensemble",
                     "FrostByte Blend")
 # ...and the RRFS, on the three that are one of its domains. The overview
 # spans all four of them and matches none, so it stays global-model only.
@@ -25895,6 +25966,15 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Ensemble"] = ["500 mb Height Mean & Spread",
                                       "MSLP Mean & Spread",
                                       "850 mb Temp Mean & Spread",
+                                      # ECMWF's two, member by member
+                                      "24-h QPF Mean & Spread",
+                                      "24-h QPF ≥ 0.5 in Probability",
+                                      "24-h QPF ≥ 1 in Probability",
+                                      "24-h QPF ≥ 2 in Probability",
+                                      "2 m Temp ≤ 32°F Probability",
+                                      "2 m Temp ≥ 90°F Probability",
+                                      "10 m Wind ≥ 25 kt Probability",
+                                      "10 m Wind ≥ 34 kt Probability",
                                       # the RRFS Ensemble's four
                                       "Reflectivity Paintball (40 dBZ)",
                                       "Updraft Helicity Paintball",
@@ -25976,6 +26056,10 @@ class WeatherLauncherApp(QMainWindow):
                                 "AIGFS": 384,
                                 # ...and its 31-member ensemble, as the mean
                                 "AIGEFS": 384,
+                                # ECMWF's two ensembles, read member by
+                                # member (forecast_maps ecens / aifsens)
+                                "ECMWF Ensemble": 360,
+                                "ECMWF AIFS Ensemble": 360,
                                 # the NWS's National Blend: surface weather only
                                 "NBM": 264,
                                 # the seasonal model at its 6-hourly
@@ -31251,6 +31335,15 @@ class WeatherLauncherApp(QMainWindow):
         "500 mb Height Mean & Spread": "spread500",
         "MSLP Mean & Spread": "spreadmslp",
         "850 mb Temp Mean & Spread": "spreadt850",
+        # ECMWF's ensembles, counted member by member (ENS_MEMBER_CMDS)
+        "24-h QPF Mean & Spread": "spreadqpf",
+        "24-h QPF ≥ 0.5 in Probability": "probqpf05",
+        "24-h QPF ≥ 1 in Probability": "probqpf1",
+        "24-h QPF ≥ 2 in Probability": "probqpf2",
+        "2 m Temp ≤ 32°F Probability": "probt32",
+        "2 m Temp ≥ 90°F Probability": "probt90",
+        "10 m Wind ≥ 25 kt Probability": "probwind25",
+        "10 m Wind ≥ 34 kt Probability": "probwind34",
         "2 m 24-h Max Temperature": "tmax24",
         "2 m 24-h Min Temperature": "tmin24",
         "500 mb Height Change (12 hr)": "hgtchg500",
@@ -31786,7 +31879,9 @@ class WeatherLauncherApp(QMainWindow):
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
-                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs"}
+                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs",
+                       "ECMWF Ensemble": "ecens",
+                       "ECMWF AIFS Ensemble": "aifsens"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     # THE CONUS BLEND'S HIGH-RES RUNG IS THE RRFS. Evan, 2026-09-19: "the
     # RRFS was supposed to replace the HRRR and NAM since those are being
@@ -32284,7 +32379,8 @@ class WeatherLauncherApp(QMainWindow):
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
-                     "CFS": "cfs"}
+                     "CFS": "cfs", "ECMWF Ensemble": "ecens",
+                     "ECMWF AIFS Ensemble": "aifsens"}
         picked = self.fcst_model.currentText()
         if picked == self._FCST_BLEND_LABEL:
             # ⟳ LISTS THE RUNG'S CYCLES, not the GFS this used to fall
@@ -33092,6 +33188,18 @@ class WeatherLauncherApp(QMainWindow):
         "ECMWF AIFS": ("ECMWF AIFS — the machine-learned forecast: 0–360 h, "
                        "6-hrly, four runs a day. Same 0.25° grid as the IFS; "
                        "no parcel, shear or visibility products"),
+        "ECMWF Ensemble": ("ECMWF ENS — the IFS's 50 members at 0.25°, read "
+                           "one at a time off the open data: 0–360 h, 3-hrly "
+                           "to F144 then 6-hrly (00/12Z runs). The Ensemble "
+                           "group only — mean & spread (500 mb, MSLP, "
+                           "850 mb, 24-h QPF) and the probability charts; "
+                           "each frame streams its field from all 50 "
+                           "members (25–80 MB)"),
+        "ECMWF AIFS Ensemble": ("ECMWF AIFS ENS — the machine-learned "
+                                "ensemble, control + 50 members at 0.25°: "
+                                "0–360 h, 6-hrly, four runs a day. The "
+                                "Ensemble group only, as the ECMWF "
+                                "Ensemble"),
     }
 
     def _fcst_effective_max(self):
@@ -33196,7 +33304,12 @@ class WeatherLauncherApp(QMainWindow):
                         "GFS": 3, "NAM": 3, "ECMWF": 3, "ICON": 3,
                         "GDPS": 3, "RDPS": 3, "GEFS Ensemble": 3, "NBM": 3,
                         "GEPS Ensemble": 6, "ECMWF AIFS": 6, "AIGFS": 6,
-                        "AIGEFS": 6, "CFS": 6}
+                        "AIGEFS": 6, "CFS": 6,
+                        # the IFS ENS posts 3-hourly to F144, but every
+                        # frame is a pass over fifty members: 6-hourly
+                        # halves what a fan pulls and loses nothing a
+                        # medium-range ensemble is read for
+                        "ECMWF Ensemble": 6, "ECMWF AIFS Ensemble": 6}
 
     def _fcst_native_step(self, region=None):
         """The model's own cadence (_FCST_MODEL_STEP) for what the pickers
@@ -39620,7 +39733,20 @@ class WeatherLauncherApp(QMainWindow):
                                          "(0-240/6).")
         r.addWidget(_caption("Hours", self.gefs_plume_hours))
         r.addWidget(self.gefs_plume_hours)
-        gl = QLabel("All 31 GEFS members, so the spread shows how sure the "
+        # WHICH ENSEMBLE. The GEFS reads a 0.5 deg subset cheaply; ECMWF's two
+        # read every member's whole global message per field and step (their
+        # open data has no smaller piece), so they default to 12-hourly and
+        # say what a plume costs in the tip.
+        self.gefs_plume_model = _combo(list(PLUME_MODELS), "GEFS", width=110)
+        self.gefs_plume_model.setToolTip(
+            "GEFS: 31 members, 0.5°. ECMWF ENS: the IFS's 50 members, "
+            "0.25°. AIFS ENS: ECMWF's machine-learned ensemble, 51 members. "
+            "The two ECMWF plumes pull ~3 GB for 0–240 h at 12-hourly "
+            "(each member's whole field per step); what they fetch is kept "
+            "for two days, so a second plume nearby is quick.")
+        r.addWidget(_caption("Ensemble", self.gefs_plume_model))
+        r.addWidget(self.gefs_plume_model)
+        gl = QLabel("Every member, so the spread shows how sure the "
                     "forecast is.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
@@ -42730,9 +42856,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not loc:
             self._error("Valid ICAO or lat/lon required (e.g., KATL or 34.1/-84.8).")
             return
-        cmd = [sys.executable, SCRIPT_FILES["gefs_plume"], loc]
-        if hours:
-            cmd.extend(["--hours", hours])
+        cmd = plume_command(loc, hours, getattr(
+            getattr(self, "gefs_plume_model", None), "currentText",
+            lambda: "GEFS")())
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_climate(self):
