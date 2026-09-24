@@ -8,7 +8,16 @@ importing Qt.
 
 Generated from NCEI's nexrad-stations.txt (the HOMR station table), filtered
 to the 4-letter IDs whose 3-letter directory exists on
-thredds.ucar.edu/thredds/catalog/nexrad/level3 — 158 WSR-88Ds, TDWRs excluded.
+thredds.ucar.edu/thredds/catalog/nexrad/level3 — 158 WSR-88Ds.
+
+The 45 Terminal Doppler Weather Radars (TDWR_SITES, the T-prefixed IDs) are
+on the same Level III feed under their airport's three letters: TZ0-TZ2
+reflectivity and TV0-TV2 velocity out to 48 nm, TZL long-range reflectivity
+out to 225 nm, plus NST/NMD/NVW (checked on the unidata-nexrad-level3 bucket,
+2026-09-24; TR0-TR2 turn up at EWR and JFK only, now and then). Their
+coordinates are the ones each radar writes in its own Level III header. A
+TDWR is single-polarization with its own product numbers, so the rail's
+WSR-88D buttons are translated for it (site_product).
 
 Each entry: ICAO -> (place name, state/territory, latitude, longitude).
 """
@@ -367,6 +376,87 @@ SITES = {
     "HEAX": ('Alexandria (Borg El Arab)', "EG", 30.9178, 29.6964),
     "HECA": ('Cairo International', "EG", 30.1219, 31.4056),
 }
+# The WSR-88Ds (the first block above): what resolve() prefers.
+_FEED_88D = frozenset(k for k in SITES if k[0] in "KPT" or k in ("RKJK",
+                                                                  "RKSG"))
+
+
+# Terminal Doppler Weather Radars: ICAO -> (place, state, lat, lon), the
+# position from each radar's own Level III header (TZL, 2026-07..09).
+TDWR_SITES = {
+    "TADW": ('Andrews AFB TDWR', "MD", 38.695, -76.845),
+    "TATL": ('Atlanta TDWR', "GA", 33.647, -84.262),
+    "TBNA": ('Nashville TDWR', "TN", 35.980, -86.662),
+    "TBOS": ('Boston TDWR', "MA", 42.158, -70.933),
+    "TBWI": ('Baltimore TDWR', "MD", 39.090, -76.630),
+    "TCLT": ('Charlotte TDWR', "NC", 35.337, -80.885),
+    "TCMH": ('Columbus TDWR', "OH", 40.006, -82.715),
+    "TCVG": ('Cincinnati TDWR', "KY", 38.898, -84.580),
+    "TDAL": ('Dallas Love Field TDWR', "TX", 32.926, -96.968),
+    "TDAY": ('Dayton TDWR', "OH", 40.022, -84.123),
+    "TDCA": ('Washington National TDWR', "MD", 38.759, -76.962),
+    "TDEN": ('Denver TDWR', "CO", 39.727, -104.526),
+    "TDFW": ('Dallas/Fort Worth TDWR', "TX", 33.065, -96.918),
+    "TDTW": ('Detroit TDWR', "MI", 42.111, -83.515),
+    "TEWR": ('Newark TDWR', "NJ", 40.594, -74.270),
+    "TFLL": ('Fort Lauderdale TDWR', "FL", 26.143, -80.344),
+    "THOU": ('Houston Hobby TDWR', "TX", 29.516, -95.242),
+    "TIAD": ('Washington Dulles TDWR', "VA", 39.084, -77.529),
+    "TIAH": ('Houston Intercontinental TDWR', "TX", 30.065, -95.567),
+    "TICH": ('Wichita TDWR', "KS", 37.507, -97.437),
+    "TIDS": ('Indianapolis TDWR', "IN", 39.637, -86.435),
+    "TJFK": ('New York JFK TDWR', "NY", 40.589, -73.880),
+    "TLAS": ('Las Vegas TDWR', "NV", 36.144, -115.007),
+    "TLVE": ('Cleveland TDWR', "OH", 41.290, -82.008),
+    "TMCI": ('Kansas City TDWR', "MO", 39.499, -94.742),
+    "TMCO": ('Orlando TDWR', "FL", 28.344, -81.326),
+    "TMDW": ('Chicago Midway TDWR', "IL", 41.651, -87.730),
+    "TMEM": ('Memphis TDWR', "TN", 34.896, -89.993),
+    "TMIA": ('Miami TDWR', "FL", 25.758, -80.491),
+    "TMKE": ('Milwaukee TDWR', "WI", 42.819, -88.046),
+    "TMSP": ('Minneapolis TDWR', "MN", 44.871, -92.933),
+    "TMSY": ('New Orleans TDWR', "LA", 30.022, -90.403),
+    "TOKC": ('Oklahoma City TDWR', "OK", 35.276, -97.510),
+    "TORD": ("Chicago O'Hare TDWR", "IL", 41.797, -87.858),
+    "TPBI": ('West Palm Beach TDWR', "FL", 26.688, -80.273),
+    "TPHL": ('Philadelphia TDWR', "PA", 39.949, -75.070),
+    "TPHX": ('Phoenix TDWR', "AZ", 33.420, -112.163),
+    "TPIT": ('Pittsburgh TDWR', "PA", 40.501, -80.486),
+    "TRDU": ('Raleigh-Durham TDWR', "NC", 36.002, -78.697),
+    "TSDF": ('Louisville TDWR', "KY", 38.046, -85.611),
+    "TSJU": ('San Juan TDWR', "PR", 18.474, -66.180),
+    "TSLC": ('Salt Lake City TDWR', "UT", 40.967, -111.930),
+    "TSTL": ('St Louis TDWR', "MO", 38.805, -90.489),
+    "TTPA": ('Tampa TDWR', "FL", 27.860, -82.518),
+    "TTUL": ('Tulsa TDWR', "OK", 36.071, -95.826),
+}
+SITES.update(TDWR_SITES)
+
+
+def is_tdwr(icao):
+    return str(icao or "").upper() in TDWR_SITES
+
+
+# What the rail's WSR-88D buttons load on a TDWR. Reflectivity tilts 1-3 are
+# its three short-range tilts and tilt 4 its long-range scan (it has no
+# fourth tilt, and TZL is the one that reaches past 48 nm); velocity tilts
+# 1-3 likewise. The VWP is the same product. Everything else -- SRM, the
+# dual-pol trio, precip, VIL, echo tops, HHC -- a TDWR does not make.
+TDWR_EQUIV = {"N0B": "TZ0", "N1B": "TZ1", "N2B": "TZ2", "N3B": "TZL",
+              "N0G": "TV0", "N1G": "TV1", "N2U": "TV2", "NVW": "NVW"}
+TDWR_CODES = ("TZ0", "TZ1", "TZ2", "TZL", "TV0", "TV1", "TV2")
+
+
+def site_product(icao, code):
+    """The product `code` means at radar `icao`: itself at a WSR-88D (a
+    TDWR-only code there is None), its TDWR counterpart at a TDWR (None
+    where a TDWR has none)."""
+    code = str(code or "").upper()
+    if not is_tdwr(icao):
+        return None if code in TDWR_CODES else code
+    if code in TDWR_CODES:
+        return code
+    return TDWR_EQUIV.get(code)
 
 
 def site_label(icao):
@@ -391,7 +481,11 @@ def resolve(text):
     if t in SITES:
         return t
     if len(t) == 3:
-        for icao in SITES:
-            if icao[1:] == t:
-                return icao
+        # A few three-letter ids are shared with the international entries
+        # (FLL is Fort Lauderdale's TDWR and Lyon's LFLL): the radars on the
+        # Level III feed win -- WSR-88Ds, then TDWRs.
+        hits = [icao for icao in SITES if icao[1:] == t]
+        hits.sort(key=lambda i: (0 if i in _FEED_88D else
+                                 1 if i in TDWR_SITES else 2))
+        return hits[0] if hits else None
     return None

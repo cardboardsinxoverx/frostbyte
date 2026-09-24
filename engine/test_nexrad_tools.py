@@ -37,12 +37,15 @@ def test_cod_link_uses_cods_codes():
 def test_no_cod_link_for_a_radar_cod_does_not_carry():
     """COD has no Kunsan or Camp Humphreys; asked for either it opens its
     Chicago page and says nothing, after the pane had already announced the
-    link copied. Every other radar on the feed is on COD."""
+    link copied. Every other WSR-88D on the feed is on COD; no TDWR is."""
     import nexrad_sites
     assert nt.cod_link("RKJK", "N0B", 24) is None
     assert nt.cod_link("rksg", "N0B", 24) is None
     for icao in nexrad_sites.SITES:
         if icao in ("RKJK", "RKSG"):
+            continue
+        if nexrad_sites.is_tdwr(icao):
+            assert nt.cod_link(icao, "N0B", 24) is None, icao
             continue
         link = nt.cod_link(icao, "N0B", 24)
         assert link and f"={icao[1:]}-N0B-" in link, icao

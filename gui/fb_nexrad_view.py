@@ -914,6 +914,202 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
 
 
 # --------------------------------------------------------------------------
+# Storm attributes (nexrad_storms): the radar's own cell tracks, MDA
+# circulations, TVSs and hail, over the frame at their own size. The looks
+# are the ones every D2D / GR reader already knows: the past track as white
+# dots, the forecast track dashed with a + at each 15-minute step, the MDA
+# as a yellow circle (thick from strength rank 5, spiked when low-level,
+# dashed when elevated), a TVS as a red inverted triangle (hollow for an
+# ETVS) and hail as a green triangle, filled for probable SEVERE hail.
+# --------------------------------------------------------------------------
+STORM_TRACK = "#e8eef2"
+STORM_FCST = "#7fd4ff"
+STORM_MESO = "#ffd400"
+STORM_TVS = "#ff2a2a"
+STORM_HAIL = "#35d04a"
+STORM_PICK = "#ff4fd8"
+
+
+def storm_layer(body, frame, width_px, selected=None):
+    """What paint_storms draws for one frame: the volume json `body`
+    placed on `frame` (a panel frame `width_px` wide), or None when the
+    frame's window is unknown or there is no volume. Plain data -- Save
+    carries it to its worker thread."""
+    if not body or not width_px:
+        return None
+    import nexrad_storms
+    geo = nexrad_storms.frame_geo(frame, width_px)
+    if geo is None:
+        return None
+    return {"geo": geo, "cells": body.get("cells") or (),
+            "mesos": body.get("mesos") or (), "tvs": body.get("tvs") or (),
+            "sel": selected}
+
+
+def _storm_xy(layer, pl, x, y):
+    """km east/north of the radar -> pane point, through the frame."""
+    kpp, x0, y0 = layer["geo"]
+    scale, ox, oy = pl[0], pl[1], pl[2]
+    return QPointF(ox + (x0 + x / kpp) * scale, oy + (y0 - y / kpp) * scale)
+
+
+def _tri(c, r, down=False):
+    s = -1.0 if down else 1.0
+    path = QPainterPath()
+    path.moveTo(c.x(), c.y() - s * r)
+    path.lineTo(c.x() + 0.87 * r, c.y() + s * 0.5 * r)
+    path.lineTo(c.x() - 0.87 * r, c.y() + s * 0.5 * r)
+    path.closeSubpath()
+    return path
+
+
+def _halo_text(p, pt, text, color, size_pt=8.0, bold=True):
+    f = QFont()
+    f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
+    f.setBold(bold)
+    path = QPainterPath()
+    path.addText(pt, f, text)
+    p.strokePath(path, _pen(QColor(0, 0, 0, 220), 2.2))
+    p.fillPath(path, QBrush(QColor(color)))
+
+
+def _id_spot(c, here, size_pt=8.0):
+    """Where a cell's ID goes: on its trailing side, opposite the way it
+    moves, so the label never sits on its own forecast track (above-right
+    for a cell with no motion yet). Returns the text's baseline start."""
+    f = QFont()
+    f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
+    f.setBold(True)
+    fm = QFontMetricsF(f)
+    w, h = fm.horizontalAdvance(c["id"]), fm.ascent()
+    d = c.get("dir_from")
+    if d is None or not c.get("spd_kt"):
+        return QPointF(here.x() + 6, here.y() - 6)
+    # dir_from points back along the track; screen y runs down.
+    ux, uy = math.sin(math.radians(d)), -math.cos(math.radians(d))
+    reach = 8.0 + 0.5 * max(w, h)
+    cx, cy = here.x() + ux * reach, here.y() + uy * reach
+    return QPointF(cx - w / 2.0, cy + h / 2.0)
+
+
+def paint_storms(p, layer, pl):
+    """Draw a storm_layer over a frame placed at `pl` (paint()'s return)."""
+    if not layer or pl is None:
+        return
+    at = lambda x, y: _storm_xy(layer, pl, x, y)          # noqa: E731
+    kpp = layer["geo"][0]
+    km_px = pl[0] / kpp                    # pane px per km at this zoom
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    for c in layer["cells"]:
+        here = at(c["x"], c["y"])
+        past = [at(x, y) for x, y in c.get("past") or ()]
+        if past:
+            p.setPen(_pen(QColor(STORM_TRACK), 0.9))
+            path = QPainterPath(here)
+            for q in past:
+                path.lineTo(q)
+            p.drawPath(path)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(STORM_TRACK)))
+            for q in past:
+                p.drawEllipse(q, 2.0, 2.0)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        fcst = [at(x, y) for x, y in c.get("fcst") or ()]
+        if fcst:
+            p.setPen(_pen(QColor(STORM_FCST), 1.0, dash_pt=(3.0, 2.0)))
+            path = QPainterPath(here)
+            for q in fcst:
+                path.lineTo(q)
+            p.drawPath(path)
+            p.setPen(_pen(QColor(STORM_FCST), 1.1))
+            for q in fcst:
+                p.drawLine(QPointF(q.x() - 4, q.y()), QPointF(q.x() + 4, q.y()))
+                p.drawLine(QPointF(q.x(), q.y() - 4), QPointF(q.x(), q.y() + 4))
+    for m in layer["mesos"]:
+        c = at(m["x"], m["y"])
+        r = max(7.0, float(m.get("radius_km") or 0.0) * km_px)
+        strong = (m.get("rank") or 0) >= 5 and not m.get("weak")
+        pen = _pen(QColor(STORM_MESO), 2.2 if strong else 1.1,
+                   dash_pt=(3.0, 2.0) if m.get("elevated") else None)
+        p.setPen(pen)
+        p.drawEllipse(c, r, r)
+        if m.get("low"):
+            for k in range(4):
+                a = math.radians(45 + 90 * k)
+                p.drawLine(QPointF(c.x() + r * math.cos(a),
+                                   c.y() + r * math.sin(a)),
+                           QPointF(c.x() + (r + 5) * math.cos(a),
+                                   c.y() + (r + 5) * math.sin(a)))
+        if m.get("tvs"):
+            # The MDA's own TVS flag: a TVS goes with this circulation.
+            p.setPen(_pen(QColor(0, 0, 0), 0.8))
+            p.setBrush(QBrush(QColor(STORM_TVS)))
+            p.drawPath(_tri(QPointF(c.x(), c.y()), 7.0, down=True))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+    for t in layer["tvs"]:
+        c = at(t["x"], t["y"])
+        p.setPen(_pen(QColor(STORM_TVS), 1.4))
+        p.setBrush(Qt.BrushStyle.NoBrush if t.get("etvs")
+                   else QBrush(QColor(STORM_TVS)))
+        p.drawPath(_tri(c, 7.0, down=True))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    for c in layer["cells"]:
+        here = at(c["x"], c["y"])
+        posh, poh = c.get("posh") or 0, c.get("poh") or 0
+        if posh >= 50 or poh >= 50:
+            hc = QPointF(here.x() + 10, here.y() + 8)
+            p.setPen(_pen(QColor(STORM_HAIL), 1.2))
+            p.setBrush(QBrush(QColor(STORM_HAIL)) if posh >= 50
+                       else Qt.BrushStyle.NoBrush)
+            p.drawPath(_tri(hc, 6.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if c.get("hail_text") and (c.get("hail_in") or 0) >= 0.75:
+                _halo_text(p, QPointF(hc.x() + 7, hc.y() + 4),
+                           c["hail_text"], STORM_HAIL, 7.0)
+        p.setPen(_pen(QColor(STORM_TRACK), 1.2))
+        p.drawEllipse(here, 4.0, 4.0)
+        _halo_text(p, _id_spot(c, here), c["id"], "#ffffff", 8.0)
+        if c["id"] == layer.get("sel"):
+            p.setPen(_pen(QColor(STORM_PICK), 1.6))
+            p.drawEllipse(here, 13.0, 13.0)
+    p.restore()
+
+
+def storm_at(layer, pl, pos, slop=14.0):
+    """The cell whose marker is nearest pane point `pos`, within `slop`
+    px, or None."""
+    if not layer or pl is None:
+        return None
+    best, gap = None, slop
+    for c in layer["cells"]:
+        q = _storm_xy(layer, pl, c["x"], c["y"])
+        d = math.hypot(q.x() - pos.x(), q.y() - pos.y())
+        if d <= gap:
+            best, gap = c, d
+    return best
+
+
+def storm_tip(c):
+    """The tooltip for one cell: its table row, said out."""
+    import nexrad_storms as ns
+    row = dict(zip(ns.TABLE_COLUMNS, (t for t, _k in ns.cell_row(c))))
+    bits = [f"<b>Cell {html.escape(c['id'])}</b>"]
+    if c.get("tvs"):
+        bits[0] += " · <span style='color:#ff5a5a'>TVS</span>"
+    bits.append(f"max {row['dBZ max']} dBZ at {row['Hgt kft']} kft · "
+                f"top {row['Top kft']} kft")
+    if row["Meso"] != "—":
+        bits.append(f"mesocyclone, strength rank {row['Meso']}")
+    if c.get("posh") is not None or c.get("poh") is not None:
+        bits.append(f"hail: severe {row['POSH %']}% · any {row['POH %']}% · "
+                    f"max {row['Hail in']} in")
+    bits.append(f"moving from {row['Motion']} · {row['Az/Ran']}")
+    return "<br>".join(bits)
+
+
+# --------------------------------------------------------------------------
 # Save: the view, frame by frame
 # --------------------------------------------------------------------------
 def load_base(path, floor=None):
@@ -944,13 +1140,16 @@ def compose(cells, size, k=1.0, sprites=None):
     sprites = sprites if sprites is not None else SpriteCache()
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    for x, y, w, h, base, ov, view, fill in cells:
+    for cell in cells:
+        x, y, w, h, base, ov, view, fill = cell[:8]
+        storms = cell[8] if len(cell) > 8 else None
         p.save()
         p.translate(x, y)
         p.setClipRect(QRectF(0.0, 0.0, w, h))
         z, cx, cy = view
-        paint(p, w, h, base, ov, z, cx, cy, fill,
-              smooth=z <= 4.0, sprites=sprites)
+        pl = paint(p, w, h, base, ov, z, cx, cy, fill,
+                   smooth=z <= 4.0, sprites=sprites)
+        paint_storms(p, storms, pl)
         p.restore()
     p.end()
     return img
@@ -979,7 +1178,9 @@ def frame_image(frame, size, k=1.0, sprites=None):
         x, y, w, h = c["rect"]
         cells.append((x, y, w, h, base, Overlay.for_frame(c["path"]),
                       tuple(c.get("view") or (1.0, 0.5, 0.5)),
-                      bool(c.get("fill", True))))
+                      bool(c.get("fill", True)),
+                      storm_layer(c.get("storms"), c["path"], base.width(),
+                                  c.get("storm_sel"))))
     if not cells:
         return None
     return compose(cells, size, k, sprites)
