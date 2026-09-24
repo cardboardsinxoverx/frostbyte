@@ -3920,12 +3920,17 @@ del _m
 MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
                        | CEIL_CMDS | VIS_CMDS | GUST_CMDS | DUST_CMDS)
 
+# The HREF's traits are the RRFS Ensemble's (a 3 km `cam`, no profile stack,
+# no ceiling road), so the engine's table gives it the same set. Moot in the
+# same way: model_can_draw asks HREF_CMDS first.
+MODEL_CANNOT["HREF"] = MODEL_CANNOT["RRFS Ensemble"]
+
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
                     "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
-                    "ECMWF AIFS", "RRFS Ensemble",
+                    "ECMWF AIFS", "RRFS Ensemble", "HREF",
                     # last: it reaches furthest of anything here and resolves
                     # least, so it is the model to offer once the others have
                     # run out rather than the one to reach for first.
@@ -4064,6 +4069,10 @@ def model_can_draw(subcommand, model):
     """May `subcommand` be asked of `model` at all? The predicate behind both
     halves of the refusal below — which models it offers, and whether there
     is anything to refuse — so the two can never disagree."""
+    if subcommand in HREF_CMDS:
+        return model == HREF_MODEL
+    if model == HREF_MODEL:
+        return False                 # NCEP's own ensemble products, or nothing
     if subcommand in ENS_SPREAD_CMDS:
         return model in ENS_SPREAD_MODELS
     if subcommand in ENS_CAM_CMDS:
@@ -4078,6 +4087,63 @@ ENS_CAM_CMDS = frozenset({"ensrefc", "ensuh", "ensqpf", "ensgust"})
 # one convection-allowing ensemble.
 ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS")
 ENS_CAM_MODEL = "RRFS Ensemble"
+
+# THE HREF, which is the other storm-scale ensemble and the opposite shape to
+# the RRFS one: NCEP boils its ten members down itself, into mean, PMM, LPMM
+# and probability files, and every chart here is one record of one of them
+# (forecast_maps._HREF_FIELDS / _HREF_PROB). So it draws its own group and
+# nothing else, and its group draws on nothing else -- the same two-way rule
+# as the RRFS Ensemble's. Label -> subcommand, in the group's order; the
+# commands are pinned against the engine's by test_fan_rota.
+HREF_MODEL = "HREF"
+HREF_PRODUCTS = {
+    "HREF PMM Composite Reflectivity": "hrefrefc",
+    "HREF PMM 1-h QPF": "hrefpmm", "HREF PMM 3-h QPF": "hrefpmm3",
+    "HREF LPMM 1-h QPF": "hreflpmm", "HREF LPMM 3-h QPF": "hreflpmm3",
+    "HREF Mean 1-h QPF": "hrefavg", "HREF Mean 3-h QPF": "hrefavg3",
+    "HREF Mean 2 m Temperature": "hreft2m",
+    "HREF Mean 2 m Dewpoint": "hreftd2m",
+    "HREF Mean MLCAPE & CIN": "hrefcape",
+    "HREF Prob Reflectivity ≥ 40 dBZ": "hrefp_refc40",
+    "HREF Prob 1-h Max Reflectivity ≥ 50 dBZ": "hrefp_mxref50",
+    "HREF Prob Updraft Helicity ≥ 25": "hrefp_uh25",
+    "HREF Prob Updraft Helicity ≥ 75": "hrefp_uh75",
+    "HREF Prob Updraft Helicity ≥ 150": "hrefp_uh150",
+    "HREF Prob Echo Tops ≥ 40 kft": "hrefp_etop40",
+    "HREF Prob Updraft ≥ 20 m/s": "hrefp_uvv20",
+    "HREF Prob Lightning": "hrefp_ltng",
+    "HREF Prob MLCAPE ≥ 1000": "hrefp_cape1000",
+    "HREF Prob MLCAPE ≥ 2000": "hrefp_cape2000",
+    "HREF Prob 0-3 km SRH ≥ 200": "hrefp_srh200",
+    "HREF Prob 0-6 km Shear ≥ 40 kt": "hrefp_shr40",
+    "HREF Prob 2 m Dewpoint ≥ 60 °F": "hrefp_td60",
+    "HREF Prob PWAT ≥ 1.5 in": "hrefp_pw15",
+    "HREF Prob 1-h QPF ≥ 0.5 in": "hrefp_qpf1h05",
+    "HREF Prob 1-h QPF ≥ 1 in": "hrefp_qpf1h1",
+    "HREF Prob 3-h QPF ≥ 1 in": "hrefp_qpf3h1",
+    "HREF Prob 6-h QPF ≥ 2 in": "hrefp_qpf6h2",
+    "HREF Prob 24-h QPF ≥ 3 in": "hrefp_qpf24h3",
+    "HREF Prob 6-h Snow ≥ 3 in": "hrefp_sn6h3",
+    "HREF Prob Freezing Rain": "hrefp_fzra",
+    "HREF Prob Snow": "hrefp_snow",
+    "HREF Prob 10 m Wind ≥ 30 kt": "hrefp_wind30",
+    "HREF Prob 2 m Temp < 32 °F": "hrefp_frz",
+    "HREF Prob Visibility < 1 mi": "hrefp_vis1",
+    "HREF Prob Ceiling < 1000 ft": "hrefp_ceil1k",
+}
+HREF_CMDS = frozenset(HREF_PRODUCTS.values())
+# ...and WHEN they exist. The HREF posts no F000, so its fan starts at F001
+# (the engine's `first_fhr`); and a 3-h window ends only every third hour, a
+# 6-, 12- or 24-h one every sixth (forecast_maps._HREF_CADENCE), so those
+# fans step on that cadence whatever the Step box says -- the hours between
+# are hours no file answers. Each window also starts at its own width.
+FCST_FIRST_HOUR = {HREF_MODEL: 1}
+FAN_CADENCE = {"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
+               "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6, "hrefp_qpf24h3": 6,
+               "hrefp_sn6h3": 6}
+WINDOW_FLOOR.update({"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
+                     "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6,
+                     "hrefp_qpf24h3": 24, "hrefp_sn6h3": 6})
 
 
 def _name_list(names):
@@ -4104,6 +4170,18 @@ def model_product_gap(product, subcommand, model, region="CONUS"):
     own ideas about what a GFS frame can carry."""
     if region != "CONUS" and model in ("GFS", "FrostByte Blend"):
         return None
+    if subcommand in HREF_CMDS and model != HREF_MODEL:
+        return (f"{product} is one of NCEP's own HREF ensemble products — "
+                f"its mean, probability-matched mean and probability files. "
+                f"The {model} is not the HREF. Set the model to "
+                f"{HREF_MODEL}.")
+    if (model == HREF_MODEL and subcommand not in HREF_CMDS
+            # the other ensembles' charts: their own sentences, below
+            and subcommand not in (ENS_CAM_CMDS | ENS_SPREAD_CMDS)):
+        return (f"The {HREF_MODEL} is drawn from NCEP's own ensemble "
+                f"products, and this suite draws those — the HREF group's "
+                f"PMM, mean and probability charts. For {product} from one "
+                f"run, set the model to HRRR, RRFS or NAM 3km.")
     if subcommand in ENS_SPREAD_CMDS and model not in ENS_SPREAD_MODELS:
         return (f"{product} is an ensemble chart — the members' mean "
                 f"drawn over how far apart they are. The {model} is one "
@@ -25822,6 +25900,9 @@ class WeatherLauncherApp(QMainWindow):
                                       "Updraft Helicity Paintball",
                                       "QPF Mean & Wettest Member",
                                       "Max Gust (Any Member)"]
+                # NCEP's own HREF products, one record a chart: HREF only
+                # (HREF_PRODUCTS; model_can_draw refuses the rest in words).
+                groups["HREF"] = list(HREF_PRODUCTS)
                 # COD's winter menu (2026-09-19): the snowfall family is
                 # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
                 # F18); the last two are one stack's arithmetic and run on
@@ -25875,6 +25956,9 @@ class WeatherLauncherApp(QMainWindow):
                                 "RRFS": 60,
                                 # its five-member ensemble: Ensemble group only
                                 "RRFS Ensemble": 60,
+                                # NCEP's ten-member CAM ensemble, F01-F48:
+                                # the HREF group only
+                                "HREF": 48,
                                 "ECMWF": 360,
                                 # DWD's global model on the triangular mesh
                                 "ICON": 180,
@@ -31163,6 +31247,7 @@ class WeatherLauncherApp(QMainWindow):
         "Updraft Helicity Paintball": "ensuh",
         "QPF Mean & Wettest Member": "ensqpf",
         "Max Gust (Any Member)": "ensgust",
+        **HREF_PRODUCTS,
         "500 mb Height Mean & Spread": "spread500",
         "MSLP Mean & Spread": "spreadmslp",
         "850 mb Temp Mean & Spread": "spreadt850",
@@ -31696,7 +31781,8 @@ class WeatherLauncherApp(QMainWindow):
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs",
-                       "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                       "RRFS Ensemble": "rrfsens", "HREF": "href",
+                       "ECMWF": "ecmwf",
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
@@ -32192,7 +32278,8 @@ class WeatherLauncherApp(QMainWindow):
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "RRFS": "rrfs",
-                     "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                     "RRFS Ensemble": "rrfsens", "HREF": "href",
+                     "ECMWF": "ecmwf",
                      "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
@@ -32663,6 +32750,19 @@ class WeatherLauncherApp(QMainWindow):
                     f"run — which starts with nothing behind it at F000. "
                     f"Drag the window out past F{floor:03d}.")
             a = max(a, floor)
+        # ...and the hours it is POSTED at: a model with no F000 file starts
+        # at its first hour (FCST_FIRST_HOUR), and a window NCEP posts only
+        # every third or sixth hour steps on that cadence (FAN_CADENCE) --
+        # the hours between would be pieces no file answers.
+        if not by_min:
+            a = max(a, FCST_FIRST_HOUR.get(self._fcst_model_for(region), 0))
+            cad = FAN_CADENCE.get(subcommand)
+            if cad:
+                a, step = -(-a // cad) * cad, -(-step // cad) * cad
+            if b < a:
+                return None, (f"{self.fcst_map_type.currentText()} is posted "
+                              f"from F{a:03d} on. Drag the window out past "
+                              f"F{a:03d}.")
         lead = b if lead is None else int(lead)
         args = ([subcommand] + self._fcst_region_args(region, lead)
                 + (["--fhr-unit", "min"] if by_min else [])
@@ -32937,6 +33037,11 @@ class WeatherLauncherApp(QMainWindow):
                           "group: reflectivity and updraft-helicity "
                           "paintballs, QPF mean with the wettest member, max "
                           "gust. For single-run charts pick RRFS"),
+        "HREF": ("HREF — NCEP's ten-member 3 km ensemble, 1–48 h hourly "
+                 "(00/06/12/18Z), CONUS. Drawn from NCEP's own products, "
+                 "the HREF group: PMM and LPMM QPF and reflectivity, mean "
+                 "2 m temperature, dewpoint and CAPE, and the neighborhood "
+                 "probabilities. For single-run charts pick HRRR or RRFS"),
         "RRFS": ("RRFS 3 km — NOAA's Rapid Refresh Forecast System, the "
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
@@ -33086,7 +33191,7 @@ class WeatherLauncherApp(QMainWindow):
     # switch lands on. Hourly only where the model is hourly all the way out:
     # the NAM, ICON and NBM go hourly for a day or three and then coarsen, and
     # a 1-h fan over their full window is mostly hours they never posted.
-    _FCST_MODEL_STEP = {"HRRR": 1, "RRFS": 1, "RRFS Ensemble": 1,
+    _FCST_MODEL_STEP = {"HRRR": 1, "RRFS": 1, "RRFS Ensemble": 1, "HREF": 1,
                         "NAM 3km": 1,
                         "GFS": 3, "NAM": 3, "ECMWF": 3, "ICON": 3,
                         "GDPS": 3, "RDPS": 3, "GEFS Ensemble": 3, "NBM": 3,

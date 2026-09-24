@@ -1402,3 +1402,49 @@ def test_a_product_its_model_cannot_draw_is_refused_in_words(card):
     card.fcst_region.setCurrentText("ATL")
     _ens_card(card, "Supercell Composite (RM)", "GFS")
     assert card._fcst_anim_spec()[0] is not None
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-24 — the HREF: NCEP's own ensemble products, a model of their own
+# ---------------------------------------------------------------------------
+def test_the_href_group_is_the_engines_own():
+    """The launcher offers exactly the commands forecast_maps draws for the
+    HREF, and steps a window on the cadence the engine snaps it to."""
+    import forecast_maps as F
+    assert frozenset(G.HREF_PRODUCTS.values()) == F._HREF_CMDS
+    assert G.FAN_CADENCE == F._HREF_CADENCE
+    assert W._FCST_MODEL_ARG[G.HREF_MODEL] == "href"
+    for label, sub in G.HREF_PRODUCTS.items():
+        assert W._FCST_CMD[label] == sub
+
+
+def test_href_charts_draw_on_the_href_and_nothing_else(card):
+    _ens_card(card, "HREF Prob Updraft Helicity ≥ 75", "HRRR")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None and "Set the model to HREF." in why, why
+    _ens_card(card, "500 mb Relative Vorticity", "HREF")
+    spec, why = card._fcst_anim_spec()
+    assert spec is None and "HRRR, RRFS or NAM 3km" in why, why
+    # ...and the paintballs stay the RRFS Ensemble's
+    _ens_card(card, "Updraft Helicity Paintball", "HREF")
+    assert "RRFS Ensemble" in card._fcst_anim_spec()[1]
+
+
+def test_an_href_fan_starts_at_f001_and_a_window_on_its_cadence(card):
+    """The HREF posts no F000, and its 6-h window ends only every sixth hour:
+    a 0-48 fan at Step 1 asks for F001-F048, and the 6-h QPF probability
+    for F006, F012 ... F048 whatever the Step box says."""
+    _ens_card(card, "HREF Prob Reflectivity ≥ 40 dBZ", "HREF")
+    card.fcst_step.setCurrentText("1")
+    card.fcst_rng.set_handles(0, 48)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"][0] == 1 and spec["hours"][-1] == 48
+    assert "href" in spec["command"]
+    _ens_card(card, "HREF Prob 6-h QPF ≥ 2 in", "HREF")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [6, 12, 18, 24, 30, 36, 42, 48]
+    assert spec["command"][spec["command"].index("--fhr") + 1] == "6-48/6"
+    _ens_card(card, "HREF Prob 24-h QPF ≥ 3 in", "HREF")
+    assert card._fcst_anim_spec()[0]["hours"] == [24, 30, 36, 42, 48]

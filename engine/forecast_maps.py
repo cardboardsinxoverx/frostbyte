@@ -484,6 +484,39 @@ MODELS = {
             'rrfsens.{ymd}/{hh:02d}/',
         step_note='every hour out to hour 60 (00Z, 06Z, 12Z and 18Z runs), '
                   'five members'),
+    # THE HREF (v3.1): NCEP's storm-scale ensemble of opportunity, ten members
+    # (HRRR, the NAM nest, the FV3 and the HiRes Windows, each with its
+    # 12-hour-old twin), boiled down by NCEP itself into ready-made products
+    # on the 5 km NDFD grid. Nothing here reads a member: the ENSPROD files
+    # are the product, one per KIND of statistic, each with an .idx --
+    #   mean  weighted mean (2 m T/Td, CAPE/CIN, MSLP, winds, clouds, ...)
+    #   pmmn  probability-matched mean (REFC, UH, 1-h and 3-h QPF)
+    #   lpmm  LOCALIZED PMM, QPF only
+    #   avrg  plain mean QPF
+    #   prob  neighborhood and point probabilities, 114 records an hour
+    # -- so a chart is ONE byte range out of ONE of them (_href_field). The
+    # directory has no cycle folder (href.{ymd}/ensprod/), hours are two
+    # digits, and there is no F00: the ensemble starts at F01, which is
+    # `first_fhr`. Checked against the live listing 2026-09-24: 00/06/12/18Z,
+    # F01-F48, CONUS (ak/hi/pr also post and are left off -- no sector here
+    # asks for them yet). Like the RRFS Ensemble it draws its own charts and
+    # nothing else (href_only, _HREF_CMDS).
+    'href': dict(
+        kind='nomads_filter', label='HREF 3 km ensemble', max_fhr=48,
+        cycles=(0, 6, 12, 18), cam=True, ens=True, href_only=True,
+        first_fhr=1, idx_extra=r'ens mean',
+        idx=dict(prs='href.t{hh:02d}z.conus.mean.f{fhr:02d}.grib2',
+                 sfc='href.t{hh:02d}z.conus.mean.f{fhr:02d}.grib2'),
+        idx_alt={k: dict(prs=f'href.t{{hh:02d}}z.conus.{k}.f{{fhr:02d}}.grib2',
+                         sfc=f'href.t{{hh:02d}}z.conus.{k}.f{{fhr:02d}}.grib2',
+                         extra=r'^prob ' if k == 'prob' else r'ens mean')
+                 for k in ('pmmn', 'lpmm', 'avrg', 'prob')},
+        file_tpl='href.t{hh:02d}z.conus.mean.f{fhr:02d}.grib2',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/href/prod/'
+            'href.{ymd}/ensprod/',
+        step_note='every hour from hour 1 to hour 48 (00Z, 06Z, 12Z and 18Z '
+                  'runs), ten members as NCEP\'s own mean, PMM and '
+                  'probability products'),
     # NOAA's MACHINE-LEARNED ENSEMBLE (AIGEFS: 31 GraphCast members), as its
     # MEAN, with the spread files beside it. Nothing here is new: the AIGFS's
     # files (13 levels, q for humidity, omega, no 2 m moisture) posted the
@@ -862,7 +895,12 @@ def list_runs():
                     _a = _nomads_path_args(run, md.get('first_fhr', 0))
                     url = (md['pub'].format(**_a)
                            + md['file_tpl'].format(**_a) + '.idx')
-                    fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
+                    # The NAM nest's S3 mirror, and ONLY the nest's: asked
+                    # for every model on this road, it listed a cycle of
+                    # the HREF (or the NBM, or the GEFS) as posted the
+                    # moment the NAM had it.
+                    fb_url = (f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
+                              if MODEL == 'nam3k' else None)
                 else:
                     url = _ecmwf_index_url(_ecmwf_url(run, 0))
                     fb_url = None
@@ -7397,6 +7435,294 @@ def run_ensgust():
 _ENS_ONLY_CMDS = {'ensrefc', 'ensuh', 'ensqpf', 'ensgust'}
 
 
+# --- the HREF: NCEP's own ensemble products, one record a chart -----------
+# Every chart here is ONE message out of ONE of the ensprod files (see the
+# 'href' entry in MODELS): a byte range off its .idx, ~0.2-0.6 MB, cached on
+# disk by the road like any other. Nothing is computed from members -- the
+# PMM, the LPMM and the neighborhood probabilities are NCEP's, which is the
+# point: they are the numbers SPC and WPC forecasters look at.
+_HREF_ATM = 'entire atmosphere (considered as a single layer)'
+
+# cmd -> (file, VAR, level, window h or None, title)
+_HREF_FIELDS = {
+    'hrefrefc': ('pmmn', 'REFC', _HREF_ATM, None,
+                 'PMM Composite Reflectivity'),
+    'hrefpmm': ('pmmn', 'APCP', 'surface', 1, 'PMM 1-h QPF'),
+    'hrefpmm3': ('pmmn', 'APCP', 'surface', 3, 'PMM 3-h QPF'),
+    'hreflpmm': ('lpmm', 'APCP', 'surface', 1, 'LPMM 1-h QPF'),
+    'hreflpmm3': ('lpmm', 'APCP', 'surface', 3, 'LPMM 3-h QPF'),
+    'hrefavg': ('avrg', 'APCP', 'surface', 1, 'Mean 1-h QPF'),
+    'hrefavg3': ('avrg', 'APCP', 'surface', 3, 'Mean 3-h QPF'),
+    'hreft2m': ('mean', 'TMP', '2 m above ground', None,
+                'Mean 2 m Temperature'),
+    'hreftd2m': ('mean', 'DPT', '2 m above ground', None,
+                 'Mean 2 m Dewpoint'),
+    'hrefcape': ('mean', 'CAPE', '90-0 mb above ground', None,
+                 'Mean MLCAPE & MLCIN'),
+}
+
+# cmd -> (VAR, level, threshold as the .idx writes it, window h or None,
+#         neighborhood?, title). The thresholds are the file's own, in its
+# own SI units (12192 m is 40 kft, 288.71 K is 60 F); the file posts no
+# others, so a row is a choice among these, not a number to invent.
+# "Neighborhood" is what the .idx says of the record: NCEP marks the storm
+# and QPF fields that way (40 km, smoothed), and the environment ones are
+# plain point probabilities -- the fraction of the ten members.
+_HREF_PROB = {
+    'hrefp_refc40': ('REFC', _HREF_ATM, '>40', None, True,
+                     'Composite Reflectivity ≥ 40 dBZ'),
+    'hrefp_mxref50': ('MAXREF', '1000 m above ground', '>50', None, True,
+                      '1-h Max 1 km Reflectivity ≥ 50 dBZ'),
+    'hrefp_uh25': ('MXUPHL', '5000-2000 m above ground', '>25', None, True,
+                   '2-5 km Updraft Helicity ≥ 25 m²/s²'),
+    'hrefp_uh75': ('MXUPHL', '5000-2000 m above ground', '>75', None, True,
+                   '2-5 km Updraft Helicity ≥ 75 m²/s²'),
+    'hrefp_uh150': ('MXUPHL', '5000-2000 m above ground', '>150', None, True,
+                    '2-5 km Updraft Helicity ≥ 150 m²/s²'),
+    'hrefp_etop40': ('RETOP', _HREF_ATM, '>12192', None, True,
+                     'Echo Tops ≥ 40 kft'),
+    'hrefp_uvv20': ('MAXUVV', '400-1000 mb', '>20', None, False,
+                    '1-h Max Updraft ≥ 20 m/s'),
+    'hrefp_ltng': ('LTNG', 'surface', '>0.2', None, False,
+                   'Lightning (> 0.2 flashes km⁻² per 5 min)'),
+    'hrefp_cape1000': ('CAPE', '90-0 mb above ground', '>1000', None, False,
+                       'MLCAPE ≥ 1000 J/kg'),
+    'hrefp_cape2000': ('CAPE', '90-0 mb above ground', '>2000', None, False,
+                       'MLCAPE ≥ 2000 J/kg'),
+    'hrefp_srh200': ('HLCY', '3000-0 m above ground', '>200', None, False,
+                     '0-3 km SRH ≥ 200 m²/s²'),
+    'hrefp_shr40': ('VWSH', '0-6000 m above ground', '>20.6', None, False,
+                    '0-6 km Shear ≥ 40 kt'),
+    'hrefp_td60': ('DPT', '2 m above ground', '>288.71', None, False,
+                   '2 m Dewpoint ≥ 60 °F'),
+    'hrefp_pw15': ('PWAT', _HREF_ATM, '>37.5', None, False,
+                   'Precipitable Water ≥ 1.5 in'),
+    'hrefp_qpf1h05': ('APCP', 'surface', '>12.7', 1, True,
+                      '1-h QPF ≥ 0.5 in'),
+    'hrefp_qpf1h1': ('APCP', 'surface', '>25.4', 1, True,
+                     '1-h QPF ≥ 1 in'),
+    'hrefp_qpf3h1': ('APCP', 'surface', '>25.4', 3, True,
+                     '3-h QPF ≥ 1 in'),
+    'hrefp_qpf6h2': ('APCP', 'surface', '>50.8', 6, True,
+                     '6-h QPF ≥ 2 in'),
+    'hrefp_qpf24h3': ('APCP', 'surface', '>76.2', 24, True,
+                      '24-h QPF ≥ 3 in'),
+    'hrefp_sn6h3': ('WEASD', 'surface', '>7.62', 6, True,
+                    '6-h Snow ≥ 3 in (0.3 in liquid at 10:1)'),
+    'hrefp_fzra': ('CFRZR', 'surface', '>=1 <0', None, False,
+                   'Freezing Rain'),
+    'hrefp_snow': ('CSNOW', 'surface', '>=1 <0', None, False, 'Snow'),
+    'hrefp_wind30': ('WIND', '10 m above ground', '>15.4', None, True,
+                     '10 m Wind ≥ 30 kt'),
+    'hrefp_frz': ('TMP', '2 m above ground', '<273.15', None, False,
+                  '2 m Temperature Below 32 °F'),
+    'hrefp_vis1': ('VIS', 'surface', '<1600', None, False,
+                   'Visibility < 1 mi'),
+    'hrefp_ceil1k': ('HGT', 'cloud ceiling', '<305', None, False,
+                     'Ceiling < 1000 ft'),
+}
+_HREF_CMDS = frozenset(_HREF_FIELDS) | frozenset(_HREF_PROB)
+
+
+def _href_window(cmd):
+    """The accumulation window a command draws, in hours (None: not one)."""
+    row = _HREF_FIELDS.get(cmd) or _HREF_PROB.get(cmd)
+    return row[3] if row else None       # the 4th column in both tables
+
+
+# WHICH HOURS A WINDOW IS POSTED AT. The 1-h window ends at every hour; the
+# 3-h one at every third; the 6-, 12- and 24-h ones at every sixth (checked
+# against the live prob .idx, F01-F48: 0-12 at F12, 6-18 at F18, 12-36 at
+# F36). So a window chart has a CADENCE of its own, coarser than the model's,
+# and a FLOOR -- its own width -- like p6/p12/p24. _feed_step snaps a fan
+# onto the cadence; the launcher mirrors it (frostbyte_gui.FAN_CADENCE) so it
+# never asks for the hours between.
+_HREF_CADENCE = {c: min(w, 6) for c in _HREF_CMDS
+                 for w in (_href_window(c),) if w and w > 1}
+# (Not named '... accumulation': that sentence sends the reader to MRMS and
+# ptotal, and a probability has neither.)
+_WINDOW_FLOOR.update({c: (_href_window(c), f'HREF {_href_window(c)}-h window')
+                      for c in _HREF_CADENCE})
+
+
+def _href_window_re(F, w):
+    """The .idx time column of the w-hour window ending at F: '9-12 hour
+    acc fcst', or '0-1 day acc fcst' where both ends fall on whole days."""
+    a = int(F) - int(w)
+    alts = [rf'{a}-{int(F)} hour acc']
+    if a % 24 == 0 and int(F) % 24 == 0:
+        alts.append(rf'{a // 24}-{int(F) // 24} day acc')
+    return '^(' + '|'.join(alts) + ')'
+
+
+def _href_ok(product):
+    if _md().get('href_only'):
+        return True
+    logging.error(f"{product} is one of NCEP's own HREF ensemble products "
+                  f"(its mean, probability-matched mean and probability "
+                  f"files), and the {_md()['label']} is not the HREF. Switch "
+                  f"the model to HREF.")
+    return False
+
+
+def _href_field(file, var, level, thr=None, window=None, what='field'):
+    """One record of one ensprod file at FHR -> (field2d, lat2d, lon2d) or
+    None, cropped to the frame. `thr` picks a probability record by the
+    threshold its .idx names; `window` an accumulation by its width."""
+    params = {'lev_' + level.replace(' ', '_'): 'on', 'var_' + var: 'on'}
+    if file != 'mean':
+        params['_file'] = file
+    if thr:
+        params['_extra_re'] = '^' + re.escape('prob ' + thr) + '(:|$)'
+    if window:
+        params['_time_re'] = _href_window_re(FHR, window)
+    try:
+        return _nam3k_field(params, (), what=what)
+    except Exception as e:                                    # noqa: BLE001
+        logging.error(f"HREF {what} for F{FHR:03d}: {e}"
+                      f"{_beyond_run_hint(str(e))}")
+        return None
+
+
+def _href_window_says(cmd):
+    """None when this hour carries the command's window, or the skip line."""
+    w = _href_window(cmd)
+    if not w or w == 1:
+        return None
+    if FHR < w:
+        return f"F{FHR:03d} skipped — a {w}-h window needs F ≥ {w:03d}."
+    if FHR % _HREF_CADENCE[cmd]:
+        return (f"F{FHR:03d} skipped — NCEP posts the HREF's {w}-h "
+                f"window every {_HREF_CADENCE[cmd]} hours.")
+    return None
+
+
+def _href_span(w):
+    return f" (F{FHR - w:03d}→F{FHR:03d})" if w else ''
+
+
+def _href_src(what):
+    return (f"{_label()} · 10 members · {what} · NCEP HREF "
+            f"ensemble products")
+
+
+# Probability: pale below 30 %, where ten members put a storm somewhere near
+# by chance, and saturated from 50 up, with the 50 % line drawn.
+_HREF_PROB_BOUNDS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+_HREF_PROB_COLORS = ['#d6ecf7', '#9fcbe6', '#5b9fd3', '#2f6fb8', '#39a85a',
+                     '#96cf46', '#f3de45', '#f5a338', '#e4542d', '#a8182a']
+
+
+def _run_href_prob(cmd):
+    var, level, thr, w, nbhd, title = _HREF_PROB[cmd]
+    if not _href_ok(f"HREF probability of {title}"):
+        return
+    skip = _href_window_says(cmd)
+    if skip:
+        logging.info(f"    {skip}")
+        return
+    got = _href_field('prob', var, level, thr, w, what=f"P({title})")
+    if got is None:
+        return
+    p, la, lo = got
+    p = np.clip(np.asarray(p, dtype='float64'), 0.0, 100.0)
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_HREF_PROB_COLORS, _HREF_PROB_BOUNDS)
+    pf = ax.contourf(lo, la, np.ma.masked_less(np.nan_to_num(p, nan=0.0),
+                                               _HREF_PROB_BOUNDS[0]),
+                     levels=_HREF_PROB_BOUNDS, cmap=cmap, norm=norm,
+                     alpha=0.88, transform=ccrs.PlateCarree(), zorder=1.6)
+    if (np.nan_to_num(p) >= 50).any():
+        ax.contour(lo, la, np.nan_to_num(p, nan=0.0), levels=[50],
+                   colors='black', linewidths=1.3,
+                   transform=ccrs.PlateCarree(), zorder=2.4)
+    kind = 'Neighborhood Probability' if nbhd else 'Probability'
+    _glass_cbar(fig, ax, pf, f'{kind} (%)', ticks=_HREF_PROB_BOUNDS[1:],
+                extend='neither')
+    _finish_chart(fig, ax, tray, _title(f"{kind}: {title}{_href_span(w)}"),
+                  f"fcst_{MODEL}_{cmd}_f{FHR:03d}",
+                  src_line=_href_src(
+                      ('40 km neighborhood' if nbhd else 'share of members')
+                      + f" · black: 50 % · max "
+                        f"{_frame_max(p, la, lo):.0f} % in frame"))
+
+
+def _run_href_field(cmd):
+    file, var, level, w, title = _HREF_FIELDS[cmd]
+    if not _href_ok(f"The HREF {title}"):
+        return
+    skip = _href_window_says(cmd)
+    if skip:
+        logging.info(f"    {skip}")
+        return
+    got = _href_field(file, var, level, window=w, what=title)
+    if got is None:
+        return
+    fld, la, lo = got
+    tag = f"fcst_{MODEL}_{cmd}_f{FHR:03d}"
+    if var == 'APCP':
+        mm = np.clip(np.nan_to_num(np.asarray(fld, dtype='float64'),
+                                   nan=0.0), 0.0, None)
+        how = {'pmmn': 'probability-matched mean',
+               'lpmm': 'localized probability-matched mean',
+               'avrg': 'ensemble mean'}[file]
+        _draw_inches(mm, la, lo, _QPF_BOUNDS, _QPF_COLORS,
+                     f'{title} (in)', [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0],
+                     f"{title}{_href_span(w)}", tag,
+                     _href_src(f"{how} · max "
+                               f"{_frame_max(mm, la, lo) / 25.4:.2f}\" in "
+                               f"frame"), smooth=False)
+        return
+    if var == 'CAPE':
+        cin = _href_field('mean', 'CIN', level, what='mean MLCIN')
+        wm.render_cape_chart(lo, la, _phys(fld, 0.0, 12000.0), 'mlcape',
+                             VALID_DT or datetime.now(timezone.utc),
+                             _title(title), tag,
+                             cin=(None if cin is None
+                                  else _phys(cin[0], -2000.0, 0.0)),
+                             src_line=_href_src('weighted mean, 90-0 mb '
+                                                'mixed layer'))
+        return
+    fig, ax, tray = _open_chart()
+    if var == 'REFC':
+        dbz = _phys(fld, -35.0, 90.0)
+        cmap, norm = _listed_cmap(_DBZ_COLORS, _DBZ_BOUNDS)
+        pf = ax.pcolormesh(lo, la, np.ma.masked_invalid(
+                               np.ma.masked_less(dbz, _DBZ_BOUNDS[0])),
+                           cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                           zorder=1.6, shading='auto')
+        bar, ticks, src = ('PMM Composite Reflectivity (dBZ)',
+                           _DBZ_BOUNDS[::2],
+                           'probability-matched mean · white: mean MSLP')
+    else:
+        f_ = (np.asarray(fld, dtype='float64') - 273.15) * 1.8 + 32.0
+        if var == 'TMP':
+            levels, cmap = np.arange(-40, 122, 2), wm.get_ga_temp_cmap()
+            norm = mcolors.Normalize(vmin=-100.0, vmax=130.0)
+        else:
+            levels, cmap = np.arange(-20, 86, 2), wm.get_dewpoint_cmap()
+            norm = mcolors.Normalize(vmin=-20.0, vmax=85.0)
+        pf = ax.contourf(lo, la, f_, levels=levels, cmap=cmap, norm=norm,
+                         extend='both', alpha=0.85,
+                         transform=ccrs.PlateCarree(), zorder=1.6)
+        if var == 'TMP' and np.nanmin(f_) < 32.0 < np.nanmax(f_):
+            ax.contour(lo, la, f_, levels=[32.0], colors='#1e5bff',
+                       linewidths=1.6, transform=ccrs.PlateCarree(),
+                       zorder=2.3)
+        bar = f"{title} (°F)"
+        ticks = list(levels[::10])
+        src = ('weighted mean · white: mean MSLP'
+               + (' · blue: 32 °F' if var == 'TMP' else ''))
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+    _glass_cbar(fig, ax, pf, bar, ticks=ticks,
+                extend='max' if var == 'REFC' else 'both')
+    _finish_chart(fig, ax, tray, _title(title), tag, src_line=_href_src(src))
+
+
+_HREF_RUNS = {c: (lambda c=c: _run_href_field(c)) for c in _HREF_FIELDS}
+_HREF_RUNS.update({c: (lambda c=c: _run_href_prob(c)) for c in _HREF_PROB})
+
+
 def run_spread500(): _run_spread('spread500')
 def run_spreadmslp(): _run_spread('spreadmslp')
 def run_spreadt850(): _run_spread('spreadt850')
@@ -9343,6 +9669,7 @@ COMMANDS = {
     'spreadt850': run_spreadt850,
     'ensrefc': run_ensrefc, 'ensuh': run_ensuh, 'ensqpf': run_ensqpf,
     'ensgust': run_ensgust,
+    **_HREF_RUNS,
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
@@ -9661,6 +9988,9 @@ def _feed_step(h):
         return 1 if h <= 78 else 3
     if MODEL == 'gefs':
         return 3 if h <= 240 else 6
+    if MODEL == 'href':
+        # hourly, but a 3/6/12/24-h window is posted only on its own cadence
+        return _HREF_CADENCE.get(COMMAND, 1)
     return int(_md().get('step_h') or 1)  # aigfs 6; hrrr / nam3k / rrfs hourly
 
 
@@ -9676,8 +10006,11 @@ def _preflight_hours(hours, command):
     if _md()['kind'] == 'ecmwf':
         snapped = sorted({_snap_ecmwf(h) for h in hours})
     else:
-        snapped = sorted({min(int(round(h / float(_feed_step(h))))
-                              * _feed_step(h), _md()['max_fhr'])
+        # ...and never below the model's first posted hour: the NBM and the
+        # HREF post no F000 file at all, so hour 0 is hour 1 there.
+        first = int(_md().get('first_fhr', 0) or 0)
+        snapped = sorted({max(first, min(int(round(h / float(_feed_step(h))))
+                                         * _feed_step(h), _md()['max_fhr']))
                           for h in hours})
     if snapped != list(hours):
         logging.info(f"{_md()['label']} doesn't post every hour, so the "
@@ -9975,6 +10308,9 @@ def main(argv=None):
         ('ensuh', '2-5 km updraft helicity >= 75 member paintball (rrfsens)'),
         ('ensqpf', 'Ensemble-mean QPF with the wettest member (rrfsens)'),
         ('ensgust', 'Max 10 m gust of any member (rrfsens)'),
+        *((_c, f'HREF {_row[4]} (href)') for _c, _row in _HREF_FIELDS.items()),
+        *((_c, f'HREF probability: {_row[5]} (href)')
+          for _c, _row in _HREF_PROB.items()),
         ('spread500', '500 hPa height ensemble mean + spread (gefs)'),
         ('spreadmslp', 'MSLP ensemble mean + spread (gefs)'),
         ('spreadt850', '850 hPa temperature ensemble mean + spread (gefs)'),
@@ -10067,6 +10403,13 @@ def main(argv=None):
                       f"paintballs, QPF mean and max, max gust). For "
                       f"'{args.command}' from one run, switch the model to "
                       f"RRFS.")
+        sys.exit(1)
+    if _md().get('href_only') and args.command not in (_HREF_CMDS | {'runs'}):
+        logging.error(f"The {_md()['label']} is drawn from NCEP's own "
+                      f"ensemble products \u2014 its mean, probability-matched "
+                      f"means and probabilities (the HREF group). For "
+                      f"'{args.command}' from one run, switch the model to "
+                      f"HRRR, RRFS or NAM 3 km.")
         sys.exit(1)
     if _md()['kind'] == 'ecmwf':
         # IFS or AIFS: the reader is told once, and keys its cache by it
