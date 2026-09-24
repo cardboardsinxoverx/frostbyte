@@ -28632,9 +28632,15 @@ class WeatherLauncherApp(QMainWindow):
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         r1.addWidget(QLabel("Product"))
-        self.radar_product = _combo(
-            ["Reflectivity", "QPE 1-hr", "QPE 24-hr", "QPE 72-hr"],
-            "Reflectivity", width=150)
+        self.radar_product = _code_combo(self.MRMS_PRODUCT_MENU,
+                                         "reflectivity", width=190)
+        self.radar_product.setToolTip(
+            "Which NOAA MRMS field Generate draws. Reflectivity and QPE as "
+            "before, plus the severe-weather fields: low (0-2 km) and mid "
+            "(3-6 km) level rotation tracks, MESH hail size, echo tops, "
+            "-10 °C reflectivity, VIL density, the 30-minute lightning "
+            "probability and NLDN cloud-to-ground lightning density. "
+            "Lightning is CONUS-only; rotation tracks aren't made for Alaska.")
         r1.addWidget(self.radar_product)
         self.radar_wwa = _switch("Warnings", width=90)
         self.radar_wwa.setChecked(True)
@@ -29164,6 +29170,39 @@ class WeatherLauncherApp(QMainWindow):
         False: "(NOAA MRMS · ~2-min cadence)",
         True: "(RainViewer worldwide composite · ~10-min cadence)",
     }
+
+    # The mosaic Product menu: (label, radar_mrms --product alias). The first
+    # four labels are the menu's original words, so a saved pick still lands.
+    # Every alias must resolve in radar_mrms.PRODUCT_ALIASES
+    # (gui/test_radar_mosaic_products.py holds the two tables together).
+    # The lightning products are CONUS-only and rotation tracks skip Alaska;
+    # radar_mrms refuses those picks with a message saying so.
+    MRMS_PRODUCT_MENU = (
+        ("Reflectivity", "reflectivity"),
+        ("QPE 1-hr", "qpe1h"),
+        ("QPE 24-hr", "qpe24h"),
+        ("QPE 72-hr", "qpe72h"),
+        ("Reflectivity at -10 °C", "refl-10c"),
+        ("Rotation low 30-min", "rot30"),
+        ("Rotation low 60-min", "rot60"),
+        ("Rotation low 24-hr", "rot24h"),
+        ("Rotation mid 30-min", "rotml30"),
+        ("Rotation mid 60-min", "rotml60"),
+        ("Rotation mid 24-hr", "rotml24h"),
+        ("Hail size (MESH)", "mesh"),
+        ("Hail size 60-min max", "mesh60"),
+        ("Hail size 24-hr max", "mesh24h"),
+        ("Echo tops 18 dBZ", "et18"),
+        ("Echo tops 30 dBZ", "et30"),
+        ("Echo tops 50 dBZ", "et50"),
+        ("Echo tops 60 dBZ", "et60"),
+        ("VIL density", "vild"),
+        ("Lightning chance 30-min", "ltgprob30"),
+        ("CG lightning 1-min", "nldn1"),
+        ("CG lightning 5-min", "nldn5"),
+        ("CG lightning 15-min", "nldn15"),
+        ("CG lightning 30-min", "nldn30"),
+    )
 
     def _on_radar_continent_changed(self, continent):
         self._populate_radar_regions(continent)
@@ -42655,9 +42694,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if region in self.WORLD_RADAR_REGIONS:
             self._run_radar_world(region, extent=extent, label=label)
             return
-        prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
-                    "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
-        product = prod_map.get(self.radar_product.currentText(), "reflectivity")
+        product = _combo_code(self.radar_product) or "reflectivity"
         script = SCRIPT_FILES["radar"]
         extra, tag = [], region
         if extent:
