@@ -3322,7 +3322,7 @@ ENV_SPECS = [
 ]
 
 
-def _gfs_env_tile(key, label, g):
+def _gfs_env_tile(key, label, g, centers=()):
     """One environment layer off the shared GFS subset, or None.
 
     Table-driven because these are eight readings of one download, and eight
@@ -3340,13 +3340,28 @@ def _gfs_env_tile(key, label, g):
     lo = hi = None
     alpha = 0.82
     unit_note = ""
+    # THE VECTOR that belongs to the layer, drawn as the viewer's barbs:
+    # (u, v in m/s, what it is, may it animate). A shear vector is not moving
+    # air, so it never feeds the Animated-wind motes; the steering flow and
+    # the level winds do. None = a scalar layer, fill only.
+    vec = None
 
     if key in ("shear", "midshear"):
         top, bot = (200, 850) if key == "shear" else (500, 850)
         if not have(f"u{top}", f"v{top}", f"u{bot}", f"v{bot}"):
             return None
-        fld = np.hypot(g[f"u{top}"] - g[f"u{bot}"],
-                       g[f"v{top}"] - g[f"v{bot}"]) * kt
+        du, dv = g[f"u{top}"] - g[f"u{bot}"], g[f"v{top}"] - g[f"v{bot}"]
+        if centers:
+            # A storm's own circulation is not the shear on it: inside
+            # 500 km of each live system the field is its 180-420 nmi ring
+            # mean, the number SHIPS / CIMSS / the shear trend quote
+            # (fb_tc_vortex). Raw, a 135 kt Polo read 46 kt northerly at the
+            # eye against SHIPS' 8 kt easterly.
+            import fb_tc_vortex
+            du, dv, _found = fb_tc_vortex.remove(
+                lon, lat, du, dv, centers, g.get("u850"), g.get("v850"))
+        fld = np.hypot(du, dv) * kt
+        vec = (du, dv, f"{top}–{bot} mb shear (kt)", False)
         ramp, lo, hi, ticks = _shear_ramp()
         alpha = 0.80
     elif key == "steer":
@@ -3359,6 +3374,7 @@ def _gfs_env_tile(key, label, g):
         um = sum(g[f"u{lv}"] * w for lv, w in wts.items())
         vm = sum(g[f"v{lv}"] * w for lv, w in wts.items())
         fld = np.hypot(um, vm) * kt
+        vec = (um, vm, "850–200 mb mean flow (kt)", True)
         ramp, lo, hi = _cmap_ramp("cool"), 0.0, 50.0
         ticks = list(np.arange(0, 51, 5.0))
     elif key == "tpw":
@@ -3392,6 +3408,9 @@ def _gfs_env_tile(key, label, g):
         # a heuristic that silently multiplies a physical field by 100000
         # when it guesses wrong is worse than no guard at all.
         fld = np.asarray(fld, dtype="float64")
+        # ...under the level's own wind: the gyre's inflow at 850, the
+        # outflow channel's direction at 200.
+        vec = (g[f"u{lv}"], g[f"v{lv}"], f"{lv} mb wind (kt)", True)
         # The charts' OWN ladders, not new ones: vort500 runs -20..20 and
         # divcon300 -15..15 in fb_meso_global.UA_PRODUCTS. A tropical map
         # saturating on a cyclone's own core is expected -- the core wears
@@ -3427,8 +3446,13 @@ def _gfs_env_tile(key, label, g):
     if val is not None:
         src += val.strftime(" · valid %d %b %HZ")
     t = fb_meso_web.tile(
-        gx, gy, None, None, name="Environment", source=src,
+        gx, gy, vec[0] if vec else None, vec[1] if vec else None,
+        name="Environment", source=src,
         field=fld, fmeta=fm, step_deg=0.5)
+    if vec:
+        t["barbs"] = vec[2]
+        if not vec[3]:
+            t["flow"] = False
     # MSLP gets the charts' isobar ladder as lines on top of its own fill —
     # a pressure field is read off the contours, not off the colour.
     if key == "mslp":
@@ -3455,7 +3479,7 @@ def _gfs_env_tile(key, label, g):
     return t
 
 
-def env_tiles(which=None, progress=None, fixes=()):
+def env_tiles(which=None, progress=None, fixes=(), centers=()):
     """Every environment layer the rack can offer, each guarded on its own.
 
     `fixes` is the hour each drawn system was last fixed at, so the fills
@@ -3524,7 +3548,7 @@ def env_tiles(which=None, progress=None, fixes=()):
         if g:
             for key, chip, label in specs:
                 try:
-                    t = _gfs_env_tile(key, label, g)
+                    t = _gfs_env_tile(key, label, g, centers=centers)
                 except Exception as e:                         # noqa: BLE001
                     logger.warning("storm globe: %s layer failed (%s: %s)",
                                    key, type(e).__name__, e)
@@ -3541,6 +3565,21 @@ def env_tiles(which=None, progress=None, fixes=()):
                 t["iso_label"] = ("Isobars" if key == "mslp" else "Contours")
                 out.append(t)
             say(f"{len(out)} environment layer(s) ready")
+    return out
+
+
+def _centers(systems):
+    """(lat, lon) of every drawn system, for the shear layers' vortex
+    removal. The field may be a few hours off the fix; fb_tc_vortex
+    re-centers on the model's own vortex within 250 km."""
+    out = []
+    for s in (systems or []):
+        try:
+            la, lo = float(s.get("lat")), float(s.get("lon"))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(la) and np.isfinite(lo):
+            out.append((la, lo))
     return out
 
 
@@ -3584,7 +3623,8 @@ def build_payload(env=True, decks=True, progress=None):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(storm_layers, systems))
 
-    tiles = env_tiles(progress=progress, fixes=_fix_hours(systems)) \
+    tiles = env_tiles(progress=progress, fixes=_fix_hours(systems),
+                      centers=_centers(systems)) \
         if env else []
 
     named = [s for s in systems if not s["invest"]]
@@ -3633,7 +3673,8 @@ def add_env(payload, progress=None):
     """
     tiles = (list(payload.get("tiles") or [])
              + env_tiles(progress=progress,
-                         fixes=_fix_hours(payload.get("storms"))))
+                         fixes=_fix_hours(payload.get("storms")),
+                         centers=_centers(payload.get("storms"))))
     payload["tiles"] = sorted(tiles, key=lambda t: -t["area"])
     return payload
 

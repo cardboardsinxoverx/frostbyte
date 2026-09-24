@@ -809,6 +809,38 @@ def test_every_advertised_layer_can_be_built(monkeypatch):
     assert all(abs((l["v"] - 940.0) % 4.0) < 1e-6 for l in keyed), keyed
 
 
+def test_the_wind_layers_ship_their_own_vector():
+    """Shear, mid shear, steering, vorticity and outflow carry the vector
+    that belongs to them as barbs (u/v), named per tile; a shear vector is
+    not moving air, so it is kept out of the animated flow. The scalar
+    layers stay fill-only."""
+    import numpy as np
+    ny, nx = 20, 40
+    lat = np.linspace(-80, 80, ny)
+    lon = np.linspace(-180, 177, nx)
+    g = {"lat": lat, "lon": lon, "cycle": None}
+    for lv in G.GFS_LEVELS:
+        g[f"u{lv}"] = np.full((ny, nx), 10.0 + lv / 100.0)
+        g[f"v{lv}"] = np.full((ny, nx), 5.0)
+    g["rh700"] = np.full((ny, nx), 60.0)
+    g["pwat"] = np.full((ny, nx), 40.0)
+    g["prmsl"] = np.full((ny, nx), 101300.0)
+    want = {"shear": ("200–850 mb shear", False),
+            "midshear": ("500–850 mb shear", False),
+            "steer": ("mean flow", True),
+            "vort850": ("850 mb wind", True),
+            "divg200": ("200 mb wind", True)}
+    for key, _chip, label in G.ENV_SPECS:
+        t = G._gfs_env_tile(key, label, g)
+        if key in want:
+            name, moves = want[key]
+            assert t.get("u") and t.get("v"), key
+            assert name in t["barbs"], (key, t["barbs"])
+            assert (t.get("flow") is not False) == moves, key
+        else:
+            assert not t.get("u") and "barbs" not in t, key
+
+
 def test_a_layer_whose_field_is_missing_is_not_offered():
     """A partial subset must drop the layers it cannot feed rather than
     shipping an empty tile the rack still advertises."""

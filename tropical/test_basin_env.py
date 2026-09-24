@@ -624,7 +624,7 @@ def test_every_globe_layer_gets_its_own_rank(monkeypatch):
     monkeypatch.setattr(G, "dust_tile", lambda: _stub_tile("dust"))
     monkeypatch.setattr(G, "_gfs_fields", lambda **k: {"lat": [], "lon": []})
     monkeypatch.setattr(G, "_gfs_env_tile",
-                        lambda key, label, g: _stub_tile(key))
+                        lambda key, label, g, **k: _stub_tile(key))
     tiles = G.env_tiles()
     ranks = [t["layer_rank"] for t in tiles]
     assert len(set(ranks)) == len(ranks), ranks

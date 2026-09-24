@@ -816,6 +816,13 @@
               fex: t.field_extent || t.extent,
               ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
               spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
+              /* PER TILE what its vector is, for a page whose switched
+                 layers carry different ones (the storm page: a shear
+                 vector on Shear, the mean flow on Steering). `barbs` names
+                 it in the readout; flow === false keeps a vector that is
+                 not moving air out of the animation. META's page-wide
+                 pair still answers for a tile that says nothing. */
+              blab: t.barbs || "", noflow: t.flow === false,
               fld: decode(t.fld), fmeta: t.fmeta || null,
               marks: t.marks || [], hgtu: t.hgt_unit || "dam",
               centers: t.centers || [], obs: t.obs || [],
@@ -10553,7 +10560,7 @@
   function flowUV(lon, lat) {
     for (var si = T.length - 1; si >= 0; si--) {
       var tt = T[si], e = tt.fex;
-      if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
+      if (!tt.nx || !tt.ny || !tt.u || !tt.v || tt.noflow) continue;
       if (!tileHas(e, lon, lat)) continue;
       var gx = (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1);
       var gy = tileRow(tt, e, lat);
@@ -10575,7 +10582,7 @@
     if (META && META.flow === false) return 0;
     var n = 0;
     for (var i = 0; i < T.length; i++)
-      if (T[i].nx && T[i].ny && T[i].u && T[i].v) n++;
+      if (T[i].nx && T[i].ny && T[i].u && T[i].v && !T[i].noflow) n++;
     return n;
   }
 
@@ -10939,6 +10946,7 @@
               /* the box under the cursor, off the SAME tile and node --
                  empty unless the Boxology switch has the bands drawn */
               bx: boxReadout(tt3, k),
+              blab: tt3.blab || "",
               name: tt3.name, source: tt3.source};
     }
     return null;
@@ -11188,9 +11196,8 @@
       if (dir < 0) dir += 360;
       /* named when the page says what its barbs are -- a shear vector
          must not read as the wind */
-      wind = "     " + (META && META.barbs
-                          ? META.barbs.replace(/\s*\(kt\)$/, "") + " "
-                          : "") +
+      var blab = s.blab || (META && META.barbs) || "";
+      wind = "     " + (blab ? blab.replace(/\s*\(kt\)$/, "") + " " : "") +
              s.kt.toFixed(0) + " kt" +
              "     " + dir.toFixed(0) + "°" +
              "     u " + (s.u * 1.943844).toFixed(0) +

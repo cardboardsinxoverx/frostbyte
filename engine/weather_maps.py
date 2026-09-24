@@ -22972,12 +22972,33 @@ def run_dlshear_pipeline(title, file_tag='dl_shear', run_date=None):
     except Exception:                                        # noqa: BLE001
         _res = 0.25
     _sig = max(0.5, DL_SHEAR_SMOOTH_DEG / _res)
-    du = gaussian_filter(np.nan_to_num(u200 - u850), _sig, mode='nearest')
-    dv = gaussian_filter(np.nan_to_num(v200 - v850), _sig, mode='nearest')
+    du, dv = u200 - u850, v200 - v850
+    _cb = '200–850 hPa Shear (knots) · green = favorable for tropical cyclones'
+    # ...and a tropical cyclone's own circulation out first: raw, a 135 kt
+    # hurricane is a ring of 20-70 kt "shear" turning round the eye (the
+    # cyclone at 850 against its outflow at 200). Inside 500 km of every
+    # live system at this valid time the field becomes its 180-420 nmi ring
+    # mean, the shear SHIPS and CIMSS quote (fb_tc_vortex). No live storms,
+    # or the feeds down: the raw field, as before.
+    try:
+        import fb_tc_vortex
+        _cen = fb_tc_vortex.storm_centers(run_date)
+        if _cen:
+            du, dv, _found = fb_tc_vortex.remove(grid_x, grid_y, du, dv, _cen,
+                                                 u850, v850)
+            logging.info(f"Deep-layer shear: vortex removed around "
+                         f"{len(_found)} tropical system(s).")
+            if _found:
+                # the disc is the storm's environment, not the model's
+                # grid points there -- say so where the reader looks
+                _cb += ' · storm circulations removed (500 km)'
+    except Exception as _e:                                  # noqa: BLE001
+        logging.warning(f"Deep-layer shear: no vortex removal ({_e}).")
+    du = gaussian_filter(np.nan_to_num(du), _sig, mode='nearest')
+    dv = gaussian_filter(np.nan_to_num(dv), _sig, mode='nearest')
     buf = generate_upper_air_map(grid_x, grid_y, hgt, du, dv,
                                  temp, rh, run_date, 20000, 'dl_shear',
-                                 dl_shear_cmap(), title,
-                                 '200–850 hPa Shear (knots) · green = favorable for tropical cyclones',
+                                 dl_shear_cmap(), title, _cb,
                                  np.array(DL_SHEAR_LEVELS))
     if buf:
         filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
