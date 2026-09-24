@@ -99,34 +99,71 @@ TILTS = (0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0, 12.0,
 # (19.5 in clear-air VCP 35 tops out at 6.4) and the volume gives no frame.
 TILT_TOL = 1.2
 
-_CODE_RE = re.compile(r"^L2([A-Z]{2,3})@(\d{1,2}(?:\.\d)?)$")
+# The analysis products (nexrad_l2_analysis) ride the same grammar. DV and
+# SRV are made from one velocity sweep, so they carry a tilt like a moment
+# does (L2SRV@0.5); the column products are made from the whole volume and
+# carry none (L2MESH), so the tilt picker leaves them where they are.
+SWEEP_PRODUCTS = ("DV", "SRV")
+VOLUME_PRODUCTS = ("ET", "VIL", "VILD", "MESH", "POSH")
+PRODUCT_TITLES = {
+    "DV": "Dealiased Velocity",
+    "SRV": "Storm-Relative Velocity",
+    "ET": "Echo Tops (18 dBZ)",
+    "VIL": "Vertically Integrated Liquid",
+    "VILD": "VIL Density",
+    "MESH": "Maximum Expected Size of Hail",
+    "POSH": "Probability of Severe Hail",
+}
+_TILTED = MOMENTS + SWEEP_PRODUCTS
+
+_CODE_RE = re.compile(r"^L2([A-Z]{2,4})(?:@(\d{1,2}(?:\.\d)?))?$")
 
 
-def make_code(moment, tilt):
-    return f"L2{moment.upper()}@{float(tilt):.1f}"
+def make_code(moment, tilt=None):
+    moment = moment.upper()
+    if moment in VOLUME_PRODUCTS:
+        return f"L2{moment}"
+    return f"L2{moment}@{float(tilt):.1f}"
 
 
 def parse_code(code):
-    """(moment, tilt) of a Level II code, or None for anything else."""
+    """(moment, tilt) of a Level II code, or None for anything else. A
+    column product's tilt is None."""
     m = _CODE_RE.match(str(code or "").strip().upper())
-    if not m or m.group(1) not in MOMENTS:
+    if not m:
         return None
-    return m.group(1), float(m.group(2))
+    name, tilt = m.group(1), m.group(2)
+    if name in _TILTED and tilt is not None:
+        return name, float(tilt)
+    if name in VOLUME_PRODUCTS and tilt is None:
+        return name, None
+    return None
 
 
 def is_l2(code):
     return parse_code(code) is not None
 
 
-def with_tilt(code, tilt):
-    """The same moment at another tilt (the rail's tilt picker)."""
+def is_volume_product(code):
     got = parse_code(code)
-    return make_code(got[0], tilt) if got else code
+    return got is not None and got[1] is None
+
+
+def with_tilt(code, tilt):
+    """The same moment at another tilt (the rail's tilt picker); a column
+    product, which has no tilt, comes back as it was."""
+    got = parse_code(code)
+    if not got or got[1] is None:
+        return code
+    return make_code(got[0], tilt)
 
 
 def slug(code):
-    """A file-system name for the code: L2VEL@0.5 -> L2VEL_E005."""
+    """A file-system name for the code: L2VEL@0.5 -> L2VEL_E005, L2MESH ->
+    L2MESH."""
     moment, tilt = parse_code(code)
+    if tilt is None:
+        return f"L2{moment}"
     return f"L2{moment}_E{int(round(tilt * 10)):03d}"
 
 

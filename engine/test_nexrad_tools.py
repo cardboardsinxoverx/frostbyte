@@ -403,8 +403,12 @@ def test_the_strip_is_cods_six_buttons_in_cods_order():
     strip.on_tool = lambda name, btn: fired.append((name, btn))
     for b in strip.buttons.values():
         b.click()
-    assert [n for n, _b in fired] == ["map", "warnings", "info", "status",
-                                      "share", "save"]
+    # COD's six first, in COD's order; FrostByte's own tools come after
+    # them (the ⟋ cross-section), never between.
+    names = [n for n, _b in fired]
+    assert names[:6] == ["map", "warnings", "info", "status", "share",
+                         "save"]
+    assert names[6:] == ["xsect"]
     assert all(b is strip.buttons[n] for n, b in fired)
 
 

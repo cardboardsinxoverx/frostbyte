@@ -14862,6 +14862,11 @@ class ZoomPanImage(QWidget):
         # The radar's storm attributes for the scan up (fb_nexrad_view.
         # storm_layer), drawn over the overlay at their own size; None: off.
         self._storms = None
+        # A cross-section's line, (a, b) in frame-relative 0..1 terms, and
+        # the hook a drag answers while the ⟋ tool is armed (arm_line).
+        self._line = None
+        self._line_press = None
+        self.on_line = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -15104,6 +15109,49 @@ class ZoomPanImage(QWidget):
         self._cx = 0.5 if dw <= w else (w / 2.0 - ox) / dw
         self._cy = 0.5 if dh <= h else (h / 2.0 - oy) / dh
 
+    def _paint_line(self, painter):
+        """The cross-section's line, A to B, at its own width at any zoom."""
+        p = self._placement()
+        if p is None:
+            return
+        _s, ox, oy, dw, dh = p
+        (ax, ay), (bx, by) = self._line
+        pa = QPointF(ox + ax * dw, oy + ay * dh)
+        pb = QPointF(ox + bx * dw, oy + by * dh)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(0, 0, 0, 200), 5))
+        painter.drawLine(pa, pb)
+        painter.setPen(QPen(QColor("#00BFFF"), 2.5))
+        painter.drawLine(pa, pb)
+        f = painter.font()
+        f.setBold(True)
+        f.setPointSizeF(max(f.pointSizeF(), 10.0))
+        painter.setFont(f)
+        for pt, lab in ((pa, "A"), (pb, "B")):
+            r = QRectF(pt.x() - 9, pt.y() - 9, 18, 18)
+            painter.setBrush(QColor("#00BFFF"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(r)
+            painter.setPen(QColor("#000000"))
+            painter.drawText(r, Qt.AlignmentFlag.AlignCenter, lab)
+        painter.restore()
+
+    def arm_line(self, cb):
+        """The ⟋ tool: the next drag draws a line and calls cb(a, b) with
+        its ends in 0..1 frame terms (None disarms)."""
+        self.on_line = cb
+        if cb is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._line_press = None
+            self._sync_cursor()
+
+    def set_line(self, line):
+        """Show (or, with None, take off) a cross-section's line."""
+        self._line = line
+        self.update()
+
     def image_at(self, pos):
         """The frame point under a pane position, in 0..1 image coordinates."""
         p = self._placement()
@@ -15126,6 +15174,8 @@ class ZoomPanImage(QWidget):
                 moving=self.moving, glm=self._glm, places=self._places)
             if self._storms is not None:
                 _nexrad_view().paint_storms(painter, self._storms, pl)
+            if self._line is not None:
+                self._paint_line(painter)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15237,6 +15287,16 @@ class ZoomPanImage(QWidget):
         self._moved()
 
     def mousePressEvent(self, ev):
+        if (self.on_line is not None and self._pix is not None
+                and ev.button() == Qt.MouseButton.LeftButton):
+            # The ⟋ tool: this drag draws a cross-section's line, not a pan.
+            at = self.image_at(ev.position())
+            if at is not None:
+                self._line_press = at
+                self._line = (at, at)
+                self.update()
+            ev.accept()
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
             if self._glide is not None:
                 self.finish_zoom()
@@ -15246,6 +15306,13 @@ class ZoomPanImage(QWidget):
             ev.accept()
 
     def mouseMoveEvent(self, ev):
+        if self._line_press is not None:
+            at = self.image_at(ev.position())
+            if at is not None:
+                self._line = (self._line_press, at)
+                self.update()
+            ev.accept()
+            return
         if self._press is None:
             return
         # Measured from the PRESS, not from the last move: accumulating
@@ -15265,6 +15332,21 @@ class ZoomPanImage(QWidget):
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
+        if self._line_press is not None:
+            a, self._line_press = self._line_press, None
+            b = self.image_at(ev.position()) or a
+            ev.accept()
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.01:
+                self._line = None        # a click, not a line: still armed
+                self.update()
+                return
+            self._line = (a, b)
+            cb = self.on_line
+            self.arm_line(None)
+            self.update()
+            if callable(cb):
+                cb(a, b)
+            return
         if self._press is None:
             return
         self._press = None
@@ -15576,9 +15658,25 @@ NEXRAD_L2_MOMENTS = (("REF", "Refl"), ("VEL", "Vel"), ("SW", "SW"),
                      ("PHI", "ΦDP"))
 NEXRAD_L2_TILTS = (0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0,
                    12.0, 14.0, 16.7, 19.5)
+# The Level II analysis band (nexrad_l2_analysis): DV and SRV follow the
+# tilt picker; the column products (ET .. POSH) are the whole volume's and
+# carry no tilt. engine/test_nexrad_l2_analysis.py pins it to nexrad_l2.
+NEXRAD_L2_ANALYSIS = (("DV", "Dealias"), ("SRV", "SRV"), ("ET", "Tops"),
+                      ("VIL", "VIL"), ("VILD", "VILD"), ("MESH", "MESH"),
+                      ("POSH", "POSH"))
 # A Level II moment's threshold family (NEXRAD_THR_FAMILIES).
 _NEXRAD_L2_FAMILY = {"REF": "refl", "VEL": "vel", "SW": "sw", "ZDR": "zdr",
-                     "RHO": "cc", "KDP": "kdp", "PHI": "phi"}
+                     "RHO": "cc", "KDP": "kdp", "PHI": "phi",
+                     "DV": "vel", "SRV": "vel", "ET": "eet", "VIL": "vil",
+                     "VILD": "vild", "MESH": "mesh", "POSH": "posh"}
+
+
+def _nexrad_l2_code(moment, tilt):
+    """The pane code for a Level II moment or analysis product at `tilt`:
+    L2VEL@0.5, or L2MESH for a column product (no tilt)."""
+    if moment in dict(NEXRAD_L2_ANALYSIS) and moment not in ("DV", "SRV"):
+        return f"L2{moment}"
+    return f"L2{moment}@{float(tilt):.1f}"
 
 
 def _nexrad_l2(code):
@@ -15592,6 +15690,39 @@ def _nexrad_l2(code):
     except Exception:                                    # noqa: BLE001
         return None
     return nexrad_l2.parse_code(code)
+
+
+def _nexrad_motion_spec(owner):
+    """SRV's --motion for the lanes: the rail's DIR/KT when it holds one
+    that reads, else 'bunkers'. Module-level: the lane argv is borrowed onto
+    test stand-ins that have no rail."""
+    text = str(getattr(owner, "_radar_nexrad_motion", "") or "").strip()
+    if text:
+        try:
+            import nexrad_l2_analysis
+            m = nexrad_l2_analysis.parse_motion(text)
+        except Exception:                                # noqa: BLE001
+            m = None
+        if m is not None:
+            return f"{m.dir_from:g}/{m.kt:g}"
+    return "bunkers"
+
+
+def _nexrad_xsect_moment(code):
+    """The cross-section moment for the rail's product (nexrad_l2_analysis
+    is numpy-light and Qt-free; REF if it cannot be asked)."""
+    try:
+        import nexrad_l2_analysis
+        return nexrad_l2_analysis.xsect_moment(code)
+    except Exception:                                    # noqa: BLE001
+        return "REF"
+
+
+def _nexrad_motion_key(owner, code):
+    """What of the storm motion a pane's load depends on: the --motion an
+    SRV pane's lane gets, None for every other product."""
+    l2 = _nexrad_l2(code)
+    return _nexrad_motion_spec(owner) if l2 and l2[0] == "SRV" else None
 
 
 def _nexrad_render_jobs(panes):
@@ -29475,6 +29606,10 @@ class WeatherLauncherApp(QMainWindow):
         # Level II only: spectrum width and differential phase.
         "sw": ("kt", 0.0, 40.0, 1.0, 0, 4.0),
         "phi": ("°", 0.0, 360.0, 5.0, 0, 0.0),
+        # Level II analysis: VIL density, hail size and its odds.
+        "vild": ("g/m³", 0.0, 7.0, 0.5, 1, 1.0),
+        "mesh": ("in", 0.0, 5.0, 0.25, 2, 0.5),
+        "posh": ("%", 0.0, 100.0, 10.0, 0, 30.0),
     }
 
     # What each product actually shows, for the tilt buttons' tooltips.
@@ -29680,6 +29815,51 @@ class WeatherLauncherApp(QMainWindow):
         for col in range(4):
             g.setColumnStretch(col, 1)
         nv.addWidget(l2_host)
+        # GR2Analyst's derived products, made here from the same volumes
+        # (nexrad_l2_analysis): dealiased and storm-relative velocity at
+        # the tilt below, and the column products off every tilt at once.
+        _band("Level II Analysis")
+        l2a_host = QWidget()
+        g = QGridLayout(l2a_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        for i, (moment, blabel) in enumerate(NEXRAD_L2_ANALYSIS):
+            b = QPushButton(blabel)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            try:
+                import nexrad_tools
+                title, text = nexrad_tools.product_note(
+                    _nexrad_l2_code(moment, 0.5))
+                tip = f"{title}. {text.split(chr(10))[0]}"
+            except Exception:                            # noqa: BLE001
+                tip = f"Level II {moment}"
+            b.setToolTip(tip)
+            b.clicked.connect(
+                lambda _c=False, m=moment: self._pick_nexrad_l2(m))
+            g.addWidget(b, i // 4, i % 4)
+            self._nexrad_l2_btns[moment] = b
+        for col in range(4):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(l2a_host)
+        mrow_host = QWidget()
+        mrow = QHBoxLayout(mrow_host)
+        mrow.setContentsMargins(6, 0, 6, 2)
+        mrow.setSpacing(6)
+        mlab = QLabel("Storm motion")
+        mrow.addWidget(mlab)
+        self.radar_nexrad_motion_edit = QLineEdit()
+        self.radar_nexrad_motion_edit.setPlaceholderText(
+            "Bunkers (auto) — or 240/35")
+        self.radar_nexrad_motion_edit.setToolTip(
+            "What SRV takes out, and what the SRV cross-section uses. Empty "
+            "is the Bunkers right mover off the RAP (or GFS) column at the "
+            "radar for the hour. Type DIR/KT to set one by hand, the "
+            "direction it comes FROM: 240/35 is from 240° at 35 kt.")
+        self.radar_nexrad_motion_edit.editingFinished.connect(
+            self._on_nexrad_motion)
+        mrow.addWidget(self.radar_nexrad_motion_edit, 1)
+        nv.addWidget(mrow_host)
         _band("Level II: Select Tilt (°)")
         tilt_host = QWidget()
         g = QGridLayout(tilt_host)
@@ -30005,7 +30185,7 @@ class WeatherLauncherApp(QMainWindow):
         l2 = _nexrad_l2(code)
         for m, b in getattr(self, "_nexrad_l2_btns", {}).items():
             b.setChecked(l2 is not None and l2[0] == m)
-        if l2 is not None:
+        if l2 is not None and l2[1] is not None:
             # The picked pane's own tilt; a Level III pane leaves the
             # picker where it was (the tilt the next Level II pick takes).
             for t, b in getattr(self, "_nexrad_tilt_btns", {}).items():
@@ -30022,7 +30202,48 @@ class WeatherLauncherApp(QMainWindow):
     def _pick_nexrad_l2(self, moment):
         """A Level II moment button: that moment at the rail's tilt, into
         the picked pane."""
-        self._pick_nexrad_product(f"L2{moment}@{self._nexrad_tilt():.1f}")
+        self._pick_nexrad_product(_nexrad_l2_code(moment, self._nexrad_tilt()))
+
+    def _on_nexrad_motion(self):
+        """The Storm motion box: empty for Bunkers, else DIR/KT. A change
+        reloads whichever panes show SRV (their frames are keyed by the
+        motion, so the old ones are not replayed)."""
+        edit = getattr(self, "radar_nexrad_motion_edit", None)
+        if edit is None:
+            return
+        text = edit.text().strip()
+        if text.lower() in ("bunkers", "auto"):
+            text = ""
+        if text:
+            try:
+                import nexrad_l2_analysis
+                m = nexrad_l2_analysis.parse_motion(text)
+            except Exception:                            # noqa: BLE001
+                m = None
+            if m is None:
+                edit.setStyleSheet("border: 1px solid #e0463c;")
+                edit.setToolTip("Not a motion: DIR/KT, e.g. 240/35 (from "
+                                "240° at 35 kt), or empty for Bunkers.")
+                return
+            text = f"{m.dir_from:g}/{m.kt:g}"
+            edit.setText(text)
+        edit.setStyleSheet("")
+        if text == str(getattr(self, "_radar_nexrad_motion", "") or ""):
+            return
+        self._radar_nexrad_motion = text
+        try:
+            self._update_config(radar_nexrad_motion=text)
+        except Exception:                                # noqa: BLE001
+            pass
+        prods = self._nexrad_pane_prods()
+        srv = [i for i, c in enumerate(prods[:self._nexrad_pane_count()])
+               if (_nexrad_l2(c) or ("",))[0] == "SRV"]
+        if 0 in srv:
+            # The main pane's signature has no motion in it (the catch-up
+            # unpacks it): the new motion is a forced load of the same one.
+            self._nexrad_panel_reload(force=True)
+        elif srv:
+            self._nexrad_panes_reload()
 
     def _pick_nexrad_tilt(self, tilt, save=True):
         """The tilt picker: every Level II pane steps to `tilt` together,
@@ -30041,7 +30262,8 @@ class WeatherLauncherApp(QMainWindow):
         moved = []
         for i, code in enumerate(prods):
             l2 = _nexrad_l2(code)
-            if l2 is not None and abs(l2[1] - tilt) >= 0.05:
+            if (l2 is not None and l2[1] is not None
+                    and abs(l2[1] - tilt) >= 0.05):
                 prods[i] = f"L2{l2[0]}@{tilt:.1f}"
                 moved.append(i)
         if not moved:
@@ -30298,6 +30520,9 @@ class WeatherLauncherApp(QMainWindow):
                     getattr(self, "_radar_nexrad_panes", 1)))]
         if not wwa:
             args.append("--no-wwa")
+        l2 = _nexrad_l2(code)
+        if l2 is not None and l2[0] == "SRV":
+            args += ["--motion", _nexrad_motion_spec(self)]
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
 
@@ -30421,7 +30646,7 @@ class WeatherLauncherApp(QMainWindow):
             pane = viewer.pane(i)
             code = prods[i]
             sig = (icao, code, n, wwa, self._nexrad_aspect(),
-                   self._nexrad_pane_h())
+                   self._nexrad_pane_h(), _nexrad_motion_key(self, code))
             if refresh:
                 if pane.sig == sig and pane.proc is None and pane.frames:
                     pane.refresh()
@@ -34284,6 +34509,11 @@ class WeatherLauncherApp(QMainWindow):
         except (TypeError, ValueError):
             tilt = 0.5
         self._radar_nexrad_tilt = tilt if tilt in NEXRAD_L2_TILTS else 0.5
+        motion = str(data.get("radar_nexrad_motion", "") or "")
+        self._radar_nexrad_motion = motion
+        edit = getattr(self, "radar_nexrad_motion_edit", None)
+        if edit is not None:
+            edit.setText(motion)
         try:
             cnt = int(data.get("radar_nexrad_count", 24))
         except (TypeError, ValueError):
@@ -44823,6 +45053,69 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if icao in NEXRAD_SITES:
             self.radar_site.setCurrentText(nexrad_site_label(icao))
 
+    def _nexrad_arm_xsect(self):
+        """The ⟋ tool: the next drag on the main pane is a cross-section's
+        line (ZoomPanImage.arm_line); ⟋ again while armed cancels. The line
+        becomes two points on the ground by the frame's own geo, and the
+        slice is of the Level II volume behind the scan on screen, in the
+        moment family of the rail's product (fb_nexrad_xsect_gui)."""
+        import fb_nexrad_xsect_gui as xg
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        img = viewer._img
+        if img.on_line is not None:
+            img.arm_line(None)
+            self._flash_status("Cross-section cancelled")
+            return
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("A cross-section needs a WSR-88D: the TDWRs "
+                               "send no Level II to AWS")
+            return
+        if viewer.current_frame() is None:
+            self._flash_status("Load a scan first, then draw the line")
+            return
+        code = getattr(self, "_radar_nexrad_prod", "N0B")
+
+        def drawn(a, b):
+            cur = viewer.current_frame()
+            ov = getattr(img, "_ov", None)
+            pts = None
+            if ov is not None:
+                pts = xg.line_to_latlon(getattr(ov, "geo", None), ov.W, ov.H,
+                                        a, b)
+            if pts is None or cur is None:
+                img.set_line(None)
+                self._flash_status("This scan does not say where the ground "
+                                   "is; reload the product and try again")
+                return
+            win = getattr(self, "_nexrad_xsect_win", None)
+            if win is None:
+                script = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    SCRIPT_FILES["radar_nexrad"])
+                win = xg.XsectWindow(
+                    self, script=script, start_lane=_start_lane,
+                    motion_fn=lambda: _nexrad_motion_spec(self))
+                win.on_closed = lambda: (
+                    img.set_line(None),
+                    setattr(self, "_nexrad_xsect_win", None))
+                win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+                self._nexrad_xsect_win = win
+                moment = _nexrad_xsect_moment(code)
+            else:
+                moment = win.current_moment()
+            win.request(icao, pts[0], pts[1], at_iso=cur[0], moment=moment)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+
+        img.arm_line(drawn)
+        self._flash_status("Drag a line across the scan for its "
+                           "cross-section (⟋ again cancels)")
+
     def _nexrad_tool(self, name, button=None):
         """Answer one of the pane's six buttons (fb_nexrad_tools_gui.TOOLS)."""
         import nexrad_tools
@@ -44832,6 +45125,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         n = getattr(self, "_radar_nexrad_count", 24)
         viewer = self.nexrad_viewer
         label = f"{icao} · {self._nexrad_product_label(code)} ({code})"
+        if name == "xsect":
+            self._nexrad_arm_xsect()
+            return
         if name == "map":
             from sector_map import NexradSiteMapDialog
             dlg = NexradSiteMapDialog(self, current=icao)

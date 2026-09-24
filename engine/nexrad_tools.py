@@ -220,6 +220,54 @@ _L2_NOTES = {
             "against the horizontal through liquid water. It starts near "
             "the system's own offset and climbs with range behind heavy "
             "rain; its slope is KDP.\n\n" + _L2_WHAT),
+    # The analysis products (nexrad_l2_analysis), made here from the above.
+    "DV": ("Level II Dealiased Velocity",
+           "Radial velocity with the folding taken out: a 70 kt inbound at a "
+           "Nyquist of 60 kt reads 70 kt inbound, not 50 outbound. Made "
+           "here in two steps. First, a wind per range ring is fitted in a "
+           "way folding cannot fool (the alias-robust VAD, helped by the "
+           "volume's own wind profile where a ring is too thin). Then each "
+           "echo area is unwrapped as a whole, the way phase is unwrapped, "
+           "and set on that wind. Shear sharper than the Nyquist from one "
+           "gate to the next, with no smooth way round it, can still come "
+           "out one fold off; the raw Vel is always a click away.\n\n"
+           + _L2_WHAT),
+    "SRV": ("Level II Storm-Relative Velocity",
+            "Dealiased velocity with the storm's own motion taken out, so "
+            "rotation reads as a couplet instead of a smear of one color. "
+            "The motion is the Bunkers right mover off the RAP (or GFS) "
+            "column at the radar for the hour, or the one set under Storm "
+            "motion on the rail; the bar says which. Any Level II tilt, "
+            "where the RPG's N0S is one tilt and an averaged motion.\n\n"
+            + _L2_WHAT),
+    "ET": ("Level II Echo Tops (18 dBZ)",
+           "The highest the 18 dBZ echo reaches, in kft above sea level. "
+           "Built from every tilt of the volume, interpolated between the "
+           "highest tilt at 18 dBZ and the one above it, as the RPG's EET "
+           "is. The top tilt cannot see above itself close to the radar, "
+           "so tops near the site are floors, not measurements (the cone "
+           "of silence)."),
+    "VIL": ("Level II Vertically Integrated Liquid",
+            "Liquid water in the column, kg/m², from every tilt's "
+            "reflectivity (Greene & Clark, capped at 56 dBZ so hail does "
+            "not count as rain). Under 1 kg/m² is left clear. The whole "
+            "volume is fetched for it, so it arrives once the volume is "
+            "done."),
+    "VILD": ("Level II VIL Density",
+             "VIL over the 18 dBZ echo top, in g/m³ (Amburn & Wolf). It "
+             "takes the height out of VIL: 3.5 and up means severe hail is "
+             "likely, whatever the season or the storm's depth."),
+    "MESH": ("Level II Maximum Expected Size of Hail",
+             "Witt's hail index: the reflectivity above the freezing level, "
+             "weighted toward the −20 °C level, turned into a hail size in "
+             "inches. The 0 °C and −20 °C heights come from the RAP/GFS "
+             "column at the radar for the hour. It tends to run large; "
+             "read it as a guide to the size, not a measurement."),
+    "POSH": ("Level II Probability of Severe Hail",
+             "The chance of hail an inch or larger, in 10 % steps: Witt's "
+             "hail index against a threshold that rises with the freezing "
+             "level (a warm, deep column needs more ice aloft for the same "
+             "odds)."),
 }
 
 

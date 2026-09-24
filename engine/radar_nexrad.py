@@ -43,6 +43,7 @@ import logging
 import argparse
 import contextlib
 import subprocess
+import textwrap
 import threading
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
@@ -169,6 +170,15 @@ L2_PRODUCTS = {
     "RHO": ("Level II Correlation Coefficient", "ρhv", "cc"),
     "KDP": ("Level II Specific Differential Phase", "°/km", "kdp"),
     "PHI": ("Level II Differential Phase", "°", "phi"),
+    # The analysis products (nexrad_l2_analysis): DV and SRV at a tilt, the
+    # column products off the whole volume (no tilt in the code).
+    "DV": ("Level II Dealiased Velocity", "kt", "vel"),
+    "SRV": ("Level II Storm-Relative Velocity", "kt", "vel"),
+    "ET": ("Level II Echo Tops (18 dBZ)", "kft", "eet"),
+    "VIL": ("Level II Vertically Integrated Liquid", "kg/m²", "vil"),
+    "VILD": ("Level II VIL Density", "g/m³", "vild"),
+    "MESH": ("Level II Max Expected Hail Size", "in", "mesh"),
+    "POSH": ("Level II Probability of Severe Hail", "%", "posh"),
 }
 
 
@@ -273,6 +283,24 @@ _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
                '#28c85a', '#78d228', '#c8dc28', '#f0c828', '#f08c28',
                '#e65028', '#d21e78', '#f078f0']
 
+# VIL density (g/m³): Amburn & Wolf's 3.5 is where severe hail gets likely,
+# so the ramp turns hot there.
+_VILD_BOUNDS = [.5, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 6., 7.]
+_VILD_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c85a',
+                '#c8dc28', '#f0b428', '#f07828', '#e63c28', '#c81e78',
+                '#f078f0']
+
+# MESH (in): the sizes spotters report, pea to softball.
+_MESH_BOUNDS = [.25, .5, .75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3., 4., 5.]
+_MESH_COLORS = ['#3c8cdc', '#28c8b4', '#50d228', '#c8dc28', '#f0c828',
+                '#f09628', '#f05a28', '#e62828', '#c81e78', '#d228d2',
+                '#f0b4f0']
+
+# POSH (%), in the RPG's own 10 % steps.
+_POSH_BOUNDS = [5., 15., 25., 35., 45., 55., 65., 75., 85., 95., 105.]
+_POSH_COLORS = ['#2864c8', '#28a0dc', '#28c85a', '#b4dc28', '#f0dc28',
+                '#f0a028', '#f05a28', '#e62828', '#c81e78', '#f078f0']
+
 # Range-folded gates, on every product that flags them. MetPy decodes a
 # folded gate to NaN, the same as "no return", so left alone the folded
 # sectors of a velocity scan (and the HHC's class 15) came out transparent and
@@ -325,6 +353,9 @@ def product_style(code):
         "eet": (_EET_BOUNDS, _EET_COLORS),
         "sw": (_SW_BOUNDS, _SW_COLORS),
         "phi": (_PHI_BOUNDS, _PHI_COLORS),
+        "vild": (_VILD_BOUNDS, _VILD_COLORS),
+        "mesh": (_MESH_BOUNDS, _MESH_COLORS),
+        "posh": (_POSH_BOUNDS, _POSH_COLORS),
     }
     if key in ("vad", "hhc"):
         return dict(label=label, unit=unit, key=key, cmap=None, norm=None,
@@ -713,20 +744,42 @@ class L2Job:
     when the frame is drawn -- in the lane's fork workers too -- from records
     already on disk (panel() fetched them first), one moment of one cut."""
 
-    def __init__(self, volume, moment, tilt):
+    def __init__(self, volume, moment, tilt, motion=None):
         self.volume = volume
         self.moment = moment
-        self.tilt = float(tilt)
+        # None for a column product (ET, VIL, ...), made off the whole volume.
+        self.tilt = None if tilt is None else float(tilt)
+        # SRV's storm motion (nexrad_l2_analysis.Motion), resolved once per
+        # lane so every frame of a loop takes out the same one.
+        self.motion = motion
 
     def __repr__(self):
-        return f"L2Job({os.path.basename(self.volume.path)}, {self.moment}, {self.tilt:g})"
+        t = "vol" if self.tilt is None else f"{self.tilt:g}"
+        return f"L2Job({os.path.basename(self.volume.path)}, {self.moment}, {t})"
 
     def decoded(self):
-        sw = self.volume.read_sweep(self.moment, self.tilt)
+        why = ""
+        if self.moment in L2_ANALYSIS:
+            import nexrad_l2_analysis
+            sw, why = nexrad_l2_analysis.product_sweep(
+                self.volume, self.moment, self.tilt, motion=self.motion,
+                when=self.volume.ref.valid if self.volume.ref else None)
+        else:
+            sw = self.volume.read_sweep(self.moment, self.tilt)
         if sw is None:
             return dict(kind='empty', valid=None, el=None, lat=None,
-                        lon=None, vcp=None, op_mode=None)
+                        lon=None, vcp=None, op_mode=None, why=why)
         return l2_decoded(sw)
+
+
+# The Level II codes made here from the base data rather than read off it.
+L2_ANALYSIS = nexrad_l2.SWEEP_PRODUCTS + nexrad_l2.VOLUME_PRODUCTS
+
+
+def l2_base(moment):
+    """The moment a Level II code's cut is chosen by: DV and SRV are made
+    from the velocity cut."""
+    return "VEL" if moment in nexrad_l2.SWEEP_PRODUCTS else moment
 
 
 # Clear-air VCPs; everything else the radar runs is a precipitation mode.
@@ -738,11 +791,11 @@ def l2_decoded(sw):
     knots (the page's velocity scale); the gates are the radar's own, never
     recombined, so a super-res cut draws at 0.5 deg x 250 m."""
     data = sw.values()
-    if sw.moment in ("VEL", "SW"):
+    if sw.moment in ("VEL", "SW", "DV", "SRV"):
         data = data * np.float32(MS_TO_KT)
     rf = sw.fold()
     bar = sw.resolution
-    if sw.moment == "VEL" and np.isfinite(sw.nyquist_ms):
+    if sw.moment in ("VEL", "DV", "SRV") and np.isfinite(sw.nyquist_ms):
         bar += f"  ·  Vn {sw.nyquist_ms * MS_TO_KT:.0f} kt"
     if sw.derived:
         bar += f"  ·  {sw.derived}"
@@ -752,7 +805,9 @@ def l2_decoded(sw):
     return dict(kind='radial', az=sw.az_edges().astype(float),
                 rng=sw.range_edges_km().astype(float),
                 data=np.ma.masked_invalid(data),
-                rf=rf if rf.any() else None, el=sw.elevation, valid=sw.t0,
+                rf=rf if rf.any() else None,
+                el=None if sw.moment in nexrad_l2.VOLUME_PRODUCTS
+                else sw.elevation, valid=sw.t0,
                 lat=sw.lat if np.isfinite(sw.lat) else None,
                 lon=sw.lon if np.isfinite(sw.lon) else None,
                 vcp=sw.vcp or None, op_mode=op, bar=bar)
@@ -1016,8 +1071,9 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     else:
         box = dict(boxstyle='round,pad=0.6', facecolor='#0b1016',
                    edgecolor=GLASS_ACCENT, alpha=0.92)
-        ax.text(0.5, 0.62, "No data to draw\nthe product is idle "
-                "(no precipitation in its window)",
+        why = decoded.get('why') or ("the product is idle "
+                                     "(no precipitation in its window)")
+        ax.text(0.5, 0.62, "No data to draw\n" + textwrap.fill(why, 48),
                 transform=ax.transAxes, ha='center', color='white',
                 fontsize=12, fontweight='bold', bbox=box, zorder=40,
                 linespacing=1.6)
@@ -1519,6 +1575,174 @@ def _inset_scale(ax, pstyle, floor=0.0):
 # graphic; ours rebuilds the same time-height barb wall from the last N NVW
 # tables, which reads better and stays in the house frame.
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Vertical cross-section (nexrad_l2_analysis.cross_section): a slice through
+# one Level II volume along a line the reader drew on the pane.
+# --------------------------------------------------------------------------
+FT_PER_M = 1.0 / 0.3048
+# Qt-free and render-free, so the GUI asks the same function.
+from nexrad_l2_analysis import XSECT_MOMENTS, xsect_moment  # noqa: E402
+
+
+def _xsect_code(moment):
+    """The Level II code whose color table the slice wears."""
+    return nexrad_l2.make_code(moment, 0.5)
+
+
+def render_xsect(xs, icao, out_path, dpi=110, size=(11.0, 5.2),
+                 top_kft=None, env=None):
+    """One cross-section picture: the slice in its product's colors against
+    height (kft above sea level) and distance along the line, the tilts'
+    beam centers faint, the 0 °C and -20 °C heights when the environment
+    gives them, A and B at the ends, one line of caption."""
+    moment = xs["moment"]
+    code = _xsect_code(moment)
+    pstyle = product_style(code)
+    data = xs["data"]
+    if moment in ("VEL", "DV", "SRV", "SW"):
+        data = data * np.float32(MS_TO_KT)
+    z_kft = xs["z_m"] * FT_PER_M / 1000.0
+    dist = xs["dist_km"]
+    fig = plt.figure(figsize=size, facecolor=MAP_BG)
+    ax = fig.add_axes([0.065, 0.13, 0.84, 0.74])
+    ax.set_facecolor('#05080c')
+    d = np.ma.masked_invalid(data)
+    ax.pcolormesh(dist, z_kft, d, cmap=pstyle['cmap'], norm=pstyle['norm'],
+                  shading='nearest')
+    for _e, h in xs["beams"]:
+        ax.plot(dist, h * FT_PER_M / 1000.0, color='white', lw=0.4,
+                alpha=0.22)
+    env = env or {}
+    for key, lab in (("h0_m", "0 °C"), ("hm20_m", "−20 °C")):
+        h = env.get(key)
+        if h is not None:
+            y = h * FT_PER_M / 1000.0
+            ax.axhline(y, color='#9ad0ff', lw=0.9, ls='--', alpha=0.8)
+            ax.text(dist[0], y, f" {lab}", color='#9ad0ff', fontsize=8,
+                    va='bottom', ha='left')
+    finite = np.isfinite(xs["data"]).any(axis=1)
+    top = top_kft or (min(60.0, max(20.0, float(z_kft[finite].max()) + 3.0))
+                      if finite.any() else 50.0)
+    ax.set_ylim(0.0, top)
+    ax.set_xlim(float(dist[0]), float(dist[-1]))
+    for t in (ax.xaxis, ax.yaxis):
+        t.set_tick_params(colors='#c8d2dc', labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color('#2a3440')
+    ax.set_xlabel("km along the line", color='#c8d2dc', fontsize=9)
+    ax.set_ylabel("kft above sea level", color='#c8d2dc', fontsize=9)
+    ax.grid(color='#2a3440', lw=0.5, alpha=0.6)
+    for x, lab, ha in ((dist[0], "A", 'left'), (dist[-1], "B", 'right')):
+        ax.text(x, top * 0.97, f" {lab} ", color='black', fontsize=10,
+                fontweight='bold', ha=ha, va='top',
+                bbox=dict(boxstyle='round,pad=0.2', fc=GLASS_ACCENT,
+                          ec='none'))
+    cax = fig.add_axes([0.92, 0.13, 0.018, 0.74])
+    sm = ScalarMappable(norm=pstyle['norm'], cmap=pstyle['cmap'])
+    cb = fig.colorbar(sm, cax=cax, ticks=pstyle['ticks'],
+                      extend=pstyle.get('extend', 'neither'))
+    cb.ax.tick_params(colors='#c8d2dc', labelsize=7)
+    cb.outline.set_edgecolor('#2a3440')
+    cb.set_label(pstyle['unit'], color='#c8d2dc', fontsize=8)
+    name, st, _lat, _lon = SITES[icao]
+    t0 = xs.get("t0")
+    when = t0.strftime('%Y-%m-%d %H:%M UTC') if t0 else ""
+    import nexrad_l2_analysis as A
+    what = pstyle['label'].replace("Level II ", "")
+    cap = (f"NEXRAD {icao} {name}{', ' + st if st else ''} — {what} "
+           f"cross-section  ·  {when}  ·  {float(dist[-1]):.0f} km, "
+           f"{A.xsect_endpoints_text(xs['a'], xs['b'])}  ·  "
+           f"{len(xs['tilts'])} tilts")
+    m = xs.get("motion")
+    if moment == "SRV" and m is not None:
+        cap += f"  ·  storm motion {m.text()} ({m.source})"
+    fig.text(0.065, 0.93, cap, color='white', fontsize=9, ha='left',
+             va='center')
+    fig.text(0.065, 0.035, "Beams are the tilts' centers; between two tilts "
+             "the slice is interpolated in angle, and a gap wider than "
+             f"{A.XSECT_MAX_GAP:g}° is left open.", color='#7f8c99',
+             fontsize=7, ha='left')
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return out_path
+
+
+def _l2_volume_at(icao, at=None):
+    """The Level II volume a frame valid at `at` belongs to: the newest one
+    that began by then (a minute's grace for clock and cut offsets), or
+    simply the newest when `at` is None. None when none is listed."""
+    if at is None:
+        vols = nexrad_l2.recent_volumes(icao, 2)
+        # The volume the radar is still scanning has only its first cuts:
+        # a slice wants the newest whole one.
+        for ref in reversed(vols):
+            if not ref.live:
+                return ref
+        return vols[-1] if vols else None
+    vols = []
+    for back in (0, 1):
+        with contextlib.suppress(nexrad_l2.L2Unreachable):
+            vols = nexrad_l2.archive_volumes(icao, at - timedelta(days=back)) + vols
+    if at > datetime.now(timezone.utc) - timedelta(minutes=20):
+        with contextlib.suppress(Exception):
+            vols += nexrad_l2.live_volumes(icao, vols[-1].valid if vols else None)
+    ok = [v for v in vols if v.valid <= at + timedelta(seconds=60)]
+    return ok[-1] if ok else None
+
+
+def xsect(icao, product, a, b, at=None, out_path=None, motion=None,
+          dpi=110, size=(11.0, 5.2)):
+    """Fetch (whole) the volume behind the frame valid at `at`, slice it
+    from a to b, draw it. Speaks XSECT_NOTE / XSECT_FRAME <path> /
+    XSECT_ERROR <why> for the GUI; returns the path or None."""
+    import nexrad_l2_analysis as A
+    moment = xsect_moment(product)
+    try:
+        ref = _l2_volume_at(icao, at)
+    except nexrad_l2.L2Unreachable as e:
+        _say("XSECT_ERROR", str(e))
+        return None
+    if ref is None:
+        _say("XSECT_ERROR", f"no Level II volume for {icao} at that time")
+        return None
+    vol = nexrad_l2.Volume(ref)
+    _say("XSECT_NOTE", f"fetching the {ref.valid:%H:%M} UTC volume whole…")
+    idx = vol.fetch()
+    if moment == "SRV":
+        motion = _l2_motion(icao, motion, ref.valid)
+        if motion is None:
+            _say("XSECT_ERROR", "no storm motion for SRV: set one by hand "
+                 "(Storm motion on the rail)")
+            return None
+    _say("XSECT_NOTE", f"slicing {len(A.moment_cuts(idx, moment))} tilts…")
+    xs = A.cross_section(vol, moment, a, b, motion=motion)
+    if xs is None:
+        _say("XSECT_ERROR", f"the {ref.valid:%H:%M} UTC volume has no "
+             f"{moment} to slice")
+        return None
+    env = None
+    if moment in ("REF", "ZDR", "RHO", "KDP"):
+        _n, _s, lat, lon = SITES[icao]
+        with contextlib.suppress(Exception):
+            env = A.environment(icao, lat, lon, ref.valid)
+    if out_path is None:
+        import fb_paths
+        d = os.path.join(fb_paths.CACHE_DIR, "nexrad_l3", "xsect",
+                         icao.upper())
+        os.makedirs(d, exist_ok=True)
+        key = "_".join(f"{v:.3f}" for v in (*a, *b))
+        mtag = (f"_m{int(motion.dir_from)}_{int(motion.kt)}"
+                if motion is not None else "")
+        out_path = os.path.join(
+            d, f"{ref.key.lower()}_{moment.lower()}_{key}{mtag}.png")
+        _prune_cache(d, suffix='.png', keep=40)
+    render_xsect(xs, icao, out_path, dpi=dpi, size=size, env=env)
+    _say("XSECT_FRAME", xs["t0"].isoformat() if xs.get("t0") else "?",
+         os.path.abspath(out_path))
+    return out_path
+
+
 def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
     icao = icao.upper()
     name, st, _lat, _lon = SITES[icao]
@@ -1618,7 +1842,7 @@ def panel_dir(icao, code):
 # The style keys a threshold applies to: every product drawn on a scale.
 # HHC is classes, not a scale, and the VWP is a wind profile.
 THRESHOLD_KEYS = ("refl", "vel", "zdr", "cc", "kdp", "precip", "vil", "eet",
-                  "sw", "phi")
+                  "sw", "phi", "vild", "mesh", "posh")
 
 # The style keys whose products carry a range-fold level (_range_fold_level).
 _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc", "sw")
@@ -1626,7 +1850,7 @@ _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc", "sw")
 
 def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
                      aspect=1.0, pane_h=None, overlay=False,
-                     vector_map=False, stamp=None):
+                     vector_map=False, stamp=None, motion=None):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
@@ -1671,6 +1895,9 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
         # pane's live GLM flashes are placed by; an _ovm frame from before
         # has none, and a replayed loop of them would never wear lightning.
         tag += "_ovmg" if vector_map else "_ov"
+    # SRV: the storm motion taken out is part of the picture (_m240_35).
+    if motion is not None:
+        tag += f"_m{int(round(motion.dir_from))}_{int(round(motion.kt))}"
     name = (nexrad_l2.slug(code) if nexrad_l2.is_l2(code) else code).lower()
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{name}_{stamp}_{tag}.png")
@@ -1682,7 +1909,7 @@ def _say(tag, *parts):
 
 def panel(icao, code, n, wwa=True, counties=True, view_km=None,
           threshold=None, aspect=1.0, pane_h=None, overlay=False,
-          vector_map=False, jobs=1):
+          vector_map=False, jobs=1, motion=None):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -1718,7 +1945,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         return _panel_l2(icao, code, n, wwa=wwa, counties=counties,
                          view_km=view_km, threshold=threshold, aspect=aspect,
                          pane_h=pane_h, overlay=overlay,
-                         vector_map=vector_map, jobs=jobs)
+                         vector_map=vector_map, jobs=jobs, motion=motion)
     try:
         files = recent_nexrad_files(icao, code, n)
     except FeedUnreachable as e:
@@ -1977,10 +2204,13 @@ def _panel_window_km(nids_path):
 
 def _l2_cut_time(vol, moment, tilt):
     """When the cut a Level II frame shows began, off the volume's index
-    (no decode), or None."""
+    (no decode), or None. A column product is the whole volume's: None, and
+    the frame takes the volume's own start."""
+    if tilt is None:
+        return None
     try:
         idx = vol.index()
-        el = nexrad_l2.choose_cut(idx, moment, tilt)
+        el = nexrad_l2.choose_cut(idx, l2_base(moment), tilt)
         c = idx["cuts"].get(str(el)) if el is not None else None
         if c:
             return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc)
@@ -1989,9 +2219,23 @@ def _l2_cut_time(vol, moment, tilt):
     return None
 
 
+def _l2_motion(icao, spec, when):
+    """SRV's storm motion for a loop: `spec` as the rail gives it ('240/35',
+    or 'bunkers'/None for the Bunkers right mover off the model column at
+    the radar for the hour of `when`), or None when neither answers."""
+    import nexrad_l2_analysis
+    _name, _st, lat, lon = SITES[icao]
+    try:
+        return nexrad_l2_analysis.resolve_motion(spec or "bunkers", icao,
+                                                 lat, lon, when)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("storm motion unresolved (%s)", e)
+        return None
+
+
 def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
               threshold=None, aspect=1.0, pane_h=None, overlay=False,
-              vector_map=False, jobs=1):
+              vector_map=False, jobs=1, motion=None):
     """panel() for a Level II code (L2VEL@0.5): the last N volumes off the
     AWS buckets, each fetched from its front only as far as the cut that
     holds the moment at that tilt, and drawn by the same render_ppi, cache
@@ -2001,8 +2245,16 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     cut comes four minutes after the volume's 0.5, and the linked panes
     pair frames by time. The volume the radar is still scanning (the chunks
     bucket) gives a frame as soon as its cut is complete; one not there
-    yet is left for the next catch-up, not drawn half."""
+    yet is left for the next catch-up, not drawn half.
+
+    The analysis products (nexrad_l2_analysis) ride the same loop: DV and
+    SRV off the velocity cut, the column products (no tilt) off the whole
+    volume -- fetched whole, so a live volume gives its frame once it ends.
+    SRV's storm motion is settled once for the loop (`motion`: '240/35', or
+    'bunkers' off the model column at the radar), so every frame takes out
+    the same one and the bar says which."""
     moment, tilt = nexrad_l2.parse_code(code)
+    column = tilt is None
     try:
         vols = nexrad_l2.recent_volumes(icao, n)
     except nexrad_l2.L2Unreachable as e:
@@ -2014,6 +2266,17 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
              "— the radar may be down; its status message (!) says why")
         _say("PANEL_DONE", 0)
         return 0
+    if moment == "SRV":
+        motion = _l2_motion(icao, motion, vols[-1].valid)
+        if motion is None:
+            _say("PANEL_ERROR", "no storm motion for SRV: the model column "
+                 "at the radar did not answer, so there is no Bunkers motion "
+                 "— set one by hand (Storm motion on the rail)")
+            _say("PANEL_DONE", 0)
+            return 0
+        _say("PANEL_NOTE", f"storm motion {motion.text()} ({motion.source})")
+    else:
+        motion = None
 
     todo, served = [], []
     for ref in vols:
@@ -2022,7 +2285,8 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                                view_km=view_km, threshold=threshold,
                                aspect=aspect, pane_h=pane_h, overlay=overlay,
                                vector_map=vector_map,
-                               stamp=ref.valid.strftime('%Y%m%d_%H%M%S'))
+                               stamp=ref.valid.strftime('%Y%m%d_%H%M%S'),
+                               motion=motion)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             valid = _l2_cut_time(vol, moment, tilt) or ref.valid
             _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
@@ -2036,8 +2300,14 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     n_ready = 0
 
     def get(item):
-        _ref, vol, _out = item
-        el, idx = vol.ensure_cut(moment, tilt)
+        ref, vol, _out = item
+        if column:
+            # Every tilt of the volume: whole, or nothing yet.
+            idx = vol.fetch()
+            if not idx.get("complete"):
+                return None, None
+            return ref.valid, idx
+        el, idx = vol.ensure_cut(l2_base(moment), tilt)
         if el is None:
             return None, idx
         c = idx["cuts"].get(str(el))
@@ -2060,7 +2330,7 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                 if idx is not None:
                     no_cut.append(idx)
                 continue
-            got.append((valid, L2Job(vol, moment, tilt), out))
+            got.append((valid, L2Job(vol, moment, tilt, motion), out))
             if wwa_job is None and wwa and _HAVE_WWA:
                 wwa_job = _start_wwa_fetch(icao)
         return sorted(got, key=lambda r: r[0])
@@ -2072,7 +2342,8 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                                  vector_map, jobs=jobs)
 
     if todo:
-        _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes…")
+        _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes"
+             + (" whole (every tilt)" if column else "") + "…")
         # The newest volume first, and drawn while the rest come in: it is
         # the picture the pane is waiting on (a 24-volume fetch is ~10 s).
         # A live volume not yet at the tilt gives nothing; the next newest
@@ -2189,16 +2460,30 @@ def _panel_vwp(icao, n):
 # the GUI flip-player picks these up with zero new wiring.
 # --------------------------------------------------------------------------
 def render_frame(icao, code, out_path, wwa=True, counties=True,
-                 style="simple", threshold=None):
+                 style="simple", threshold=None, motion=None):
     if nexrad_l2.is_l2(code):
         moment, tilt = nexrad_l2.parse_code(code)
-        for ref in reversed(nexrad_l2.recent_volumes(icao, 3)):
+        refs = nexrad_l2.recent_volumes(icao, 3)
+        if moment == "SRV" and refs:
+            motion = _l2_motion(icao, motion, refs[-1].valid)
+            if motion is None:
+                raise RuntimeError("no storm motion for SRV: give one "
+                                   "(--motion 240/35)")
+        for ref in reversed(refs):
             vol = nexrad_l2.Volume(ref)
-            if vol.read_sweep(moment, tilt) is not None:
-                return render_ppi(L2Job(vol, moment, tilt), icao, code,
-                                  out_path, wwa=wwa, counties=counties,
-                                  style=style, threshold=threshold)
-        raise RuntimeError(f"no {tilt:g}° {moment} in {icao}'s newest "
+            if tilt is None:
+                if not vol.fetch().get("complete"):
+                    continue              # the volume still being scanned
+            elif vol.ensure_cut(l2_base(moment), tilt)[0] is None:
+                continue
+            job = L2Job(vol, moment, tilt, motion)
+            if job.decoded().get('kind') == 'empty':
+                continue
+            return render_ppi(job, icao, code, out_path, wwa=wwa,
+                              counties=counties, style=style,
+                              threshold=threshold)
+        where = "complete volume" if tilt is None else f"{tilt:g}° cut"
+        raise RuntimeError(f"no {moment} from a {where} in {icao}'s newest "
                            "Level II volumes")
     files = recent_nexrad_files(icao, code, 1)
     if not files:
@@ -2433,6 +2718,20 @@ def main(argv=None):
     p.add_argument('--jobs', type=int, default=1,
                    help="--panel: render the loop behind its newest frame in "
                         "this many forked workers (1: one at a time)")
+    p.add_argument('--motion', default=None,
+                   help="Level II SRV: the storm motion to take out, "
+                        "DIR/KT it comes from (240/35), or 'bunkers' (the "
+                        "default: the Bunkers right mover off the RAP/GFS "
+                        "column at the radar)")
+    p.add_argument('--xsect', default=None, metavar="LAT,LON,LAT,LON",
+                   help="A vertical cross-section from A to B through one "
+                        "Level II volume, of the product's moment (REF, DV, "
+                        "SRV, VEL, SW, ZDR, RHO, KDP; a Level III code picks "
+                        "its family). Speaks XSECT_FRAME <path>.")
+    p.add_argument('--at', default=None,
+                   help="--xsect: the valid time (ISO) of the frame the "
+                        "line was drawn on; its volume is sliced (default: "
+                        "the newest whole volume)")
     args = p.parse_args(argv)
 
     if args.no_topo:
@@ -2442,8 +2741,28 @@ def main(argv=None):
     if icao is None:
         p.error(f"Unknown NEXRAD site {args.site!r}")
     code = args.product.strip().upper()
+    if args.xsect:
+        try:
+            v = [float(x) for x in args.xsect.replace(" ", "").split(",")]
+            if len(v) != 4:
+                raise ValueError
+        except ValueError:
+            p.error("--xsect wants LAT,LON,LAT,LON")
+        at = None
+        if args.at:
+            at = datetime.fromisoformat(args.at.replace("Z", "+00:00"))
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+        try:
+            got = xsect(icao, code, (v[0], v[1]), (v[2], v[3]), at=at,
+                        out_path=args.out, motion=args.motion)
+        except Exception as e:                           # noqa: BLE001
+            log.error("cross-section failed: %s", e)
+            _say("XSECT_ERROR", f"the cross-section failed ({e})")
+            return 1
+        return 0 if got else 1
     if (code.startswith("L2") and "@" not in code
-            and code[2:] in nexrad_l2.MOMENTS):
+            and code[2:] in nexrad_l2.MOMENTS + nexrad_l2.SWEEP_PRODUCTS):
         code = nexrad_l2.make_code(code[2:], args.tilt
                                    if args.tilt is not None else 0.5)
     elif args.tilt is not None and nexrad_l2.is_l2(code):
@@ -2451,7 +2770,10 @@ def main(argv=None):
     if not known_code(code):
         p.error(f"Unknown product {args.product!r} (Level III: "
                 f"{' '.join(sorted(PRODUCTS))}; Level II: L2<moment>@<tilt>, "
-                f"moment one of {' '.join(nexrad_l2.MOMENTS)})")
+                f"moment one of "
+                f"{' '.join(nexrad_l2.MOMENTS + nexrad_l2.SWEEP_PRODUCTS)}; "
+                f"or a column product, "
+                f"{' '.join('L2' + m for m in nexrad_l2.VOLUME_PRODUCTS)})")
     if args.animate and nexrad_l2.is_l2(code):
         p.error("--animate is Level III only; a Level II loop is the pane's "
                 "(--panel), and its Save writes the GIF/MP4")
@@ -2464,7 +2786,7 @@ def main(argv=None):
                   view_km=args.view_km, threshold=args.threshold,
                   aspect=args.aspect, pane_h=args.pane_h,
                   overlay=args.overlay, vector_map=args.vector_map,
-                  jobs=args.jobs)
+                  jobs=args.jobs, motion=args.motion)
             return 0
         if site_product(icao, code) is None:
             raise RuntimeError(_no_product_note(icao, code))
@@ -2497,7 +2819,8 @@ def main(argv=None):
             f"{(nexrad_l2.slug(code) if nexrad_l2.is_l2(code) else code).lower()}"
             ".png")
         render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
-                     style=args.style, threshold=args.threshold)
+                     style=args.style, threshold=args.threshold,
+                     motion=args.motion)
     except Exception as e:                               # noqa: BLE001
         log.error("Failed to render NEXRAD frame: %s", e)
         return 1

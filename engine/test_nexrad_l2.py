@@ -404,11 +404,14 @@ def test_the_cache_keeps_a_loop_per_site_and_a_budget_overall(tmp_path,
 def test_level_ii_codes_are_products_of_the_renderer():
     import radar_nexrad as rn
     assert rn.known_code("L2VEL@0.5") and not rn.known_code("L2VEL")
+    # Every code the grammar knows -- the moments, and the analysis products
+    # made from them (nexrad_l2_analysis) -- has a row, and nothing else.
+    names = L.MOMENTS + L.SWEEP_PRODUCTS + L.VOLUME_PRODUCTS
     for m, (_label, _unit, key) in rn.L2_PRODUCTS.items():
-        assert m in L.MOMENTS
-        st = rn.product_style(f"L2{m}@0.5")
+        assert m in names
+        st = rn.product_style(L.make_code(m, 0.5))
         assert st["cmap"] is not None and key in rn.THRESHOLD_KEYS
-    assert set(rn.L2_PRODUCTS) == set(L.MOMENTS)
+    assert set(rn.L2_PRODUCTS) == set(names)
     p = rn.panel_frame_path("KMPX", "L2VEL@0.5", VALID, True, view_km=300,
                             overlay=True, vector_map=True,
                             stamp="20260924_193311")

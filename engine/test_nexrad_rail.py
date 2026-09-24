@@ -405,8 +405,10 @@ def test_the_level_ii_band_rides_under_the_level_iii_menu():
     NEXRAD box, one selection shared with COD's menu -- a Level II pane
     lights its moment and its tilt, a Level III one only its own button."""
     win = window()
+    # The moments, then the analysis band (DV .. POSH) under them.
     assert list(win._nexrad_l2_btns) == \
-        [m for m, _b in frostbyte_gui.NEXRAD_L2_MOMENTS]
+        [m for m, _b in frostbyte_gui.NEXRAD_L2_MOMENTS] + \
+        [m for m, _b in frostbyte_gui.NEXRAD_L2_ANALYSIS]
     assert tuple(win._nexrad_tilt_btns) == frostbyte_gui.NEXRAD_L2_TILTS
     for b in (*win._nexrad_l2_btns.values(), *win._nexrad_tilt_btns.values()):
         assert win.radar_nexrad_box.isAncestorOf(b)

@@ -44,11 +44,16 @@ TOOLS = (
                     "view on COD"),
     ("save", "⤓", "Save the loop as you see it — zoom, panes, bar and "
                    "all: pick how many scans, then GIF, MP4 or ZIP"),
+    # FrostByte's own, past COD's six: GR's vertical cross-section.
+    ("xsect", "⟋", "Cross-section — then drag a line across the scan: the "
+                   "Level II volume behind it, sliced along that line "
+                   "(reflectivity, dealiased or storm-relative velocity, "
+                   "dual-pol). Click ⟋ again to cancel."),
 )
 
 
 class NexradToolStrip(QWidget):
-    """Six round buttons, stacked. `on_tool(name, button)` is set by the
+    """The round buttons (TOOLS), stacked. `on_tool(name, button)` is set by the
     owner; the button is passed so a menu can open beside it."""
 
     SIZE = 30

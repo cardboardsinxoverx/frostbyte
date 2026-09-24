@@ -141,7 +141,8 @@ class _Owner:
                   "_nexrad_pane_h", "_nexrad_apply_floors",
                   "_on_nexrad_threshold",
                   "_nexrad_panes_reload", "_nexrad_site_now",
-                  "_nexrad_tilt", "_pick_nexrad_l2", "_pick_nexrad_tilt"):
+                  "_nexrad_tilt", "_pick_nexrad_l2", "_pick_nexrad_tilt",
+                  "_on_nexrad_motion"):
         locals()[_name] = getattr(W, _name)
     _nexrad_family = staticmethod(W._nexrad_family)
     for _name in ("NEXRAD_PANE_COUNTS", "NEXRAD_PANE_DEFAULTS",
@@ -427,3 +428,50 @@ def test_the_rail_hint_names_the_product_actually_picked(monkeypatch):
     o._pick_nexrad_product("N1B")
     assert "top left" in o.radar_nexrad_pane_hint.text()
     assert "(N1B)" in o.radar_nexrad_pane_hint.text()
+
+
+def test_the_analysis_band_follows_the_tilt_only_where_it_has_one(
+        monkeypatch):
+    """Level II Analysis: DV and SRV are made from one velocity cut and step
+    with the tilt picker like a moment; the column products (L2MESH) are
+    the whole volume's, carry no tilt, and the picker leaves them be. SRV's
+    lane carries the storm motion: Bunkers until one is typed."""
+    from PyQt6.QtWidgets import QLineEdit
+    started = _lanes(monkeypatch)
+    o = _Owner()
+    o.radar_nexrad_motion_edit = QLineEdit()
+    o._pick_nexrad_panes(4)
+    o._radar_nexrad_tilt = 1.3
+    started.clear()
+    o.nexrad_viewer.pick_pane(1)
+    o._pick_nexrad_l2("SRV")
+    o.nexrad_viewer.pick_pane(2)
+    o._pick_nexrad_l2("MESH")
+    assert [a[2] for a in started] == ["L2SRV@1.3", "L2MESH"]
+    srv = started[0]
+    assert srv[srv.index("--motion") + 1] == "bunkers"
+    assert "--motion" not in started[1]
+    started.clear()
+    o._pick_nexrad_tilt(3.1)
+    assert [a[2] for a in started] == ["L2SRV@3.1"]
+    assert o.saved["radar_nexrad_pane_prods"] == [
+        "N0B", "L2SRV@3.1", "L2MESH", "N0X"]
+    # A motion typed by hand reloads the SRV pane with it; nonsense is
+    # refused and changes nothing.
+    started.clear()
+    o.radar_nexrad_motion_edit.setText("240/35")
+    o._on_nexrad_motion()
+    assert o.saved["radar_nexrad_motion"] == "240/35"
+    assert [a[2] for a in started] == ["L2SRV@3.1"]
+    assert started[0][started[0].index("--motion") + 1] == "240/35"
+    started.clear()
+    o.radar_nexrad_motion_edit.setText("northeast-ish")
+    o._on_nexrad_motion()
+    assert started == [] and o.saved["radar_nexrad_motion"] == "240/35"
+    o.radar_nexrad_motion_edit.setText("")
+    o._on_nexrad_motion()
+    assert o.saved["radar_nexrad_motion"] == ""
+    assert started[-1][started[-1].index("--motion") + 1] == "bunkers"
+    # The threshold families cover the new products.
+    for code in ("L2SRV@0.5", "L2ET", "L2VILD", "L2MESH", "L2POSH"):
+        assert o._nexrad_family(code) in o.NEXRAD_THR_FAMILIES, code
