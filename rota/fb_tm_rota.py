@@ -34,7 +34,11 @@ import os
 import re
 import time
 
-INDEX = "_trop_models.json"
+# The name is the look's epoch: a renderer change that must redraw frames already
+# built gets a new name, and the old ledger's frames stop answering. v2: the storm
+# star (2026-09-24) -- smaller, on the model's low instead of the box middle --
+# plus pointed open-ended colorbars and a black 700-mb contour.
+INDEX = "_trop_models_v2.json"
 
 MODELS = (("HAFS-A", "hfsa"), ("HAFS-B", "hfsb"),
           ("HWRF", "hwrf"), ("HMON", "hmon"))

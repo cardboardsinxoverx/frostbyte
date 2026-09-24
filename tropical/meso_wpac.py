@@ -443,6 +443,11 @@ def list_cycles(storm_id, model):
 
 # ---- product registry --------------------------------------------------------------------
 # each product: label, grib-filter params (vars + levels), and a renderer key
+# Every product carries PRMSL so the red star is the model's SURFACE low. The
+# upper-air products used to fetch none, and _center_from fell back to the middle
+# of the download box -- the current fix, not the model storm -- while the legend
+# still said "min SLP". Optional: one record, never fails the completeness gate.
+_SLP_FOR_STAR = ('PRMSL', 'mean sea level', 'optional')
 _LEV_STACK = ['1000_mb', '925_mb', '850_mb', '700_mb', '500_mb',
               '400_mb', '300_mb', '200_mb']
 
@@ -462,15 +467,18 @@ PRODUCTS = {
     'rh_700_300':  dict(label='700-300 mb mean RH + Z500',
                         var=['RH', 'HGT'],
                         lev=['700_mb', '500_mb', '300_mb'],
-                        idx=[('RH', '(700|500|300) mb'), ('HGT', '500 mb')]),
+                        idx=[('RH', '(700|500|300) mb'), ('HGT', '500 mb'),
+                             _SLP_FOR_STAR]),
     'h850_700_wind': dict(label='850/700-mb heights + 850 wind',
                           var=['HGT', 'UGRD', 'VGRD'],
                           lev=['850_mb', '700_mb'],
-                        idx=[('HGT', '(850|700) mb'), ('UGRD', '850 mb'), ('VGRD', '850 mb')]),
+                        idx=[('HGT', '(850|700) mb'), ('UGRD', '850 mb'), ('VGRD', '850 mb'),
+                             _SLP_FOR_STAR]),
     'vort':        dict(label='850-mb vorticity + Z850/Z500 + wind',
                         var=['ABSV', 'HGT', 'UGRD', 'VGRD'],
                         lev=['850_mb', '500_mb'],
-                        idx=[('ABSV', '(850|500) mb'), ('HGT', '(850|500) mb'), ('UGRD', '850 mb'), ('VGRD', '850 mb')]),
+                        idx=[('ABSV', '(850|500) mb'), ('HGT', '(850|500) mb'), ('UGRD', '850 mb'), ('VGRD', '850 mb'),
+                             _SLP_FOR_STAR]),
     'sim_ir':      dict(label='Simulated IR satellite',
                         var=['SBT124', 'SBT123', 'SBTA1613', 'SBTA1614', 'BRTMP',
                              'REFC', 'TMP', 'RH', 'UGRD', 'VGRD', 'PRMSL'],
@@ -492,7 +500,8 @@ PRODUCTS = {
     'xsect':       dict(label='Storm-centered W-E cross section',
                         var=['RH', 'TMP', 'UGRD', 'VGRD'],
                         lev=list(_LEV_STACK),
-                        idx=[('(RH|TMP|UGRD|VGRD)', '(1000|925|850|700|500|400|300|200) mb')]),
+                        idx=[('(RH|TMP|UGRD|VGRD)', '(1000|925|850|700|500|400|300|200) mb'),
+                             _SLP_FOR_STAR]),
 }
 
 
@@ -1196,9 +1205,33 @@ def _goes_ir_cmap():
     return cmap, norm, [-110, -75, -65, -55, -45, -28, -15, 26, 56]
 
 
-_WKT_BREAKS = [0, 20, 34, 50, 64, 83, 96, 113, 137, 170]
+# Wind has no ceiling: the top bin (>=137 kt, Saffir-Simpson Cat 5) is the
+# colorbar's POINTED end, filled with its own over color, like the NEXRAD bar.
+_WKT_BREAKS = [0, 20, 34, 50, 64, 83, 96, 113, 137]
 _WKT_COLORS = ['#3B4A5A', '#5C7A99', '#00FA9A', '#7FE07F', '#FFD700',
-               '#FFA500', '#FF4500', '#DA70D6', '#FF00FF']
+               '#FFA500', '#FF4500', '#DA70D6']
+_WKT_OVER = '#FF00FF'
+
+
+def _wkt_cmap():
+    cm = mcolors.ListedColormap(_WKT_COLORS)
+    cm.set_over(_WKT_OVER)
+    return cm, mcolors.BoundaryNorm(_WKT_BREAKS, len(_WKT_COLORS))
+
+
+def _open_top(name, over):
+    """A continuous ramp whose values run on past vmax: pointed end, own color."""
+    cm = plt.get_cmap(name).copy()
+    cm.set_over(over)
+    return cm
+
+
+# The second height field (700 mb beside 850, Z500 beside Z850). It was the
+# glass cyan -- the coastline and border color -- so it read as geography.
+# Black holds on the slate calm-wind fill and every wind color; vorticity's
+# inferno ramp is black at its low end, so Z500 there goes lime instead.
+_H_UPPER = '#000000'
+_H_UPPER_ON_INFERNO = '#7CFC00'
 _DBZ_BREAKS = list(range(5, 76, 5))
 # Classic NWS reflectivity ladder, one color per 5-dBZ bin (5..75): brightness climbs
 # MONOTONICALLY with intensity. 'turbo' does not -- both of its ends are near-black,
@@ -1255,14 +1288,28 @@ def _crop_fields(fields, box, pad=2.0):
 
 
 def _center_from(fields):
+    """(lat, lon, min SLP hPa or nan, legend wording) of the MODEL's storm.
+    The surface low when the frame carries PRMSL; otherwise the lowest 850-mb
+    (then 700, 500) height -- a subset cached before every product fetched PRMSL
+    has none, and the old box-middle fallback parked the star on the current fix,
+    degrees from the model's vortex."""
     sl = _pick(fields, ('prmsl', 'msl', 'PRMSL'), 'meanSea')
-    if sl is not None:
+    if sl is not None and np.isfinite(sl[2]).any():
         la, lo, v = sl
         j, i = np.unravel_index(np.nanargmin(v), v.shape)
-        return float(la[j, i]), float(lo[j, i]), float(np.nanmin(v) / 100.0)
+        return (float(la[j, i]), float(lo[j, i]), float(np.nanmin(v) / 100.0),
+                'Model storm center (min SLP)')
+    for lev in (850, 700, 500):
+        h = _pick(fields, ('gh', 'hgt', 'HGT'), 'isobaricInhPa', lev)
+        if h is not None and np.isfinite(h[2]).any():
+            la, lo, v = h
+            j, i = np.unravel_index(np.nanargmin(v), v.shape)
+            return (float(la[j, i]), float(lo[j, i]), float('nan'),
+                    f'Model storm center (min {lev}-mb height)')
     any_f = next(iter(fields.values()))
     la, lo, _ = any_f
-    return float(np.nanmean(la)), float(np.nanmean(lo)), float('nan')
+    return (float(np.nanmean(la)), float(np.nanmean(lo)), float('nan'),
+            'Map center (no model low found)')
 
 
 def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
@@ -1284,7 +1331,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
     if domain == 'parent':
         fields = _crop_fields(fields, box)
 
-    c_lat, c_lon, c_slp = _center_from(fields)
+    c_lat, c_lon, c_slp, c_what = _center_from(fields)
     md, pd_ = MODELS[model], PRODUCTS[product]
     valid = cycle + timedelta(hours=tau)
 
@@ -1302,7 +1349,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
     ax.set_extent([c_lon - half_deg, c_lon + half_deg,
                    c_lat - half_deg, c_lat + half_deg], crs=ccrs.PlateCarree())
     ax.set_facecolor('#0E151D')
-    pm, cb_label, cb_ticks = None, '', None
+    pm, cb_label, cb_ticks, cb_extend = None, '', None, 'neither'
     stat_txt = None            # per-product headline number, bottom-left corner
     leg_items = []             # (kind, color, label) -> bottom-right symbology legend
 
@@ -1312,10 +1359,9 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         if f and g:
             la, lo, u = f; _, _, v = g
             pm = ax.pcolormesh(lo, la, np.hypot(u, v) * 1.94384,
-                               cmap=mcolors.ListedColormap(_WKT_COLORS),
-                               norm=mcolors.BoundaryNorm(_WKT_BREAKS, len(_WKT_COLORS)),
+                               cmap=_wkt_cmap()[0], norm=_wkt_cmap()[1],
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
-            cb_label, cb_ticks = '10-m wind (kt)', _WKT_BREAKS[1:-1]
+            cb_label, cb_ticks, cb_extend = '10-m wind (kt)', _WKT_BREAKS[1:], 'max'
             stat_txt = f"max sustained wind: {np.nanmax(np.hypot(u, v)) * 1.94384:.0f} kt"
             # SPARSE barbs so the field reads without clutter: ~15 barbs across the box,
             # white with a thin black stroke so they hold on any fill color.
@@ -1332,9 +1378,9 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         f = _pick(fields, ('pwat', 'tcwv', 'PWAT'))
         if f:
             la, lo, w = f
-            pm = ax.pcolormesh(lo, la, w, cmap='turbo', vmin=20, vmax=80,
+            pm = ax.pcolormesh(lo, la, w, cmap=_open_top('turbo', '#FF00FF'), vmin=20, vmax=80,
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
-            cb_label = 'Precipitable water (mm)'
+            cb_label = 'Precipitable water (mm)'; cb_extend = 'max'
             stat_txt = f"max PWAT: {np.nanmax(w):.0f} mm"
         if _slp_contours(ax, fields):
             leg_items.append(('line', 'white', 'MSLP isobars (4 hPa)'))
@@ -1348,6 +1394,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
                                norm=mcolors.BoundaryNorm(_DBZ_BREAKS, len(_DBZ_COLORS)),
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
             cb_label, cb_ticks = 'Composite reflectivity (dBZ)', _DBZ_BREAKS[::2]
+            cb_extend = 'max'
             stat_txt = f"max reflectivity: {np.nanmax(z):.0f} dBZ"
         if _slp_contours(ax, fields):
             leg_items.append(('line', 'white', 'MSLP isobars (4 hPa)'))
@@ -1381,12 +1428,11 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         if f and g:
             la, lo, u = f; _, _, v = g
             pm = ax.pcolormesh(lo, la, np.hypot(u, v) * 1.94384,
-                               cmap=mcolors.ListedColormap(_WKT_COLORS),
-                               norm=mcolors.BoundaryNorm(_WKT_BREAKS, len(_WKT_COLORS)),
+                               cmap=_wkt_cmap()[0], norm=_wkt_cmap()[1],
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
-            cb_label, cb_ticks = '850-mb wind (kt)', _WKT_BREAKS[1:-1]
+            cb_label, cb_ticks, cb_extend = '850-mb wind (kt)', _WKT_BREAKS[1:], 'max'
             stat_txt = f"max 850-mb wind: {np.nanmax(np.hypot(u, v)) * 1.94384:.0f} kt"
-        for lev, col in ((850, 'white'), (700, GLASS_ACCENT)):
+        for lev, col in ((850, 'white'), (700, _H_UPPER)):
             h = _pick(fields, ('gh', 'hgt', 'HGT'), 'isobaricInhPa', lev)
             if h:
                 la, lo, z = h
@@ -1401,11 +1447,13 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         av = _pick(fields, ('absv', 'ABSV'), 'isobaricInhPa', 850)
         if av:
             la, lo, z = av
-            pm = ax.pcolormesh(lo, la, z * 1e5, cmap='inferno', vmin=0, vmax=80,
+            pm = ax.pcolormesh(lo, la, z * 1e5, cmap=_open_top('inferno', '#FFFFFF'),
+                               vmin=0, vmax=80,
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
             cb_label = '850-mb absolute vorticity (10\u207b\u2075 s\u207b\u00b9)'
+            cb_extend = 'max'
             stat_txt = f"max 850-mb vorticity: {np.nanmax(z) * 1e5:.0f} \u00d710\u207b\u2075 s\u207b\u00b9"
-        for lev, col in ((850, 'white'), (500, GLASS_ACCENT)):
+        for lev, col in ((850, 'white'), (500, _H_UPPER_ON_INFERNO)):
             h = _pick(fields, ('gh', 'hgt', 'HGT'), 'isobaricInhPa', lev)
             if h:
                 la, lo, z = h
@@ -1594,10 +1642,11 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         rr = _pick(fields, ('r', 'rh', 'RH'), 'isobaricInhPa', 850)
         if tt and rr:
             la, lo, tK = tt; _, _, rh = rr
-            pm = ax.pcolormesh(lo, la, _theta_e(tK, rh, 850.0), cmap='turbo',
+            pm = ax.pcolormesh(lo, la, _theta_e(tK, rh, 850.0),
+                               cmap=_open_top('turbo', '#FF00FF'),
                                vmin=320, vmax=380, shading='auto',
                                transform=ccrs.PlateCarree(), zorder=1.5)
-            cb_label = '850-mb theta-e (K)'
+            cb_label = '850-mb theta-e (K)'; cb_extend = 'max'
             stat_txt = f"max \u03b8e: {np.nanmax(_theta_e(tK, rh, 850.0)):.0f} K"
         if _slp_contours(ax, fields):
             leg_items.append(('line', 'white', 'MSLP isobars (4 hPa)'))
@@ -1605,9 +1654,10 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         f = _pick(fields, ('cape', 'CAPE'))
         if f:
             la, lo, c = f
-            pm = ax.pcolormesh(lo, la, c, cmap='plasma', vmin=0, vmax=4000,
+            pm = ax.pcolormesh(lo, la, c, cmap=_open_top('plasma', '#FFFFFF'),
+                               vmin=0, vmax=4000,
                                shading='auto', transform=ccrs.PlateCarree(), zorder=1.5)
-            cb_label = 'Surface-based CAPE (J/kg)'
+            cb_label = 'Surface-based CAPE (J/kg)'; cb_extend = 'max'
             stat_txt = f"max CAPE: {np.nanmax(c):.0f} J/kg"
         if _slp_contours(ax, fields):
             leg_items.append(('line', 'white', 'MSLP isobars (4 hPa)'))
@@ -1621,8 +1671,10 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
     gl.top_labels = gl.right_labels = False
     gl.xlabel_style = {'size': 11, 'color': 'white', 'path_effects': TEXT_OUTLINE}
     gl.ylabel_style = {'size': 11, 'color': 'white', 'path_effects': TEXT_OUTLINE}
-    ax.plot(c_lon, c_lat, marker='*', markersize=22, markerfacecolor='#FF4E2E',
-            markeredgecolor='black', markeredgewidth=1.1,
+    # Small on purpose: at 22 pt the star hid the 850/700 centers it sits
+    # beside, and that offset IS the vortex tilt.
+    ax.plot(c_lon, c_lat, marker='*', markersize=11, markerfacecolor='#FF4E2E',
+            markeredgecolor='black', markeredgewidth=0.7,
             transform=ccrs.PlateCarree(), zorder=6.0, linestyle='None')
     if np.isfinite(c_slp):
         ax.text(c_lon, c_lat - half_deg * 0.30, f"{name}  \u00b7  min {c_slp:.0f} hPa",
@@ -1636,9 +1688,9 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
 
     # ---- bottom-right symbology legend (colorbar content intentionally excluded) ----
     from matplotlib.lines import Line2D
-    _lh = [Line2D([0], [0], linestyle='none', marker='*', markersize=15,
-                  markerfacecolor='#FF4E2E', markeredgecolor='black', markeredgewidth=1.0)]
-    _ll = ['Model storm center (min SLP)']
+    _lh = [Line2D([0], [0], linestyle='none', marker='*', markersize=11,
+                  markerfacecolor='#FF4E2E', markeredgecolor='black', markeredgewidth=0.7)]
+    _ll = [c_what]
     _seen = set()
     for _kind, _col, _lab in leg_items:
         if _lab in _seen:
@@ -1679,7 +1731,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
             pass
         _mp = ax.get_position()
         cax = fig.add_axes([_mp.x1 + 0.012, _mp.y0, 0.018, _mp.height])
-        cb = fig.colorbar(pm, cax=cax, ticks=cb_ticks)
+        cb = fig.colorbar(pm, cax=cax, ticks=cb_ticks, extend=cb_extend)
         cb.set_label(cb_label, color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         cb.ax.tick_params(labelcolor='white', labelsize=9)
         try:
