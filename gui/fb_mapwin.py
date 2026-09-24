@@ -551,15 +551,20 @@ GLOBE_TIME_PAST_H = 72
 # The rail's ▶: loop playback across the BUILT frames, the satellite bar's
 # player shape re-expressed over globe pages. A consumer, never a producer:
 # playing flips through what is on disk and holds at gaps while the
-# background rota fills them; it never launches a build itself. While ▶
-# runs, globe_frames_wanted widens from the parked hour's neighbors to every
+# launcher fills them; it never launches a build itself. While ▶ runs,
+# globe_frames_wanted widens from the parked hour's neighbors to every
 # missing rung of the LOOP WINDOW — the last day, the SPC-style sweep —
-# newest hours first, so the loop grows back from now. The speed ladder
+# every third hour first (newest first), then the hours between, so the
+# loop spans the day early and gains frame rate after. The launcher builds
+# that list back to back as a reader's ask (_globe_loop_frames): it used to
+# wait for the refresh rota to go idle, which it never does, so the loop
+# never had a frame to play (2026-09-24). The speed ladder
 # stops at 4x: a flip ships a whole payload into the live page through
 # FB_LOAD, and asking for that eight times a second is asking the pane to
 # fall behind its own timer.
 GLOBE_LOOP_SPEEDS = ((1200, "1x"), (600, "2x"), (300, "4x"))
 GLOBE_LOOP_BACK_H = 24
+GLOBE_LOOP_FIRST_PASS_H = 3     # the build order's first pass: every 3rd hour
 
 # HOW FAR BEHIND NOW A PAGE MAY BE before the pane says so out loud.
 #
@@ -2609,16 +2614,8 @@ class MesoPanel(QWidget):
         now = datetime.now(timezone.utc)
         lo = now - timedelta(hours=self._globe_past_limit_h())
         if self._globe_playing:
-            base = self._globe_base_hour()
-            rungs = [base - timedelta(hours=h)
-                     for h in range(0, GLOBE_LOOP_BACK_H + 1,
-                                    GLOBE_TIME_STEP_H)]
-            # hour_served keeps the want honest: a parcel product's loop
-            # wants only its 3-hourly rungs, so no background build is ever
-            # spent on an hour that refuses
             return tuple((sub, t.strftime("%Y%m%d%H"))
-                         for t in rungs
-                         if lo <= t <= now and not served(sub, t))
+                         for t in self._globe_loop_rungs(sub, served, lo, now))
         # Parked: the next served hour out in each direction — the hourly
         # neighbor for most products, the next 3-hourly rung for a parcel
         # product (whose in-between hours decline).
@@ -2632,6 +2629,56 @@ class MesoPanel(QWidget):
                     out.append((sub, t.strftime("%Y%m%d%H")))
                     break
         return tuple(out)
+
+    def _globe_loop_rungs(self, sub, served, lo, now):
+        """The loop window's hours in BUILD order: every third hour of the
+        last day first, newest first, then the hours between them.
+
+        A frame costs about two minutes, so the order decides what ▶ can show
+        while you wait. Newest-first hourly spent the first eighteen minutes
+        on nine hours in a row, which barely moves. The 3-hourly pass covers
+        the whole day in the same time, and the fill pass then doubles and
+        triples the frame rate. hour_served keeps the want honest: a parcel
+        product's loop wants only its 3-hourly rungs, so no build is spent on
+        an hour that refuses."""
+        base = self._globe_base_hour()
+        hours = range(0, GLOBE_LOOP_BACK_H + 1, GLOBE_TIME_STEP_H)
+        coarse = [h for h in hours if h % GLOBE_LOOP_FIRST_PASS_H == 0]
+        fill = [h for h in hours if h % GLOBE_LOOP_FIRST_PASS_H != 0]
+        rungs = [base - timedelta(hours=h) for h in coarse + fill]
+        return [t for t in rungs if lo <= t <= now and not served(sub, t)]
+
+    def _globe_loop_size(self):
+        """How many hours a full lap of the loop window holds for the checked
+        product (the "of M" in the status line), or 0 when it has none."""
+        btn = self._checked()
+        sub = getattr(btn, "subcommand", None) if btn is not None else None
+        try:
+            import fb_meso_global
+            if not (sub and fb_meso_global.supports(sub)):
+                return 0
+            served = fb_meso_global.hour_served
+        except Exception:                                     # noqa: BLE001
+            return 0
+        now = datetime.now(timezone.utc)
+        lo = now - timedelta(hours=self._globe_past_limit_h())
+        return len(self._globe_loop_rungs(sub, served, lo, now))
+
+    def _globe_loop_status(self, n):
+        """The status line while ▶ runs: how much of the day has landed, and
+        that the rest is on its way rather than stuck."""
+        total = self._globe_loop_size()
+        self._globe_loop_said = n
+        if total and n >= total:
+            self.status.setText(f"▶ Looping all {n} hours of the last day.")
+            return
+        have = (f"▶ Looping {n} of {total} hours" if total else
+                f"▶ Looping {n} built hour{'s' if n != 1 else ''}")
+        self.status.setText(
+            have
+            + (" — holding until a second hour lands" if n < 2 else "")
+            + ". The rest build one at a time, about 2 min each: every "
+              "third hour first, then the hours between.")
 
     # -- ▶ loop playback over the built frames -----------------------------
     # A consumer of what is on disk, never a producer — ▶ arms the WANT
@@ -2672,12 +2719,13 @@ class MesoPanel(QWidget):
             t.timeout.connect(self._globe_play_tick)
             self._globe_play_timer = t
         t.start(GLOBE_LOOP_SPEEDS[self._globe_play_speed_idx][0])
-        n = len(self._globe_frames())
-        self.status.setText(
-            f"▶ Looping {n} built hour{'s' if n != 1 else ''}"
-            + ("" if n >= 2 else " — nothing to flip between yet")
-            + "; the missing hours of the last day build in the "
-              "background (🔁 Auto) and join the loop as they land.")
+        self._globe_loop_status(len(self._globe_frames()))
+        # ▶ is the ask: the launcher starts the first missing hour now
+        # instead of on its next minute tick. The player still builds
+        # nothing itself; the launcher's want-list step does.
+        kick = getattr(self._owner, "_globe_loop_frames", None)
+        if callable(kick):
+            QTimer.singleShot(0, lambda: kick(self))
         self._globe_play_tick()        # the first flip now, not a beat out
 
     def _globe_play_stop(self):
@@ -2719,6 +2767,8 @@ class MesoPanel(QWidget):
             self._globe_play_stop()
             return
         frames = sorted(self._globe_frames(), key=lambda f: f[0])
+        if len(frames) != getattr(self, "_globe_loop_said", None):
+            self._globe_loop_status(len(frames))   # an hour landed
         if not frames:
             return
         cur = (self._globe_when.strftime("%Y%m%d%H")

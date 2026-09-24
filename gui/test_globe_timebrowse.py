@@ -542,23 +542,107 @@ def test_deliberate_navigation_stops_the_loop(panel, monkeypatch):
 
 
 def test_playing_widens_the_want_to_the_last_day(panel, monkeypatch):
-    """Parked wants two neighbors; PLAYING wants the whole last day, newest
-    hours first, so the rota grows the loop back from now — and not one
-    rung of it past the clock."""
+    """Parked wants two neighbors; PLAYING wants the whole last day — every
+    third hour first, newest first, then the hours between — so at about two
+    minutes a frame the loop spans the day early and gains frame rate after.
+    Not one rung of it past the clock."""
     monkeypatch.setattr(panel, "show_globe", lambda p: True)
     panel._globe_play_toggle()
     try:
         want = panel.globe_frames_wanted()
         assert {sub for sub, _s in want} == {"wind300"}
         base = _base1()
-        expect = [_stamp(base - timedelta(hours=h)) for h in range(0, 25)]
+        order = ([h for h in range(0, 25) if h % 3 == 0]
+                 + [h for h in range(0, 25) if h % 3])
+        expect = [_stamp(base - timedelta(hours=h)) for h in order]
         assert [s for _sub, s in want] == expect, \
-            "the loop window is this hour and the 24 before it, newest first"
+            "the loop window is this hour and the 24 before it, 3-hourly first"
     finally:
         panel._globe_play_stop()
     # ...and stopping (still parked from the flip) narrows it back down
     if panel._globe_when is not None:
         assert len(panel.globe_frames_wanted()) <= 2
+
+
+def _loop_launcher(want, have=(), budget=False):
+    """A launcher stand-in for the ▶ loop's builder: a want list, the frames
+    on disk, a lane budget that refuses unless told otherwise, and a frame
+    slot that records each build and hands back its done-callback."""
+    import frostbyte_gui as G
+    self = SimpleNamespace(_globe_frame_proc=None, builds=[])
+    self._mapwin_globe_frame_path = lambda sub, stamp: (
+        "on-disk.html" if (sub, stamp) in have else None)
+    self._mapwin_globe_frame_build = lambda sub, stamp, done: \
+        self.builds.append((sub, stamp, done))
+    self._globe_auto_frames = lambda p, carried=False: \
+        G.WeatherLauncherApp._globe_auto_frames(self, p, carried)
+    self._globe_loop_frames = lambda p: \
+        G.WeatherLauncherApp._globe_loop_frames(self, p)
+    panel = SimpleNamespace(_globe_playing=True,
+                            globe_frames_wanted=lambda: tuple(want))
+    return G, self, panel
+
+
+def test_play_builds_past_the_budget_and_chains(monkeypatch):
+    """▶ is a reader's ask. The loop used to be built only by the refresh
+    rota's idle hand, and that rota is never idle, so the loop never had a
+    frame. A playing panel builds its first missing hour even when the lane
+    budget says no, and each landing starts the next at once."""
+    want = [("wind300", "2026091512"), ("wind300", "2026091509"),
+            ("wind300", "2026091506")]
+    have = {want[0]}
+    G, self, panel = _loop_launcher(want, have=have)
+    monkeypatch.setattr(G, "_may_start_lane", lambda **_k: False)
+    later = []
+    monkeypatch.setattr(G.QTimer, "singleShot",
+                        lambda _ms, fn: later.append(fn))
+    self._globe_loop_frames(panel)
+    assert [b[:2] for b in self.builds] == [want[1]], \
+        "a busy machine held the loop back, or it rebuilt an hour on disk"
+    have.add(want[1])
+    self.builds[-1][2]("built.html", "")        # the hour lands...
+    assert later, "a landing did not queue the next hour"
+    later.pop()()
+    assert [b[:2] for b in self.builds] == [want[1], want[2]]
+    # ...and a stopped loop builds nothing more
+    panel._globe_playing = False
+    self._globe_loop_frames(panel)
+    assert len(self.builds) == 2
+
+
+def test_a_failed_loop_hour_sits_out_a_cooldown(monkeypatch):
+    """One hour the archive cannot serve must not be rebuilt back to back
+    forever: the chain moves on to the next hour and leaves it alone."""
+    want = [("wind300", "2026091512"), ("wind300", "2026091509")]
+    G, self, panel = _loop_launcher(want)
+    later = []
+    monkeypatch.setattr(G.QTimer, "singleShot",
+                        lambda _ms, fn: later.append(fn))
+    self._globe_loop_frames(panel)
+    self.builds[-1][2]("", "behind the archive window")
+    later.pop()()
+    assert [b[:2] for b in self.builds] == want
+
+
+def test_the_parked_warm_still_asks_the_budget(monkeypatch):
+    """Only ▶ is carried. The parked neighbors are the rota's idle hand,
+    nobody asked for them, and a refused budget leaves them unbuilt."""
+    G, self, panel = _loop_launcher([("wind300", "2026091512")])
+    monkeypatch.setattr(G, "_may_start_lane", lambda **_k: False)
+    self._globe_auto_frames(panel)
+    assert self.builds == []
+
+
+def test_the_loop_builds_with_auto_off(monkeypatch):
+    """🔁 Auto governs the live refresh. It must not stop a loop someone
+    pressed ▶ on."""
+    import frostbyte_gui as G
+    want = [("wind300", "2026091512")]
+    _G, self, panel = _loop_launcher(want)
+    panel.globe_auto = SimpleNamespace(isChecked=lambda: False)
+    self._meso = panel
+    G.WeatherLauncherApp._globe_auto_tick(self)
+    assert [b[:2] for b in self.builds] == want
 
 
 def test_the_loop_reads_the_fan_stamp_ordered(tmp_path, monkeypatch):

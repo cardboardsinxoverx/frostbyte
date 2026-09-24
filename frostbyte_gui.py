@@ -22538,6 +22538,10 @@ class WeatherLauncherApp(QMainWindow):
         if that product is what the user is looking at."""
         import time
         panel = getattr(self, "_meso", None)
+        # A running ▶ loop is a reader's ask, so it does not wait on 🔁 Auto
+        # or for this rota to go idle. It has its own frame slot, so the live
+        # refresh below carries on beside it.
+        self._globe_loop_frames(panel)
         auto = getattr(panel, "globe_auto", None) if panel else None
         if auto is None or not auto.isChecked():
             return
@@ -22630,26 +22634,64 @@ class WeatherLauncherApp(QMainWindow):
                     pass    # the C++ half died first (app-teardown race)
         QTimer.singleShot(GLOBE_BUILD_DEADLINE_S * 1000, _reap)
 
-    def _globe_auto_frames(self, panel):
-        """Warm the time rail: with every live product fresh, build the
-        first missing neighbor frame the panel says it wants (its parked
-        product, one step either side). One at a time, on the frame slot —
-        a user's own step joins the same build rather than waiting behind
-        it (see _mapwin_globe_frame_build)."""
+    def _globe_auto_frames(self, panel, carried=False):
+        """Warm the time rail: build the first missing frame the panel says
+        it wants. One at a time, on the frame slot — a user's own step joins
+        the same build rather than waiting behind it (see
+        _mapwin_globe_frame_build).
+
+        Parked, this is the rota's idle hand (its parked product, one step
+        either side). CARRIED is the ▶ loop (_globe_loop_frames): someone
+        pressed play, so the budget is not asked and each landing starts the
+        next hour at once. An hour that failed sits out
+        GLOBE_FAIL_COOLDOWN_S, or one bad hour would be rebuilt back to back
+        forever."""
+        import time
         if getattr(self, "_globe_frame_proc", None) is not None:
             return                                   # one frame at a time
         want = getattr(panel, "globe_frames_wanted", None) if panel else None
         want = want() if callable(want) else ()
+        fails = getattr(self, "_globe_frame_fail", None)
+        if fails is None:
+            fails = self._globe_frame_fail = {}
+        now = time.time()
         for sub, stamp in want:
             if self._mapwin_globe_frame_path(sub, stamp):
                 continue                             # already on disk
-            # The most deferrable build the globe has: nobody asked for it.
-            # A reader's own step on the rail builds through the same slot
-            # without asking (a click has no tick to come back on).
-            if not _may_start_lane(who="globe"):
+            if fails.get((sub, stamp), 0.0) > now:
+                continue                             # failed lately
+            # Parked, the most deferrable build the globe has: nobody asked
+            # for it. A reader's own step on the rail, or a running ▶ loop,
+            # builds through the same slot without asking.
+            if not carried and not _may_start_lane(who="globe"):
                 return
-            self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
+
+            def _landed(path, err, key=(sub, stamp)):
+                if err or not path:
+                    fails[key] = time.time() + GLOBE_FAIL_COOLDOWN_S
+                    logging.warning("globe loop: %s @ %s failed (%s); "
+                                    "retry in %d min", key[0], key[1],
+                                    err or "no page", GLOBE_FAIL_COOLDOWN_S
+                                    // 60)
+                if carried:
+                    QTimer.singleShot(
+                        0, lambda: self._globe_loop_frames(panel))
+            self._mapwin_globe_frame_build(sub, stamp, _landed)
             return
+
+    def _globe_loop_frames(self, panel):
+        """The ▶ loop's builder: while the panel plays, build the missing
+        hours of its window back to back (panel.globe_frames_wanted says
+        which, in build order).
+
+        It used to be the refresh rota's idle hand, and that rota is never
+        idle, so in practice no loop frame was ever built and ▶ sat at "0
+        built hours". Pressing play is the ask: it goes past the lane
+        budget, whether or not 🔁 Auto is on. One frame costs a nice-10
+        subprocess about two minutes and a gigabyte while it runs."""
+        if getattr(panel, "_globe_playing", False) is not True:
+            return
+        self._globe_auto_frames(panel, carried=True)
 
     def _globe_auto_done(self, sub, code):
         proc = getattr(self, "_globe_auto_proc", None)
