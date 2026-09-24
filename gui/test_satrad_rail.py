@@ -713,13 +713,18 @@ def test_the_frostbyte_microwave_bird_is_a_pass_gallery_too():
         assert "--source" not in cmd and "--frames" not in cmd
 
 
-def test_the_frostbyte_microwave_menu_wears_the_stoplight_too():
+def test_the_frostbyte_microwave_menu_wears_the_stoplight_too(tmp_path,
+                                                              monkeypatch):
     """Each FrostByte Microwave product wears the stoplight of its newest
-    landed pass over the storm, whichever sensor flew it (mw_raw.py
-    availability); a product with none is dimmed, not locked."""
+    pass over the storm, whichever sensor flew it; a product with none is
+    dimmed, not locked. What the gallery has DRAWN outranks the landed-files
+    probe: a posted-but-undrawn pass once painted a dot green over a gallery
+    whose newest card was 9.6 h old."""
     import sector_map as SM
+    import mw_raw
     from datetime import datetime, timedelta, timezone
     from PyQt6.QtCore import Qt
+    monkeypatch.setattr(mw_raw, "CACHE_DIR", str(tmp_path))
     win = window()
     win.sat_bird.setCurrentText("FrostByte Microwave")
     _settle(50)
@@ -752,6 +757,21 @@ def test_the_frostbyte_microwave_menu_wears_the_stoplight_too():
     assert "MetOp-C MHS" in item.toolTip() and item.isEnabled()
     none = win.sat_product.model().item(at("23"))
     assert none.isEnabled() and "No pass" in none.toolTip()
+    assert "estimate" in item.toolTip(), "a landed-only pass says so"
+    # The gallery drew color89's newest pass 9.6 h ago; a newer pass has
+    # landed but is not drawn: the dot follows the gallery.
+    import json as _json
+    folder = tmp_path / "renders" / "ep172026" / "minimal" / "color89"
+    folder.mkdir(parents=True)
+    (folder / "wsfm_x.json").write_text(_json.dumps(
+        {"time": ago(9.6), "platform": "wsfm", "platform_label": "WSF-M",
+         "sensor": "MWI"}))
+    win._fbmw_avail["color89"] = {"time": ago(1.5), "label": "GOSAT-GW",
+                                  "sensor": "AMSR3"}
+    win._apply_fbmw_availability()
+    assert dot("color89") == SM.mw_age_color(9.6).upper()
+    tip = win.sat_product.model().item(at("color89")).toolTip()
+    assert "WSF-M MWI" in tip and "newer GOSAT-GW AMSR3" in tip
     win.sat_bird.setCurrentText("Himawari-9")
     _settle(50)
     assert win.sat_fbmw_key.isHidden()

@@ -29661,10 +29661,33 @@ class WeatherLauncherApp(QMainWindow):
     def _apply_fbmw_availability(self):
         """Paint each FrostByte Microwave product's dot and tooltip. Nothing
         is locked: a product with no landed pass is dimmed and says so, and
-        the gallery will still look."""
+        the gallery will still look.
+
+        THE DOT IS WHAT THE GALLERY SHOWS. The newest pass FrostByte has
+        actually drawn for a product (mw_raw.drawn_latest, read off the render
+        cache on every repaint) outranks the landed-files probe: a pass whose
+        files are posted but not yet drawn -- or that turns out to hold no
+        data over the storm -- painted the dot green over a gallery whose
+        newest card was 9.6 h old. The probe only speaks for a product with
+        nothing drawn yet, and its tooltip says it is an estimate."""
         if self._current_region() != "fbmw_floater":
             return
-        avail = getattr(self, "_fbmw_avail", None)
+        landed = getattr(self, "_fbmw_avail", None)
+        storm = self._selected_storm_arg()
+        drawn = {}
+        # An ATCF id only (what the rail hands over): resolving a name is a
+        # network call, and this repaints on the GUI thread once a minute.
+        if storm and re.match(r"^[A-Za-z]{2}\d{6}$", storm):
+            try:
+                import mw_raw
+                drawn = mw_raw.drawn_latest(storm.lower())
+            except Exception:                                # noqa: BLE001
+                drawn = {}
+        avail = None if landed is None and not drawn else dict(landed or {})
+        for code, row in drawn.items():
+            newer = (avail or {}).get(code)
+            avail[code] = dict(row, newer=newer
+                               if newer and newer["time"] > row["time"] else None)
         model = self.sat_product.model()
         try:
             import mw_gpm
@@ -29687,10 +29710,17 @@ class WeatherLauncherApp(QMainWindow):
                 continue
             if row:
                 item.setForeground(QColor(C("text")))
-                item.setToolTip(
-                    f"Newest pass: {row['label']} {row['sensor']} at "
-                    f"{row['time'][11:16]} UTC {row['time'][:10]} "
-                    f"({self._mw_age_str(row['time'])} ago).")
+                tip = (f"Newest pass: {row['label']} {row['sensor']} at "
+                       f"{row['time'][11:16]} UTC {row['time'][:10]} "
+                       f"({self._mw_age_str(row['time'])} ago)")
+                if not row.get("drawn"):
+                    tip += " -- landed, not drawn yet (an estimate)"
+                nw = row.get("newer")
+                if nw:
+                    tip += (f".\nA newer {nw['label']} {nw['sensor']} pass "
+                            f"({nw['time'][11:16]} UTC) has landed and is "
+                            f"being drawn")
+                item.setToolTip(tip + ".")
             else:
                 item.setForeground(QColor(C("text_faint")))
                 needs_pps = code in ("89H", "89pct", "color89", "37H", "37pct",

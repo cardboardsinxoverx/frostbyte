@@ -361,16 +361,49 @@ def find_passes(sid, hours=30, platforms=None, now=None, margin_km=150.0,
                                now=now - timedelta(hours=hours), step_s=30,
                                margin_km=margin_km + moved)
     out = []
+    tles = T._load_tle_cache()
     for p in raw:
         t = p["closest"]
         if t > now - timedelta(minutes=8):
             continue              # not on the bucket yet (~6 min latency)
         lat, lon = center_at(track, t, fallback=here)
+        # The prediction measured against the storm's MID-WINDOW position;
+        # re-measure against where it was at the pass. A pass that could not
+        # reach the core is dropped here rather than downloaded to find out.
+        d = _pass_miss_km(T, tles, p["platform"], t, track, (lat, lon))
+        half = (T.PLATFORM_TLE.get(p["platform"]) or {}).get("swath_km", 1500) / 2
+        if d is not None and d > half + margin_km:
+            continue
         out.append(dict(platform=p["platform"], closest=t, lat=lat, lon=lon,
-                        min_dist_km=p["min_dist_km"],
+                        min_dist_km=round(d, 1) if d is not None
+                        else p["min_dist_km"],
                         label=platform_label(p["platform"])))
     out.sort(key=lambda p: p["closest"], reverse=True)
     return out
+
+
+def _pass_miss_km(T, tles, platform, t, track, fallback):
+    """Closest the sub-satellite track came to the storm (at ITS position
+    at each instant) within 4 minutes of `t`, in km -- or None when the
+    platform's TLE is not to hand."""
+    try:
+        import ephem
+        norad = (T.PLATFORM_TLE.get(platform) or {}).get("norad")
+        tle = T._get_tle(norad, cache=tles) if norad else None
+        if tle is None:
+            return None
+        body = ephem.readtle(*tle)
+    except Exception:                                        # noqa: BLE001
+        return None
+    best = None
+    for k in range(-24, 25):
+        tt = t + timedelta(seconds=10 * k)
+        body.compute(ephem.Date(tt))
+        slat, slon = center_at(track, tt, fallback=fallback)
+        d = _km(slat, slon, math.degrees(body.sublat),
+                math.degrees(body.sublong))
+        best = d if best is None or d < best else best
+    return best
 
 
 def _km(lat1, lon1, lat2, lon2):
@@ -1189,6 +1222,33 @@ def _landed(p):
         return bool(mw_gpm.files_for_pass(p["platform"], t))
     except Exception:                                        # noqa: BLE001
         return False
+
+
+def drawn_latest(sid, products=None):
+    """{product: {time, label, sensor}} of the newest pass FrostByte has
+    actually DRAWN for each product (any look) -- what the gallery shows. A
+    directory listing and one small JSON read per product."""
+    base = os.path.join(CACHE_DIR, "renders", sid.lower())
+    out = {}
+    for look in ("minimal", "broadcast"):
+        for prod in (products or PRODUCTS):
+            folder = os.path.join(base, look, prod)
+            try:
+                metas = [n for n in os.listdir(folder) if n.endswith(".json")]
+            except OSError:
+                continue
+            for n in metas:
+                try:
+                    with open(os.path.join(folder, n)) as fh:
+                        m = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                t = str(m.get("time") or "")
+                if t and (prod not in out or t > out[prod]["time"]):
+                    out[prod] = {"time": t, "platform": m.get("platform", ""),
+                                 "label": m.get("platform_label", ""),
+                                 "sensor": m.get("sensor", ""), "drawn": True}
+    return out
 
 
 def availability(sid, hours=36, products=None):
