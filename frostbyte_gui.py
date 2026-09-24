@@ -3881,6 +3881,16 @@ MODEL_CANNOT["GEFS Ensemble"] |= frozenset({"rh300"})
 for _m in ("ICON", "GDPS", "RDPS"):
     MODEL_CANNOT[_m] |= DUST_CMDS
 del _m
+# THE MET OFFICE'S GLOBAL MODEL, a row of its own because it splits every one
+# of the sets above differently. It is a global like the rest -- no profile
+# stack, no resolved convection -- and posts no ceiling. But it DOES post a
+# screen-level visibility and a 10 m gust, so the fog and gust charts draw;
+# its convective rain comes only as an instantaneous RATE, so there is no
+# convective total; and the dust pair is our gap, as on the three above
+# (forecast_maps _DUST_NO_KINDS). Checked against the bucket, 2026-09-24.
+MODEL_CANNOT["UKMET"] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                         | HRRR_FIELD_CMDS | CEIL_CMDS | CPRECIP_CMDS
+                         | DUST_CMDS)
 
 # THE SEASONAL MODEL, which ends up with the shortest gap list of any global
 # on this row -- not what a 1 degree model looks like from the outside. Three
@@ -3909,7 +3919,7 @@ MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
-                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
+                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "UKMET", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
                     "ECMWF AIFS", "RRFS Ensemble",
                     # last: it reaches furthest of anything here and resolves
@@ -4015,6 +4025,13 @@ GAP_WHY_PAIR = {
         "data posts that as separate rain and snow parts this suite does not "
         "read — the gap is ours as much as the feed's. Its total precip "
         "charts all draw.",
+    # ...and the UKMET, which posts its convective rain as an instantaneous
+    # rate and never as an accumulation. "Does not carry" would be untrue
+    # about it too.
+    ("cprecip", "UKMET"):
+        "{product} is a convective precipitation TOTAL, and the Met Office's "
+        "open data posts convective rain only as an instantaneous rate, "
+        "never accumulated. Its total precip charts all draw.",
     # THE ECMWF'S HABOOB is the one haboob gap that is not about the gust:
     # the IFS posts 10fg and its plain dust chart draws. What it has none of
     # is a reflectivity for the storm-proximity gate, which is what
@@ -4040,7 +4057,7 @@ _DUST_OURS = ("{product} is gated on the run's own surface gust, and the "
               "suite has no road to on that feed is the rest of the set the "
               "dust charts need beside it, so the gap is ours and not the "
               "model's.")
-for _m in ("ICON", "GDPS", "RDPS"):
+for _m in ("ICON", "GDPS", "RDPS", "UKMET"):
     for _c in DUST_CMDS:
         GAP_WHY_PAIR[(_c, _m)] = _DUST_OURS
 del _m, _c
@@ -4152,7 +4169,7 @@ US_OCONUS_SECTORS = {
 # Hawaii at the top of the list, which is what these sectors were added for).
 # Everything else in the model row is CONUS-gridded, and the engine refuses
 # it in words -- see forecast_maps._apply_sector.
-US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "UKMET", "GEFS Ensemble",
                     "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
                     "FrostByte Blend")
 # ...and the RRFS, on the three that are one of its domains. The overview
@@ -25490,6 +25507,10 @@ class WeatherLauncherApp(QMainWindow):
                                 "ICON": 180,
                                 # Canada's global and regional models
                                 "GDPS": 240, "RDPS": 84,
+                                # the Met Office's global model, off its AWS
+                                # open data (CC BY-SA 4.0, credited on the
+                                # chart): 00/12Z to F168
+                                "UKMET": 168,
                                 # the 31-member mean (NOMADS geavg/gespr)
                                 "GEFS Ensemble": 384,
                                 # Canada's 21 members, mean and spread worked
@@ -30899,6 +30920,7 @@ class WeatherLauncherApp(QMainWindow):
                        "HRRR": "hrrr", "RRFS": "rrfs",
                        "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                       "UKMET": "ukmo",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs"}
@@ -31395,6 +31417,7 @@ class WeatherLauncherApp(QMainWindow):
                      "HRRR": "hrrr", "RRFS": "rrfs",
                      "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
                      "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                     "UKMET": "ukmo",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
@@ -32137,6 +32160,12 @@ class WeatherLauncherApp(QMainWindow):
                  "(00/12Z runs). Upper air with vertical velocity, surface, "
                  "precip, gusts, sky, snow depth; no PWAT, visibility or "
                  "parcel products"),
+        "UKMET": ("UKMET — the Met Office's global model, 10 km: 0–168 h "
+                  "(hourly to F54, 3-hrly to F144, 6-hrly after; 00/12Z "
+                  "runs). Upper air with vertical velocity, surface, precip, "
+                  "gusts, sky, visibility; no PWAT, snow, ceiling, "
+                  "convective precip, dust or parcel products. Crown "
+                  "copyright, CC BY-SA 4.0 — credited on every chart"),
         "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
                  "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
         "CFS": ("CFS v2 — NCEP's SEASONAL model at its 6-hourly resolution: "

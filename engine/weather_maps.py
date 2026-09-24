@@ -2537,6 +2537,7 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # off and puts it back (fb_watermark.set_visible, from fb_banner._wear),
     # so it is drawn here rather than inside the per-look draw.
     _draw_tamper_furniture(fig, ax)
+    _draw_data_credit(fig, ax)
     out = _draw_map_look(fig, title, date_str, x0, width, badge_text, accent,
                          ax, stamp)
     # Capture this map's georeference (click-inspect + GIS export) while the
@@ -2546,6 +2547,29 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     # moment it is written; see _twin_geo_sidecar.
     _stash_geo(fig, ax)
     return out
+
+
+def _draw_data_credit(fig, ax):
+    """The license credit CREDIT_HOOK names, once, in the map's bottom-right
+    corner -- on the MAP rather than in the header, so both looks carry it
+    and the look swap never lifts it off."""
+    if CREDIT_HOOK is None:
+        return
+    try:
+        text = CREDIT_HOOK()
+    except Exception as e:                           # noqa: BLE001
+        logging.warning(f"Credit hook failed: {e}")
+        return
+    if not text:
+        return
+    kw = dict(fontsize=7.5, color='white', ha='right', va='bottom',
+              zorder=11, path_effects=[pe.Stroke(linewidth=2.0,
+                                                 foreground='black'),
+                                       pe.Normal()])
+    if ax is not None:
+        ax.text(0.995, 0.006, text, transform=ax.transAxes, **kw)
+    else:
+        fig.text(0.995, 0.004, text, **kw)
 
 
 def _draw_map_look(fig, title, date_str, x0, width, badge_text, accent, ax,
@@ -11344,6 +11368,13 @@ FORECAST_MINUTE = 0
 # tables cannot stamp a run on someone else's analysis chart; reset_engine()
 # takes it back off.
 RUN_STAMP_HOOK = None
+# THE DATA CREDIT a model's license requires on every image drawn from it --
+# the Met Office's global model is CC BY-SA 4.0 and has to be credited as
+# Crown copyright. A hook for RUN_STAMP_HOOK's reason (the engine knows its
+# model; this module draws the header) and installed the same way, from an
+# engine's main(), so reset_engine() takes it back off. Returns the text or
+# None; draw_glass_map_header puts it in the map's bottom-right corner.
+CREDIT_HOOK = None
 # One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
 # high-res SURFACE tier actually blended over GFS on the current render (global-
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
@@ -24166,7 +24197,7 @@ _ENGINE_HOOKS = (
     'DRAW_ORIGIN',
     'DRAW_TEMP_STAMPS',
     'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
-    '_ICON_VALID_DT', 'RUN_STAMP_HOOK',
+    '_ICON_VALID_DT', 'RUN_STAMP_HOOK', 'CREDIT_HOOK',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
     'UA_EXTRA_TIERS', 'SFC_EXTRA_TIERS',
 )
