@@ -452,6 +452,20 @@ class Collector:
 
 
     # -- the map itself, for --vector-map ------------------------------------
+    @staticmethod
+    def carries(fa):
+        """Whether feature() takes this artist out of the picture: a
+        visible, unfilled line layer with a color. Cheap -- no geometry is
+        read -- so a caller holding the layers already (radar_nexrad's map
+        memo) can hide exactly what feature() would have."""
+        import numpy as np
+        if getattr(fa, "_feature", None) is None or not fa.get_visible():
+            return False
+        fc = fa.get_facecolor()
+        if len(fc) and float(np.asarray(fc)[..., 3].max()) > 0:
+            return False
+        return bool(len(fa.get_edgecolor()))
+
     def feature(self, fa):
         """A line layer of the map (county lines, state lines and coasts,
         roads -- a cartopy FeatureArtist with no fill) as polylines in frame
@@ -460,15 +474,10 @@ class Collector:
         None when this artist is not one to carry."""
         import numpy as np
         from shapely.geometry import box as sbox
-        feat = getattr(fa, "_feature", None)
-        if feat is None or not fa.get_visible():
+        if not self.carries(fa):
             return None
-        fc = fa.get_facecolor()
-        if len(fc) and float(np.asarray(fc)[..., 3].max()) > 0:
-            return None
+        feat = fa._feature
         ec = fa.get_edgecolor()
-        if not len(ec):
-            return None
         ax = self.ax
         x0, x1 = ax.get_xlim()
         y0, y1 = ax.get_ylim()

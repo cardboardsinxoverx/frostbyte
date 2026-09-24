@@ -290,6 +290,49 @@ def draw_terrain_shading(ax, extent=None, strength=0.65, zorder=1.5,
     # stitched on a continuous axis, which PlateCarree handles via e > 180.
     if e <= w:
         e += 360.0
+    if KEEP_SHADE and not isinstance(ax.projection, ccrs.PlateCarree):
+        try:
+            return _imshow_warped(ax, rgba, (w, e, s, n), key, zorder)
+        except Exception as exc:                         # noqa: BLE001
+            logging.info(f"topo: warp memo skipped ({exc})")
     return ax.imshow(rgba, origin='upper', extent=(w, e, s, n),
                      transform=ccrs.PlateCarree(), zorder=zorder,
+                     interpolation='bilinear')
+
+
+def _imshow_warped(ax, rgba, extent, key, zorder):
+    """GeoAxes.imshow's reprojection of the overlay, done here so the next
+    frame of the same window can reuse it. Every frame of a NEXRAD loop
+    (azimuthal equidistant about the site) re-warped the same hillshade into
+    the same window, ~1 s a frame (2026-09-24). The steps are cartopy's own
+    (0.25: flip to 'lower', warp_array at its regrid shape, the masked-RGBA
+    workaround), so the picture is the one imshow would have drawn. One
+    entry, cleared with _SHADE_MEMO: only while KEEP_SHADE is on."""
+    import cartopy.crs as ccrs
+    target_extent = ax.get_extent(ax.projection)
+    shape = ax._regrid_shape_aspect(750, target_extent)
+    wkey = (key, ax.projection.proj4_init,
+            tuple(round(float(v), 3) for v in target_extent),
+            tuple(np.atleast_1d(shape).tolist()))
+    hit = _SHADE_MEMO.get(wkey)
+    if hit is None:
+        from cartopy.img_transform import warp_array
+        img, wext = warp_array(rgba[::-1], source_proj=ccrs.PlateCarree(),
+                               source_extent=extent,
+                               target_proj=ax.projection, target_res=shape,
+                               target_extent=target_extent,
+                               mask_extrapolated=True)
+        if np.ma.is_masked(img) and len(img.shape) > 2:
+            old = img
+            img = np.ones(old.shape[:2] + (4,), dtype=old.dtype)
+            img[:, :, :3] = old[:, :, :3]
+            img[:, :, 3] = old[:, :, 3]
+            img[np.any(old[:, :, :3].mask, axis=2), 3] = 0
+        hit = (img, tuple(wext))
+        for k in [k for k in _SHADE_MEMO if len(k) == 4]:
+            del _SHADE_MEMO[k]           # one warped window at a time
+        _SHADE_MEMO[wkey] = hit
+    img, wext = hit
+    return ax.imshow(img, origin='lower', extent=wext,
+                     transform=ax.projection, zorder=zorder,
                      interpolation='bilinear')

@@ -43,6 +43,7 @@ import logging
 import argparse
 import contextlib
 import subprocess
+import threading
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -944,12 +945,17 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                     with contextlib.suppress(Exception):
                         fb_databar.draw_on_axes(ax, title_top, title_bot,
                                                 h_in=bar_in)
-        fig.savefig(out_path, dpi=dpi, facecolor='black')
+        # A panel frame (layers_to) is a local cache slot, not a product:
+        # zlib's fastest level, ~0.45 s a frame over its three PNGs for a
+        # quarter more disk (2026-09-24), and no slower to decode.
+        png = PANEL_PNG if layers_to else None
+        fig.savefig(out_path, dpi=dpi, facecolor='black', pil_kwargs=png)
         if spec is not None:
             import nexrad_overlay
             nexrad_overlay.write(spec, overlay_to)
         if layers_to and pstyle['key'] in THRESHOLD_KEYS:
-            _save_layers(fig, ax, data_mesh, pstyle, layers_to, dpi)
+            _save_layers(fig, ax, data_mesh, pstyle, layers_to, dpi,
+                         pil_kwargs=png)
     else:
         if pstyle['key'] == 'hhc':
             _hhc_legend(ax)
@@ -1076,12 +1082,9 @@ def _collect_map(ov, ax, frame):
     layer its window shares (see render_ppi's vector_map)."""
     import nexrad_overlay as no
     from cartopy.mpl.feature_artist import FeatureArtist
-    layers = []
-    for c in list(ax.collections):
-        if isinstance(c, FeatureArtist):
-            layer = ov.feature(c)
-            if layer is not None:
-                layers.append(layer)
+    fas = [c for c in list(ax.collections)
+           if isinstance(c, FeatureArtist) and no.Collector.carries(c)]
+    layers = _map_layers(ov, ax, frame, fas)
     towns = []
     gaz = no.gazetteer()
     if gaz is not None:
@@ -1096,7 +1099,107 @@ def _collect_map(ov, ax, frame):
     ov.spec["basemap"] = no.write_basemap(body, frame)
 
 
-def _save_layers(fig, ax, mesh, pstyle, frame, dpi):
+# The map's line work, projected, per window (_map_layers). Bump the epoch
+# when nexrad_overlay.Collector.feature changes what a layer holds: a memo
+# the old code wrote would otherwise answer for the new.
+_MAP_MEMO_EPOCH = 1
+_MAP_MEMO_KEEP = 24
+_MAP_MEMO = {}
+
+
+def _map_layers_key(ov, ax, fas):
+    """What a window's projected line work depends on: the projection, the
+    window, where it lands in the frame's pixels, and each layer's source
+    and style. Anything else changed misses the memo."""
+    import hashlib
+    import shapely
+    h = hashlib.sha1()
+
+    def put(*parts):
+        h.update(repr(parts).encode())
+    put(_MAP_MEMO_EPOCH, ax.projection.proj4_init,
+        tuple(round(v, 3) for v in (*ax.get_xlim(), *ax.get_ylim())),
+        ov.W, ov.H, np.round(ax.transData.get_matrix(), 6).tolist())
+    for fa in fas:
+        feat = fa._feature
+        scaler = getattr(feat, "scaler", None)
+        put(type(feat).__name__, getattr(feat, "category", None),
+            getattr(feat, "name", None), getattr(scaler, "scale", None),
+            getattr(feat, "crs", None) and feat.crs.proj4_init,
+            np.asarray(fa.get_edgecolor()).round(4).tolist(),
+            np.asarray(fa.get_linewidth()).ravel().round(4).tolist(),
+            repr(fa.get_linestyle()), fa.get_zorder())
+        geoms = getattr(feat, "_geoms", None)
+        if geoms is not None:
+            # A ShapelyFeature (the roads) has no name: its geometry is it.
+            h.update(b"".join(shapely.to_wkb(np.asarray(geoms, dtype=object))
+                              if len(geoms) else [b""]))
+    return h.hexdigest()[:20]
+
+
+def _map_layers(ov, ax, frame, fas):
+    """Collector.feature over `fas`, memoized. The line work is the same
+    geography scan after scan, and projecting it -- every county, state
+    line, coast and road through cartopy, then back into frame pixels --
+    was 10 of a frame's 13 seconds (profiled 2026-09-24, KHTX at pane-h
+    850), paid again for all 24 frames of a loop that share one map. Kept
+    in memory for the rest of this process and on disk beside the site's
+    product folders, so a catch-up's one new scan and the other panes of a
+    dual or quad view find it too. The artists are hidden either way,
+    exactly as feature() hides them."""
+    key = _map_layers_key(ov, ax, fas)
+    layers = _MAP_MEMO.get(key)
+    memo = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(frame))), f"_maplayers_{key}.json")
+    if layers is None:
+        with contextlib.suppress(OSError, ValueError):
+            with open(memo, encoding="utf-8") as f:
+                got = json.load(f)
+            if isinstance(got, list):
+                layers = got
+                with contextlib.suppress(OSError):
+                    os.utime(memo)
+    if layers is not None:
+        ov.hidden.extend(fas)
+    else:
+        layers = [lay for lay in map(ov.feature, fas) if lay is not None]
+        with contextlib.suppress(OSError):
+            tmp = memo + f".{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(layers, f, separators=(",", ":"))
+            os.replace(tmp, memo)
+            _prune_map_memos(os.path.dirname(memo))
+    _MAP_MEMO[key] = layers
+    return layers
+
+
+def _prune_map_memos(d):
+    """The newest few window memos stay (a site's aspects and pane heights
+    each have their own); the rest, and temp files a killed write left,
+    go."""
+    now = time.time()
+    memos = []
+    for f in os.listdir(d):
+        if not f.startswith("_maplayers_"):
+            continue
+        p = os.path.join(d, f)
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            continue
+        if f.endswith(".tmp"):
+            if now - mt > _STALE_TEMP_S:
+                with contextlib.suppress(OSError):
+                    os.remove(p)
+        else:
+            memos.append((mt, p))
+    memos.sort()
+    for _mt, p in memos[:-_MAP_MEMO_KEEP]:
+        with contextlib.suppress(OSError):
+            os.remove(p)
+
+
+def _save_layers(fig, ax, mesh, pstyle, frame, dpi, pil_kwargs=None):
     """The frame's two threshold layers (render_ppi's `layers_to`), saved
     from the very figure the frame was, so they register pixel for pixel.
     A scan with no echoes to draw gets an echo-free layer identical to the
@@ -1105,7 +1208,8 @@ def _save_layers(fig, ax, mesh, pstyle, frame, dpi):
     clear_p, idx_p = nexrad_tools.layer_paths(frame)
     if mesh is not None:
         mesh.set_visible(False)
-    fig.savefig(clear_p + ".tmp.png", dpi=dpi, facecolor='black')
+    fig.savefig(clear_p + ".tmp.png", dpi=dpi, facecolor='black',
+                pil_kwargs=pil_kwargs)
     # The gray is the gate's VALUE, not its color bin (the reflectivity bins
     # are 5 dBZ wide and the reader's floor moves by 1): 254 levels across
     # the table's span (index_scale), 255 past the top, 0 no echo.
@@ -1129,7 +1233,8 @@ def _save_layers(fig, ax, mesh, pstyle, frame, dpi):
         mesh.set_norm(Normalize(lo, lo + 254 * step))
         mesh.set_antialiased(False)
         mesh.set_visible(True)
-    fig.savefig(idx_p + ".tmp.png", dpi=dpi, facecolor='black')
+    fig.savefig(idx_p + ".tmp.png", dpi=dpi, facecolor='black',
+                pil_kwargs=pil_kwargs)
     os.replace(clear_p + ".tmp.png", clear_p)
     os.replace(idx_p + ".tmp.png", idx_p)
 
@@ -1287,6 +1392,7 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
 # the loop deepens behind it. A product already rendered replays instantly.
 # --------------------------------------------------------------------------
 PANEL_DPI = 115          # ~1150 px — pane-sized, and ~2/3 the render cost
+PANEL_PNG = {"compress_level": 1}   # render_ppi: a panel frame's PNGs
 PANE_SCREEN_DPI = 96     # what an inch of a pane-drawn frame is on screen
 
 
@@ -1356,7 +1462,7 @@ def _say(tag, *parts):
 
 def panel(icao, code, n, wwa=True, counties=True, view_km=None,
           threshold=None, aspect=1.0, pane_h=None, overlay=False,
-          vector_map=False):
+          vector_map=False, jobs=1):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -1373,7 +1479,9 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     every product. `threshold` is render_ppi's floor. `overlay` asks for
     frames whose labels, polygons, scale and bar ride beside them as data
     (render_ppi's overlay_to) -- for a GUI that draws them itself, and
-    `vector_map` the map's lines and towns as well (render_ppi's)."""
+    `vector_map` the map's lines and towns as well (render_ppi's). `jobs`
+    renders the loop behind its newest frame in that many forked workers
+    (_panel_render)."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
@@ -1413,6 +1521,11 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     # current in seconds and the loop deepens backward behind it. Only their
     # scans are fetched.
     ready = []
+    # The warnings are asked for alongside the scans rather than after them
+    # -- the feed is a second or two of its own -- but only once a scan has
+    # come in: a lane whose every download failed has nothing to draw them
+    # on, and must not pull the national feed to find that out.
+    wwa_job = None
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
         paths = {}
@@ -1426,6 +1539,9 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
                 except Exception as e:                   # noqa: BLE001
                     log.warning("fetch failed: %s", e)
                     failed = failed or e
+                    continue
+                if wwa_job is None and wwa and _HAVE_WWA:
+                    wwa_job = _start_wwa_fetch(icao)
         ready = [(valid, paths[k], out)
                  for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
         if not ready:
@@ -1433,37 +1549,93 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
                  f"{len(todo)} new scans but would not serve them "
                  f"({_fetch_why(failed)})")
 
-    # Warnings only for frames that will actually be drawn, and only where
-    # the NWS issues any: fetch_alerts resolves the national feed's zone
-    # products before it can filter by place, so a replay-only lane, or a
-    # site abroad, would pay all of that for nothing. An empty list rather
-    # than None tells render_ppi not to go and fetch them itself.
+    # Warnings only for frames that will actually be drawn: a replay-only
+    # lane never asks. An empty list rather than None tells render_ppi not
+    # to go and fetch them itself.
     wwa_alerts = None
-    if ready and wwa and _HAVE_WWA:
-        _lat, _lon = SITES[icao][2], SITES[icao][3]
-        extent = _degree_extent(_lat, _lon, 230.0)
-        wwa_alerts = []
-        if wwa_overlay.nws_alerts_can_reach(extent):
-            try:
-                wwa_alerts, _ = wwa_overlay.fetch_alerts(
-                    extent, winter=True, tiers=WWA_TIERS)
-            except Exception as e:                       # noqa: BLE001
-                log.warning("WWA fetch failed (%s); frames render without.",
-                            e)
-                wwa_alerts = []
+    if wwa_job is not None:
+        wwa_alerts = wwa_job() if ready else []
 
     panel_view_km = view_km
     if ready:
         with contextlib.suppress(OSError):
             write_table(icao, code)
-    for k, (valid, nids, out) in enumerate(reversed(ready)):
-        _say("PANEL_NOTE", f"rendering {k + 1}/{len(ready)}…")
+    with _loop_caches():
+        served += _panel_render(icao, code, ready, panel_view_km, wwa,
+                                wwa_alerts, counties, threshold, aspect,
+                                pane_h, overlay, vector_map, jobs=jobs)
+    # The pane holds every frame just spoken, and decodes them lazily.
+    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
+    _say("PANEL_DONE", len(served))
+    return len(served)
+
+
+def _start_wwa_fetch(icao):
+    """The site's warnings, fetched on a thread from now: returns a call
+    that waits for them ([] on failure, or where the NWS issues none --
+    fetch_alerts reads the national feed, so a site abroad would pay for
+    it and keep nothing)."""
+    _lat, _lon = SITES[icao][2], SITES[icao][3]
+    extent = _degree_extent(_lat, _lon, 230.0)
+    if not wwa_overlay.nws_alerts_can_reach(extent):
+        return lambda: []
+    box = {}
+
+    def work():
+        try:
+            box["alerts"], _ = wwa_overlay.fetch_alerts(
+                extent, winter=True, tiers=WWA_TIERS)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA fetch failed (%s); frames render without.", e)
+    t = threading.Thread(target=work, name="panel-wwa", daemon=True)
+    t.start()
+
+    def wait():
+        t.join()
+        return box.get("alerts") or []
+    return wait
+
+
+@contextlib.contextmanager
+def _loop_caches():
+    """Keep what the frames of one loop share -- the terrain overlay and its
+    warp into the site's projection (fb_topo.KEEP_SHADE) -- while the loop
+    renders, and let it go after (weather_maps._keep_frame_caches' rule: a
+    long-lived process must not carry them on)."""
+    try:
+        import fb_topo
+    except ImportError:                                  # pragma: no cover
+        yield
+        return
+    was = fb_topo.KEEP_SHADE
+    fb_topo.KEEP_SHADE = True
+    try:
+        yield
+    finally:
+        fb_topo.KEEP_SHADE = was
+        if not was:
+            fb_topo._SHADE_MEMO.clear()
+
+
+def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
+                  counties, threshold, aspect, pane_h, overlay, vector_map,
+                  jobs=1):
+    """panel()'s renders, newest scan first: each frame spoken as it lands.
+    Returns the paths drawn.
+
+    The newest frame is always drawn here, first: it is the picture the
+    pane is waiting on, and drawing it fills everything the rest of the
+    loop shares -- the road shields, the terrain warp, the map memo. With
+    `jobs` > 1 the rest are then drawn by that many workers forked off this
+    process, which inherit all of that warm (a 24-scan loop was ~50 s one
+    at a time after its first frame). Only this process speaks: a worker
+    hands its frame back and the lines stay whole."""
+    tasks = list(reversed(ready))
+    n = len(tasks)
+    served = []
+
+    def one(valid, nids, out):
         tmp = out + ".tmp.png"
-        # The window is settled by the first scan that can name one and then
-        # imposed on the rest, so the frames of one loop are registered pixel
-        # for pixel and a zoom means the same place on all of them.
-        if panel_view_km is None:
-            panel_view_km = _panel_window_km(nids)
         try:
             render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
                        counties=counties, style="simple", dpi=PANEL_DPI,
@@ -1476,14 +1648,73 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
             log.warning("panel frame failed (%s); skipping.", e)
             with contextlib.suppress(OSError):
                 os.remove(tmp)
-            continue
+            return None
+        return out
+
+    def spoken(valid, out):
         _say("PANEL_FRAME", valid.isoformat() if valid else "?",
              os.path.abspath(out))
         served.append(out)
-    # The pane holds every frame just spoken, and decodes them lazily.
-    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
-    _say("PANEL_DONE", len(served))
-    return len(served)
+
+    k = 0
+    while k < n:
+        valid, nids, out = tasks[k]
+        _say("PANEL_NOTE", f"rendering {k + 1}/{n}…")
+        # The window is settled by the first scan that can name one and then
+        # imposed on the rest, so the frames of one loop are registered pixel
+        # for pixel and a zoom means the same place on all of them.
+        if panel_view_km is None:
+            panel_view_km = _panel_window_km(nids)
+        k += 1
+        if one(valid, nids, out) is not None:
+            spoken(valid, out)
+            if served and jobs > 1 and n - k > 1 and _can_fork_workers():
+                break
+    rest = tasks[k:] if k < n else []
+    if not rest:
+        return served
+    global _POOL_ONE
+    _POOL_ONE = lambda i: one(*rest[i])                  # noqa: E731
+    try:
+        ctx = multiprocessing.get_context("fork")
+        with ctx.Pool(min(int(jobs), len(rest)),
+                      initializer=_die_with_parent) as pool:
+            done = k
+            for i, out in pool.imap_unordered(_pool_one, range(len(rest))):
+                done += 1
+                if out is not None:
+                    spoken(rest[i][0], out)
+                if done < n:
+                    _say("PANEL_NOTE", f"rendering {done + 1}/{n}…")
+    finally:
+        _POOL_ONE = None
+    return served
+
+
+_POOL_ONE = None                  # _panel_render's frame, for its workers
+
+
+def _pool_one(i):
+    return i, _POOL_ONE(i)
+
+
+def _can_fork_workers():
+    """Forked workers only where they die with their parent: the GUI stops a
+    load it no longer wants with SIGKILL, which no handler sees, and a
+    worker left behind would draw the rest of a loop nobody is looking at."""
+    return (hasattr(os, "fork") and sys.platform.startswith("linux")
+            and "fork" in multiprocessing.get_all_start_methods())
+
+
+def _die_with_parent():
+    """Pool initializer: PR_SET_PDEATHSIG, so the worker goes when the lane
+    does, however the lane went."""
+    import ctypes
+    import signal
+    with contextlib.suppress(Exception):
+        ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PDEATHSIG
+    if os.getppid() == 1:
+        os._exit(1)                      # orphaned before the call took
 
 
 def _fetch_why(e):
@@ -1779,6 +2010,9 @@ def main(argv=None):
                         "at any zoom")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
+    p.add_argument('--jobs', type=int, default=1,
+                   help="--panel: render the loop behind its newest frame in "
+                        "this many forked workers (1: one at a time)")
     args = p.parse_args(argv)
 
     if args.no_topo:
@@ -1799,7 +2033,8 @@ def main(argv=None):
             panel(icao, code, n, wwa=args.wwa, counties=args.counties,
                   view_km=args.view_km, threshold=args.threshold,
                   aspect=args.aspect, pane_h=args.pane_h,
-                  overlay=args.overlay, vector_map=args.vector_map)
+                  overlay=args.overlay, vector_map=args.vector_map,
+                  jobs=args.jobs)
             return 0
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —

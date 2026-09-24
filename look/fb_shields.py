@@ -143,6 +143,10 @@ def _detail(path):
     visible length when the two are merged."""
     if path in _DETAIL:
         return _DETAIL[path]
+    kept = _detail_disk(path)
+    if kept is not None:
+        _DETAIL[path] = kept
+        return kept
     geoms, idx = [], {k: {} for k in ROUTE_KINDS}
     try:
         for rec in shpreader.Reader(path).records():
@@ -173,8 +177,45 @@ def _detail(path):
     except Exception as e:                                     # noqa: BLE001
         logging.warning(f"Detail road file unusable ({path}: {e})")
         geoms, idx = [], {k: {} for k in ROUTE_KINDS}
+        _DETAIL[path] = {'geoms': geoms, 'routes': idx}
+        return _DETAIL[path]
     _DETAIL[path] = {'geoms': geoms, 'routes': idx}
+    _detail_disk(path, _DETAIL[path])
     return _DETAIL[path]
+
+
+# What _detail keeps of a state file, kept on disk too: reading every record
+# of the TIGER file to pick out its US routes was ~1 s for the seven states
+# under one NEXRAD window, paid again by every lane that draws roads, where
+# the pickle loads in ~20 ms (2026-09-24). Keyed on the file's size and
+# mtime; bump the epoch when _detail changes what it keeps. The folder is
+# the app's own cache, written only by this function.
+_DETAIL_EPOCH = 1
+
+
+def _detail_disk(path, value=None):
+    """The kept form of `path` from disk (value None), or `value` written
+    there. None on any miss or failure -- the caller parses the file."""
+    import pickle
+    try:
+        import fb_paths
+        st = os.stat(path)
+        d = os.path.join(fb_paths.CACHE_DIR, "roads_detail")
+        name = (f"{os.path.splitext(os.path.basename(path))[0]}"
+                f"-{st.st_size}-{st.st_mtime_ns}-e{_DETAIL_EPOCH}.pkl")
+        slot = os.path.join(d, name)
+        if value is None:
+            with open(slot, 'rb') as fh:
+                got = pickle.load(fh)
+            return got if isinstance(got, dict) and 'geoms' in got else None
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{slot}.{os.getpid()}.tmp"
+        with open(tmp, 'wb') as fh:
+            pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, slot)
+    except Exception:                                          # noqa: BLE001
+        return None
+    return None
 
 
 # FIPS -> state name, for turning an installed tl_<fips>_prisecroads.shp into

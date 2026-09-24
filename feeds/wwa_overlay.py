@@ -54,11 +54,14 @@ _fb_sources.install()
 
 import os
 import json
+import time
 import colorsys
 import logging
+import contextlib
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import requests
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
@@ -684,6 +687,8 @@ def _geojson_rings(geom):
         return [c[0]]
     if t == "MultiPolygon" and c:
         return [poly[0] for poly in c if poly]
+    if t == "GeometryCollection":
+        return [r for g in geom.get("geometries") or () for r in _geojson_rings(g)]
     return []
 
 
@@ -693,7 +698,12 @@ def _geojson_polys(geom):
     endpoint is where this matters: PHZ112 (Kauai Leeward Waters) records
     Niihau and Lehua as interior rings of its one polygon, and flattening
     them to the exterior painted Niihau as covered by any alert on those
-    waters."""
+    waters.
+
+    A GeometryCollection is read through: the zone endpoint serves some
+    zones as one (MDZ014 is two MultiPolygons), and returning nothing for
+    it left ~35 zones out of the cache for good -- fetched again on every
+    render, and their alerts drawn from the CAP sketch or not at all."""
     if not geom:
         return []
     t, c = geom.get("type"), geom.get("coordinates")
@@ -701,6 +711,8 @@ def _geojson_polys(geom):
         return [list(c)]
     if t == "MultiPolygon" and c:
         return [list(poly) for poly in c if poly]
+    if t == "GeometryCollection":
+        return [p for g in geom.get("geometries") or () for p in _geojson_polys(g)]
     return []
 
 
@@ -1013,6 +1025,31 @@ def fetch_active_alerts(extent, timeout=15, events=None, statements=True,
 # ---------------------------------------------------------------------------
 _zone_cache = None
 _zone_cache_save_warned = False
+# Zones this process resolved: what a save adds to the file on disk. The
+# file is shared by every lane, and each used to write back the whole cache
+# as IT had loaded it -- so two lanes resolving different zones kept only
+# the last one's, and ~60 zones that fetch fine were never kept at all.
+_zone_cache_added = set()
+# Zones the endpoint has definitively nothing for (404, or no area in the
+# answer): {zid: when}, on disk beside the cache. Left out, the same ~6
+# retired zone ids were asked for again on every render.
+_ZONE_MISS_TTL_S = 6 * 3600
+_zone_misses = None
+# zid -> (lon0, lon1, lat0, lat1): every cached zone's box, kept beside the
+# cache (nws_zone_bbox.json, ~150 KB) so a view can be tested against the
+# national feed without parsing the 68 MB geometry file -- 1.3 s a process,
+# for a radar window that usually holds no zone alert at all.
+_zone_bboxes = None
+_zone_sides_for = None     # the cache file the two memos above were read beside
+
+
+def _zone_sides_current():
+    """Forget the miss memo and the box index when the cache file moved (a
+    test pointing it at a temp dir): they describe the file they sit by."""
+    global _zone_misses, _zone_bboxes, _zone_sides_for
+    if _zone_sides_for != _ZONE_CACHE_FILE:
+        _zone_misses = _zone_bboxes = None
+        _zone_sides_for = _ZONE_CACHE_FILE
 
 
 def _load_zone_cache():
@@ -1023,7 +1060,90 @@ def _load_zone_cache():
                 _zone_cache = json.load(f)
         except Exception:
             _zone_cache = {}
+        _index_zone_bboxes(_zone_cache)
     return _zone_cache
+
+
+def _zone_bbox_file():
+    return os.path.join(os.path.dirname(_ZONE_CACHE_FILE), "nws_zone_bbox.json")
+
+
+def _load_zone_bboxes():
+    global _zone_bboxes
+    _zone_sides_current()
+    if _zone_bboxes is None:
+        _zone_bboxes = {}
+        try:
+            with open(_zone_bbox_file()) as f:
+                got = json.load(f)
+            _zone_bboxes = {str(k): tuple(map(float, v)) for k, v in got.items()
+                            if isinstance(v, list) and len(v) == 4}
+        except Exception:
+            pass
+    return _zone_bboxes
+
+
+def _entry_bbox(entry):
+    """(lon0, lon1, lat0, lat1) of a cache entry's exteriors, or None."""
+    xs, ys = [], []
+    for poly in _zone_polys(entry):
+        if poly and poly[0] and len(poly[0]) >= 3:
+            a = np.asarray(poly[0], dtype=float)[:, :2]
+            xs += [a[:, 0].min(), a[:, 0].max()]
+            ys += [a[:, 1].min(), a[:, 1].max()]
+    if not xs:
+        return None
+    return (float(min(xs)), float(max(xs)), float(min(ys)), float(max(ys)))
+
+
+def _index_zone_bboxes(cache, zids=None):
+    """Box every cached zone the index lacks (or just `zids`), and keep the
+    index on disk when it grew. Best-effort: an index that cannot be written
+    only means the next process parses the geometry file to decide."""
+    index = _load_zone_bboxes()
+    grew = False
+    for zid in (cache if zids is None else zids):
+        if zid in index and zids is None:
+            continue
+        bb = _entry_bbox(cache.get(zid))
+        if bb is not None:
+            index[zid] = bb
+            grew = True
+    if not grew:
+        return
+    tmp = f"{_zone_bbox_file()}.{os.getpid()}.tmp"
+    try:
+        try:
+            with open(_zone_bbox_file()) as f:
+                disk = json.load(f)
+        except Exception:
+            disk = {}
+        disk.update({k: list(v) for k, v in index.items()})
+        with open(tmp, "w") as f:
+            json.dump(disk, f)
+        os.replace(tmp, _zone_bbox_file())
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+@contextlib.contextmanager
+def _zone_cache_lock():
+    """An exclusive flock beside the cache while a save merges into it, so
+    two lanes saving at once take turns instead of one losing its zones.
+    No lock where there is no fcntl; the write itself is atomic anyway."""
+    try:
+        import fcntl
+    except ImportError:                                  # pragma: no cover
+        yield
+        return
+    os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
+    with open(_ZONE_CACHE_FILE + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
 
 
 def _save_zone_cache():
@@ -1031,13 +1151,32 @@ def _save_zone_cache():
     # rendering at once can't interleave into a half-written file -- a torn
     # nws_zone_geom.json would fail to parse next load and silently drop the whole
     # accumulated cache. os.replace is atomic on the same filesystem.
+    #
+    # And MERGED: under the lock, what is on disk now (other lanes' zones
+    # included) plus the zones this process added, never this process's
+    # stale copy of the whole thing.
     global _zone_cache_save_warned
     tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
     try:
-        os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
-        with open(tmp, "w") as f:
-            json.dump(_zone_cache, f)
-        os.replace(tmp, _ZONE_CACHE_FILE)
+        with _zone_cache_lock():
+            try:
+                with open(_ZONE_CACHE_FILE) as f:
+                    disk = json.load(f)
+            except Exception:
+                disk = None
+            if isinstance(disk, dict):
+                for zid in _zone_cache_added:
+                    if zid in _zone_cache:
+                        disk[zid] = _zone_cache[zid]
+                for zid, entry in disk.items():
+                    _zone_cache.setdefault(zid, entry)
+                out = disk
+            else:
+                out = _zone_cache
+            with open(tmp, "w") as f:
+                json.dump(out, f)
+            os.replace(tmp, _ZONE_CACHE_FILE)
+        _zone_cache_added.clear()
     except Exception as e:
         # A WARNING, and once: an unwritable cache is not a cosmetic miss --
         # every later run fetches the same zones all over again, and at
@@ -1052,6 +1191,62 @@ def _save_zone_cache():
             os.remove(tmp)
         except Exception:
             pass
+
+
+def _zone_miss_file():
+    return os.path.join(os.path.dirname(_ZONE_CACHE_FILE), "nws_zone_miss.json")
+
+
+def _load_zone_misses():
+    global _zone_misses
+    _zone_sides_current()
+    if _zone_misses is None:
+        try:
+            with open(_zone_miss_file()) as f:
+                got = json.load(f)
+            _zone_misses = {str(k): float(v) for k, v in got.items()}
+        except Exception:
+            _zone_misses = {}
+    return _zone_misses
+
+
+def _save_zone_misses():
+    """The miss memo, pruned to the live ones; best-effort (a lost write only
+    means those zones are asked for once more)."""
+    now = time.time()
+    live = {z: t for z, t in (_zone_misses or {}).items()
+            if now - t <= _ZONE_MISS_TTL_S}
+    tmp = f"{_zone_miss_file()}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(live, f)
+        os.replace(tmp, _zone_miss_file())
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def _zones_may_reach(zids, extent, pad=0.5, sketch=False):
+    """False only when every zone is boxed (_zone_bboxes) and every box lies
+    outside `extent` (padded): an alert that cannot touch the view. A zone
+    with no box yet counts as maybe, so it is resolved as before -- except
+    one the endpoint has nothing for (_zone_misses), which adds no geometry
+    wherever it is. Unless the alert has a CAP `sketch` to fall back on
+    when its zones give nothing: then it is resolved as before too."""
+    lon0, lon1, lat0, lat1 = extent
+    index = _load_zone_bboxes()
+    misses = _load_zone_misses()
+    now = time.time()
+    for zid in zids:
+        bb = index.get(zid)
+        if bb is None:
+            if not sketch and now - misses.get(zid, 0) <= _ZONE_MISS_TTL_S:
+                continue
+            return True
+        if not (bb[1] < lon0 - pad or bb[0] > lon1 + pad
+                or bb[3] < lat0 - pad or bb[2] > lat1 + pad):
+            return True
+    return False
 
 
 def _zone_type(zid):
@@ -1106,28 +1301,44 @@ def _resolve_zone_geoms(zone_ids, timeout=15):
     failure simply retries next render. Read entries through _zone_polys,
     which levels both eras."""
     cache = _load_zone_cache()
+    misses = _load_zone_misses()
+    now = time.time()
     missing = sorted({z for z in zone_ids
-                      if z not in cache or _flat_entry(cache.get(z))})
+                      if (z not in cache or _flat_entry(cache.get(z)))
+                      and now - misses.get(z, 0) > _ZONE_MISS_TTL_S})
     if missing:
         def _one(zid):
+            # (zid, polys) -- polys None when the answer was transient (a
+            # timeout, a 5xx: ask again next render), [] when the endpoint
+            # has nothing for this zone (remembered, see _ZONE_MISS_TTL_S).
             try:
                 r = requests.get(f"{ZONE_URL}/{_zone_type(zid)}/{zid}", timeout=timeout,
                                  headers={"User-Agent": _UA, "Accept": "application/geo+json"})
                 if r.status_code == 200:
                     return zid, _geojson_polys(r.json().get("geometry"))
+                if r.status_code in (400, 404, 410):
+                    return zid, []
             except Exception:
                 pass
             return zid, None
-        got = 0
+        got = []
+        gone = False
         with ThreadPoolExecutor(max_workers=12) as ex:
             for zid, polys in ex.map(_one, missing):
                 if polys:
                     cache[zid] = polys
-                    got += 1
+                    _zone_cache_added.add(zid)
+                    got.append(zid)
+                elif polys is not None and zid not in cache:
+                    misses[zid] = now
+                    gone = True
+        if gone:
+            _save_zone_misses()
         if got:
             _save_zone_cache()
+            _index_zone_bboxes(cache, zids=got)
             log.info("Resolved %d/%d new or flat-era NWS zone geometries.",
-                     got, len(missing))
+                     len(got), len(missing))
     return cache
 
 
@@ -1201,6 +1412,14 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
         zids = [u.rstrip("/").split("/")[-1] for u in (p.get("affectedZones") or [])]
         zids = [z for z in zids if z]
         if not zids:
+            continue
+        # The feed is national and the view is not: an alert whose zones
+        # are all known to lie elsewhere is dropped here, before its zones
+        # are healed, unioned and filtered at the end. Every render paid
+        # for the whole country -- ~2,600 zone polygons, 4-10 s -- to keep
+        # none of them on a NEXRAD site's window (KHTX, 2026-09-24).
+        if not _zones_may_reach(zids, extent,
+                                sketch=f.get("geometry") is not None):
             continue
         ids.update(zids)
         per_alert.append((p, zids, f.get("geometry")))

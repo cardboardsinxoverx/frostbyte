@@ -15052,6 +15052,18 @@ def _place_pane_tag(img, tag):
     tag.raise_()
 
 
+def _nexrad_render_jobs(panes):
+    """Workers each pane's lane forks for the loop behind its newest frame
+    (radar_nexrad --jobs): half the cores, shared by the panes loading at
+    once, never more than 4 each. A 24-scan loop went from 72 s to 36 s at 3
+    (2026-09-24, KHTX); the workers are forked off a warm parent, so the
+    lane's peak memory did not grow. Quad on a small machine stays at one:
+    four lanes are parallel already. A plain function, not a method: tests
+    borrow _nexrad_panel_args onto stand-in hosts."""
+    panes = panes if panes in (1, 2, 4) else 1
+    return max(1, min(4, (os.cpu_count() or 2) // (2 * panes)))
+
+
 class NexradSiteViewer(QWidget):
     """The Radar page's NEXRAD pane: COD's product view, in the app.
 
@@ -28983,7 +28995,9 @@ class WeatherLauncherApp(QMainWindow):
                 # zoom never blows them up or pushes them off the pane. The
                 # map's lines and towns too: sharp at any zoom, more towns
                 # named the closer the reader comes.
-                "--overlay", "--vector-map"]
+                "--overlay", "--vector-map",
+                "--jobs", str(_nexrad_render_jobs(
+                    getattr(self, "_radar_nexrad_panes", 1)))]
         if not wwa:
             args.append("--no-wwa")
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
