@@ -518,8 +518,8 @@ def test_vision_install():
         try:
             fb_llm.MODEL_DIR = d
             fb_llm.have_local = lambda: True
-            # have_local_vision() asks for llama-server itself (3eefe1b), so
-            # a box without one -- CI -- read "no vision" whatever the files
+            # have_local_vision also asks for llama-server; a CI box has none,
+            # and the question here is the projector, not the binary.
             fb_llm.server_bin = lambda: "/bin/true"
             with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=key):
                 open(os.path.join(d, spec["file"]), "wb").close()
