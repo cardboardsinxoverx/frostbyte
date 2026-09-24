@@ -436,6 +436,30 @@ def test_a_full_frame_product_is_left_alone():
     plt.close(fig)
 
 
+def test_a_side_colorbar_stays_lined_up_with_the_map():
+    """Growing an aspect-locked map's box re-centers its frame higher; the
+    bar beside it has to come along. The tropical ensembles' left MSLP bar
+    hung ~0.3" below the map in the minimal look until 2026-09-24."""
+    import cartopy.crs as ccrs
+    fw, fh = 13.29, 9.51
+    fig = plt.figure(figsize=(fw, fh))
+    ax = fig.add_axes([1.55 / fw, 1.55 / fh, 11.29 / fw, 6.74 / fh],
+                      projection=ccrs.PlateCarree())
+    ax.set_extent([-130, -130 + 25 * 11.29 / 6.74, 12, 37],
+                  crs=ccrs.PlateCarree())
+    bar = fig.add_axes([0.80 / fw, 1.55 / fh, 0.15 / fw, 6.74 / fh])
+    under = fig.add_axes([0.30, 0.02, 0.40, 0.08])    # legend strip below
+    fb_figcapture._reclaim_header_space(fig)
+    fig.canvas.draw()
+    frame = ax.get_position(original=False)
+    got = bar.get_position(original=True)
+    assert got.y0 == pytest.approx(frame.y0, abs=1e-3)
+    assert got.y1 == pytest.approx(frame.y1, abs=1e-3)
+    assert got.x0 == pytest.approx(0.80 / fw), "the bar moved sideways"
+    assert under.get_position().y1 == pytest.approx(0.10), "the legend moved"
+    plt.close(fig)
+
+
 def test_reclaim_never_raises():
     """A bald strip is cosmetic; a crash in the capture path is not."""
     fb_figcapture._reclaim_header_space(plt.figure())

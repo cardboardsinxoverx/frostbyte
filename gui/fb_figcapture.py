@@ -330,9 +330,57 @@ def _reclaim_header_space(fig):
         top = 1.0 - band - 0.008
         if top <= pos.y1:
             return                         # nothing left to reclaim
+        before = _drawn_frame(main)
         main.set_position([pos.x0, pos.y0, pos.width, top - pos.y0])
+        _carry_companions(fig, main, axes, before, _drawn_frame(main))
     except Exception:
         pass
+
+
+def _drawn_frame(ax):
+    """Where `ax` actually draws: its box after the aspect lock has had its say.
+
+    An equal-aspect map is drawn smaller than its box and centered in it, so
+    the box alone does not say where the frame is -- and the frame is what
+    everything beside the map was lined up against."""
+    ax.apply_aspect()
+    return ax.get_position(original=False).frozen()
+
+
+def _carry_companions(fig, main, axes, d0, d1):
+    """Keep what flanked the map lined up with it after the reclaim.
+
+    Growing the map's box only UP moves its frame too: cartopy re-centers an
+    aspect-locked map in the taller box, so the frame rises by half the growth
+    (more, if it was height-limited and gets bigger). A side colorbar that
+    spanned the frame stayed put and ended up hanging below it -- the tropical
+    ensembles' MSLP bar sat ~0.3" low against every map. So any axes whose
+    vertical span was mostly within the old frame -- a bar beside it, an inset
+    in it -- is carried from the old frame onto the new one. Furniture below or
+    above the map (a horizontal colorbar, the legend strip) shares none of its
+    height and stays exactly where the product put it."""
+    if d0.height <= 0 or d0.width <= 0:
+        return
+    sy = d1.height / d0.height
+    sx = d1.width / d0.width
+    for other in axes:
+        if other is main:
+            continue
+        p = other.get_position()
+        if p.height <= 0:
+            continue
+        shared = min(p.y1, d0.y1) - max(p.y0, d0.y0)
+        if shared < 0.5 * p.height:
+            continue
+        y0 = d1.y0 + (p.y0 - d0.y0) * sy
+        h = p.height * sy
+        if p.x1 <= d0.x0 + 1e-3:            # left of the map: keep its gap
+            x0, w = p.x0 + (d1.x0 - d0.x0), p.width
+        elif p.x0 >= d0.x1 - 1e-3:          # right of the map
+            x0, w = p.x0 + (d1.x1 - d0.x1), p.width
+        else:                               # on the map: ride its frame
+            x0, w = d1.x0 + (p.x0 - d0.x0) * sx, p.width * sx
+        other.set_position([x0, y0, w, h])
 
 
 def _fb_paths():
