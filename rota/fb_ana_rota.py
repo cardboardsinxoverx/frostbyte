@@ -110,6 +110,9 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
 #   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
 #              2026-09-21b same relative jet max
+#   scp, scplm, sigtor, sigtorf
+#              2026-09-24  the shear each composite weighs rides as barbs
+#                          over its fill (EBWD; sfc-6 km for fixed STP)
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
@@ -123,7 +126,9 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
                "wind300": "2026-09-21c", "wind200": "2026-09-21c",
                "jet300": "2026-09-21b",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
-               "wind850": "2026-09-21", "wind925": "2026-09-21"}
+               "wind850": "2026-09-21", "wind925": "2026-09-21",
+               "scp": "2026-09-24", "scplm": "2026-09-24",
+               "sigtor": "2026-09-24", "sigtorf": "2026-09-24"}
 
 # ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
 #

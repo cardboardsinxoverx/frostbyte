@@ -2273,6 +2273,16 @@ def emit_for(out_dir, subcommand):
             # print (FB_PRINT -> _keep_globe_print) says so the way the
             # chart says it. Fill-only siblings ship no u/v and no note.
             meta["barbs"] = "850 mb wind (kt)"
+        if _t.get("u") is not None and subcommand in SHEAR_BARBS:
+            # a shear vector, named for the print and the hover, and never
+            # animated as though the air moved that way
+            meta["barbs"] = SHEAR_BARBS[subcommand] + " (kt)"
+            meta["flow"] = False
+            if subcommand in ("mueshear", "mleshear", "sbshear"):
+                # the pair is the product: the chart's own "MUCAPE &
+                # Effective Bulk Shear", not a CAPE page with stray barbs
+                meta["title"] += " & " + SHEAR_BARBS[subcommand].title() \
+                    .replace("Sfc-6 Km", "Sfc-6 km")
         if _t.get("u") is not None and subcommand in PARAM_PRODUCTS:
             # ...and the two SPC products whose barbs are not wind at all:
             # the print has to say WHICH vector, or a Bunkers-motion globe
@@ -2307,8 +2317,9 @@ def emit_for(out_dir, subcommand):
 # the ENGINE'S own fetch/compute functions produce the field (specs read at
 # runtime from wm.CAPE_KINDS / wm.TROPO_SPEC, so those never fork), the
 # chart's cmap sampled as the ramp, tripwires on the few literals that had
-# to travel. Thermo/composite tiles are FILL-ONLY (their charts carry no
-# level wind), so u/v stay home and the readout answers from the field.
+# to travel. Thermo tiles are FILL-ONLY (their charts carry no level
+# wind), so u/v stay home and the readout answers from the field; the
+# composites carry their shear vector as barbs (SHEAR_BARBS).
 THERMO_PRODUCTS = ("sbcape", "mlcape", "mucape", "ncape", "dcape", "cape3",
                    "muli", "tropo")
 COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
@@ -2350,6 +2361,22 @@ _DUST_RAMP = ("#f3ead2", "#e2c78a", "#d29d50", "#bb6c2e", "#96411d",
 # compute_bulk_shear / compute_effective_shear want an isobaric wind stack
 # and nothing else, and the GFS carries one, so the globe builds all five.
 SHEAR_PRODUCTS = ("eshear", "shear1", "shear3", "shear6", "shear8")
+# ...and every one of them, and every composite, ships its shear VECTOR as
+# the tile's u/v: the barbs are the product on a shear chart, and on a
+# composite they are the shear it weighs, riding over its ONE fill (CAPE
+# and shear on two color ramps read as neither). The vector is not a wind,
+# so the page says which one it is -- the hover names it off meta["barbs"]
+# and meta["flow"] = False keeps the Animated-wind switch off it. The
+# pairings are the charts' own (generate_cape_shear_map, wm.COMP_BARBS).
+SHEAR_BARBS = {
+    "eshear": "Effective bulk shear", "shear1": "Sfc-1 km bulk shear",
+    "shear3": "Sfc-3 km bulk shear", "shear6": "Sfc-6 km bulk shear",
+    "shear8": "Sfc-8 km bulk shear",
+    "mueshear": "Effective bulk shear", "mleshear": "Effective bulk shear",
+    "sbshear": "Sfc-6 km bulk shear",
+    "scp": "Effective bulk shear", "scplm": "Effective bulk shear",
+    "sigtor": "Effective bulk shear", "sigtorf": "Sfc-6 km bulk shear",
+}
 # ...and the rest of SPC's two pages, the products weather_maps keeps in
 # PARAM_KINDS: helicity, storm motion, the critical angle, the
 # storm-relative and mean winds, the lapse rates, LCL height, mixing
@@ -2527,12 +2554,18 @@ def _severe_field(wm, sub, ext, catalog, layers_only=False):
                              winds=True)
         gx, gy = prof["lon"], prof["lat"]
         shape = np.asarray(gx).shape
+        # ONE fill per composite, and the shear it weighs as barbs over
+        # it -- CAPE and shear on two color ramps read as neither.
         if sub in ("scp", "scplm", "sigtor", "sigtorf"):
             out = wm.compute_composites(prof["p"], prof["T"], prof["RH"],
                                         prof["Z"], prof["psfc"],
                                         prof["U"], prof["V"],
                                         lat=prof["lat"])
             fld = np.asarray(out[sub]).reshape(shape)
+            vec = wm.COMP_BARBS[sub][0]
+            if out.get(vec + "_u") is not None:
+                u = np.asarray(out[vec + "_u"], dtype="float64").reshape(shape)
+                v = np.asarray(out[vec + "_v"], dtype="float64").reshape(shape)
         else:
             out = wm.compute_parcel_fields(prof["p"], prof["T"], prof["RH"],
                                            prof["Z"], prof["psfc"])
@@ -2541,7 +2574,20 @@ def _severe_field(wm, sub, ext, catalog, layers_only=False):
             if key not in out and sub == "mueshear":
                 key = "mucape"
             fld = np.asarray(out[key]).reshape(shape)
-            note = " · shear barbs ride the chart (🗺 Chart)"
+            # the chart's pairing: effective shear with the MU/ML parcels,
+            # sfc-6 km with the surface-based one (generate_cape_shear_map)
+            if sub == "sbshear":
+                u, v = wm.compute_bulk_shear(prof["p"], prof["U"], prof["V"],
+                                             prof["Z"], prof["psfc"],
+                                             [6000.0])[6000.0]
+            else:
+                u, v, _eff = wm.compute_effective_shear(
+                    prof["p"], prof["T"], prof["RH"], prof["Z"],
+                    prof["psfc"], prof["U"], prof["V"])
+            u = np.asarray(u, dtype="float64").reshape(shape)
+            v = np.asarray(v, dtype="float64").reshape(shape)
+        if u is not None:
+            note = " · barbs: " + SHEAR_BARBS[sub].lower()
 
     elif sub in SHEAR_PRODUCTS:
         prof = _severe_stack(wm, ext, catalog, stride,
@@ -2556,7 +2602,10 @@ def _severe_field(wm, sub, ext, catalog, layers_only=False):
             du, dv = wm.compute_bulk_shear(prof["p"], prof["U"], prof["V"],
                                            prof["Z"], prof["psfc"], [d])[d]
         fld = np.hypot(du, dv) * wm.MS_TO_KT
-        note = " · shear barbs ride the chart (🗺 Chart)"
+        # the shear VECTOR is the barb, as on the chart (m/s on the wire)
+        u = np.asarray(du, dtype="float64").reshape(np.shape(fld))
+        v = np.asarray(dv, dtype="float64").reshape(np.shape(fld))
+        note = " · barbs: " + SHEAR_BARBS[sub].lower()
 
     else:                                    # PARAM_PRODUCTS
         fam = spec["family"]
@@ -2859,11 +2908,10 @@ def build_shear_tile(sub):
     (compute_effective_shear for the effective layer, compute_bulk_shear
     for the fixed ones).
 
-    FILL-ONLY, like the CAPE+shear composites: the shear VECTOR is what
-    the chart's barbs draw, and the viewer's barb layer means wind — a
-    tile that shipped the shear vector as u/v would put a plausible wind
-    on the readout that no model ever forecast. The source line says
-    where the barbs live."""
+    The shear VECTOR ships as the tile's u/v, so the globe draws the
+    chart's barbs over the fill. It is not a wind, and the page is told so
+    (SHEAR_BARBS): the hover names the vector and the Animated-wind switch
+    stays off it."""
     return _build_severe(sub)
 
 
@@ -2883,8 +2931,8 @@ def build_param_tile(sub):
 
 def build_composite_tile(sub):
     """SCP / STP straight from compute_composites, and the CAPE+shear
-    pairs as their CAPE fill (the shear barbs are the chart's own inline
-    layer and stay there — the source line says so)."""
+    pairs as their CAPE fill. Every one wears the shear it weighs as barbs
+    over that one fill (SHEAR_BARBS) — never a second color ramp."""
     return _build_severe(sub)
 
 

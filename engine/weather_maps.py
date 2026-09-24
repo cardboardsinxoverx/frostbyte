@@ -18287,7 +18287,9 @@ def compute_composites(p_lev, T_in, RH_in, Z_in, psfc, U_in, V_in, lat=None):
       sigtorf : fixed-layer STP (Thompson 2003: SBCAPE/1500 · LCL ·
                 0-1 km SRH/150 · 0-6 km shear term, no CIN weight)
       + ingredients (rm_u/rm_v/lm_u/lm_v, srh1, esrh, ebwd, sbcape,
-      sblcl_agl, mlcape, mlcin, mllcl_agl, mucape, mucin) for tests.
+      sblcl_agl, mlcape, mlcin, mllcl_agl, mucape, mucin) for tests,
+      and the shear vectors in m/s (ebwd_u/ebwd_v, NaN with no effective
+      layer; bwd6_u/bwd6_v, sfc-6 km) for the barbs the charts wear.
 
     lat makes the kinematics hemisphere-aware: south of the equator the
     Bunkers deviation and the favorable-SRH sign flip, so 'scp' reads as
@@ -18376,7 +18378,12 @@ def compute_composites(p_lev, T_in, RH_in, Z_in, psfc, U_in, V_in, lat=None):
            'srh1': srh1, 'esrh': esrh, 'ebwd': ebwd,
            'sbcape': sbcape, 'sblcl_agl': sblcl,
            'mlcape': mlcape, 'mlcin': mlcin, 'mllcl_agl': mllcl,
-           'mucape': mucape, 'mucin': mucin}
+           'mucape': mucape, 'mucin': mucin,
+           # the shear VECTORS behind ebwd and bwd6 (m/s), for the barbs
+           # the composites wear: NaN where there is no effective layer
+           'ebwd_u': np.where(good, ut - ub, np.nan),
+           'ebwd_v': np.where(good, vt - vb, np.nan),
+           'bwd6_u': su, 'bwd6_v': sv}
     return {k: np.nan_to_num(v, nan=0.0).reshape(ny, nx)
             if k in ('scp', 'scplm', 'sigtor', 'sigtorf')
             else v.reshape(ny, nx) for k, v in out.items()}
@@ -20331,6 +20338,16 @@ COMP_SRC_LINES = {
 }
 
 
+# The shear term each composite weighs -> (compute_composites' vector, the
+# barb chip). Effective-layer SCP/STP use EBWD; fixed-layer STP uses 0-6 km.
+COMP_BARBS = {
+    'scp': ('ebwd', 'Eff. Bulk Shear (kt)'),
+    'scplm': ('ebwd', 'Eff. Bulk Shear (kt)'),
+    'sigtor': ('ebwd', 'Eff. Bulk Shear (kt)'),
+    'sigtorf': ('bwd6', 'Sfc-6 km Shear (kt)'),
+}
+
+
 def generate_composite_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
                            file_tag=None, model_label='RAP Analysis'):
     """Supercell Composite (RM/LM) and Significant Tornado (effective/fixed)
@@ -20349,9 +20366,15 @@ def generate_composite_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
     out = compute_composites(prof['p'], prof['T'], prof['RH'], prof['Z'],
                              prof['psfc'], prof['U'], prof['V'],
                              lat=prof['lat'])
+    # The composite is the ONE fill; the shear its own formula weighs rides
+    # as barbs over it -- two color ramps on one chart read as neither.
+    vec, note = COMP_BARBS[kind]
     return render_cape_chart(prof['lon'], prof['lat'], out[kind], kind, valid,
                              title, file_tag, cin=None,
-                             src_line=COMP_SRC_LINES[kind])
+                             src_line=COMP_SRC_LINES[kind],
+                             barbs=(out[vec + '_u'] * MS_TO_KT,
+                                    out[vec + '_v'] * MS_TO_KT),
+                             barb_note=note)
 
 
 def generate_cape_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None,

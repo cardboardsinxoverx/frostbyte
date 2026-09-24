@@ -674,8 +674,8 @@ def test_a_single_model_frame_ships_no_rap_inset(monkeypatch):
 def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):
     """The five bulk-shear products build on the globe off the SAME
     functions generate_shear_map calls, wear wm.SHEAR_KINDS' own ladder,
-    and stay FILL-ONLY -- the shear vector is not a wind, and shipping it
-    as u/v would put a forecast nobody made on the readout."""
+    and carry the shear VECTOR as their barbs -- named as shear on the
+    source line, because it is not a wind."""
     _no_pointing(monkeypatch)
     gx, gy, *_ = _world()
     _stack_stub(monkeypatch, gx, gy)
@@ -688,9 +688,10 @@ def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):
     assert t["fmeta"]["label"] == spec["label"]
     assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
     assert t["fld"] is not None
-    assert t["u"] is None and t["speed"] is None
-    assert "Chart" in t["source"], \
-        "the missing shear barbs are not named honestly"
+    assert t["u"] is not None and t["speed"] is not None, \
+        "the shear product lost its barbs"
+    assert "sfc-6 km bulk shear" in t["source"], \
+        "the barbs are not named as the shear vector"
 
     # ...and the effective layer runs the effective-shear body, not this one
     seen = {}
@@ -701,6 +702,7 @@ def test_the_shear_ladder_rides_the_charts_own_compute(monkeypatch):
                          None)[1:])
     t2 = fb_meso_global.build_shear_tile("eshear")
     assert seen.get("ran") and t2["fld"] is not None
+    assert t2["u"] is not None, "the effective shear lost its barbs"
 
 
 def test_the_spc_parameters_ride_the_engines_own_field_body(monkeypatch):
@@ -774,17 +776,27 @@ def test_composites_ride_compute_composites(monkeypatch):
             "lon": gx, "lat": gy})
     monkeypatch.setattr(
         wm, "compute_composites",
-        lambda *a, **k: {"scp": np.full(gx.size, 4.0)})
+        lambda *a, **k: {"scp": np.full(gx.size, 4.0),
+                         "ebwd_u": np.full(gx.size, 20.0),
+                         "ebwd_v": np.zeros(gx.size)})
     t = fb_meso_global.build_composite_tile("scp")
     assert t["fmeta"]["label"] == wm.CAPE_KINDS["scp"]["label"]
-    assert t["fld"] is not None and t["u"] is None
+    assert t["fld"] is not None and t["u"] is not None, \
+        "SCP lost the effective-shear barbs it weighs"
+    assert "effective bulk shear" in t["source"]
 
+    # the CAPE+shear pairs: CAPE is the ONE fill, the shear rides as barbs
     monkeypatch.setattr(
         wm, "compute_parcel_fields",
         lambda *a, **k: {"sbcape": np.full(gx.size, 900.0)})
+    monkeypatch.setattr(
+        wm, "compute_bulk_shear",
+        lambda p, U, V, Z, ps, depths: {
+            d: (np.full(gx.size, 20.0), np.zeros(gx.size)) for d in depths})
     t2 = fb_meso_global.build_composite_tile("sbshear")
-    assert "Chart" in t2["source"], \
-        "the missing shear barbs are not named honestly"
+    assert t2["fmeta"]["label"] == wm.CAPE_KINDS["sbshear"]["label"]
+    assert t2["u"] is not None, "SBCAPE + shear lost its barbs"
+    assert "sfc-6 km bulk shear" in t2["source"]
 
 
 def test_pwat_is_the_tiered_blend_in_inches(monkeypatch):

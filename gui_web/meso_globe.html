@@ -10466,6 +10466,9 @@
      only where there is something to animate -- an absent switch, not a
      dead one, the rule the sector switch keeps. */
   function flowTiles() {
+    /* a page whose barbs are not a wind (a shear vector) has nothing to
+       animate: the air does not move that way */
+    if (META && META.flow === false) return 0;
     var n = 0;
     for (var i = 0; i < T.length; i++)
       if (T[i].nx && T[i].ny && T[i].u && T[i].v) n++;
@@ -11079,7 +11082,12 @@
     if (s.kt === s.kt) {
       var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
       if (dir < 0) dir += 360;
-      wind = "     " + s.kt.toFixed(0) + " kt" +
+      /* named when the page says what its barbs are -- a shear vector
+         must not read as the wind */
+      wind = "     " + (META && META.barbs
+                          ? META.barbs.replace(/\s*\(kt\)$/, "") + " "
+                          : "") +
+             s.kt.toFixed(0) + " kt" +
              "     " + dir.toFixed(0) + "°" +
              "     u " + (s.u * 1.943844).toFixed(0) +
              " / v " + (s.v * 1.943844).toFixed(0) + " kt";
