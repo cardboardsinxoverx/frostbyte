@@ -365,7 +365,7 @@ def load_gui_satellites():
 # whole disk -- offered as buttons beside the map instead of boxes on it.
 _NON_GEO = {"goes_east_fd", "west_fulldisk", "hs_fulldisk", "himawari_raw",
             "eumetsat_fd", "iodc_fd", "africa", "iodc", "eatlantic",
-            "tcweb_floater"}
+            "tcweb_floater", "fbmw_floater"}
 
 
 def _is_side_sector(key):
@@ -9321,6 +9321,7 @@ class _MwPassSet(list):
     def __init__(self, passes=(), sid="", product=""):
         super().__init__(passes)
         self.sid, self.product = sid, product
+        self.want = None      # the (storm, product, platform) it answers
 
 
 def _mw_text(parent, text, pt, color, bold=False):
@@ -9350,7 +9351,13 @@ class _PassTile(QGraphicsRectItem):
         text_h = 0.0 if compact else 50.0
         area = rect.adjusted(pad, pad, -pad, -pad - text_h)
         thumb = p.get("thumb")
-        if thumb is not None and not thumb.isNull():
+        if thumb is None and p.get("pending"):
+            t = _mw_text(self, "…" if compact else "loading…",
+                         9.5 if compact else 11, PAL["muted"])
+            r = t.boundingRect()
+            t.setPos(area.x() + (area.width() - r.width()) / 2,
+                     area.y() + (area.height() - r.height()) / 2)
+        elif thumb is not None and not thumb.isNull():
             # Drawn at twice the scene size and halved: the view sits a little
             # past 1:1 on a wide pane, and a pixmap cut at exactly its scene
             # size goes soft the moment it is magnified at all.
@@ -9965,6 +9972,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # The polar orbiters: no disk, no sectors, one storm-centered pass
             # at a time. The canvas is NRL's pass gallery, not a loop.
             self._mw_panel = PassPanel(self.scene, self)
+            self._mw_source = self._mw_source_of(info)
         else:
             note = QGraphicsSimpleTextItem(
                 "No fixed-geography sectors for this bird —\n"
@@ -10228,7 +10236,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
     @staticmethod
     def _is_mw_bird(info):
-        return "tcweb_floater" in (info or {}).get("sectors", {}).values()
+        keys = set((info or {}).get("sectors", {}).values())
+        return bool(keys & {"tcweb_floater", "fbmw_floater"})
+
+    @staticmethod
+    def _mw_source_of(info):
+        """'fb' for FrostByte's own passes (mw_raw), 'nrl' for NRL's."""
+        return ("fb" if "fbmw_floater" in (info or {}).get("sectors", {}).values()
+                else "nrl")
 
     def set_mw_platform(self, platform):
         """The card's platform pin (an NRL platform id, or None for whichever
@@ -10327,24 +10342,114 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     f"{p.get('sensor', '').upper()} · {passes.product} · "
                     f"{p.get('ts', '')} · pass {i + 1} of {n}")
             readout = f"Pass {i + 1} / {n}"
+        src = ("FrostByte · NOAA ATMS"
+               if getattr(self, "_mw_source", "nrl") == "fb" else "NRL tcweb")
         self._set_caption(base=base + _frame_age_note(p.get("ts", ""),
                                                       stale_h=6.0)
-                          + "  ·  NRL tcweb")
+                          + "  ·  " + src)
         if bar is not None:
             bar.set_still_readout(readout)
+
+    # A storm's pass LIST for one product, by (storm, product, platform).
+    # NRL answers a list query in about 4 s, which was most of the wait on a
+    # product switch, so lists are kept this long -- and warmed in the
+    # background for every product the storm has (_mw_prefetch). The page's
+    # own 5-minute refresh always outlives an entry, so it always asks NRL.
+    _MW_LIST_TTL_S = 240.0
+    # Pass downloads at once. NRL serves one in 1-2 s, so eight fill a page
+    # of 18 in three rounds -- and the cards are up before the first lands.
+    _MW_DOWNLOADS = 8
+    _MW_PREFETCH_LISTS = 2            # list queries at once while warming
+    # Warming order: NRL answers one query at a time per client in practice
+    # (a foreground list took 4 s alone and 7-8 s beside a warm-up), so the
+    # products worth having ready go first and the geostationary
+    # passthroughs, which the GOES / Himawari pages already show, go last.
+    _MW_PREFETCH_ORDER = ("mw_imager", "mw_sounder", "scat", "rain", "geo")
+
+    def _mw_fg(self):
+        """Set while no page fetch is running: the warm-up waits on it, so it
+        never slows the product somebody actually picked."""
+        ev = self.__dict__.get("_mw_fg_idle")
+        if ev is None:
+            ev = self.__dict__.setdefault("_mw_fg_idle", threading.Event())
+            ev.set()
+        return ev
+
+    def _mw_list(self, T, sid, product, platform):
+        """recent_products for the page, through the list cache."""
+        cache = self.__dict__.setdefault("_mw_list_cache", {})
+        key = (sid.lower(), product, platform)
+        hit = cache.get(key)
+        if hit is not None and time.monotonic() - hit[0] < self._MW_LIST_TTL_S:
+            return hit[1]
+        recs = T.recent_products(sid, product, platform=platform,
+                                 limit=self._MW_MAX_PASSES)
+        if recs:                          # a failed query is not an answer
+            cache[key] = (time.monotonic(), recs)
+        return recs
+
+    def _mw_prefetch(self, T, sid, platform, storm):
+        """Warm the list cache for every product this storm has, freshest
+        first, a few queries at a time, so the NEXT product picked shows its
+        cards at once instead of after NRL's 4 s. Lists only -- the images
+        wait for the product to be picked. Once per TTL window per storm, and
+        it stops the moment the storm changes or the page goes away."""
+        stamps = self.__dict__.setdefault("_mw_prefetch_at", {})
+        key = (sid.lower(), platform)
+        now = time.monotonic()
+        if now - stamps.get(key, -1e9) < self._MW_LIST_TTL_S * 0.8:
+            return
+        stamps[key] = now
+
+        def _still():
+            return (getattr(self, "_alive", True)
+                    and getattr(self, "_storm_sel", None) == storm)
+
+        def _run():
+            try:
+                rows = T.available_products(sid)
+            except Exception:                                # noqa: BLE001
+                return
+            prods = []
+            for r in rows:                # newest first already
+                if platform and r.get("platform") != platform:
+                    continue
+                if r.get("product") and r["product"] not in prods:
+                    prods.append(r["product"])
+            order = self._MW_PREFETCH_ORDER
+            prods.sort(key=lambda p: (
+                order.index(T.PRODUCT_CATALOG.get(p, {}).get("group"))
+                if T.PRODUCT_CATALOG.get(p, {}).get("group") in order
+                else len(order)))
+            from concurrent.futures import ThreadPoolExecutor
+            idle = self._mw_fg()
+
+            def _one(prod):
+                # Behind any page fetch: wait for it (bounded, so a wedged
+                # fetch cannot park the warm-up for good), then re-check.
+                idle.wait(60.0)
+                if _still():
+                    self._mw_list(T, sid, prod, platform)
+            with ThreadPoolExecutor(max_workers=self._MW_PREFETCH_LISTS) as pool:
+                list(pool.map(_one, prods))
+        threading.Thread(target=_run, daemon=True).start()
 
     def _refresh_mw(self, force=False, debounce_ms=0):
         """Fetch the newest passes of the picked product over the picked storm
         and hand them to the pass page as ONE frame, newest first. Nothing to
-        fetch without a storm: the canvas says so instead."""
+        fetch without a storm: the canvas says so instead.
+
+        The page comes up in two steps: the cards (satellite, time, age) as
+        soon as the list is known, then each thumbnail as it downloads."""
         panel = getattr(self, "_mw_panel", None)
         if panel is None:
             return
         storm = getattr(self, "_storm_sel", None)
         product = self._product_code
-        platform = self._mw_platform
-        n = self._MW_MAX_PASSES
-        want = (storm, product, platform)
+        fb = getattr(self, "_mw_source", "nrl") == "fb"
+        # The platform pin is NRL's (its row only shows on that bird).
+        platform = None if fb else self._mw_platform
+        want = (storm, product, platform, "fb" if fb else "nrl")
         if not force and want == getattr(self, "_mw_want", None):
             return
         self._mw_want = want
@@ -10357,17 +10462,17 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                               "to see its microwave passes.")
             self._settle_imagery("Passive microwave — no storm picked.")
             return
-        if not panel.has_passes():
-            panel.set_note(f"Fetching {product} passes over {storm}…")
+        loading = f"Fetching {product} passes over {storm}…"
+        cur = panel._passes
+        if not (cur and getattr(cur, "want", None) == want):
+            # A different product (or bird, or storm): the old passes must not
+            # stand in for the new ones while they load. Only the refresh of
+            # the page already up keeps it on screen.
+            panel.set_imagery(loading)
         cache = self.__dict__.setdefault("_mw_pass_cache", OrderedDict())
         lock = self.__dict__.setdefault("_mw_pass_lock", threading.Lock())
 
         def _worker(token):
-            import datetime as _dt
-            import numpy as _np
-            from PIL import Image as _PIL
-            import sat_tcweb as T
-
             def _live():
                 return (getattr(self, "_alive", True)
                         and token == getattr(self, "_img_token", None))
@@ -10376,29 +10481,168 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 """A one-frame answer that writes `text` on the canvas."""
                 cap = "Passive microwave — " + text.replace("\n", " ")
                 return [([(panel, text)], cap)]
+            if fb:
+                return _fb_page(token, _live, _said)
+            idle = self._mw_fg()
+            idle.clear()                  # the warm-up stands aside
+            try:
+                return _page(token, _live, _said)
+            finally:
+                idle.set()
+
+        def _fb_page(token, _live, _said):
+            """FrostByte's own passes: `mw_raw.py build` in a child process
+            (matplotlib is not the GUI thread's to share), read line by line.
+            Its plan puts the cards up; each finished render fills one in."""
+            import datetime as _dt
+            import importlib.util
+            import subprocess
+            import numpy as _np
+            from PIL import Image as _PIL
+            spec = importlib.util.find_spec("mw_raw")
+            if spec is None or not spec.origin:
+                return _said("FrostByte's microwave engine (mw_raw.py) "
+                             "is missing from this install.")
+            cmd = [sys.executable, spec.origin, "build", "--storm", str(storm),
+                   "--product", product, "--hours", "36",
+                   "--max-passes", str(self._MW_MAX_PASSES),
+                   "--look", "minimal", "--nice", "10"]
+            # The child lowers its own priority (--nice): a preexec_fn runs
+            # Python between fork and exec, which can deadlock a process with
+            # this many threads.
+            env = dict(os.environ, OMP_NUM_THREADS="1",
+                       OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True,
+                                        env=env)
+            except OSError as e:
+                return _said(f"Couldn't start the microwave engine ({e}).")
+            order, cards, sid = [], {}, str(storm).lower()
+            why = ""
+
+            def _key(platform_, when):
+                return f"{platform_}@{str(when)[:16]}"
+
+            def _meta(platform_label, when_s, sensor="ATMS", **extra):
+                try:
+                    when = _dt.datetime.fromisoformat(str(when_s)[:19])
+                    ts = when.strftime("%Y-%m-%d %H:%M UTC")
+                except ValueError:
+                    when, ts = None, str(when_s)
+                return dict({"url": None, "raw": None, "thumb": None,
+                             "pending": True, "platform": platform_label,
+                             "sensor": sensor or "ATMS", "product": product,
+                             "when": when, "ts": ts, "coverage": None}, **extra)
+
+            def _frame(final=False):
+                ps = [cards[k] for k in order if k in cards
+                      and not (final and cards[k].get("pending"))]
+                out = _MwPassSet(ps, sid, product)
+                out.want = want
+                return [([(panel, out)], "")]
+            last = 0.0
+            try:
+                for line in proc.stdout:
+                    if not _live():
+                        proc.terminate()
+                        return []
+                    kind, _, body = line.strip().partition(" ")
+                    if kind not in ("MWPLAN", "MWPASS", "MWSKIP", "MWDONE"):
+                        continue
+                    try:
+                        obj = json.loads(body)
+                    except ValueError:
+                        continue
+                    if kind == "MWDONE":
+                        why = obj.get("why") or why
+                        continue
+                    if kind == "MWPLAN":
+                        for p in obj:
+                            k = _key(p["platform"], p["time"])
+                            order.append(k)
+                            cards[k] = _meta(p.get("label") or p["platform"],
+                                             p["time"], p.get("sensor"))
+                        self._emit_imagery(_frame(), "", token)
+                        continue
+                    # The plan's own instant: a cached render may carry one a
+                    # propagation step away from this run's prediction.
+                    k = _key(obj.get("platform", ""),
+                             obj.get("plan_time") or obj.get("time", ""))
+                    if kind == "MWSKIP":
+                        cards.pop(k, None)
+                    else:
+                        png = obj.get("png")
+                        with lock:
+                            hit = cache.get(png)
+                        if hit is None:
+                            try:
+                                with open(png, "rb") as fh:
+                                    raw = fh.read()
+                                im = _PIL.open(BytesIO(raw)).convert("RGB")
+                                im.thumbnail((440, 500))
+                                thumb = _qimage_from_array(_np.asarray(im))
+                            except Exception:                # noqa: BLE001
+                                cards.pop(k, None)
+                                continue
+                            cov = obj.get("coverage")
+                            hit = _meta(obj.get("platform_label")
+                                        or obj.get("platform", ""),
+                                        obj.get("time", ""),
+                                        obj.get("sensor"), url=png, raw=raw,
+                                        thumb=thumb, pending=False,
+                                        coverage=(None if cov is None
+                                                  else 100.0 * float(cov)))
+                            with lock:
+                                cache[png] = hit
+                                while len(cache) > self._MW_CACHE_KEEP:
+                                    cache.popitem(last=False)
+                        if k not in order:
+                            order.append(k)
+                        cards[k] = hit
+                    if time.monotonic() - last >= 0.35:
+                        self._emit_imagery(_frame(), "", token)
+                        last = time.monotonic()
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:                            # noqa: BLE001
+                    pass
+            if not _live():
+                return []
+            out = _frame(final=True)
+            if not out[0][0][0][1]:
+                if why:
+                    return _said(f"No {product} passes over "
+                                 f"{str(storm).upper()}:\n{why}.")
+                return _said(f"No pass over {str(storm).upper()} in the "
+                             f"last 36 h saw the storm\n(or the data has "
+                             f"not been posted yet).")
+            return out
+
+        def _page(token, _live, _said):
+            import datetime as _dt
+            import numpy as _np
+            from PIL import Image as _PIL
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            import sat_tcweb as T
             sid = str(storm).strip()
             if not re.match(r"^[a-z]{2}\d{6}", sid.lower()):
                 hit = T.resolve_storm(sid)
                 if hit is None:
                     return _said(f"NRL has no live storm matching {storm}.")
                 sid = hit["id"]
-            recs = T.recent_products(sid, product, platform=platform,
-                                     limit=n)
+            recs = self._mw_list(T, sid, product, platform)
             if not _live():
                 return []
-            with lock:
-                todo = [r for r in recs if r["product_url"] not in cache]
+            if not recs:
+                plat = f" from {platform.upper()}" if platform else ""
+                return _said(f"No {product} pass{plat} for {sid.upper()}\n"
+                             f"in the NRL tcweb archive.")
 
-            def _fetch(rec):
-                raw = T.download_bytes(rec)
-                if not raw or not _live():
-                    return None
-                try:
-                    im = _PIL.open(BytesIO(raw)).convert("RGB")
-                    im.thumbnail((440, 500))
-                    thumb = _qimage_from_array(_np.asarray(im))
-                except Exception:                            # noqa: BLE001
-                    return None
+            def _meta(rec):
                 when = None
                 try:
                     when = _dt.datetime.fromisoformat(
@@ -10411,35 +10655,75 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     cov = cov * 100.0 if cov <= 1.0 else cov
                 except (TypeError, ValueError):
                     cov = None
-                return {"url": rec["product_url"], "raw": raw, "thumb": thumb,
+                return {"url": rec["product_url"], "raw": None, "thumb": None,
+                        "pending": True,
                         "platform": str(rec.get("platform") or ""),
                         "sensor": str(rec.get("sensor") or ""),
                         "product": str(rec.get("product") or product),
                         "when": when, "ts": ts, "coverage": cov}
-            # The downloads are the quick part and independent: a few at once.
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                got = [g for g in pool.map(_fetch, todo) if g is not None]
-            if not _live():
-                return []
+
+            def _fetch(rec):
+                if not _live():
+                    return None
+                raw = T.download_bytes(rec)
+                if not raw or not _live():
+                    return None
+                try:
+                    im = _PIL.open(BytesIO(raw)).convert("RGB")
+                    im.thumbnail((440, 500))
+                    thumb = _qimage_from_array(_np.asarray(im))
+                except Exception:                            # noqa: BLE001
+                    return None
+                return dict(_meta(rec), raw=raw, thumb=thumb, pending=False)
+
+            pending = {r["product_url"]: _meta(r) for r in recs}
+            failed = set()
+
+            def _frame(final=False):
+                with lock:
+                    ps = [cache.get(r["product_url"])
+                          or (None if final or r["product_url"] in failed
+                              else pending[r["product_url"]])
+                          for r in recs]
+                ps = _MwPassSet([p for p in ps if p is not None], sid, product)
+                ps.want = want
+                return [([(panel, ps)], "")]
+
             with lock:
-                for g in got:
-                    cache[g["url"]] = g
-                    cache.move_to_end(g["url"])
-                while len(cache) > self._MW_CACHE_KEEP:
-                    cache.popitem(last=False)
-                passes = [cache[r["product_url"]] for r in recs
-                          if r["product_url"] in cache]
-            if not passes:
-                plat = f" from {platform.upper()}" if platform else ""
-                return _said(f"No {product} pass{plat} for {sid.upper()}\n"
-                             f"in the NRL tcweb archive.")
+                todo = [r for r in recs if r["product_url"] not in cache]
+            if todo:
+                # The cards first, then each thumbnail as it lands (newest
+                # first: they are submitted in page order).
+                self._emit_imagery(_frame(), "", token)
+                last = time.monotonic()
+                with ThreadPoolExecutor(max_workers=self._MW_DOWNLOADS) as pool:
+                    futs = {pool.submit(_fetch, r): r for r in todo}
+                    for f in as_completed(futs):
+                        g = f.result()
+                        if g is None:
+                            failed.add(futs[f]["product_url"])
+                        else:
+                            with lock:
+                                cache[g["url"]] = g
+                                cache.move_to_end(g["url"])
+                        if not _live():
+                            return []
+                        if time.monotonic() - last >= 0.35:
+                            self._emit_imagery(_frame(), "", token)
+                            last = time.monotonic()
+                with lock:
+                    while len(cache) > self._MW_CACHE_KEEP:
+                        cache.popitem(last=False)
+            out = _frame(final=True)
+            if not out[0][0][0][1]:
+                return _said(f"Couldn't download the {product} passes for "
+                             f"{sid.upper()} from NRL.")
+            self._mw_prefetch(T, sid, platform, storm)
             # ONE frame, caption left to the page (_mw_announce): it knows
             # whether the gallery or a single pass is up.
-            return [([(panel, _MwPassSet(passes, sid, product))], "")]
+            return out
 
-        self._fetch_soon(_worker, f"Fetching {product} passes over {storm}…",
-                         debounce_ms=debounce_ms)
+        self._fetch_soon(_worker, loading, debounce_ms=debounce_ms)
 
     def _update_colorbar(self):
         """The flat map's legend for whatever `_img_want` says is draped: a
@@ -13156,7 +13440,7 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
                     f"sector's own extent. ← steps back out.")
         if not key or self.extents.get(key) is not None:
             return ""
-        if key == "tcweb_floater":
+        if key in ("tcweb_floater", "fbmw_floater"):
             # Its own canvas says what it is showing (or that it wants a
             # storm); the storm-box line below is about a map it does not have.
             return ""

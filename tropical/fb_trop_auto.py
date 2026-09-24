@@ -114,6 +114,14 @@ REFRESH_BASIN_S = 6 * 3600
 REFRESH_SLOW_S = 12 * 3600
 REFRESH_DISCUSSION_S = 12 * 3600
 REFRESH_RECON_S = 20 * 60
+# FrostByte's own microwave passes (engine/mw_raw.py). The three ATMS birds
+# cross a storm every few hours between them; an hourly look catches each new
+# pass within the hour, and a look with nothing new costs a listing and ~10 s
+# (every pass already drawn is served from disk).
+REFRESH_MICROWAVE_S = 60 * 60
+# Built ahead: the products the Satellite page's FrostByte Microwave bird opens
+# on. The rest render when they are picked.
+MICROWAVE_PRODUCTS = "89,165,37,89pct,color37"
 
 # ...but only while there is a mission to follow. The common case by far is a
 # storm no aircraft has flown, where the run correctly writes nothing, and
@@ -150,7 +158,7 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 
 # Which storm rows the auto-build covers. Meso Model and Bathymetry are
 # deliberately absent — see the module docstring.
-STORM_ROWS = ("track", "diag", "discussion", "recon")
+STORM_ROWS = ("track", "diag", "discussion", "recon", "microwave")
 BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
               # The environment set added 2026-09-18. Three of them ride the
               # daily ocean analyses (SLOW); dry air, dust and steering ride
@@ -164,7 +172,8 @@ BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
 # tc_discussion's 3-5 are real ones -- with what the tab says instead of
 # "failed".
 EXIT_NOTHING = 10
-NOTHING_SAID = {"recon": "no aircraft has flown it"}
+NOTHING_SAID = {"recon": "no aircraft has flown it",
+                "microwave": "no ATMS pass has seen it yet"}
 
 
 def outcome(key, code):
@@ -559,6 +568,16 @@ def superseded(job, advisories, root=None):
     return consensus or built < current
 
 
+def mw_render_glob(sid):
+    """Where mw_raw.py files a storm's 89 GHz passes -- ABSOLUTE, since they
+    live in the cache rather than the output tree (os.path.join leaves an
+    absolute pattern alone, so newest_match takes it as it is)."""
+    base = (fb_paths.CACHE_DIR if fb_paths is not None
+            else os.path.join(os.path.expanduser("~"), ".cache", "frostbyte"))
+    return os.path.join(base, "mw_raw", "renders", str(sid).lower(),
+                        "minimal", "89", "*.png")
+
+
 def newest_match(globs, root=None):
     """Newest mtime among files matching any of `globs` under the output root,
     or 0.0. Patterns are relative to that root."""
@@ -775,6 +794,16 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
                  # than anywhere: it is the fail leash, not a free-running loop.
                  sid=sid, stamps=stamp_globs("tc_discussion", sid))
 
+        # FrostByte's own microwave passes, drawn from ATMS brightness temps.
+        # They land in the cache, where the Satellite page's pass gallery
+        # reads them -- so its freshness glob points there, not at the output
+        # tree. The minimal look: these are read inside the app.
+        _add(f"microwave:{sid}", f"Microwave passes · {pretty}", "microwave",
+             "mw_raw",
+             ["build", "--storm", sid, "--product", MICROWAVE_PRODUCTS,
+              "--look", "minimal", "--nice", "10"],
+             [mw_render_glob(sid)], REFRESH_MICROWAVE_S, band + 3)
+
         # Recon is NHC-only — the HDOB feed does not cover the JTWC basins.
         # Its freshness is carried by the ledger rather than a glob: the
         # common case is a storm no aircraft has flown, where the run
@@ -928,6 +957,7 @@ def summarize(jobs):
 # WITHOUT having built a Job for it — crediting a hand-made product, and
 # saying out loud how long it is now crossed off for.
 ROW_REFRESH = {"track": REFRESH_TRACK_S, "diag": REFRESH_DIAG_S,
+               "microwave": REFRESH_MICROWAVE_S,
                "recon": REFRESH_RECON_S, "discussion": REFRESH_DISCUSSION_S,
                "outlook": REFRESH_BASIN_S, "shear": REFRESH_BASIN_S,
                "waves": REFRESH_BASIN_S, "sst": REFRESH_SLOW_S,

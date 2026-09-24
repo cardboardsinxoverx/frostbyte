@@ -7983,7 +7983,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         "himawari_raw", "himawari_raw_floater",
         "goes_east_floater", "goes_west_floater",
         "meteosat_0_floater", "meteosat_iodc_floater",
-        "tcweb_floater", "goes_composite", *COMPOSITE_SECTORS.keys(),
+        "tcweb_floater", "fbmw_floater", "goes_composite", *COMPOSITE_SECTORS.keys(),
         *HIMAWARI_SECTORS.keys(),
         *HIMAWARI_SLIDER_SECTORS.keys(),
         "europe","africa","eatlantic","iodc", "goes_east_fd", "eumetsat_fd", "iodc_fd"
@@ -8093,6 +8093,28 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         if not ok:
             raise RuntimeError(f"no '{mw_product}' microwave pass for storm "
                                f"'{storm_id}' (see the SCRIPT FAILED line above)")
+        return
+
+    # --- FrostByte's own microwave floater ---------------------------------------
+    # Drawn from the satellites' brightness temperatures by mw_raw.py (ATMS on
+    # NOAA's open-data bucket), in the house look this process was asked for
+    # (FB_LITE = minimal, otherwise the plate) -- not NRL's finished picture.
+    # The newest pass that saw most of the storm's core.
+    if region == "fbmw_floater":
+        import mw_raw
+        sid = mw_raw.resolve_sid(storm_id)
+        info = sid and mw_raw.render_latest(sid, mw_product or "89",
+                                            output_path_preview)
+        logging.info("=== SAT.PY END ===")
+        if not info:
+            raise RuntimeError(f"no ATMS pass over '{storm_id}' to draw "
+                               f"(see the SCRIPT FAILED line above)")
+        if archive and output_path_archive:
+            import shutil
+            shutil.copyfile(output_path_preview, output_path_archive)
+        print(f"Success: {sid.upper()} {info['platform_label']} {info['sensor']} "
+              f"{mw_product or '89'} @ {info['time']} -> {output_path_preview}"
+              f"{_arch_note}")
         return
 
     # --- GOES East + West CONUS composite ---------------------------------------
@@ -8812,7 +8834,7 @@ def _find_ffmpeg():
 _SMALL_ANIM_REGIONS = frozenset((
     'goes_east_floater', 'goes_west_floater', 'himawari_floater',
     'himawari_raw_floater', 'meteosat_0_floater', 'meteosat_iodc_floater',
-    'tcweb_floater',
+    'tcweb_floater', 'fbmw_floater',
     'east_meso1', 'east_meso2', 'west_meso1', 'west_meso2',
     *US_REGIONAL_CROPS,
 ))

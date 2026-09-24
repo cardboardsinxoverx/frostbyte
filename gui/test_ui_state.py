@@ -595,7 +595,8 @@ for _attr, _panel in (("sat_map_panel", _SAT_PANEL),
                f"{_panel}/MapPlayerControls@4/QComboBox@7")] = _loop_interval
 
 # _load_settings exports these; the test puts them back.
-_ENV_FROM_SETTINGS = ("EUMETSAT_KEY", "EUMETSAT_SECRET", "ANTHROPIC_API_KEY",
+_ENV_FROM_SETTINGS = ("EUMETSAT_KEY", "EUMETSAT_SECRET", "PPS_EMAIL",
+                      "ANTHROPIC_API_KEY",
                       "FROSTBYTE_BRIEFING_MODEL", "FROSTBYTE_AI_MODEL",
                       "FROSTBYTE_AI_BACKEND", "FROSTBYTE_LLM_MODEL_NAME")
 

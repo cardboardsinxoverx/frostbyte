@@ -2716,6 +2716,7 @@ SCRIPT_FILES = {
     "auto_briefing": "ai/auto_briefing.py",
     "locator": "products/locator_map.py",
     "tc_diag": "tropical/tc_diagnostics.py",
+    "mw_raw": "engine/mw_raw.py",
     "tc_ace": "tropical/tc_ace.py",
     "tc_discussion": "ai/tc_discussion.py",
     # Render-only path for an approved city discussion (--from-json); the
@@ -16079,6 +16080,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
+        self.pps_credential = ""
         self.eumetsat_secret = ""
         self.eumetsat_regions = set()
         # Anthropic bring-your-own-key (optional) for AI weather briefings.
@@ -27659,6 +27661,26 @@ class WeatherLauncherApp(QMainWindow):
             "Night-Vis-IR": "Night visible + IR", "Lunar-Ref": "Lunar reflectance",
             "Lunar-Ref-IR": "Lunar reflectance + IR",
         }
+        # FrostByte's OWN microwave imagery (engine/mw_raw.py): drawn from the
+        # satellites' brightness temperatures in the house looks, not NRL's
+        # finished pictures. ATMS (NOAA open data, no key) for now, so only the
+        # products ATMS can make -- the PCTs and color composites need the V/H
+        # pairs of the conical imagers (GMI / AMSR2 / SSMIS).
+        fbmw_prods = {
+            "89": "89 GHz — ice scattering (ATMS 88.2)",
+            "165": "165 GHz — deep convection (ATMS)",
+            "183-7": "183±7 GHz — low WV / convection",
+            "183-3": "183±3 GHz — mid WV",
+            "37": "31 GHz — rain emission (ATMS)",
+            "23": "23.8 GHz — moisture / heavy rain",
+            # The conical imagers' V/H products: GMI, AMSR2, SSMIS through
+            # NASA PPS (Settings › Keys & AI). Without that registration they
+            # say so on the page rather than draw nothing.
+            "89pct": "89 GHz PCT — ice scattering (GMI/AMSR2/SSMIS)",
+            "color89": "89 GHz color (GMI/AMSR2/SSMIS)",
+            "37pct": "37 GHz PCT — low-level ring (GMI/AMSR2/SSMIS)",
+            "color37": "37 GHz color — RI ring (GMI/AMSR2/SSMIS)",
+        }
 
         self.SATELLITES = {
             "GOES-East (GOES-19)": {
@@ -27821,6 +27843,10 @@ class WeatherLauncherApp(QMainWindow):
                 "pos": "LEO polar orbiters", "prods": tcweb_prods,
                 "sectors": {"Storm Floater (microwave)": "tcweb_floater"},
             },
+            "FrostByte Microwave": {
+                "pos": "LEO polar orbiters · drawn by FrostByte", "prods": fbmw_prods,
+                "sectors": {"Storm Floater (microwave)": "fbmw_floater"},
+            },
         }
 
         self.sat_product_codes = {rk: info["prods"]
@@ -27846,7 +27872,7 @@ class WeatherLauncherApp(QMainWindow):
         # builders can't drift -- they did once, silently dropping --storm from the
         # static GOES floater path.
         self.storm_floater_regions = self.geo_floater_regions | {
-            "himawari_raw_floater", "tcweb_floater"}
+            "himawari_raw_floater", "tcweb_floater", "fbmw_floater"}
         self.slider_sector_regions = {rk for rk in self.sat_product_codes
                                       if str(rk).startswith("hs_")}
         self.eumetsat_regions = {k for k, v in self.sat_product_codes.items() if v is eum_prods}
@@ -29243,7 +29269,10 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_sat_change(self):
         info = self._sat_info()
-        self.sat_pos_label.setText(f"⌖ {info['pos']}  geostationary")
+        # "geostationary" is true of every bird on this menu but the two
+        # microwave ones, whose position line already says what they are.
+        geo = "" if "LEO" in str(info.get("pos", "")) else "  geostationary"
+        self.sat_pos_label.setText(f"⌖ {info['pos']}{geo}")
         sectors = list(info["sectors"].keys())
         self.sat_sector.blockSignals(True)
         self.sat_sector.clear()
@@ -29320,7 +29349,7 @@ class WeatherLauncherApp(QMainWindow):
 
         is_floater = selected_region in (
             "himawari_floater", "himawari_raw_floater", "tcweb_floater",
-            "goes_east_floater", "goes_west_floater",
+            "fbmw_floater", "goes_east_floater", "goes_west_floater",
             "meteosat_0_floater", "meteosat_iodc_floater")
         is_geo_floater = selected_region in (
             "himawari_floater", "himawari_raw_floater",
@@ -29339,7 +29368,7 @@ class WeatherLauncherApp(QMainWindow):
         # sector_map.PassPanel), so depth / interval / speed have nothing
         # to set there.
         for w in getattr(self, "_sat_loop_band_widgets", ()):
-            w.setVisible(selected_region != "tcweb_floater")
+            w.setVisible(selected_region not in self._MW_GALLERY_REGIONS)
         # Offer only the basins this floater's satellite can actually see, and
         # default to its home ocean (Atlantic for East, E-Pac for West, W-Pac for
         # the Himawari raw floater). Global floaters keep the full basin list.
@@ -29394,6 +29423,11 @@ class WeatherLauncherApp(QMainWindow):
     # These thresholds always CLASSIFY -- the age tag and the red/amber tint are
     # absolute, and honest about the clock. They only GATE when the storm has
     # something current to gate in favour of; see _mw_quiet_classes.
+    # The two microwave floaters: NRL's pictures (tcweb) and FrostByte's own
+    # (mw_raw). Both are a pass gallery with no map to aim, no loop and a
+    # storm picked on the rail; only the NRL one has the platform / freshness
+    # row, since it is NRL's archive that row describes.
+    _MW_GALLERY_REGIONS = frozenset({"tcweb_floater", "fbmw_floater"})
     _MW_AGE_LIMITS_POLAR = (6.0, 12.0)
     _MW_AGE_LIMITS_GEO = (1.0, 3.0)
     _MW_GEO_SENSORS = frozenset({"abi", "ahi", "seviri", "ami", "agri", "imager"})
@@ -30003,8 +30037,8 @@ class WeatherLauncherApp(QMainWindow):
         the storm out of these widgets."""
         region = region if region is not None else self._current_region()
         geo = (region in self.storm_floater_regions
-               and region != "tcweb_floater")
-        manual = (region == "tcweb_floater"
+               and region not in self._MW_GALLERY_REGIONS)
+        manual = (region in self._MW_GALLERY_REGIONS
                   or (geo and self._sat_storm_locator_failed))
         for w in (self.sat_basin, self.sat_storm, self.sat_storm_btn):
             w.setVisible(manual)
@@ -32394,12 +32428,13 @@ class WeatherLauncherApp(QMainWindow):
             return
         is_slider_sector = region in self.slider_sector_regions
         is_tcweb = region == "tcweb_floater"
+        is_mw = region in self._MW_GALLERY_REGIONS
         # A microwave pass is a still. The page does not offer the loop, but
         # the globe's ⤓ reaches this without asking which page is up.
-        animate = animate and not is_tcweb
-        prod_pos = "2" if (is_slider_sector or is_tcweb) else product_raw
+        animate = animate and not is_mw
+        prod_pos = "2" if (is_slider_sector or is_mw) else product_raw
         slider_args = ["--slider-product", product_raw] if is_slider_sector else []
-        mw_args = ["--mw-product", product_raw] if is_tcweb else []
+        mw_args = ["--mw-product", product_raw] if is_mw else []
         # Last line of defence for the microwave picker. The menu grays out what
         # this storm can't draw, but the selection can still be dead -- a probe
         # that failed leaves the menu open, and the cached map may have aged out
@@ -32459,7 +32494,7 @@ class WeatherLauncherApp(QMainWindow):
                            "'⟳ Storms' and choose one first.")
                 return
             cmd += ["--storm", sid, "--basin", self._selected_basin()]
-            if region != "tcweb_floater":
+            if region not in self._MW_GALLERY_REGIONS:
                 cmd += ["--source", self._selected_source()]
         if animate:
             self._spawn_job(cmd, want_anim=True)
@@ -32520,6 +32555,10 @@ class WeatherLauncherApp(QMainWindow):
             data = {}
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
+        # NASA PPS registration (the e-mail is the user AND the password) for
+        # FrostByte Microwave's conical imagers -- GMI, AMSR2, SSMIS. Named
+        # "credential" so fb_diag's denylist redacts it from a bundle.
+        self.pps_credential = str(data.get("pps_credential", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
@@ -32697,6 +32736,8 @@ class WeatherLauncherApp(QMainWindow):
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
             os.environ["EUMETSAT_SECRET"] = self.eumetsat_secret
+        if self.pps_credential:
+            os.environ["PPS_EMAIL"] = self.pps_credential
         # Spawned briefing jobs inherit these from the GUI environment.
         if self.anthropic_key:
             os.environ["ANTHROPIC_API_KEY"] = self.anthropic_key
@@ -33299,6 +33340,42 @@ class WeatherLauncherApp(QMainWindow):
             pass
         self._update_eum_status()
 
+    def _save_pps(self):
+        email = self.settings_pps_entry.text().strip()
+        if email and "@" not in email:
+            self._info("NASA PPS", "PPS logs in with the e-mail address you "
+                       "registered — that is the whole credential.")
+            return
+        self.pps_credential = email
+        if email:
+            os.environ["PPS_EMAIL"] = email
+        else:
+            os.environ.pop("PPS_EMAIL", None)
+        try:
+            self._update_config(pps_credential=email)
+        except Exception as e:                               # noqa: BLE001
+            self._error(f"Could not write settings:\n{e}", title="Save failed")
+            return
+        self._update_pps_status()
+
+    def _clear_pps(self):
+        self.settings_pps_entry.clear()
+        self._save_pps()
+
+    def _update_pps_status(self):
+        if not hasattr(self, "pps_status_label"):
+            return
+        if self.pps_credential:
+            self.pps_status_label.setText(
+                "NASA PPS: ✓ registered — FrostByte Microwave can fetch "
+                "GMI, AMSR2 and SSMIS passes")
+            self.pps_status_label.setStyleSheet(f"color:{C('success')};")
+        else:
+            self.pps_status_label.setText(
+                "NASA PPS: not set — FrostByte Microwave draws ATMS only "
+                "(NOAA open data, no account)")
+            self.pps_status_label.setStyleSheet(f"color:{C('warning')};")
+
     def _update_eum_status(self):
         if not hasattr(self, "eum_status_label"):
             return
@@ -33633,6 +33710,40 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(footer)
 
         _sk.addWidget(frame)             # Keys & AI; the two AI panels insert above it
+
+        # --- NASA PPS (FrostByte Microwave's conical imagers) ---
+        pframe = QFrame(); pframe.setObjectName("Surface")
+        pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        pv = QVBoxLayout(pframe); pv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        ptitle = QLabel("NASA PPS registration  —  FrostByte Microwave (optional)")
+        ptitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        pv.addWidget(ptitle)
+        pdesc = QLabel(
+            "FrostByte draws its own microwave imagery from the satellites' "
+            "brightness temperatures.\nATMS (NOAA-20/21, Suomi-NPP) needs no "
+            "account. The sharper conical imagers — GMI, AMSR2, SSMIS, with the\n"
+            "89/37 GHz PCTs and color composites — come from NASA's Precipitation "
+            "Processing System. Register free at\n"
+            "https://registration.pps.eosdis.nasa.gov  and TICK \"Near-Realtime "
+            "Products\" (without it the NRT server refuses the login) —\n"
+            "the e-mail you register with is the whole login.")
+        pdesc.setObjectName("Muted")
+        pv.addWidget(pdesc)
+        prow = _hrow(pv)
+        plab = QLabel("Registered e-mail"); plab.setFixedWidth(120); prow.addWidget(plab)
+        self.settings_pps_entry = _entry(width=420)
+        prow.addWidget(self.settings_pps_entry)
+        prow.addStretch(1)
+        pbtns = _hrow(pv)
+        pbtns.addWidget(_btn("Save", self._save_pps, width=90))
+        pclr = _btn("Clear", self._clear_pps, width=90)
+        pclr.setStyleSheet(f"background:{C('surface_high')};")
+        pbtns.addWidget(pclr)
+        pbtns.addStretch(1)
+        self.pps_status_label = QLabel("")
+        pv.addWidget(self.pps_status_label)
+        _sk.addWidget(pframe)
 
         # --- Anthropic API key (optional) for AI weather briefings ---
         aframe = QFrame(); aframe.setObjectName("Surface")
@@ -34111,6 +34222,9 @@ class WeatherLauncherApp(QMainWindow):
         if self.eumetsat_secret:
             self.settings_secret_entry.setText(self.eumetsat_secret)
         self._update_eum_status()
+        if getattr(self, "pps_credential", ""):
+            self.settings_pps_entry.setText(self.pps_credential)
+        self._update_pps_status()
         if self.anthropic_key:
             self.settings_anthropic_entry.setText(self.anthropic_key)
         # Select the saved model (fall back to the first option).

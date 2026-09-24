@@ -679,6 +679,40 @@ def test_the_microwave_floater_has_no_loop_dials():
     assert not any(w.isHidden() for w in bands)
 
 
+def test_the_frostbyte_microwave_bird_is_a_pass_gallery_too():
+    """FrostByte's own microwave imagery (engine/mw_raw.py) sits beside
+    NRL's: the same storm-picked pass gallery, no loop dials, and none of
+    the NRL-only platform / freshness row. Its Generate draws the newest
+    good pass through sat.py's fbmw_floater branch -- a still, with the
+    product, no RAMMB --source."""
+    win = window()
+    win.sat_bird.setCurrentText("FrostByte Microwave")
+    _settle(50)
+    assert win._current_region() == "fbmw_floater"
+    assert all(w.isHidden() for w in win._sat_loop_band_widgets)
+    assert win.sat_mw_row.isHidden(), "NRL's platform row on our own bird"
+    assert not win.sat_storm.isHidden() and not win.sat_basin.isHidden()
+    codes = [win.sat_product.itemText(i).split(" - ")[0]
+             for i in range(win.sat_product.count())]
+    assert codes[0] == "89" and "165" in codes
+    win.sat_storm.setCurrentText("EP172026")
+    launched = []
+    real_spawn = win._spawn_job
+    win._spawn_job = lambda cmd, *a, **k: launched.append([str(c) for c in cmd])
+    try:
+        win.sat_product.setCurrentIndex(0)
+        win.on_run_sat()
+        win.on_run_sat_anim()                  # the globe's door: still a still
+    finally:
+        win._spawn_job = real_spawn
+    assert len(launched) == 2
+    for cmd in launched:
+        assert cmd[2] == "fbmw_floater"
+        assert cmd[cmd.index("--mw-product") + 1] == "89"
+        assert cmd[cmd.index("--storm") + 1] == "EP172026"
+        assert "--source" not in cmd and "--frames" not in cmd
+
+
 def test_the_microwave_menus_wear_nrls_stoplight():
     """Every product and platform entry carries NRL tcweb's age dot -- green
     under 3 h, amber 3-6 h, red past 6 h -- the same colors as the pass

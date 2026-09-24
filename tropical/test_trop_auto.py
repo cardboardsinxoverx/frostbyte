@@ -1686,3 +1686,41 @@ def test_the_rota_builds_in_the_look_the_dropdown_asks_for(win):
         assert proc.env.value("FB_LITE") == want, \
             f"{look}: the lane built in the wrong look"
         win._trop_auto_done(_job().key, 0)
+
+
+def test_every_storm_gets_its_microwave_passes_built_ahead(empty_tree,
+                                                          monkeypatch,
+                                                          tmp_path):
+    """FrostByte's own microwave passes (engine/mw_raw.py) are a storm row:
+    built in the minimal look, niced, for the products the Satellite page's
+    FrostByte Microwave bird opens on -- and priced by the renders in the
+    CACHE (where the pass gallery reads them), not the output tree."""
+    monkeypatch.setattr(T.fb_paths, "CACHE_DIR", str(tmp_path / "cache"))
+
+    def script_for(key):
+        if key == "mw_raw":
+            return _fb_sources.source("mw_raw")
+        return _script_for(key)
+    storms = [{"id": "EP172026", "name": "POLO"}]
+    jobs = {j.key: j for j in T.plan(storms, script_for, python="python3",
+                                     root=empty_tree, now=NOW)}
+    job = jobs["microwave:EP172026"]
+    assert job.argv[1].endswith("mw_raw.py")
+    assert job.argv[2:5] == ["build", "--storm", "EP172026"]
+    assert job.argv[job.argv.index("--product") + 1] == T.MICROWAVE_PRODUCTS
+    assert "minimal" in job.argv and "--nice" in job.argv
+    assert job.globs == [os.path.join(str(tmp_path / "cache"), "mw_raw",
+                                      "renders", "ep172026", "minimal", "89",
+                                      "*.png")]
+    # A fresh render in the cache crosses it off for the hour.
+    png = os.path.join(str(tmp_path / "cache"), "mw_raw", "renders",
+                       "ep172026", "minimal", "89", "noaa-20_20260923_0840.png")
+    os.makedirs(os.path.dirname(png))
+    open(png, "wb").close()
+    os.utime(png, (NOW - 600, NOW - 600))
+    again = {j.key for j in T.plan(storms, script_for, python="python3",
+                                   root=empty_tree, now=NOW)}
+    assert "microwave:EP172026" not in again
+    # "Nothing to draw yet" is a finished run, not a failure.
+    assert T.outcome("microwave:EP172026", T.EXIT_NOTHING) == "nothing"
+    assert T.ROW_REFRESH["microwave"] == T.REFRESH_MICROWAVE_S

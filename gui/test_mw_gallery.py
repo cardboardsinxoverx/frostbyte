@@ -186,3 +186,106 @@ def test_save_writes_the_pass_itself(tmp_path, monkeypatch):
     _settle()
     img = QImage(out)
     assert (img.width(), img.height()) == (160, 180), "NRL's size, not a grab"
+
+
+def test_a_product_switch_clears_the_old_passes_at_once(monkeypatch):
+    """Picking another product used to leave the old one's passes on screen
+    until the new fetch finished -- about 12 s on NRL -- so the pick looked
+    ignored. Only a refresh of the same page keeps it up while it loads."""
+    d = _dialog()
+    old = _passes(4)
+    old.want = ("ep172026", "89H", None, "nrl")
+    _land(d, old)
+    started = []
+    monkeypatch.setattr(d, "_fetch_soon", lambda *a, **k: started.append(a))
+    d._storm_sel, d._product_code, d._mw_platform = "ep172026", "89H", None
+    d._refresh_mw(force=True)                 # the same page: stays up
+    assert d._mw_panel.has_passes()
+    d._product_code = "37V"
+    d._refresh_mw()
+    assert not d._mw_panel.has_passes(), "89H is still standing in for 37V"
+    assert "37V" in d._mw_panel._note.text()
+    assert len(started) == 2
+
+
+def test_a_card_is_up_before_its_thumbnail():
+    """The cards land as soon as NRL's list does; each says it is loading
+    until its thumbnail arrives."""
+    d = _dialog()
+    ps = _passes(3)
+    ps[1] = dict(ps[1], thumb=None, raw=None, pending=True)
+    _land(d, ps)
+    card = [it for it in d._mw_panel._items
+            if isinstance(it, SM._PassTile)][1]
+    texts = [c.text() for c in card.childItems()
+             if isinstance(c, SM.QGraphicsSimpleTextItem)]
+    assert "loading…" in texts
+
+
+# --- FrostByte's own passes (mw_raw) -------------------------------------
+_FB_BIRD = "FrostByte Microwave"
+_FB_SATS = dict(_SATS, **{_FB_BIRD: {
+    "pos": "LEO polar orbiters · drawn by FrostByte", "prods": {"89": "89"},
+    "sectors": {"Storm Floater (microwave)": "fbmw_floater"}}})
+
+_FAKE_ENGINE = r'''
+import json, sys
+png = sys.argv[sys.argv.index("--fake-png") + 1] if "--fake-png" in sys.argv else None
+plan = [{"platform": "noaa-20", "label": "NOAA-20", "time": "2026-09-23T08:40:10"},
+        {"platform": "npp", "label": "Suomi-NPP", "time": "2026-09-23T08:21:10"},
+        {"platform": "noaa-21", "label": "NOAA-21", "time": "2026-09-23T07:44:40"}]
+print("MWPLAN " + json.dumps(plan), flush=True)
+print("MWPASS " + json.dumps({"png": PNG, "product": "89", "platform": "noaa-20",
+      "platform_label": "NOAA-20", "sensor": "ATMS", "time": "2026-09-23T08:40:40",
+      "plan_time": "2026-09-23T08:40:10", "coverage": 1.0}), flush=True)
+print("MWSKIP " + json.dumps({"platform": "npp", "time": "2026-09-23T08:21:10",
+      "why": "the swath missed the storm"}), flush=True)
+print("MWPASS " + json.dumps({"png": PNG2, "product": "89", "platform": "noaa-21",
+      "platform_label": "NOAA-21", "sensor": "ATMS", "time": "2026-09-23T07:44:40",
+      "plan_time": "2026-09-23T07:44:40", "coverage": 0.4}), flush=True)
+print("MWDONE {}", flush=True)
+'''
+
+
+def test_the_frostbyte_bird_fills_the_gallery_from_its_own_engine(
+        tmp_path, monkeypatch):
+    """The FrostByte bird runs mw_raw.py's build in a child process and
+    turns its progress lines into cards: the plan first, each render as it
+    lands, a skipped pass dropped -- matched on the PLAN's instant, since a
+    cached render can carry one a propagation step away."""
+    import importlib.util
+    import time as _time
+    png, png2 = tmp_path / "pass.png", tmp_path / "pass2.png"
+    Image.fromarray(np.full((200, 180, 3), 90, np.uint8)).save(png)
+    Image.fromarray(np.full((200, 180, 3), 150, np.uint8)).save(png2)
+    script = tmp_path / "fake_mw_raw.py"
+    script.write_text(_FAKE_ENGINE.replace("PNG2", repr(str(png2)))
+                      .replace("PNG", repr(str(png))))
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec",
+        lambda name, *a: (type("S", (), {"origin": str(script)})()
+                          if name == "mw_raw" else real(name, *a)))
+    d = SM.SatSectorMapDialog(None, _FB_SATS, _FB_BIRD)
+    d.resize(1500, 1100)
+    d.show()
+    _settle()
+    _kept.append(d)
+    assert d._mw_source == "fb"
+    d._storm_sel, d._product_code = "EP172026", "89"
+    d._refresh_mw(force=True)
+    t0 = _time.monotonic()
+    while _time.monotonic() - t0 < 30:
+        _settle(2)
+        fl = getattr(d, "_img_flight", None)
+        if fl and not fl[1].is_alive() and d._mw_panel.has_passes() \
+                and not any(p.get("pending") for p in d._mw_panel._passes):
+            break
+        _time.sleep(0.02)
+    _settle()
+    ps = d._mw_panel._passes
+    assert [p["platform"] for p in ps] == ["NOAA-20", "NOAA-21"], \
+        "plan order, the skipped pass gone"
+    assert ps[0]["coverage"] == 100.0 and ps[1]["coverage"] == 40.0
+    assert "FrostByte · NOAA ATMS" in d.preview_cap.text()
+    assert "NRL" not in d.preview_cap.text()

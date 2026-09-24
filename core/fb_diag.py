@@ -85,7 +85,8 @@ _NOT_SECRET = {"briefing_model", "local_model_name", "ai_backend"}
 
 # Reported as present/absent in report.txt. A bundle should show whether the
 # EUMETSAT credentials are configured without carrying them.
-_FEATURE_KEYS = ("eumetsat_key", "eumetsat_secret", "anthropic_key")
+_FEATURE_KEYS = ("eumetsat_key", "eumetsat_secret", "anthropic_key",
+                 "pps_credential")
 
 _VERSION_PROBES = ("PyQt6.QtCore", "numpy", "pandas", "matplotlib", "cartopy",
                    "metpy", "xarray", "netCDF4", "scipy", "shapely", "anthropic")
