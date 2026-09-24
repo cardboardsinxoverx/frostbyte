@@ -1887,6 +1887,7 @@ PLAIN_ENGLISH = {
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
     "Winter Storm Severity (Day 1)": "WPC's Winter Storm Severity Index: not how much snow, but how much disruption \u2014 snow, ice and wind weighed against where people live. Blank outside winter.",
     "Winter Storm Severity (Days 1-3)": "The worst winter-storm impact WPC expects anywhere in the next three days.",
+    "Gauge Precip: Last 24 Hours (CoCoRaHS)": "Every CoCoRaHS volunteer's rain gauge from this morning's reading, station by station: what fell in the 24 hours to about 7 AM local.",
     "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
     "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
     "Gauge Precip: Last 90 Days": "Measured precipitation over the last 90 days \u2014 the season so far.",
@@ -7027,8 +7028,7 @@ class PointWindow(QDialog):
             ceil = obs.get("c")
             ceil_ft = ceil * 100.0 if isinstance(ceil, (int, float)) else None
             rows = [(k, v) for k, v in (
-                ("id", sid), ("kind", "buoy / C-MAN" if obs.get("k") == "buoy"
-                              else "METAR site"),
+                ("id", sid), ("kind", _obs_kind_label(obs)),
                 ("temperature", _fmt_u(obs.get("t"), "°F")),
                 ("dewpoint", _fmt_u(obs.get("d"), "°F")),
                 ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
@@ -7123,6 +7123,21 @@ def _read_remarks(raw):
     except Exception as e:                                    # noqa: BLE001
         print(f"[WARN] point window: remarks unread ({e}).")
         return []
+
+
+def _obs_kind_label(obs):
+    """What kind of station a globe ob is, in the detail window's words."""
+    k = obs.get("k")
+    if k == "buoy":
+        return "buoy / C-MAN"
+    if k == "meso":
+        try:
+            import fb_mesonet
+            net = fb_mesonet.NET_LABEL.get(obs.get("n"), "")
+        except Exception:                                  # noqa: BLE001
+            net = ""
+        return "mesonet" + ((" · " + net) if net else "")
+    return "METAR site"
 
 
 def _fmt_u(v, unit, nd=0):
@@ -25467,9 +25482,12 @@ class WeatherLauncherApp(QMainWindow):
                                            "Mesoscale Discussions (SPC + WPC)",
                                            # GLM counted, not dotted
                                            "Lightning Flash Density (GLM, 30 min)"]
-                # What the gauges measured (fb_cpcprecip): CPC's daily
-                # analysis summed, and set against the 1991-2020 normal.
+                # What the gauges measured: CoCoRaHS's volunteers this
+                # morning, station by station (fb_cocorahs), then CPC's daily
+                # analysis summed and set against the 1991-2020 normal
+                # (fb_cpcprecip).
                 groups["Observed Precip"] = [
+                    "Gauge Precip: Last 24 Hours (CoCoRaHS)",
                     "Gauge Precip: Last 7 Days", "Gauge Precip: Last 30 Days",
                     "Gauge Precip: Last 90 Days",
                     "Percent of Normal: 30 Days",
@@ -30640,6 +30658,7 @@ class WeatherLauncherApp(QMainWindow):
         "Mesoscale Discussions (SPC + WPC)": "md",
         "Lightning Flash Density (GLM, 30 min)": "glmdens",
         "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
+        "Gauge Precip: Last 24 Hours (CoCoRaHS)": "cocorahs",
         "Gauge Precip: Last 7 Days": "gauge7",
         "Gauge Precip: Last 30 Days": "gauge30",
         "Gauge Precip: Last 90 Days": "gauge90",

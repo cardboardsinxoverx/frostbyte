@@ -6894,7 +6894,8 @@ def _water_weight(grid_y, grid_x):
 
 
 def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
-                flag_key='_marine', source_label='Buoy'):
+                flag_key='_marine', source_label='Buoy', gates=None,
+                log_drops=True):
     """Stamps each ob with residuals vs the blend and drops bad sensors.
 
     Backgrounds for temp/dewpoint are sampled from the medium-weighted side
@@ -6919,7 +6920,12 @@ def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
     OLCN6/RPRN6, two NOS drifters 1 deg apart, vouched for each other at
     -8/-9 hPa while five surrounding stations sat at +-1; a median cannot
     be outvoted. Seen live the same day: PWAW3 -19 hPa, 45161 +10, BARN6
-    +8. Supersaturated dewpoints (Td > T) are dropped up front."""
+    +8. Supersaturated dewpoints (Td > T) are dropped up front.
+
+    `gates` overrides the (pressure hPa, temp F, dewpoint F) gross-error
+    gates; the mesonet pass tightens them (see ingest_meso_obs), and its
+    second, assimilation-only pass sets `log_drops` False: those are not
+    bad sensors, just ones not trusted to move the field."""
     for o in obs:                             # supersaturated Td = bad sensor
         if (o['dewp_f'] is not None and o['atmp_f'] is not None
                 and o['dewp_f'] > o['atmp_f'] + 1.0):
@@ -6957,9 +6963,10 @@ def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
                     continue
             o[res_key] = o[key] - bg
 
-    for key, res_key, gate, unit in (('pres',   '_p_res',  6.0, 'hPa'),
-                                     ('atmp_f', '_t_res', 10.0, 'F'),
-                                     ('dewp_f', '_d_res', 12.0, 'F')):
+    g_p_, g_t_, g_d_ = gates if gates is not None else (6.0, 10.0, 12.0)
+    for key, res_key, gate, unit in (('pres',   '_p_res', g_p_, 'hPa'),
+                                     ('atmp_f', '_t_res', g_t_, 'F'),
+                                     ('dewp_f', '_d_res', g_d_, 'F')):
         for o in obs:
             r = o.get(res_key)
             if r is None or abs(r) <= gate:
@@ -6970,9 +6977,10 @@ def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
                        and abs(k['lat'] - o['lat']) < 2.5]
             local = float(np.median(buddies)) if len(buddies) >= 2 else 0.0
             if abs(r - local) > gate:
-                logging.info(f"{source_label} QC: dropped {o['id']} {key} "
-                             f"{o[key]:.1f} {unit} ({r:+.1f} vs analysis, "
-                             f"{r - local:+.1f} vs local median).")
+                if log_drops:
+                    logging.info(f"{source_label} QC: dropped {o['id']} {key} "
+                                 f"{o[key]:.1f} {unit} ({r:+.1f} vs analysis, "
+                                 f"{r - local:+.1f} vs local median).")
                 o[key] = None
                 o[res_key] = None
     return obs
@@ -7158,7 +7166,7 @@ _FLTCAT_COLORS = {'VFR': '#00D26A', 'MVFR': '#35A7FF',
 
 
 def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
-                   zorder=Z_STATION_PLOTS):
+                   zorder=Z_STATION_PLOTS, placed=None):
     """OPT-IN (--metar-plots) AWC-style METAR station plots.
 
     Mirrors aviationweather.gov's METAR display rather than the classic WMO
@@ -7180,7 +7188,9 @@ def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
     more reserves. Richer reports win a slot first, freshest breaks ties.
 
     Never fatal: any failure logs and returns 0, leaving the chart untouched.
-    Returns how many stations were drawn, so the caller can skip the legend."""
+    Returns how many stations were drawn, so the caller can skip the legend.
+    `placed`, if a list, receives the drawn stations' obs, so a layer packed
+    after this one (draw_meso_obs) can keep clear of exactly those."""
     try:
         from metpy.plots import StationPlot
         from metpy.plots.wx_symbols import sky_cover, current_weather, wx_code_to_numeric
@@ -7252,6 +7262,8 @@ def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
             kept_xy.append((x, y))
     if not kept:
         return 0
+    if placed is not None:
+        placed.extend(kept)
 
     lons = np.array([o['lon'] for o in kept])
     lats = np.array([o['lat'] for o in kept])
@@ -7341,6 +7353,112 @@ def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
 
     logging.info(f"Plotted {len(kept)} METAR station plots "
                  f"({len(obs) - len(kept)} thinned for overlap).")
+    return len(kept)
+
+
+# The mesonet model's colors: warmer and cooler than the METARs' white, so a
+# reader can tell at a glance which numbers came off an airport and which off
+# a river gauge or a road sensor. The marker is an orchid diamond: amber was
+# tried first and read as a city whose label had been culled.
+MESO_T_COLOR = '#FFB199'
+MESO_TD_COLOR = '#9FE2B0'
+MESO_DOT_COLOR = '#E8A0FF'
+
+
+def draw_meso_obs(ax, obs, avoid=None, fontsize=4.5, zorder=Z_STATION_PLOTS):
+    """Mesonet stations (fb_mesonet) as a small model in the gaps the METAR
+    plots leave: an orchid diamond, temperature NW and dewpoint SW in the mesonet
+    colors, and a barb where the network's wind is worth drawing (SYNOP,
+    RWIS). No sky, no pressure, no id; these stations report none of the
+    first two and the third is noise at this size.
+
+    Packed like draw_metar_obs, in display points, and kept a full METAR
+    footprint away from every METAR in `avoid` (the ones draw_metar_obs
+    actually placed), so a mesonet number never sits on an airport's. Never
+    fatal; returns how many were drawn."""
+    try:
+        from metpy.plots import StationPlot
+        _shim_metpy_textcollection()
+    except Exception as e:                                    # noqa: BLE001
+        logging.warning(f"Mesonet station plots skipped (metpy: {e}).")
+        return 0
+    obs = [o for o in (obs or [])
+           if o.get('atmp_f') is not None or o.get('dewp_f') is not None]
+    if not obs:
+        return 0
+    spacing = fontsize + 2.0
+    foot_w, foot_h = 6.5 * fontsize, 5.0 * fontsize
+    m_w, m_h = 9.0 * fontsize, 6.2 * fontsize        # a METAR's footprint
+    pts_per_px = 72.0 / ax.figure.dpi
+
+    def disp(lst):
+        prj = ax.projection.transform_points(
+            ccrs.PlateCarree(), np.array([o['lon'] for o in lst]),
+            np.array([o['lat'] for o in lst]))
+        return ax.transData.transform(prj[:, :2]) * pts_per_px
+    try:
+        dxy = disp(obs)
+        axy = disp(avoid) if avoid else np.empty((0, 2))
+        bb = ax.bbox
+        vx0, vy0 = bb.x0 * pts_per_px, bb.y0 * pts_per_px
+        vx1, vy1 = bb.x1 * pts_per_px, bb.y1 * pts_per_px
+    except Exception as e:                                    # noqa: BLE001
+        logging.warning(f"Mesonet station plots skipped (projection: {e}).")
+        return 0
+    axy = axy[np.all(np.isfinite(axy), axis=1)]
+    rank = {'SYNOP': 0, 'USCRN': 1, 'SCAN': 2, 'ISUSM': 3, 'RWIS': 4,
+            'HADS': 5}
+    order = sorted(range(len(obs)), key=lambda i: (
+        -(obs[i].get('atmp_f') is not None) - (obs[i].get('dewp_f') is not None),
+        rank.get(obs[i].get('net'), 9), obs[i]['age_h']))
+    kept, kept_xy = [], []
+    for i in order:
+        x, y = dxy[i]
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue
+        if not (vx0 + 0.45 * foot_w <= x <= vx1 - 0.45 * foot_w
+                and vy0 + 0.45 * foot_h <= y <= vy1 - 0.45 * foot_h):
+            continue
+        if len(axy) and np.any((np.abs(axy[:, 0] - x) < 0.5 * (m_w + foot_w))
+                               & (np.abs(axy[:, 1] - y) < 0.5 * (m_h + foot_h))):
+            continue
+        if all(abs(x - kx) >= foot_w or abs(y - ky) >= foot_h
+               for kx, ky in kept_xy):
+            kept.append(obs[i])
+            kept_xy.append((x, y))
+    if not kept:
+        return 0
+    lons = np.array([o['lon'] for o in kept])
+    lats = np.array([o['lat'] for o in kept])
+
+    def _splot(mask, fs=fontsize):
+        return StationPlot(ax, lons[mask], lats[mask],
+                           transform=ccrs.PlateCarree(), fontsize=fs,
+                           spacing=spacing, clip_on=True)
+
+    have_w = np.array([o.get('wspd_kt') is not None and o.get('wdir') is not None
+                       and o['wspd_kt'] >= 0.5 for o in kept])
+    if have_w.any():
+        th = np.deg2rad(np.array([o['wdir'] for o, m in zip(kept, have_w) if m]))
+        spd = np.array([o['wspd_kt'] for o, m in zip(kept, have_w) if m])
+        u, v = -spd * np.sin(th), -spd * np.cos(th)
+        for lw, col, zo in ((2.0, 'black', zorder - 0.25),
+                            (0.8, MESO_DOT_COLOR, zorder - 0.2)):
+            _splot(have_w).plot_barb(u, v, color=col, linewidth=lw,
+                                     length=4.5, zorder=zo)
+    for loc, key, color in (('NW', 'atmp_f', MESO_T_COLOR),
+                            ('SW', 'dewp_f', MESO_TD_COLOR)):
+        mask = np.array([o.get(key) is not None for o in kept])
+        if mask.any():
+            _splot(mask).plot_text(
+                loc, [f"{o[key]:.0f}" for o, m in zip(kept, mask) if m],
+                color=color, fontweight='bold', path_effects=TEXT_OUTLINE,
+                zorder=zorder)
+    ax.scatter(lons, lats, s=6.0, marker='D', c=MESO_DOT_COLOR,
+               edgecolors='black', linewidths=0.4, transform=ccrs.PlateCarree(),
+               zorder=zorder - 0.1)
+    logging.info(f"Plotted {len(kept)} mesonet station plots "
+                 f"({len(obs) - len(kept)} thinned for overlap or METARs).")
     return len(kept)
 
 
@@ -7803,7 +7921,180 @@ def ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None, extent=Non
         return []
 
 
-def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
+# --- Mesonets: the stations between the airports ---------------------------
+# fb_mesonet reads IEM's current-conditions table: NWS HADS platforms, DOT
+# road-weather stations, WMO synoptic stations, USCRN/SCAN. They run AFTER the
+# METAR pass, so their residuals are measured against a field the METARs have
+# already corrected; where an airport is near, the residual is small and so is
+# the correction, and the mesonets only move the analysis in the gaps between
+# airports, which is what they are for.
+#
+# They are worse-sited than an ASOS on average, so the pass trusts each one
+# less:
+#   * tighter gross-error gates (MSLP 4 hPa, T 8 F, Td 10 F vs local median)
+#   * a heavier damp, so a lone station moves its neighborhood by about half
+#     its residual rather than three quarters; only several stations agreeing
+#     move it further
+#   * a tight footprint (sigma ~25 km, or 1.2 grid cells on a coarse grid)
+#   * NOT assimilated where the terrain inside the footprint varies by more
+#     than _MESO_ROUGH_M. A RAWS on a ridge and the grid cell it sits in are
+#     not at the same height, and the difference is lapse rate, not error.
+#     Those stations are still plotted.
+# MSLP comes only from SYNOP stations below about 1000 m (fb_mesonet drops the
+# rest). Wind is never assimilated. Live only: IEM's table has no archive
+# hour, so --past runs without this pass. --no-mesonet turns it off.
+_MESO_OBS = True          # ingest IEM mesonet obs; --no-mesonet clears this
+_MESO_GATES = (4.0, 8.0, 10.0)
+# ...and a hard ceiling (MSLP hPa, T F, Td F) on how far a mesonet may sit
+# from the field the METARs have already corrected, whatever its neighbors
+# say. The local-median test exists so a misplaced storm cannot get a whole
+# network thrown out; it cannot tell that apart from a whole network being
+# wrong. Seen on the first global build: IEM's Brazilian synoptic stations
+# labeled 15Z read 60-68 F under METARs at 94-95 F, all of them together,
+# so the median vouched for every one. A mesonet refines the analysis; one
+# that disagrees with it by more than this is not refining anything, and it
+# is neither drawn nor used.
+#
+# What those stations turned out to be (2026-09-24): not broken sensors but
+# the wrong PLACE. Balsas, Maranhao ran a clean diurnal curve, 56 F at night
+# to 67 F at 15Z at 88-92% RH, with 1018 hPa -- where Imperatriz's METAR had
+# 81 F overnight, 95 F and Q1011. Curitiba, Florianopolis and Porto Alegre had
+# 61-73 F and Q1016-1021: southern Brazil's weather under northern ids. A
+# thermometer fault cannot move a barometer, so a pressure past its cap
+# condemns the whole station, not just the pressure.
+_MESO_CAP = (6.0, 15.0, 15.0)
+_MESO_DAMP = 1.0
+_MESO_SIGMA_KM = 25.0
+_MESO_ROUGH_M = 150.0
+
+
+def _meso_rough_mask(grid_y, grid_x, obs, half):
+    """Per-ob True where the terrain around it is too varied to assimilate a
+    point temperature, or None when the DEM is unavailable (then nothing is
+    excluded on terrain grounds: HADS and RWIS in flat country are the bulk
+    of the network, and they should not be lost to an offline topo fetch)."""
+    try:
+        import fb_boxology
+        dem = fb_boxology.sample_dem(grid_x, grid_y)
+    except Exception:                                         # noqa: BLE001
+        dem = None
+    if dem is None:
+        return None
+    dem = np.asarray(dem, dtype='float64')
+    ys, xs = grid_y[:, 0], grid_x[0, :]
+    dy, dx = ys[1] - ys[0], xs[1] - xs[0]
+    out = []
+    for o in obs:
+        iy = int(np.clip(round((o['lat'] - ys[0]) / dy), 0, len(ys) - 1))
+        ix = int(np.clip(round((o['lon'] - xs[0]) / dx), 0, len(xs) - 1))
+        win = dem[max(iy - half, 0):iy + half + 1,
+                  max(ix - half, 0):ix + half + 1]
+        out.append(bool(np.isfinite(win).any()
+                        and np.nanstd(win) > _MESO_ROUGH_M))
+    return out
+
+
+def ingest_meso_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None,
+                    extent=None, metar_obs=None):
+    """Fetch -> QC -> assimilate the IEM mesonets into the blend grids IN
+    PLACE, after the METAR pass (see the block comment above). Returns the
+    QC'd list for plotting; [] when disabled, under --past, or on any
+    failure, and the chart is then exactly what the METAR pass left."""
+    if not _MESO_OBS or ANALYSIS_DT is not None:
+        return []
+    try:
+        import fb_mesonet
+        ext = tuple(extent if extent is not None else EXTENT)
+        obs = fb_mesonet.fetch_obs(ext)
+        if metar_obs:
+            obs = fb_mesonet.drop_near(obs, metar_obs)
+        if not obs:
+            return []
+        if w_water is None:
+            w_water = _water_weight(grid_y, grid_x)
+        if w_water is None:
+            logging.info("Mesonet assimilation skipped: land mask unavailable.")
+            return obs
+        w_land = np.clip(1.0 - w_water, 0.0, 1.0).astype(np.float32)
+        # TWO QC passes. The METARs' own gates decide what is a broken
+        # sensor, and a value that fails them is nulled: it is neither
+        # plotted nor used. The tighter mesonet gates decide only what is
+        # TRUSTED ENOUGH TO MOVE THE ANALYSIS, and they run on copies, so a
+        # valley station reading a real 12 F inversion under a ridge-top
+        # grid cell is still drawn with its own number.
+        had_p = {id(o) for o in obs if o.get('pres') is not None}
+        qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_land,
+                    flag_key='_land', source_label='Mesonet')
+        n_cap = 0
+        for o in obs:
+            r = o.get('_p_res')
+            lost_p = id(o) in had_p and o.get('pres') is None
+            if lost_p or (r is not None and abs(r) > _MESO_CAP[0]):
+                o['atmp_f'] = o['dewp_f'] = None       # not where it says
+                o['_t_res'] = o['_d_res'] = None
+                n_cap += 2
+            for key, res_key, cap in (('pres', '_p_res', _MESO_CAP[0]),
+                                      ('atmp_f', '_t_res', _MESO_CAP[1]),
+                                      ('dewp_f', '_d_res', _MESO_CAP[2])):
+                r = o.get(res_key)
+                if r is not None and abs(r) > cap:
+                    o[key] = None
+                    o[res_key] = None
+                    n_cap += 1
+        if n_cap:
+            logging.info(f"Mesonet QC: {n_cap} values more than "
+                         f"{_MESO_CAP[1]:.0f} F / {_MESO_CAP[0]:.0f} hPa off "
+                         f"the METAR-corrected analysis dropped.")
+        obs = [o for o in obs if o.get('atmp_f') is not None
+               or o.get('dewp_f') is not None]
+        res_deg = abs(float(grid_y[1, 0] - grid_y[0, 0]))
+        sigma = max(_MESO_SIGMA_KM, 1.2 * res_deg * 111.0)
+        rough = _meso_rough_mask(grid_y, grid_x, obs,
+                                 max(1, int(round(0.25 / res_deg))))
+        n_rough = 0
+        if rough is not None:
+            for o, r in zip(obs, rough):
+                if r and o.get('_land'):
+                    o['_land'] = False
+                    n_rough += 1
+        assim = [dict(o) for o in obs if o.get('_land')]
+        if assim:
+            qc_buoy_obs(assim, grid_y, grid_x, g_temp, g_dp, g_p, w_land,
+                        flag_key='_land', source_label='Mesonet',
+                        gates=_MESO_GATES, log_drops=False)
+        used = apply_buoy_corrections(
+            grid_y, grid_x,
+            ((g_temp, '_t_res', '2m temp (F)'),
+             (g_dp,   '_d_res', '2m dewpoint (F)'),
+             (g_p,    '_p_res', 'MSLP (hPa)')),
+            assim, sigma_km=sigma, cutoff_km=3.0 * sigma, damp=_MESO_DAMP,
+            w_water=w_land, flag_key='_land')
+        for label, (n, mx) in used.items():
+            logging.info(f"Mesonet assimilation: {label} corrected with "
+                         f"{n} obs, max adjustment {mx:.1f}.")
+        if n_rough:
+            logging.info(f"Mesonet assimilation: {n_rough} stations in "
+                         f"rough terrain plotted but not folded in.")
+        big = sorted((o for o in assim if o.get('_land')
+                      and o.get('_t_res') is not None),
+                     key=lambda o: -abs(o['_t_res']))[:5]
+        if big:
+            logging.info("Mesonet assimilation: largest temp residuals "
+                         + ", ".join(f"{o['id']} ({o.get('net')}) "
+                                     f"{o['_t_res']:+.1f}F at "
+                                     f"{o['lat']:.1f},{o['lon']:.1f}"
+                                     for o in big))
+        if used:
+            fb_banner.note_source('IEM MESONETS')
+        return obs
+    except Exception as e:
+        logging.error(f"Mesonet ingest failed; rendering without mesonet "
+                      f"corrections: {e}")
+        return []
+
+
+def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None,
+                       mesonet_out=None):
     """Run both surface-obs assimilation passes — NDBC buoys over water and
     METARs over land — into the blend grids IN PLACE, sharing one Natural-Earth
     water mask between them (it is the only expensive part). This is what the
@@ -7825,7 +8116,12 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     them, and buoys/METARs simply no-op where the network has no coverage.
     All the adapter extents share the feeds' -180..180 longitude convention
     (positive-east ≤ 180, straddling 0, or negative), none cross the dateline,
-    so the plain bbox filter is correct without any longitude wrapping."""
+    so the plain bbox filter is correct without any longitude wrapping.
+
+    A third pass folds in the IEM mesonets after the METARs (see
+    ingest_meso_obs). Its list is not in the return value, which a dozen
+    engines unpack as a pair; a caller that wants to draw those stations
+    passes a list as `mesonet_out` and it is filled in."""
     # Hour 0 of a forecast run is the model by itself (see observed_now):
     # obs valid now, folded into a field valid at the cycle time, would be
     # neither.
@@ -7837,12 +8133,17 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     # raising. Both feeds now have archives (METAR → IEM, buoy → NDBC
     # realtime2), so the mask is needed whenever either ingestion is on,
     # live or --past.
-    build_mask = _METAR_OBS or _BUOY_OBS
+    build_mask = _METAR_OBS or _BUOY_OBS or _MESO_OBS
     w_water = _water_weight(grid_y, grid_x) if build_mask else None
     buoy_obs = ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p,
                                w_water=w_water, extent=extent)
     metar_obs = ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p,
                                  w_water=w_water, extent=extent)
+    meso_obs = ingest_meso_obs(grid_y, grid_x, g_temp, g_dp, g_p,
+                               w_water=w_water, extent=extent,
+                               metar_obs=metar_obs)
+    if mesonet_out is not None:
+        mesonet_out.extend(meso_obs)
     return buoy_obs, metar_obs
 
 
@@ -14445,8 +14746,9 @@ def generate_mslp_temp_map():
     #     so the isobars / isotherms carry the obs without
     #     station-plot clutter. METARs are always masked; --buoy-plots
     #     re-enables the classic buoy plots. ---
+    meso_obs = []
     buoy_obs, metar_obs = ingest_surface_obs(
-        grid_y, grid_x, g_temp, g_dp, g_p)
+        grid_y, grid_x, g_temp, g_dp, g_p, mesonet_out=meso_obs)
 
     # Room under the map for the surface key (see key_plate): a band between the
     # longitude labels and the colorbar. Bought from the canvas, not from the map.
@@ -14526,13 +14828,23 @@ def generate_mslp_temp_map():
     # --- Optional METAR station models (--metar-plots). Same contract as the
     #     buoy plots: the obs are already IN the grids, this only draws them.
     n_metars = 0
+    metar_placed = []
     if _METAR_PLOTS:
         try:
             # Same list the blend assimilated -- these plots used to pull
             # the global cache a second time for obs this chart already had.
-            n_metars = draw_metar_obs(ax, EXTENT, obs=metar_obs)
+            n_metars = draw_metar_obs(ax, EXTENT, obs=metar_obs,
+                                      placed=metar_placed)
         except Exception as e:
             logging.error(f"Failed to plot METAR station models on Surface Map: {e}")
+    # ...and the mesonets in the gaps they leave, under the same switch: the
+    # reader who asked for station models asked for the stations.
+    n_meso = 0
+    if _METAR_PLOTS and meso_obs:
+        try:
+            n_meso = draw_meso_obs(ax, meso_obs, avoid=metar_placed)
+        except Exception as e:
+            logging.error(f"Failed to plot mesonet obs on Surface Map: {e}")
 
     # Temperature values over the fill, opt-in (--temp-stamps / the GUI's Temps
     # switch). LAST of the in-map furniture, and that is the whole contract: a
@@ -14593,6 +14905,12 @@ def generate_mslp_temp_map():
             mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
                           markerfacecolor='none', markeredgecolor='white',
                           markeredgewidth=1.2, label='METAR Obs (AWC style)'))
+    if n_meso:
+        legend_elements.append(
+            mlines.Line2D([], [], linestyle='none', marker='D', markersize=4,
+                          markerfacecolor=MESO_DOT_COLOR,
+                          markeredgecolor='black', markeredgewidth=0.6,
+                          label='Mesonet Obs (HADS, RWIS, SYNOP)'))
 
     draw_glass_map_header(fig, "CONUS Surface Analysis & High-Terrain Adjusted MSLP Gradient",
                           run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
@@ -16405,10 +16723,13 @@ def _wpc_frame_max(field, lat, lon):
 
 
 def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
-               valid, file_tag, stamp, zero_is_data=False, ticks=None):
+               valid, file_tag, stamp, zero_is_data=False, ticks=None,
+               points=None):
     """The WPC grids' shared chart: a banded fill over the house base map.
     `zero_is_data`: only missing cells are left clear (a percent of normal,
-    where nothing at all is the darkest band, not an empty one)."""
+    where nothing at all is the darkest band, not an empty one).
+    `points`: draw station values instead of a field (lon/lat/field unused);
+    see _draw_gauge_points for the dict it takes."""
     fig = plt.figure(figsize=SFC_FIG_IN, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -16421,9 +16742,12 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
     cmap = mcolors.ListedColormap(colors)
     cmap.set_over(over)
     norm = mcolors.BoundaryNorm(bounds, cmap.N)
-    shown = (np.ma.masked_invalid(field) if zero_is_data else
+    shown = (None if points is not None else
+             np.ma.masked_invalid(field) if zero_is_data else
              np.ma.masked_less(np.nan_to_num(field, nan=0.0), bounds[0]))
-    if shown.count():
+    if points is not None:
+        cf = _draw_gauge_points(ax, points, cmap, norm)
+    elif shown.count():
         cf = ax.contourf(lon, lat, shown, levels=bounds, cmap=cmap, norm=norm,
                          alpha=0.92, transform=ccrs.PlateCarree(),
                          extend='max', zorder=1.6)
@@ -16434,6 +16758,8 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
         cf.set_array([])
     reset_label_anchors()
     draw_major_cities(ax)
+    if points is not None:
+        _hollow_city_dots(ax)
     ax.text(0.008, 0.012, src, transform=ax.transAxes, fontsize=8.5,
             color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
             path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
@@ -16659,6 +16985,138 @@ def generate_gauge_map(which):
         'Observed Precipitation (in)', stamp, which, stamp,
         ticks=_GAUGE_TOTAL_BOUNDS[days])
 
+
+
+# ---------------- What the back-yard gauges caught (CoCoRaHS) -------------
+def _draw_gauge_points(ax, pts, cmap, norm):
+    """Station amounts as dots on the precip ladder. `pts` holds parallel
+    arrays: lon, lat, val (inches), trace (bool), suspect (bool), and
+    `label` (indices to print the amount beside).
+
+    Every gauge draws, the dry ones too: a gray dot says a volunteer went out
+    and found the tube empty, which is an observation, where no dot says
+    nobody looked. Traces are a paler gray, measurable amounts take the
+    ladder's color and grow a little with the amount, and the heaviest draw
+    last so a storm's core is never buried under its fringe. A report the
+    neighbor check doubted (fb_cocorahs.buddy_check) is a hollow ring in its
+    color: shown, and plainly not vouched for. Returns the mappable the
+    colorbar is drawn from."""
+    lon, lat, val = pts['lon'], pts['lat'], pts['val']
+    trace, sus = pts['trace'], pts['suspect']
+    w, e, so, no = ax.get_extent(ccrs.PlateCarree())
+    # A CONUS frame fits ~14,000 gauges at this size; a sector zoom is two to
+    # three times closer and the dots grow with it, less than linearly.
+    base = 5.0 * (58.0 / max(8.0, e - w)) ** 0.7
+    pc = ccrs.PlateCarree()
+    dry = (val < 0.01) & ~trace & ~sus
+    tr = trace & (val < 0.01) & ~sus
+    ax.scatter(lon[dry], lat[dry], s=base * 0.6, c='#b4bfcc', alpha=0.75,
+               edgecolors='#1b222b', linewidths=0.2, transform=pc,
+               zorder=1.55)
+    ax.scatter(lon[tr], lat[tr], s=base * 0.7, c='#e4efe4', alpha=0.9,
+               edgecolors='#1b222b', linewidths=0.2, transform=pc,
+               zorder=1.56)
+    wet = (val >= 0.01) & ~sus
+    o = np.argsort(val[wet])
+    size = base * (1.0 + 0.9 * np.clip(np.log2(np.maximum(val[wet][o], 0.01)
+                                               / 0.25), 0.0, 4.0))
+    sc = ax.scatter(lon[wet][o], lat[wet][o], c=val[wet][o], s=size,
+                    cmap=cmap, norm=norm, edgecolors='black',
+                    linewidths=0.25, transform=pc, zorder=1.6)
+    if sus.any():
+        ax.scatter(lon[sus], lat[sus], s=base * 2.4, facecolors='none',
+                   edgecolors=cmap(norm(val[sus])), linewidths=1.1,
+                   transform=pc, zorder=1.62)
+    for i in pts.get('label', ()):
+        # a gauge near the east edge takes its number on the west side, or
+        # the number runs off the map
+        east = (lon[i] - w) / max(1e-6, e - w) > 0.93
+        ax.text(lon[i], lat[i], f"{val[i]:.2f}  " if east else f"  {val[i]:.2f}",
+                transform=pc, fontsize=7.5, color='white', fontweight='bold',
+                va='center', ha='right' if east else 'left', zorder=9,
+                clip_on=True,
+                path_effects=[pe.Stroke(linewidth=2.2, foreground='black'),
+                              pe.Normal()])
+    if not wet.any():
+        sc = matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
+        sc.set_array([])
+    return sc
+
+
+def _hollow_city_dots(ax):
+    """On a chart whose data IS dots, the reference layer's gold city dots
+    read as gauges in the 0.75-1 inch bin. Turn them into hollow white rings:
+    a filled dot then always means a gauge. Only the city-dot collection is
+    touched, found by its color, and anything that fails leaves it as is."""
+    try:
+        import sat
+        gold = np.array(mcolors.to_rgba(sat.CITY_DOT_COLOR))
+        for c in ax.collections:
+            fc = c.get_facecolor()
+            if len(fc) and np.allclose(fc[0], gold, atol=0.02):
+                c.set_facecolor('none')
+                c.set_edgecolor('white')
+                c.set_linewidth(0.9)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _label_spread(lon, lat, order, want, min_deg):
+    """The first `want` indices of `order` no two closer than `min_deg`: the
+    biggest amounts get their numbers, one per storm rather than five on the
+    same county."""
+    out = []
+    for i in order:
+        if all(abs(lon[i] - lon[j]) >= min_deg or abs(lat[i] - lat[j]) >= min_deg
+               for j in out):
+            out.append(i)
+            if len(out) >= want:
+                break
+    return out
+
+
+def generate_cocorahs_map():
+    """The newest full morning of CoCoRaHS daily reports: every gauge in
+    frame, colored on the WPC/CPC precip ladder so it reads against the gauge
+    totals and the QPF on one scale."""
+    import fb_cocorahs
+    logging.info("CoCoRaHS daily reports, newest full morning...")
+    try:
+        day, reps = fb_cocorahs.latest_day()
+    except Exception as e:                                    # noqa: BLE001
+        logging.error(f"CoCoRaHS is not answering ({e}); try again later.")
+        return None
+    w, e, so, no = EXTENT
+    reps = [r for r in reps if r.get('pcpn') is not None
+            and w <= r['lon'] <= e and so <= r['lat'] <= no]
+    if not reps:
+        logging.error(f"No CoCoRaHS reports in frame for {day}.")
+        return None
+    lon = np.array([r['lon'] for r in reps])
+    lat = np.array([r['lat'] for r in reps])
+    val = np.array([r['pcpn'] for r in reps], dtype='float64')
+    trace = np.array([bool(r.get('trace')) for r in reps])
+    sus = np.array([bool(r.get('suspect')) for r in reps])
+    good = np.nonzero(~sus & (val >= 0.01))[0]
+    order = good[np.argsort(-val[good])]
+    labels = _label_spread(lon, lat, order, 14 if e - w > 40 else 24,
+                           max(0.6, (e - w) / 30.0))
+    pts = dict(lon=lon, lat=lat, val=val, trace=trace, suspect=sus,
+               label=labels)
+    stamp = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+    top = (f"max {val[order[0]]:.2f}\" ({reps[order[0]]['name']})"
+           if len(order) else "no measurable rain in frame")
+    n_wet = int((val >= 0.01).sum())
+    bits = [fb_cocorahs.CREDIT,
+            f"{len(reps):,} gauges read the morning of {day:%d %b %Y}",
+            f"{n_wet:,} measured rain", top]
+    if sus.any():
+        bits.append(f"{int(sus.sum())} doubted by their neighbors (rings)")
+    return _wpc_chart(
+        None, None, None, _WPC_QPF_BOUNDS, _WPC_QPF_COLORS, '#a6a6a6',
+        "Observed Precipitation, 24 h to ~7 AM Local (CoCoRaHS Gauges)",
+        " \u00b7 ".join(bits), 'Observed Precipitation (in)', stamp,
+        'cocorahs', stamp, ticks=_WPC_QPF_BOUNDS, points=pts)
 
 
 # ---------------- Air quality: NOAA's AQM in the EPA index's colors --------
@@ -24200,6 +24658,7 @@ def run_wssi1(): generate_wssi_map('wssi1')
 def run_wssi2(): generate_wssi_map('wssi2')
 def run_wssi3(): generate_wssi_map('wssi3')
 def run_wssi13(): generate_wssi_map('wssi13')
+def run_cocorahs(): generate_cocorahs_map()
 def run_gauge7(): generate_gauge_map('gauge7')
 def run_gauge30(): generate_gauge_map('gauge30')
 def run_gauge90(): generate_gauge_map('gauge90')
@@ -24314,6 +24773,7 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
                  'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod',
                  'gauge7', 'gauge30', 'gauge90', 'gaugepn30', 'gaugepn90',
+                 'cocorahs',
                  'wssi1', 'wssi2', 'wssi3', 'wssi13'}
 
 
@@ -24347,7 +24807,7 @@ _ENGINE_HOOKS = (
     'DRAW_TEMP_STAMPS',
     'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
     '_ICON_VALID_DT', 'RUN_STAMP_HOOK',
-    '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
+    '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS', '_MESO_OBS',
     'UA_EXTRA_TIERS', 'SFC_EXTRA_TIERS',
 )
 _ENGINE_DEFAULTS = {k: globals()[k] for k in _ENGINE_HOOKS if k in globals()}
@@ -24436,6 +24896,9 @@ def main(argv=None):
                         help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
         _p.add_argument('--no-metars', action='store_true',
                         help='ignore METAR land obs entirely (pure model blend)')
+        _p.add_argument('--no-mesonet', action='store_true',
+                        help='ignore the IEM mesonet obs (HADS, RWIS, SYNOP, '
+                             'USCRN/SCAN) folded in after the METARs')
         _p.add_argument('--buoy-plots', action='store_true',
                         help='also draw the individual buoy station plots '
                              '(obs are assimilated into the contours either way)')
@@ -24501,6 +24964,9 @@ def main(argv=None):
                         help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
         _p.add_argument('--no-metars', action='store_true',
                         help='ignore METAR land obs entirely (pure model blend)')
+        _p.add_argument('--no-mesonet', action='store_true',
+                        help='ignore the IEM mesonet obs (HADS, RWIS, SYNOP, '
+                             'USCRN/SCAN) folded in after the METARs')
     # Visibility rides the same METAR assimilation as the surface charts, and
     # additionally offers the AWC station models (--metar-plots) because the
     # reported category is the natural check on the analyzed one.
@@ -24546,6 +25012,9 @@ def main(argv=None):
     for _q in GAUGE_CHARTS:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help='CPC gauge analysis: observed precipitation total / percent of normal')
+    subparsers.add_parser('cocorahs', parents=[sector_parent],
+                          help="CoCoRaHS volunteer gauges: the newest full "
+                               "morning's 24-hour precipitation, station by station")
     for _q in GEOS_DUST:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help='NASA GEOS dust tracer (surface concentration / optical depth)')
@@ -24691,6 +25160,10 @@ def main(argv=None):
         global _METAR_OBS
         _METAR_OBS = False
 
+    if getattr(args, 'no_mesonet', False):
+        global _MESO_OBS
+        _MESO_OBS = False
+
     if getattr(args, 'buoy_plots', False):
         global _BUOY_PLOTS
         _BUOY_PLOTS = True
@@ -24777,6 +25250,7 @@ def main(argv=None):
         'glmdens': run_glmdens,
         'wssi1': run_wssi1, 'wssi2': run_wssi2, 'wssi3': run_wssi3,
         'wssi13': run_wssi13,
+        'cocorahs': run_cocorahs,
         'gauge7': run_gauge7, 'gauge30': run_gauge30, 'gauge90': run_gauge90,
         'gaugepn30': run_gaugepn30, 'gaugepn90': run_gaugepn90,
         'geosdust': run_geosdust, 'geosaod': run_geosaod,

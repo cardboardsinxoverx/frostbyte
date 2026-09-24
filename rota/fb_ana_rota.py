@@ -113,13 +113,20 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #   scp, scplm, sigtor, sigtorf
 #              2026-09-24  the shear each composite weighs rides as barbs
 #                          over its fill (EBWD; sfc-6 km for fixed STP)
+#   mslp, tempgrad, surfrh, surfdew, apptemp
+#              2026-09-24m the IEM mesonets (HADS, RWIS, SYNOP, USCRN/SCAN)
+#                          are folded in after the METARs, in every engine
+#                          that calls ingest_surface_obs; with station
+#                          models on, they plot in the METARs' gaps
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
 # it -- twelve of them answer to "mslp" -- and bumping it for a change to one
 # retires the other eleven's frames, which are already right, at up to an
 # hour and a half of rendering a fan.
-CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-19",
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-24m",
+               "tempgrad": "2026-09-24m", "surfrh": "2026-09-24m",
+               "surfdew": "2026-09-24m", "apptemp": "2026-09-24m",
                "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",

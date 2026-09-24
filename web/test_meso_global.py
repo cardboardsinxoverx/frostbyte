@@ -1087,7 +1087,7 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
                  -(((gx - 0.0) / 8.0) ** 2 + ((gy - 45.0) / 6.0) ** 2))))
     monkeypatch.setattr(
         wm, "ingest_surface_obs",
-        lambda gy2, gx2, t2, d2, p2: (
+        lambda gy2, gx2, t2, d2, p2, **_k: (
             [{"id": "41001", "lat": 34.7, "lon": -72.7, "wdir": 200,
               "wspd_kt": 14.0, "pres": 1016.2, "atmp_f": 78.0,
               "dewp_f": 71.0}],
@@ -2717,3 +2717,20 @@ def test_the_source_line_names_the_hour_that_filled_the_ring(monkeypatch):
     # ...and a tier that does not report one is named the way it always was
     fringe.pop("valid")
     assert "GFS beyond" in fb_meso_global.build_sfc_tile()["source"]
+
+
+def test_mesonets_ship_after_the_metars_with_their_network():
+    """The viewer's declutter gives each screen cell to the first station in
+    it, so order is priority: buoys, METARs, then mesonets. A synoptic
+    station travels under its name, not its WIGOS id."""
+    obs = fb_meso_global._sfc_obs(
+        [{"id": "41001", "lat": 34.7, "lon": -72.7, "atmp_f": 78.0}],
+        [{"station_id": "KMCB", "lat": 31.2, "lon": -90.5, "atmp_f": 88.0}],
+        [{"id": "LPIF1", "net": "HADS", "name": "Long Pine Key",
+          "lat": 25.4, "lon": -80.7, "atmp_f": 86.0, "dewp_f": 74.0},
+         {"id": "0-40-0-325", "net": "SYNOP", "name": "JENBACH",
+          "lat": 47.4, "lon": 11.8, "atmp_f": 56.1, "pres": 1023.0}])
+    assert [o["k"] for o in obs] == ["buoy", "metar", "meso", "meso"]
+    hads, syn = obs[2], obs[3]
+    assert hads["n"] == "HADS" and hads["id"] == "LPIF1" and hads["d"] == 74
+    assert syn["n"] == "SYNOP" and syn["id"] == "Jenbach" and syn["p"] == 1023.0

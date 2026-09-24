@@ -262,6 +262,13 @@ def station_dossier(station_id, kind, hours=6):
     if not sid:
         return {"report": None, "why": "the globe has no id for this station",
                 "taf": None, "taf_why": None, "history": []}
+    if kind == "meso":
+        # A mesonet station posts no coded report and no TAF; what the globe
+        # plotted IS its report, and the window already shows that.
+        return {"report": None,
+                "why": "a mesonet station, read from IEM's current "
+                       "conditions: it issues no METAR and no TAF",
+                "taf": None, "taf_why": None, "history": [], "remarks": []}
     text, src = station_report(sid, kind)
     out = {"report": (text, src) if text else None,
            "why": None if text else src,

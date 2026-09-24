@@ -9504,10 +9504,14 @@
           if (o2.fltcat !== undefined || o2.sky !== undefined) {
             drawSkyCover(op[0], op[1], o2.sky, o2.fltcat);
           } else {
+            /* a mesonet (HADS, RWIS, SYNOP ...) is a smaller orchid dot:
+               it arrives after the METARs, so it only ever holds a cell
+               no airport claimed, and the colour says which kind it is */
             ctx.beginPath();
-            ctx.arc(op[0], op[1], 3, 0, 6.2832);
+            ctx.arc(op[0], op[1], o2.k === "meso" ? 2.4 : 3, 0, 6.2832);
             ctx.fillStyle = o2.k === "buoy"
-              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
+              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF")
+              : o2.k === "meso" ? "#e8a0ff" : "#f2f6fb";
             ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
             ctx.fill(); ctx.stroke();
           }

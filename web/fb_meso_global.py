@@ -2042,11 +2042,19 @@ def _pressure_centers(grid_x, grid_y, g_p):
     return out
 
 
-def _sfc_obs(buoy_obs, metar_obs):
-    """The measured world, as points: NDBC buoys / C-MAN and the global AWC
-    METAR cache, in the plot-ready fields the engine fetched them with."""
+def _sfc_obs(buoy_obs, metar_obs, meso_obs=None):
+    """The measured world, as points: NDBC buoys / C-MAN, the global AWC
+    METAR cache and the IEM mesonets (fb_mesonet), in the plot-ready fields
+    the engine fetched them with.
+
+    Order is priority: the viewer's declutter hands each screen cell to the
+    first station that lands in it, so the METARs claim their cells before
+    the mesonets fill the rest. A mesonet record carries its network in `n`
+    and a readable name in `id`: a WMO synoptic station's own id is a WIGOS
+    string like 0-40-0-325 that tells a reader nothing."""
     out = []
-    for kind, obs in (("buoy", buoy_obs or []), ("metar", metar_obs or [])):
+    for kind, obs in (("buoy", buoy_obs or []), ("metar", metar_obs or []),
+                      ("meso", meso_obs or [])):
         for o in obs:
             try:
                 rec = {"lon": round(float(o["lon"]), 2),
@@ -2065,6 +2073,10 @@ def _sfc_obs(buoy_obs, metar_obs):
                 except (TypeError, ValueError):
                     pass
             sid = o.get("id") or o.get("station_id")
+            if kind == "meso":
+                rec["n"] = str(o.get("net") or "")
+                if rec["n"] == "SYNOP" and o.get("name"):
+                    sid = str(o["name"]).title()
             if sid:
                 rec["id"] = str(sid)[:8]
             fltcat = o.get("fltcat")
@@ -2159,13 +2171,14 @@ def build_sfc_tile():
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
                 "unavailable)")
+        meso_obs = []
         if solo:
             buoy_obs, metar_obs = [], []
         else:
             buoy_obs, metar_obs = wm.ingest_surface_obs(
-                grid_y, grid_x, g_temp, g_dp, g_p)
+                grid_y, grid_x, g_temp, g_dp, g_p, mesonet_out=meso_obs)
         centers = _pressure_centers(grid_x, grid_y, g_p)
-        obs = _sfc_obs(buoy_obs, metar_obs)
+        obs = _sfc_obs(buoy_obs, metar_obs, meso_obs)
         # The surface blend's winds are KNOTS (the fetch dicts convert);
         # the wire carries m/s like every other tile, so back they go.
         KT = 1.943844
@@ -2174,7 +2187,8 @@ def build_sfc_tile():
         src = (f"{_model_sfc_base()} · no observations folded in"
                if solo else
                f"{wm._SFC_BLEND_TAG} blended, {fringe} beyond · NDBC + "
-               "METAR assimilated") + when
+               "METAR" + (" + mesonets" if meso_obs else "")
+               + " assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
         fm = {"label": "2 m Temperature (°F)", "extend": "both",
