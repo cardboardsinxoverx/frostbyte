@@ -25499,6 +25499,11 @@ class WeatherLauncherApp(QMainWindow):
                                        "Winter Storm Severity (Day 2)",
                                        "Winter Storm Severity (Day 3)",
                                        "Winter Storm Severity (Days 1-3)"]
+            else:
+                # The same chart the forecast card steps forward in time
+                # (_fcst_groups): off CONUS on both, so the analysis and every
+                # forecast hour of a region read as one sequence.
+                groups["Tropical"] = ["200-850 mb Deep-Layer Shear"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -30478,6 +30483,9 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     _ANALYSIS_CMD = {
         "Surface Analysis (MSLP)": None, "1000-500 mb Thickness": "thickness",
+        # The forecast side's tropical-cyclone shear at the analysis hour: the
+        # regional engines draw it through fb_products_extra.DLS_EXTRA.
+        "200-850 mb Deep-Layer Shear": "dlshear",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
