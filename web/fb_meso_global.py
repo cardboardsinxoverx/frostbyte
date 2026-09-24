@@ -2075,6 +2075,8 @@ def _sfc_obs(buoy_obs, metar_obs, meso_obs=None):
             sid = o.get("id") or o.get("station_id")
             if kind == "meso":
                 rec["n"] = str(o.get("net") or "")
+                if o.get("name"):
+                    rec["nm"] = str(o["name"]).title()[:32]
                 if rec["n"] == "SYNOP" and o.get("name"):
                     sid = str(o["name"]).title()
             if sid:
@@ -2087,6 +2089,36 @@ def _sfc_obs(buoy_obs, metar_obs, meso_obs=None):
                 rec["wx"] = str(wx)[:12]
             out.append(rec)
     return out
+
+
+def _sfc_gauges(wm):
+    """(rows, meta) for the Precip switch: every CoCoRaHS gauge and every
+    ASOS 7-group from the newest full morning (fb_asos24.combined), lightest
+    first so the page draws the heaviest on top and can walk the list
+    backwards to hand its labels out biggest first. ([], None) on any
+    failure: the switch then has nothing to show, and the surface build is
+    not held up for it."""
+    try:
+        import fb_asos24
+        day, reps = fb_asos24.combined()
+    except Exception as e:                                 # noqa: BLE001
+        logging.warning("global surface: no gauge amounts (%s)", e)
+        return [], None
+    rows = []
+    for r in reps:
+        v = r.get("pcpn")
+        if v is None:
+            continue
+        f = ((1 if r.get("trace") else 0) | (2 if r.get("suspect") else 0)
+             | (4 if r.get("net") == "asos" else 0))
+        rows.append([round(float(r["lon"]), 2), round(float(r["lat"]), 2),
+                     round(float(v), 2), f, str(r.get("id") or "")[:12]])
+    rows.sort(key=lambda x: x[2])
+    meta = {"day": day.strftime("%d %b %Y"),
+            "bounds": list(wm._WPC_QPF_BOUNDS),
+            "colors": list(wm._WPC_QPF_COLORS), "over": "#a6a6a6",
+            "src": "CoCoRaHS volunteer gauges + ASOS 12Z 24-h groups"}
+    return rows, meta
 
 
 def _sfc_fringe(wm, ext, solo):
@@ -2179,6 +2211,10 @@ def build_sfc_tile():
                 grid_y, grid_x, g_temp, g_dp, g_p, mesonet_out=meso_obs)
         centers = _pressure_centers(grid_x, grid_y, g_p)
         obs = _sfc_obs(buoy_obs, metar_obs, meso_obs)
+        # The morning's gauges ride the same frames the obs do: measured,
+        # so never on a model-only or forecast frame.
+        gauges, gmeta = ([], None) if solo or not wm.observed_now() \
+            else _sfc_gauges(wm)
         # The surface blend's winds are KNOTS (the fetch dicts convert);
         # the wire carries m/s like every other tile, so back they go.
         KT = 1.943844
@@ -2201,7 +2237,8 @@ def build_sfc_tile():
             iso=_sfc_isotherms(grid_x, grid_y, g_temp), iso_unit="°F",
             iso_step=SFC_ISOTHERM_STEP,
             field=g_temp, fmeta=fm,
-            centers=centers, obs=obs, step_deg=0.25)
+            centers=centers, obs=obs, step_deg=0.25,
+            gauges=gauges, gauges_meta=gmeta)
         # One surface inset: CONUS at the CONUS blend's own 0.1°, where
         # RTMA 2.5 km and HRRR have real detail to show. No Europe inset —
         # the surface source there IS GFS 0.25, and a finer grid over it

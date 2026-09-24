@@ -496,7 +496,7 @@ def test_a_product_switch_on_a_loaded_page_swaps_the_payload_in_place(browse):
     after = " ".join(browse.page.scripts[
         browse.page.scripts.index(loads[0]) + 1:])
     for pushed in ("FB_BOX(false)", "FB_LAYER('iso', true)",
-                   "FB_LAYER('roads', false)"):
+                   "FB_LAYER('roads', false)", "FB_LAYER('gauges', false)"):
         assert pushed in after, f"{pushed} was not pushed after the swap"
     browse.assert_no_chart()
 

@@ -244,3 +244,106 @@ def test_cocorahs_chart_hands_the_frame_every_gauge(monkeypatch):
     src = seen["args"][7]
     assert 'max 2.50" (Wet)' in src and "1 doubted" in src
     assert [pts["val"][i] for i in pts["label"]] == [2.5]
+
+
+# ---- the airports' 24-hour group (fb_asos24) ---------------------------------
+def test_the_7_group_reads_amount_trace_missing_and_absent():
+    import fb_asos24 as A
+    base = "KDNL 231153Z AUTO 04008KT 10SM OVC017 22/21 A3013 RMK AO2 "
+    assert A.read_24h(base + "SLP197 P0000 60000 70100 T02220206") == (1.0, False)
+    assert A.read_24h(base + "SLP197 70000 T02220206") == (0.0, True)
+    assert A.read_24h(base + "SLP197 7//// T02220206") == (None, False)
+    # absent at an AO2 station is a dry day; with PNO, or at an AO1, unknown
+    assert A.read_24h(base + "SLP197 T02220206") == (0.0, False)
+    assert A.read_24h(base + "SLP197 PNO $") == (None, False)
+    assert A.read_24h(base.replace("AO2", "AO1") + "SLP197") == (None, False)
+    # PAKF, 23 Sep 2026: a broken gauge that still codes
+    assert A.read_24h("PAKF 231156Z AUTO 26004KT 10SM BKN021 04/03 A2999 RMK "
+                      "AO2 SLP155 P0107 62186 77371 T00390028") == (None, False)
+    # nothing before RMK can be taken for the group
+    assert A.read_24h("KXYZ 231153Z 70010KT 10SM CLR 22/21 A3013") == (None, False)
+
+
+def test_parse_keeps_the_report_nearest_12z_and_skips_specials():
+    import fb_asos24 as A
+    csv = ("station,valid,lon,lat,metar\n"
+           "ABC,2026-09-23 11:53,-84.0,33.0,KABC 231153Z AUTO RMK AO2 70012\n"
+           "ABC,2026-09-23 12:10,-84.0,33.0,KABC 231210Z AUTO RMK AO2 70099\n"
+           "DEF,2026-09-23 11:58,-85.0,34.0,SPECI KDEF 231158Z RMK AO2 70300\n")
+    reps = {r["id"]: r for r in A.parse_csv(csv)}
+    assert reps["ABC"]["pcpn"] == 0.12 and "DEF" not in reps
+
+
+def test_combined_checks_the_two_networks_together(monkeypatch):
+    import fb_asos24 as A
+    import fb_cocorahs
+    vol = [dict(id=f"V{i}", name="v", lat=35.0 + 0.03 * i, lon=-97.0,
+                pcpn=0.05, trace=False) for i in range(4)]
+    monkeypatch.setattr(fb_cocorahs, "latest_day",
+                        lambda force=False: (date(2026, 9, 23), vol))
+    monkeypatch.setattr(A, "fetch_day", lambda d, force=False: [
+        dict(id="KOKC", lat=35.02, lon=-97.01, pcpn=6.0, trace=False),
+        dict(id="KNUL", lat=36.0, lon=-97.0, pcpn=None, trace=False)])
+    day, reps = A.combined()
+    by = {r["id"]: r for r in reps}
+    assert day == date(2026, 9, 23) and "KNUL" not in by
+    assert by["KOKC"]["net"] == "asos" and by["V0"]["net"] == "cocorahs"
+    # the volunteers around the airport vouch against its 6 inches
+    assert by["KOKC"]["suspect"] is True
+
+
+def test_precip_amounts_chart_is_registered_and_writes_numbers(monkeypatch):
+    import weather_maps as wm
+    import fb_asos24 as A
+    assert "precipobs" in wm._CURRENT_ONLY and callable(wm.run_precipobs)
+    reps = [dict(id="V1", name="Wet", lat=35.0, lon=-95.0, pcpn=1.25,
+                 trace=False, suspect=False, net="cocorahs"),
+            dict(id="KXYZ", name="KXYZ", lat=36.0, lon=-96.0, pcpn=0.4,
+                 trace=False, suspect=False, net="asos")]
+    monkeypatch.setattr(A, "combined",
+                        lambda force=False: (date(2026, 9, 23), reps))
+    seen = {}
+    monkeypatch.setattr(wm, "_wpc_chart",
+                        lambda *a, **k: seen.update(args=a, kw=k) or "out")
+    assert wm.generate_precipobs_map() == "out"
+    pts = seen["kw"]["points"]
+    assert pts["pack"] is True and pts["air"].tolist() == [False, True]
+    assert "1 gauges + 1 airports" in seen["args"][7]
+
+
+def test_station_charts_save_finer_except_in_the_pane(monkeypatch):
+    import weather_maps as wm
+    monkeypatch.setattr(wm.fb_pane, "ON", False)
+    assert wm.station_dpi() == int(round(wm.FIG_DPI * 1.5))
+    monkeypatch.setattr(wm.fb_pane, "ON", True)
+    assert wm.station_dpi() == wm.FIG_DPI
+
+
+# ---- the globe's gauge channel ------------------------------------------------
+def test_globe_gauges_ride_the_surface_tile_lightest_first(monkeypatch):
+    import fb_asos24 as A
+    import weather_maps as wm
+    sys_path_web = _os.path.join(_fb_root, "web")
+    if sys_path_web not in _sys.path:
+        _sys.path.insert(0, sys_path_web)
+    import fb_meso_global as G
+    import fb_meso_web as W
+    reps = [dict(id="BIG", lat=35.0, lon=-95.0, pcpn=2.0, trace=False,
+                 suspect=False, net="cocorahs"),
+            dict(id="KAIR", lat=36.0, lon=-96.0, pcpn=0.0, trace=True,
+                 suspect=False, net="asos"),
+            dict(id="ODD", lat=37.0, lon=-97.0, pcpn=9.0, trace=False,
+                 suspect=True, net="cocorahs"),
+            dict(id="GONE", lat=38.0, lon=-98.0, pcpn=None, trace=False,
+                 suspect=False, net="cocorahs")]
+    monkeypatch.setattr(A, "combined",
+                        lambda force=False: (date(2026, 9, 23), reps))
+    rows, meta = G._sfc_gauges(wm)
+    assert [r[4] for r in rows] == ["KAIR", "BIG", "ODD"]
+    assert [r[3] for r in rows] == [1 | 4, 0, 2]
+    assert meta["day"] == "23 Sep 2026"
+    assert len(meta["colors"]) == len(meta["bounds"]) - 1
+    gx, gy = np.meshgrid(np.arange(-100, -90, 1.0), np.arange(30, 40, 1.0))
+    t = W.tile(gx, gy, np.zeros(gx.shape), np.zeros(gx.shape),
+               gauges=rows, gauges_meta=meta)
+    assert t["gauges"] == rows and t["gauges_meta"] is meta

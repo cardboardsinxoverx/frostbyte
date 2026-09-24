@@ -332,6 +332,21 @@ except ValueError:
 # never sees either number.
 FIG_DPI = fb_pane.dpi(FIG_DPI)
 
+# THE STATION CHARTS SAVE FINER. The surface analysis with its station models
+# and the gauge charts with their amounts carry type set at 4.5 to 7.5 pt, and
+# at 200 dpi a 4.5 pt digit is about twelve pixels tall: legible, but soft
+# the moment the Products viewer is zoomed into it (Evan, 2026-09-24: "the
+# resolution of the saved map and the map in the app could be a bit
+# better"). They save at 1.5x, 5400 px across on CONUS. The layout is in
+# inches, so nothing moves; the pane look keeps its own size (the Charts
+# page draws for the pane, and its cached frames stay valid).
+STATION_DPI_SCALE = 1.5
+
+
+def station_dpi():
+    """The save dpi for a chart whose point is its station plots."""
+    return FIG_DPI if fb_pane.ON else int(round(FIG_DPI * STATION_DPI_SCALE))
+
 # ====================================================================
 # PAST-HOUR (ARCHIVE) ANALYSIS — COD-mesoanalysis-style time scrolling
 # ====================================================================
@@ -14925,7 +14940,7 @@ def generate_mslp_temp_map():
     
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(f"mslp_temp_{run_date.strftime('%Y%m%d_%H%M')}.png"))
-    plt.savefig(out_path, dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=station_dpi(), facecolor=fig.get_facecolor())
     if callable(POST_SAVE_HOOK):
         try:
             POST_SAVE_HOOK(out_path)
@@ -14934,7 +14949,7 @@ def generate_mslp_temp_map():
     logging.info(f"✅ Adjusted High-Terrain Map Saved: {out_path}")
     
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=station_dpi(), facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     return buf, run_date
@@ -16771,7 +16786,7 @@ def _wpc_chart(lon, lat, field, bounds, colors, over, title, src, cb_label,
                           badge_text="FROSTBYTE", ax=ax)
     add_clean_colorbar(fig, ax, cf, cb_label, ticks=ticks)
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=station_dpi() if points is not None else FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -17003,6 +17018,9 @@ def _draw_gauge_points(ax, pts, cmap, norm):
     colorbar is drawn from."""
     lon, lat, val = pts['lon'], pts['lat'], pts['val']
     trace, sus = pts['trace'], pts['suspect']
+    air = pts.get('air')
+    if air is None:
+        air = np.zeros(len(val), dtype=bool)
     w, e, so, no = ax.get_extent(ccrs.PlateCarree())
     # A CONUS frame fits ~14,000 gauges at this size; a sector zoom is two to
     # three times closer and the dots grow with it, less than linearly.
@@ -17017,12 +17035,23 @@ def _draw_gauge_points(ax, pts, cmap, norm):
                edgecolors='#1b222b', linewidths=0.2, transform=pc,
                zorder=1.56)
     wet = (val >= 0.01) & ~sus
-    o = np.argsort(val[wet])
-    size = base * (1.0 + 0.9 * np.clip(np.log2(np.maximum(val[wet][o], 0.01)
-                                               / 0.25), 0.0, 4.0))
-    sc = ax.scatter(lon[wet][o], lat[wet][o], c=val[wet][o], s=size,
-                    cmap=cmap, norm=norm, edgecolors='black',
-                    linewidths=0.25, transform=pc, zorder=1.6)
+    sc = None
+    # the volunteers as dots, the airports as white-edged squares over them
+    for is_air, mk, ec, lw, zo in ((False, 'o', 'black', 0.25, 1.6),
+                                   (True, 's', 'white', 0.6, 1.61)):
+        m = wet & (air == is_air)
+        if not m.any():
+            continue
+        o = np.argsort(val[m])
+        size = base * (1.0 + 0.9 * np.clip(
+            np.log2(np.maximum(val[m][o], 0.01) / 0.25), 0.0, 4.0))
+        s_ = ax.scatter(lon[m][o], lat[m][o], c=val[m][o], s=size,
+                        marker=mk, cmap=cmap, norm=norm, edgecolors=ec,
+                        linewidths=lw, transform=pc, zorder=zo)
+        if sc is None:
+            sc = s_
+    if pts.get('pack'):
+        _pack_amounts(ax, lon, lat, val, wet, air, base)
     if sus.any():
         ax.scatter(lon[sus], lat[sus], s=base * 2.4, facecolors='none',
                    edgecolors=cmap(norm(val[sus])), linewidths=1.1,
@@ -17037,10 +17066,68 @@ def _draw_gauge_points(ax, pts, cmap, norm):
                 clip_on=True,
                 path_effects=[pe.Stroke(linewidth=2.2, foreground='black'),
                               pe.Normal()])
-    if not wet.any():
+    if sc is None:
         sc = matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
         sc.set_array([])
     return sc
+
+
+def _pack_amounts(ax, lon, lat, val, wet, air, base, fontsize=6.0):
+    """Write the amounts themselves, as many as fit without touching: packed
+    in display points like the station models (draw_metar_obs), heaviest
+    first so every storm's core has its number before its fringe, and an
+    airport ahead of a volunteer at the same amount. '.45' under an inch,
+    '1.23' over, the way a plotted precip map is written by hand; the
+    airports' numbers in cyan, matching their squares' white edge."""
+    idx = np.nonzero(wet)[0]
+    if not len(idx):
+        return 0
+    pts_per_px = 72.0 / ax.figure.dpi
+    prj = ax.projection.transform_points(ccrs.PlateCarree(), lon[idx],
+                                         lat[idx])
+    disp = ax.transData.transform(prj[:, :2]) * pts_per_px
+    bb = ax.bbox
+    x0, y0 = bb.x0 * pts_per_px, bb.y0 * pts_per_px
+    x1, y1 = bb.x1 * pts_per_px, bb.y1 * pts_per_px
+    fw, fh = 3.3 * fontsize, 1.45 * fontsize        # ".45" / "1.23" + dot
+    order = sorted(range(len(idx)),
+                   key=lambda k: (-val[idx[k]], not air[idx[k]]))
+    cell = {}
+    kept = []
+    for k in order:
+        x, y = disp[k]
+        if not (np.isfinite(x) and np.isfinite(y)
+                and x0 + 2 <= x <= x1 - fw - 2 and y0 + fh <= y <= y1 - fh):
+            continue
+        cx, cy = int(x // fw), int(y // fh)
+        clash = False
+        for i in (cx - 1, cx, cx + 1):
+            for j in (cy - 1, cy, cy + 1):
+                for (ox, oy) in cell.get((i, j), ()):
+                    if abs(ox - x) < fw and abs(oy - y) < fh:
+                        clash = True
+                        break
+                if clash:
+                    break
+            if clash:
+                break
+        if clash:
+            continue
+        cell.setdefault((cx, cy), []).append((x, y))
+        kept.append(idx[k])
+    pc = ccrs.PlateCarree()
+    for i in kept:
+        v = val[i]
+        ax.text(lon[i], lat[i], ("  " + (f"{v:.2f}"[1:] if v < 1 else
+                                         f"{v:.2f}")),
+                transform=pc, fontsize=fontsize, fontweight='bold',
+                color='#9fe8ff' if air[i] else 'white', va='center',
+                ha='left', zorder=9, clip_on=True,
+                path_effects=[pe.Stroke(linewidth=1.8, foreground='black'),
+                              pe.Normal()])
+    logging.info(f"Wrote {len(kept)} of {len(idx)} measured amounts "
+                 f"({len(idx) - len(kept)} thinned for overlap).")
+    return len(kept)
 
 
 def _hollow_city_dots(ax):
@@ -17117,6 +17204,52 @@ def generate_cocorahs_map():
         "Observed Precipitation, 24 h to ~7 AM Local (CoCoRaHS Gauges)",
         " \u00b7 ".join(bits), 'Observed Precipitation (in)', stamp,
         'cocorahs', stamp, ticks=_WPC_QPF_BOUNDS, points=pts)
+
+
+def generate_precipobs_map():
+    """The amounts chart: every CoCoRaHS gauge AND every airport's 12Z
+    24-hour group (fb_asos24.combined) on one morning, dots and squares on
+    the QPF ladder, with the amounts themselves written in as densely as
+    they fit. The dot chart (cocorahs) is for seeing the pattern; this one is
+    for reading numbers off it."""
+    import fb_asos24
+    logging.info("CoCoRaHS + ASOS 24-hour amounts, newest full morning...")
+    try:
+        day, reps = fb_asos24.combined()
+    except Exception as e:                                    # noqa: BLE001
+        logging.error(f"CoCoRaHS is not answering ({e}); try again later.")
+        return None
+    w, e, so, no = EXTENT
+    reps = [r for r in reps if r.get('pcpn') is not None
+            and w <= r['lon'] <= e and so <= r['lat'] <= no]
+    if not reps:
+        logging.error(f"No gauge reports in frame for {day}.")
+        return None
+    lon = np.array([r['lon'] for r in reps])
+    lat = np.array([r['lat'] for r in reps])
+    val = np.array([r['pcpn'] for r in reps], dtype='float64')
+    trace = np.array([bool(r.get('trace')) for r in reps])
+    sus = np.array([bool(r.get('suspect')) for r in reps])
+    air = np.array([r.get('net') == 'asos' for r in reps])
+    good = np.nonzero(~sus & (val >= 0.01))[0]
+    top = good[np.argmax(val[good])] if len(good) else None
+    stamp = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+    bits = ["CoCoRaHS volunteers (cocorahs.org) + ASOS 12Z 7-groups (IEM)",
+            f"{int((~air).sum()):,} gauges + {int(air.sum()):,} airports, "
+            f"morning of {day:%d %b %Y}",
+            (f"max {val[top]:.2f}\" ({reps[top].get('name') or reps[top]['id']})"
+             if top is not None else "no measurable rain in frame"),
+            "squares/cyan = airports"]
+    if sus.any():
+        bits.append(f"{int(sus.sum())} doubted (rings)")
+    pts = dict(lon=lon, lat=lat, val=val, trace=trace, suspect=sus, air=air,
+               pack=True)
+    return _wpc_chart(
+        None, None, None, _WPC_QPF_BOUNDS, _WPC_QPF_COLORS, '#a6a6a6',
+        "Observed Precipitation Amounts, 24 h to ~7 AM Local "
+        "(CoCoRaHS + ASOS)",
+        " \u00b7 ".join(bits), 'Observed Precipitation (in)', stamp,
+        'precipobs', stamp, ticks=_WPC_QPF_BOUNDS, points=pts)
 
 
 # ---------------- Air quality: NOAA's AQM in the EPA index's colors --------
@@ -24659,6 +24792,7 @@ def run_wssi2(): generate_wssi_map('wssi2')
 def run_wssi3(): generate_wssi_map('wssi3')
 def run_wssi13(): generate_wssi_map('wssi13')
 def run_cocorahs(): generate_cocorahs_map()
+def run_precipobs(): generate_precipobs_map()
 def run_gauge7(): generate_gauge_map('gauge7')
 def run_gauge30(): generate_gauge_map('gauge30')
 def run_gauge90(): generate_gauge_map('gauge90')
@@ -24773,7 +24907,7 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'aqpm', 'aqo3', 'aqpmd1', 'aqpmd2', 'aqpmd3',
                  'aqo3d1', 'aqo3d2', 'aqo3d3', 'geosdust', 'geosaod',
                  'gauge7', 'gauge30', 'gauge90', 'gaugepn30', 'gaugepn90',
-                 'cocorahs',
+                 'cocorahs', 'precipobs',
                  'wssi1', 'wssi2', 'wssi3', 'wssi13'}
 
 
@@ -25012,6 +25146,9 @@ def main(argv=None):
     for _q in GAUGE_CHARTS:
         subparsers.add_parser(_q, parents=[sector_parent],
                               help='CPC gauge analysis: observed precipitation total / percent of normal')
+    subparsers.add_parser('precipobs', parents=[sector_parent],
+                          help="CoCoRaHS gauges + ASOS 12Z 24-h groups, the "
+                               "amounts written in")
     subparsers.add_parser('cocorahs', parents=[sector_parent],
                           help="CoCoRaHS volunteer gauges: the newest full "
                                "morning's 24-hour precipitation, station by station")
@@ -25250,7 +25387,7 @@ def main(argv=None):
         'glmdens': run_glmdens,
         'wssi1': run_wssi1, 'wssi2': run_wssi2, 'wssi3': run_wssi3,
         'wssi13': run_wssi13,
-        'cocorahs': run_cocorahs,
+        'cocorahs': run_cocorahs, 'precipobs': run_precipobs,
         'gauge7': run_gauge7, 'gauge30': run_gauge30, 'gauge90': run_gauge90,
         'gaugepn30': run_gaugepn30, 'gaugepn90': run_gaugepn90,
         'geosdust': run_geosdust, 'geosaod': run_geosaod,

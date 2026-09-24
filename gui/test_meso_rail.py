@@ -95,7 +95,7 @@ def test_the_navigation_is_all_in_the_rail(panel):
 
 # --- the bar over the globe ------------------------------------------------
 BAR_SWITCHES = ("globe_iso", "globe_sat", "globe_radar", "globe_nws",
-                "globe_sfc", "boxology")
+                "globe_sfc", "boxology", "globe_pcp")
 BAR_BUTTONS = ("chart_btn", "globe_last_btn", "fit_btn", "collapse_btn",
                "globe_world_btn", "save_btn", "popout_btn")
 

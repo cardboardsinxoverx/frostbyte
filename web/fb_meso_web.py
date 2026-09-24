@@ -178,7 +178,8 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          tlines=None, box=None, box_meta=None, box_time=None,
          pcp=None, pcp_meta=None, topo=None, topo_meta=None,
          iso=None, iso_unit="", iso_step=None, swax=None,
-         trails=None, amlabels=None, jmax=None):
+         trails=None, amlabels=None, jmax=None, gauges=None,
+         gauges_meta=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -409,6 +410,12 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         # draws zoom-gated. Both arrive pre-rounded from fb_meso_global.
         "centers": list(centers or []),
         "obs": list(obs or []),
+        # The morning's 24-hour gauge amounts (CoCoRaHS + ASOS), for the
+        # globe's Precip switch: [lon, lat, inches, flags, id] rows, flags
+        # 1 trace / 2 doubted / 4 airport, and the ladder they are colored
+        # on in the meta, so the page holds no copy of it.
+        "gauges": list(gauges or []),
+        "gauges_meta": gauges_meta,
     }
 
 
@@ -508,6 +515,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "fld": None, "fmeta": None, "marks": [],
          "trails": [], "amlabels": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
+         "gauges": [], "gauges_meta": None,
          "iso": [], "iso_unit": "", "iso_step": None, "swax": [],
          "axes": [], "cores": [], "hgt": [], "streaks": [], "jmax": [],
          "tlines": [], "box": None, "box_meta": None, "boxt": None,
@@ -518,7 +526,8 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
                   "streaks", "jmax", "fld", "fmeta", "marks", "hgt_unit",
-                  "centers", "obs", "iso", "iso_unit", "iso_step", "swax"):
+                  "centers", "obs", "iso", "iso_unit", "iso_step", "swax",
+                  "gauges", "gauges_meta"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t

@@ -1358,6 +1358,19 @@ class MesoPanel(QWidget):
         # The globe's thickness page carries the boxology bands in its
         # payload; the toggle drives them live (no rebuild, no reload).
         self.boxology.toggled.connect(lambda _on: self._push_globe_box())
+        # Precip: the morning's 24-hour gauge amounts (CoCoRaHS volunteers
+        # and the airports' 12Z 7-groups, fb_asos24.combined) on the
+        # surface analysis. They ride in the surface payload like the obs,
+        # so this is a repaint, never a rebuild. Opens OFF, like Boxology.
+        self.globe_pcp = QCheckBox("Precip")
+        self.globe_pcp.setChecked(False)
+        self.globe_pcp.setToolTip(
+            "Surface Analysis only: this morning's 24-hour rain-gauge "
+            "amounts, to about 7 AM local — every CoCoRaHS volunteer (dots) "
+            "and every airport's 12Z report (squares). Gray is a gauge that "
+            "caught nothing; a hollow ring is a report its neighbors doubt. "
+            "While it is on it takes the station plots' place.")
+        self.globe_pcp.toggled.connect(lambda _on: self._push_globe_pcp())
 
         return strip
 
@@ -1387,7 +1400,8 @@ class MesoPanel(QWidget):
         h.setContentsMargins(4, 0, 4, 2)
         h.setSpacing(8)
         for sw in (self.globe_iso, self.globe_sat, self.globe_radar,
-                   self.globe_nws, self.globe_sfc, self.boxology):
+                   self.globe_nws, self.globe_sfc, self.boxology,
+                   self.globe_pcp):
             sw.setCursor(Qt.CursorShape.PointingHandCursor)
             # A button's height, so a switch and the button beside it share
             # a center line. Through the sheet, not setFixedHeight: the app
@@ -1409,7 +1423,7 @@ class MesoPanel(QWidget):
         # window, so the bar's minimum stays one button wide.)
         run = fb_railform.flow_run(
             [self.globe_iso, self.globe_sat, self.globe_radar,
-             self.globe_nws, self.globe_sfc, self.boxology,
+             self.globe_nws, self.globe_sfc, self.boxology, self.globe_pcp,
              self.chart_btn, self.globe_last_btn,
              self.fit_btn, self.collapse_btn])
         run.layout().set_break_before(self.chart_btn)
@@ -3234,6 +3248,15 @@ class MesoPanel(QWidget):
         on = "true" if self.boxology.isChecked() else "false"
         self._run_js("window.FB_BOX && window.FB_BOX(" + on + ");")
 
+    def _push_globe_pcp(self):
+        """Tell the loaded viewer whether to draw the morning's gauge
+        amounts (LY.gauges, through FB_LAYER like Isotherms). A page whose
+        tiles carry no gauges -- every product but the surface analysis --
+        takes the call and has nothing to show."""
+        on = "true" if self.globe_pcp.isChecked() else "false"
+        self._run_js("window.FB_LAYER && window.FB_LAYER('gauges', "
+                     + on + ");")
+
     def _push_globe_iso(self):
         """Tell the loaded viewer whether to draw the isotherms its payload
         ships (window.FB_LAYER, the viewer's own layer switch — the same
@@ -3436,6 +3459,7 @@ class MesoPanel(QWidget):
         pushed (a page arming, a payload swapped beneath it) by being added
         HERE, rather than by remembering both sites again."""
         self._push_globe_box()
+        self._push_globe_pcp()
         self._push_globe_iso()
         self._push_globe_roads()
         self._push_globe_overlay()

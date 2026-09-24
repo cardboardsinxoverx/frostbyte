@@ -1887,6 +1887,7 @@ PLAIN_ENGLISH = {
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
     "Winter Storm Severity (Day 1)": "WPC's Winter Storm Severity Index: not how much snow, but how much disruption \u2014 snow, ice and wind weighed against where people live. Blank outside winter.",
     "Winter Storm Severity (Days 1-3)": "The worst winter-storm impact WPC expects anywhere in the next three days.",
+    "Precip Amounts: 24 Hours (CoCoRaHS + METAR)": "This morning's 24-hour rain totals with the numbers written in: every CoCoRaHS volunteer gauge plus every airport's 12Z METAR 24-hour group, as many amounts as fit without overlapping, heaviest first.",
     "Gauge Precip: Last 24 Hours (CoCoRaHS)": "Every CoCoRaHS volunteer's rain gauge from this morning's reading, station by station: what fell in the 24 hours to about 7 AM local.",
     "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
     "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
@@ -7023,12 +7024,29 @@ class PointWindow(QDialog):
             out = ["  (this product carries no value at that point — it is",
                    "   off the grid, or the field is masked there)"]
         out.insert(0, "THE FIELD, AS BUILT")
+        gauge = d.get("gauge") if isinstance(d.get("gauge"), dict) else None
+        if gauge:
+            amt = gauge.get("inches")
+            amt = ("trace" if gauge.get("trace") else
+                   _fmt_u(amt, "in", 2) if isinstance(amt, (int, float))
+                   else "")
+            out += ["", "THE GAUGE, 24 HOURS TO ABOUT 7 AM LOCAL"]
+            out += self._table([(k, v) for k, v in (
+                ("id", gauge.get("id") or ""),
+                ("network", "ASOS airport (12Z METAR 7-group)"
+                 if gauge.get("net") == "asos"
+                 else "CoCoRaHS volunteer gauge"),
+                ("amount", amt),
+                ("morning of", gauge.get("day") or ""),
+                ("check", "doubted by its neighbors — likely a typing slip"
+                 if gauge.get("doubted") else "")) if v])
         if obs:
             out += ["", "THE STATION, AS PLOTTED"]
             ceil = obs.get("c")
             ceil_ft = ceil * 100.0 if isinstance(ceil, (int, float)) else None
             rows = [(k, v) for k, v in (
-                ("id", sid), ("kind", _obs_kind_label(obs)),
+                ("id", sid), ("name", obs.get("nm") or ""),
+                ("kind", _obs_kind_label(obs)),
                 ("temperature", _fmt_u(obs.get("t"), "°F")),
                 ("dewpoint", _fmt_u(obs.get("d"), "°F")),
                 ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
@@ -25488,6 +25506,7 @@ class WeatherLauncherApp(QMainWindow):
                 # (fb_cpcprecip).
                 groups["Observed Precip"] = [
                     "Gauge Precip: Last 24 Hours (CoCoRaHS)",
+                    "Precip Amounts: 24 Hours (CoCoRaHS + METAR)",
                     "Gauge Precip: Last 7 Days", "Gauge Precip: Last 30 Days",
                     "Gauge Precip: Last 90 Days",
                     "Percent of Normal: 30 Days",
@@ -30659,6 +30678,7 @@ class WeatherLauncherApp(QMainWindow):
         "Lightning Flash Density (GLM, 30 min)": "glmdens",
         "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
         "Gauge Precip: Last 24 Hours (CoCoRaHS)": "cocorahs",
+        "Precip Amounts: 24 Hours (CoCoRaHS + METAR)": "precipobs",
         "Gauge Precip: Last 7 Days": "gauge7",
         "Gauge Precip: Last 30 Days": "gauge30",
         "Gauge Precip: Last 90 Days": "gauge90",
