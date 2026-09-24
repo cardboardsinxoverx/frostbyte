@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FrostByte 3D Radar Volume</title>
+<!--
+  The browser half of engine/nexrad_vol3d.py. Python gridded one Level II
+  volume into a uint8 cube (code 0 = no data, 1..255 linear lo..hi) and baked
+  it in below with the pane's own color table and the map under the radar;
+  this page ray-marches it in WebGL2 and never asks Python again. Self-
+  contained: no CDN, no fetch -- it runs off a thumb drive.
+-->
+<style>
+:root{
+  --bg:#0b0f14; --panel:rgba(18,24,32,.92); --line:#2a3a4a; --ink:#d7e2ec;
+  --dim:#8fa8bd; --accent:#00BFFF; --fbbar:24px;
+}
+html,body{margin:0; height:100%; background:var(--bg); color:var(--ink);
+  font:12px "DejaVu Sans", "Segoe UI", Arial, sans-serif; overflow:hidden}
+#stage{position:absolute; left:0; right:0; top:0; bottom:var(--fbbar)}
+#gl{position:absolute; inset:0; width:100%; height:100%; display:block;
+  cursor:grab}
+#gl.drag{cursor:grabbing}
+#labels{position:absolute; inset:0; pointer-events:none; overflow:hidden}
+.town{position:absolute; transform:translate(-3px,-3px); white-space:nowrap;
+  font-size:11px; color:#cfd8e3; text-shadow:0 0 3px #000,0 0 2px #000}
+.town::before{content:""; display:inline-block; width:5px; height:5px;
+  margin-right:4px; border-radius:50%; background:#cfd8e3;
+  box-shadow:0 0 2px #000; vertical-align:1px}
+.tick{position:absolute; transform:translate(6px,-50%); font-size:10px;
+  color:var(--dim); text-shadow:0 0 3px #000; white-space:nowrap}
+.tick.left{transform:translate(calc(-100% - 6px),-50%)}
+.ring{position:absolute; transform:translate(-50%,-50%); font-size:10px;
+  color:#6f8aa3; text-shadow:0 0 3px #000}
+#info{position:absolute; left:10px; top:10px; padding:8px 10px;
+  background:var(--panel); border:1px solid var(--line); border-radius:6px;
+  line-height:1.45; max-width:46%}
+#info b{color:var(--accent); font-size:13px}
+#info .warn{color:#ffb347}
+#panel{position:absolute; right:10px; top:10px; width:228px; padding:8px 10px;
+  background:var(--panel); border:1px solid var(--line); border-radius:6px}
+#panel h4{margin:8px 0 4px; font-size:11px; font-weight:normal;
+  color:var(--dim); text-transform:uppercase; letter-spacing:.06em}
+#panel h4:first-child{margin-top:0}
+.seg{display:flex; gap:3px}
+.seg button{flex:1}
+button,select{background:#1b2531; color:var(--ink); border:1px solid var(--line);
+  border-radius:4px; padding:4px 6px; font:inherit; cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.on{background:#0e3a52; border-color:var(--accent); color:#fff}
+.row{display:flex; align-items:center; gap:6px; margin:3px 0}
+.row label{flex:0 0 auto; color:var(--dim)}
+.row input[type=range]{flex:1; min-width:0; accent-color:var(--accent)}
+.row .val{flex:0 0 58px; text-align:right; font-variant-numeric:tabular-nums}
+.checks{display:flex; flex-wrap:wrap; gap:4px 10px}
+.checks label{color:var(--ink); cursor:pointer}
+#hint{margin-top:8px; color:var(--dim); font-size:10.5px; line-height:1.4}
+#cbar{position:absolute; left:50%; bottom:10px; transform:translateX(-50%);
+  width:min(520px,60%); height:46px; cursor:pointer}
+#readout{position:absolute; left:10px; bottom:10px; padding:6px 9px;
+  background:var(--panel); border:1px solid var(--line); border-radius:6px;
+  font:11px "DejaVu Sans Mono", Consolas, monospace; line-height:1.45;
+  min-width:190px; display:none; white-space:pre}
+#databar{position:absolute; left:0; right:0; bottom:0; height:var(--fbbar);
+  box-sizing:border-box; padding:0 10px; background:#000;
+  border-top:1.5px solid var(--accent); color:var(--accent);
+  font:11px "DejaVu Sans Mono", Consolas, monospace;
+  line-height:calc(var(--fbbar) - 1.5px); text-align:center;
+  white-space:nowrap; overflow:hidden}
+#err{position:absolute; inset:0; display:flex; align-items:center;
+  justify-content:center; text-align:center; padding:40px; color:#ffb347;
+  font-size:14px; line-height:1.6; background:var(--bg)}
+#panel.min > :not(.always){display:none}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <div id="labels"></div>
+  <div id="info"></div>
+  <div id="panel">
+    <div class="row always" style="margin:0 0 4px">
+      <span style="flex:1;color:var(--dim)">3D VOLUME</span>
+      <button id="fold" title="Hide or show the controls">–</button>
+    </div>
+    <h4>Look</h4>
+    <div class="seg" id="modes">
+      <button data-m="0" title="Every voxel over the threshold glows, cores the most (1)">Volume</button>
+      <button data-m="1" title="A lit surface at the threshold, GR-style (2)">Isosurface</button>
+      <button data-m="2" title="The strongest value along each line of sight (3)">Max</button>
+    </div>
+    <h4>Threshold</h4>
+    <div class="row">
+      <select id="sense" title="Which voxels count">
+        <option value="ge">≥</option><option value="le">≤</option>
+        <option value="abs">|x| ≥</option>
+      </select>
+      <input id="thr" type="range">
+      <span class="val" id="thrv"></span>
+    </div>
+    <div class="row" id="densrow">
+      <label for="dens">Density</label>
+      <input id="dens" type="range" min="-2.3" max="1.6" step="0.05" value="0">
+      <span class="val" id="densv"></span>
+    </div>
+    <h4>Shape</h4>
+    <div class="row">
+      <label for="ex">Stretch</label>
+      <input id="ex" type="range" min="1" max="8" step="0.25" value="3">
+      <span class="val" id="exv"></span>
+    </div>
+    <div class="row">
+      <label for="cut">Cut away</label>
+      <select id="cut">
+        <option value="">nothing</option><option value="n">north</option>
+        <option value="s">south</option><option value="e">east</option>
+        <option value="w">west</option><option value="t">top</option>
+      </select>
+      <input id="cutf" type="range" min="0" max="0.98" step="0.01" value="0.5">
+    </div>
+    <h4>Map</h4>
+    <div class="checks">
+      <label><input type="checkbox" id="m_counties" checked> Counties</label>
+      <label><input type="checkbox" id="m_towns" checked> Towns</label>
+      <label><input type="checkbox" id="m_rings" checked> Rings</label>
+      <label><input type="checkbox" id="m_box" checked> Box</label>
+    </div>
+    <h4>View</h4>
+    <div class="row">
+      <select id="units" title="Heights in">
+        <option value="kft">kft</option><option value="km">km</option>
+      </select>
+      <select id="quality" title="Ray step: finer is slower">
+        <option value="2">Draft</option><option value="1" selected>Normal</option>
+        <option value="0.5">Fine</option>
+      </select>
+      <button id="reset" title="Back to the opening view (R)">Reset</button>
+    </div>
+    <div class="seg" style="margin-top:3px">
+      <button id="v_top" title="Straight down, north up">Top</button>
+      <button id="v_s" title="From the south, low">South</button>
+      <button id="v_w" title="From the west, low">West</button>
+    </div>
+    <div id="hint">Drag to turn · right-drag or Shift to pan · wheel to
+      zoom · double-click a storm to center on it · click the color scale to
+      set the threshold</div>
+  </div>
+  <canvas id="cbar" title="Click to set the threshold"></canvas>
+  <div id="readout"></div>
+</div>
+<div id="databar"></div>
+
+<script id="fb-vol3d" type="application/json">__FB_VOL3D_DATA__</script>
+<script>
+"use strict";
+/* fb_banner.LITE_BRAND, word for word (pinned by engine/test_nexrad_vol3d). */
+var FB_CREDIT = "Chart by Evan J. Lane  ·  FROSTBYTE";
+
+/* What each moment's scale and threshold look like on the page. The cube's
+   own scale (lo..hi) comes from Python; these are the reading ranges. */
+var SHOW = {
+  REF: {lo: -10, hi: 80, step: 1, sense: "ge", fmt: 0},
+  VEL: {lo: -100, hi: 100, step: 1, sense: "abs", fmt: 0},
+  SW:  {lo: 0, hi: 30, step: 0.5, sense: "ge", fmt: 1},
+  ZDR: {lo: -2, hi: 6, step: 0.1, sense: "ge", fmt: 1},
+  RHO: {lo: 0.5, hi: 1.05, step: 0.01, sense: "le", fmt: 2},
+  KDP: {lo: -1, hi: 8, step: 0.1, sense: "ge", fmt: 1},
+  PHI: {lo: 0, hi: 360, step: 5, sense: "ge", fmt: 0}
+};
+
+var P = null, M = null, VOL = null, LUT = null, ALPHA = new Float32Array(256);
+var gl = null, prog = {}, bufs = {}, tex = {};
+var S = {
+  mode: 0, thr: 20, sense: "ge", density: 1, ex: 3, cut: "", cutf: 0.5,
+  units: "kft", quality: 1, counties: true, towns: true, rings: true,
+  box: true,
+  yaw: -0.45, pitch: 0.55, dist: 400, target: [0, 0, 0], scale: 1
+};
+var dirty = true, interacting = 0, idleTimer = 0;
+
+function fail(msg) {
+  var d = document.createElement("div");
+  d.id = "err";
+  d.textContent = msg;
+  document.body.appendChild(d);
+}
+
+/* ------------------------------------------------------------ payload */
+function readPayload() {
+  var el = document.getElementById("fb-vol3d");
+  try { return JSON.parse(el.textContent); }
+  catch (e) { return null; }
+}
+
+function b64bytes(s) {
+  var bin = atob(s), out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function inflate(bytes) {
+  if (typeof DecompressionStream === "undefined")
+    return Promise.reject(new Error("this browser cannot unpack the volume"));
+  var ds = new DecompressionStream("deflate");
+  return new Response(new Blob([bytes]).stream().pipeThrough(ds))
+    .arrayBuffer().then(function (b) { return new Uint8Array(b); });
+}
+
+function lines16(s) {
+  /* Int16 x,y pairs in unit_km, runs split by (-32768,-32768) -> Float32
+     segment endpoints (x0,y0,x1,y1, ...) in km, for gl.LINES. */
+  if (!s) return new Float32Array(0);
+  var b = b64bytes(s), v = new Int16Array(b.buffer, 0, b.length >> 1);
+  var u = P.map.unit_km, out = [], px = null, py = null;
+  for (var i = 0; i + 1 < v.length; i += 2) {
+    if (v[i] === -32768) { px = null; continue; }
+    var x = v[i] * u, y = v[i + 1] * u;
+    if (px !== null) out.push(px, py, x, y);
+    px = x; py = y;
+  }
+  return new Float32Array(out);
+}
+
+/* ------------------------------------------------------------ values */
+function codeValue(c) { return M.lo + (c - 1) * (M.hi - M.lo) / 254; }
+function valueCode(v) {
+  return Math.max(1, Math.min(255, Math.round((v - M.lo) * 254 / (M.hi - M.lo)) + 1));
+}
+function fmtVal(v) {
+  var f = (SHOW[M.moment] || {fmt: 1}).fmt;
+  return v.toFixed(f) + (M.unit ? " " + M.unit : "");
+}
+
+/* The transfer function: per code, opacity per km of path (0 = not shown).
+   It rises with how far past the threshold a value is, so cores read
+   through the fringe; it is also the rank the Max look keeps and the
+   inside test the isosurface bisects. */
+function buildAlpha() {
+  var sh = SHOW[M.moment] || {lo: M.lo, hi: M.hi};
+  for (var c = 0; c < 256; c++) {
+    if (c === 0) { ALPHA[c] = 0; continue; }
+    var v = codeValue(c), t = -1;
+    if (S.sense === "ge" && v >= S.thr)
+      t = (v - S.thr) / Math.max(1e-6, sh.hi - S.thr);
+    else if (S.sense === "le" && v <= S.thr)
+      t = (S.thr - v) / Math.max(1e-6, S.thr - sh.lo);
+    else if (S.sense === "abs" && Math.abs(v) >= Math.abs(S.thr))
+      t = (Math.abs(v) - Math.abs(S.thr)) /
+          Math.max(1e-6, Math.max(Math.abs(sh.hi), Math.abs(sh.lo)) - Math.abs(S.thr));
+    ALPHA[c] = t < 0 ? 0 : 0.04 + 0.96 * Math.pow(Math.min(1, t), 1.4);
+  }
+  if (!gl) return;
+  var rgba = new Uint8Array(256 * 4);
+  for (var k = 0; k < 256; k++) {
+    rgba[k * 4] = LUT[k * 3]; rgba[k * 4 + 1] = LUT[k * 3 + 1];
+    rgba[k * 4 + 2] = LUT[k * 3 + 2];
+    rgba[k * 4 + 3] = Math.round(ALPHA[k] * 255);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, tex.lut);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA,
+                gl.UNSIGNED_BYTE, rgba);
+}
+
+/* ------------------------------------------------------------ math */
+function m4mul(a, b) {
+  var o = new Float32Array(16);
+  for (var i = 0; i < 4; i++) for (var j = 0; j < 4; j++) {
+    var s = 0;
+    for (var k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k];
+    o[i * 4 + j] = s;
+  }
+  return o;
+}
+function perspective(fovy, asp, n, f) {
+  var t = 1 / Math.tan(fovy / 2), o = new Float32Array(16);
+  o[0] = t / asp; o[5] = t; o[10] = (f + n) / (n - f); o[11] = -1;
+  o[14] = 2 * f * n / (n - f);
+  return o;
+}
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]];
+}
+function norm(a) {
+  var l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+}
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function lookAt(e, c, up) {
+  var z = norm(sub(e, c)), x = norm(cross(up, z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+}
+function m4inv(m) {
+  var inv = new Float32Array(16), det;
+  inv[0] = m[5]*m[10]*m[15]-m[5]*m[11]*m[14]-m[9]*m[6]*m[15]+m[9]*m[7]*m[14]+m[13]*m[6]*m[11]-m[13]*m[7]*m[10];
+  inv[4] = -m[4]*m[10]*m[15]+m[4]*m[11]*m[14]+m[8]*m[6]*m[15]-m[8]*m[7]*m[14]-m[12]*m[6]*m[11]+m[12]*m[7]*m[10];
+  inv[8] = m[4]*m[9]*m[15]-m[4]*m[11]*m[13]-m[8]*m[5]*m[15]+m[8]*m[7]*m[13]+m[12]*m[5]*m[11]-m[12]*m[7]*m[9];
+  inv[12] = -m[4]*m[9]*m[14]+m[4]*m[10]*m[13]+m[8]*m[5]*m[14]-m[8]*m[6]*m[13]-m[12]*m[5]*m[10]+m[12]*m[6]*m[9];
+  inv[1] = -m[1]*m[10]*m[15]+m[1]*m[11]*m[14]+m[9]*m[2]*m[15]-m[9]*m[3]*m[14]-m[13]*m[2]*m[11]+m[13]*m[3]*m[10];
+  inv[5] = m[0]*m[10]*m[15]-m[0]*m[11]*m[14]-m[8]*m[2]*m[15]+m[8]*m[3]*m[14]+m[12]*m[2]*m[11]-m[12]*m[3]*m[10];
+  inv[9] = -m[0]*m[9]*m[15]+m[0]*m[11]*m[13]+m[8]*m[1]*m[15]-m[8]*m[3]*m[13]-m[12]*m[1]*m[11]+m[12]*m[3]*m[9];
+  inv[13] = m[0]*m[9]*m[14]-m[0]*m[10]*m[13]-m[8]*m[1]*m[14]+m[8]*m[2]*m[13]+m[12]*m[1]*m[10]-m[12]*m[2]*m[9];
+  inv[2] = m[1]*m[6]*m[15]-m[1]*m[7]*m[14]-m[5]*m[2]*m[15]+m[5]*m[3]*m[14]+m[13]*m[2]*m[7]-m[13]*m[3]*m[6];
+  inv[6] = -m[0]*m[6]*m[15]+m[0]*m[7]*m[14]+m[4]*m[2]*m[15]-m[4]*m[3]*m[14]-m[12]*m[2]*m[7]+m[12]*m[3]*m[6];
+  inv[10] = m[0]*m[5]*m[15]-m[0]*m[7]*m[13]-m[4]*m[1]*m[15]+m[4]*m[3]*m[13]+m[12]*m[1]*m[7]-m[12]*m[3]*m[5];
+  inv[14] = -m[0]*m[5]*m[14]+m[0]*m[6]*m[13]+m[4]*m[1]*m[14]-m[4]*m[2]*m[13]-m[12]*m[1]*m[6]+m[12]*m[2]*m[5];
+  inv[3] = -m[1]*m[6]*m[11]+m[1]*m[7]*m[10]+m[5]*m[2]*m[11]-m[5]*m[3]*m[10]-m[9]*m[2]*m[7]+m[9]*m[3]*m[6];
+  inv[7] = m[0]*m[6]*m[11]-m[0]*m[7]*m[10]-m[4]*m[2]*m[11]+m[4]*m[3]*m[10]+m[8]*m[2]*m[7]-m[8]*m[3]*m[6];
+  inv[11] = -m[0]*m[5]*m[11]+m[0]*m[7]*m[9]+m[4]*m[1]*m[11]-m[4]*m[3]*m[9]-m[8]*m[1]*m[7]+m[8]*m[3]*m[5];
+  inv[15] = m[0]*m[5]*m[10]-m[0]*m[6]*m[9]-m[4]*m[1]*m[10]+m[4]*m[2]*m[9]+m[8]*m[1]*m[6]-m[8]*m[2]*m[5];
+  det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+  if (!det) return null;
+  for (var i = 0; i < 16; i++) inv[i] /= det;
+  return inv;
+}
+
+/* ------------------------------------------------------------ geometry */
+function R() { return M.radius_km; }
+function H() { return M.nz * M.dz * S.ex; }        /* box height, world km */
+function clipBox() {
+  var r = R(), h = H(), f = S.cutf;
+  var mn = [-r, -r, 0], mx = [r, r, h];
+  if (S.cut === "n") mx[1] = r - 2 * r * f;
+  if (S.cut === "s") mn[1] = -r + 2 * r * f;
+  if (S.cut === "e") mx[0] = r - 2 * r * f;
+  if (S.cut === "w") mn[0] = -r + 2 * r * f;
+  if (S.cut === "t") mx[2] = h * (1 - f);
+  return [mn, mx];
+}
+function eye() {
+  var c = Math.cos(S.pitch), t = S.target;
+  return [t[0] + S.dist * c * Math.sin(S.yaw),
+          t[1] - S.dist * c * Math.cos(S.yaw),
+          t[2] + S.dist * Math.sin(S.pitch)];
+}
+var VP = null, VPI = null, EYE = null, CW = 1, CH = 1;
+function camera() {
+  var cv = gl.canvas;
+  CW = cv.clientWidth; CH = cv.clientHeight;
+  EYE = eye();
+  var far = S.dist * 4 + 4 * R();
+  var proj = perspective(0.70, CW / Math.max(1, CH), Math.max(0.5, S.dist * 0.01), far);
+  VP = m4mul(proj, lookAt(EYE, S.target, [0, 0, 1]));
+  VPI = m4inv(VP);
+}
+function project(x, y, z) {
+  var m = VP;
+  var cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+  var cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+  var cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+  if (cw <= 1e-6) return null;
+  return [(cx / cw * 0.5 + 0.5) * CW, (0.5 - cy / cw * 0.5) * CH];
+}
+function rayAt(px, py) {
+  var nx = px / CW * 2 - 1, ny = 1 - py / CH * 2;
+  function un(z) {
+    var m = VPI, w = m[3] * nx + m[7] * ny + m[11] * z + m[15];
+    return [(m[0] * nx + m[4] * ny + m[8] * z + m[12]) / w,
+            (m[1] * nx + m[5] * ny + m[9] * z + m[13]) / w,
+            (m[2] * nx + m[6] * ny + m[10] * z + m[14]) / w];
+  }
+  var a = un(-1), b = un(1);
+  return {o: EYE, d: norm(sub(b, a))};
+}
+
+/* ------------------------------------------------------------ GL */
+var VS_BOX = "#version 300 es\n" +
+  "in vec3 aPos; uniform mat4 uVP; uniform vec3 uMin, uMax; out vec3 vW;\n" +
+  "void main(){ vW = uMin + aPos * (uMax - uMin); gl_Position = uVP * vec4(vW, 1.0); }";
+
+var FS_VOL = "#version 300 es\n" +
+  "precision highp float; precision highp sampler3D;\n" +
+  "uniform sampler3D uVol; uniform sampler2D uLut;\n" +
+  "uniform vec3 uCam, uMin, uMax, uFullMin, uFullSize, uVox, uLight;\n" +
+  "uniform int uMode; uniform float uStep, uDensity;\n" +
+  "in vec3 vW; out vec4 o;\n" +
+  "vec4 lut(float c){ return texture(uLut, vec2((c * 255.0 + 0.5) / 256.0, 0.5)); }\n" +
+  "float code(vec3 p){ return texture(uVol, (p - uFullMin) / uFullSize).r; }\n" +
+  "float ext(vec3 p){ return lut(code(p)).a; }\n" +
+  "void main(){\n" +
+  "  vec3 d = normalize(vW - uCam);\n" +
+  "  vec3 inv = 1.0 / (d + vec3(1e-7));\n" +
+  "  vec3 ta = (uMin - uCam) * inv, tb = (uMax - uCam) * inv;\n" +
+  "  vec3 tn = min(ta, tb), tf = max(ta, tb);\n" +
+  "  float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));\n" +
+  "  float t1 = min(min(tf.x, tf.y), tf.z);\n" +
+  "  if (t1 <= t0) discard;\n" +
+  "  float jit = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n" +
+  "  float t = t0 + jit * uStep;\n" +
+  "  if (uMode == 0) {\n" +
+  "    vec4 acc = vec4(0.0);\n" +
+  "    for (int i = 0; i < 4096; i++) {\n" +
+  "      if (t > t1 || acc.a > 0.97) break;\n" +
+  "      vec4 c = lut(code(uCam + d * t));\n" +
+  "      if (c.a > 0.0) {\n" +
+  "        float a = 1.0 - pow(max(1.0 - min(c.a * uDensity, 0.999), 0.001), uStep);\n" +
+  "        acc.rgb += (1.0 - acc.a) * a * c.rgb; acc.a += (1.0 - acc.a) * a;\n" +
+  "      }\n" +
+  "      t += uStep;\n" +
+  "    }\n" +
+  "    if (acc.a <= 0.0) discard;\n" +
+  "    o = acc;\n" +
+  "  } else if (uMode == 1) {\n" +
+  "    float tp = t;\n" +
+  "    for (int i = 0; i < 4096; i++) {\n" +
+  "      if (t > t1) discard;\n" +
+  "      if (ext(uCam + d * t) > 0.0) {\n" +
+  "        float a = tp, b = t;\n" +
+  "        for (int k = 0; k < 6; k++) { float m = 0.5 * (a + b);\n" +
+  "          if (ext(uCam + d * m) > 0.0) b = m; else a = m; }\n" +
+  "        vec3 p = uCam + d * b;\n" +
+  "        vec3 h = uVox;\n" +
+  "        vec3 g = vec3(ext(p + vec3(h.x,0,0)) - ext(p - vec3(h.x,0,0)),\n" +
+  "                      ext(p + vec3(0,h.y,0)) - ext(p - vec3(0,h.y,0)),\n" +
+  "                      ext(p + vec3(0,0,h.z)) - ext(p - vec3(0,0,h.z))) / (2.0 * h);\n" +
+  "        vec3 n = length(g) > 1e-6 ? -normalize(g) : -d;\n" +
+  "        if (dot(n, d) > 0.0) n = -n;\n" +
+  "        float lam = 0.55 * max(dot(n, -d), 0.0) + 0.45 * max(dot(n, uLight), 0.0);\n" +
+  "        vec3 hv = normalize(uLight - d);\n" +
+  "        float sp = pow(max(dot(n, hv), 0.0), 40.0) * 0.25;\n" +
+  "        float c1 = code(p), c2 = code(p + d * uStep * 1.5);\n" +
+  "        vec3 col = lut(lut(c2).a > lut(c1).a ? c2 : c1).rgb;\n" +
+  "        o = vec4(col * (0.30 + 0.85 * lam) + sp, 1.0);\n" +
+  "        return;\n" +
+  "      }\n" +
+  "      tp = t; t += uStep;\n" +
+  "    }\n" +
+  "    discard;\n" +
+  "  } else {\n" +
+  "    float best = 0.0, bc = 0.0;\n" +
+  "    for (int i = 0; i < 4096; i++) {\n" +
+  "      if (t > t1) break;\n" +
+  "      float c = code(uCam + d * t); float a = lut(c).a;\n" +
+  "      if (a > best) { best = a; bc = c; }\n" +
+  "      t += uStep;\n" +
+  "    }\n" +
+  "    if (best <= 0.0) discard;\n" +
+  "    o = vec4(lut(bc).rgb, 1.0);\n" +
+  "  }\n" +
+  "}";
+
+var VS_LINE = "#version 300 es\n" +
+  "in vec2 aXY; uniform mat4 uVP; uniform float uZ;\n" +
+  "void main(){ gl_Position = uVP * vec4(aXY, uZ, 1.0); }";
+var VS_LINE3 = "#version 300 es\n" +
+  "in vec3 aP; uniform mat4 uVP;\n" +
+  "void main(){ gl_Position = uVP * vec4(aP, 1.0); }";
+var FS_FLAT = "#version 300 es\n" +
+  "precision mediump float; uniform vec4 uColor; out vec4 o;\n" +
+  "void main(){ o = uColor; }";
+
+function compile(vs, fs) {
+  function sh(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  var p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error(gl.getProgramInfoLog(p));
+  var u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (var i = 0; i < n; i++) {
+    var nm = gl.getActiveUniform(p, i).name;
+    u[nm] = gl.getUniformLocation(p, nm);
+  }
+  return {p: p, u: u};
+}
+
+function vbo(data) {
+  var b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return {b: b, n: data.length};
+}
+
+function ringSegs() {
+  var out = [], step = R() > 120 ? 50 : 25;
+  for (var rr = step; rr <= R() * 1.001; rr += step)
+    for (var k = 0; k < 180; k++) {
+      var a0 = k / 180 * 2 * Math.PI, a1 = (k + 1) / 180 * 2 * Math.PI;
+      out.push(rr * Math.sin(a0), rr * Math.cos(a0),
+               rr * Math.sin(a1), rr * Math.cos(a1));
+    }
+  var c = 3;       /* the radar's cross */
+  out.push(-c, 0, c, 0, 0, -c, 0, c);
+  return new Float32Array(out);
+}
+
+function initGL() {
+  var cv = document.getElementById("gl");
+  gl = cv.getContext("webgl2", {antialias: true, alpha: false,
+                                preserveDrawingBuffer: false});
+  if (!gl) throw new Error("WebGL2 is not available here, so the volume cannot be drawn. " +
+                           "(FrostByte turns the GPU off on machines where it failed its probe.)");
+  prog.vol = compile(VS_BOX, FS_VOL);
+  prog.line = compile(VS_LINE, FS_FLAT);
+  prog.line3 = compile(VS_LINE3, FS_FLAT);
+  /* The unit cube's 12 triangles, each wound counter-clockwise seen from
+     OUTSIDE (checked against its face's outward normal), so culling FRONT
+     leaves exactly the far faces. */
+  var cube = [];
+  [[2, 0], [2, 1], [1, 0], [1, 1], [0, 0], [0, 1]].forEach(function (f) {
+    var ax = f[0], side = f[1], u = (ax + 1) % 3, w = (ax + 2) % 3;
+    function pt(a, b) { var p = [0, 0, 0]; p[ax] = side; p[u] = a; p[w] = b; return p; }
+    var q = [pt(0, 0), pt(1, 0), pt(1, 1), pt(0, 1)];
+    var nrm = [0, 0, 0]; nrm[ax] = side ? 1 : -1;
+    var c = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+    if (dot(c, nrm) < 0) q = [q[0], q[3], q[2], q[1]];
+    [q[0], q[1], q[2], q[0], q[2], q[3]].forEach(function (p) {
+      cube.push(p[0], p[1], p[2]);
+    });
+  });
+  bufs.cube = vbo(new Float32Array(cube));
+  bufs.states = vbo(lines16(P.map && P.map.states));
+  bufs.coast = vbo(lines16(P.map && P.map.coast));
+  bufs.counties = vbo(lines16(P.map && P.map.counties));
+  bufs.rings = vbo(ringSegs());
+  bufs.floor = vbo(new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]));
+  bufs.edges = gl.createBuffer();
+
+  tex.vol = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, tex.vol);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, M.n, M.n, M.nz, 0, gl.RED,
+                gl.UNSIGNED_BYTE, VOL);
+  var filt = M.filter === "nearest" ? gl.NEAREST : gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filt);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filt);
+  [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R].forEach(function (w) {
+    gl.texParameteri(gl.TEXTURE_3D, w, gl.CLAMP_TO_EDGE);
+  });
+  tex.lut = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex.lut);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  cv.addEventListener("webglcontextlost", function (e) {
+    e.preventDefault();
+    fail("The graphics context was lost. Close this window and open it again.");
+  });
+}
+
+function drawLines(buf, color, z) {
+  if (!buf || buf.n < 4) return;
+  var p = prog.line;
+  gl.useProgram(p.p);
+  gl.uniformMatrix4fv(p.u.uVP, false, VP);
+  gl.uniform1f(p.u.uZ, z || 0);
+  gl.uniform4fv(p.u.uColor, color);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.b);
+  var loc = gl.getAttribLocation(p.p, "aXY");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.LINES, 0, buf.n / 2);
+  gl.disableVertexAttribArray(loc);
+}
+
+function drawFloor() {
+  var p = prog.line, r = R();
+  gl.useProgram(p.p);
+  var m = VP;
+  /* scale the unit square by the radius through the matrix */
+  var s = new Float32Array(16);
+  s[0] = r; s[5] = r; s[10] = 1; s[15] = 1;
+  gl.uniformMatrix4fv(p.u.uVP, false, m4mul(m, s));
+  gl.uniform1f(p.u.uZ, -0.02);
+  gl.uniform4fv(p.u.uColor, [0.075, 0.095, 0.12, 1]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufs.floor.b);
+  var loc = gl.getAttribLocation(p.p, "aXY");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  gl.disableVertexAttribArray(loc);
+}
+
+function drawEdges() {
+  var r = R(), h = H(), p = prog.line3;
+  var v = [], c = [[-r,-r],[r,-r],[r,r],[-r,r]];
+  for (var i = 0; i < 4; i++) {
+    var a = c[i], b = c[(i + 1) % 4];
+    v.push(a[0], a[1], h, b[0], b[1], h);
+    v.push(a[0], a[1], 0, a[0], a[1], h);
+  }
+  var tk = tickCorner();
+  if (tk) {
+    var step = tickStep();
+    for (var z = step; z < M.nz * M.dz; z += step) {
+      var zz = z * S.ex, dx = tk[2][0] * r * 0.02, dy = tk[2][1] * r * 0.02;
+      v.push(tk[0], tk[1], zz, tk[0] + dx, tk[1] + dy, zz);
+    }
+  }
+  gl.useProgram(p.p);
+  gl.uniformMatrix4fv(p.u.uVP, false, VP);
+  gl.uniform4fv(p.u.uColor, [0.35, 0.45, 0.55, 0.55]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufs.edges);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
+  var loc = gl.getAttribLocation(p.p, "aP");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.LINES, 0, v.length / 3);
+  gl.disableVertexAttribArray(loc);
+}
+
+function stepKm() {
+  var vox = Math.min(M.dxy, M.dz * S.ex);
+  return vox * 0.6 * S.quality * (interacting ? 1.8 : 1);
+}
+
+function drawVolume() {
+  var p = prog.vol, cb = clipBox(), r = R(), h = H();
+  gl.useProgram(p.p);
+  gl.uniformMatrix4fv(p.u.uVP, false, VP);
+  gl.uniform3fv(p.u.uMin, cb[0]);
+  gl.uniform3fv(p.u.uMax, cb[1]);
+  gl.uniform3fv(p.u.uCam, EYE);
+  gl.uniform3fv(p.u.uFullMin, [-r, -r, 0]);
+  gl.uniform3fv(p.u.uFullSize, [2 * r, 2 * r, h]);
+  gl.uniform3fv(p.u.uVox, [M.dxy, M.dxy, M.dz * S.ex]);
+  gl.uniform3fv(p.u.uLight, norm([-0.4, -0.5, 0.75]));
+  gl.uniform1i(p.u.uMode, S.mode);
+  gl.uniform1f(p.u.uStep, stepKm());
+  gl.uniform1f(p.u.uDensity, S.density);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, tex.vol);
+  gl.uniform1i(p.u.uVol, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, tex.lut);
+  gl.uniform1i(p.u.uLut, 1);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufs.cube.b);
+  var loc = gl.getAttribLocation(p.p, "aPos");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  /* Back faces only: a ray starts at the box's near side (or the eye, when
+     the eye is inside), so the far faces are the ones always on screen. */
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.FRONT);
+  gl.drawArrays(gl.TRIANGLES, 0, 36);
+  gl.disable(gl.CULL_FACE);
+  gl.disableVertexAttribArray(loc);
+}
+
+function render() {
+  dirty = false;
+  var cv = gl.canvas, dpr = (window.devicePixelRatio || 1) *
+    (interacting ? 0.6 : 1);
+  var w = Math.max(1, Math.round(cv.clientWidth * dpr)),
+      hh = Math.max(1, Math.round(cv.clientHeight * dpr));
+  if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
+  gl.viewport(0, 0, w, hh);
+  camera();
+  gl.clearColor(0.043, 0.059, 0.078, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  drawFloor();
+  if (S.counties) drawLines(bufs.counties, [0.55, 0.62, 0.70, 0.30]);
+  drawLines(bufs.coast, [0.55, 0.75, 0.90, 0.85]);
+  drawLines(bufs.states, [0.80, 0.86, 0.92, 0.85]);
+  if (S.rings) drawLines(bufs.rings, [0.40, 0.52, 0.64, 0.45], 0.01);
+  if (S.box) drawEdges();
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);     /* premultiplied */
+  drawVolume();
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  placeLabels();
+}
+
+function frame() {
+  if (dirty) {
+    try { render(); }
+    catch (e) { fail("Drawing failed: " + e.message); return; }
+  }
+  requestAnimationFrame(frame);
+}
+function redraw() { dirty = true; }
+
+/* ------------------------------------------------------------ labels */
+function tickStep() {           /* km between height ticks */
+  return S.units === "kft" ? 5 * 0.3048 : 2;
+}
+function tickCorner() {
+  /* the vertical box edge to tick: the corner on screen's left-most side,
+     ticks pointing away from the box */
+  if (!VP) return null;
+  var r = R(), best = null;
+  [[-r,-r,[-1,0]],[r,-r,[0,-1]],[r,r,[1,0]],[-r,r,[0,1]]].forEach(function (c) {
+    var s = project(c[0], c[1], 0);
+    if (s && (!best || s[0] < best.x)) best = {x: s[0], c: c};
+  });
+  return best ? best.c : null;
+}
+var LBL = null;
+function placeLabels() {
+  if (!LBL) LBL = document.getElementById("labels");
+  var html = [], r = R();
+  if (S.towns && P.map && P.map.towns) {
+    /* more names as the camera comes in */
+    /* biggest first (Python sorted them); a name whose box would land on
+       one already placed is skipped, so the metro reads as a few names and
+       not a pile */
+    var placed = [];
+    for (var i = 0; i < P.map.towns.length && placed.length < 40; i++) {
+      var t = P.map.towns[i], s = project(t[1], t[2], 0);
+      if (!s || s[0] < -50 || s[1] < -20 || s[0] > CW + 50 || s[1] > CH + 20)
+        continue;
+      var bw = 10 + 6.2 * t[0].length, clash = false;
+      for (var q = 0; q < placed.length; q++) {
+        var o = placed[q];
+        if (s[0] < o[0] + o[2] + 6 && o[0] < s[0] + bw + 6 &&
+            Math.abs(s[1] - o[1]) < 14) { clash = true; break; }
+      }
+      if (clash) continue;
+      placed.push([s[0], s[1], bw]);
+      html.push('<div class="town" style="left:' + s[0].toFixed(1) +
+                'px;top:' + s[1].toFixed(1) + 'px">' + esc(t[0]) + '</div>');
+    }
+  }
+  if (S.rings) {
+    var step = r > 120 ? 50 : 25;
+    for (var rr = step; rr <= r * 1.001; rr += step) {
+      var q = project(0, -rr, 0);
+      if (q) html.push('<div class="ring" style="left:' + q[0].toFixed(1) +
+        'px;top:' + q[1].toFixed(1) + 'px">' + rr + ' km</div>');
+    }
+  }
+  if (S.box) {
+    var tk = tickCorner();
+    if (tk) {
+      var st = tickStep(), lab = S.units === "kft" ? 5 : 2;
+      for (var z = st, k = 1; z < M.nz * M.dz; z += st, k++) {
+        var p = project(tk[0] + tk[2][0] * r * 0.02,
+                        tk[1] + tk[2][1] * r * 0.02, z * S.ex);
+        if (!p) continue;
+        /* heights above sea level: the box floor is z0 */
+        var msl = (M.z0_km + z);
+        var txt = S.units === "kft" ? (msl / 0.3048).toFixed(0) + " kft"
+                                    : msl.toFixed(0) + " km";
+        if (k % (S.ex < 2 ? 2 : 1)) continue;
+        html.push('<div class="tick left" style="left:' + p[0].toFixed(1) +
+                  'px;top:' + p[1].toFixed(1) + 'px">' + txt + '</div>');
+      }
+    }
+  }
+  LBL.innerHTML = html.join("");
+}
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, function (c) {
+    return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c];
+  });
+}
+
+/* ------------------------------------------------------------ readout */
+/* The CPU half of the shader's march, on the same cube and transfer
+   function, so what the pointer reads is what the picture shows. */
+function sampleCode(x, y, zw) {
+  var r = R(), i = Math.floor((x + r) / M.dxy), j = Math.floor((y + r) / M.dxy),
+      k = Math.floor(zw / S.ex / M.dz);
+  if (i < 0 || j < 0 || k < 0 || i >= M.n || j >= M.n || k >= M.nz) return 0;
+  return VOL[(k * M.n + j) * M.n + i];
+}
+function pick(px, py) {
+  var ray = rayAt(px, py), o = ray.o, d = ray.d, cb = clipBox();
+  var t0 = 0, t1 = 1e9;
+  for (var a = 0; a < 3; a++) {
+    var inv = 1 / (d[a] || 1e-9), ta = (cb[0][a] - o[a]) * inv,
+        tb = (cb[1][a] - o[a]) * inv;
+    t0 = Math.max(t0, Math.min(ta, tb));
+    t1 = Math.min(t1, Math.max(ta, tb));
+  }
+  if (t1 <= t0) return null;
+  var step = Math.min(M.dxy, M.dz * S.ex) * 0.5, best = null;
+  for (var t = t0; t <= t1; t += step) {
+    var x = o[0] + d[0] * t, y = o[1] + d[1] * t, z = o[2] + d[2] * t;
+    var c = sampleCode(x, y, z), al = ALPHA[c];
+    if (al <= 0) continue;
+    if (S.mode !== 2) return {c: c, x: x, y: y, z: z};
+    if (!best || al > best.al) best = {c: c, x: x, y: y, z: z, al: al};
+  }
+  if (best) return best;
+  /* nothing over the threshold: where the ray meets the floor */
+  if (d[2] < 0) {
+    var tf = -o[2] / d[2];
+    return {c: 0, x: o[0] + d[0] * tf, y: o[1] + d[1] * tf, z: 0, floor: true};
+  }
+  return null;
+}
+function showReadout(h) {
+  var el = document.getElementById("readout");
+  if (!h) { el.style.display = "none"; return; }
+  var rng = Math.hypot(h.x, h.y),
+      az = (Math.atan2(h.x, h.y) * 180 / Math.PI + 360) % 360;
+  var lines = [];
+  if (!h.floor) {
+    var msl = M.z0_km + h.z / S.ex;
+    lines.push(M.moment + "  " + fmtVal(codeValue(h.c)));
+    lines.push("Height " + (msl / 0.3048).toFixed(1) + " kft  " +
+               msl.toFixed(2) + " km MSL");
+  } else {
+    lines.push("Ground");
+  }
+  lines.push("From " + M.icao + "  " + az.toFixed(0) + "°  " +
+             rng.toFixed(1) + " km  " + (rng / 1.852).toFixed(1) + " nm");
+  el.textContent = lines.join("\n");
+  el.style.display = "block";
+}
+
+/* ------------------------------------------------------------ color bar */
+function drawBar() {
+  var cv = document.getElementById("cbar"), dpr = window.devicePixelRatio || 1;
+  var w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  var c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+  var sh = SHOW[M.moment] || {lo: M.lo, hi: M.hi};
+  var x0 = 8, x1 = w - 8, y0 = 4, bh = 14;
+  c.fillStyle = "rgba(18,24,32,.85)";
+  c.fillRect(0, 0, w, h);
+  for (var px = x0; px < x1; px++) {
+    var v = sh.lo + (px - x0) / (x1 - x0) * (sh.hi - sh.lo), k = valueCode(v);
+    var on = ALPHA[k] > 0;
+    c.fillStyle = "rgba(" + LUT[k * 3] + "," + LUT[k * 3 + 1] + "," +
+      LUT[k * 3 + 2] + "," + (on ? 1 : 0.22) + ")";
+    c.fillRect(px, y0, 1, bh);
+  }
+  c.strokeStyle = "#2a3a4a"; c.strokeRect(x0 - 0.5, y0 - 0.5, x1 - x0 + 1, bh + 1);
+  c.fillStyle = "#8fa8bd"; c.font = "10px DejaVu Sans, Arial"; c.textAlign = "center";
+  var ticks = niceTicks(sh.lo, sh.hi, 9);
+  ticks.forEach(function (t) {
+    var px = x0 + (t - sh.lo) / (sh.hi - sh.lo) * (x1 - x0);
+    c.fillRect(px, y0 + bh, 1, 3);
+    c.fillText(String(+t.toFixed(3)), px, y0 + bh + 13);
+  });
+  function mark(v) {
+    var px = x0 + (v - sh.lo) / (sh.hi - sh.lo) * (x1 - x0);
+    if (px < x0 - 1 || px > x1 + 1) return;
+    c.fillStyle = "#00BFFF";
+    c.beginPath(); c.moveTo(px, y0 + bh + 1); c.lineTo(px - 4, y0 + bh + 7);
+    c.lineTo(px + 4, y0 + bh + 7); c.fill();
+    c.fillRect(px - 0.5, y0 - 2, 1.5, bh + 3);
+  }
+  mark(S.thr);
+  if (S.sense === "abs") mark(-S.thr);
+  c.fillStyle = "#d7e2ec"; c.textAlign = "right";
+  c.fillText(M.unit || "", x1, h - 3);
+  cv.onclick = function (e) {
+    var rect = cv.getBoundingClientRect(), px = e.clientX - rect.left;
+    var v = sh.lo + (px - x0) / (x1 - x0) * (sh.hi - sh.lo);
+    if (S.sense === "abs") v = Math.abs(v);
+    setThr(Math.max(sh.lo, Math.min(sh.hi, v)));
+  };
+}
+function niceTicks(lo, hi, n) {
+  var span = hi - lo, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  var st = [1, 2, 2.5, 5, 10].map(function (m) { return m * mag; })
+    .filter(function (s) { return s >= raw; })[0] || raw;
+  var out = [];
+  for (var t = Math.ceil(lo / st) * st; t <= hi + 1e-9; t += st) out.push(t);
+  return out;
+}
+
+/* ------------------------------------------------------------ text */
+function when(iso) {
+  var d = new Date(iso);
+  function p2(n) { return (n < 10 ? "0" : "") + n; }
+  var z = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getUTCDay()] + " " +
+    p2(d.getUTCDate()) + " " + ["Jan","Feb","Mar","Apr","May","Jun","Jul",
+    "Aug","Sep","Oct","Nov","Dec"][d.getUTCMonth()] + " " + d.getUTCFullYear() +
+    " · " + p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + "Z";
+  var tz = "";
+  try {
+    var parts = new Intl.DateTimeFormat("en-US", {timeZoneName: "short"})
+      .formatToParts(d);
+    for (var i = 0; i < parts.length; i++)
+      if (parts[i].type === "timeZoneName") tz = parts[i].value;
+  } catch (e) { tz = ""; }
+  if (tz === "UTC" || tz === "GMT") return z;
+  return z + " · " + p2(d.getHours()) + p2(d.getMinutes()) +
+    (tz ? " " + tz : " local");
+}
+function fillText() {
+  var t = M.tilts || [];
+  var tilts = t.length ? t[0].toFixed(1) + "–" + t[t.length - 1].toFixed(1) +
+    "° (" + t.length + " tilts)" : "";
+  var dur = (new Date(M.ended) - new Date(M.valid)) / 60000;
+  var info = '<b>' + esc(M.icao) + '</b> ' + esc(M.site || "") + '<br>' +
+    esc(M.title) + ' · Level II' + (M.vcp ? ' · VCP ' + M.vcp : '') +
+    '<br>' + esc(tilts) + '<br>' +
+    'Volume ' + esc(M.valid.slice(11, 19)) + 'Z, ' + dur.toFixed(1) + ' min' +
+    '<br><span style="color:var(--dim)">' + (2 * M.radius_km).toFixed(0) +
+    ' km box · ' + M.dxy.toFixed(2) + ' km × ' +
+    (M.dz * 1000).toFixed(0) + ' m voxels</span>';
+  if (M.complete && M.planned > t.length)
+    info += '<br><span style="color:var(--dim)">The radar ended this volume ' +
+      'early (AVSET): no significant echo above ' +
+      t[t.length - 1].toFixed(1) +
+      '\u00b0.</span>';
+  if (!M.complete)
+    info += '<br><span class="warn">Partial volume: the radar had not ' +
+      'finished it, so the upper tilts are missing.</span>';
+  document.getElementById("info").innerHTML = info;
+  document.getElementById("databar").textContent =
+    M.icao + " " + (M.site || "") + " · 3D " + M.title +
+    (M.vcp ? " · VCP " + M.vcp : "") + "  |  " + when(M.valid) +
+    "  |  " + FB_CREDIT;
+}
+
+/* ------------------------------------------------------------ controls */
+function $(id) { return document.getElementById(id); }
+function setMode(m) {
+  S.mode = m;
+  [].forEach.call(document.querySelectorAll("#modes button"), function (b) {
+    b.classList.toggle("on", +b.dataset.m === m);
+  });
+  $("densrow").style.display = m === 0 ? "" : "none";
+  redraw();
+}
+function setThr(v) {
+  S.thr = v;
+  $("thr").value = v;
+  $("thrv").textContent = fmtVal(v);
+  buildAlpha(); drawBar(); redraw();
+}
+function resetView() {
+  S.yaw = -0.45; S.pitch = 0.55;
+  S.dist = R() * 2.6;
+  S.target = [0, 0, H() * 0.15];
+  redraw();
+}
+function wire() {
+  var sh = SHOW[M.moment] || {lo: M.lo, hi: M.hi, step: 1, sense: "ge"};
+  var thr = $("thr");
+  thr.min = sh.sense === "abs" ? 0 : sh.lo; thr.max = sh.hi; thr.step = sh.step;
+  S.sense = sh.sense; $("sense").value = sh.sense;
+  $("sense").onchange = function () { S.sense = this.value; setThr(S.thr); };
+  thr.oninput = function () { setThr(+this.value); };
+  [].forEach.call(document.querySelectorAll("#modes button"), function (b) {
+    b.onclick = function () { setMode(+b.dataset.m); };
+  });
+  $("dens").oninput = function () {
+    S.density = Math.exp(+this.value);
+    $("densv").textContent = S.density.toFixed(2) + "×";
+    redraw();
+  };
+  $("dens").oninput.call($("dens"));
+  $("ex").oninput = function () {
+    var f = +this.value / S.ex;
+    S.ex = +this.value;
+    S.target[2] *= f;
+    $("exv").textContent = S.ex.toFixed(2).replace(/\.?0+$/, "") + "×";
+    redraw();
+  };
+  $("ex").value = S.ex; $("ex").oninput.call($("ex"));
+  $("cut").onchange = function () { S.cut = this.value; redraw(); };
+  $("cutf").oninput = function () { S.cutf = +this.value; redraw(); };
+  ["counties", "towns", "rings", "box"].forEach(function (k) {
+    $("m_" + k).onchange = function () { S[k] = this.checked; redraw(); };
+  });
+  $("units").onchange = function () { S.units = this.value; redraw(); };
+  $("quality").onchange = function () { S.quality = +this.value; redraw(); };
+  $("reset").onclick = resetView;
+  $("v_top").onclick = function () { S.yaw = 0; S.pitch = 1.5; redraw(); };
+  $("v_s").onclick = function () { S.yaw = 0; S.pitch = 0.12; redraw(); };
+  $("v_w").onclick = function () { S.yaw = -Math.PI / 2; S.pitch = 0.12; redraw(); };
+  $("fold").onclick = function () {
+    var p = $("panel"), m = p.classList.toggle("min");
+    this.textContent = m ? "+" : "–";
+  };
+  setMode(S.mode);
+  setThr(M.threshold);
+
+  var cv = $("gl"), drag = null;
+  cv.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  cv.addEventListener("mousedown", function (e) {
+    drag = {x: e.clientX, y: e.clientY,
+            pan: e.button === 2 || e.shiftKey || e.button === 1};
+    cv.classList.add("drag");
+    interacting = 1;
+  });
+  window.addEventListener("mouseup", function () {
+    if (!drag) return;
+    drag = null; cv.classList.remove("drag");
+    settle();
+  });
+  window.addEventListener("mousemove", function (e) {
+    if (!drag) {
+      if (e.target === cv) {
+        var rect = cv.getBoundingClientRect();
+        showReadout(pick(e.clientX - rect.left, e.clientY - rect.top));
+      }
+      return;
+    }
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) {
+      var k = S.dist / Math.max(1, CH) * 0.9;
+      var cy = Math.cos(S.yaw), sy = Math.sin(S.yaw);
+      S.target[0] += (-dx * cy - dy * sy * 1) * k;
+      S.target[1] += (-dx * sy + dy * cy * 1) * k;
+      S.target[0] = Math.max(-R() * 1.5, Math.min(R() * 1.5, S.target[0]));
+      S.target[1] = Math.max(-R() * 1.5, Math.min(R() * 1.5, S.target[1]));
+    } else {
+      S.yaw -= dx * 0.006;
+      S.pitch = Math.max(0.03, Math.min(1.55, S.pitch + dy * 0.005));
+    }
+    redraw();
+  });
+  cv.addEventListener("mouseleave", function () { showReadout(null); });
+  cv.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    S.dist = Math.max(8, Math.min(R() * 8, S.dist * Math.pow(1.0015, e.deltaY)));
+    interacting = 1; redraw(); settle();
+  }, {passive: false});
+  cv.addEventListener("dblclick", function (e) {
+    var rect = cv.getBoundingClientRect(),
+        h = pick(e.clientX - rect.left, e.clientY - rect.top);
+    if (h) { S.target = [h.x, h.y, h.floor ? 0 : h.z]; redraw(); }
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.target && /INPUT|SELECT/.test(e.target.tagName)) return;
+    var k = e.key;
+    if (k === "r" || k === "R") resetView();
+    else if (k === "1" || k === "2" || k === "3") setMode(+k - 1);
+    else if (k === "ArrowLeft") { S.yaw += 0.08; redraw(); }
+    else if (k === "ArrowRight") { S.yaw -= 0.08; redraw(); }
+    else if (k === "ArrowUp") { S.pitch = Math.min(1.55, S.pitch + 0.06); redraw(); }
+    else if (k === "ArrowDown") { S.pitch = Math.max(0.03, S.pitch - 0.06); redraw(); }
+    else if (k === "+" || k === "=") { S.dist = Math.max(8, S.dist / 1.15); redraw(); }
+    else if (k === "-") { S.dist = Math.min(R() * 8, S.dist * 1.15); redraw(); }
+  });
+  window.addEventListener("resize", function () { drawBar(); redraw(); });
+}
+function settle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(function () { interacting = 0; redraw(); }, 160);
+}
+
+/* ------------------------------------------------------------ boot */
+function boot() {
+  P = readPayload();
+  if (!P || !P.meta) { fail("This page has no radar volume baked into it."); return; }
+  M = P.meta;
+  LUT = new Uint8Array(768);
+  for (var i = 0; i < 768; i++) LUT[i] = parseInt(P.lut.substr(i * 2, 2), 16);
+  S.thr = M.threshold;
+  fillText();
+  inflate(b64bytes(P.volume)).then(function (v) {
+    if (v.length !== M.n * M.n * M.nz)
+      throw new Error("the volume is " + v.length + " bytes, not " +
+                      (M.n * M.n * M.nz));
+    VOL = v;
+    initGL();
+    buildAlpha();
+    wire();
+    resetView();
+    drawBar();
+    requestAnimationFrame(frame);
+    window.FB_VOL3D_READY = true;
+  }).catch(function (e) { fail(e.message || String(e)); });
+}
+
+/* For tests and the host: the state, a way to set it, and a frame timer. */
+window.FB_VOL3D = {
+  state: S,
+  set: function (o) {
+    for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) S[k] = o[k];
+    if ("mode" in o) setMode(o.mode);
+    if ("sense" in o) $("sense").value = o.sense;
+    if ("thr" in o || "sense" in o) setThr(S.thr);
+    redraw();
+  },
+  meta: function () { return M; },
+  pick: function (x, y) { camera(); return pick(x, y); }
+};
+window.FB_BENCH = function (n) {
+  n = n || 10;
+  var t = performance.now();
+  for (var i = 0; i < n; i++) { render(); gl.finish(); }
+  return (performance.now() - t) / n;
+};
+boot();
+</script>
+</body>
+</html>

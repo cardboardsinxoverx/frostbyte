@@ -29768,6 +29768,18 @@ class WeatherLauncherApp(QMainWindow):
             "own refresh interval while the pane is on screen; point at an "
             "item for its note.")
         orow.addWidget(self.radar_nexrad_pf_btn)
+        # GR2Analyst's volume explorer: the newest complete Level II volume
+        # at this site gridded into voxels (nexrad_vol3d, in a lane) and
+        # turned in WebGL in a window of its own (fb_radar3d_gui).
+        self.radar_nexrad_3d_btn = _btn("🧊 3D Volume",
+                                        self._open_nexrad_3d,
+                                        width=110, kind="outline")
+        self.radar_nexrad_3d_btn.setToolTip(
+            "The whole volume scan in 3D: every tilt the radar scanned, "
+            "gridded into a box you can turn, cut open and read. Volume, "
+            "isosurface or max looks, a threshold and vertical stretch. "
+            "Opens on the moment the pane is showing, at this site.")
+        orow.addWidget(self.radar_nexrad_3d_btn)
         # The radar's storm attributes over the scan and a cell table beside
         # it (nexrad_storms): tracks, mesocyclones, TVSs, hail, and when each
         # cell reaches the towns in its path. A lane of its own -- the scans
@@ -30319,6 +30331,38 @@ class WeatherLauncherApp(QMainWindow):
         if feeds is not None:
             dlg.refresh_status(feeds.titles())
         dlg.show()
+
+    def _open_nexrad_3d(self):
+        """The 3D volume window (fb_radar3d_gui), one of it: raised, and
+        pointed at the rail's site and the pane's moment if they moved."""
+        import fb_radar3d_gui
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("3D Volume needs a WSR-88D site: the TDWRs "
+                               "send no Level II to AWS")
+            return
+        moment = fb_radar3d_gui.moment_for(
+            getattr(self, "_radar_nexrad_prod", "N0B"))
+        win = getattr(self, "_nexrad_3d_win", None)
+        if win is None:
+            if not HAVE_WEBENGINE:
+                self._flash_status("3D Volume needs Qt WebEngine")
+                return
+            win = fb_radar3d_gui.Radar3DWindow(
+                icao, moment, parent=self,
+                view_factory=lambda: make_web_view(menu=False),
+                start_lane=_start_lane)
+            win.finished.connect(
+                lambda _r: setattr(self, "_nexrad_3d_win", None))
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            self._nexrad_3d_win = win
+            win.load()
+        elif win.icao() != icao or win.moment() != moment:
+            win.set_site(icao, moment)
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _on_nexrad_placefiles(self, entries):
         """The manager changed the list: the pane takes it, settings keep
