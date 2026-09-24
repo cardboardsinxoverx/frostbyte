@@ -58,7 +58,7 @@ from scipy.ndimage import gaussian_filter
 
 # Shared shear grid fetch + favorability colormap -- single source of truth so
 # this close-up, the basin shear map and the shear trend never disagree.
-from tropical_shear_atl import fetch_gfs_shear, _favorability_cmap
+from tropical_shear_atl import fetch_gfs_shear, _favorability_cmap, vortex_note
 # Brand badge (shared with every FrostByte product).
 from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SIZE  # noqa: F401
 # Glass palette + storm-icon dir + Saffir-Simpson colors + legend image handler.
@@ -558,7 +558,8 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
 
     # Data-credit byline + creator credit (badge-left slot is taken by the legend).
     fig.text(ax_x0 + ax_w, 0.16 / fig_height,
-             'Shear: GFS 0.25° analysis (200–850 hPa)  ·  Track: official/consensus forecast',
+             f'Shear: GFS 0.25° analysis (200–850 hPa){vortex_note(shear)}  ·  '
+             'Track: official/consensus forecast',
              ha='right', va='bottom', fontsize=8.5, color=BYLINE_GRAY)
     # The broadcast plate's only credit (it is drawn byline=None). The
     # minimal look's header row already says "Chart by Evan J. Lane ·

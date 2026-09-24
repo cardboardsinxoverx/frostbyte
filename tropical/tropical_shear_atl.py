@@ -112,6 +112,42 @@ def _favorability_cmap():
     return cmap, norm, bounds, labels, colors
 
 
+def _devortex(res):
+    """Each live tropical system's own circulation out of the grid (in place).
+
+    Raw 200-850 shear around a hurricane IS the hurricane -- a cyclone at 850
+    under an outflow anticyclone at 200 -- and the streamlines wrap round the
+    eye as a closed loop (Fay, 2026-09-24) that says nothing about the shear
+    ON the storm. fb_tc_vortex puts each system's 180-420 nmi ring mean (what
+    SHIPS, CIMSS and the shear trend quote) inside 500 km, re-centered on
+    GFS's own 850 mb vortex, blended out by 650 km. Done on every return and
+    never cached: the grid is a cycle's, the storm list moves on its own.
+    No storms, or their feeds down: the raw grid, as before."""
+    try:
+        import fb_tc_vortex
+        cen = fb_tc_vortex.storm_centers(res['cycle'])
+        if cen:
+            du, dv, found = fb_tc_vortex.remove(
+                res['lon'], res['lat'], res['du'], res['dv'], cen,
+                res.get('u850'), res.get('v850'))
+            res['du'], res['dv'] = du.astype(np.float32), dv.astype(np.float32)
+            res['vortex'] = found
+            if found:
+                logging.info(f"GFS shear: vortex removed around {len(found)} "
+                             f"system(s).")
+    except Exception as e:                                   # noqa: BLE001
+        logging.warning(f"GFS shear: no vortex removal ({e}).")
+    return res
+
+
+def vortex_note(shear):
+    """The byline's say-so when _devortex changed the grid: a straight run of
+    streamlines through a hurricane is its environment, not what GFS has at
+    those grid points, and the chart should not leave that to be guessed."""
+    return ("  ·  Storm circulations removed (500 km)"
+            if shear and shear.get('vortex') else "")
+
+
 def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
     """200–850 hPa shear-vector grid (du, dv in m/s; lat ascending) over
     `extent` (+4° fetch pad, same idea as the composite pad: aspect padding
@@ -147,9 +183,13 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
                 d = np.load(cache_path)
                 res = {'lon': d['lon'].copy(), 'lat': d['lat'].copy(),
                        'du': d['du'].copy(), 'dv': d['dv'].copy(), 'cycle': cyc}
+                # the 850 mb wind re-centers the vortex removal; a cache
+                # written before it was kept removes without re-centering
+                if 'u850' in d.files:
+                    res['u850'], res['v850'] = d['u850'].copy(), d['v850'].copy()
                 d.close()
                 logging.info(f"GFS shear: grid cache hit ({os.path.basename(cache_path)}).")
-                return res
+                return _devortex(res)
         except Exception as e:
             logging.info(f"GFS shear: unreadable grid cache ({e}); refetching.")
         if not net_ok:
@@ -207,6 +247,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
                   - ds["u"].sel(isobaricInhPa=850).values).astype(np.float32)
             dv = (ds["v"].sel(isobaricInhPa=200).values
                   - ds["v"].sel(isobaricInhPa=850).values).astype(np.float32)
+            u850 = ds["u"].sel(isobaricInhPa=850).values.astype(np.float32)
+            v850 = ds["v"].sel(isobaricInhPa=850).values.astype(np.float32)
             ds.close()
         except Exception as e:
             logging.warning(f"Couldn't read the {key} GFS wind file ({e}); "
@@ -222,9 +264,11 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
         if lat.size > 1 and lat[0] > lat[-1]:          # GRIB lats run N->S -> flip
             lat = lat[::-1]
             du, dv = du[::-1], dv[::-1]
+            u850, v850 = u850[::-1], v850[::-1]
 
         try:
-            np.savez_compressed(cache_path, lon=lon, lat=lat, du=du, dv=dv)
+            np.savez_compressed(cache_path, lon=lon, lat=lat, du=du, dv=dv,
+                                u850=u850, v850=v850)
             import time as _time
             _now = _time.time()
             for _fn in os.listdir(temp_dir):
@@ -235,7 +279,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
         except OSError:
             pass
         logging.info(f"GFS shear fetched (cycle {key}, grid {du.shape}).")
-        return {'lon': lon, 'lat': lat, 'du': du, 'dv': dv, 'cycle': cyc}
+        return _devortex({'lon': lon, 'lat': lat, 'du': du, 'dv': dv,
+                          'u850': u850, 'v850': v850, 'cycle': cyc})
 
     logging.error("None of the last five GFS runs had usable wind data for "
                   "the shear analysis; try again in a little while.")
@@ -582,7 +627,8 @@ async def shear_map_ATL(output_path):
     # a frame it didn't contribute was both wrong and a licence-attribution miss.
     _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
            else 'NOAA/CIRA GeoColor' if img is not None else 'none')
-    _byline = f'Shear: GFS 0.25° analysis  ·  Areas: NHC 7-day outlook  ·  Background: {_bg}'
+    _byline = (f'Shear: GFS 0.25° analysis{vortex_note(shear)}  ·  Areas: NHC 7-day outlook  ·  '
+               f'Background: {_bg}')
     if used_seviri:
         _byline = with_eumetsat_credit(_byline)
     fig.text(ax_x0 + ax_w, 0.16 / fig_height, _byline,

@@ -84,7 +84,7 @@ from tropical_outlook_wpac import (
 
 # GFS 200-850 hPa fetch + favorability palette shared with the ATL shear map
 # (single source of truth: the palette itself comes from tc_diagnostics).
-from tropical_shear_atl import fetch_gfs_shear, _favorability_cmap
+from tropical_shear_atl import fetch_gfs_shear, _favorability_cmap, vortex_note
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -432,7 +432,7 @@ async def shear_map_WPAC(output_path):
     # Data-credit byline, bottom right, with the creator credit stacked under
     # it (the badge-left slot the other charts use is occupied by the legend).
     fig.text(ax_x0 + ax_w, 0.16 / fig_height,
-             'Shear: GFS 0.25° analysis  ·  Invests: JTWC ABPW10  ·  '
+             f'Shear: GFS 0.25° analysis{vortex_note(shear)}  ·  Invests: JTWC ABPW10  ·  '
              'Background: Himawari-9 GeoColor (CIRA SLIDER)',
              ha='right', va='bottom', fontsize=8.5, color=BYLINE_GRAY)
     # The broadcast plate's only credit (it is drawn byline=None). The
