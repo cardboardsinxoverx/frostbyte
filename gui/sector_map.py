@@ -4117,6 +4117,9 @@ _slider_lock = threading.Lock()
 _slider_times = {}            # (sat, prod, sector) -> (monotonic, [newest ts...])
 _slider_tiles = OrderedDict() # (sat, prod, sector, ts, zoom, ty, tx) -> uint8 RGB
 _slider_tile_px = {}          # (sat_id, sector) -> measured tile edge (px)
+# (sat, prod, sector) whose tiles arrived as plain RGB, with no counts to
+# read: a thermal band there drapes the picture instead (see _slider_warp).
+_slider_unpaletted = set()
 
 
 def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12,
@@ -4354,7 +4357,10 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
             # behind is not invertible: ircimss2 hands the same black to a
             # +57 C surface and a -80 C overshoot.
             arr = _np.asarray(im) if im.mode == "P" else None
-            return cell, (arr if arr is not None and arr.ndim == 2 else None)
+            if arr is None or arr.ndim != 2:
+                _slider_unpaletted.add((sat_id, product, sector))
+                return cell, None
+            return cell, arr
         except Exception:
             return cell, None
 
@@ -5040,27 +5046,106 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
     limb, outside a sub-disk sector's scan, or outside the fetched tile block
     come back fully transparent, so the themed basemap keeps the corners of a
-    wide sector map."""
+    wide sector map.
+
+    The thermal bands (_SLIDER_THERMAL) are not CIRA's picture: their counts
+    are read and drawn through FrostByte's own scale (_thermal_lut)."""
     if product == _SLIDER_SANDWICH:
         return _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                               ts_override=ts_override, sector=sector,
                               cache_only=cache_only, keep_going=keep_going)
+    lut = (_thermal_lut(product) if product in _SLIDER_THERMAL
+           and (sat_id, product, sector) not in _slider_unpaletted else None)
     got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                          product=product, ts_override=ts_override,
-                         sector=sector, cache_only=cache_only,
-                         keep_going=keep_going)
+                         sector=sector, raw=lut is not None,
+                         cache_only=cache_only, keep_going=keep_going)
+    if got is None and lut is not None \
+            and (sat_id, product, sector) in _slider_unpaletted \
+            and not _cancelled(keep_going):
+        # The tiles came, but as a picture with no counts in it. CIRA's
+        # colors beat no drape at all -- or a GeoColor stand-in under a
+        # band's caption.
+        lut = None
+        got = _slider_sample(sat_id, extent, out_w, out_h,
+                             max_tiles=max_tiles, product=product,
+                             ts_override=ts_override, sector=sector,
+                             cache_only=cache_only, keep_going=keep_going)
     if got is None:
         return None
     canvas, src, ok, ts_str = got
     try:
         import numpy as _np
         out = _np.zeros((int(out_h), int(out_w), 4), _np.uint8)
+        if lut is not None:
+            out[ok] = lut[_np.ascontiguousarray(canvas).reshape(-1)[src]]
+            return out, ts_str
         rgb = _np.ascontiguousarray(canvas[..., :3]).reshape(-1, 3)
         out[ok, :3] = rgb[src]
         out[ok, 3] = 255
         return out, ts_str
     except Exception:
         return None
+
+
+# THE THERMAL BANDS WEAR THE KEY'S COLORS, not CIRA's.
+#
+# The flat map's legend has always been FrostByte's own scale (see
+# _flat_colorbar_spec) while the tiles under it wore CIRA's enhancement, so
+# the WV drape was CIRA's grey-and-orange water vapor under a red-to-violet
+# bar that described none of it (Evan, 2026-09-24, on a POLO floater: "give
+# this satellite product the color table in the colorbar"). The tiles are
+# palette PNGs whose INDEX is the McIDAS brightness count, so the picture is
+# re-drawn from temperature rather than recolored by guesswork: counts ->
+# kelvin (_ir_bt_from_counts) -> the same cmap/norm the legend is baked from.
+#
+# The GVAR curve is not only the window channel's. Checked against NOAA's
+# own CMIP for the same GOES-18 full-disk scan (2026-09-24 12:40Z), every
+# on-disk pixel at SLIDER zoom 1: band_09 median bias 0.13 K, 95th
+# percentile 1.4 K; band_12 0.23 K and 0.7 K. That is count quantization.
+# All six bands below are palette PNGs on GOES-18, GOES-19 and Himawari.
+#
+# The reflective bands (2/4/5/6) stay CIRA's grey -- their legend already
+# says "relative brightness" and claims no number.
+_SLIDER_THERMAL = frozenset(("band_08", "band_09", "band_10", "band_12",
+                             "band_13", "band_14"))
+_thermal_luts = {}
+
+
+def _thermal_lut(product):
+    """(256, 4) uint8 RGBA for each count of `product`, off the scale its
+    legend draws (_flat_colorbar_spec), or None when there is no scale to
+    draw with -- the caller then drapes CIRA's picture as before. Beyond the
+    scale's ends a count takes the end color, as the legend's extends do."""
+    if product in _thermal_luts:
+        return _thermal_luts[product]
+    lut = None
+    try:
+        import numpy as _np
+        spec = _flat_colorbar_spec(product, "")
+        if spec is not None and spec[0] == "bar":
+            cmap, norm = spec[1], spec[2]
+            bt_c = _ir_bt_from_counts(_np.arange(256)) - 273.15
+            lut = (_np.asarray(cmap(_np.clip(norm(bt_c), 0.0, 1.0))) * 255.0
+                   + 0.5).astype(_np.uint8)
+            lut[:, 3] = 255
+    except Exception:                                          # noqa: BLE001
+        lut = None
+    _thermal_luts[product] = lut
+    return lut
+
+
+def _one_scale(sat_ids, product):
+    """Do all of `sat_ids` draw card `product` from calibrated counts on the
+    one scale? Then two of them already agree on what a color means, and
+    _level_to must not re-expose one to match the other: a brightness affine
+    on a temperature scale moves pixels to the wrong temperature."""
+    for sat_id in sat_ids:
+        if sat_id in _EUMETVIEW_LAYERS or sat_id not in _SLIDER_GEO:
+            return False
+        if _slider_product_for(sat_id, product)[0] not in _SLIDER_THERMAL:
+            return False
+    return True
 
 
 def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
@@ -6106,7 +6191,7 @@ def _level_to(base, fill, both):
     return out
 
 
-def _blend_view_pair(base, base_rad, fill, fill_rad):
+def _blend_view_pair(base, base_rad, fill, fill_rad, level=True):
     """Merge `fill` into `base` in place, per pixel, by which bird sees the
     ground there at the better angle -- with a feather across the crossover so
     the handoff has no edge. Where only one bird reaches, that one is used
@@ -6116,7 +6201,10 @@ def _blend_view_pair(base, base_rad, fill, fill_rad):
     either bird's geometry is unknown, and declines outright when the two
     rasters aren't the same grid -- the services size their own output (see
     fetch_slider_map's megapixel clamp), and half a map painted at the wrong
-    scale is worse than one bird's honest coverage."""
+    scale is worse than one bird's honest coverage.
+
+    `level=False` skips the exposure match, for two birds already drawn on
+    one temperature scale (see _one_scale)."""
     if base.shape != fill.shape:
         return False
     import numpy as _np
@@ -6129,7 +6217,8 @@ def _blend_view_pair(base, base_rad, fill, fill_rad):
     # gap-fill fallback below gets a levelled fill too -- that path paints whole
     # regions of the map from the second bird, where a brightness mismatch shows
     # even more plainly than it does across a feathered crossover.
-    fill = _level_to(base, fill, both)
+    if level:
+        fill = _level_to(base, fill, both)
     if base_rad is None or fill_rad is None:
         return _fill_gap(base, fill)
     if base_rad.shape != base.shape[:2] or fill_rad.shape != base.shape[:2]:
@@ -6464,7 +6553,8 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
                         extent, out[1], cache_only=cache_only,
                         keep_going=keep_going)
         for sat_id, rgba, rad in fills:
-            _blend_view_pair(out[0], best, rgba, rad)
+            _blend_view_pair(out[0], best, rgba, rad,
+                             level=not _one_scale((primary, sat_id), product))
             best = _merge_rad(best, rad)
     return None if _cancelled(keep_going) else out
 
@@ -6549,7 +6639,8 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
         best = _rad(ids[0], shape)
         for sat_id, rgba in mates:
             rad = _rad(sat_id, shape)
-            _blend_view_pair(fr[0], best, rgba, rad)
+            _blend_view_pair(fr[0], best, rgba, rad,
+                             level=not _one_scale((ids[0], sat_id), product))
             best = _merge_rad(best, rad)
 
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
@@ -6591,7 +6682,8 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
         for fr in raw:
             mate = _nearest_frame(other, fr[1])
             if mate is not None:
-                _blend_view_pair(fr[0], best, mate[0], rad)
+                _blend_view_pair(fr[0], best, mate[0], rad,
+                                 level=not _one_scale((ids[0], sat_id), product))
         best = _merge_rad(best, rad)
     return base
 

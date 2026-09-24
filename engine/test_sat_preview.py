@@ -2222,6 +2222,88 @@ def test_the_cache_only_pass_never_reaches_the_network(tmp_path, monkeypatch):
     assert got[0].shape == (400, 600, 4)
 
 
+def _cached_palette_slot(tmp_path, monkeypatch, product, count, ts):
+    """One CONUS slot of `product` on disk as SLIDER ships a band: a palette
+    PNG whose index is the brightness count, under a palette that is NOT the
+    house one (every entry mid-grey), so a drape that shows the palette
+    rather than the count reads plainly wrong."""
+    import io as _io
+    import numpy as np
+    from PIL import Image as PILImage
+
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_slider_tiles", type(
+        sector_map._slider_tiles)())
+    monkeypatch.setattr(sector_map, "_slider_cached_slots_at", {})
+    monkeypatch.setattr(sector_map, "_slider_unpaletted", set())
+    im = PILImage.fromarray(np.full((625, 625), count, "uint8"), "P")
+    im.putpalette([128] * 768)
+    blob = _io.BytesIO()
+    im.save(blob, "PNG")
+    d = (tmp_path / ts[:4] / ts[4:6] / ts[6:8] / "goes-19---conus" / product
+         / ts / "02")
+    d.mkdir(parents=True, exist_ok=True)
+    for ty in range(4):
+        for tx in range(4):
+            (d / f"{ty:03d}_{tx:03d}.png").write_bytes(blob.getvalue())
+
+
+def test_a_thermal_band_wears_its_legends_scale(tmp_path, monkeypatch):
+    """The flat map's WV / IR / ozone drape is drawn on the SAME scale its
+    colorbar shows, off the tiles' counts -- not CIRA's palette under a
+    FrostByte key (Evan, 2026-09-24: "give this satellite product the color
+    table in the colorbar")."""
+    import numpy as np
+    for code, product, count in (("9", "band_09", 166), ("14", "band_13", 200),
+                                 ("12", "band_12", 150)):
+        _cached_palette_slot(tmp_path, monkeypatch, product, count,
+                             "20260907182617")
+        got = sector_map.fetch_map_imagery(
+            "goes-19", [-100.0, -80.0, 30.0, 45.0], 600, 400, product=code,
+            cache_only=True)
+        assert got is not None, code
+        rgba = got[0]
+        on = rgba[..., 3] > 0
+        assert on.any(), code
+        spec = sector_map._flat_colorbar_spec(product, got[2])
+        assert spec[0] == "bar", code
+        bt_c = float(sector_map._ir_bt_from_counts(count)) - 273.15
+        want = np.round(np.asarray(spec[1](spec[2](bt_c)))[:3] * 255.0)
+        assert np.abs(rgba[on][:, :3].astype(int) - want).max() <= 1, \
+            (code, rgba[on][0], want)
+
+
+def test_a_thermal_band_without_counts_keeps_the_picture(tmp_path,
+                                                          monkeypatch):
+    """A band whose tiles arrive as plain RGB has no counts to read; it drapes
+    the picture it was given rather than dropping to GeoColor."""
+    import io as _io
+    import numpy as np
+    from PIL import Image as PILImage
+
+    _cached_palette_slot(tmp_path, monkeypatch, "band_09", 166,
+                         "20260907182617")
+    blob = _io.BytesIO()
+    PILImage.fromarray(np.full((625, 625, 3), 77, "uint8")).save(blob, "PNG")
+    for f in tmp_path.rglob("*.png"):
+        f.write_bytes(blob.getvalue())
+    got = sector_map.fetch_map_imagery("goes-19", [-100.0, -80.0, 30.0, 45.0],
+                                       600, 400, product="9", cache_only=True)
+    assert got is not None and got[2].startswith("Mid-Level WV"), got
+    on = got[0][..., 3] > 0
+    assert on.any() and (got[0][on][:, :3] == 77).all()
+
+
+def test_two_birds_on_one_scale_are_not_relevelled():
+    """_level_to re-exposes the second disk to match the first. On a band
+    drawn from counts the two already agree, and a brightness affine would
+    move a pixel to another temperature's color."""
+    assert sector_map._one_scale(("goes-19", "goes-18"), "9")
+    assert sector_map._one_scale(("goes-18", "himawari"), "14")
+    assert not sector_map._one_scale(("goes-19", "goes-18"), "2")
+    assert not sector_map._one_scale(("goes-19", "meteosat-0deg"), "14")
+
+
 def test_a_cache_miss_stays_a_miss_instead_of_downloading(tmp_path,
                                                           monkeypatch):
     """The other half: a block the cache cannot complete returns None rather

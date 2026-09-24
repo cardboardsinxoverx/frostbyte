@@ -284,8 +284,12 @@ def _imagery_resolve(product):
     import sector_map as SM
     hit = getattr(SM, "_SLIDER_BY_CODE", {}).get(code)
     if hit is not None:
-        return code, code, hit[1], "img" + "".join(c for c in code
-                                                    if c.isalnum())
+        # "t": the thermal bands are drawn on FrostByte's scale since
+        # 2026-09-24 (sector_map._thermal_lut), and a sheet cached under
+        # the old tag wears CIRA's colors under the new key.
+        thermal = hit[0] in getattr(SM, "_SLIDER_THERMAL", ())
+        return code, code, hit[1], "img" + "".join(
+            c for c in code if c.isalnum()) + ("t" if thermal else "")
     return product, str(product), "Imagery · " + str(product), \
         "img" + "".join(c for c in str(product) if c.isalnum())
 
@@ -1148,6 +1152,31 @@ def _torn_picture(rgba):
     return bool(torn.sum() / float(n_ok) > TORN_FLAT_LIMIT)
 
 
+def _torn_frame(SM, sat_id, slider_pid, rgba, win, wpx, hpx, max_tiles,
+                ts_override):
+    """_torn_picture, except for the thermal bands sector_map draws on
+    FrostByte's own scale (sector_map._SLIDER_THERMAL). Those are read off
+    their COUNTS, so the count plane's own test (_published) is the honest
+    one -- and the picture test is the wrong one there: the WV table is
+    pure red to yellow from -15 C up and the IR one runs through pure red
+    and green, flat and saturated exactly where a dry slot or a warm deck
+    is, which _torn_picture would walk back as a mid-publish frame. The
+    count plane is the tiles the picture was just drawn from, so this is a
+    re-warp out of the tile cache, not a second download."""
+    if slider_pid not in getattr(SM, "_SLIDER_THERMAL", ()):
+        return _torn_picture(rgba)
+    try:
+        got = SM._slider_warp_counts(sat_id, win, wpx, hpx,
+                                     max_tiles=max_tiles, product=slider_pid,
+                                     ts_override=ts_override,
+                                     sector="full_disk")
+    except Exception:                                          # noqa: BLE001
+        got = None
+    if got is None:
+        return False                 # the picture landed; nothing to judge
+    return not _published(got[0], got[1])
+
+
 def _clear_sky_bt(bt_c, ok, ppd):
     """The temperature this scene would read with no cloud in it, in C.
 
@@ -1851,7 +1880,8 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                 break
             if got2 is None:
                 continue
-            if _torn_picture(got2[0]):
+            if _torn_frame(SM, sat_id, slider_pid, got2[0], win, wpx, hpx,
+                           max_tiles, ts_try):
                 log.warning("imagery: %s slot %s came back mid-publish; "
                             "falling back a scan", sat_id,
                             ts_try or "latest")
