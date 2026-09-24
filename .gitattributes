@@ -22,6 +22,7 @@ GUIDES/.restyled-v2-backup/** export-ignore
 # module those reach, so a product named test_*.py would fail the suite rather
 # than vanish from the installers.
 test_*.py export-ignore
+engine/testdata/** export-ignore
 conftest.py export-ignore
 pytest.ini export-ignore
 ruff.toml export-ignore

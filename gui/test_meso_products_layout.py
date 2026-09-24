@@ -421,11 +421,12 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
     of it -- but it is not what you read any more."""
     _products(win)
     assert list(win.fcst_model_rows) == list(win._FCST_MODEL_MAX)
-    assert len(win.fcst_model_rows) == 18, \
-        ("all eighteen: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, ECMWF, "
-         "ICON, GDPS, RDPS, GEFS, GEPS, 3 AI, NBM, and the CFS, which joined "
-         "the row on 2026-09-20 when it was moved off UCAR's retired "
-         "collection onto NOMADS")
+    assert len(win.fcst_model_rows) == 19, \
+        ("all nineteen: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, ECMWF, "
+         "ICON, GDPS, RDPS, UKMET, GEFS, GEPS, 3 AI, NBM, and the CFS, which "
+         "joined the row on 2026-09-20 when it was moved off UCAR's retired "
+         "collection onto NOMADS; the UKMET joined it 2026-09-24, off the "
+         "Met Office's open data on AWS")
     assert not win.fcst_model.isVisible(), \
         "the old dropdown is still on the row beside its own replacement"
 

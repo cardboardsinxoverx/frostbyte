@@ -189,7 +189,7 @@ _US_BOX_CUSHION = 2.0
 # not read. The RRFS is here because it posts the domain (see above).
 _US_OCONUS_MODELS = frozenset({
     'gfs', 'ecmwf', 'icon', 'gdps', 'geps', 'gefs', 'aigfs', 'aigefs',
-    'aifs', 'cfs', 'rrfs', 'ecens', 'aifsens',
+    'aifs', 'cfs', 'rrfs', 'ecens', 'aifsens', 'ukmo',
 })
 
 
@@ -235,7 +235,7 @@ def _apply_sector(key):
     if MODEL not in _US_OCONUS_MODELS or (
             MODELS.get(MODEL, {}).get('domains') and not dom
             and not partial):
-        alt = ("GFS, ECMWF, ICON, GDPS, the AI models"
+        alt = ("GFS, ECMWF, ICON, GDPS, UKMET, the AI models"
                + (", or the RRFS, which posts its own domain there"
                   if us['rrfs'] else ""))
         logging.error(
@@ -424,6 +424,18 @@ MODELS = {
         msc=dict(path='ensemble/geps/grib2/raw', style='geps'),
         step_note='every 6 hours out to hour 384 (00Z and 12Z runs), '
                   '21 members'),
+    # THE MET OFFICE'S GLOBAL MODEL (UKMET), off its open-data bucket on AWS:
+    # one NetCDF per field per hour on a regular 2560 x 1920 lat/lon grid
+    # (0.14 x 0.09 degrees, ~10 km), read a level and a box at a time (see
+    # the 'ukmo' section). 00Z and 12Z reach F168; 06/18Z stop at F069 and
+    # are left off, as with ICON. CC BY-SA 4.0: 'credit' goes on every chart.
+    'ukmo': dict(
+        kind='ukmo', label='UKMET 10 km (Met Office)', max_fhr=168,
+        cycles=(0, 12), latency_h=6, omega=True,
+        ukmo=dict(path='global-deterministic-10km'),
+        credit='© Crown copyright, Met Office · CC BY-SA 4.0',
+        step_note='every hour out to hour 54, every 3 hours to hour 144, '
+                  'then every 6 hours to hour 168 (00Z and 12Z runs)'),
     # THE NATIONAL BLEND OF MODELS. Not a model: a statistically calibrated
     # blend of dozens of them, posted as the NWS's own best guess at the
     # SENSIBLE WEATHER -- temperature, moisture, wind and gusts, sky, ceiling
@@ -881,6 +893,10 @@ def _apply_run_pin(command=None, need_fhr=0):
         step = int(md.get('step_h') or 1)
         ok = _msc_posted(RUN_PIN, min(int(need_fhr or 0) // step * step,
                                       md['max_fhr']))
+    elif md['kind'] == 'ukmo':
+        ok = _ukmo_posted(RUN_PIN, min((h for h in _ukmo_ladder()
+                                        if h >= int(need_fhr or 0)),
+                                       default=md['max_fhr']))
     else:   # ecmwf: any mirror, the throttled portal last
         ok = _ecmwf_posted(RUN_PIN)
     if not ok:
@@ -948,6 +964,8 @@ def list_runs():
                 return run if _icon_posted(run) else None
             if md['kind'] == 'msc':
                 return run if _msc_posted(run) else None
+            if md['kind'] == 'ukmo':
+                return run if _ukmo_posted(run) else None
             if md['kind'] == 'ecmwf':
                 # buckets first: six throttled HEADs at the portal is how a
                 # busy afternoon listed "no cycles found"
@@ -2611,6 +2629,338 @@ def _msc_surface(extent):
                 p_pa=f('Pressure', 'MSL'), lon2d=t[2], lat2d=t[1])
 
 
+# ---------------------- Met Office global (UKMET), on AWS -------------
+# THE MET OFFICE'S GLOBAL MODEL, off its own open-data bucket (no key):
+#   global-deterministic-10km/<run>/<valid>-PT<hhhh>H00M-<field>.nc
+# -- one NetCDF4 file per field per hour, named for what it holds, which is
+# the Datamart's shape again with HDF5 in place of GRIB. The surface files are
+# a few MB; the pressure-level ones hold all 37 levels in one file (120-225
+# MB), but they are stored in (1 level x 128 x 128) chunks, so a level --
+# and inside it just the fetch box -- is a handful of HTTP ranges read
+# through h5py (_UkmoRanges). Nothing here downloads a whole file.
+#
+# THE LICENSE IS CC BY-SA 4.0 (British Crown copyright). Every chart drawn
+# from it carries the credit in the model table ('credit'), which main()
+# hands to weather_maps (CREDIT_HOOK) so the upper-air charts carry it too.
+_UKMO_ROOT = ('https://met-office-atmospheric-model-data.s3.eu-west-2.'
+              'amazonaws.com/')
+_UKMO_FIELDS = {}         # (name, level, fhr) -> (field2d, lat2d, lon2d) | None
+
+
+def _ukmo_ladder():
+    """Every step the global run posts: hourly to F054, 3-hourly to F144,
+    6-hourly to F168 (listed off the bucket, 2026-09-24)."""
+    return (list(range(0, 55)) + list(range(57, 145, 3))
+            + list(range(150, 169, 6)))
+
+
+def _ukmo_bucket(fhr):
+    """Hours in the precipitation bucket posted AT step fhr -- the gap back
+    to the step before it, which is how the files are named (PT01H/03H/06H)."""
+    return 1 if fhr <= 54 else 3 if fhr <= 144 else 6
+
+
+def _ukmo_url(name, fhr, run=None):
+    run = run or RUN_DT
+    valid = run + timedelta(hours=int(fhr))
+    return (f"{_UKMO_ROOT}{_md()['ukmo']['path']}/{run:%Y%m%dT%H%MZ}/"
+            f"{valid:%Y%m%dT%H%MZ}-PT{int(fhr):04d}H00M-{name}.nc")
+
+
+class _UkmoRanges(io.RawIOBase):
+    """A read-only file over HTTP ranges, for h5py. Reads come in 1 MB
+    blocks and are kept for the file's life: HDF5 asks for its metadata a few
+    hundred bytes at a time, and a request per ask would be hundreds."""
+
+    _BLOCK = 1 << 20
+
+    def __init__(self, url, session):
+        super().__init__()
+        self.url, self._s, self._pos, self._blocks = url, session, 0, {}
+        r = self._get(0, self._BLOCK - 1)
+        rng = r.headers.get('Content-Range', '')
+        self.size = (int(rng.rsplit('/', 1)[1]) if '/' in rng
+                     else len(r.content))
+        self._blocks[0] = r.content
+
+    def _get(self, a, b):
+        r = self._s.get(self.url, headers={'Range': f'bytes={a}-{b}'},
+                        timeout=60)
+        if r.status_code == 404:
+            raise FileNotFoundError(self.url)
+        r.raise_for_status()
+        return r
+
+    def _block(self, k):
+        if k not in self._blocks:
+            a = k * self._BLOCK
+            self._blocks[k] = self._get(
+                a, min(a + self._BLOCK, self.size) - 1).content
+        return self._blocks[k]
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, off, whence=io.SEEK_SET):
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos,
+                io.SEEK_END: self.size}[whence]
+        self._pos = max(0, base + off)
+        return self._pos
+
+    def readinto(self, buf):
+        n = min(len(buf), max(0, self.size - self._pos))
+        got = 0
+        while got < n:
+            k, off = divmod(self._pos + got, self._BLOCK)
+            piece = self._block(k)[off:off + n - got]
+            if not piece:
+                break
+            buf[got:got + len(piece)] = piece
+            got += len(piece)
+        self._pos += got
+        return got
+
+
+_UKMO_SESSION = (None, None)      # (pid, session)
+
+
+def _ukmo_session():
+    """One kept-alive session per PROCESS: the frame pool forks, and a child
+    that inherited its parent's pooled sockets would read the parent's
+    replies."""
+    global _UKMO_SESSION
+    if _UKMO_SESSION[0] != os.getpid():
+        _UKMO_SESSION = (os.getpid(), requests.Session())
+    return _UKMO_SESSION[1]
+
+
+def _ukmo_posted(run, fhr=0):
+    try:
+        return _ukmo_session().head(
+            _ukmo_url('pressure_at_mean_sea_level', fhr, run=run),
+            timeout=15).status_code == 200
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _ukmo_resolve_run(need_fhr=0):
+    """Newest cycle whose file for the hour being drawn is up (the bucket
+    fills a run in hour by hour, like the Datamart)."""
+    global RUN_DT
+    md = _md()
+    probe = min((h for h in _ukmo_ladder() if h >= int(need_fhr or 0)),
+                default=md['max_fhr'])
+    now = datetime.now(timezone.utc)
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(md['cycles'], reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=md.get('latency_h', 6)):
+                continue
+            if _ukmo_posted(run, probe):
+                RUN_DT = run
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} "
+                             f"(Met Office open data on AWS)")
+                return
+    raise RuntimeError(f"No recent {md['label']} cycle reachable on the Met "
+                       f"Office's AWS bucket.")
+
+
+def _ukmo_read(url, level, box):
+    """One field out of one file, cut to `box` -> (float32 field2d, lat 1-D,
+    lon 1-D), or None when the file has no such level. `level` is Pa for a
+    pressure-level file, None for a single-level one."""
+    import h5py
+    with _UkmoRanges(url, _ukmo_session()) as raw, h5py.File(raw, 'r') as h:
+        name = next(k for k, v in h.items()
+                    if isinstance(v, h5py.Dataset) and v.ndim >= 2
+                    and k not in ('flag', 'latitude_bnds', 'longitude_bnds'))
+        var = h[name]
+        lat, lon = h['latitude'][:], h['longitude'][:]
+        # Rows and columns inside the box, one cell of margin each way; the
+        # grid runs south to north and -180 to 180, so both are one slice.
+        j0 = max(int(np.searchsorted(lat, box[2])) - 1, 0)
+        j1 = min(int(np.searchsorted(lat, box[3], side='right')) + 1, lat.size)
+        i0 = max(int(np.searchsorted(lon, box[0])) - 1, 0)
+        i1 = min(int(np.searchsorted(lon, box[1], side='right')) + 1, lon.size)
+        if j1 <= j0 or i1 <= i0:
+            raise RuntimeError("Requested box does not intersect the grid.")
+        if var.ndim == 3:
+            p = np.asarray(h['pressure'][:], dtype='float64')
+            hit = np.where(np.abs(p - float(level)) < 1.0)[0]
+            if not hit.size:
+                return None
+            a = var[int(hit[0]), j0:j1, i0:i1]
+        else:
+            a = var[j0:j1, i0:i1]
+        a = np.asarray(a, dtype=np.float32)
+        for key in ('_FillValue', 'missing_value'):
+            if key in var.attrs:
+                a[a == np.float32(np.ravel(var.attrs[key])[0])] = np.nan
+        return a, lat[j0:j1].astype(np.float32), lon[i0:i1].astype(np.float32)
+
+
+def _ukmo_field(name, level=None, fhr=None, quiet=False):
+    """One Met Office field, cut to the fetch box -> (float32 field2d, lat2d,
+    lon2d) or None. Kept for the process and on disk (the cut, not the file):
+    a run's files never change once posted."""
+    fhr = int(FHR if fhr is None else fhr)
+    ck = (name, level, fhr)
+    if ck in _UKMO_FIELDS:
+        return _UKMO_FIELDS[ck]
+    box = [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
+    key = _fc_cache().key(_model_tag(), RUN_DT, 'ukmo',
+                          {'name': name, 'level': level, 'fhr': fhr,
+                           'box': box}, ext='npz')
+    blob = _fc_cache().lookup(key, min_bytes=64)
+    out = None
+    try:
+        got = None
+        if blob is not None:
+            try:
+                z = np.load(io.BytesIO(blob))
+                got = (z['a'], z['lat'], z['lon'])
+            except Exception:                                  # noqa: BLE001
+                got = None
+        if got is None:
+            def go():
+                try:
+                    return _ukmo_read(_ukmo_url(name, fhr), level, box)
+                except FileNotFoundError:     # not posted: no retry for it
+                    return None
+            got = _retry(go, 'Met Office AWS', pace=False)
+            if got is not None:
+                b = io.BytesIO()
+                np.savez(b, a=got[0], lat=got[1], lon=got[2])
+                _fc_cache().store(key, b.getvalue(), min_bytes=64)
+        if got is not None:
+            lon2d, lat2d = np.meshgrid(got[2], got[1])
+            out = (got[0], lat2d, lon2d)
+        elif not quiet:
+            lev = '' if level is None else f" at {int(level / 100)} hPa"
+            logging.error(f"The {_md()['label']} posted no {name}{lev} "
+                          f"for F{fhr:03d}.")
+    except Exception as e:                                     # noqa: BLE001
+        logging.error(f"{_md()['label']} {name} F{fhr:03d} failed: {e}")
+    _UKMO_FIELDS[ck] = out
+    return out
+
+
+def _ukmo_phys(field, lo, hi):
+    """_phys, kept in float32: these grids are 2560 x 1920 at full size."""
+    if field is None:
+        return None
+    f = np.asarray(field, dtype=np.float32)
+    return np.where(np.isfinite(f) & (f >= lo) & (f <= hi), f,
+                    np.float32(np.nan))
+
+
+def _ukmo_uv(speed, from_deg):
+    """Speed and the direction it blows FROM (CF wind_from_direction, true
+    north on this regular grid) -> u, v."""
+    rad = np.deg2rad(from_deg)
+    return (-speed * np.sin(rad)).astype(np.float32), \
+           (-speed * np.cos(rad)).astype(np.float32)
+
+
+def _ukmo_wind(where, level=None):
+    """u, v (m/s) off the speed and direction files, or (None, None)."""
+    s = _ukmo_field(f'wind_speed_{where}', level, quiet=True)
+    d = _ukmo_field(f'wind_direction_{where}', level, quiet=True)
+    if s is None or d is None or s[0].shape != d[0].shape:
+        return None, None
+    return _ukmo_uv(_ukmo_phys(s[0], 0.0, 175.0), d[0])
+
+
+def fetch_ukmo_upper(level):
+    """UKMET isobaric fields of this run at F{FHR}, in the engine's dict --
+    one level out of five files, and a sixth (vertical velocity) when a chart
+    raises the omega flag. Winds come as speed and direction; the vertical
+    motion as w (m/s), turned into omega hydrostatically."""
+    md = _md()
+    logging.info(f"Fetching {md['label']} isobaric data for {level} Pa "
+                 f"(F{FHR:03d})...")
+    gh = _ukmo_field('geopotential_height_on_pressure_levels', level)
+    if gh is None:
+        return None
+    hgt, lat2d, lon2d = gh
+
+    def f(name, lo, hi):
+        got = _ukmo_field(name, level, quiet=True)
+        return None if got is None or got[0].shape != hgt.shape \
+            else _ukmo_phys(got[0], lo, hi)
+    rh = f('relative_humidity_on_pressure_levels', 0.0, 105.0)
+    if rh is None:
+        rh = np.full_like(hgt, 50.0)
+        logging.warning("    No RH at this level; using a flat 50% placeholder.")
+    temp = f('temperature_on_pressure_levels', 150.0, 340.0)
+    u, v = _ukmo_wind('on_pressure_levels', level)
+    out = {'lat': lat2d, 'lon': lon2d, 'hgt': _ukmo_phys(hgt, -800.0, 35000.0),
+           'u': None if u is None else _ukmo_phys(u, -175.0, 175.0),
+           'v': None if v is None else _ukmo_phys(v, -175.0, 175.0),
+           'temp': temp, 'rh': rh}
+    if wm.UA_WANT_OMEGA:
+        w = f('wind_vertical_velocity_on_pressure_levels', -50.0, 50.0)
+        # omega = -rho g w, rho off the level's own pressure and temperature
+        out['omega'] = (None if w is None or temp is None else
+                        _ukmo_phys(-(float(level) / (287.05 * temp))
+                                   * 9.80665 * w, -50.0, 50.0))
+    logging.info(f"✅ {md['label']} {int(level / 100)} hPa fetched "
+                 f"({hgt.shape}).")
+    return out
+
+
+def _ukmo_surface(extent):
+    t = _ukmo_field('temperature_at_screen_level')
+    if t is None:
+        return dict(t_k=None, dp_k=None, rh=None, u_ms=None, v_ms=None,
+                    p_pa=None, lon2d=None, lat2d=None)
+
+    def f(name):
+        got = _ukmo_field(name, quiet=True)
+        return None if got is None or got[0].shape != t[0].shape else got[0]
+    u, v = _ukmo_wind('at_10m')
+    return dict(t_k=t[0], dp_k=f('temperature_of_dew_point_at_screen_level'),
+                rh=None, u_ms=u, v_ms=v,
+                p_pa=f('pressure_at_mean_sea_level'), lon2d=t[2], lat2d=t[1])
+
+
+def _ukmo_accum(h0, h1):
+    """Precipitation over (h0, h1] -> (mm2d, lat2d, lon2d) or None. The run
+    posts no running total, only the bucket that ENDS at each step, so a
+    window is the sum of the buckets inside it -- and it has to start and
+    end on a posted step to be one."""
+    ladder = _ukmo_ladder()
+    a, b = int(round(h0)), int(round(h1))
+    if (abs(a - h0) > _BND_TOL or abs(b - h1) > _BND_TOL
+            or (a and a not in ladder) or b not in ladder):
+        logging.error(f"The {_md()['label']} posts a step every hour to hour "
+                      f"54, every 3 hours to hour 144 and every 6 after that, "
+                      f"so a total covering hour {h0:g} to hour {h1:g} can't "
+                      f"be built from it.")
+        return None
+    total, la, lo = None, None, None
+    for s in (h for h in ladder if a < h <= b):
+        got = _ukmo_field(f'precipitation_accumulation-PT{_ukmo_bucket(s):02d}H',
+                          fhr=s)
+        if got is None:
+            return None
+        if total is None:
+            total, la, lo = np.zeros_like(got[0]), got[1], got[2]
+        elif got[0].shape != total.shape:
+            return None
+        total += np.nan_to_num(got[0], nan=0.0)
+    if total is None:
+        return None
+    return np.clip(total * np.float32(1000.0), 0.0, None), la, lo  # m -> mm
+
+
 # ---------------------- ECMWF open data ------------------------------
 def _ecmwf_resolve_run():
     """Find the newest 00z/12z IFS oper cycle whose open-data files exist.
@@ -3266,7 +3616,8 @@ def run_mslp():
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
                'icon': _icon_surface,
-               'msc': _msc_surface}[md['kind']](extent)
+               'msc': _msc_surface,
+               'ukmo': _ukmo_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -3440,7 +3791,8 @@ def _fcst_surface_fields(product_label):
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
                'icon': _icon_surface,
-               'msc': _msc_surface}[md['kind']](extent)
+               'msc': _msc_surface,
+               'ukmo': _ukmo_surface}[md['kind']](extent)
     except Exception as e:
         msg = str(e)
         if 'does not intersect' in msg:
@@ -4931,7 +5283,8 @@ def blend_surface_over(extent, grids):
                 'nomads_filter': _nomads_surface,
                 'ecmwf': _ecmwf_surface,
                 'icon': _icon_surface,
-                'msc': _msc_surface}[_md()['kind']](extent)
+                'msc': _msc_surface,
+                'ukmo': _ukmo_surface}[_md()['kind']](extent)
         if traw and traw.get('t_k') is not None:
             return _surface_to_display(traw, extent)
         return None
@@ -5196,6 +5549,10 @@ def _accum_cadence():
         return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
     if MODEL in ('hrrr', 'nam3k', 'rrfs'):
         return 1
+    if MODEL == 'ukmo':
+        # 3 h windows where it posts hourly too: an hourly bucket chart is
+        # 168 frames of noise, and the GDPS beside it draws 3 h
+        return 6 if FHR > 144 else 3
     return _md().get('step_h') or (6 if FHR > 144 else 3)   # aifs / ecmwf
 
 
@@ -5401,6 +5758,10 @@ def fetch_accum_precip(kind, h0, h1):
                 return None
             amt = amt - g0[0]
         return np.clip(amt, 0.0, None), g1[1], g1[2]
+    if md['kind'] == 'ukmo':
+        # the convective share was turned away above (_cprecip_gap): the run
+        # posts convective RATES and no convective accumulation
+        return _ukmo_accum(h0, h1)
     if md['kind'] == 'icon':
         g1 = _icon_mesh('tot_prec', 'TOT_PREC', fhr=int(round(h1)))
         if g1 is None:
@@ -5478,6 +5839,10 @@ def _fetch_mslp_hpa():
         g = _msc_field('Pressure', 'MSL')
         return None if g is None else (_phys(g[0] / 100.0, 870.0, 1090.0),
                                        g[1], g[2])
+    if md['kind'] == 'ukmo':
+        g = _ukmo_field('pressure_at_mean_sea_level')
+        return None if g is None else (_ukmo_phys(g[0] / 100.0, 870.0, 1090.0),
+                                       g[1], g[2])
     if md['kind'] == 'icon':
         g = _icon_mesh('pmsl', 'PMSL')
         return None if g is None else (_phys(g[0] / 100.0, 870.0, 1090.0),
@@ -5524,6 +5889,13 @@ def _fetch_wind10():
             return None
         return (_phys(gu[0], -125.0, 125.0), _phys(gv[0], -125.0, 125.0),
                 gu[1], gu[2])
+    if md['kind'] == 'ukmo':
+        u, v = _ukmo_wind('at_10m')
+        if u is None:
+            return None
+        g = _ukmo_field('wind_speed_at_10m')
+        return (_ukmo_phys(u, -125.0, 125.0), _ukmo_phys(v, -125.0, 125.0),
+                g[1], g[2])
     if md['kind'] == 'icon':
         gu = _icon_mesh('u_10m', 'U_10M')
         gv = _icon_mesh('v_10m', 'V_10M')
@@ -6051,7 +6423,8 @@ def _fetch_ptype():
                'nomads_filter': _nomads_surface,
                'ecmwf': _ecmwf_surface,
                'icon': _icon_surface,
-               'msc': _msc_surface}.get(md['kind'], lambda _e: None)(extent)
+               'msc': _msc_surface,
+               'ukmo': _ukmo_surface}.get(md['kind'], lambda _e: None)(extent)
         if raw and raw.get('t_k') is not None:
             t_k = np.asarray(raw['t_k'])
             temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
@@ -6322,7 +6695,7 @@ _VIS_NO_KINDS = frozenset({'msc', 'icon', 'ecmwf'})
 _VIS_NO_MODELS = frozenset({'gefs', 'aigfs', 'aigefs', 'cfs'})
 # The models to offer instead, in one place so the sentences cannot disagree
 # about them (the launcher reads its own list back off MODEL_CANNOT).
-_VIS_ALTS = 'HRRR (best for fog), RRFS, NAM 3 km, NAM, GFS or NBM'
+_VIS_ALTS = 'HRRR (best for fog), RRFS, NAM 3 km, NAM, GFS, NBM or UKMET'
 _CEIL_ALTS = ('HRRR or the NAM 3 km nest (both resolve low stratus), GFS '
               'or the NBM')
 
@@ -6427,6 +6800,12 @@ def _cprecip_gap():
                 f"precipitation (there is no 'cp' in the index), so there's "
                 f"no convective chart from the {md['label']} \u2014 switch the "
                 f"model to {_CPRECIP_ALTS}.")
+    if md['kind'] == 'ukmo':
+        return (f"The {md['label']} open data posts its convective rain only "
+                f"as an instantaneous rate, never as an accumulation, so "
+                f"there is no convective total to draw \u2014 the total is on "
+                f"the precip charts, and for the convective share switch the "
+                f"model to {_CPRECIP_ALTS}.")
     if md['kind'] == 'icon':
         return (f"ICON posts its convective precipitation as separate rain "
                 f"and snow parts this suite does not read \u2014 the total is "
@@ -6476,12 +6855,14 @@ _GUST_NO_KINDS = frozenset()
 # ecmwf). On the ICON and the Datamart every request fell past them into the
 # ECMWF branch, so a GDPS dust chart downloaded IFS fields and drew them
 # under Canada's name -- a wrong chart, which is worse than no chart. That
-# branch is named now, and these two kinds are refused here.
-_DUST_NO_KINDS = frozenset({'icon', 'msc'})
+# branch is named now, and these kinds are refused here -- the UKMET's too,
+# which posts all three fields and has no road through the collector yet.
+_DUST_NO_KINDS = frozenset({'icon', 'msc', 'ukmo'})
 # The models to offer instead, in one place so the sentences cannot disagree
 # about them (the launcher reads its own list back off MODEL_CANNOT).
 _GUST_ALTS = ("the FrostByte Blend, the HRRR, the RRFS, the NAM 3 km, the "
-              "GFS, the NBM, the ECMWF IFS, ICON or Canada's GDPS/RDPS")
+              "GFS, the NBM, the ECMWF IFS, ICON, Canada's GDPS/RDPS or "
+              "the UKMET")
 _DUST_ALTS = ('the FrostByte Blend, the HRRR, the RRFS, the NAM 3 km, the '
               'NAM, the GFS, the NBM or the ECMWF IFS')
 # ...and the haboob's own list, which is the dust one WITHOUT the IFS: the
@@ -6716,9 +7097,15 @@ def _smooth_for_display(field, la, lo, target_deg=0.04, sigma_cells=0.9):
     dcell = _cell_deg(la)
     up = int(np.clip(np.ceil(dcell / max(target_deg, 1e-6)), 1, 6))
     if up > 1:
-        f = zoom(f, up, order=1)
-        la = zoom(la, up, order=1)
-        lo = zoom(lo, up, order=1)
+        # mode='nearest', not the default 'constant' (cval 0): for some
+        # shapes the last output row or column lands a hair past the input's
+        # edge in floating point and reads the fill. On the coordinates that
+        # is latitude 0.0 in the top row, and contourf's polygons fold back
+        # across the whole map in straight stripes (the UKMET's 429 x 528
+        # Europe box, 2026-09-24).
+        f = zoom(f, up, order=1, mode='nearest')
+        la = zoom(la, up, order=1, mode='nearest')
+        lo = zoom(lo, up, order=1, mode='nearest')
     f = gaussian_filter(f, sigma=sigma_cells * up)
     return f, la, lo
 
@@ -7055,6 +7442,8 @@ def run_gust():
         m = _md()
         if m['kind'] == 'msc':
             return _msc_field('WindGust', 'AGL-10m')
+        if m['kind'] == 'ukmo':
+            return _ukmo_field('wind_gust_at_10m')      # instantaneous
         if m['kind'] == 'icon':
             return _icon_mesh('vmax_10m', 'VMAX_10M')   # since the last post
         if _hrrr_off_thredds_span():
@@ -8117,6 +8506,12 @@ def run_clouds():
             if got is None:
                 return
             tc, la, lo = got
+        elif md['kind'] == 'ukmo':
+            got = _ukmo_field('cloud_amount_of_total_cloud')
+            if got is None:
+                return
+            tc, la, lo = got
+            tc = tc * np.float32(100.0)                    # fraction -> %
         elif md['kind'] == 'icon':
             got = _icon_mesh('clct', 'CLCT')
             if got is None:
@@ -9128,6 +9523,8 @@ def run_vis():
             got = _hrrr_wrfsfc(('vis',))['vis']
         elif md['kind'] == 'thredds':
             got = _thredds_at_valid(['Visibility_surface'])
+        elif md['kind'] == 'ukmo':
+            got = _ukmo_field('visibility_at_screen_level')
         else:
             got = _nam3k_field({'lev_surface': 'on', 'var_VIS': 'on'},
                                ('vis', 'visib'), what='VIS')
@@ -9589,6 +9986,11 @@ def run_pwat():
                       f"column water vapor, so there is no PWAT chart from "
                       f"it — switch the model to GFS, ICON or ECMWF.")
         return
+    if kind == 'ukmo':
+        logging.error(f"The {md['label']} open data carries no column water "
+                      f"vapor, so there is no PWAT chart from it — switch the "
+                      f"model to GFS, ICON or ECMWF.")
+        return
     if kind == 'icon':
         got = _icon_mesh('tqv', 'TQV')         # column water vapor, kg m-2
         if got is None:
@@ -9872,6 +10274,215 @@ def run_dlshear():
         file_tag=f"fcst_{MODEL}_dl_shear_f{FHR:03d}", run_date=VALID_DT)
 
 
+# --------------------------------------------------------------------------
+# USER PRODUCTS -- a formula over named model fields (fb_user_products)
+# --------------------------------------------------------------------------
+# Deliberately NOT in COMMANDS: 'all' runs every key there with no options,
+# and a user product means nothing without --user-product. main() dispatches
+# 'user' itself.
+USER_PRODUCT = None      # (name, rev) from --user-product / --user-rev
+
+
+def _user_regrid(field, lat, lon, tx, ty):
+    """One field onto the target display mesh (tx, ty: 2-D lon / lat).
+
+    The upper-air and surface paths already hand back regular 0.1-ish degree
+    meshes, which RegularGridInterpolator reads directly; the profile stack
+    of a Lambert model (HRRR, NAM) is curvilinear and goes through griddata.
+    Same shape and same mesh is a no-op."""
+    f = np.asarray(field, dtype='float64')
+    lat, lon = np.asarray(lat, dtype='float64'), np.asarray(lon, dtype='float64')
+    if lon.ndim == 1 and lat.ndim == 1:
+        lon, lat = np.meshgrid(lon, lat)
+    if f.shape == tx.shape and np.allclose(lon, tx) and np.allclose(lat, ty):
+        return f
+    from scipy.interpolate import RegularGridInterpolator
+    regular = (lon.ndim == 2 and np.allclose(lon, lon[:1, :])
+               and np.allclose(lat, lat[:, :1]))
+    if regular:
+        xs, ys = lon[0, :], lat[:, 0]
+        if xs[0] > xs[-1]:
+            xs, f = xs[::-1], f[:, ::-1]
+        if ys[0] > ys[-1]:
+            ys, f = ys[::-1], f[::-1, :]
+        it = RegularGridInterpolator((ys, xs), f, bounds_error=False,
+                                     fill_value=np.nan)
+        return it(np.column_stack((ty.ravel(), tx.ravel()))).reshape(tx.shape)
+    pts = np.column_stack((lon.ravel(), lat.ravel()))
+    vals = f.ravel()
+    ok = np.isfinite(vals) & np.isfinite(pts).all(axis=1)
+    return griddata(pts[ok], vals[ok], (tx, ty), method='linear')
+
+
+def _user_fetch(names):
+    """Fetch ONLY the fields `names` refers to -> ({name: array}, tx, ty)
+    on one display mesh, or (None, message) when this model cannot supply
+    them. Each group rides the path the built-in charts use, so a user
+    product reads the same numbers the temp850 or srh1 chart would."""
+    import fb_user_products as up
+    need = up.requirements(names)
+    md = _md()
+    got, grids = {}, []          # grids: (lon2d, lat2d, {name: field})
+
+    if need['ua_levels'] and not _level_ok(*need['ua_levels']):
+        return None, None          # _level_ok has said why
+    for lev in need['ua_levels']:
+        gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(lev, wm.EXTENT)
+        if gx is None:
+            return None, f"no {lev // 100} hPa data from the {md['label']} at F{FHR:03d}"
+        here = {}
+        for n in names:
+            s = up.FIELDS[n]
+            if s['source'] != 'ua' or s['level'] != lev:
+                continue
+            k = s['key']
+            here[n] = {'t': lambda: temp - 273.15,
+                       'td': lambda: wm.compute_dewpoint(temp, rh),
+                       'rh': lambda: rh,
+                       'z': lambda: hgt / 10.0,
+                       'u': lambda: u * 1.94384,
+                       'v': lambda: v * 1.94384,
+                       'wspd': lambda: np.hypot(u, v) * 1.94384}[k]()
+        grids.append((gx, gy, here))
+
+    if need['surface']:
+        extent = list(wm.EXTENT)
+        fetch = {'thredds': _thredds_surface, 'nomads_filter': _nomads_surface,
+                 'ecmwf': _ecmwf_surface, 'icon': _icon_surface,
+                 'msc': _msc_surface}.get(md['kind'])
+        if fetch is None:
+            return None, f"the {md['label']} has no surface fields here"
+        try:
+            raw = fetch(extent)
+        except Exception as e:
+            msg = str(e)
+            if 'does not intersect' in msg:
+                return None, (f"F{FHR:03d} is beyond this cycle's posted range"
+                              f"{_beyond_run_hint(msg)}")
+            return None, f"the surface fetch failed: {msg}"
+        if not raw or raw.get('t_k') is None:
+            return None, f"the {md['label']} returned no surface fields"
+        if ('td2m' in names and raw.get('dp_k') is None
+                and raw.get('rh') is None):
+            # _surface_to_display stands a flat 60 % in for missing moisture;
+            # a dewpoint made from that placeholder would BE the chart
+            return None, f"the {md['label']} posts no 2 m dewpoint or humidity"
+        if 'mslp' in names and raw.get('p_pa') is None:
+            return None, f"the {md['label']} posts no sea-level pressure"
+        gy, gx, tf, dpf, ukt, vkt, p, _cover = _surface_to_display(raw, extent)
+        tf, dpf, ukt, vkt, p = blend_surface_over(extent, (tf, dpf, ukt, vkt, p))
+        sfc = {'t2m': lambda: (tf - 32.0) * 5.0 / 9.0,
+               'td2m': lambda: (dpf - 32.0) * 5.0 / 9.0,
+               'u10': lambda: ukt, 'v10': lambda: vkt,
+               'wspd10': lambda: np.hypot(ukt, vkt), 'mslp': lambda: p}
+        grids.append((gx, gy, {n: sfc[up.FIELDS[n]['key']]()
+                               for n in names
+                               if up.FIELDS[n]['source'] == 'sfc'}))
+
+    if need['profile']:
+        if not _profile_ok("This product's CAPE / helicity"):
+            return None, None      # _profile_ok has said why
+        fams = need['profile']
+        stride = 2 if (wm.EXTENT[1] - wm.EXTENT[0]) > 40 else 1
+        prof = wm.fetch_profile_stack(wm.EXTENT, catalog=_active_catalog(),
+                                      valid_dt=VALID_DT, stride=stride,
+                                      want_thermo='parcel' in fams,
+                                      want_winds='kine' in fams)
+        if not prof:
+            return None, f"no profile stack from the {md['label']} at F{FHR:03d}"
+        out = {}
+        if 'parcel' in fams:
+            if not wm._profile_reaches(prof, 30000.0, 'user product'):
+                return None, None
+            out.update(wm.compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                                prof['Z'], prof['psfc']))
+        if 'kine' in fams:
+            out.update(wm.compute_kinematics(prof['p'], prof['U'], prof['V'],
+                                             prof['Z'], prof['psfc'],
+                                             lat=prof['lat']))
+        here = {}
+        for n in names:
+            s = up.FIELDS[n]
+            if s['source'] != 'prof':
+                continue
+            if s['key'] not in out:
+                return None, f"the profile engine made no '{n}' ({s['desc']})"
+            here[n] = out[s['key']]
+        plon, plat = np.asarray(prof['lon']), np.asarray(prof['lat'])
+        if plon.ndim == 1:
+            plon, plat = np.meshgrid(plon, plat)
+        grids.append((plon, plat, here))
+
+    # the first group's mesh is the chart's; the rest are laid onto it
+    tx, ty = grids[0][0], grids[0][1]
+    for lon, lat, fields in grids:
+        for n, f in fields.items():
+            got[n] = _user_regrid(f, lat, lon, tx, ty)
+    return got, (tx, ty)
+
+
+def _user_ticks(levels, most=12):
+    """Colorbar ticks: every level when there are few, an even thinning
+    (ends kept) when there are many."""
+    if len(levels) <= most:
+        return list(levels)
+    step = int(np.ceil((len(levels) - 1) / (most - 1)))
+    t = list(levels[::step])
+    if t[-1] != levels[-1]:
+        t.append(levels[-1])
+    return t
+
+
+def run_user():
+    """Draw one user product (fb_user_products) at the forecast hour, on the
+    same scaffold, header, credit line and file naming as every chart here."""
+    import fb_user_products as up
+    name, rev = USER_PRODUCT or (None, None)
+    rec = up.get_product(name) if name else None
+    if rec is None:
+        logging.error(f"There is no saved product called '{name}'. It may have "
+                      f"been renamed or deleted -- check My Products.")
+        return
+    rec, errors, _warn = up.validate(rec)
+    if errors:
+        logging.error(f"'{name}' can't be drawn: " + " ".join(errors))
+        return
+    if rev and rev != up.revision(rec):
+        logging.info(f"'{name}' has been edited since this command was "
+                     f"recorded; drawing it as it is saved now.")
+    names = rec['fields']
+    got, grid = _user_fetch(names)
+    if got is None:
+        if grid:                       # grid holds the message on a miss
+            logging.error(f"'{name}' needs {', '.join(names)}, but {grid}.")
+        return
+    try:
+        val = up.evaluate(rec['formula'], got)
+    except up.FormulaError as e:
+        logging.error(f"'{name}': {e}")
+        return
+    if not np.isfinite(val).any():
+        logging.error(f"'{name}' came out blank everywhere on the "
+                      f"{_md()['label']} at F{FHR:03d}.")
+        return
+    tx, ty = grid
+    levels = rec['levels']
+    try:
+        cmap = plt.get_cmap(rec['cmap'])
+    except ValueError:
+        cmap = plt.get_cmap(up.DEFAULT_CMAP)
+    fig, ax, tray = _open_chart()
+    pf = ax.contourf(tx, ty, val, levels=levels, cmap=cmap,
+                     norm=mcolors.BoundaryNorm(levels, cmap.N, extend='both'),
+                     extend='both', transform=ccrs.PlateCarree(),
+                     alpha=0.88, zorder=1.6)
+    label = rec['title'] + (f" ({rec['units']})" if rec['units'] else '')
+    _glass_cbar(fig, ax, pf, label, ticks=_user_ticks(levels), extend='both')
+    _finish_chart(fig, ax, tray, _title(rec['title']),
+                  f"fcst_{MODEL}_user_{up.slug(name)}_f{FHR:03d}",
+                  src_line=f"{_label()} · My Product: {rec['formula']}")
+
+
 COMMANDS = {
     'wind300': run_wind300,
     'dlshear': run_dlshear,
@@ -10132,6 +10743,7 @@ def _apply_model_patches():
         'ecmwf': fetch_ecmwf_upper,
         'icon': fetch_icon_upper_fcst,
         'msc': fetch_msc_upper,
+        'ukmo': fetch_ukmo_upper,
     }[_md()['kind']]
     # Models with no usable isobaric feed -- the HRRR's THREDDS subset is
     # five levels deep, the NAM nest has no THREDDS collection at all -- read
@@ -10187,6 +10799,8 @@ def _resolve_run(command=None, need_fhr=0):
         _icon_resolve_run()
     elif kind == 'msc':
         _msc_resolve_run(need_fhr)
+    elif kind == 'ukmo':
+        _ukmo_resolve_run(need_fhr)
     elif kind == 'nomads_filter':
         _nomads_resolve_run(need_fhr)
     else:
@@ -10248,6 +10862,8 @@ def _feed_step(h):
         return 1 if h <= 36 else 3 if h <= 192 else 6
     if MODEL == 'icon':
         return 1 if h <= 78 else 3
+    if MODEL == 'ukmo':
+        return _ukmo_bucket(h + 1)          # 1 to F054, 3 to F144, then 6
     if MODEL == 'gefs':
         return 3 if h <= 240 else 6
     if MODEL == 'href':
@@ -10396,6 +11012,9 @@ def main(argv=None):
     # the model tables must not end up stamping a CONUS forecast run on its own
     # analysis charts.
     wm.RUN_STAMP_HOOK = _run_stamp_text
+    # ...and the credit a model's license asks for on every image drawn from
+    # it (the UKMET's CC BY-SA 4.0), on the upper-air charts wm draws too.
+    wm.CREDIT_HOOK = lambda: _md().get('credit')
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
     # forecast_maps is run as a subprocess) rather than at module scope, so it
@@ -10634,6 +11253,15 @@ def main(argv=None):
     ] + [(_k, wm._PARAM_TITLES[_k] + ' (gfs/nam/hrrr/nam3k)')
          for _k in wm.PARAM_KINDS]:
         sub.add_parser(name, help=help_text, parents=[common])
+    # A user product (fb_user_products) is named, not listed: its recipe is
+    # read from recipes.json when it is drawn. --user-rev is the definition's
+    # fingerprint, carried so a frame key changes when the recipe does.
+    user_p = sub.add_parser('user', parents=[common],
+                            help='A saved My Products formula chart')
+    user_p.add_argument('--user-product', dest='user_product', required=True,
+                        metavar='NAME', help='the saved product to draw')
+    user_p.add_argument('--user-rev', dest='user_rev', default='',
+                        metavar='REV', help=argparse.SUPPRESS)
 
     # argv is None on the command line and a list from the GUI's
     # interactive hook, so both paths dispatch through this one parser.
@@ -10651,8 +11279,10 @@ def main(argv=None):
     wm.DRAW_ORIGIN = not getattr(args, 'no_origin', False)
     wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
-    global BLEND, COMMAND
+    global BLEND, COMMAND, USER_PRODUCT
     COMMAND = args.command
+    USER_PRODUCT = ((args.user_product, getattr(args, 'user_rev', '') or '')
+                    if args.command == 'user' else None)
     BLEND = bool(getattr(args, 'blend', False))
     MODEL = str(args.model).lower().strip()
     if BLEND and COMMAND in _BLEND_TIER_ALONE and MODEL != BLEND_TIER_MODEL:
@@ -10883,6 +11513,8 @@ def main(argv=None):
             _dispatch_all()
         elif args.command in COMMANDS:
             COMMANDS[args.command]()
+        elif args.command == 'user':
+            run_user()
         else:
             logging.error(f"Command '{args.command}' is invalid.")
 

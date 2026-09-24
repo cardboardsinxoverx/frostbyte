@@ -779,6 +779,160 @@ def test_a_pinned_run_is_checked_on_the_models_own_feed(monkeypatch):
         fm.MODEL, fm.RUN_DT, fm.RUN_PIN = keep
 
 
+def test_the_met_office_model_is_a_file_per_field_per_hour(monkeypatch):
+    """The UKMET's bucket names every file by its run, its VALID time and its
+    lead; the URL is the whole contract, so it is pinned. Its precipitation is
+    only ever the bucket ending at a step, so a window sums them -- and one
+    that does not start and end on a posted step is refused, not guessed."""
+    import datetime as dt
+    import forecast_maps as fm
+    run = dt.datetime(2026, 9, 24, 12, tzinfo=dt.timezone.utc)
+    keep = (fm.MODEL, fm.RUN_DT, fm.FHR)
+    heads = []
+    try:
+        fm.MODEL, fm.RUN_DT, fm.FHR = "ukmo", run, 24
+        assert fm._ukmo_url("pressure_at_mean_sea_level", 24) == (
+            "https://met-office-atmospheric-model-data.s3.eu-west-2."
+            "amazonaws.com/global-deterministic-10km/20260924T1200Z/"
+            "20260925T1200Z-PT0024H00M-pressure_at_mean_sea_level.nc")
+        ladder = fm._ukmo_ladder()
+        assert ladder[:3] == [0, 1, 2] and 54 in ladder and 55 not in ladder
+        assert 57 in ladder and 144 in ladder and 147 not in ladder
+        assert ladder[-1] == fm.MODELS["ukmo"]["max_fhr"] == 168
+        assert [fm._ukmo_bucket(h) for h in (1, 54, 57, 144, 150)] == \
+            [1, 1, 3, 3, 6]
+        # the hour snap lands on the ladder at every cadence change
+        assert [fm._preflight_hours([h], "mslp")[0] for h in (55, 56, 145,
+                                                              148)] == \
+            [54, 57, 144, 150]
+
+        class R:
+            status_code = 200
+
+        class S:
+            def head(self, url, timeout=0):
+                heads.append(url)
+                return R()
+
+        monkeypatch.setattr(fm, "_ukmo_session", lambda: S())
+        fm.RUN_DT = None
+        fm._ukmo_resolve_run(need_fhr=56)
+        assert "PT0057H00M" in heads[0]            # the next posted step
+        fm.RUN_DT = run
+
+        gy, gx = np.mgrid[30:32:0.5, -100:-98:0.5]
+        fm._UKMO_FIELDS.clear()
+        for s in (55, 57, 60, 63):
+            fm._UKMO_FIELDS[(f"precipitation_accumulation-PT"
+                             f"{fm._ukmo_bucket(s):02d}H", None, s)] = (
+                np.full(gx.shape, 0.002, np.float32), gy, gx)  # metres
+        amt, _a, _b = fm.fetch_accum_precip("total", 54, 60)
+        assert amt.dtype == np.float32
+        assert float(amt.max()) == pytest.approx(4.0)  # two 3 h buckets, mm
+        assert fm.fetch_accum_precip("total", 55, 60) is None   # not a step
+        assert fm.fetch_accum_precip("conv", 54, 60) is None    # rates only
+    finally:
+        fm.MODEL, fm.RUN_DT, fm.FHR = keep
+        fm._UKMO_FIELDS.clear()
+
+
+def test_the_met_office_files_are_read_a_level_and_a_box_at_a_time(tmp_path):
+    """No UKMET file is downloaded whole: h5py reads them through HTTP ranges,
+    so a pressure-level file's one level and the fetch box inside it are all
+    that cross the wire. Checked against a file of the bucket's own shape
+    (south-to-north rows, -180..180 columns, a 'pressure' axis in Pa, float32
+    data with a fill value)."""
+    h5py = pytest.importorskip("h5py")
+    import forecast_maps as fm
+    lat = np.arange(-89.5, 90.0, 1.0, dtype=np.float32)
+    lon = np.arange(-179.5, 180.0, 1.0, dtype=np.float32)
+    p = np.array([100000.0, 85000.0, 50000.0], dtype=np.float32)
+    data = np.zeros((3, lat.size, lon.size), np.float32)
+    data[2] = lat[:, None] + 1000.0 * (lon[None, :] > 0)
+    data[2, 120, 190] = -32768.0
+    path = tmp_path / "gh.nc"
+    with h5py.File(path, "w") as h:
+        h["latitude"], h["longitude"], h["pressure"] = lat, lon, p
+        v = h.create_dataset("geopotential_height", data=data,
+                             chunks=(1, 30, 30), compression="gzip")
+        v.attrs["_FillValue"] = np.float32(-32768.0)
+    blob = path.read_bytes()
+    asked = []
+
+    class Resp:
+        def __init__(self, a, b):
+            self.content = blob[a:b + 1]
+            self.headers = {"Content-Range": f"bytes {a}-{b}/{len(blob)}"}
+            self.status_code = 206
+
+        def raise_for_status(self):
+            pass
+
+    class Sess:
+        def get(self, url, headers=None, timeout=0):
+            a, b = map(int, headers["Range"][6:].split("-"))
+            asked.append((a, b))
+            return Resp(a, b)
+
+    orig = fm._ukmo_session
+    fm._ukmo_session = lambda: Sess()
+    try:
+        a, la, lo = fm._ukmo_read("x", 50000.0, [10.0, 20.0, 25.0, 35.0])
+        assert fm._ukmo_read("x", 70000.0, [10.0, 20.0, 25.0, 35.0]) is None
+    finally:
+        fm._ukmo_session = orig
+    assert a.dtype == np.float32 and a.shape == (la.size, lo.size)
+    assert la[0] <= 25.0 and la[-1] >= 35.0 and la[-1] - la[0] < 14
+    assert lo[0] <= 10.0 and lo[-1] >= 20.0 and lo[-1] - lo[0] < 14
+    assert np.allclose(a[:, 0], la + 1000.0)   # the level asked for, not 1000
+    assert np.isnan(a[np.searchsorted(la, 30.5), np.searchsorted(lo, 10.5)])
+    assert all(b - a0 < (1 << 20) for a0, b in asked)
+
+
+def test_the_met_office_winds_and_credit():
+    """Winds come as a speed and the direction they blow FROM; a westerly is
+    positive u. The licence (CC BY-SA 4.0, Crown copyright) rides in the model
+    table, and weather_maps draws whatever CREDIT_HOOK names on the map."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import forecast_maps as fm
+    import weather_maps as wm
+    u, v = fm._ukmo_uv(np.float32([10.0, 10.0]), np.float32([270.0, 180.0]))
+    assert u[0] == pytest.approx(10.0) and v[0] == pytest.approx(0.0, abs=1e-5)
+    assert u[1] == pytest.approx(0.0, abs=1e-5) and v[1] == pytest.approx(10.0)
+    credit = fm.MODELS["ukmo"]["credit"]
+    assert "Crown copyright" in credit and "CC BY-SA 4.0" in credit
+    keep = wm.CREDIT_HOOK
+    fig, ax = plt.subplots()
+    try:
+        wm.CREDIT_HOOK = lambda: credit
+        wm._draw_data_credit(fig, ax)
+        assert credit in [t.get_text() for t in ax.texts]
+        wm.CREDIT_HOOK = lambda: None
+        wm._draw_data_credit(fig, ax)
+        assert len(ax.texts) == 1
+    finally:
+        wm.CREDIT_HOOK = keep
+        plt.close(fig)
+
+
+def test_the_display_smoother_never_reads_its_fill_value():
+    """scipy's zoom samples past the last input row for some shapes and, with
+    its default constant mode, reads 0 there. On the coordinate arrays that
+    was latitude 0.0 along the top of a UKMET Europe box, and contourf drew
+    the precipitation as stripes across the whole map."""
+    import forecast_maps as fm
+    la1 = np.float32(34.0) + np.arange(429, dtype=np.float32) * np.float32(
+        0.09375)
+    lo1 = np.float32(-27.0) + np.arange(528, dtype=np.float32) * np.float32(
+        0.140625)
+    lo2, la2 = np.meshgrid(lo1, la1)
+    _f, la, lo = fm._smooth_for_display(np.zeros(la2.shape), la2, lo2)
+    assert (np.diff(la[:, 0]) > 0).all() and (np.diff(lo[0]) > 0).all()
+    assert la.max() == pytest.approx(float(la1[-1]), abs=1e-4)
+
+
 def test_flash_density_means_the_same_thing_at_every_latitude():
     """Flashes per 100 km2 per hour, on the cell's TRUE area: the same ten
     flashes in one 0.1 degree cell are a denser storm in Minnesota (a smaller

@@ -901,6 +901,12 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   var RPHIT = null;
   var LY = {env: "sst", sun: true, iso: true, storms: true, invest: true,
             hist: true,
+            /* the morning's 24-hour gauge amounts on the surface analysis
+               (the panel's Precip switch, via FB_LAYER). Off by default:
+               while it is on it takes the station obs' place, because
+               two point layers dealing out the same screen cells would
+               leave each of them half a map. */
+            gauges: false,
             /* THE REPORT LAYERS, one switch per hazard family. Flat keys
                (rp_<family>) rather than a nested object because the rack's
                check rows read a single LY key, and a second machinery for
@@ -1376,9 +1382,17 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
               fex: t.field_extent || t.extent,
               ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
               spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
+              /* PER TILE what its vector is, for a page whose switched
+                 layers carry different ones (the storm page: a shear
+                 vector on Shear, the mean flow on Steering). `barbs` names
+                 it in the readout; flow === false keeps a vector that is
+                 not moving air out of the animation. META's page-wide
+                 pair still answers for a tile that says nothing. */
+              blab: t.barbs || "", noflow: t.flow === false,
               fld: decode(t.fld), fmeta: t.fmeta || null,
               marks: t.marks || [], hgtu: t.hgt_unit || "dam",
               centers: t.centers || [], obs: t.obs || [],
+              gauges: t.gauges || [], gmeta: t.gauges_meta || null,
               axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
               streaks: t.streaks || [], jmax: t.jmax || [],
               /* the thickness chart's own line families, boxology bands
@@ -7889,6 +7903,39 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
 
   /* Everything the page can say about one pixel, as plain data for Python.
      The window on the other side does the wording; this hands over facts.  */
+  /* Is the Precip layer actually up: the switch on AND a tile carrying
+     gauges. A page baked before the gauges existed, or on a frame with none
+     (a forecast hour), must keep its station plots with the switch on --
+     hiding them for a layer with nothing in it left a blank map. */
+  function gaugesShown() {
+    if (!LY.gauges) return false;
+    for (var ti = 0; ti < T.length; ti++)
+      if (T[ti].gauges && T[ti].gauges.length) return true;
+    return false;
+  }
+
+  /* The gauge under a right-click, while the Precip switch is up (a
+     hidden layer must not answer). [lon, lat, inches, flags, id] plus the
+     morning it was read, which the tile's meta carries. */
+  function gaugeAt(px, py) {
+    if (!gaugesShown()) return null;
+    var best = null, bd = 12 * 12, bm = null;
+    for (var ti = 0; ti < T.length; ti++) {
+      var GG = T[ti].gauges || [];
+      for (var gi = 0; gi < GG.length; gi++) {
+        var p = PT(GG[gi][0], GG[gi][1]);
+        if (!p[2]) continue;
+        var dx = p[0] - px, dy = p[1] - py, d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = GG[gi]; bm = T[ti].gmeta; }
+      }
+    }
+    if (!best) return null;
+    return {id: best[4] || "", lon: best[0], lat: best[1], inches: best[2],
+            trace: !!(best[3] & 1), doubted: !!(best[3] & 2),
+            net: (best[3] & 4) ? "asos" : "cocorahs",
+            day: bm ? bm.day : ""};
+  }
+
   function detailAt(px, py) {
     var ll = invPT(px, py);
     if (!ll) return null;
@@ -7912,7 +7959,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     }
     var c = centerNear(lon, lat);
     if (c) out.center = c;
-    var o = obsAt(px, py);
+    var gz = gaugeAt(px, py);
+    if (gz) out.gauge = gz;
+    /* with the gauges up the station obs are not drawn, so they are not
+       there to be hit either */
+    var o = gaugesShown() ? null : obsAt(px, py);
     if (o) out.obs = o;
     /* The drawn discussions under the click: the one polygon family on a
        FIELD page with a document behind it, so the point's menu can offer
@@ -8570,7 +8621,9 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
            bulletin's hour and TAFB's), and they belong on the key line
            only while something that reads them is switched on */
         key === "fronts" || key === "hl" || key === "waves" ||
-        key === "itcz" || key === "itczgfs" || key === "frontsgfs") {
+        key === "itcz" || key === "itczgfs" || key === "frontsgfs" ||
+        /* the gauges' credit and morning ride the same line */
+        key === "gauges") {
       setKeys();
       rackTopSoon();
     }
@@ -10054,7 +10107,8 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
        zooms; 0 and 1 are the new coarse end. Nothing is invented at any
        tier -- each one stops drawing what there is no room to read. */
     var obTier = vspan < 25 ? 3 : vspan < 45 ? 2 : vspan < 110 ? 1 : 0;
-    {
+    var gShown = gaugesShown();
+    if (!gShown) {
       var taken = {};
       var OGAP = obTier >= 2 ? 84 : obTier === 1 ? 52 : 34;
       for (var ob = 0; ob < T.length; ob++) {
@@ -10070,10 +10124,14 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
           if (o2.fltcat !== undefined || o2.sky !== undefined) {
             drawSkyCover(op[0], op[1], o2.sky, o2.fltcat);
           } else {
+            /* a mesonet (HADS, RWIS, SYNOP ...) is a smaller orchid dot:
+               it arrives after the METARs, so it only ever holds a cell
+               no airport claimed, and the colour says which kind it is */
             ctx.beginPath();
-            ctx.arc(op[0], op[1], 3, 0, 6.2832);
+            ctx.arc(op[0], op[1], o2.k === "meso" ? 2.4 : 3, 0, 6.2832);
             ctx.fillStyle = o2.k === "buoy"
-              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
+              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF")
+              : o2.k === "meso" ? "#e8a0ff" : "#f2f6fb";
             ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
             ctx.fill(); ctx.stroke();
           }
@@ -10140,6 +10198,73 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
           if (o2.wx) {
             drawWx(op[0] - 30, op[1], o2.wx);
           }
+        }
+      }
+    }
+
+    /* the morning's gauges (Precip switch) — every CoCoRaHS volunteer and
+       every airport 7-group, as the gauge chart draws them: a gray dot
+       where the tube was empty (an observation, where no dot means nobody
+       looked), a paler one for a trace, the QPF ladder's color and a
+       little more size for an amount, a square for an airport and a
+       hollow ring for a report its neighbors doubted. The rows arrive
+       lightest first, so the heaviest paint last; the numbers are then
+       dealt out HEAVIEST first into screen cells, so every storm's core
+       gets its number before its fringe does, and zooming in reveals the
+       rest. */
+    if (gShown) {
+      var gTaken = {}, GGAP = vspan < 12 ? 30 : vspan < 25 ? 38
+                             : vspan < 45 ? 48 : 64;
+      var gr0 = vspan < 25 ? 3.2 : vspan < 60 ? 2.4 : 1.7;
+      for (var gt = 0; gt < T.length; gt++) {
+        var GG = T[gt].gauges, GM = T[gt].gmeta;
+        if (!GG || !GG.length || !GM) continue;
+        var gcol = function (v) {
+          var b = GM.bounds, c = GM.colors;
+          for (var bi = b.length - 1; bi >= 1; bi--)
+            if (v >= b[bi]) return bi >= b.length - 1 ? GM.over : c[bi - 1];
+          return c[0];
+        };
+        var gpx = new Array(GG.length);
+        for (var gi = 0; gi < GG.length; gi++) {
+          var g = GG[gi], gp = PT(g[0], g[1]);
+          if (!gp[2] || gp[0] < -10 || gp[0] > W + 10
+              || gp[1] < -10 || gp[1] > H + 10) continue;
+          gpx[gi] = gp;
+          var wet = g[2] >= 0.01, sus = (g[3] & 2), air = (g[3] & 4);
+          var rr = wet ? gr0 * (1 + 0.35 * Math.min(4, Math.max(0,
+                     Math.log(g[2] / 0.25) / Math.LN2))) : gr0 * 0.7;
+          ctx.beginPath();
+          if (air) ctx.rect(gp[0] - rr, gp[1] - rr, 2 * rr, 2 * rr);
+          else ctx.arc(gp[0], gp[1], rr, 0, 6.2832);
+          if (sus) {
+            ctx.lineWidth = 1.4; ctx.strokeStyle = gcol(g[2]);
+            ctx.stroke();
+            continue;
+          }
+          ctx.fillStyle = wet ? gcol(g[2])
+            : (g[3] & 1) ? "rgba(228,239,228,.9)" : "rgba(180,191,204,.7)";
+          ctx.fill();
+          if (wet || air) {
+            /* a full pixel of black: the temperature fill under them runs
+               through the same greens and yellows as the ladder */
+            ctx.lineWidth = air ? 1.2 : 1.0;
+            ctx.strokeStyle = air ? "#ffffff" : "rgba(0,0,0,.9)";
+            ctx.stroke();
+          }
+        }
+        ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.9)";
+        for (var gj = GG.length - 1; gj >= 0; gj--) {
+          var h2 = GG[gj], hp = gpx[gj];
+          if (!hp || h2[2] < 0.01 || (h2[3] & 2)) continue;
+          var gc = ((hp[0] / GGAP) | 0) + "_" + ((hp[1] / GGAP) | 0);
+          if (gTaken[gc]) continue;
+          gTaken[gc] = 1;
+          var gtx = h2[2] < 1 ? h2[2].toFixed(2).slice(1) : h2[2].toFixed(2);
+          ctx.strokeText(gtx, hp[0] + 5, hp[1] - 4);
+          ctx.fillStyle = (h2[3] & 4) ? "#9fe8ff" : "#ffffff";
+          ctx.fillText(gtx, hp[0] + 5, hp[1] - 4);
         }
       }
     }
@@ -11015,7 +11140,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   function flowUV(lon, lat) {
     for (var si = T.length - 1; si >= 0; si--) {
       var tt = T[si], e = tt.fex;
-      if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
+      if (!tt.nx || !tt.ny || !tt.u || !tt.v || tt.noflow) continue;
       if (!tileHas(e, lon, lat)) continue;
       var gx = (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1);
       var gy = tileRow(tt, e, lat);
@@ -11032,9 +11157,12 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      only where there is something to animate -- an absent switch, not a
      dead one, the rule the sector switch keeps. */
   function flowTiles() {
+    /* a page whose barbs are not a wind (a shear vector) has nothing to
+       animate: the air does not move that way */
+    if (META && META.flow === false) return 0;
     var n = 0;
     for (var i = 0; i < T.length; i++)
-      if (T[i].nx && T[i].ny && T[i].u && T[i].v) n++;
+      if (T[i].nx && T[i].ny && T[i].u && T[i].v && !T[i].noflow) n++;
     return n;
   }
 
@@ -11398,6 +11526,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
               /* the box under the cursor, off the SAME tile and node --
                  empty unless the Boxology switch has the bands drawn */
               bx: boxReadout(tt3, k),
+              blab: tt3.blab || "",
               name: tt3.name, source: tt3.source};
     }
     return null;
@@ -11645,7 +11774,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     if (s.kt === s.kt) {
       var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
       if (dir < 0) dir += 360;
-      wind = "     " + s.kt.toFixed(0) + " kt" +
+      /* named when the page says what its barbs are -- a shear vector
+         must not read as the wind */
+      var blab = s.blab || (META && META.barbs) || "";
+      wind = "     " + (blab ? blab.replace(/\s*\(kt\)$/, "") + " " : "") +
+             s.kt.toFixed(0) + " kt" +
              "     " + dir.toFixed(0) + "°" +
              "     u " + (s.u * 1.943844).toFixed(0) +
              " / v " + (s.v * 1.943844).toFixed(0) + " kt";
@@ -12695,7 +12828,20 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
      one time off the other. Only the layers actually SWITCHED ON get a
      stamp: an overlay nobody asked for is not a caveat. */
   function ovStamp() {
-    if (!OV) return "";
+    /* The morning's gauges are the one layer here that is not a live
+       overlay (they ride in the surface tile), so they are credited before
+       the no-overlay bail-out: CoCoRaHS asks to be named wherever its
+       observers' numbers are shown, and the line says which morning. */
+    var gcred = "";
+    if (gaugesShown()) {
+      for (var gti = 0; gti < T.length; gti++)
+        if (T[gti].gmeta && T[gti].gauges && T[gti].gauges.length) {
+          gcred = "CoCoRaHS + ASOS gauges, 24 h to 12Z " +
+                  (T[gti].gmeta.day || "");
+          break;
+        }
+    }
+    if (!OV) return gcred ? "<br>" + hEsc(gcred) : "";
     var bits = [];
     /* through ovValid, not the layer's own stamp: while the loop plays,
        what is on the map is the active FRAME, and its time is the one the
@@ -12743,6 +12889,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
+    if (gcred) bits.push(gcred);
     /* plain words, but the valid strings in them are the overlay wire's,
        and setKeys sets this line as markup */
     return bits.length ? "<br>" + bits.map(hEsc).join(" · ") : "";

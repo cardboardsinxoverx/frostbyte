@@ -207,6 +207,75 @@ PRODUCT_TITLE = {
     "MultiSensor_QPE_72H_Pass2": "72-hr Precip (QPE)",
 }
 
+# --- The severe-weather products, beyond reflectivity and QPE. -------------
+# name -> (header title, colortable family, domains it is published for).
+#
+# `name` is the NCEP directory name, which is also the product token in the
+# filenames (MRMS_<name>_<level>_<YYYYMMDD>-<HHMMSS>.grib2.gz) and the
+# directory name on the IEM mtarchive mirror. Checked against the live
+# listing 2026-09-24 (through NOAA's noaa-mrms-pds bucket, which mirrors
+# NCEP's 2D tree one directory per <name>_<level>). Two catches in it:
+#   - the lightning probability is "...Next30minGrid", not "...Next30min",
+#     and its level token is "scale_1" rather than a height like "00.50";
+#   - "low-level" rotation is plain RotationTrack (the 0-2 km AGL layer),
+#     "mid-level" is RotationTrackML (3-6 km AGL).
+# Domains are the mosaics that actually publish the product ("" = CONUS).
+# Lightning is CONUS-only (NLDN is a CONUS network), and Alaska carries no
+# rotation tracks; picking one of those outside its domain fails up front
+# with a clear message instead of a 404 from the listing.
+_ALL_DOMAINS = ("", "ALASKA", "HAWAII", "CARIB", "GUAM")
+_NO_ALASKA = ("", "HAWAII", "CARIB", "GUAM")
+_CONUS_ONLY = ("",)
+SEVERE_PRODUCTS = {
+    "RotationTrack30min":     ("Low-Level Rotation Track 30-min", "rotation", _NO_ALASKA),
+    "RotationTrack60min":     ("Low-Level Rotation Track 60-min", "rotation", _NO_ALASKA),
+    "RotationTrack1440min":   ("Low-Level Rotation Track 24-hr", "rotation", _NO_ALASKA),
+    "RotationTrackML30min":   ("Mid-Level Rotation Track 30-min", "rotation", _NO_ALASKA),
+    "RotationTrackML60min":   ("Mid-Level Rotation Track 60-min", "rotation", _NO_ALASKA),
+    "RotationTrackML1440min": ("Mid-Level Rotation Track 24-hr", "rotation", _NO_ALASKA),
+    "MESH":                   ("MESH (Max Est. Hail Size)", "mesh", _ALL_DOMAINS),
+    "MESH_Max_60min":         ("MESH 60-min Max", "mesh", _ALL_DOMAINS),
+    "MESH_Max_1440min":       ("MESH 24-hr Max", "mesh", _ALL_DOMAINS),
+    "EchoTop_18":             ("18 dBZ Echo Tops", "echotop", _ALL_DOMAINS),
+    "EchoTop_30":             ("30 dBZ Echo Tops", "echotop", _ALL_DOMAINS),
+    "EchoTop_50":             ("50 dBZ Echo Tops", "echotop", _ALL_DOMAINS),
+    "EchoTop_60":             ("60 dBZ Echo Tops", "echotop", _ALL_DOMAINS),
+    "Reflectivity_-10C":      ("Reflectivity at -10 °C", "dbz", _ALL_DOMAINS),
+    "VIL_Density":            ("VIL Density", "vild", _ALL_DOMAINS),
+    "LightningProbabilityNext30minGrid":
+                              ("Lightning Probability Next 30-min", "ltgprob", _CONUS_ONLY),
+    "NLDN_CG_001min_AvgDensity": ("CG Lightning Density 1-min (NLDN)", "nldn", _CONUS_ONLY),
+    "NLDN_CG_005min_AvgDensity": ("CG Lightning Density 5-min (NLDN)", "nldn", _CONUS_ONLY),
+    "NLDN_CG_015min_AvgDensity": ("CG Lightning Density 15-min (NLDN)", "nldn", _CONUS_ONLY),
+    "NLDN_CG_030min_AvgDensity": ("CG Lightning Density 30-min (NLDN)", "nldn", _CONUS_ONLY),
+}
+PRODUCT_TITLE.update({k: v[0] for k, v in SEVERE_PRODUCTS.items()})
+
+
+def product_family(product):
+    """Which colortable a product paints with: 'dbz', 'qpe', or one of the
+    severe families in SEVERE_PRODUCTS. Anything unlisted is treated the way
+    it always was -- QPE if its name says so, reflectivity otherwise."""
+    product = _resolve_product(product)
+    if product in SEVERE_PRODUCTS:
+        return SEVERE_PRODUCTS[product][1]
+    return 'qpe' if _is_qpe(product) else 'dbz'
+
+
+def product_domains(product):
+    """The mosaics `product` is published for ("" = CONUS), or None when
+    the product is not one this module keeps a record of (no check made)."""
+    product = _resolve_product(product)
+    got = SEVERE_PRODUCTS.get(product)
+    return got[2] if got else None
+
+
+def _winterizable(product):
+    """Only a surface-precip picture can be recolored by precip type: the
+    composite reflectivity and the QPE totals. A hail size, an echo top or a
+    -10 °C reflectivity painted snow-blue would be a lie about the field."""
+    return _resolve_product(product) not in SEVERE_PRODUCTS
+
 # Region crops: (lon_min, lon_max, lat_min, lat_max, domain).
 # `domain` selects the MRMS mosaic tile: "" = CONUS (.../2D/<product>/), otherwise
 # an OCONUS domain (.../2D/<DOMAIN>/<product>/). All keyless, same file format;
@@ -332,22 +401,118 @@ def _is_qpe(product):
     return 'QPE' in product.upper()
 
 
+# --- Severe-product colortables. Each family is one table of bins shared by
+#     the rendered frame (_product_style) and the live panel (_panel_palette),
+#     so the PNG and the preview can never disagree. `scale` converts the
+#     file's unit to the display unit; values under the first bound (after
+#     scaling), the -1 "no echo" / -3 "no coverage" / -99900 sentinels and NaN
+#     all come out transparent. Units per the NSSL MRMS GRIB2 table:
+#       rotation  AzShear, 0.001 s^-1 (the files carry whole numbers 0..255)
+#       mesh      mm        -> shown in inches, the size NWS hail reports use
+#       echotop   km MSL    -> shown in kft, the aviation / NWS EET unit
+#       vild      g m^-3
+#       ltgprob   percent
+#       nldn      CG flashes km^-2 min^-1, averaged over the window
+_KM_TO_KFT = 3.28084
+_MM_TO_IN = 0.0393701
+_SEVERE_TABLES = {
+    # Rotation: grey noise floor -> yellow/orange shear -> red/magenta
+    # mesocyclone-strength -> white for the strongest couplets. 4 is the
+    # floor: the tracks are littered with 3s of clutter-level shear.
+    'rotation': dict(
+        bounds=[4, 6, 8, 10, 12, 15, 18, 22, 26, 30],
+        colors=['#6e6e6e', '#a6a6a6', '#ffff66', '#ffcc00', '#ff8800',
+                '#ff3300', '#cc0000', '#ff33cc', '#9933ff'],
+        over='#ffffff', scale=1.0, ticks=[4, 8, 12, 18, 26],
+        label='Rotation (azimuthal shear, 10⁻³ s⁻¹)'),
+    # MESH in inches, binned at the sizes storm reports use: pea, quarter
+    # (1.00 = severe), golf ball (1.75), tennis ball (2.5), softball (4+).
+    'mesh': dict(
+        bounds=[0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00],
+        colors=['#00c8ff', '#00e06a', '#9be000', '#ffff00', '#ffc800',
+                '#ff8c00', '#ff3c00', '#d20000', '#ff00ff', '#9000ff'],
+        over='#ffffff', scale=_MM_TO_IN,
+        ticks=[0.25, 0.75, 1.00, 1.75, 2.50, 4.00],
+        label='Max estimated hail size (in)'),
+    # Echo tops in kft: the NWS enhanced-echo-top ramp, blue low tops through
+    # green/yellow to red and magenta for the 50 kft+ overshooting cores.
+    'echotop': dict(
+        bounds=[5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70],
+        colors=['#6e8cc8', '#1e3cff', '#00a0ff', '#00e0e0', '#00c800',
+                '#78e600', '#ffff00', '#ffc800', '#ff8200', '#ff0000',
+                '#c80000', '#ff00ff', '#a000ff'],
+        over='#ffffff', scale=_KM_TO_KFT, ticks=[5, 15, 25, 35, 45, 55, 65],
+        label='Echo top height (kft MSL)'),
+    # VIL density: 3.5 g/m^3 is the classic large-hail flag, so red starts
+    # there and everything under 2 stays in the cool colors.
+    'vild': dict(
+        bounds=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0],
+        colors=['#6e6e9b', '#1e64ff', '#00b4ff', '#00c864', '#9be000',
+                '#ffff00', '#ff9600', '#ff0000', '#c80000', '#ff00ff'],
+        over='#ffffff', scale=1.0, ticks=[0.5, 1.5, 2.5, 3.5, 4.5, 6.0],
+        label='VIL density (g m⁻³)'),
+    # Lightning probability in 10% bins (the files step 5..95).
+    'ltgprob': dict(
+        bounds=[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+        colors=['#4a6fa5', '#2f9bd6', '#2fd6c4', '#63d63c', '#d6d63c',
+                '#ffb000', '#ff6a00', '#ff1a1a', '#e600e6'],
+        over='#e600e6', scale=1.0, ticks=[10, 30, 50, 70, 90],
+        label='Probability of lightning, next 30 min (%)'),
+    # NLDN CG density: roughly logarithmic, since a single flash smeared over
+    # its neighborhood and a stationary cell's barrage differ by 30x.
+    'nldn': dict(
+        bounds=[0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+        colors=['#5f5f9b', '#3c78ff', '#00c8ff', '#00e678', '#c8f000',
+                '#ffff00', '#ffa000', '#ff3c00', '#ff00c8'],
+        over='#ffffff', scale=1.0, ticks=[0.1, 0.5, 1.0, 2.0, 4.0],
+        label='CG lightning density (flashes km⁻² min⁻¹)'),
+}
+
+
+def _family_table(family):
+    """(bounds, colors, over_or_None, scale) for a colortable family -- the
+    one definition both painters read."""
+    if family == 'qpe':
+        return _QPE_BOUNDS, _QPE_COLORS, None, _MM_TO_IN
+    if family in _SEVERE_TABLES:
+        t = _SEVERE_TABLES[family]
+        return t['bounds'], t['colors'], t['over'], t['scale']
+    return _DBZ_BOUNDS, _DBZ_COLORS, _DBZ_OVER, 1.0
+
+
 def _product_style(product):
     """Per-product display spec: unit transform, colormap, colorbar. MRMS QPE is
     stored in mm (kg/m^2) -> convert to inches for a US product; reflectivity is
-    already in dBZ."""
-    if _is_qpe(product):
+    already in dBZ. The severe products read their spec off _SEVERE_TABLES."""
+    family = product_family(product)
+    if family in _SEVERE_TABLES:
+        t = _SEVERE_TABLES[family]
+        cmap = ListedColormap(t['colors'])
+        cmap.set_under((0, 0, 0, 0))
+        cmap.set_over(t['over'])
+        cmap.set_bad((0, 0, 0, 0))
+        scale = float(t['scale'])
+        return dict(
+            transform=(lambda a: a) if scale == 1.0 else (lambda a: a * scale),
+            cmap=cmap, norm=BoundaryNorm(t['bounds'], cmap.N),
+            bounds=t['bounds'], ticks=t['ticks'], cbar_label=t['label'],
+            mask_below=float(t['bounds'][0]), extend='max',
+        )
+    if family == 'qpe':
         cmap, norm = _make_qpe_cmap()
         return dict(
-            transform=lambda a: a * 0.0393701,        # mm -> inches
+            transform=lambda a: a * _MM_TO_IN,        # mm -> inches
             cmap=cmap, norm=norm, bounds=_QPE_BOUNDS,
             ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0],
             cbar_label='Precip accumulation (in)', mask_below=0.01, extend='max',
         )
     cmap, norm = _make_dbz_cmap()
+    label = ('Reflectivity at -10 °C (dBZ)'
+             if _resolve_product(product) == 'Reflectivity_-10C'
+             else 'Base Reflectivity (dBZ)')
     return dict(
         transform=lambda a: a, cmap=cmap, norm=norm, bounds=_DBZ_BOUNDS,
-        ticks=_DBZ_BOUNDS[::2], cbar_label='Base Reflectivity (dBZ)',
+        ticks=_DBZ_BOUNDS[::2], cbar_label=label,
         mask_below=5.0, extend='max',
     )
 
@@ -543,6 +708,29 @@ PRODUCT_ALIASES = {
     'qpe1h': 'MultiSensor_QPE_01H_Pass2',
     'qpe24h': 'MultiSensor_QPE_24H_Pass2',
     'qpe72h': 'MultiSensor_QPE_72H_Pass2',
+    'rot30': 'RotationTrack30min',
+    'rot60': 'RotationTrack60min',
+    'rot24h': 'RotationTrack1440min',
+    'rotml30': 'RotationTrackML30min',
+    'rotml60': 'RotationTrackML60min',
+    'rotml24h': 'RotationTrackML1440min',
+    'mesh': 'MESH',
+    'mesh60': 'MESH_Max_60min',
+    'mesh24h': 'MESH_Max_1440min',
+    'et18': 'EchoTop_18',
+    'et30': 'EchoTop_30',
+    'et50': 'EchoTop_50',
+    'et60': 'EchoTop_60',
+    'refl-10c': 'Reflectivity_-10C',
+    'vild': 'VIL_Density',
+    'ltgprob30': 'LightningProbabilityNext30minGrid',
+    # The name the backlog (and a reader) would guess; the directory is
+    # "...Grid" (see SEVERE_PRODUCTS).
+    'lightningprobabilitynext30min': 'LightningProbabilityNext30minGrid',
+    'nldn1': 'NLDN_CG_001min_AvgDensity',
+    'nldn5': 'NLDN_CG_005min_AvgDensity',
+    'nldn15': 'NLDN_CG_015min_AvgDensity',
+    'nldn30': 'NLDN_CG_030min_AvgDensity',
 }
 
 
@@ -550,11 +738,32 @@ def _resolve_product(p):
     return PRODUCT_ALIASES.get(p.lower(), p)
 
 
+# Filename pattern for one product's files in a listing. The level token is
+# a height ("00.50", "00.00") for everything but the lightning probability,
+# which is "scale_1" -- a numeric-only pattern would find no files at all.
+def _file_re(product):
+    return (rf'MRMS_{re.escape(product)}_(?:[\d.]+|[A-Za-z]+_\d+)'
+            rf'_\d{{8}}-\d{{6}}\.grib2\.gz')
+
+
 # --------------------------------------------------------------------------
 # Fetch
 # --------------------------------------------------------------------------
+def check_product_domain(product, domain=""):
+    """Raise ValueError when `product` is not published for `domain` -- the
+    lightning products off CONUS, rotation tracks over Alaska. Unlisted
+    products pass (nothing is known about them to refuse on)."""
+    doms = product_domains(product)
+    if doms is not None and (domain or "") not in doms:
+        title = PRODUCT_TITLE.get(_resolve_product(product), product)
+        where = ", ".join(d or "CONUS" for d in doms)
+        raise ValueError(f"MRMS {title} is not published for "
+                         f"{domain or 'CONUS'} (only: {where}).")
+
+
 def _product_base(product, domain=""):
     """URL of the directory holding `product` files for a domain ("" = CONUS)."""
+    check_product_domain(product, domain)
     return f"{NCEP_BASE}/{domain + '/' if domain else ''}{product}/"
 
 
@@ -564,8 +773,7 @@ def latest_mrms_url(product=DEFAULT_PRODUCT, domain=""):
     base = _product_base(product, domain)
     r = requests.get(base, timeout=25)
     r.raise_for_status()
-    names = re.findall(rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz',
-                       r.text)
+    names = re.findall(_file_re(product), r.text)
     if not names:
         raise RuntimeError(f"No MRMS files found at {base}")
     # Filenames sort chronologically (YYYYMMDD-HHMMSS), so the last is newest.
@@ -581,8 +789,7 @@ def recent_mrms_files(product, n, domain=""):
     base = _product_base(product, domain)
     r = requests.get(base, timeout=25)
     r.raise_for_status()
-    names = re.findall(rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz',
-                       r.text)
+    names = re.findall(_file_re(product), r.text)
     if not names:
         raise RuntimeError(f"No MRMS files found at {base}")
     names = sorted(set(names))[-n:]          # newest n, chronological
@@ -617,8 +824,7 @@ def mrms_files_near(product, times, domain="", limit=None):
     base = _product_base(product, domain)
     r = requests.get(base, timeout=25)
     r.raise_for_status()
-    names = sorted(set(re.findall(
-        rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz', r.text)))
+    names = sorted(set(re.findall(_file_re(product), r.text)))
     if not names:
         raise RuntimeError(f"No MRMS files found at {base}")
     stamped = [(nm, _parse_valid_time(nm)) for nm in names]
@@ -641,8 +847,7 @@ def nearest_mrms_url(product, when, domain=""):
     base = _product_base(product, domain)
     r = requests.get(base, timeout=25)
     r.raise_for_status()
-    names = sorted(set(re.findall(
-        rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz', r.text)))
+    names = sorted(set(re.findall(_file_re(product), r.text)))
     if not names:
         raise RuntimeError(f"No MRMS files found at {base}")
     best = min(names, key=lambda nm: abs(
@@ -668,7 +873,14 @@ def overlay_reflectivity(ax, extent, when=None, alpha=0.9, zorder=2.0,
     stay semi-transparent and heavy cores go nearly opaque -- so precip pops over a
     busy IR cloud-top colormap instead of washing it into a flat haze. Set
     `intensity_alpha=False` for a flat `alpha` everywhere. `min_dbz` overrides the
-    echo floor (default: the product's own mask_below, 5 dBZ for reflectivity)."""
+    echo floor (default: the product's own mask_below, 5 dBZ for reflectivity).
+
+    `product` can be any product this module lists -- a MESH swath, a rotation
+    track, NLDN density -- and paints in its own colortable over its own floor
+    (`min_dbz` is then in that product's display unit). The dBZ opacity ramp
+    applies to reflectivity only. This is the hook a NEXRAD site frame would
+    use to lay an MRMS field over its PPI: the axes' own projection is
+    honored, azimuthal-equidistant included."""
     try:
         product = _resolve_product(product)
         if when is not None:
@@ -695,7 +907,7 @@ def overlay_reflectivity(ax, extent, when=None, alpha=0.9, zorder=2.0,
         # ALPHA_LO*alpha and >=RAMP_TOP dBZ -> alpha, so a 45+ dBZ core is solid and
         # a 10 dBZ return is a faint tint. Falls back to flat alpha on older
         # matplotlib that rejects an array in QuadMesh.set_alpha.
-        if intensity_alpha and not _is_qpe(product):
+        if intensity_alpha and product_family(product) == 'dbz':
             ALPHA_LO, RAMP_TOP = 0.35, 45.0
             frac = np.clip((np.asarray(sub, dtype='float32') - floor)
                            / max(RAMP_TOP - floor, 1e-6), 0.0, 1.0)
@@ -723,19 +935,29 @@ def _parse_valid_time(filename):
 MRMS_CACHE_TTL_S = 6 * 3600   # match sat.py's fb_seviri_* slot-cache lifetime
 
 def download_and_unzip(url, workdir=None):
-    """Download the .grib2.gz and gunzip to a real .grib2 (cfgrib can't read .gz).
+    """Download one MRMS .grib2.gz into the slot cache and return its path.
+
+    The file stays GZIPPED on disk, as published -- the function's name is
+    history. read_mrms_field gunzips it in memory at decode time, a few
+    milliseconds a scan, and the .gz is the smaller file for every MRMS
+    product (the GRIB inside is already PNG-packed; gzip still trims 5-35%).
+    Every caller only ever hands this path back to read_mrms_field (directly
+    or through panel_frame_grid / render_from_grib), which reads a .grib2.gz
+    or a plain .grib2 alike. Unzipped entries an older build cached are
+    never returned again and age out with the sweep below.
 
     Slot-cached in the system temp dir (fb_mrms_<urlhash>_<name>) -- the same
     idea as sat.py's fb_seviri_* cache: MRMS filenames are immutable
     (product+level+timestamp), so re-renders, animation reruns, and satellite
-    loops whose frames time-match an already-fetched scan skip the network and
-    the gunzip entirely. The URL hash keeps same-named CONUS vs OCONUS-domain
-    (and iastate-archive) files apart. Entries older than 6 h are swept on each
-    call. `workdir` is accepted for back-compat but no longer used -- the cache
-    path is returned instead. Writes are staged to pid-suffixed temp names and
-    os.replace()'d, so parallel workers (anim ThreadPool, sat.py's per-frame
-    processes) can race on one scan and readers still only ever see a complete
-    file."""
+    loops whose frames time-match an already-fetched scan skip the network
+    entirely. The URL hash keeps same-named CONUS vs OCONUS-domain (and
+    iastate-archive) files apart. Entries older than 6 h are swept on each
+    call. `workdir` is accepted for back-compat but not used. Writes are staged
+    to a pid-suffixed temp name, checked to be a whole gzip stream (a cut-off
+    download would otherwise sit in the cache failing every read for six
+    hours), and os.replace()'d, so parallel workers (anim ThreadPool, sat.py's
+    per-frame processes) can race on one scan and readers still only ever see
+    a complete file."""
     cache_dir = tempfile.gettempdir()
     try:                                    # hygiene sweep (mirrors fetch_seviri's)
         now = time.time()
@@ -748,35 +970,33 @@ def download_and_unzip(url, workdir=None):
         pass
 
     base = os.path.basename(url)
-    if base.endswith('.gz'):
-        base = base[:-3]
     key = hashlib.sha1(url.encode()).hexdigest()[:8]
-    grib_path = os.path.join(cache_dir, f"fb_mrms_{key}_{base}")
+    gz_path = os.path.join(cache_dir, f"fb_mrms_{key}_{base}")
     try:
-        if os.path.getsize(grib_path) > 0:
+        if os.path.getsize(gz_path) > 0:
             log.info("MRMS cache hit: %s", base)
-            return grib_path
+            return gz_path
     except OSError:
         pass
 
-    gz_part = f"{grib_path}.gz.part{os.getpid()}"
-    grib_part = f"{grib_path}.part{os.getpid()}"
+    part = f"{gz_path}.part{os.getpid()}"
     try:
         with requests.get(url, timeout=60, stream=True) as r:
             r.raise_for_status()
-            with open(gz_part, 'wb') as f:
+            with open(part, 'wb') as f:
                 shutil.copyfileobj(r.raw, f)
-        with gzip.open(gz_part, 'rb') as fin, open(grib_part, 'wb') as fout:
-            shutil.copyfileobj(fin, fout)
-        os.replace(grib_part, grib_path)
+        if base.endswith('.gz'):
+            with gzip.open(part, 'rb') as fin:      # whole stream, or raise
+                while fin.read(1 << 20):
+                    pass
+        os.replace(part, gz_path)
     finally:
-        for p in (gz_part, grib_part):
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
-    return grib_path
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+    return gz_path
 
 
 # --------------------------------------------------------------------------
@@ -804,12 +1024,25 @@ def _silence_stderr():
         os.close(saved)
 
 
+def _grib_bytes(grib_path):
+    """(message bytes, was_gzipped) for a cached scan -- gunzipped in memory
+    when the file is the .grib2.gz as published (see download_and_unzip)."""
+    with open(grib_path, 'rb') as f:
+        raw = f.read()
+    if raw[:2] == b'\x1f\x8b':                 # gzip magic, whatever the name
+        return gzip.decompress(raw), True
+    return raw, False
+
+
 def read_mrms_field(grib_path):
     """Open the single-field MRMS GRIB2 and return (lon180, lat, data, varname).
 
+    `grib_path` is the .grib2.gz download_and_unzip caches, or a plain .grib2;
+    a gzipped file is gunzipped in memory, never onto the disk.
+
     lon180 is 1-D longitude normalized to -180..180 (MRMS stores 0..360 -> the
     same 'lon 0-360' trap that zonal-ized the GFS surface maps). lat is 1-D
-    (descending, north first). data is 2-D (lat, lon).
+    (descending, north first). data is 2-D (lat, lon), float32.
 
     Two roads to the same numbers. eccodes first, xarray/cfgrib as the fallback:
     on the CONUS composite (7000x3500) cfgrib takes 5.8 s and eccodes 0.24 s,
@@ -820,29 +1053,123 @@ def read_mrms_field(grib_path):
     what makes a live MRMS loop possible in the GUI panel at all (see
     panel_frames), and every caller of this function got it for free.
     """
-    got = _read_mrms_eccodes(grib_path)
+    msg, gzipped = _grib_bytes(grib_path)
+    got = _read_mrms_eccodes(msg)
     if got is not None:
         return got
-    with _silence_stderr():
-        ds = xr.open_dataset(
-            grib_path, engine='cfgrib',
-            backend_kwargs={'indexpath': ''},   # don't litter .idx next to a temp file
-        )
-    # MRMS composite is one field; cfgrib often names it 'unknown'. Take the
-    # first (only) data variable rather than hard-coding the name.
-    varname = list(ds.data_vars)[0]
-    da = ds[varname]
-
-    lat = ds['latitude'].values
-    lon = ds['longitude'].values
+    # cfgrib needs a real file: a gzipped scan is spilled to a temp .grib2
+    # for the length of the read only.
+    tmp = None
+    path = grib_path
+    if gzipped:
+        fd, tmp = tempfile.mkstemp(prefix="fb_mrms_read_", suffix=".grib2")
+        with os.fdopen(fd, 'wb') as f:
+            f.write(msg)
+        path = tmp
+    try:
+        with _silence_stderr():
+            ds = xr.open_dataset(
+                path, engine='cfgrib',
+                backend_kwargs={'indexpath': ''},   # don't litter .idx next to a temp file
+            )
+        # MRMS composite is one field; cfgrib often names it 'unknown'. Take
+        # the first (only) data variable rather than hard-coding the name.
+        varname = list(ds.data_vars)[0]
+        da = ds[varname]
+        lat = ds['latitude'].values
+        lon = ds['longitude'].values
+        data = np.asarray(da.values, dtype='float32')
+        ds.close()
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
     lon180 = np.where(lon > 180.0, lon - 360.0, lon)
-
-    data = np.asarray(da.values, dtype='float32')
     return lon180, lat, data, varname
 
 
-def _read_mrms_eccodes(grib_path):
+def _grib2_section(msg, number):
+    """The payload of GRIB2 section `number` (bytes after its 5-byte header),
+    or None. Walks the section lengths from the end of section 0."""
+    i = 16
+    n = len(msg)
+    while i + 5 <= n:
+        if msg[i:i + 4] == b'7777':
+            return None
+        length = int.from_bytes(msg[i:i + 4], 'big')
+        if length < 5:
+            return None
+        if msg[i + 4] == number:
+            return msg[i + 5:i + length]
+        i += length
+    return None
+
+
+def _png_values(msg, nvals, ref, bin_scale, dec_scale, bits):
+    """Decode a PNG-packed (template 5.41) GRIB2 field straight to float32.
+
+    Every MRMS 2D product is packed this way, and eccodes cannot unpack it as
+    float (only as double): a 0.005-degree rotation track is 98 million cells,
+    which as float64 is ~780 MB of transient array to make a 390 MB float32
+    one. Here the PNG comes out as its own 8/16-bit integers and each code maps
+    through a lookup table built in double precision -- exactly the
+    (R + X * 2^E) * 10^-D eccodes computes, cast once -- so the result is
+    bit-identical to eccodes' and the largest allocation is the float32 field
+    itself. 24/32-bit codes (lightning probability) are converted in row
+    chunks instead of through a table. None on anything unexpected.
+    """
+    png = _grib2_section(msg, 7)
+    if not png or png[:8] != b'\x89PNG\r\n\x1a\n':
+        return None
+    import io
+    import warnings
+    from PIL import Image
+    with warnings.catch_warnings():
+        # A 14000x7000 field trips Pillow's decompression-bomb WARNING
+        # (not its error, which is at twice that); it is not a bomb.
+        warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+        img = Image.open(io.BytesIO(png))
+        img.load()
+    if img.width * img.height != nvals:
+        return None
+    if img.mode in ('L', 'I;16', 'I;16B', 'I;16L', 'I'):
+        codes = np.asarray(img)
+    elif img.mode in ('RGB', 'RGBA') and bits in (24, 32):
+        px = np.asarray(img)
+        codes = None
+    else:
+        return None
+    del img
+    two_e = 2.0 ** int(bin_scale)
+    ten_d = 10.0 ** (-int(dec_scale))
+    if codes is not None:
+        if codes.dtype.kind not in 'ui' or codes.size == 0:
+            return None
+        top = int(codes.max())
+        if top >= (1 << 17) or codes.min() < 0:
+            return None
+        lut = ((ref + np.arange(top + 1, dtype='float64') * two_e)
+               * ten_d).astype('float32')
+        return lut[codes].reshape(-1)
+    out = np.empty(px.shape[0] * px.shape[1], dtype='float32')
+    rows = max(1, (1 << 22) // max(1, px.shape[1]))
+    k = 0
+    for r0 in range(0, px.shape[0], rows):
+        blk = px[r0:r0 + rows].astype('uint32')
+        x = (blk[..., 0] << 16) | (blk[..., 1] << 8) | blk[..., 2]
+        if bits == 32:
+            x = (x << 8) | blk[..., 3]
+        v = ((ref + x.astype('float64') * two_e) * ten_d).astype('float32')
+        out[k:k + v.size] = v.reshape(-1)
+        k += v.size
+    return out
+
+
+def _read_mrms_eccodes(grib):
     """read_mrms_field's fast path, or None to fall back to cfgrib.
+
+    `grib` is the message bytes (read_mrms_field has already gunzipped them)
+    or, for older callers, a path to a plain .grib2.
 
     Deliberately narrow: it handles the plain regular lat/lon grid every MRMS
     2D mosaic is published on, and bails on anything else rather than growing a
@@ -850,45 +1177,69 @@ def _read_mrms_eccodes(grib_path):
     header (linspace between the first and last grid point, so the endpoints
     are exact rather than accumulated) instead of asked for as
     distinctLatitudes/-Longitudes -- eccodes materializes the full per-cell
-    arrays to answer those, which costs more than decoding the field.
+    arrays to answer those, which costs more than decoding the field. The
+    values come off _png_values (float32 all the way) when the field is
+    PNG-packed with no bitmap, which is every MRMS product; eccodes' own
+    double-precision unpack is the fallback.
     """
     try:
         import eccodes as ec           # cfgrib's own dependency; already present
     except Exception:
         return None
     try:
-        with open(grib_path, 'rb') as f:
-            gid = ec.codes_grib_new_from_file(f)
-            if gid is None:
+        if isinstance(grib, (bytes, bytearray)):
+            msg = bytes(grib)
+        else:
+            with open(grib, 'rb') as f:
+                msg = f.read()
+        if msg[:4] != b'GRIB':
+            return None
+        gid = ec.codes_new_from_message(msg)
+        if gid is None:
+            return None
+        try:
+            if ec.codes_get(gid, 'gridType') != 'regular_ll':
                 return None
+            ni = int(ec.codes_get(gid, 'Ni'))
+            nj = int(ec.codes_get(gid, 'Nj'))
+            la1 = float(ec.codes_get(gid, 'latitudeOfFirstGridPointInDegrees'))
+            la2 = float(ec.codes_get(gid, 'latitudeOfLastGridPointInDegrees'))
+            lo1 = float(ec.codes_get(gid, 'longitudeOfFirstGridPointInDegrees'))
+            lo2 = float(ec.codes_get(gid, 'longitudeOfLastGridPointInDegrees'))
+            j_pos = int(ec.codes_get(gid, 'jScansPositively'))
+            i_neg = int(ec.codes_get(gid, 'iScansNegatively'))
             try:
-                if ec.codes_get(gid, 'gridType') != 'regular_ll':
-                    return None
-                ni = int(ec.codes_get(gid, 'Ni'))
-                nj = int(ec.codes_get(gid, 'Nj'))
-                la1 = float(ec.codes_get(gid, 'latitudeOfFirstGridPointInDegrees'))
-                la2 = float(ec.codes_get(gid, 'latitudeOfLastGridPointInDegrees'))
-                lo1 = float(ec.codes_get(gid, 'longitudeOfFirstGridPointInDegrees'))
-                lo2 = float(ec.codes_get(gid, 'longitudeOfLastGridPointInDegrees'))
-                j_pos = int(ec.codes_get(gid, 'jScansPositively'))
-                i_neg = int(ec.codes_get(gid, 'iScansNegatively'))
+                varname = ec.codes_get(gid, 'shortName')
+            except Exception:
+                varname = 'unknown'
+            # A bitmap means eccodes hands back missingValue where cfgrib
+            # hands back NaN. Nobody downstream distinguishes 'missing'
+            # from 'below threshold', but they DO all treat non-finite as
+            # no-data, so match cfgrib rather than leak a 9999 into a
+            # colortable lookup.
+            has_bitmap = bool(ec.codes_get(gid, 'bitmapPresent'))
+            miss = float(ec.codes_get(gid, 'missingValue')) if has_bitmap else None
+            vals = None
+            if (not has_bitmap
+                    and int(ec.codes_get(gid, 'dataRepresentationTemplateNumber')) == 41):
                 try:
-                    varname = ec.codes_get(gid, 'shortName')
-                except Exception:
-                    varname = 'unknown'
-                # A bitmap means eccodes hands back missingValue where cfgrib
-                # hands back NaN. Nobody downstream distinguishes 'missing'
-                # from 'below threshold', but they DO all treat non-finite as
-                # no-data, so match cfgrib rather than leak a 9999 into a
-                # colortable lookup.
-                has_bitmap = bool(ec.codes_get(gid, 'bitmapPresent'))
-                miss = float(ec.codes_get(gid, 'missingValue')) if has_bitmap else None
+                    vals = _png_values(
+                        msg, ni * nj,
+                        float(ec.codes_get(gid, 'referenceValue')),
+                        int(ec.codes_get(gid, 'binaryScaleFactor')),
+                        int(ec.codes_get(gid, 'decimalScaleFactor')),
+                        int(ec.codes_get(gid, 'bitsPerValue')))
+                except Exception as e:             # noqa: BLE001
+                    log.debug("PNG fast decode failed (%s); eccodes unpack.", e)
+                    vals = None
+            if vals is None:
                 vals = ec.codes_get_array(gid, 'values')
-            finally:
-                ec.codes_release(gid)
+        finally:
+            ec.codes_release(gid)
         if vals is None or vals.size != ni * nj:
             return None
         data = np.asarray(vals, dtype='float32').reshape(nj, ni)
+        del vals
         lat = np.linspace(la1, la2, nj)
         lon = np.linspace(lo1, lo2, ni)
         if j_pos:                      # south-to-north file -> north-first array
@@ -957,6 +1308,10 @@ MRMS_DOMAIN_BOUNDS = (
 # never has to invent detail, and small enough that a 12-frame loop is ~140 MB
 # of RGBA rather than 1.2 GB of full-resolution mosaic.
 PANEL_MAX_PX = 3_000_000
+# Cells a rendered (matplotlib) frame keeps. Above every 0.01-degree crop --
+# the full CONUS composite is 7000x3500 = 24.5 M before the region crop and
+# ~15.5 M after it -- so only the 0.005-degree rotation tracks ever pool.
+RENDER_MAX_PX = 16_000_000
 # Decoded panel frames kept across refreshes, in bytes. The auto-reload tick is
 # 5 minutes and MRMS publishes every ~2, so a refresh finds most of its loop
 # already here and pays for the two or three scans that are actually new.
@@ -992,12 +1347,12 @@ def _panel_palette(product):
     Row 0 of the table is the transparent 'below the first bound' row, so the
     bin index searchsorted returns IS the row index. The tables themselves are
     _DBZ_* / _QPE_*, i.e. the same ones the rendered products use -- the panel
-    and the PNG it previews must not be two different colortables.
+    and the PNG it previews must not be two different colortables. A family
+    with an over color gets it as one more row past the last bin, the same
+    point its colorbar's extend='max' end wears.
     """
-    if _is_qpe(product):
-        bounds, colors, scale = _QPE_BOUNDS, _QPE_COLORS, 0.0393701   # mm -> in
-    else:
-        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS + [_DBZ_OVER], 1.0
+    bounds, colors, over, scale = _family_table(product_family(product))
+    colors = list(colors) + ([over] if over else [])
     table = np.zeros((len(colors) + 1, 4), dtype=np.uint8)
     for i, hexc in enumerate(colors):
         h = hexc.lstrip('#')
@@ -1009,11 +1364,12 @@ def colorize_field(sub, product=DEFAULT_PRODUCT):
     """A cropped MRMS field -> (H, W, 4) uint8 RGBA in the product's colortable.
 
     Anything under the first bound -- including the -999 / -99 no-coverage
-    sentinels and any NaN -- comes out fully transparent, which is what lets
-    the panel drape this straight over its basemap. Values above the last bound
-    take the over color: black for reflectivity (_DBZ_OVER, a row of its own at
-    the end of the table), the top color for QPE -- each matching its
-    colorbar's extend='max' point.
+    sentinels, the severe products' -1 / -3 / -99900 ones, and any NaN --
+    comes out fully transparent, which is what lets the panel drape this
+    straight over its basemap. Values above the last bound take the over
+    color: black for reflectivity (_DBZ_OVER, a row of its own at the end of
+    the table), the family's own over color for the severe products, the top
+    color for QPE -- each matching its colorbar's extend='max' point.
     """
     bounds, table, scale = _panel_palette(product)
     v = np.asarray(sub, dtype='float32')
@@ -1267,6 +1623,14 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
 
     lon180, lat, data, varname = read_mrms_field(grib_path)
     sub_lon, sub_lat, sub = crop_region(lon180, lat, data, extent)
+    del data
+    # The rotation tracks are on a 0.005-degree grid: a CONUS crop is ~60 M
+    # cells, four times the composite's, and a figure that size is a gigabyte
+    # of pcolormesh for a 12-inch plate. Block-max pooling (the panel's own,
+    # see _pool_to_budget) keeps every swath at its peak value; the 0.01-degree
+    # products are all under the budget and render exactly as before.
+    sub_lon, sub_lat, sub = _pool_to_budget(sub_lon, sub_lat, sub,
+                                            max_px=RENDER_MAX_PX)
 
     # Unit transform (mm->in for QPE), then mask no-coverage / sub-threshold /
     # non-finite so only real echoes/accumulation paint over the dark bed.
@@ -1298,7 +1662,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     # [] and we fall back to the flat product mesh.
     winter_types = []
     painted = []
-    if _want_winter(winterize) and not _domain:
+    if _want_winter(winterize) and not _domain and _winterizable(product):
         pt = ptype if (ptype and ptype[0] is not None) else fetch_hrrr_ptype(extent)
         painted = _paint_winterized(ax, sub_lon, sub_lat, sub, product, style, pt)
         winter_types = [n for n in painted if n != 'rain']
@@ -1575,7 +1939,7 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
     # worker via the pool initializer, and with the sequential fallback directly).
     global _WORKER_PTYPE
     ptype = None
-    if _want_winter(winterize) and not domain:
+    if _want_winter(winterize) and not domain and _winterizable(product):
         ptype = fetch_hrrr_ptype(_extent)
     _WORKER_PTYPE = ptype
 

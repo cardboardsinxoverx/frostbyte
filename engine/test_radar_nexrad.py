@@ -48,8 +48,13 @@ def test_product_menu_is_the_cod_table():
 
 def test_every_menu_code_has_a_product_entry_and_style():
     menu_codes = [c for _sec, entries in rn.PRODUCT_MENU for c, _ in entries]
-    assert sorted(menu_codes) == sorted(rn.PRODUCTS)
-    for code in menu_codes:
+    # The TDWRs' own codes are not on COD's menu: the tilt buttons reach
+    # them at a T site (nexrad_sites.site_product).
+    assert sorted(menu_codes) == sorted(c for c in rn.PRODUCTS
+                                        if c not in rn.TDWR_CODES)
+    assert {rn.site_product("TATL", c) for c in menu_codes} - {None} \
+        == set(rn.TDWR_CODES) | {"NVW"}
+    for code in menu_codes + list(rn.TDWR_CODES):
         style = rn.product_style(code)
         if style['key'] in ('vad', 'hhc'):
             assert style['cmap'] is None       # legend/wall, not a colorbar

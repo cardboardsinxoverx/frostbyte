@@ -1,0 +1,429 @@
+"""Storm attributes on the NEXRAD pane (nexrad_storms), the TDWRs, and the
+AWS second opinion on a listing.
+
+The saved Level III samples (engine/testdata/level3) are real files off the
+Unidata feed:
+
+  KTLX 2022-05-03 00:52Z  NST, NMD, NHI, NTV, EET of one volume -- the
+                          Seminole, OK storm (cell K2) with its TVS, from the
+                          last month the feed still carried NHI and NTV
+  KTLX 2026-09-20 23:28Z  NST and NMD as the feed sends them now
+  TLAS 2026-09-24 01:49Z  a TDWR's TV0 (Las Vegas)
+"""
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
+import json
+import math
+import os
+from datetime import datetime, timezone
+
+import numpy as np
+import pytest
+
+import nexrad_sites
+import nexrad_storms as ns
+import radar_nexrad as rn
+
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata",
+                    "level3")
+
+
+def _l3(site, code, stamp):
+    return os.path.join(DATA, f"Level3_{site}_{code}_{stamp}.nids")
+
+
+@pytest.fixture(scope="module")
+def tlx22():
+    parts = {c: ns.decode(_l3("TLX", c, "20220503_0052"))
+             for c in ("NST", "NMD", "NHI", "NTV")}
+    eet = rn.read_level3(_l3("TLX", "EET", "20220503_0052"))
+    return parts, eet
+
+
+@pytest.fixture(scope="module")
+def vol22(tlx22):
+    parts, eet = tlx22
+    return ns.volume(parts, parts["NST"]["lat"], parts["NST"]["lon"],
+                     icao="KTLX", eet=eet)
+
+
+def _cell(body, cid):
+    return next(c for c in body["cells"] if c["id"] == cid)
+
+
+# --------------------------------------------------------------------------
+# Decode
+# --------------------------------------------------------------------------
+def test_nst_gives_each_cell_its_track_motion_and_max_dbz(tlx22):
+    nst = tlx22[0]["NST"]
+    assert nst["code"] == "NST"
+    assert nst["valid"] == datetime(2022, 5, 3, 0, 52, 31, tzinfo=timezone.utc)
+    cells = {c["id"]: c for c in nst["items"]}
+    assert len(cells) == 22             # "NUMBER OF STORM CELLS 22"
+    k2 = cells["K2"]
+    # 104 deg / 27 nm in the table is (48.75, -12.25) km on the plane.
+    assert (k2["x"], k2["y"]) == (48.75, -12.25)
+    assert math.degrees(math.atan2(k2["x"], k2["y"])) % 360 == \
+        pytest.approx(104, abs=1)
+    assert math.hypot(k2["x"], k2["y"]) / 1.852 == pytest.approx(27, abs=0.6)
+    assert (k2["dir_from"], k2["spd_kt"]) == (252.0, 23.0)
+    assert (k2["dbz"], k2["dbz_hgt_kft"]) == (64, 18.9)
+    assert len(k2["past"]) == 9 and len(k2["fcst"]) == 3
+    assert k2["fcst"][0] == [59.0, -9.0]
+    # The first forecast step is 15 minutes of the stated motion.
+    step = math.hypot(k2["fcst"][0][0] - k2["x"], k2["fcst"][0][1] - k2["y"])
+    assert step == pytest.approx(23 * ns.KT_TO_KMMIN * 15, rel=0.1)
+    # A cell NST has only just found has no motion yet.
+    assert cells["A6"]["new"] and "dir_from" not in cells["A6"]
+
+
+def test_nmd_names_rank_low_level_storm_and_tvs(tlx22):
+    mesos = {m["id"]: m for m in tlx22[0]["NMD"]["items"]}
+    assert set(mesos) == {"924", "995", "58", "913", "795", "914", "717",
+                          "833", "98"}
+    m = mesos["924"]
+    assert (m["rank"], m["low"], m["storm_id"], m["tvs"]) == (9, True, "K2",
+                                                              True)
+    assert m["radius_km"] == 1.25 and not m["elevated"]
+    assert mesos["913"]["elevated"]
+    assert (mesos["995"]["dir_from"], mesos["995"]["spd_kt"]) == (300.0, 60.0)
+    assert "dir_from" not in mesos["924"]           # blank MOTION column
+    assert mesos["58"]["tvs"] is False and mesos["58"]["msi"] == 4821
+    assert len(mesos["995"]["past"]) == 5
+
+
+def test_nhi_and_ntv_still_decode(tlx22):
+    hail = tlx22[0]["NHI"]["items"]
+    assert (hail["K2"]["posh"], hail["K2"]["poh"], hail["K2"]["hail_in"]) \
+        == (90, 100, 2.0)
+    assert hail["X4"]["hail_text"] == "<0.50" and hail["X4"]["hail_in"] == 0.5
+    assert hail["B6"]["posh"] is None and hail["B6"]["hail_text"] == ""
+    tvs = tlx22[0]["NTV"]["items"]
+    assert len(tvs) == 7 and all(not t["etvs"] for t in tvs)
+    assert [t["storm_id"] for t in tvs].count("N5") == 3
+    assert tvs[0]["storm_id"] == "K2"
+
+
+def test_the_live_feed_format_decodes_too():
+    nst = ns.decode(_l3("TLX", "NST", "20260920_2328"))
+    nmd = ns.decode(_l3("TLX", "NMD", "20260920_2328"))
+    cells = {c["id"]: c for c in nst["items"]}
+    assert len(cells) == 17
+    assert (cells["I5"]["dir_from"], cells["I5"]["spd_kt"]) == (263.0, 36.0)
+    assert cells["I5"]["dbz"] > 0 and cells["D6"]["new"]
+    (m,) = nmd["items"]
+    assert (m["id"], m["rank"], m["storm_id"], m["tvs"]) == ("334", 5, "U4",
+                                                             False)
+
+
+def test_a_scan_is_not_a_storm_product():
+    with pytest.raises(ValueError):
+        ns.decode(_l3("TLX", "EET", "20220503_0052"))
+
+
+# --------------------------------------------------------------------------
+# The volume
+# --------------------------------------------------------------------------
+def test_the_volume_merges_hail_meso_tvs_and_tops_onto_the_cells(vol22):
+    assert vol22["have"] == ["NST", "NMD", "NHI", "NTV", "EET"]
+    assert vol22["valid"].startswith("2022-05-03T00:52:31")
+    k2 = _cell(vol22, "K2")
+    assert (k2["posh"], k2["meso_rank"], k2["meso_low"], k2["tvs"]) == \
+        (90, 9, True, True)
+    assert 45 <= k2["top_kft"] <= 60
+    assert k2["lat"] == pytest.approx(35.22, abs=0.02)
+    assert k2["lon"] == pytest.approx(-96.74, abs=0.02)
+    # A cell with no meso and no TVS says so.
+    v5 = _cell(vol22, "V5")
+    assert "meso_rank" not in v5 and v5["tvs"] is False
+    json.dumps(vol22)                   # what the lane writes
+
+
+def test_the_mdas_tvs_flag_marks_a_cell_without_ntv(tlx22):
+    """NTV has been off the feed since 2022: the TVS column comes from NMD."""
+    parts, _eet = tlx22
+    body = ns.volume({"NST": parts["NST"], "NMD": parts["NMD"]},
+                     35.333, -97.278, icao="KTLX")
+    assert body["have"] == ["NST", "NMD"]
+    assert _cell(body, "K2")["tvs"] and _cell(body, "R4")["tvs"]
+    assert not _cell(body, "N5")["tvs"] or _cell(body, "N5").get("meso_rank")
+    assert "posh" not in _cell(body, "K2") and "top_kft" not in _cell(body,
+                                                                       "K2")
+
+
+def test_table_rows_lead_with_the_worst_and_sort_as_numbers(vol22):
+    rows = ns.table_rows(vol22)
+    assert rows[0][:2] == ["K2", "64"] and rows[0][8] == "TVS"
+    cols = dict(zip(ns.TABLE_COLUMNS, rows[0]))
+    assert cols["Motion"] == "252° 23 kt" and cols["Az/Ran"] == "104°/27 nm"
+    keys = dict(zip(ns.TABLE_COLUMNS,
+                    (k for _t, k in ns.cell_row(_cell(vol22, "A6")))))
+    assert keys["Motion"] is None and keys["dBZ max"] == 55.0
+
+
+# --------------------------------------------------------------------------
+# Geometry and arrivals
+# --------------------------------------------------------------------------
+def test_the_plane_round_trips():
+    for x, y in ((0.0, 0.0), (48.75, -12.25), (-300.0, 250.0)):
+        la, lo = ns.xy_to_latlon(35.333, -97.278, x, y)
+        bx, by = ns.latlon_to_xy(35.333, -97.278, la, lo)
+        assert (float(bx), float(by)) == pytest.approx((x, y), abs=1e-6)
+    # 111.2 km north is a degree of latitude.
+    la, lo = ns.xy_to_latlon(35.0, -97.0, 0.0, 111.195)
+    assert (float(la), float(lo)) == pytest.approx((36.0, -97.0), abs=1e-3)
+
+
+def test_arrivals_follow_the_cells_motion():
+    """Due east at 30 kt from the radar: a town 20 km east is 21.6 minutes
+    off, one 20 km east and 5 km north is reached too, one 20 km north is
+    not in the path, and one behind the cell never is."""
+    cell = {"id": "Z9", "x": 0.0, "y": 0.0, "dir_from": 270.0,
+            "spd_kt": 30.0}
+    lat0, lon0 = 35.0, -97.0
+    pts = [(20.0, 0.0), (20.0, 5.0), (0.0, 20.0), (-20.0, 0.0), (200.0, 0.0)]
+    lats, lons = ns.xy_to_latlon(lat0, lon0, [p[0] for p in pts],
+                                 [p[1] for p in pts])
+    names = ["east", "east-north", "north", "behind", "too far"]
+    got = ns.arrivals(cell, lat0, lon0, names, lats, lons,
+                      valid="2026-09-24T18:00:00+00:00")
+    assert [e["name"] for e in got] == ["east", "east-north"]
+    assert got[0]["eta_min"] == pytest.approx(20.0 / (30 * ns.KT_TO_KMMIN),
+                                              abs=0.1)
+    assert got[1]["miss_km"] == pytest.approx(5.0, abs=0.1)
+    assert got[0]["at"].startswith("2026-09-24T18:21")
+    assert ns.eta_text(got[0]) == "in 22 min (18:21Z)"
+    # Every place ahead, hit or not, for the saved ones.
+    near = ns.arrivals(cell, lat0, lon0, names, lats, lons, only_hits=False)
+    north = next(e for e in near if e["name"] == "north")
+    assert north["eta_min"] == 0 and not north["hit"]   # abreast right now
+    assert ns.eta_text(north) == "passes 20 km off, closest now"
+    assert "behind" not in [e["name"] for e in near]
+    lats2, lons2 = ns.xy_to_latlon(lat0, lon0, [30.0], [15.0])
+    (e,) = ns.arrivals(cell, lat0, lon0, ["home"], lats2, lons2,
+                       only_hits=False)
+    assert not e["hit"] and e["miss_km"] == pytest.approx(15.0, abs=0.1)
+    assert ns.eta_text(e).startswith("passes 15 km off, closest in 32 min")
+    # A new cell has no motion and no arrivals.
+    assert ns.arrivals({"id": "N1", "x": 0, "y": 0, "new": True}, lat0, lon0,
+                       names, lats, lons) == []
+
+
+def test_the_seminole_storm_reaches_seminole(vol22):
+    """K2 at 00:52Z: the gazetteer's towns ahead of it within the hour."""
+    import nexrad_overlay
+    towns = nexrad_overlay.gazetteer()
+    if towns is None:
+        pytest.skip("no town gazetteer in this checkout")
+    got = ns.town_arrivals(_cell(vol22, "K2"), vol22["lat"], vol22["lon"],
+                           towns, valid=vol22["valid"])
+    assert got and got[0]["name"] == "Seminole"
+    assert 5 <= got[0]["eta_min"] <= 15
+
+
+def test_saved_places_are_the_location_watches(tmp_path, monkeypatch):
+    import location_watch
+    store = tmp_path / "watches.json"
+    store.write_text(json.dumps({"watches": [
+        {"name": "Home", "lat": 34.12, "lon": -84.85, "rules": []},
+        {"name": "broken"}]}))
+    monkeypatch.setattr(location_watch, "STORE", str(store))
+    assert ns.saved_places() == [("Home", 34.12, -84.85)]
+
+
+def test_frame_geo_reads_the_window_off_the_frame_name():
+    """render_ppi's simple frame: x spans +-view_km * aspect over the whole
+    width and the top edge is +view_km, whatever the bar adds at the foot."""
+    f = "/c/panel/KTLX/N0B/ktlx_n0b_20260924_0100_w_r300_a1p5_p650_vcp_L_ovm.png"
+    kpp, x0, y0 = ns.frame_geo(f, 1950)
+    assert kpp == pytest.approx(2 * 300 * 1.5 / 1950)
+    assert x0 == 975.0 and y0 == pytest.approx(300 / kpp)
+    kpp, x0, y0 = ns.frame_geo("kffc_n0b_20260924_0100_w_r300_vcp_L.png", 1300)
+    assert kpp == pytest.approx(600 / 1300)
+    assert ns.frame_geo("kffc_n0b_20260924_0100_w_vcp_L.png", 1300) is None
+    # And it is the slot radar_nexrad names.
+    path = rn.panel_frame_path("KTLX", "N0B", datetime(2026, 9, 24, 1, 0),
+                               True, view_km=300, aspect=2.0, pane_h=650,
+                               overlay=True, vector_map=True)
+    assert ns.frame_geo(path, 2600)[0] == pytest.approx(2 * 300 * 2.0 / 2600)
+
+
+# --------------------------------------------------------------------------
+# The lane
+# --------------------------------------------------------------------------
+def test_the_lane_writes_a_volume_per_scan_and_replays_them(monkeypatch,
+                                                            tmp_path):
+    said = []
+    monkeypatch.setattr(ns, "_say", lambda tag, *p: said.append(
+        (tag, " ".join(map(str, p)))))
+    monkeypatch.setattr(ns, "storms_dir", lambda icao: str(tmp_path))
+    listed = {c: [(f"Level3_TLX_{c}_20220503_0052.nids", f"u/{c}")]
+              for c in ("NST", "NMD", "NHI", "NTV", "EET")}
+    asked = []
+
+    def fake_list(icao, code, n, max_days=4):
+        asked.append((code, max_days))
+        return listed[code]
+    fetched = []
+
+    def fake_download(url, fname, icao, code, timeout=60):
+        fetched.append(code)
+        return os.path.join(DATA, fname)
+    monkeypatch.setattr(rn, "recent_nexrad_files", fake_list)
+    monkeypatch.setattr(rn, "download_nids", fake_download)
+    monkeypatch.setattr(rn, "_prune_cache", lambda *a, **k: None)
+
+    assert ns.panel("KTLX", 6) == 1
+    tag, text = said[0]
+    assert tag == "STORMS_VOLUME" and text.startswith("2022-05-03T00:52")
+    body = ns.read_volume(text.split(" ", 1)[1])
+    assert body["have"] == ["NST", "NMD", "NHI", "NTV", "EET"]
+    assert said[-1] == ("STORMS_DONE", "1")
+    # The retired two are asked one day back only.
+    assert ("NHI", 1) in asked and ("NTV", 1) in asked
+    # A second run replays the volume without fetching a thing.
+    said.clear()
+    fetched.clear()
+    assert ns.panel("KTLX", 6) == 1 and not fetched
+
+
+def test_the_lane_says_when_there_is_nothing(monkeypatch):
+    said = []
+    monkeypatch.setattr(ns, "_say", lambda tag, *p: said.append(
+        (tag, " ".join(map(str, p)))))
+    monkeypatch.setattr(rn, "recent_nexrad_files",
+                        lambda icao, code, n, max_days=4: [])
+    assert ns.panel("KTLX", 6) == 0
+    assert said[0][0] == "STORMS_ERROR" and "NST" in said[0][1]
+
+    def dead(icao, code, n, max_days=4):
+        raise rn.FeedUnreachable("HTTP 503")
+    monkeypatch.setattr(rn, "recent_nexrad_files", dead)
+    said.clear()
+    assert ns.panel("KTLX", 6) == 0
+    assert "not answering" in said[0][1] and said[-1] == ("STORMS_DONE", "0")
+
+
+# --------------------------------------------------------------------------
+# TDWRs
+# --------------------------------------------------------------------------
+def test_the_tdwrs_are_sites_with_their_own_products():
+    assert len(nexrad_sites.TDWR_SITES) == 45
+    assert all(k in nexrad_sites.SITES for k in nexrad_sites.TDWR_SITES)
+    assert nexrad_sites.site3("TATL") == "ATL"
+    assert nexrad_sites.resolve("atl") == "TATL"
+    # A shared three letters goes to the radar on the feed.
+    assert nexrad_sites.resolve("FLL") == "TFLL"
+    assert nexrad_sites.resolve("GLD") == "KGLD"
+    sp = nexrad_sites.site_product
+    assert sp("TATL", "N0B") == "TZ0" and sp("TATL", "N3B") == "TZL"
+    assert sp("TATL", "N0G") == "TV0" and sp("TATL", "NVW") == "NVW"
+    assert sp("TATL", "N0C") is None and sp("TATL", "TZL") == "TZL"
+    assert sp("KFFC", "N0B") == "N0B" and sp("KFFC", "TZL") is None
+    for code in nexrad_sites.TDWR_CODES:
+        assert code in rn.PRODUCTS and rn.product_style(code)["cmap"]
+
+
+def test_a_tdwr_velocity_scan_decodes_in_knots():
+    d = rn.read_level3(_l3("LAS", "TV0", "20260924_0149"))
+    assert d["kind"] == "radial"
+    assert d["rng"][-1] == pytest.approx(90.0)      # 48 nm
+    # 44.5 m/s is the product's top code; drawn on the knots scale.
+    assert float(np.nanmax(np.abs(d["data"]))) <= 44.5 * rn.MS_TO_KT + 0.01
+
+
+def test_the_panel_says_what_a_tdwr_does_not_make(monkeypatch):
+    said = []
+    monkeypatch.setattr(rn, "_say", lambda tag, *p: said.append(
+        (tag, " ".join(map(str, p)))))
+    monkeypatch.setattr(rn, "recent_nexrad_files",
+                        lambda *a, **k: pytest.fail("listed a product the "
+                                                    "radar does not make"))
+    assert rn.panel("TATL", "N0C", 6) == 0
+    assert "TDWR" in said[0][1] and "N0C" in said[0][1]
+    said.clear()
+    assert rn.panel("KFFC", "TZL", 6) == 0
+    assert "WSR-88D" in said[0][1]
+
+
+def test_a_tdwr_tilt_button_loads_its_own_product(monkeypatch):
+    asked = []
+    monkeypatch.setattr(rn, "_say", lambda *a: None)
+
+    def fake_list(icao, code, n, max_days=4):
+        asked.append(code)
+        return []
+    monkeypatch.setattr(rn, "recent_nexrad_files", fake_list)
+    rn.panel("TATL", "N0B", 6)
+    rn.panel("TATL", "N3B", 6)
+    assert asked == ["TZ0", "TZL"]
+
+
+# --------------------------------------------------------------------------
+# The AWS second opinion
+# --------------------------------------------------------------------------
+class _Resp:
+    def __init__(self, status, text=""):
+        self.status_code = status
+        self.text = text
+
+
+def test_aws_lists_a_day_the_thredds_way(monkeypatch):
+    pages = [
+        "<Key>ATL_TV0_2026_09_24_19_10_05</Key><Key>ATL_TV0_2026_09_24_19_10_"
+        "34</Key><NextContinuationToken>abc</NextContinuationToken>",
+        "<Key>ATL_TV0_2026_09_24_19_11_34</Key>",
+    ]
+    seen = []
+
+    def fake_get(url, params=None, timeout=30):
+        seen.append(dict(params))
+        return _Resp(200, pages[len(seen) - 1])
+    monkeypatch.setattr(rn.requests, "get", fake_get)
+    got = rn._aws_day_files("TV0", "TATL", "20260924")
+    assert [f for f, _u in got] == ["Level3_ATL_TV0_20260924_1910.nids",
+                                    "Level3_ATL_TV0_20260924_1911.nids"]
+    # Two scans in one minute keep the later.
+    assert got[0][1].endswith("/ATL_TV0_2026_09_24_19_10_34")
+    assert seen[0]["prefix"] == "ATL_TV0_2026_09_24"
+    assert seen[1]["continuation-token"] == "abc"
+    assert rn._parse_valid(got[1][0]).minute == 11
+
+
+def test_an_empty_thredds_day_asks_aws_and_a_dead_one_does_not(monkeypatch):
+    monkeypatch.setattr(rn, "_day_files", lambda code, icao, day: [])
+    monkeypatch.setattr(rn, "_aws_day_files", lambda code, icao, day: [
+        (f"Level3_ATL_TZL_{day}_0100.nids", "u")])
+    got = rn.recent_nexrad_files("TATL", "TZL", 2)
+    assert len(got) == 2
+    asked = []
+
+    def dead(code, icao, day):
+        raise rn.FeedUnreachable("HTTP 503")
+    monkeypatch.setattr(rn, "_day_files", dead)
+    monkeypatch.setattr(rn, "_aws_day_files",
+                        lambda *a: asked.append(a) or [])
+    with pytest.raises(rn.FeedUnreachable):
+        rn.recent_nexrad_files("TATL", "TZL", 2)
+    assert not asked
+    # And AWS failing is only "nothing there".
+    monkeypatch.setattr(rn, "_day_files", lambda code, icao, day: [])
+
+    def boom(*a):
+        raise OSError("no route")
+    monkeypatch.setattr(rn, "_aws_day_files", boom)
+    assert rn.recent_nexrad_files("TATL", "TZL", 2) == []
+
+
+def test_cod_has_no_tdwr_link():
+    import nexrad_tools
+    assert nexrad_tools.cod_link("TATL", "N0B") is None
+    assert nexrad_tools.cod_link("KFFC", "N0B")

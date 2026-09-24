@@ -214,6 +214,43 @@ try:
 except Exception:
     fb_recipes = None
 try:
+    import fb_user_products
+except Exception:
+    fb_user_products = None
+
+# MY PRODUCTS (fb_user_products): formula charts the reader defined, listed
+# on the forecast Charts picker under their own group. The mark keeps a
+# reader's "850 mb Temperature" from ever colliding with the built-in label
+# of the same name in _FCST_CMD. Module-level, not methods, so the stand-in
+# hosts the tests build from WeatherLauncherApp's own methods (test_fan_rota,
+# test_codmodels_host) reach them without being told their names.
+USER_PRODUCT_MARK = "✎ "
+
+
+def user_fcst_items():
+    """{picker label: stored record} for every saved My Product."""
+    if fb_user_products is None:
+        return {}
+    try:
+        return {USER_PRODUCT_MARK + p["name"]: p
+                for p in fb_user_products.list_products()}
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def user_fcst_args(label):
+    """The options that follow forecast_maps' 'user' subcommand for a My
+    Products label, [] for any other label. --user-rev is the definition's
+    fingerprint: it goes into the fan / frame key, so an edited product is
+    a new chart rather than one answering from frames of the old recipe."""
+    rec = user_fcst_items().get(label) if str(label).startswith(
+        USER_PRODUCT_MARK) else None
+    if rec is None:
+        return []
+    return fb_user_products.command_args(rec)[1:]
+
+
+try:
     import fb_updates
 except Exception:
     fb_updates = None
@@ -2700,6 +2737,7 @@ SCRIPT_FILES = {
     "radar": "engine/radar_mrms.py",
     "radar_world": "engine/radar_world.py",
     "radar_nexrad": "engine/radar_nexrad.py",
+    "nexrad_storms": "engine/nexrad_storms.py",
     "main_cli": "products/frostbyte.py",
     "fcst_meteogram": "products/forecast_meteogram.py",
     "obs_meteogram": "products/obs_meteogram.py",
@@ -3902,6 +3940,16 @@ MODEL_CANNOT["GEFS Ensemble"] |= frozenset({"rh300"})
 for _m in ("ICON", "GDPS", "RDPS"):
     MODEL_CANNOT[_m] |= DUST_CMDS
 del _m
+# THE MET OFFICE'S GLOBAL MODEL, a row of its own because it splits every one
+# of the sets above differently. It is a global like the rest -- no profile
+# stack, no resolved convection -- and posts no ceiling. But it DOES post a
+# screen-level visibility and a 10 m gust, so the fog and gust charts draw;
+# its convective rain comes only as an instantaneous RATE, so there is no
+# convective total; and the dust pair is our gap, as on the three above
+# (forecast_maps _DUST_NO_KINDS). Checked against the bucket, 2026-09-24.
+MODEL_CANNOT["UKMET"] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                         | HRRR_FIELD_CMDS | CEIL_CMDS | CPRECIP_CMDS
+                         | DUST_CMDS)
 
 # THE SEASONAL MODEL, which ends up with the shortest gap list of any global
 # on this row -- not what a 1 degree model looks like from the outside. Three
@@ -3943,7 +3991,7 @@ MODEL_CANNOT["ECMWF AIFS Ensemble"] = MODEL_CANNOT["ECMWF AIFS"]
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
-                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
+                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "UKMET", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
                     "ECMWF AIFS", "ECMWF Ensemble", "ECMWF AIFS Ensemble",
                     "RRFS Ensemble", "HREF",
@@ -4050,6 +4098,13 @@ GAP_WHY_PAIR = {
         "data posts that as separate rain and snow parts this suite does not "
         "read — the gap is ours as much as the feed's. Its total precip "
         "charts all draw.",
+    # ...and the UKMET, which posts its convective rain as an instantaneous
+    # rate and never as an accumulation. "Does not carry" would be untrue
+    # about it too.
+    ("cprecip", "UKMET"):
+        "{product} is a convective precipitation TOTAL, and the Met Office's "
+        "open data posts convective rain only as an instantaneous rate, "
+        "never accumulated. Its total precip charts all draw.",
     # THE ECMWF'S HABOOB is the one haboob gap that is not about the gust:
     # the IFS posts 10fg and its plain dust chart draws. What it has none of
     # is a reflectivity for the storm-proximity gate, which is what
@@ -4075,7 +4130,7 @@ _DUST_OURS = ("{product} is gated on the run's own surface gust, and the "
               "suite has no road to on that feed is the rest of the set the "
               "dust charts need beside it, so the gap is ours and not the "
               "model's.")
-for _m in ("ICON", "GDPS", "RDPS"):
+for _m in ("ICON", "GDPS", "RDPS", "UKMET"):
     for _c in DUST_CMDS:
         GAP_WHY_PAIR[(_c, _m)] = _DUST_OURS
 del _m, _c
@@ -4315,7 +4370,7 @@ US_OCONUS_SECTORS = {
 # Hawaii at the top of the list, which is what these sectors were added for).
 # Everything else in the model row is CONUS-gridded, and the engine refuses
 # it in words -- see forecast_maps._apply_sector.
-US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "UKMET", "GEFS Ensemble",
                     "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
                     "ECMWF Ensemble", "ECMWF AIFS Ensemble",
                     "FrostByte Blend")
@@ -13830,6 +13885,80 @@ class AddWatchDialog(QDialog):
         ManageWatchesDialog(self).exec()
 
 
+class WatchAlertPrefsDialog(QDialog):
+    """Which NWS alerts over a watched point raise a notification: by kind
+    (the last word of the event), by NWS severity, or by name. Any one match
+    is enough. The app polls while it is open; the hourly cron, when
+    enabled, covers the time it is closed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("NWS alerts at watched points")
+        self.resize(520, 340)
+        import location_watch as lw
+        self._lw = lw
+        prefs = lw.alert_prefs()
+        g = QGridLayout(self)
+        row = 0
+        self.enabled = _switch("Notify when an NWS alert covers a watched point")
+        self.enabled.setChecked(prefs["enabled"])
+        g.addWidget(self.enabled, row, 0, 1, 5); row += 1
+        g.addWidget(QLabel("Any"), row, 0)
+        self.kind_boxes = {}
+        plural = {"Watch": "Watches", "Advisory": "Advisories",
+                  "Emergency": "Emergencies"}
+        for i, k in enumerate(lw.ALERT_KINDS):
+            cb = QCheckBox(plural.get(k, k + "s"))
+            cb.setChecked(k in prefs["kinds"])
+            self.kind_boxes[k] = cb
+            g.addWidget(cb, row + i // 3, 1 + i % 3)
+        row += (len(lw.ALERT_KINDS) + 2) // 3
+        g.addWidget(QLabel("Any severity of"), row, 0)
+        self.sev_boxes = {}
+        for i, s in enumerate(lw.ALERT_SEVERITIES):
+            cb = QCheckBox(s)
+            cb.setChecked(s in prefs["severities"])
+            self.sev_boxes[s] = cb
+            g.addWidget(cb, row, 1 + i)
+        row += 1
+        g.addWidget(QLabel("Plus these events"), row, 0)
+        self.events_edit = QLineEdit(", ".join(prefs["events"]))
+        self.events_edit.setPlaceholderText("e.g. Tornado Watch, Heat Advisory")
+        g.addWidget(self.events_edit, row, 1, 1, 4); row += 1
+        note = QLabel("Default: every Warning, plus Tornado, Severe Thunderstorm "
+                      "and Flash Flood watches. Each alert notifies once.")
+        note.setObjectName("Muted"); note.setWordWrap(True)
+        g.addWidget(note, row, 0, 1, 5); row += 1
+        btns = QHBoxLayout()
+        btns.addWidget(_btn("Defaults", self._defaults, width=90, kind="outline"))
+        btns.addStretch(1)
+        btns.addWidget(_btn("Cancel", self.reject, width=80, kind="outline"))
+        btns.addWidget(_btn("Save", self._save, width=90))
+        g.addLayout(btns, row, 0, 1, 5)
+
+    def _defaults(self):
+        d = self._lw.DEFAULT_ALERT_PREFS
+        self.enabled.setChecked(d["enabled"])
+        for k, cb in self.kind_boxes.items():
+            cb.setChecked(k in d["kinds"])
+        for s, cb in self.sev_boxes.items():
+            cb.setChecked(s in d["severities"])
+        self.events_edit.setText(", ".join(d["events"]))
+
+    def _save(self):
+        try:
+            self._lw.set_alert_prefs(
+                enabled=self.enabled.isChecked(),
+                kinds=[k for k, cb in self.kind_boxes.items() if cb.isChecked()],
+                severities=[s for s, cb in self.sev_boxes.items()
+                            if cb.isChecked()],
+                events=self.events_edit.text().split(","))
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "NWS alerts", str(e))
+            return
+        self.accept()
+
+
 class ManageWatchesDialog(QDialog):
     """List / remove saved watches, run a check now, and enable or disable the
     hourly cron that fires notifications."""
@@ -13856,6 +13985,8 @@ class ManageWatchesDialog(QDialog):
         v.addWidget(self._cron_lbl)
         row = QHBoxLayout()
         row.addWidget(_btn("Check now", self._check_now, width=100, kind="outline"))
+        row.addWidget(_btn("NWS alerts…", lambda: WatchAlertPrefsDialog(self).exec(),
+                           width=110, kind="outline"))
         row.addStretch(1)
         self._cron_btn = _btn("Enable hourly alerts", self._toggle_cron, width=170)
         row.addWidget(self._cron_btn)
@@ -14657,6 +14788,9 @@ class ZoomPanImage(QWidget):
         self._glm = None
         # GR placefiles over the frame (fb_placefile_paint layers), or None.
         self._places = None
+        # The radar's storm attributes for the scan up (fb_nexrad_view.
+        # storm_layer), drawn over the overlay at their own size; None: off.
+        self._storms = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14757,6 +14891,7 @@ class ZoomPanImage(QWidget):
         self._ov = None
         self._glm = None
         self._places = None
+        self._storms = None
         self.update()
 
     def set_places(self, layers):
@@ -14797,6 +14932,17 @@ class ZoomPanImage(QWidget):
 
     def glm(self):
         return self._glm
+
+    def set_storms(self, layer):
+        """The storm attributes over the frame (fb_nexrad_view.storm_layer),
+        or None. The pane sets them after each frame it shows."""
+        if layer is self._storms:
+            return
+        self._storms = layer
+        self.update()
+
+    def storms(self):
+        return self._storms
 
     def overlay(self):
         """The overlay drawn over the frame on screen, or None."""
@@ -14902,11 +15048,13 @@ class ZoomPanImage(QWidget):
         if self._placement() is not None:
             # The frame's visible slice, then whatever rides over it at its
             # own size -- the one painter Save uses too (fb_nexrad_view).
-            _nexrad_view().paint(
+            pl = _nexrad_view().paint(
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
                 moving=self.moving, glm=self._glm, places=self._places)
+            if self._storms is not None:
+                _nexrad_view().paint_storms(painter, self._storms, pl)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15064,9 +15212,11 @@ class ZoomPanImage(QWidget):
         # Point at a warning, statement or watch and the pane says what it
         # is: the product, its id and expiry, what it warns of. Anywhere
         # else, the pane's own tooltip (the house gesture).
-        if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
-            text = "\n\n".join(t for t in (self.places_at(ev.pos()),
-                                           self.hazards_at(ev.pos())) if t)
+        if ev.type() == QEvent.Type.ToolTip and (
+                self._ov is not None or self._storms is not None):
+            text = self.storm_text_at(ev.pos()) or "\n\n".join(
+                t for t in (self.places_at(ev.pos()),
+                            self.hazards_at(ev.pos())) if t)
             if text:
                 from PyQt6.QtWidgets import QToolTip
                 QToolTip.showText(ev.globalPos(), text, self,
@@ -15074,6 +15224,14 @@ class ZoomPanImage(QWidget):
                                         8, 8))
                 return True
         return super().event(ev)
+
+    def storm_text_at(self, pos):
+        """The storm cell under pane point `pos`, as tooltip text, or ""."""
+        if self._storms is None:
+            return ""
+        cell = _nexrad_view().storm_at(self._storms, self._placement(),
+                                       QPointF(pos))
+        return _nexrad_view().storm_tip(cell) if cell else ""
 
     def hazards_at(self, pos):
         """What the polygons under pane point `pos` are, as tooltip text,
@@ -15314,6 +15472,8 @@ class _NexradLinkedPane:
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self.img.set_glm(self.owner.glm_for(path, valid))
         self.img.set_places(self.owner.places_for(path, valid))
+        if self.owner.storms_enabled():
+            self.img.set_storms(self.owner._storm_layer(self.img, got))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -15485,7 +15645,25 @@ class NexradSiteViewer(QWidget):
         self._grid.setSpacing(2)
         self._grid.addWidget(self._img, 0, 0)
         self._img_tag = _nexrad_pane_tag(self._img)
-        v.addWidget(self._grid_host, 1)
+        # The storm cell table rides beside the scan while the rail's Storms
+        # switch is on (fb_nexrad_storms_gui), in a splitter so the reader
+        # sets how much of the pane it takes.
+        from PyQt6.QtWidgets import QSplitter
+        from fb_nexrad_storms_gui import StormPanel
+        self._storms_on = False
+        self._storm_vols = []          # [(valid_iso, json path)] oldest -> newest
+        self._storm_bodies = {}        # json path -> volume, capped
+        self._storm_problem = ""
+        self._storm_panel = StormPanel()
+        self._storm_panel.on_select = lambda _cid: self._apply_storms()
+        self._storm_panel.hide()
+        self._body_split = QSplitter(Qt.Orientation.Horizontal)
+        self._body_split.setChildrenCollapsible(False)
+        self._body_split.addWidget(self._grid_host)
+        self._body_split.addWidget(self._storm_panel)
+        self._body_split.setStretchFactor(0, 1)
+        self._body_split.setStretchFactor(1, 0)
+        v.addWidget(self._body_split, 1)
         # The pane's SHAPE, in the steps the renderer draws (radar_nexrad
         # --aspect): frames are made wider than tall to match it instead of
         # a square scan letterboxed in a wide pane. A resize that crosses a
@@ -16193,10 +16371,16 @@ class NexradSiteViewer(QWidget):
                 else:
                     rect = (0, 0) + tuple(size)
                     view, fill = (1.0, 0.5, 0.5), True
-                cells.append({"rect": rect, "path": fpath, "floor": floor,
-                              "view": view, "fill": fill,
-                              "glm": self.glm_for(fpath, fvalid),
-                              "places": self.places_for(fpath, fvalid)})
+                cell = {"rect": rect, "path": fpath, "floor": floor,
+                        "view": view, "fill": fill,
+                        "glm": self.glm_for(fpath, fvalid),
+                        "places": self.places_for(fpath, fvalid)}
+                if self._storms_on:
+                    # Saved the way it is seen: the scan's own volume, the
+                    # picked cell ringed (fb_nexrad_view.frame_image).
+                    cell["storms"] = self.storm_volume_at(fvalid)
+                    cell["storm_sel"] = self._storm_panel.selected()
+                cells.append(cell)
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
             except (TypeError, ValueError):
@@ -16427,10 +16611,115 @@ class NexradSiteViewer(QWidget):
             self._img_tag.setText(f"{self._code}  {self._when}".strip())
             _place_pane_tag(self._img, self._img_tag)
             self._sync_panes()
+        self._apply_storms()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
     # whole scan.)
+
+    # ---- storm attributes (nexrad_storms) --------------------------------
+    # The storms lane speaks one json per volume; each scan on screen, in
+    # every pane, shows the volume it belongs to -- the newest at or before
+    # its time, no older than _STORM_SLOP_S -- and the table beside the main
+    # pane lists that volume's cells.
+    _STORM_SLOP_S = 12 * 60
+    _STORM_KEEP = 300
+
+    def storms_enabled(self):
+        return self._storms_on
+
+    def set_storms_enabled(self, on):
+        on = bool(on)
+        if on == self._storms_on:
+            return
+        self._storms_on = on
+        self._storm_panel.setVisible(on)
+        self._apply_storms()
+
+    def storm_panel(self):
+        return self._storm_panel
+
+    def clear_storms(self):
+        """Forget every volume (a new site)."""
+        self._storm_vols = []
+        self._storm_bodies.clear()
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def add_storm_volumes(self, vols):
+        """[(valid_iso, path)] the storms lane spoke."""
+        have = {p for _v, p in self._storm_vols}
+        new = [(v or "", p) for v, p in vols if p not in have]
+        if not new:
+            return
+        self._storm_vols.extend(new)
+        self._storm_vols.sort(key=lambda vp: vp[0])
+        del self._storm_vols[:-self._STORM_KEEP]
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def show_storm_problem(self, text):
+        """Why the storms lane brought nothing (STORMS_ERROR)."""
+        self._storm_problem = str(text or "").strip()
+        self._apply_storms()
+
+    def _storm_body(self, path):
+        body = self._storm_bodies.get(path)
+        if body is None:
+            import nexrad_storms
+            body = nexrad_storms.read_volume(path) or {}
+            if len(self._storm_bodies) >= 64:
+                self._storm_bodies.pop(next(iter(self._storm_bodies)))
+            self._storm_bodies[path] = body
+        return body or None
+
+    def storm_volume_at(self, valid_iso):
+        """The volume that goes with a scan valid at `valid_iso`, or None."""
+        if not self._storm_vols or not valid_iso:
+            return None
+        try:
+            t = datetime.fromisoformat(valid_iso)
+        except (TypeError, ValueError):
+            return None
+        pick = None
+        for v, p in self._storm_vols:
+            try:
+                tv = datetime.fromisoformat(v)
+            except (TypeError, ValueError):
+                continue
+            # A volume's products carry its start time; a scan's file can
+            # be stamped a minute past it.
+            if tv <= t + timedelta(seconds=90):
+                pick = (tv, p)
+        if pick is None or (t - pick[0]).total_seconds() > self._STORM_SLOP_S:
+            return None
+        return self._storm_body(pick[1])
+
+    def _storm_layer(self, img, frame):
+        if not self._storms_on or frame is None or img._pix is None \
+                or img._pix.isNull():
+            return None
+        return _nexrad_view().storm_layer(
+            self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
+            self._storm_panel.selected())
+
+    def _apply_storms(self):
+        """Put each pane's volume over its scan, and the main pane's in the
+        table."""
+        cur = self.current_frame()
+        self._img.set_storms(self._storm_layer(self._img, cur))
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_storms(self._storm_layer(p.img, got))
+        if not self._storms_on:
+            return
+        body = self.storm_volume_at(cur[0]) if cur else None
+        note = self._storm_problem
+        if body is None and not note and cur is not None and self._storm_vols:
+            note = "no storm-tracking volume goes with this scan"
+        elif body is None and not note:
+            note = "loading the radar's storm attributes…"
+        self._storm_panel.set_volume(body, note if body is None else "")
 
     # ---- the loop --------------------------------------------------------
     # Pausing, stepping and scrubbing all PARK the reader on a scan: from
@@ -21820,6 +22109,29 @@ class WeatherLauncherApp(QMainWindow):
         if getattr(self, "fan_prebuild_enabled", False) or force:
             self._fan_tick(asked=True)
 
+    def _watch_alerts_tick(self):
+        """Heartbeat step: notify on a new NWS warning at a watched point.
+
+        location_watch decides whether a poll is due and whether any watch
+        exists; this only keeps its blocking request off the GUI thread,
+        one at a time. The worker is short-lived -- it returns when the poll
+        does -- so nothing runs between polls."""
+        if getattr(self, "_watch_alerts_busy", False):
+            return
+        self._watch_alerts_busy = True
+
+        def _work():
+            try:
+                import location_watch as lw
+                lw.alerts_tick(notify=True)
+            except Exception:                            # noqa: BLE001
+                logging.exception("location watch: alerts poll failed")
+            finally:
+                self._watch_alerts_busy = False
+
+        threading.Thread(target=_work, daemon=True,
+                         name="fb-watch-alerts").start()
+
     def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
         a build, and each is load-bearing:
@@ -26100,6 +26412,13 @@ class WeatherLauncherApp(QMainWindow):
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
+            # The reader's own formula charts (★ Presets → My Products…).
+            # forecast_maps draws them, so they list where it is the engine
+            # whatever the model: CONUS (and its sectors), not the regional
+            # adapters, which a world-sector model only sometimes hands over.
+            mine = list(user_fcst_items())
+            if mine and region == "CONUS":
+                groups["My Products"] = mine
             return groups
         self._fcst_groups = _fcst_groups
 
@@ -26123,6 +26442,10 @@ class WeatherLauncherApp(QMainWindow):
                                 "ICON": 180,
                                 # Canada's global and regional models
                                 "GDPS": 240, "RDPS": 84,
+                                # the Met Office's global model, off its AWS
+                                # open data (CC BY-SA 4.0, credited on the
+                                # chart): 00/12Z to F168
+                                "UKMET": 168,
                                 # the 31-member mean (NOMADS geavg/gespr)
                                 "GEFS Ensemble": 384,
                                 # Canada's 21 members, mean and spread worked
@@ -27179,10 +27502,16 @@ class WeatherLauncherApp(QMainWindow):
             getattr(self, "_radar_placefiles", None) or [])
         self.nexrad_viewer.placefile_feeds().updated.connect(
             self._nexrad_placefiles_status)
+        self.nexrad_viewer.set_storms_enabled(
+            getattr(self, "_radar_nexrad_storms_on", False))
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
         self._nexrad_panel_sig = None
+        self._nexrad_storms_proc = None
+        self._nexrad_storms_buf = ""
+        self._nexrad_storms_sig = None
+        self._nexrad_storms_at = 0.0
 
         # 🌍 on each map's own header row, beside ⧉ Pop out (added below,
         # so Pop out keeps the right edge): the flat picker's door to the
@@ -27618,6 +27947,10 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_timer.timeout.connect(_tm.tick)
             QTimer.singleShot(40_000, _tm.tick)
             QTimer.singleShot(40_000 + 25_000, _tm.tick)
+        # NWS warnings over a Location Watch point ride it as well: the
+        # module keeps its own ~90 s schedule and does nothing (no request)
+        # while no watch is saved. See _watch_alerts_tick.
+        self._fan_timer.timeout.connect(self._watch_alerts_tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
@@ -29173,10 +29506,12 @@ class WeatherLauncherApp(QMainWindow):
             nexrad_site_label("KFFC") if "KFFC" in NEXRAD_SITES else None,
             width=210)
         self.radar_site.setToolTip(
-            "Which WSR-88D to browse — all 158 radars on the Unidata Level "
+            "Which radar to browse — all 158 WSR-88Ds on the Unidata Level "
             "III feed, CONUS + Alaska/Hawaii/Guam/San Juan and the Korea "
-            "DoD sites. Every product band below renders from this site's "
-            "own scans.")
+            "DoD sites, and the 45 airport TDWRs (the T sites: TATL, TDFW, "
+            "…). Every product band below renders from this site's own "
+            "scans. A TDWR is single-polarization: its reflectivity tilts "
+            "are 1-3 plus 4 = long range (TZL), its velocity tilts 1-3.")
         srow.addWidget(self.radar_site)
 
         # Single / dual / quad: more than one product of this site at once,
@@ -29357,6 +29692,21 @@ class WeatherLauncherApp(QMainWindow):
             "own refresh interval while the pane is on screen; point at an "
             "item for its note.")
         orow.addWidget(self.radar_nexrad_pf_btn)
+        # The radar's storm attributes over the scan and a cell table beside
+        # it (nexrad_storms): tracks, mesocyclones, TVSs, hail, and when each
+        # cell reaches the towns in its path. A lane of its own -- the scans
+        # are not re-rendered for it.
+        self.radar_nexrad_storms = _switch("Storms", width=84)
+        self.radar_nexrad_storms.setChecked(
+            bool(getattr(self, "_radar_nexrad_storms_on", False)))
+        self.radar_nexrad_storms.setToolTip(
+            "Storm attributes from the radar itself: each cell's track (past "
+            "positions and the 15-60 min forecast), MDA mesocyclones, TVSs "
+            "and hail, and a sortable cell table beside the scan — dBZ max, "
+            "top, hail, motion — with each cell's arrival times at the "
+            "towns in its path and your saved places.")
+        self.radar_nexrad_storms.toggled.connect(self._on_nexrad_storms)
+        orow.addWidget(self.radar_nexrad_storms)
         # Supercell Wx's threshold: gates under the floor come off the
         # picture, in the picked product's own unit -- dBZ on reflectivity,
         # knots of |V| on velocity, ρhv on CC... Each family keeps its own
@@ -29434,9 +29784,15 @@ class WeatherLauncherApp(QMainWindow):
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         r1.addWidget(QLabel("Product"))
-        self.radar_product = _combo(
-            ["Reflectivity", "QPE 1-hr", "QPE 24-hr", "QPE 72-hr"],
-            "Reflectivity", width=150)
+        self.radar_product = _code_combo(self.MRMS_PRODUCT_MENU,
+                                         "reflectivity", width=190)
+        self.radar_product.setToolTip(
+            "Which NOAA MRMS field Generate draws. Reflectivity and QPE as "
+            "before, plus the severe-weather fields: low (0-2 km) and mid "
+            "(3-6 km) level rotation tracks, MESH hail size, echo tops, "
+            "-10 °C reflectivity, VIL density, the 30-minute lightning "
+            "probability and NLDN cloud-to-ground lightning density. "
+            "Lightning is CONUS-only; rotation tracks aren't made for Alaska.")
         r1.addWidget(self.radar_product)
         self.radar_wwa = _switch("Warnings", width=90)
         self.radar_wwa.setChecked(True)
@@ -30094,6 +30450,39 @@ class WeatherLauncherApp(QMainWindow):
         False: "(NOAA MRMS · ~2-min cadence)",
         True: "(RainViewer worldwide composite · ~10-min cadence)",
     }
+
+    # The mosaic Product menu: (label, radar_mrms --product alias). The first
+    # four labels are the menu's original words, so a saved pick still lands.
+    # Every alias must resolve in radar_mrms.PRODUCT_ALIASES
+    # (gui/test_radar_mosaic_products.py holds the two tables together).
+    # The lightning products are CONUS-only and rotation tracks skip Alaska;
+    # radar_mrms refuses those picks with a message saying so.
+    MRMS_PRODUCT_MENU = (
+        ("Reflectivity", "reflectivity"),
+        ("QPE 1-hr", "qpe1h"),
+        ("QPE 24-hr", "qpe24h"),
+        ("QPE 72-hr", "qpe72h"),
+        ("Reflectivity at -10 °C", "refl-10c"),
+        ("Rotation low 30-min", "rot30"),
+        ("Rotation low 60-min", "rot60"),
+        ("Rotation low 24-hr", "rot24h"),
+        ("Rotation mid 30-min", "rotml30"),
+        ("Rotation mid 60-min", "rotml60"),
+        ("Rotation mid 24-hr", "rotml24h"),
+        ("Hail size (MESH)", "mesh"),
+        ("Hail size 60-min max", "mesh60"),
+        ("Hail size 24-hr max", "mesh24h"),
+        ("Echo tops 18 dBZ", "et18"),
+        ("Echo tops 30 dBZ", "et30"),
+        ("Echo tops 50 dBZ", "et50"),
+        ("Echo tops 60 dBZ", "et60"),
+        ("VIL density", "vild"),
+        ("Lightning chance 30-min", "ltgprob30"),
+        ("CG lightning 1-min", "nldn1"),
+        ("CG lightning 5-min", "nldn5"),
+        ("CG lightning 15-min", "nldn15"),
+        ("CG lightning 30-min", "nldn30"),
+    )
 
     def _on_radar_continent_changed(self, continent):
         self._populate_radar_regions(continent)
@@ -32029,6 +32418,7 @@ class WeatherLauncherApp(QMainWindow):
                        "RRFS Ensemble": "rrfsens", "HREF": "href",
                        "ECMWF": "ecmwf",
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                       "UKMET": "ukmo",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                        "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs",
@@ -32478,6 +32868,10 @@ class WeatherLauncherApp(QMainWindow):
         if self._fcst_is_polar(region):
             return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
                     self._FCST_POLAR_CMD.get(label, "z500"))
+        if label.startswith(USER_PRODUCT_MARK) and region == "CONUS":
+            # a My Product: forecast_maps' 'user' subcommand, its name and
+            # revision following it (user_fcst_args)
+            return (SCRIPT_FILES.get("fcst_maps"), "user")
         if self._fcst_world_sector(region):
             return (SCRIPT_FILES.get("fcst_maps"),
                     self._FCST_CMD.get(label, "vort500"))
@@ -32528,6 +32922,7 @@ class WeatherLauncherApp(QMainWindow):
                      "RRFS Ensemble": "rrfsens", "HREF": "href",
                      "ECMWF": "ecmwf",
                      "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                     "UKMET": "ukmo",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
@@ -33012,7 +33407,10 @@ class WeatherLauncherApp(QMainWindow):
                               f"from F{a:03d} on. Drag the window out past "
                               f"F{a:03d}.")
         lead = b if lead is None else int(lead)
-        args = ([subcommand] + self._fcst_region_args(region, lead)
+        args = ([subcommand]
+                + (user_fcst_args(self.fcst_map_type.currentText())
+                   if subcommand == "user" else [])
+                + self._fcst_region_args(region, lead)
                 + (["--fhr-unit", "min"] if by_min else [])
                 + ["--fhr", f"{a}-{b}/{step}"])
         if by_min and "hrrr" not in args:
@@ -33250,6 +33648,8 @@ class WeatherLauncherApp(QMainWindow):
         # FURTHEST of them — one argv, one model, every frame reachable.
         _leads = [int(t) for t in str(fhr).split(",") if t.strip().isdigit()]
         command = ([sys.executable, script_name, subcommand]
+                   + (user_fcst_args(self.fcst_map_type.currentText())
+                      if subcommand == "user" else [])
                    + self._fcst_region_args(region,
                                             max(_leads) if _leads else 0)
                    + ["--fhr", fhr])
@@ -33303,6 +33703,12 @@ class WeatherLauncherApp(QMainWindow):
                  "(00/12Z runs). Upper air with vertical velocity, surface, "
                  "precip, gusts, sky, snow depth; no PWAT, visibility or "
                  "parcel products"),
+        "UKMET": ("UKMET — the Met Office's global model, 10 km: 0–168 h "
+                  "(hourly to F54, 3-hrly to F144, 6-hrly after; 00/12Z "
+                  "runs). Upper air with vertical velocity, surface, precip, "
+                  "gusts, sky, visibility; no PWAT, snow, ceiling, "
+                  "convective precip, dust or parcel products. Crown "
+                  "copyright, CC BY-SA 4.0 — credited on every chart"),
         "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
                  "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
         "CFS": ("CFS v2 — NCEP's SEASONAL model at its 6-hourly resolution: "
@@ -33795,6 +34201,8 @@ class WeatherLauncherApp(QMainWindow):
             self.nexrad_viewer.set_placefiles(self._radar_placefiles)
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
+        self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
+                                                     False))
         vals = data.get("radar_nexrad_thr_vals")
         self._radar_nexrad_thr_vals = {}
         for fam, spec in self.NEXRAD_THR_FAMILIES.items():
@@ -34284,6 +34692,9 @@ class WeatherLauncherApp(QMainWindow):
             return
         act = menu.addAction("Save current setup as a preset…")
         act.triggered.connect(self._save_preset_dialog)
+        if fb_user_products is not None:
+            menu.addAction("My Products (formula charts)…").triggered.connect(
+                self._my_products_dialog)
         try:
             presets = fb_recipes.list_presets()
         except Exception as e:                          # noqa: BLE001
@@ -34400,6 +34811,152 @@ class WeatherLauncherApp(QMainWindow):
         row.addStretch(1)
         close = _btn("Close", dlg.accept, width=90, kind="outline")
         row.addWidget(close)
+        dlg.exec()
+
+    def _my_products_dialog(self):
+        """Define, edit and remove My Products: a formula over named model
+        fields plus the colormap, levels, units and title to draw it with.
+        Saved products list on the forecast Charts picker (CONUS) under
+        "My Products" and draw through forecast_maps' 'user' subcommand.
+
+        The formula is checked as it is typed (fb_user_products.validate):
+        errors block Save, a unit that disagrees with the formula is only a
+        warning. Nothing here evaluates it -- that happens in the engine,
+        on the model's fields, through the same whitelist."""
+        if fb_user_products is None or fb_recipes is None:
+            return
+        up = fb_user_products
+        dlg = QDialog(self)
+        dlg.setWindowTitle("My Products")
+        dlg.resize(880, 560)
+        outer = QHBoxLayout(dlg)
+        left = QVBoxLayout()
+        outer.addLayout(left, 2)
+        left.addWidget(QLabel("Saved products"))
+        lst = QListWidget()
+        left.addWidget(lst, 1)
+        right = QVBoxLayout()
+        outer.addLayout(right, 5)
+        form = QGridLayout()
+        right.addLayout(form)
+        e_name, e_formula = QLineEdit(), QLineEdit()
+        e_levels, e_units, e_title = QLineEdit(), QLineEdit(), QLineEdit()
+        e_cmap = QComboBox()
+        e_cmap.setEditable(True)
+        e_cmap.addItems(["viridis", "plasma", "magma", "inferno", "cividis",
+                         "RdBu_r", "RdYlBu_r", "coolwarm", "seismic",
+                         "YlOrRd", "YlGnBu", "BuPu", "Greens", "Blues",
+                         "Reds", "turbo", "Spectral_r"])
+        e_formula.setPlaceholderText("e.g.  t850 - t500     or     "
+                                     "max(0, cape) * srh01 / 1e5")
+        e_levels.setPlaceholderText("start:stop:step  (0:100:10)  or  0, 5, 10, 20")
+        e_units.setPlaceholderText("left blank: worked out from the formula")
+        e_title.setPlaceholderText("left blank: the name")
+        for r, (lab, w) in enumerate((("Name", e_name), ("Formula", e_formula),
+                                      ("Colormap", e_cmap), ("Levels", e_levels),
+                                      ("Units", e_units), ("Title", e_title))):
+            form.addWidget(QLabel(lab), r, 0)
+            form.addWidget(w, r, 1)
+        check = QLabel("")
+        check.setWordWrap(True)
+        right.addWidget(check)
+        ref = QTextBrowser()
+        ref.setPlainText(
+            "Fields (only the ones a formula names are fetched):\n"
+            + "\n".join(f"  {n:<9} {u:<6} {d}" for n, u, d in up.field_help())
+            + "\n\nAlso: cape = sbcape, cin = sbcin, srh1 = srh01, "
+              "srh3 = srh03.\n\nFunctions: "
+            + ", ".join(sorted(up.FUNCTIONS))
+            + ".  Operators: + - * / **, comparisons < <= > >= == !=, "
+              "and / or.\nCAPE, CIN and helicity are computed from the "
+              "model's pressure-level profile (GFS, NAM, HRRR, NAM 3 km).")
+        right.addWidget(ref, 1)
+        editing = {"name": None}
+
+        def _defn():
+            return {"name": e_name.text(), "formula": e_formula.text(),
+                    "cmap": e_cmap.currentText(), "levels": e_levels.text(),
+                    "units": e_units.text(), "title": e_title.text()}
+
+        def _recheck(*_):
+            rec, errors, warns = up.validate(_defn())
+            lines = [f"✖ {e}" for e in errors] + [f"⚠ {w}" for w in warns]
+            if not errors:
+                lines.insert(0, f"✔ Uses {', '.join(rec['fields'])} · "
+                                f"units {rec['units'] or 'none'}")
+            check.setText("\n".join(lines))
+            check.setStyleSheet(f"color: {'#ff8080' if errors else '#9fe6a0'};")
+            return rec, errors, warns
+
+        for w in (e_name, e_formula, e_levels, e_units, e_title):
+            w.textChanged.connect(_recheck)
+        e_cmap.currentTextChanged.connect(_recheck)
+
+        def _fill():
+            lst.clear()
+            for p in up.list_products():
+                item = QListWidgetItem(p["name"])
+                item.setData(Qt.ItemDataRole.UserRole, p["name"])
+                lst.addItem(item)
+
+        def _load(item):
+            if item is None:
+                return
+            p = up.get_product(item.data(Qt.ItemDataRole.UserRole)) or {}
+            editing["name"] = p.get("name")
+            e_name.setText(p.get("name", ""))
+            e_formula.setText(p.get("formula", ""))
+            e_cmap.setCurrentText(p.get("cmap", up.DEFAULT_CMAP))
+            e_levels.setText(up.levels_text(p.get("levels")))
+            e_units.setText(p.get("units", ""))
+            e_title.setText(p.get("title", ""))
+
+        def _new():
+            editing["name"] = None
+            lst.clearSelection()
+            for w in (e_name, e_formula, e_levels, e_units, e_title):
+                w.clear()
+            e_cmap.setCurrentText(up.DEFAULT_CMAP)
+
+        def _save():
+            try:
+                rec, warns = up.save_product(_defn(), old_name=editing["name"])
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Not saved:\n{e}")
+                return
+            editing["name"] = rec["name"]
+            _fill()
+            self._fcst_swap_catalog()
+            self._flash_status(f"My Product “{rec['name']}” saved — pick it "
+                               f"under My Products on the forecast Charts page.")
+
+        def _remove():
+            name = editing["name"]
+            if not name:
+                return
+            if QMessageBox.question(dlg, "Remove product",
+                                    f"Remove “{name}”?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                up.delete_product(name)
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Could not remove it:\n{e}")
+                return
+            _new()
+            _fill()
+            self._fcst_swap_catalog()
+
+        lst.currentItemChanged.connect(lambda cur, _prev: _load(cur))
+        row = _hrow(right)
+        row.addWidget(_btn("New", _new, width=90, kind="outline"))
+        row.addWidget(_btn("Save", _save, width=90))
+        row.addWidget(_btn("Remove", _remove, width=100, kind="outline"))
+        row.addStretch(1)
+        row.addWidget(_btn("Close", dlg.accept, width=90, kind="outline"))
+        _fill()
+        _new()
+        _recheck()
         dlg.exec()
 
     def _save_settings(self):
@@ -43964,9 +44521,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if region in self.WORLD_RADAR_REGIONS:
             self._run_radar_world(region, extent=extent, label=label)
             return
-        prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
-                    "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
-        product = prod_map.get(self.radar_product.currentText(), "reflectivity")
+        product = _combo_code(self.radar_product) or "reflectivity"
         script = SCRIPT_FILES["radar"]
         extra, tag = [], region
         if extent:
@@ -44024,6 +44579,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             viewer.set_status("pick a site")
             return
         self._nexrad_panes_reload()
+        self._nexrad_storms_reload()
         if not force and sig == self._nexrad_panel_sig:
             if in_flight:
                 return                       # this very load is on its way
@@ -44072,6 +44628,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if sig is None or not viewer.frame_count():
             self._nexrad_panel_reload()
             return
+        self._nexrad_storms_reload()
         if getattr(self, "_nexrad_probe", None) is not None:
             return                       # the last check has not answered yet
         icao, code, _n, _wwa = sig
@@ -44309,6 +44866,103 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._nexrad_buf = ""
         _start_lane(proc, sys.executable,
                     self._nexrad_panel_args(icao, code, n, wwa))
+
+    # ---- the storms lane (nexrad_storms --panel) -------------------------
+    def _on_nexrad_storms(self, on):
+        """The rail's Storms switch."""
+        self._radar_nexrad_storms_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_storms=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_storms_enabled(on)
+        if on:
+            self._nexrad_storms_reload(force=True)
+        else:
+            self._nexrad_storms_stop()
+
+    def _nexrad_storms_reload(self, force=False):
+        """Start the storms lane for the rail's site, the way the scans'
+        own lane is started: only while the pane can be seen, never on top
+        of one in flight for the same site, and again only once what it
+        brought is past the pane's stale mark (a volume is ~5 minutes)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if (viewer is None or not getattr(self, "_radar_nexrad_storms_on",
+                                          False)
+                or getattr(self, "_radar_mode", "nexrad") != "nexrad"
+                or not viewer.isVisible()):
+            return
+        icao = self._nexrad_site_now()
+        if icao not in NEXRAD_SITES:
+            return
+        n = getattr(self, "_radar_nexrad_count", 24)
+        sig = (icao, n)
+        prev = getattr(self, "_nexrad_storms_sig", None)
+        if sig == prev and getattr(self, "_nexrad_storms_proc", None):
+            return                       # this very load is on its way
+        fresh = (time.monotonic() - getattr(self, "_nexrad_storms_at", 0.0)
+                 < viewer._STALE_S)
+        if not force and sig == prev and fresh:
+            return
+        if prev is None or prev[0] != icao:
+            viewer.clear_storms()
+        self._nexrad_storms_sig = sig
+        self._nexrad_storms_at = time.monotonic()
+        self._nexrad_storms_stop()
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_nexrad_storms_output)
+        proc.finished.connect(self._on_nexrad_storms_finished)
+        self._nexrad_storms_proc = proc
+        self._nexrad_storms_buf = ""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["nexrad_storms"])
+        # A couple past the loop's depth: the oldest scan still gets its
+        # volume when the two feeds' newest are a scan apart.
+        _start_lane(proc, sys.executable,
+                    [script, icao, "--panel", "--frames", str(n + 2)])
+
+    def _nexrad_storms_stop(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        self._nexrad_storms_proc = None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _on_nexrad_storms_output(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if proc is None or viewer is None:
+            return
+        try:
+            self._nexrad_storms_buf += bytes(
+                proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        vols = []
+        while "\n" in self._nexrad_storms_buf:
+            line, self._nexrad_storms_buf = self._nexrad_storms_buf.split(
+                "\n", 1)
+            line = line.strip()
+            if line.startswith("STORMS_VOLUME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    vols.append((parts[1], parts[2]))
+            elif line.startswith("STORMS_ERROR "):
+                viewer.show_storm_problem(line[len("STORMS_ERROR "):])
+        if vols:
+            viewer.add_storm_volumes(vols)
+
+    def _on_nexrad_storms_finished(self, _code=0, _status=None):
+        self._nexrad_storms_proc = None
 
     def _nexrad_fps_value(self):
         try:

@@ -32,7 +32,7 @@ import subprocess
 import zipfile
 from datetime import datetime, timezone
 
-from nexrad_sites import SITES, site3
+from nexrad_sites import SITES, is_tdwr, site3, site_product
 
 NWS_API = "https://api.weather.gov"
 UA = "FrostByte (weather desktop app)"
@@ -256,8 +256,8 @@ COD_MISSING = frozenset({"RKJK", "RKSG"})
 def cod_link(icao, code, n=24):
     """The same site, product and loop length on COD's NEXRAD page, or None
     for a radar COD does not carry."""
-    if str(icao or "").upper() in COD_MISSING:
-        return None
+    if str(icao or "").upper() in COD_MISSING or is_tdwr(icao):
+        return None                      # COD carries no TDWR either
     if str(code or "").upper().startswith("L2"):
         return None                  # COD's page is Level III only
     return ("https://weather.cod.edu/satrad/nexrad/?parms="
@@ -293,6 +293,10 @@ def radars_for(ring, reach_km=RADAR_REACH_KM, limit=MAX_RADARS):
         return []
     best = {}
     for icao, (_n, _s, lat, lon) in SITES.items():
+        if is_tdwr(icao):
+            # The WSR-88Ds only: a warning's radar is loaded on whatever the
+            # rail is showing, and a TDWR has no dual-pol and a 48 nm reach.
+            continue
         d = min(_km(lat, lon, plat, plon) for plon, plat in ring)
         if d <= reach_km:
             best[icao] = d
@@ -452,6 +456,7 @@ def newest_scan(icao, code, now=None, timeout=15):
         return nexrad_l2.newest_volume(icao, now=now)
     now = now or datetime.now(timezone.utc)
     s3 = site3(icao)
+    code = site_product(icao, code) or code      # a TDWR's own product
     for back in (0, 1):
         day = (now - timedelta(days=back)).strftime("%Y%m%d")
         url = f"{THREDDS_L3}/{code.upper()}/{s3}/{day}/catalog.xml"

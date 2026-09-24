@@ -149,7 +149,7 @@ def test_corrupt_store_reads_as_empty(store, junk):
     with open(fb_recipes.recipes_path(), "w", encoding="utf-8") as fh:
         fh.write(junk)
     assert fb_recipes.load() == {"schema": fb_recipes.SCHEMA,
-                                 "presets": [], "batches": []}
+                                 "presets": [], "batches": [], "products": []}
 
 
 def test_bad_records_are_dropped_but_good_ones_survive(store):
