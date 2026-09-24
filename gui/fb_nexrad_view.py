@@ -368,6 +368,9 @@ class Overlay:
         items.sort(key=lambda e: e[0])            # stable: draw order holds
         self.items = items
         self.pins = list(spec.get("pins") or ())
+        # Where the ground is (radar_nexrad._frame_geo): what the pane's
+        # live GLM flashes are placed by. None on a frame drawn before it.
+        self.geo = spec.get("geo")
         self.bar = spec.get("bar")
         self.key = None
         key = spec.get("key")
@@ -798,6 +801,102 @@ def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False):
                 p.drawEllipse(c, half / 2.0, half / 2.0)
 
 
+# GLM flashes (fb_nexrad_glm), the products' purple -> red -> yellow age
+# ramp (sat._draw_glm_overlay, sector_map._GLM_STOPS): earliest in the
+# window, middle, newest. In POINTS, like everything else over the frame,
+# so a cross is the same size at 1x and 8x -- and cased in black, because
+# the ramp's red and yellow are reflectivity's own core colors.
+GLM_STOPS = ((0.0, (0x8B, 0x00, 0xFF)),
+             (0.5, (0xFF, 0x20, 0x20)),
+             (1.0, (0xFF, 0xE6, 0x00)))
+GLM_ARM_PT = 3.4
+GLM_STROKE_PT = 1.25
+GLM_CLOCK_PT = 7.5
+
+
+def _glm_rgb(r):
+    r = max(0.0, min(1.0, float(r)))
+    for (a, ca), (b, cb) in zip(GLM_STOPS, GLM_STOPS[1:]):
+        if r <= b:
+            t = 0.0 if b == a else (r - a) / (b - a)
+            return tuple(int(round(ca[i] + (cb[i] - ca[i]) * t))
+                         for i in range(3))
+    return GLM_STOPS[-1][1]
+
+
+def _paint_glm(p, glm, tr, w, h):
+    """The frame's flashes as crosses, oldest first so a fresh strike is
+    never under a stale one. Thinned on the PANE's grid, one cross per
+    cell a cross wide, newest kept: a core stacking dozens of flashes on a
+    few km would otherwise paint itself solid, and zooming in pulls them
+    apart again."""
+    import numpy as np
+    x = tr.m11() * np.asarray(glm["x"], float) + tr.dx()
+    y = tr.m22() * np.asarray(glm["y"], float) + tr.dy()
+    rec = np.asarray(glm["rec"], float)
+    arm = GLM_ARM_PT * PX_PER_PT
+    on = (x > -arm) & (x < w + arm) & (y > -arm) & (y < h + arm)
+    if not np.any(on):
+        return
+    x, y, rec = x[on], y[on], rec[on]
+    if x.size > 1:
+        cell = arm * 1.5
+        cid = (np.floor(x / cell).astype(np.int64) * np.int64(1_000_003)
+               + np.floor(y / cell).astype(np.int64))
+        newest = np.argsort(-rec, kind="stable")
+        _u, first = np.unique(cid[newest], return_index=True)
+        pick = newest[first]
+        x, y, rec = x[pick], y[pick], rec[pick]
+    stroke = GLM_STROKE_PT * PX_PER_PT
+    casing = QPen(QColor(0, 0, 0, 170), stroke + max(1.2, stroke * 0.9))
+    casing.setCapStyle(Qt.PenCapStyle.SquareCap)
+    pen = QPen(QColor(255, 255, 255), stroke)
+    pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+    for i in np.argsort(rec, kind="stable"):
+        cx, cy = float(x[i]), float(y[i])
+        pen.setColor(QColor(*_glm_rgb(rec[i]), 230))
+        for pn in (casing, pen):
+            p.setPen(pn)
+            p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+            p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+
+
+def _paint_glm_clock(p, glm, ov, w, h):
+    """The products' strike clock (sat._plot_glm, sector_map._paint_glm_
+    times): earliest, middle and latest flash in the window, purple over red
+    over yellow, "YYYYMMDD: HH:MM:SS:mmm", cased in black -- at the pane's
+    foot, just over the data bar, on the side the color scale is not."""
+    import numpy as np
+    t = np.asarray(glm.get("t")).astype("datetime64[ms]")
+    if not t.size:
+        return
+    first, last = t.min(), t.max()
+    rows = ((first, GLM_STOPS[0][1]),
+            (first + (last - first) // 2, GLM_STOPS[1][1]),
+            (last, GLM_STOPS[2][1]))
+    font = _font(["DejaVu Sans Mono", "monospace"], GLM_CLOCK_PT)
+    asc, desc, _w, pitch = _text_metrics(font, ["0"], 1.25,
+                                         GLM_CLOCK_PT * PX_PER_PT)
+    texts = []
+    for t64, rgb in rows:
+        d = t64.item()
+        texts.append((f"{d:%Y%m%d}: {d:%H:%M:%S}:{d.microsecond // 1000:03d}",
+                      rgb))
+    f, u = font
+    width = max(QFontMetricsF(f).horizontalAdvance(s) * u for s, _c in texts)
+    pad = 6.0 * PX_PER_PT
+    right = (ov is not None and ov.key is not None
+             and ov.key[1].get("side") == "left")
+    x = (w - pad - width) if right else pad
+    base = h - bar_height(ov) - pad - desc
+    casing = QPen(QColor(0, 0, 0, 200), max(1.2, PX_PER_PT))
+    casing.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    for i, (s, rgb) in enumerate(texts):
+        path = _text_path(font, s, x, base - (2 - i) * pitch)
+        p.strokePath(path, casing)
+        p.fillPath(path, QBrush(QColor(*rgb)))
+
+
 def credited(line):
     """`line` with the house credit closing it -- the strip's caption is
     written by radar_nexrad and cached in the overlay beside each frame, so
@@ -869,11 +968,13 @@ _SCREEN_SPRITES = SpriteCache()
 
 
 def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
-          smooth=True, sprites=None, slack=FILL_SLACK, moving=False):
+          smooth=True, sprites=None, slack=FILL_SLACK, moving=False,
+          glm=None):
     """Paint the pane: black, the frame's visible slice at the view, then the
     overlay. `pix` is a QPixmap on screen or a QImage in a save. `moving`:
     the view is mid-glide or mid-drag, so the map's lines and the towns are
     carried over from the last settled view rather than worked out again.
+    `glm`: the frame's lightning (fb_nexrad_glm.frame_flashes), or None.
     Returns the frame's placement, or None when there was no frame."""
     p.fillRect(QRectF(0.0, 0.0, w, h), QColor("#000000"))
     if pix is None or pix.isNull():
@@ -908,7 +1009,11 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
     if ov.basemap is not None:
         _paint_map(p, ov.basemap, tr, w, h, sprites, zoom, moving)
     _paint_items(p, ov, tr, w, h, sprites, zoom, moving)
+    if glm is not None:
+        _paint_glm(p, glm, tr, w, h)
     _paint_chrome(p, ov, w, h, sprites)
+    if glm is not None:
+        _paint_glm_clock(p, glm, ov, w, h)
     p.restore()
     return pl
 
@@ -934,8 +1039,8 @@ def load_base(path, floor=None):
 
 def compose(cells, size, k=1.0, sprites=None):
     """One saved frame: `cells` are (x, y, w, h, base QImage, Overlay or
-    None, (zoom, cx, cy), fill) in the layout's logical px, `size` the
-    layout's (w, h). Drawn at device pixel ratio `k`."""
+    None, (zoom, cx, cy), fill[, glm]) in the layout's logical px, `size`
+    the layout's (w, h). Drawn at device pixel ratio `k`."""
     lw, lh = size
     img = QImage(max(2, int(round(lw * k))), max(2, int(round(lh * k))),
                  QImage.Format.Format_RGB32)
@@ -944,13 +1049,15 @@ def compose(cells, size, k=1.0, sprites=None):
     sprites = sprites if sprites is not None else SpriteCache()
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    for x, y, w, h, base, ov, view, fill in cells:
+    for cell in cells:
+        x, y, w, h, base, ov, view, fill = cell[:8]
+        glm = cell[8] if len(cell) > 8 else None
         p.save()
         p.translate(x, y)
         p.setClipRect(QRectF(0.0, 0.0, w, h))
         z, cx, cy = view
         paint(p, w, h, base, ov, z, cx, cy, fill,
-              smooth=z <= 4.0, sprites=sprites)
+              smooth=z <= 4.0, sprites=sprites, glm=glm)
         p.restore()
     p.end()
     return img
@@ -979,7 +1086,7 @@ def frame_image(frame, size, k=1.0, sprites=None):
         x, y, w, h = c["rect"]
         cells.append((x, y, w, h, base, Overlay.for_frame(c["path"]),
                       tuple(c.get("view") or (1.0, 0.5, 0.5)),
-                      bool(c.get("fill", True))))
+                      bool(c.get("fill", True)), c.get("glm")))
     if not cells:
         return None
     return compose(cells, size, k, sprites)

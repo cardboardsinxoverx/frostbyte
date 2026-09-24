@@ -606,7 +606,7 @@ def test_the_vector_map_is_asked_for_and_filed_apart(monkeypatch, tmp_path):
     ov = rn.panel_frame_path("KHTX", "N0B", v, True, overlay=True)
     ovm = rn.panel_frame_path("KHTX", "N0B", v, True, overlay=True,
                               vector_map=True)
-    assert ovm == ov[:-7] + "_ovm.png"
+    assert ovm == ov[:-7] + "_ovmg.png"
     seen = []
     monkeypatch.setattr(rn, "recent_nexrad_files", lambda i, c, n: [
         ("Level3_HTX_N0B_20260921_2050.nids", "u")])

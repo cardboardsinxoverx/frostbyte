@@ -14503,6 +14503,8 @@ class ZoomPanImage(QWidget):
         # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
         # or None for a picture that carries all of it baked in.
         self._ov = None
+        # The frame's GLM flashes (fb_nexrad_glm.frame_flashes), or None.
+        self._glm = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14601,7 +14603,18 @@ class ZoomPanImage(QWidget):
     def clear_frame(self):
         self._pix = None
         self._ov = None
+        self._glm = None
         self.update()
+
+    def set_glm(self, glm):
+        """The lightning drawn over the frame on screen (None: none)."""
+        if glm is self._glm:
+            return
+        self._glm = glm
+        self.update()
+
+    def glm(self):
+        return self._glm
 
     def overlay(self):
         """The overlay drawn over the frame on screen, or None."""
@@ -14711,7 +14724,7 @@ class ZoomPanImage(QWidget):
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
-                moving=self.moving)
+                moving=self.moving, glm=self._glm)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15074,6 +15087,7 @@ class _NexradLinkedPane:
         self.frames.extend(new)
         self.frames.sort(key=lambda vp: vp[0])
         self.owner._sync_pane(self)
+        self.owner._glm_soon()
 
     def frame_at(self, valid_iso):
         """(valid, path) of the scan that goes with the main pane's time: the
@@ -15101,6 +15115,7 @@ class _NexradLinkedPane:
         self.tag.adjustSize()
         _place_pane_tag(self.img, self.tag)
         if path == self.shown:
+            self.img.set_glm(self.owner.glm_for(path, valid))
             return
         pm = self.pix.get(path)
         if pm is None:
@@ -15113,6 +15128,7 @@ class _NexradLinkedPane:
         first = self.shown is None and self.img._pix is None
         self.shown = path
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+        self.img.set_glm(self.owner.glm_for(path, valid))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -15180,6 +15196,8 @@ class NexradSiteViewer(QWidget):
     # back past the stale mark catches up once on its own.
     _AUTO_REFRESH_S = 300.0
     _STALE_S = 300.0
+    # A GLM fetch, back from its thread: (generation, key, times, pool).
+    _glm_landed = pyqtSignal(int, object, object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -15200,6 +15218,22 @@ class NexradSiteViewer(QWidget):
         self._problem = ""             # why this load brought nothing (PANEL_ERROR)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._advance)
+        # GLM lightning over every pane (fb_nexrad_glm), fetched for the
+        # whole loop off the GUI thread and laid on live -- the rail's
+        # Lightning switch. Frames arrive a few at a time, so a fetch waits
+        # for them to settle rather than starting one per PANEL_FRAME.
+        self._glm_on = False
+        self._glm_pool = None          # the flashes the loop draws from
+        self._glm_key = None           # (bird, extent) the pool is for
+        self._glm_done = frozenset()   # the frame times it covers
+        self._glm_gen = 0              # a newer fetch makes older ones stale
+        self._glm_busy = False
+        self._glm_memo = {}            # path -> that frame's flashes
+        self._glm_timer = QTimer(self)
+        self._glm_timer.setSingleShot(True)
+        self._glm_timer.setInterval(600)
+        self._glm_timer.timeout.connect(self._glm_kick)
+        self._glm_landed.connect(self._glm_arrived)
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
         self._auto_timer.timeout.connect(self._tick)
@@ -15322,6 +15356,14 @@ class NexradSiteViewer(QWidget):
         self._status.setStyleSheet("color:#5a7a8a; font-family:monospace;"
                                    "font-size:10px; background:#000;")
         row.addWidget(self._status)
+        # What the Lightning switch is doing: fetching, how many flashes the
+        # loop holds, or why there are none -- a quiet sky and a switch that
+        # does nothing must not look the same.
+        self._glm_note = QLabel("")
+        self._glm_note.setStyleSheet("color:#ffe600; font-family:monospace;"
+                                     "font-size:10px; background:#000;")
+        self._glm_note.hide()
+        row.addWidget(self._glm_note)
         bv.addLayout(row)
         v.addWidget(bar)
 
@@ -15719,6 +15761,7 @@ class NexradSiteViewer(QWidget):
                if 0 <= self._idx < len(self._frames) else None)
         self._frames.extend(new)
         self._frames.sort(key=lambda vp: vp[0])
+        self._glm_soon()
         self._slider.setRange(0, len(self._frames) - 1)
         if self._playing:
             pass                       # the loop plays on through the deeper list
@@ -15913,10 +15956,10 @@ class NexradSiteViewer(QWidget):
         for k, (valid, path) in enumerate(picks):
             cells = []
             for img, pane, floor, _code in panes:
-                fpath = path
+                fpath, fvalid = path, valid
                 if pane is not None:
                     got = pane.frame_at(valid)
-                    fpath = got[1] if got else None
+                    fvalid, fpath = got if got else (None, None)
                 if not fpath:
                     continue
                 if laid:
@@ -15927,7 +15970,8 @@ class NexradSiteViewer(QWidget):
                     rect = (0, 0) + tuple(size)
                     view, fill = (1.0, 0.5, 0.5), True
                 cells.append({"rect": rect, "path": fpath, "floor": floor,
-                              "view": view, "fill": fill})
+                              "view": view, "fill": fill,
+                              "glm": self.glm_for(fpath, fvalid)})
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
             except (TypeError, ValueError):
@@ -15936,6 +15980,156 @@ class NexradSiteViewer(QWidget):
                            "name": f"{stem}_{stamp}.png" if stem
                            else f"{stamp}.png"})
         return {"size": tuple(size), "codes": codes, "frames": frames}
+
+    # ---- GLM lightning --------------------------------------------------
+    def glm_on(self):
+        return self._glm_on
+
+    def set_glm(self, on):
+        """The rail's Lightning switch: GLM flashes over every pane. On
+        fetches for the loop that is up (and again as scans land); off takes
+        them away at once. Nothing is re-rendered either way."""
+        on = bool(on)
+        if on == self._glm_on:
+            return
+        self._glm_on = on
+        self._glm_gen += 1                 # a fetch in flight answers nobody
+        self._glm_busy = False
+        self._glm_memo.clear()
+        if not on:
+            self._glm_timer.stop()
+            self._glm_note.hide()
+        else:
+            self._glm_note.setText("⚡ GLM…")
+            self._glm_note.show()
+            self._glm_kick()
+        self._glm_repaint()
+
+    def glm_for(self, path, valid_iso):
+        """A frame's flashes, in its own pixels, or None (switch off, no
+        pool yet, a frame with no geo, or no lightning in its window)."""
+        if not self._glm_on or self._glm_pool is None or not path:
+            return None
+        if path in self._glm_memo:
+            return self._glm_memo[path]
+        ov = _nexrad_view().Overlay.for_frame(path)
+        geo = getattr(ov, "geo", None) if ov is not None else None
+        got = None
+        if geo:
+            import fb_nexrad_glm
+            try:
+                got = fb_nexrad_glm.frame_flashes(
+                    self._glm_pool, geo, fb_nexrad_glm.parse_valid(valid_iso))
+            except Exception as e:                       # noqa: BLE001
+                print(f"[nexrad] GLM placement failed "
+                      f"({type(e).__name__}: {e})", file=sys.stderr)
+        if len(self._glm_memo) > 400:
+            self._glm_memo.clear()
+        self._glm_memo[path] = got
+        return got
+
+    def _glm_soon(self):
+        if self._glm_on:
+            self._glm_timer.start()
+
+    def _glm_frames(self):
+        """Every (valid, path) up in any pane, newest first."""
+        out = list(self._frames)
+        for p in self._panes[:self._pane_count - 1]:
+            out.extend(p.frames)
+        out.sort(key=lambda vp: vp[0], reverse=True)
+        return out
+
+    def _glm_kick(self):
+        """Fetch the loop's flashes if the pool up does not cover it: a new
+        site, or scans newer than the ones it was fetched for."""
+        if not self._glm_on:
+            return
+        if self._glm_busy:
+            self._glm_timer.start()       # again once this one lands
+            return
+        import fb_nexrad_glm
+        frames = self._glm_frames()
+        geo = None
+        for _v, path in frames:
+            ov = _nexrad_view().Overlay.for_frame(path)
+            geo = getattr(ov, "geo", None) if ov is not None else None
+            if geo:
+                break
+        if not geo:
+            if frames:
+                self._glm_note.setText("⚡ GLM: waiting for a scan to place "
+                                       "flashes on")
+            return
+        bird = fb_nexrad_glm.bird_for(*(geo.get("site") or (None, None))[:2])
+        if bird is None:
+            self._glm_pool, self._glm_key = None, None
+            self._glm_memo.clear()
+            self._glm_note.setText("⚡ GLM: this site is outside GOES "
+                                   "lightning coverage")
+            self._glm_repaint()
+            return
+        key = (bird, tuple(round(float(v), 2) for v in geo["ll"]))
+        times = frozenset(t for t in (fb_nexrad_glm.parse_valid(v)
+                                      for v, _p in frames) if t is not None)
+        if not times:
+            return
+        if key == self._glm_key and times <= self._glm_done \
+                and self._glm_pool is not None:
+            return
+        if key != self._glm_key:
+            self._glm_pool = None          # another site's flashes: gone now
+            self._glm_memo.clear()
+            self._glm_repaint()
+        self._glm_gen += 1
+        gen = self._glm_gen
+        self._glm_busy = True
+        self._glm_note.setText("⚡ GLM: fetching…")
+
+        def keep_going():
+            return gen == self._glm_gen and self._glm_on
+
+        def run():
+            try:
+                pool = fb_nexrad_glm.fetch(geo, sorted(times), keep_going)
+            except Exception as e:                       # noqa: BLE001
+                print(f"[nexrad] GLM fetch failed ({type(e).__name__}: {e})",
+                      file=sys.stderr)
+                pool = None
+            try:
+                self._glm_landed.emit(gen, key, times, pool)
+            except RuntimeError:
+                pass                       # the viewer went first (teardown)
+        threading.Thread(target=run, name="nexrad-glm", daemon=True).start()
+
+    def _glm_arrived(self, gen, key, times, pool):
+        if gen != self._glm_gen:
+            return
+        self._glm_busy = False
+        if not self._glm_on:
+            return
+        if pool is None:
+            self._glm_note.setText("⚡ GLM: no answer from the feed")
+            return
+        self._glm_pool, self._glm_key, self._glm_done = pool, key, times
+        self._glm_memo.clear()
+        n = int(len(pool.get("time", ())))
+        bird = "GOES-East" if pool.get("bird") == "goes-east" else "GOES-West"
+        self._glm_note.setText(
+            f"⚡ GLM {bird} · {n:,} flash{'es' if n != 1 else ''} in the loop"
+            if n else f"⚡ GLM {bird} · no flashes in the loop")
+        self._glm_repaint()
+
+    def _glm_repaint(self):
+        """Hand every pane the flashes for the frame it has up."""
+        cur = self.current_frame()
+        if cur:
+            self._img.set_glm(self.glm_for(cur[1], cur[0]))
+        else:
+            self._img.set_glm(None)
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_glm(self.glm_for(got[1], got[0]) if got else None)
 
     def _pixmap(self, path):
         pm = self._pix.get(path)
@@ -15968,6 +16162,7 @@ class NexradSiteViewer(QWidget):
             # Its overlay -- names, chips, polygons, scale, bar -- rides at its
             # own size over whatever the zoom does to the map.
             self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+            self._img.set_glm(self.glm_for(path, valid))
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
@@ -26703,6 +26898,9 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
         self.nexrad_viewer.set_pane_h(getattr(self, "_radar_nexrad_pane_h", 650))
         self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
+        _glm_sw = getattr(self, "radar_nexrad_glm", None)
+        if _glm_sw is not None:
+            self.nexrad_viewer.set_glm(_glm_sw.isChecked())
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -28794,6 +28992,16 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # GLM flashes over every pane, laid on live (fb_nexrad_glm): no
+        # re-render, so unlike Warnings it flips at once.
+        self.radar_nexrad_glm = _switch("Lightning", width=100)
+        self.radar_nexrad_glm.setToolTip(
+            "GOES GLM lightning over the scans: every flash in the five "
+            "minutes up to each scan, purple (oldest) through red to yellow "
+            "(newest), with the earliest, middle and latest flash times at "
+            "the pane's foot. On every pane; saved loops carry it.")
+        self.radar_nexrad_glm.toggled.connect(self._on_nexrad_glm)
+        orow.addWidget(self.radar_nexrad_glm)
         # Supercell Wx's threshold: gates under the floor come off the
         # picture, in the picked product's own unit -- dBZ on reflectivity,
         # knots of |V| on velocity, ρhv on CC... Each family keeps its own
@@ -29229,6 +29437,12 @@ class WeatherLauncherApp(QMainWindow):
             args.append("--no-wwa")
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
+
+    def _on_nexrad_glm(self, on):
+        """The Lightning switch: the pane lays GLM on (or takes it off)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_glm(on)
 
     def _nexrad_panes_reload(self, refresh=False):
         """Load the linked panes (dual / quad) the way _nexrad_panel_reload

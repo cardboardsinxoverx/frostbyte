@@ -1074,7 +1074,31 @@ def _collect_overlay(fig, ax, pieces, key, frame, title_top, title_bot,
                fb_databar.BANNER_ACCENT, text_h=fb_databar._TEXT_H,
                pad_in=fb_databar._PAD_X_IN, rule_lw=fb_databar._RULE_LW,
                family=fb_databar.FONT_FAMILY)
+    ov.spec["geo"] = _frame_geo(ov, ax)
     return ov.spec, ov.hidden
+
+
+def _frame_geo(ov, ax):
+    """Where the ground is on the frame, for what the pane lays on it live
+    (GLM flashes, fb_nexrad_glm): the projection, and the affine from its
+    meters to frame pixels (x = a0 + a1*X, y = a2 + a3*Y, y down) -- read
+    off the laid-out axes, so the data bar's band is already in it -- and
+    the frame's reach in degrees, to crop a fetch to. None if unreadable."""
+    try:
+        import cartopy.crs as ccrs
+        d0 = ax.transData.transform((0.0, 0.0))
+        d1 = ax.transData.transform((1.0e5, 1.0e5))
+        x0, y0 = float(d0[0]), float(ov.H - d0[1])
+        x1, y1 = float(d1[0]), float(ov.H - d1[1])
+        lo0, lo1, la0, la1 = ax.get_extent(ccrs.PlateCarree())
+        pr = ax.projection
+        return {"proj4": pr.proj4_init,
+                "site": [float(pr.proj4_params.get("lat_0", 0.0)),
+                         float(pr.proj4_params.get("lon_0", 0.0))],
+                "a": [x0, (x1 - x0) / 1.0e5, y0, (y1 - y0) / 1.0e5],
+                "ll": [float(lo0), float(lo1), float(la0), float(la1)]}
+    except Exception:                                        # noqa: BLE001
+        return None
 
 
 def _collect_map(ov, ax, frame):
@@ -1451,7 +1475,10 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
     # bare one shown by a GUI that draws none would wear nothing.
     if overlay and code.upper() != "NVW":
         # _ovm: the map's lines and towns ride beside it too (vector_map).
-        tag += "_ovm" if vector_map else "_ov"
+        # g: its overlay says where the ground is (_frame_geo), which the
+        # pane's live GLM flashes are placed by; an _ovm frame from before
+        # has none, and a replayed loop of them would never wear lightning.
+        tag += "_ovmg" if vector_map else "_ov"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
