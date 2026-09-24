@@ -689,6 +689,7 @@ def test_the_id_is_found_wherever_the_product_puts_it(launcher):
     assert k("marine_WP122026_20260809_082734", "WP122026") == \
         "Marine key messages"
     assert k("tc_shear_WP122026", "WP122026") == "Shear trend"
+    assert k("tc_shearfcst_WP122026", "WP122026") == "Shear forecast"
     assert k("tc_consensus_mslp_WP122026", "WP122026") == \
         "Intensity consensus · MSLP"
     # the storm's own NAME sits between the id and the kind and changes as

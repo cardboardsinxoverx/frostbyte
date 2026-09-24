@@ -21497,6 +21497,9 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         v_wind_knots = v * 1.94384
         
         if variable == 'wind_speed': data = compute_wind_speed(u, v)
+        # u/v ARE the 200-850 hPa shear vector here (run_dlshear_pipeline), so
+        # the barbs drawn below are the shear, not a wind.
+        elif variable == 'dl_shear': data = compute_wind_speed(u, v)
         elif variable == 'vorticity': data = compute_vorticity(u, v, grid_y, grid_x)
         elif variable == 'relative_humidity': data = rh
         elif variable == 'temp_advection': data = temperature_advection_khr(temp, u, v, grid_x, grid_y)
@@ -21699,7 +21702,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 _fill_alpha = 0.70 if variable == 'relative_humidity' else 0.85
                 if _faded:
                     _fill_alpha = None      # carried in the colormap's own alpha
-                if levels is None:
+                if variable == 'dl_shear':
+                    # Uneven favorability bins: a BoundaryNorm, or contourf's
+                    # linear norm hands two bins one color.
+                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(),
+                                     levels=levels, norm=mcolors.BoundaryNorm(levels, cmap.N),
+                                     extend='max', alpha=_fill_alpha)
+                elif levels is None:
                     cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), extend='both', alpha=_fill_alpha)
                 else:
                     cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), levels=levels, extend='both', alpha=_fill_alpha)
@@ -22343,6 +22352,57 @@ def run_500wv():
 
 def run_500wvup():
     run_wv_band(8, run_500wv)
+
+
+# Deep-layer (200-850 hPa) shear, the tropical-cyclone reading: filled in
+# tc_diagnostics' favorability bins (low shear = favorable), so a map here, the
+# basin shear map and a storm's shear trend/forecast all color alike.
+DL_SHEAR_LEVELS = (0.0, 7.5, 12.5, 20.0, 27.5, 40.0)
+DL_SHEAR_COLORS = ('#1E8B1E', '#7CFC00', '#FFD700', '#FF9500', '#FF3030')
+DL_SHEAR_SMOOTH_DEG = 1.0
+
+
+def dl_shear_cmap():
+    cm = mcolors.ListedColormap(DL_SHEAR_COLORS, name='dl_shear')
+    cm.set_over('#9E0A2E')                  # 40+ kt: past "very unfavorable"
+    return cm
+
+
+def run_dlshear_pipeline(title, file_tag='dl_shear', run_date=None):
+    """200-850 hPa shear (knots) over 200-hPa heights, barbs = the shear
+    vector. Two fetches through blend_upper_air_models, like the thickness
+    chart; the house upper-air chart draws it (variable 'dl_shear')."""
+    if run_date is None:
+        run_date = analysis_stamp()
+    grid_x, grid_y, hgt, u200, v200, temp, rh = blend_upper_air_models(20000, EXTENT)
+    if grid_x is None:
+        logging.error("No 200 mb winds for the deep-layer shear chart.")
+        return
+    _g850 = blend_upper_air_models(85000, EXTENT)
+    u850, v850 = _g850[3], _g850[4]
+    if _g850[0] is None or np.shape(u850) != np.shape(u200):
+        logging.error("No 850 mb winds on the 200 mb grid for the deep-layer "
+                      "shear chart.")
+        return
+    # A 0.25 deg difference field is speckle: convection's own outflow and
+    # every gravity wave. Smooth the VECTOR over ~1 deg (CIMSS smooths its
+    # shear analyses too) so the fill reads as the environment a storm feels.
+    from scipy.ndimage import gaussian_filter
+    try:
+        _res = abs(float(grid_x[0, 1] - grid_x[0, 0])) or 0.25
+    except Exception:                                        # noqa: BLE001
+        _res = 0.25
+    _sig = max(0.5, DL_SHEAR_SMOOTH_DEG / _res)
+    du = gaussian_filter(np.nan_to_num(u200 - u850), _sig, mode='nearest')
+    dv = gaussian_filter(np.nan_to_num(v200 - v850), _sig, mode='nearest')
+    buf = generate_upper_air_map(grid_x, grid_y, hgt, du, dv,
+                                 temp, rh, run_date, 20000, 'dl_shear',
+                                 dl_shear_cmap(), title,
+                                 '200–850 hPa Shear (knots) · green = favorable for tropical cyclones',
+                                 np.array(DL_SHEAR_LEVELS))
+    if buf:
+        filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+        save_map_buf(buf, os.path.join(OUTPUT_DIR, filename))
 
 
 def run_500wvlo():

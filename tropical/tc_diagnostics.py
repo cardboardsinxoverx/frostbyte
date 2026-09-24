@@ -1201,8 +1201,10 @@ def plot_dvorak(ids, out_path):
 # =============================================================================
 def _main(argv=None):
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
-    ap = argparse.ArgumentParser(description="FrostByte TC diagnostics (consensus / shear).")
-    ap.add_argument("mode", choices=["consensus", "consensus_mslp", "shear", "dvorak"])
+    ap = argparse.ArgumentParser(description="FrostByte TC diagnostics (consensus / shear / "
+                                             "shear forecast).")
+    ap.add_argument("mode", choices=["consensus", "consensus_mslp", "shear", "shearfcst",
+                                     "dvorak"])
     ap.add_argument("storm", help="storm id/designation (e.g. WP092026, 09W)")
     ap.add_argument("--out", default=None, help="output PNG path")
     ap.add_argument("--year", default=None, help="override season year (default current)")
@@ -1221,6 +1223,11 @@ def _main(argv=None):
         ok = plot_consensus(ids, out, metric="mslp")
     elif args.mode == "dvorak":
         ok = plot_dvorak(ids, out)
+    elif args.mode == "shearfcst":
+        # The forward half of the shear trend: SHIPS + GFS + ECMWF IFS/AIFS
+        # along the official track (tc_shear_fcst.py).
+        import tc_shear_fcst
+        ok = tc_shear_fcst.plot_shear_forecast(ids, out)
     else:
         ok = plot_shear(ids, out, hoursfwd=args.hoursfwd)
     if ok:

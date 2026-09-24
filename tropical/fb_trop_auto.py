@@ -158,7 +158,7 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 
 # Which storm rows the auto-build covers. Meso Model and Bathymetry are
 # deliberately absent — see the module docstring.
-STORM_ROWS = ("track", "diag", "discussion", "recon", "microwave")
+STORM_ROWS = ("track", "diag", "shearfcst", "discussion", "recon", "microwave")
 BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
               # The environment set added 2026-09-18. Three of them ride the
               # daily ocean analyses (SLOW); dry air, dust and steering ride
@@ -779,6 +779,13 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
              [os.path.join("tc_diagnostics", "*", f"tc_shear_{sid}.png")],
              REFRESH_DIAG_S, band + 2)
 
+        # Its forward half (2026-09-24): SHIPS + GFS + ECMWF IFS/AIFS shear
+        # along the official track. Rides the model cycle like the trend.
+        _add(f"shearfcst:{sid}", f"Shear forecast · {pretty}", "shearfcst",
+             "tc_diag", ["shearfcst", sid],
+             [os.path.join("tc_diagnostics", "*", f"tc_shearfcst_{sid}.png")],
+             REFRESH_DIAG_S, band + 2)
+
         # Invests get no discussion: there is no official forecast to reason
         # about, which is the whole substance of the product.
         if ai_ok and not is_invest(sid):
@@ -957,6 +964,7 @@ def summarize(jobs):
 # WITHOUT having built a Job for it — crediting a hand-made product, and
 # saying out loud how long it is now crossed off for.
 ROW_REFRESH = {"track": REFRESH_TRACK_S, "diag": REFRESH_DIAG_S,
+               "shearfcst": REFRESH_DIAG_S,
                "microwave": REFRESH_MICROWAVE_S,
                "recon": REFRESH_RECON_S, "discussion": REFRESH_DISCUSSION_S,
                "outlook": REFRESH_BASIN_S, "shear": REFRESH_BASIN_S,
@@ -1016,9 +1024,10 @@ def key_for_command(argv):
             return f"track:{sid}" if sid else None
         return None
     if stem == "tc_diagnostics":
-        if args and args[0] == "shear" and len(args) > 1:
+        if args and args[0] in ("shear", "shearfcst") and len(args) > 1:
             sid = _sid(args[1])
-            return f"diag:{sid}" if sid else None
+            row = "diag" if args[0] == "shear" else "shearfcst"
+            return f"{row}:{sid}" if sid else None
         return None
     if stem == "tc_discussion":
         sid = _sid(args[0]) if args else None

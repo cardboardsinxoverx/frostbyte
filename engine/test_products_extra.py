@@ -1155,6 +1155,26 @@ def test_every_regional_engine_sums_snow_under_the_conus_names():
     assert {r for r, *_ in px.SNOW_EXTRA.values()} == {"ten", "kuchera"}
 
 
+def test_every_engine_draws_deep_layer_shear_under_one_name():
+    """dlshear is forecast_maps' own wrapper and every regional engine's
+    through DLS_EXTRA, so one GUI row serves the world regions for every
+    model (GFS/Blend on the adapter, the rest on forecast_maps --sector)."""
+    import atl_weather_maps as atl
+    import weather_maps_wpac as wpac
+    import forecast_maps as fm
+    import weather_maps as wm
+    assert set(px.DLS_EXTRA) == {"dlshear"}
+    for eng in (atl, wpac, fm):
+        assert "dlshear" in eng.COMMANDS, eng.__name__
+    assert "dlshear" in {s for s, _ in px.parser_entries()}
+    # tc_diagnostics' favorability bins, low to high: the map, the basin shear
+    # map and the storm charts must color alike
+    import tc_diagnostics as tcd
+    bins = sorted(tcd._SHEAR_BINS, key=lambda b: b[0])
+    assert list(wm.DL_SHEAR_COLORS) == [b[2] for b in bins]
+    assert list(wm.DL_SHEAR_LEVELS[1:-1]) == [b[1] for b in bins[:-1]]
+
+
 # ---- HRRR 15-minute steps: a fan whose numbers are minutes -----------------
 def test_the_minute_ladder_is_the_quarter_hours_the_files_hold():
     import forecast_maps as fm

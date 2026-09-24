@@ -181,6 +181,29 @@ def _wv_runner(run_500wv, band):
     return run
 
 
+# Deep-layer (200-850 hPa) shear, the tropical-cyclone chart: two levels, so
+# not a UA_EXTRA row -- weather_maps.run_dlshear_pipeline draws it, under
+# forecast_maps' own subcommand name.
+DLS_EXTRA = {
+    'dlshear': ('200-850 hPa Deep-Layer Shear & 200-hPa Heights',
+                '200-850 hPa deep-layer shear (tropical cyclone favorability)'),
+}
+
+
+def _dls_runner(pipe, prefix, sub):
+    def run():
+        import re
+        import weather_maps as wm
+        g = pipe.__globals__
+        title = g['_fx_title'](prefix + DLS_EXTRA[sub][0])
+        m = re.search(r'\u2014 ([^:]+):', title)
+        slug = re.sub(r'[^a-z0-9]+', '', (m.group(1) if m else 'region').lower())
+        # the frame's valid time on a fan; None = the engine's analysis stamp
+        wm.run_dlshear_pipeline(title, f"dl_shear_{slug}{g['_fhr_tag']()}",
+                                run_date=g.get('VALID_DT'))
+    return run
+
+
 def _runner(pipe, prefix, spec):
     level, variable, cmap, tail, cb_label, levels, _help = spec
 
@@ -204,6 +227,9 @@ def register(commands, pipe, prefix):
     for sub in SNOW_EXTRA:
         if sub not in commands:
             commands[sub] = _snow_runner(pipe, prefix, sub)
+    for sub in DLS_EXTRA:
+        if sub not in commands:
+            commands[sub] = _dls_runner(pipe, prefix, sub)
     if '500wv' in commands:
         for sub, (band, _help) in WV_EXTRA.items():
             if sub not in commands:
@@ -219,6 +245,8 @@ def parser_entries(have=()):
             + [(sub, spec[1]) for sub, spec in GEOS_EXTRA.items()
                if sub not in set(have)]
             + [(sub, spec[3]) for sub, spec in SNOW_EXTRA.items()
+               if sub not in set(have)]
+            + [(sub, spec[1]) for sub, spec in DLS_EXTRA.items()
                if sub not in set(have)]
             + [(sub, spec[1]) for sub, spec in WV_EXTRA.items()
                if sub not in set(have)])

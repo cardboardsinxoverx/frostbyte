@@ -1202,7 +1202,8 @@ def test_the_satellite_switch_does_not_stop_the_credit():
 
 
 def test_the_wrong_diagnostic_does_not_pay_for_the_shear_trend():
-    for mode, want in (("shear", "diag:AL052026"), ("dvorak", None),
+    for mode, want in (("shear", "diag:AL052026"),
+                       ("shearfcst", "shearfcst:AL052026"), ("dvorak", None),
                        ("consensus", None), ("consensus_mslp", None)):
         cmd = [sys.executable, _script_for("tc_diag"), mode, "AL052026"]
         assert T.key_for_command(cmd) == want, mode

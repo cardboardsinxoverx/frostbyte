@@ -1947,6 +1947,7 @@ PLAIN_ENGLISH = {
     "MU CAPE / Eff Shear": "Instability and shear together — a severe-storm ingredients combo.",
     "ML CAPE / Eff Shear": "Realistic instability and shear together for severe potential.",
     "SB CAPE / 0-6km Shear": "Surface instability and deep shear — supercell ingredients at a glance.",
+    "200-850 mb Deep-Layer Shear": "Wind change between the upper and lower atmosphere — low shear (green) lets tropical storms grow, high shear (red) tears them apart.",
     "Tropo Ducting (VHF/UHF)": "Where the air will bend VHF/UHF radio and TV signals far beyond normal range (ham radio tropo).",
     # ---- Outlooks ----
     "SPC Convective Outlook (Day 1)": "Today's official severe-thunderstorm risk map from the Storm Prediction Center.",
@@ -25539,6 +25540,10 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Air Quality"] = ["Hourly PM2.5 (NOAA AQM)",
                                          "Hourly Ozone (NOAA AQM)"]
             else:
+                # 200-850 mb shear in the tropical-cyclone favorability bins.
+                # Off CONUS: the Blend there leads with the HRRR, which stops
+                # at 500 mb and would refuse the first hours of every fan.
+                groups["Tropical"] = ["200-850 mb Deep-Layer Shear"]
                 # Every regional engine sums GFS snowfall over its own frame
                 # (fb_products_extra.SNOW_EXTRA -> snow_maps.accumulate_box),
                 # under the CONUS engine's subcommand names.
@@ -30590,6 +30595,9 @@ class WeatherLauncherApp(QMainWindow):
     # reads it too, and two copies of it would be two things to drift.
     _FCST_CMD = {
         "Surface Forecast (MSLP)": "mslp", "1000-500 mb Thickness": "thickness",
+        # The tropical-cyclone shear (2026-09-24): forecast_maps run_dlshear,
+        # and every regional engine through fb_products_extra.DLS_EXTRA.
+        "200-850 mb Deep-Layer Shear": "dlshear",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
@@ -39255,13 +39263,16 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_caption("Storm", self.tcdiag_storm))
         r.addWidget(self.tcdiag_storm)
         self.tcdiag_product = _combo(
-            ["Vertical Shear Trend", "Satellite Intensity Consensus",
+            ["Vertical Shear Trend", "Vertical Shear Forecast",
+             "Satellite Intensity Consensus",
              "Intensity Consensus (MSLP)", "Dvorak Trend"],
             "Vertical Shear Trend", width=240)
         r.addWidget(self.tcdiag_product)
         self.tcdiag_product.setToolTip(
             "Shear: GFS deep(200-850)/mid(500-850) shear + best-track intensity + motion, "
             "with the live CIMSS shear as a validation dot.\n"
+            "Shear Forecast: 200-850 hPa shear to 120 h along the official track — "
+            "SHIPS (NHC basins), GFS, ECMWF IFS and ECMWF AIFS, with shear heading.\n"
             "Consensus: ADT/SATCON/D-PRINT/D-MINT vs the official best-track (wind, or MSLP).\n"
             "Dvorak: ADT scene-typed CI# curve + AiDT + best-track (T#/CI# ↔ MSW).")
         r.addStretch(1)
@@ -40701,6 +40712,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         prod = self.tcdiag_product.currentText()
         mode = ({"Vertical Shear Trend": "shear",
+                 "Vertical Shear Forecast": "shearfcst",
                  "Satellite Intensity Consensus": "consensus",
                  "Intensity Consensus (MSLP)": "consensus_mslp",
                  "Dvorak Trend": "dvorak"}).get(prod, "shear")
@@ -41018,6 +41030,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         ("tc_consensus_mslp", "Intensity consensus · MSLP"),
         ("tc_consensus", "Intensity consensus"),
         ("tc_dvorak", "Dvorak trend"),
+        ("tc_shearfcst", "Shear forecast"),
         ("tc_shear", "Shear trend"),
         ("tc_ace", "Cumulative ACE"),
         ("ace", "Cumulative ACE"),

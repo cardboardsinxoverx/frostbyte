@@ -9276,8 +9276,20 @@ def _param_runner(kind):
     return run
 
 
+def run_dlshear():
+    """200-850 hPa deep-layer shear at F{FHR} -- the tropical-cyclone shear
+    chart, in tc_diagnostics' favorability bins (wm.run_dlshear_pipeline)."""
+    if not _level_ok(20000, 85000):
+        return
+    _banner_run_stamp()          # straight into the engine, like thickness
+    wm.run_dlshear_pipeline(
+        _title('200-850 hPa Deep-Layer Shear & 200-hPa Heights'),
+        file_tag=f"fcst_{MODEL}_dl_shear_f{FHR:03d}", run_date=VALID_DT)
+
+
 COMMANDS = {
     'wind300': run_wind300,
+    'dlshear': run_dlshear,
     'wind200': run_wind200,
     'wind500': run_wind500,
     'temp500': run_temp500,
@@ -9913,6 +9925,7 @@ def main(argv=None):
         ('500wvup', '500mb vorticity over simulated upper-level WV (300 mb RH)'),
         ('500wvlo', '500mb vorticity over simulated low-level WV (700 mb RH)'),
         ('thickness', 'MSLP & 1000-500 hPa thickness'),
+        ('dlshear', '200-850 hPa deep-layer shear (tropical cyclone favorability)'),
         ('vort500', '500 hPa relative vorticity'),
         ('rh925', '925 hPa relative humidity'),
         ('rh850', '850 hPa relative humidity'),
