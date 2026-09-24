@@ -6074,19 +6074,51 @@
     }
   }
 
-  /* The report under (px, py), or null. Walks the paint order BACKWARDS so
-     the dot drawn last -- the one actually on top -- is the one the cursor
-     is pointing at. */
+  /* How far past a dot's ink the pointer may rest and still be on it, in
+     CSS pixels. A dot at country zoom is 4 px across and the hand on the
+     mouse is not that steady: the old 5 px target left a pointer RESTING
+     on a report arming and disarming it with tremor alone, which read as
+     the ring coming and going on its own (Evan, 2026-09-24). */
+  var RP_REACH = 9;
+
+  function rpInk(r, base) {
+    return r.survey ? Math.max(1.2, base * 0.5) : rpDotR(r, base);
+  }
+
+  /* The report under (px, py), or null. Three rules, in order:
+       ON THE INK -- the pointer is over a painted dot. Walks the paint order
+         BACKWARDS so the dot drawn last, the one actually on top, wins: a
+         tornado beats the hail report under it.
+       STILL ARMED -- the report already ringed keeps the ring while the
+         pointer stays within half again the reach. Without this give the
+         edge of the target is a line a resting hand wobbles across.
+       NEAREST -- otherwise the closest dot edge within the reach, so a near
+         miss lands on the dot you were aiming at rather than the one that
+         happens to sit higher in the paint order. */
   function reportAt(px, py) {
     var vis = rpVisible(), base = rpRadius(spanNow());
+    var reach = RP_REACH * (window.devicePixelRatio || 1);
+    var on = null, keep = false, near = null, gap = Infinity;
     for (var i = vis.length - 1; i >= 0; i--) {
       var r = vis[i], p = PT(r.x, r.y);
       if (!p[2]) continue;
-      var rad = Math.max(5, (r.survey ? base * 0.5 : rpDotR(r, base)) + 3);
       var dx = p[0] - px, dy = p[1] - py;
-      if (dx * dx + dy * dy <= rad * rad) return r;
+      var edge = Math.sqrt(dx * dx + dy * dy) - rpInk(r, base);
+      if (edge <= 1 && !on) on = r;
+      if (r === RPHIT && edge <= reach * 1.5) keep = true;
+      if (edge <= reach && edge < gap) { near = r; gap = edge; }
     }
-    return null;
+    return on || (keep ? RPHIT : near);
+  }
+
+  /* Re-ask the hit test where the pointer last was. The camera moved under
+     a still pointer -- a wheel zoom, the end of a spin -- so the dot that
+     was under it has moved, and a ring left on it would be pointing at
+     nothing. */
+  var _rpPtr = null;
+  function rpRehover() {
+    if (!RP || !_rpPtr) return;
+    RPHIT = reportAt(_rpPtr[0], _rpPtr[1]);
   }
 
   /* EVERY report under (px, py), top dot first. A right-click wants all of
@@ -6095,15 +6127,36 @@
      only the top one would hide the other behind it for good. Capped,
      because a county-zoom click in a survey cluster can land on dozens. */
   function reportsAt(px, py) {
-    var vis = rpVisible(), base = rpRadius(spanNow()), out = [];
+    /* LED by the one the hover would pick, so the card opens on the dot
+       that was ringed; the rest are whatever shares its pixel. */
+    var lead = reportAt(px, py);
+    if (!lead) return [];
+    var vis = rpVisible(), base = rpRadius(spanNow()), out = [lead];
+    var lp = PT(lead.x, lead.y);
     for (var i = vis.length - 1; i >= 0 && out.length < 6; i--) {
       var r = vis[i], p = PT(r.x, r.y);
-      if (!p[2]) continue;
-      var rad = Math.max(5, (r.survey ? base * 0.5 : rpDotR(r, base)) + 3);
-      var dx = p[0] - px, dy = p[1] - py;
+      if (r === lead || !p[2]) continue;
+      var rad = Math.max(5, rpInk(r, base) + 3);
+      var dx = p[0] - lp[0], dy = p[1] - lp[1];
       if (dx * dx + dy * dy <= rad * rad) out.push(r);
     }
     return out;
+  }
+
+  /* Open the card on the reports at (px, py); false when there are none.
+     Left click and right click both come here -- a dot is a thing with a
+     paragraph behind it, and a left click that did nothing was read as a
+     dot that was hard to hit. */
+  function rpCardAt(px, py, cx, cy) {
+    var rq = reportsAt(px, py);
+    if (!rq.length) return false;
+    var rk = [];
+    for (var ri = 0; ri < rq.length; ri++) rk.push({key: rpKey(rq[ri])});
+    gcardOpen(rk, cx, cy);
+    hud.textContent = (rq.length > 1 ? rq.length + " reports here"
+                                     : "reading the report") +
+                      "  —  × or Esc puts it away";
+    return true;
   }
 
   /* A report's card key: WHAT it is, never where it sits in the list. A
@@ -8056,6 +8109,7 @@
     _fineT = setTimeout(function () {
       _fineT = null;
       motionCancel();
+      rpRehover();
       draw();
       /* the settled frame is the one the cache is built from: this camera
          is where the reader stopped */
@@ -10920,6 +10974,7 @@
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    _rpPtr = [px, py];     /* where rpRehover asks, after a spin or a zoom */
     if (sketchMove(e, px, py)) return;   /* a live stroke owns the pointer */
     if (drag) {
       if (mode === "npolar" || mode === "spolar") {
@@ -11064,13 +11119,17 @@
   window.addEventListener("mouseup", function () {
     if (sketchUp()) { _skCursor(); return; }
     if (drag) {
-      drag = null; dragQuality = 1; motionCancel(); draw();
+      drag = null; dragQuality = 1; motionCancel();
+      if (_dragged) rpRehover();
+      draw();
       /* the spin has landed: draw the loop for where it landed, then hand
          the clock back */
       loopPrepare();
       loopResume();
     }
-    cv.style.cursor = "crosshair";
+    /* a click that did not move leaves the pointer on the report it
+       pressed, and the cursor should still say so */
+    cv.style.cursor = RP && RPHIT ? "pointer" : "crosshair";
   });
   /* THE PICK. A click on a system leaves its id where the launcher's poll
      will find it (FB_TAKE_PICK, below) and the Qt side aims every tropical
@@ -11131,9 +11190,14 @@
         return;
       }
     }
-    /* On a reports page a click on ground puts an open report card away,
-       the way a click on open water does on the storm page. */
-    if (!SG && RP && !_dragged && !reportAt(px0, py0)) gcardClose();
+    /* On a reports page a click on a dot reads it, and a click on ground
+       puts an open report card away, the way a click on open water does on
+       the storm page. */
+    if (!SG && RP && !_dragged) {
+      if (rpCardAt(px0, py0, e.clientX - r0.left, e.clientY - r0.top))
+        return;
+      gcardClose();
+    }
     if (!SG || !(D.meta && D.meta.pick)) { _dragged = false; return; }
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
@@ -11245,18 +11309,9 @@
        only the Mesoanalysis pane ever collects, so on the damage globe the
        readout sat on "explaining 33.6N 74.8W…" forever. */
     if (RP || (D.meta && D.meta.reports_page)) {
-      var rq = reportsAt(px, py);
-      if (rq.length) {
-        var rk = [];
-        for (var ri = 0; ri < rq.length; ri++) rk.push({key: rpKey(rq[ri])});
-        gcardOpen(rk, e.clientX - r.left, e.clientY - r.top);
-        hud.textContent = (rq.length > 1 ? rq.length + " reports here"
-                                         : "reading the report") +
-                          "  —  × or Esc puts it away";
-        return;
-      }
+      if (rpCardAt(px, py, e.clientX - r.left, e.clientY - r.top)) return;
       gcardClose();
-      hud.textContent = "right-click a report for everything the office " +
+      hud.textContent = "click a report for everything the office " +
                         "filed with it";
       return;
     }
@@ -12411,10 +12466,15 @@
     RPHAZ = (D.meta && D.meta.hazards) || [];
     RPMAG = (D.meta && D.meta.mag_units) || {};
     RPEF = (D.meta && D.meta.ef_colors) || {};
-    /* RPHIT points into the OUTGOING payload. Kept across a swap it can
-       never match again, so the armed ring would simply stop appearing
-       until the pointer moved -- the same trap PICK is cleared for. */
+    /* RPHIT points into the OUTGOING payload, so it is carried across by
+       KEY. Clearing it -- what this did first, the same way PICK is
+       cleared -- took the ring off a dot the pointer was still resting on
+       every time a rebuild landed, which is every twelve minutes on a
+       rolling window and once more when the surveys fold in. */
+    var rpHeld = RPHIT ? rpKey(RPHIT) : null;
     RPHIT = null;
+    for (var rpi = 0; rpHeld && RP && rpi < RP.length; rpi++)
+      if (rpKey(RP[rpi]) === rpHeld) { RPHIT = RP[rpi]; break; }
     /* PICK points at an object from the OUTGOING payload; kept across a
        swap it can never match again, so the armed ring would just stop
        appearing until the pointer moved. */

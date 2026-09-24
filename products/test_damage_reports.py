@@ -727,7 +727,68 @@ def test_a_right_click_on_a_report_opens_the_whole_report(reports_page):
     # empty ground puts it away and says what to click instead
     assert got["after"] is None
     assert "explaining" not in got["hudAfter"]
-    assert "right-click a report" in got["hudAfter"]
+    assert "click a report" in got["hudAfter"]
+
+
+def test_a_left_click_on_a_report_opens_it_too(reports_page):
+    """Evan: the dots "can be difficult to click on". A left click on one
+    did nothing at all -- only a right click opened it -- which reads as a
+    dot you missed."""
+    got = _drive(reports_page, """
+      const hit = dots('#FF2D2D')[0];
+      cv.dispatch('click', {clientX: hit.args[0], clientY: hit.args[1]});
+      const card = W.FB_GENESIS_CARD();
+      cv.dispatch('click', {clientX: 5, clientY: 5});
+      console.log(JSON.stringify({card: card, after: W.FB_GENESIS_CARD()}));
+    """)
+    assert got["card"] and "TORNADO" in got["card"]["html"]
+    assert got["after"] is None, "a click on ground left the card up"
+
+
+# The armed ring: the white one drawReports puts on the hovered report.
+_ARMED = """
+      const armed = () => paint().filter(o => o.op === 'stroke'
+          && String(o.stroke) === 'rgba(255,255,255,.95)').length;
+      const hit = dots('#FF2D2D')[0];
+      const x = hit.args[0], y = hit.args[1];
+      const at = dx => cv.dispatch('mousemove', {clientX: x + dx, clientY: y});
+"""
+
+
+def test_a_near_miss_arms_the_report_and_a_resting_hand_keeps_it(
+        reports_page):
+    """Evan: the dot "goes from highlighting ... to not highlighting without
+    moving the cursor". A 5 px target round a 4 px dot has an edge a resting
+    hand wobbles across; the reach is wider now, and once armed a report
+    holds its ring until the pointer is well clear of it."""
+    got = _drive(reports_page, _ARMED + """
+      at(8);   const near = armed();
+      at(15);  const held = armed();
+      at(60);  const gone = armed();
+      at(15);  const fresh = armed();
+      console.log(JSON.stringify({near, held, gone, fresh}));
+    """)
+    assert got["near"] == 1, "8 px off the dot did not arm it"
+    assert got["held"] == 1, "a small drift dropped the armed report"
+    assert got["gone"] == 0, "moving well away left the ring up"
+    # the give is for the report already armed; approaching from outside,
+    # 15 px is still a miss
+    assert got["fresh"] == 0
+
+
+def test_a_rebuild_landing_under_a_resting_pointer_keeps_the_ring(
+        reports_page):
+    """A rolling window rebuilds every twelve minutes and the surveys fold
+    in once more; each lands through FB_LOAD, and each used to take the
+    ring off the dot the pointer was sitting on."""
+    got = _drive(reports_page, _ARMED + """
+      at(0);   const before = armed();
+      W.FB_LOAD(JSON.parse(r.el('fb-data').textContent));
+      const after = armed();
+      console.log(JSON.stringify({before, after}));
+    """)
+    assert got["before"] == 1
+    assert got["after"] == 1, "a payload swap dropped the armed report"
 
 
 def test_the_rack_is_built_from_the_payloads_own_hazard_table(reports_page):

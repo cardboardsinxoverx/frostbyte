@@ -6609,6 +6609,23 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       }
     }
 
+    /* the ones an open card is reading, ringed so the card and its dots
+       read as one -- the same light casing an outlook area wears */
+    if (GCARD && RP) {
+      var cvis = rpVisible();
+      for (i = 0; i < cvis.length; i++) {
+        if (!gcardHas(rpKey(cvis[i]))) continue;
+        p = PT(cvis[i].x, cvis[i].y);
+        if (!p[2]) continue;
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rpDotR(cvis[i], base) + base * 1.5, 0,
+                6.283185307179586);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "rgba(0,191,255,.95)";
+        ctx.stroke();
+      }
+    }
+
     /* the one under the cursor, armed */
     if (RPHIT) {
       p = PT(RPHIT.x, RPHIT.y);
@@ -6623,25 +6640,110 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     }
   }
 
-  /* The report under (px, py), or null. Walks the paint order BACKWARDS so
-     the dot drawn last -- the one actually on top -- is the one the cursor
-     is pointing at. */
+  /* How far past a dot's ink the pointer may rest and still be on it, in
+     CSS pixels. A dot at country zoom is 4 px across and the hand on the
+     mouse is not that steady: the old 5 px target left a pointer RESTING
+     on a report arming and disarming it with tremor alone, which read as
+     the ring coming and going on its own (Evan, 2026-09-24). */
+  var RP_REACH = 9;
+
+  function rpInk(r, base) {
+    return r.survey ? Math.max(1.2, base * 0.5) : rpDotR(r, base);
+  }
+
+  /* The report under (px, py), or null. Three rules, in order:
+       ON THE INK -- the pointer is over a painted dot. Walks the paint order
+         BACKWARDS so the dot drawn last, the one actually on top, wins: a
+         tornado beats the hail report under it.
+       STILL ARMED -- the report already ringed keeps the ring while the
+         pointer stays within half again the reach. Without this give the
+         edge of the target is a line a resting hand wobbles across.
+       NEAREST -- otherwise the closest dot edge within the reach, so a near
+         miss lands on the dot you were aiming at rather than the one that
+         happens to sit higher in the paint order. */
   function reportAt(px, py) {
     var vis = rpVisible(), base = rpRadius(spanNow());
+    var reach = RP_REACH * (window.devicePixelRatio || 1);
+    var on = null, keep = false, near = null, gap = Infinity;
     for (var i = vis.length - 1; i >= 0; i--) {
       var r = vis[i], p = PT(r.x, r.y);
       if (!p[2]) continue;
-      var rad = Math.max(5, (r.survey ? base * 0.5 : rpDotR(r, base)) + 3);
       var dx = p[0] - px, dy = p[1] - py;
-      if (dx * dx + dy * dy <= rad * rad) return r;
+      var edge = Math.sqrt(dx * dx + dy * dy) - rpInk(r, base);
+      if (edge <= 1 && !on) on = r;
+      if (r === RPHIT && edge <= reach * 1.5) keep = true;
+      if (edge <= reach && edge < gap) { near = r; gap = edge; }
     }
-    return null;
+    return on || (keep ? RPHIT : near);
+  }
+
+  /* Re-ask the hit test where the pointer last was. The camera moved under
+     a still pointer -- a wheel zoom, the end of a spin -- so the dot that
+     was under it has moved, and a ring left on it would be pointing at
+     nothing. */
+  var _rpPtr = null;
+  function rpRehover() {
+    if (!RP || !_rpPtr) return;
+    RPHIT = reportAt(_rpPtr[0], _rpPtr[1]);
+  }
+
+  /* EVERY report under (px, py), top dot first. A right-click wants all of
+     them: a tornado report and the wind report the same spotter filed a
+     minute later sit on one pixel at state zoom, and a card that showed
+     only the top one would hide the other behind it for good. Capped,
+     because a county-zoom click in a survey cluster can land on dozens. */
+  function reportsAt(px, py) {
+    /* LED by the one the hover would pick, so the card opens on the dot
+       that was ringed; the rest are whatever shares its pixel. */
+    var lead = reportAt(px, py);
+    if (!lead) return [];
+    var vis = rpVisible(), base = rpRadius(spanNow()), out = [lead];
+    var lp = PT(lead.x, lead.y);
+    for (var i = vis.length - 1; i >= 0 && out.length < 6; i--) {
+      var r = vis[i], p = PT(r.x, r.y);
+      if (r === lead || !p[2]) continue;
+      var rad = Math.max(5, rpInk(r, base) + 3);
+      var dx = p[0] - lp[0], dy = p[1] - lp[1];
+      if (dx * dx + dy * dy <= rad * rad) out.push(r);
+    }
+    return out;
+  }
+
+  /* Open the card on the reports at (px, py); false when there are none.
+     Left click and right click both come here -- a dot is a thing with a
+     paragraph behind it, and a left click that did nothing was read as a
+     dot that was hard to hit. */
+  function rpCardAt(px, py, cx, cy) {
+    var rq = reportsAt(px, py);
+    if (!rq.length) return false;
+    var rk = [];
+    for (var ri = 0; ri < rq.length; ri++) rk.push({key: rpKey(rq[ri])});
+    gcardOpen(rk, cx, cy);
+    hud.textContent = (rq.length > 1 ? rq.length + " reports here"
+                                     : "reading the report") +
+                      "  —  × or Esc puts it away";
+    return true;
+  }
+
+  /* A report's card key: WHAT it is, never where it sits in the list. A
+     rebuild reorders the list under an open card, and an index key would
+     quietly swap the card to whatever report now holds that slot. */
+  function rpKey(r) {
+    return "RP|" + (r.survey ? "s" : "r") + "|" + r.k + "|" + (r.t || "") +
+           "|" + r.x + "|" + r.y;
   }
 
   /* What the readout says about one report. The remark is the whole point
      of this page, so it is not truncated here -- the HUD's own styling
      wraps it, and a survey narrative that runs to four lines is four lines
      worth reading. */
+  /* A county gets "Co"; a marine or public zone ("AMZ254") is already a
+     name, and "AMZ254 Co" is a county nobody has heard of. Waterspouts and
+     marine hail are filed against the zone they were seen over. */
+  function rpCounty(c) {
+    return /^[A-Z]{2}Z\d{3}$/.test(c) ? "zone " + c : c + " Co";
+  }
+
   function reportLine(r) {
     var bits = [];
     bits.push((r.tt || rpLabel(r.k)).toUpperCase());
@@ -6649,7 +6751,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     if (r.ef) bits.push(r.ef);
     var where = [];
     if (r.p) where.push(r.p);
-    if (r.c) where.push(r.c + " Co");
+    if (r.c) where.push(rpCounty(r.c));
     if (r.s) where.push(r.s);
     if (where.length) bits.push(where.join(", "));
     /* "2026-03-11T22:14Z" -> "2214Z 03-11". slice(11, 16) takes the HH:MM
@@ -7574,8 +7676,66 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                 "verbatim \u00b7 right-click the box for the whole alert"];
     return h + '<div class="gf">' + foot.join("<br>") + "</div></div>";
   }
+  /* WHAT THE OFFICE FILED about the dot you right-clicked: every field the
+     report carries, the remark in full as paragraphs, and where it came
+     from. The hover line already says most of this on one line; the card
+     is for reading it, and it stays until you put it away. */
+  function gcardReport(r, first) {
+    var h = '<div class="gsec"><div class="gh"><span class="ga">' +
+            hEsc(r.w ? "WFO " + r.w : (r.survey ? "Survey" : "NWS")) +
+            "</span>" + (r.survey ? "Damage survey point" : "Storm report") +
+            gClose(first) + "</div>";
+    var what = (r.tt || rpLabel(r.k)).toUpperCase();
+    if (r.m != null) what += " · " + r.m + (r.u ? " " + r.u : "");
+    h += '<div class="gt">' + hEsc(what) + "</div>";
+    var chips = '<span class="gchip" style="background:' +
+                hEsc(rpColor(r.k)) + '">' + hEsc(rpLabel(r.k)) + "</span>";
+    if (r.ef) {
+      var efc = RPEF[r.ef] || "#9AA3B4";
+      chips += '<span class="gchip" style="background:' + hEsc(efc) + '">' +
+               hEsc(r.ef) + "</span>";
+    }
+    if (r.sig) chips += gChip("SIGNIFICANT", "255,69,0");
+    var rows = [chips];
+    var where = [];
+    if (r.p) where.push(r.p);
+    if (r.c) where.push(rpCounty(r.c));
+    if (r.s) where.push(r.s);
+    rows.push(hEsc(where.length ? where.join(", ") : "no place given") +
+              " · " + fmtLat(r.y) + " " + fmtLon(r.x));
+    if (r.t) {
+      var ago = gAgo(r.t);
+      rows.push(r.t.slice(11, 16).replace(":", "") + "Z " + r.t.slice(0, 10) +
+                (ago ? " · " + ago : ""));
+    }
+    if (r.o) rows.push("reported by " + hEsc(r.o));
+    var hurt = [];
+    if (r.dea) hurt.push(r.dea + " killed");
+    if (r.inj) hurt.push(r.inj + " injured");
+    if (hurt.length) rows.push('<span style="color:#ff8a80">' +
+                               hurt.join(" · ") + "</span>");
+    h += '<div class="gr">' + rows.join("<br>") + "</div>";
+    h += '<div class="gb">' +
+         (r.d ? gProse(r.d)
+              : "<p>The office filed no remark with this report.</p>") +
+         "</div>";
+    var foot = [];
+    /* meta.source is "<report feed> · <survey feeds…>": the first name is
+       the one that filed a report, the rest are the ones that surveyed */
+    var src = String((D && D.meta && D.meta.source) || "").split(" · ");
+    var who = r.survey ? src.slice(1).join(" · ") : src[0];
+    if (who) foot.push(hEsc(who));
+    foot.push(r.survey ? "surveyed after the event"
+                       : "preliminary · as filed, not yet surveyed");
+    return h + '<div class="gf">' + foot.join("<br>") + "</div></div>";
+  }
   function gRecord(key) {
     var i;
+    if (key.indexOf("RP|") === 0 && RP) {
+      for (i = 0; i < RP.length; i++)
+        if (rpKey(RP[i]) === key) return {agency: "RP", a: RP[i]};
+      return null;
+    }
     if (key.indexOf("NHC|") === 0 && GT) {
       for (i = 0; i < (GT.areas || []).length; i++)
         if (gKeyNHC(GT.areas[i]) === key)
@@ -7609,7 +7769,8 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       var rec = gRecord(GCARD.keys[i]);
       if (!rec) continue;
       keys.push(GCARD.keys[i]);
-      html.push(rec.agency === "NHC" ? gcardNHC(rec.a, !html.length)
+      html.push(rec.agency === "RP" ? gcardReport(rec.a, !html.length)
+              : rec.agency === "NHC" ? gcardNHC(rec.a, !html.length)
               : rec.agency === "TCFA" ? gcardTCFA(rec.a, !html.length)
               : gcardJTWC(rec.a, !html.length));
     }
@@ -8514,6 +8675,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     _fineT = setTimeout(function () {
       _fineT = null;
       motionCancel();
+      rpRehover();
       draw();
       /* the settled frame is the one the cache is built from: this camera
          is where the reader stopped */
@@ -11378,6 +11540,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    _rpPtr = [px, py];     /* where rpRehover asks, after a spin or a zoom */
     if (sketchMove(e, px, py)) return;   /* a live stroke owns the pointer */
     if (drag) {
       if (mode === "npolar" || mode === "spolar") {
@@ -11522,13 +11685,17 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
   window.addEventListener("mouseup", function () {
     if (sketchUp()) { _skCursor(); return; }
     if (drag) {
-      drag = null; dragQuality = 1; motionCancel(); draw();
+      drag = null; dragQuality = 1; motionCancel();
+      if (_dragged) rpRehover();
+      draw();
       /* the spin has landed: draw the loop for where it landed, then hand
          the clock back */
       loopPrepare();
       loopResume();
     }
-    cv.style.cursor = "crosshair";
+    /* a click that did not move leaves the pointer on the report it
+       pressed, and the cursor should still say so */
+    cv.style.cursor = RP && RPHIT ? "pointer" : "crosshair";
   });
   /* THE PICK. A click on a system leaves its id where the launcher's poll
      will find it (FB_TAKE_PICK, below) and the Qt side aims every tropical
@@ -11588,6 +11755,14 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                           "  —  the rows now aim here";
         return;
       }
+    }
+    /* On a reports page a click on a dot reads it, and a click on ground
+       puts an open report card away, the way a click on open water does on
+       the storm page. */
+    if (!SG && RP && !_dragged) {
+      if (rpCardAt(px0, py0, e.clientX - r0.left, e.clientY - r0.top))
+        return;
+      gcardClose();
     }
     if (!SG || !(D.meta && D.meta.pick)) { _dragged = false; return; }
     var r = cv.getBoundingClientRect();
@@ -11695,6 +11870,17 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    /* A REPORTS page answers with the report. It must not fall through to
+       the field branch below: that one queues an "explain this point" ask
+       only the Mesoanalysis pane ever collects, so on the damage globe the
+       readout sat on "explaining 33.6N 74.8W…" forever. */
+    if (RP || (D.meta && D.meta.reports_page)) {
+      if (rpCardAt(px, py, e.clientX - r.left, e.clientY - r.top)) return;
+      gcardClose();
+      hud.textContent = "click a report for everything the office " +
+                        "filed with it";
+      return;
+    }
     if (!SG) {
       /* A FIELD map has no drawn thing with a document behind it the way a
          storm or a SIGMET does -- so the point itself is the subject: every
@@ -12846,10 +13032,15 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     RPHAZ = (D.meta && D.meta.hazards) || [];
     RPMAG = (D.meta && D.meta.mag_units) || {};
     RPEF = (D.meta && D.meta.ef_colors) || {};
-    /* RPHIT points into the OUTGOING payload. Kept across a swap it can
-       never match again, so the armed ring would simply stop appearing
-       until the pointer moved -- the same trap PICK is cleared for. */
+    /* RPHIT points into the OUTGOING payload, so it is carried across by
+       KEY. Clearing it -- what this did first, the same way PICK is
+       cleared -- took the ring off a dot the pointer was still resting on
+       every time a rebuild landed, which is every twelve minutes on a
+       rolling window and once more when the surveys fold in. */
+    var rpHeld = RPHIT ? rpKey(RPHIT) : null;
     RPHIT = null;
+    for (var rpi = 0; rpHeld && RP && rpi < RP.length; rpi++)
+      if (rpKey(RP[rpi]) === rpHeld) { RPHIT = RP[rpi]; break; }
     /* PICK points at an object from the OUTGOING payload; kept across a
        swap it can never match again, so the armed ring would just stop
        appearing until the pointer moved. */
