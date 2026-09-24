@@ -4227,7 +4227,8 @@ def model_product_gap(product, subcommand, model, region="CONUS"):
                 f"{HREF_MODEL}.")
     if (model == HREF_MODEL and subcommand not in HREF_CMDS
             # the other ensembles' charts: their own sentences, below
-            and subcommand not in (ENS_CAM_CMDS | ENS_SPREAD_CMDS)):
+            and subcommand not in (ENS_CAM_CMDS | ENS_SPREAD_CMDS
+                                   | ENS_MEMBER_CMDS)):
         return (f"The {HREF_MODEL} is drawn from NCEP's own ensemble "
                 f"products, and this suite draws those — the HREF group's "
                 f"PMM, mean and probability charts. For {product} from one "
