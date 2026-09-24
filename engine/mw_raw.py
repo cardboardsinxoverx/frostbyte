@@ -1177,6 +1177,53 @@ def _mark_miss(path, why, t_pass):
         pass
 
 
+def _landed(p):
+    """Are pass `p`'s files posted? Listings only, nothing downloaded."""
+    t = p["closest"]
+    if p["platform"] in ATMS_PLATFORMS:
+        bucket = ATMS_PLATFORMS[p["platform"]][0]
+        return bool(_granules(bucket, "ATMS-SDR", t - timedelta(minutes=2),
+                              t + timedelta(minutes=2)))
+    try:
+        import mw_gpm
+        return bool(mw_gpm.files_for_pass(p["platform"], t))
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def availability(sid, hours=36, products=None):
+    """The newest LANDED pass per product over the storm: {product: {time,
+    platform, label, sensor}}. The Satellite page's stoplight dots.
+
+    Predicted passes, newest first, kept when the storm sat inside the
+    sensor's swath and the pass's files are posted (file listings only -- no
+    downloads), minus a product a pass is already known to lack (the
+    per-product miss markers: DMSP F17 has no 37 GHz V)."""
+    import sat_tcweb as T
+    sid = sid.lower()
+    products = [x for x in (products or PRODUCTS) if x in PRODUCTS]
+    out = {}
+    for p in find_passes(sid, hours=hours):
+        todo = [x for x in products
+                if x not in out and can_make(p["platform"], x)]
+        if not todo:
+            continue
+        half = (T.PLATFORM_TLE.get(p["platform"]) or {}).get("swath_km", 1500) / 2
+        if p["min_dist_km"] > half or not _landed(p):
+            continue
+        stem = _pass_stem(p)
+        for x in todo:
+            if os.path.isfile(os.path.join(CACHE_DIR, "renders", sid,
+                                           f"{stem}.{x}.miss")):
+                continue
+            out[x] = {"time": p["closest"].strftime("%Y-%m-%dT%H:%M:%S"),
+                      "platform": p["platform"], "label": p["label"],
+                      "sensor": sensor_of(p["platform"])}
+        if len(out) == len(products):
+            break
+    return out
+
+
 def render_latest(sid, product, out_path, hours=36, min_core=0.5,
                   half_deg=6.0):
     """The newest pass that saw at least `min_core` of the storm's core (or
@@ -1227,7 +1274,8 @@ def _main(argv=None):
     ap = argparse.ArgumentParser(
         description="FrostByte's own passive-microwave imagery (ATMS, NOAA "
                     "open data) -- storm-centered passes in the house looks.")
-    ap.add_argument("cmd", choices=("passes", "build", "render", "products"))
+    ap.add_argument("cmd", choices=("passes", "build", "render", "products",
+                                    "availability"))
     ap.add_argument("--storm", help="storm id, e.g. EP172026")
     ap.add_argument("--product", default="89",
                     help="product (or comma list for build): " + ", ".join(atms_products()))
@@ -1266,6 +1314,9 @@ def _main(argv=None):
             print(f"{p['closest']:%Y-%m-%d %H:%M}Z  {p['label']:10s} "
                   f"{p['min_dist_km']:7.0f} km from track   "
                   f"storm at {p['lat']:.1f}, {p['lon']:.1f}")
+        return 0
+    if a.cmd == "availability":
+        _emit("MWAVAIL", availability(a.storm, hours=a.hours))
         return 0
     if a.cmd == "build":
         out = build(a.storm, [x.strip() for x in a.product.split(",")],

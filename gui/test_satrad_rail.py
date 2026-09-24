@@ -713,6 +713,50 @@ def test_the_frostbyte_microwave_bird_is_a_pass_gallery_too():
         assert "--source" not in cmd and "--frames" not in cmd
 
 
+def test_the_frostbyte_microwave_menu_wears_the_stoplight_too():
+    """Each FrostByte Microwave product wears the stoplight of its newest
+    landed pass over the storm, whichever sensor flew it (mw_raw.py
+    availability); a product with none is dimmed, not locked."""
+    import sector_map as SM
+    from datetime import datetime, timedelta, timezone
+    from PyQt6.QtCore import Qt
+    win = window()
+    win.sat_bird.setCurrentText("FrostByte Microwave")
+    _settle(50)
+    assert not win.sat_fbmw_key.isHidden()
+    win.sat_storm.setCurrentText("EP172026")
+    win._fbmw_seq = 999                  # any probe in flight now loses
+
+    def ago(h):
+        t = datetime.now(timezone.utc) - timedelta(hours=h)
+        return t.strftime("%Y-%m-%dT%H:%M:%S")
+    win._fbmw_avail = {
+        "89": {"time": ago(1), "label": "NOAA-20", "sensor": "ATMS"},
+        "165": {"time": ago(4.5), "label": "MetOp-C", "sensor": "MHS"},
+        "color37": {"time": ago(8), "label": "GPM", "sensor": "GMI"},
+    }
+    win._apply_fbmw_availability()
+
+    def at(code):
+        return win.sat_product.findText(f"{code} - ",
+                                        Qt.MatchFlag.MatchStartsWith)
+
+    def dot(code):
+        img = win.sat_product.itemIcon(at(code)).pixmap(16, 16).toImage()
+        return None if img.isNull() else img.pixelColor(8, 8).name().upper()
+    assert dot("89") == SM.mw_age_color(1).upper()
+    assert dot("165") == SM.mw_age_color(4.5).upper()
+    assert dot("color37") == SM.mw_age_color(8).upper()
+    assert dot("23") is None
+    item = win.sat_product.model().item(at("165"))
+    assert "MetOp-C MHS" in item.toolTip() and item.isEnabled()
+    none = win.sat_product.model().item(at("23"))
+    assert none.isEnabled() and "No pass" in none.toolTip()
+    win.sat_bird.setCurrentText("Himawari-9")
+    _settle(50)
+    assert win.sat_fbmw_key.isHidden()
+
+
 def test_the_microwave_menus_wear_nrls_stoplight():
     """Every product and platform entry carries NRL tcweb's age dot -- green
     under 3 h, amber 3-6 h, red past 6 h -- the same colors as the pass

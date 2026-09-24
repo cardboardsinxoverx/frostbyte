@@ -27967,6 +27967,18 @@ class WeatherLauncherApp(QMainWindow):
         f1.addWidget(self.sat_sector)
         self.sat_product = _combo(width=260)
         f1.addWidget(self.sat_product)
+        # The stoplight key for FrostByte Microwave's product dots (the NRL
+        # bird carries its own on the Microwave row). Hidden off that bird.
+        import sector_map as _SM
+        self.sat_fbmw_key = QLabel(" ".join(
+            f"<span style='color:{_SM.mw_age_color(h)}'>●</span>&nbsp;{t}"
+            for h, t in ((0.0, "&lt;3 h"), (4.0, "3–6 h"), (7.0, "&gt;6 h"))))
+        self.sat_fbmw_key.setObjectName("Muted")
+        self.sat_fbmw_key.setToolTip(
+            "Age of each product's newest pass over the storm, in NRL tcweb's "
+            "colors -- whichever sensor flew it.")
+        self.sat_fbmw_key.setVisible(False)
+        f1.addWidget(self.sat_fbmw_key)
         f1.addStretch(1)
         # Generate is NOT on this row any more. It lives on the map's own ⤓
         # menu, beside the other three ways to end up with a file -- see
@@ -29406,6 +29418,7 @@ class WeatherLauncherApp(QMainWindow):
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
         self.sat_mw_row.setVisible(selected_region == "tcweb_floater")
+        self.sat_fbmw_key.setVisible(selected_region == "fbmw_floater")
         # ...and the loop bands go the other way. The microwave floater is
         # NRL's pass gallery, stills newest first, not an animation (see
         # sector_map.PassPanel), so depth / interval / speed have nothing
@@ -29483,6 +29496,9 @@ class WeatherLauncherApp(QMainWindow):
         Retries on a failed probe too -- _mw_avail is None then, and without a
         retry the menu would stay ungated until the user touched it. A no-op off
         the tcweb floater, so it costs nothing on the GOES sectors."""
+        if self._current_region() == "fbmw_floater":
+            self._refresh_fbmw_availability()   # re-probes past its TTL
+            return
         if self._current_region() != "tcweb_floater":
             return
         if (self._selected_storm_arg()
@@ -29497,6 +29513,9 @@ class WeatherLauncherApp(QMainWindow):
         cache has gone stale). Cheap and idempotent: a no-op off the tcweb
         floater, and the cached map is re-applied without a network round-trip
         when only the menu was rebuilt. `force` re-probes regardless of cache."""
+        if self._current_region() == "fbmw_floater":
+            self._refresh_fbmw_availability(force=force)
+            return
         if self._current_region() != "tcweb_floater":
             self._apply_mw_availability()      # un-gate any other menu
             return
@@ -29585,6 +29604,102 @@ class WeatherLauncherApp(QMainWindow):
             self.sig_invoke.emit(_apply)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    # --- FrostByte Microwave's product dots --------------------------------
+    # Each product wears the stoplight of its newest LANDED pass over the
+    # storm, from whichever sensor flew it (mw_raw.py availability: predicted
+    # passes checked against the file listings, nothing downloaded).
+    _FBMW_AVAIL_TTL = 600.0
+
+    def _refresh_fbmw_availability(self, force=False):
+        storm = self._selected_storm_arg()
+        if not storm:
+            self._fbmw_avail, self._fbmw_avail_storm = None, None
+            self._apply_fbmw_availability()
+            return
+        fresh = (storm == getattr(self, "_fbmw_avail_storm", None)
+                 and time.monotonic() - getattr(self, "_fbmw_avail_at", 0.0)
+                 <= self._FBMW_AVAIL_TTL)
+        if fresh and not force:
+            self._apply_fbmw_availability()
+            return
+        if storm != getattr(self, "_fbmw_avail_storm", None):
+            self._fbmw_avail = None
+        self._fbmw_avail_storm = storm
+        self._fbmw_avail_at = time.monotonic()    # stamped now: no pile-up
+        self._fbmw_seq = getattr(self, "_fbmw_seq", 0) + 1
+        seq = self._fbmw_seq
+        self._apply_fbmw_availability()
+        script = SCRIPT_FILES.get("mw_raw")
+        if not (script and os.path.exists(script)):
+            return
+
+        def _work():
+            avail = None
+            try:
+                out = subprocess.run(
+                    [sys.executable, script, "availability", "--storm", storm,
+                     "--nice", "10"],
+                    capture_output=True, text=True, timeout=180)
+                for ln in (out.stdout or "").splitlines():
+                    if ln.startswith("MWAVAIL "):
+                        avail = json.loads(ln[8:])
+            except Exception as e:                           # noqa: BLE001
+                print(f"FrostByte microwave availability failed: {e}",
+                      file=sys.stderr)
+
+            def _apply():
+                if seq != getattr(self, "_fbmw_seq", 0):
+                    return
+                if avail is not None or getattr(self, "_fbmw_avail", None) is None:
+                    self._fbmw_avail = avail
+                self._apply_fbmw_availability()
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_fbmw_availability(self):
+        """Paint each FrostByte Microwave product's dot and tooltip. Nothing
+        is locked: a product with no landed pass is dimmed and says so, and
+        the gallery will still look."""
+        if self._current_region() != "fbmw_floater":
+            return
+        avail = getattr(self, "_fbmw_avail", None)
+        model = self.sat_product.model()
+        try:
+            import mw_gpm
+            pps = mw_gpm.available()
+        except Exception:                                    # noqa: BLE001
+            pps = False
+        for i in range(self.sat_product.count()):
+            item = model.item(i) if hasattr(model, "item") else None
+            code = self.sat_product.itemText(i).split(" - ")[0].strip()
+            row = (avail or {}).get(code)
+            self.sat_product.setItemIcon(
+                i, self._mw_dot(row["time"]) if row else QIcon())
+            if item is None:
+                continue
+            if avail is None:
+                item.setForeground(QColor(C("text")))
+                item.setToolTip("Checking which passes have landed over this "
+                                "storm…" if self._selected_storm_arg()
+                                else "Pick a storm to see its passes.")
+                continue
+            if row:
+                item.setForeground(QColor(C("text")))
+                item.setToolTip(
+                    f"Newest pass: {row['label']} {row['sensor']} at "
+                    f"{row['time'][11:16]} UTC {row['time'][:10]} "
+                    f"({self._mw_age_str(row['time'])} ago).")
+            else:
+                item.setForeground(QColor(C("text_faint")))
+                needs_pps = code in ("89H", "89pct", "color89", "37H", "37pct",
+                                     "color37")
+                item.setToolTip(
+                    "No pass has landed over this storm in the last 36 h."
+                    + ("\nThis product comes from GMI / AMSR3 / MWI / SSMIS -- "
+                       "add a NASA PPS registration in Settings › Keys & AI."
+                       if needs_pps and not pps else ""))
 
     def _apply_mw_availability(self, probing=False):
         """Paint the current availability map onto the product combo.
