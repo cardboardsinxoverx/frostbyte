@@ -460,6 +460,20 @@ def test_a_side_colorbar_stays_lined_up_with_the_map():
     plt.close(fig)
 
 
+def test_a_twin_axis_is_not_carried_twice():
+    """twinx shares the plot's box and matplotlib moves the pair together.
+    Carrying the twin as a companion stretched it again and pulled the plot
+    up into the header (the TC shear chart, 2026-09-24)."""
+    fig = plt.figure(figsize=(13, 8.5))
+    ax = fig.add_axes([0.07, 0.12, 0.86, 0.78])
+    twin = ax.twinx()
+    fb_figcapture._reclaim_header_space(fig)
+    top = 1.0 - fb_banner.LITE_BAND - 0.008
+    assert ax.get_position().y1 == pytest.approx(top)
+    assert twin.get_position().y1 == pytest.approx(top)
+    plt.close(fig)
+
+
 def test_reclaim_never_raises():
     """A bald strip is cosmetic; a crash in the capture path is not."""
     fb_figcapture._reclaim_header_space(plt.figure())

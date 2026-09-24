@@ -331,8 +331,9 @@ def _reclaim_header_space(fig):
         if top <= pos.y1:
             return                         # nothing left to reclaim
         before = _drawn_frame(main)
+        placed = [(a, a.get_position().frozen()) for a in axes if a is not main]
         main.set_position([pos.x0, pos.y0, pos.width, top - pos.y0])
-        _carry_companions(fig, main, axes, before, _drawn_frame(main))
+        _carry_companions(main, placed, before, _drawn_frame(main))
     except Exception:
         pass
 
@@ -347,7 +348,7 @@ def _drawn_frame(ax):
     return ax.get_position(original=False).frozen()
 
 
-def _carry_companions(fig, main, axes, d0, d1):
+def _carry_companions(main, placed, d0, d1):
     """Keep what flanked the map lined up with it after the reclaim.
 
     Growing the map's box only UP moves its frame too: cartopy re-centers an
@@ -358,15 +359,21 @@ def _carry_companions(fig, main, axes, d0, d1):
     vertical span was mostly within the old frame -- a bar beside it, an inset
     in it -- is carried from the old frame onto the new one. Furniture below or
     above the map (a horizontal colorbar, the legend strip) shares none of its
-    height and stays exactly where the product put it."""
+    height and stays exactly where the product put it.
+
+    `placed` is every other axes with the position it had BEFORE the map
+    moved. One that has already moved since is a twin (twinx/twiny share the
+    map's box, and matplotlib moves the whole group) -- it went where the map
+    went, and carrying it again would stretch it a second time and drag the
+    map along with it (the shear chart's plot rode up into its header)."""
     if d0.height <= 0 or d0.width <= 0:
         return
     sy = d1.height / d0.height
     sx = d1.width / d0.width
-    for other in axes:
-        if other is main:
-            continue
-        p = other.get_position()
+    for other, p in placed:
+        if any(abs(a - b) > 1e-9 for a, b in
+               zip(other.get_position().bounds, p.bounds)):
+            continue                        # moved with the map already
         if p.height <= 0:
             continue
         shared = min(p.y1, d0.y1) - max(p.y0, d0.y0)
