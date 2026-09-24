@@ -1034,7 +1034,49 @@ def env_preflight():
     return False, "cfgrib is installed but xarray has not registered its engine"
 
 
-def _latest_posted_gfs_cycle(want, max_back=4, timeout=20, need_fhr=0):
+# NOMADS answers "come back in a moment" several ways: a 302 to its holding page
+# (no Location, so requests will not follow it), 429, a 5xx, or a timeout. None
+# of those says anything about whether the file exists.
+_NOMADS_RETRY_STATUS = (302, 429, 500, 502, 503, 504)
+_NOMADS_THROTTLE_HOLD_S = 20
+
+
+def _nomads_get(q, timeout, attempts=3, errs=None, tag=""):
+    """GET NOMADS_FILTER + q, riding out throttles and transient failures.
+
+    Returns the final Response (any status the server settled on, 404 included)
+    or None when every attempt failed transiently; each failure's reason is
+    appended to `errs`. A throttle answer also holds every NOMADS client on the
+    machine (fb_nomads.hold), since the IP as a whole is what is over the limit.
+    """
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(1.5 * attempt)                     # 1.5 s, then 3 s
+        try:
+            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
+        except Exception as e:                            # noqa: BLE001
+            if errs is not None:
+                errs.append(f"{tag}{type(e).__name__}: {e} "
+                            f"(attempt {attempt + 1})")
+            continue
+        if r.status_code in _NOMADS_RETRY_STATUS:
+            if errs is not None:
+                errs.append(f"{tag}HTTP {r.status_code}"
+                            + (" (NOMADS throttle)" if r.status_code in (302, 429)
+                               else "") + f" (attempt {attempt + 1})")
+            if r.status_code in (302, 429):
+                try:
+                    import fb_nomads
+                    fb_nomads.hold(_NOMADS_THROTTLE_HOLD_S)
+                except Exception:                         # noqa: BLE001
+                    pass
+            continue
+        return r
+    return None
+
+
+def _latest_posted_gfs_cycle(want, max_back=4, timeout=20, need_fhr=0,
+                             errs=None):
     """The newest GFS run at or before `want` that NOMADS has POSTED far enough.
 
     Returns (cycle, offset_h) -- offset_h being how far `want` sits ahead of that
@@ -1059,6 +1101,12 @@ def _latest_posted_gfs_cycle(want, max_back=4, timeout=20, need_fhr=0):
     live at 0805/0950Z -- 06Z had f000 and f012 but not f048 or f120, and the
     environment came back 2 of 8. Probing the deepest hour rejects a partial
     cycle outright and falls back to the older COMPLETE one.
+
+    Only a clean "not there" (404 / HTML page) counts as unposted. A throttle or
+    timeout is retried, and if a candidate stays unreachable its reason goes to
+    `errs` -- otherwise a NOMADS hiccup during these probes read as "no GFS run
+    posted in 24 h" and cost the whole block (2026-09-24 12Z, EP17: 06Z was
+    fully up, the card showed no cause).
     """
     for k in range(max_back + 1):
         cyc = want - timedelta(hours=6 * k)
@@ -1072,10 +1120,12 @@ def _latest_posted_gfs_cycle(want, max_back=4, timeout=20, need_fhr=0):
              f"&var_UGRD=on&lev_200_mb=on"
              f"&subregion=&leftlon=0.00&rightlon=10.00"
              f"&toplat=10.00&bottomlat=0.00")
-        try:
-            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
-        except Exception:                                     # noqa: BLE001
-            continue
+        r = _nomads_get(q, timeout, errs=errs,
+                        tag=f"probe {cyc:%d/%HZ} f{probe_f:03d}: ")
+        if r is None:
+            # Unreachable, not unposted -- and an older run sits behind the same
+            # throttle, so walking back would only spend minutes on holds.
+            break
         if r.status_code == 200 and len(r.content) > 200 and r.content[:1] != b"<":
             return cyc, int(round((want - cyc).total_seconds() / 3600.0))
     return None, None
@@ -1115,19 +1165,7 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
     # those are "come back in a moment", not "this tau does not exist", and
     # losing three of them costs the whole environment block. Observed live:
     # 5 of 7 taus lost to HTTP 302 on a single run.
-    r = None
-    for attempt in range(3):
-        if attempt:
-            time.sleep(1.5 * attempt)                     # 1.5 s, then 3 s
-        try:
-            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
-        except Exception as e:                            # noqa: BLE001
-            _fail(f"fetch: {type(e).__name__}: {e} (attempt {attempt + 1})")
-            continue
-        if r.status_code in (302, 429, 500, 502, 503, 504):
-            _fail(f"fetch: HTTP {r.status_code} (attempt {attempt + 1})")
-            continue
-        break
+    r = _nomads_get(q, timeout, errs=errs, tag="fetch: ")
     if r is None:
         return _fail("fetch: no response after 3 attempts")
     if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
@@ -1371,7 +1409,7 @@ def _dist_to_land_nm(la, lo, box=None):
     return round(float(d[land].min())), "GFS 0.25-degree land mask", None
 
 
-def fetch_env_derived(ofcl, cycle, progress=None):
+def fetch_env_derived(ofcl, cycle, progress=None, why=None):
     """FrostByte-derived environmental diagnostics along the official track.
 
     Per tau (where the official track has a point): 200-850 hPa shear
@@ -1385,8 +1423,16 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     symptom is this returning None with every environmental field missing from
     the discussion. That case now logs the cause at warning level instead of
     reading as "NOMADS had nothing".
+
+    `why`, when a list, receives one short line naming the cause of a None so
+    the caller can put it on the job card -- log.warning never reaches it.
     """
+    def _why(msg):
+        if why is not None:
+            why.append(msg)
+
     if not ofcl:
+        _why("no official track to sample along")
         return None
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
                              "sst_c", "steering_kt", "steering_toward",
@@ -1397,11 +1443,19 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     # every sample keeps its original VALID time. Without this the whole block is
     # lost whenever the cycle is younger than GFS's ~4 h posting latency.
     _need = max((int(f["tau_h"]) for f in ofcl), default=0)
-    gfs_cyc, off_h = _latest_posted_gfs_cycle(cycle, need_fhr=_need)
+    probe_errs = []
+    gfs_cyc, off_h = _latest_posted_gfs_cycle(cycle, need_fhr=_need,
+                                              errs=probe_errs)
     if gfs_cyc is None:
-        log.warning("derived environment unavailable — no GFS run posted at or "
-                    "before the %s guidance cycle (checked back 24 h)",
-                    cycle.strftime("%Y-%m-%d %HZ"))
+        if probe_errs:
+            # Something answered with a throttle or not at all -- that is NOAA
+            # being unreachable, not the runs being missing.
+            cause = f"NOMADS unreachable while finding a posted GFS run ({probe_errs[-1]})"
+        else:
+            cause = (f"no GFS run posted through f{_need:03d} at or before "
+                     f"{cycle:%d/%HZ} (checked back 24 h)")
+        log.warning("derived environment unavailable — %s", cause)
+        _why(cause)
         return None
     if off_h:
         log.info("GFS %s not posted yet; sampling the %s run at +%dh so the "
@@ -1447,12 +1501,13 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         # cause loudly enough to be actionable. One line per distinct reason:
         # every tau failing identically is a configuration problem, a scatter
         # of different ones is genuinely missing data.
+        cause = f"{len(taus)} of {len(ofcl)} forecast hours sampled"
         if errs:
             uniq = sorted(set(errs))
-            log.warning("derived environment unavailable — %d of %d taus "
-                        "sampled. Cause: %s%s", len(taus), len(ofcl), uniq[0],
-                        "" if len(uniq) == 1
-                        else f" (+{len(uniq) - 1} other reason(s))")
+            cause += (f" — {uniq[0]}" + ("" if len(uniq) == 1
+                      else f" (+{len(uniq) - 1} other reason(s))"))
+        log.warning("derived environment unavailable — %s", cause)
+        _why(cause)
         return None
     return {
         # The run actually sampled, which is not always the guidance cycle.
@@ -2765,13 +2820,17 @@ def gather(storm, microwave=True, infrared=True, backend=None):
                f"Sampling the GFS environment — {tau} h "
                f"({_seen[0]}/{_n_tau} forecast hours)")
 
-    env = fetch_env_derived(ofcl, analysis_cycle, progress=_env_progress)
+    _env_why = []
+    env = fetch_env_derived(ofcl, analysis_cycle, progress=_env_progress,
+                            why=_env_why)
     if env:
         P.note("shear, mid-level RH, SST and steering at "
                f"{len(env.get('taus') or ())} forecast hours")
     else:
         P.warn("derived environment unavailable — the discussion will write "
                "without shear, SST or steering")
+        if _env_why:
+            P.note(f"cause: {_env_why[0]}")
 
     # Center position for the storm-centered SLIDER crop. `cur` is not assembled
     # until further down, so take it from the official track's hour 0 (the
