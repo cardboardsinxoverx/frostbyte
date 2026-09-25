@@ -1,0 +1,292 @@
+# FrostByte Codebase Audit & Bug Report (2026-09-25)
+
+> **STATUS (updated 2026-09-25 by Claude, after checking every claim against the code):**
+> 5 of the 8 Part 1 findings were real and are fixed (#3, #4, #6, #7, #8 — #4/#6/#7/#8 are all in
+> `products/frostbyte.py`). Findings #1, #2 and #5 were **not bugs**; #1 got a cosmetic rename anyway.
+> Part 2: scripts, backups, the VS Code `.deb` and the CRTM tarball are deleted; the 7z archive moved to
+> `/mnt/overflow/frostbyte_archive/`. The logs and `fb-env.tar.gz` were **wrongly** listed as dead and stay.
+> Most of Part 3's risk claims don't match the code (see 5.3). **Read Part 5 before the next audit pass.**
+
+## Executive Summary
+
+This audit assesses the entire `/mnt/fast/frostbyte_project` codebase (487 Python files across 9 domain folders, totaling ~420,000 lines of Python code). 
+
+Per the user's explicit directive:
+1. **No directory reorganization is requested**; the 12-folder layout established on 2026-09-22 (`gui/`, `engine/`, `products/`, `tropical/`, `feeds/`, `web/`, `wxmath/`, `core/`, `rota/`) remains the permanent structure.
+2. **Primary focus is on actionable bugs, memory leaks, resource management, and dead/redundant scripts** (e.g., `skewt (1).py`, one-off CRTM fix scripts, stale archives).
+
+---
+
+## Part 1: High-Priority Bugs & Memory Handling Upgrades
+
+### 1. The `nc` Namespace Shadowing Bug (Crash Risk)
+* **Locations**:
+  * `tropical/tropical_atl.py#L4491`
+  * `tropical/tropical_epac.py#L4649`
+  * `tropical/tropical_wpac.py#L6205`
+* **Root Cause**:
+  Each basin script imports `netCDF4 as nc` at the top level. Later, inside the legend formatting block, a loop executes:
+  ```python
+  for nc in (6, 5, 4, 3, 2):
+      legend = ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.30), ncol=nc, **_leg_kw)
+      fig.canvas.draw()
+  ```
+  This loop variable `nc` binds to an integer (`2`), **overwriting and destroying the `nc` (`netCDF4`) module reference in module scope**.
+* **Impact**:
+  Any downstream or repeated call referencing `nc.Dataset(...)` raises:
+  `AttributeError: 'int' object has no attribute 'Dataset'`.
+* **Remedy**:
+  Rename the loop control variable from `nc` to `ncol` or `_nc`.
+
+---
+
+### 2. Matplotlib Figure & Artist Leaks in Main GUI & Web Viewers
+* **Locations**:
+  * `frostbyte_gui.py#L20424-L20598` (`_compose_globe_print`)
+  * `frostbyte_gui.py#L20607-L20625` (`_keep_mesoanalysis_preview`)
+  * `frostbyte_gui.py#L13099-L13117` (`ProductWindow._drop`)
+  * `web/fb_live_sky.py#L203-L220`
+  * `web/fb_meso_global.py`
+* **Root Cause**:
+  1. In `_compose_globe_print`, a standalone `Figure` and `FigureCanvasAgg` are created to composite headers, legends, coordinate labels, and border frames onto the globe image. Following `fig.savefig()`, `fig.clear()` and `plt.close(fig)` are **never called**.
+  2. In `ProductWindow._drop`, when slides are evicted from the 12-slide product deck, `w.canvas.close()` is called on the widget, but the underlying `_Slide.fig` is never cleared via `fig.clf()` or `fig.clear()`.
+  3. Matplotlib figures maintain internal references to artists, axes, line collections, transforms, and RGBA raster buffers, preventing garbage collection.
+* **Impact**:
+  Repeatedly printing globes or paging through live figures causes permanent resident heap growth in the GUI process.
+* **Remedy**:
+  Wrap all figure composition paths in `try ... finally: fig.clf(); plt.close(fig)`. Explicitly clear `s.fig.clf()` in `ProductWindow._drop`.
+
+---
+
+### 3. Unbounded Terminal Buffers in `JobCard` (GUI Process Memory Bloat)
+* **Location**:
+  * `frostbyte_gui.py#L5219-L5288`
+* **Root Cause**:
+  Each active and completed job card instantiates a `QPlainTextEdit` terminal widget (`self.log`) to display streaming stdout/stderr from worker processes. It appends text on every stdout line:
+  ```python
+  self.log.moveCursor(QTextCursor.MoveOperation.End)
+  self.log.insertPlainText(text)
+  self.log.ensureCursorVisible()
+  ```
+  However, it **never sets `setMaximumBlockCount`**.
+* **Impact**:
+  Verbose worker scripts (GRIB2 downloads, raw satellite calibration, NWP model runs outputting >10,000 lines) force Qt's `QTextDocument` layout engine to retain every block and font layout structure indefinitely. Over an extended session with multiple job cards, this consumes hundreds of megabytes of heap.
+* **Remedy**:
+  Add `self.log.setMaximumBlockCount(2500)` during `JobCard.__init__`.
+
+---
+
+### 4. The 284 MB "Ghost Dependency" Startup Penalty in `products/frostbyte.py`
+* **Location**:
+  * `products/frostbyte.py#L46-L123`
+* **Root Cause**:
+  `products/frostbyte.py` unconditionally imports 15+ heavy C/Fortran/Cython-backed packages:
+  * `cartopy`, `cartopy.crs`, `cartopy.feature`, `cartopy.io.shapereader`
+  * `cmocean`
+  * `erddapy`, `ERDDAP`
+  * `geopandas`
+  * `matplotlib`, `matplotlib.pyplot`, `matplotlib.colors`, `matplotlib.patches`, etc.
+  * `astropy.coordinates`, `astropy.time`
+  * `metpy`, `metpy.units`, `metpy.calc`, `metpy.plots`, `metpy.interpolate`
+  * `siphon.simplewebservice.wyoming`, `IAStateUpperAir`, `TDSCatalog`, `NCSS`
+  * `scipy`, `scipy.signal`, `scipy.interpolate`, `scipy.spatial`
+  * `shapely.geometry`, `shapely.ops`
+  * `ephem`, `psutil`, `fuzzywuzzy`, `xarray`
+  
+  **None of these packages are used anywhere in the file.** They are leftover imports from before plotting routines were extracted into `obs_meteogram.py` and `radar_mrms.py`.
+* **Impact**:
+  * `python3 products/frostbyte.py --help` takes **3.76 seconds** and consumes **283,684 KB (~284 MB) of RAM**.
+  * A simple CLI query like `frostbyte.py utc` or `frostbyte.py convert 100 f c` suffers this massive startup delay and memory allocation.
+* **Remedy**:
+  * Remove all unused import statements.
+  * Delete lines 147–281 (135 lines of dead Matplotlib theme/glass styling functions that are never invoked).
+  * Startup time will drop from **3.76s to <0.15s**, and RSS memory will drop from **284 MB to ~25 MB** (>90% reduction).
+
+---
+
+### 5. QtWebEngine / Chromium Backing Store Retain Cycles in `ProductWindow`
+* **Location**:
+  * `frostbyte_gui.py#L6421-L6463` & `frostbyte_gui.py#L13089-L13094`
+* **Root Cause**:
+  When interactive HTML documents (like 3D storm globes or mesoanalysis web views) are displayed in `ProductWindow`, `view, page = make_web_view(menu=True)` is called and stored as `view._fb_page = page`. When the slide is dropped via `_drop()`, only `deleteLater()` is invoked on the view. The underlying Chromium page and GPU render process retain the tile texture backing store.
+* **Remedy**:
+  In `ProductWindow._drop()`, explicitly call `w.setPage(None)` and `page.deleteLater()` before scheduling the view for deletion.
+
+---
+
+### 6. Missing User-Agent in NWS API Calls
+* **Location**:
+  * `products/frostbyte.py#L532` (`run_alerts`)
+* **Root Cause**:
+  `requests.get(alerts_url, timeout=10)` is invoked without specifying a custom `User-Agent` header.
+* **Impact**:
+  The NOAA National Weather Service (NWS) API specification strictly requires a unique application identifier and contact email in the `User-Agent`. Requests sent with default Python `requests` user agents are frequently throttled or rejected with HTTP 403 Forbidden by Akamai CDN edges.
+* **Remedy**:
+  Supply `headers={'User-Agent': 'FrostbyteWeatherTool/1.0 (contact@frostbyte.local)'}` across all NWS API calls.
+
+---
+
+### 7. Root Logger Contamination
+* **Location**:
+  * `products/frostbyte.py#L133`
+* **Root Cause**:
+  Executing `logging.basicConfig(level=logging.DEBUG, ...)` reconfigures the global root logger to `DEBUG`.
+* **Impact**:
+  Third-party modules (`urllib3.connectionpool`, `PIL.PngImagePlugin`, `asyncio`) leak internal diagnostic messages to stderr on every command:
+  ```text
+  2026-09-25 07:50:33,729 DEBUG urllib3.connectionpool Starting new HTTPS connection (1): aviationweather.gov:443
+  ```
+* **Remedy**:
+  Set `level=logging.INFO` or `level=logging.WARNING` for the root logger, configuring `DEBUG` solely on a dedicated child logger (`logging.getLogger("frostbyte")`).
+
+---
+
+### 8. Async / Sync Mismatch and Quota Traps in `run_forecast`
+* **Location**:
+  * `products/frostbyte.py#L562-L637`
+* **Root Cause**:
+  `run_forecast` is defined as `async def run_forecast(args)` and spawned with `asyncio.run()`, but mixes `aiohttp` calls with blocking synchronous `requests.get` at line 625.
+  Furthermore, line 586 hardcodes GeoNames `username=freeuser`, which is consistently exhausted and fails ZIP code lookups. Line 602 uses `Nominatim(user_agent="weather_script_user")`, risking OpenStreetMap IP bans.
+* **Remedy**:
+  Standardize on synchronous `requests`, replace the broken GeoNames endpoint with a reliable static ZIP/station lookup or NWS geocoding endpoint, and handle missing zones cleanly.
+
+---
+
+## Part 2: Obsolete, Duplicate & Stale File Inventory (~50.2 GB)
+
+The root directory contains over **50.18 GB** of obsolete tarballs, test logs, and duplicate scripts that can be safely removed or relocated to cold storage:
+
+| File / Pattern | Size / Lines | Status & Recommended Action |
+| :--- | :--- | :--- |
+| **`skewt (1).py`** | 1,402 lines (71 KB) | **Useless Duplicate**: Older unorganized snapshot of `products/skewt.py`. **Delete**. |
+| **`skewt (2).py`** | 1,310 lines (67 KB) | **Useless Duplicate**: Secondary legacy snapshot of Skew-T engine. **Delete**. |
+| **`fix_crtm_*.py` (22 files)** | ~4,200 lines total | **Obsolete Scaffolding**: 22 separate one-off repair scripts created during historic CRTM coefficient debugging (`fix_crtm_crawler.py`, `fix_crtm_tarball.py`, `fix_crtm_rescue.py`, etc.). **Delete**. |
+| **`probe_*.py` (10 files)** | ~380 lines total | **Scratch Exploration**: Ad-hoc scripts (`probe_hafs_grib.py`, `probe_isatss.py`, `probe_himawari_s3.py`, etc.). **Delete**. |
+| **`*.bak` files in root (5 files)** | ~1.4 MB | **Dead Backups**: `sat.py.bak_citystates`, `tropical_atl.py.*.bak`, `tropical_wpac.py.bak`, `weather_maps.py.bak`. **Delete**. |
+| **`frostbyte_output_archive_2026-08-01.7z`** | **47.57 GB** | **Stale Archive**: Massive static output archive consuming nearly 48 GB of root disk space. **Move to external storage or delete**. |
+| **`crtm_v2.3.0.tar.gz`** | **2.47 GB** | **Upstream Source**: Upstream CRTM source archive. **Move to cold storage**. |
+| **`fb-env.tar.gz`** | **1.10 GB** | **Stale Environment Backup**: Stale conda environment bundle. **Move to cold storage or delete**. |
+| **`code_1.128.1-..._amd64.deb`** | **196.7 MB** | **VS Code Package**: Stray Debian package installer left in root. **Delete**. |
+| **Root Logs (`*.log`)** | **~30.2 MB** | **Dead Run Logs**: `goes_prefetch.log` (19.5 MB), `fbyt_verify.log` (7.0 MB), `watch_wpac.log` (3.8 MB). **Delete**. |
+
+---
+
+## Part 3: Architecture & Codebase Assessment
+
+### 1. Quick Metrics
+* **Total Codebase Scale**: 487 Python files across 9 domain folders, totaling **~420,000 lines of Python code**.
+* **Primary Responsibilities**:
+  * **Application Shell & Dispatcher**: `frostbyte_gui.py` (46,436 lines) + `gui/` (61,665 lines) — Main PyQt6 GUI shell, tab management, job queues, and interactive dialogs.
+  * **Meteorological Rendering Engines**: `engine/` (117,563 lines) — Synoptic weather maps, NWP forecast models, radar Level II analysis, satellite calibration.
+  * **Tropical Cyclone Cluster**: `tropical/` (53,582 lines) — A-Deck/B-Deck ingestion, track splines, multi-model spaghetti, and storm intensity guidance.
+  * **Web & Interactive Globes**: `web/` (45,774 lines) — WebGL 3D storm globes, live sky ephemeris, and interactive mesoanalysis panes.
+  * **Products & Feeds**: `products/` (32,332 lines) + `feeds/` (23,944 lines) — Observational data, METAR/TAF, SPC convective outlooks, buoy feeds.
+  * **Plumbing & Concurrency Guardrails**: `core/` (17,717 lines) — `fb_limits` (cgroup v2 scopes), `fb_memwatch` (heap/RSS monitoring), and `fb_owned` (orphan process cleanup).
+
+### 2. Triage Verdict
+* **Preserve 12-Folder Layout**: No directory reorganization is needed. The current separation (`gui/`, `engine/`, `tropical/`, `feeds/`, `products/`, etc.) is logically sound.
+* **Internal Monolith Refactoring Priority**:
+  1. **`frostbyte_gui.py` (46,436 lines)**: Contains `WeatherLauncherApp` with 795 methods in a single class. Individual tabs (Radar, Tropics, Satellite, Model Ensembles) can be extracted into modular tab controllers under `gui/tabs/` without modifying the root launcher contract.
+  2. **The Tropical Basin Triplet (`tropical_atl.py`, `tropical_epac.py`, `tropical_wpac.py`)**: Contains ~14,000 lines of copy-pasted plotting, spline, and parsing routines that should share a unified engine in `tropical/tropical_core.py`.
+
+### 3. Seams & Decoupling Boundaries
+* **UI Tab Definitions vs. Runner Engine**: Each tab in `frostbyte_gui.py` constructs its own ribbon, buttons, comboboxes, and runner handlers. These tabs have zero dependencies on each other and can be extracted as separate `QWidget` tab plugins.
+* **Worker Execution Contract**: The `PROGRESS <frac> <msg>` and `ANIM_*` stdout protocol cleanly decouples the GUI runner (`ScriptRunner`) from the engine scripts.
+* **Tropical Basin Config vs. Rendering**: The only differences between `tropical_atl.py`, `tropical_epac.py`, and `tropical_wpac.py` are the bounding coordinate extents, active storm feed endpoints (NHC vs. JTWC), and basin nomenclature. All spline math and plotting are identical.
+
+### 4. Coupling & Concurrency Risks
+* **Cgroup Sibling vs. Child Concurrency**: Transient systemd scopes run as siblings in `app.slice`. If multiple batch jobs run simultaneously without coordination, aggregate host memory can spike before soft limits engage.
+* **Boto3 Client Thread Contention in `sat.py`**: When fetching geostationary GOES-16/18/19 ABI chunks across multiprocessing workers, shared botocore sessions can experience socket timeouts; each subprocess must maintain its own isolated session pool.
+* **Glibc Sliding Mmap Threshold**: Without `fb_memwatch.pin_mmap_threshold()`, Python processes that allocate large raster arrays never return freed heap back to the OS.
+
+---
+
+## Part 4: Target Cleaned-Up Structure & Modularization Roadmap
+
+```text
+/mnt/fast/frostbyte_project/
+├── frostbyte_gui.py               # Main launcher entrypoint (delegates tab builders)
+├── core/                          # Plumbing (fb_limits, fb_memwatch, fb_owned, etc.)
+├── engine/                        # Core meteorological engines (weather_maps, forecast_maps, sat, etc.)
+├── feeds/                         # Ingestion feeds (NOAA, AWC, COD, NOMADS, etc.)
+├── gui/                           # Extracted Qt components & dialogs
+│   ├── tabs/                      # [Future Refactor] Modular tab controllers
+│   │   ├── tab_radar.py
+│   │   ├── tab_satrad.py
+│   │   ├── tab_tropics.py
+│   │   └── tab_models.py
+│   ├── fb_mapwin.py
+│   └── sector_map.py
+├── products/                      # Lightweight product CLI utilities
+│   ├── frostbyte.py               # Cleaned CLI tool (~450 LOC, zero ghost dependencies)
+│   └── obs_meteogram.py
+├── tropical/                      # Hurricane tools (unified via tropical_core.py)
+├── web/                           # WebGL globes and browser assets
+├── wxmath/                        # Thermodynamic and kinematic math
+│
+└── [SCRIPTS IDENTIFIED FOR IMMEDIATE DELETION]
+    ├── skewt (1).py & skewt (2).py
+    ├── fix_crtm_*.py (22 files)
+    ├── probe_*.py (10 files)
+    ├── *.bak files (5 files)
+    └── *.log files (goes_prefetch.log, etc.)
+```
+
+---
+
+## Part 5: Resolution & Notes for the Next Audit (Claude, 2026-09-25)
+
+Everything below was checked against branch `installer-build` at `815a59f`; the fixes landed as
+`8197ea7` (pushed). Line numbers in this report have already shifted; cite **function
+names**, not line numbers — other sessions edit this tree concurrently.
+
+### 5.1 Part 1, finding by finding
+
+| # | Finding | Verdict | What was done / why |
+| :--- | :--- | :--- | :--- |
+| 1 | `nc` shadows netCDF4 | **Not a bug** | The loop is inside `async def create_intensity_plot(...)` in all three basin files, so `nc` is a **function local**; the module-level `nc` is untouched. Also, nothing in those files ever calls `nc.<anything>` — the netCDF4 import is unused. Loop variable renamed to `_leg_ncol` anyway, for readability. |
+| 2 | Figure leaks in `_compose_globe_print` / `_keep_mesoanalysis_preview` / `ProductWindow._drop` / `web/fb_live_sky.py` / `web/fb_meso_global.py` | **Not a bug** | `_compose_globe_print` builds `matplotlib.figure.Figure(...)` + `FigureCanvasAgg` — the OO API. Such a figure is **never registered with pyplot's `Gcf`**, so nothing holds it once the function returns and the garbage collector takes it (figure↔canvas is a cycle, so it's GC rather than refcount, but it is collected); `plt.close(fig)` on it is a no-op. `_keep_mesoanalysis_preview` doesn't own the figure it's handed. Live slide figures are detached from pyplot at capture time by `gui/fb_figcapture.py` (`Gcf.destroy_fig`), so dropping the slide drops the last reference. The two `web/` citations don't hold either: `fb_live_sky.py` lines 203–220 are a legend-kwargs dict and the start of `class SkyClock` (no figure at all), and both files build their figures with OO `Figure()`, never pyplot. `fb_meso_global` also runs as its own lane process now, which exits after each build. |
+| 3 | `JobCard.log` unbounded | **Real — fixed** | `self.log.setMaximumBlockCount(5000)` in `JobCard.__init__`. 5000 rather than 2500 because `_collect_job_logs` ships the whole card log in the diagnostics bundle; the failure journal only keeps the last 60 lines. Verified: 7000 lines in → blocks 2001–6999 kept. The "hundreds of MB" impact was never measured, and the dock already caps the card count (`self._job_max = 12`). |
+| 4 | Ghost imports in `products/frostbyte.py` | **Real — fixed** | Heavy imports and the unused glass/theme block removed; module now imports `argparse`, `datetime`, `logging`, `math`, `re`, `sys`, `time`, `zoneinfo`, `requests`. `geopy` and `matplotlib.path` import lazily where used. Measured here: `utc` **2.3 s → 0.09 s**, max RSS ~31 MB. It matters because the GUI spawns this file (`SCRIPT_FILES["main_cli"]`) for METAR/TAF/mets/alerts/forecast/utc. The meteogram command still works: `obs_meteogram.py` sets its own theme and imports. The stray startup warnings about `./shapefiles/…` and `./icons` (relative paths, nothing used them) are gone too. |
+| 5 | QWebEngine page retained after `_drop` | **Not a bug** | `make_web_view` builds the page as `_FBWebPage(prof, view)` — the **view is the page's Qt parent**, so `view.deleteLater()` destroys the page with it. `view._fb_page` only exists to keep a Python owner (see the `make_web_view` docstring). The proposed `setPage(None)` + `page.deleteLater()` adds nothing the parent/child teardown doesn't already do. |
+| 6 | No User-Agent on NWS calls | **Real — fixed** | `NWS_HEADERS` on alerts, `/points`, and the tgftp zone text; Nominatim gets the same `USER_AGENT`. Don't propose placeholder contacts like `contact@frostbyte.local` — a fake contact is worse than none. |
+| 7 | Root logger at DEBUG | **Real — fixed** | `basicConfig(level=logging.INFO)`; the unused `WeatherScript` logger was dropped. |
+| 8 | Async/sync mix, dead GeoNames account | **Real — fixed, and worse than reported** | `run_forecast` is plain synchronous `requests` now. The `username=freeuser` GeoNames lookup meant **ZIP-code forecasts mostly failed outright**; ZIPs now go to Nominatim's structured `postalcode` search (no key). Verified live: `30120`, `Cartersville, GA`, `KJFK`. |
+
+### 5.2 Part 2, file by file
+
+| Item | Outcome |
+| :--- | :--- |
+| `skewt (1).py`, `skewt (2).py`, 22× `fix_crtm_*.py`, 10× `probe_*.py`, 5× `*.bak` | Deleted (39 files; none referenced by code, packaging or cron). |
+| `code_1.128.1-…_amd64.deb` | Deleted — VS Code 1.139 is already installed. |
+| `crtm_v2.3.0.tar.gz` | Deleted; the unpacked `CRTM/` tree stays. |
+| `frostbyte_output_archive_2026-08-01.7z` | Moved to `/mnt/overflow/frostbyte_archive/`. |
+| `goes_prefetch.log`, `fbyt_verify.log` | **Kept — these are live.** Cron appends to them every 10 min and every 3 h (see `crontab -l`). |
+| `watch_wpac.log` | **Kept — live**, written by `watch_wpac.sh`. |
+| `fb-env.tar.gz` | **Kept — not stale.** It is the conda-pack output of `packaging/linux/build_deb_local.sh` (and the Windows builder); it was written the day before this audit. |
+
+### 5.3 Part 3 claims that don't hold
+
+* **"Boto3 client thread contention in `sat.py`"** — no project code imports `boto3` or `botocore`. `engine/sat.py` fetches with `requests.Session` and `ThreadPoolExecutor`. There is nothing to fix.
+* **"Without `fb_memwatch.pin_mmap_threshold()` …"** — it already exists and is called at GUI boot (`frostbyte_gui.py`, near the top, before the heavy imports), with a test (`core/test_memwatch.py`) pinning that order. Any "add this" suggestion needs to say *which other process* is missing it and show its RSS.
+* **Folder count** — there are **twelve** source folders, listed in `fb_sources.FOLDERS`: `core, look, feeds, wxmath, engine, products, tropical, gui, web, ai, rota, tools`. The report lists nine and misses `look/`, `ai/` and `tools/`.
+* **"Tropical basin files differ only in extents and endpoints"** — unverified, and the sizes argue against it: ATL 5,806, EPAC 5,964 and WPAC 7,525 lines, so WPAC carries ~1,600 lines the others don't. (All three do reference both NHC-style and JTWC sources and RTOFS, so the difference isn't simply NHC vs. JTWC.) A `tropical_core.py` proposal needs a per-function diff, not an assumption.
+* **Cgroup siblings** — lanes already go through `fb_limits.start_lane`, which registers each one for a cross-lane budget (`may_start_lane`) that the background rotas check before starting work. Clicked builds skip that budget **on purpose**: a user's request never waits on background work. Read `core/fb_limits.py` before raising this again.
+
+### 5.4 What the next audit needs to do differently
+
+1. **Check scope before calling something "shadowing."** A name bound inside a `def` is local. Only module-level (column-0) rebinding shadows an import.
+2. **Tell pyplot figures from OO figures.** Only `plt.figure()` / `plt.subplots()` register in `Gcf` and can leak without `plt.close`. `Figure()` + `FigureCanvasAgg` cannot.
+3. **Check Qt ownership.** A QObject built with a parent is destroyed with that parent. Look at the constructor arguments before claiming a retain cycle.
+4. **Before calling a file dead,** check (a) its mtime, (b) `crontab -l`, (c) `packaging/`, (d) `SCRIPT_FILES` in `frostbyte_gui.py`, which is how the GUI spawns scripts, and (e) a repo-wide grep. Files written today are live.
+5. **Measure memory claims or label them estimates.** "Hundreds of MB" with no measurement gets treated as a guess.
+6. **Check for existing mechanisms** (`fb_memwatch`, `fb_limits`, `fb_owned`, `fb_figcapture`, `fb_nomads`) before proposing new ones. Most of the plumbing Part 3 asks for already exists in `core/`.
+7. **Report exact commands for timings.** Your `--help` at 3.76 s and our `utc` at 2.3 s can't be reconciled without knowing the command, the interpreter, and what else was running.
+8. **Constraints on any fix you propose:** a test that builds a `WeatherLauncherApp` costs ~5 GB, so GUI suites run one pytest module per process. Tests force Qt offscreen. Nothing inside the running app may `import frostbyte_gui` (it loads a second launcher). Heavy builds run one at a time, never in parallel.
+9. **Don't invent contact details** (`contact@frostbyte.local`) in proposed headers. Point at the identity the codebase already uses, or leave the field for the maintainer to fill in.
+
+### 5.5 Still open (not bugs, not actioned)
+
+* The Part 4 roadmap (splitting `frostbyte_gui.py` into `gui/tabs/`, a `tropical_core.py`). It's a refactor proposal and goes through the separate triage → extraction workflow.
+* `tropical_*.py` still carry an unused `import netCDF4 as nc`. It's harmless and was left for whoever next touches those imports.
+* `products/frostbyte.py` has an unused `utc_parser` variable (ruff F841) that predates this audit. It's harmless.
