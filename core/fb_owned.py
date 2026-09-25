@@ -28,6 +28,16 @@ also inherits the variable, and closing FrostByte must not close those. A
 FrostByte app is never a helper, not even a relaunched one that inherited the
 old app's pid. Linux only (it reads /proc); elsewhere every call is a no-op.
 """
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
 import os
 import signal
 import time

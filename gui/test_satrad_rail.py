@@ -34,6 +34,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import frostbyte_gui                                            # noqa: E402
 import sector_map                                                # noqa: E402
 from frostbyte_gui import FlowLayout                             # noqa: E402
+import sat                                                       # noqa: E402
+
+# No b-deck read from a rail test. The storm floater's locator is a live
+# network fetch on a daemon thread; one still running when pytest exited took
+# the interpreter down with it (exit 139 after 31 passes, twice on CI), and
+# one landing mid-test could overwrite the _storm_data a test set itself.
+sat.live_storm_sectors = lambda *a, **k: []
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
