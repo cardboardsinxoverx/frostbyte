@@ -2657,6 +2657,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         gl.xlocator = graticule_lon_locator(_elon0, _elon1)
     gl.xlabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
     gl.ylabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
+    # Whole-degree parallels: the default locator picks 2.5 deg on a mid-size window, and
+    # '27.5°N' is wide enough to run off the page's left edge.
+    import matplotlib.ticker as _mticker
+    gl.ylocator = _mticker.MaxNLocator(nbins=7, steps=[1, 2, 5, 10], integer=True)
 
     # Initial-point radii: JTWC's warning gives the current wind field (tau 0), so radii_34[0]/
     # radii_64[0] are normally already JTWC's real values. Only synthesize if JTWC gave none AND
@@ -3145,15 +3149,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     
                     # Per-point callout, stacked as a column in the requested order:
                     #   DD/HHZ
-                    #   LL.LL°N  LLL.LL°E   (position to 0.01 deg)
+                    #   LL.L°N  LLL.L°E     (position to 0.1 deg, the advisory's own precision)
                     #   NNN kt, G NNN kt    (sustained + JTWC over-water gusts = 1.2x -> 5 kt)
                     if 'init' in cone_fc:
                         valid_time = cone_fc['init'] + timedelta(hours=int(f_fhr))
                         _l1 = valid_time.strftime('%d/%HZ')
                     else:
                         _l1 = f'{int(f_fhr)}h'
-                    _l2 = (f"{abs(f_lat):.2f}\u00b0{'N' if f_lat >= 0 else 'S'}  "
-                           f"{abs(f_lon):.2f}\u00b0{'E' if f_lon >= 0 else 'W'}")
+                    _l2 = (f"{abs(f_lat):.1f}\u00b0{'N' if f_lat >= 0 else 'S'}  "
+                           f"{abs(f_lon):.1f}\u00b0{'E' if f_lon >= 0 else 'W'}")
                     _lines = [_l1, _l2]
                     if np.isfinite(f_vmax):
                         _g = int(round(f_vmax * 1.2 / 5.0)) * 5
@@ -3174,14 +3178,16 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     # Same data flattened to one fixed-width line for the bottom-legend
                     # point list (rendered monospace there so the columns line up).
                     cone_legend_points.append((color, marker,
-                        f"{_l1}  {abs(f_lat):5.2f}\u00b0{'N' if f_lat >= 0 else 'S'} "
-                        f"{abs(f_lon):6.2f}\u00b0{'E' if f_lon >= 0 else 'W'}{_leg_winds}"))
+                        f"{_l1}  {abs(f_lat):4.1f}\u00b0{'N' if f_lat >= 0 else 'S'} "
+                        f"{abs(f_lon):5.1f}\u00b0{'E' if f_lon >= 0 else 'W'}{_leg_winds}"))
                     # Collect the callout; it's placed after the loop by the collision-aware
                     # leader placer (vertical first, longer / diagonal only if boxed in). Side
                     # alternates and the base length grows with lead time, so the placer starts
                     # from a good guess and mostly only has to nudge.
                     _side = 1 if (_mk % 2 == 0) else -1
-                    _base = min(30 + _mk * 17, 150)
+                    # Short start: the placer now dodges markers, leaders and land itself,
+                    # so the old lead-time fan-out (30 -> 150 pt) only made the leaders long.
+                    _base = 22
                     _mk += 1
                     cone_label_reqs.append({'xy': (f_lon, f_lat), 'text': label_str,
                                             'color': 'white', 'fontsize': 8.0,
@@ -3202,8 +3208,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     _il1 = _ifix_dt.strftime('%d/%HZ')
                 else:
                     _il1 = '0h'
-                _il2 = (f"{abs(lat):.2f}\u00b0{'N' if lat >= 0 else 'S'}  "
-                        f"{abs(lon):.2f}\u00b0{'E' if lon >= 0 else 'W'}")
+                _il2 = (f"{abs(lat):.1f}\u00b0{'N' if lat >= 0 else 'S'}  "
+                        f"{abs(lon):.1f}\u00b0{'E' if lon >= 0 else 'W'}")
                 _ilines = [_il1, _il2]
                 if np.isfinite(initial_vmax):
                     _ig = int(round(initial_vmax * 1.2 / 5.0)) * 5
@@ -3223,10 +3229,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 # line of JTWC's warning-graphic point table.
                 _ic, _im = get_category_color(initial_vmax)
                 cone_legend_points.insert(0, (_ic, _im,
-                    f"{_il1}  {abs(lat):5.2f}\u00b0{'N' if lat >= 0 else 'S'} "
-                    f"{abs(lon):6.2f}\u00b0{'E' if lon >= 0 else 'W'}{_ileg_winds}"))
+                    f"{_il1}  {abs(lat):4.1f}\u00b0{'N' if lat >= 0 else 'S'} "
+                    f"{abs(lon):5.1f}\u00b0{'E' if lon >= 0 else 'W'}{_ileg_winds}"))
                 cone_label_reqs.append({'xy': (lon, lat), 'text': _init_lbl, 'color': 'white',
-                                        'fontsize': 8.0, 'sign': -1, 'base': 30,
+                                        'fontsize': 8.0, 'sign': -1, 'base': 22,
                                         'leader': True, 'leader_dashed_blue': True,
                                         'zorder': 7.0})
 
@@ -3252,7 +3258,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         # sparse long-range points fan outward around them.
         if cone_label_reqs:
             cone_label_reqs.sort(key=lambda r: -r['xy'][0])
-            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
+            # avoid_land: callouts keep off islands and watch/warning coasts where there
+            # is water to use (the words sat on Hawaii); over land they take the nearest
+            # clear spot, since a landfalling track has no water to offer.
+            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline,
+                                    avoid_land=True)
 
     # Physical gate on every hour-0 ring: a T-kt wind radius can't exist where the CURRENT
     # intensity is below T kt. This matters at an intermediate advisory, where the fix is
@@ -3471,13 +3481,16 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # it's laid over); on the model products it's the model INIT hour, snapped to the 6-hourly
     # synoptic cycle (00/06/12/18Z) the guidance actually initialized from.
     if (show_cone_and_forecast or product_kind == 'ocean') and sat_dt is not None:
-        time_str_box = sat_dt.strftime("%H%M UTC %d %b %Y")
+        time_str_box = sat_dt.strftime("Imagery %H%M UTC %d %b %Y")
     else:
         # Model plots: stamp the freshest MODEL cycle actually plotted (which lags the warning),
         # not the JTWC warning init -- otherwise 00z/06z guidance gets stamped with the 12z warning.
         _mc = max(_init_cyc_dts) if _init_cyc_dts else None
         _init_src = _mc if _mc is not None else (official_forecast['init'] if (official_forecast and 'init' in official_forecast) else None)
-        time_str_box = synoptic_floor(_init_src).strftime("%H00 UTC %d %b %Y")
+        # On the cone it is the forecast's SYNOPTIC hour, which reads as a contradiction
+        # beside the advisory's later valid time unless it says what it is.
+        time_str_box = synoptic_floor(_init_src).strftime(
+            ("Synoptic " if show_cone_and_forecast else "") + "%H00 UTC %d %b %Y")
     
     ax.text(0.02, 0.98, time_str_box, transform=ax.transAxes, fontsize=11, fontweight='bold', color='white', va='top', ha='left', path_effects=text_outline, bbox=dict(facecolor=AX_COLOR, alpha=0.8, edgecolor='black', pad=5), zorder=12)
 
@@ -3781,7 +3794,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                                      linestyle=(0, (5, 3)),
                                      path_effects=[pe.withStroke(linewidth=3.2, foreground='black'),
                                                    pe.Normal()]))
-        custom_labels.append('Point callout:  DD/HHZ\nLL.LL\u00b0N LLL.LL\u00b0E\nwind kt, G gusts kt')
+        custom_labels.append('Point callout:  DD/HHZ\nLL.L\u00b0N LLL.L\u00b0E\nwind kt, G gusts kt')
         # --- JTWC-warning-style forecast-point table, folded into the legend ---
         # Every marked track point (current fix first, then each forecast tau) gets its own
         # legend row: valid time, position, sustained wind + gusts, fronted by the SAME
@@ -4027,8 +4040,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _pi = int(np.nanargmax(np.where(_okp, _pv, -np.inf)))
                 _pkv = int(round(_pv[_pi]))
                 _pkg = int(round(_pkv * 1.2 / 5.0)) * 5     # JTWC over-water gust factor
-                _pos = (f"{abs(_pla[_pi]):.2f}\u00b0{'N' if _pla[_pi] >= 0 else 'S'} "
-                        f"{abs(_plo[_pi]):.2f}\u00b0{'E' if _plo[_pi] >= 0 else 'W'}")
+                _pos = (f"{abs(_pla[_pi]):.1f}\u00b0{'N' if _pla[_pi] >= 0 else 'S'} "
+                        f"{abs(_plo[_pi]):.1f}\u00b0{'E' if _plo[_pi] >= 0 else 'W'}")
                 _when = f"{int(round(_pf[_pi]))}h"
                 _idt = synoptic_floor(official_forecast.get('init')) if official_forecast else None
                 if _idt is not None:
