@@ -12,8 +12,8 @@ shape as the globe's auto-refresh, for the same reason: a render in the GUI's
 own interpreter contends with the GUI).
 
 WHAT IT COVERS. Every live cyclone worldwide — NHC's basins and the JTWC ones
-both — gets its tracker, its shear/intensity diagnostics, its AI discussion
-and, in the NHC basins, its recon plot. Every basin gets its genesis outlook,
+both — gets its tracker, its shear/intensity diagnostics and, in the NHC basins,
+its recon plot. (Not its AI discussion, since 2026-09-25: see ON_REQUEST_ROWS.) Every basin gets its genesis outlook,
 its shear map, its SST and wave field, and (since 2026-09-18) the rest of its
 environment: the three SST-anomaly charts, ocean heat potential, mid-level dry
 air, Saharan dust and the deep-layer steering flow. That is the whole Tropical
@@ -158,7 +158,15 @@ _BASIN_SLUG = {"AL": "atl", "EP": "epac", "CP": "epac", "WP": "wpac"}
 
 # Which storm rows the auto-build covers. Meso Model and Bathymetry are
 # deliberately absent — see the module docstring.
-STORM_ROWS = ("track", "diag", "shearfcst", "discussion", "recon", "microwave")
+STORM_ROWS = ("track", "diag", "shearfcst", "recon", "microwave")
+# Rows plan() still knows how to schedule but only builds when a caller names
+# them in `rows`. The AI discussion left the default on 2026-09-25: every
+# discussion loads the local llama-server (~15-18 GB, most of it invisible in
+# System Monitor), and a queue of them spread between the other storm products
+# kept it resident, so the "idle" app sat near 30 GB. Evan: stop auto-building
+# them. The Storms tab's own Discussion button is untouched.
+ON_REQUEST_ROWS = ("discussion",)
+ALL_ROWS = STORM_ROWS + ON_REQUEST_ROWS
 BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
               # The environment set added 2026-09-18. Three of them ride the
               # daily ocean analyses (SLOW); dry air, dust and steering ride
@@ -718,7 +726,8 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
                  from the GUI.
     `ai_ok`      whether an AI engine is actually configured. False drops the
                  discussion row rather than queueing runs that would fail.
-    `rows`       restrict to these row names; default is everything covered.
+    `rows`       restrict to these row names; default is STORM_ROWS plus
+                 BASIN_ROWS -- everything but ON_REQUEST_ROWS (the discussion).
     `include_fresh` skip the due() filter and return the full rota — what the
                  'build everything now' button wants.
     `advisories` {SID: advisory number} the offices currently have out, from

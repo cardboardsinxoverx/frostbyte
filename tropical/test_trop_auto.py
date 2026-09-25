@@ -73,6 +73,10 @@ def led(tmp_path):
 
 
 def plan(storms, root, ledger=None, **kw):
+    # Every row, the on-request discussion included, so the discussion's own
+    # scheduling rules stay pinned. That the DEFAULT leaves it out is pinned
+    # by test_the_default_rota_never_queues_a_discussion.
+    kw.setdefault("rows", tuple(T.ALL_ROWS) + tuple(T.BASIN_ROWS))
     kw.setdefault("ai_ok", True)
     kw.setdefault("now", NOW)
     return T.plan(storms, _script_for, python="python3", root=root,
@@ -162,6 +166,20 @@ def test_the_heavy_rows_are_left_out(empty_tree):
     got = keys(plan([{"id": "AL052026", "name": "FIVE"}], empty_tree))
     assert not any(k.startswith(("meso:", "bathy:")) for k in got)
     assert set(T.STORM_ROWS).isdisjoint({"meso", "bathymetry"})
+
+
+def test_the_default_rota_never_queues_a_discussion(empty_tree):
+    """Each discussion loads the local LLM (~15-18 GB); a rota full of them
+    held it resident and put the idle app near 30 GB. The GUI calls plan()
+    without `rows`, so the default is what keeps it out."""
+    storms = [{"id": "AL052026", "name": "FIVE", "vmax_kt": 90},
+              {"id": "WP252026", "name": "SURIGAE", "vmax_kt": 45}]
+    got = keys(T.plan(storms, _script_for, python="python3", root=empty_tree,
+                      ai_ok=True, now=NOW, include_fresh=True))
+    assert not any(k.startswith("discussion:") for k in got)
+    assert "track:AL052026" in got, "the rest of the rota still runs"
+    assert "discussion" not in T.STORM_ROWS
+    assert "discussion" in T.ON_REQUEST_ROWS
 
 
 def test_recon_is_nhc_only_and_discussion_skips_invests(empty_tree):
@@ -1172,7 +1190,7 @@ def _all_jobs(root="/nonexistent", ai_ok=True):
     storms = [("AL052026", "FIVE", 30), ("WP202026", "BANG-LANG", 65),
               ("CP012026", "LALA", 40), ("SH012026", "X", 45)]
     return T.plan(storms, _script_for, ai_ok=ai_ok, include_fresh=True,
-                  root=root)
+                  root=root, rows=tuple(T.ALL_ROWS) + tuple(T.BASIN_ROWS))
 
 
 def test_every_scheduled_job_maps_back_to_its_own_key():
@@ -1383,7 +1401,8 @@ def test_the_schedule_does_not_build_for_a_storm_nobody_is_advising(monkeypatch)
          "vmax": 30, "type": "DB"}])
     live = list(G.active_systems() or [])
     keys = {j.key for j in T.plan(live, _script_for, ai_ok=True,
-                                  include_fresh=True, root="/nonexistent")}
+                                  include_fresh=True, root="/nonexistent",
+                                  rows=tuple(T.ALL_ROWS) + tuple(T.BASIN_ROWS))}
     assert "discussion:AL052026" in keys
     for row in ("track", "diag", "discussion", "recon"):
         assert f"{row}:AL042026" not in keys, row
