@@ -3779,13 +3779,37 @@ def test_a_storm_export_carries_the_category_ladder_not_the_jet_key(page):
         "the black Cat 5 swatch lost the light casing that survives a dark map"
 
 
-def test_a_field_export_still_carries_the_jet_key(field_page):
+@pytest.fixture(scope="module")
+def jet_page(tmp_path_factory):
+    """field_page with a traced jet axis: the 300 / 200 mb analysis."""
+    import numpy as np
+    lon = np.arange(-180, 180, 2.0)
+    lat = np.arange(-80, 80, 2.0)
+    gx, gy = np.meshgrid(lon, lat)
+    u = np.full(gx.shape, 20.0)
+    v = np.full(gx.shape, 5.0)
+    t = fb_meso_web.tile(gx, gy, u, v, name="Global", source="fixture",
+                         step_deg=2.0,
+                         axes=[{"pts": [[-110.0, 40.0], [-100.0, 42.0]],
+                                "cls": "PFJ"}])
+    out = tmp_path_factory.mktemp("jg") / "global_300mb.html"
+    return fb_meso_web.emit(str(out.parent), "global_300mb", [t],
+                            meta={"title": "Global 300 mb Wind",
+                                  "source": "fixture", "valid": "now"})
+
+
+def test_a_field_export_still_carries_the_jet_key(jet_page, field_page):
     """The other half of the branch: nothing about the storm page may cost
-    the mesoanalysis capture the legend it has always had."""
-    got = _export(field_page)
+    the jet analysis capture the legend it has always had -- and a field
+    page that traced no axes (the Satellite & Radar globe) wears none, as
+    on screen (Evan, 2026-09-25)."""
+    got = _export(jet_page)
     for jet in ("AJ", "PFJ", "STJ", "superposed"):
         assert jet in got["text"], f"the field capture lost the {jet} key"
     assert "Cat 1" not in got["text"], "a field page grew a hurricane ladder"
+    bare = _export(field_page)["text"]
+    for jet in ("AJ", "PFJ", "STJ", "superposed"):
+        assert jet not in bare, f"a page with no jet axes exported a {jet} key"
 
 
 def test_the_export_leaves_the_interaction_hints_out(page):

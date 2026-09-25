@@ -136,12 +136,15 @@ def _node():
     return shutil.which("node") or shutil.which("nodejs")
 
 
-def _page(tmp_path):
+def _page(tmp_path, axes=True):
     gx, gy = np.meshgrid(np.arange(-180.0, 180.1, 3.0),
                          np.arange(-84.0, 84.1, 3.0))
     u = np.full(gx.shape, 25.0)
     v = np.zeros(gx.shape)
-    t = fb_meso_web.tile(gx, gy, u, v, name="GLOBAL", source="GFS")
+    # the jet key rides only on a page that traced axes (setKeys' gate)
+    ax = ([{"pts": [[-110.0, 40.0], [-100.0, 42.0]], "cls": "PFJ"}]
+          if axes else None)
+    t = fb_meso_web.tile(gx, gy, u, v, name="GLOBAL", source="GFS", axes=ax)
     return fb_meso_web.emit(str(tmp_path), "print", [t],
                             meta={"title": "300 mb Wind", "source": "GFS",
                                   "valid": "06 Sep 2026 12Z"})
@@ -211,6 +214,35 @@ def test_the_whole_planet_fit_earns_no_edge_labels(tmp_path):
     edges = json.loads(res.stdout)["edges"]
     assert edges["left"] == [] and edges["bottom"] == [], (
         "sky at the frame must not be labeled as coordinates")
+
+
+def test_no_axes_no_jet_key(tmp_path):
+    """A page that traced no jet axes -- the Satellite & Radar globe -- hands
+    the composer no jet key, on either export road (Evan, 2026-09-25: its
+    capture came back with an AJ/PFJ/STJ strip under a satellite picture)."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    global.Image = function () {
+      this.onload = null; this.onerror = null;
+      Object.defineProperty(this, 'src', {set: function () {}});
+    };
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: 1280, height: 800});
+    const b = JSON.parse(r.window.FB_PRINT());
+    console.log(JSON.stringify({keys: b.keys}));
+    """ % (json.dumps(HEADLESS),
+           json.dumps(str(_page(tmp_path, axes=False))))
+    res = subprocess.run([node, "-e", harness], capture_output=True,
+                         text=True, timeout=180)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout)["keys"] == [], (
+        "a page with no jet axes still exports a jet key")
+    js = _template()
+    exp = js.split("function fbExportPNG", 1)[1].split("window.FB_PRINT", 1)[0]
+    assert "hasJetAxes()" in exp, "the raw capture lost its jet-axes gate"
 
 
 # ---------------------------------------------------------------------------

@@ -12985,12 +12985,16 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       if (SG) {
         for (i = 0; i < CAT.length; i++) { keys.push([CAT[i][2], CAT[i][1]]); }
         swW = 14 * s; swH = 9 * s; cased = true;
-      } else {
+      } else if (hasJetAxes()) {
+        /* only a page that traced jet axes -- setKeys' own gate. The
+           Satellite & Radar globe has no axes and its capture came back
+           wearing a jet key for lines it never drew (Evan, 2026-09-25) */
         keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
                 ["superposed", JETC.SUP]];
         if (hasJetMax()) keys.push(["jet max", "#00C853"]);
         swW = 22 * s; swH = Math.max(1, 3 * s);
       }
+      if (!keys.length) { return out.toDataURL("image/png"); }
       x.font = f2;
       for (i = 0; i < keys.length; i++) {
         run += swW + swGap + x.measureText(keys[i][0]).width;
@@ -13051,9 +13055,12 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
           keys.push([CAT[ci][2], CAT[ci][1]]);
         kind = "swatch";
       } else {
-        keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
-                ["superposed", JETC.SUP]];
-        if (hasJetMax()) keys.push(["jet max", "#00C853"]);
+        /* no axes on the map, no jet key on the plate (setKeys' gate) */
+        if (hasJetAxes()) {
+          keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
+                  ["superposed", JETC.SUP]];
+          if (hasJetMax()) keys.push(["jet max", "#00C853"]);
+        }
         kind = "line";
       }
       return JSON.stringify({
