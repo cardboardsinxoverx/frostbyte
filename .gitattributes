@@ -77,3 +77,12 @@ GUIDES/astro_math.pdf export-ignore
 # nothing under it is read at run time -- so it stays out of both installers.
 docs/boxology export-ignore
 docs/boxology/** export-ignore
+
+# Standing instructions for the Gemini CLI audits (read by Gemini from the
+# repo root). A dev-workflow file; nothing in the app reads it.
+GEMINI.md export-ignore
+
+# Developer notes: audits, bug logs, layout and speed write-ups. They carry
+# dev-box paths and crash history, and nothing in the app reads them.
+docs/notes export-ignore
+docs/notes/** export-ignore

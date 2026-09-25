@@ -125,6 +125,8 @@ DEV_ONLY_FILES = {
     "conftest.py", "pytest.ini", "ruff.toml", "cmp.json",
     "collect_fbyt_verify.sh", "collect_severe_verify.sh",
     "watch_adeck.sh", "watch_wpac.sh",
+    # Standing rules the Gemini CLI loads from the repo root for its audits.
+    "GEMINI.md",
     # THE RULE THAT CATCHES THESE (0.5.3): _guide_pdf resolves
     # <base>_guide.pdf for a base the Guides tab registers, and nothing else,
     # so any other PDF under GUIDES/ is unreachable from the app and ships
@@ -160,6 +162,9 @@ def _dev_only(path):
             # The boxology preprint's release: manuscript, figures, per-run
             # results, the typhoon track. Nothing the app runs opens it.
             or path.startswith("docs/boxology/")
+            # Developer notes (audits, bug logs, layout and speed write-ups):
+            # dev-box paths and crash history, read by no one but developers.
+            or path.startswith("docs/notes/")
             # Saved Level III files the NEXRAD tests decode (nexrad_storms,
             # the TDWR products). Only test_*.py modules read them.
             or path.startswith("engine/testdata/"))
