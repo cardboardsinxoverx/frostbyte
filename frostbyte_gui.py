@@ -4985,6 +4985,26 @@ class ScriptRunner(QObject):
 # imported once and called off-thread; its live figures are handed to the one
 # ProductWindow. Scripts without the hook fall back to the static subprocess.
 # ============================================================================
+def _meso_global_script():
+    """fb_meso_global's own file: the command line the global lanes run.
+    A function so a test can point the lane at a stub."""
+    return os.path.abspath(__import__("fb_meso_global").__file__)
+
+
+def _lane_error(tail):
+    """What a failed lane died of, from the last lines it wrote: the
+    exception's message without its type ("no field upstream", not
+    "RuntimeError: no field upstream"), as the in-process builds used to
+    report it. None when nothing it said looks like one."""
+    for line in reversed(tail or []):
+        line = line.strip()
+        m = re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception|Interrupt)\b:?\s*(.*)$",
+                     line)
+        if m:
+            return m.group(1) or line
+    return tail[-1].strip() if tail else None
+
+
 _PRODUCT_MODULES = {}
 
 
@@ -21724,84 +21744,98 @@ class WeatherLauncherApp(QMainWindow):
         `subcommand` is the panel button's own name (wind300, vort500,
         rh700, ...); fb_meso_global.supports says which ones ride.
 
-        Holds the same one engine the stitch and the chart queue hold
-        (fb_meso_global re-points weather_maps' globals), so callers
-        serialize it exactly as they do _mapwin_globe. Same daemon-thread
-        start, same reason: the blend blocks in model fetches, and closing
-        the app must end the process, not orphan a thread into the terminal.
+        A LANE, not a thread in this process (2026-09-25). It used to call
+        fb_meso_global.emit_for on a daemon thread here, and the blend never
+        gave its memory back: the surface build (RAP + HRRR + RTMA + GFS
+        through a Delaunay mesh) grew the app 4 GB in 105 s on 2026-09-24,
+        and malloc_trim returned 160 MB of it. That was most of the "idle"
+        launcher's size. In its own interpreter the whole build is returned
+        when it exits, closing the app stops it like any lane, and it is the
+        same command line the auto-refresh and the time rail already run.
 
         `done(path, err)` fires on the UI thread with exactly one set;
         `progress(label)` is optional and names the phase; `log(line)` carries
-        the engine's own narration, one line at a time.
+        the engine's own narration (its stderr), one line at a time.
         """
-        from PyQt6.QtCore import pyqtSignal, QObject
+        from PyQt6.QtCore import QProcess
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        proc = QProcess(self)
+        proc.setWorkingDirectory(fb_paths.BASE_DIR)
+        st = {"buf": b"", "out": b"", "tail": [], "landed": False}
 
-        class _GlobalWorker(QObject):
-            finished = pyqtSignal(str, str)
-            step = pyqtSignal(str)
-            log = pyqtSignal(str)
-
-            def run(self):
-                path = err = ""
-                # THE ENGINE'S NARRATION, into the app.
-                #
-                # fb_meso_global says what it is doing through `logging` --
-                # twenty-odd lines naming each field, inset and jet-core count
-                # as they land. All of it went to the terminal FrostByte was
-                # launched from and nowhere else, so the panel's Engine log sat
-                # empty through the one operation long enough to want watching,
-                # and a globe build was indistinguishable from a hang.
-                #
-                # A handler on the root logger for the life of the build is the
-                # narrowest way to get it: no engine-side change, nothing left
-                # behind, and it picks up whatever the blend's dependencies say
-                # too. Removed in `finally`, or a failed build would leave a
-                # handler emitting into a dead signal.
-                emit = self.log.emit
-
-                class _Relay(logging.Handler):
-                    def emit(self, rec):
-                        try:
-                            emit(rec.getMessage())
-                        except Exception:              # noqa: BLE001
-                            pass                       # never break a build
-
-                relay = _Relay(level=logging.INFO)
-                logging.getLogger().addHandler(relay)
+        def _say(raw):
+            line = raw.decode("utf-8", "replace").rstrip()
+            if not line:
+                return
+            st["tail"] = (st["tail"] + [line])[-8:]
+            if log is not None:
                 try:
-                    import fb_meso_global
-                    self.step.emit("blending the global field")
-                    out_dir = os.path.join(
-                        PREVIEW_ROOT, "globe",
-                        datetime.now(timezone.utc).strftime("%Y%m%d"))
-                    os.makedirs(out_dir, exist_ok=True)
-                    path = fb_meso_global.emit_for(out_dir, subcommand)
-                except BaseException as e:                      # noqa: BLE001
-                    # BaseException: every exit path must reach the emit —
-                    # see _StitchWorker and ProductRenderWorker.
-                    err = str(e) or type(e).__name__
-                finally:
-                    logging.getLogger().removeHandler(relay)
-                self.finished.emit(path, err)
+                    log(line)
+                except Exception:                              # noqa: BLE001
+                    pass                                       # never break a build
 
-        worker = _GlobalWorker()
-        if progress is not None:
-            worker.step.connect(progress)
-        if log is not None:
-            worker.log.connect(log)
+        def _err():
+            try:
+                data = st["buf"] + bytes(proc.readAllStandardError())
+            except RuntimeError:
+                return
+            *lines, st["buf"] = data.split(b"\n")
+            for raw in lines:
+                _say(raw)
 
-        def _landed(path, err):
+        def _out():
+            try:
+                st["out"] += bytes(proc.readAllStandardOutput())
+            except RuntimeError:
+                pass
+
+        def _land(path, err):
+            if st["landed"]:
+                return
+            st["landed"] = True
+            if getattr(self, "_global_proc", None) is proc:
+                self._global_proc = None
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
             if path and not err:
                 try:
                     self._open_globe_window(path)
                 except Exception as e:                          # noqa: BLE001
                     err = f"built it, but could not open it: {e}"
-            done(path, err)
+            done("" if err else path, err)
 
-        worker.finished.connect(_landed)
-        self._global_worker = worker
-        threading.Thread(target=worker.run, daemon=True,
-                         name="fb-global").start()
+        def _fin(code, status):
+            _err()
+            _out()
+            _say(st["buf"])
+            st["buf"] = b""
+            lines = st["out"].decode("utf-8", "replace").strip().splitlines()
+            path = lines[-1].strip() if lines else ""
+            err = ""
+            if code != 0 or status != QProcess.ExitStatus.NormalExit:
+                err = _lane_error(st["tail"]) or \
+                    f"the global build failed (exit {code})"
+            elif not path or not os.path.exists(path):
+                err = "the global build wrote nothing"
+            _land(path, err)
+
+        def _failed(e):
+            if e == QProcess.ProcessError.FailedToStart:
+                _land("", "the global build could not start")
+
+        proc.readyReadStandardError.connect(_err)
+        proc.readyReadStandardOutput.connect(_out)
+        proc.finished.connect(_fin)
+        proc.errorOccurred.connect(_failed)
+        self._global_proc = proc
+        if progress is not None:
+            progress("blending the global field")
+        _start_lane(proc, sys.executable,
+                    [_meso_global_script(), subcommand, out_dir])
 
     def _mapwin_web_view(self):
         """A ready QWebEngineView for the meso panel's embedded globe, on the

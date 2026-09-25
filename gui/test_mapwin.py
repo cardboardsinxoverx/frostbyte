@@ -2091,22 +2091,74 @@ def test_the_global_build_releases_the_queue_when_it_lands(win):
         del win._owner._mapwin_global
 
 
-def test_the_global_worker_reports_back_on_every_exit_path(monkeypatch):
-    """Same contract as the stitch worker: finished fires whatever happens,
-    and it lands on the UI thread."""
-    import fb_meso_global
-    monkeypatch.setattr(
-        fb_meso_global, "build_tile",
-        lambda lvl: (_ for _ in ()).throw(RuntimeError("no field upstream")))
-    got = []
-    owner()._mapwin_global("wind300", lambda p, e: got.append((p, e)))
-    deadline = time.time() + 15
+def _run_global(monkeypatch, tmp_path, body):
+    """_mapwin_global against a stub fb_meso_global: a real lane, a real
+    interpreter, the stub's `body` as its whole program."""
+    stub = tmp_path / "stub_meso_global.py"
+    stub.write_text("import sys\n" + body)
+    monkeypatch.setattr(frostbyte_gui, "_meso_global_script",
+                        lambda: str(stub))
+    o = owner()
+    opened = []
+    monkeypatch.setattr(o, "_open_globe_window", opened.append,
+                        raising=False)
+    got, said = [], []
+    o._mapwin_global("wind300", lambda p, e: got.append((p, e)),
+                     log=said.append)
+    deadline = time.time() + 30
     while not got and time.time() < deadline:
         app.processEvents()
         time.sleep(0.01)
     assert got, "the global build never reported back"
-    path, err = got[0]
-    assert not path and "no field" in err, (path, err)
+    return got[0], said, opened
+
+
+def test_the_global_worker_reports_back_on_every_exit_path(monkeypatch,
+                                                           tmp_path):
+    """finished fires whatever happens, and says WHY in the exception's own
+    words -- the panel's status line is built from it."""
+    (path, err), said, opened = _run_global(
+        monkeypatch, tmp_path,
+        "print('blending', file=sys.stderr, flush=True)\n"
+        "raise RuntimeError('no field upstream')\n")
+    assert not path and err == "no field upstream", (path, err)
+    assert "blending" in said, "the engine's narration never reached the log"
+    assert not opened
+
+    (path, err), _, opened = _run_global(monkeypatch, tmp_path,
+                                         "print('')\n")
+    assert not path and "wrote nothing" in err, (path, err)
+
+
+def test_the_global_build_runs_in_a_lane_and_opens_what_it_printed(
+        monkeypatch, tmp_path):
+    """The blend grew the launcher 4 GB in 105 s and kept it (2026-09-24),
+    because it ran on a thread in THIS process. It is a lane now: the page
+    is whatever path its last stdout line names, and nothing of the engine
+    is ever called in here."""
+    import fb_meso_global
+    monkeypatch.setattr(
+        fb_meso_global, "emit_for",
+        lambda *a, **k: pytest.fail("the blend ran inside the launcher"))
+    page = tmp_path / "global_wind300.html"
+    page.write_text("<html></html>")
+    (path, err), _, opened = _run_global(
+        monkeypatch, tmp_path,
+        "print('noise')\n"
+        f"print({str(page)!r})\n")
+    assert (path, err) == (str(page), ""), (path, err)
+    assert opened == [str(page)]
+
+
+def test_a_lane_error_reads_like_the_exception():
+    assert frostbyte_gui._lane_error(
+        ["Traceback (most recent call last):", '  File "x", line 1',
+         "ValueError: that hour has not happened yet"]) == \
+        "that hour has not happened yet"
+    assert frostbyte_gui._lane_error(
+        ["requests.exceptions.ConnectionError: refused"]) == "refused"
+    assert frostbyte_gui._lane_error(["just a line"]) == "just a line"
+    assert frostbyte_gui._lane_error([]) is None
 
 
 def test_the_stitch_worker_is_a_daemon_thread_not_a_qthread():
