@@ -6202,11 +6202,11 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     _leg_kw = dict(facecolor=GLASS_FILL, edgecolor=GLASS_ACCENT, fontsize=6.5, fancybox=True,
                    columnspacing=1.0, handlelength=1.3, handletextpad=0.4, labelspacing=0.35)
     _best_nc = 2
-    for nc in (6, 5, 4, 3, 2):
-        legend = ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.30), ncol=nc, **_leg_kw)
+    for _leg_ncol in (6, 5, 4, 3, 2):
+        legend = ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.30), ncol=_leg_ncol, **_leg_kw)
         fig.canvas.draw()
         if legend.get_window_extent(renderer).width <= ax_w_px:
-            _best_nc = nc
+            _best_nc = _leg_ncol
             break
     # Anchor the legend's TOP edge just below whatever the x-axis actually occupies (tick
     # numbers + 'Forecast Hour' label), measured in pixels and converted to axes fraction.

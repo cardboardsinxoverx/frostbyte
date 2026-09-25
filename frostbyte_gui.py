@@ -5220,6 +5220,12 @@ class JobCard(QFrame):
         self.log.setObjectName("Terminal")
         self.log.setReadOnly(True)
         self.log.setFixedHeight(104)
+        # A chatty run (GRIB fetches, a long loop) can print tens of
+        # thousands of lines, and the document kept every one for the life
+        # of the card. The failure journal takes the last 60 and a
+        # diagnostics bundle is read by a person, so the newest 5000 is
+        # plenty; Qt drops the oldest blocks as new ones arrive.
+        self.log.setMaximumBlockCount(5000)
         root.addWidget(self.log)
 
         # Row for the interactive viewers this run wrote. Hidden until a run

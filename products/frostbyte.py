@@ -4,8 +4,8 @@
 Standalone Command-Line Weather Tool.
 
 This script provides various weather utilities, converted from a Discord bot.
-It includes METAR/TAF/Alert fetchers, a meteogram generator, radar display,
-NWS forecast retrieval, time conversion, and unit conversion.
+It includes METAR/TAF/Alert fetchers, a meteogram generator, NWS forecast
+retrieval, time conversion, and unit conversion.
 """
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -19,266 +19,34 @@ _fb_sources.install()
 # --- end FrostByte paths ---
 
 # Section 1: Imports
-# Standard library
+# Only what the text commands use. This file used to import cartopy,
+# geopandas, metpy, siphon, astropy, scipy and a dozen more at module scope --
+# leftovers from before the meteogram and radar moved out to obs_meteogram.py
+# and radar_mrms.py -- which cost every `metar`/`taf`/`utc` the GUI spawns
+# about two seconds and ~280 MB before it printed a line. The meteogram
+# command imports its own plotting stack when it runs.
 import argparse
-import asyncio
-import datetime as _dt
 from datetime import datetime, timedelta, timezone
-import gzip
-import io
-from io import BytesIO, StringIO
-import json
 import logging
 import math
 import re
-import os
-import random
-import shutil
-import signal
-import sqlite3
 import sys
-import tempfile
 import time
-import traceback
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-# Third-party libraries
-import aiohttp
-import airportsdata
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-import cartopy.io.shapereader as shpreader
-import cmocean
-import erddapy
-from erddapy import ERDDAP
-from bs4 import BeautifulSoup
-import certifi
-import geopandas as gpd
-import matplotlib as mpl
-import matplotlib.cm as cm
-import matplotlib.dates as mdates
-import matplotlib.gridspec as gridspec
-import matplotlib.patheffects as pe
-import matplotlib.pyplot as plt
-from matplotlib import cm as mpl_cm
-from matplotlib.collections import LineCollection
-from matplotlib.colors import (LinearSegmentedColormap, Normalize, BoundaryNorm)
-from matplotlib.offsetbox import OffsetImage, AnnotationBbox
-from matplotlib.patches import Patch, FancyBboxPatch
-from matplotlib.ticker import MultipleLocator, FormatStrFormatter
-import matplotlib.colors as mcolors
-import colorsys
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
-import numpy as np
-import fb_banner        # broadcast banner (shared house header)
-import pandas as pd
-from timezonefinder import TimezoneFinder
-from geopy.geocoders import Nominatim
-from PIL import Image
 import requests
-import urllib3
-import xarray as xr
-
-# Scientific / meteorology libraries
-import astropy.coordinates as coord
-from astropy.time import Time
-import metpy
-from metpy.units import units
-import metpy.calc as mpcalc
-from metpy.calc import parcel_profile, mixed_layer_cape_cin, dewpoint_from_relative_humidity
-from metpy.plots import (
-    add_metpy_logo, SkewT, Hodograph, add_timestamp,
-    ColdFront, WarmFront, OccludedFront, StationaryFront, StationPlot
-)
-import metpy.interpolate as mpinterpolate
-
-from siphon.simplewebservice.wyoming import WyomingUpperAir
-from siphon.simplewebservice.iastate import IAStateUpperAir
-from siphon.catalog import TDSCatalog
-from siphon.ncss import NCSS
-
-import scipy
-from scipy.signal import find_peaks
-from scipy.interpolate import interp1d
-import scipy.spatial
-
-from shapely.geometry import Point, LineString
-from shapely.ops import unary_union
-
-import ephem
-
-import psutil
-import fuzzywuzzy
-from fuzzywuzzy import fuzz
-
-# Optional visualization / utility libs
-import cartopy
-import matplotlib.patches as mpatches
-import shapely
-
-# Type hints
-from typing import Optional
 
 
 # Section 2: Logging Configuration
-logging.getLogger().setLevel(logging.INFO)
-logger = logging.getLogger('WeatherScript')
-logger.setLevel(logging.DEBUG)
-handler = logging.StreamHandler()
-formatter = logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s')
-handler.setFormatter(formatter)
-logger.addHandler(handler)
-logging.getLogger('matplotlib.font_manager').setLevel(logging.WARNING)
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+# INFO, not DEBUG: at DEBUG the root logger printed every urllib3 connection
+# line into the job card along with the answer.
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 
-# Section 3: Constants & Theming
-EARTH_RADIUS = 6371000  # meters
-INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp' 
-LOGO_PATHS = ["./photo.jpg", "./boxlogo2.png"]
-ICON_DIR = './icons'
-
-METAR_STATIONS = [
-    'KMIA', 'MUHA', 'TJSJ', 'TXKF', 'MYNN', 'MKJP', 'MTPP', 'KJFK', 'KBOS',
-    'KDCA', 'KCHS', 'KJAX', 'KMSY', 'KBDA', 'MDSD', 'TNCF', 'TNCC'
-]
-SOUNDING_STATIONS = ['MFL', 'JAX', 'CHS', 'XMR', 'LIX']
-
-# --- APPLYING FROSTBYTE THEME GLOBALS ---
-plt.rcParams['font.family'] = 'DejaVu Sans'
-
-FIG_BG_COLOR = '#333333'
-AXES_BG_COLOR = '#2B2B2B'
-GRIDLINE_COLOR = '#3932A0'
-TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
-
-plt.rcParams.update({
-    'text.color': 'white',
-    'axes.labelcolor': 'white',
-    'xtick.color': 'white',
-    'ytick.color': 'white',
-    'axes.edgecolor': 'white',
-    'figure.facecolor': FIG_BG_COLOR,
-    'axes.facecolor': AXES_BG_COLOR,
-    'legend.facecolor': AXES_BG_COLOR,
-    'legend.edgecolor': 'white',
-    'legend.fancybox': True
-})
-# --- END THEME SETTINGS ---
-
-# ====================================================================
-# FROSTBYTE GLASSY THEME EXTENSION
-# Frosted-glass panels, glossy "gel" header bar and frosted legends,
-# matching the FROSTBYTE Skew-T / weather-map look.
-# ====================================================================
-GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
-GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
-GLASS_ALPHA  = 0.62        # Frosted translucency
-GLASS_SHINE  = 0.10        # Strength of the top sheen
-
-
-def _glossy_gradient(base_color, n_points=256):
-    """Vertical 'hard gel' gradient (bright top -> base -> dark horizon ->
-    reflective bottom) as an (n,1,3) image array for imshow."""
-    rgb = mcolors.to_rgb(base_color)
-    h, s, v = colorsys.rgb_to_hsv(*rgb)
-    c_top       = colorsys.hsv_to_rgb(h, max(0.0, s - 0.30), min(1.0, v * 1.6 + 0.12))
-    c_mid_upper = rgb
-    c_mid_lower = colorsys.hsv_to_rgb(h, min(1.0, s + 0.10), v * 0.55)
-    c_bot       = colorsys.hsv_to_rgb(h, s, min(1.0, v * 0.95))
-    half = n_points // 2
-    R = np.concatenate([np.linspace(c_top[0], c_mid_upper[0], half), np.linspace(c_mid_lower[0], c_bot[0], half)])
-    G = np.concatenate([np.linspace(c_top[1], c_mid_upper[1], half), np.linspace(c_mid_lower[1], c_bot[1], half)])
-    B = np.concatenate([np.linspace(c_top[2], c_mid_upper[2], half), np.linspace(c_mid_lower[2], c_bot[2], half)])
-    return np.stack([R, G, B], axis=-1).reshape(len(R), 1, 3)
-
-
-def add_glass_panel(fig, x, y, w, h, accent=GLASS_ACCENT, fill=GLASS_FILL,
-                    alpha=GLASS_ALPHA, radius=0.012, zorder=2, shine=False):
-    """Frosted-glass rounded panel built from figure-level artists."""
-    fig.add_artist(FancyBboxPatch(
-        (x + 0.0015, y - 0.0020), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
-        facecolor='black', edgecolor='none', alpha=0.30,
-        transform=fig.transFigure, zorder=zorder - 0.2, clip_on=False))
-    fig.add_artist(FancyBboxPatch(
-        (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
-        facecolor=fill, edgecolor='none', alpha=alpha,
-        transform=fig.transFigure, zorder=zorder, clip_on=False))
-    if shine:
-        fig.add_artist(FancyBboxPatch(
-            (x + radius * 0.4, y + h * 0.5), max(w - radius * 0.8, 0.001), h * 0.46,
-            boxstyle=f"round,pad=0,rounding_size={radius * 0.7}",
-            facecolor='white', edgecolor='none', alpha=GLASS_SHINE,
-            transform=fig.transFigure, zorder=zorder + 0.1, clip_on=False))
-    fig.add_artist(FancyBboxPatch(
-        (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
-        facecolor='none', edgecolor=accent, linewidth=1.6, alpha=0.9,
-        transform=fig.transFigure, zorder=zorder + 0.2, clip_on=False))
-    fig.add_artist(plt.Line2D(
-        [x + radius, x + w - radius], [y + h - 0.0010, y + h - 0.0010],
-        color='white', alpha=0.28, linewidth=1.0,
-        transform=fig.transFigure, zorder=zorder + 0.25, clip_on=False))
-
-
-def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
-    """Rounded glossy 'gel' bar (gradient + shine + rim) in its own axes."""
-    axb = fig.add_axes([x, y, w, h], zorder=30)
-    axb.set_axis_off(); axb.set_xlim(0, 1); axb.set_ylim(0, 1)
-    im = axb.imshow(_glossy_gradient(base_color), aspect='auto', extent=[0, 1, 0, 1], zorder=1)
-    clip = FancyBboxPatch((0.0, 0.0), 1.0, 1.0, boxstyle="round,pad=0,rounding_size=0.06",
-                          transform=axb.transAxes, facecolor='none', edgecolor='none')
-    axb.add_patch(clip); im.set_clip_path(clip)
-    axb.plot([0.01, 0.99], [0.93, 0.93], color='white', alpha=0.45, lw=1.2, transform=axb.transAxes, zorder=3)
-    axb.add_patch(FancyBboxPatch((0.003, 0.04), 0.994, 0.92, boxstyle="round,pad=0,rounding_size=0.06",
-                                 transform=axb.transAxes, facecolor='none', edgecolor=rim_color, linewidth=2.0, zorder=4))
-    return axb
-
-
-def draw_glass_meteogram_header(fig, title, badge_text="FROSTBYTE", accent=GLASS_ACCENT,
-                                x0=0.05, width=0.90, by=0.958, bh=0.030):
-    """TV-style glossy header bar (title left, gel badge right) for the meteogram."""
-    if fb_banner.banner_enabled():
-        # House header: full-bleed banner across the top of the product.
-        fb_banner.draw_top_banner(fig, title)
-        return
-
-    badge_w = 0.10
-    gap = 0.010
-    bar_w = max(width - badge_w - gap, 0.2)
-    _gel_bar(fig, x0, by, bar_w, bh, '#11314d', accent, accent)
-    n = len(title)
-    ts = 20 if n <= 45 else (18 if n <= 58 else (16 if n <= 72 else 14))
-    fig.text(x0 + 0.008, by + bh / 2, title, color='white', fontsize=ts, fontweight='bold',
-             ha='left', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=3, foreground='black')])
-    cx = x0 + width - badge_w
-    _gel_bar(fig, cx, by, badge_w, bh, accent, accent, 'white')
-    fig.text(cx + badge_w / 2, by + bh / 2, badge_text, color='white', fontsize=17, fontweight='bold',
-             ha='center', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
-# ====================================================================
-
-
-def style_legend(legend):
-    """Theme dynamic legends with the frosted-glass look (cyan rim, translucent
-    slate body, rounded corners) plus outlined white text."""
-    if not legend: return
-    fr = legend.get_frame()
-    fr.set_facecolor(GLASS_FILL)
-    fr.set_edgecolor(GLASS_ACCENT)
-    fr.set_alpha(0.72)
-    fr.set_linewidth(1.6)
-    try:
-        fr.set_boxstyle("round,pad=0.4,rounding_size=0.04")
-    except Exception:
-        pass
-    if legend.get_title():
-        legend.get_title().set_color("white")
-        legend.get_title().set_path_effects(TEXT_OUTLINE)
-        legend.get_title().set_fontweight('bold')
-    for text in legend.get_texts():
-        text.set_color("white")
-        text.set_path_effects(TEXT_OUTLINE)
-        text.set_fontweight('bold')
-
+# Section 3: Constants
+# api.weather.gov asks every caller to identify itself; a bare python-requests
+# agent is what its CDN throttles first. Nominatim's usage policy asks the same.
+USER_AGENT = 'FrostByte/1.0 (weather workstation CLI)'
+NWS_HEADERS = {'User-Agent': USER_AGENT}
 
 # Section 4: Locally Defined Commands
 
@@ -529,7 +297,7 @@ def run_alerts(args):
     state_abbr = args.state_abbr.upper()
     try:
         alerts_url = f"https://api.weather.gov/alerts/active?area={state_abbr}"
-        response = requests.get(alerts_url, timeout=10)
+        response = requests.get(alerts_url, timeout=10, headers=NWS_HEADERS)
         response.raise_for_status()
         alerts_data = response.json()
         
@@ -559,76 +327,82 @@ def run_alerts(args):
         print(f"Error fetching alerts: {e}")
 
 # --- Forecast Command ---
-async def run_forecast(args):
+# Plain synchronous requests: this was an `async def` run under asyncio.run()
+# that awaited two aiohttp calls and then made a blocking requests.get anyway,
+# so the event loop bought nothing.
+_FORECAST_POINTS = {
+    "KATL": (33.6367, -84.4281), "KJFK": (40.6398, -73.7789),
+    "KBIX": (30.4103, -88.9261), "KVQQ": (30.2264, -81.8878),
+    "KVPC": (34.1561, -84.7983), "KRMG": (34.4956, -85.2214),
+    "KMGE": (33.9131, -84.5197), "KGPT": (30.4075, -89.0753),
+    "KPIT": (40.4915, -80.2329), "KSGJ": (34.25, -84.95),
+    "KPEZ": (40.3073, -75.6192), "KNSE": (30.72247, -87.02390),
+    "KTPA": (27.9755, -82.5332), "30184": (34.1561, -84.7983),
+    "30303": (33.7525, -84.3922),
+}
+
+
+def _geocode(query):
+    """(lat, lon) for a city or US ZIP via Nominatim, or None.
+
+    ZIPs used to go to GeoNames as username=freeuser -- a shared account whose
+    daily quota is gone by morning, so ZIP lookups mostly failed. Nominatim's
+    structured postalcode search answers them without a key."""
+    from geopy.geocoders import Nominatim
+    geolocator = Nominatim(user_agent=USER_AGENT, timeout=10)
+    if query.isdigit() and len(query) == 5:
+        loc = geolocator.geocode({"postalcode": query}, country_codes="us")
+    else:
+        loc = geolocator.geocode(query)
+    return (loc.latitude, loc.longitude) if loc else None
+
+
+def run_forecast(args):
     location = args.location
     try:
         lat, lon = None, None
-        location_data = {
-            "KATL": (33.6367, -84.4281), "KJFK": (40.6398, -73.7789),
-            "KBIX": (30.4103, -88.9261), "KVQQ": (30.2264, -81.8878),
-            "KVPC": (34.1561, -84.7983), "KRMG": (34.4956, -85.2214),
-            "KMGE": (33.9131, -84.5197), "KGPT": (30.4075, -89.0753),
-            "KPIT": (40.4915, -80.2329), "KSGJ": (34.25, -84.95),
-            "KPEZ": (40.3073, -75.6192), "KNSE": (30.72247, -87.02390),
-            "KTPA": (27.9755, -82.5332), "30184": (34.1561, -84.7983),
-            "30303": (33.7525, -84.3922),
-        }
-
         if '/' in location:
             try:
                 lat, lon = map(float, location.split('/'))
             except ValueError:
                 print("Invalid lat/lon format. Use 'lat/lon' (e.g., '34.05/-118.25').")
                 return
-        elif location.upper() in location_data or location in location_data:
-            lat, lon = location_data.get(location.upper(), location_data.get(location))
-        elif location.isdigit() and len(location) == 5:
-            geonames_url = f"http://api.geonames.org/postalCodeSearchJSON?postalcode={location}&country=US&username=freeuser&maxRows=1"
-            async with aiohttp.ClientSession() as session:
-                async with session.get(geonames_url, headers={'User-Agent': 'CLWeatherScript/2.1'}) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        if data.get('postalCodes'):
-                            lat = data['postalCodes'][0]['lat']
-                            lon = data['postalCodes'][0]['lng']
-                        else:
-                            print(f"Could not find ZIP code: {location}.")
-                            return
-                    else:
-                        print(f"Could not find ZIP code: {location}.")
-                        return
+        elif location.upper() in _FORECAST_POINTS:
+            lat, lon = _FORECAST_POINTS[location.upper()]
         else:
             try:
-                geolocator = Nominatim(user_agent="weather_script_user")
-                loc = geolocator.geocode(location)
-                if loc:
-                    lat, lon = loc.latitude, loc.longitude
-                else:
-                    raise ValueError
-            except Exception:
-                print(f"Could not find location: {location}. Try a city name (e.g., 'Cartersville, GA'), ZIP code, ICAO code, or lat/lon.")
+                found = _geocode(location)
+            except Exception as e:
+                logging.info(f"geocode failed for {location!r}: {e}")
+                found = None
+            if not found:
+                what = "ZIP code" if location.isdigit() else "location"
+                print(f"Could not find {what}: {location}. Try a city name (e.g., 'Cartersville, GA'), ZIP code, ICAO code, or lat/lon.")
                 return
+            lat, lon = found
 
-        nws_zone_url = f"https://api.weather.gov/points/{lat},{lon}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(nws_zone_url, headers={'User-Agent': 'CLWeatherScript/2.1'}) as response:
-                if response.status == 200:
-                    nws_data = await response.json()
-                    zone_id = nws_data['properties']['forecastZone'].split('/')[-1]
-                    state_code = zone_id[:2].lower()
-                    zone_code = zone_id.lower()
-                else:
-                    print("Could not retrieve weather zone for this location.")
-                    return
+        nws_zone_url = f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}"
+        response = requests.get(nws_zone_url, timeout=10, headers=NWS_HEADERS)
+        if response.status_code != 200:
+            print("Could not retrieve weather zone for this location "
+                  "(api.weather.gov covers the US and its territories only).")
+            return
+        zone_ref = (response.json().get('properties') or {}).get('forecastZone')
+        if not zone_ref:
+            print("No NWS forecast zone covers this location.")
+            return
+        zone_id = zone_ref.rstrip('/').split('/')[-1]
+        state_code = zone_id[:2].lower()
+        zone_code = zone_id.lower()
 
         forecast_url = f"https://tgftp.nws.noaa.gov/data/forecasts/zone/{state_code}/{zone_code}.txt"
-        response_forecast = requests.get(forecast_url, timeout=10)
+        response_forecast = requests.get(forecast_url, timeout=10, headers=NWS_HEADERS)
         if response_forecast.status_code != 200:
             print(f"Could not retrieve forecast for zone {zone_id}.")
             return
 
         forecast_text = response_forecast.text
-        
+
         print(f"--- Weather Forecast for {location.title()} (Zone: {zone_id}) ---")
         print(forecast_text)
 
@@ -817,7 +591,7 @@ def main():
         elif args.command == 'alerts':
             run_alerts(args)
         elif args.command == 'forecast':
-            asyncio.run(run_forecast(args))
+            run_forecast(args)
         elif args.command == 'utc':
             run_worldtimes(args)
         elif args.command == 'convert':
@@ -828,9 +602,4 @@ def main():
         sys.exit(1)
 
 if __name__ == "__main__":
-    if not os.path.exists(INTERSTATES_SHP):
-        logging.warning(f"Interstate shapefile not found at: {INTERSTATES_SHP}. Interstate overlays will be skipped.")
-    if not os.path.exists(ICON_DIR):
-        logging.warning(f"Icon directory not found at: {ICON_DIR}. Meteogram icons will be missing.")
-    
     main()
