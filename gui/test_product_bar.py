@@ -343,6 +343,20 @@ def test_the_panels_that_can_pop_out_share_one_implementation():
         assert "def put_back" not in src, cls.__name__
 
 
+def test_closing_the_enlarged_window_is_a_way_home():
+    """The window's ✕ must put the panel back. PopsOut cannot supply that
+    itself -- it is mixed in AFTER QWidget, whose closeEvent wins -- so each
+    panel carries its own. The Satellite & Radar globe had none: ✕ hid it
+    still popped out, taking its ⧉ Put back with it, and the tab kept the
+    placeholder for good (Evan, 2026-09-25)."""
+    panels = [c for c in vars(G).values()
+              if isinstance(c, type) and issubclass(c, G.PopsOut)
+              and c is not G.PopsOut]
+    assert G.SatRadGlobePanel in panels
+    for cls in panels:
+        assert cls.closeEvent is not QWidget.closeEvent, cls.__name__
+
+
 # ---------------------------------------------------------------------------
 # Pressing Save, the way a reader does
 #
