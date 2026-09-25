@@ -559,7 +559,8 @@ def test_the_meso_right_click_does_not_disturb_the_storm_one():
     # sits ahead of both now, and it must stay ahead of the point ask (a
     # report page has no one collecting FB_TAKE_DETAIL).
     body = src.split('cv.addEventListener("contextmenu"', 1)[1][:3000]
-    assert body.index("reportsAt") < body.index("_pendingDetail"), \
+    # rpCardAt: the report hit-test and its card, shared with the left click.
+    assert body.index("rpCardAt") < body.index("_pendingDetail"), \
         "the report branch must answer before the point ask is queued"
     assert re.search(r"if\s*\(!SG\)\s*\{", body), \
         "the point branch is no longer gated to non-storm mode"

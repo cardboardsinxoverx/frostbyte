@@ -22,5 +22,6 @@
 2  ae0378cdb93d6db7
 # Epoch 3 -- Windows starts the app as env\FrostByte.exe (make_app_exe.ps1), a
 # stamped copy of pythonw.exe that only the installer lays down, and
-# launch.bat now asks for it. It arrives as an installer.
-3  2aba735d070a4eff
+# launch.bat now asks for it. It arrives as an installer. The same unshipped
+# row also carries pyhdf (ASCAT's keyless winds) and the proj<9.8 pin.
+3  1c46a0b52f882070

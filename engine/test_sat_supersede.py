@@ -60,8 +60,13 @@ class _Slider:
     def __init__(self, monkeypatch, delay_s=0.0):
         import collections
         from PIL import Image as PILImage
+        # Paletted, the way SLIDER ships band imagery: the thermal bands read
+        # the palette index as counts, and an RGB tile sends them back for the
+        # same URL in color -- a second request per frame no real tile costs.
         b = io.BytesIO()
-        PILImage.fromarray(np.full((678, 678, 3), 128, np.uint8)).save(b, "PNG")
+        tile = PILImage.fromarray(np.full((678, 678), 128, np.uint8), "P")
+        tile.putpalette([v for i in range(256) for v in (i, i, i)])
+        tile.save(b, "PNG")
         png = b.getvalue()
         self.gets = collections.Counter()           # product -> requests
         self.lock = threading.Lock()

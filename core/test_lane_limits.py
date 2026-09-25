@@ -440,6 +440,7 @@ def test_the_globe_rota_and_its_idle_frames_ask_the_budget(qapp, monkeypatch,
         W = G.WeatherLauncherApp
         _globe_auto_tick = W._globe_auto_tick
         _globe_auto_frames = W._globe_auto_frames
+        _globe_loop_frames = W._globe_loop_frames     # the tick asks it first
 
         def __init__(self):
             super().__init__()

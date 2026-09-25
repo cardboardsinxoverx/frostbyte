@@ -421,12 +421,12 @@ def test_the_model_row_is_a_menu_not_a_dropdown(win):
     of it -- but it is not what you read any more."""
     _products(win)
     assert list(win.fcst_model_rows) == list(win._FCST_MODEL_MAX)
-    assert len(win.fcst_model_rows) == 19, \
-        ("all nineteen: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, ECMWF, "
-         "ICON, GDPS, RDPS, UKMET, GEFS, GEPS, 3 AI, NBM, and the CFS, which "
-         "joined the row on 2026-09-20 when it was moved off UCAR's retired "
-         "collection onto NOMADS; the UKMET joined it 2026-09-24, off the "
-         "Met Office's open data on AWS")
+    assert len(win.fcst_model_rows) == 23, \
+        ("all twenty-three: blend, GFS/NAM/NAM3k/HRRR, RRFS + ensemble, HREF, "
+         "SREF, ECMWF, ICON, GDPS, RDPS, UKMET, GEFS, GEPS, 3 AI, ECMWF's two "
+         "ensembles, NBM, and the CFS, which joined the row on 2026-09-20 when "
+         "it was moved off UCAR's retired collection onto NOMADS; the UKMET, "
+         "HREF, SREF and the ECMWF ensembles joined it 2026-09-24")
     assert not win.fcst_model.isVisible(), \
         "the old dropdown is still on the row beside its own replacement"
 
@@ -1255,7 +1255,9 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
          "RDPS",
          "GFS",
          "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "GEPS Ensemble",
-         "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS", "NBM", "FrostByte Blend"]
+         "ECMWF Ensemble",
+         "ECMWF AIFS", "AIGFS", "AIGEFS", "ECMWF AIFS Ensemble",
+         "CFS", "NBM", "FrostByte Blend"]
     assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
     assert st["window"] == [0, 48] and st["step"] == "6"
     assert [s["label"] for s in st["sectors"]][:2] == \

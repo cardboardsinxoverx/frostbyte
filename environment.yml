@@ -52,6 +52,11 @@ dependencies:
   # --- geospatial ---
   - shapely=2.1.*
   - pyproj=3.7.*
+  # PROJ 9.8 reads cartopy's PlateCarree (+ellps=WGS84 +a=6378137) as a
+  # sphere, so every lat/lon cartopy draws onto a WGS84 map -- borders,
+  # counties, towns -- lands ~21 km north at 35N, off the radar echoes and the
+  # GLM flashes (test_nexrad_glm caught it on CI). 9.7.1 is exact.
+  - proj<9.8
   - pyogrio
   - geopandas
   - rasterio=1.5.*
