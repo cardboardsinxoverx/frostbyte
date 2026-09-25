@@ -6,6 +6,8 @@
 > Part 2: scripts, backups, the VS Code `.deb` and the CRTM tarball are deleted; the 7z archive moved to
 > `/mnt/overflow/frostbyte_archive/`. The logs and `fb-env.tar.gz` were **wrongly** listed as dead and stay.
 > Most of Part 3's risk claims don't match the code (see 5.3). **Read Part 5 before the next audit pass.**
+> Later passes: Part 6 (Gemini's second pass: 1 real leak fixed, 1 partly real) and Part 7 (a full-suite run
+> found an HDF5 crash-at-exit in `sat.py`; fixed, and the neighboring reads were tightened).
 
 ## Executive Summary
 
@@ -313,3 +315,65 @@ flat-RSS measurement it reports is the right evidence either way.
 ### Notes for the next pass
 * **Test lazy-loading claims.** Check whether an operation actually defers (xarray arithmetic on a non-dask array doesn't) and whether the backend holds a handle (cfgrib doesn't). A 15-line script with a real GRIB file settles it.
 * **When proposing a cache bound, say what order it evicts in.** FIFO on a memo that gets hit again and again evicts the hottest entry.
+
+---
+
+## Part 7: Full Test Suite and the HDF5 Exit Crash (Claude, 2026-09-25)
+
+### 7.1 The run
+`scripts/run_tests_per_module.sh -j 1`: every module in its own process, one at a time, inside a
+`systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0` cap, with FrostByte closed.
+**239 modules: 238 passed, none of them on a retry.** One failed twice: `gui/test_satrad_rail.py`.
+All 31 of its tests passed, then the process exited with **139 (SIGSEGV)**.
+
+### 7.2 Diagnosis
+Standalone runs reproduced it about half the time. `faulthandler` printed nothing, so the crash happened
+after Python had finalized. The native stack from `coredumpctl info` was:
+
+```text
+__run_exit_handlers -> H5_term_library -> H5F_term_package -> H5I_clear_type
+  -> H5F__close_cb -> ... -> H5FD_close -> h5py.h5fd.H5FD_fileobj_close -> (python3)
+```
+
+HDF5's own `atexit` was closing an h5py file that had been opened **through a Python file object**. Closing
+it calls back into Python, which was already gone. A spy on the test run showed the source:
+`sector_map._start_meso_fetch` runs `sat.live_meso_sectors` on daemon threads (twice per run). That
+function opened each GOES meso granule with `xr.open_dataset(s3file, engine="h5netcdf")` and **never
+closed the dataset**, so the h5py handle outlived the S3 file object it reads through. A fetch still in
+flight when pytest exited left the handle for HDF5's atexit to close.
+
+Commit `815a59f` had already stubbed `sat.live_storm_sectors` in this test for "exit 139 after 31 passes".
+That was the same symptom, but it missed this second live fetch.
+
+### 7.3 Fixes
+| Commit | Change |
+| :--- | :--- |
+| `45c31ee` | `sat.live_meso_sectors`: the dataset opens in the same `with` as the S3 file, so it closes first. Checked live: both GOES-East floaters still locate. `gui/test_satrad_rail.py` stubs `live_meso_sectors` beside the existing `live_storm_sectors` stub, so the test no longer touches the network. Result: **6 of 6 clean runs** after the change, against 1 crash in 2 before. |
+| `d359b3c` | The other `h5netcdf`-over-a-file-object reads **whose data is all consumed inside the block** now close on every path: `load_glm_flashes` (a granule that raised mid-read used to skip `g.close()`), `_isatss_mosaic_from_urls` (each tile closes in a `finally`), and `_composite_fetch_side` (it returns only materialized arrays, the projection and a time string). Checked against live S3: composite G19 CONUS C13; GLM with 16 granules plus a deliberately bad URL; an ISatSS 6-tile C13 crop. The `sat.py` test modules pass. |
+
+**Deliberately left alone:** `sat()`'s single-band S3 read and `_fetch_goes_mcmip_rgb`. Both hand `ds` on to
+`plot_goes` **after** the `with` block, so closing it inside would change what the plotter can read, on the most-used
+satellite products. The crash record (7.4) shows no render process ever crashing this way. If this is
+revisited, the fix is to materialize exactly what `plot_goes` reads and then close. Don't just `.load()`
+the whole dataset: a full-disk MCMIP holds 16 bands.
+
+### 7.4 Crash census (`journalctl -t systemd-coredump`, 2026-09-01 → 09-25)
+517 core dumps. Grouped by the first non-libc frame:
+
+| Count | Signature | Source |
+| ---: | :--- | :--- |
+| ~300 | `QMessageLogger::fatal` | Earlier Claude sessions' ad-hoc test runs and scratch scripts (`test_nexrad_panes`, `test_specialty_merge`, `qtreal.py`, …), not FrostByte itself. None since 09-23, and none in the 7.1 run. |
+| 65 | node `OOMErrorHandler` | Node tooling, not FrostByte. |
+| 36 | `QWebEnginePage::setVisible` | Qt/WebEngine teardown in test or scratch processes. Not investigated. |
+| **7** | **`H5FD_fileobj_close`** | **All** of them are `test_satrad_rail` runs or in-process GUI screenshot scripts, which is the meso-floater path fixed in `45c31ee`. **None** came from a `sat.py` render process. |
+
+### 7.5 Notes for the next pass
+* **An exit code of 139 after "N passed" is a teardown crash, not a test failure.** Read the native stack
+  (`coredumpctl info <pid>`); `faulthandler` can't see a crash after finalization.
+* **`H5FD_fileobj_close` in a core means an h5py file opened on a Python file object was never closed.**
+  Look for `xr.open_dataset(<file object>, engine="h5netcdf")` or `h5py.File(<file object>)` without a `with`,
+  especially on daemon threads.
+* **Use the crash journal to rank risks.** One grep of `journalctl -t systemd-coredump` shows which
+  processes actually crash and how often. That beats reasoning about which ones might.
+* **Before "just close it," check who reads the object after the block.** A dataset returned or passed
+  on after its file closes is still in use.
