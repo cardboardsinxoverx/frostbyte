@@ -100,7 +100,7 @@ MODEL_GROUPS = (
     ("Short Range", ("HRRR", "RRFS", "RRFS Ensemble", "HREF", "SREF",
                      "NAM 3km")),
     ("Medium Range", ("NAM", "RDPS")),
-    ("Long Range", ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+    ("Long Range", ("GFS", "ECMWF", "ICON", "GDPS", "UKMET", "GEFS Ensemble",
                     "GEPS Ensemble", "ECMWF Ensemble")),
     ("AI", ("ECMWF AIFS", "AIGFS", "AIGEFS", "ECMWF AIFS Ensemble")),
     ("Climate", ("CFS",)),

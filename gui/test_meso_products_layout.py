@@ -1254,7 +1254,7 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
         ["HRRR", "RRFS", "RRFS Ensemble", "HREF", "SREF", "NAM 3km", "NAM",
          "RDPS",
          "GFS",
-         "ECMWF", "ICON", "GDPS", "GEFS Ensemble", "GEPS Ensemble",
+         "ECMWF", "ICON", "GDPS", "UKMET", "GEFS Ensemble", "GEPS Ensemble",
          "ECMWF Ensemble",
          "ECMWF AIFS", "AIGFS", "AIGEFS", "ECMWF AIFS Ensemble",
          "CFS", "NBM", "FrostByte Blend"]
