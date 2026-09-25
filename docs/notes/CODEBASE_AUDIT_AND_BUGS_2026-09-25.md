@@ -270,7 +270,7 @@ names**, not line numbers — other sessions edit this tree concurrently.
 * **"Boto3 client thread contention in `sat.py`"** — no project code imports `boto3` or `botocore`. `engine/sat.py` fetches with `requests.Session` and `ThreadPoolExecutor`. There is nothing to fix.
 * **"Without `fb_memwatch.pin_mmap_threshold()` …"** — it already exists and is called at GUI boot (`frostbyte_gui.py`, near the top, before the heavy imports), with a test (`core/test_memwatch.py`) pinning that order. Any "add this" suggestion needs to say *which other process* is missing it and show its RSS.
 * **Folder count** — there are **twelve** source folders, listed in `fb_sources.FOLDERS`: `core, look, feeds, wxmath, engine, products, tropical, gui, web, ai, rota, tools`. The report lists nine and misses `look/`, `ai/` and `tools/`.
-* **"Tropical basin files differ only in extents and endpoints"** — unverified, and the sizes argue against it: ATL 5,806, EPAC 5,964 and WPAC 7,525 lines, so WPAC carries ~1,600 lines the others don't. (All three do reference both NHC-style and JTWC sources and RTOFS, so the difference isn't simply NHC vs. JTWC.) A `tropical_core.py` proposal needs a per-function diff, not an assumption.
+* **"Tropical basin files differ only in extents and endpoints"** — wrong, and so was Claude's first answer to it. **`tropical/tropical_core.py` already exists** (3,017 lines, 70 functions): it holds everything ATL and EPAC shared byte-for-byte *and* resolved to the same globals, which leaves 17 and 19 top-level functions in the twins. `draw_geo_labels`/`create_plot` stayed behind on purpose because they read per-basin globals (`GEO_LABELS`, `TRACK_ERROR_NM`); the module docstring explains the rule. WPAC (74 functions) is mostly standalone and imports four helpers from core. Any further consolidation starts from that docstring's rule.
 * **Cgroup siblings** — lanes already go through `fb_limits.start_lane`, which registers each one for a cross-lane budget (`may_start_lane`) that the background rotas check before starting work. Clicked builds skip that budget **on purpose**: a user's request never waits on background work. Read `core/fb_limits.py` before raising this again.
 
 ### 5.4 What the next audit needs to do differently
@@ -287,6 +287,29 @@ names**, not line numbers — other sessions edit this tree concurrently.
 
 ### 5.5 Still open (not bugs, not actioned)
 
-* The Part 4 roadmap (splitting `frostbyte_gui.py` into `gui/tabs/`, a `tropical_core.py`). It's a refactor proposal and goes through the separate triage → extraction workflow.
+* The Part 4 roadmap (splitting `frostbyte_gui.py` into `gui/tabs/`). It's a refactor proposal and goes through the separate triage → extraction workflow. (The `tropical_core.py` half is already done; see 5.3.)
 * `tropical_*.py` still carry an unused `import netCDF4 as nc`. It's harmless and was left for whoever next touches those imports.
 * `products/frostbyte.py` has an unused `utc_parser` variable (ruff F841) that predates this audit. It's harmless.
+
+---
+
+## Part 6: Second Pass (Gemini) and Its Resolution (Claude, 2026-09-25)
+
+Gemini's second pass agreed with the Part 5 verdicts, raised three new findings (A–C), and corrected
+Claude's tropical claim (D). One correction to its reconciliation: `Figure()` objects are freed by the
+**cyclic** garbage collector (figure↔canvas reference each other), not by plain refcounting. The
+flat-RSS measurement it reports is the right evidence either way.
+
+| # | Finding | Verdict | What was done / why |
+| :--- | :--- | :--- | :--- |
+| A | Wave GRIB2 temp file / unclosed cfgrib dataset (`tropical_atl/epac/wpac`, wave block) | **Mostly not a bug; one real side effect, fixed** | Tested with a real GRIB2 file. (1) `(_h * 3.28084)` is xarray arithmetic on a non-dask array, so it **computes eagerly**: the field is an in-memory `ndarray` before the `finally` removes the file, and reading it after the delete works. (2) cfgrib **does not hold the file open**: it reopens by path for each read (`cfgrib/messages.py`, `with open(self.filestream.path, "rb")`), and `/proc/self/fd` shows no handle on the GRIB before or after `ds.close()`. So the Windows `WinError 32` scenario doesn't happen. (3) What *does* happen: with the default `indexpath`, cfgrib writes `<tmp>.grib2.<hash>.idx` beside the temp file, and nothing removed it. Fix, in all three basins: `backend_kwargs={'indexpath': ''}` (the repo's existing convention; see `radar_mrms.py`, `fb_gfsbox.py`, `hafs_moisture.py`), plus `ds = None` before the `try` and `ds.close()` in the `finally`. |
+| B | `_MAP_MEMO` in `engine/radar_nexrad.py` never evicts | **Real — fixed** | The disk memos were pruned to `_MAP_MEMO_KEEP` (24), but the dict wasn't. It is now LRU: `_map_layers` pops the entry and re-inserts it on every use, and evicts the least recently used entry above 24. Verified: 30 windows → 24 kept; touching the oldest one and adding a new one evicts the next-oldest instead. Gemini's proposed fix evicted in insertion order, which would have thrown out a window that is still in use. |
+| C | `requests.Session()` never closed in `sat.py` (`fetch_himawari_geocolor`, `fetch_tc_realtime_floater`) | **Hygiene, not a bug — left alone** | Both sessions are function locals. They become unreachable when the function returns, and their pools close when they are collected. No leak accumulates across calls. Wrapping them in `with` would re-indent two long functions in a file other sessions edit, for no measurable gain. |
+| D | `tropical_core.py` already exists | **Gemini is right** | Part 5.3 and 5.5 corrected above. |
+
+### Also checked during this pass
+* `/tmp/fb_mrms_*.grib2.gz` (86 files, ~144 MB on the day) looks like litter but isn't: it's `radar_mrms`'s deliberate slot cache, which prunes itself on a 6-hour lifetime (`radar_mrms.py`, the `fb_mrms_` prefix sweep).
+
+### Notes for the next pass
+* **Test lazy-loading claims.** Check whether an operation actually defers (xarray arithmetic on a non-dask array doesn't) and whether the backend holds a handle (cfgrib doesn't). A 15-line script with a real GRIB file settles it.
+* **When proposing a cache bound, say what order it evicts in.** FIFO on a memo that gets hit again and again evicts the hottest entry.
