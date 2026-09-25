@@ -106,7 +106,7 @@ lands.
 \textbf{Shear forecast} & Every live system's \menu{Vertical Shear Forecast} (Section~\ref{sec:shearfcst}). $6$\,h, on the model cycle like the trend.\\
 \textbf{Microwave passes} & Every live system's newest passes, drawn by FrostByte into the cache the Satellite page's \menu{FrostByte Microwave} gallery reads (Section~\ref{sec:tcmicrowave}). Hourly.\\
 \textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. \textbf{$20$\,min while an aircraft is on station}, $6$\,h once nothing is flying.\\
-\textbf{AI discussion} & Every system but the invests, and only when an AI engine is ready: an invest has no official forecast to reason about, so it gets every other per-storm row but never a discussion. $12$\,h---twice a day per storm, because every run is billed.\\
+\textbf{AI discussion} & \textbf{Not queued.} A discussion is written only when you ask for one, from the \menu{TC Discussion} row (Section~\ref{sec:tcdisc}). Each run loads the local model, which holds $15$--$18$\,GB while it works, and a queue of them spread between the other storm products kept it loaded for most of the session.\\
 \textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
 \end{tabularx}
 \end{optbox}
@@ -141,10 +141,9 @@ full window; a failure, or a build cut short by closing the app, holds it for
 \textbf{45~minutes}, long enough that relaunching does not re-fire it and short enough that
 a dropped connection costs one cycle rather than half a day.
 
-The storm tracker and the AI discussion answer to a third test, because they quote the
-bulletin rather than the data under it. Each leaves a stamp beside itself naming the
-advisory it was built from, and once NHC or CPHC has a newer advisory out, that product is
-rebuilt however new its file is. Only the advisory number counts, so an intermediate
+The storm tracker answers to a third test, because it quotes the bulletin rather than the
+data under it. It leaves a stamp beside itself naming the advisory it was built from, and
+once NHC or CPHC has a newer advisory out, the tracker is rebuilt however new its file is. Only the advisory number counts, so an intermediate
 advisory such as \texttt{5A}---which does not reissue the forecast track---does not send
 the tracker round again. A product that cannot reach the new advisory yet retries on the
 same 45-minute leash rather than continuously. JTWC numbers warnings rather than
@@ -153,7 +152,7 @@ file-age rule.
 
 \subsection{Your own runs are credited}
 
-A tracker, shear-trend, shear-forecast, recon, discussion or basin run you start yourself is booked against
+A tracker, shear-trend, shear-forecast, recon or basin run you start yourself is booked against
 the queue the moment it launches, so the queue will not start a second copy while you are
 waiting on yours. When it finishes it is crossed off for that product's full window; if it
 failed, the queue picks it up again in 45~minutes. The credit is for the exact product, not
@@ -529,6 +528,7 @@ so an alert is only drawn when it is the one the current bulletin points to, it 
 same disturbance, and its time has not run out.
 
 \section{TC discussion}
+\label{sec:tcdisc}
 
 The \menu{TC Discussion} row writes the reasoning \emph{behind} the cone: model spread by
 forecast hour, which guidance sits left or right of the official track, what the intensity

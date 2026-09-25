@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.5.9 (Beta)
+                              Version 0.6.0 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -153,7 +153,9 @@ docs/userguide/frostbyte_userguide.pdf.
                       HMON), TC discussions, aircraft recon, and basin
                       outlook, shear, SST and wave maps. While its "Auto"
                       switch is on, the tab builds these by itself in the
-                      background for every live NHC and JTWC storm.
+                      background for every live NHC and JTWC storm -- all
+                      but the TC discussions, which are written when you
+                      ask for one.
                     - Aviation : Skew-T soundings (analysis, observed and
                       forecast), cross-sections along a route you type or
                       draw on a map, the AIRMET/SIGMET hazard map, and one

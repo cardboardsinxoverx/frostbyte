@@ -395,6 +395,14 @@ wakes it, and a wake of the $30$\,B model measured just under a minute. Set
 \texttt{0} to keep the model loaded. The sleep needs a \texttt{llama-server} build that
 offers it; an older one simply stays loaded.
 
+\textbf{Closing FrostByte ends its helpers.} The model server and the warm-render process
+run apart from the window on purpose, so a crash in one never takes the app with it. That
+used to mean they outlived it: after a close, \texttt{llama-server} could sit on its
+$19$\,GB for hours. Every helper now carries the app's process number, and closing the app
+ends the ones that app started. A launch also sweeps up any left behind by an app that
+crashed or was killed. Only FrostByte's own processes are touched: a file manager or
+browser it opened for you is left alone.
+
 A start gets ten minutes before FrostByte gives up on it. On a quiet machine the $30$\,B
 loads in about a minute, but on one busy with the app's first builds after launch it has
 taken more than five, and a background lane waiting a few minutes costs less than losing
