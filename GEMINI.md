@@ -7,7 +7,7 @@ meteorology to him. Write in US English.
 **Your role here is audit and triage.** Find problems, verify them, and write them up. Don't edit code
 unless Evan asks for it in the current session. Claude implements the fixes and then answers each finding
 in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDIT_AND_BUGS_2026-09-25.md`
-(Parts 5, 6, 7, 9, 11 and 13 are the responses to earlier passes).
+(Parts 5, 6, 7, 9, 11, 13 and 15 are the responses to earlier passes).
 
 ## Layout facts (verify before contradicting)
 - `frostbyte_gui.py` (the launcher) and `fb_sources.py` live at the root. Source lives in the **twelve**
@@ -45,7 +45,9 @@ in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDI
     reads, and every `monkeypatch.setattr(frostbyte_gui, …)` target a move would silently disconnect.
     Follow dependencies **transitively**. Rebase anything built from `__file__`. Re-point a test's patch
     in the **same step** as the move that would disconnect it. `from X import Y` bindings never see a patch
-    on X.
+    on X. A function that writes `global X` takes X's home with it, so every other reader of X moves
+    too or reads it through the new module. A module can't import one that a later slice creates.
+    Optional imports keep their `try:` guard.
 
 ## Before you call a file dead
 Check (a) its mtime (anything written today is live), (b) `crontab -l`, (c) `packaging/` (installer

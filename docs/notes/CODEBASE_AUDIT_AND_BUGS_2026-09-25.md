@@ -14,6 +14,8 @@
 > Phase 0 before any tab can move.
 > Part 12 (Gemini's Phase 0 plan) is answered in Part 13: the grouping is sound, but the step order would run
 > the suite with test patches disconnected, and Phase 0 is ~10,400 lines, not a re-export.
+> Part 14 (Gemini's revised Phase 0) is answered in Part 15: close to executable. It needs the web-profile
+> singleton moved as a unit, two slice-order fixes, and the guarded imports carried over.
 
 ## Executive Summary
 
@@ -2061,3 +2063,321 @@ execution, the plan needs:
 3. the Qt-name, lane-gate and `__file__` fixes from 13.4 and 13.5.
 
 These are all edits to Part 12, not new analysis.
+
+
+---
+
+## Part 14: Revised Phase 0 Plan — Transitive Closure, Atomic Move Slices & Guardrail Hardening (Gemini, 2026-09-25)
+
+This revision incorporates the corrections and refinements established in Part 13:
+1. **Transitive Closure Coverage**: Expands Phase 0 from the 156 directly-read names to the complete **226 module-level names (~10,400 LOC)** required so extracted modules have zero unresolved references back to `frostbyte_gui.py`.
+2. **Atomic Slices & Test Re-Pointing**: Abandons the monolithic "move all then test" ordering in favor of **10 atomic slices**. In each slice, moving code, re-exporting, and re-pointing the tests it disconnects happen together, followed immediately by running that slice's test modules.
+3. **Hardened Guardrails (from 13.4–13.5)**:
+   - **Qt Dynamic Binding**: Moved code reads Qt classes via call-time attribute lookup on the module namespace (`QtCore.QTimer.singleShot`, `QtWidgets.QMessageBox.critical`, `QtWidgets.QFileDialog.getExistingDirectory`) rather than import-time bare names, so test monkeypatches always take effect.
+   - **`gui/fb_lane_gate.py`**: Owns `_start_lane` and `_may_start_lane` while preserving their `try...except ImportError` fallback stubs and QProcessEnvironment handling. Tests monkeypatch `fb_lane_gate`.
+   - **`__file__` Re-basing**: Replaces `os.path.dirname(__file__)` across the closure (`DOCS_DIR`, `GUIDES_DIR`, `SEED_GLOBE_DIR`, `SatRadGlobePanel`, `StormGlobeWindow`, `_meso_global_script`) with `fb_paths.BASE_DIR` / `fb_sources.ROOT`.
+   - **Flat Import Compliance**: All imports follow the flat 12-folder layout (`from fb_widgets import _btn`, NOT `from gui.fb_widgets import _btn`).
+
+---
+
+### 14.1 Complete Transitive Closure Inventory (226 Names, ~10,400 LOC)
+
+The transitive closure of all module-level names required by the Part 10 methods encompasses 226 names and 10,406 LOC. They are grouped into 11 target modules:
+
+| Target Module | Role & Contents | Names | Exact LOC | Key Members |
+| :--- | :--- | ---: | ---: | :--- |
+| **`gui/fb_lane_gate.py`** | Lane runner stubs & cross-lane budget gate | 4 | 41 | `_start_lane`, `_may_start_lane`, `_wrap_command`, `_child_env` |
+| **`gui/fb_widgets.py`** | UI controls, input builders, layouts, styling, themes | 36 | 898 | `_btn`, `_entry`, `_combo`, `_hrow`, `_caption`, `_bold`, `_switch`, `_section_header`, `_LazyCompleter`, `RangeSlider`, `PreviewLabel`, `_FrostBurst`, `C`, `PAD_*` |
+| **`gui/fb_subwindows.py`** | Secondary windows, WebEngine bridges, product workers, panels | 23 | 7,225 | `SatRadGlobePanel`, `SpaceViewPanel`, `StormGlobeWindow`, `NexradSiteViewer`, `HtmlWindow`, `PointWindow`, `AirSigmetWindow`, `DamageGlobePanel`, `ZoomPanImage`, `PopsOut`, `make_web_view`, `ProductRenderWorker` |
+| **`gui/fb_model_fan.py`** | Model fan rota timing, queue management, forecast commands, gap logic | 93 | 1,072 | `FAN_*`, `SUBH_*`, `US_OCONUS_*`, `WORLD_FCST_*`, `PARCEL_CMDS`, `GAP_WHY_*`, `_fan_idle`, `_fan_unpark`, `_fan_tree`, `us_sector_key` |
+| **`gui/fb_nexrad_l2.py`** | NEXRAD Level 2 moments, tilts, analysis, linked panes | 18 | 313 | `NEXRAD_L2_*`, `_nexrad_l2`, `_nexrad_view`, `_NexradLinkedPane`, `_nexrad_motion_spec` |
+| **`gui/fb_specialty_data.py`** | Domain freshness, basin slugs, airports, soundings, damage regions | 23 | 136 | `AIRSIG_FRESH_S`, `METAR_*`, `_BASIN_SLUGS`, `_SSTA_MODES`, `_airport_items`, `_damage_region_labels`, `CITY7_ENGINES` |
+| **`gui/fb_globe_browse.py`** | 3D globe refresh intervals, watchdog deadlines, seed helpers | 16 | 99 | `GLOBE_REFRESH_S`, `GLOBE_BUILD_DEADLINE_S`, `seed_globe`, `is_seed_globe`, `_meso_global_script` |
+| **`gui/fb_guides_data.py`** | User guides, tutorial PDFs, page enumerations | 6 | 55 | `GUIDES_DIR`, `SKEWT_GUIDE_PDF`, `RGB_GUIDES`, `BAND_GUIDES`, `_guide_pages`, `_guide_pdf` |
+| **`gui/fb_utilities_data.py`** | NWS PILs, marine PILs, timezone choices | 3 | 35 | `_NWS_PILS`, `_MARINE_PILS`, `_TIMEZONE_CHOICES` |
+| **`core/fb_paths.py`** | Central path authority for scratch, cache and asset roots | 4 | 5 | `PREVIEW_ROOT`, `PREVIEW_KEEP_DAYS`, `SEED_GLOBE_DIR`, `DOCS_DIR` |
+| **`core/fb_scripts.py`** | Central script dispatch table and search synonyms | 2 | 511 | `SCRIPT_FILES`, `PLAIN_ENGLISH` |
+| **`gui/fb_journal.py`** | Crash & diagnostic error recording wrapper | 1 | 12 | `_journal` (delegates to `fb_errlog.record`) |
+| **`gui/tabs/shared_tab_helpers.py`** | Saved look presets definition | 1 | 1 | `SAVED_LOOKS` |
+| **`gui/tabs/tab_settings.py`** | Application restart queue trigger | 1 | 3 | `_queue_restart` |
+| **TOTAL** | | **226** | **10,406** | *(100% of closure accounted for, 0 unresolved dependencies)* |
+
+---
+
+### 14.2 Detailed Member Census by Target Module
+
+#### 14.2.1 `gui/fb_lane_gate.py` (4 names, 41 LOC)
+*Keeps fallback stubs so the GUI degrades gracefully if `fb_limits` is unavailable:*
+- `_start_lane` (func, L152, 16 LOC) — Spawns lane child process with thread-pinning and env inheritance.
+- `_may_start_lane` (func, L171, 3 LOC) — Cross-lane concurrency budget check.
+- `_wrap_command` (func, L149, 3 LOC) — Systemd scope/cgroup wrapper.
+- `_child_env` (func, L168, 3 LOC) — Process environment constructor.
+
+#### 14.2.2 `gui/fb_widgets.py` (36 names, 898 LOC)
+*UI construction primitives, custom widgets, and theme layout:*
+- Functions (22): `_btn` (L11981, 24 LOC), `_entry` (L11968, 13 LOC), `_combo` (L11824, 15 LOC), `_hrow` (L11466, 24 LOC), `_caption` (L11899, 12 LOC), `_bold` (L11506, 17 LOC), `_switch` (L12029, 23 LOC), `_section_header` (L11545, 12 LOC), `_grouped_picker` (L11914, 54 LOC), `_set_valid` (L11575, 15 LOC), `_show_only_when` (L11862, 19 LOC), `_menu_btn` (L12005, 24 LOC), `_combo_code` (L11856, 6 LOC), `_code_combo` (L11839, 17 LOC), `_btn_grid` (L1107, 19 LOC), `_card_group` (L1126, 21 LOC), `_friendly_date` (L11590, 14 LOC), `_engine_choice` (L11798, 8 LOC), `_rule` (L751, 11 LOC), `_amp` (L11490, 14 LOC), `_parse_latlon` (L11619, 11 LOC), `_style_combo_popup` (L11806, 16 LOC), `_find_ffmpeg` (L12671, 10 LOC).
+- Constants (9): `C` (L721, 11 LOC), `PAD_XS` (L743), `PAD_S` (L744), `PAD_M` (L745), `PAD_L` (L746), `CAPTION_MIN_W` (L11911), `_BRAND_FALLBACK` (L698), `_THEME` (L710).
+- Classes (5): `_UiPolish` (L1015, 60 LOC), `_LazyCompleter` (L11632, 96 LOC), `RangeSlider` (L5411, 145 LOC), `PreviewLabel` (L5557, 59 LOC), `_FrostBurst` (L901, 112 LOC).
+
+#### 14.2.3 `gui/fb_subwindows.py` (23 names, 7,225 LOC)
+*Top-level window popouts, WebEngine containers, inspection panels, and workers:*
+- Panel / Window Classes (14): `SatRadGlobePanel` (L9301, 1,970 LOC), `SpaceViewPanel` (L8452, 850 LOC), `StormGlobeWindow` (L7607, 721 LOC), `NexradSiteViewer` (L15782, 1,327 LOC), `ZoomPanImage` (L14830, 611 LOC), `PopsOut` (L6597, 327 LOC), `PointWindow` (L7195, 255 LOC), `HtmlWindow` (L6927, 166 LOC), `DamageGlobePanel` (L8328, 124 LOC), `AirSigmetWindow` (L7489, 118 LOC), `BathyMapPane` (L11358, 108 LOC), `ServedPageWindow` (L11271, 69 LOC), `StormTextWindow` (L7093, 102 LOC), `GuideDialog` (L5749, 101 LOC), `ManageBatchesDialog` (L14245, 120 LOC), `ProductBar` (L6524, 71 LOC).
+- Functions & Workers (7): `make_web_view` (L6427, 44 LOC), `_fb_web_profile` (L512, 19 LOC), `web_page_for` (L6471, 23 LOC), `keep_to_output` (L6496, 26 LOC), `_blank_capture` (L7585, 20 LOC), `WebPageBridge` (L11340, 18 LOC), `ProductRenderWorker` (L5031, 38 LOC).
+
+#### 14.2.4 `gui/fb_model_fan.py` (93 names, 1,072 LOC)
+*Fan rota cadence, process hierarchy management, and model forecast command mappings:*
+- Timing & Cadence Constants (14): `FAN_REFRESH_S` (L3675), `FAN_DEFAULT_REFRESH_S` (L3676), `FAN_BUILD_DEADLINE_S` (L3711), `FAN_FAIL_COOLDOWN_S` (L3715), `FAN_BEHIND_WAIT_S` (L3721), `FAN_CHUNK` (L3727), `FAN_CHUNK_LATER` (L3741), `FAN_MAX_FRAMES` (L4493), `FAN_SETTLE_S` (L4505), `FAN_CADENCE` (L4252), `FAN_PARK_MAX_S` (L3242), `FAN_RECENT_MAX` (L3417), `_FAN_RECENT_HOME` (L3418), `FAN_REFRESH_ARG` (L3680).
+- Subh & Window Constants (5): `SUBH_FAN_CMDS` (L3748), `SUBH_STEP_MIN` (L3749), `SUBH_LAST_H` (L3750), `WINDOW_FLOOR` (L3799), `ANA_BUILD_DEADLINE_S` (L4509).
+- Model Commands & Sectors (24): `US_OCONUS_SECTORS` (L4448), `US_OCONUS_MODELS` (L4460), `US_OCONUS_CAM` (L4466), `WORLD_FCST_MODELS` (L4477), `WORLD_FCST_SECTORS` (L4478), `WORLD_FCST_AU` (L4482), `FCST_FIRST_HOUR` (L4251), `HREF_PRODUCTS` (L4210), `SREF_PRODUCTS` (L4267), `PARCEL_CMDS` (L3826), `LAYER_CAPE_CMDS` (L3836), `CAM_IMAGERY_CMDS` (L3839), `HRRR_FIELD_CMDS` (L3841), `CEIL_CMDS` (L3853), `VIS_CMDS` (L3854), `CPRECIP_CMDS` (L3865), `GUST_CMDS` (L3875), `DUST_CMDS` (L3876), `ENS_SPREAD_CMDS` (L4185), `ENS_CAM_CMDS` (L4186), `ENS_MEMBER_CMDS` (L4191), `ENS_SPREAD_MODELS` (L4197), `ENS_MEMBER_MODELS` (L4199), `ENS_CAM_MODEL` (L4200), `HREF_MODEL` (L4209), `HREF_CMDS` (L4245), `SREF_MODEL` (L4266), `SREF_CMDS` (L4299), `BOXOLOGY_CMDS` (L2819), `USER_PRODUCT_MARK` (L243), `LOOP_FPS_MIN` (L4500), `LOOP_FPS_MAX` (L4500).
+- Gap & Model Availability (7): `MODEL_CANNOT` (L4011), `FCST_MODEL_ORDER` (L4015), `GAP_WHY` (L4028), `GAP_WHY_DEFAULT` (L4057), `GAP_WHY_PAIR` (L4063), `model_can_draw` (L4161), `model_product_gap` (L4336).
+- Process Tree & Rota Functions (30): `_fan_pid` (L2991), `_fan_model_of` (L2998), `_fan_tree` (L3091), `_fan_signal_under` (L3107), `_fan_is_aimed` (L2964), `_ana_click_in_flight` (L2978), `_fan_click_in_flight` (L2984), `_fan_clock_tick` (L3072), `_fan_release_parked` (L3117), `_fan_park` (L3154), `_fan_drop_parked` (L3212), `_fan_expire_parked` (L3245), `_fan_unpark` (L3263), `_fan_rewrite_fhr` (L3326), `_fan_leading_run` (L3343), `_fan_next_of` (L3361), `_fan_recent_path` (L3421), `_fan_recent` (L3431), `_fan_note_recent` (L3459), `_fan_card_model` (L3487), `_fan_is_blend` (L3496), `_fan_idle_queue` (L3506), `_fan_idle` (L3539), `_fan_cadence` (L3683), `_charts_click_in_flight` (L3574), `_charts_side` (L3583), `_ana_last_line` (L3590), `_ana_clock_tick` (L3601), `user_fcst_items` (L246), `user_fcst_args` (L257), `us_sector_key` (L4486), `fan_key` (L12078), `anim_frame_labels` (L12123), `encode_loop_mp4` (L12683), `_name_list` (L4328).
+
+#### 14.2.5 `gui/fb_nexrad_l2.py` (18 names, 313 LOC)
+*NEXRAD Level 2 moments, tilts, linked panes, and render wrappers:*
+- Constants (5): `NEXRAD_L2_MOMENTS` (L15698), `NEXRAD_L2_TILTS` (L15701), `NEXRAD_L2_ANALYSIS` (L15706), `_NEXRAD_L2_FAMILY` (L15710), `_SAT_BIRD_TIPS` (L17109).
+- Classes (1): `_NexradLinkedPane` (L15489, 185 LOC).
+- Functions (12): `_nexrad_view` (L15443), `_nexrad_floor_of` (L15469), `_nexrad_save_view` (L15477), `_nexrad_frame_pixmap` (L15450), `_nexrad_l2_code` (L15716), `_nexrad_l2` (L15724), `_nexrad_motion_spec` (L15737), `_nexrad_xsect_moment` (L15753), `_nexrad_motion_key` (L15763), `_nexrad_render_jobs` (L15770), `_nexrad_pane_tag` (L15676), `_place_pane_tag` (L15688).
+
+#### 14.2.6 `gui/fb_specialty_data.py` (23 names, 136 LOC)
+*Specialty freshness thresholds, airport lists, soundings, and basin mappings:*
+- Constants (13): `AIRSIG_FRESH_S` (L4543), `METAR_FRESH_S` (L4549), `METAR_MAX_IDS` (L4554), `METAR_NEW_IDS_SLACK` (L4558), `_BASIN_SLUGS` (L2825), `_SSTA_MODES` (L2826), `SPECIALTY_STORMS_FRESH_S` (L4537), `PREVIEW_RUN_STAMP` (L4575), `PLUME_MODELS` (L4310), `STORM_PRODUCT_STALE_S` (L4586), `CITY7_ENGINES` (L11788), `DAMAGE_GLOBE_FRESH_S` (L8286), `DAMAGE_REGIONS` (L8301).
+- Functions (10): `_airport_items` (L11729), `_route_airport_items` (L11736), `_world_airport_items` (L11749), `_sounding_items` (L11761), `_read_remarks` (L7450), `_damage_region_labels` (L8317), `_damage_region_key` (L8321), `plume_command` (L4313), `_obs_kind_label` (L7464), `_fmt_u` (L7479).
+
+#### 14.2.7 `gui/fb_globe_browse.py` (16 names, 99 LOC)
+*3D globe intervals, seeds, and overlay refresh mechanisms:*
+- Constants (8): `GLOBE_REFRESH_S` (L3652), `GLOBE_BUILD_DEADLINE_S` (L3661), `GLOBE_FAIL_COOLDOWN_S` (L4516), `GLOBE_FAIL_COOLDOWN_MAX_S` (L4517), `GLOBE_OVERLAY_REFRESH_S` (L4525), `STORM_GLOBE_FRESH_S` (L4531), `_INTERACTIVE_RE` (L4604), `_VIEWER_TITLE_RE` (L4607).
+- Functions (8): `seed_globe` (L5647), `is_seed_globe` (L5656), `_meso_global_script` (L4988), `_lane_error` (L4994), `_reload_reskinned_panes` (L3617), `_resolve_interactive_pages` (L4670), `_PRODUCT_MODULES` (L5008), `_import_product` (L5011).
+
+#### 14.2.8 `gui/fb_guides_data.py` (6 names, 55 LOC)
+- Constants (4): `GUIDES_DIR` (L5619), `SKEWT_GUIDE_PDF` (L5678), `RGB_GUIDES` (L5704), `BAND_GUIDES` (L5729).
+- Functions (2): `_guide_pages` (L5681), `_guide_pdf` (L5686).
+
+#### 14.2.9 `gui/fb_utilities_data.py` (3 names, 35 LOC)
+- Constants (3): `_NWS_PILS` (L2885), `_MARINE_PILS` (L2906), `_TIMEZONE_CHOICES` (L2920).
+
+#### 14.2.10 `core/fb_paths.py` (4 names, 5 LOC)
+- Constants (4): `PREVIEW_ROOT` (L2961), `PREVIEW_KEEP_DAYS` (L3647), `SEED_GLOBE_DIR` (L5643), `DOCS_DIR` (L5671).
+
+#### 14.2.11 `core/fb_scripts.py` (2 names, 511 LOC)
+- Constants (2): `SCRIPT_FILES` (L2477, 500 LOC), `PLAIN_ENGLISH` (L1922, 11 LOC).
+
+#### 14.2.12 Infrastructure & Mixins (3 names)
+- `_journal` (L291, 12 LOC) → `gui/fb_journal.py`
+- `SAVED_LOOKS` (L2839, 1 LOC) → `gui/tabs/shared_tab_helpers.py`
+- `_queue_restart` (L46243, 3 LOC) → `gui/tabs/tab_settings.py`
+
+---
+
+### 14.3 Hardened Guardrails & Implementation Standards
+
+1. **Qt Dynamic Binding Resolution (Fixing 13.4)**:
+   In all moved modules (`fb_widgets.py`, `fb_subwindows.py`, `fb_model_fan.py`, etc.), Qt classes are imported as modules and dereferenced at call time:
+   ```python
+   from PyQt6 import QtCore, QtWidgets
+   
+   # Correct: Dynamic attribute lookup catches test monkeypatches
+   QtCore.QTimer.singleShot(ms, fn)
+   QtWidgets.QMessageBox.critical(parent, title, text)
+   QtWidgets.QFileDialog.getExistingDirectory(parent, caption, directory)
+   ```
+   *Never* execute `from PyQt6.QtCore import QTimer` inside moved code.
+
+2. **`gui/fb_lane_gate.py` Wrapper (Fixing 13.4)**:
+   The lane runner functions must maintain their fallback stubs:
+   ```python
+   # gui/fb_lane_gate.py
+   try:
+       from fb_limits import start_lane as _start_lane, may_start_lane as _may_start_lane
+       from fb_limits import wrap_command as _wrap_command, child_env as _child_env
+   except Exception:
+       def _start_lane(proc, program, arguments=None, env=None, **_kw): ...
+       def _may_start_lane(*_a, **_kw): return True
+       def _wrap_command(cmd, **_kw): return list(cmd)
+       def _child_env(base=None, **_kw): return dict(os.environ if base is None else base)
+   ```
+   All moved code and launcher runners call `fb_lane_gate._start_lane` and `fb_lane_gate._may_start_lane`.
+
+3. **`__file__` Re-basing to `fb_paths.BASE_DIR` (Fixing 13.5)**:
+   Every asset and script lookup expression using `__file__` is updated:
+   - `GUIDES_DIR = os.path.join(fb_paths.BASE_DIR, "GUIDES")`
+   - `DOCS_DIR = os.path.join(fb_paths.BASE_DIR, "docs")`
+   - `SEED_GLOBE_DIR = os.path.join(fb_paths.BASE_DIR, "web", "globe_seeds")`
+   - `_THEME_FILE = os.path.join(fb_paths.BASE_DIR, "frostbyte_theme.json")`
+   - `_APP_ICON_DIR = os.path.join(fb_paths.BASE_DIR, "icons", "app")`
+   - `SatRadGlobePanel`: `fb_paths.BASE_DIR / "engine" / ...`
+   - `StormGlobeWindow`: `fb_paths.BASE_DIR / "web" / ...`
+   - `_meso_global_script`: returns `os.path.join(fb_paths.BASE_DIR, "web", "fb_meso_global.py")`
+
+4. **Flat Imports (Fixing 13.5)**:
+   Because `fb_sources.FOLDERS` installs `core`, `gui`, `engine`, `web`, etc. onto `sys.path`, all inter-module imports are flat:
+   `from fb_widgets import _btn` (NOT `from gui.fb_widgets import _btn`).
+
+---
+
+### 14.4 Atomic Phase 0 Slices & Coupled Test Migration
+
+To eliminate the silent test disconnect hazard (where tests run with unpatched globals), each move slice ships **in the same commit** as re-pointing the tests it disconnects, verified by running that slice's specific test module.
+
+```text
+Slice 0.1: Paths & Journal    --> Re-point PREVIEW_ROOT & SEED_GLOBE_DIR tests --> Run path & lane tests
+Slice 0.2: Lane Gate          --> Re-point _start_lane & _may_start_lane tests   --> Run lane tests
+Slice 0.3: Scripts & Lookups  --> Re-point SCRIPT_FILES & GUIDES tests           --> Run packaging/gui tests
+Slice 0.4: Widgets & Polish   --> Re-point QTimer/UiPolish tests                 --> Run widget/polish tests
+Slice 0.5: Specialty Data     --> Re-point basin/metar tests                     --> Run feed tests
+Slice 0.6: NEXRAD L2 Data     --> Re-point radar pane tests                      --> Run nexrad tests
+Slice 0.7: Globe Browse       --> Re-point _meso_global_script tests             --> Run globe tests
+Slice 0.8: Model Fan Rota     --> Re-point _fan_tree tests                       --> Run fan tests
+Slice 0.9: Subwindows         --> Re-point StormGlobeWindow & dialog tests       --> Run subwindow tests
+Slice 0.10: Verification      --> Run full test suite                            --> 239 passed baseline
+```
+
+#### Slice 0.1: Path Authority (`core/fb_paths.py`) & Journal (`gui/fb_journal.py`)
+- **Code Moves**: Add `PREVIEW_ROOT`, `PREVIEW_KEEP_DAYS`, `SEED_GLOBE_DIR`, `DOCS_DIR` to `core/fb_paths.py`. Extract `_journal` to `gui/fb_journal.py`.
+- **Re-exports on `frostbyte_gui.py`**:
+  ```python
+  import fb_paths
+  PREVIEW_ROOT = fb_paths.PREVIEW_ROOT
+  SEED_GLOBE_DIR = fb_paths.SEED_GLOBE_DIR
+  import fb_journal
+  _journal = fb_journal._journal
+  ```
+- **Tests Re-pointed**:
+  - `PREVIEW_ROOT` (18 files): Update monkeypatches to `monkeypatch.setattr(fb_paths, "PREVIEW_ROOT", ...)` in `core/test_lane_limits.py`, `engine/test_fan_idle_fill.py`, `engine/test_fan_rota.py`, `gui/test_app_shell.py`, `gui/test_codmodels_host.py`, `gui/test_globe_in_tab.py`, `gui/test_globe_timebrowse.py`, `gui/test_interactive_button.py`, `gui/test_mapwin.py`, `gui/test_mapwin_shipped.py`, `gui/test_meso_products_layout.py`, `gui/test_product_bar.py`, `gui/test_run_companions.py`, `gui/test_sky_in_tab.py`, `rota/test_ana_rota.py`, `tropical/test_tropmodels_host.py`, `web/test_skewt_web.py`, `web/test_storm_globe_gui.py`.
+  - `SEED_GLOBE_DIR` (4 files): Update to `monkeypatch.setattr(fb_paths, "SEED_GLOBE_DIR", ...)` in `gui/test_globe_in_tab.py`, `gui/test_globe_timebrowse.py`, `gui/test_mapwin.py`, `gui/test_mapwin_shipped.py`.
+  - `_journal` (1 file): Update to `monkeypatch.setattr(fb_journal, "_journal", ...)` in `rota/test_ana_rota.py`.
+- **Validation**: `.venv-1/bin/python3 -m pytest core/test_lane_limits.py gui/test_globe_timebrowse.py rota/test_ana_rota.py -q`
+
+#### Slice 0.2: GUI Lane Gate (`gui/fb_lane_gate.py`)
+- **Code Moves**: Extract `_start_lane`, `_may_start_lane`, `_wrap_command`, `_child_env` to `gui/fb_lane_gate.py`.
+- **Re-exports on `frostbyte_gui.py`**:
+  ```python
+  import fb_lane_gate
+  _start_lane = fb_lane_gate._start_lane
+  _may_start_lane = fb_lane_gate._may_start_lane
+  _wrap_command = fb_lane_gate._wrap_command
+  _child_env = fb_lane_gate._child_env
+  ```
+- **Tests Re-pointed**:
+  - `_may_start_lane` (9 files): Update to `monkeypatch.setattr(fb_lane_gate, "_may_start_lane", ...)` in `core/test_lane_limits.py`, `engine/test_fan_idle_fill.py`, `engine/test_fan_rota.py`, `gui/test_codmodels_host.py`, `gui/test_fan_pause.py`, `gui/test_fan_switch.py`, `gui/test_meso_products_layout.py`, `rota/test_ana_rota.py`, `tropical/test_tropmodels_host.py`.
+  - `_start_lane` (7 files): Update to `monkeypatch.setattr(fb_lane_gate, "_start_lane", ...)` in `core/test_lane_limits.py`, `engine/test_fan_rota.py`, `engine/test_nexrad_panes.py`, `gui/test_codmodels_host.py`, `gui/test_mapwin_shipped.py`, `gui/test_meso_products_layout.py`, `web/test_satrad_loop_panel.py`.
+- **Validation**: `.venv-1/bin/python3 -m pytest core/test_lane_limits.py engine/test_fan_rota.py gui/test_fan_pause.py -q`
+
+#### Slice 0.3: Central Script Registry & Static Guides Lookups
+- **Code Moves**: Extract `SCRIPT_FILES`, `PLAIN_ENGLISH` to `core/fb_scripts.py`. Extract `_NWS_PILS`, `_MARINE_PILS`, `_TIMEZONE_CHOICES` to `gui/fb_utilities_data.py`. Extract `GUIDES_DIR`, `SKEWT_GUIDE_PDF`, `RGB_GUIDES`, `BAND_GUIDES`, `_guide_pages`, `_guide_pdf` to `gui/fb_guides_data.py` (re-basing `GUIDES_DIR` on `fb_paths.BASE_DIR`).
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 11 names.
+- **Validation**: `.venv-1/bin/python3 -m pytest gui/test_wx_text.py core/test_packaging.py -q`
+
+#### Slice 0.4: UI Widget Primitives & Layout Builders (`gui/fb_widgets.py`)
+- **Code Moves**: Extract 36 names (`_btn`, `_entry`, `_combo`, `_hrow`, `_caption`, `_bold`, `_switch`, `_section_header`, `_LazyCompleter`, `RangeSlider`, `PreviewLabel`, `_FrostBurst`, `C`, `PAD_*`, `_UiPolish`, etc.) to `gui/fb_widgets.py`. Ensure Qt calls dereference `QtCore.QTimer` and `QtCore.Qt` dynamically.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 36 names.
+- **Tests Re-pointed**: `gui/test_ui_polish.py` (test imports `_UiPolish` from `fb_widgets`).
+- **Validation**: `.venv-1/bin/python3 -m pytest gui/test_ui_polish.py gui/test_interactive_button.py -q`
+
+#### Slice 0.5: Specialty, Aviation, Marine & Tropical Data (`gui/fb_specialty_data.py`)
+- **Code Moves**: Extract 23 names (`_BASIN_SLUGS`, `_SSTA_MODES`, `PLUME_MODELS`, `plume_command`, `SPECIALTY_STORMS_FRESH_S`, `AIRSIG_FRESH_S`, `METAR_*`, `PREVIEW_RUN_STAMP`, `STORM_PRODUCT_STALE_S`, `_airport_items`, `_damage_region_labels`, `CITY7_ENGINES`, `DAMAGE_REGIONS`, etc.) to `gui/fb_specialty_data.py`.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 23 names.
+- **Validation**: `.venv-1/bin/python3 -m pytest feeds/test_state_and_sites.py feeds/test_airsig_live.py tropical/test_basin_env.py -q`
+
+#### Slice 0.6: NEXRAD Level 2 Helpers & Panes (`gui/fb_nexrad_l2.py`)
+- **Code Moves**: Extract 18 names (`NEXRAD_L2_*`, `_nexrad_l2`, `_nexrad_view`, `_NexradLinkedPane`, `_nexrad_motion_spec`, etc.) to `gui/fb_nexrad_l2.py`.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 18 names.
+- **Validation**: `.venv-1/bin/python3 -m pytest engine/test_nexrad_rail.py engine/test_nexrad_panes.py engine/test_radar_nexrad.py -q`
+
+#### Slice 0.7: 3D Globe Browsing & Seed Infrastructure (`gui/fb_globe_browse.py`)
+- **Code Moves**: Extract 16 names (`GLOBE_REFRESH_S`, `GLOBE_BUILD_DEADLINE_S`, `seed_globe`, `is_seed_globe`, `_meso_global_script`, etc.) to `gui/fb_globe_browse.py`. Re-base `_meso_global_script` and `seed_globe` on `fb_paths.BASE_DIR`.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 16 names.
+- **Tests Re-pointed**: `gui/test_mapwin.py` (L2099: update `_meso_global_script` monkeypatch to `fb_globe_browse`).
+- **Validation**: `.venv-1/bin/python3 -m pytest gui/test_meso_browse.py gui/test_globe_in_tab.py -q`
+
+#### Slice 0.8: Model Forecast Fan Rota Engine (`gui/fb_model_fan.py`)
+- **Code Moves**: Extract 93 names (`FAN_*`, `SUBH_*`, `US_OCONUS_*`, `WORLD_FCST_*`, `PARCEL_CMDS`, `GAP_WHY_*`, `_fan_idle`, `_fan_unpark`, `_fan_tree`, `us_sector_key`, etc.) to `gui/fb_model_fan.py`. Ensure calls to `fb_paths.PREVIEW_ROOT` and `fb_lane_gate._may_start_lane` dereference attributes at call time.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 93 names.
+- **Tests Re-pointed**:
+  - `engine/test_fan_idle_fill.py` (L171: update `_fan_tree` monkeypatch to `fb_model_fan`).
+  - `gui/test_fan_pause.py` (L101, L221: update `_fan_tree` monkeypatch to `fb_model_fan`).
+- **Validation**: `.venv-1/bin/python3 -m pytest engine/test_fan_rota.py engine/test_fan_idle_fill.py gui/test_fan_pause.py gui/test_fan_switch.py -q`
+
+#### Slice 0.9: Secondary Subwindows, WebEngine Panes & Dialogs (`gui/fb_subwindows.py`)
+- **Code Moves**: Extract 23 names (~7,225 LOC: `SatRadGlobePanel`, `SpaceViewPanel`, `StormGlobeWindow`, `NexradSiteViewer`, `HtmlWindow`, `PointWindow`, `AirSigmetWindow`, `DamageGlobePanel`, `ZoomPanImage`, `PopsOut`, `make_web_view`, `ProductRenderWorker`, etc.) to `gui/fb_subwindows.py`.
+- **Re-base `__file__`**: Update `SatRadGlobePanel` and `StormGlobeWindow` script paths to use `fb_paths.BASE_DIR`.
+- **Qt Dynamic Binding**: Ensure all dialog and message calls use `QtWidgets.QMessageBox.critical` and `QtWidgets.QFileDialog.getExistingDirectory` dynamically.
+- **Re-exports on `frostbyte_gui.py`**: Flat re-exports of all 23 names.
+- **Tests Re-pointed**:
+  - `web/test_storm_globe_gui.py` (update `StormGlobeWindow` method monkeypatches).
+  - `tropical/test_trop_auto.py` (L651, L1036: ensure `QTimer` patch intercepts `QtCore.QTimer`).
+- **Validation**: `.venv-1/bin/python3 -m pytest gui/test_mapwin.py gui/test_satrad_globe.py web/test_storm_globe_gui.py -q`
+
+#### Slice 0.10: Full Test Suite Baseline Run
+- **Execution**: Run the full test suite in sequence under resource constraints:
+  ```bash
+  systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 scripts/run_tests_per_module.sh -j 1
+  ```
+- **Success Criterion**:
+  - Exactly **239 modules passed**, 0 failed, 0 retried, and 0 exit 139 segfaults.
+  - Zero files created in live user directories (`~/Documents/FrostByte`, `~/.cache/preview`).
+  - Clean git diff with `frostbyte_gui.py` reduced by ~10,400 LOC and zero broken imports.
+
+---
+
+### 14.5 Verdict & Handoff to Phase 1
+
+With Phase 0 specified down to individual slices, transitive closure members, and coupled test re-pointings:
+1. No test will run against disconnected monkeypatches.
+2. No code moved into `gui/` will suffer from `__file__` path drift or import-time Qt shadow traps.
+3. Every moved method in the Part 10 tab controllers can import directly from its dedicated domain module using clean, flat imports.
+4. Once Slice 0.10 passes cleanly, Phase 1 (extraction of `tab_preview.py`, `tab_guides.py`, `tab_state_maps.py`, and `tab_utilities.py`) can proceed with 100% mechanical predictability.
+
+---
+
+## Part 15: Review of Part 14 (Claude, 2026-09-25)
+
+### 15.1 Coverage: checks out
+All 231 names in 14.2 exist at `frostbyte_gui` module level (`LOOP_FPS_MIN, LOOP_FPS_MAX` are one tuple
+assignment, line 4500). None is listed twice. A **scope-accurate** closure (a name counts only if it's not
+bound locally, with `global` statements honored) finds the plan complete apart from 15.2 and 15.3.
+*(A looser first pass that also walked into `try:` bodies reported "84 missing". That was noise:
+locals such as `app`, `key`, `n` and names reached only through shadowed parameters. It isn't a finding.)*
+
+### 15.2 Must fix: the web-profile singleton has to move as a unit
+Part 14 moves `_fb_web_profile` to `fb_subwindows` and never mentions **`_FB_WEB_PROFILE`** or
+**`_release_web_profile`**. `_fb_web_profile` stores the profile with `global _FB_WEB_PROFILE`. Once it
+lives in `fb_subwindows`, that global is `fb_subwindows._FB_WEB_PROFILE`. `_release_web_profile`, which
+stays in `frostbyte_gui` (called by `__main__` after `app.exec()` and by `conftest.pytest_unconfigure`),
+would read **`frostbyte_gui._FB_WEB_PROFILE`, which is always `None`**. It would return `False` and release nothing.
+
+That silently switches off the teardown-order fix behind Part 9's 8.3. GUI suites would go back to exiting
+139 in `QWebEnginePage::setVisible` (`test_sky_in_tab` did it about one run in two before `a6fd0eb`), and the
+app could crash at quit again. **Move `_FB_WEB_PROFILE`, `_fb_web_profile` and `_release_web_profile`
+together** into one module, with `frostbyte_gui` re-exporting `_release_web_profile`. Slice 0.9 should prove
+it: after building one view, `frostbyte_gui._release_web_profile()` returns `True`.
+
+The same rule applies to any other function that writes a module global with `global X`: X moves with it,
+and every other reader of X moves too or reads it through the new module.
+
+### 15.3 Must fix: two slices depend on a later slice
+A slice's new module can't import a module that doesn't exist yet, and it must not import `frostbyte_gui`:
+* **`_engine_choice` (slice 0.4, `fb_widgets`) reads `CITY7_ENGINES` (slice 0.5, `fb_specialty_data`).**
+  Put `_engine_choice` in slice 0.5, or `CITY7_ENGINES` in 0.4.
+* **`_NexradLinkedPane` (slice 0.6, `fb_nexrad_l2`) calls `NexradSiteViewer._fmt_valid` (slice 0.9,
+  `fb_subwindows`).** Move `_NexradLinkedPane` in slice 0.9, or lift `_fmt_valid` into a plain function in
+  `fb_nexrad_l2`.
+
+### 15.4 Should state: guarded optional imports travel with the code
+Moved names read optional modules that `frostbyte_gui` imports inside `try:` with a fallback:
+`HAVE_WEBENGINE`, `QWebEngineView`, `QWebEngineProfile`, `QWebChannel` (`SatRadGlobePanel`,
+`SpaceViewPanel`, `BathyMapPane`, `ServedPageWindow`, `make_web_view`, `_fb_web_profile`), and `fb_airsig_live`,
+`fb_ana_rota`, `fb_platform`, `fb_recipes`, `fb_user_products`, `fb_errlog`. Each new module has to repeat
+the same guarded import and the same `None` fallback. A plain `import` turns a feature that degrades
+gracefully into an import error that takes down the whole GUI on a stripped install.
+
+### 15.5 Checked and fine
+* `_journal` → `fb_journal`: the crash handler `test_app_exit` guards (`install_qt_excepthook`) uses
+  `fb_errlog` directly and stays in the shell, so its `fb_errlog = None` patch still protects the real journal.
+  The three `_journal` patches in `test_ana_rota` are already in slice 0.1.
+* The 14.3 guardrails (Qt names read at call time, lane stubs kept, `__file__` re-based on `fb_paths.BASE_DIR`,
+  flat imports) are the right ones.
+
+### 15.6 Verdict
+With 15.2 and 15.3 applied and 15.4 written into the standards, Phase 0 is **ready to implement**. Per the
+workflow in `GEMINI.md`, Claude implements it: one slice per commit, with the targeted tests after each slice
+and the full per-module suite after slices 0.4, 0.8 and 0.9 (the big ones), each run with FrostByte closed.
