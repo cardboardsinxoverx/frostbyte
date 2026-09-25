@@ -11544,8 +11544,16 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 data = sat.live_storm_sectors()
             except Exception as e:          # network/import failure -> silent
                 data = {"_error": str(e)}
-            if self._alive:
-                self._storm_sig.ready.emit("", data)
+            # Guarded like the meso fetch: a b-deck read can outlive the
+            # panel (and the app), and an emit on a deleted _MesoSignals at
+            # interpreter shutdown took test_satrad_rail down with exit 139.
+            try:
+                if getattr(self, "_alive", False):
+                    sig = getattr(self, "_storm_sig", None)
+                    if sig is not None:
+                        sig.ready.emit("", data)
+            except (RuntimeError, AttributeError):
+                pass
 
         threading.Thread(target=_work, daemon=True).start()
 
