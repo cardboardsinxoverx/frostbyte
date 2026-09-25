@@ -1,0 +1,82 @@
+\chapter{Storm Reports and Damage}
+\label{ch:damage}
+
+Every other chapter is about what the atmosphere is going to do. This one is about what it
+did: the reports filed while a storm was on the ground, and the surveys walked afterward
+that rate what the wind actually did.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Damage Reports}
+sub-tab.
+\end{findbox}
+
+The sub-tab is a rail and a globe, the way \menu{Mesoanalysis} is. The rail asks one
+question---\emph{which reports, over what window, where}---and both halves answer it: the
+globe shows the reports live, and \uikey{Generate} makes a chart of them.
+
+\shot[0.78]{damage_reports.png}{A week of local storm reports over CONUS---red tornado, blue
+thunderstorm wind, green hail, each dot sized by magnitude and ringed white where the
+report is significant severe. The header carries the count, the window the reports were
+asked for, the span they actually fill, and the source.}{fig:damage}
+
+\section{Where the reports come from}
+
+The four sources are not interchangeable, and every chart names the one it drew.
+
+\begin{optbox}[Sources]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Local storm reports (live)}     & Every NWS office, every report type, on the map minutes after it is filed---Alaska, Hawaii, Puerto Rico, Guam and American Samoa included. Preliminary by construction.\\
+\menu{SPC filtered (convective day)}  & Tornado, hail and wind only, CONUS, on the 12Z--12Z convective day. De-duplicated, and the set SPC verifies its own outlooks against.\\
+\menu{Damage surveys (NWS)}           & The Damage Assessment Toolkit: a meteorologist stood at the point days later and rated it. EF ratings, damage indicators, injuries and deaths, and the surveyed tornado tracks.\\
+\menu{Damage surveys (Canada / NTP)}  & The Northern Tornadoes Project's verified events: rated tornado points, their damage centerlines, and the downbursts surveyed alongside them.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{tipbox}
+\textbf{Why no Europe or Australia.} Canada's is the only non-US feed of this kind that is
+open rather than licensed. Europe's severe-weather database is licensed; Australia's
+archive answers only its own web form. And one Canadian quirk: the NTP publishes a date but
+no event time, so every Canadian survey is stamped 12Z on its day---a squall line that
+crossed the border can show its two halves a day apart. The chart does not paper over it.
+\end{tipbox}
+
+\section{The rail}
+
+\begin{optbox}[Choices]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Window}  & The past 6, 12, 24 or 48 hours, 7 days, or 30 days, ending now.\\
+\menu{Day}     & One SPC convective day, 12Z on the date to 12Z the next; overrides the window. An overnight outbreak on the 12th is asked for as the 11th.\\
+\menu{Hazards} & Severe (tornado, wind, hail), all report types, one of the three, flooding, snow and ice, or heavy rain.\\
+\menu{Region}  & CONUS, the SPC sectors, and the offshore and Canadian boxes.\\
+\menu{Draw}    & What \uikey{Generate} makes (below).\\
+\end{tabularx}
+\end{optbox}
+
+A change to the source, the window or the day changes what is \emph{fetched}, so the globe
+rebuilds to match. The region, hazards and \menu{Draw} pickers only shape the chart, so
+they leave the globe wherever you have turned it.
+
+\section{The charts}
+
+\begin{optbox}[Draw]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Report map}               & A dot per report, colored by hazard, sized by magnitude, ringed where it is significant severe.\\
+\menu{Report density}           & How many reports fell within 25 statute miles of each point---SPC's own verification radius. A dot map cannot tell a squall line from scattered storms; this can.\\
+\menu{Damage tracks (EF-rated)} & The surveyed tornado paths colored by EF rating, over the survey points that earned it.\\
+\menu{Timeline \& counts}       & Reports by hour through the window, stacked by hazard, with the states or offices that carried them.\\
+\end{tabularx}
+\end{optbox}
+
+
+\section{The reports globe}
+
+The globe draws the same reports on the same viewer as the \menu{Mesoanalysis} globe, with
+state and provincial borders drawn heavier since nothing is painted over the ground.
+Hovering a dot names it in the readout.
+
+\textbf{Right-click a report for the whole report.} A card opens beside the dot: the type and
+magnitude, hazard, EF and significant-severe chips, the place, the time and how long ago
+it was, who reported it, any casualties, the remark as the office wrote it, and the feed
+it came from. Dots stacked on one spot share one card (up to six), and every dot on an open
+card is ringed. \uikey{x}, \uikey{Esc} or a click on bare ground puts it away. Marine
+reports read by their zone (``zone AMZ254'') rather than as a county.

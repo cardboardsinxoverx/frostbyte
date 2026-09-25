@@ -62,6 +62,15 @@ Both tabs are clickable on every region. Their flat charts are drawn by the CONU
 alone, so on a GFS sector the button's tooltip says the chart half is gated while the
 globe still builds the product---which is what a click here does anyway.
 
+The shear rides the globe as barbs, the way it does on the flat chart. The five
+bulk-shear products draw the shear vector over its own magnitude fill. On the composites
+the fill stays the composite and the barbs are the shear it was built from: effective bulk
+shear on SCP, SCP-LM and effective-layer STP, the sfc--6\,km vector on fixed-layer STP.
+The CAPE-and-shear pairs keep CAPE as their only fill and carry the shear as barbs alone
+(two color ramps on one map read as neither), and their titles name both halves---\emph{Global
+MUCAPE \& Effective Bulk Shear}. A shear vector is not a wind, so the hover readout labels
+it as shear and the page's \menu{Animated wind} layer never takes it for a flow.
+
 \menu{Region} and \menu{Sector} sit at the top of the rail. \menu{Region} opens on
 \menu{Global}; \menu{United States} carries the SPC sectors and the offshore boxes, and
 \menu{Australia}, \menu{Arctic} and \menu{Antarctica} carry their domains. The pair decides
@@ -105,7 +114,7 @@ naming the same sky.
 Step back       & The single left arrow steps an hour back. \menu{Thermodynamics} and \menu{Composite Indices} ride the 3-hourly isobaric stack, so for those a step lands on the next 00, 03, 06\,Z\dots\ hour instead.\\
 Day jumps       & The outer pair of buttons jumps 24 hours, back or forward.\\
 Step forward    & The single right arrow steps an hour forward, back toward now. A step past the newest archived hour lands on the live analysis: the rail never goes past the clock. Both forward buttons are grayed out while you are on the live analysis.\\
-\uikey{$\blacktriangleright$} & Play, in the middle of the cluster: loop this parameter's built hours from the last day, oldest to newest, wrapping. It plays what is on disk and never builds; the missing hours fill in behind it (with \emph{Auto} on) and join the loop as they land.\\
+\uikey{$\blacktriangleright$} & Play, in the middle of the cluster: loop this parameter's hours from the last day, oldest to newest, wrapping. Pressing it is also the order to build them: the missing hours start at once, one at a time, whether or not \emph{Auto} is on---every third hour first, newest first, so the loop spans the whole day early, then the hours between. Each hour joins the loop as it lands, and the status line counts \emph{Looping N of M hours} until the day is complete. An hour whose build fails sits out a cooldown rather than being retried back to back.\\
 \uikey{Now}     & Back to the live analysis. Stops the loop.\\
 \uikey{1x}      & Loop speed, cycling 1x, 2x and 4x.\\
 \end{tabularx}
@@ -135,6 +144,7 @@ data is warm and about half a minute when it is not.
 \emph{NWS} & Every active watch, warning and advisory, the SPC watch boxes, the SPC and WPC mesoscale discussions, and the SPC categorical convective outlook for Days 1--3. Hover a polygon and the readout names it; right-click inside a discussion to read it (Section~\ref{sec:globeask}).\\
 \emph{Surface analysis} & The hand analysis over the model's field---see below.\\
 \emph{Boxology} & \menu{1000-500 mb Thickness} only: fill the boxes the isobars and the thickness lines cut the map into, red where the crossing means warm advection, blue where it means cold, deeper the tighter the box. Instant either way on the globe, and \uikey{Chart in Products} carries it to the flat chart.\\
+\emph{Precip} & \menu{Surface Analysis (MSLP)} only: this morning's 24-hour gauge totals, to about 7\,AM local---every CoCoRaHS volunteer as a dot and every airport's 12\,Z METAR 24-hour group as a square, on the QPF color ladder, with the amounts written in, heaviest first. Gray is a gauge that caught nothing, pale is a trace, and a hollow ring is a report its neighbors doubt. While it is on, the gauges take the station plots' place (a frame that carries no gauges keeps its station plots), a right-click reads the gauge, and the stamp line at the top right credits the gauges and names the morning they cover. Off every session, like \emph{Boxology}.\\
 \end{tabularx}
 \end{optbox}
 
@@ -222,7 +232,9 @@ If the right-click lands on a \textbf{plotted station}, it also fetches that sta
 report---the METAR or the NDBC block, verbatim---which carries the remarks, the sky layers
 and the pressure tendency a station model has no room to draw. For a METAR station the
 remarks come decoded, with the last six hours of reports and the TAF when the station
-issues one.
+issues one. The surface analysis also plots mesonet stations after the METARs
+(Section~\ref{sec:analysismaps}); a click on one of those names the station and the
+network it reports through.
 
 \begin{tipbox}
 \textbf{Two clocks, and they are supposed to disagree.} The build's \emph{valid} time says
@@ -271,10 +283,10 @@ column.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Select Model} & Grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why.\\
-\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours.\\
+\menu{Select Model} & Twenty-three models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{HREF}, \menu{SREF}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{UKMET}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}, \menu{ECMWF Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}, \menu{ECMWF AIFS Ensemble}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why.\\
+\menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. A pin is checked against the model's own feed---DWD's for the ICON, the Canadian Datamart for the GDPS, RDPS and GEPS---so a cycle that feed has not posted is refused rather than drawn.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
-\menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach.\\
+\menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach. A window run out to a model's cap means the whole run: switch from a short model to a longer one and it follows to the new cap (RRFS's F060 becomes the GFS's F384). Any other hour is remembered and restored once the model reaches it. The step follows the model the same way: a model switch puts \menu{Step} on the new model's cadence across its whole run---1 for the \menu{HRRR}, \menu{RRFS}, \menu{NAM 3km}, \menu{RRFS Ensemble} and \menu{HREF}; 6 for the \menu{GEPS Ensemble}, the three AI models, the \menu{CFS} and ECMWF's two ensembles; 3 for the rest. The \menu{FrostByte Blend} takes its fine tier's: 1 on CONUS, 3 elsewhere. Only a change of model (or of the Blend's tier) moves it; a region switch that keeps the model keeps the step you chose.\\
 Product groups & The catalog laid out the way \menu{Global Analysis} lays out its parameters: every category on screen at once as a picker, and one list of products under it---the same menus the launcher rows carry. A list that runs by level is broken up by level headings (925, 850, 700\,mb\dots).\\
 Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now.\\
 \uikey{Generate this hour} & Render the hour on screen as a file, styled per \menu{Saved look}. Once an hour is up it names it: \uikey{Generate F024 as a file}.\\
@@ -285,6 +297,10 @@ Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at
 \noindent
 Whatever a \uikey{Generate} button makes lands on the \menu{Preview} tab when the job
 finishes. The \menu{Analysis} side has none: its charts land on the page itself.
+Both \uikey{Generate} buttons render the cycle the page is showing, as
+\uikey{Save this hour} does: with \menu{Select Run} on \menu{Latest}, a loop made off
+00\,Z GFS frames is the 00\,Z run, even if the 06\,Z has posted since the frames were
+built.
 
 \subsection{The Analysis side is already made}
 \label{sec:anarota}
@@ -370,12 +386,14 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. In every region, at analysis and at every forecast hour, the thickness chart also carries the boxology's shaded boxes and \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high (a high that is off the chart is an H over an italic \emph{u}; an air mass with no high to hang on goes unlabeled, and the census in the corner still counts it), and hatching where the technique declines to say. Its isobars run every 2\,mb (4 on the whole-planet frame), and an H or an L is stamped only where an isobar closes around it; one the edge of the image cuts off still counts. The surface chart stamps its own centers by the same rule, on the isobars it draws. Neither stamps a center over ground too high for a sea-level pressure to mean much: nothing above 2,500\,m, and between 1,500 and 2,500\,m only a system whose closed isobars reach four degrees across, which keeps a Great Basin high and drops a ring the size of the range it sits on. It is transport, not a forecast: on a forecast hour it is read off the model's own isobars and thickness lines, so it diagnoses that forecast and adds none of its own, and the key under the map says so. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
-\menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
+\menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder). Under 500\,mb, \menu{500 mb Water Vapor \& Vorticity} has two twins that lay the same vorticity chart over the other water-vapor bands: \menu{500 mb Vorticity \& Upper-Level WV (6.2\,$\mu$m)} and \menu{500 mb Vorticity \& Low-Level WV (7.3\,$\mu$m)}, on every region, analysis and forecast. Each band wears its own clear-air enhancement---clear sky runs about 9\,\degC{} colder at 6.2 and about 9\,\degC{} warmer at 7.3, so the mid band's table would cost the lower band its dry slots. A frame no satellite made is simulated from the model's 300\,mb (upper band) or 700\,mb (lower band) RH, and its title says \emph{Simulated}.\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
 \menu{Outlooks}    & (CONUS) SPC convective/tornado/hail/wind and fire outlooks, WPC excessive-rain, and CPC 6--10 / 8--14 day temperature and precipitation.\\
 \menu{Hazards (WWA)} & (CONUS) Live NWS hazard maps, split by kind---see Section~\ref{sec:hazards}. \emph{Convective Hazards}, \emph{Non-Convective W/W}, \emph{Advisories}, and the \emph{Mesoscale Discussions} chart.\\
 \menu{Severe 14-Day} & (CONUS) GEFS-ensemble probabilities of any severe, thunderstorms, tornado, hail, and damaging wind out to two weeks.\\
+\menu{Observed Precip} & (CONUS) What the gauges caught. \menu{Gauge Precip: Last 24 Hours (CoCoRaHS)} puts every CoCoRaHS volunteer's morning reading on the QPF color ladder, after a neighbor check that catches slipped decimals; it draws on CONUS and its sectors. \menu{Precip Amounts: 24 Hours (CoCoRaHS + METAR)} adds every airport's 12\,Z METAR 24-hour group, puts both networks through one neighbor check, and writes the amounts in, heaviest first, as many as fit without overlapping. The surface analysis and these gauge charts are filed at 5400 pixels wide, half again the usual product, so the station numbers stay legible. The rest of the group is the 7-, 30- and 90-day totals and the 30- and 90-day percent of normal.\\
+\menu{Tropical} & (Off CONUS) \menu{200-850 mb Deep-Layer Shear}: the shear magnitude in the tropical-cyclone favorability bins, the shear vector as barbs, smoothed to about a degree. The forecast side carries the same chart at every hour on every global model, so a region's analysis and its forecast frames read as one sequence. Each live tropical cyclone's own circulation is taken out first---re-centered on the model's 850\,mb vorticity maximum and replaced inside 500\,km by its 180--420\,nmi ring mean, blended back to the raw field by 650\,km---because raw 200--850\,mb shear over a hurricane is mostly the hurricane. On a forecast hour each storm is placed on its official forecast track at the valid time. The colorbar says when this was done. Not on CONUS, where the Blend leads with the HRRR, which stops at 500\,mb.\\
 \end{tabularx}
 \end{optbox}
 
@@ -387,6 +405,24 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 \emph{Hatching} & Significant-severe and conditional-intensity hatched overlays on the SPC outlook products.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection*{Mesonets in the surface analysis}
+
+The surface analysis folds in a third set of observations after the buoys and the METARs:
+IEM's current-conditions table, which carries NWS HADS, DOT RWIS road sensors, WMO
+synoptic reports, and USCRN and SCAN. Mesonets are trusted less than METARs. They are
+checked against the field the METARs have already corrected: a temperature or dewpoint
+more than 15\,$\degree$F off it, or a pressure more than 6\,hPa off, is dropped, and a
+station whose pressure fails loses its temperature and dewpoint with it, since a pressure
+that far out usually means the station is not where it says. A tighter set of gates
+decides only what moves the grids, so a valley station reading a real inversion is still
+plotted with its own number. Stations in rough terrain are plotted but not folded in, and
+wind is never assimilated. With \emph{Station models} on, the CONUS chart plots the
+mesonets in the gaps between the METARs, and the globe's surface analysis carries them
+after the METARs as well.
+
+Every engine that ingests surface observations gets the pass. IEM's table has no archive,
+so a past hour runs without it; \texttt{--no-mesonet} on the command line turns it off.
 
 \shot[0.8]{map_rap500.png}{A 500\,mb analysis (heights, water vapor, and vorticity maxima)
 from the \menu{Upper Air} category. The model, region, and level all come from the row's
@@ -402,7 +438,9 @@ side's \menu{Surface}, \menu{Upper Air}, \menu{Severe Wx} and \menu{Radio Wx} gr
 outlooks, hazards and 14-day severe charts stay analysis-only), and for CONUS adds a
 \menu{Precip \& Clouds} group---MSLP with thickness and precip,
 convective precip, accumulated precipitation, average cloud cover, and simulated
-reflectivity and satellite from the high-resolution models.
+reflectivity and satellite from the high-resolution models. CONUS also carries the
+ensemble groups and your own \menu{My Products} (below); every other region adds the
+\menu{Tropical} group's deep-layer shear (Section~\ref{sec:analysismaps}).
 
 \textbf{The hours are already made.} A background rota builds the fan the page is pointed
 at---twelve hours a piece, oldest first---and the hour grid lights up as each piece lands,
@@ -424,13 +462,106 @@ pick, at the frame rate you pick; both land on the \menu{Preview} tab. The \menu
 to F240 and twelve-hourly after; \menu{ECMWF} to F360, three-hourly to F144 and six-hourly
 after, from the 00 and 12\,Z runs; \menu{NAM} to F084, hourly to F036 and three-hourly
 after; \menu{NAM 3km} to F060. \menu{HRRR} reaches F018 on \menu{Latest}; pin a 00, 06, 12
-or 18\,Z run under \menu{Select Run} to open F048.
+or 18\,Z run under \menu{Select Run} to open F048. \menu{UKMET} runs to F168 from the 00
+and 12\,Z runs, hourly to F054, three-hourly to F144 and six-hourly after.
 \end{tipbox}
 
 \shot[0.62]{map_gfs850.png}{An 850\,mb wind-speed forecast at F024 from the
 \menu{Upper Air} category. On the CONUS \menu{Surface Forecast (MSLP)} product,
 \menu{Fronts on the surface chart} in \menu{Feature settings} overlays fronts the engine
 locates from the model's 850\,mb theta-e and classifies by thermal advection.}{fig:gfs850}
+
+\subsection{The UKMET}
+
+\menu{UKMET} is the Met Office's global model at 10\,km, read from the Met Office's open
+data on AWS a level and a box at a time, so only the piece a chart needs crosses the
+wire. It sits in \menu{Long Range} beside the other operational globals and draws what
+they draw: upper air with vertical velocity (omega worked out from the model's $w$),
+surface, precipitation windows summed from its per-step buckets, gusts, sky and
+visibility. It refuses, in words on the page: the parcel and layer-CAPE charts, ceiling,
+convective precipitation (the Met Office posts convective rain only as an instantaneous
+rate, never accumulated), the dust charts, PWAT and the winter family. The data is Crown
+copyright under CC BY-SA 4.0, and every UKMET chart carries the credit line
+\emph{\textcopyright\ Crown copyright, Met Office $\cdot$ CC BY-SA 4.0} in the map's
+bottom-right corner.
+
+\subsection{The ensembles}
+
+Four ensembles sit on the model row beside the GEFS and the GEPS, and none of them draws
+the ordinary catalog:
+each draws its own group and nothing else, a model that cannot draw the product you
+picked goes dim with its reason in the tip, and a product only an ensemble draws is dim
+on every other model.
+
+\begin{optbox}[The new ensembles]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{HREF} & NCEP's ten-member 3\,km ensemble over CONUS, 00/06/12/18\,Z, F001--F048, read from NCEP's own ensemble products. Its \menu{HREF} group holds 36 charts: PMM, LPMM and mean 1-h and 3-h QPF; PMM composite reflectivity; mean 2\,m temperature, dewpoint and MLCAPE \& CIN; and NCEP's neighborhood and point probabilities---reflectivity, updraft helicity at 25, 75 and 150, echo tops, updraft, lightning, CAPE, SRH, shear, dewpoint, PWAT, 1/3/6/24-h QPF, snow, precipitation type, wind, freezing, visibility and ceiling. The HREF posts no F000, and a 3-h window ends only every third hour, a 6-, 12- or 24-h one every sixth, so those fans step on that cadence whatever \menu{Step} says.\\
+\menu{SREF} & NCEP's 26-member 16\,km ensemble over CONUS, 03/09/15/21\,Z, F000--F087 every three hours. Its \menu{SREF} group holds 33 charts: mean 2\,m temperature and dewpoint, SBCAPE \& CIN, 3/6/12/24-h QPF and 24-h snowfall; the wettest member's 24-h QPF; and point probabilities (the share of members) for QPF, snowfall, SBCAPE, 0--3\,km SRH, lifted index, 10\,m wind, 2\,m and 850\,mb freezing, rain, snow, freezing rain, sleet, visibility and ceiling. It also draws the \menu{Ensemble} group's three mean-and-spread charts off its own spread file.\\
+\menu{ECMWF Ensemble} & The IFS ENS: 50 perturbed members at $0.25\degree$, 00 and 12\,Z, three-hourly to F144 and six-hourly to F360. In \menu{Long Range}.\\
+\menu{ECMWF AIFS Ensemble} & ECMWF's machine-learned ensemble: control plus 50 members at $0.25\degree$, four cycles a day, six-hourly to F360. In \menu{AI}.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+ECMWF posts both of its ensembles as members only---no mean, no spread---so FrostByte
+works those out itself, streaming the members a few at a time and keeping only the
+result on disk; the members are never written anywhere. That is why the two draw the
+\menu{Ensemble} group and nothing else: the three mean-and-spread charts
+(\menu{500 mb Height Mean \& Spread}, \menu{MSLP Mean \& Spread},
+\menu{850 mb Temp Mean \& Spread}), \menu{24-h QPF Mean \& Spread}, and probability maps
+for 24-h QPF $\geq$ 0.5, 1 and 2\,in, 2\,m temperature $\leq$ 32 and $\geq$ 90\,$\degree$F,
+and 10\,m wind $\geq$ 25 and 34\,kt. Each frame streams its field from every member, so
+anything else---a thickness chart off fifty members' mean, say---would cost about 8\,GB a
+fan, and is refused in words. \menu{Step} defaults to 6 on both. The QPF mean-and-spread
+and probability charts are theirs alone; the GEFS, GEPS, AIGEFS and SREF draw only the
+first three.
+
+\subsection{My Products: charts from your own formula}
+\label{sec:myproducts}
+
+When the chart you want is arithmetic on fields the models already carry, write it
+yourself. \menu{Presets\,$\rightarrow$\,My Products (formula charts)\dots}, on the \uikey{$\star$ Presets}
+button beside the search bar, opens the editor: a list of your saved products on the left, and on the right a \menu{Name}, a
+\menu{Formula}, a \menu{Colormap}, \menu{Levels} (\texttt{start:stop:step}, or a list such
+as \texttt{0, 5, 10, 20}), \menu{Units} and a \menu{Title}, with the field reference
+underneath. Saved products appear on the model page's \menu{Forecast} side under a
+\menu{My Products} group, on CONUS and its sectors only, and draw for whatever model and
+hours the page is on---provided the model carries the fields the formula names.
+
+A formula such as \texttt{t850 - t500} or \texttt{max(0, cape) * srh01 / 1e5} may contain:
+
+\begin{itemize}\itemsep2pt
+  \item numbers;
+  \item field names: \texttt{t}, \texttt{td}, \texttt{rh}, \texttt{z}, \texttt{u},
+        \texttt{v} and \texttt{wspd} at 1000, 925, 850, 700, 500, 300, 250 and 200\,mb
+        (\texttt{t850}, \texttt{wspd250}\dots); \texttt{t2m}, \texttt{td2m}, \texttt{u10},
+        \texttt{v10}, \texttt{wspd10} and \texttt{mslp} at the surface; and
+        \texttt{sbcape}, \texttt{sbcin}, \texttt{mlcape}, \texttt{mlcin}, \texttt{mucape},
+        \texttt{mucin}, \texttt{cape3}, \texttt{dcape}, \texttt{sbli}, \texttt{srh01} and
+        \texttt{srh03}, computed from the model's pressure-level profile (GFS, NAM, HRRR,
+        NAM 3\,km). \texttt{cape}, \texttt{cin}, \texttt{srh1}, \texttt{srh3} and
+        \texttt{pmsl} are accepted as short spellings;
+  \item \texttt{+ - * / **}, the comparisons \texttt{< <= > >= == !=}, and
+        \texttt{and} / \texttt{or};
+  \item the functions \texttt{abs}, \texttt{sqrt}, \texttt{min}, \texttt{max},
+        \texttt{where}, \texttt{clip} and \texttt{hypot}.
+\end{itemize}
+
+\noindent
+Nothing else is accepted, and the formula is never run as program code: it is parsed
+and checked against that list, and anything outside it is refused with a message
+naming what was found. Only the fields a formula names are fetched.
+
+The editor checks as you type. Every field carries a unit (temperatures in \degC,
+heights in dam, winds in kt, pressure in hPa, CAPE in J/kg, helicity in m$^2$/s$^2$), and
+the formula's own unit is worked out from them: adding or comparing unlike
+quantities---a temperature plus a height---is an error, and an error blocks \uikey{Save}.
+A \menu{Units} entry that disagrees with the worked-out unit is only a warning, because
+an index like \texttt{cape * srh01 / 1e5} is legitimately dimensionless to the person who
+wrote it; leave \menu{Units} blank and the worked-out unit is used. A model that lacks a
+level the formula names is refused the way a built-in chart on that level would be. Your
+products are kept beside your presets, and editing one retires the frames drawn from
+its old definition.
 
 \section{Visibility, ceiling and flight category}
 \label{sec:visibility}

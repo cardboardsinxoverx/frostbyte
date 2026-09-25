@@ -118,6 +118,8 @@ git -c core.autocrlf=false archive -o app.tar HEAD
 tar -xf app.tar -C build\FrostByte\app
 Remove-Item app.tar
 tar -xf fb-env.tar -C build\FrostByte\env
+& "$PSScriptRoot\make_app_exe.ps1" -EnvDir build\FrostByte\env `
+    -Icon icons\app\frostbyte.ico -Version (Get-Content VERSION -Raw)
 Copy-Item packaging\windows\launch.bat       build\FrostByte\
 Copy-Item packaging\windows\finalize_env.bat  build\FrostByte\
 

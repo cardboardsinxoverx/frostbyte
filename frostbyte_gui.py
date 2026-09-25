@@ -23,10 +23,12 @@ import os
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
 _fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
-while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
     _fb_root = _os.path.dirname(_fb_root)
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
 import fb_paths
 
 # The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
@@ -51,6 +53,22 @@ if __name__ == "__main__" and fb_watchdog is not None:
         fb_watchdog.install_early()
     except Exception as _wd_err:
         print(f"[FrostByte] diagnostics unavailable: {_wd_err}", file=_sys.stderr)
+
+# Every helper this app starts carries its pid in the environment, however
+# detached it gets (fb_warm and llama-server leave the process tree on
+# purpose), so the exit path can end them all -- and this launch can end the
+# ones a crashed or killed app never stopped. Before anything is spawned.
+if __name__ == "__main__":
+    try:
+        import fb_owned as _fb_owned
+        _fb_owned.claim()
+        import threading as _thr
+        _thr.Thread(target=_fb_owned.sweep_orphans, name="fb-orphans",
+                    daemon=True).start()
+    except Exception as _own_err:
+        _fb_owned = None
+        print(f"[FrostByte] helper ownership unavailable: {_own_err}",
+              file=_sys.stderr)
 
 # Big allocations on their own mappings, so a freed frame raster goes back to
 # the OS instead of pinning the launcher's resident size at the session's
@@ -212,6 +230,43 @@ try:
 except Exception:
     fb_recipes = None
 try:
+    import fb_user_products
+except Exception:
+    fb_user_products = None
+
+# MY PRODUCTS (fb_user_products): formula charts the reader defined, listed
+# on the forecast Charts picker under their own group. The mark keeps a
+# reader's "850 mb Temperature" from ever colliding with the built-in label
+# of the same name in _FCST_CMD. Module-level, not methods, so the stand-in
+# hosts the tests build from WeatherLauncherApp's own methods (test_fan_rota,
+# test_codmodels_host) reach them without being told their names.
+USER_PRODUCT_MARK = "✎ "
+
+
+def user_fcst_items():
+    """{picker label: stored record} for every saved My Product."""
+    if fb_user_products is None:
+        return {}
+    try:
+        return {USER_PRODUCT_MARK + p["name"]: p
+                for p in fb_user_products.list_products()}
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def user_fcst_args(label):
+    """The options that follow forecast_maps' 'user' subcommand for a My
+    Products label, [] for any other label. --user-rev is the definition's
+    fingerprint: it goes into the fan / frame key, so an edited product is
+    a new chart rather than one answering from frames of the old recipe."""
+    rec = user_fcst_items().get(label) if str(label).startswith(
+        USER_PRODUCT_MARK) else None
+    if rec is None:
+        return []
+    return fb_user_products.command_args(rec)[1:]
+
+
+try:
     import fb_updates
 except Exception:
     fb_updates = None
@@ -344,14 +399,22 @@ for _wevar, _wecands in (
         ("lib", "qt6", "plugins", "platforms"),
         ("Library", "lib", "qt6", "plugins", "platforms"),
         ("Library", "plugins", "platforms"))),
+    # Windows: conda-forge's qt6-webengine 6.11 puts these under Library\lib
+    # and Library\share, the same shape as Linux; the Library\bin spellings
+    # matched nothing. Nothing was set, Qt searched the empty pip layout, and
+    # the installed .exe aborted at the first web view -- found by
+    # build-windows' launch check on 2026-09-24.
     ("QTWEBENGINEPROCESS_PATH", (
         ("lib", "qt6", "QtWebEngineProcess"),
+        ("Library", "lib", "qt6", "QtWebEngineProcess.exe"),
         ("Library", "bin", "QtWebEngineProcess.exe"))),
     ("QTWEBENGINE_RESOURCES_PATH", (
         ("share", "qt6", "resources"),
+        ("Library", "share", "qt6", "resources"),
         ("Library", "resources"))),
     ("QTWEBENGINE_LOCALES_PATH", (
         ("share", "qt6", "translations", "qtwebengine_locales"),
+        ("Library", "share", "qt6", "translations", "qtwebengine_locales"),
         ("Library", "translations", "qtwebengine_locales"))),
 ):
     if _wevar not in os.environ:
@@ -389,6 +452,7 @@ try:
     import fb_gpu as _fb_gpu
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
                           _fb_gpu.chromium_flags())
+    _fb_gpu.apply_gpu_env()
 except Exception:                                           # noqa: BLE001
     _fb_gpu = None
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
@@ -970,8 +1034,23 @@ class _UiPolish(QObject):
             return False
         try:
             if kind == self._POLISH:
-                if isinstance(obj, QComboBox):
-                    _style_combo_popup(obj)
+                if (isinstance(obj, QComboBox)
+                        and not obj.property("fbPopupStyled")):
+                    # A tick later, off the polish stack: swapping the item
+                    # delegate from inside the Polish event is what a
+                    # SIGSEGV in QStyleSheetStyle::polish was traced to.
+                    # On a timer PARENTED to the combo rather than a
+                    # singleShot closure: a combo Qt built in C++ (inside a
+                    # file or color dialog) dies without telling sip, so
+                    # sip.isdeleted cannot see it go -- and a timer that is
+                    # its child dies with it instead of firing into it. The
+                    # slot is a method of this long-lived filter, not a
+                    # lambda: a lambda holding the timer's wrapper is a
+                    # cycle the garbage collector clears before it fires.
+                    t = QTimer(obj)
+                    t.setSingleShot(True)
+                    t.timeout.connect(self._style_polished_combo)
+                    t.start(0)
             elif (self.enabled and isinstance(obj, QPushButton)
                   and obj.isEnabled()
                   and ev.button() == Qt.MouseButton.LeftButton
@@ -981,6 +1060,20 @@ class _UiPolish(QObject):
         except Exception:                                      # noqa: BLE001
             pass           # decoration must never cost a click
         return False
+
+    def _style_polished_combo(self):
+        """The deferred half of the Polish branch: the timer that fired is
+        a child of the combo it was armed for."""
+        t = self.sender()
+        if t is None:
+            return
+        cb = t.parent()
+        t.deleteLater()
+        if isinstance(cb, QComboBox):
+            try:
+                _style_combo_popup(cb)
+            except Exception:                                  # noqa: BLE001
+                pass
 
     @classmethod
     def install(cls, app):
@@ -1847,6 +1940,8 @@ PLAIN_ENGLISH = {
     "Dust Optical Depth (NASA GEOS)": "How much dust is overhead through the whole column \u2014 the haze a satellite and the sun see (Saharan dust crossing the Atlantic shows here).",
     "Winter Storm Severity (Day 1)": "WPC's Winter Storm Severity Index: not how much snow, but how much disruption \u2014 snow, ice and wind weighed against where people live. Blank outside winter.",
     "Winter Storm Severity (Days 1-3)": "The worst winter-storm impact WPC expects anywhere in the next three days.",
+    "Precip Amounts: 24 Hours (CoCoRaHS + METAR)": "This morning's 24-hour rain totals with the numbers written in: every CoCoRaHS volunteer gauge plus every airport's 12Z METAR 24-hour group, as many amounts as fit without overlapping, heaviest first.",
+    "Gauge Precip: Last 24 Hours (CoCoRaHS)": "Every CoCoRaHS volunteer's rain gauge from this morning's reading, station by station: what fell in the 24 hours to about 7 AM local.",
     "Gauge Precip: Last 7 Days": "How much rain and melted snow the gauges actually measured over the last week.",
     "Gauge Precip: Last 30 Days": "Measured precipitation over the last 30 days.",
     "Gauge Precip: Last 90 Days": "Measured precipitation over the last 90 days \u2014 the season so far.",
@@ -1880,6 +1975,8 @@ PLAIN_ENGLISH = {
     "500 mb Wind Speed": "Winds halfway up the atmosphere — the steering flow for storm systems.",
     "500 mb Relative Vorticity": "Spin in the mid-atmosphere — troughs, ridges and storm-system energy.",
     "500 mb Water Vapor & Vorticity": "Mid-level moisture and spin together — the satellite water-vapor picture.",
+    "500 mb Vorticity & Upper-Level WV (6.2 µm)": "The 500 mb spin over the UPPER water-vapor band (6.2 µm): moisture and dry slots high up, around 300-350 mb.",
+    "500 mb Vorticity & Low-Level WV (7.3 µm)": "The 500 mb spin over the LOWER water-vapor band (7.3 µm): moisture and dry air in the mid-levels, around 600-700 mb.",
     "500 mb Relative Humidity": "Humidity halfway up the atmosphere.",
     "300 mb Wind Speed": "Jet-stream-level winds high up (~30,000 ft) — the jet stream.",
     "300 mb Divergence/Convergence": "Where air spreads out high up (lift, favors storms) or piles up (sinking).",
@@ -1905,6 +2002,7 @@ PLAIN_ENGLISH = {
     "MU CAPE / Eff Shear": "Instability and shear together — a severe-storm ingredients combo.",
     "ML CAPE / Eff Shear": "Realistic instability and shear together for severe potential.",
     "SB CAPE / 0-6km Shear": "Surface instability and deep shear — supercell ingredients at a glance.",
+    "200-850 mb Deep-Layer Shear": "Wind change between the upper and lower atmosphere — low shear (green) lets tropical storms grow, high shear (red) tears them apart.",
     "Tropo Ducting (VHF/UHF)": "Where the air will bend VHF/UHF radio and TV signals far beyond normal range (ham radio tropo).",
     # ---- Outlooks ----
     "SPC Convective Outlook (Day 1)": "Today's official severe-thunderstorm risk map from the Storm Prediction Center.",
@@ -2182,10 +2280,10 @@ SPECIALTY_SUBTAB_HINTS = {
                 "not a re-rendered product — and sends it to the Preview "
                 "tab, where \U0001f4be Save files it.",
     "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
-                "model forecast) and model cross-sections along a route.",
-    "Meteograms": "Meteograms — time series for one point: observed history, model "
-                  "forecast, GEFS ensemble plumes, and the wind-rose "
-                  "climatology for a station.",
+                "model forecast), model cross-sections along a route, the "
+                "AIR/SIGMET hazard map, and one station along the clock: "
+                "observed history, model forecast, GEFS ensemble plumes and "
+                "the wind-rose climatology.",
     "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
                      "disc, space weather and HF propagation.",
     "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
@@ -2377,318 +2475,322 @@ def _emoji_icon(ch, px=18):
 
 # --- Configuration (identical to the CTk version) ---------------------------
 SCRIPT_FILES = {
-    "ga_wx": "state maps/ga_wx_old.py",
-    "ga_spc": "state maps/ga_spc.py",
-    "ga_wwa": "state maps/ga_wwa.py",
+    "ga_wx": "state_maps/ga_wx_old.py",
+    "ga_spc": "state_maps/ga_spc.py",
+    "ga_wwa": "state_maps/ga_wwa.py",
     # State Mesoscale Discussions (SPC MCDs + WPC MPDs), framed on the state.
-    "ga_md": "state maps/ga_md.py",
-    "al_md": "state maps/al_md.py",
-    "fl_md": "state maps/fl_md.py",
-    "la_md": "state maps/la_md.py",
-    "ms_md": "state maps/ms_md.py",
-    "pa_md": "state maps/pa_md.py",
-    "tn_md": "state maps/tn_md.py",
-    "sc_md": "state maps/sc_md.py",
-    "nc_md": "state maps/nc_md.py",
+    "ga_md": "state_maps/ga_md.py",
+    "al_md": "state_maps/al_md.py",
+    "fl_md": "state_maps/fl_md.py",
+    "la_md": "state_maps/la_md.py",
+    "ms_md": "state_maps/ms_md.py",
+    "pa_md": "state_maps/pa_md.py",
+    "tn_md": "state_maps/tn_md.py",
+    "sc_md": "state_maps/sc_md.py",
+    "nc_md": "state_maps/nc_md.py",
     # State surface visibility / flight category -- the fog chart.
     # Shared state_vis implementation; one thin wrapper per state.
-    "ga_vis": "state maps/ga_vis.py",
-    "fl_vis": "state maps/fl_vis.py",
-    "al_vis": "state maps/al_vis.py",
-    "ms_vis": "state maps/ms_vis.py",
-    "la_vis": "state maps/la_vis.py",
-    "pa_vis": "state maps/pa_vis.py",
-    "tn_vis": "state maps/tn_vis.py",
-    "sc_vis": "state maps/sc_vis.py",
-    "nc_vis": "state maps/nc_vis.py",
-    "ar_vis": "state maps/ar_vis.py",
-    "ca_vis": "state maps/ca_vis.py",
-    "co_vis": "state maps/co_vis.py",
-    "il_vis": "state maps/il_vis.py",
-    "ia_vis": "state maps/ia_vis.py",
-    "ks_vis": "state maps/ks_vis.py",
-    "mn_vis": "state maps/mn_vis.py",
-    "mo_vis": "state maps/mo_vis.py",
-    "mt_vis": "state maps/mt_vis.py",
-    "ne_vis": "state maps/ne_vis.py",
-    "oh_vis": "state maps/oh_vis.py",
-    "ok_vis": "state maps/ok_vis.py",
-    "tx_vis": "state maps/tx_vis.py",
-    "va_vis": "state maps/va_vis.py",
-    "wv_vis": "state maps/wv_vis.py",
+    "ga_vis": "state_maps/ga_vis.py",
+    "fl_vis": "state_maps/fl_vis.py",
+    "al_vis": "state_maps/al_vis.py",
+    "ms_vis": "state_maps/ms_vis.py",
+    "la_vis": "state_maps/la_vis.py",
+    "pa_vis": "state_maps/pa_vis.py",
+    "tn_vis": "state_maps/tn_vis.py",
+    "sc_vis": "state_maps/sc_vis.py",
+    "nc_vis": "state_maps/nc_vis.py",
+    "ar_vis": "state_maps/ar_vis.py",
+    "ca_vis": "state_maps/ca_vis.py",
+    "co_vis": "state_maps/co_vis.py",
+    "il_vis": "state_maps/il_vis.py",
+    "ia_vis": "state_maps/ia_vis.py",
+    "ks_vis": "state_maps/ks_vis.py",
+    "mn_vis": "state_maps/mn_vis.py",
+    "mo_vis": "state_maps/mo_vis.py",
+    "mt_vis": "state_maps/mt_vis.py",
+    "ne_vis": "state_maps/ne_vis.py",
+    "oh_vis": "state_maps/oh_vis.py",
+    "ok_vis": "state_maps/ok_vis.py",
+    "tx_vis": "state_maps/tx_vis.py",
+    "va_vis": "state_maps/va_vis.py",
+    "wv_vis": "state_maps/wv_vis.py",
     # State cloud ceiling / flight category. Shares state_flightcat
     # with the visibility chart; one thin wrapper per state.
-    "ga_ceil": "state maps/ga_ceil.py",
-    "fl_ceil": "state maps/fl_ceil.py",
-    "al_ceil": "state maps/al_ceil.py",
-    "ms_ceil": "state maps/ms_ceil.py",
-    "la_ceil": "state maps/la_ceil.py",
-    "pa_ceil": "state maps/pa_ceil.py",
-    "tn_ceil": "state maps/tn_ceil.py",
-    "sc_ceil": "state maps/sc_ceil.py",
-    "nc_ceil": "state maps/nc_ceil.py",
-    "ar_ceil": "state maps/ar_ceil.py",
-    "ca_ceil": "state maps/ca_ceil.py",
-    "co_ceil": "state maps/co_ceil.py",
-    "il_ceil": "state maps/il_ceil.py",
-    "ia_ceil": "state maps/ia_ceil.py",
-    "ks_ceil": "state maps/ks_ceil.py",
-    "mn_ceil": "state maps/mn_ceil.py",
-    "mo_ceil": "state maps/mo_ceil.py",
-    "mt_ceil": "state maps/mt_ceil.py",
-    "ne_ceil": "state maps/ne_ceil.py",
-    "oh_ceil": "state maps/oh_ceil.py",
-    "ok_ceil": "state maps/ok_ceil.py",
-    "tx_ceil": "state maps/tx_ceil.py",
-    "va_ceil": "state maps/va_ceil.py",
-    "wv_ceil": "state maps/wv_ceil.py",
+    "ga_ceil": "state_maps/ga_ceil.py",
+    "fl_ceil": "state_maps/fl_ceil.py",
+    "al_ceil": "state_maps/al_ceil.py",
+    "ms_ceil": "state_maps/ms_ceil.py",
+    "la_ceil": "state_maps/la_ceil.py",
+    "pa_ceil": "state_maps/pa_ceil.py",
+    "tn_ceil": "state_maps/tn_ceil.py",
+    "sc_ceil": "state_maps/sc_ceil.py",
+    "nc_ceil": "state_maps/nc_ceil.py",
+    "ar_ceil": "state_maps/ar_ceil.py",
+    "ca_ceil": "state_maps/ca_ceil.py",
+    "co_ceil": "state_maps/co_ceil.py",
+    "il_ceil": "state_maps/il_ceil.py",
+    "ia_ceil": "state_maps/ia_ceil.py",
+    "ks_ceil": "state_maps/ks_ceil.py",
+    "mn_ceil": "state_maps/mn_ceil.py",
+    "mo_ceil": "state_maps/mo_ceil.py",
+    "mt_ceil": "state_maps/mt_ceil.py",
+    "ne_ceil": "state_maps/ne_ceil.py",
+    "oh_ceil": "state_maps/oh_ceil.py",
+    "ok_ceil": "state_maps/ok_ceil.py",
+    "tx_ceil": "state_maps/tx_ceil.py",
+    "va_ceil": "state_maps/va_ceil.py",
+    "wv_ceil": "state_maps/wv_ceil.py",
     # State WPC Excessive Rainfall Outlook. One script per state; the day
     # (1/2/3) rides in as --day, the way the WWA split uses --non-convective.
-    "ga_wpc": "state maps/ga_wpc.py",
-    "al_wpc": "state maps/al_wpc.py",
-    "fl_wpc": "state maps/fl_wpc.py",
-    "la_wpc": "state maps/la_wpc.py",
-    "ms_wpc": "state maps/ms_wpc.py",
-    "pa_wpc": "state maps/pa_wpc.py",
-    "tn_wpc": "state maps/tn_wpc.py",
-    "sc_wpc": "state maps/sc_wpc.py",
-    "nc_wpc": "state maps/nc_wpc.py",
-    "al_wx": "state maps/al_wx.py",
-    "fl_wx": "state maps/fl_wx.py",
-    "fl_spc": "state maps/fl_spc.py",
-    "fl_wwa": "state maps/fl_wwa.py",
-    "fl_ndfd_fcst": "state maps/fl_wx_fcst.py",
-    "la_spc": "state maps/la_spc.py",
-    "la_wwa": "state maps/la_wwa.py",
-    "la_ndfd_fcst": "state maps/la_wx_fcst.py",
-    "ms_spc": "state maps/ms_spc.py",
-    "ms_wwa": "state maps/ms_wwa.py",
-    "ms_ndfd_fcst": "state maps/ms_wx_fcst.py",
-    "al_spc": "state maps/al_spc.py",
-    "al_wwa": "state maps/al_wwa.py",
-    "al_ndfd_fcst": "state maps/al_wx_fcst.py",
-    "la_wx": "state maps/la_wx.py",
-    "ms_wx": "state maps/ms_wx.py",
-    "pa_wx": "state maps/pa_wx.py",
-    "pa_spc": "state maps/pa_spc.py",
-    "pa_wwa": "state maps/pa_wwa.py",
-    "pa_ndfd_fcst": "state maps/pa_wx_fcst.py",
-    "tn_wx": "state maps/tn_wx.py",
-    "tn_spc": "state maps/tn_spc.py",
-    "tn_wwa": "state maps/tn_wwa.py",
-    "tn_ndfd_fcst": "state maps/tn_wx_fcst.py",
-    "sc_wx": "state maps/sc_wx.py",
-    "sc_spc": "state maps/sc_spc.py",
-    "sc_wwa": "state maps/sc_wwa.py",
-    "sc_ndfd_fcst": "state maps/sc_wx_fcst.py",
-    "nc_wx": "state maps/nc_wx.py",
-    "nc_spc": "state maps/nc_spc.py",
-    "nc_wwa": "state maps/nc_wwa.py",
-    "nc_ndfd_fcst": "state maps/nc_wx_fcst.py",
+    "ga_wpc": "state_maps/ga_wpc.py",
+    "al_wpc": "state_maps/al_wpc.py",
+    "fl_wpc": "state_maps/fl_wpc.py",
+    "la_wpc": "state_maps/la_wpc.py",
+    "ms_wpc": "state_maps/ms_wpc.py",
+    "pa_wpc": "state_maps/pa_wpc.py",
+    "tn_wpc": "state_maps/tn_wpc.py",
+    "sc_wpc": "state_maps/sc_wpc.py",
+    "nc_wpc": "state_maps/nc_wpc.py",
+    "al_wx": "state_maps/al_wx.py",
+    "fl_wx": "state_maps/fl_wx.py",
+    "fl_spc": "state_maps/fl_spc.py",
+    "fl_wwa": "state_maps/fl_wwa.py",
+    "fl_ndfd_fcst": "state_maps/fl_wx_fcst.py",
+    "la_spc": "state_maps/la_spc.py",
+    "la_wwa": "state_maps/la_wwa.py",
+    "la_ndfd_fcst": "state_maps/la_wx_fcst.py",
+    "ms_spc": "state_maps/ms_spc.py",
+    "ms_wwa": "state_maps/ms_wwa.py",
+    "ms_ndfd_fcst": "state_maps/ms_wx_fcst.py",
+    "al_spc": "state_maps/al_spc.py",
+    "al_wwa": "state_maps/al_wwa.py",
+    "al_ndfd_fcst": "state_maps/al_wx_fcst.py",
+    "la_wx": "state_maps/la_wx.py",
+    "ms_wx": "state_maps/ms_wx.py",
+    "pa_wx": "state_maps/pa_wx.py",
+    "pa_spc": "state_maps/pa_spc.py",
+    "pa_wwa": "state_maps/pa_wwa.py",
+    "pa_ndfd_fcst": "state_maps/pa_wx_fcst.py",
+    "tn_wx": "state_maps/tn_wx.py",
+    "tn_spc": "state_maps/tn_spc.py",
+    "tn_wwa": "state_maps/tn_wwa.py",
+    "tn_ndfd_fcst": "state_maps/tn_wx_fcst.py",
+    "sc_wx": "state_maps/sc_wx.py",
+    "sc_spc": "state_maps/sc_spc.py",
+    "sc_wwa": "state_maps/sc_wwa.py",
+    "sc_ndfd_fcst": "state_maps/sc_wx_fcst.py",
+    "nc_wx": "state_maps/nc_wx.py",
+    "nc_spc": "state_maps/nc_spc.py",
+    "nc_wwa": "state_maps/nc_wwa.py",
+    "nc_ndfd_fcst": "state_maps/nc_wx_fcst.py",
     # City 7-day broadcast posters (shared engine lives in 7dayrome.py;
     # 7dayjax.py is a thin --city jax launcher of the same renderer).
     # Canonical entry: the shared engine, driven by --city from fb_cities. This
     # is what the GUI launches, so a new city needs no new file and no new key.
-    "city7day": "state maps/7dayrome.py",
+    "city7day": "state_maps/7dayrome.py",
     # The original per-city launchers. Kept because they are shipped filenames
     # people may have scripted against; nothing in the GUI routes through them.
-    "city7day_rome": "state maps/7dayrome.py",
-    "city7day_jax": "state maps/7dayjax.py",
-    "city7day_biloxi": "state maps/7daybiloxi.py",
-    "city7day_atlanta": "state maps/7dayatlanta.py",
-    "city7day_savannah": "state maps/7daysavannah.py",
+    "city7day_rome": "state_maps/7dayrome.py",
+    "city7day_jax": "state_maps/7dayjax.py",
+    "city7day_biloxi": "state_maps/7daybiloxi.py",
+    "city7day_atlanta": "state_maps/7dayatlanta.py",
+    "city7day_savannah": "state_maps/7daysavannah.py",
     # Daily climate report — gauge-style NWS CLI posters, selectable by state
     # (one poster per CLI site; station catalog in fb_cli_stations.py).
-    "climate_report": "climate_report.py",
+    "climate_report": "products/climate_report.py",
     # Ported to the current suite (same base map, header and station cards as
     # GA/FL/AL/MS/LA), each with its full split suite: surface map, SPC outlook,
     # WWA alerts and NDFD forecast. Built by scripts/state_port — see the README
     # there before adding another, three of the state-specific fields fail
     # silently rather than raising.
-    "tx_wx": "state maps/tx_wx.py",
-    "tx_spc": "state maps/tx_spc.py",
-    "tx_wwa": "state maps/tx_wwa.py",
-    "tx_ndfd_fcst": "state maps/tx_wx_fcst.py",
-    "ca_wx": "state maps/ca_wx.py",
-    "ca_spc": "state maps/ca_spc.py",
-    "ca_wwa": "state maps/ca_wwa.py",
-    "ca_ndfd_fcst": "state maps/ca_wx_fcst.py",
-    "mt_wx": "state maps/mt_wx.py",
-    "mt_spc": "state maps/mt_spc.py",
-    "mt_wwa": "state maps/mt_wwa.py",
-    "mt_ndfd_fcst": "state maps/mt_wx_fcst.py",
-    "mn_wx": "state maps/mn_wx.py",
-    "mn_spc": "state maps/mn_spc.py",
-    "mn_wwa": "state maps/mn_wwa.py",
-    "mn_ndfd_fcst": "state maps/mn_wx_fcst.py",
-    "ok_wx": "state maps/ok_wx.py",
-    "ok_spc": "state maps/ok_spc.py",
-    "ok_wwa": "state maps/ok_wwa.py",
-    "ok_ndfd_fcst": "state maps/ok_wx_fcst.py",
-    "va_wx": "state maps/va_wx.py",
-    "va_spc": "state maps/va_spc.py",
-    "va_wwa": "state maps/va_wwa.py",
-    "va_ndfd_fcst": "state maps/va_wx_fcst.py",
-    "wv_wx": "state maps/wv_wx.py",
-    "wv_spc": "state maps/wv_spc.py",
-    "wv_wwa": "state maps/wv_wwa.py",
-    "wv_ndfd_fcst": "state maps/wv_wx_fcst.py",
-    "ks_wx": "state maps/ks_wx.py",
-    "ks_spc": "state maps/ks_spc.py",
-    "ks_wwa": "state maps/ks_wwa.py",
-    "ks_ndfd_fcst": "state maps/ks_wx_fcst.py",
-    "ne_wx": "state maps/ne_wx.py",
-    "ne_spc": "state maps/ne_spc.py",
-    "ne_wwa": "state maps/ne_wwa.py",
-    "ne_ndfd_fcst": "state maps/ne_wx_fcst.py",
-    "co_wx": "state maps/co_wx.py",
-    "co_spc": "state maps/co_spc.py",
-    "co_wwa": "state maps/co_wwa.py",
-    "co_ndfd_fcst": "state maps/co_wx_fcst.py",
-    "mo_wx": "state maps/mo_wx.py",
-    "mo_spc": "state maps/mo_spc.py",
-    "mo_wwa": "state maps/mo_wwa.py",
-    "mo_ndfd_fcst": "state maps/mo_wx_fcst.py",
-    "ar_wx": "state maps/ar_wx.py",
-    "ar_spc": "state maps/ar_spc.py",
-    "ar_wwa": "state maps/ar_wwa.py",
-    "ar_ndfd_fcst": "state maps/ar_wx_fcst.py",
-    "ia_wx": "state maps/ia_wx.py",
-    "ia_spc": "state maps/ia_spc.py",
-    "ia_wwa": "state maps/ia_wwa.py",
-    "ia_ndfd_fcst": "state maps/ia_wx_fcst.py",
-    "il_wx": "state maps/il_wx.py",
-    "il_spc": "state maps/il_spc.py",
-    "il_wwa": "state maps/il_wwa.py",
-    "il_ndfd_fcst": "state maps/il_wx_fcst.py",
-    "oh_wx": "state maps/oh_wx.py",
-    "oh_spc": "state maps/oh_spc.py",
-    "oh_wwa": "state maps/oh_wwa.py",
-    "oh_ndfd_fcst": "state maps/oh_wx_fcst.py",
-    "tx_md": "state maps/tx_md.py",
-    "tx_wpc": "state maps/tx_wpc.py",
-    "ca_md": "state maps/ca_md.py",
-    "ca_wpc": "state maps/ca_wpc.py",
-    "mt_md": "state maps/mt_md.py",
-    "mt_wpc": "state maps/mt_wpc.py",
-    "mn_md": "state maps/mn_md.py",
-    "mn_wpc": "state maps/mn_wpc.py",
-    "ok_md": "state maps/ok_md.py",
-    "ok_wpc": "state maps/ok_wpc.py",
-    "va_md": "state maps/va_md.py",
-    "va_wpc": "state maps/va_wpc.py",
-    "wv_md": "state maps/wv_md.py",
-    "wv_wpc": "state maps/wv_wpc.py",
-    "ks_md": "state maps/ks_md.py",
-    "ks_wpc": "state maps/ks_wpc.py",
-    "ne_md": "state maps/ne_md.py",
-    "ne_wpc": "state maps/ne_wpc.py",
-    "co_md": "state maps/co_md.py",
-    "co_wpc": "state maps/co_wpc.py",
-    "mo_md": "state maps/mo_md.py",
-    "mo_wpc": "state maps/mo_wpc.py",
-    "ar_md": "state maps/ar_md.py",
-    "ar_wpc": "state maps/ar_wpc.py",
-    "ia_md": "state maps/ia_md.py",
-    "ia_wpc": "state maps/ia_wpc.py",
-    "il_md": "state maps/il_md.py",
-    "il_wpc": "state maps/il_wpc.py",
-    "oh_md": "state maps/oh_md.py",
-    "oh_wpc": "state maps/oh_wpc.py",
-    "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
-    "atl_maps": "atl_weather_maps.py",
-    "conus_maps": "weather_maps.py",
-    "eu_maps": "eu_weather_maps.py",
-    "au_maps": "au_weather_maps.py",
-    "wpac_maps": "weather_maps_wpac.py",
-    "epac_maps": "epac_weather_maps.py",
-    "cpac_maps": "cpac_weather_maps.py",
+    "tx_wx": "state_maps/tx_wx.py",
+    "tx_spc": "state_maps/tx_spc.py",
+    "tx_wwa": "state_maps/tx_wwa.py",
+    "tx_ndfd_fcst": "state_maps/tx_wx_fcst.py",
+    "ca_wx": "state_maps/ca_wx.py",
+    "ca_spc": "state_maps/ca_spc.py",
+    "ca_wwa": "state_maps/ca_wwa.py",
+    "ca_ndfd_fcst": "state_maps/ca_wx_fcst.py",
+    "mt_wx": "state_maps/mt_wx.py",
+    "mt_spc": "state_maps/mt_spc.py",
+    "mt_wwa": "state_maps/mt_wwa.py",
+    "mt_ndfd_fcst": "state_maps/mt_wx_fcst.py",
+    "mn_wx": "state_maps/mn_wx.py",
+    "mn_spc": "state_maps/mn_spc.py",
+    "mn_wwa": "state_maps/mn_wwa.py",
+    "mn_ndfd_fcst": "state_maps/mn_wx_fcst.py",
+    "ok_wx": "state_maps/ok_wx.py",
+    "ok_spc": "state_maps/ok_spc.py",
+    "ok_wwa": "state_maps/ok_wwa.py",
+    "ok_ndfd_fcst": "state_maps/ok_wx_fcst.py",
+    "va_wx": "state_maps/va_wx.py",
+    "va_spc": "state_maps/va_spc.py",
+    "va_wwa": "state_maps/va_wwa.py",
+    "va_ndfd_fcst": "state_maps/va_wx_fcst.py",
+    "wv_wx": "state_maps/wv_wx.py",
+    "wv_spc": "state_maps/wv_spc.py",
+    "wv_wwa": "state_maps/wv_wwa.py",
+    "wv_ndfd_fcst": "state_maps/wv_wx_fcst.py",
+    "ks_wx": "state_maps/ks_wx.py",
+    "ks_spc": "state_maps/ks_spc.py",
+    "ks_wwa": "state_maps/ks_wwa.py",
+    "ks_ndfd_fcst": "state_maps/ks_wx_fcst.py",
+    "ne_wx": "state_maps/ne_wx.py",
+    "ne_spc": "state_maps/ne_spc.py",
+    "ne_wwa": "state_maps/ne_wwa.py",
+    "ne_ndfd_fcst": "state_maps/ne_wx_fcst.py",
+    "co_wx": "state_maps/co_wx.py",
+    "co_spc": "state_maps/co_spc.py",
+    "co_wwa": "state_maps/co_wwa.py",
+    "co_ndfd_fcst": "state_maps/co_wx_fcst.py",
+    "mo_wx": "state_maps/mo_wx.py",
+    "mo_spc": "state_maps/mo_spc.py",
+    "mo_wwa": "state_maps/mo_wwa.py",
+    "mo_ndfd_fcst": "state_maps/mo_wx_fcst.py",
+    "ar_wx": "state_maps/ar_wx.py",
+    "ar_spc": "state_maps/ar_spc.py",
+    "ar_wwa": "state_maps/ar_wwa.py",
+    "ar_ndfd_fcst": "state_maps/ar_wx_fcst.py",
+    "ia_wx": "state_maps/ia_wx.py",
+    "ia_spc": "state_maps/ia_spc.py",
+    "ia_wwa": "state_maps/ia_wwa.py",
+    "ia_ndfd_fcst": "state_maps/ia_wx_fcst.py",
+    "il_wx": "state_maps/il_wx.py",
+    "il_spc": "state_maps/il_spc.py",
+    "il_wwa": "state_maps/il_wwa.py",
+    "il_ndfd_fcst": "state_maps/il_wx_fcst.py",
+    "oh_wx": "state_maps/oh_wx.py",
+    "oh_spc": "state_maps/oh_spc.py",
+    "oh_wwa": "state_maps/oh_wwa.py",
+    "oh_ndfd_fcst": "state_maps/oh_wx_fcst.py",
+    "tx_md": "state_maps/tx_md.py",
+    "tx_wpc": "state_maps/tx_wpc.py",
+    "ca_md": "state_maps/ca_md.py",
+    "ca_wpc": "state_maps/ca_wpc.py",
+    "mt_md": "state_maps/mt_md.py",
+    "mt_wpc": "state_maps/mt_wpc.py",
+    "mn_md": "state_maps/mn_md.py",
+    "mn_wpc": "state_maps/mn_wpc.py",
+    "ok_md": "state_maps/ok_md.py",
+    "ok_wpc": "state_maps/ok_wpc.py",
+    "va_md": "state_maps/va_md.py",
+    "va_wpc": "state_maps/va_wpc.py",
+    "wv_md": "state_maps/wv_md.py",
+    "wv_wpc": "state_maps/wv_wpc.py",
+    "ks_md": "state_maps/ks_md.py",
+    "ks_wpc": "state_maps/ks_wpc.py",
+    "ne_md": "state_maps/ne_md.py",
+    "ne_wpc": "state_maps/ne_wpc.py",
+    "co_md": "state_maps/co_md.py",
+    "co_wpc": "state_maps/co_wpc.py",
+    "mo_md": "state_maps/mo_md.py",
+    "mo_wpc": "state_maps/mo_wpc.py",
+    "ar_md": "state_maps/ar_md.py",
+    "ar_wpc": "state_maps/ar_wpc.py",
+    "ia_md": "state_maps/ia_md.py",
+    "ia_wpc": "state_maps/ia_wpc.py",
+    "il_md": "state_maps/il_md.py",
+    "il_wpc": "state_maps/il_wpc.py",
+    "oh_md": "state_maps/oh_md.py",
+    "oh_wpc": "state_maps/oh_wpc.py",
+    "ga_ndfd_fcst": "products/ga_wx_fcst.py",
+    "atl_maps": "engine/atl_weather_maps.py",
+    "conus_maps": "engine/weather_maps.py",
+    "eu_maps": "engine/eu_weather_maps.py",
+    "au_maps": "engine/au_weather_maps.py",
+    "wpac_maps": "engine/weather_maps_wpac.py",
+    "epac_maps": "engine/epac_weather_maps.py",
+    "cpac_maps": "engine/cpac_weather_maps.py",
     # GFS adapter for the US areas RAP cannot reach (Hawaii, Alaska,
     # Puerto Rico, and the whole-country overview). See us_weather_maps.py.
-    "us_maps": "us_weather_maps.py",
-    "mideast_maps": "mideast_weather_maps.py",
-    "antarctica_maps": "antarctica_weather_maps.py",
-    "antarctica_fcst": "antarctica_forecast_maps.py",
-    "antarctica_polar": "antarctica_polar.py",
-    "arctic_maps": "arctic_weather_maps.py",
-    "arctic_fcst": "arctic_forecast_maps.py",
-    "arctic_polar": "arctic_polar.py",
-    "space_wx": "space_wx.py",
-    "radio_hf": "radio_hf.py",
+    "us_maps": "engine/us_weather_maps.py",
+    "mideast_maps": "engine/mideast_weather_maps.py",
+    "antarctica_maps": "engine/antarctica_weather_maps.py",
+    "antarctica_fcst": "engine/antarctica_forecast_maps.py",
+    "antarctica_polar": "engine/antarctica_polar.py",
+    "arctic_maps": "engine/arctic_weather_maps.py",
+    "arctic_fcst": "engine/arctic_forecast_maps.py",
+    "arctic_polar": "engine/arctic_polar.py",
+    "space_wx": "products/space_wx.py",
+    "radio_hf": "products/radio_hf.py",
     # The Space & Astro tab's browser-side halves. Same feeds and same
     # colormaps as the two above; what changes is that the answer is a page
     # you can spin, scrub and query rather than a PNG. See fb_space_web.
-    "space_web": "fb_space_web.py",
-    "space_sky": "fb_space_sky.py",
-    "severe14": "severe_outlook.py",
-    "fcst_maps": "forecast_maps.py",
-    "trop_atl": "tropical_atl.py",
-    "trop_epac": "tropical_epac.py",
-    "trop_wpac": "tropical_wpac.py",
-    "preflight_wpac": "preflight_wpac.py",
-    "preflight_atl": "preflight_atl.py",
-    "meso_wpac": "meso_wpac.py",
-    "trop_outlook": "tropical_outlook_atl.py",
-    "trop_outlook_epac": "tropical_outlook_epac.py",
-    "trop_outlook_wpac": "tropical_outlook_wpac.py",
-    "atl_shear": "tropical_shear_atl.py",
-    "epac_shear": "tropical_shear_epac.py",
-    "wpac_shear": "tropical_shear_wpac.py",
-    "atl_sst_currents": "atl_sst_currents.py",
-    "epac_sst_currents": "epac_sst_currents.py",
-    "wpac_sst_currents": "wpac_sst_currents.py",
+    "space_web": "web/fb_space_web.py",
+    "space_sky": "web/fb_space_sky.py",
+    "severe14": "products/severe_outlook.py",
+    "fcst_maps": "engine/forecast_maps.py",
+    "trop_atl": "tropical/tropical_atl.py",
+    "trop_epac": "tropical/tropical_epac.py",
+    "trop_wpac": "tropical/tropical_wpac.py",
+    "preflight_wpac": "tropical/preflight_wpac.py",
+    "preflight_atl": "tropical/preflight_atl.py",
+    "meso_wpac": "tropical/meso_wpac.py",
+    "trop_outlook": "tropical/tropical_outlook_atl.py",
+    "trop_outlook_epac": "tropical/tropical_outlook_epac.py",
+    "trop_outlook_wpac": "tropical/tropical_outlook_wpac.py",
+    "atl_shear": "tropical/tropical_shear_atl.py",
+    "epac_shear": "tropical/tropical_shear_epac.py",
+    "wpac_shear": "tropical/tropical_shear_wpac.py",
+    "atl_sst_currents": "products/atl_sst_currents.py",
+    "epac_sst_currents": "products/epac_sst_currents.py",
+    "wpac_sst_currents": "products/wpac_sst_currents.py",
     # The basin environment set added 2026-09: the SST anomaly family, the
     # GFS/GEFS moisture-dust-steering charts, and ocean heat potential. One
     # script each, --basin for the window, so a fourth basin is an entry in
     # fb_tropchart.BASINS and not another three files.
-    "sst_anomaly": "sst_anomaly.py",
-    "tropical_env": "tropical_env.py",
-    "ocean_heat": "ocean_heat.py",
-    "gfswave_maps": "gfswave_maps.py",
-    "bathymetry": "bathymetry_maps.py",
-    "skewt": "skewt.py",
-    "astro": "astro.py",
-    "windrose": "windrose.py",
-    "cross_section": "cross_section.py",
-    "airsigmet": "airsigmet_map.py",
-    "sat": "sat.py",
-    "radar": "radar_mrms.py",
-    "radar_world": "radar_world.py",
-    "radar_nexrad": "radar_nexrad.py",
-    "main_cli": "frostbyte.py",
-    "fcst_meteogram": "forecast_meteogram.py",
-    "obs_meteogram": "obs_meteogram.py",
-    "gefs_plume": "gefs_plume_meteogram.py",
-    "climate_indices": "climate_indices.py",
-    "anomaly_maps": "anomaly_maps.py",
+    "sst_anomaly": "products/sst_anomaly.py",
+    "tropical_env": "tropical/tropical_env.py",
+    "ocean_heat": "products/ocean_heat.py",
+    "gfswave_maps": "products/gfswave_maps.py",
+    "bathymetry": "products/bathymetry_maps.py",
+    "skewt": "products/skewt.py",
+    "astro": "engine/astro.py",
+    "windrose": "products/windrose.py",
+    "cross_section": "products/cross_section.py",
+    "airsigmet": "products/airsigmet_map.py",
+    "sat": "engine/sat.py",
+    "radar": "engine/radar_mrms.py",
+    "radar_world": "engine/radar_world.py",
+    "radar_nexrad": "engine/radar_nexrad.py",
+    "nexrad_storms": "engine/nexrad_storms.py",
+    "main_cli": "products/frostbyte.py",
+    "fcst_meteogram": "products/forecast_meteogram.py",
+    "obs_meteogram": "products/obs_meteogram.py",
+    "gefs_plume": "products/gefs_plume_meteogram.py",
+    # ...and ECMWF's two ensembles, member by member (fb_ecmwf_ens)
+    "ecmwf_plume": "products/ecmwf_ens_plume.py",
+    "climate_indices": "products/climate_indices.py",
+    "anomaly_maps": "products/anomaly_maps.py",
     # CFSv2 seasonal outlooks — maps + Hovmoller (cfs_maps) and the ENSO plume
     # + point seasonal meteogram (cfs_plume); shared fetch layer in cfs_common.
-    "cfs_maps": "cfs_maps.py",
-    "cfs_plume": "cfs_plume.py",
-    "hydro_maps": "hydro_maps.py",
-    "snow_maps": "snow_maps.py",
+    "cfs_maps": "products/cfs_maps.py",
+    "cfs_plume": "products/cfs_plume.py",
+    "hydro_maps": "products/hydro_maps.py",
+    "snow_maps": "products/snow_maps.py",
     # What actually happened: NWS local storm reports, SPC's filtered
     # convective-day set and the damage surveys, as plates. The globe half
     # of the same data is fb_damage_globe, which the tab hosts rather than
     # spawns as a job.
-    "damage_reports": "damage_reports.py",
-    "gis_export": "gis_export.py",
-    "auto_briefing": "auto_briefing.py",
-    "locator": "locator_map.py",
-    "tc_diag": "tc_diagnostics.py",
-    "tc_ace": "tc_ace.py",
-    "tc_discussion": "tc_discussion.py",
+    "damage_reports": "products/damage_reports.py",
+    "gis_export": "products/gis_export.py",
+    "auto_briefing": "ai/auto_briefing.py",
+    "locator": "products/locator_map.py",
+    "tc_diag": "tropical/tc_diagnostics.py",
+    "mw_raw": "engine/mw_raw.py",
+    "tc_ace": "tropical/tc_ace.py",
+    "tc_discussion": "ai/tc_discussion.py",
     # Render-only path for an approved city discussion (--from-json); the
     # unreviewed path runs inside the poster script instead.
-    "city_discussion": "city_discussion.py",
-    "tc_recon": "tc_recon.py",
+    "city_discussion": "ai/city_discussion.py",
+    "tc_recon": "tropical/tc_recon.py",
     # Text products, marine observations and the feed-status board. Deliberately
     # a separate CLI from main_cli: frostbyte.py imports cartopy, geopandas and
     # matplotlib at module scope, which is four seconds of nothing before an
     # 8 KB forecast discussion can come back.
-    "wx_text": "wx_text.py",
-    "location_watch": "location_watch.py",
-    "adeck_watch": "adeck_watch.py",
+    "wx_text": "gui/wx_text.py",
+    "location_watch": "feeds/location_watch.py",
+    "adeck_watch": "feeds/adeck_watch.py",
 }
 
 # The subcommands that actually DRAW the boxology boxes, so _maybe_boxology
@@ -3652,7 +3754,10 @@ SUBH_LAST_H = 18
 #
 #   * mean-and-spread needs a model that posts a SPREAD file beside its mean
 #     (forecast_maps' idx_alt['spr'], or the GEPS's all-members file) -- the
-#     GEFS, the AIGEFS and the GEPS, and nothing else;
+#     GEFS, the AIGEFS and the GEPS -- or ECMWF's two ensembles, whose members
+#     are streamed into one (forecast_maps ecens / aifsens); those two alone
+#     also draw the charts COUNTED member by member, the 24-h QPF spread and
+#     the probabilities (ENS_MEMBER_CMDS), and nothing outside the group;
 #   * the paintballs need the MEMBERS of a convection-allowing ensemble,
 #     which in this app is the RRFS Ensemble alone.
 #
@@ -3694,7 +3799,9 @@ SUBH_LAST_H = 18
 WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
                 "sn6": 6, "sn12": 12, "sn24": 24,
                 "snk6": 6, "snk12": 12, "snk24": 24,
-                "tmax24": 24, "tmin24": 24, "hgtchg500": 12}
+                "tmax24": 24, "tmin24": 24, "hgtchg500": 12,
+                "spreadqpf": 24, "probqpf05": 24, "probqpf1": 24,
+                "probqpf2": 24}
 
 # --- and what a model simply has no road to --------------------------------
 # forecast_maps._unsupported_products() is where this is decided, off the
@@ -3849,6 +3956,16 @@ MODEL_CANNOT["GEFS Ensemble"] |= frozenset({"rh300"})
 for _m in ("ICON", "GDPS", "RDPS"):
     MODEL_CANNOT[_m] |= DUST_CMDS
 del _m
+# THE MET OFFICE'S GLOBAL MODEL, a row of its own because it splits every one
+# of the sets above differently. It is a global like the rest -- no profile
+# stack, no resolved convection -- and posts no ceiling. But it DOES post a
+# screen-level visibility and a 10 m gust, so the fog and gust charts draw;
+# its convective rain comes only as an instantaneous RATE, so there is no
+# convective total; and the dust pair is our gap, as on the three above
+# (forecast_maps _DUST_NO_KINDS). Checked against the bucket, 2026-09-24.
+MODEL_CANNOT["UKMET"] = (PARCEL_CMDS | LAYER_CAPE_CMDS | CAM_IMAGERY_CMDS
+                         | HRRR_FIELD_CMDS | CEIL_CMDS | CPRECIP_CMDS
+                         | DUST_CMDS)
 
 # THE SEASONAL MODEL, which ends up with the shortest gap list of any global
 # on this row -- not what a 1 degree model looks like from the outside. Three
@@ -3874,12 +3991,32 @@ del _m
 MODEL_CANNOT["CFS"] = (CAM_IMAGERY_CMDS | HRRR_FIELD_CMDS
                        | CEIL_CMDS | VIS_CMDS | GUST_CMDS | DUST_CMDS)
 
+# ECMWF'S TWO ENSEMBLES carry their deterministic twins' gaps (the IFS ENS
+# files have 10fg and no cp, the AIFS ENS files no 10fg -- checked against
+# the live indexes 2026-09-24), which is what the engine's table says and
+# what test_fan_rota pins. Moot in practice: both draw the Ensemble group's
+# charts and nothing else (ENS_MEMBER_MODELS below), and model_can_draw asks
+# that first.
+# The HREF's traits are the RRFS Ensemble's (a 3 km `cam`, no profile stack,
+# no ceiling road), so the engine's table gives it the same set. Moot in the
+# same way: model_can_draw asks HREF_CMDS first.
+MODEL_CANNOT["HREF"] = MODEL_CANNOT["RRFS Ensemble"]
+# The SREF is not a `cam` (no simulated radar or satellite), carries a
+# convective share of its rain, and has no profile stack or ceiling road:
+# the engine's table, mirrored. Moot too: model_can_draw asks SREF_CMDS and
+# the spread charts first.
+MODEL_CANNOT["SREF"] = (PARCEL_CMDS | LAYER_CAPE_CMDS | HRRR_FIELD_CMDS
+                        | CAM_IMAGERY_CMDS | CEIL_CMDS)
+MODEL_CANNOT["ECMWF Ensemble"] = MODEL_CANNOT["ECMWF"]
+MODEL_CANNOT["ECMWF AIFS Ensemble"] = MODEL_CANNOT["ECMWF AIFS"]
+
 # The order the refusal below offers models in: the blend first, because it
 # is the one entry that never has a gap, then the rest as the row lists them.
 FCST_MODEL_ORDER = ("FrostByte Blend", "GFS", "HRRR", "NAM 3km", "NAM",
-                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "NBM",
+                    "RRFS", "ECMWF", "ICON", "GDPS", "RDPS", "UKMET", "NBM",
                     "GEFS Ensemble", "GEPS Ensemble", "AIGFS", "AIGEFS",
-                    "ECMWF AIFS", "RRFS Ensemble",
+                    "ECMWF AIFS", "ECMWF Ensemble", "ECMWF AIFS Ensemble",
+                    "RRFS Ensemble", "HREF", "SREF",
                     # last: it reaches furthest of anything here and resolves
                     # least, so it is the model to offer once the others have
                     # run out rather than the one to reach for first.
@@ -3983,6 +4120,13 @@ GAP_WHY_PAIR = {
         "data posts that as separate rain and snow parts this suite does not "
         "read — the gap is ours as much as the feed's. Its total precip "
         "charts all draw.",
+    # ...and the UKMET, which posts its convective rain as an instantaneous
+    # rate and never as an accumulation. "Does not carry" would be untrue
+    # about it too.
+    ("cprecip", "UKMET"):
+        "{product} is a convective precipitation TOTAL, and the Met Office's "
+        "open data posts convective rain only as an instantaneous rate, "
+        "never accumulated. Its total precip charts all draw.",
     # THE ECMWF'S HABOOB is the one haboob gap that is not about the gust:
     # the IFS posts 10fg and its plain dust chart draws. What it has none of
     # is a reflectivity for the storm-proximity gate, which is what
@@ -4008,7 +4152,7 @@ _DUST_OURS = ("{product} is gated on the run's own surface gust, and the "
               "suite has no road to on that feed is the rest of the set the "
               "dust charts need beside it, so the gap is ours and not the "
               "model's.")
-for _m in ("ICON", "GDPS", "RDPS"):
+for _m in ("ICON", "GDPS", "RDPS", "UKMET"):
     for _c in DUST_CMDS:
         GAP_WHY_PAIR[(_c, _m)] = _DUST_OURS
 del _m, _c
@@ -4018,20 +4162,167 @@ def model_can_draw(subcommand, model):
     """May `subcommand` be asked of `model` at all? The predicate behind both
     halves of the refusal below — which models it offers, and whether there
     is anything to refuse — so the two can never disagree."""
+    if subcommand in HREF_CMDS:
+        return model == HREF_MODEL
+    if model == HREF_MODEL:
+        return False                 # NCEP's own ensemble products, or nothing
+    if subcommand in SREF_CMDS:
+        return model == SREF_MODEL
     if subcommand in ENS_SPREAD_CMDS:
         return model in ENS_SPREAD_MODELS
+    if model == SREF_MODEL:
+        return False                 # its own products and its spread, only
+    if subcommand in ENS_MEMBER_CMDS:
+        return model in ENS_MEMBER_MODELS
     if subcommand in ENS_CAM_CMDS:
         return model == ENS_CAM_MODEL
     if model == ENS_CAM_MODEL:
         return False                 # five runs drawn together, or nothing
+    if model in ENS_MEMBER_MODELS:
+        return False                 # the ensemble charts, or nothing
     return subcommand not in MODEL_CANNOT.get(model, ())
 
 ENS_SPREAD_CMDS = frozenset({"spread500", "spreadmslp", "spreadt850"})
 ENS_CAM_CMDS = frozenset({"ensrefc", "ensuh", "ensqpf", "ensgust"})
-# The model row's own labels: the three ensembles that post a spread, and the
-# one convection-allowing ensemble.
-ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS")
+# ...and the charts that are COUNTED member by member: the 24-h QPF mean and
+# spread (the spread of each member's own 24 hours, which no posted spread
+# file can give) and the probability charts. Only ECMWF's two ensembles, read
+# a member at a time off the open data (forecast_maps._ECENS_CMDS).
+ENS_MEMBER_CMDS = frozenset({"spreadqpf", "probqpf05", "probqpf1",
+                             "probqpf2", "probt32", "probt90", "probwind25",
+                             "probwind34"})
+# The model row's own labels: the ensembles that post (or, for ECMWF's, are
+# read into) a spread, the two that are read member by member, and the one
+# convection-allowing ensemble.
+ENS_SPREAD_MODELS = ("GEFS Ensemble", "GEPS Ensemble", "AIGEFS", "SREF",
+                     "ECMWF Ensemble", "ECMWF AIFS Ensemble")
+ENS_MEMBER_MODELS = ("ECMWF Ensemble", "ECMWF AIFS Ensemble")
 ENS_CAM_MODEL = "RRFS Ensemble"
+
+# THE HREF, which is the other storm-scale ensemble and the opposite shape to
+# the RRFS one: NCEP boils its ten members down itself, into mean, PMM, LPMM
+# and probability files, and every chart here is one record of one of them
+# (forecast_maps._HREF_FIELDS / _HREF_PROB). So it draws its own group and
+# nothing else, and its group draws on nothing else -- the same two-way rule
+# as the RRFS Ensemble's. Label -> subcommand, in the group's order; the
+# commands are pinned against the engine's by test_fan_rota.
+HREF_MODEL = "HREF"
+HREF_PRODUCTS = {
+    "HREF PMM Composite Reflectivity": "hrefrefc",
+    "HREF PMM 1-h QPF": "hrefpmm", "HREF PMM 3-h QPF": "hrefpmm3",
+    "HREF LPMM 1-h QPF": "hreflpmm", "HREF LPMM 3-h QPF": "hreflpmm3",
+    "HREF Mean 1-h QPF": "hrefavg", "HREF Mean 3-h QPF": "hrefavg3",
+    "HREF Mean 2 m Temperature": "hreft2m",
+    "HREF Mean 2 m Dewpoint": "hreftd2m",
+    "HREF Mean MLCAPE & CIN": "hrefcape",
+    "HREF Prob Reflectivity ≥ 40 dBZ": "hrefp_refc40",
+    "HREF Prob 1-h Max Reflectivity ≥ 50 dBZ": "hrefp_mxref50",
+    "HREF Prob Updraft Helicity ≥ 25": "hrefp_uh25",
+    "HREF Prob Updraft Helicity ≥ 75": "hrefp_uh75",
+    "HREF Prob Updraft Helicity ≥ 150": "hrefp_uh150",
+    "HREF Prob Echo Tops ≥ 40 kft": "hrefp_etop40",
+    "HREF Prob Updraft ≥ 20 m/s": "hrefp_uvv20",
+    "HREF Prob Lightning": "hrefp_ltng",
+    "HREF Prob MLCAPE ≥ 1000": "hrefp_cape1000",
+    "HREF Prob MLCAPE ≥ 2000": "hrefp_cape2000",
+    "HREF Prob 0-3 km SRH ≥ 200": "hrefp_srh200",
+    "HREF Prob 0-6 km Shear ≥ 40 kt": "hrefp_shr40",
+    "HREF Prob 2 m Dewpoint ≥ 60 °F": "hrefp_td60",
+    "HREF Prob PWAT ≥ 1.5 in": "hrefp_pw15",
+    "HREF Prob 1-h QPF ≥ 0.5 in": "hrefp_qpf1h05",
+    "HREF Prob 1-h QPF ≥ 1 in": "hrefp_qpf1h1",
+    "HREF Prob 3-h QPF ≥ 1 in": "hrefp_qpf3h1",
+    "HREF Prob 6-h QPF ≥ 2 in": "hrefp_qpf6h2",
+    "HREF Prob 24-h QPF ≥ 3 in": "hrefp_qpf24h3",
+    "HREF Prob 6-h Snow ≥ 3 in": "hrefp_sn6h3",
+    "HREF Prob Freezing Rain": "hrefp_fzra",
+    "HREF Prob Snow": "hrefp_snow",
+    "HREF Prob 10 m Wind ≥ 30 kt": "hrefp_wind30",
+    "HREF Prob 2 m Temp < 32 °F": "hrefp_frz",
+    "HREF Prob Visibility < 1 mi": "hrefp_vis1",
+    "HREF Prob Ceiling < 1000 ft": "hrefp_ceil1k",
+}
+HREF_CMDS = frozenset(HREF_PRODUCTS.values())
+# ...and WHEN they exist. The HREF posts no F000, so its fan starts at F001
+# (the engine's `first_fhr`); and a 3-h window ends only every third hour, a
+# 6-, 12- or 24-h one every sixth (forecast_maps._HREF_CADENCE), so those
+# fans step on that cadence whatever the Step box says -- the hours between
+# are hours no file answers. Each window also starts at its own width.
+FCST_FIRST_HOUR = {HREF_MODEL: 1}
+FAN_CADENCE = {"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
+               "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6, "hrefp_qpf24h3": 6,
+               "hrefp_sn6h3": 6}
+WINDOW_FLOOR.update({"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
+                     "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6,
+                     "hrefp_qpf24h3": 24, "hrefp_sn6h3": 6})
+
+# THE SREF, the HREF's elder: 26 members at 16 km, 3-hourly to F87 off the
+# 03/09/15/21Z runs, and the same shape -- NCEP's own mean, member-max,
+# spread and probability files, one record a chart (forecast_maps.
+# _SREF_FIELDS / _SREF_PROB). It draws its own group and, off its spread
+# file, the Ensemble group's three mean-and-spread charts; nothing else. Its
+# windows end at every one of its 3-hourly steps, so they have a floor and no
+# cadence of their own. Label -> subcommand; pinned by test_fan_rota.
+SREF_MODEL = "SREF"
+SREF_PRODUCTS = {
+    "SREF Mean 2 m Temperature": "sreft2m",
+    "SREF Mean 2 m Dewpoint": "sreftd2m",
+    "SREF Mean SBCAPE & CIN": "srefcape",
+    "SREF Mean 3-h QPF": "srefqpf3", "SREF Mean 6-h QPF": "srefqpf6",
+    "SREF Mean 12-h QPF": "srefqpf12", "SREF Mean 24-h QPF": "srefqpf24",
+    "SREF Wettest-Member 24-h QPF": "srefqpfmax24",
+    "SREF Mean 24-h Snowfall": "srefsnow24",
+    "SREF Prob 3-h QPF ≥ 0.01 in": "srefp_qpf3h01",
+    "SREF Prob 6-h QPF ≥ 0.5 in": "srefp_qpf6h05",
+    "SREF Prob 12-h QPF ≥ 1 in": "srefp_qpf12h1",
+    "SREF Prob 24-h QPF ≥ 1 in": "srefp_qpf24h1",
+    "SREF Prob 24-h QPF ≥ 2 in": "srefp_qpf24h2",
+    "SREF Prob 12-h Snow ≥ 1 in": "srefp_sn12h1",
+    "SREF Prob 24-h Snow ≥ 4 in": "srefp_sn24h4",
+    "SREF Prob 24-h Snow ≥ 8 in": "srefp_sn24h8",
+    "SREF Prob SBCAPE ≥ 1000": "srefp_cape1000",
+    "SREF Prob SBCAPE ≥ 2000": "srefp_cape2000",
+    "SREF Prob 0-3 km SRH ≥ 200": "srefp_srh200",
+    "SREF Prob Lifted Index ≤ −4": "srefp_li4",
+    "SREF Prob 10 m Wind ≥ 25 kt": "srefp_wind25",
+    "SREF Prob 10 m Wind ≥ 34 kt": "srefp_wind34",
+    "SREF Prob 2 m Temp < 32 °F": "srefp_frz",
+    "SREF Prob 850 mb Temp < 0 °C": "srefp_t850frz",
+    "SREF Prob Rain": "srefp_rain",
+    "SREF Prob Snow": "srefp_snow",
+    "SREF Prob Freezing Rain": "srefp_fzra",
+    "SREF Prob Sleet": "srefp_icep",
+    "SREF Prob Visibility < 1 mi": "srefp_vis1",
+    "SREF Prob Ceiling < 1000 ft": "srefp_ceil1k",
+    "SREF Prob Ceiling < 500 ft": "srefp_ceil500",
+}
+SREF_CMDS = frozenset(SREF_PRODUCTS.values())
+WINDOW_FLOOR.update({"srefqpf3": 3, "srefqpf6": 6, "srefqpf12": 12,
+                     "srefqpf24": 24, "srefqpfmax24": 24, "srefsnow24": 24,
+                     "srefp_qpf3h01": 3, "srefp_qpf6h05": 6,
+                     "srefp_qpf12h1": 12, "srefp_qpf24h1": 24,
+                     "srefp_qpf24h2": 24, "srefp_sn12h1": 12,
+                     "srefp_sn24h4": 24, "srefp_sn24h8": 24})
+
+# The Ensemble Plume row's own picker: label -> the ECMWF plume's --model, or
+# None for the GEFS plume. Module scope so a stand-in host can borrow
+# plume_command without the window.
+PLUME_MODELS = {"GEFS": None, "ECMWF ENS": "ifs", "AIFS ENS": "aifs-ens"}
+
+
+def plume_command(loc, hours, model="GEFS"):
+    """The argv for the plume row. The ECMWF plumes' Hours box means what
+    the GEFS one does, except that a lone horizon steps 12-hourly there
+    (ecmwf_ens_plume.plume_hours) -- the same number, half the download."""
+    sysn = PLUME_MODELS.get(model)
+    if sysn is None:
+        cmd = [sys.executable, SCRIPT_FILES["gefs_plume"], loc]
+    else:
+        cmd = [sys.executable, SCRIPT_FILES["ecmwf_plume"], loc,
+               "--model", sysn]
+    if hours:
+        cmd.extend(["--hours", hours])
+    return cmd
 
 
 def _name_list(names):
@@ -4058,11 +4349,57 @@ def model_product_gap(product, subcommand, model, region="CONUS"):
     own ideas about what a GFS frame can carry."""
     if region != "CONUS" and model in ("GFS", "FrostByte Blend"):
         return None
+    if subcommand in HREF_CMDS and model != HREF_MODEL:
+        return (f"{product} is one of NCEP's own HREF ensemble products — "
+                f"its mean, probability-matched mean and probability files. "
+                f"The {model} is not the HREF. Set the model to "
+                f"{HREF_MODEL}.")
+    if (model == HREF_MODEL and subcommand not in HREF_CMDS
+            # the other ensembles' charts: their own sentences, below
+            and subcommand not in (ENS_CAM_CMDS | ENS_SPREAD_CMDS
+                                   | ENS_MEMBER_CMDS)):
+        return (f"The {HREF_MODEL} is drawn from NCEP's own ensemble "
+                f"products, and this suite draws those — the HREF group's "
+                f"PMM, mean and probability charts. For {product} from one "
+                f"run, set the model to HRRR, RRFS or NAM 3km.")
+    if subcommand in SREF_CMDS and model != SREF_MODEL:
+        return (f"{product} is one of NCEP's own SREF ensemble products — "
+                f"its mean, member-maximum and probability files. The "
+                f"{model} is not the SREF. Set the model to {SREF_MODEL}.")
+    if (model == SREF_MODEL
+            and subcommand not in (SREF_CMDS | ENS_SPREAD_CMDS)
+            # the other ensembles' charts: their own sentences, below
+            and subcommand not in (ENS_CAM_CMDS | ENS_MEMBER_CMDS)):
+        return (f"The {SREF_MODEL} is drawn from NCEP's own ensemble "
+                f"products, and this suite draws those — the SREF group's "
+                f"mean and probability charts, and the Ensemble group's "
+                f"mean & spread. For {product} from one run, set the model "
+                f"to NAM, RDPS or GFS.")
     if subcommand in ENS_SPREAD_CMDS and model not in ENS_SPREAD_MODELS:
         return (f"{product} is an ensemble chart — the members' mean "
                 f"drawn over how far apart they are. The {model} is one "
                 f"forecast and posts no spread to fill under it. Set the "
                 f"model to {_name_list(ENS_SPREAD_MODELS)}.")
+    if subcommand in ENS_MEMBER_CMDS and model not in ENS_MEMBER_MODELS:
+        return (f"{product} is counted member by member, so it needs an "
+                f"ensemble's own members. The {model} "
+                + ("posts its mean and spread ready-made, and no members "
+                   "this suite reads" if model in ENS_SPREAD_MODELS
+                   else "is one forecast")
+                + f". Set the model to {_name_list(ENS_MEMBER_MODELS)}.")
+    det = "ECMWF AIFS" if "AIFS" in model else "ECMWF"
+    if (model in ENS_MEMBER_MODELS
+            and subcommand not in (ENS_SPREAD_CMDS | ENS_MEMBER_CMDS
+                                   | ENS_CAM_CMDS)
+            # ...and where the run beside it cannot draw it either, the
+            # general sentence below says why (their gaps are the same)
+            and model_can_draw(subcommand, det)):
+        return (f"The {model} is fifty-odd members read one at a time, and "
+                f"this suite draws them as the Ensemble group's charts — "
+                f"mean & spread and the probabilities. A {product} chart off "
+                f"the mean would be every field of every member, every "
+                f"frame. For {product} from one run, set the model to "
+                f"{det}.")
     if subcommand in ENS_CAM_CMDS and model != ENS_CAM_MODEL:
         return (f"{product} paints every member's own footprint, so it needs "
                 f"the members of a convection-allowing ensemble. The {model} "
@@ -4120,8 +4457,9 @@ US_OCONUS_SECTORS = {
 # Hawaii at the top of the list, which is what these sectors were added for).
 # Everything else in the model row is CONUS-gridded, and the engine refuses
 # it in words -- see forecast_maps._apply_sector.
-US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "GEFS Ensemble",
+US_OCONUS_MODELS = ("GFS", "ECMWF", "ICON", "GDPS", "UKMET", "GEFS Ensemble",
                     "GEPS Ensemble", "ECMWF AIFS", "AIGFS", "AIGEFS", "CFS",
+                    "ECMWF Ensemble", "ECMWF AIFS Ensemble",
                     "FrostByte Blend")
 # ...and the RRFS, on the three that are one of its domains. The overview
 # spans all four of them and matches none, so it stays global-model only.
@@ -4647,6 +4985,26 @@ class ScriptRunner(QObject):
 # imported once and called off-thread; its live figures are handed to the one
 # ProductWindow. Scripts without the hook fall back to the static subprocess.
 # ============================================================================
+def _meso_global_script():
+    """fb_meso_global's own file: the command line the global lanes run.
+    A function so a test can point the lane at a stub."""
+    return os.path.abspath(__import__("fb_meso_global").__file__)
+
+
+def _lane_error(tail):
+    """What a failed lane died of, from the last lines it wrote: the
+    exception's message without its type ("no field upstream", not
+    "RuntimeError: no field upstream"), as the in-process builds used to
+    report it. None when nothing it said looks like one."""
+    for line in reversed(tail or []):
+        line = line.strip()
+        m = re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception|Interrupt)\b:?\s*(.*)$",
+                     line)
+        if m:
+            return m.group(1) or line
+    return tail[-1].strip() if tail else None
+
+
 _PRODUCT_MODULES = {}
 
 
@@ -4716,15 +5074,41 @@ class ProductRenderWorker(QObject):
         # stdout redirect — interactive renders are user-driven and one at a time.)
         import io
         import contextlib
+        import threading
+
+        # ONLY THIS RENDER'S OUTPUT. The redirect is process-wide, so every
+        # other thread's print landed in this card too: a Sun Map run sat on
+        # a five-minute terrain fetch while its card filled with the tropical
+        # auto-build's narration and a fan's ECMWF downloads (Evan,
+        # 2026-09-22: "it started downloading ECMWF data for the sun map.
+        # w0t"). Threads that were already running when the render started --
+        # the Qt main thread, where the auto-build relays its lanes, and every
+        # rota -- are someone else's and go on to the terminal as they would
+        # have. This thread, and any the product starts for itself (a
+        # download pool), are the product's and still reach the card.
+        _others = ({t.ident for t in threading.enumerate()}
+                   - {threading.get_ident()})
 
         class _Tee(io.TextIOBase):
-            def __init__(self, emit):
+            def __init__(self, emit, orig):
                 self._emit = emit
+                self._orig = orig
 
             def write(self, s):
+                if threading.get_ident() in _others:
+                    try:
+                        return self._orig.write(s)
+                    except Exception:                          # noqa: BLE001
+                        return len(s)
                 if s:
                     self._emit(s)
                 return len(s)
+
+            def flush(self):
+                try:
+                    self._orig.flush()
+                except Exception:                              # noqa: BLE001
+                    pass
 
         def _keep(s):
             # Buffer as well as forward: an in-process render still writes its
@@ -4733,9 +5117,11 @@ class ProductRenderWorker(QObject):
             self._out.append(s)
             self.sig_log.emit(s)
 
-        tee = _Tee(_keep)
+        tee_out = _Tee(_keep, sys.stdout)
+        tee_err = _Tee(_keep, sys.stderr)
         try:
-            with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
+            with contextlib.redirect_stdout(tee_out), \
+                    contextlib.redirect_stderr(tee_err):
                 pages = hook(self.argv)
             _pages = _resolve_interactive_pages("".join(self._out))
             if _pages:
@@ -4834,6 +5220,12 @@ class JobCard(QFrame):
         self.log.setObjectName("Terminal")
         self.log.setReadOnly(True)
         self.log.setFixedHeight(104)
+        # A chatty run (GRIB fetches, a long loop) can print tens of
+        # thousands of lines, and the document kept every one for the life
+        # of the card. The failure journal takes the last 60 and a
+        # diagnostics bundle is read by a person, so the newest 5000 is
+        # plenty; Qt drops the oldest blocks as new ones arrive.
+        self.log.setMaximumBlockCount(5000)
         root.addWidget(self.log)
 
         # Row for the interactive viewers this run wrote. Hidden until a run
@@ -4901,6 +5293,44 @@ class JobCard(QFrame):
             self.log.ensureCursorVisible()
         except RuntimeError:
             pass
+        if "Waiting on NOAA" in text:
+            self._noaa_wait_status(text)
+
+    def _noaa_wait_status(self, text):
+        """A job held up by NOAA's download limit says so in its output
+        (fb_nomads: "Waiting on NOAA: about 12 s — ..."). Put that on the
+        status line, where a stalled-looking job gets read, and hand the line
+        back to whatever it said before once the wait is over -- unless the
+        job has moved on and set a newer status itself."""
+        try:
+            import fb_nomads
+        except Exception:                                      # noqa: BLE001
+            return
+        secs = None
+        for ln in str(text).splitlines():
+            secs = fb_nomads.wait_seconds(ln)
+            if secs is not None:
+                break
+        if secs is None:
+            return
+        shown = f"Waiting on NOAA's download limit \u00b7 about {secs:.0f} s"
+        try:
+            before = self.status_label.text()
+            if not before.startswith("Waiting on NOAA"):
+                self._status_before_noaa = before
+            self.status_label.setText(shown)
+        except RuntimeError:
+            return
+
+        def _restore():
+            try:
+                if (not getattr(self, "cancelled", False)
+                        and self.status_label.text() == shown):
+                    self.status_label.setText(
+                        getattr(self, "_status_before_noaa", "") or "Working…")
+            except RuntimeError:
+                pass
+        QTimer.singleShot(int(secs * 1000) + 500, _restore)
 
     def clear_log(self):
         if getattr(self, "cancelled", False):
@@ -4983,6 +5413,13 @@ class RangeSlider(QWidget):
         super().__init__()
         self._lo, self._hi, self._step = lo, hi, step
         self._a, self._b = lo, hi
+        # The hour the top handle was PUT on, or None for "the end of the
+        # run". A handle sitting on the cap means the whole run, and it rides
+        # the cap when the model changes: browsing RRFS (F060) and then
+        # picking the GFS used to leave the window at 60 until 384 was typed
+        # by hand. Any other hour is remembered, so a 0-48 window that a
+        # short model clamped to 18 comes back as 48 on a longer one.
+        self._want_b = None
         self._pad = 12
         self._accent = accent or C("cyan")
         self.setFixedSize(width, height)
@@ -5018,6 +5455,7 @@ class RangeSlider(QWidget):
             self._a = min(v, self._b)
         else:
             self._b = max(v, self._a)
+        self._note_want()
         self.update()
         if callable(self.changed):
             try:
@@ -5063,13 +5501,17 @@ class RangeSlider(QWidget):
     def get(self):
         return self._a, self._b
 
+    def _note_want(self):
+        self._want_b = None if self._b >= self._hi else self._b
+
     def set_range(self, lo, hi, step=None):
         self._lo, self._hi = lo, hi
         if step:
             self._step = step
         snap = lambda v: int(round(v / self._step)) * self._step
         self._a = max(lo, min(snap(self._a), hi))
-        self._b = max(self._a, min(snap(self._b), hi))
+        self._b = max(self._a, hi if self._want_b is None
+                      else min(snap(self._want_b), hi))
         self.update()
 
     def set_handles(self, a, b, step=None):
@@ -5098,6 +5540,7 @@ class RangeSlider(QWidget):
             else:
                 a = max(lo, b - self._step)
         self._a, self._b = a, b
+        self._note_want()
         self.update()
         if callable(self.changed):
             try:
@@ -5391,7 +5834,13 @@ def install_qt_excepthook():
         # useless to someone reporting it a day later (see fb_errlog).
         if fb_errlog is not None:
             try:
-                fb_errlog.note_exception(exc_type, exc, tb, where="slot")
+                # A lane finishing INTO the window as it is destroyed is
+                # teardown, not a crash: journaled, one level down.
+                late = (_wd is not None and _wd.closing()
+                        and fb_errlog.is_teardown_race(exc_type, exc))
+                fb_errlog.note_exception(
+                    exc_type, exc, tb, where="teardown" if late else "slot",
+                    level="WARNING" if late else "CRASH")
             except Exception:                        # noqa: BLE001
                 pass
         try:
@@ -5836,6 +6285,11 @@ if QWebEnginePage is not None:
             super().__init__(*args)
             self.fb_reload = None            # owner hook: bring this page back
             self.fb_reload_on_crash = True   # False: the owner handles it
+            # owner hook: {tag: fn(payload)} for "FB_<TAG> <json>" console
+            # lines -- a page TELLING its host something, with nothing left
+            # pending the way a polled runJavaScript is (see
+            # SpaceViewPanel._got_obs)
+            self.fb_messages = {}
             self._fb_deaths = []             # monotonic, inside the window
             self._fb_gave_up = False
             self._fb_wait_for_show = False
@@ -5936,6 +6390,16 @@ if QWebEnginePage is not None:
             return False
 
         def javaScriptConsoleMessage(self, level, message, line, source):
+            msg = str(message or "")
+            if msg.startswith("FB_") and " " in msg:
+                tag, _sp, body = msg.partition(" ")
+                fn = (getattr(self, "fb_messages", None) or {}).get(tag)
+                if fn is not None:
+                    try:
+                        fn(json.loads(body))
+                    except Exception as e:                     # noqa: BLE001
+                        logging.warning("web page %s message: %s", tag, e)
+                    return
             try:
                 lv = int(getattr(level, "value", level))
             except (TypeError, ValueError):
@@ -6292,6 +6756,19 @@ class PopsOut:
         self.show()
 
 
+    def _set_status(self, text):
+        """Say `text` on the panel's own status line. screenshot() reports
+        through this, and only the storm globe (which overrides it) ever had
+        one: the Satellite & Radar globe, wired to screenshot() for its Save,
+        raised AttributeError on the first word. Every PopsOut panel names
+        its label `status`; one that has none just says nothing."""
+        lbl = getattr(self, "status", None)
+        if lbl is not None and callable(getattr(lbl, "setText", None)):
+            try:
+                lbl.setText(text)
+            except RuntimeError:            # the label is already gone
+                pass
+
     def screenshot(self):
         """Capture the globe on screen and send it to the product window.
 
@@ -6311,11 +6788,54 @@ class PopsOut:
             self._shot_captured(None, None)
             return
         self._set_status("capturing the globe…")
+        if callable(getattr(self._owner, "_keep_globe_print", None)):
+            run("window.FB_PRINT ? window.FB_PRINT() : null",
+                self._shot_printed)
+            return
         run("JSON.stringify({"
             "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
             "title: ((document.getElementById('title')||{}).textContent||''),"
-            "sub: ((document.getElementById('sub')||{}).textContent||'')})",
+            "sub: ((document.getElementById('sub')||{}).textContent||'')"
+            "+ ((document.getElementById('valid')||{}).textContent"
+            "? '  ·  ' + document.getElementById('valid').textContent : '')})",
             self._shot_reply)
+
+    def _shot_printed(self, text):
+        import json
+        bundle = None
+        if isinstance(text, str) and text:
+            try:
+                bundle = json.loads(text)
+            except ValueError:
+                bundle = None
+        keep = getattr(self._owner, "_keep_globe_print", None)
+        if isinstance(bundle, dict) and bundle.get("png") and callable(keep):
+            label = (bundle.get("title") or "Tropical Systems").strip()
+            where = ("  ·  ".join(p for p in (
+                        (bundle.get("sub") or "").strip(),
+                        (bundle.get("valid") or "").strip()) if p)
+                     or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
+            path = keep(bundle, label, where)
+            if path:
+                self._set_status(f"📸 sent to the Preview tab — {label}, in the Minimal plate")
+                if self.popped_out:
+                    self.uncover_owner()
+                return
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if callable(run):
+            try:
+                run("JSON.stringify({"
+                    "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
+                    "title: ((document.getElementById('title')||{}).textContent||''),"
+                    "sub: ((document.getElementById('sub')||{}).textContent||'')"
+                    "+ ((document.getElementById('valid')||{}).textContent"
+                    "? '  ·  ' + document.getElementById('valid').textContent : '')})",
+                    self._shot_reply)
+                return
+            except Exception:
+                pass
+        self._shot_captured(None, None)
 
     def _shot_reply(self, blob):
         """Unpack what the page sent back. A page that answered with
@@ -6356,18 +6876,45 @@ class PopsOut:
         # here that reads "capturing the globe…", which is not a where.
         where = ((sub or "").strip()
                  or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
-        keep = getattr(self._owner, "_keep_globe_capture", None)
+        keep = getattr(self._owner, "_keep_globe_print", None)
         if not callable(keep):
-            self._set_status("nowhere to save the screenshot into")
+            # THE RAW ROAD, which is what this was until the composer went in
+            # (515f01c): an owner with no composer still gets its picture,
+            # filed beside the page it is a picture of. product="globe": the
+            # interactive page is already under globe/<YYYYMMDD>/. The keeper
+            # docks it itself, so nothing is routed from here -- a second call
+            # put the one screenshot on the deck twice.
+            raw = getattr(self._owner, "_keep_globe_capture", None)
+            if not callable(raw):
+                self._set_status("nowhere to save the screenshot into")
+                return
+            if raw(pm, label, where, product="globe"):
+                self._set_status(f"📸 sent to the Preview tab — {label}")
+                if self.popped_out:
+                    self.uncover_owner()
+            else:
+                self._set_status("could not save the screenshot")
             return
-        # product="globe": the interactive page this is a picture OF is
-        # already filed under globe/<YYYYMMDD>/, and the capture belongs
-        # beside it rather than in the mesoanalysis tree.
-        # The keeper DOCKS it too (_keep_globe_capture ends in
-        # _route_preview_batch, captioned "<label> — <where>"), so there is
-        # nothing to route from here: a second call put the one screenshot
-        # on the deck twice, once with the advisory time and once without.
-        path = keep(pm, label, where, product="globe")
+        
+        # QByteArray is already imported at module level (line 174); importing
+        # it again HERE, locally, made Python treat the name as local to this
+        # whole function -- which shadowed the module-level one for the
+        # EARLIER use of QByteArray.fromBase64() above, raising
+        # UnboundLocalError every time a page answered with real pixel data
+        # (ruff F823 caught it: "referenced before assignment").
+        from PyQt6.QtCore import QBuffer, QIODevice
+        ba = QByteArray()
+        buffer = QBuffer(ba)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        pm.save(buffer, "PNG")
+        b64 = ba.toBase64().data().decode()
+        bundle = {
+            "png": f"data:image/png;base64,{b64}",
+            "title": title,
+            "sub": sub
+        }
+        
+        path = keep(bundle, label, where)
         if path:
             self._set_status(f"📸 sent to the Preview tab — {label}")
             if self.popped_out:
@@ -6414,6 +6961,9 @@ class HtmlWindow(QDialog):
             bar.setContentsMargins(8, 4, 8, 4)
             # No Enlarge: this IS its own window already, and a button that
             # would do nothing is worse than no button.
+            # _keep_clicked, not PopsOut.screenshot: this is a QDialog, not a
+            # PopsOut, and has no screenshot -- bound here, the missing name
+            # raised before the window could open (wired so in 515f01c).
             self._bar = ProductBar(
                 bar, on_save=self._keep_clicked,
                 save_tip=("Closing this window does not delete it, but the "
@@ -6792,13 +7342,29 @@ class PointWindow(QDialog):
             out = ["  (this product carries no value at that point — it is",
                    "   off the grid, or the field is masked there)"]
         out.insert(0, "THE FIELD, AS BUILT")
+        gauge = d.get("gauge") if isinstance(d.get("gauge"), dict) else None
+        if gauge:
+            amt = gauge.get("inches")
+            amt = ("trace" if gauge.get("trace") else
+                   _fmt_u(amt, "in", 2) if isinstance(amt, (int, float))
+                   else "")
+            out += ["", "THE GAUGE, 24 HOURS TO ABOUT 7 AM LOCAL"]
+            out += self._table([(k, v) for k, v in (
+                ("id", gauge.get("id") or ""),
+                ("network", "ASOS airport (12Z METAR 7-group)"
+                 if gauge.get("net") == "asos"
+                 else "CoCoRaHS volunteer gauge"),
+                ("amount", amt),
+                ("morning of", gauge.get("day") or ""),
+                ("check", "doubted by its neighbors — likely a typing slip"
+                 if gauge.get("doubted") else "")) if v])
         if obs:
             out += ["", "THE STATION, AS PLOTTED"]
             ceil = obs.get("c")
             ceil_ft = ceil * 100.0 if isinstance(ceil, (int, float)) else None
             rows = [(k, v) for k, v in (
-                ("id", sid), ("kind", "buoy / C-MAN" if obs.get("k") == "buoy"
-                              else "METAR site"),
+                ("id", sid), ("name", obs.get("nm") or ""),
+                ("kind", _obs_kind_label(obs)),
                 ("temperature", _fmt_u(obs.get("t"), "°F")),
                 ("dewpoint", _fmt_u(obs.get("d"), "°F")),
                 ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
@@ -6893,6 +7459,21 @@ def _read_remarks(raw):
     except Exception as e:                                    # noqa: BLE001
         print(f"[WARN] point window: remarks unread ({e}).")
         return []
+
+
+def _obs_kind_label(obs):
+    """What kind of station a globe ob is, in the detail window's words."""
+    k = obs.get("k")
+    if k == "buoy":
+        return "buoy / C-MAN"
+    if k == "meso":
+        try:
+            import fb_mesonet
+            net = fb_mesonet.NET_LABEL.get(obs.get("n"), "")
+        except Exception:                                  # noqa: BLE001
+            net = ""
+        return "mesonet" + ((" · " + net) if net else "")
+    return "METAR site"
 
 
 def _fmt_u(v, unit, nd=0):
@@ -7909,14 +8490,17 @@ class SpaceViewPanel(QWidget, PopsOut):
     # a status line can afford "Aurora · HF · terminator" because the reader
     # is watching it build, and a title bar wants the name they clicked.
     PAGES = {
+        # "credited": the page carries the house credit itself -- the sky
+        # in its own data bar, the globe in its title card -- so a capture
+        # of it grows no strip of ours (see _with_credit_strip).
         "sky": {"script": "space_sky", "args": (), "file": "live_sky.html",
                 "label": "Live Sky", "title": "Live Sky",
-                "max_age": 3600, "located": True},
+                "max_age": 3600, "located": True, "credited": True},
         "globe": {"script": "space_web", "args": (),
                   "file": "space_astro_globe.html",
                   "label": "Aurora · HF · terminator",
                   "title": "Aurora & HF globe", "max_age": 1800,
-                  "located": False},
+                  "located": False, "credited": True},
         "swx": {"script": "space_web", "args": ("swx",),
                 "file": "space_wx.html", "label": "Space weather",
                 "title": "Space weather dashboard",
@@ -7936,6 +8520,8 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._shown_kind = None    # the page actually on screen (see _restore_shown)
         self._shown_at = None      # the spot the page on screen is drawn for
         self._want_when = ("", "")  # and the instant, when one was asked for
+        self._home_at = None       # the label of the spot the sky was BUILT for
+        self._moved_to = None      # the Where text a pin move wrote (_got_obs)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -7964,6 +8550,13 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=lambda: self.show_page(self._kind, force=True),
+            # _keep_clicked: the pane AS A PICTURE with the page beside it.
+            # PopsOut.screenshot is the GLOBE'S capture -- it asks for a
+            # globe exporter the sky and the dashboard do not have, falls
+            # back to a raw grab and captions it "Tropical Systems" -- and it
+            # died on a _set_status this panel never had (Evan, 2026-09-22:
+            # "you get this error when saving a png ... sky (web) via the
+            # save button").
             on_save=self._keep_clicked,
             on_enlarge=self.toggle_popout,
             now_tip=("The sky already covers ±24 h on its own rail; this "
@@ -7975,6 +8568,56 @@ class SpaceViewPanel(QWidget, PopsOut):
 
         self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
+        # THE PIN COMES BACK AS A CONSOLE LINE ("FB_OBS {...}"), which
+        # _FBWebPage hands to _got_obs. Pushed, not polled: a move happens
+        # after the page has loaded by definition, so there is no page-ready
+        # race to guard, and a 300 ms runJavaScript poll left callbacks
+        # pending at shutdown -- the test process segfaulted leaving about
+        # one run in two.
+        hooks = getattr(self._page, "fb_messages", None)
+        if isinstance(hooks, dict):
+            hooks["FB_OBS"] = self._got_obs
+
+    # -- the observer, moved on the page's own earth ------------------------
+
+    def _got_obs(self, got):
+        """The reader moved the observer on the sky's earth: say so in the
+        Astronomy block's Where box.
+
+        Evan, 2026-09-23: a click on the earth moved the sky "while nothing
+        in the sidebar changes", and then the ICAO could not be got back.
+        The box is the tab's one idea of "here" -- the poster, the Sun Map
+        and every rebuild read it -- so it follows the pin. setText, not a
+        keystroke: editingFinished does not fire, so the page the reader is
+        looking at is not rebuilt under them. Back home (the page's ↩), the
+        box gets back the words the page was built from."""
+        if not isinstance(got, dict) or self._shown_kind != "sky":
+            return
+        try:
+            lat, lon = float(got.get("lat")), float(got.get("lon"))
+        except (TypeError, ValueError):
+            return
+        rec = self._built.get("sky") or {}
+        if got.get("home"):
+            text = rec.get("loc") or f"{lat:.2f}/{lon:.2f}"
+            self._moved_to = None
+            self._shown_at = self._home_at
+            say = (self._home_at or text) + " · back where it was built"
+        else:
+            text = f"{lat:.2f}/{lon:.2f}"
+            self._moved_to = text
+            self._shown_at = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'} "
+                              f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+            say = (self._shown_at + " · moved on the earth · Generate "
+                   "rebuilds it here with this spot's own terrain")
+        box = getattr(self._owner, "astro_loc", None)
+        try:
+            if box is not None and box.text().strip() != text:
+                box.setText(text)
+        except RuntimeError:
+            pass
+        self.status.setText(say + self._pinned_text("sky"))
+        self._sync_title()
 
     # -- keeping one ------------------------------------------------------
     def _keep_clicked(self):
@@ -8119,12 +8762,83 @@ class SpaceViewPanel(QWidget, PopsOut):
             if pix.isNull() or pix.width() < 64 or pix.height() < 64:
                 return None
             shot = os.path.splitext(page_path)[0] + ".png"
-            return shot if pix.save(shot) else None
+            spec = self.PAGES.get(self._kind, {})
+            img = pix if spec.get("credited") else \
+                self._with_credit_strip(pix, self._strip_caption(self._kind))
+            return shot if img.save(shot) else None
         except Exception as e:                                 # noqa: BLE001
             logging.warning("space view: could not capture the pane (%s)", e)
             return None
         finally:
             self._capturing = False
+
+    # fb_banner.LITE_BRAND, copied: this window must not import matplotlib to
+    # save a screenshot. test_sky_in_tab pins the copy against the source.
+    _CREDIT = "Chart by Evan J. Lane  \u00b7  FROSTBYTE"
+
+    def _strip_caption(self, kind):
+        """The strip's caption for a page that has none of its own: what it
+        is, then when it was built, in the house valid-time form. The build
+        instant is the honest 'valid' for a dashboard -- it shows the feeds
+        as they stood when it was made."""
+        spec = self.PAGES.get(kind, {})
+        what = spec.get("title") or "Space & Astro"
+        when = ""
+        rec = self._built.get(kind) or {}
+        try:
+            import fb_valid_time
+            when = fb_valid_time.enrich(datetime.fromtimestamp(
+                float(rec["at"]), timezone.utc).strftime("%d %b %Y %H%MZ"))
+        except Exception:                                  # noqa: BLE001
+            when = ""
+        return "  |  ".join(b for b in (what, when) if b).upper()
+
+    @classmethod
+    def _with_credit_strip(cls, pix, caption=""):
+        """`pix` as a QImage with a data-bar strip UNDER it: black band, cyan
+        lid, `caption` and the house credit on one centred line in the strip's
+        cyan, the way the satellite and radar frames carry theirs (Evan,
+        2026-09-22: every picture leaving FrostByte carries "Chart by Evan J.
+        Lane · FROSTBYTE", "make the text cyan blue"). For a page with no
+        strip or header of its own to hold it (PAGES "credited" says which
+        do), so the canvas grows by one strip rather than laying type over
+        the page. Sized off the width the way fb_databar's strip is (0.40 in
+        per 18 in), and set smaller to fit rather than cut. On any failure
+        the grab comes back as it was: an uncredited picture beats none."""
+        from PyQt6.QtGui import QFont, QFontMetricsF, QImage, QPainter
+        img = pix.toImage() if hasattr(pix, "toImage") else QImage(pix)
+        try:
+            img.setDevicePixelRatio(1.0)
+            w, h = img.width(), img.height()
+            bh = max(18, int(round(w * 0.40 / 18.0)))
+            out = QImage(w, h + bh, QImage.Format.Format_RGB32)
+            out.fill(QColor("#000000"))
+            p = QPainter(out)
+            try:
+                p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                p.drawImage(0, 0, img)
+                accent = QColor("#00BFFF")      # fb_banner.BANNER_ACCENT
+                p.fillRect(0, h, w, max(1, bh // 14), accent)
+                line = (f"{caption}  |  {cls._CREDIT}" if caption
+                        else cls._CREDIT)
+                f = QFont("DejaVu Sans Mono")
+                f.setStyleHint(QFont.StyleHint.Monospace)
+                px = max(9, int(round(bh * 0.46)))
+                f.setPixelSize(px)
+                need = QFontMetricsF(f).horizontalAdvance(line)
+                avail = w - 2.0 * max(10, bh // 2)
+                if need > avail > 0:
+                    f.setPixelSize(max(7, int(px * avail / need)))
+                p.setFont(f)
+                p.setPen(accent)
+                p.drawText(QRect(0, h, w, bh),
+                           int(Qt.AlignmentFlag.AlignCenter), line)
+            finally:
+                p.end()
+            return out
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("space view: credit strip skipped (%s)", e)
+            return img
 
     def _named_for_keeping(self, kind, rec):
         """A twin of the built page in the scratch, named for what it is OF,
@@ -8258,7 +8972,8 @@ class SpaceViewPanel(QWidget, PopsOut):
         return out[0], out[1]
 
     def aim(self, location=None, force=False):
-        """Re-aim the SKY at `location`. What arriving at the tab calls."""
+        """Re-aim the SKY at `location`. What arriving at the tab calls,
+        and what editing the Astronomy block's boxes calls."""
         if self._kind != "sky" and not force:
             # showing one of the other two; the location box does not move
             # a globe of the whole planet or a page of time series -- but
@@ -8270,12 +8985,17 @@ class SpaceViewPanel(QWidget, PopsOut):
             return
         self.show_page("sky", location=location, force=force)
 
-    def show_page(self, kind, location=None, force=False):
+    def show_page(self, kind, location=None, force=False, explicit=False):
         """Put `kind` on screen, building it if it must.
 
         Cheap when nothing has moved: the same page for the same spot
         inside its freshness window is already loaded, and arriving at the
         tab must not cost a rebuild every time.
+
+        `explicit` is a Generate press. It builds for the pin the reader
+        moved the observer to (see _got_obs), where arriving at the tab
+        leaves the moved sky alone -- that page is already over the spot the
+        Where box names.
         """
         if not HAVE_WEBENGINE or kind not in self.PAGES:
             return
@@ -8298,7 +9018,7 @@ class SpaceViewPanel(QWidget, PopsOut):
                          or (time.time() - had["at"]) < spec["max_age"])
         # THE INSTANT IS PART OF WHAT THE PAGE IS OF, so it has to be part of
         # what "the same page" means. Without it, typing a date into the Astro
-        # row and pressing Sky (web) hands back the page already on screen --
+        # row and pressing Generate hands back the page already on screen --
         # built for now, at the same spot, inside its hour -- and the two
         # boxes read as decorative because nothing happens.
         #
@@ -8308,15 +9028,30 @@ class SpaceViewPanel(QWidget, PopsOut):
         # that changes shape underneath it is a double that quietly stops
         # matching. A missing slot reads as "no instant asked for", which is
         # what a page built before this existed was.
-        if (not force and fresh and had["for"] == key
-                and tuple(had.get("when", ("", ""))) == tuple(when)):
+        same_when = bool(had) and \
+            tuple(had.get("when", ("", ""))) == tuple(when)
+        if (kind == "sky" and not force and not explicit and fresh
+                and same_when and self._moved_to is not None
+                and loc == self._moved_to and self._shown_kind == "sky"
+                and self._on_screen(had["path"])):
+            # the pin is already there: the box names it BECAUSE the page
+            # wrote it, and rebuilding would throw away the view it is on
+            self._kind = kind
+            return
+        if not force and fresh and had["for"] == key and same_when:
             self._kind = kind
             # ALREADY ON SCREEN, exactly as the reader left it. setUrl on the
             # same file is a full reload -- camera, mode, clock and selection
             # all back to where the page opens -- and arriving at the tab
             # asks for the sky every time. A page that has not changed on
             # disk since it was loaded is left alone.
-            if self._on_screen(had["path"]):
+            #
+            # UNLESS THE PIN HAS MOVED: then the page on screen is over
+            # somewhere else, and asking for the spot it was built for (the
+            # station typed back into Where) is a reload of the same file --
+            # which opens on its own spot -- never a rebuild.
+            if self._on_screen(had["path"]) and not (
+                    kind == "sky" and self._moved_to is not None):
                 return
             self._load(had["path"], kind, where)
             return
@@ -8324,6 +9059,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             self._pending = (kind, loc)   # one at a time; see _done
             return
         self._kind = kind
+        self._want_loc = loc
         # ON THE INSTANCE, not through the signature. `where` already travels
         # this way, _done needs the instant to key what it stored, and
         # _build's argument list is stubbed by the tab's own tests -- a
@@ -8476,7 +9212,10 @@ class SpaceViewPanel(QWidget, PopsOut):
                 "path": path, "at": time.time(),
                 "for": ((round(self._want[0], 3), round(self._want[1], 3))
                         if self._want else None),
-                "when": tuple(getattr(self, "_want_when", ("", "")))}
+                "when": tuple(getattr(self, "_want_when", ("", ""))),
+                # the words it was built from, which the page's ↩ hands back
+                # to the Where box (see _got_obs)
+                "loc": getattr(self, "_want_loc", "")}
             # A REBUILD IS A NEW DOCUMENT. The file on disk has been
             # overwritten with a different hour, so whatever was saved
             # earlier is not what is on screen now and the button has to
@@ -8528,7 +9267,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         rec = self._built.get(kind) or {}
         when = [a for a in tuple(rec.get("when", ("", ""))) if a]
         return (" · pinned to " + " ".join(when) +
-                " (the Astro row's Date/Time)") if when else ""
+                " (the Astronomy Date/Time boxes)") if when else ""
 
     def _load(self, path, kind, where):
         spec = self.PAGES[kind]
@@ -8546,6 +9285,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             (where[2] if (where and spec["located"]) else spec["label"]) +
             self._pinned_text(kind) + built + hint.get(kind, ""))
         self._shown_at = where[2] if (where and spec["located"]) else None
+        self._home_at = self._shown_at
+        self._moved_to = None           # a fresh load opens on its own spot
         self._shown_kind = kind
         self._sync_title()
         self._sync_keep()
@@ -8610,6 +9351,17 @@ class SatRadGlobePanel(QWidget, PopsOut):
     # zoom has to start sharpening while the reader is still looking at it.
     # The storm globe polls its picks at 200 ms for the same reason.
     WATCH_MS = 250
+    # Every channel the style picker offers PAST Sandwich and GeoColor,
+    # which stay first and keep their own hand-written labels (Evan's
+    # named default and the plain true-color pick). The rest are read
+    # straight off sector_map._SLIDER_BY_CODE — the flat map's own
+    # code -> (SLIDER product, label) table — so a label here can never
+    # drift from what Generate and the flat map's Satellite card call the
+    # same code. 13 is left out: it and 14 resolve to the identical SLIDER
+    # product and label on every bird but Himawari, where only 14 has a
+    # dedicated entry, so the flat map's own picker offers just the one.
+    _STYLE_BAND_CODES = ("2", "4", "5", "6", "8", "9", "10", "12", "14", "114")
+    _STYLE_RGB_CODES = ("201", "202", "203", "205", "206", "207")
 
     def __init__(self, owner=None):
         super().__init__()
@@ -8686,21 +9438,38 @@ class SatRadGlobePanel(QWidget, PopsOut):
             bar.addWidget(sw)
         # WHICH IMAGERY the globe wears: the house Sandwich (GeoColor
         # with the IR enhancement over cold tops — the same blend the
-        # sector map builds for card code 204) or plain GeoColor. A fetch
-        # modifier like the loop: changing it marks the bundle stale and
-        # the next fetch drapes the other product, from its own tile
-        # cache so the two never hand each other stale ground.
+        # sector map builds for card code 204), plain GeoColor, or any of
+        # the RGB recipes and single-channel bands the flat map's own
+        # Satellite card already offers (sector_map._SLIDER_BY_CODE) — one
+        # picker, the same code vocabulary Generate's --sat-product flag
+        # takes, so a code never means two different things in the same
+        # app. A fetch modifier like the loop: changing it marks the
+        # bundle stale and the next fetch drapes the newly-picked product,
+        # from its own tile cache so no two products ever hand each other
+        # stale ground.
+        import sector_map as SM
         self.style_combo = QComboBox()
-        self.style_combo.addItems(["🥪 Sandwich (Vis + IR)", "🎨 GeoColor"])
+        self.style_combo.addItem("🥪 Sandwich (Vis + IR)", "sandwich")
+        self.style_combo.addItem("🎨 GeoColor", "geocolor")
+        for code in self._STYLE_RGB_CODES + self._STYLE_BAND_CODES:
+            self.style_combo.addItem(SM._SLIDER_BY_CODE[code][1], code)
         self.style_combo.setToolTip(
             "What the imagery layer shows. The Sandwich is FrostByte's "
             "own composite — GeoColor with the Clean IR enhancement over "
-            "the cold tops, the same blend the sector map builds — and "
-            "GeoColor is the plain true-color view. GOES and Himawari "
-            "wear it; the Meteosats have no IR counts to tint with and "
-            "keep their own day/night views either way.")
-        if getattr(owner, "_satrad_imgstyle", "sandwich") == "geocolor":
-            self.style_combo.setCurrentIndex(1)
+            "the cold tops, the same blend the sector map builds; the "
+            "rest are the same RGB recipes and single-channel bands the "
+            "flat map's Satellite card offers. GOES and Himawari wear "
+            "every pick; a Meteosat with no equivalent for one falls "
+            "back to its own default day/night view.")
+        # A saved code that no longer matches anything the picker offers
+        # (a hand-edited config, or one from before this widened) lands on
+        # GeoColor rather than raising or silently sticking on whatever
+        # the combo happened to open on; no saved code at all keeps the
+        # Sandwich default Evan asked for.
+        saved = getattr(owner, "_satrad_imgstyle", "sandwich")
+        idx = self.style_combo.findData(saved)
+        self.style_combo.setCurrentIndex(
+            idx if idx >= 0 else self.style_combo.findData("geocolor"))
         self.style_combo.currentIndexChanged.connect(self._on_style_changed)
         bar.addWidget(self.style_combo)
         # The loop is a FETCH MODIFIER, not a fourth layer: on, the bundle
@@ -8749,24 +9518,6 @@ class SatRadGlobePanel(QWidget, PopsOut):
             lambda _c=False: getattr(self._owner, "_set_satrad_view",
                                      lambda m: None)("map"))
         bar.addWidget(self._map_btn)
-        # ⤓ Generate — the SAME render the flat picker's ⤓ menu makes, from
-        # the same rail dials. It is here because the globe and the picker
-        # take turns fronting these pages: with Generate off the rail, a
-        # reader who fronts the globe would otherwise have to go back to the
-        # flat map to render anything. One button, not the picker's menu:
-        # the globe's frames live in the browser, so there is no "keep what
-        # is on screen" half to offer beside it.
-        self._gen_btn = QPushButton("⤓ Generate")
-        self._gen_btn.setObjectName("NexGo")
-        # No sheet of its own: off the rail, a plain QPushButton already IS
-        # the accent, and a private padding here is what stood this button
-        # four pixels shorter than the two beside it.
-        self._gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._gen_btn.clicked.connect(
-            lambda _c=False: getattr(self._owner, "satrad_generate",
-                                     lambda: None)())
-        bar.addWidget(self._gen_btn)
-        self.sync_generate()
         # THE STANDARD THREE, of which this panel can honestly offer one.
         #
         # ⧉ Enlarge had to wait for PopsOut.move_home. ONE panel serves both
@@ -8777,16 +9528,35 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=self.force_refresh,
-            on_save=self._keep_clicked,
+            # Evan, 2026-09-22, of Save being a PNG only: "wait the save
+            # button saves to an interactive thing? thats awfully
+            # redundant. yeah png of course" -- and then, once ⤓ Generate
+            # sat right beside it asking the same question a second way
+            # ("is the save button... awfully redundant" of the OTHER
+            # button too): fold Generate in as a Save CHOICE instead of a
+            # second control. Save now opens a menu -- see _fill_save_menu
+            # -- and the screenshot he asked for is still the first item,
+            # instant, no different than before. The page bake
+            # (_keep_clicked / _bake_standalone) is still here and still
+            # tested; nothing on the bar calls it. The callback itself is
+            # a no-op: setMenu() below is what actually answers the
+            # click, same as _menu_btn's own buttons.
+            on_save=lambda: None,
             on_enlarge=self.toggle_popout,
             now_tip=("The pane already refreshes itself every few minutes; "
                      "this is for the moment you want the newest scan and "
                      "not the one from four minutes ago."),
-            save_tip=("This page is chrome and the sky is live, so the save "
-                      "WRITES one: the globe with this moment's imagery, "
-                      "echoes and hazards baked in, opening anywhere."),
+            save_tip=("Three ways off this screen: a screenshot, right "
+                      "now, of exactly what is on screen -- or a proper "
+                      "render, still or looping, filed in the output tree "
+                      "and on the Preview tab, from the flat picker's own "
+                      "rail dials."),
             enlarge_tip=("It keeps refreshing out there, and it follows you "
                          "between the Satellite and Radar pages."))
+        self._save_menu = QMenu(self)
+        self._save_menu.setToolTipsVisible(True)
+        self._save_menu.aboutToShow.connect(self._fill_save_menu)
+        self._bar.save.setMenu(self._save_menu)
         self._kept = False
         self._bar.set_saved(False, False)
         lay.addLayout(bar)
@@ -8812,23 +9582,42 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._watch.timeout.connect(self._poll_view)
         self._watch.start(self.WATCH_MS)
 
-    def sync_generate(self):
-        """Word ⤓ Generate the way the flat pickers' menus word it.
+    def _fill_save_menu(self):
+        """Rebuild Save's menu right before it opens.
 
-        Asked of the owner rather than hardcoded here so the globe's button
-        and the two players' menu items cannot drift apart — they spend the
-        same render.
+        Read fresh on every open rather than built once: this one panel
+        serves both the Satellite and Radar page (see _rehome_satrad_globe),
+        rehomed between them as the reader switches tabs, and a menu built
+        at construction would still be offering Radar's Full-res animation
+        item — which does not exist, sat.py's loop render is a satellite
+        thing — after a swap to Satellite, or the reverse. The wording
+        itself is asked of the owner so it cannot drift from what the flat
+        pickers' own ⤓ menus say about the same render (_wire_map_generate).
         """
-        btn = getattr(self, "_gen_btn", None)
-        if btn is None:
-            return
-        tip = ("Render this view properly and file it in the output tree "
-               "and on the Preview tab.")
-        try:
-            tip = self._owner.GENERATE_TIP
-        except Exception:                                     # noqa: BLE001
-            pass                       # built before the cards; the default
-        btn.setToolTip(tip)
+        menu = self._save_menu
+        menu.clear()
+        owner = self._owner
+        shot = menu.addAction("📷 Screenshot")
+        shot.setToolTip("The globe exactly as it looks on screen, right "
+                        "now, as a PNG — instant, no render spent.")
+        shot.triggered.connect(lambda _c=False: self.screenshot())
+        prod = menu.addAction("⤓ Full-res product")
+        prod.setToolTip(getattr(owner, "GENERATE_TIP",
+                                "Render this view properly and file it in "
+                                "the output tree and on the Preview tab."))
+        prod.triggered.connect(
+            lambda _c=False: getattr(owner, "satrad_generate",
+                                     lambda: None)())
+        key = getattr(owner, "_satrad_page_key", lambda: "sat")()
+        if key != "radar":
+            anim = menu.addAction("⤓ Full-res animation")
+            anim.setToolTip(getattr(
+                owner, "GENERATE_ANIM_TIP",
+                "The same view as a loop, rendered frame by frame at full "
+                "resolution, filed with an MP4 beside the frames."))
+            anim.triggered.connect(
+                lambda _c=False: getattr(owner, "satrad_generate_anim",
+                                         lambda: None)())
 
     # -- paths --------------------------------------------------------------
     @staticmethod
@@ -9045,9 +9834,10 @@ class SatRadGlobePanel(QWidget, PopsOut):
 
     def product_wanted(self):
         """Which imagery the style picker asks for, as the builder's own
-        token."""
-        return ("geocolor" if self.style_combo.currentIndex() == 1
-                else "sandwich")
+        token — whatever code sits under the current pick, straight off
+        the combo's own data so this can never drift from what populated
+        it (see __init__)."""
+        return self.style_combo.currentData() or "geocolor"
 
     def _on_style_changed(self, _i):
         """The style moved: remember it, and let the tick notice the
@@ -9059,9 +9849,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 owner._update_config(satrad_imgstyle=self.product_wanted())
             except Exception:                                # noqa: BLE001
                 pass
-        self.status.setText("🥪 Blending the Sandwich…"
-                            if self.product_wanted() == "sandwich"
-                            else "🎨 Switching to GeoColor…")
+        self.status.setText("Switching to %s…" % self.style_combo.currentText())
         self.wake()
 
     def frames_wanted(self):
@@ -11020,7 +11808,10 @@ def _style_combo_popup(cb):
     with a private QItemDelegate that ignores ::item rules outright, so the
     row height, padding and rounded highlight in build_stylesheet only show
     on a combo that has been handed a QStyledItemDelegate."""
+    from PyQt6 import sip
     from PyQt6.QtWidgets import QStyledItemDelegate
+    if cb is None or sip.isdeleted(cb):
+        return cb
     if not cb.property("fbPopupStyled"):
         cb.setProperty("fbPopupStyled", True)
         cb.setItemDelegate(QStyledItemDelegate(cb))
@@ -11043,6 +11834,81 @@ def _combo(values=None, default=None, width=None, editable=False, on_change=None
     if on_change:
         cb.currentTextChanged.connect(on_change)
     return cb
+
+
+def _code_combo(pairs, default=None, width=None):
+    """A combo that SHOWS words and HANDS OVER a code.
+
+    For the rail's menus that were the engine's argv spelled out -- "swx",
+    "muf", "asos" -- which a reader had to decode from a footnote. Each item
+    is (label, code); _combo_code reads the code back. The saved-picker state
+    stores the label, and restores an older saved code through findData, so a
+    menu that gains words does not lose anybody's pick.
+    """
+    cb = _combo(None, None, width)
+    for label, code in pairs:
+        cb.addItem(label, code)
+    if default is not None:
+        cb.setCurrentIndex(max(0, cb.findData(default)))
+    return cb
+
+
+def _combo_code(cb):
+    """The code behind a _code_combo's pick (its text, for a plain combo)."""
+    d = cb.currentData()
+    return str(d) if d is not None else cb.currentText()
+
+
+def _show_only_when(signal, test, widgets):
+    """Show `widgets` only while `test()` is true, re-asked whenever `signal`
+    fires -- for the rail fields that apply to one choice of the menu beside
+    them (the wind rose's storm and year, a point forecast's lat/lon). A
+    field shown and ignored is a question the reader answers for nothing.
+
+    Each widget's CAPTION goes with it. fb_railform lays a caption and its
+    field on one line, and that line (a "Row" widget) is hidden too once
+    nothing on it is left showing, so no empty gap stays behind. Returns the
+    sync function, which the rail calls again after blockify has laid the
+    lines out."""
+    def sync(*_a):
+        on = bool(test())
+        lines = set()
+        for w in widgets:
+            try:
+                w.setVisible(on)
+                cap = getattr(w, "_fb_caption", None)
+                if cap is not None:
+                    cap.setVisible(on)
+                p = w.parentWidget()
+                if p is not None and p.objectName() == "Row":
+                    lines.add(p)
+            except RuntimeError:
+                continue
+        for line in lines:
+            try:
+                kids = [c for c in line.findChildren(QWidget)
+                        if c.parentWidget() is line]
+                line.setVisible(any(not c.isHidden() for c in kids))
+            except RuntimeError:
+                continue
+    signal.connect(sync)
+    sync()
+    return sync
+
+
+def _caption(text, field):
+    """A caption for `field`, remembered on it so _show_only_when can hide
+    the two together. One word where one will do, capitalized, no colon --
+    the rail's labels all read the same way."""
+    lab = QLabel(text)
+    # ONE left edge for the fields of a block: without it "To" and "From"
+    # start their boxes 20 px apart and the column reads as ragged.
+    lab.setMinimumWidth(CAPTION_MIN_W)
+    field._fb_caption = lab
+    return lab
+
+
+CAPTION_MIN_W = 52
 
 
 def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300,
@@ -13132,6 +13998,80 @@ class AddWatchDialog(QDialog):
         ManageWatchesDialog(self).exec()
 
 
+class WatchAlertPrefsDialog(QDialog):
+    """Which NWS alerts over a watched point raise a notification: by kind
+    (the last word of the event), by NWS severity, or by name. Any one match
+    is enough. The app polls while it is open; the hourly cron, when
+    enabled, covers the time it is closed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("NWS alerts at watched points")
+        self.resize(520, 340)
+        import location_watch as lw
+        self._lw = lw
+        prefs = lw.alert_prefs()
+        g = QGridLayout(self)
+        row = 0
+        self.enabled = _switch("Notify when an NWS alert covers a watched point")
+        self.enabled.setChecked(prefs["enabled"])
+        g.addWidget(self.enabled, row, 0, 1, 5); row += 1
+        g.addWidget(QLabel("Any"), row, 0)
+        self.kind_boxes = {}
+        plural = {"Watch": "Watches", "Advisory": "Advisories",
+                  "Emergency": "Emergencies"}
+        for i, k in enumerate(lw.ALERT_KINDS):
+            cb = QCheckBox(plural.get(k, k + "s"))
+            cb.setChecked(k in prefs["kinds"])
+            self.kind_boxes[k] = cb
+            g.addWidget(cb, row + i // 3, 1 + i % 3)
+        row += (len(lw.ALERT_KINDS) + 2) // 3
+        g.addWidget(QLabel("Any severity of"), row, 0)
+        self.sev_boxes = {}
+        for i, s in enumerate(lw.ALERT_SEVERITIES):
+            cb = QCheckBox(s)
+            cb.setChecked(s in prefs["severities"])
+            self.sev_boxes[s] = cb
+            g.addWidget(cb, row, 1 + i)
+        row += 1
+        g.addWidget(QLabel("Plus these events"), row, 0)
+        self.events_edit = QLineEdit(", ".join(prefs["events"]))
+        self.events_edit.setPlaceholderText("e.g. Tornado Watch, Heat Advisory")
+        g.addWidget(self.events_edit, row, 1, 1, 4); row += 1
+        note = QLabel("Default: every Warning, plus Tornado, Severe Thunderstorm "
+                      "and Flash Flood watches. Each alert notifies once.")
+        note.setObjectName("Muted"); note.setWordWrap(True)
+        g.addWidget(note, row, 0, 1, 5); row += 1
+        btns = QHBoxLayout()
+        btns.addWidget(_btn("Defaults", self._defaults, width=90, kind="outline"))
+        btns.addStretch(1)
+        btns.addWidget(_btn("Cancel", self.reject, width=80, kind="outline"))
+        btns.addWidget(_btn("Save", self._save, width=90))
+        g.addLayout(btns, row, 0, 1, 5)
+
+    def _defaults(self):
+        d = self._lw.DEFAULT_ALERT_PREFS
+        self.enabled.setChecked(d["enabled"])
+        for k, cb in self.kind_boxes.items():
+            cb.setChecked(k in d["kinds"])
+        for s, cb in self.sev_boxes.items():
+            cb.setChecked(s in d["severities"])
+        self.events_edit.setText(", ".join(d["events"]))
+
+    def _save(self):
+        try:
+            self._lw.set_alert_prefs(
+                enabled=self.enabled.isChecked(),
+                kinds=[k for k, cb in self.kind_boxes.items() if cb.isChecked()],
+                severities=[s for s, cb in self.sev_boxes.items()
+                            if cb.isChecked()],
+                events=self.events_edit.text().split(","))
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "NWS alerts", str(e))
+            return
+        self.accept()
+
+
 class ManageWatchesDialog(QDialog):
     """List / remove saved watches, run a check now, and enable or disable the
     hourly cron that fires notifications."""
@@ -13158,6 +14098,8 @@ class ManageWatchesDialog(QDialog):
         v.addWidget(self._cron_lbl)
         row = QHBoxLayout()
         row.addWidget(_btn("Check now", self._check_now, width=100, kind="outline"))
+        row.addWidget(_btn("NWS alerts…", lambda: WatchAlertPrefsDialog(self).exec(),
+                           width=110, kind="outline"))
         row.addStretch(1)
         self._cron_btn = _btn("Enable hourly alerts", self._toggle_cron, width=170)
         row.addWidget(self._cron_btn)
@@ -13194,8 +14136,7 @@ class ManageWatchesDialog(QDialog):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             res = subprocess.run(
-                [sys.executable, os.path.join(os.path.dirname(self._script),
-                                              "location_watch.py"), "check"],
+                [sys.executable, _fb_sources.source("location_watch"), "check"],
                 capture_output=True, text=True, timeout=120)
             out = (res.stdout or "").strip() or "(no watches)"
         except Exception as e:                       # noqa: BLE001
@@ -13521,7 +14462,7 @@ class ManageBatchesDialog(QDialog):
     # --- scheduling ------------------------------------------------------
     def _runner_argv(self, name):
         return [sys.executable,
-                os.path.join(fb_paths.BASE_DIR, "fb_batch.py"),
+                _fb_sources.source("fb_batch"),
                 "--batch", name]
 
     def _task_name(self, name):
@@ -13956,6 +14897,18 @@ class ZoomPanImage(QWidget):
         # polygons, rings, the scale, the data bar (fb_nexrad_view.Overlay),
         # or None for a picture that carries all of it baked in.
         self._ov = None
+        # The frame's GLM flashes (fb_nexrad_glm.frame_flashes), or None.
+        self._glm = None
+        # GR placefiles over the frame (fb_placefile_paint layers), or None.
+        self._places = None
+        # The radar's storm attributes for the scan up (fb_nexrad_view.
+        # storm_layer), drawn over the overlay at their own size; None: off.
+        self._storms = None
+        # A cross-section's line, (a, b) in frame-relative 0..1 terms, and
+        # the hook a drag answers while the ⟋ tool is armed (arm_line).
+        self._line = None
+        self._line_press = None
+        self.on_line = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14054,7 +15007,60 @@ class ZoomPanImage(QWidget):
     def clear_frame(self):
         self._pix = None
         self._ov = None
+        self._glm = None
+        self._places = None
+        self._storms = None
         self.update()
+
+    def set_places(self, layers):
+        """The placefiles drawn over the frame on screen (None/[]: none)."""
+        layers = layers or None
+        if layers is self._places:
+            return
+        self._places = layers
+        self.update()
+
+    def places(self):
+        return self._places
+
+    def places_at(self, pos):
+        """The hover text of the placefile items under pane point `pos`, or
+        "" -- GR's hover notes (a spotter's name and report time, a storm's
+        attributes, a warning track's id)."""
+        if not self._places or self._ov is None or self._pix is None \
+                or self._pix.isNull():
+            return ""
+        p = self._placement()
+        if p is None:
+            return ""
+        scale, ox, oy, _dw, _dh = p
+        s = scale * (self._pix.width() / self._ov.W if self._ov.W else 1.0)
+        import fb_placefile_paint
+        from PyQt6.QtGui import QTransform
+        return fb_placefile_paint.hover_at(
+            self._places, QTransform(s, 0.0, 0.0, s, ox, oy),
+            float(pos.x()), float(pos.y()))
+
+    def set_glm(self, glm):
+        """The lightning drawn over the frame on screen (None: none)."""
+        if glm is self._glm:
+            return
+        self._glm = glm
+        self.update()
+
+    def glm(self):
+        return self._glm
+
+    def set_storms(self, layer):
+        """The storm attributes over the frame (fb_nexrad_view.storm_layer),
+        or None. The pane sets them after each frame it shows."""
+        if layer is self._storms:
+            return
+        self._storms = layer
+        self.update()
+
+    def storms(self):
+        return self._storms
 
     def overlay(self):
         """The overlay drawn over the frame on screen, or None."""
@@ -14145,6 +15151,49 @@ class ZoomPanImage(QWidget):
         self._cx = 0.5 if dw <= w else (w / 2.0 - ox) / dw
         self._cy = 0.5 if dh <= h else (h / 2.0 - oy) / dh
 
+    def _paint_line(self, painter):
+        """The cross-section's line, A to B, at its own width at any zoom."""
+        p = self._placement()
+        if p is None:
+            return
+        _s, ox, oy, dw, dh = p
+        (ax, ay), (bx, by) = self._line
+        pa = QPointF(ox + ax * dw, oy + ay * dh)
+        pb = QPointF(ox + bx * dw, oy + by * dh)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(0, 0, 0, 200), 5))
+        painter.drawLine(pa, pb)
+        painter.setPen(QPen(QColor("#00BFFF"), 2.5))
+        painter.drawLine(pa, pb)
+        f = painter.font()
+        f.setBold(True)
+        f.setPointSizeF(max(f.pointSizeF(), 10.0))
+        painter.setFont(f)
+        for pt, lab in ((pa, "A"), (pb, "B")):
+            r = QRectF(pt.x() - 9, pt.y() - 9, 18, 18)
+            painter.setBrush(QColor("#00BFFF"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(r)
+            painter.setPen(QColor("#000000"))
+            painter.drawText(r, Qt.AlignmentFlag.AlignCenter, lab)
+        painter.restore()
+
+    def arm_line(self, cb):
+        """The ⟋ tool: the next drag draws a line and calls cb(a, b) with
+        its ends in 0..1 frame terms (None disarms)."""
+        self.on_line = cb
+        if cb is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._line_press = None
+            self._sync_cursor()
+
+    def set_line(self, line):
+        """Show (or, with None, take off) a cross-section's line."""
+        self._line = line
+        self.update()
+
     def image_at(self, pos):
         """The frame point under a pane position, in 0..1 image coordinates."""
         p = self._placement()
@@ -14160,11 +15209,15 @@ class ZoomPanImage(QWidget):
         if self._placement() is not None:
             # The frame's visible slice, then whatever rides over it at its
             # own size -- the one painter Save uses too (fb_nexrad_view).
-            _nexrad_view().paint(
+            pl = _nexrad_view().paint(
                 painter, self.width(), self.height(), self._pix, self._ov,
                 self._zoom, self._cx, self._cy, self._fill,
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
-                moving=self.moving)
+                moving=self.moving, glm=self._glm, places=self._places)
+            if self._storms is not None:
+                _nexrad_view().paint_storms(painter, self._storms, pl)
+            if self._line is not None:
+                self._paint_line(painter)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -14276,6 +15329,16 @@ class ZoomPanImage(QWidget):
         self._moved()
 
     def mousePressEvent(self, ev):
+        if (self.on_line is not None and self._pix is not None
+                and ev.button() == Qt.MouseButton.LeftButton):
+            # The ⟋ tool: this drag draws a cross-section's line, not a pan.
+            at = self.image_at(ev.position())
+            if at is not None:
+                self._line_press = at
+                self._line = (at, at)
+                self.update()
+            ev.accept()
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
             if self._glide is not None:
                 self.finish_zoom()
@@ -14285,6 +15348,13 @@ class ZoomPanImage(QWidget):
             ev.accept()
 
     def mouseMoveEvent(self, ev):
+        if self._line_press is not None:
+            at = self.image_at(ev.position())
+            if at is not None:
+                self._line = (self._line_press, at)
+                self.update()
+            ev.accept()
+            return
         if self._press is None:
             return
         # Measured from the PRESS, not from the last move: accumulating
@@ -14304,6 +15374,21 @@ class ZoomPanImage(QWidget):
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
+        if self._line_press is not None:
+            a, self._line_press = self._line_press, None
+            b = self.image_at(ev.position()) or a
+            ev.accept()
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.01:
+                self._line = None        # a click, not a line: still armed
+                self.update()
+                return
+            self._line = (a, b)
+            cb = self.on_line
+            self.arm_line(None)
+            self.update()
+            if callable(cb):
+                cb(a, b)
+            return
         if self._press is None:
             return
         self._press = None
@@ -14322,8 +15407,11 @@ class ZoomPanImage(QWidget):
         # Point at a warning, statement or watch and the pane says what it
         # is: the product, its id and expiry, what it warns of. Anywhere
         # else, the pane's own tooltip (the house gesture).
-        if ev.type() == QEvent.Type.ToolTip and self._ov is not None:
-            text = self.hazards_at(ev.pos())
+        if ev.type() == QEvent.Type.ToolTip and (
+                self._ov is not None or self._storms is not None):
+            text = self.storm_text_at(ev.pos()) or "\n\n".join(
+                t for t in (self.places_at(ev.pos()),
+                            self.hazards_at(ev.pos())) if t)
             if text:
                 from PyQt6.QtWidgets import QToolTip
                 QToolTip.showText(ev.globalPos(), text, self,
@@ -14331,6 +15419,14 @@ class ZoomPanImage(QWidget):
                                         8, 8))
                 return True
         return super().event(ev)
+
+    def storm_text_at(self, pos):
+        """The storm cell under pane point `pos`, as tooltip text, or ""."""
+        if self._storms is None:
+            return ""
+        cell = _nexrad_view().storm_at(self._storms, self._placement(),
+                                       QPointF(pos))
+        return _nexrad_view().storm_tip(cell) if cell else ""
 
     def hazards_at(self, pos):
         """What the polygons under pane point `pos` are, as tooltip text,
@@ -14527,6 +15623,7 @@ class _NexradLinkedPane:
         self.frames.extend(new)
         self.frames.sort(key=lambda vp: vp[0])
         self.owner._sync_pane(self)
+        self.owner._glm_soon()
 
     def frame_at(self, valid_iso):
         """(valid, path) of the scan that goes with the main pane's time: the
@@ -14554,6 +15651,8 @@ class _NexradLinkedPane:
         self.tag.adjustSize()
         _place_pane_tag(self.img, self.tag)
         if path == self.shown:
+            self.img.set_glm(self.owner.glm_for(path, valid))
+            self.img.set_places(self.owner.places_for(path, valid))
             return
         pm = self.pix.get(path)
         if pm is None:
@@ -14566,6 +15665,10 @@ class _NexradLinkedPane:
         first = self.shown is None and self.img._pix is None
         self.shown = path
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+        self.img.set_glm(self.owner.glm_for(path, valid))
+        self.img.set_places(self.owner.places_for(path, valid))
+        if self.owner.storms_enabled():
+            self.img.set_storms(self.owner._storm_layer(self.img, got))
         if first:
             self.owner._adopt_view(self.img)
 
@@ -14586,6 +15689,94 @@ def _place_pane_tag(img, tag):
     tag.adjustSize()
     tag.move(max(0, img.width() - tag.width() - 8), 8)
     tag.raise_()
+
+
+# The rail's Level II band (nexrad_l2): moment buttons and the tilt picker.
+# Hardcoded like NEXRAD_PRODUCT_MENU, and module-level rather than on the
+# launcher because the rail's helpers are borrowed onto test stand-ins;
+# engine/test_nexrad_l2.py pins both tables to nexrad_l2.
+NEXRAD_L2_MOMENTS = (("REF", "Refl"), ("VEL", "Vel"), ("SW", "SW"),
+                     ("ZDR", "ZDR"), ("RHO", "CC"), ("KDP", "KDP"),
+                     ("PHI", "ΦDP"))
+NEXRAD_L2_TILTS = (0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0,
+                   12.0, 14.0, 16.7, 19.5)
+# The Level II analysis band (nexrad_l2_analysis): DV and SRV follow the
+# tilt picker; the column products (ET .. POSH) are the whole volume's and
+# carry no tilt. engine/test_nexrad_l2_analysis.py pins it to nexrad_l2.
+NEXRAD_L2_ANALYSIS = (("DV", "Dealias"), ("SRV", "SRV"), ("ET", "Tops"),
+                      ("VIL", "VIL"), ("VILD", "VILD"), ("MESH", "MESH"),
+                      ("POSH", "POSH"))
+# A Level II moment's threshold family (NEXRAD_THR_FAMILIES).
+_NEXRAD_L2_FAMILY = {"REF": "refl", "VEL": "vel", "SW": "sw", "ZDR": "zdr",
+                     "RHO": "cc", "KDP": "kdp", "PHI": "phi",
+                     "DV": "vel", "SRV": "vel", "ET": "eet", "VIL": "vil",
+                     "VILD": "vild", "MESH": "mesh", "POSH": "posh"}
+
+
+def _nexrad_l2_code(moment, tilt):
+    """The pane code for a Level II moment or analysis product at `tilt`:
+    L2VEL@0.5, or L2MESH for a column product (no tilt)."""
+    if moment in dict(NEXRAD_L2_ANALYSIS) and moment not in ("DV", "SRV"):
+        return f"L2{moment}"
+    return f"L2{moment}@{float(tilt):.1f}"
+
+
+def _nexrad_l2(code):
+    """(moment, tilt) of a Level II pane code (L2VEL@0.5), else None. The
+    grammar is nexrad_l2's -- Qt-free and numpy-light, never the render
+    stack."""
+    if not str(code or "").upper().startswith("L2"):
+        return None
+    try:
+        import nexrad_l2
+    except Exception:                                    # noqa: BLE001
+        return None
+    return nexrad_l2.parse_code(code)
+
+
+def _nexrad_motion_spec(owner):
+    """SRV's --motion for the lanes: the rail's DIR/KT when it holds one
+    that reads, else 'bunkers'. Module-level: the lane argv is borrowed onto
+    test stand-ins that have no rail."""
+    text = str(getattr(owner, "_radar_nexrad_motion", "") or "").strip()
+    if text:
+        try:
+            import nexrad_l2_analysis
+            m = nexrad_l2_analysis.parse_motion(text)
+        except Exception:                                # noqa: BLE001
+            m = None
+        if m is not None:
+            return f"{m.dir_from:g}/{m.kt:g}"
+    return "bunkers"
+
+
+def _nexrad_xsect_moment(code):
+    """The cross-section moment for the rail's product (nexrad_l2_analysis
+    is numpy-light and Qt-free; REF if it cannot be asked)."""
+    try:
+        import nexrad_l2_analysis
+        return nexrad_l2_analysis.xsect_moment(code)
+    except Exception:                                    # noqa: BLE001
+        return "REF"
+
+
+def _nexrad_motion_key(owner, code):
+    """What of the storm motion a pane's load depends on: the --motion an
+    SRV pane's lane gets, None for every other product."""
+    l2 = _nexrad_l2(code)
+    return _nexrad_motion_spec(owner) if l2 and l2[0] == "SRV" else None
+
+
+def _nexrad_render_jobs(panes):
+    """Workers each pane's lane forks for the loop behind its newest frame
+    (radar_nexrad --jobs): half the cores, shared by the panes loading at
+    once, never more than 4 each. A 24-scan loop went from 72 s to 36 s at 3
+    (2026-09-24, KHTX); the workers are forked off a warm parent, so the
+    lane's peak memory did not grow. Quad on a small machine stays at one:
+    four lanes are parallel already. A plain function, not a method: tests
+    borrow _nexrad_panel_args onto stand-in hosts."""
+    panes = panes if panes in (1, 2, 4) else 1
+    return max(1, min(4, (os.cpu_count() or 2) // (2 * panes)))
 
 
 class NexradSiteViewer(QWidget):
@@ -14621,6 +15812,8 @@ class NexradSiteViewer(QWidget):
     # back past the stale mark catches up once on its own.
     _AUTO_REFRESH_S = 300.0
     _STALE_S = 300.0
+    # A GLM fetch, back from its thread: (generation, key, times, pool).
+    _glm_landed = pyqtSignal(int, object, object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -14641,6 +15834,29 @@ class NexradSiteViewer(QWidget):
         self._problem = ""             # why this load brought nothing (PANEL_ERROR)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._advance)
+        # GLM lightning over every pane (fb_nexrad_glm), fetched for the
+        # whole loop off the GUI thread and laid on live -- the rail's
+        # Lightning switch. Frames arrive a few at a time, so a fetch waits
+        # for them to settle rather than starting one per PANEL_FRAME.
+        self._glm_on = False
+        self._glm_pool = None          # the flashes the loop draws from
+        self._glm_key = None           # (bird, extent) the pool is for
+        self._glm_done = frozenset()   # the frame times it covers
+        self._glm_gen = 0              # a newer fetch makes older ones stale
+        self._glm_busy = False
+        self._glm_memo = {}            # path -> that frame's flashes
+        self._glm_timer = QTimer(self)
+        self._glm_timer.setSingleShot(True)
+        self._glm_timer.setInterval(600)
+        self._glm_timer.timeout.connect(self._glm_kick)
+        self._glm_landed.connect(self._glm_arrived)
+        # GR placefiles over every pane (fb_placefile): each file read again
+        # on its own Refresh, only while this pane is on screen, and laid on
+        # live like the lightning. The launcher hands over the saved list.
+        import fb_placefile_gui
+        self._pf = fb_placefile_gui.PlacefileFeeds(visible=self.isVisible,
+                                                   parent=self)
+        self._pf.updated.connect(self._pf_repaint)
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
         self._auto_timer.timeout.connect(self._tick)
@@ -14673,7 +15889,25 @@ class NexradSiteViewer(QWidget):
         self._grid.setSpacing(2)
         self._grid.addWidget(self._img, 0, 0)
         self._img_tag = _nexrad_pane_tag(self._img)
-        v.addWidget(self._grid_host, 1)
+        # The storm cell table rides beside the scan while the rail's Storms
+        # switch is on (fb_nexrad_storms_gui), in a splitter so the reader
+        # sets how much of the pane it takes.
+        from PyQt6.QtWidgets import QSplitter
+        from fb_nexrad_storms_gui import StormPanel
+        self._storms_on = False
+        self._storm_vols = []          # [(valid_iso, json path)] oldest -> newest
+        self._storm_bodies = {}        # json path -> volume, capped
+        self._storm_problem = ""
+        self._storm_panel = StormPanel()
+        self._storm_panel.on_select = lambda _cid: self._apply_storms()
+        self._storm_panel.hide()
+        self._body_split = QSplitter(Qt.Orientation.Horizontal)
+        self._body_split.setChildrenCollapsible(False)
+        self._body_split.addWidget(self._grid_host)
+        self._body_split.addWidget(self._storm_panel)
+        self._body_split.setStretchFactor(0, 1)
+        self._body_split.setStretchFactor(1, 0)
+        v.addWidget(self._body_split, 1)
         # The pane's SHAPE, in the steps the renderer draws (radar_nexrad
         # --aspect): frames are made wider than tall to match it instead of
         # a square scan letterboxed in a wide pane. A resize that crosses a
@@ -14763,6 +15997,19 @@ class NexradSiteViewer(QWidget):
         self._status.setStyleSheet("color:#5a7a8a; font-family:monospace;"
                                    "font-size:10px; background:#000;")
         row.addWidget(self._status)
+        # What the Lightning switch is doing: fetching, how many flashes the
+        # loop holds, or why there are none -- a quiet sky and a switch that
+        # does nothing must not look the same.
+        self._glm_note = QLabel("")
+        self._glm_note.setStyleSheet("color:#ffe600; font-family:monospace;"
+                                     "font-size:10px; background:#000;")
+        self._glm_note.hide()
+        row.addWidget(self._glm_note)
+        self._pf_note = QLabel("")
+        self._pf_note.setStyleSheet("color:#7fdbff; font-family:monospace;"
+                                    "font-size:10px; background:#000;")
+        self._pf_note.hide()
+        row.addWidget(self._pf_note)
         bv.addLayout(row)
         v.addWidget(bar)
 
@@ -15160,6 +16407,7 @@ class NexradSiteViewer(QWidget):
                if 0 <= self._idx < len(self._frames) else None)
         self._frames.extend(new)
         self._frames.sort(key=lambda vp: vp[0])
+        self._glm_soon()
         self._slider.setRange(0, len(self._frames) - 1)
         if self._playing:
             pass                       # the loop plays on through the deeper list
@@ -15354,10 +16602,10 @@ class NexradSiteViewer(QWidget):
         for k, (valid, path) in enumerate(picks):
             cells = []
             for img, pane, floor, _code in panes:
-                fpath = path
+                fpath, fvalid = path, valid
                 if pane is not None:
                     got = pane.frame_at(valid)
-                    fpath = got[1] if got else None
+                    fvalid, fpath = got if got else (None, None)
                 if not fpath:
                     continue
                 if laid:
@@ -15367,8 +16615,16 @@ class NexradSiteViewer(QWidget):
                 else:
                     rect = (0, 0) + tuple(size)
                     view, fill = (1.0, 0.5, 0.5), True
-                cells.append({"rect": rect, "path": fpath, "floor": floor,
-                              "view": view, "fill": fill})
+                cell = {"rect": rect, "path": fpath, "floor": floor,
+                        "view": view, "fill": fill,
+                        "glm": self.glm_for(fpath, fvalid),
+                        "places": self.places_for(fpath, fvalid)}
+                if self._storms_on:
+                    # Saved the way it is seen: the scan's own volume, the
+                    # picked cell ringed (fb_nexrad_view.frame_image).
+                    cell["storms"] = self.storm_volume_at(fvalid)
+                    cell["storm_sel"] = self._storm_panel.selected()
+                cells.append(cell)
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
             except (TypeError, ValueError):
@@ -15377,6 +16633,185 @@ class NexradSiteViewer(QWidget):
                            "name": f"{stem}_{stamp}.png" if stem
                            else f"{stamp}.png"})
         return {"size": tuple(size), "codes": codes, "frames": frames}
+
+    # ---- GLM lightning --------------------------------------------------
+    def glm_on(self):
+        return self._glm_on
+
+    def set_glm(self, on):
+        """The rail's Lightning switch: GLM flashes over every pane. On
+        fetches for the loop that is up (and again as scans land); off takes
+        them away at once. Nothing is re-rendered either way."""
+        on = bool(on)
+        if on == self._glm_on:
+            return
+        self._glm_on = on
+        self._glm_gen += 1                 # a fetch in flight answers nobody
+        self._glm_busy = False
+        self._glm_memo.clear()
+        if not on:
+            self._glm_timer.stop()
+            self._glm_note.hide()
+        else:
+            self._glm_note.setText("⚡ GLM…")
+            self._glm_note.show()
+            self._glm_kick()
+        self._glm_repaint()
+
+    def glm_for(self, path, valid_iso):
+        """A frame's flashes, in its own pixels, or None (switch off, no
+        pool yet, a frame with no geo, or no lightning in its window)."""
+        if not self._glm_on or self._glm_pool is None or not path:
+            return None
+        if path in self._glm_memo:
+            return self._glm_memo[path]
+        ov = _nexrad_view().Overlay.for_frame(path)
+        geo = getattr(ov, "geo", None) if ov is not None else None
+        got = None
+        if geo:
+            import fb_nexrad_glm
+            try:
+                got = fb_nexrad_glm.frame_flashes(
+                    self._glm_pool, geo, fb_nexrad_glm.parse_valid(valid_iso))
+            except Exception as e:                       # noqa: BLE001
+                print(f"[nexrad] GLM placement failed "
+                      f"({type(e).__name__}: {e})", file=sys.stderr)
+        if len(self._glm_memo) > 400:
+            self._glm_memo.clear()
+        self._glm_memo[path] = got
+        return got
+
+    def _glm_soon(self):
+        if self._glm_on:
+            self._glm_timer.start()
+
+    def _glm_frames(self):
+        """Every (valid, path) up in any pane, newest first."""
+        out = list(self._frames)
+        for p in self._panes[:self._pane_count - 1]:
+            out.extend(p.frames)
+        out.sort(key=lambda vp: vp[0], reverse=True)
+        return out
+
+    def _glm_kick(self):
+        """Fetch the loop's flashes if the pool up does not cover it: a new
+        site, or scans newer than the ones it was fetched for."""
+        if not self._glm_on:
+            return
+        if self._glm_busy:
+            self._glm_timer.start()       # again once this one lands
+            return
+        import fb_nexrad_glm
+        frames = self._glm_frames()
+        geo = None
+        for _v, path in frames:
+            ov = _nexrad_view().Overlay.for_frame(path)
+            geo = getattr(ov, "geo", None) if ov is not None else None
+            if geo:
+                break
+        if not geo:
+            if frames:
+                self._glm_note.setText("⚡ GLM: waiting for a scan to place "
+                                       "flashes on")
+            return
+        bird = fb_nexrad_glm.bird_for(*(geo.get("site") or (None, None))[:2])
+        if bird is None:
+            self._glm_pool, self._glm_key = None, None
+            self._glm_memo.clear()
+            self._glm_note.setText("⚡ GLM: this site is outside GOES "
+                                   "lightning coverage")
+            self._glm_repaint()
+            return
+        key = (bird, tuple(round(float(v), 2) for v in geo["ll"]))
+        times = frozenset(t for t in (fb_nexrad_glm.parse_valid(v)
+                                      for v, _p in frames) if t is not None)
+        if not times:
+            return
+        if key == self._glm_key and times <= self._glm_done \
+                and self._glm_pool is not None:
+            return
+        if key != self._glm_key:
+            self._glm_pool = None          # another site's flashes: gone now
+            self._glm_memo.clear()
+            self._glm_repaint()
+        self._glm_gen += 1
+        gen = self._glm_gen
+        self._glm_busy = True
+        self._glm_note.setText("⚡ GLM: fetching…")
+
+        def keep_going():
+            return gen == self._glm_gen and self._glm_on
+
+        def run():
+            try:
+                pool = fb_nexrad_glm.fetch(geo, sorted(times), keep_going)
+            except Exception as e:                       # noqa: BLE001
+                print(f"[nexrad] GLM fetch failed ({type(e).__name__}: {e})",
+                      file=sys.stderr)
+                pool = None
+            try:
+                self._glm_landed.emit(gen, key, times, pool)
+            except RuntimeError:
+                pass                       # the viewer went first (teardown)
+        threading.Thread(target=run, name="nexrad-glm", daemon=True).start()
+
+    def _glm_arrived(self, gen, key, times, pool):
+        if gen != self._glm_gen:
+            return
+        self._glm_busy = False
+        if not self._glm_on:
+            return
+        if pool is None:
+            self._glm_note.setText("⚡ GLM: no answer from the feed")
+            return
+        self._glm_pool, self._glm_key, self._glm_done = pool, key, times
+        self._glm_memo.clear()
+        n = int(len(pool.get("time", ())))
+        bird = "GOES-East" if pool.get("bird") == "goes-east" else "GOES-West"
+        self._glm_note.setText(
+            f"⚡ GLM {bird} · {n:,} flash{'es' if n != 1 else ''} in the loop"
+            if n else f"⚡ GLM {bird} · no flashes in the loop")
+        self._glm_repaint()
+
+    # ---- GR placefiles ---------------------------------------------------
+    def placefile_feeds(self):
+        """The fb_placefile_gui.PlacefileFeeds behind the panes."""
+        return self._pf
+
+    def set_placefiles(self, entries):
+        """The manager's list ([{"url", "title", "on"}]): what is drawn."""
+        self._pf.set_entries(entries)
+
+    def places_for(self, path, valid_iso):
+        """A frame's placefile layers (fb_placefile_paint), or None."""
+        if not path or not self._pf.active():
+            return None
+        ov = _nexrad_view().Overlay.for_frame(path)
+        geo = getattr(ov, "geo", None) if ov is not None else None
+        return self._pf.layers_for(geo, valid_iso) or None
+
+    def _pf_repaint(self):
+        """A placefile landed (or the list changed): every pane redrawn with
+        what its frame shows now, and the bar's note."""
+        note = self._pf.note()
+        self._pf_note.setText(note)
+        self._pf_note.setVisible(bool(note))
+        cur = self.current_frame()
+        self._img.set_places(self.places_for(cur[1], cur[0]) if cur else None)
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_places(self.places_for(got[1], got[0]) if got else None)
+
+    def _glm_repaint(self):
+        """Hand every pane the flashes for the frame it has up."""
+        cur = self.current_frame()
+        if cur:
+            self._img.set_glm(self.glm_for(cur[1], cur[0]))
+        else:
+            self._img.set_glm(None)
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_glm(self.glm_for(got[1], got[0]) if got else None)
 
     def _pixmap(self, path):
         pm = self._pix.get(path)
@@ -15409,6 +16844,8 @@ class NexradSiteViewer(QWidget):
             # Its overlay -- names, chips, polygons, scale, bar -- rides at its
             # own size over whatever the zoom does to the map.
             self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
+            self._img.set_glm(self.glm_for(path, valid))
+            self._img.set_places(self.places_for(path, valid))
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
@@ -15418,10 +16855,115 @@ class NexradSiteViewer(QWidget):
             self._img_tag.setText(f"{self._code}  {self._when}".strip())
             _place_pane_tag(self._img, self._img_tag)
             self._sync_panes()
+        self._apply_storms()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
     # whole scan.)
+
+    # ---- storm attributes (nexrad_storms) --------------------------------
+    # The storms lane speaks one json per volume; each scan on screen, in
+    # every pane, shows the volume it belongs to -- the newest at or before
+    # its time, no older than _STORM_SLOP_S -- and the table beside the main
+    # pane lists that volume's cells.
+    _STORM_SLOP_S = 12 * 60
+    _STORM_KEEP = 300
+
+    def storms_enabled(self):
+        return self._storms_on
+
+    def set_storms_enabled(self, on):
+        on = bool(on)
+        if on == self._storms_on:
+            return
+        self._storms_on = on
+        self._storm_panel.setVisible(on)
+        self._apply_storms()
+
+    def storm_panel(self):
+        return self._storm_panel
+
+    def clear_storms(self):
+        """Forget every volume (a new site)."""
+        self._storm_vols = []
+        self._storm_bodies.clear()
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def add_storm_volumes(self, vols):
+        """[(valid_iso, path)] the storms lane spoke."""
+        have = {p for _v, p in self._storm_vols}
+        new = [(v or "", p) for v, p in vols if p not in have]
+        if not new:
+            return
+        self._storm_vols.extend(new)
+        self._storm_vols.sort(key=lambda vp: vp[0])
+        del self._storm_vols[:-self._STORM_KEEP]
+        self._storm_problem = ""
+        self._apply_storms()
+
+    def show_storm_problem(self, text):
+        """Why the storms lane brought nothing (STORMS_ERROR)."""
+        self._storm_problem = str(text or "").strip()
+        self._apply_storms()
+
+    def _storm_body(self, path):
+        body = self._storm_bodies.get(path)
+        if body is None:
+            import nexrad_storms
+            body = nexrad_storms.read_volume(path) or {}
+            if len(self._storm_bodies) >= 64:
+                self._storm_bodies.pop(next(iter(self._storm_bodies)))
+            self._storm_bodies[path] = body
+        return body or None
+
+    def storm_volume_at(self, valid_iso):
+        """The volume that goes with a scan valid at `valid_iso`, or None."""
+        if not self._storm_vols or not valid_iso:
+            return None
+        try:
+            t = datetime.fromisoformat(valid_iso)
+        except (TypeError, ValueError):
+            return None
+        pick = None
+        for v, p in self._storm_vols:
+            try:
+                tv = datetime.fromisoformat(v)
+            except (TypeError, ValueError):
+                continue
+            # A volume's products carry its start time; a scan's file can
+            # be stamped a minute past it.
+            if tv <= t + timedelta(seconds=90):
+                pick = (tv, p)
+        if pick is None or (t - pick[0]).total_seconds() > self._STORM_SLOP_S:
+            return None
+        return self._storm_body(pick[1])
+
+    def _storm_layer(self, img, frame):
+        if not self._storms_on or frame is None or img._pix is None \
+                or img._pix.isNull():
+            return None
+        return _nexrad_view().storm_layer(
+            self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
+            self._storm_panel.selected())
+
+    def _apply_storms(self):
+        """Put each pane's volume over its scan, and the main pane's in the
+        table."""
+        cur = self.current_frame()
+        self._img.set_storms(self._storm_layer(self._img, cur))
+        for p in self._panes[:self._pane_count - 1]:
+            got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.set_storms(self._storm_layer(p.img, got))
+        if not self._storms_on:
+            return
+        body = self.storm_volume_at(cur[0]) if cur else None
+        note = self._storm_problem
+        if body is None and not note and cur is not None and self._storm_vols:
+            note = "no storm-tracking volume goes with this scan"
+        elif body is None and not note:
+            note = "loading the radar's storm attributes…"
+        self._storm_panel.set_volume(body, note if body is None else "")
 
     # ---- the loop --------------------------------------------------------
     # Pausing, stepping and scrubbing all PARK the reader on a scan: from
@@ -15549,6 +17091,20 @@ _RENAMED_BY_KEY = {
     "@conus_sector": _RENAMED_SECTOR_LABELS,
     "@conus_past_sector": _RENAMED_SECTOR_LABELS,
     "@fcst_sector": _RENAMED_SECTOR_LABELS,
+    # 2026-09-23: the Specialty rail's menus that listed the engine's own
+    # arguments now show words (see _code_combo). A session saved before
+    # that holds the code, which is also each item's data, so the restore's
+    # findData fallback finds it -- these name the rename out loud.
+    "@spacewx_hemi": {"north": "Northern", "south": "Southern",
+                      "both": "Both"},
+    "@spacewx_chart": {"swx": "Solar wind · Kp · X-ray",
+                       "bands": "HF band conditions"},
+    "@radiohf_product": {"muf": "Highest usable frequency (MUF)",
+                         "fof2": "Critical frequency (foF2)",
+                         "drap": "HF blackout (D-RAP)",
+                         "grayline": "Gray line"},
+    "@windrose_source": {"asos": "Airport obs (ASOS)", "model": "Model",
+                         "era5": "ERA5 reanalysis", "blend": "Blend"},
 }
 _SAT_BIRD_TIPS = {
     "Composite: GOES East+West":
@@ -15581,6 +17137,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
+        self.pps_credential = ""
         self.eumetsat_secret = ""
         self.eumetsat_regions = set()
         # Anthropic bring-your-own-key (optional) for AI weather briefings.
@@ -15735,13 +17292,22 @@ class WeatherLauncherApp(QMainWindow):
         # Mesoanalysis tab's sub-tab strip now — see setup_mesoanalysis_tab.)
 
         # Bundled documentation — always one click away on every tab.
+        # The course leads the group: it's the one reference somebody reads
+        # end to end, and it belongs beside the two PDFs, not only on Guides.
+        school_btn = _btn("\U0001F393 FrostByte School",
+                          lambda _=False: self._open_weather_school(),
+                          width=None, kind="ghost")
+        school_btn.setToolTip(
+            "Open the Weather School course page (GUIDES/weather-school.html) "
+            "— the full course, in the app.")
         guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
                          width=None, kind="ghost")
         theory_btn = _btn("\U0001F4D0 Theory & Math", self._open_theory,
                           width=None, kind="ghost")
         keys_btn = _btn("\u2328 Shortcuts", self._show_shortcuts,
                         width=None, kind="ghost")
-        rib.addWidget(_ribbon_group([guide_btn, theory_btn, keys_btn], "Reference"))
+        rib.addWidget(_ribbon_group([school_btn, guide_btn, theory_btn, keys_btn],
+                                    "Reference"))
         rib.addWidget(_rule(vertical=True))
 
         # The Jobs group is assembled here but its widgets are made below,
@@ -15976,7 +17542,7 @@ class WeatherLauncherApp(QMainWindow):
                    "radar mosaics")
         self.setup_sat_radar_tab()
         _boot_step("tab:specialty", "Building Specialty Plots…",
-                   "Tropical, Aviation, Meteograms, Space & Astro, Climate, "
+                   "Tropical, Aviation, Space & Astro, Climate, "
                    "Hydrology, Snow, Damage Reports")
         self.setup_specialty_plots_tab()
         _boot_step("tab:rest", "Building Utilities, Guides and Settings…",
@@ -18507,8 +20073,22 @@ class WeatherLauncherApp(QMainWindow):
             else:
                 out.append(a)
                 i += 1
+        return WeatherLauncherApp._pin_cycle(out, run)
+
+    @staticmethod
+    def _pin_cycle(cmd, run):
+        """`cmd` pinned to model cycle `run` (YYYYMMDDHH) when it says Latest
+        -- no --run of its own -- and the engine is one that takes --run
+        (forecast_maps only). Anything else comes back as it was.
+
+        What the page's Generate buttons and 💾 Save ask for: a chart made
+        FROM the frames on screen has to be the cycle those frames came out
+        of. Left on Latest, a loop of the 00Z GFS being browsed was rendered
+        off the 06Z that had posted since (Evan, 2026-09-24)."""
+        out = list(cmd or [])
         if (re.fullmatch(r"\d{10}", str(run or "")) and "--run" not in out
-                and os.path.basename(out[1]) == "forecast_maps.py"):
+                and len(out) > 1
+                and os.path.basename(str(out[1])) == "forecast_maps.py"):
             out += ["--run", str(run)]
         return out
 
@@ -18789,6 +20369,30 @@ class WeatherLauncherApp(QMainWindow):
             e_bot = [e for e in (edges.get("bottom") or [])
                      if isinstance(e, (list, tuple)) and len(e) == 2]
 
+            # The run line grows the weekday and the local clock exactly
+            # the way every chart header does — fb_valid_time.enrich is
+            # that formatter, and it leaves a sub with no Z time alone.
+            _lbl = f"{bundle.get('title') or ''} {label or ''}".lower()
+            _is_thk = "thickness" in _lbl or "1000-500" in _lbl or "1000–500" in _lbl or "1000 - 500" in _lbl
+            # The rows under the title/sub row, in order: the valid time
+            # (Evan, 2026-09-22: "everything from the day of the week and
+            # to the right of that needs its own row, then the standard
+            # 'Chart by Evan J. Lane · FROSTBYTE' on a third row below
+            # that"), the house credit, and the thickness chart's DOI
+            # citation. draw_lite_banner's own multi-line brand (see
+            # LITE_BRAND_THICKNESS) assumes a whole-figure product tall
+            # enough that its fixed LITE_BAND margins hold more than one
+            # extra line -- true everywhere else it is called, and false
+            # on this composer's map-sized figure, where a second brand
+            # line pushed the title/sub row up past the top of the canvas
+            # and clipped it (Evan: "fix the exported pngs too"). Drawn
+            # here instead, stacked off this composer's OWN head/fig_h
+            # budget rather than a fraction tuned for a much taller page.
+            _valid = fb_valid_time.enrich((bundle.get("valid") or "").strip())
+            _cred_lines = ([_valid] if _valid else []) + [fb_banner.LITE_BRAND]
+            if _is_thk:
+                _cred_lines += fb_banner.LITE_BRAND_THICKNESS.split("\n")[1:]
+
             # Inches at 1:1 pixels (dpi 100): the map is never resampled,
             # the plate grows around it. The margins are the chart's:
             # coordinate labels live OUTSIDE the frame on the left and
@@ -18799,23 +20403,94 @@ class WeatherLauncherApp(QMainWindow):
             map_w, map_h = mw / dpi, mh / dpi
             pad = 0.14
             left_pad = 0.46 if e_left else pad
-            head = 0.55
             lon_gap = 0.24 if e_bot else 0.04
-            key_h = 0.34 if keys else 0.0
+            key_h = 0.40 if keys else 0.0   # the key box itself, plus its gaps
             bar_gap, bar_h = 0.12, 0.17
             pad_bot = 0.62 if spec else 0.14   # tick row + label live here
             fig_w = map_w + left_pad + pad
-            fig_h = head + map_h + lon_gap + key_h \
+            below = map_h + lon_gap + key_h \
                 + ((bar_gap + bar_h) if spec else 0.0) + pad_bot
-            fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
+            x0, mwf = left_pad / fig_w, map_w / fig_w
+
+            # The header goes on FIRST, because it decides how tall the
+            # canvas is. draw_lite_banner lays its row out in fractions of
+            # the figure (LITE_BAND), which is right for a chart and wrong
+            # here: a 1:1 print of a big pane is 11-12 inches tall, the
+            # fraction came to ~0.7 in, and the valid/credit rows hung off
+            # the hairline landed INSIDE the map, faint over the land
+            # (Evan, 2026-09-22, of the worldwide storm print: "needs my
+            # credit ... in the second row in the cyan text top right").
+            # So its row is placed, then re-placed in inches: title and
+            # source line on row 1, the valid time and the credit stacked
+            # under the source line at ITS size and right edge (the
+            # Minimal rule: "same text size, no bold"), the hairline under
+            # the last row, the map under that. Width alone sizes the row,
+            # so the provisional height only has to be near the final one.
+            fig = Figure(figsize=(fig_w, below + 0.9), dpi=dpi)
             FigureCanvasAgg(fig)
+            _had = {id(t) for t in fig.texts}
+            _rule = fb_banner.draw_lite_banner(
+                fig, (bundle.get("title") or label or "").strip(),
+                (bundle.get("sub") or "").strip(),
+                x0, x0 + mwf, accent=bright, brand=None)
+            _hdr = [t for t in fig.texts if id(t) not in _had]
+            _t_sub = next((t for t in _hdr
+                           if t.get_horizontalalignment() == "right"), None)
+            _t_ttl = next((t for t in _hdr
+                           if t.get_horizontalalignment() == "left"), None)
+            _ttl_pt = _t_ttl.get_fontsize() if _t_ttl is not None else 11.0
+            _row_pt = (_t_sub.get_fontsize() if _t_sub is not None
+                       else 0.86 * _ttl_pt)
+            _x_right = (_t_sub.get_position()[0] if _t_sub is not None
+                        else x0 + mwf)
+            _line_in = 1.28 * _row_pt / 72.0
+            _row1_in = 0.10 + 0.6 * _ttl_pt / 72.0     # row 1's centre
+            _k0 = 1 if _t_sub is not None else 0
+            _last_in = _row1_in + (_k0 + len(_cred_lines) - 1) * _line_in
+            # A title too long for one row was wrapped onto two; it hangs
+            # from row 1's top down the left while the credit stacks down
+            # the right, and the hairline clears whichever runs lower.
+            _ttl_wrapped = _t_ttl is not None and "\n" in _t_ttl.get_text()
+            _ttl_bot_in = _row1_in + 0.6 * _ttl_pt / 72.0
+            if _ttl_wrapped:
+                try:
+                    _bb = _t_ttl.get_window_extent(
+                        renderer=fig.canvas.get_renderer())
+                    _ttl_bot_in = (_row1_in - 0.6 * _ttl_pt / 72.0
+                                   + _bb.height / dpi)
+                except Exception:
+                    _ttl_bot_in = _row1_in + 1.9 * _ttl_pt / 72.0
+            _rule_in = max(_last_in + fb_banner.LITE_BRAND_CLEAR_EM * _row_pt / 72.0,
+                           _ttl_bot_in + 0.05)
+            head = _rule_in + 0.10
+            fig_h = head + below
+            fig.set_size_inches(fig_w, fig_h)
+
+            def _fy(inches):
+                return 1.0 - inches / fig_h
+
+            if _t_sub is not None:
+                _t_sub.set_y(_fy(_row1_in))
+            if _t_ttl is not None:
+                if _ttl_wrapped:
+                    _t_ttl.set_verticalalignment("top")
+                    _t_ttl.set_y(_fy(_row1_in - 0.6 * _ttl_pt / 72.0))
+                else:
+                    _t_ttl.set_y(_fy(_row1_in))
+            for _i, _cl in enumerate(_cred_lines):
+                fig.text(_x_right, _fy(_row1_in + (_k0 + _i) * _line_in),
+                         _cl, color=bright, fontsize=_row_pt,
+                         fontweight="normal", ha="right", va="center",
+                         zorder=40)
+            if _rule is not None:
+                _rule.set_ydata([_fy(_rule_in), _fy(_rule_in)])
+
             # The launcher charts' own slate, not the viewer's near-black
             # terminal bg: the plate has to read as one of THOSE files.
             # Copied from weather_maps.FIG_BG_COLOR (importing the engine
             # for one literal is a boot cost this window must not pay);
             # test_globe_print pins the copy against the source.
             fig.patch.set_facecolor("#333333")
-            x0, mwf = left_pad / fig_w, map_w / fig_w
             y_bar = pad_bot / fig_h
             y_keys = (pad_bot + ((bar_h + bar_gap) if spec else 0.0)) / fig_h
             y_map = y_keys + (key_h + lon_gap) / fig_h
@@ -18842,14 +20517,6 @@ class WeatherLauncherApp(QMainWindow):
                 fig.text(fx, y_map - 0.008, str(lab), color="#f2f2f2",
                          fontsize=10, ha="center", va="top")
 
-            # The run line grows the weekday and the local clock exactly
-            # the way every chart header does — fb_valid_time.enrich is
-            # that formatter, and it leaves a sub with no Z time alone.
-            fb_banner.draw_lite_banner(
-                fig, (bundle.get("title") or label or "").strip(),
-                fb_valid_time.enrich((bundle.get("sub") or "").strip()),
-                x0, x0 + mwf, accent=bright)
-
             note = str(bundle.get("barb_note") or "").strip()
             if note:
                 ax.text(0.992, 0.016, f"barbs: {note}",
@@ -18860,8 +20527,15 @@ class WeatherLauncherApp(QMainWindow):
                                   boxstyle="round,pad=0.35"))
 
             if keys:
-                kax = fig.add_axes([x0, y_keys + 0.02 / fig_h, mwf,
-                                    0.28 / fig_h])
+                # The box's own facecolor only fills the AXES rectangle --
+                # a title tall enough to reach past its top edge shows
+                # against the figure's slate instead, ungrounded (Evan,
+                # 2026-09-22, of the exported PNG: "the background should
+                # cover all of saffir simpson scale text too" / "make the
+                # background height for the legend a bit taller"). 0.28in
+                # left the bold 10.5pt title's ascenders outside it.
+                kax = fig.add_axes([x0, y_keys + 0.03 / fig_h, mwf,
+                                    0.34 / fig_h])
                 kax.set_facecolor(surface)
                 kax.set_xlim(0, 1)
                 kax.set_ylim(0, 1)
@@ -18871,7 +20545,7 @@ class WeatherLauncherApp(QMainWindow):
                     s.set_color(border)
                     s.set_linewidth(0.8)
                 swatch = bundle.get("kind") == "swatch"
-                kax.text(0.5, 0.74,
+                kax.text(0.5, 0.72,
                          "Saffir-Simpson Scale" if swatch else "Jet Axes",
                          color="white", fontsize=10.5, fontweight="bold",
                          ha="center", va="center")
@@ -20076,84 +21750,98 @@ class WeatherLauncherApp(QMainWindow):
         `subcommand` is the panel button's own name (wind300, vort500,
         rh700, ...); fb_meso_global.supports says which ones ride.
 
-        Holds the same one engine the stitch and the chart queue hold
-        (fb_meso_global re-points weather_maps' globals), so callers
-        serialize it exactly as they do _mapwin_globe. Same daemon-thread
-        start, same reason: the blend blocks in model fetches, and closing
-        the app must end the process, not orphan a thread into the terminal.
+        A LANE, not a thread in this process (2026-09-25). It used to call
+        fb_meso_global.emit_for on a daemon thread here, and the blend never
+        gave its memory back: the surface build (RAP + HRRR + RTMA + GFS
+        through a Delaunay mesh) grew the app 4 GB in 105 s on 2026-09-24,
+        and malloc_trim returned 160 MB of it. That was most of the "idle"
+        launcher's size. In its own interpreter the whole build is returned
+        when it exits, closing the app stops it like any lane, and it is the
+        same command line the auto-refresh and the time rail already run.
 
         `done(path, err)` fires on the UI thread with exactly one set;
         `progress(label)` is optional and names the phase; `log(line)` carries
-        the engine's own narration, one line at a time.
+        the engine's own narration (its stderr), one line at a time.
         """
-        from PyQt6.QtCore import pyqtSignal, QObject
+        from PyQt6.QtCore import QProcess
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        proc = QProcess(self)
+        proc.setWorkingDirectory(fb_paths.BASE_DIR)
+        st = {"buf": b"", "out": b"", "tail": [], "landed": False}
 
-        class _GlobalWorker(QObject):
-            finished = pyqtSignal(str, str)
-            step = pyqtSignal(str)
-            log = pyqtSignal(str)
-
-            def run(self):
-                path = err = ""
-                # THE ENGINE'S NARRATION, into the app.
-                #
-                # fb_meso_global says what it is doing through `logging` --
-                # twenty-odd lines naming each field, inset and jet-core count
-                # as they land. All of it went to the terminal FrostByte was
-                # launched from and nowhere else, so the panel's Engine log sat
-                # empty through the one operation long enough to want watching,
-                # and a globe build was indistinguishable from a hang.
-                #
-                # A handler on the root logger for the life of the build is the
-                # narrowest way to get it: no engine-side change, nothing left
-                # behind, and it picks up whatever the blend's dependencies say
-                # too. Removed in `finally`, or a failed build would leave a
-                # handler emitting into a dead signal.
-                emit = self.log.emit
-
-                class _Relay(logging.Handler):
-                    def emit(self, rec):
-                        try:
-                            emit(rec.getMessage())
-                        except Exception:              # noqa: BLE001
-                            pass                       # never break a build
-
-                relay = _Relay(level=logging.INFO)
-                logging.getLogger().addHandler(relay)
+        def _say(raw):
+            line = raw.decode("utf-8", "replace").rstrip()
+            if not line:
+                return
+            st["tail"] = (st["tail"] + [line])[-8:]
+            if log is not None:
                 try:
-                    import fb_meso_global
-                    self.step.emit("blending the global field")
-                    out_dir = os.path.join(
-                        PREVIEW_ROOT, "globe",
-                        datetime.now(timezone.utc).strftime("%Y%m%d"))
-                    os.makedirs(out_dir, exist_ok=True)
-                    path = fb_meso_global.emit_for(out_dir, subcommand)
-                except BaseException as e:                      # noqa: BLE001
-                    # BaseException: every exit path must reach the emit —
-                    # see _StitchWorker and ProductRenderWorker.
-                    err = str(e) or type(e).__name__
-                finally:
-                    logging.getLogger().removeHandler(relay)
-                self.finished.emit(path, err)
+                    log(line)
+                except Exception:                              # noqa: BLE001
+                    pass                                       # never break a build
 
-        worker = _GlobalWorker()
-        if progress is not None:
-            worker.step.connect(progress)
-        if log is not None:
-            worker.log.connect(log)
+        def _err():
+            try:
+                data = st["buf"] + bytes(proc.readAllStandardError())
+            except RuntimeError:
+                return
+            *lines, st["buf"] = data.split(b"\n")
+            for raw in lines:
+                _say(raw)
 
-        def _landed(path, err):
+        def _out():
+            try:
+                st["out"] += bytes(proc.readAllStandardOutput())
+            except RuntimeError:
+                pass
+
+        def _land(path, err):
+            if st["landed"]:
+                return
+            st["landed"] = True
+            if getattr(self, "_global_proc", None) is proc:
+                self._global_proc = None
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
             if path and not err:
                 try:
                     self._open_globe_window(path)
                 except Exception as e:                          # noqa: BLE001
                     err = f"built it, but could not open it: {e}"
-            done(path, err)
+            done("" if err else path, err)
 
-        worker.finished.connect(_landed)
-        self._global_worker = worker
-        threading.Thread(target=worker.run, daemon=True,
-                         name="fb-global").start()
+        def _fin(code, status):
+            _err()
+            _out()
+            _say(st["buf"])
+            st["buf"] = b""
+            lines = st["out"].decode("utf-8", "replace").strip().splitlines()
+            path = lines[-1].strip() if lines else ""
+            err = ""
+            if code != 0 or status != QProcess.ExitStatus.NormalExit:
+                err = _lane_error(st["tail"]) or \
+                    f"the global build failed (exit {code})"
+            elif not path or not os.path.exists(path):
+                err = "the global build wrote nothing"
+            _land(path, err)
+
+        def _failed(e):
+            if e == QProcess.ProcessError.FailedToStart:
+                _land("", "the global build could not start")
+
+        proc.readyReadStandardError.connect(_err)
+        proc.readyReadStandardOutput.connect(_out)
+        proc.finished.connect(_fin)
+        proc.errorOccurred.connect(_failed)
+        self._global_proc = proc
+        if progress is not None:
+            progress("blending the global field")
+        _start_lane(proc, sys.executable,
+                    [_meso_global_script(), subcommand, out_dir])
 
     def _mapwin_web_view(self):
         """A ready QWebEngineView for the meso panel's embedded globe, on the
@@ -20678,6 +22366,29 @@ class WeatherLauncherApp(QMainWindow):
             return
         if getattr(self, "fan_prebuild_enabled", False) or force:
             self._fan_tick(asked=True)
+
+    def _watch_alerts_tick(self):
+        """Heartbeat step: notify on a new NWS warning at a watched point.
+
+        location_watch decides whether a poll is due and whether any watch
+        exists; this only keeps its blocking request off the GUI thread,
+        one at a time. The worker is short-lived -- it returns when the poll
+        does -- so nothing runs between polls."""
+        if getattr(self, "_watch_alerts_busy", False):
+            return
+        self._watch_alerts_busy = True
+
+        def _work():
+            try:
+                import location_watch as lw
+                lw.alerts_tick(notify=True)
+            except Exception:                            # noqa: BLE001
+                logging.exception("location watch: alerts poll failed")
+            finally:
+                self._watch_alerts_busy = False
+
+        threading.Thread(target=_work, daemon=True,
+                         name="fb-watch-alerts").start()
 
     def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
@@ -21847,7 +23558,10 @@ class WeatherLauncherApp(QMainWindow):
     def _refresh_baked_pages(self):
         if getattr(self, "_reskin_proc", None) is not None:
             return
-        script = os.path.join(fb_paths.BASE_DIR, "fb_meso_web.py")
+        try:
+            script = _fb_sources.source("fb_meso_web")
+        except ImportError:
+            return
         if not os.path.exists(script):
             return
         proc = QProcess(self)
@@ -21877,6 +23591,10 @@ class WeatherLauncherApp(QMainWindow):
         if that product is what the user is looking at."""
         import time
         panel = getattr(self, "_meso", None)
+        # A running ▶ loop is a reader's ask, so it does not wait on 🔁 Auto
+        # or for this rota to go idle. It has its own frame slot, so the live
+        # refresh below carries on beside it.
+        self._globe_loop_frames(panel)
         auto = getattr(panel, "globe_auto", None) if panel else None
         if auto is None or not auto.isChecked():
             return
@@ -21969,26 +23687,64 @@ class WeatherLauncherApp(QMainWindow):
                     pass    # the C++ half died first (app-teardown race)
         QTimer.singleShot(GLOBE_BUILD_DEADLINE_S * 1000, _reap)
 
-    def _globe_auto_frames(self, panel):
-        """Warm the time rail: with every live product fresh, build the
-        first missing neighbor frame the panel says it wants (its parked
-        product, one step either side). One at a time, on the frame slot —
-        a user's own step joins the same build rather than waiting behind
-        it (see _mapwin_globe_frame_build)."""
+    def _globe_auto_frames(self, panel, carried=False):
+        """Warm the time rail: build the first missing frame the panel says
+        it wants. One at a time, on the frame slot — a user's own step joins
+        the same build rather than waiting behind it (see
+        _mapwin_globe_frame_build).
+
+        Parked, this is the rota's idle hand (its parked product, one step
+        either side). CARRIED is the ▶ loop (_globe_loop_frames): someone
+        pressed play, so the budget is not asked and each landing starts the
+        next hour at once. An hour that failed sits out
+        GLOBE_FAIL_COOLDOWN_S, or one bad hour would be rebuilt back to back
+        forever."""
+        import time
         if getattr(self, "_globe_frame_proc", None) is not None:
             return                                   # one frame at a time
         want = getattr(panel, "globe_frames_wanted", None) if panel else None
         want = want() if callable(want) else ()
+        fails = getattr(self, "_globe_frame_fail", None)
+        if fails is None:
+            fails = self._globe_frame_fail = {}
+        now = time.time()
         for sub, stamp in want:
             if self._mapwin_globe_frame_path(sub, stamp):
                 continue                             # already on disk
-            # The most deferrable build the globe has: nobody asked for it.
-            # A reader's own step on the rail builds through the same slot
-            # without asking (a click has no tick to come back on).
-            if not _may_start_lane(who="globe"):
+            if fails.get((sub, stamp), 0.0) > now:
+                continue                             # failed lately
+            # Parked, the most deferrable build the globe has: nobody asked
+            # for it. A reader's own step on the rail, or a running ▶ loop,
+            # builds through the same slot without asking.
+            if not carried and not _may_start_lane(who="globe"):
                 return
-            self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
+
+            def _landed(path, err, key=(sub, stamp)):
+                if err or not path:
+                    fails[key] = time.time() + GLOBE_FAIL_COOLDOWN_S
+                    logging.warning("globe loop: %s @ %s failed (%s); "
+                                    "retry in %d min", key[0], key[1],
+                                    err or "no page", GLOBE_FAIL_COOLDOWN_S
+                                    // 60)
+                if carried:
+                    QTimer.singleShot(
+                        0, lambda: self._globe_loop_frames(panel))
+            self._mapwin_globe_frame_build(sub, stamp, _landed)
             return
+
+    def _globe_loop_frames(self, panel):
+        """The ▶ loop's builder: while the panel plays, build the missing
+        hours of its window back to back (panel.globe_frames_wanted says
+        which, in build order).
+
+        It used to be the refresh rota's idle hand, and that rota is never
+        idle, so in practice no loop frame was ever built and ▶ sat at "0
+        built hours". Pressing play is the ask: it goes past the lane
+        budget, whether or not 🔁 Auto is on. One frame costs a nice-10
+        subprocess about two minutes and a gigabyte while it runs."""
+        if getattr(panel, "_globe_playing", False) is not True:
+            return
+        self._globe_auto_frames(panel, carried=True)
 
     def _globe_auto_done(self, sub, code):
         proc = getattr(self, "_globe_auto_proc", None)
@@ -22730,7 +24486,13 @@ class WeatherLauncherApp(QMainWindow):
         result = fb_trop_auto.outcome(key, code)
         ok = result != "failed"
         try:
-            self._trop_auto_ledger().record(key, ok=ok)
+            # "nothing" is booked as its own outcome, not folded into plain
+            # success: recon follows an aircraft on station every twenty
+            # minutes, but a storm nobody has flown is only worth re-asking
+            # about every six hours, and the ledger is where those two windows
+            # are told apart (fb_trop_auto.Job.nothing_refresh_s).
+            self._trop_auto_ledger().record(key, ok=ok,
+                                            nothing=(result == "nothing"))
         except Exception:                            # noqa: BLE001
             pass
         label = job.label if job is not None else key
@@ -24611,6 +26373,9 @@ class WeatherLauncherApp(QMainWindow):
             "500 mb Relative Vorticity", "500 mb Vertical Velocity",
             "500 mb Height Anomaly",
             "500 mb Water Vapor & Vorticity",
+            # the same chart over the other two WV bands (weather_maps.WV_BANDS)
+            "500 mb Vorticity & Upper-Level WV (6.2 µm)",
+            "500 mb Vorticity & Low-Level WV (7.3 µm)",
             "500 mb Relative Humidity",
             # 300 mb
             "300 mb Wind Speed", "300 mb Divergence/Convergence",
@@ -24755,9 +26520,13 @@ class WeatherLauncherApp(QMainWindow):
                                            "Mesoscale Discussions (SPC + WPC)",
                                            # GLM counted, not dotted
                                            "Lightning Flash Density (GLM, 30 min)"]
-                # What the gauges measured (fb_cpcprecip): CPC's daily
-                # analysis summed, and set against the 1991-2020 normal.
+                # What the gauges measured: CoCoRaHS's volunteers this
+                # morning, station by station (fb_cocorahs), then CPC's daily
+                # analysis summed and set against the 1991-2020 normal
+                # (fb_cpcprecip).
                 groups["Observed Precip"] = [
+                    "Gauge Precip: Last 24 Hours (CoCoRaHS)",
+                    "Precip Amounts: 24 Hours (CoCoRaHS + METAR)",
                     "Gauge Precip: Last 7 Days", "Gauge Precip: Last 30 Days",
                     "Gauge Precip: Last 90 Days",
                     "Percent of Normal: 30 Days",
@@ -24787,6 +26556,11 @@ class WeatherLauncherApp(QMainWindow):
                                        "Winter Storm Severity (Day 2)",
                                        "Winter Storm Severity (Day 3)",
                                        "Winter Storm Severity (Days 1-3)"]
+            else:
+                # The same chart the forecast card steps forward in time
+                # (_fcst_groups): off CONUS on both, so the analysis and every
+                # forecast hour of a region read as one sequence.
+                groups["Tropical"] = ["200-850 mb Deep-Layer Shear"]
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -24841,11 +26615,25 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Ensemble"] = ["500 mb Height Mean & Spread",
                                       "MSLP Mean & Spread",
                                       "850 mb Temp Mean & Spread",
+                                      # ECMWF's two, member by member
+                                      "24-h QPF Mean & Spread",
+                                      "24-h QPF ≥ 0.5 in Probability",
+                                      "24-h QPF ≥ 1 in Probability",
+                                      "24-h QPF ≥ 2 in Probability",
+                                      "2 m Temp ≤ 32°F Probability",
+                                      "2 m Temp ≥ 90°F Probability",
+                                      "10 m Wind ≥ 25 kt Probability",
+                                      "10 m Wind ≥ 34 kt Probability",
                                       # the RRFS Ensemble's four
                                       "Reflectivity Paintball (40 dBZ)",
                                       "Updraft Helicity Paintball",
                                       "QPF Mean & Wettest Member",
                                       "Max Gust (Any Member)"]
+                # NCEP's own HREF products, one record a chart: HREF only
+                # (HREF_PRODUCTS; model_can_draw refuses the rest in words).
+                groups["HREF"] = list(HREF_PRODUCTS)
+                # ...and the SREF's, the same way (SREF_PRODUCTS)
+                groups["SREF"] = list(SREF_PRODUCTS)
                 # COD's winter menu (2026-09-19): the snowfall family is
                 # forecast_maps' bucket-by-bucket sum (GFS / NAM / HRRR to
                 # F18); the last two are one stack's arithmetic and run on
@@ -24870,6 +26658,10 @@ class WeatherLauncherApp(QMainWindow):
                 groups["Air Quality"] = ["Hourly PM2.5 (NOAA AQM)",
                                          "Hourly Ozone (NOAA AQM)"]
             else:
+                # 200-850 mb shear in the tropical-cyclone favorability bins.
+                # Off CONUS: the Blend there leads with the HRRR, which stops
+                # at 500 mb and would refuse the first hours of every fan.
+                groups["Tropical"] = ["200-850 mb Deep-Layer Shear"]
                 # Every regional engine sums GFS snowfall over its own frame
                 # (fb_products_extra.SNOW_EXTRA -> snow_maps.accumulate_box),
                 # under the CONUS engine's subcommand names.
@@ -24880,6 +26672,13 @@ class WeatherLauncherApp(QMainWindow):
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
+            # The reader's own formula charts (★ Presets → My Products…).
+            # forecast_maps draws them, so they list where it is the engine
+            # whatever the model: CONUS (and its sectors), not the regional
+            # adapters, which a world-sector model only sometimes hands over.
+            mine = list(user_fcst_items())
+            if mine and region == "CONUS":
+                groups["My Products"] = mine
             return groups
         self._fcst_groups = _fcst_groups
 
@@ -24895,11 +26694,21 @@ class WeatherLauncherApp(QMainWindow):
                                 "RRFS": 60,
                                 # its five-member ensemble: Ensemble group only
                                 "RRFS Ensemble": 60,
+                                # NCEP's ten-member CAM ensemble, F01-F48:
+                                # the HREF group only
+                                "HREF": 48,
+                                # NCEP's 26-member 16 km ensemble, 3-hourly:
+                                # the SREF group and the mean & spread three
+                                "SREF": 87,
                                 "ECMWF": 360,
                                 # DWD's global model on the triangular mesh
                                 "ICON": 180,
                                 # Canada's global and regional models
                                 "GDPS": 240, "RDPS": 84,
+                                # the Met Office's global model, off its AWS
+                                # open data (CC BY-SA 4.0, credited on the
+                                # chart): 00/12Z to F168
+                                "UKMET": 168,
                                 # the 31-member mean (NOMADS geavg/gespr)
                                 "GEFS Ensemble": 384,
                                 # Canada's 21 members, mean and spread worked
@@ -24912,6 +26721,10 @@ class WeatherLauncherApp(QMainWindow):
                                 "AIGFS": 384,
                                 # ...and its 31-member ensemble, as the mean
                                 "AIGEFS": 384,
+                                # ECMWF's two ensembles, read member by
+                                # member (forecast_maps ecens / aifsens)
+                                "ECMWF Ensemble": 360,
+                                "ECMWF AIFS Ensemble": 360,
                                 # the NWS's National Blend: surface weather only
                                 "NBM": 264,
                                 # the seasonal model at its 6-hourly
@@ -25676,6 +27489,10 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_sector.currentTextChanged.connect(
             lambda _t: self._on_fcst_sector_change())
         self.fcst_model.currentTextChanged.connect(self._on_fcst_model_change)
+        # the step the card is built on belongs to the model it is built on,
+        # so the first pass below is not a switch (_follow_fcst_step)
+        self._fcst_step_model = (self._fcst_model_for("CONUS"),
+                                 self._fcst_native_step("CONUS"))
         self._on_fcst_region_change("CONUS")   # set initial enabled/visible state
         self._on_fcst_mode()                   # gray the inactive output cluster
 
@@ -25941,10 +27758,23 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
         self.nexrad_viewer.set_pane_h(getattr(self, "_radar_nexrad_pane_h", 650))
         self.nexrad_viewer.set_pane_count(self._nexrad_pane_count())
+        _glm_sw = getattr(self, "radar_nexrad_glm", None)
+        if _glm_sw is not None:
+            self.nexrad_viewer.set_glm(_glm_sw.isChecked())
+        self.nexrad_viewer.set_placefiles(
+            getattr(self, "_radar_placefiles", None) or [])
+        self.nexrad_viewer.placefile_feeds().updated.connect(
+            self._nexrad_placefiles_status)
+        self.nexrad_viewer.set_storms_enabled(
+            getattr(self, "_radar_nexrad_storms_on", False))
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
         self._nexrad_panel_sig = None
+        self._nexrad_storms_proc = None
+        self._nexrad_storms_buf = ""
+        self._nexrad_storms_sig = None
+        self._nexrad_storms_at = 0.0
 
         # 🌍 on each map's own header row, beside ⧉ Pop out (added below,
         # so Pop out keeps the right edge): the flat picker's door to the
@@ -26073,6 +27903,14 @@ class WeatherLauncherApp(QMainWindow):
         fn = self.on_run_radar if key == "radar" else self.on_run_sat
         fn()
 
+    def satrad_generate_anim(self):
+        """The loop twin of satrad_generate — Satellite only, same as the
+        flat picker's own menu (_wire_map_generate): the radar page's
+        product is a single mosaic with no loop to render, so its Save
+        menu never offers this item and this is never reached for it."""
+        if self._satrad_page_key() != "radar":
+            self.on_run_sat_anim()
+
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
     def _restore_map_popouts(self):
@@ -26082,8 +27920,23 @@ class WeatherLauncherApp(QMainWindow):
         # a saved map out here would open it over the splash box instead of
         # after the launcher, so re-arm for the next tick until we are
         # actually on screen.
-        if not self.isVisible():
-            QTimer.singleShot(0, self._restore_map_popouts)
+        #
+        # isVisible() alone does not catch this: main() shows the window with
+        # WA_DontShowOnScreen set so the warm-up can lay tabs out off-screen,
+        # and isVisible() goes True the instant show() runs, attribute or
+        # not -- only the attribute says whether anything actually landed on
+        # the display. A popout is a real top-level window of its own, so it
+        # was never covered by the main window staying unmapped, and it
+        # opened right over the splash. Wait out the attribute too.
+        #
+        # Re-armed on a short delay, not 0: a zero timer that keeps re-arming
+        # never lets the event loop sleep, so for the whole warm-up (and for
+        # the life of a window a test builds and never shows) it spun a core
+        # on the GUI thread the warm-up needs. A quarter second after the
+        # window lands is still "with the launcher".
+        if not self.isVisible() or self.testAttribute(
+                Qt.WidgetAttribute.WA_DontShowOnScreen):
+            QTimer.singleShot(250, self._restore_map_popouts)
             return
         saved = getattr(self, "_map_popout", None) or {}
         for attr, key in self._MAP_POPOUT_KEYS.items():
@@ -26357,6 +28210,10 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_timer.timeout.connect(_tm.tick)
             QTimer.singleShot(40_000, _tm.tick)
             QTimer.singleShot(40_000 + 25_000, _tm.tick)
+        # NWS warnings over a Location Watch point ride it as well: the
+        # module keeps its own ~90 s schedule and does nothing (no request)
+        # while no watch is saved. See _watch_alerts_tick.
+        self._fan_timer.timeout.connect(self._watch_alerts_tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
@@ -26608,7 +28465,9 @@ class WeatherLauncherApp(QMainWindow):
         icao = self.radar_site.currentText().split("—")[0].strip().upper()
         code = getattr(self, "_radar_nexrad_prod", "N0B")
         n = getattr(self, "_radar_nexrad_count", 24)
-        return (f"Unidata Level III · {icao} · "
+        wire = ("AWS Level II" if _nexrad_l2(code) is not None
+                else "Unidata Level III")
+        return (f"{wire} · {icao} · "
                 f"{self._nexrad_product_label(code)} ({code}) · last {n} scans")
 
     def _radar_boot_stages(self):
@@ -26915,7 +28774,9 @@ class WeatherLauncherApp(QMainWindow):
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         goes_prods = {"2": "Red Visible (0.64µm)", "14": "Clean LW IR Window (10.3µm)",
-                      "9": "Mid-level WV (6.9µm)", "114": "Dvorak BD-Enhanced IR (10.3µm)",
+                      "9": "Mid-level WV (6.9µm)",
+                      "8": "Upper-level WV (6.2µm)", "10": "Lower-level WV (7.3µm)",
+                      "114": "Dvorak BD-Enhanced IR (10.3µm)",
                       "4": "Cirrus (1.37µm)", "5": "Snow/Ice (1.61µm)",
                       "6": "Cloud Particle Size (2.24µm)", "12": "Ozone (9.6µm)",
                       "201": "Day Cloud Phase RGB", "202": "Nighttime Microphysics RGB",
@@ -26930,12 +28791,15 @@ class WeatherLauncherApp(QMainWindow):
         # equivalent (RGBs would cost one Data Tailor job per channel per bird),
         # so the engine refuses RGBs there. 5/12/114 map to IR_016/IR_097/IR_108.
         atl_comp_prods = {"2": "Red Visible (0.64µm)", "14": "Clean LW IR Window (10.3µm)",
-                          "9": "Mid-level WV (6.9µm)", "114": "Dvorak BD-Enhanced IR",
+                          "9": "Mid-level WV (6.9µm)",
+                          "8": "Upper-level WV (6.2µm)", "10": "Lower-level WV (7.3µm)",
+                          "114": "Dvorak BD-Enhanced IR",
                           "5": "Snow/Ice (1.6µm)", "12": "Ozone (9.6µm)"}
         # SEVIRI has no 2.2µm channel (no Particle Size / true fire RGB -> Natural
         # Colour instead) and no 1.37µm cirrus band. RGB composites cost one Data
         # Tailor download PER CHANNEL (3-4 per frame) -- flagged in the labels.
-        eum_prods = {"2": "Red Visible", "9": "Water Vapor", "14": "Infrared",
+        eum_prods = {"2": "Red Visible", "9": "Water Vapor",
+                     "10": "Water Vapor — Lower (7.3µm)", "14": "Infrared",
                      "5": "Snow/Ice (1.6µm)", "12": "Ozone (9.7µm)",
                      "201": "Day Cloud Phase RGB (3× fetch)",
                      "202": "Nighttime Microphysics RGB (3× fetch)",
@@ -26945,6 +28809,8 @@ class WeatherLauncherApp(QMainWindow):
                      "206": "Dust RGB (3× fetch — day & night)",
                      "207": "Day Convection RGB (6× fetch)"}
         him_prods = {"14": "IR Window (11.2µm) — custom", "9": "Mid-Level WV (6.9µm) — custom",
+                     "8": "Upper-Level WV (6.2µm) — custom",
+                     "10": "Lower-Level WV (7.3µm) — custom",
                      "114": "Dvorak BD-Enhanced IR (11.2µm)",
                      "5": "Snow/Ice (1.6µm)", "6": "Cloud Particle Size (2.3µm)",
                      "12": "Ozone (9.6µm)",
@@ -26965,6 +28831,8 @@ class WeatherLauncherApp(QMainWindow):
             "2": "GeoColor (True Color)",
             "14": "IR Window — custom",
             "9": "Mid-Level WV — custom",
+            "8": "Upper-Level WV — custom",
+            "10": "Lower-Level WV — custom",
             "114": "Dvorak BD-Enhanced IR",
             # Multi-band RGBs ride the raw-band floater engine (GOES: MCMIP full
             # disk cropped to the storm; Himawari: ISatSS mosaics).
@@ -26986,6 +28854,7 @@ class WeatherLauncherApp(QMainWindow):
             "2": "GeoColor (True Color)",
             "14": "IR Window (10.8µm) — custom",
             "9": "Water Vapor (6.2µm) — custom",
+            "10": "Water Vapor — Lower (7.3µm) — custom",
             "114": "Dvorak BD-Enhanced IR",
             "5": "Snow/Ice (1.6µm)",
             "12": "Ozone (9.7µm)",
@@ -27018,13 +28887,42 @@ class WeatherLauncherApp(QMainWindow):
             "TB325-1": "325±1 GHz Tb (sub-mm)",
             "windspeed": "Surface wind speed", "nrcs": "Radar cross-section (ASCAT)",
             "Rain": "Rain (IMERG)", "RainRate": "Rain rate (AMSU/MHS)",
-            "GeoColor": "GeoColor (true color/IR)", "Infrared": "Infrared (color)",
-            "Infrared-Gray": "Infrared (gray)", "IR-BD": "IR — Dvorak BD",
-            "Visible": "Visible", "WV": "Water vapor (mid)", "WV-Upper": "Water vapor (upper)",
+            # GeoColor, color Infrared, IR-BD and mid-level WV are gone from
+            # this menu: the GOES / Himawari / Meteosat storm floaters make
+            # them from FrostByte's own data (sat_tcweb.FROSTBYTE_DRAWS_*).
+            "Infrared-Gray": "Infrared (gray)",
+            "Visible": "Visible", "WV-Upper": "Water vapor (upper)",
             "WV-Lower": "Water vapor (lower)", "Overshooting-Top": "Overshooting tops",
             "TrueColor": "True color", "Night-Vis": "Night visible (DNB)",
             "Night-Vis-IR": "Night visible + IR", "Lunar-Ref": "Lunar reflectance",
             "Lunar-Ref-IR": "Lunar reflectance + IR",
+        }
+        # FrostByte's OWN microwave imagery (engine/mw_raw.py): drawn from the
+        # satellites' brightness temperatures in the house looks, not NRL's
+        # finished pictures. ATMS (NOAA open data, no key) for now, so only the
+        # products ATMS can make -- the PCTs and color composites need the V/H
+        # pairs of the conical imagers (GMI / AMSR2 / SSMIS).
+        fbmw_prods = {
+            "89": "89 GHz — ice scattering (ATMS 88.2)",
+            "165": "165 GHz — deep convection (ATMS)",
+            "183-7": "183±7 GHz — low WV / convection",
+            "183-3": "183±3 GHz — mid WV",
+            "183-1": "183±1 GHz — upper WV",
+            "37": "37 GHz — rain emission (ATMS: 31 GHz)",
+            "23": "23.8 GHz — moisture / heavy rain",
+            # The conical imagers' V/H products: GMI, AMSR3, WSF-M MWI and SSMIS
+            # through NASA PPS (Settings › Keys & AI). Without that registration
+            # they say so on the page rather than draw nothing.
+            "89H": "89 GHz H (GMI/AMSR3/MWI/SSMIS)",
+            "89pct": "89 GHz PCT — ice scattering (GMI/AMSR3/MWI/SSMIS)",
+            "color89": "89 GHz color (GMI/AMSR3/MWI/SSMIS)",
+            "37H": "37 GHz H (GMI/AMSR3/MWI/SSMIS)",
+            "37pct": "37 GHz PCT — low-level ring (GMI/AMSR3/MWI/SSMIS)",
+            "color37": "37 GHz color — RI ring (GMI/AMSR3/MWI/SSMIS)",
+            # Scatterometer winds (engine/mw_ascat.py): 12.5 km from the
+            # EUMETSAT Data Store with the key, NOAA CoastWatch's keyless
+            # 37 km grids without it.
+            "ascat": "ASCAT 10 m winds — MetOp-B/C",
         }
 
         self.SATELLITES = {
@@ -27188,6 +29086,10 @@ class WeatherLauncherApp(QMainWindow):
                 "pos": "LEO polar orbiters", "prods": tcweb_prods,
                 "sectors": {"Storm Floater (microwave)": "tcweb_floater"},
             },
+            "FrostByte Microwave": {
+                "pos": "LEO polar orbiters · drawn by FrostByte", "prods": fbmw_prods,
+                "sectors": {"Storm Floater (microwave)": "fbmw_floater"},
+            },
         }
 
         self.sat_product_codes = {rk: info["prods"]
@@ -27213,7 +29115,7 @@ class WeatherLauncherApp(QMainWindow):
         # builders can't drift -- they did once, silently dropping --storm from the
         # static GOES floater path.
         self.storm_floater_regions = self.geo_floater_regions | {
-            "himawari_raw_floater", "tcweb_floater"}
+            "himawari_raw_floater", "tcweb_floater", "fbmw_floater"}
         self.slider_sector_regions = {rk for rk in self.sat_product_codes
                                       if str(rk).startswith("hs_")}
         self.eumetsat_regions = {k for k, v in self.sat_product_codes.items() if v is eum_prods}
@@ -27265,6 +29167,18 @@ class WeatherLauncherApp(QMainWindow):
         f1.addWidget(self.sat_sector)
         self.sat_product = _combo(width=260)
         f1.addWidget(self.sat_product)
+        # The stoplight key for FrostByte Microwave's product dots (the NRL
+        # bird carries its own on the Microwave row). Hidden off that bird.
+        import sector_map as _SM
+        self.sat_fbmw_key = QLabel(" ".join(
+            f"<span style='color:{_SM.mw_age_color(h)}'>●</span>&nbsp;{t}"
+            for h, t in ((0.0, "&lt;3 h"), (4.0, "3–6 h"), (7.0, "&gt;6 h"))))
+        self.sat_fbmw_key.setObjectName("Muted")
+        self.sat_fbmw_key.setToolTip(
+            "Age of each product's newest pass over the storm, in NRL tcweb's "
+            "colors -- whichever sensor flew it.")
+        self.sat_fbmw_key.setVisible(False)
+        f1.addWidget(self.sat_fbmw_key)
         f1.addStretch(1)
         # Generate is NOT on this row any more. It lives on the map's own ⤓
         # menu, beside the other three ways to end up with a file -- see
@@ -27413,6 +29327,14 @@ class WeatherLauncherApp(QMainWindow):
         # overpasses happened to deliver, so the product menu is gated per storm
         # (see _refresh_mw_availability). Last on the row and free to grow, since
         # it's the one control here whose text length isn't known up front.
+        # NRL's key for the dots on the product and platform menus.
+        import sector_map as _SM
+        key = QLabel(" ".join(
+            f"<span style='color:{_SM.mw_age_color(h)}'>●</span>&nbsp;{t}"
+            for h, t in ((0.0, "&lt;3 h"), (4.0, "3–6 h"), (7.0, "&gt;6 h"))))
+        key.setObjectName("Muted")
+        key.setToolTip("Age of the newest pass, in NRL tcweb's colors.")
+        f2b.addWidget(key)
         self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
         f2b.addWidget(self.sat_mw_status)
         f2b.addStretch(1)
@@ -27512,12 +29434,15 @@ class WeatherLauncherApp(QMainWindow):
         from PyQt6.QtWidgets import QButtonGroup
         sets = self.__dict__.setdefault("_loop_dial_sets", [])
         frame_btns, stride_btns = {}, {}
+        band_widgets = []       # every label and row, to hide them as one
 
         def _band(text):
             lab = _bold(text)
             lab.setProperty("nexband", True)
             v.addWidget(lab)
-            return _hrow(v, flow=True)
+            row = _hrow(v, flow=True)
+            band_widgets.extend((lab, row.parentWidget()))
+            return row
 
         row = _band("Choose Number of Frames:")
         grp_f = QButtonGroup(card)
@@ -27614,6 +29539,7 @@ class WeatherLauncherApp(QMainWindow):
             self._loop_frame_btns = frame_btns
             self._loop_stride_btns = stride_btns
             self._loop_fps_label = fps_label
+            self._sat_loop_band_widgets = band_widgets
 
     def _sync_loop_dials(self):
         """Put every rail's bands where the setting actually is."""
@@ -27733,6 +29659,13 @@ class WeatherLauncherApp(QMainWindow):
         "precip": ("in", 0.0, 10.0, 0.1, 2, 0.10),
         "vil": ("kg/m²", 0.0, 80.0, 5.0, 0, 5.0),
         "eet": ("kft", 0.0, 70.0, 5.0, 0, 10.0),
+        # Level II only: spectrum width and differential phase.
+        "sw": ("kt", 0.0, 40.0, 1.0, 0, 4.0),
+        "phi": ("°", 0.0, 360.0, 5.0, 0, 0.0),
+        # Level II analysis: VIL density, hail size and its odds.
+        "vild": ("g/m³", 0.0, 7.0, 0.5, 1, 1.0),
+        "mesh": ("in", 0.0, 5.0, 0.25, 2, 0.5),
+        "posh": ("%", 0.0, 100.0, 10.0, 0, 30.0),
     }
 
     # What each product actually shows, for the tilt buttons' tooltips.
@@ -27840,10 +29773,12 @@ class WeatherLauncherApp(QMainWindow):
             nexrad_site_label("KFFC") if "KFFC" in NEXRAD_SITES else None,
             width=210)
         self.radar_site.setToolTip(
-            "Which WSR-88D to browse — all 158 radars on the Unidata Level "
+            "Which radar to browse — all 158 WSR-88Ds on the Unidata Level "
             "III feed, CONUS + Alaska/Hawaii/Guam/San Juan and the Korea "
-            "DoD sites. Every product band below renders from this site's "
-            "own scans.")
+            "DoD sites, and the 45 airport TDWRs (the T sites: TATL, TDFW, "
+            "…). Every product band below renders from this site's own "
+            "scans. A TDWR is single-polarization: its reflectivity tilts "
+            "are 1-3 plus 4 = long range (TZL), its velocity tilts 1-3.")
         srow.addWidget(self.radar_site)
 
         # Single / dual / quad: more than one product of this site at once,
@@ -27900,6 +29835,110 @@ class WeatherLauncherApp(QMainWindow):
                 g.setColumnStretch(col, 1)
             nv.addWidget(grid_host)
 
+        # Level II (nexrad_l2): the radar's own base data off the AWS
+        # buckets -- every tilt of the volume on its native super-res gates,
+        # plus spectrum width and ΦDP, which Level III never sends. A moment
+        # loads into the picked pane at the tilt below, as a product button
+        # does; a tilt moves every Level II pane at once (GR's linked tilt).
+        # The pick is one code, L2VEL@0.5, so the panes, their cache slots
+        # and the saved settings carry it like any Level III code.
+        _band("Level II (AWS): Select Moment")
+        l2_host = QWidget()
+        g = QGridLayout(l2_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        self._nexrad_l2_btns = {}
+        for i, (moment, blabel) in enumerate(NEXRAD_L2_MOMENTS):
+            b = QPushButton(blabel)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            try:
+                import nexrad_tools
+                title = nexrad_tools.product_note(f"L2{moment}@0.5")[0]
+            except Exception:                            # noqa: BLE001
+                title = f"Level II {moment}"
+            b.setToolTip(
+                f"{title} at the tilt picked below, off the AWS Level II "
+                "buckets: every tilt the radar scans, native 0.5° × 250 m "
+                "gates on the super-res cuts, the scan in progress as soon as "
+                "its cut is done."
+                + (" Derived here from ΦDP (5 km fit)." if moment == "KDP"
+                   else ""))
+            b.clicked.connect(
+                lambda _c=False, m=moment: self._pick_nexrad_l2(m))
+            g.addWidget(b, i // 4, i % 4)
+            self._nexrad_l2_btns[moment] = b
+        for col in range(4):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(l2_host)
+        # GR2Analyst's derived products, made here from the same volumes
+        # (nexrad_l2_analysis): dealiased and storm-relative velocity at
+        # the tilt below, and the column products off every tilt at once.
+        _band("Level II Analysis")
+        l2a_host = QWidget()
+        g = QGridLayout(l2a_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        for i, (moment, blabel) in enumerate(NEXRAD_L2_ANALYSIS):
+            b = QPushButton(blabel)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            try:
+                import nexrad_tools
+                title, text = nexrad_tools.product_note(
+                    _nexrad_l2_code(moment, 0.5))
+                tip = f"{title}. {text.split(chr(10))[0]}"
+            except Exception:                            # noqa: BLE001
+                tip = f"Level II {moment}"
+            b.setToolTip(tip)
+            b.clicked.connect(
+                lambda _c=False, m=moment: self._pick_nexrad_l2(m))
+            g.addWidget(b, i // 4, i % 4)
+            self._nexrad_l2_btns[moment] = b
+        for col in range(4):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(l2a_host)
+        mrow_host = QWidget()
+        mrow = QHBoxLayout(mrow_host)
+        mrow.setContentsMargins(6, 0, 6, 2)
+        mrow.setSpacing(6)
+        mlab = QLabel("Storm motion")
+        mrow.addWidget(mlab)
+        self.radar_nexrad_motion_edit = QLineEdit()
+        self.radar_nexrad_motion_edit.setPlaceholderText(
+            "Bunkers (auto) — or 240/35")
+        self.radar_nexrad_motion_edit.setToolTip(
+            "What SRV takes out, and what the SRV cross-section uses. Empty "
+            "is the Bunkers right mover off the RAP (or GFS) column at the "
+            "radar for the hour. Type DIR/KT to set one by hand, the "
+            "direction it comes FROM: 240/35 is from 240° at 35 kt.")
+        self.radar_nexrad_motion_edit.editingFinished.connect(
+            self._on_nexrad_motion)
+        mrow.addWidget(self.radar_nexrad_motion_edit, 1)
+        nv.addWidget(mrow_host)
+        _band("Level II: Select Tilt (°)")
+        tilt_host = QWidget()
+        g = QGridLayout(tilt_host)
+        g.setContentsMargins(6, 0, 6, 2)
+        g.setSpacing(3)
+        self._nexrad_tilt_btns = {}
+        for i, tilt in enumerate(NEXRAD_L2_TILTS):
+            b = QPushButton(f"{tilt:g}")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(
+                f"Level II at {tilt:g}° — every Level II pane moves to the "
+                "volume's nearest cut (the bar names the angle drawn). A tilt "
+                "above what the radar is scanning shows nothing: clear-air "
+                "VCP 35 stops at 6.4°.")
+            b.clicked.connect(
+                lambda _c=False, t=tilt: self._pick_nexrad_tilt(t))
+            g.addWidget(b, i // 5, i % 5)
+            self._nexrad_tilt_btns[tilt] = b
+        for col in range(5):
+            g.setColumnStretch(col, 1)
+        nv.addWidget(tilt_host)
+
         _band("Select Number of Images")
         cgrid_host = QWidget()
         cg = QGridLayout(cgrid_host)
@@ -27942,6 +29981,56 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # GLM flashes over every pane, laid on live (fb_nexrad_glm): no
+        # re-render, so unlike Warnings it flips at once.
+        self.radar_nexrad_glm = _switch("Lightning", width=100)
+        self.radar_nexrad_glm.setToolTip(
+            "GOES GLM lightning over the scans: every flash in the five "
+            "minutes up to each scan, purple (oldest) through red to yellow "
+            "(newest), with the earliest, middle and latest flash times at "
+            "the pane's foot. On every pane; saved loops carry it.")
+        self.radar_nexrad_glm.toggled.connect(self._on_nexrad_glm)
+        orow.addWidget(self.radar_nexrad_glm)
+        # GRLevelX placefiles (fb_placefile): Spotter Network, IEM's storm
+        # attributes and warning tracks, any chaser or station feed, laid
+        # over every pane live like the lightning. The manager adds, flips
+        # and removes them; the list is saved with the other settings.
+        self.radar_nexrad_pf_btn = _btn("📍 Placefiles…",
+                                        self._open_nexrad_placefiles,
+                                        width=110, kind="outline")
+        self.radar_nexrad_pf_btn.setToolTip(
+            "GR placefiles over the scans: add one by URL (or pick a public "
+            "feed), switch it on or off, remove it. Each is read again on its "
+            "own refresh interval while the pane is on screen; point at an "
+            "item for its note.")
+        orow.addWidget(self.radar_nexrad_pf_btn)
+        # GR2Analyst's volume explorer: the newest complete Level II volume
+        # at this site gridded into voxels (nexrad_vol3d, in a lane) and
+        # turned in WebGL in a window of its own (fb_radar3d_gui).
+        self.radar_nexrad_3d_btn = _btn("🧊 3D Volume",
+                                        self._open_nexrad_3d,
+                                        width=110, kind="outline")
+        self.radar_nexrad_3d_btn.setToolTip(
+            "The whole volume scan in 3D: every tilt the radar scanned, "
+            "gridded into a box you can turn, cut open and read. Volume, "
+            "isosurface or max looks, a threshold and vertical stretch. "
+            "Opens on the moment the pane is showing, at this site.")
+        orow.addWidget(self.radar_nexrad_3d_btn)
+        # The radar's storm attributes over the scan and a cell table beside
+        # it (nexrad_storms): tracks, mesocyclones, TVSs, hail, and when each
+        # cell reaches the towns in its path. A lane of its own -- the scans
+        # are not re-rendered for it.
+        self.radar_nexrad_storms = _switch("Storms", width=84)
+        self.radar_nexrad_storms.setChecked(
+            bool(getattr(self, "_radar_nexrad_storms_on", False)))
+        self.radar_nexrad_storms.setToolTip(
+            "Storm attributes from the radar itself: each cell's track (past "
+            "positions and the 15-60 min forecast), MDA mesocyclones, TVSs "
+            "and hail, and a sortable cell table beside the scan — dBZ max, "
+            "top, hail, motion — with each cell's arrival times at the "
+            "towns in its path and your saved places.")
+        self.radar_nexrad_storms.toggled.connect(self._on_nexrad_storms)
+        orow.addWidget(self.radar_nexrad_storms)
         # Supercell Wx's threshold: gates under the floor come off the
         # picture, in the picked product's own unit -- dBZ on reflectivity,
         # knots of |V| on velocity, ρhv on CC... Each family keeps its own
@@ -28019,9 +30108,15 @@ class WeatherLauncherApp(QMainWindow):
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         r1.addWidget(QLabel("Product"))
-        self.radar_product = _combo(
-            ["Reflectivity", "QPE 1-hr", "QPE 24-hr", "QPE 72-hr"],
-            "Reflectivity", width=150)
+        self.radar_product = _code_combo(self.MRMS_PRODUCT_MENU,
+                                         "reflectivity", width=190)
+        self.radar_product.setToolTip(
+            "Which NOAA MRMS field Generate draws. Reflectivity and QPE as "
+            "before, plus the severe-weather fields: low (0-2 km) and mid "
+            "(3-6 km) level rotation tracks, MESH hail size, echo tops, "
+            "-10 °C reflectivity, VIL density, the 30-minute lightning "
+            "probability and NLDN cloud-to-ground lightning density. "
+            "Lightning is CONUS-only; rotation tracks aren't made for Alaska.")
         r1.addWidget(self.radar_product)
         self.radar_wwa = _switch("Warnings", width=90)
         self.radar_wwa.setChecked(True)
@@ -28057,6 +30152,7 @@ class WeatherLauncherApp(QMainWindow):
         # Last session's mode, product and count come back checked (their
         # values were read in _load_settings; buttons are not picker-state
         # widgets, so this card re-applies them itself).
+        self._pick_nexrad_tilt(self._nexrad_tilt(), save=False)
         self._pick_nexrad_product(self._radar_nexrad_prod, save=False)
         self._pick_nexrad_count(self._radar_nexrad_count, save=False)
         self._pick_nexrad_panes(self._nexrad_pane_count(), save=False)
@@ -28089,8 +30185,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _pick_nexrad_product(self, code, save=True):
         """One selection across every band, like NEXLAB's table — checking
-        a tilt unchecks whatever held the selection before."""
-        if code not in self._nexrad_prod_btns:
+        a tilt unchecks whatever held the selection before. A Level II code
+        (L2VEL@0.5, the Level II band's) is a product like any other."""
+        if code not in self._nexrad_prod_btns and _nexrad_l2(code) is None:
             code = "N0B"
         prods = self._nexrad_pane_prods()
         active = self._nexrad_active_pane()
@@ -28141,6 +30238,107 @@ class WeatherLauncherApp(QMainWindow):
     def _nexrad_check_prod(self, code):
         for c, b in getattr(self, "_nexrad_prod_btns", {}).items():
             b.setChecked(c == code)
+        l2 = _nexrad_l2(code)
+        for m, b in getattr(self, "_nexrad_l2_btns", {}).items():
+            b.setChecked(l2 is not None and l2[0] == m)
+        if l2 is not None and l2[1] is not None:
+            # The picked pane's own tilt; a Level III pane leaves the
+            # picker where it was (the tilt the next Level II pick takes).
+            for t, b in getattr(self, "_nexrad_tilt_btns", {}).items():
+                b.setChecked(abs(t - l2[1]) < 0.05)
+
+    def _nexrad_tilt(self):
+        """The rail's Level II tilt."""
+        try:
+            t = float(getattr(self, "_radar_nexrad_tilt", 0.5))
+        except (TypeError, ValueError):
+            t = 0.5
+        return t if t in NEXRAD_L2_TILTS else 0.5
+
+    def _pick_nexrad_l2(self, moment):
+        """A Level II moment button: that moment at the rail's tilt, into
+        the picked pane."""
+        self._pick_nexrad_product(_nexrad_l2_code(moment, self._nexrad_tilt()))
+
+    def _on_nexrad_motion(self):
+        """The Storm motion box: empty for Bunkers, else DIR/KT. A change
+        reloads whichever panes show SRV (their frames are keyed by the
+        motion, so the old ones are not replayed)."""
+        edit = getattr(self, "radar_nexrad_motion_edit", None)
+        if edit is None:
+            return
+        text = edit.text().strip()
+        if text.lower() in ("bunkers", "auto"):
+            text = ""
+        if text:
+            try:
+                import nexrad_l2_analysis
+                m = nexrad_l2_analysis.parse_motion(text)
+            except Exception:                            # noqa: BLE001
+                m = None
+            if m is None:
+                edit.setStyleSheet("border: 1px solid #e0463c;")
+                edit.setToolTip("Not a motion: DIR/KT, e.g. 240/35 (from "
+                                "240° at 35 kt), or empty for Bunkers.")
+                return
+            text = f"{m.dir_from:g}/{m.kt:g}"
+            edit.setText(text)
+        edit.setStyleSheet("")
+        if text == str(getattr(self, "_radar_nexrad_motion", "") or ""):
+            return
+        self._radar_nexrad_motion = text
+        try:
+            self._update_config(radar_nexrad_motion=text)
+        except Exception:                                # noqa: BLE001
+            pass
+        prods = self._nexrad_pane_prods()
+        srv = [i for i, c in enumerate(prods[:self._nexrad_pane_count()])
+               if (_nexrad_l2(c) or ("",))[0] == "SRV"]
+        if 0 in srv:
+            # The main pane's signature has no motion in it (the catch-up
+            # unpacks it): the new motion is a forced load of the same one.
+            self._nexrad_panel_reload(force=True)
+        elif srv:
+            self._nexrad_panes_reload()
+
+    def _pick_nexrad_tilt(self, tilt, save=True):
+        """The tilt picker: every Level II pane steps to `tilt` together,
+        and the panes that changed reload (a Level III pane is untouched)."""
+        tilt = tilt if tilt in NEXRAD_L2_TILTS else 0.5
+        self._radar_nexrad_tilt = tilt
+        for t, b in getattr(self, "_nexrad_tilt_btns", {}).items():
+            b.setChecked(t == tilt)
+        if not save:
+            return
+        try:
+            self._update_config(radar_nexrad_tilt=tilt)
+        except Exception:                                # noqa: BLE001
+            pass
+        prods = self._nexrad_pane_prods()
+        moved = []
+        for i, code in enumerate(prods):
+            l2 = _nexrad_l2(code)
+            if (l2 is not None and l2[1] is not None
+                    and abs(l2[1] - tilt) >= 0.05):
+                prods[i] = f"L2{l2[0]}@{tilt:.1f}"
+                moved.append(i)
+        if not moved:
+            return
+        self._radar_nexrad_prod = prods[0]
+        self._nexrad_check_prod(prods[self._nexrad_active_pane()])
+        hint = getattr(self, "radar_nexrad_pane_hint", None)
+        if hint is not None:
+            hint.setText(self._nexrad_pane_hint_text())
+        self._nexrad_save_pane_prods()
+        if 0 in moved:
+            try:
+                self._update_config(radar_nexrad_prod=prods[0])
+            except Exception:                            # noqa: BLE001
+                pass
+            # The main pane's reload takes the linked panes with it.
+            self._nexrad_panel_reload()
+        else:
+            self._nexrad_panes_reload()
 
     def _nexrad_pane_count(self):
         n = getattr(self, "_radar_nexrad_panes", 1)
@@ -28215,6 +30413,9 @@ class WeatherLauncherApp(QMainWindow):
     def _nexrad_family(code):
         """Which threshold family a product is in; None for HHC and the
         VWP, which have no scale to cut."""
+        l2 = _nexrad_l2(code)
+        if l2 is not None:
+            return _NEXRAD_L2_FAMILY.get(l2[0])
         if code in ("NVW", "HHC"):
             return None
         return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
@@ -28370,11 +30571,110 @@ class WeatherLauncherApp(QMainWindow):
                 # zoom never blows them up or pushes them off the pane. The
                 # map's lines and towns too: sharp at any zoom, more towns
                 # named the closer the reader comes.
-                "--overlay", "--vector-map"]
+                "--overlay", "--vector-map",
+                "--jobs", str(_nexrad_render_jobs(
+                    getattr(self, "_radar_nexrad_panes", 1)))]
         if not wwa:
             args.append("--no-wwa")
+        l2 = _nexrad_l2(code)
+        if l2 is not None and l2[0] == "SRV":
+            args += ["--motion", _nexrad_motion_spec(self)]
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
+
+    def _on_nexrad_glm(self, on):
+        """The Lightning switch: the pane lays GLM on (or takes it off)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_glm(on)
+
+    def _open_nexrad_placefiles(self):
+        """The placefile manager (fb_placefile_gui), one window, raised if
+        it is already open."""
+        dlg = getattr(self, "_nexrad_pf_dlg", None)
+        if dlg is not None:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        import fb_placefile_gui
+        viewer = getattr(self, "nexrad_viewer", None)
+        feeds = viewer.placefile_feeds() if viewer is not None else None
+        dlg = fb_placefile_gui.PlacefileManager(
+            getattr(self, "_radar_placefiles", None) or [],
+            status_fn=feeds.status if feeds is not None else None,
+            parent=self)
+        dlg.changed.connect(self._on_nexrad_placefiles)
+        dlg.finished.connect(
+            lambda _r: setattr(self, "_nexrad_pf_dlg", None))
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._nexrad_pf_dlg = dlg
+        if feeds is not None:
+            dlg.refresh_status(feeds.titles())
+        dlg.show()
+
+    def _open_nexrad_3d(self):
+        """The 3D volume window (fb_radar3d_gui), one of it: raised, and
+        pointed at the rail's site and the pane's moment if they moved."""
+        import fb_radar3d_gui
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("3D Volume needs a WSR-88D site: the TDWRs "
+                               "send no Level II to AWS")
+            return
+        moment = fb_radar3d_gui.moment_for(
+            getattr(self, "_radar_nexrad_prod", "N0B"))
+        win = getattr(self, "_nexrad_3d_win", None)
+        if win is None:
+            if not HAVE_WEBENGINE:
+                self._flash_status("3D Volume needs Qt WebEngine")
+                return
+            win = fb_radar3d_gui.Radar3DWindow(
+                icao, moment, parent=self,
+                view_factory=lambda: make_web_view(menu=False),
+                start_lane=_start_lane)
+            win.finished.connect(
+                lambda _r: setattr(self, "_nexrad_3d_win", None))
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            self._nexrad_3d_win = win
+            win.load()
+        elif win.icao() != icao or win.moment() != moment:
+            win.set_site(icao, moment)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_nexrad_placefiles(self, entries):
+        """The manager changed the list: the pane takes it, settings keep
+        it (titles learned from the files ride along for next time)."""
+        import fb_placefile
+        entries = fb_placefile.clean_entries(entries)
+        self._radar_placefiles = entries
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_placefiles(entries)
+        self._nexrad_save_placefiles()
+
+    def _nexrad_save_placefiles(self):
+        viewer = getattr(self, "nexrad_viewer", None)
+        titles = (viewer.placefile_feeds().titles()
+                  if viewer is not None else {})
+        out = [dict(e, title=e.get("title") or titles.get(e["url"], ""))
+               for e in getattr(self, "_radar_placefiles", None) or []]
+        try:
+            self._update_config(radar_placefiles=out)
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def _nexrad_placefiles_status(self):
+        dlg = getattr(self, "_nexrad_pf_dlg", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if dlg is not None and viewer is not None:
+            try:
+                dlg.refresh_status(viewer.placefile_feeds().titles())
+            except RuntimeError:
+                self._nexrad_pf_dlg = None     # closed under us
 
     def _nexrad_panes_reload(self, refresh=False):
         """Load the linked panes (dual / quad) the way _nexrad_panel_reload
@@ -28402,7 +30702,7 @@ class WeatherLauncherApp(QMainWindow):
             pane = viewer.pane(i)
             code = prods[i]
             sig = (icao, code, n, wwa, self._nexrad_aspect(),
-                   self._nexrad_pane_h())
+                   self._nexrad_pane_h(), _nexrad_motion_key(self, code))
             if refresh:
                 if pane.sig == sig and pane.proc is None and pane.frames:
                     pane.refresh()
@@ -28552,6 +30852,39 @@ class WeatherLauncherApp(QMainWindow):
         True: "(RainViewer worldwide composite · ~10-min cadence)",
     }
 
+    # The mosaic Product menu: (label, radar_mrms --product alias). The first
+    # four labels are the menu's original words, so a saved pick still lands.
+    # Every alias must resolve in radar_mrms.PRODUCT_ALIASES
+    # (gui/test_radar_mosaic_products.py holds the two tables together).
+    # The lightning products are CONUS-only and rotation tracks skip Alaska;
+    # radar_mrms refuses those picks with a message saying so.
+    MRMS_PRODUCT_MENU = (
+        ("Reflectivity", "reflectivity"),
+        ("QPE 1-hr", "qpe1h"),
+        ("QPE 24-hr", "qpe24h"),
+        ("QPE 72-hr", "qpe72h"),
+        ("Reflectivity at -10 °C", "refl-10c"),
+        ("Rotation low 30-min", "rot30"),
+        ("Rotation low 60-min", "rot60"),
+        ("Rotation low 24-hr", "rot24h"),
+        ("Rotation mid 30-min", "rotml30"),
+        ("Rotation mid 60-min", "rotml60"),
+        ("Rotation mid 24-hr", "rotml24h"),
+        ("Hail size (MESH)", "mesh"),
+        ("Hail size 60-min max", "mesh60"),
+        ("Hail size 24-hr max", "mesh24h"),
+        ("Echo tops 18 dBZ", "et18"),
+        ("Echo tops 30 dBZ", "et30"),
+        ("Echo tops 50 dBZ", "et50"),
+        ("Echo tops 60 dBZ", "et60"),
+        ("VIL density", "vild"),
+        ("Lightning chance 30-min", "ltgprob30"),
+        ("CG lightning 1-min", "nldn1"),
+        ("CG lightning 5-min", "nldn5"),
+        ("CG lightning 15-min", "nldn15"),
+        ("CG lightning 30-min", "nldn30"),
+    )
+
     def _on_radar_continent_changed(self, continent):
         self._populate_radar_regions(continent)
 
@@ -28596,7 +30929,10 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_sat_change(self):
         info = self._sat_info()
-        self.sat_pos_label.setText(f"⌖ {info['pos']}  geostationary")
+        # "geostationary" is true of every bird on this menu but the two
+        # microwave ones, whose position line already says what they are.
+        geo = "" if "LEO" in str(info.get("pos", "")) else "  geostationary"
+        self.sat_pos_label.setText(f"⌖ {info['pos']}{geo}")
         sectors = list(info["sectors"].keys())
         self.sat_sector.blockSignals(True)
         self.sat_sector.clear()
@@ -28673,7 +31009,7 @@ class WeatherLauncherApp(QMainWindow):
 
         is_floater = selected_region in (
             "himawari_floater", "himawari_raw_floater", "tcweb_floater",
-            "goes_east_floater", "goes_west_floater",
+            "fbmw_floater", "goes_east_floater", "goes_west_floater",
             "meteosat_0_floater", "meteosat_iodc_floater")
         is_geo_floater = selected_region in (
             "himawari_floater", "himawari_raw_floater",
@@ -28687,6 +31023,13 @@ class WeatherLauncherApp(QMainWindow):
         # Platform pin / freshness gate / re-probe only mean anything on the
         # microwave floater, so their whole row appears and vanishes with it.
         self.sat_mw_row.setVisible(selected_region == "tcweb_floater")
+        self.sat_fbmw_key.setVisible(selected_region == "fbmw_floater")
+        # ...and the loop bands go the other way. The microwave floater is
+        # NRL's pass gallery, stills newest first, not an animation (see
+        # sector_map.PassPanel), so depth / interval / speed have nothing
+        # to set there.
+        for w in getattr(self, "_sat_loop_band_widgets", ()):
+            w.setVisible(selected_region not in self._MW_GALLERY_REGIONS)
         # Offer only the basins this floater's satellite can actually see, and
         # default to its home ocean (Atlantic for East, E-Pac for West, W-Pac for
         # the Himawari raw floater). Global floaters keep the full basin list.
@@ -28741,6 +31084,11 @@ class WeatherLauncherApp(QMainWindow):
     # These thresholds always CLASSIFY -- the age tag and the red/amber tint are
     # absolute, and honest about the clock. They only GATE when the storm has
     # something current to gate in favour of; see _mw_quiet_classes.
+    # The two microwave floaters: NRL's pictures (tcweb) and FrostByte's own
+    # (mw_raw). Both are a pass gallery with no map to aim, no loop and a
+    # storm picked on the rail; only the NRL one has the platform / freshness
+    # row, since it is NRL's archive that row describes.
+    _MW_GALLERY_REGIONS = frozenset({"tcweb_floater", "fbmw_floater"})
     _MW_AGE_LIMITS_POLAR = (6.0, 12.0)
     _MW_AGE_LIMITS_GEO = (1.0, 3.0)
     _MW_GEO_SENSORS = frozenset({"abi", "ahi", "seviri", "ami", "agri", "imager"})
@@ -28753,6 +31101,9 @@ class WeatherLauncherApp(QMainWindow):
         Retries on a failed probe too -- _mw_avail is None then, and without a
         retry the menu would stay ungated until the user touched it. A no-op off
         the tcweb floater, so it costs nothing on the GOES sectors."""
+        if self._current_region() == "fbmw_floater":
+            self._refresh_fbmw_availability()   # re-probes past its TTL
+            return
         if self._current_region() != "tcweb_floater":
             return
         if (self._selected_storm_arg()
@@ -28767,6 +31118,9 @@ class WeatherLauncherApp(QMainWindow):
         cache has gone stale). Cheap and idempotent: a no-op off the tcweb
         floater, and the cached map is re-applied without a network round-trip
         when only the menu was rebuilt. `force` re-probes regardless of cache."""
+        if self._current_region() == "fbmw_floater":
+            self._refresh_fbmw_availability(force=force)
+            return
         if self._current_region() != "tcweb_floater":
             self._apply_mw_availability()      # un-gate any other menu
             return
@@ -28856,6 +31210,132 @@ class WeatherLauncherApp(QMainWindow):
 
         threading.Thread(target=_work, daemon=True).start()
 
+    # --- FrostByte Microwave's product dots --------------------------------
+    # Each product wears the stoplight of its newest LANDED pass over the
+    # storm, from whichever sensor flew it (mw_raw.py availability: predicted
+    # passes checked against the file listings, nothing downloaded).
+    _FBMW_AVAIL_TTL = 600.0
+
+    def _refresh_fbmw_availability(self, force=False):
+        storm = self._selected_storm_arg()
+        if not storm:
+            self._fbmw_avail, self._fbmw_avail_storm = None, None
+            self._apply_fbmw_availability()
+            return
+        fresh = (storm == getattr(self, "_fbmw_avail_storm", None)
+                 and time.monotonic() - getattr(self, "_fbmw_avail_at", 0.0)
+                 <= self._FBMW_AVAIL_TTL)
+        if fresh and not force:
+            self._apply_fbmw_availability()
+            return
+        if storm != getattr(self, "_fbmw_avail_storm", None):
+            self._fbmw_avail = None
+        self._fbmw_avail_storm = storm
+        self._fbmw_avail_at = time.monotonic()    # stamped now: no pile-up
+        self._fbmw_seq = getattr(self, "_fbmw_seq", 0) + 1
+        seq = self._fbmw_seq
+        self._apply_fbmw_availability()
+        script = SCRIPT_FILES.get("mw_raw")
+        if not (script and os.path.exists(script)):
+            return
+
+        def _work():
+            avail = None
+            try:
+                out = subprocess.run(
+                    [sys.executable, script, "availability", "--storm", storm,
+                     "--nice", "10"],
+                    capture_output=True, text=True, timeout=180)
+                for ln in (out.stdout or "").splitlines():
+                    if ln.startswith("MWAVAIL "):
+                        avail = json.loads(ln[8:])
+            except Exception as e:                           # noqa: BLE001
+                print(f"FrostByte microwave availability failed: {e}",
+                      file=sys.stderr)
+
+            def _apply():
+                if seq != getattr(self, "_fbmw_seq", 0):
+                    return
+                if avail is not None or getattr(self, "_fbmw_avail", None) is None:
+                    self._fbmw_avail = avail
+                self._apply_fbmw_availability()
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_fbmw_availability(self):
+        """Paint each FrostByte Microwave product's dot and tooltip. Nothing
+        is locked: a product with no landed pass is dimmed and says so, and
+        the gallery will still look.
+
+        THE DOT IS WHAT THE GALLERY SHOWS. The newest pass FrostByte has
+        actually drawn for a product (mw_raw.drawn_latest, read off the render
+        cache on every repaint) outranks the landed-files probe: a pass whose
+        files are posted but not yet drawn -- or that turns out to hold no
+        data over the storm -- painted the dot green over a gallery whose
+        newest card was 9.6 h old. The probe only speaks for a product with
+        nothing drawn yet, and its tooltip says it is an estimate."""
+        if self._current_region() != "fbmw_floater":
+            return
+        landed = getattr(self, "_fbmw_avail", None)
+        storm = self._selected_storm_arg()
+        drawn = {}
+        # An ATCF id only (what the rail hands over): resolving a name is a
+        # network call, and this repaints on the GUI thread once a minute.
+        if storm and re.match(r"^[A-Za-z]{2}\d{6}$", storm):
+            try:
+                import mw_raw
+                drawn = mw_raw.drawn_latest(storm.lower())
+            except Exception:                                # noqa: BLE001
+                drawn = {}
+        avail = None if landed is None and not drawn else dict(landed or {})
+        for code, row in drawn.items():
+            newer = (avail or {}).get(code)
+            avail[code] = dict(row, newer=newer
+                               if newer and newer["time"] > row["time"] else None)
+        model = self.sat_product.model()
+        try:
+            import mw_gpm
+            pps = mw_gpm.available()
+        except Exception:                                    # noqa: BLE001
+            pps = False
+        for i in range(self.sat_product.count()):
+            item = model.item(i) if hasattr(model, "item") else None
+            code = self.sat_product.itemText(i).split(" - ")[0].strip()
+            row = (avail or {}).get(code)
+            self.sat_product.setItemIcon(
+                i, self._mw_dot(row["time"]) if row else QIcon())
+            if item is None:
+                continue
+            if avail is None:
+                item.setForeground(QColor(C("text")))
+                item.setToolTip("Checking which passes have landed over this "
+                                "storm…" if self._selected_storm_arg()
+                                else "Pick a storm to see its passes.")
+                continue
+            if row:
+                item.setForeground(QColor(C("text")))
+                tip = (f"Newest pass: {row['label']} {row['sensor']} at "
+                       f"{row['time'][11:16]} UTC {row['time'][:10]} "
+                       f"({self._mw_age_str(row['time'])} ago)")
+                if not row.get("drawn"):
+                    tip += " -- landed, not drawn yet (an estimate)"
+                nw = row.get("newer")
+                if nw:
+                    tip += (f".\nA newer {nw['label']} {nw['sensor']} pass "
+                            f"({nw['time'][11:16]} UTC) has landed and is "
+                            f"being drawn")
+                item.setToolTip(tip + ".")
+            else:
+                item.setForeground(QColor(C("text_faint")))
+                needs_pps = code in ("89H", "89pct", "color89", "37H", "37pct",
+                                     "color37")
+                item.setToolTip(
+                    "No pass has landed over this storm in the last 36 h."
+                    + ("\nThis product comes from GMI / AMSR3 / MWI / SSMIS -- "
+                       "add a NASA PPS registration in Settings › Keys & AI."
+                       if needs_pps and not pps else ""))
+
     def _apply_mw_availability(self, probing=False):
         """Paint the current availability map onto the product combo.
 
@@ -28896,6 +31376,7 @@ class WeatherLauncherApp(QMainWindow):
             code = self.sat_product.itemText(i).split(" - ")[0].strip()
             if needs_storm:
                 self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(False)
                     item.setForeground(QColor(C("text_faint")))
@@ -28910,6 +31391,7 @@ class WeatherLauncherApp(QMainWindow):
                 # behind (tcweb only -- other menus are never rewritten).
                 if is_mw:
                     self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                    self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(True)
                     item.setForeground(QColor(C("text")))
@@ -28921,6 +31403,7 @@ class WeatherLauncherApp(QMainWindow):
 
             if row is None:
                 self.sat_product.setItemText(i, f"{base}   [no pass]")
+                self.sat_product.setItemIcon(i, QIcon())
                 if item is not None:
                     item.setEnabled(False)
                     item.setForeground(QColor(C("text_faint")))
@@ -28944,13 +31427,13 @@ class WeatherLauncherApp(QMainWindow):
                 i, f"{base}   [{self._mw_age_str(row['latest'])} · {plat_tag}"
                    f"{' · STALE' if stale else ''}"
                    f"{' · newest there is' if quiet else ''}]")
+            # NRL's stoplight, on the dot rather than the words: one color
+            # scale on the rail, the same one the pass cards wear.
+            self.sat_product.setItemIcon(i, self._mw_dot(row["latest"]))
             if item is not None:
                 item.setEnabled(ok)
-                item.setForeground(QColor(
-                    C("text_faint") if not ok
-                    else C("text") if cls == "fresh"
-                    else C("warning") if cls == "aging"
-                    else C("danger")))
+                item.setForeground(QColor(C("text_faint") if not ok
+                                          else C("text")))
                 item.setToolTip(
                     (f"{desc}\n\n" if desc else "") +
                     f"Newest: {row['platform']}/{row['sensor']} at {row['latest']} UTC "
@@ -29016,8 +31499,10 @@ class WeatherLauncherApp(QMainWindow):
                                 + (" · kept, nothing newer" if fresh_only else ""))
                 self.sat_mw_status.setText(" · ".join(bits))
             self.sat_mw_status.setToolTip(
+                "The dots are NRL tcweb's own stoplight for the newest pass: "
+                "green under 3 h, amber 3–6 h, red over 6 h.\n\n"
                 "Grayed-out products have no pass for this storm in the NRL tcweb "
-                "archive; red 'STALE' ones have a pass, but one too old to reflect "
+                "archive; 'STALE' ones have a pass, but one too old to reflect "
                 "the current structure (microwave >12 h, geostationary >3 h).\n\n"
                 "'Fresh only' hides those — unless the storm has gone quiet and "
                 "they're the newest it has, in which case they stay selectable and "
@@ -29087,6 +31572,11 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_mw_platform.blockSignals(True)
         self.sat_mw_platform.clear()
         self.sat_mw_platform.addItems(labels)
+        # Stoplight dots: 'Auto' wears the freshest bird's, each pin its own.
+        if row is not None:
+            self.sat_mw_platform.setItemIcon(0, self._mw_dot(row.get("latest")))
+        for k, p in enumerate(rows, start=1):
+            self.sat_mw_platform.setItemIcon(k, self._mw_dot(p.get("latest")))
         keep = next((lab for lab, plat in self._mw_platform_map.items()
                      if plat == prev), None)
         self.sat_mw_platform.setCurrentText(keep or labels[0])
@@ -29193,6 +31683,28 @@ class WeatherLauncherApp(QMainWindow):
         else:
             return None
         return max(0.0, (datetime.now(timezone.utc) - t).total_seconds() / 60.0)
+
+    def _mw_dot(self, latest):
+        """NRL tcweb's stoplight for a pass as a menu icon: green under 3 h,
+        amber 3-6 h, red past 6 h (sector_map.mw_age_color, which the pass
+        gallery's cards use too). Its own scale, not _mw_age_class's: that
+        one decides what 'Fresh only' hides; this one only says how old."""
+        import sector_map as _SM
+        mins = self._mw_age_min(latest)
+        color = _SM.mw_age_color(None if mins is None else mins / 60.0)
+        cache = self.__dict__.setdefault("_mw_dot_cache", {})
+        icon = cache.get(color)
+        if icon is None:
+            pm = QPixmap(16, 16)
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(3, 3, 10, 10)
+            painter.end()
+            icon = cache[color] = QIcon(pm)
+        return icon
 
     @classmethod
     def _mw_age_str(cls, latest):
@@ -29318,8 +31830,8 @@ class WeatherLauncherApp(QMainWindow):
         the storm out of these widgets."""
         region = region if region is not None else self._current_region()
         geo = (region in self.storm_floater_regions
-               and region != "tcweb_floater")
-        manual = (region == "tcweb_floater"
+               and region not in self._MW_GALLERY_REGIONS)
+        manual = (region in self._MW_GALLERY_REGIONS
                   or (geo and self._sat_storm_locator_failed))
         for w in (self.sat_basin, self.sat_storm, self.sat_storm_btn):
             w.setVisible(manual)
@@ -29491,10 +32003,14 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     _ANALYSIS_CMD = {
         "Surface Analysis (MSLP)": None, "1000-500 mb Thickness": "thickness",
+        # The forecast side's tropical-cyclone shear at the analysis hour: the
+        # regional engines draw it through fb_products_extra.DLS_EXTRA.
+        "200-850 mb Deep-Layer Shear": "dlshear",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
         "500 mb Relative Vorticity": "vort500", "500 mb Water Vapor & Vorticity": "500wv",
+        "500 mb Vorticity & Upper-Level WV (6.2 µm)": "500wvup", "500 mb Vorticity & Low-Level WV (7.3 µm)": "500wvlo",
         "925 mb Relative Humidity": "rh925", "850 mb Relative Humidity": "rh850",
         "700 mb Relative Humidity": "rh700", "500 mb Relative Humidity": "rh500",
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
@@ -29644,6 +32160,8 @@ class WeatherLauncherApp(QMainWindow):
         "Mesoscale Discussions (SPC + WPC)": "md",
         "Lightning Flash Density (GLM, 30 min)": "glmdens",
         "PM2.5 Now (NOAA AQM)": "aqpm", "Ozone Now (NOAA AQM)": "aqo3",
+        "Gauge Precip: Last 24 Hours (CoCoRaHS)": "cocorahs",
+        "Precip Amounts: 24 Hours (CoCoRaHS + METAR)": "precipobs",
         "Gauge Precip: Last 7 Days": "gauge7",
         "Gauge Precip: Last 30 Days": "gauge30",
         "Gauge Precip: Last 90 Days": "gauge90",
@@ -29659,10 +32177,14 @@ class WeatherLauncherApp(QMainWindow):
     # reads it too, and two copies of it would be two things to drift.
     _FCST_CMD = {
         "Surface Forecast (MSLP)": "mslp", "1000-500 mb Thickness": "thickness",
+        # The tropical-cyclone shear (2026-09-24): forecast_maps run_dlshear,
+        # and every regional engine through fb_products_extra.DLS_EXTRA.
+        "200-850 mb Deep-Layer Shear": "dlshear",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
         "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
         "500 mb Relative Vorticity": "vort500", "500 mb Water Vapor & Vorticity": "500wv",
+        "500 mb Vorticity & Upper-Level WV (6.2 µm)": "500wvup", "500 mb Vorticity & Low-Level WV (7.3 µm)": "500wvlo",
         "925 mb Relative Humidity": "rh925", "850 mb Relative Humidity": "rh850",
         "700 mb Relative Humidity": "rh700", "500 mb Relative Humidity": "rh500",
         "300 mb Relative Humidity": "rh300", "700 mb Frontogenesis": "fronto700",
@@ -29751,9 +32273,20 @@ class WeatherLauncherApp(QMainWindow):
         "Updraft Helicity Paintball": "ensuh",
         "QPF Mean & Wettest Member": "ensqpf",
         "Max Gust (Any Member)": "ensgust",
+        **HREF_PRODUCTS,
+        **SREF_PRODUCTS,
         "500 mb Height Mean & Spread": "spread500",
         "MSLP Mean & Spread": "spreadmslp",
         "850 mb Temp Mean & Spread": "spreadt850",
+        # ECMWF's ensembles, counted member by member (ENS_MEMBER_CMDS)
+        "24-h QPF Mean & Spread": "spreadqpf",
+        "24-h QPF ≥ 0.5 in Probability": "probqpf05",
+        "24-h QPF ≥ 1 in Probability": "probqpf1",
+        "24-h QPF ≥ 2 in Probability": "probqpf2",
+        "2 m Temp ≤ 32°F Probability": "probt32",
+        "2 m Temp ≥ 90°F Probability": "probt90",
+        "10 m Wind ≥ 25 kt Probability": "probwind25",
+        "10 m Wind ≥ 34 kt Probability": "probwind34",
         "2 m 24-h Max Temperature": "tmax24",
         "2 m 24-h Min Temperature": "tmin24",
         "500 mb Height Change (12 hr)": "hgtchg500",
@@ -30284,11 +32817,16 @@ class WeatherLauncherApp(QMainWindow):
     # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "RRFS": "rrfs",
-                       "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                       "RRFS Ensemble": "rrfsens", "HREF": "href",
+                       "SREF": "sref",
+                       "ECMWF": "ecmwf",
                        "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                       "UKMET": "ukmo",
                        "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
                        "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
-                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs"}
+                       "AIGEFS": "aigefs", "NBM": "nbm", "CFS": "cfs",
+                       "ECMWF Ensemble": "ecens",
+                       "ECMWF AIFS Ensemble": "aifsens"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     # THE CONUS BLEND'S HIGH-RES RUNG IS THE RRFS. Evan, 2026-09-19: "the
     # RRFS was supposed to replace the HRRR and NAM since those are being
@@ -30733,6 +33271,10 @@ class WeatherLauncherApp(QMainWindow):
         if self._fcst_is_polar(region):
             return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
                     self._FCST_POLAR_CMD.get(label, "z500"))
+        if label.startswith(USER_PRODUCT_MARK) and region == "CONUS":
+            # a My Product: forecast_maps' 'user' subcommand, its name and
+            # revision following it (user_fcst_args)
+            return (SCRIPT_FILES.get("fcst_maps"), "user")
         if self._fcst_world_sector(region):
             return (SCRIPT_FILES.get("fcst_maps"),
                     self._FCST_CMD.get(label, "vort500"))
@@ -30780,12 +33322,16 @@ class WeatherLauncherApp(QMainWindow):
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "RRFS": "rrfs",
-                     "RRFS Ensemble": "rrfsens", "ECMWF": "ecmwf",
+                     "RRFS Ensemble": "rrfsens", "HREF": "href",
+                     "SREF": "sref",
+                     "ECMWF": "ecmwf",
                      "ICON": "icon", "GDPS": "gdps", "RDPS": "rdps",
+                     "UKMET": "ukmo",
                      "ECMWF AIFS": "aifs", "AIGFS": "aigfs",
                      "AIGEFS": "aigefs", "NBM": "nbm",
                      "GEFS Ensemble": "gefs", "GEPS Ensemble": "geps",
-                     "CFS": "cfs"}
+                     "CFS": "cfs", "ECMWF Ensemble": "ecens",
+                     "ECMWF AIFS Ensemble": "aifsens"}
         picked = self.fcst_model.currentText()
         if picked == self._FCST_BLEND_LABEL:
             # ⟳ LISTS THE RUNG'S CYCLES, not the GFS this used to fall
@@ -31251,8 +33797,24 @@ class WeatherLauncherApp(QMainWindow):
                     f"run — which starts with nothing behind it at F000. "
                     f"Drag the window out past F{floor:03d}.")
             a = max(a, floor)
+        # ...and the hours it is POSTED at: a model with no F000 file starts
+        # at its first hour (FCST_FIRST_HOUR), and a window NCEP posts only
+        # every third or sixth hour steps on that cadence (FAN_CADENCE) --
+        # the hours between would be pieces no file answers.
+        if not by_min:
+            a = max(a, FCST_FIRST_HOUR.get(self._fcst_model_for(region), 0))
+            cad = FAN_CADENCE.get(subcommand)
+            if cad:
+                a, step = -(-a // cad) * cad, -(-step // cad) * cad
+            if b < a:
+                return None, (f"{self.fcst_map_type.currentText()} is posted "
+                              f"from F{a:03d} on. Drag the window out past "
+                              f"F{a:03d}.")
         lead = b if lead is None else int(lead)
-        args = ([subcommand] + self._fcst_region_args(region, lead)
+        args = ([subcommand]
+                + (user_fcst_args(self.fcst_map_type.currentText())
+                   if subcommand == "user" else [])
+                + self._fcst_region_args(region, lead)
                 + (["--fhr-unit", "min"] if by_min else [])
                 + ["--fhr", f"{a}-{b}/{step}"])
         if by_min and "hrrr" not in args:
@@ -31300,8 +33862,10 @@ class WeatherLauncherApp(QMainWindow):
         back, signals blocked, the way _ana_command borrows a row: nothing
         is started and neither the saved pickers nor the page hear of it.
         The window is the card's, cut at the Blend's reach, which is what the
-        slider does when the Blend is picked (_refresh_fcst_caps) -- so the
-        recipe and its key are the ones the page will ask for then."""
+        slider does when the Blend is picked (_refresh_fcst_caps), and the
+        step is the Blend's own, which is what Step does then
+        (_follow_fcst_step) -- so the recipe and its key are the ones the page
+        will ask for then."""
         blend = self._FCST_BLEND_LABEL
         cb = getattr(self, "fcst_model", None)
         try:
@@ -31326,8 +33890,11 @@ class WeatherLauncherApp(QMainWindow):
             b = min(int(hi), int(self._fcst_effective_max()))
             # a region that cannot honor the pick draws the GFS under it
             # (_fcst_model_for); that is not the Blend's fan
+            # ...and at the Blend's cadence, which picking it puts on Step
+            # (_follow_fcst_step)
             if b > int(lo) and self._fcst_model_for(region) == blend:
-                spec, _why = self._fcst_anim_spec(b=b)
+                spec, _why = self._fcst_anim_spec(
+                    b=b, step=self._fcst_native_step(region))
         except (AttributeError, RuntimeError, TypeError, ValueError):
             spec = None
         finally:
@@ -31424,6 +33991,15 @@ class WeatherLauncherApp(QMainWindow):
             if "--fps" in cmd:
                 cmd[cmd.index("--fps") + 1] = str(spec.get("fps"))
             spec = dict(whole, fps=spec.get("fps"), command=cmd)
+        # THE CYCLE ON THE PAGE. The page is browsing the fan filed under
+        # the card's recipe, and that fan is one model cycle; a loop that
+        # has to be RENDERED (the page's frames are pane-sized, not products)
+        # is pinned to it. Left on Latest, the loop of the 00Z GFS on screen
+        # came back as the 06Z that had posted since (Evan, 2026-09-24).
+        # Only the command: the key stays the recipe's, so a warm fan of
+        # these very frames is still found.
+        shown = (self._fan_lookup(whole.get("key")) or {}).get("run") or ""
+        spec = dict(spec, command=self._pin_cycle(spec["command"], shown))
         # THE LOOK IS THIS LOOP'S, not the dropdown's: "tv", "minimal", or
         # "both" (one MP4 of each). The Saved look is borrowed for the one
         # call — the render reads it as it starts (_attach_runner) and a warm
@@ -31476,6 +34052,8 @@ class WeatherLauncherApp(QMainWindow):
         # FURTHEST of them — one argv, one model, every frame reachable.
         _leads = [int(t) for t in str(fhr).split(",") if t.strip().isdigit()]
         command = ([sys.executable, script_name, subcommand]
+                   + (user_fcst_args(self.fcst_map_type.currentText())
+                      if subcommand == "user" else [])
                    + self._fcst_region_args(region,
                                             max(_leads) if _leads else 0)
                    + ["--fhr", fhr])
@@ -31511,6 +34089,17 @@ class WeatherLauncherApp(QMainWindow):
                           "group: reflectivity and updraft-helicity "
                           "paintballs, QPF mean with the wettest member, max "
                           "gust. For single-run charts pick RRFS"),
+        "HREF": ("HREF — NCEP's ten-member 3 km ensemble, 1–48 h hourly "
+                 "(00/06/12/18Z), CONUS. Drawn from NCEP's own products, "
+                 "the HREF group: PMM and LPMM QPF and reflectivity, mean "
+                 "2 m temperature, dewpoint and CAPE, and the neighborhood "
+                 "probabilities. For single-run charts pick HRRR or RRFS"),
+        "SREF": ("SREF — NCEP's 26-member 16 km ensemble, 0–87 h every 3 "
+                 "hours (03/09/15/21Z), CONUS. Drawn from NCEP's own "
+                 "products: the SREF group's mean QPF, snowfall, 2 m "
+                 "temperature, dewpoint and CAPE, the wettest member, and "
+                 "the probabilities, plus the Ensemble group's mean & "
+                 "spread. For single-run charts pick NAM or RDPS"),
         "RRFS": ("RRFS 3 km — NOAA's Rapid Refresh Forecast System, the "
                  "successor to the NAM nest: 0–60 h hourly on the "
                  "00/06/12/18Z runs. Upper air, surface, precip, "
@@ -31524,6 +34113,12 @@ class WeatherLauncherApp(QMainWindow):
                  "(00/12Z runs). Upper air with vertical velocity, surface, "
                  "precip, gusts, sky, snow depth; no PWAT, visibility or "
                  "parcel products"),
+        "UKMET": ("UKMET — the Met Office's global model, 10 km: 0–168 h "
+                  "(hourly to F54, 3-hrly to F144, 6-hrly after; 00/12Z "
+                  "runs). Upper air with vertical velocity, surface, precip, "
+                  "gusts, sky, visibility; no PWAT, snow, ceiling, "
+                  "convective precip, dust or parcel products. Crown "
+                  "copyright, CC BY-SA 4.0 — credited on every chart"),
         "RDPS": ("RDPS — Canada's regional model, 10 km over North America: "
                  "0–84 h, 3-hrly, four runs a day. Same charts as the GDPS"),
         "CFS": ("CFS v2 — NCEP's SEASONAL model at its 6-hourly resolution: "
@@ -31561,6 +34156,18 @@ class WeatherLauncherApp(QMainWindow):
         "ECMWF AIFS": ("ECMWF AIFS — the machine-learned forecast: 0–360 h, "
                        "6-hrly, four runs a day. Same 0.25° grid as the IFS; "
                        "no parcel, shear or visibility products"),
+        "ECMWF Ensemble": ("ECMWF ENS — the IFS's 50 members at 0.25°, read "
+                           "one at a time off the open data: 0–360 h, 3-hrly "
+                           "to F144 then 6-hrly (00/12Z runs). The Ensemble "
+                           "group only — mean & spread (500 mb, MSLP, "
+                           "850 mb, 24-h QPF) and the probability charts; "
+                           "each frame streams its field from all 50 "
+                           "members (25–80 MB)"),
+        "ECMWF AIFS Ensemble": ("ECMWF AIFS ENS — the machine-learned "
+                                "ensemble, control + 50 members at 0.25°: "
+                                "0–360 h, 6-hrly, four runs a day. The "
+                                "Ensemble group only, as the ECMWF "
+                                "Ensemble"),
     }
 
     def _fcst_effective_max(self):
@@ -31656,12 +34263,63 @@ class WeatherLauncherApp(QMainWindow):
         if not getattr(self, "_fcst_runs_loading", False):
             self.fcst_run_btn.setEnabled(live)
 
+    # THE CADENCE EACH MODEL POSTS ACROSS ITS WHOLE RUN — the Step a model
+    # switch lands on. Hourly only where the model is hourly all the way out:
+    # the NAM, ICON and NBM go hourly for a day or three and then coarsen, and
+    # a 1-h fan over their full window is mostly hours they never posted.
+    _FCST_MODEL_STEP = {"HRRR": 1, "RRFS": 1, "RRFS Ensemble": 1, "HREF": 1,
+                        "SREF": 3,
+                        "NAM 3km": 1,
+                        "GFS": 3, "NAM": 3, "ECMWF": 3, "ICON": 3,
+                        "GDPS": 3, "RDPS": 3, "GEFS Ensemble": 3, "NBM": 3,
+                        "GEPS Ensemble": 6, "ECMWF AIFS": 6, "AIGFS": 6,
+                        "AIGEFS": 6, "CFS": 6,
+                        # the IFS ENS posts 3-hourly to F144, but every
+                        # frame is a pass over fifty members: 6-hourly
+                        # halves what a fan pulls and loses nothing a
+                        # medium-range ensemble is read for
+                        "ECMWF Ensemble": 6, "ECMWF AIFS Ensemble": 6}
+
+    def _fcst_native_step(self, region=None):
+        """The model's own cadence (_FCST_MODEL_STEP) for what the pickers
+        mean right now. The Blend's is its fine tier's: hourly over CONUS
+        (RRFS/HRRR), 3-hourly on the ICON tiers everywhere else."""
+        if region is None:
+            region = (self.fcst_region.currentText()
+                      if hasattr(self, "fcst_region") else "CONUS")
+        model = self._fcst_model_for(region)
+        if model == self._FCST_BLEND_LABEL:
+            return 1 if region == "CONUS" else 3
+        return self._FCST_MODEL_STEP.get(model, 3)
+
+    def _follow_fcst_step(self):
+        """A model switch puts Step on the new model's cadence, the way it
+        puts the slider's cap on the new model's horizon. Evan, 2026-09-24:
+        GFS at 3 h → HRRR left Step on 3, so an hourly model played every
+        third hour. Only on a CHANGE of model (or of the Blend's tier) — a
+        region switch that keeps the model keeps the step the reader picked,
+        and a restore sets the model before the step, so a saved step still
+        wins."""
+        cb = getattr(self, "fcst_step", None)
+        if cb is None:
+            return
+        region = (self.fcst_region.currentText()
+                  if hasattr(self, "fcst_region") else "CONUS")
+        native = self._fcst_native_step(region)
+        key = (self._fcst_model_for(region), native)
+        if getattr(self, "_fcst_step_model", None) == key:
+            return
+        self._fcst_step_model = key
+        cb.setCurrentText(str(native))
+
     def _on_fcst_model_change(self, value):
         # The buttons are a VIEW of the combo, so every path that moves the
         # value repaints them here rather than each doing it themselves.
         self._sync_fcst_model_rows()
         # A different model's cycle list no longer applies.
         self._reset_fcst_runs()
+        # ...nor its cadence.
+        self._follow_fcst_step()
         # Slider cap + horizon note follow the model (and, for HRRR, the
         # pinned cycle).
         if hasattr(self, "fcst_hint"):
@@ -31709,9 +34367,13 @@ class WeatherLauncherApp(QMainWindow):
             return
         is_slider_sector = region in self.slider_sector_regions
         is_tcweb = region == "tcweb_floater"
-        prod_pos = "2" if (is_slider_sector or is_tcweb) else product_raw
+        is_mw = region in self._MW_GALLERY_REGIONS
+        # A microwave pass is a still. The page does not offer the loop, but
+        # the globe's ⤓ reaches this without asking which page is up.
+        animate = animate and not is_mw
+        prod_pos = "2" if (is_slider_sector or is_mw) else product_raw
         slider_args = ["--slider-product", product_raw] if is_slider_sector else []
-        mw_args = ["--mw-product", product_raw] if is_tcweb else []
+        mw_args = ["--mw-product", product_raw] if is_mw else []
         # Last line of defence for the microwave picker. The menu grays out what
         # this storm can't draw, but the selection can still be dead -- a probe
         # that failed leaves the menu open, and the cached map may have aged out
@@ -31771,7 +34433,7 @@ class WeatherLauncherApp(QMainWindow):
                            "'⟳ Storms' and choose one first.")
                 return
             cmd += ["--storm", sid, "--basin", self._selected_basin()]
-            if region != "tcweb_floater":
+            if region not in self._MW_GALLERY_REGIONS:
                 cmd += ["--source", self._selected_source()]
         if animate:
             self._spawn_job(cmd, want_anim=True)
@@ -31795,13 +34457,15 @@ class WeatherLauncherApp(QMainWindow):
         """
         if fb_recipes is not None:
             return fb_recipes.config_dir()
-        if sys.platform.startswith("win"):
-            base = os.environ.get("APPDATA") or os.path.expanduser("~")
-        elif sys.platform == "darwin":
-            base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-        else:
-            base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-        d = os.path.join(base, "frostbyte")
+        d = os.path.expanduser(os.environ.get("FROSTBYTE_CONFIG_DIR", "").strip())
+        if not d:
+            if sys.platform.startswith("win"):
+                base = os.environ.get("APPDATA") or os.path.expanduser("~")
+            elif sys.platform == "darwin":
+                base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+            else:
+                base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+            d = os.path.join(base, "frostbyte")
         try:
             os.makedirs(d, exist_ok=True)
         except OSError:
@@ -31830,6 +34494,10 @@ class WeatherLauncherApp(QMainWindow):
             data = {}
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
+        # NASA PPS registration (the e-mail is the user AND the password) for
+        # FrostByte Microwave's conical imagers -- GMI, AMSR3, MWI, SSMIS. Named
+        # "credential" so fb_diag's denylist redacts it from a bundle.
+        self.pps_credential = str(data.get("pps_credential", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
@@ -31888,7 +34556,20 @@ class WeatherLauncherApp(QMainWindow):
         if prod == "DSP":
             prod = "DTA"            # Storm Total's old code; DSP sat idle
         self._radar_nexrad_prod = (prod if prod in
-                                   self._nexrad_product_codes() else "N0B")
+                                   self._nexrad_product_codes()
+                                   or _nexrad_l2(prod) else "N0B")
+        # The Level II tilt picker (NEXRAD_L2_TILTS), shared by every
+        # Level II pane.
+        try:
+            tilt = float(data.get("radar_nexrad_tilt", 0.5))
+        except (TypeError, ValueError):
+            tilt = 0.5
+        self._radar_nexrad_tilt = tilt if tilt in NEXRAD_L2_TILTS else 0.5
+        motion = str(data.get("radar_nexrad_motion", "") or "")
+        self._radar_nexrad_motion = motion
+        edit = getattr(self, "radar_nexrad_motion_edit", None)
+        if edit is not None:
+            edit.setText(motion)
         try:
             cnt = int(data.get("radar_nexrad_count", 24))
         except (TypeError, ValueError):
@@ -31921,10 +34602,23 @@ class WeatherLauncherApp(QMainWindow):
         saved = saved if isinstance(saved, list) else []
         self._radar_nexrad_pane_prods = [
             self._radar_nexrad_prod] + [
-            (saved[k] if k < len(saved) and saved[k] in codes
+            (saved[k] if k < len(saved) and (saved[k] in codes
+                                              or _nexrad_l2(saved[k]))
              else self.NEXRAD_PANE_DEFAULTS[k]) for k in (1, 2, 3)]
+        # GR placefiles over the NEXRAD pane (fb_placefile): the manager's
+        # list, [{"url", "title", "on"}].
+        try:
+            import fb_placefile
+            self._radar_placefiles = fb_placefile.clean_entries(
+                data.get("radar_placefiles"))
+        except Exception:                                # noqa: BLE001
+            self._radar_placefiles = []
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_placefiles(self._radar_placefiles)
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
+        self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
+                                                     False))
         vals = data.get("radar_nexrad_thr_vals")
         self._radar_nexrad_thr_vals = {}
         for fam, spec in self.NEXRAD_THR_FAMILIES.items():
@@ -31936,10 +34630,14 @@ class WeatherLauncherApp(QMainWindow):
         # Which imagery the globe drapes. The Sandwich — Evan's own
         # composite, GeoColor with the IR enhancement over the cold tops —
         # is the default at his word ("doing the sandwich would be cool
-        # for default"); GeoColor stays one pick away.
-        self._satrad_imgstyle = ("geocolor"
-                                 if data.get("satrad_imgstyle") == "geocolor"
-                                 else "sandwich")
+        # for default") when nothing was saved yet; any saved code rides
+        # through as-is (SatRadGlobePanel.__init__ is what actually
+        # validates it against the picker's current offering and falls
+        # back to GeoColor if the code no longer matches anything — this
+        # used to collapse every saved value but the literal "geocolor"
+        # back to Sandwich, which quietly discarded a saved pick the
+        # moment the picker offered more than two).
+        self._satrad_imgstyle = data.get("satrad_imgstyle") or "sandwich"
         # The globe loop's shape, NEXLAB's two dials: how many frames and
         # how many scans apart ("please put the loop options in the side
         # bar" / "it can go to 96"). Clamped to the offered rungs so a
@@ -32003,6 +34701,8 @@ class WeatherLauncherApp(QMainWindow):
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
             os.environ["EUMETSAT_SECRET"] = self.eumetsat_secret
+        if self.pps_credential:
+            os.environ["PPS_EMAIL"] = self.pps_credential
         # Spawned briefing jobs inherit these from the GUI environment.
         if self.anthropic_key:
             os.environ["ANTHROPIC_API_KEY"] = self.anthropic_key
@@ -32320,45 +35020,6 @@ class WeatherLauncherApp(QMainWindow):
             out[key] = list(ent)
         return out
 
-    # A map panel's second bottom-row checkbox, as a v0.4.0 snapshot keys it.
-    _UI_STATE_MAP_TOGGLE = re.compile(r"^(.*MapPanel@[^/]+)/QCheckBox@6\.1$")
-
-    @classmethod
-    def _ui_state_migrate_map_toggles(cls, entries, keys):
-        """Put a v0.4.0 snapshot's hover-preview choice back on hover_chk.
-
-        In 0.4.0 the Satellite and Radar map panels' bottom row started with
-        "Generate immediately on pick" (QCheckBox@6.0) and then "Preview sector
-        on hover" (@6.1). Generate-on-pick has since left the panels (6979e6b)
-        and hover_chk took the first slot. Those checkboxes belong to the
-        panel, not the window, so they are keyed by layout path -- which made
-        Generate's old key hover's new one. Replayed as it stood, a 0.4.0 file
-        put the Generate choice on hover (switch Generate off, lose hover
-        preview; switch hover off, get it back) and dropped the real hover
-        choice, and the first close then saved the wrong one for good.
-
-        A 0.4.0 snapshot is known by its @6.1 entry, which no later build
-        writes: that slot holds no checkbox now (`keys`, the slots this layout
-        has, says so). The hover choice moves to @6.0 and the Generate choice
-        is dropped. A snapshot this layout wrote has no @6.1 and comes back
-        untouched, so a hover choice made since the upgrade is never
-        overwritten. Entry order is kept for the positional replay
-        (_ui_state_migrate_paths)."""
-        rename = {}
-        for key in entries:
-            m = cls._UI_STATE_MAP_TOGGLE.match(key)
-            if m and key not in keys:
-                rename[key] = f"{m.group(1)}/QCheckBox@6.0"
-        if not rename:
-            return entries
-        generate = set(rename.values())
-        out = {}
-        for key, ent in entries.items():
-            if key in generate:
-                continue                  # Generate-on-pick: no widget now
-            out[rename.get(key, key)] = ent
-        return out
-
     def _apply_ui_state(self, saved):
         """Push a captured picker snapshot back onto the widgets.
 
@@ -32370,9 +35031,6 @@ class WeatherLauncherApp(QMainWindow):
         for tab in self._UI_STATE_TABS:
             slots = self._ui_state_slots(tab)
             entries = saved.get(tab)
-            if isinstance(entries, dict):
-                entries = self._ui_state_migrate_map_toggles(
-                    entries, {key for _w, key in slots})
             if isinstance(entries, list):     # snapshot from before the keys
                 entries = self._ui_state_from_positional(tab, entries, slots)
             elif isinstance(entries, dict) and not any(
@@ -32418,6 +35076,10 @@ class WeatherLauncherApp(QMainWindow):
                             str(val), _RENAMED_COMBO_LABELS.get(str(val), val))
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
+                        elif val and w.findData(str(val)) >= 0:
+                            # a _code_combo saved before its codes were given
+                            # words: "swx" is still the item it always was
+                            w.setCurrentIndex(w.findData(str(val)))
                     elif kind == "check" and isinstance(w, QCheckBox):
                         w.setChecked(bool(val))
                     elif kind == "line" and isinstance(w, QLineEdit):
@@ -32446,6 +35108,9 @@ class WeatherLauncherApp(QMainWindow):
             return
         act = menu.addAction("Save current setup as a preset…")
         act.triggered.connect(self._save_preset_dialog)
+        if fb_user_products is not None:
+            menu.addAction("My Products (formula charts)…").triggered.connect(
+                self._my_products_dialog)
         try:
             presets = fb_recipes.list_presets()
         except Exception as e:                          # noqa: BLE001
@@ -32564,6 +35229,152 @@ class WeatherLauncherApp(QMainWindow):
         row.addWidget(close)
         dlg.exec()
 
+    def _my_products_dialog(self):
+        """Define, edit and remove My Products: a formula over named model
+        fields plus the colormap, levels, units and title to draw it with.
+        Saved products list on the forecast Charts picker (CONUS) under
+        "My Products" and draw through forecast_maps' 'user' subcommand.
+
+        The formula is checked as it is typed (fb_user_products.validate):
+        errors block Save, a unit that disagrees with the formula is only a
+        warning. Nothing here evaluates it -- that happens in the engine,
+        on the model's fields, through the same whitelist."""
+        if fb_user_products is None or fb_recipes is None:
+            return
+        up = fb_user_products
+        dlg = QDialog(self)
+        dlg.setWindowTitle("My Products")
+        dlg.resize(880, 560)
+        outer = QHBoxLayout(dlg)
+        left = QVBoxLayout()
+        outer.addLayout(left, 2)
+        left.addWidget(QLabel("Saved products"))
+        lst = QListWidget()
+        left.addWidget(lst, 1)
+        right = QVBoxLayout()
+        outer.addLayout(right, 5)
+        form = QGridLayout()
+        right.addLayout(form)
+        e_name, e_formula = QLineEdit(), QLineEdit()
+        e_levels, e_units, e_title = QLineEdit(), QLineEdit(), QLineEdit()
+        e_cmap = QComboBox()
+        e_cmap.setEditable(True)
+        e_cmap.addItems(["viridis", "plasma", "magma", "inferno", "cividis",
+                         "RdBu_r", "RdYlBu_r", "coolwarm", "seismic",
+                         "YlOrRd", "YlGnBu", "BuPu", "Greens", "Blues",
+                         "Reds", "turbo", "Spectral_r"])
+        e_formula.setPlaceholderText("e.g.  t850 - t500     or     "
+                                     "max(0, cape) * srh01 / 1e5")
+        e_levels.setPlaceholderText("start:stop:step  (0:100:10)  or  0, 5, 10, 20")
+        e_units.setPlaceholderText("left blank: worked out from the formula")
+        e_title.setPlaceholderText("left blank: the name")
+        for r, (lab, w) in enumerate((("Name", e_name), ("Formula", e_formula),
+                                      ("Colormap", e_cmap), ("Levels", e_levels),
+                                      ("Units", e_units), ("Title", e_title))):
+            form.addWidget(QLabel(lab), r, 0)
+            form.addWidget(w, r, 1)
+        check = QLabel("")
+        check.setWordWrap(True)
+        right.addWidget(check)
+        ref = QTextBrowser()
+        ref.setPlainText(
+            "Fields (only the ones a formula names are fetched):\n"
+            + "\n".join(f"  {n:<9} {u:<6} {d}" for n, u, d in up.field_help())
+            + "\n\nAlso: cape = sbcape, cin = sbcin, srh1 = srh01, "
+              "srh3 = srh03.\n\nFunctions: "
+            + ", ".join(sorted(up.FUNCTIONS))
+            + ".  Operators: + - * / **, comparisons < <= > >= == !=, "
+              "and / or.\nCAPE, CIN and helicity are computed from the "
+              "model's pressure-level profile (GFS, NAM, HRRR, NAM 3 km).")
+        right.addWidget(ref, 1)
+        editing = {"name": None}
+
+        def _defn():
+            return {"name": e_name.text(), "formula": e_formula.text(),
+                    "cmap": e_cmap.currentText(), "levels": e_levels.text(),
+                    "units": e_units.text(), "title": e_title.text()}
+
+        def _recheck(*_):
+            rec, errors, warns = up.validate(_defn())
+            lines = [f"✖ {e}" for e in errors] + [f"⚠ {w}" for w in warns]
+            if not errors:
+                lines.insert(0, f"✔ Uses {', '.join(rec['fields'])} · "
+                                f"units {rec['units'] or 'none'}")
+            check.setText("\n".join(lines))
+            check.setStyleSheet(f"color: {'#ff8080' if errors else '#9fe6a0'};")
+            return rec, errors, warns
+
+        for w in (e_name, e_formula, e_levels, e_units, e_title):
+            w.textChanged.connect(_recheck)
+        e_cmap.currentTextChanged.connect(_recheck)
+
+        def _fill():
+            lst.clear()
+            for p in up.list_products():
+                item = QListWidgetItem(p["name"])
+                item.setData(Qt.ItemDataRole.UserRole, p["name"])
+                lst.addItem(item)
+
+        def _load(item):
+            if item is None:
+                return
+            p = up.get_product(item.data(Qt.ItemDataRole.UserRole)) or {}
+            editing["name"] = p.get("name")
+            e_name.setText(p.get("name", ""))
+            e_formula.setText(p.get("formula", ""))
+            e_cmap.setCurrentText(p.get("cmap", up.DEFAULT_CMAP))
+            e_levels.setText(up.levels_text(p.get("levels")))
+            e_units.setText(p.get("units", ""))
+            e_title.setText(p.get("title", ""))
+
+        def _new():
+            editing["name"] = None
+            lst.clearSelection()
+            for w in (e_name, e_formula, e_levels, e_units, e_title):
+                w.clear()
+            e_cmap.setCurrentText(up.DEFAULT_CMAP)
+
+        def _save():
+            try:
+                rec, warns = up.save_product(_defn(), old_name=editing["name"])
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Not saved:\n{e}")
+                return
+            editing["name"] = rec["name"]
+            _fill()
+            self._fcst_swap_catalog()
+            self._flash_status(f"My Product “{rec['name']}” saved — pick it "
+                               f"under My Products on the forecast Charts page.")
+
+        def _remove():
+            name = editing["name"]
+            if not name:
+                return
+            if QMessageBox.question(dlg, "Remove product",
+                                    f"Remove “{name}”?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                up.delete_product(name)
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "My Products", f"Could not remove it:\n{e}")
+                return
+            _new()
+            _fill()
+            self._fcst_swap_catalog()
+
+        lst.currentItemChanged.connect(lambda cur, _prev: _load(cur))
+        row = _hrow(right)
+        row.addWidget(_btn("New", _new, width=90, kind="outline"))
+        row.addWidget(_btn("Save", _save, width=90))
+        row.addWidget(_btn("Remove", _remove, width=100, kind="outline"))
+        row.addStretch(1)
+        row.addWidget(_btn("Close", dlg.accept, width=90, kind="outline"))
+        _fill()
+        _new()
+        _recheck()
+        dlg.exec()
+
     def _save_settings(self):
         key = self.settings_key_entry.text().strip()
         secret = self.settings_secret_entry.text().strip()
@@ -32600,6 +35411,42 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:
             pass
         self._update_eum_status()
+
+    def _save_pps(self):
+        email = self.settings_pps_entry.text().strip()
+        if email and "@" not in email:
+            self._info("NASA PPS", "PPS logs in with the e-mail address you "
+                       "registered — that is the whole credential.")
+            return
+        self.pps_credential = email
+        if email:
+            os.environ["PPS_EMAIL"] = email
+        else:
+            os.environ.pop("PPS_EMAIL", None)
+        try:
+            self._update_config(pps_credential=email)
+        except Exception as e:                               # noqa: BLE001
+            self._error(f"Could not write settings:\n{e}", title="Save failed")
+            return
+        self._update_pps_status()
+
+    def _clear_pps(self):
+        self.settings_pps_entry.clear()
+        self._save_pps()
+
+    def _update_pps_status(self):
+        if not hasattr(self, "pps_status_label"):
+            return
+        if self.pps_credential:
+            self.pps_status_label.setText(
+                "NASA PPS: ✓ registered — FrostByte Microwave can fetch "
+                "GMI, AMSR3, MWI, SSMIS and MHS passes")
+            self.pps_status_label.setStyleSheet(f"color:{C('success')};")
+        else:
+            self.pps_status_label.setText(
+                "NASA PPS: not set — FrostByte Microwave draws ATMS only "
+                "(NOAA open data, no account)")
+            self.pps_status_label.setStyleSheet(f"color:{C('warning')};")
 
     def _update_eum_status(self):
         if not hasattr(self, "eum_status_label"):
@@ -32900,7 +35747,9 @@ class WeatherLauncherApp(QMainWindow):
         title = QLabel("EUMETSAT Data Store credentials")
         title.setStyleSheet("font-size:15px; font-weight:bold;")
         v.addWidget(title)
-        desc = QLabel("Required only for SEVIRI imagery (Europe, Africa, Middle East / IODC).\n"
+        desc = QLabel("Required only for SEVIRI imagery (Europe, Africa, Middle East / IODC),\n"
+                      "and it sharpens FrostByte Microwave's ASCAT winds to 12.5 km (without it\n"
+                      "they come keyless from NOAA CoastWatch at ~37 km).\n"
                       "GOES and Himawari work with no key. Get a free account + API key at\n"
                       "https://api.eumetsat.int/api-key  (login via https://eoportal.eumetsat.int).")
         desc.setObjectName("Muted")
@@ -32935,6 +35784,41 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(footer)
 
         _sk.addWidget(frame)             # Keys & AI; the two AI panels insert above it
+
+        # --- NASA PPS (FrostByte Microwave's conical imagers) ---
+        pframe = QFrame(); pframe.setObjectName("Surface")
+        pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        pv = QVBoxLayout(pframe); pv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        ptitle = QLabel("NASA PPS registration  —  FrostByte Microwave (optional)")
+        ptitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        pv.addWidget(ptitle)
+        pdesc = QLabel(
+            "FrostByte draws its own microwave imagery from the satellites' "
+            "brightness temperatures.\nATMS (NOAA-20/21, Suomi-NPP) needs no "
+            "account. The sharper conical imagers — GMI, AMSR3, WSF-M MWI, SSMIS "
+            "(and MHS), with the\n"
+            "89/37 GHz PCTs and color composites — come from NASA's Precipitation "
+            "Processing System. Register free at\n"
+            "https://registration.pps.eosdis.nasa.gov  and TICK \"Near-Realtime "
+            "Products\" (without it the NRT server refuses the login) —\n"
+            "the e-mail you register with is the whole login.")
+        pdesc.setObjectName("Muted")
+        pv.addWidget(pdesc)
+        prow = _hrow(pv)
+        plab = QLabel("Registered e-mail"); plab.setFixedWidth(120); prow.addWidget(plab)
+        self.settings_pps_entry = _entry(width=420)
+        prow.addWidget(self.settings_pps_entry)
+        prow.addStretch(1)
+        pbtns = _hrow(pv)
+        pbtns.addWidget(_btn("Save", self._save_pps, width=90))
+        pclr = _btn("Clear", self._clear_pps, width=90)
+        pclr.setStyleSheet(f"background:{C('surface_high')};")
+        pbtns.addWidget(pclr)
+        pbtns.addStretch(1)
+        self.pps_status_label = QLabel("")
+        pv.addWidget(self.pps_status_label)
+        _sk.addWidget(pframe)
 
         # --- Anthropic API key (optional) for AI weather briefings ---
         aframe = QFrame(); aframe.setObjectName("Surface")
@@ -33413,6 +36297,9 @@ class WeatherLauncherApp(QMainWindow):
         if self.eumetsat_secret:
             self.settings_secret_entry.setText(self.eumetsat_secret)
         self._update_eum_status()
+        if getattr(self, "pps_credential", ""):
+            self.settings_pps_entry.setText(self.pps_credential)
+        self._update_pps_status()
         if self.anthropic_key:
             self.settings_anthropic_entry.setText(self.anthropic_key)
         # Select the saved model (fall back to the first option).
@@ -34769,9 +37656,10 @@ class WeatherLauncherApp(QMainWindow):
                 "Write the forecast reasoning behind this storm's cone — model "
                 "spread by tau, who's left/right of the official track, what the "
                 "intensity aids support. Uses your Anthropic API key."))
-            # Both satellite reads are vision calls, and vision is Claude-only.
-            # Without a key they are silent no-ops, so say that on the control
-            # rather than leaving two switches that appear to do something.
+            # Both satellite reads are vision calls: Claude, or a local model
+            # with a projector (qwen3-vl-30b-a3b). With neither they are silent
+            # no-ops, so say that on the control rather than leaving two
+            # switches that appear to do something.
             vis = bool(fb_llm and fb_llm.available("vision"))
             for sw in (self.tcdisc_microwave, self.tcdisc_infrared):
                 sw.setEnabled(vis)
@@ -34937,7 +37825,8 @@ class WeatherLauncherApp(QMainWindow):
         features = [fb_pickmap.Box(b.get("key", b["label"]), b["label"],
                                    *b["box"], tip=b["tip"],
                                    payload=b["payload"],
-                                   glyph=b.get("glyph"))
+                                   glyph=b.get("glyph"),
+                                   max_zoom=b.get("max_zoom", 0.0))
                     for b in mode["boxes"]]
         features += [fb_pickmap.Disc(d["label"], d["label"], d["lat"],
                                      tip=d["tip"], payload=d["payload"],
@@ -35068,6 +37957,12 @@ class WeatherLauncherApp(QMainWindow):
     # ~1350 BUFKIT sites are the NWS BUFR list -- an airport apiece, soup at
     # any scale wider than a state. Both stay off the world view, which is
     # about the hazards.
+    #
+    # _RAOB_ZOOM is also the depth at which the region boxes hand the click
+    # over to the place under the cursor -- one threshold for the whole map,
+    # not two (fb_pickmap_data.STATION_ZOOM, pinned by test_specialty_merge).
+    # Kept as a literal rather than read from that module because the module
+    # is an optional import: the tab is meant to survive without it.
     _RAOB_ZOOM = 1.8
     _BUFKIT_ZOOM = 4.0
 
@@ -35117,13 +38012,86 @@ class WeatherLauncherApp(QMainWindow):
                     continue
                 dots.append(fb_pickmap.Dot(
                     "sk:" + code, code, lon, lat, color=rgb, min_zoom=zoom,
-                    tip="%s · %s — click for a %s sounding · right-click "
-                        "for the current obs" % (place, what, kind.lower()),
+                    tip="%s · %s — click for a %s sounding and the time "
+                        "series · right-click for the current obs"
+                        % (place, what, kind.lower()),
                     payload={"kind": "skewt", "code": code, "type": kind,
                              "icao": (row[3] if len(row) > 3 else "") or code,
                              "lat": lat, "lon": lon, "place": place}))
         self._skewt_dots = dots
         return dots
+
+    # -- one dot, four rows -----------------------------------------------
+    def _metar_station_codes(self):
+        """The ICAOs that can answer for a station's OBSERVED history, as a
+        set — the same US/CA catalog that fills the meteogram and wind-rose
+        completers, so the map can only put a code in those fields that the
+        field itself would have offered you.
+
+        Built once. It is a list of a few thousand strings and the answer
+        does not change while the app is up."""
+        codes = getattr(self, "_metar_codes", None)
+        if codes is not None:
+            return codes
+        try:
+            import sector_map as SM
+            codes = frozenset(c.strip().upper()
+                              for c in SM._airport_catalog()[0] if c)
+        except Exception:                                     # noqa: BLE001
+            codes = frozenset()
+        self._metar_codes = codes
+        return codes
+
+    def _aim_time_series(self, d):
+        """Fill the Station Time Series rows from a picked sounding site.
+
+        WHY THIS IS NOT ONE setText FOR ALL FOUR. The rows do not take the
+        same kind of answer, and the difference is the same one the Skew-T
+        type combo already respects: a BUFKIT site is a point NCEP writes
+        model profiles for, and asking it for an observed METAR history
+        comes back empty. So:
+
+          Fcst Meteo / Ens Plume   gridded products, so ANY point on earth
+                                   is a real answer. They get the ICAO when
+                                   it is a station you could have typed, and
+                                   the dot's own lat/lon when it is not.
+          Meteogram / Windrose     read a station's archive by name. They
+                                   are filled ONLY for a code in the METAR
+                                   catalog, and left alone otherwise —
+                                   leaving a field as it was is honest;
+                                   filling it with a code whose history does
+                                   not exist is a run that fails later for a
+                                   reason the map caused.
+
+        Nothing is launched and no row is flashed here: this is the quiet
+        half of a click whose loud half is the Skew-T row lighting up. It
+        does UNFOLD, though — these four sit in the section _collapsify_rail
+        starts closed, and a click that fills four fields nobody can see is
+        the app's oldest complaint back again ("I searched for it, it took
+        me to the tab, and it is not there").
+        """
+        icao = str(d.get("icao") or d.get("code") or "").strip().upper()
+        known = icao and icao in self._metar_station_codes()
+        try:
+            here = "%g/%g" % (float(d["lat"]), float(d["lon"]))
+        except (KeyError, TypeError, ValueError):
+            here = ""
+        point = icao if known else here
+        if point:
+            for name in ("fcst_meteo_loc", "gefs_plume_loc"):
+                entry = getattr(self, name, None)
+                if entry is not None:
+                    entry.setText(point)
+        if known:
+            for name in ("meteogram_icao", "windrose_icao"):
+                entry = getattr(self, name, None)
+                if entry is not None:
+                    entry.setText(icao)
+        for name in ("meteogram_icao", "windrose_icao", "fcst_meteo_loc",
+                     "gefs_plume_loc"):
+            entry = getattr(self, name, None)
+            if entry is not None:
+                self._unfold_sections(entry)
 
     # -- what the airports are reporting ----------------------------------
     def _specialty_station_obs(self):
@@ -36163,6 +39131,7 @@ class WeatherLauncherApp(QMainWindow):
             want = d.get("type", "")
             if combo is not None and combo.findText(want) >= 0:
                 combo.setCurrentText(want)
+            self._aim_time_series(d)
             row = getattr(self, "_specialty_named_rows", {}).get("skewt")
             if row is not None:
                 self._flash_row(row)
@@ -36227,8 +39196,8 @@ class WeatherLauncherApp(QMainWindow):
             hemi = d.get("hemi", "north")
             self._specialty_goto("Space & Astro")
             combo = getattr(self, "spacewx_hemi", None)
-            if combo is not None and combo.findText(hemi) >= 0:
-                combo.setCurrentText(hemi)
+            if combo is not None and combo.findData(hemi) >= 0:
+                combo.setCurrentIndex(combo.findData(hemi))
                 combo.setFocus(Qt.FocusReason.OtherFocusReason)
             row = getattr(self, "_specialty_aurora_row", None)
             if row is not None:
@@ -36550,11 +39519,11 @@ class WeatherLauncherApp(QMainWindow):
             host.layout().addWidget(panel, 1)
             panel.show()
         # The boxes belong to the INSTRUMENT, so they follow the page even
-        # when the widget did not have to move. So does what ⤓ Generate
-        # would render — the two pages make different products.
+        # when the widget did not have to move. So does what Save's ⤓
+        # Full-res choices would render — the two pages make different
+        # products, and the menu reads which one fresh on every open (see
+        # _fill_save_menu), so nothing here needs resyncing.
         self._push_satrad_sectors()
-        if hasattr(panel, "sync_generate"):
-            panel.sync_generate()
 
     def _set_satrad_view(self, mode, save=True):
         """'globe' or 'map': which instrument fronts the Satellite and
@@ -36882,7 +39851,7 @@ class WeatherLauncherApp(QMainWindow):
         panel = getattr(self, "_sky_panel", None)
         if panel is None:
             return
-        panel.show_page(kind)
+        panel.show_page(kind, explicit=True)
         if panel.popped_out:
             panel.raise_()
             panel.activateWindow()
@@ -37512,12 +40481,17 @@ class WeatherLauncherApp(QMainWindow):
                 logging.warning("specialty rail form skipped: %s", e)
             try:
                 # Fold all but the first section on the tabs dense enough to
-                # need it. Six rows is where a stacked rail stops fitting the
-                # column it is in; only Tropical (twelve blocks) is over it.
+                # need it. Six PRODUCTS is where a stacked rail stops fitting
+                # the column it is in; Tropical (fifteen) and Aviation (seven)
+                # are over it. Products, not children: a section header is a
+                # one-line title, and counting the two on Space & Astro folded
+                # its aurora and HF rows away the day Astronomy split into
+                # three blocks.
                 rows = [w for w in card.findChildren(QWidget)
                         if w.parentWidget() is card]
                 card._fb_rail_rows = rows
-                self._collapsify_rail(card, fold_extra=len(rows) > 6)
+                blocks = sum(1 for w in rows if w.objectName() == "RailBlock")
+                self._collapsify_rail(card, fold_extra=blocks > 6)
             except Exception as e:                       # noqa: BLE001
                 logging.warning("specialty rail fold skipped: %s", e)
 
@@ -37531,6 +40505,9 @@ class WeatherLauncherApp(QMainWindow):
         # Rows the hub's "set"/"point" payloads flash, by name (filled in as
         # the rows are built below); keep the hub map in step with the tabs.
         self._specialty_named_rows = {}
+        # Fields shown only for the menu choice that reads them (see
+        # _show_only_when); run again once the rail has laid its lines out.
+        self._rail_conditionals = []
         sub.currentChanged.connect(self._apply_specialty_mode)
         sub_pages = {}
         # Rail-style sub-tabs: controls in a narrow left column, the hub map
@@ -37548,7 +40525,7 @@ class WeatherLauncherApp(QMainWindow):
         # Space & Astro first because it is the worst offender for wasted
         # height and small enough to prove the reflow. Tropical is thirteen
         # rows and several of them are wide; it wants its own pass.
-        self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
+        self._specialty_rail_tabs = ("Tropical", "Aviation",
                                      "Space & Astro", "Climate",
                                      "Hydrology", "Snow", "Damage Reports")
         # TWO REGISTRIES, and the difference matters.
@@ -37589,7 +40566,10 @@ class WeatherLauncherApp(QMainWindow):
         # what the atmosphere is doing. This one is the only product in the
         # app that answers what DID happen, and it reads as the end of that
         # sequence rather than the middle of it.
-        for name in ("Tropical", "Aviation", "Meteograms",
+        # SEVEN, NOT EIGHT. Meteograms folded into Aviation -- see the
+        # "Station Time Series" section there for why the four rows moved
+        # and why the tab they came from did not survive the move.
+        for name in ("Tropical", "Aviation",
                      "Space & Astro", "Climate", "Hydrology", "Snow",
                      "Damage Reports"):
             sp = QWidget()
@@ -37637,8 +40617,39 @@ class WeatherLauncherApp(QMainWindow):
             sub.addTab(sp, name.replace("&", "&&"))
             sub_pages[name] = spl
 
-        # --- Aviation: Skew-T + Cross-section ---
+        # --- Aviation: soundings, routes, hazards, station time series ----
+        #
+        # WHY THE METEOGRAMS TAB IS IN HERE. It was its own sub-tab, four
+        # rows beside a world map that could do one thing: drop a point.
+        # Everything that would have made that map worth its half of the
+        # screen -- a station network you zoom into, live obs riding the
+        # dots, right-click for the raw report -- already existed HERE,
+        # built for the soundings. Two tabs were asking the same question
+        # ("which station, and where is it?") and only one of them had been
+        # given an instrument to answer it with.
+        #
+        # Kept under the name AVIATION rather than something broader, at
+        # Evan's call: "only aviation people would really know a windrose
+        # is useful for them, other than a military intelligence
+        # battalion." The people who want these plots are the people who
+        # already look here.
+        #
+        # TWO sections, and the split is where it is for a reason that has
+        # nothing to do with taxonomy. Seven blocks in a 268px column is
+        # past _collapsify_rail's threshold, so the tab now folds every
+        # section but the first -- and if the fold landed anywhere higher,
+        # the merge would have taken a row that was on screen yesterday
+        # (the AIR/SIGMET map) and put it behind a click. So everything
+        # Aviation already had stays in section one, together and open, and
+        # the four rows that arrived are the section that starts folded.
+        # They open themselves the moment the map aims one of them -- see
+        # _flash_row and _aim_time_series, both of which unfold.
         avn = sub_pages["Aviation"]
+        avn.addWidget(_section_header(
+            "Flight Weather",
+            "The vertical slice and what is advised against: a station's "
+            "sounding, a cross-section cut along a route, and the AWC's "
+            "active AIRMETs and SIGMETs."))
         r = _hrow(avn, flow=True)
         r.addWidget(_bold("Skew-T"))
         # Analysis leads and is the default: it plots forecast hour 0 of the
@@ -37653,7 +40664,9 @@ class WeatherLauncherApp(QMainWindow):
             "Analysis — 0-hour model sounding at the nearest BUFKIT site\n"
             "Observed — the last radiosonde at a launch site\n"
             "Forecast — a model sounding at a chosen forecast hour")
-        self.skewt_icao = _entry("ICAO", width=60); r.addWidget(self.skewt_icao)
+        self.skewt_icao = _entry("ICAO", width=60)
+        r.addWidget(_caption("Station", self.skewt_icao))
+        r.addWidget(self.skewt_icao)
         _LazyCompleter(self.skewt_icao, _sounding_items, self)
         skewt_map_b = _btn("🗺 Map", self.on_skewt_map_pick, width=66, kind="outline")
         skewt_map_b.setToolTip("Pick the sounding site on a map — hover for "
@@ -37663,14 +40676,31 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(skewt_map_b)
         self.skewt_time = _combo(["00Z", "06Z", "12Z", "18Z"], "12Z", width=70)
         self.skewt_time.setEnabled(False)
+        self.skewt_time.setToolTip("Which launch: the balloon cycle to plot.")
+        r.addWidget(_caption("Launch", self.skewt_time))
         r.addWidget(self.skewt_time)
         self.skewt_model = _combo(["GFS", "HRRR", "NAM", "NAMM", "RAP"], "NAM", width=80)
         self.skewt_model.setEnabled(False)
+        r.addWidget(_caption("Model", self.skewt_model))
         r.addWidget(self.skewt_model)
-        self.skewt_fhr = _entry("FHR", width=50); self.skewt_fhr.setEnabled(False)
+        self.skewt_fhr = _entry("0", width=50); self.skewt_fhr.setEnabled(False)
+        self.skewt_fhr.setToolTip("Forecast hour: 0 is the model's analysis, "
+                                  "24 is a day out.")
+        r.addWidget(_caption("Hour", self.skewt_fhr))
         r.addWidget(self.skewt_fhr)
         r.addStretch(1)
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
+        # SHOWN, not greyed: three disabled boxes reading "12Z  HRRR  0" on
+        # an Analysis sounding looked like settings it was using. Only the
+        # type that reads a field shows it.
+        self._rail_conditionals.append(_show_only_when(
+            self.skewt_type.currentTextChanged,
+            lambda: self.skewt_type.currentText() == "Observed",
+            [self.skewt_time]))
+        self._rail_conditionals.append(_show_only_when(
+            self.skewt_type.currentTextChanged,
+            lambda: self.skewt_type.currentText() == "Forecast",
+            [self.skewt_model, self.skewt_fhr]))
         # Runs from the shared bar under the display like the other 28 rail
         # rows. It used to be the one exception -- an inline 50px button
         # saying "Plot", the only place in the app that word was a run verb --
@@ -37685,16 +40715,25 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_named_rows["skewt"] = r.parentWidget()
 
         r = _hrow(avn, flow=True)
-        r.addWidget(_bold("Cross-Sect"))
-        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start)
+        r.addWidget(_bold("Cross-Section"))
+        self.cross_start = _entry("ICAO or lat,lon")
+        r.addWidget(_caption("From", self.cross_start))
+        r.addWidget(self.cross_start)
         _LazyCompleter(self.cross_start, _route_airport_items, self)
-        self.cross_via = _entry("Via waypoint(s), space-separated (opt)")
+        self.cross_via = _entry("optional waypoints")
+        r.addWidget(_caption("Via", self.cross_via))
         self.cross_via.setToolTip("Optional intermediate waypoints (ICAO or lat,lon), separated "
                                   "by spaces, e.g. 'KMEM 32.9,-97.0'. Legs follow great circles.")
         r.addWidget(self.cross_via)
-        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end)
+        self.cross_end = _entry("ICAO or lat,lon")
+        r.addWidget(_caption("To", self.cross_end))
+        r.addWidget(self.cross_end)
         _LazyCompleter(self.cross_end, _route_airport_items, self)
-        self.cross_steps = _entry("Steps", width=60); r.addWidget(self.cross_steps)
+        self.cross_steps = _entry("auto", width=60)
+        self.cross_steps.setToolTip("How many points the route is sampled at "
+                                    "(blank = automatic).")
+        r.addWidget(_caption("Points", self.cross_steps))
+        r.addWidget(self.cross_steps)
         route_b = _btn("🗺 Route", self.on_cross_route_map, width=76, kind="outline")
         route_b.setToolTip("Draw the route on a map — click waypoints in order "
                            "(snaps to airports), then ✓ Use route")
@@ -37702,28 +40741,35 @@ class WeatherLauncherApp(QMainWindow):
 
         r = _hrow(avn, flow=True)
         self.cross_model = _combo(["GFS", "RAP", "HRRR"], "GFS", width=80)
+        r.addWidget(_caption("Model", self.cross_model))
         self.cross_model.setToolTip("GFS: global, ~1 week archive, 16-day forecast. RAP 13km: CONUS, "
                                     "~1 month archive. HRRR 2.5km: CONUS, ~4 days; its feed only has "
                                     "isobaric data up to 500 hPa, so the chart caps at FL180.")
         r.addWidget(self.cross_model)
-        self.cross_date = _entry("Date YYYYMMDD (opt)", width=145)
+        self.cross_date = _entry("today", width=145)
+        self.cross_date.setClearButtonEnabled(True)
+        r.addWidget(_caption("Date", self.cross_date))
         self.cross_date.setToolTip("Valid date, UTC. Blank = today. Future dates use "
                                    "the latest run's forecast.")
         r.addWidget(self.cross_date)
         self._wire_date_entry(self.cross_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.cross_date, "%Y%m%d"))
-        self.cross_time = _entry("Time HHMM Z (opt)", width=125)
+        self.cross_time = _entry("now (HHMM Z)", width=125)
+        self.cross_time.setClearButtonEnabled(True)
+        r.addWidget(_caption("Time", self.cross_time))
         self.cross_time.setToolTip("Valid time in zulu, e.g. 0600. Blank = now "
                                    "(or 0000Z if a date is given). Snaps to nearest output hour.")
         r.addWidget(self.cross_time)
         self._wire_time_entry(self.cross_time, colon=False)
         self.cross_animate = _switch("Animate"); r.addWidget(self.cross_animate)
-        self.cross_anim_hours = _entry("Hrs", width=50)
+        self.cross_anim_hours = _entry("24", width=50)
         self.cross_anim_hours.setToolTip("Animation span in hours forward from the target time "
                                          "(default 24).")
+        r.addWidget(_caption("Hours", self.cross_anim_hours))
         r.addWidget(self.cross_anim_hours)
-        self.cross_anim_step = _entry("Step", width=50)
+        self.cross_anim_step = _entry("auto", width=50)
         self.cross_anim_step.setToolTip("Hours between frames (default: 3 for GFS, 1 for RAP/HRRR).")
+        r.addWidget(_caption("Every", self.cross_anim_step))
         r.addWidget(self.cross_anim_step)
         self.cross_anim_info = QLabel("")
         self.cross_anim_info.setObjectName("Faint")
@@ -37736,25 +40782,167 @@ class WeatherLauncherApp(QMainWindow):
         self.cross_model.currentTextChanged.connect(self._update_cross_anim_info)
         self.cross_animate.toggled.connect(self._update_cross_anim_info)
         self._update_cross_anim_info()
+        # the loop's span and step mean nothing to a single chart
+        self._rail_conditionals.append(_show_only_when(
+            self.cross_animate.toggled, self.cross_animate.isChecked,
+            [self.cross_anim_hours, self.cross_anim_step]))
 
         # AIR/SIGMET hazard map (airsigmet_map.py) — active AIRMET/SIGMET polygons
         # from the NWS AWC (ADDS) feed, color-coded by hazard. Area product, so it
         # lives here as a map; the per-station text view is `mets` under Utilities.
         r = _hrow(avn, flow=True)
-        r.addWidget(_bold("AIR/SIGMET Map"))
+        r.addWidget(_bold("AIRMETs / SIGMETs"))
         self.airsig_region = _combo(
             ["conus", "global", "atlantic", "pacific", "epac"], "conus", width=100)
+        r.addWidget(_caption("Region", self.airsig_region))
         r.addWidget(self.airsig_region)
         self.airsig_hazard = _combo(
             ["all", "convective", "turb", "ice", "ifr", "ash"], "all", width=110)
         self.airsig_hazard.setToolTip(
             "Filter to one hazard class, or 'all'. Source: NWS Aviation Weather "
             "Center (ADDS) — free, no key.")
+        r.addWidget(_caption("Hazard", self.airsig_hazard))
         r.addWidget(self.airsig_hazard)
         r.addStretch(1)
         self._register_run_row("Aviation", r.parentWidget(), "AIR/SIGMETs",
                                self.on_run_airsigmet)
         self._specialty_named_rows["airsig"] = r.parentWidget()
+
+        # --- Station Time Series (was the Meteograms sub-tab) -------------
+        # All four are "one station, plotted over time" and all four are
+        # aimed by the same map beside them: a sounding dot fills the ICAO
+        # rows by name, bare map past STATION_ZOOM fills the two that take
+        # any point on earth. See _on_specialty_action's "skewt" branch for
+        # which of them a dot can honestly fill.
+        avn.addWidget(_section_header(
+            "Station Time Series",
+            "One place, along the clock — what a station has observed, what "
+            "the models say next, how much the ensemble disagrees, and the "
+            "wind climatology behind all of it."))
+        met = sub_pages["Aviation"]
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Meteogram"))
+        self.meteogram_icao = _entry("ICAO")
+        r.addWidget(_caption("Station", self.meteogram_icao))
+        r.addWidget(self.meteogram_icao)
+        _LazyCompleter(self.meteogram_icao, _airport_items, self)
+        met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
+        met_map_b.setToolTip("Pick the station on a map — nearest site to the "
+                             "cursor lights up, click to select")
+        r.addWidget(met_map_b)
+        self.meteogram_hours = _entry("0 = latest", width=120)
+        self.meteogram_hours.setToolTip("How many hours of observations to "
+                                        "plot, ending now.")
+        r.addWidget(_caption("Hours", self.meteogram_hours))
+        r.addWidget(self.meteogram_hours)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Meteogram",
+                               self.on_run_meteogram)
+
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Forecast Meteogram"))
+        self.fcst_meteo_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.fcst_meteo_loc))
+        r.addWidget(self.fcst_meteo_loc)
+        _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
+        self.fcst_meteo_hours = _entry("72", width=120)
+        r.addWidget(_caption("Hours", self.fcst_meteo_hours))
+        r.addWidget(self.fcst_meteo_hours)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Forecast meteogram",
+                               self.on_run_fcst_meteogram)
+        self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
+
+        # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
+        # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
+        # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("Ensemble Plume"))
+        self.gefs_plume_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.gefs_plume_loc))
+        r.addWidget(self.gefs_plume_loc)
+        _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
+        self.gefs_plume_hours = _entry("120", width=140)
+        self.gefs_plume_hours.setToolTip("How far out: a horizon in hours "
+                                         "(120), or a range with a step "
+                                         "(0-240/6).")
+        r.addWidget(_caption("Hours", self.gefs_plume_hours))
+        r.addWidget(self.gefs_plume_hours)
+        # WHICH ENSEMBLE. The GEFS reads a 0.5 deg subset cheaply; ECMWF's two
+        # read every member's whole global message per field and step (their
+        # open data has no smaller piece), so they default to 12-hourly and
+        # say what a plume costs in the tip.
+        self.gefs_plume_model = _combo(list(PLUME_MODELS), "GEFS", width=110)
+        self.gefs_plume_model.setToolTip(
+            "GEFS: 31 members, 0.5°. ECMWF ENS: the IFS's 50 members, "
+            "0.25°. AIFS ENS: ECMWF's machine-learned ensemble, 51 members. "
+            "The two ECMWF plumes pull ~3 GB for 0–240 h at 12-hourly "
+            "(each member's whole field per step); what they fetch is kept "
+            "for two days, so a second plume nearby is quick.")
+        r.addWidget(_caption("Ensemble", self.gefs_plume_model))
+        r.addWidget(self.gefs_plume_model)
+        gl = QLabel("Every member, so the spread shows how sure the "
+                    "forecast is.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "Ensemble plume",
+                               self.on_run_gefs_plume)
+        self._specialty_named_rows["gefs_plume"] = r.parentWidget()
+
+        # --- Windrose ---
+        # It had a whole sub-tab to itself once, then joined the meteograms
+        # (all four are "one station, plotted over time", and the wind rose
+        # is simply the climatological end of that range), and came here
+        # with them. It is the row that argues hardest for the AVIATION
+        # name over a broader one -- Evan: "only aviation people would
+        # really know a windrose is useful for them, other than a military
+        # intelligence battalion." Kept as its own titled block through
+        # both moves, so nothing about the row itself has ever changed.
+        wind = sub_pages["Aviation"]
+        r = _hrow(wind, flow=True)
+        r.addWidget(_bold("Wind Rose"))
+        self.windrose_icao = _entry("ICAO", width=70)
+        r.addWidget(_caption("Station", self.windrose_icao))
+        r.addWidget(self.windrose_icao)
+        _LazyCompleter(self.windrose_icao, _airport_items, self)
+        wr_map_b = _btn("🗺", self.on_windrose_map, width=32, kind="outline")
+        wr_map_b.setToolTip("Pick the station on a map")
+        r.addWidget(wr_map_b)
+        self.windrose_start = _entry("YYYY-MM-DD", width=110)
+        r.addWidget(_caption("From", self.windrose_start))
+        r.addWidget(self.windrose_start)
+        self._wire_date_entry(self.windrose_start, "%Y-%m-%d")
+        r.addWidget(self._date_btn(self.windrose_start, "%Y-%m-%d"))
+        self.windrose_end = _entry("YYYY-MM-DD", width=110)
+        r.addWidget(_caption("To", self.windrose_end))
+        r.addWidget(self.windrose_end)
+        self._wire_date_entry(self.windrose_end, "%Y-%m-%d")
+        r.addWidget(self._date_btn(self.windrose_end, "%Y-%m-%d"))
+        self.windrose_source = _code_combo(
+            [("Airport obs (ASOS)", "asos"), ("Model", "model"),
+             ("ERA5 reanalysis", "era5"), ("Blend", "blend")], "asos",
+            width=170)
+        self.windrose_source.setToolTip(
+            "Airport obs — the station's own measured winds.\n"
+            "Model / ERA5 / Blend — the winds a storm brought, from model "
+            "or reanalysis data; these need the storm's name and year.")
+        r.addWidget(_caption("Source", self.windrose_source))
+        r.addWidget(self.windrose_source)
+        self.windrose_storm = _entry("e.g. melissa", width=85)
+        r.addWidget(_caption("Storm", self.windrose_storm))
+        r.addWidget(self.windrose_storm)
+        self.windrose_year = _entry("2025", width=55)
+        r.addWidget(_caption("Year", self.windrose_year))
+        r.addWidget(self.windrose_year)
+        r.addStretch(1)
+        # a storm and a year are what the model sources are ABOUT, and
+        # nothing at all to the airport's own observations
+        self._rail_conditionals.append(_show_only_when(
+            self.windrose_source.currentIndexChanged,
+            lambda: _combo_code(self.windrose_source) != "asos",
+            [self.windrose_storm, self.windrose_year]))
+        self._register_run_row("Aviation", r.parentWidget(), "Windrose",
+                               self.on_run_windrose)
 
         # --- Tropical --------------------------------------------------
         # Three titled sections, in workflow order: products aimed at ONE
@@ -37870,7 +41058,8 @@ class WeatherLauncherApp(QMainWindow):
 
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("Storm Tracker"))
-        self.trop_storm_id = _entry("Storm ID (e.g. AL08 or WP95)", width=150)
+        self.trop_storm_id = _entry("AL08, WP95", width=150)
+        r.addWidget(_caption("Storm", self.trop_storm_id))
         r.addWidget(self.trop_storm_id)
         self.trop_action = _combo(["Spaghetti Tracks", "Marine Key Messages"],
                                   "Spaghetti Tracks", width=160)
@@ -37967,16 +41156,20 @@ class WeatherLauncherApp(QMainWindow):
         # in the FrostByte theme (tc_diagnostics.py). See sat_tcweb / NRL notes.
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Diagnostics"))
-        self.tcdiag_storm = _entry("TC (09W, WP092026)", width=140)
+        self.tcdiag_storm = _entry("09W, WP092026", width=140)
+        r.addWidget(_caption("Storm", self.tcdiag_storm))
         r.addWidget(self.tcdiag_storm)
         self.tcdiag_product = _combo(
-            ["Vertical Shear Trend", "Satellite Intensity Consensus",
+            ["Vertical Shear Trend", "Vertical Shear Forecast",
+             "Satellite Intensity Consensus",
              "Intensity Consensus (MSLP)", "Dvorak Trend"],
             "Vertical Shear Trend", width=240)
         r.addWidget(self.tcdiag_product)
         self.tcdiag_product.setToolTip(
             "Shear: GFS deep(200-850)/mid(500-850) shear + best-track intensity + motion, "
             "with the live CIMSS shear as a validation dot.\n"
+            "Shear Forecast: 200-850 hPa shear to 120 h along the official track — "
+            "SHIPS (NHC basins), GFS, ECMWF IFS and ECMWF AIFS, with shear heading.\n"
             "Consensus: ADT/SATCON/D-PRINT/D-MINT vs the official best-track (wind, or MSLP).\n"
             "Dvorak: ADT scene-typed CI# curve + AiDT + best-track (T#/CI# ↔ MSW).")
         r.addStretch(1)
@@ -37992,7 +41185,11 @@ class WeatherLauncherApp(QMainWindow):
         # Kept as its own handle: the hub's JTWC-region boxes aim THIS row
         # and nothing else, so it is the only thing that may flash for them.
         self._specialty_ace_row = r.parentWidget()
-        self.tcace_target = _entry("Basin (WP) or TC (12W)", width=140)
+        self.tcace_target = _entry("WP, or a storm (12W)", width=140)
+        self.tcace_target.setToolTip(
+            "A basin for the season chart — AL, EP, CP, WP, IO, SH — or one "
+            "storm's id (12W, AL05) for its own running ACE.")
+        r.addWidget(_caption("For", self.tcace_target))
         r.addWidget(self.tcace_target)
         self.tcace_product = _combo(["Season ACE (Basin)", "Storm ACE"],
                                     "Season ACE (Basin)", width=240)
@@ -38012,8 +41209,9 @@ class WeatherLauncherApp(QMainWindow):
         # is gated on one being configured.
         r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Discussion"))
-        self.tcdisc_storm = _entry("storm (Erin, AL05, WP12) — blank = pick",
+        self.tcdisc_storm = _entry("Erin, AL05 — blank to pick",
                                    width=210)
+        r.addWidget(_caption("Storm", self.tcdisc_storm))
         r.addWidget(self.tcdisc_storm)
         self.tcdisc_pick_btn = _btn("Active storms…", self.on_pick_tc_storm,
                                     width=120, kind="outline")
@@ -38035,6 +41233,7 @@ class WeatherLauncherApp(QMainWindow):
             "Pick a Claude entry here to pin it for this product regardless "
             "of that setting. The job terminal names the engine it used "
             "before it starts writing.")
+        r.addWidget(_caption("Written by", self.tcdisc_engine))
         r.addWidget(self.tcdisc_engine)
         self.tcdisc_review = _switch("Review first")
         self.tcdisc_review.setToolTip(
@@ -38096,11 +41295,14 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_bold("Aircraft Recon"))
         self.recon_basin = _combo(["Both basins", "Atlantic", "E. Pacific"],
                                   "Both basins", width=120)
+        r.addWidget(_caption("Basin", self.recon_basin))
         r.addWidget(self.recon_basin)
-        self.recon_storm = _entry("storm filter (opt.: ERIN, AL05)", width=170)
+        self.recon_storm = _entry("any — or ERIN, AL05", width=170)
+        r.addWidget(_caption("Storm", self.recon_storm))
         r.addWidget(self.recon_storm)
         self.recon_product = _combo(["Track Map + Time Series", "Track Map",
-                                     "Time Series", "Dropsonde Skew-Ts",
+                                     "Time Series", "Close-in Recent Obs",
+                                     "Dropsonde Skew-Ts",
                                      "Drop Composite Sheet", "Everything"],
                                     "Track Map + Time Series", width=180)
         self.recon_product.setToolTip(
@@ -38109,11 +41311,18 @@ class WeatherLauncherApp(QMainWindow):
             "Saffir-Simpson scale, vortex fixes, dropsonde splash points.\n"
             "Time series — FL/peak/SFMR winds, extrap pressure/D-value + height, "
             "T/Td + rain rate.\n"
+            "Close-in Recent Obs — the aircraft's last 30 min up close: a barb "
+            "every minute tagged with its extrap sfc pressure (lowest boxed "
+            "red), peak wind called out, aircraft position/heading/ground "
+            "speed, range to the last fix, and a wind/pressure strip chart of "
+            "the same half hour. The rota rebuilds it every 20 min while a "
+            "plane is on station.\n"
             "Dropsonde Skew-Ts — themed sounding per drop (newest 8).\n"
             "Drop Composite Sheet — every sonde of the mission as mini skew-Ts "
             "on one page, common frame (built for ~30-drop G-IV flights).\n"
             "Storm filter accepts a name (ERIN), ATCF id (AL05/EP052026) or "
             "callsign (AF308, NOAA2).")
+        r.addWidget(_caption("Draw", self.recon_product))
         r.addWidget(self.recon_product)
         # Which FLIGHT. Storms under real coverage get a fix pass, a
         # surveillance leg and the next tasking all inside the scan window, so
@@ -38134,6 +41343,7 @@ class WeatherLauncherApp(QMainWindow):
             "eyewall pass or the G-IV surveillance leg deliberately. Honors the "
             "basin + storm filters, and changing either clears the list.")
         self._fill_recon_missions()
+        r.addWidget(_caption("Flight", self.recon_mission))
         r.addWidget(self.recon_mission)
         self.recon_find_btn = _btn("⟳", self.on_recon_find_missions, width=28,
                                    kind="outline")
@@ -38182,11 +41392,12 @@ class WeatherLauncherApp(QMainWindow):
             "what would tear it apart, what would dry it out, and where it "
             "would be taken. A hub basin box aims all of these at once."))
         r = _hrow(trop, flow=True)
-        r.addWidget(_bold("Trop Outlook"))
+        r.addWidget(_bold("Tropical Outlook"))
         self.trop_outlook_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
                                          "Atlantic", width=130)
         r.addWidget(self.trop_outlook_basin)
-        gl = QLabel("Tropical Genesis"); gl.setObjectName("Muted"); r.addWidget(gl)
+        gl = QLabel("Where a tropical cyclone could form in the coming week.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Tropical outlook",
                                self.on_run_7day_outlook)
@@ -38321,93 +41532,41 @@ class WeatherLauncherApp(QMainWindow):
         self.wave_product = _combo(
             ["Sig wave height", "Primary swell", "Wind-sea", "Swell trains",
              "Point forecast"], "Sig wave height", width=140)
+        self.wave_product.setToolTip(
+            "Sig wave height — the average of the highest third of waves.\n"
+            "Primary swell / Wind-sea — the two halves of that sea, swell "
+            "from far away and waves raised by the local wind.\n"
+            "Swell trains — each swell system separately.\n"
+            "Point forecast — every wave field over time at one spot.")
         r.addWidget(self.wave_product)
         self.wave_region = _combo(
             ["Global", "Atlantic", "E. Pacific", "W. Pacific", "US East",
              "US West", "Mideast"], "Atlantic", width=105)
         r.addWidget(self.wave_region)
-        self.wave_fhr = _entry("fhr / hours", width=78, text="0")
+        self.wave_fhr = _entry("0", width=78, text="0")
+        self.wave_fhr.setToolTip(
+            "Forecast hour — 0 is now. For a point forecast, a range with a "
+            "step (0-120/6).")
+        r.addWidget(_caption("Hour", self.wave_fhr))
         r.addWidget(self.wave_fhr)
-        self.wave_pt = _entry("lat/lon (point)", width=110)
+        self.wave_pt = _entry("34.0/-73.0", width=110)
+        r.addWidget(_caption("Point", self.wave_pt))
         r.addWidget(self.wave_pt)
         gl = QLabel("GFS-Wave / WW3"); gl.setObjectName("Muted"); r.addWidget(gl)
+        # a map has a region, a point forecast has a point -- never both
+        self._rail_conditionals.append(_show_only_when(
+            self.wave_product.currentTextChanged,
+            lambda: self.wave_product.currentText() == "Point forecast",
+            [self.wave_pt]))
+        self._rail_conditionals.append(_show_only_when(
+            self.wave_product.currentTextChanged,
+            lambda: self.wave_product.currentText() != "Point forecast",
+            [self.wave_region]))
         r.addStretch(1)
         self._register_run_row("Tropical", r.parentWidget(), "Waves / swell",
                                self.on_run_gfswave)
         self._specialty_basin_rows.append(r.parentWidget())
         self._specialty_named_rows["waves"] = r.parentWidget()
-
-        # --- Meteograms ---
-        met = sub_pages["Meteograms"]
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Meteogram"))
-        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
-        _LazyCompleter(self.meteogram_icao, _airport_items, self)
-        met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
-        met_map_b.setToolTip("Pick the station on a map — nearest site to the "
-                             "cursor lights up, click to select")
-        r.addWidget(met_map_b)
-        self.meteogram_hours = _entry("Hours (0=latest)", width=120); r.addWidget(self.meteogram_hours)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Meteogram",
-                               self.on_run_meteogram)
-
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Fcst Meteo"))
-        self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.fcst_meteo_loc)
-        _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
-        self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Forecast meteogram",
-                               self.on_run_fcst_meteogram)
-        self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
-
-        # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
-        # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
-        # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
-        r = _hrow(met, flow=True)
-        r.addWidget(_bold("Ens Plume"))
-        self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.gefs_plume_loc)
-        _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
-        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
-        r.addWidget(self.gefs_plume_hours)
-        gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Ensemble plume",
-                               self.on_run_gefs_plume)
-        self._specialty_named_rows["gefs_plume"] = r.parentWidget()
-
-        # --- Windrose (lives on Meteograms) ---
-        # A whole sub-tab for one row, and the only one of the eight whose
-        # map mode was empty -- no boxes, no discs, no point mode -- so the
-        # tab was a single row of pickers beside a world map that did
-        # nothing. It belongs with the meteograms: all four are "one station,
-        # plotted over time", and the wind rose is simply the climatological
-        # end of that range. Kept as its own titled block, so nothing about
-        # the row itself changed.
-        wind = sub_pages["Meteograms"]
-        r = _hrow(wind, flow=True)
-        r.addWidget(_bold("Windrose"))
-        self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
-        _LazyCompleter(self.windrose_icao, _airport_items, self)
-        wr_map_b = _btn("🗺", self.on_windrose_map, width=32, kind="outline")
-        wr_map_b.setToolTip("Pick the station on a map")
-        r.addWidget(wr_map_b)
-        self.windrose_start = _entry("Start YYYY-MM-DD", width=110); r.addWidget(self.windrose_start)
-        self._wire_date_entry(self.windrose_start, "%Y-%m-%d")
-        r.addWidget(self._date_btn(self.windrose_start, "%Y-%m-%d"))
-        self.windrose_end = _entry("End YYYY-MM-DD", width=110); r.addWidget(self.windrose_end)
-        self._wire_date_entry(self.windrose_end, "%Y-%m-%d")
-        r.addWidget(self._date_btn(self.windrose_end, "%Y-%m-%d"))
-        self.windrose_source = _combo(["asos", "model", "era5", "blend"], "asos", width=90)
-        r.addWidget(self.windrose_source)
-        self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
-        self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
-        r.addStretch(1)
-        self._register_run_row("Meteograms", r.parentWidget(), "Windrose",
-                               self.on_run_windrose)
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
         # arctic_polar.py) moved to the regional launcher's POLAR section
@@ -38425,23 +41584,83 @@ class WeatherLauncherApp(QMainWindow):
             "What you can see from a spot on the ground — sun, moon, "
             "twilight."))
 
-        # Row 0 — Astro: sun/moon rise-set, twilight, moon phase (astro.py).
+        # THREE BLOCKS, EACH WHOSE GENERATE MAKES THE THING IT IS NAMED FOR.
+        #
+        # This was one "Astro" row with ten controls and four ways to run
+        # something, and its Generate did the least obvious of them -- it
+        # spawned the astro.py poster as a job while the tab's own map was
+        # already showing the sky. Evan, 2026-09-23: "clicking generate does
+        # something else which starts up a python job in the bottom, not
+        # sure what that is". So:
+        #
+        #   Astronomy   Where / Date / Time, and Generate puts THE SKY for
+        #               them on the map beside the rail. The earth beside the
+        #               sky moves the observer and the Where box follows it
+        #               (SpaceViewPanel._got_obs), so the box is never naming
+        #               a place the sky is not over.
+        #   Sky Poster  the astro.py picture (the old Generate), with the
+        #               two switches that only ever applied to it.
+        #   Sun Map     the whole-world daylight picture.
+        #
+        # Both pictures read the Where/When above: one set of boxes, one
+        # meaning -- times are LOCAL to Where, for the Sun Map too (see
+        # on_run_sun_map). The Qt Live Sky window lost its button here; the
+        # sky on the map does everything it did and ⧉ Enlarge gives it a
+        # window. on_run_live_sky is still in Ctrl+K search.
         r = _hrow(spacewx, flow=True)
-        r.addWidget(_bold("Astro"))
-        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc)
+        r.addWidget(_bold("Astronomy"))
+        self.astro_loc = _entry("ICAO, place, or lat/lon")
+        r.addWidget(_caption("Where", self.astro_loc))
+        self.astro_loc.setToolTip(
+            "Where the sky is seen from: an airport code (KVPC), a place "
+            "name, or a latitude/longitude like 34.1/-84.8.\n\n"
+            "Clicking the earth beside the sky moves the observer and this "
+            "box follows it. To go back, type the place again or click "
+            "↩ under the Observer on the map.")
+        r.addWidget(self.astro_loc)
         _LazyCompleter(self.astro_loc, _world_airport_items, self)
         # The tab's map is the sky over this spot, so it follows this box.
         # editingFinished and not textChanged: the latter fires on every
-        # keystroke and would spawn a build per character of "KVPC".
+        # keystroke and would spawn a build per character of "KVPC". It also
+        # does NOT fire for setText, which is how the earth's pin writes the
+        # box back without the sky rebuilding under the reader's hand.
         self.astro_loc.editingFinished.connect(
             lambda: (getattr(self, "_sky_panel", None)
                      and self._sky_panel.aim()))
-        self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
+        self.astro_date = _entry("today", width=150)
+        r.addWidget(_caption("Date", self.astro_date))
+        self.astro_date.setClearButtonEnabled(True)
+        self.astro_date.setToolTip(
+            "Leave blank for today. YYYYMMDD, or pick it on the calendar.")
+        r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))
-        self.astro_time = _entry("Time HH:MM (opt)", width=120); r.addWidget(self.astro_time)
+        self.astro_time = _entry("now", width=96)
+        r.addWidget(_caption("Time", self.astro_time))
+        self.astro_time.setClearButtonEnabled(True)
+        self.astro_time.setToolTip(
+            "Leave blank for now. HH:MM, local time at the Where location.")
+        r.addWidget(self.astro_time)
         self._wire_time_entry(self.astro_time, colon=True)
+        for box in (self.astro_date, self.astro_time):
+            box.editingFinished.connect(
+                lambda: (getattr(self, "_sky_panel", None)
+                         and self._sky_panel.aim()))
+        note = QLabel("Generate shows the sky here on the map. Click its "
+                      "earth to move; the Where box follows. Blank date and "
+                      "time mean now, in local time.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
+        r.addStretch(1)
+        self._specialty_named_rows["astro"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Astronomy",
+                               self.on_run_space_sky)
+
+        # The astro.py poster: one picture of the day at Where/When.
+        r = _hrow(spacewx, flow=True)
+        r.addWidget(_bold("Sky Poster"))
         self.astro_light = _switch("Light"); r.addWidget(self.astro_light)
+        self.astro_light.setToolTip("A light background instead of dark.")
         self.astro_interactive = _switch("Interactive")
         self.astro_interactive.setToolTip(
             "Render the poster as a live figure in the app — pan, zoom and hover "
@@ -38449,45 +41668,27 @@ class WeatherLauncherApp(QMainWindow):
             "phase, magnitude and distance — instead of writing a PNG. Nothing is "
             "saved: press 💾 in the viewer, or turn this off, to get a file.")
         r.addWidget(self.astro_interactive)
+        note = QLabel("A picture of the day at the place and time above: Sun "
+                      "and Moon paths, rise and set, twilight, the Moon's "
+                      "phase and the planets.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
         r.addStretch(1)
-        # Generate lives under the product display now (see _build_run_bar).
-        # The same sky, running: one dome panel on a clock instead of a poster
-        # of one instant. Ignores the Date/Time boxes — it opens on now, and the
-        # window's own transport is what moves it.
-        live_b = _btn("🌌 Live Sky", self.on_run_live_sky, width=104,
-                      kind="outline")
-        live_b.setToolTip(
-            "Open the sky over this location as a live panel: the Sun, Moon, "
-            "planets and stars moving as time passes. Real time, or compressed "
-            "up to a day every ten seconds; scrub ±24 h and come back to now.")
-        r.addWidget(live_b)
-        # Global daylight/twilight world map — ignores the location field; the
-        # Date/Time boxes above are reused as UTC when set.
-        sunmap_b = _btn("🌍 Sun Map", self.on_run_sun_map, width=96,
-                        kind="outline")
-        sunmap_b.setToolTip(
-            "Whole-globe daylight and twilight: where the Sun is up, with the "
-            "civil / nautical / astronomical tiers on the night side. It covers "
-            "the world, so it IGNORES the Location box — and the Date/Time "
-            "boxes are read as UTC, not local.")
-        r.addWidget(sunmap_b)
-        # The same sky in a browser pane, and the one thing the Qt panel
-        # cannot do: MOVE. Click the earth beside the dome and the whole sky
-        # re-solves for that spot, and the horizon view puts you on the
-        # ground looking at it rather than over it.
-        skyweb_b = _btn("🔭 Sky (web)", self.on_run_space_sky,
-                        width=118, kind="outline")
-        skyweb_b.setToolTip(
-            "The sky as a page: a first-person HORIZON you pan with the "
-            "mouse (drag to look around, scroll to zoom) or the whole-sky "
-            "DOME, an earth beside it you click to move the observer, and "
-            "one time rail that drives both. It opens on the Location box "
-            "and re-aims when you change it; from there the earth is the "
-            "picker.")
-        r.addWidget(skyweb_b)
-        self._specialty_named_rows["astro"] = r.parentWidget()
-        self._register_run_row("Space & Astro", r.parentWidget(), "Astro",
+        self._specialty_named_rows["sky_poster"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Sky Poster",
                                self.on_run_astro)
+
+        # Global daylight/twilight world map (astro.py sunmap).
+        r = _hrow(spacewx, flow=True)
+        r.addWidget(_bold("Sun Map"))
+        note = QLabel("Where the Sun is up across the whole world, with "
+                      "twilight on the night side, at the time above.")
+        note.setObjectName("Muted")
+        r.addWidget(note)
+        r.addStretch(1)
+        self._specialty_named_rows["sun_map"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Sun Map",
+                               self.on_run_sun_map)
 
         spacewx.addWidget(_section_header(
             "Space Weather & Radio",
@@ -38496,15 +41697,32 @@ class WeatherLauncherApp(QMainWindow):
 
         # Row 1 — OVATION polar aurora disc (space_wx.py aurora).
         r = _hrow(spacewx, flow=True)
-        r.addWidget(_bold("Aurora (polar disc)"))
+        r.addWidget(_bold("Aurora"))
+        # A menu of one ("aurora") is the engine's product argument and not a
+        # choice. Kept -- on_run_space_wx and the saved pickers read it --
+        # and never shown.
         self.spacewx_product = _combo(["aurora"], "aurora", width=96)
+        self.spacewx_product.hide()
         r.addWidget(self.spacewx_product)
-        self.spacewx_hemi = _combo(["north", "south", "both"], "north", width=90)
+        self.spacewx_hemi = _code_combo(
+            [("Northern", "north"), ("Southern", "south"), ("Both", "both")],
+            "north", width=110)
+        r.addWidget(_caption("Pole", self.spacewx_hemi))
         r.addWidget(self.spacewx_hemi)
-        self.spacewx_latmax = _entry("Lat edge (dflt 40)", width=140)
+        self.spacewx_latmax = _entry("40°", width=64)
+        self.spacewx_latmax.setToolTip("The latitude at the disc's edge "
+                                       "(default 40°).")
+        r.addWidget(_caption("Edge", self.spacewx_latmax))
         r.addWidget(self.spacewx_latmax)
-        self.spacewx_lon0 = _entry("Lon at top (dflt auto)", width=150)
+        self.spacewx_lon0 = _entry("auto", width=64)
+        self.spacewx_lon0.setToolTip("The longitude at the top of the disc "
+                                     "(default: turned to face the night "
+                                     "side).")
+        r.addWidget(_caption("Top", self.spacewx_lon0))
         r.addWidget(self.spacewx_lon0)
+        gl = QLabel("Generate draws the OVATION oval as a polar disc; Globe "
+                    "puts it on a spinnable earth with the HF layers.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         # The polar discs, on a sphere you can spin off. The same OVATION
         # grid the PNG projects — plus MUF, foF2 and D-RAP as switchable
@@ -38527,14 +41745,17 @@ class WeatherLauncherApp(QMainWindow):
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
         r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Space Weather"))
-        self.spacewx_chart = _combo(["swx", "bands"], "swx", width=96)
+        self.spacewx_chart = _code_combo(
+            [("Solar wind · Kp · X-ray", "swx"),
+             ("HF band conditions", "bands")], "swx", width=200)
         r.addWidget(self.spacewx_chart)
-        r.addWidget(QLabel("swx = solar-wind/Kp/X-ray dashboard · "
-                           "bands = HF band conditions"))
+        gl = QLabel("Generate makes a picture; Live dashboard puts every "
+                    "feed on one clock on the map, to hover and zoom.")
+        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Space & Astro", r.parentWidget(),
                                "Space weather", self.on_run_space_wx_chart)
-        swxweb_b = _btn("📈 Dashboard (web)", self.on_run_space_dash,
+        swxweb_b = _btn("📈 Live dashboard", self.on_run_space_dash,
                         width=156, kind="outline")
         swxweb_b.setToolTip(
             "Every feed on ONE clock: X-ray, Kp, solar wind and protons "
@@ -38547,11 +41768,18 @@ class WeatherLauncherApp(QMainWindow):
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("HF Propagation"))
-        self.radiohf_product = _combo(["muf", "fof2", "drap", "grayline"],
-                                      "muf", width=110)
+        self.radiohf_product = _code_combo(
+            [("Highest usable frequency (MUF)", "muf"),
+             ("Critical frequency (foF2)", "fof2"),
+             ("HF blackout (D-RAP)", "drap"),
+             ("Gray line", "grayline")], "muf", width=200)
+        self.radiohf_product.setToolTip(
+            "MUF — the highest frequency that makes a 3000 km hop.\n"
+            "foF2 — the highest that comes straight back down (NVIS).\n"
+            "D-RAP — where a solar flare is absorbing HF on the day side.\n"
+            "Gray line — the day/night terminator, where long-distance "
+            "contacts open up.")
         r.addWidget(self.radiohf_product)
-        r.addWidget(QLabel("muf/fof2 = usable freq · drap = HF blackout · "
-                           "grayline = terminator DX"))
         r.addStretch(1)
         self._register_run_row("Space & Astro", r.parentWidget(),
                                "HF propagation", self.on_run_radio_hf)
@@ -38564,11 +41792,18 @@ class WeatherLauncherApp(QMainWindow):
             ["MJO phase diagram", "ENSO monitor", "Teleconnections (AO/NAO/PNA)"],
             "MJO phase diagram", width=245)
         r.addWidget(self.climate_product)
-        self.climate_days = _entry("MJO days (dflt 60)", width=150)
+        self.climate_days = _entry("60", width=150)
+        self.climate_days.setToolTip("How many days of the MJO's path to draw.")
+        r.addWidget(_caption("Days", self.climate_days))
         r.addWidget(self.climate_days)
-        gl = QLabel("MJO (OMI) · ENSO/ONI · AO/NAO/PNA — CPC/NOAA indices")
+        gl = QLabel("CPC/NOAA index charts: the MJO, ENSO, and the AO, NAO "
+                    "and PNA.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        self._rail_conditionals.append(_show_only_when(
+            self.climate_product.currentTextChanged,
+            lambda: self.climate_product.currentText().startswith("MJO"),
+            [self.climate_days]))
         self._register_run_row("Climate", r.parentWidget(), "Teleconnections",
                                self.on_run_climate)
 
@@ -38606,17 +41841,22 @@ class WeatherLauncherApp(QMainWindow):
              "North America", "Europe", "Tropical Pacific", "Atlantic"],
             "Global", width=150)
         r.addWidget(self.cfs_region)
-        r.addWidget(QLabel("lead:"))
         self.cfs_lead = _combo([f"+{k} mo" for k in range(0, 9)], "+1 mo",
-                               width=78)
+                               width=96)
+        self.cfs_lead.setToolTip("How many months ahead the outlook starts.")
+        r.addWidget(_caption("Lead", self.cfs_lead))
         r.addWidget(self.cfs_lead)
         self.cfs_span = _combo(["1 month", "3-month season"], "1 month",
                                width=132)
+        r.addWidget(_caption("Span", self.cfs_span))
         r.addWidget(self.cfs_span)
-        self.cfs_members = _entry("members (dflt 16)", width=132)
+        self.cfs_members = _entry("16", width=64)
+        self.cfs_members.setToolTip("How many CFS runs to average (default "
+                                    "16). More is steadier and slower.")
+        r.addWidget(_caption("Runs", self.cfs_members))
         r.addWidget(self.cfs_members)
-        gl = QLabel("CFSv2 vs its own 1992–2019 hindcast normal · first run "
-                    "fetches (~1 min)")
+        gl = QLabel("CFSv2 against its own 1992–2019 normal. The first run "
+                    "downloads for about a minute.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Climate", r.parentWidget(), "CFS seasonal",
@@ -38632,13 +41872,18 @@ class WeatherLauncherApp(QMainWindow):
              "Niño-1+2 plume", "Point seasonal outlook"],
             "Niño-3.4 plume", width=185)
         r.addWidget(self.cfs_plume_product)
-        self.cfs_meteo_loc = _entry("point outlook: ICAO or lat/lon "
-                                    "(e.g. KATL or 34.1/-84.8)")
+        self.cfs_meteo_loc = _entry("ICAO or lat/lon")
+        r.addWidget(_caption("Where", self.cfs_meteo_loc))
         r.addWidget(self.cfs_meteo_loc)
         _LazyCompleter(self.cfs_meteo_loc, _airport_items, self)
-        gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
+        gl = QLabel("A Niño plume is nine months of ENSO forecasts; the point "
+                    "outlook is monthly temperature and rain for one place.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        self._rail_conditionals.append(_show_only_when(
+            self.cfs_plume_product.currentTextChanged,
+            lambda: self.cfs_plume_product.currentText().startswith("Point"),
+            [self.cfs_meteo_loc]))
         self._register_run_row("Climate", r.parentWidget(), "CFS ENSO / point",
                                self.on_run_cfs_plume)
         self._specialty_named_rows["cfs_plume"] = r.parentWidget()
@@ -38655,7 +41900,8 @@ class WeatherLauncherApp(QMainWindow):
             ["CONUS", "Northeast", "Southeast", "Midwest / Ohio Valley",
              "Southern Plains", "West"], "CONUS", width=170)
         r.addWidget(self.hydro_region)
-        gl = QLabel("NOAA NWM / NWPS gauges — first run fetches ~12k (≈40 s)")
+        gl = QLabel("NOAA river gauges. The first run downloads about 12,000 "
+                    "of them (≈40 s).")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Hydrology", r.parentWidget(), "River flood",
@@ -38668,10 +41914,12 @@ class WeatherLauncherApp(QMainWindow):
         # "River gauge here" menu produces).
         r = _hrow(hyd, flow=True)
         r.addWidget(_bold("Single River Gauge"))
-        self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
+        self.hydro_gauge_loc = _entry("gauge id, ICAO or lat/lon")
+        self.hydro_gauge_loc.setToolTip(
+            "A gauge id (LWRG1) or county code (GAC117) plots that gauge; an "
+            "airport or a lat/lon plots the gauge nearest it.")
+        r.addWidget(_caption("Gauge", self.hydro_gauge_loc))
         r.addWidget(self.hydro_gauge_loc)
-        gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
-        gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         gauge_b = _btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline")
         gauge_b.setToolTip(
@@ -38706,7 +41954,7 @@ class WeatherLauncherApp(QMainWindow):
             "Profile (route) — depth cross-section along a track\n"
             "Spot depth — one location, with a GMRT cross-check")
         r.addWidget(self.bathy_product)
-        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
+        self.bathy_loc = _entry("place or lat/lon", width=260)
         self.bathy_loc.setToolTip(
             "Anything the location parser understands:\n"
             "  Monterey Bay · Mariana Trench        (marine place names)\n"
@@ -38716,13 +41964,16 @@ class WeatherLauncherApp(QMainWindow):
             "  @track.gpx · @area.geojson           (a file)\n"
             "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
             "Ambiguous input is reported on the map, never silently guessed.")
+        r.addWidget(_caption("Where", self.bathy_loc))
         r.addWidget(self.bathy_loc)
-        self.bathy_span = _entry("span °", width=64)
+        self.bathy_span = _entry("0.5°", width=64)
         self.bathy_span.setToolTip("Box size in degrees when the location is a "
                                    "single point (default 0.5, or 0.2 for a spot "
                                    "depth). Ignored for a bbox or a file.")
+        r.addWidget(_caption("Size", self.bathy_span))
         r.addWidget(self.bathy_span)
-        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
+        bl = QLabel("NOAA NCEI seafloor depth. Hover the box for the other "
+                    "ways to name a place."); bl.setObjectName("Muted"); r.addWidget(bl)
         r.addStretch(1)
         # The other half of the product: a live map you click, rather than a
         # rendered image. It takes the map slot beside the rail, on its own
@@ -38761,13 +42012,19 @@ class WeatherLauncherApp(QMainWindow):
              "Northern Hemisphere"],
             "CONUS", width=210)
         r.addWidget(self.snow_region)
-        r.addWidget(QLabel("forecast length:"))
         self.snow_hours = _combo(["24 h", "48 h", "72 h", "96 h", "120 h"],
                                  "72 h", width=80)
+        r.addWidget(_caption("Next", self.snow_hours))
         r.addWidget(self.snow_hours)
-        gl = QLabel("SNODAS = analysis (today) · GFS Kuchera/10:1 = forecast accum")
+        gl = QLabel("SNODAS and IMS are today's analysis, NOHRSC what has "
+                    "fallen, GFS what is forecast to.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        # the forecast length is the GFS snowfall's and nobody else's
+        self._rail_conditionals.append(_show_only_when(
+            self.snow_product.currentTextChanged,
+            lambda: "(GFS)" in self.snow_product.currentText(),
+            [self.snow_hours]))
         self._register_run_row("Snow", r.parentWidget(), "Snow depth / SWE",
                                self.on_run_snow)
         self._specialty_named_rows["snow"] = r.parentWidget()
@@ -38800,16 +42057,18 @@ class WeatherLauncherApp(QMainWindow):
             "damage indicators, injuries and deaths.\n"
             "DAMAGE SURVEYS (CANADA) — the Northern Tornadoes Project's "
             "verified events: rated tornado points, their damage "
-            "centrelines, and the downbursts surveyed alongside them. The "
+            "centerlines, and the downbursts surveyed alongside them. The "
             "only non-US feed of this kind that is open rather than "
             "licensed.")
         r.addWidget(self.damage_source)
-        r.addWidget(QLabel("window:"))
         self.damage_window = _combo(
             ["Past 6 h", "Past 12 h", "Past 24 h", "Past 48 h", "Past 7 days",
              "Past 30 days"], "Past 24 h", width=110)
+        r.addWidget(_caption("Window", self.damage_window))
         r.addWidget(self.damage_window)
-        self.damage_day = _entry("Day YYYYMMDD (opt)", width=160)
+        self.damage_day = _entry("YYYYMMDD, optional", width=160)
+        self.damage_day.setClearButtonEnabled(True)
+        r.addWidget(_caption("Day", self.damage_day))
         self.damage_day.setToolTip(
             "One SPC convective day — 12Z on this date to 12Z the next. "
             "Overrides the window. Leave it blank for a rolling window "
@@ -38823,22 +42082,21 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_named_rows["damage"] = r.parentWidget()
 
         r = _hrow(dmg, flow=True)
-        r.addWidget(QLabel("hazards:"))
         self.damage_hazards = _combo(
             ["Severe (tornado / wind / hail)", "All report types",
              "Tornado only", "Wind only", "Hail only", "Flooding",
              "Snow & ice", "Heavy rain"],
             "Severe (tornado / wind / hail)", width=228)
+        r.addWidget(_caption("Hazards", self.damage_hazards))
         r.addWidget(self.damage_hazards)
-        r.addWidget(QLabel("region:"))
         # The region list comes off the ENGINE rather than being retyped
         # here: same rule the model/product gates follow, so a sector added
         # to damage_reports.REGIONS cannot go missing from the picker and a
         # picker entry cannot name a box the engine would decline.
         self.damage_region = _combo(_damage_region_labels(), "CONUS",
                                     width=228)
+        r.addWidget(_caption("Region", self.damage_region))
         r.addWidget(self.damage_region)
-        r.addWidget(QLabel("product:"))
         self.damage_product = _combo(
             ["Report map", "Report density", "Damage tracks (EF-rated)",
              "Timeline & counts"], "Report map", width=190)
@@ -38852,8 +42110,10 @@ class WeatherLauncherApp(QMainWindow):
             "rating, over the survey points that earned it.\n"
             "TIMELINE & COUNTS — reports by hour through the window, stacked "
             "by hazard, with the states or offices that carried them.")
+        r.addWidget(_caption("Draw", self.damage_product))
         r.addWidget(self.damage_product)
-        gl = QLabel("the globe follows these pickers · the plate is Generate")
+        gl = QLabel("The globe beside this shows the reports live and follows "
+                    "these choices; Generate makes a picture of them.")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         self._register_run_row("Damage Reports", r.parentWidget(),
@@ -38878,6 +42138,10 @@ class WeatherLauncherApp(QMainWindow):
 
         # Every row now exists, so the rail tabs can be shrunk to their column.
         self._fit_specialty_rails()
+        # ...and blockify has put each caption and field on a line of its
+        # own, so a hidden field can take its whole line with it now.
+        for sync in self._rail_conditionals:
+            sync()
 
     def on_run_space_wx(self):
         # Standalone SWPC polar renderer (OVATION aurora; keyless JSON feed).
@@ -38887,7 +42151,7 @@ class WeatherLauncherApp(QMainWindow):
             self._error(f"Script not found: {script_name}")
             return
         cmd = [sys.executable, script_name, product,
-               "--hemisphere", self.spacewx_hemi.currentText()]
+               "--hemisphere", _combo_code(self.spacewx_hemi)]
         latmax = self.spacewx_latmax.text().strip()
         if latmax:
             cmd += ["--latmax", latmax]
@@ -38899,7 +42163,7 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_space_wx_chart(self):
         # space_wx.py time-series/status products (swx dashboard, bands panel);
         # these ignore the hemisphere/lat/lon disc args.
-        product = self.spacewx_chart.currentText()
+        product = _combo_code(self.spacewx_chart)
         script_name = SCRIPT_FILES.get("space_wx")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -38931,7 +42195,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def on_run_radio_hf(self):
         # Global HF propagation nowcast maps (radio_hf.py; keyless kc2g/SWPC).
-        product = self.radiohf_product.currentText()
+        product = _combo_code(self.radiohf_product)
         script_name = SCRIPT_FILES.get("radio_hf")
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
@@ -39190,7 +42454,7 @@ class WeatherLauncherApp(QMainWindow):
         if not icao or not start or not end:
             self._error("ICAO, start, and end dates required.")
             return
-        source = (self.windrose_source.currentText().strip() or "asos")
+        source = (_combo_code(self.windrose_source).strip() or "asos")
         cmd = [sys.executable, SCRIPT_FILES["windrose"], icao, start, end, "--source", source]
         if source != "asos":
             storm = self.windrose_storm.text().strip()
@@ -39345,6 +42609,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         prod = self.tcdiag_product.currentText()
         mode = ({"Vertical Shear Trend": "shear",
+                 "Vertical Shear Forecast": "shearfcst",
                  "Satellite Intensity Consensus": "consensus",
                  "Intensity Consensus (MSLP)": "consensus_mslp",
                  "Dvorak Trend": "dvorak"}).get(prod, "shear")
@@ -39662,6 +42927,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         ("tc_consensus_mslp", "Intensity consensus · MSLP"),
         ("tc_consensus", "Intensity consensus"),
         ("tc_dvorak", "Dvorak trend"),
+        ("tc_shearfcst", "Shear forecast"),
         ("tc_shear", "Shear trend"),
         ("tc_ace", "Cumulative ACE"),
         ("ace", "Cumulative ACE"),
@@ -40039,8 +43305,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
 
         def _gather():
             s = TD.resolve_storm(storm)
-            return TD.gather(s, microwave=want_mw,
-                             infrared=want_ir) if s else None
+            return TD.gather(s, microwave=want_mw, infrared=want_ir,
+                             backend=engine) if s else None
 
         self._review_discussion(
             f"TC Discussion — {storm}", TD.SECTIONS,
@@ -40265,6 +43531,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         basin = {"Atlantic": "atl", "E. Pacific": "epac"}.get(
             self.recon_basin.currentText(), "both")
         product = {"Track Map": "map", "Time Series": "ts",
+                   "Close-in Recent Obs": "closeup",
                    "Dropsonde Skew-Ts": "drops", "Drop Composite Sheet": "sheet",
                    "Everything": "all"}.get(
             self.recon_product.currentText(), "both")
@@ -40724,9 +43991,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if not loc:
             self._error("Valid ICAO or lat/lon required (e.g., KATL or 34.1/-84.8).")
             return
-        cmd = [sys.executable, SCRIPT_FILES["gefs_plume"], loc]
-        if hours:
-            cmd.extend(["--hours", hours])
+        cmd = plume_command(loc, hours, getattr(
+            getattr(self, "gefs_plume_model", None), "currentText",
+            lambda: "GEFS")())
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_climate(self):
@@ -41126,8 +44393,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
         # where the Sun is up, with the civil/nautical/astronomical twilight
-        # tiers on the night side. No location; the Date/Time boxes (if set)
-        # are interpreted as UTC.
+        # tiers on the night side.
         date_str = self.astro_date.text().strip()
         time_str = self.astro_time.text().strip()
         script_name = SCRIPT_FILES.get("astro", "astro.py")
@@ -41136,15 +44402,40 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             if not (re.match(r'^\d{8}$', date_str) or re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', date_str)):
                 self._error("Date must be YYYYMMDD (e.g., 20260628).")
                 return
-            cmd.append(date_str)
         if time_str:
             if not re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', time_str):
-                self._error("Time must be HH:MM (UTC).")
+                self._error("Time must be HH:MM.")
                 return
-            cmd.append(time_str)
+        date_str, time_str = self._sun_map_utc(date_str, time_str)
+        cmd += [a for a in (date_str, time_str) if a]
         # Same dated-dir story as on_run_astro: scrape the real saved path from
         # the "✅ Saved: <path>" log line instead of a bare basename in the CWD.
         self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def _sun_map_utc(self, date_str, time_str):
+        """The Astronomy block's Date/Time as the UTC pair astro.py's sunmap
+        takes.
+
+        ONE MEANING FOR ONE SET OF BOXES. The sky and the poster read them
+        as local time at Where; the Sun Map used to read the same two boxes
+        as UTC, so "20:00" drew a different instant depending on which
+        Generate was pressed. A map of the whole planet has no local zone of
+        its own, so it borrows Where's -- through fb_space_sky.when, the rule
+        the sky itself uses. With no Where (or one that will not resolve)
+        the boxes are UTC, which is what that function falls back to.
+        """
+        if not (date_str or time_str):
+            return "", ""
+        try:
+            import fb_space_sky
+            utc = fb_space_sky.when(self.astro_loc.text().strip() or None,
+                                    date_str or None, time_str or None)
+        except Exception as e:                                 # noqa: BLE001
+            logging.info("sun map: boxes read as UTC (%s)", e)
+            return date_str, time_str
+        if utc is None:
+            return date_str, time_str
+        return utc.strftime("%Y%m%d"), utc.strftime("%H:%M")
 
     def on_run_antarctica_polar(self):
         # Standalone SouthPolarStereo circumpolar overview (not a --domain adapter).
@@ -41646,9 +44937,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if region in self.WORLD_RADAR_REGIONS:
             self._run_radar_world(region, extent=extent, label=label)
             return
-        prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
-                    "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
-        product = prod_map.get(self.radar_product.currentText(), "reflectivity")
+        product = _combo_code(self.radar_product) or "reflectivity"
         script = SCRIPT_FILES["radar"]
         extra, tag = [], region
         if extent:
@@ -41706,6 +44995,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             viewer.set_status("pick a site")
             return
         self._nexrad_panes_reload()
+        self._nexrad_storms_reload()
         if not force and sig == self._nexrad_panel_sig:
             if in_flight:
                 return                       # this very load is on its way
@@ -41754,6 +45044,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if sig is None or not viewer.frame_count():
             self._nexrad_panel_reload()
             return
+        self._nexrad_storms_reload()
         if getattr(self, "_nexrad_probe", None) is not None:
             return                       # the last check has not answered yet
         icao, code, _n, _wwa = sig
@@ -41818,6 +45109,69 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if icao in NEXRAD_SITES:
             self.radar_site.setCurrentText(nexrad_site_label(icao))
 
+    def _nexrad_arm_xsect(self):
+        """The ⟋ tool: the next drag on the main pane is a cross-section's
+        line (ZoomPanImage.arm_line); ⟋ again while armed cancels. The line
+        becomes two points on the ground by the frame's own geo, and the
+        slice is of the Level II volume behind the scan on screen, in the
+        moment family of the rail's product (fb_nexrad_xsect_gui)."""
+        import fb_nexrad_xsect_gui as xg
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        img = viewer._img
+        if img.on_line is not None:
+            img.arm_line(None)
+            self._flash_status("Cross-section cancelled")
+            return
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("A cross-section needs a WSR-88D: the TDWRs "
+                               "send no Level II to AWS")
+            return
+        if viewer.current_frame() is None:
+            self._flash_status("Load a scan first, then draw the line")
+            return
+        code = getattr(self, "_radar_nexrad_prod", "N0B")
+
+        def drawn(a, b):
+            cur = viewer.current_frame()
+            ov = getattr(img, "_ov", None)
+            pts = None
+            if ov is not None:
+                pts = xg.line_to_latlon(getattr(ov, "geo", None), ov.W, ov.H,
+                                        a, b)
+            if pts is None or cur is None:
+                img.set_line(None)
+                self._flash_status("This scan does not say where the ground "
+                                   "is; reload the product and try again")
+                return
+            win = getattr(self, "_nexrad_xsect_win", None)
+            if win is None:
+                script = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    SCRIPT_FILES["radar_nexrad"])
+                win = xg.XsectWindow(
+                    self, script=script, start_lane=_start_lane,
+                    motion_fn=lambda: _nexrad_motion_spec(self))
+                win.on_closed = lambda: (
+                    img.set_line(None),
+                    setattr(self, "_nexrad_xsect_win", None))
+                win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+                self._nexrad_xsect_win = win
+                moment = _nexrad_xsect_moment(code)
+            else:
+                moment = win.current_moment()
+            win.request(icao, pts[0], pts[1], at_iso=cur[0], moment=moment)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+
+        img.arm_line(drawn)
+        self._flash_status("Drag a line across the scan for its "
+                           "cross-section (⟋ again cancels)")
+
     def _nexrad_tool(self, name, button=None):
         """Answer one of the pane's six buttons (fb_nexrad_tools_gui.TOOLS)."""
         import nexrad_tools
@@ -41827,6 +45181,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         n = getattr(self, "_radar_nexrad_count", 24)
         viewer = self.nexrad_viewer
         label = f"{icao} · {self._nexrad_product_label(code)} ({code})"
+        if name == "xsect":
+            self._nexrad_arm_xsect()
+            return
         if name == "map":
             from sector_map import NexradSiteMapDialog
             dlg = NexradSiteMapDialog(self, current=icao)
@@ -41859,6 +45216,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             # page would open on Chicago without a word.
             a_cod = menu.addAction(
                 "Copy the COD link for this view" if link else
+                "Copy the COD link — COD's page is Level III only"
+                if _nexrad_l2(code) is not None else
                 f"Copy the COD link — COD does not carry {icao}")
             a_cod.setEnabled(link is not None)
             where = (button.mapToGlobal(button.rect().topRight())
@@ -41989,6 +45348,103 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._nexrad_buf = ""
         _start_lane(proc, sys.executable,
                     self._nexrad_panel_args(icao, code, n, wwa))
+
+    # ---- the storms lane (nexrad_storms --panel) -------------------------
+    def _on_nexrad_storms(self, on):
+        """The rail's Storms switch."""
+        self._radar_nexrad_storms_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_storms=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_storms_enabled(on)
+        if on:
+            self._nexrad_storms_reload(force=True)
+        else:
+            self._nexrad_storms_stop()
+
+    def _nexrad_storms_reload(self, force=False):
+        """Start the storms lane for the rail's site, the way the scans'
+        own lane is started: only while the pane can be seen, never on top
+        of one in flight for the same site, and again only once what it
+        brought is past the pane's stale mark (a volume is ~5 minutes)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if (viewer is None or not getattr(self, "_radar_nexrad_storms_on",
+                                          False)
+                or getattr(self, "_radar_mode", "nexrad") != "nexrad"
+                or not viewer.isVisible()):
+            return
+        icao = self._nexrad_site_now()
+        if icao not in NEXRAD_SITES:
+            return
+        n = getattr(self, "_radar_nexrad_count", 24)
+        sig = (icao, n)
+        prev = getattr(self, "_nexrad_storms_sig", None)
+        if sig == prev and getattr(self, "_nexrad_storms_proc", None):
+            return                       # this very load is on its way
+        fresh = (time.monotonic() - getattr(self, "_nexrad_storms_at", 0.0)
+                 < viewer._STALE_S)
+        if not force and sig == prev and fresh:
+            return
+        if prev is None or prev[0] != icao:
+            viewer.clear_storms()
+        self._nexrad_storms_sig = sig
+        self._nexrad_storms_at = time.monotonic()
+        self._nexrad_storms_stop()
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_nexrad_storms_output)
+        proc.finished.connect(self._on_nexrad_storms_finished)
+        self._nexrad_storms_proc = proc
+        self._nexrad_storms_buf = ""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["nexrad_storms"])
+        # A couple past the loop's depth: the oldest scan still gets its
+        # volume when the two feeds' newest are a scan apart.
+        _start_lane(proc, sys.executable,
+                    [script, icao, "--panel", "--frames", str(n + 2)])
+
+    def _nexrad_storms_stop(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        self._nexrad_storms_proc = None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _on_nexrad_storms_output(self):
+        proc = getattr(self, "_nexrad_storms_proc", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if proc is None or viewer is None:
+            return
+        try:
+            self._nexrad_storms_buf += bytes(
+                proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        vols = []
+        while "\n" in self._nexrad_storms_buf:
+            line, self._nexrad_storms_buf = self._nexrad_storms_buf.split(
+                "\n", 1)
+            line = line.strip()
+            if line.startswith("STORMS_VOLUME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    vols.append((parts[1], parts[2]))
+            elif line.startswith("STORMS_ERROR "):
+                viewer.show_storm_problem(line[len("STORMS_ERROR "):])
+        if vols:
+            viewer.add_storm_volumes(vols)
+
+    def _on_nexrad_storms_finished(self, _code=0, _status=None):
+        self._nexrad_storms_proc = None
 
     def _nexrad_fps_value(self):
         try:
@@ -42965,6 +46421,14 @@ if __name__ == "__main__":
         _fbl.stop_lanes()             # a lane parented outside the window
     except Exception as _sl_err:                              # noqa: BLE001
         print(f"lane stop skipped: {_sl_err}", file=sys.stderr)
+    # The helpers no lane tree reaches: the warm render parent, llama-server,
+    # anything reparented to init. See fb_owned. Before the queued restart,
+    # which would otherwise be spawned carrying this app's pid.
+    try:
+        if _fb_owned is not None:
+            _fb_owned.reap()
+    except Exception as _ro_err:                              # noqa: BLE001
+        print(f"helper reap skipped: {_ro_err}", file=sys.stderr)
     # The pages before the profile they are built on, while this module's
     # globals still hold both -- see _release_web_profile.
     try:

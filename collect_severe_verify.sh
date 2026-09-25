@@ -78,10 +78,10 @@ else
 fi
 
 if [ "$OBS_ONLY" -eq 1 ]; then
-    "${CAP[@]}" "$PY" severe_verify.py obs "${ARGS[@]}" >> "$LOG" 2>&1
+    "${CAP[@]}" "$PY" products/severe_verify.py obs "${ARGS[@]}" >> "$LOG" 2>&1
     RC=$?
 else
-    "${CAP[@]}" "$PY" severe_verify.py collect "${ARGS[@]}" >> "$LOG" 2>&1
+    "${CAP[@]}" "$PY" products/severe_verify.py collect "${ARGS[@]}" >> "$LOG" 2>&1
     RC=$?
 fi
 

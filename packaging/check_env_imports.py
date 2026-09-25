@@ -30,7 +30,15 @@ if not sys.flags.no_user_site:
              [sys.executable, "-s", os.path.abspath(__file__)] + sys.argv[1:])
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOCAL_DIRS = [REPO, os.path.join(REPO, "state maps")]  # where products live
+# Where products live. frostbyte_gui.py is still in the root; every other
+# module is in one of the source folders fb_sources names. state_maps/ is
+# deliberately not one of them (it stays off sys.path), so it is listed here
+# the way it always was.
+sys.path.insert(0, REPO)
+import fb_sources                                               # noqa: E402
+LOCAL_DIRS = ([REPO]
+              + [os.path.join(REPO, f) for f in fb_sources.FOLDERS]
+              + [os.path.join(REPO, "state_maps")])
 OPTIONAL = {
     "pytest",   # dev/test tooling, never imported by a shipped product
     # GRIB reader of last resort: forecast_maps/weather_maps use it ONLY on a

@@ -6,7 +6,7 @@
 # at build time (git archive), so it can never drift from what you edit.
 #
 # NOTE: env/cache/output patterns are UNANCHORED (no leading slash) on
-# purpose — "state maps/" is a nested near-copy of the project with its own
+# purpose — "state_maps/" is a nested near-copy of the project with its own
 # .venv-1/.wx_cache/etc., and those must be ignored too.
 # ============================================================================
 
@@ -23,7 +23,7 @@ stage/
 .mypy_cache/
 .ipynb_checkpoints/
 
-# --- Virtual environments (unanchored: also catches "state maps/.venv-1") ---
+# --- Virtual environments (unanchored: also catches "state_maps/.venv-1") ---
 .venv/
 .venv-1/
 venv/
@@ -38,7 +38,7 @@ llm/
 *.gguf
 *.gguf.part
 
-# --- Runtime output & caches (unanchored: also catches "state maps/.wx_cache") ---
+# --- Runtime output & caches (unanchored: also catches "state_maps/.wx_cache") ---
 output/
 outputs/
 .skewt_guide_build/
@@ -55,8 +55,8 @@ watch_state/
 .watch_*.lock
 .collect_fbyt_verify.lock
 
-# --- Stale duplicate GIS data under "state maps/" (canonical copy is /gis_data) ---
-/state maps/gis_data/
+# --- Stale duplicate GIS data under "state_maps/" (canonical copy is /gis_data) ---
+/state_maps/gis_data/
 
 # --- Loose generated imagery / data dumped at the repo root ---
 /*.png
@@ -90,7 +90,7 @@ code_*.deb
 * (*).py
 /fix_crtm_*.py
 /probe_*.py
-/state maps/import os.py
+/state_maps/import os.py
 
 # --- Editor / OS junk ---
 /.vscode/
@@ -142,3 +142,6 @@ GUIDES/drafts/
 
 # tectonic build outputs in docs/guides — the shipped copies live in GUIDES/
 docs/guides/*.pdf
+
+# meso web viewer refresh stamp
+.viewer_swept

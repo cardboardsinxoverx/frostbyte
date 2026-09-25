@@ -9,8 +9,18 @@ import sys
 import airportsdata
 import requests
 
-HERE = "/media/evan/Main/frostbyte/frostbyte_project"
-OUT = os.path.join(HERE, "skewt_fcst_sites.py")
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
+
+OUT = _fb_sources.source("skewt_fcst_sites")
 
 # mtarchive model dir -> (file prefix, availability letter)
 MODELS = [("gfs", "gfs3", "G"), ("nam", "nam", "N"), ("nam4km", "nam4km", "4"),
@@ -74,7 +84,7 @@ def newest_cycle_ids():
 
 
 def existing_skewt_codes():
-    with open(os.path.join(HERE, "skewt.py"), encoding="utf-8") as f:
+    with open(_fb_sources.source("skewt"), encoding="utf-8") as f:
         tree = ast.parse(f.read())
     for node in ast.walk(tree):
         if (isinstance(node, ast.Assign)

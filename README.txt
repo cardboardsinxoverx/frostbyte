@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.5.5 (Beta)
+                              Version 0.6.0 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -118,20 +118,32 @@ docs/userguide/frostbyte_userguide.pdf.
                       Analysis maps cover CONUS (with SPC sector zooms and an
                       archive), the Atlantic, East and Central Pacific,
                       Europe, the Middle East, West Pacific, Australia, the
-                      Arctic and Antarctica (sectors and round polar charts),
-                      and the whole planet; forecasts run on the FrostByte
-                      Blend, GFS, NAM, NAM 3km, HRRR and ECMWF. The "Rows"
-                      button brings back the older per-region launcher rows
-                      for the few things the page does not carry.
+                      Arctic and Antarctica (the round polar charts), and the
+                      whole planet. Forecasts run on the FrostByte Blend and
+                      22 models: GFS, NAM, NAM 3km, HRRR, RRFS and its
+                      ensemble, NCEP's HREF and SREF, ECMWF IFS and AIFS with
+                      both ECMWF ensembles, ICON, the Canadian GDPS, RDPS and
+                      GEPS, the Met Office's UKMET, GEFS, NOAA's AI models
+                      (AIGFS, AIGEFS), the NBM and the CFS. "My Products"
+                      draws charts from formulas you write over model
+                      fields. The "Rows" button brings back the older
+                      per-region launcher rows for the few things the page
+                      does not carry.
 
   SATELLITE &     Two sub-tabs, each a control rail beside a clickable sector
   RADAR           map (or a globe):
                     - Satellite : GOES-East, GOES-West, Himawari-9, and
                       Meteosat 0° and IODC imagery, cross-satellite
-                      composites, storm floaters, and loops.
-                    - Radar : NEXRAD single-site dual-pol scans, with US and
-                      world mosaics (NOAA MRMS inside the US) one mode button
-                      away.
+                      composites, storm floaters, loops, and passive-
+                      microwave passes over tropical cyclones (FrostByte's
+                      own renders beside NRL's gallery).
+                    - Radar : NEXRAD single-site dual-pol scans, Level III
+                      and Level II at every tilt, with dealiased and
+                      storm-relative velocity, column products, cross-
+                      sections, a 3D volume, GLM lightning, storm
+                      attributes and GR placefiles on the pane; US and
+                      world mosaics (NOAA MRMS inside the US, severe-weather
+                      products included) one mode button away.
 
   SPECIALTY PLOTS Seven sub-tabs:
                     - Tropical : the storm tracker (spaghetti tracks, which
@@ -141,18 +153,27 @@ docs/userguide/frostbyte_userguide.pdf.
                       HMON), TC discussions, aircraft recon, and basin
                       outlook, shear, SST and wave maps. While its "Auto"
                       switch is on, the tab builds these by itself in the
-                      background for every live NHC and JTWC storm.
+                      background for every live NHC and JTWC storm -- all
+                      but the TC discussions, which are written when you
+                      ask for one.
                     - Aviation : Skew-T soundings (analysis, observed and
                       forecast), cross-sections along a route you type or
-                      draw on a map, and the AIRMET/SIGMET hazard map.
-                    - Meteograms : observed and forecast meteograms, the GEFS
-                      ensemble plume, and wind roses.
-                    - Space & Astro : sun and moon, aurora, the space-weather
-                      dashboard, and HF radio propagation.
+                      draw on a map, the AIRMET/SIGMET hazard map, and one
+                      station along the clock -- observed and forecast
+                      meteograms, the GEFS and ECMWF ensemble plumes, and
+                      wind roses.
+                    - Space & Astro : the live sky over any place
+                      (Astronomy), a picture of the day there (Sky Poster),
+                      the world daylight map (Sun Map), aurora, the
+                      space-weather dashboard, and HF radio propagation.
                     - Climate : MJO, ENSO, AO/NAO/PNA, and anomaly maps.
                     - Hydrology : river flood status, streamflow, single-gauge
                       hydrographs, and seabed bathymetry.
                     - Snow : SNODAS snow depth and SWE, and GFS snowfall.
+                    - Damage Reports : live NWS local storm reports, SPC's
+                      filtered set, and the NWS and Canadian damage surveys,
+                      on a globe (right-click a dot for the whole report) and
+                      as report, density, EF-track and timeline charts.
 
   PREVIEW         Where every finished product lands; the tab comes to the
                   front when a run finishes, showing the newest result. Page
@@ -186,9 +207,14 @@ docs/userguide/frostbyte_userguide.pdf.
 
   FrostByte pulls exclusively from official / public providers, including:
 
-    - NOAA/NWS numerical models: GFS, NAM, HRRR, RAP, GEFS (and ECMWF open data)
-    - NOAA satellites: GOES-East/West; JMA Himawari; EUMETSAT Meteosat
-    - NOAA MRMS radar mosaics
+    - NOAA/NWS numerical models: GFS, NAM, HRRR, RAP, RRFS, HREF, SREF, GEFS,
+      NBM, CFS; ECMWF open data (IFS, AIFS and their ensembles); DWD ICON;
+      Environment and Climate Change Canada (GDPS, RDPS, GEPS); the Met
+      Office's UKMET open data (CC BY-SA 4.0, Crown copyright)
+    - NOAA satellites: GOES-East/West; JMA Himawari; EUMETSAT Meteosat;
+      polar-orbiter microwave from NOAA's open buckets, NASA PPS and NRL
+    - NOAA MRMS radar mosaics; NEXRAD Level II and Level III
+    - Surface observations: METARs, IEM mesonets, and CoCoRaHS gauges
     - NWS/SPC/CPC/WPC outlooks, watches, warnings, and advisories
     - NHC / CPHC / JTWC tropical-cyclone products and aircraft recon
     - NOAA SWPC space-weather data
@@ -201,7 +227,12 @@ docs/userguide/frostbyte_userguide.pdf.
   panel on the app's Settings > Keys & AI tab says where to get the free key;
   paste your Consumer Key and Consumer Secret there and press "Save". The
   Settings chapter of the User Guide (ribbon > Reference > "User Guide") covers
-  the panel too.
+  the panel too. The same key also gets ASCAT winds at 12.5 km instead of the
+  keyless ~37 km grid.
+
+  A free NASA PPS registration (also OPTIONAL, same tab) lets FrostByte
+  Microwave draw the GMI, AMSR3, MWI, SSMIS and MHS passes itself. Without it,
+  it draws ATMS passes, which need no account, and NRL's gallery shows the rest.
 
   Data providers may occasionally be slow, throttle requests, or have outages.
   When that happens a product may fail or fall back to slightly older data —

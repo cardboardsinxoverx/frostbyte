@@ -294,7 +294,19 @@ Doc.prototype.querySelector = function (sel) {
   if (sel.charAt(0) === "#") return this.getElementById(sel.slice(1));
   return this.querySelectorAll(sel)[0] || null;
 };
-Doc.prototype.addEventListener = function () {};
+/* DOCUMENT-LEVEL LISTENERS ARE KEPT, not dropped. They were a no-op here,
+   which was harmless while nothing important hung off one -- and then the
+   globe hung its come-back-from-another-tab repaint on visibilitychange
+   (meso_globe: a hidden page's canvas can come back empty), a rule no test
+   could reach as long as the handler went in the bin. Stored the way the
+   window's are, and fired by the run's `docFire`. */
+Doc.prototype.addEventListener = function (ev, fn) {
+  if (typeof fn !== "function") return;
+  (this._h || (this._h = {}))[ev] = (this._h[ev] || []).concat(fn);
+};
+/* `document.hidden` is a plain property here: a test sets it before it
+   fires the event, exactly as the browser would have. */
+Doc.prototype.hidden = false;
 
 /* ----------------------------------------------------------------- run */
 /**
@@ -475,6 +487,27 @@ function run(html, opts) {
       return (winHandlers[type] || []).length;
     },
     settle: settle,
+    // Fire a DOCUMENT-level event (visibilitychange...) at whatever the
+    // page registered for it, then drain the frames and timers it
+    // scheduled. Returns how many handlers heard it.
+    docFire: function (type, ev) {
+      var e = ev || {};
+      e.type = type;
+      if (!e.preventDefault) e.preventDefault = function () {};
+      var hs = (doc._h || {})[type] || [];
+      hs.forEach(function (fn) { fn.call(doc, e); });
+      var guard = 0;
+      while ((raf.length || timers.length) && guard++ < 200) {
+        raf.splice(0, raf.length).forEach(function (f) { f(); });
+        timers.splice(0, timers.length).forEach(function (id) {
+          var f = live[id];
+          if (!f) return;
+          delete live[id];
+          f();
+        });
+      }
+      return hs.length;
+    },
     // Run the animation frames already queued, and nothing else: a motion
     // frame the page deferred to the next frame (meso_globe motionDraw)
     // lands here, so a test can clear the ops and read the SETTLED frame

@@ -64,6 +64,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
+import fb_sources                              # noqa: E402  (REPO is on the path)
+fb_sources.install()                           # ...now the source folders are too
 import fb_appupdate as fau  # noqa: E402  (after the path fix above)
 
 DEFAULT_KEY = os.environ.get("FROSTBYTE_UPDATE_KEY") or os.path.join(
@@ -129,7 +131,7 @@ def _launchpick_protocol(root):
     """The parts of fb_launchpick an update has to agree with, as text."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "_fb_launchpick_fp", os.path.join(root, "fb_launchpick.py"))
+        "_fb_launchpick_fp", os.path.join(root, "core", "fb_launchpick.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     names = ("POINTER", "READY", "TRYING", "BOOTED", "FAILED")
@@ -379,7 +381,7 @@ def cmd_build(args):
 
     print(f"[app update] scanning {stage} ...")
     files = scan_tree(stage)
-    for must in ("VERSION", "frostbyte_gui.py", "fb_launchpick.py", fau.EPOCH_FILE):
+    for must in ("VERSION", "frostbyte_gui.py", "core/fb_launchpick.py", fau.EPOCH_FILE):
         if must not in files:
             die(f"the staged tree is missing {must}")
     mtime = int(args.mtime if args.mtime is not None else time.time())

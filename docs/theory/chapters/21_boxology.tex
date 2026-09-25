@@ -35,7 +35,7 @@ rather than an approximation.
 
 Substituting the geostrophic relation $\vv V_0=(g/f)\,\hat{\vv k}\times\nabla
 Z_0$ (with $Z_0$ the $1000\,\si{\hecto\pascal}$ height, i.e.\ the isobars
-converted to geopotential metres) into \eqref{eq:boxexact} turns the
+converted to geopotential meters) into \eqref{eq:boxexact} turns the
 advection into a Jacobian of the two \emph{plotted} fields:
 
 \begin{modelbox}[Model --- geostrophic thermal advection (\texttt{advection\_field})]
@@ -163,11 +163,14 @@ the product draws \texttt{shade\_boxes}.
 
 \begin{implnote}
 \textbf{Smoothing.} \texttt{advection\_field} is a product of two gradients,
-so it amplifies grid noise the eye never sees on the chart itself. The
-defaults match what \texttt{draw\_isobars} and the pipeline's own thickness
-field already smooth to ($\sigma=3.0$ on MSLP, thickness pre-smoothed at
-$\sigma=1.5$ before this module ever sees it) so the shading never disagrees
-with the crossing angle a reader can actually see drawn.
+so it amplifies grid noise the eye never sees on the chart itself. The MSLP
+passed through here is smoothed at the same $\sigma$ the chart draws its
+isobars at, and the thickness arrives already smoothed at $\sigma=1.5$, so the
+shading never disagrees with the crossing angle a reader can actually see
+drawn. The module's default is the house $\sigma=3.0$ of
+\texttt{draw\_isobars}; the analysis thickness chart draws sharper isobars
+at $\sigma=1.5$ and passes that value instead, since a box whose color stops
+off its line is not a box.
 \end{implnote}
 
 \begin{prodbox}

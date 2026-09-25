@@ -36,4 +36,4 @@ if ! flock -n 9; then
     exit 0
 fi
 
-"$PY" adeck_watch.py check "${WATCH[@]}" --notify >> "$LOG" 2>&1
+"$PY" feeds/adeck_watch.py check "${WATCH[@]}" --notify >> "$LOG" 2>&1

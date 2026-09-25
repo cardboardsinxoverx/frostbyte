@@ -15,3 +15,13 @@
 #
 # epoch  fingerprint
 1  adea10c9e1954723
+# Epoch 2 -- the 2026-09-22 source reorg. The launchers now start
+# core/fb_launchpick.py rather than fb_launchpick.py: an install on epoch 1
+# looks for it in the app root, so it must take this release as an INSTALLER
+# and not as an app update, which is exactly what a new epoch arranges.
+2  ae0378cdb93d6db7
+# Epoch 3 -- Windows starts the app as env\FrostByte.exe (make_app_exe.ps1), a
+# stamped copy of pythonw.exe that only the installer lays down, and
+# launch.bat now asks for it. It arrives as an installer. The same unshipped
+# row also carries pyhdf (ASCAT's keyless winds) and the proj<9.8 pin.
+3  15390401398316b8

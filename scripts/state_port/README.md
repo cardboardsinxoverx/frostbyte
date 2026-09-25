@@ -1,6 +1,6 @@
 # Porting a state to the current map suite
 
-A ported state map (`state maps/<ab>_wx.py`) is ~5,100 lines, and the ported
+A ported state map (`state_maps/<ab>_wx.py`) is ~5,100 lines, and the ported
 states differ from each other by roughly 150. Almost all of a new state is the
 template; the rest is that state's own cartography. These scripts do the
 mechanical part and check the part that can be got wrong.

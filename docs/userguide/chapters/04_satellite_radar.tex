@@ -23,9 +23,9 @@ combinations.
 
 \begin{optbox}[Satellite controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Bird}    & GOES-East, GOES-West, the GOES East+West and GOES+Meteosat composites, Himawari-9, Meteosat 0\degree{} and IODC, and NRL passive microwave.\\
+\textbf{Bird}    & GOES-East, GOES-West, the GOES East+West and GOES+Meteosat composites, Himawari-9, Meteosat 0\degree{} and IODC, and two passive-microwave birds: \menu{Passive Microwave (NRL TC)}, NRL's pass gallery, and \menu{FrostByte Microwave}, which draws its own passes (Section~\ref{sec:satmicrowave}).\\
 \textbf{Sector}  & Full disk, CONUS, regional crops, or mesoscale windows---or click a sector on the map instead.\\
-\textbf{Product} & Single bands (visible, water vapor, IR, and the Dvorak-enhanced IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, Fire, and Sandwich.\\
+\textbf{Product} & Single bands (visible, the upper, mid and lower water vapor bands, IR, and the Dvorak-enhanced IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, Fire, and Sandwich.\\
 \end{tabularx}
 \end{optbox}
 
@@ -33,6 +33,16 @@ combinations.
 workhorse band that sees cloud tops day and night---drawn as the \menu{Broadcast (TV)}
 plate. Switch the product drop-down to any band or RGB recipe; the math behind each recipe
 is in the theory reference.}{fig:sat}
+
+\noindent
+\textbf{Three water vapor bands.} Every band menu that carries the mid-level $6.9$\,\textmu m
+water vapor (band~9) now carries the upper-level $6.2$\,\textmu m (band~8) and the lower-level
+$7.3$\,\textmu m (band~10) beside it: GOES single-bird, both GOES composites, GOES+Meteosat,
+Himawari, and the storm floaters. Meteosat, which already drew its $6.2$\,\textmu m channel,
+adds its $7.3$. The globe's band picker and the flat sector map offer them too. Each band
+wears its own clear-air enhancement: clear sky reads roughly $9\,\degC$ colder at $6.2$ and
+$9\,\degC$ warmer at $7.3$ than at $6.9$, so on the mid band's table the lower band would lose
+its dry slots. The mid band draws exactly as it did.
 
 \noindent
 The rail also has a \textbf{Floater} row---pick a basin and an active storm (\uikey{Storms}
@@ -50,6 +60,22 @@ paying for a render to find out. They come from the same sources the products us
 same colors, and in a loop each frame takes the radar sweep nearest its \emph{own} time: an
 hour of moving cloud tops over one frozen instant of echoes reads as a storm that stopped
 raining.
+
+\begin{findbox}
+\textbf{Lightning you can still see the eye through.} A violent core piles hundreds of
+flashes onto the same few square kilometers inside the overlay's five-minute window, which
+used to paint a major hurricane's eyewall solid and hide the very structure you opened the
+frame for. Marks are now capped at one per roughly $5$\,km cell---keeping the most recent
+strike in each---and drawn at $65$\,\% opacity, so the strikes read \emph{over} the infrared
+field instead of replacing it.
+
+The overlay also got much faster, which matters most on a loop: an $88$-frame build spent
+about $105$ seconds on lightning before a single flash was drawn, and paid it again every
+time. Each granule is now read once and cached on disk, so a cold build is about $27$
+seconds---limited by your link rather than by FrostByte---and a warm one under a second.
+The five-minute window's clock sits inside the panel's black data bar rather than being
+painted over the map's own latitude and longitude labels.
+\end{findbox}
 
 \section{The globe}
 \label{sec:satradglobe}
@@ -71,19 +97,49 @@ double-click refits the whole planet.
 \begin{optbox}[The globe's bar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Imagery} & The full-color satellite mosaic---GeoColor from GOES-East, GOES-West and Himawari, and each Meteosat's own full-color view---merged at the seam where two birds are equally foreshortened. On by default.\\
-\textbf{Style} & \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), or plain \menu{GeoColor}. The Meteosats keep their own day and night views either way.\\
+\textbf{Style} & The flat map's whole product menu: \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), plain \menu{GeoColor}, the RGB recipes, and the single bands. Each bird draws its own version of the pick---Himawari by its own band numbers, a Meteosat from its narrower menu---and a bird with no equivalent falls back to GeoColor.\\
 \uikey{Radar} & Live reflectivity over the imagery: NOAA MRMS over the US, RainViewer's worldwide composite everywhere else, one color table for both. On by default.\\
 \uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
 \uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
 \uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
 \uikey{Generate} & The same render the flat map's \uikey{Generate} makes, from the same rail.\\
-\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a page with this moment's imagery, echoes and hazards baked in, which opens anywhere; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
+\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a \textbf{picture}---a credited plate of what is on screen, the same as every other \uikey{Save} on a product bar; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
 Picking a box on the flat sector map aims the globe too, so it is already facing that
 ground the next time you bring it forward.
+
+\begin{tipbox}
+\textbf{A globe you come back to is the globe you left.} Leaving the tab, or popping the
+globe out and putting it back, used to be able to bring it back as a black pane---chrome,
+legend and rack all present, nothing drawn---until a click happened to wake it, and zoomed
+all the way out when it did. The browser marks a hidden page's canvas as disposable, so the
+picture could be thrown away while the surrounding page survived. The globe now redraws
+itself on the way back in and keeps its camera, so the view you return to is the view you
+had.
+\end{tipbox}
+
+\begin{findbox}
+\textbf{The live globe works to a clock; a product still waits.} Meteosat's live service is
+the slowest upstream in the suite and the only one that fails by \emph{hanging} rather than
+refusing---a $60$-second read timeout, asked up to eight times over. A cold first sky
+measured $94$ seconds, sixty of them one read that timed out and was thrown away, with the
+pane showing nothing throughout.
+
+The interactive globe now keeps a time budget: it will not start a read that cannot finish
+inside it, it stops walking for more once the budget is spent, and if the host hangs it is
+set aside for ten minutes so the next pass spends its seconds on birds that are answering.
+A cold pass is about $31$ seconds now. \textbf{Product renders deliberately do not take the
+budget}---they still wait the full sixty seconds, eight slots deep---because a chart quietly
+missing Meteosat is worse than a chart that took a while.
+
+The globe also no longer runs under its own bars: the height of the stacked loop bar and hud
+is measured rather than assumed, so a globe sitting at the zoom-out floor refits when a bar
+comes or goes. The cloud-top ramp and the radar ladder now lie together along the bottom,
+and the ramp points at both ends---there is colder sky above it and warmer cloud below.
+\end{findbox}
 
 \section{The live sector map}
 \label{sec:sectormap}
@@ -94,7 +150,27 @@ weather, with the sectors drawn on it. Live imagery is warped onto the map's own
 resampled to match), coastlines go back on top, and a caption line under the map names
 the source, the frame's timestamp, and the attribution. Hovering a box means hovering
 the actual sky you are about to render, and a frame that is hours behind says so rather
-than passing for current.
+than passing for current. The caption and the black data bar both name the piece of sky
+right behind the bird---``GOES-West (GOES-18) \textperiodcentered{} POLO
+\textperiodcentered{} Sandwich''---the sector you drilled into, the region you opened, or the
+full disk. A storm floater goes by the storm alone: its name once it has one, ``TD~17E''
+while it is a numbered depression, ``Invest~97E'' before that.
+
+\textbf{Every product carries its key.} A strip beside the map reads the colors for whatever
+is showing. The single bands---IR, water vapor, ozone, visible, cirrus, snow/ice, particle
+size---and the Sandwich get a temperature or reflectance ladder on FrostByte's own fixed
+scale, the same palette the rendered product uses, with pointed ends because a top colder
+than the coldest step is ordinary, not the edge of the data. The RGB recipes get a chip key
+of what each color means in the scene. And the key is \emph{on} every frame, GIF and MP4
+you save from the player, drawn at the export's size over the imagery rather than in a
+margin, so a picture that leaves FrostByte can still be read.
+
+On the thermal bands the picture now matches the key, too. The live tiles come from CIRA's
+SLIDER already colored in CIRA's palette, so on the map and the globe the water vapor, ozone
+and IR imagery used to sit under a FrostByte ladder that described none of it. The three water
+vapor bands, ozone ($9.6$\,\textmu m) and the $10.3$ and $11.2$\,\textmu m windows are now
+redrawn from brightness temperature through the same color scale the key is built from. A
+band whose tiles arrive without their raw counts keeps CIRA's picture.
 
 \subsection{Finding a sector: index, then region}
 
@@ -106,11 +182,14 @@ sectors only, framed on them, and the imagery refetched at that extent, so a CON
 is genuinely sharper rather than merely bigger. A breadcrumb and a back button
 (\uikey{$\leftarrow$ Regions}) above the map are the way out.
 
-\textbf{Rest the cursor on a box} and the panel drills into it on its own: reframed on
-that sector, with the loop refetched at its extent. That earns its keep on the small
-ones---the eleven SPC mesoscale sectors stack across the middle of a CONUS frame, each a
-couple of hundred pixels of a picture drawn for a domain thirty times its size. Untick
-\emph{Preview sector on hover} under the map and hovering only lights the box up.
+\textbf{Hovering a box lights it up and fills the readout---nothing more.} To look closer,
+\textbf{click} it: the panel drills in, reframed on that sector, with the loop refetched at
+its extent, and the back button (\uikey{$\leftarrow$} and the region's name) steps back out.
+That earns its keep on the small ones---the eleven SPC mesoscale sectors stack across the
+middle of a CONUS frame, each a couple of hundred pixels of a picture drawn for a domain
+thirty times its size. Resting the cursor used to drill in by itself after a moment's
+pause; that hover preview and its \emph{Preview sector on hover} checkbox are gone from the
+Satellite, Radar and Hydrology maps, so a map you are only pointing at stays where it is.
 
 \begin{tipbox}
 \textbf{Right-click asks what is underneath.} These maps are pictures---an imagery sector
@@ -171,15 +250,19 @@ closing the window, returns it. FrostByte reopens the way you left it, including
 window was.
 \end{tipbox}
 
-\begin{tipbox}
-\textbf{Microwave imagery is storm-locked.} The passive-microwave products only make
-sense centered on a cyclone, so their menu stays disabled until you pick a storm in the
-floater row. Once picked, the microwave row shows \emph{per-platform} availability, lets
-you \emph{pin} a platform to stick with one sensor, and \emph{Fresh only} (on by default)
-locks any product whose newest pass is more than $12$ hours old---$3$ for the geostationary
-passthroughs---so a stale swath never masquerades as current structure. If a storm has gone
-quiet and nothing is current, the gate stands down rather than emptying the menu.
-\end{tipbox}
+\begin{findbox}
+\textbf{Which bird watches a storm.} A storm-centered frame is normally cut from whichever
+geostationary satellite has the storm nearest its sub-satellite point, because that is where
+the pixels are squarest. The \textbf{eastern and central Pacific are named to GOES-18}
+instead. Those basins sit far enough east that a plain nearest test hands the eastern half
+of EPAC to GOES-19, which sees it at a steep angle from $75.2\degree$W: the pixels stretch
+along the line of sight, and the eye, the notch, and which side of the shield is colder all
+read mushy---well before the view-angle limit would reject the frame outright. GOES-18 is
+the operational West bird those basins are forecast from and holds them much closer to
+nadir, so EP and CP take it whenever it can see the storm at all, falling back to the
+nearest satellite only once the storm is past its limb. The Atlantic, the Gulf included, is
+unchanged.
+\end{findbox}
 
 \begin{tipbox}
 \textbf{Reading the RGBs.} The multispectral recipes are powerful but their colors take
@@ -197,6 +280,35 @@ timestamp. That is the map preview; the Meteosat SEVIRI \emph{products} still ne
 EUMETSAT Data Store credentials from \menu{Settings} (Chapter~\ref{ch:settings}).
 \end{tipbox}
 
+\subsection{Passive microwave: a gallery, not a loop}
+\label{sec:satmicrowave}
+
+Microwave imagery only makes sense centered on a cyclone, so both microwave birds are
+storm-locked: their product menu stays disabled until you pick a storm in the floater row.
+And a storm's passes are not a movie---each is a different satellite on its own swath and
+resolution, hours from the one before---so neither bird plays them as one. The map pane
+becomes a \textbf{gallery of pass cards}, newest first, each naming the satellite, the
+sensor, the time and the pass's age. Click a card to open that pass at full size, with arrow
+buttons and a strip of the storm's other passes under it; \uikey{$\leftarrow$}, \uikey{$\rightarrow$},
+\uikey{Home} and \uikey{End} step through them and \uikey{Esc} goes back to the gallery.
+The player bar goes to still mode here: no transport and no GIF or MP4, and its save button
+saves the pass itself. The rail's loop controls hide, and a \uikey{Generate} on a microwave
+floater is always a still. The five-minute refresh fetches only passes that are new and
+leaves an open pass open.
+
+Both birds tag passes with NRL's age colors: a green dot under $3$ hours, amber from $3$ to
+$6$, red past $6$. Microwave work in a forecast---eyewalls, moats, replacement
+cycles---is the tropical chapter's (Chapter~\ref{ch:tropical}); this is how the page works.
+
+\begin{optbox}[The two microwave birds]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Passive Microwave (NRL TC)} & The Navy's Tropical Cyclone Web pictures, laid out the way NRL lays them out. The \textbf{Microwave} row under the floater shows per-platform availability, with the age dots on the product and platform menus and their key on the row. \menu{Platform} pins one sensor instead of \menu{Auto (freshest)}; \emph{Fresh only} (on by default) locks any product whose newest pass is more than $12$ hours old---$3$ for the geostationary passthroughs---and stands down rather than empty the menu when a storm has gone quiet. It leaves out what FrostByte draws itself: every ATMS pass, the imagery the storm floaters already make, NRL's ASCAT wind speed, and, once you have a NASA PPS registration, the imager products below. What remains is what FrostByte does not make: the winds, rain, VIIRS, AWS's MWR, the $150$ and $190$\,GHz channels and the like.\\
+\menu{FrostByte Microwave} & FrostByte's own renders from the satellites' raw brightness temperatures, found by predicting each overpass of the storm's track, with the geostationary IR from the same ten minutes under the swath. ATMS on NOAA-20, NOAA-21 and Suomi-NPP needs no account: $89$, $165$ and $183\pm7/\pm3/\pm1$\,GHz, $37$ (ATMS's $31$) and $23.8$\,GHz. With a free NASA PPS registration (\menu{Settings} $\rightarrow$ \menu{Keys \& AI}, Chapter~\ref{ch:settings}) it adds the conical imagers---GMI, AMSR3, WSF-M's MWI and SSMIS---for $89$ and $37$\,GHz H, the $89$ and $37$\,GHz PCTs and the $89$ and $37$\,GHz color composites, and MHS joins them on the high-frequency channels. The tropical auto-build pre-renders passes for every active storm hourly, so the gallery is usually filled before you open it.\\
+\textbf{The dots} & On \menu{FrostByte Microwave} each product's dot is the age of the newest pass actually \emph{drawn} over the storm, whichever sensor flew it, and it repaints every minute, so a new card moves its dot within a minute. A product with nothing drawn yet is dotted from passes whose files have landed, and its tooltip calls that an estimate. A product with no pass in the last $36$ hours is dimmed and says why---the PPS registration, for the imager products---but stays selectable. The key sits under the product menu on this bird only.\\
+\menu{ASCAT 10 m winds} & On the \menu{FrostByte Microwave} menu: MetOp-B/C scatterometer winds as a knot fill on the house table ($34$, $50$ and $64$\,kt breaks) with thinned barbs, cut to ASCAT's own swath, nadir gap and all. With the EUMETSAT key FrostByte already uses for SEVIRI, it reads the $12.5$\,km coastal winds from the EUMETSAT Data Store; without it, NOAA CoastWatch's keyless redistribution of the same winds on a $1/3\degree$ grid (about $37$\,km), which is also the fallback when the Data Store fails. The header names the source and its resolution. Cells that failed quality control are drawn gray, not hidden.\\
+\end{tabularx}
+\end{optbox}
+
 \section{Radar}
 \label{sec:radar}
 
@@ -213,11 +325,19 @@ remembers which one you left it on, along with the product and the image count.
 
 In \uikey{NEXRAD Site (Dual-Pol)} mode the page is a single WSR-88D, browsed tilt by tilt
 and rendered by FrostByte from the Unidata Level III feed. Choose the \textbf{site}---any of
-the 158 radars on that feed, CONUS plus Alaska, Hawaii, Guam, San Juan, and the DoD sites in
-Korea---then a product from the bands under it. There is one selection across all of the
+the 158 WSR-88Ds on that feed, CONUS plus Alaska, Hawaii, Guam, San Juan, and the DoD sites
+in Korea, or one of the 45 airport TDWRs (the T sites: TATL, TDFW, \ldots)---then a product
+from the bands under it. There is one selection across all of the
 bands, so picking a tilt \emph{is} picking the product. Velocity wears the RadarOmega
 table: inbound dark green through green, lavender and blue, outbound dark red through red
 to yellow, black at 120\,kt either way, and purple where the scan is range-folded.
+
+A TDWR takes the same buttons, translated. It is single-polarization, so reflectivity tilts
+1--3 are its three short-range tilts and tilt~4 is its long-range scan; velocity tilts 1--3
+and the VWP work as usual. Everything else---storm-relative velocity, the dual-pol bands,
+precipitation, VIL, echo tops, HHC---a TDWR does not make, and the pane says so instead of
+drawing nothing. When Unidata's server has no listing for the day, the pane reads the same
+feed from its AWS bucket.
 
 \begin{optbox}[Product bands]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -253,10 +373,12 @@ is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default
 active NWS watch, warning and advisory polygons on every scan.
 
 There is no Generate in this mode, and nothing is written to the output tree unless you
-save a loop yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
+save a loop or a cross-section yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
 pane beside the rail: scans appear as they are rendered,
 newest first, with the loop deepening behind them, and a product you have browsed before
-replays from cache straight away. Under the scan are back, play/pause, forward and fit
+replays from cache straight away. From a cold cache, a $24$-scan loop measured about nine
+seconds to its first scan and under half a minute to the last. Under the scan are back,
+play/pause, forward and fit
 buttons, a scrub track, and the frame count. Scroll to zoom, drag to pan, double-click to
 reset; the zoom holds while the loop plays, while new scans land, and when you change only
 the image count or \emph{Warnings}. While the pane is on screen it checks for new scans
@@ -273,9 +395,111 @@ wants a whole screen; closing that window puts it back.
 \uikey{?} & A description of the product on screen and how to read it.\\
 \uikey{!} & The radar's latest status message---an NWS outage or free-text notice.\\
 \textbf{Share} & Copy the scan on screen as an image, or copy the College of DuPage link for the same view.\\
-\textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} or \uikey{MP4} for one animated loop, or \uikey{ZIP} for the scans as PNGs. A threshold you have set rides along. This is the one thing in this mode that writes a file to the output tree.\\
+\textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} or \uikey{MP4} for one animated loop, or \uikey{ZIP} for the scans as PNGs. A threshold you have set rides along, and so do the lightning, the storm marks and any placefiles you have on (Section~\ref{sec:nexradoverlays}). This, and the cross-section's own save, are the only things in this mode that write a file to the output tree.\\
+\textbf{Cross-section} & The rising diagonal at the foot of the strip. Press it, then drag a line across the scan: the Level II volume behind the scan on screen is sliced along that line (Section~\ref{sec:nexradl2}). Press it again to cancel.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection{Level II: every tilt, every moment}
+\label{sec:nexradl2}
+
+Under the Level III bands the rail carries the radar's own base data, read from the Unidata
+Level II archive on AWS. The \textbf{Level II (AWS): Select Moment} band---\uikey{Refl},
+\uikey{Vel}, \uikey{SW}, \uikey{ZDR}, \uikey{CC}, \uikey{KDP} and \uikey{$\Phi$DP}---loads a
+moment into the picked pane at native resolution, $0.5\degree\times250$\,m gates on the
+super-res cuts. Spectrum width and differential phase are there because Level III never
+sends them. KDP is derived by FrostByte from $\Phi_{DP}$ over a $5$\,km fit. The scan in
+progress comes from Unidata's companion chunks bucket as each cut finishes, so the newest
+frame does not wait for the volume to close, and each frame is stamped with its own cut's
+start time rather than the volume's. A volume is downloaded only as far as the cut you asked
+for, so a low tilt does not pay for the whole volume.
+
+\textbf{Level II: Select Tilt (\degree)} picks the elevation, $0.5\degree$ through
+$19.5\degree$. The tilt is linked: every Level II pane steps to the volume's nearest cut
+together, the bar names the angle actually drawn, and a Level III pane stays where it is. A
+tilt above what the VCP is scanning shows nothing---clear-air VCP~35 stops at $6.4\degree$.
+Otherwise a Level II pick is a product like any other: the same panes, loop, cache, warnings
+and threshold, with floors of its own for spectrum width (kt) and $\Phi_{DP}$ (degrees).
+Level II, the analysis products below, cross-sections and the 3D volume all need a WSR-88D;
+the TDWRs send no Level II to AWS.
+
+\begin{optbox}[The Level II Analysis band]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Dealias} & Velocity with the folds unfolded, at the picked tilt.\\
+\uikey{SRV} & Dealiased velocity less a storm motion, at the picked tilt. The \textbf{Storm motion} box under the band sets it: leave it empty for the Bunkers right mover off the RAP (or GFS) column at the radar for that hour, or type \texttt{DIR/KT}, the direction it comes \emph{from}---\texttt{240/35} is from $240\degree$ at $35$\,kt. The SRV cross-section uses the same motion.\\
+\uikey{Tops}, \uikey{VIL}, \uikey{VILD} & Column products off the whole volume: $18$\,dBZ echo tops, VIL, and VIL density.\\
+\uikey{MESH}, \uikey{POSH} & Maximum expected hail size and the probability of severe hail, off the whole volume with the model's $0\,\degC$ and $-20\,\degC$ heights at the radar.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The five column products belong to the volume, not to a tilt, so the tilt picker leaves them
+alone; each has its own threshold floor (kft, kg/m$^2$, g/m$^3$, inches, percent). The
+methods behind the dealiasing and the column products are in the \uikey{Theory \& Math}
+reference (Chapter~\ref{ch:settings}).
+
+\textbf{Cross-sections.} Press the cross-section button on the scan's left edge and drag a
+line across the scan. The line is placed on the ground from the scan's own geometry, the
+Level II volume behind the scan on screen is sliced along it, and the slice opens in a
+\textbf{Cross-section} window, which names the site and the two ends. It starts in the
+moment family of the product on the pane; its picker re-slices the same line as
+\menu{Reflectivity}, \menu{Velocity (dealiased)}, \menu{Storm-relative velocity},
+\menu{Velocity (raw)}, \menu{Spectrum width}, \menu{Differential reflectivity},
+\menu{Correlation coefficient} or \menu{Specific differential phase}. \uikey{Save} writes the
+slice as a PNG under \texttt{output/nexrad/\emph{date}/}. Closing the window clears the line.
+
+\subsection{The 3D volume}
+
+\uikey{3D Volume} on the rail grids the newest complete Level II volume at the site into a
+cube and opens it in a \textbf{3D Radar Volume} window of its own, on the moment the pane is
+showing. The gridding runs in the background---about thirteen seconds cold on a live
+volume---and a volume already gridded reopens at once. The window's bar picks the moment (any
+of the seven), the box (\menu{120 km box} to \menu{460 km box}, \menu{300 km box} to start; the
+voxel count is capped, so a smaller box is a finer one), and \uikey{Newest volume} grids the latest
+scan.
+
+\begin{optbox}[Inside the 3D page]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Look} & \uikey{Volume}: every voxel past the threshold glows, cores the most, with a \textbf{Density} slider. \uikey{Isosurface}: a lit surface at the threshold, GR-style. \uikey{Max}: the strongest value along each line of sight. Keys \uikey{1}, \uikey{2}, \uikey{3}.\\
+\textbf{Threshold} & Which voxels count: $\geq$, $\leq$, or $|x|\geq$ the slider's value---the last for velocity, both signs at once. Clicking the color scale sets it too.\\
+\textbf{Shape} & \textbf{Stretch} exaggerates the vertical ($1$ to $8$, $3$ to start). \textbf{Cut away} removes the north, south, east or west side or the top, as far as its slider says, to open a core up.\\
+\textbf{Map and view} & Counties, towns, range rings and the box on the floor; heights in kft or km; \menu{Draft}, \menu{Normal} or \menu{Fine} ray steps; \uikey{Reset} (\uikey{R}) and the \uikey{Top}, \uikey{South} and \uikey{West} views.\\
+\textbf{Mouse} & Drag to turn, right-drag or \textsc{shift}-drag to pan, wheel to zoom, double-click a storm to center on it. A readout at the pointer gives the value, its height in kft and km MSL, and its bearing and range from the radar.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The page draws in WebGL where it can. Where there is none---FrostByte runs its web views
+without the GPU when the GPU check fails or there is no display, and the browser then offers
+no WebGL at all---it ray-marches the same cube on the CPU instead, with the same looks,
+camera and map, and says so on the page: coarser, and slower to turn.
+
+\subsection{Lightning, storms and placefiles}
+\label{sec:nexradoverlays}
+
+Three more layers ride over every NEXRAD pane. The \emph{Lightning} and \emph{Storms}
+switches sit beside \emph{Warnings}, with \uikey{Placefiles\ldots} and \uikey{3D Volume}. None
+of them re-renders a scan, so unlike \emph{Warnings} they flip at once, and saved loops
+carry them.
+
+\begin{optbox}[Pane overlays]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\emph{Lightning} & GOES GLM flashes, every flash in the five minutes up to each scan, colored purple (oldest) through red to yellow (newest), with the earliest, middle and latest flash times at the pane's foot. The bird is whichever GOES has the radar nearest its sub-satellite point; past GLM's reach there is none, and the bar says so. The bar also says when flashes are being fetched and how many are drawn, and newer granules reach every scan already up as they arrive.\\
+\emph{Storms} & The radar's own storm attributes: each cell's track, past positions and the $15$--$60$-minute forecast, MDA mesocyclones and TVSs, as icons over every pane. Beside the scan, a sortable \textbf{Storm cells} table---\menu{dBZ max}, \menu{Hgt kft}, \menu{Top kft}, the hail columns, \menu{Meso}, \menu{TVS}, \menu{Motion}, \menu{Az/Ran}---and, for the cell you pick, when it reaches the towns in its path and your saved location watches (Chapter~\ref{ch:interactive}). The live feed carries the tracking and mesocyclone products; the hail index and TVS products left it in 2022, so the hail columns fill only when a feed still has them, while the TVS column comes from the mesocyclone product. A cell's top is the same volume's enhanced echo top.\\
+\uikey{Placefiles\ldots} & GRLevelX placefiles---Spotter Network, IEM's storm attributes and warning tracks, any chaser or station feed. The manager adds one by URL (or a local file path), switches it on or off and removes it, and \menu{Suggested} offers public feeds that need no key: \menu{Spotter Network positions}, \menu{IEM Level III storm attributes}, \menu{IEM warning tracks (TIME...MOT...LOC, TOR+SVR)} and \menu{IEM SPC watches by county}. IEM asks that its non-government data not go on air without the provider's permission.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Placefiles follow the GR Place File Specification: titles, refresh intervals, the distance
+threshold (in nautical miles from the radar), colors with transparency, fonts, icon sheets,
+icons, text, places, lines, polygons and triangles, pixel-offset objects and time ranges.
+Images are skipped. Icons and text hold their size as you zoom, and pointing at an item shows
+its note. FrostByte sends the radar's latitude and longitude the way GR does and fills a
+\texttt{\{site\}} or \texttt{\{radar\}} in the URL with the site. Each file is read again on
+its own refresh interval, never more often than every $30$ seconds (ten minutes when it
+names none), only while the pane is on screen, and again when you change site. If a server
+fails, the last copy stands in, marked stale. The list is saved with your settings.
 
 \subsection{Mosaics}
 
@@ -319,8 +543,19 @@ map splits each SPC sector into a $2\times2$, $3\times3$ or $4\times4$ grid of b
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Reflectivity} & Base reflectivity in dBZ; over CONUS, recolored by HRRR precipitation type wherever snow, sleet or freezing rain is in view.\\
 \textbf{QPE 1-hr / 24-hr / 72-hr} & Multi-sensor quantitative precipitation estimate, in inches (CONUS/MRMS only).\\
+\textbf{Reflectivity at $-10$\,\degC} & Reflectivity at the $-10\,\degC$ level, in dBZ.\\
+\textbf{Rotation low / mid} & The MRMS rotation tracks, low level ($0$--$2$\,km) and mid level ($3$--$6$\,km), over the last $30$ minutes, $60$ minutes or $24$ hours, in $10^{-3}\,\mathrm{s}^{-1}$. Alaska publishes none.\\
+\textbf{Hail size (MESH)} & Maximum expected hail size in inches, as it stands, or the $60$-minute and $24$-hour maximum.\\
+\textbf{Echo tops} & The $18$, $30$, $50$ and $60$\,dBZ echo tops, in kft.\\
+\textbf{VIL density} & In g/m$^3$.\\
+\textbf{Lightning} & \menu{Lightning chance 30-min}, the percent chance of lightning in the next thirty minutes, and \menu{CG lightning 1-min} through \menu{30-min}, the NLDN cloud-to-ground flash density in flashes/km$^2$/min. CONUS only.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+Each severe family wears its own color table and unit on the rendered frame and on the live
+map alike. A product a mosaic does not publish is refused before anything is fetched, and
+only reflectivity and QPE are recolored for winter precipitation type.
 
 \shot[0.72]{radar_mrms.png}{MRMS base reflectivity over CONUS, with cities and warning
 polygons---the still that \protect\uikey{Generate} writes. For a loop, play it on the map

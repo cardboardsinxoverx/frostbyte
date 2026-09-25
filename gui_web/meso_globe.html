@@ -84,7 +84,12 @@
           background:rgba(8,19,31,.86); max-width:50%;
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   #title{ font-size:13px; font-weight:bold; color:#aee6ff; }
-  #sub  { font-size:11px; color:#7f97ad; margin-top:2px; }
+  #sub, #valid { font-size:11px; color:#7f97ad; margin-top:2px; }
+  /* The map's own byline, its own row under the valid time -- same size and
+     weight as the row above it (Evan, 2026-09-22: "Chart by Evan J. Lane
+     · FROSTBYTE" on a third row, matching the credit every other minimal
+     product now carries; see fb_banner.LITE_BRAND). */
+  #brand{ font-size:11px; color:#7f97ad; margin-top:2px; }
   /* The selected system's vitals. The hover line answers "what is this?"
      for whatever the cursor is over and is gone the moment it moves; this
      answers "what am I working on?" and stays until you pick something
@@ -235,6 +240,8 @@
   <div id="tl">
     <div id="title"></div>
     <div id="sub"></div>
+    <div id="valid"></div>
+    <div id="brand">Chart by Evan J. Lane  &middot;  FROSTBYTE</div>
   </div>
   <div id="vitals"></div>
   <div id="gcard"></div>
@@ -328,6 +335,12 @@
   var RPHIT = null;
   var LY = {env: "sst", sun: true, iso: true, storms: true, invest: true,
             hist: true,
+            /* the morning's 24-hour gauge amounts on the surface analysis
+               (the panel's Precip switch, via FB_LAYER). Off by default:
+               while it is on it takes the station obs' place, because
+               two point layers dealing out the same screen cells would
+               leave each of them half a map. */
+            gauges: false,
             /* THE REPORT LAYERS, one switch per hazard family. Flat keys
                (rp_<family>) rather than a nested object because the rack's
                check rows read a single LY key, and a second machinery for
@@ -562,6 +575,8 @@
       hudEl.style.color = TH.text;
       document.getElementById("title").style.color = TH.accent_bright;
       document.getElementById("sub").style.color = TH.muted;
+      document.getElementById("valid").style.color = TH.muted;
+      document.getElementById("brand").style.color = TH.muted;
       /* the top plates take the theme's surface, same as the hud */
       var tlEl = document.getElementById("tl");
       var keysEl = document.getElementById("keys");
@@ -573,8 +588,8 @@
     }
     META = D.meta || {};
     document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
-    document.getElementById("sub").textContent =
-      [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
+    document.getElementById("sub").textContent = D.meta.source || "";
+    document.getElementById("valid").textContent = D.meta.valid || "";
   }
 
   /* ---- decode a quantized field back to physical units ---------------- */
@@ -801,9 +816,17 @@
               fex: t.field_extent || t.extent,
               ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
               spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
+              /* PER TILE what its vector is, for a page whose switched
+                 layers carry different ones (the storm page: a shear
+                 vector on Shear, the mean flow on Steering). `barbs` names
+                 it in the readout; flow === false keeps a vector that is
+                 not moving air out of the animation. META's page-wide
+                 pair still answers for a tile that says nothing. */
+              blab: t.barbs || "", noflow: t.flow === false,
               fld: decode(t.fld), fmeta: t.fmeta || null,
               marks: t.marks || [], hgtu: t.hgt_unit || "dam",
               centers: t.centers || [], obs: t.obs || [],
+              gauges: t.gauges || [], gmeta: t.gauges_meta || null,
               axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
               streaks: t.streaks || [], jmax: t.jmax || [],
               /* the thickness chart's own line families, boxology bands
@@ -3500,9 +3523,36 @@
      always, plus the colorbar's plate when the bar cannot sit clear to
      the disc's left. CYg is that center, refreshed with W and H. */
   var HUD_BAND = 28, CBAR_BAND = 96, CBAR_MIN_W = 260;
+  /* ...and "the hud's height" is MEASURED, not 28. The imagery pages
+     stack the loop bar (#animbar, a product line and a scrub row) on top
+     of the hud, and the flat 28 let the disc and both colorbars run
+     under it the moment the sky arrived (Evan, 2026-09-22: "cut off at
+     the bottom again", "colorbars jacked up too"). BOTTOM_PX is
+     bottomChromePx() cached by bottomBandSync, because globeCY runs every
+     frame and a layout read per frame is not free. */
+  var BOTTOM_PX = 0;
+  function hudBand() { return Math.max(HUD_BAND, BOTTOM_PX); }
+  /* How tall the bottom-left stack of legends actually stands: the
+     field's bar, and a rung for each overlay key lying over it. CBAR_BAND
+     was one bar's worth, which was right when there was one bar; the
+     cloud-top ramp joining the radar ladder made it three, and a disc
+     reserving 96 px runs over the top two. */
+  function cbarStackH() {
+    var n = 0;
+    try {
+      if (LY.radar && OV && OV.radar && OV.radar.key) n++;
+      if (LY.sat && OV && OV.sat && OV.sat.key) n++;
+    } catch (e) { n = 0; }            /* before the first payload */
+    /* CBAR_BAND is the FLOOR, not the answer: it is one bar's worth, and
+       it stays the reserve for every page that has ever had one, so no
+       existing globe changes size. Each overlay key lying over that bar
+       adds its own rung (barRung: 8 + 12 + 32, and 6 of air). */
+    return CBAR_BAND + n * 58;
+  }
   function globeBand(w, h) {
-    var r = 0.46 * Math.min(w, h - HUD_BAND);
-    return cbarBeside(w, r) ? HUD_BAND : HUD_BAND + CBAR_BAND;
+    var hb = hudBand();
+    var r = 0.46 * Math.min(w, h - hb);
+    return cbarBeside(w, r) ? hb : hb + cbarStackH();
   }
   /* the room the colorbar has left of a disc of radius r (0 if too tight) */
   function cbarBeside(w, r) {
@@ -6007,6 +6057,23 @@
       }
     }
 
+    /* the ones an open card is reading, ringed so the card and its dots
+       read as one -- the same light casing an outlook area wears */
+    if (GCARD && RP) {
+      var cvis = rpVisible();
+      for (i = 0; i < cvis.length; i++) {
+        if (!gcardHas(rpKey(cvis[i]))) continue;
+        p = PT(cvis[i].x, cvis[i].y);
+        if (!p[2]) continue;
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rpDotR(cvis[i], base) + base * 1.5, 0,
+                6.283185307179586);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "rgba(0,191,255,.95)";
+        ctx.stroke();
+      }
+    }
+
     /* the one under the cursor, armed */
     if (RPHIT) {
       p = PT(RPHIT.x, RPHIT.y);
@@ -6021,25 +6088,110 @@
     }
   }
 
-  /* The report under (px, py), or null. Walks the paint order BACKWARDS so
-     the dot drawn last -- the one actually on top -- is the one the cursor
-     is pointing at. */
+  /* How far past a dot's ink the pointer may rest and still be on it, in
+     CSS pixels. A dot at country zoom is 4 px across and the hand on the
+     mouse is not that steady: the old 5 px target left a pointer RESTING
+     on a report arming and disarming it with tremor alone, which read as
+     the ring coming and going on its own (Evan, 2026-09-24). */
+  var RP_REACH = 9;
+
+  function rpInk(r, base) {
+    return r.survey ? Math.max(1.2, base * 0.5) : rpDotR(r, base);
+  }
+
+  /* The report under (px, py), or null. Three rules, in order:
+       ON THE INK -- the pointer is over a painted dot. Walks the paint order
+         BACKWARDS so the dot drawn last, the one actually on top, wins: a
+         tornado beats the hail report under it.
+       STILL ARMED -- the report already ringed keeps the ring while the
+         pointer stays within half again the reach. Without this give the
+         edge of the target is a line a resting hand wobbles across.
+       NEAREST -- otherwise the closest dot edge within the reach, so a near
+         miss lands on the dot you were aiming at rather than the one that
+         happens to sit higher in the paint order. */
   function reportAt(px, py) {
     var vis = rpVisible(), base = rpRadius(spanNow());
+    var reach = RP_REACH * (window.devicePixelRatio || 1);
+    var on = null, keep = false, near = null, gap = Infinity;
     for (var i = vis.length - 1; i >= 0; i--) {
       var r = vis[i], p = PT(r.x, r.y);
       if (!p[2]) continue;
-      var rad = Math.max(5, (r.survey ? base * 0.5 : rpDotR(r, base)) + 3);
       var dx = p[0] - px, dy = p[1] - py;
-      if (dx * dx + dy * dy <= rad * rad) return r;
+      var edge = Math.sqrt(dx * dx + dy * dy) - rpInk(r, base);
+      if (edge <= 1 && !on) on = r;
+      if (r === RPHIT && edge <= reach * 1.5) keep = true;
+      if (edge <= reach && edge < gap) { near = r; gap = edge; }
     }
-    return null;
+    return on || (keep ? RPHIT : near);
+  }
+
+  /* Re-ask the hit test where the pointer last was. The camera moved under
+     a still pointer -- a wheel zoom, the end of a spin -- so the dot that
+     was under it has moved, and a ring left on it would be pointing at
+     nothing. */
+  var _rpPtr = null;
+  function rpRehover() {
+    if (!RP || !_rpPtr) return;
+    RPHIT = reportAt(_rpPtr[0], _rpPtr[1]);
+  }
+
+  /* EVERY report under (px, py), top dot first. A right-click wants all of
+     them: a tornado report and the wind report the same spotter filed a
+     minute later sit on one pixel at state zoom, and a card that showed
+     only the top one would hide the other behind it for good. Capped,
+     because a county-zoom click in a survey cluster can land on dozens. */
+  function reportsAt(px, py) {
+    /* LED by the one the hover would pick, so the card opens on the dot
+       that was ringed; the rest are whatever shares its pixel. */
+    var lead = reportAt(px, py);
+    if (!lead) return [];
+    var vis = rpVisible(), base = rpRadius(spanNow()), out = [lead];
+    var lp = PT(lead.x, lead.y);
+    for (var i = vis.length - 1; i >= 0 && out.length < 6; i--) {
+      var r = vis[i], p = PT(r.x, r.y);
+      if (r === lead || !p[2]) continue;
+      var rad = Math.max(5, rpInk(r, base) + 3);
+      var dx = p[0] - lp[0], dy = p[1] - lp[1];
+      if (dx * dx + dy * dy <= rad * rad) out.push(r);
+    }
+    return out;
+  }
+
+  /* Open the card on the reports at (px, py); false when there are none.
+     Left click and right click both come here -- a dot is a thing with a
+     paragraph behind it, and a left click that did nothing was read as a
+     dot that was hard to hit. */
+  function rpCardAt(px, py, cx, cy) {
+    var rq = reportsAt(px, py);
+    if (!rq.length) return false;
+    var rk = [];
+    for (var ri = 0; ri < rq.length; ri++) rk.push({key: rpKey(rq[ri])});
+    gcardOpen(rk, cx, cy);
+    hud.textContent = (rq.length > 1 ? rq.length + " reports here"
+                                     : "reading the report") +
+                      "  —  × or Esc puts it away";
+    return true;
+  }
+
+  /* A report's card key: WHAT it is, never where it sits in the list. A
+     rebuild reorders the list under an open card, and an index key would
+     quietly swap the card to whatever report now holds that slot. */
+  function rpKey(r) {
+    return "RP|" + (r.survey ? "s" : "r") + "|" + r.k + "|" + (r.t || "") +
+           "|" + r.x + "|" + r.y;
   }
 
   /* What the readout says about one report. The remark is the whole point
      of this page, so it is not truncated here -- the HUD's own styling
      wraps it, and a survey narrative that runs to four lines is four lines
      worth reading. */
+  /* A county gets "Co"; a marine or public zone ("AMZ254") is already a
+     name, and "AMZ254 Co" is a county nobody has heard of. Waterspouts and
+     marine hail are filed against the zone they were seen over. */
+  function rpCounty(c) {
+    return /^[A-Z]{2}Z\d{3}$/.test(c) ? "zone " + c : c + " Co";
+  }
+
   function reportLine(r) {
     var bits = [];
     bits.push((r.tt || rpLabel(r.k)).toUpperCase());
@@ -6047,7 +6199,7 @@
     if (r.ef) bits.push(r.ef);
     var where = [];
     if (r.p) where.push(r.p);
-    if (r.c) where.push(r.c + " Co");
+    if (r.c) where.push(rpCounty(r.c));
     if (r.s) where.push(r.s);
     if (where.length) bits.push(where.join(", "));
     /* "2026-03-11T22:14Z" -> "2214Z 03-11". slice(11, 16) takes the HH:MM
@@ -6972,8 +7124,66 @@
                 "verbatim \u00b7 right-click the box for the whole alert"];
     return h + '<div class="gf">' + foot.join("<br>") + "</div></div>";
   }
+  /* WHAT THE OFFICE FILED about the dot you right-clicked: every field the
+     report carries, the remark in full as paragraphs, and where it came
+     from. The hover line already says most of this on one line; the card
+     is for reading it, and it stays until you put it away. */
+  function gcardReport(r, first) {
+    var h = '<div class="gsec"><div class="gh"><span class="ga">' +
+            hEsc(r.w ? "WFO " + r.w : (r.survey ? "Survey" : "NWS")) +
+            "</span>" + (r.survey ? "Damage survey point" : "Storm report") +
+            gClose(first) + "</div>";
+    var what = (r.tt || rpLabel(r.k)).toUpperCase();
+    if (r.m != null) what += " · " + r.m + (r.u ? " " + r.u : "");
+    h += '<div class="gt">' + hEsc(what) + "</div>";
+    var chips = '<span class="gchip" style="background:' +
+                hEsc(rpColor(r.k)) + '">' + hEsc(rpLabel(r.k)) + "</span>";
+    if (r.ef) {
+      var efc = RPEF[r.ef] || "#9AA3B4";
+      chips += '<span class="gchip" style="background:' + hEsc(efc) + '">' +
+               hEsc(r.ef) + "</span>";
+    }
+    if (r.sig) chips += gChip("SIGNIFICANT", "255,69,0");
+    var rows = [chips];
+    var where = [];
+    if (r.p) where.push(r.p);
+    if (r.c) where.push(rpCounty(r.c));
+    if (r.s) where.push(r.s);
+    rows.push(hEsc(where.length ? where.join(", ") : "no place given") +
+              " · " + fmtLat(r.y) + " " + fmtLon(r.x));
+    if (r.t) {
+      var ago = gAgo(r.t);
+      rows.push(r.t.slice(11, 16).replace(":", "") + "Z " + r.t.slice(0, 10) +
+                (ago ? " · " + ago : ""));
+    }
+    if (r.o) rows.push("reported by " + hEsc(r.o));
+    var hurt = [];
+    if (r.dea) hurt.push(r.dea + " killed");
+    if (r.inj) hurt.push(r.inj + " injured");
+    if (hurt.length) rows.push('<span style="color:#ff8a80">' +
+                               hurt.join(" · ") + "</span>");
+    h += '<div class="gr">' + rows.join("<br>") + "</div>";
+    h += '<div class="gb">' +
+         (r.d ? gProse(r.d)
+              : "<p>The office filed no remark with this report.</p>") +
+         "</div>";
+    var foot = [];
+    /* meta.source is "<report feed> · <survey feeds…>": the first name is
+       the one that filed a report, the rest are the ones that surveyed */
+    var src = String((D && D.meta && D.meta.source) || "").split(" · ");
+    var who = r.survey ? src.slice(1).join(" · ") : src[0];
+    if (who) foot.push(hEsc(who));
+    foot.push(r.survey ? "surveyed after the event"
+                       : "preliminary · as filed, not yet surveyed");
+    return h + '<div class="gf">' + foot.join("<br>") + "</div></div>";
+  }
   function gRecord(key) {
     var i;
+    if (key.indexOf("RP|") === 0 && RP) {
+      for (i = 0; i < RP.length; i++)
+        if (rpKey(RP[i]) === key) return {agency: "RP", a: RP[i]};
+      return null;
+    }
     if (key.indexOf("NHC|") === 0 && GT) {
       for (i = 0; i < (GT.areas || []).length; i++)
         if (gKeyNHC(GT.areas[i]) === key)
@@ -7007,7 +7217,8 @@
       var rec = gRecord(GCARD.keys[i]);
       if (!rec) continue;
       keys.push(GCARD.keys[i]);
-      html.push(rec.agency === "NHC" ? gcardNHC(rec.a, !html.length)
+      html.push(rec.agency === "RP" ? gcardReport(rec.a, !html.length)
+              : rec.agency === "NHC" ? gcardNHC(rec.a, !html.length)
               : rec.agency === "TCFA" ? gcardTCFA(rec.a, !html.length)
               : gcardJTWC(rec.a, !html.length));
     }
@@ -7126,6 +7337,39 @@
 
   /* Everything the page can say about one pixel, as plain data for Python.
      The window on the other side does the wording; this hands over facts.  */
+  /* Is the Precip layer actually up: the switch on AND a tile carrying
+     gauges. A page baked before the gauges existed, or on a frame with none
+     (a forecast hour), must keep its station plots with the switch on --
+     hiding them for a layer with nothing in it left a blank map. */
+  function gaugesShown() {
+    if (!LY.gauges) return false;
+    for (var ti = 0; ti < T.length; ti++)
+      if (T[ti].gauges && T[ti].gauges.length) return true;
+    return false;
+  }
+
+  /* The gauge under a right-click, while the Precip switch is up (a
+     hidden layer must not answer). [lon, lat, inches, flags, id] plus the
+     morning it was read, which the tile's meta carries. */
+  function gaugeAt(px, py) {
+    if (!gaugesShown()) return null;
+    var best = null, bd = 12 * 12, bm = null;
+    for (var ti = 0; ti < T.length; ti++) {
+      var GG = T[ti].gauges || [];
+      for (var gi = 0; gi < GG.length; gi++) {
+        var p = PT(GG[gi][0], GG[gi][1]);
+        if (!p[2]) continue;
+        var dx = p[0] - px, dy = p[1] - py, d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = GG[gi]; bm = T[ti].gmeta; }
+      }
+    }
+    if (!best) return null;
+    return {id: best[4] || "", lon: best[0], lat: best[1], inches: best[2],
+            trace: !!(best[3] & 1), doubted: !!(best[3] & 2),
+            net: (best[3] & 4) ? "asos" : "cocorahs",
+            day: bm ? bm.day : ""};
+  }
+
   function detailAt(px, py) {
     var ll = invPT(px, py);
     if (!ll) return null;
@@ -7149,7 +7393,11 @@
     }
     var c = centerNear(lon, lat);
     if (c) out.center = c;
-    var o = obsAt(px, py);
+    var gz = gaugeAt(px, py);
+    if (gz) out.gauge = gz;
+    /* with the gauges up the station obs are not drawn, so they are not
+       there to be hit either */
+    var o = gaugesShown() ? null : obsAt(px, py);
     if (o) out.obs = o;
     /* The drawn discussions under the click: the one polygon family on a
        FIELD page with a document behind it, so the point's menu can offer
@@ -7807,7 +8055,9 @@
            bulletin's hour and TAFB's), and they belong on the key line
            only while something that reads them is switched on */
         key === "fronts" || key === "hl" || key === "waves" ||
-        key === "itcz" || key === "itczgfs" || key === "frontsgfs") {
+        key === "itcz" || key === "itczgfs" || key === "frontsgfs" ||
+        /* the gauges' credit and morning ride the same line */
+        key === "gauges") {
       setKeys();
       rackTopSoon();
     }
@@ -7912,6 +8162,7 @@
     _fineT = setTimeout(function () {
       _fineT = null;
       motionCancel();
+      rpRehover();
       draw();
       /* the settled frame is the one the cache is built from: this camera
          is where the reader stopped */
@@ -8292,6 +8543,7 @@
         drawColorbar();
         drawOvKeys();
         drawRadarBar();
+        drawSatBar();
         drawWatermark();
         animBarSync();
         trDayStrip();
@@ -8307,6 +8559,7 @@
     drawColorbar();
     drawOvKeys();
     drawRadarBar();
+    drawSatBar();
     drawWatermark();
     animBarSync();
     trDayStrip();
@@ -9288,7 +9541,8 @@
        zooms; 0 and 1 are the new coarse end. Nothing is invented at any
        tier -- each one stops drawing what there is no room to read. */
     var obTier = vspan < 25 ? 3 : vspan < 45 ? 2 : vspan < 110 ? 1 : 0;
-    {
+    var gShown = gaugesShown();
+    if (!gShown) {
       var taken = {};
       var OGAP = obTier >= 2 ? 84 : obTier === 1 ? 52 : 34;
       for (var ob = 0; ob < T.length; ob++) {
@@ -9304,10 +9558,14 @@
           if (o2.fltcat !== undefined || o2.sky !== undefined) {
             drawSkyCover(op[0], op[1], o2.sky, o2.fltcat);
           } else {
+            /* a mesonet (HADS, RWIS, SYNOP ...) is a smaller orchid dot:
+               it arrives after the METARs, so it only ever holds a cell
+               no airport claimed, and the colour says which kind it is */
             ctx.beginPath();
-            ctx.arc(op[0], op[1], 3, 0, 6.2832);
+            ctx.arc(op[0], op[1], o2.k === "meso" ? 2.4 : 3, 0, 6.2832);
             ctx.fillStyle = o2.k === "buoy"
-              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
+              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF")
+              : o2.k === "meso" ? "#e8a0ff" : "#f2f6fb";
             ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
             ctx.fill(); ctx.stroke();
           }
@@ -9374,6 +9632,73 @@
           if (o2.wx) {
             drawWx(op[0] - 30, op[1], o2.wx);
           }
+        }
+      }
+    }
+
+    /* the morning's gauges (Precip switch) — every CoCoRaHS volunteer and
+       every airport 7-group, as the gauge chart draws them: a gray dot
+       where the tube was empty (an observation, where no dot means nobody
+       looked), a paler one for a trace, the QPF ladder's color and a
+       little more size for an amount, a square for an airport and a
+       hollow ring for a report its neighbors doubted. The rows arrive
+       lightest first, so the heaviest paint last; the numbers are then
+       dealt out HEAVIEST first into screen cells, so every storm's core
+       gets its number before its fringe does, and zooming in reveals the
+       rest. */
+    if (gShown) {
+      var gTaken = {}, GGAP = vspan < 12 ? 30 : vspan < 25 ? 38
+                             : vspan < 45 ? 48 : 64;
+      var gr0 = vspan < 25 ? 3.2 : vspan < 60 ? 2.4 : 1.7;
+      for (var gt = 0; gt < T.length; gt++) {
+        var GG = T[gt].gauges, GM = T[gt].gmeta;
+        if (!GG || !GG.length || !GM) continue;
+        var gcol = function (v) {
+          var b = GM.bounds, c = GM.colors;
+          for (var bi = b.length - 1; bi >= 1; bi--)
+            if (v >= b[bi]) return bi >= b.length - 1 ? GM.over : c[bi - 1];
+          return c[0];
+        };
+        var gpx = new Array(GG.length);
+        for (var gi = 0; gi < GG.length; gi++) {
+          var g = GG[gi], gp = PT(g[0], g[1]);
+          if (!gp[2] || gp[0] < -10 || gp[0] > W + 10
+              || gp[1] < -10 || gp[1] > H + 10) continue;
+          gpx[gi] = gp;
+          var wet = g[2] >= 0.01, sus = (g[3] & 2), air = (g[3] & 4);
+          var rr = wet ? gr0 * (1 + 0.35 * Math.min(4, Math.max(0,
+                     Math.log(g[2] / 0.25) / Math.LN2))) : gr0 * 0.7;
+          ctx.beginPath();
+          if (air) ctx.rect(gp[0] - rr, gp[1] - rr, 2 * rr, 2 * rr);
+          else ctx.arc(gp[0], gp[1], rr, 0, 6.2832);
+          if (sus) {
+            ctx.lineWidth = 1.4; ctx.strokeStyle = gcol(g[2]);
+            ctx.stroke();
+            continue;
+          }
+          ctx.fillStyle = wet ? gcol(g[2])
+            : (g[3] & 1) ? "rgba(228,239,228,.9)" : "rgba(180,191,204,.7)";
+          ctx.fill();
+          if (wet || air) {
+            /* a full pixel of black: the temperature fill under them runs
+               through the same greens and yellows as the ladder */
+            ctx.lineWidth = air ? 1.2 : 1.0;
+            ctx.strokeStyle = air ? "#ffffff" : "rgba(0,0,0,.9)";
+            ctx.stroke();
+          }
+        }
+        ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.9)";
+        for (var gj = GG.length - 1; gj >= 0; gj--) {
+          var h2 = GG[gj], hp = gpx[gj];
+          if (!hp || h2[2] < 0.01 || (h2[3] & 2)) continue;
+          var gc = ((hp[0] / GGAP) | 0) + "_" + ((hp[1] / GGAP) | 0);
+          if (gTaken[gc]) continue;
+          gTaken[gc] = 1;
+          var gtx = h2[2] < 1 ? h2[2].toFixed(2).slice(1) : h2[2].toFixed(2);
+          ctx.strokeText(gtx, hp[0] + 5, hp[1] - 4);
+          ctx.fillStyle = (h2[3] & 4) ? "#9fe8ff" : "#ffffff";
+          ctx.fillText(gtx, hp[0] + 5, hp[1] - 4);
         }
       }
     }
@@ -9453,9 +9778,13 @@
   function drawOvKeys() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     var slots = [];
-    if (LY.sat && OV && OV.sat && OV.sat.key) slots.push(OV.sat.key);
-    /* the radar's ladder is not in this stack: it lies along the bottom,
-       over the field's bar (drawRadarBar) */
+    /* NOTHING is in this stack any more. The sandwich's cloud-top ramp
+       hung vertically off the right edge, across the pane from the radar
+       ladder it is read with; both now lie along the bottom, stacked over
+       the field's bar (satBarRect / radarBarRect), which is where Evan
+       asked for the temperature bar: "placed horizontally over the temp
+       color bar". The right edge stays empty and the function stays --
+       the next layer that ships a key hangs it here. */
     if (!slots.length) return;
     var kh = Math.min(230, Math.round(H * 0.36));
     var total = kh * slots.length + 30 * (slots.length - 1);
@@ -9515,6 +9844,15 @@
     if (!r0.height) return 0;
     var sy = cv.height / r0.height;
     var most = 0;
+    /* A BAND IS A STRIP, NEVER A THIRD OF THE PANE. (r0.bottom - r.top) is
+       the plate's height only for a plate that really is parked on the
+       bottom; an element that reports no layout at all measures from the
+       canvas's own top and answers the WHOLE pane, which -- once the disc
+       started fitting inside what this leaves -- collapsed the globe to a
+       dot (caught by the headless viewer tests, whose stub gives every
+       element a 0x0 box at the origin). Anything that large is not a
+       measurement, so it is not believed. */
+    var cap = 0.4 * cv.height;
     var ids = ["animbar", "hud", "timerail"];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
@@ -9522,7 +9860,9 @@
       /* display:none plates measure 0x0, so the height test covers both */
       var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       if (!r || !r.height) continue;
-      most = Math.max(most, (r0.bottom - r.top) * sy);
+      var band = (r0.bottom - r.top) * sy;
+      if (band > cap) continue;
+      most = Math.max(most, band);
     }
     return most;
   }
@@ -9538,6 +9878,46 @@
      lives in the bottom-right corner -- the overlay keys hang off the
      right edge but are centred on it -- so that is where a mark can be
      read. */
+  /* Re-measure the bottom bars; when they moved, a globe standing at the
+     whole-planet fit refits to the room that is left (a zoomed-in view
+     keeps its zoom -- the reader chose it) and the frame redraws. */
+  function bottomBandSync() {
+    var atFit = mode === "ortho" && O.R <= orthoFitR() + 0.5;
+    var was = BOTTOM_PX;
+    BOTTOM_PX = bottomChromePx();
+    if (Math.abs(BOTTOM_PX - was) < 1) return;
+    if (atFit) fitOrtho();
+    draw();
+  }
+  (function () {
+    if (typeof ResizeObserver === "undefined") return;
+    var ro = new ResizeObserver(function () {
+      try { bottomBandSync(); } catch (e) { /* before the first payload */ }
+    });
+    ["animbar", "hud", "timerail"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) ro.observe(el);
+    });
+  })();
+
+  /* THE LINE THE PAGE SIGNS ON -- where the FrostByte mark's baseline sits,
+     and, since 2026-09-22, the floor the bottom-left legend stack stands on
+     too, so the two corners read as one row (Evan: the colorbars "flush
+     with the same level that frostbyte is on"). Both were measured off the
+     bottom plates already; they just used different amounts of air, and
+     the stack additionally kept an empty slot for a field colorbar that a
+     satellite page never has -- which is what left it floating some sixty
+     pixels above the mark. */
+  function markPx() {
+    var r0 = cv.getBoundingClientRect();
+    var sy = (r0.height ? cv.height / r0.height : 1);
+    return Math.max(11, Math.round(15 * sy));
+  }
+  function markY() {
+    /* 1.5x the text size of air over the plates -- see drawWatermark */
+    return H - Math.max(HUD_BAND, BOTTOM_PX) - Math.round(markPx() * 1.5);
+  }
+
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     ctx.save();
@@ -9546,9 +9926,7 @@
        px only at 1x and shrinks to seven and a half at 2x -- the same
        units confusion as the placement below, just in the other
        direction, where it made the mark tiny instead of buried. */
-    var r0 = cv.getBoundingClientRect();
-    var sy = (r0.height ? cv.height / r0.height : 1);
-    var px = Math.max(11, Math.round(15 * sy));
+    var px = markPx();
     ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "alphabetic";
@@ -9562,7 +9940,7 @@
        the same on a normal display and stops being swallowed on a HiDPI
        one. Floored at the text height so a pane too short to hold both
        still shows the mark rather than drawing it off the top. */
-    var y = H - bottomChromePx() - Math.round(px * 1.5);
+    var y = markY();
     ctx.fillText("FrostByte", W - Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
@@ -9587,9 +9965,11 @@
     }
     /* the colorbar is drawn, not DOM: same rectangle drawColorbar uses */
     if (T.length && (T[0].fmeta || T[0].spd))
-      out.push([6, H - 100, Math.min(0.5 * W, 560) + 16, 64]);
+      out.push([6, cbarGeom().by - 16, Math.min(0.5 * W, 560) + 16, 64]);
     var rb = radarBarRect();
     if (rb) out.push([rb.px, rb.py, rb.pw, rb.ph]);
+    var sb = satBarRect();
+    if (sb) out.push([sb.px, sb.py, sb.pw, sb.ph]);
     return out;
   }
 
@@ -9633,7 +10013,8 @@
     var bw = Math.min(0.5 * W, 560);
     var side = mode === "flat" ? 0 : cbarBeside(W, O.R);
     if (side) bw = Math.min(bw, side);
-    return {bx: 14, by: H - 84, bw: bw};
+    /* the plate runs by-8 .. by+48, and its floor is the mark's line */
+    return {bx: 14, by: markY() - 48, bw: bw};
   }
   function cbarShown() {
     return !PRINTING && !!LY.fill && !!colorbarSpec();
@@ -9647,23 +10028,62 @@
      dBZ on top, so it is drawn turned a quarter: low on the left. The
      point says the scale runs on past its top rung. With no field bar up
      it takes the bar's own place. */
-  function radarBarRect() {
-    if (typeof PRINTING !== "undefined" && PRINTING) return null;
-    if (!(LY.radar && OV && OV.radar && OV.radar.key)) return null;
-    var g = cbarGeom(), bh = 12;
-    /* plate: 8 above the bar, the bar, ticks and title under it */
-    var ph = 8 + bh + 32;
-    var top = cbarShown() ? (g.by - 8) - 6 - ph : (g.by - 8);
+  /* One rung of the bottom stack: a plate of height ph whose floor is
+     `floor`, the bar 8 px in from its top with the ticks and title under
+     it. The stack is read upward -- the field's bar on the bottom, the
+     radar ladder over it, the cloud-top ramp over that -- so each rung
+     asks what is already below it. */
+  function barRung(floor, bh) {
+    var g = cbarGeom(), ph = 8 + bh + 32;
+    var top = floor - ph;
     return {bx: g.bx, by: top + 8, bw: g.bw, bh: bh, px: g.bx - 8, py: top,
             pw: g.bw + 16, ph: ph};
   }
+  /* the top of whatever the stack already holds -- the field's plate, or
+     the canvas floor the field's plate would have stood on */
+  function barFloor() {
+    return cbarShown() ? (cbarGeom().by - 8) - 6 : markY();
+  }
+  function radarBarRect() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return null;
+    if (!(LY.radar && OV && OV.radar && OV.radar.key)) return null;
+    return barRung(barFloor(), 12);
+  }
+  /* THE SANDWICH'S CLOUD-TOP RAMP, lying flat over the radar ladder --
+     the coldest tops on the right, the way the strip is baked (index 0 is
+     -110 C) and the way the radar bar beside it runs its own high end
+     right. */
+  function satBarRect() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return null;
+    if (!(LY.sat && OV && OV.sat && OV.sat.key)) return null;
+    var rb = radarBarRect();
+    return barRung(rb ? rb.py - 6 : barFloor(), 12);
+  }
+  function drawSatBar() {
+    var R = satBarRect();
+    /* BOTH ends point. The ramp is the span the sandwich tints and no
+       more -- there is colder sky than its top rung and warmer cloud than
+       its bottom one, and the map goes on painting both (the warm end
+       hands over to GeoColor) -- so neither end is the end of the
+       weather. The radar ladder points at its high end only: its low end
+       IS the floor, below which nothing is drawn at all. */
+    if (R) drawKeyBar(R, OV.sat.key, "Cloud-Top Temperature ("
+                      + (OV.sat.key.title || "\u00b0C") + ")", true);
+  }
   function drawRadarBar() {
     var R = radarBarRect();
-    if (!R) return;
-    var key = OV.radar.key, im = ovKeyImage(key);
+    if (R) drawKeyBar(R, OV.radar.key, "Radar Reflectivity ("
+                      + (OV.radar.key.title || "dBZ") + ")", false);
+  }
+  /* The drawing both bottom keys share: the baked strip turned a quarter,
+     a point on the high end when the key names an over color, the ticks
+     under it and the title under those. */
+  function drawKeyBar(R, key, title, pointLo) {
+    var im = ovKeyImage(key);
     if (!im) return;
     var bx = R.bx, by = R.by, bw = R.bw, bh = R.bh;
-    var tri = Math.round(bh * 0.9), x1 = bx + bw - tri, span = x1 - bx;
+    var tri = Math.round(bh * 0.9), x1 = bx + bw - tri;
+    var x0 = bx + (pointLo ? tri : 0), span = x1 - x0;
     ctx.save();
     ctx.fillStyle = TH ? hexA(TH.surface, 0.9) : "rgba(8,19,31,.9)";
     ctx.fillRect(R.px, R.py, R.pw, R.ph);
@@ -9688,11 +10108,29 @@
       catch (e) { /* a stub without the 9-argument form: the outline still points */ }
     }
     ctx.restore();
+    /* ...and the low end's point, the same way round: the key's under
+       colour where it names one, else the strip's LAST row stretched */
+    if (pointLo) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x0, by); ctx.lineTo(bx, by + bh / 2); ctx.lineTo(x0, by + bh);
+      ctx.closePath();
+      if (key.under) { ctx.fillStyle = key.under; ctx.fill(); }
+      else {
+        ctx.clip();
+        try {
+          ctx.drawImage(im, 0, (im.height || 2) - 1, im.width || 8, 1,
+                        bx, by, tri + 2, bh);
+        } catch (e) { /* a stub without the 9-argument form */ }
+      }
+      ctx.restore();
+    }
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.55)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(bx, by); ctx.lineTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2);
-    ctx.lineTo(x1, by + bh); ctx.lineTo(bx, by + bh);
+    ctx.moveTo(x0, by); ctx.lineTo(x1, by); ctx.lineTo(bx + bw, by + bh / 2);
+    ctx.lineTo(x1, by + bh); ctx.lineTo(x0, by + bh);
+    if (pointLo) ctx.lineTo(bx, by + bh / 2);
     ctx.closePath(); ctx.stroke();
     ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
     ctx.fillStyle = TH ? TH.text : "#e6e9f0";
@@ -9702,8 +10140,7 @@
       ctx.fillText(String(t[j][1]), x1 - t[j][0] * span, by + bh + 13);
     ctx.font = "bold 13px 'DejaVu Sans Mono',monospace";
     ctx.fillStyle = TH ? (TH.accent_bright || TH.accent) : "#aee6ff";
-    ctx.fillText("Radar Reflectivity (" + (key.title || "dBZ") + ")",
-                 bx + bw / 2, by + bh + 29);
+    ctx.fillText(title, bx + bw / 2, by + bh + 29);
     ctx.textAlign = "left";
     ctx.restore();
   }
@@ -10137,7 +10574,7 @@
   function flowUV(lon, lat) {
     for (var si = T.length - 1; si >= 0; si--) {
       var tt = T[si], e = tt.fex;
-      if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
+      if (!tt.nx || !tt.ny || !tt.u || !tt.v || tt.noflow) continue;
       if (!tileHas(e, lon, lat)) continue;
       var gx = (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1);
       var gy = tileRow(tt, e, lat);
@@ -10154,9 +10591,12 @@
      only where there is something to animate -- an absent switch, not a
      dead one, the rule the sector switch keeps. */
   function flowTiles() {
+    /* a page whose barbs are not a wind (a shear vector) has nothing to
+       animate: the air does not move that way */
+    if (META && META.flow === false) return 0;
     var n = 0;
     for (var i = 0; i < T.length; i++)
-      if (T[i].nx && T[i].ny && T[i].u && T[i].v) n++;
+      if (T[i].nx && T[i].ny && T[i].u && T[i].v && !T[i].noflow) n++;
     return n;
   }
 
@@ -10242,6 +10682,7 @@
       drawColorbar();
       drawOvKeys();
       drawRadarBar();
+      drawSatBar();
       drawWatermark();
       ctx = hold;
       FLOW.inkCam = FLOW.cam;
@@ -10519,6 +10960,7 @@
               /* the box under the cursor, off the SAME tile and node --
                  empty unless the Boxology switch has the bands drawn */
               bx: boxReadout(tt3, k),
+              blab: tt3.blab || "",
               name: tt3.name, source: tt3.source};
     }
     return null;
@@ -10661,6 +11103,7 @@
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    _rpPtr = [px, py];     /* where rpRehover asks, after a spin or a zoom */
     if (sketchMove(e, px, py)) return;   /* a live stroke owns the pointer */
     if (drag) {
       if (mode === "npolar" || mode === "spolar") {
@@ -10765,7 +11208,11 @@
     if (s.kt === s.kt) {
       var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
       if (dir < 0) dir += 360;
-      wind = "     " + s.kt.toFixed(0) + " kt" +
+      /* named when the page says what its barbs are -- a shear vector
+         must not read as the wind */
+      var blab = s.blab || (META && META.barbs) || "";
+      wind = "     " + (blab ? blab.replace(/\s*\(kt\)$/, "") + " " : "") +
+             s.kt.toFixed(0) + " kt" +
              "     " + dir.toFixed(0) + "°" +
              "     u " + (s.u * 1.943844).toFixed(0) +
              " / v " + (s.v * 1.943844).toFixed(0) + " kt";
@@ -10805,13 +11252,17 @@
   window.addEventListener("mouseup", function () {
     if (sketchUp()) { _skCursor(); return; }
     if (drag) {
-      drag = null; dragQuality = 1; motionCancel(); draw();
+      drag = null; dragQuality = 1; motionCancel();
+      if (_dragged) rpRehover();
+      draw();
       /* the spin has landed: draw the loop for where it landed, then hand
          the clock back */
       loopPrepare();
       loopResume();
     }
-    cv.style.cursor = "crosshair";
+    /* a click that did not move leaves the pointer on the report it
+       pressed, and the cursor should still say so */
+    cv.style.cursor = RP && RPHIT ? "pointer" : "crosshair";
   });
   /* THE PICK. A click on a system leaves its id where the launcher's poll
      will find it (FB_TAKE_PICK, below) and the Qt side aims every tropical
@@ -10871,6 +11322,14 @@
                           "  —  the rows now aim here";
         return;
       }
+    }
+    /* On a reports page a click on a dot reads it, and a click on ground
+       puts an open report card away, the way a click on open water does on
+       the storm page. */
+    if (!SG && RP && !_dragged) {
+      if (rpCardAt(px0, py0, e.clientX - r0.left, e.clientY - r0.top))
+        return;
+      gcardClose();
     }
     if (!SG || !(D.meta && D.meta.pick)) { _dragged = false; return; }
     var r = cv.getBoundingClientRect();
@@ -10978,6 +11437,17 @@
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    /* A REPORTS page answers with the report. It must not fall through to
+       the field branch below: that one queues an "explain this point" ask
+       only the Mesoanalysis pane ever collects, so on the damage globe the
+       readout sat on "explaining 33.6N 74.8W…" forever. */
+    if (RP || (D.meta && D.meta.reports_page)) {
+      if (rpCardAt(px, py, e.clientX - r.left, e.clientY - r.top)) return;
+      gcardClose();
+      hud.textContent = "click a report for everything the office " +
+                        "filed with it";
+      return;
+    }
     if (!SG) {
       /* A FIELD map has no drawn thing with a document behind it the way a
          storm or a SIGMET does -- so the point itself is the subject: every
@@ -11719,7 +12189,13 @@
                 '"></span>' + CAT[ci][2] + "</span>");
       keysEl.style.right = "auto";
       keysEl.style.left = "12px";
-      keysEl.style.top = "66px";
+      // Under the title PLATE, whatever height it settled on -- fixed at
+      // 66px, this sat right below the old two-row plate and started
+      // drawing through the valid time and brand rows the day those grew
+      // it taller (Evan, 2026-09-22: the html products "look sloppy" next
+      // to the chart-style Minimal header). #tl's own box, not a guess.
+      var tlEl = document.getElementById("tl");
+      keysEl.style.top = (tlEl.offsetTop + tlEl.offsetHeight + 6) + "px";
       keysEl.style.bottom = "auto";
       keysEl.style.maxWidth = "330px";
       keysEl.style.textAlign = "left";
@@ -11786,7 +12262,20 @@
      one time off the other. Only the layers actually SWITCHED ON get a
      stamp: an overlay nobody asked for is not a caveat. */
   function ovStamp() {
-    if (!OV) return "";
+    /* The morning's gauges are the one layer here that is not a live
+       overlay (they ride in the surface tile), so they are credited before
+       the no-overlay bail-out: CoCoRaHS asks to be named wherever its
+       observers' numbers are shown, and the line says which morning. */
+    var gcred = "";
+    if (gaugesShown()) {
+      for (var gti = 0; gti < T.length; gti++)
+        if (T[gti].gmeta && T[gti].gauges && T[gti].gauges.length) {
+          gcred = "CoCoRaHS + ASOS gauges, 24 h to 12Z " +
+                  (T[gti].gmeta.day || "");
+          break;
+        }
+    }
+    if (!OV) return gcred ? "<br>" + hEsc(gcred) : "";
     var bits = [];
     /* through ovValid, not the layer's own stamp: while the loop plays,
        what is on the map is the active FRAME, and its time is the one the
@@ -11834,6 +12323,7 @@
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
+    if (gcred) bits.push(gcred);
     /* plain words, but the valid strings in them are the overlay wire's,
        and setKeys sets this line as markup */
     return bits.length ? "<br>" + bits.map(hEsc).join(" · ") : "";
@@ -11886,19 +12376,31 @@
                    || "#aee6ff";
       var muted = (typeof TH === "object" && TH && TH.muted) || "#7f97ad";
       x.textBaseline = "top";
-      /* the title block, left */
+      /* the title block, left -- every row the screen's #tl carries: the
+         title, the source line, the valid time and the credit (Evan,
+         2026-09-22: "Chart by Evan J. Lane · FROSTBYTE" belongs on every
+         product; this copy used to stop after the source line, so a raw
+         capture was the one picture of the page without it) */
       var t1 = (document.getElementById("title") || {}).textContent || "";
-      var t2 = (document.getElementById("sub") || {}).textContent || "";
-      x.font = f1; var w1 = x.measureText(t1).width;
-      x.font = f2; var w2 = x.measureText(t2).width;
+      var rows = [], ids = ["sub", "valid", "brand"], ri;
+      for (ri = 0; ri < ids.length; ri++) {
+        var rt = ((document.getElementById(ids[ri]) || {}).textContent
+                  || "").trim();
+        if (rt) { rows.push(rt); }
+      }
+      x.font = f1; var w1 = x.measureText(t1).width, w2 = 0;
+      x.font = f2;
+      for (ri = 0; ri < rows.length; ri++) {
+        w2 = Math.max(w2, x.measureText(rows[ri]).width);
+      }
       var bw = Math.max(w1, w2) + pad * 2;
-      var bh = padY * 2 + 17 * s + (t2 ? 13 * s : 0);
+      var bh = padY * 2 + 17 * s + rows.length * 13 * s;
       plate(12 * s, top, bw, bh);
       x.font = f1; x.fillStyle = accent;
       x.fillText(t1, 12 * s + pad, top + padY);
-      if (t2) {
-        x.font = f2; x.fillStyle = muted;
-        x.fillText(t2, 12 * s + pad, top + padY + 17 * s);
+      x.font = f2; x.fillStyle = muted;
+      for (ri = 0; ri < rows.length; ri++) {
+        x.fillText(rows[ri], 12 * s + pad, top + padY + 17 * s + ri * 13 * s);
       }
       /* the key -- the meteorological half of #keys, whichever one this
          page is wearing.
@@ -11992,6 +12494,7 @@
         png: png,
         title: (document.getElementById("title") || {}).textContent || "",
         sub: (document.getElementById("sub") || {}).textContent || "",
+        valid: (document.getElementById("valid") || {}).textContent || "",
         spec: LY.fill ? colorbarSpec() : null,
         keys: keys, kind: kind,
         theme: TH || null,
@@ -12030,8 +12533,31 @@
     if (cv.width === Math.round(Math.max(1, Math.round(_r.width)) * _d) &&
         cv.height === Math.round(Math.max(1, Math.round(_r.height)) * _d))
       return;
+    /* A BOX OF NOTHING IS NOT A BOX. A pane that is hidden -- the tab
+       switched away from, a globe widget in flight between two hosts --
+       reports a 0x0 canvas, and FB.fit would answer that with a 1x1
+       backing store: the camera refits to a single pixel, and the box
+       that comes back when the reader returns refits it AGAIN, from the
+       marble, so a zoomed-in view came back zoomed all the way out
+       (Evan, 2026-09-22: "always zoomed out"). Nothing can be drawn into
+       no pixels anyway, and the observer fires again the moment the
+       element HAS a box, which is when the refit belongs. */
+    if (_r.width < 2 || _r.height < 2) return;
     rackTopSoon();          /* the key plate rewraps; the rack follows it */
-    if (mode !== "flat") { FB.fit(cv); fitOrtho(); draw(); return; }
+    if (mode !== "flat") {
+      /* KEEP THE ZOOM ACROSS A RESIZE. The flat branch below has always
+         kept its span; the sphere refitted to the whole planet instead,
+         so every pane resize -- a splitter drag, a pop-out, the widget
+         being rehomed between tabs -- threw away a zoom the reader
+         chose. The zoom is held as a RATIO to the fitted radius, which
+         is the one number that means the same thing in both boxes. */
+      var _z = (cv.width > 2 && cv.height > 2)
+                 ? O.R / Math.max(1, orthoFitR())   /* a real old box */
+                 : 1;                               /* a 1x1 boot store */
+      FB.fit(cv); BOTTOM_PX = bottomChromePx(); fitOrtho();
+      if (_z > 1.0005) O.R = Math.max(orthoFitR(), O.R * _z);
+      draw(); return;
+    }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
     FB.fit(cv);
@@ -12039,6 +12565,31 @@
     view = {lon0: cx - dlon / 2, lon1: cx + dlon / 2,
             lat0: cy - dlat / 2, lat1: cy + dlat / 2};
     draw();
+  });
+
+  /* ---- BACK FROM BEHIND ANOTHER TAB ----------------------------------
+     A canvas is not a picture the window keeps: it is a backing store the
+     compositor owns, and a page Chromium has marked hidden -- which is
+     what a QWebEngineView gets the moment its tab is switched away from,
+     or while it is being reparented from one host to another -- may come
+     back with that store empty. The chrome is DOM and returns intact; the
+     globe, the colorbars and the keys are all canvas, so what the reader
+     saw was a black pane wearing its own furniture, and it stayed black
+     until some event -- a click, a drag -- happened to redraw it (Evan,
+     2026-09-22: "randomly turn into a black screen, and you have to click
+     on the screen to get the globe back").
+
+     So draw on the way back in. Twice, a frame apart: the first repaint
+     can land before the widget's new surface is live, and the second one
+     is the cheap insurance that it is not the last word. Neither touches
+     the camera -- coming back from another tab is not a resize. */
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) return;
+    function repaint() { try { draw(); } catch (e) { /* no payload yet */ } }
+    if (typeof requestAnimationFrame === "function")
+      requestAnimationFrame(function () { requestAnimationFrame(repaint); });
+    repaint();
+    setTimeout(repaint, 120);
   });
   /* ---- load: first boot and every product swap ------------------------
      `first` fits the camera; a swap keeps whatever stand the user has --
@@ -12062,10 +12613,15 @@
     RPHAZ = (D.meta && D.meta.hazards) || [];
     RPMAG = (D.meta && D.meta.mag_units) || {};
     RPEF = (D.meta && D.meta.ef_colors) || {};
-    /* RPHIT points into the OUTGOING payload. Kept across a swap it can
-       never match again, so the armed ring would simply stop appearing
-       until the pointer moved -- the same trap PICK is cleared for. */
+    /* RPHIT points into the OUTGOING payload, so it is carried across by
+       KEY. Clearing it -- what this did first, the same way PICK is
+       cleared -- took the ring off a dot the pointer was still resting on
+       every time a rebuild landed, which is every twelve minutes on a
+       rolling window and once more when the surveys fold in. */
+    var rpHeld = RPHIT ? rpKey(RPHIT) : null;
     RPHIT = null;
+    for (var rpi = 0; rpHeld && RP && rpi < RP.length; rpi++)
+      if (rpKey(RP[rpi]) === rpHeld) { RPHIT = RP[rpi]; break; }
     /* PICK points at an object from the OUTGOING payload; kept across a
        swap it can never match again, so the armed ring would just stop
        appearing until the pointer moved. */

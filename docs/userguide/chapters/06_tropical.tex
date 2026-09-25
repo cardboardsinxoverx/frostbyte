@@ -65,15 +65,20 @@ so neither is the authority.
 \begin{optbox}[Environment layers on the globe]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \emph{Ocean} & Sea-surface temperature with $2\degree$C isotherms and the $26\degree$C threshold flagged---the line below which a tropical cyclone has little to work with.\\
-\emph{Shear} & Deep-layer and mid-level shear, on the favorability ladder the intensity diagnostics use.\\
-\emph{Steering} & The deep-layer steering flow.\\
+\emph{Shear} & Deep-layer ($200$--$850$\,mb) and mid-level ($500$--$850$\,mb) shear, on the favorability ladder the intensity diagnostics use, with the shear vector drawn as barbs and each live system's own circulation taken out (Section~\ref{sec:devortex}).\\
+\emph{Steering} & The deep-layer steering flow, as the $850$--$200$\,mb mean wind, with barbs.\\
 \emph{Moisture} & Total precipitable water and 700\,mb relative humidity.\\
-\emph{Spin and outflow} & 850\,mb vorticity and the 200\,mb outflow layer.\\
+\emph{Spin and outflow} & 850\,mb vorticity under the 850\,mb wind, and the 200\,mb outflow layer under the 200\,mb wind.\\
 \emph{Pressure} & MSLP, drawn with the same 4\,mb isobars the charts use.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
+A shear barb is not a wind, and the globe treats it that way: the hover readout names the
+vector as $200$--$850$\,mb (or $500$--$850$\,mb) shear, and the animated wind never picks
+it up. The steering flow and the $850$ and $200$\,mb winds are moving air, so they do
+animate.
+
 The wind-radii ladder is drawn as a filled envelope rather than three thin rings---$34$\,kt
 in yellow, $50$\,kt in orange, $64$\,kt in red---so the asymmetry reads at a glance instead
 of having to be traced quadrant by quadrant.
@@ -98,11 +103,27 @@ lands.
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Storm tracker} & Every live system's spaghetti run, which also draws its cone. Rebuilt after $3$\,h.\\
 \textbf{Shear trend}   & Every live system's shear-history plot. $6$\,h.\\
-\textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. $6$\,h.\\
-\textbf{AI discussion} & Every system but the invests, and only when an AI engine is ready: an invest has no official forecast to reason about, so it gets the tracker, the shear trend and recon but never a discussion. $12$\,h---twice a day per storm, because every run is billed.\\
+\textbf{Shear forecast} & Every live system's \menu{Vertical Shear Forecast} (Section~\ref{sec:shearfcst}). $6$\,h, on the model cycle like the trend.\\
+\textbf{Microwave passes} & Every live system's newest passes, drawn by FrostByte into the cache the Satellite page's \menu{FrostByte Microwave} gallery reads (Section~\ref{sec:tcmicrowave}). Hourly.\\
+\textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. \textbf{$20$\,min while an aircraft is on station}, $6$\,h once nothing is flying.\\
+\textbf{AI discussion} & \textbf{Not queued.} A discussion is written only when you ask for one, from the \menu{TC Discussion} row (Section~\ref{sec:tcdisc}). Each run loads the local model, which holds $15$--$18$\,GB while it works, and a queue of them spread between the other storm products kept it loaded for most of the session.\\
 \textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
 \end{tabularx}
 \end{optbox}
+
+\begin{findbox}
+\textbf{Why recon has a clock of its own.} Every other row here reads something that is
+\emph{reissued}---an advisory, a model cycle, a daily analysis---so a window measured in
+hours asks the right question: is there a newer one out yet? A recon mission is not
+reissued. HDOB is \emph{appended to} while the aircraft flies, so the same mission number
+keeps growing and a six-hour hold meant the plot on disk could be hours behind the
+airplane. Measured live on one afternoon's POLO: the plot had been drawn from HDOB~$16$,
+through $1816$Z, while the same aircraft was transmitting HDOB~$42$ through $2246$Z---four
+and a half hours of the pattern missing, including every eyewall pass and the $889.2$\,hPa
+fix, which is the part you open the plot for. So recon refreshes on twenty minutes while an
+aircraft is on station, and falls back to six hours only once there is nothing flying to
+follow.
+\end{findbox}
 
 \noindent
 Named systems are worked before invests, strongest first, and every row of one storm is
@@ -120,10 +141,9 @@ full window; a failure, or a build cut short by closing the app, holds it for
 \textbf{45~minutes}, long enough that relaunching does not re-fire it and short enough that
 a dropped connection costs one cycle rather than half a day.
 
-The storm tracker and the AI discussion answer to a third test, because they quote the
-bulletin rather than the data under it. Each leaves a stamp beside itself naming the
-advisory it was built from, and once NHC or CPHC has a newer advisory out, that product is
-rebuilt however new its file is. Only the advisory number counts, so an intermediate
+The storm tracker answers to a third test, because it quotes the bulletin rather than the
+data under it. It leaves a stamp beside itself naming the advisory it was built from, and
+once NHC or CPHC has a newer advisory out, the tracker is rebuilt however new its file is. Only the advisory number counts, so an intermediate
 advisory such as \texttt{5A}---which does not reissue the forecast track---does not send
 the tracker round again. A product that cannot reach the new advisory yet retries on the
 same 45-minute leash rather than continuously. JTWC numbers warnings rather than
@@ -132,7 +152,7 @@ file-age rule.
 
 \subsection{Your own runs are credited}
 
-A tracker, shear-trend, recon, discussion or basin run you start yourself is booked against
+A tracker, shear-trend, shear-forecast, recon or basin run you start yourself is booked against
 the queue the moment it launches, so the queue will not start a second copy while you are
 waiting on yours. When it finishes it is crossed off for that product's full window; if it
 failed, the queue picks it up again in 45~minutes. The credit is for the exact product, not
@@ -223,8 +243,8 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 
 \begin{optbox}[Tropical diagnostics]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{TC Diagnostics} & Intensity-consensus and shear-trend plots---the satellite estimators (ADT, SATCON) against best track, and the shear history.\\
-\menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines.\\
+\menu{TC Diagnostics} & Intensity-consensus and shear plots---the satellite estimators (ADT, SATCON) against best track, the shear history, and the shear forecast ahead of the storm.\\
+\menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines, with each live system's own circulation taken out.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
 \menu{Tropical Models} & High-resolution hurricane-model (HAFS) fields for a chosen storm---a page of its own, next section.\\
@@ -245,6 +265,96 @@ box for you---this is the right map to pick an ocean point on, and the Hydrology
 CONUS river frame.
 \end{tipbox}
 
+\subsection{Vertical Shear Forecast}
+\label{sec:shearfcst}
+
+The shear trend looks back: it reads the GFS analysis at every past best-track fix.
+\menu{Vertical Shear Forecast}, on the \menu{TC Diagnostics} row, is its forward half:
+$200$--$850$\,hPa shear every $12$\,h out to $120$\,h, so whether the shear is coming or
+going reads off one chart. Four sources share it---SHIPS, GFS, ECMWF IFS and ECMWF
+AIFS---each with a strip of its own showing which way the shear is heading. SHIPS is the
+shear NHC fed its own intensity forecast, so it appears in the Atlantic and East/Central
+Pacific only; its \texttt{SHEAR DIR} is a from-direction and is turned round to the heading
+the strip draws. The three model lines are averaged over the same $180$--$420$\,nmi ring
+the trend uses, so they differ only in their forecasts; SHIPS keeps its own averaging and is
+labeled as NHC's.
+
+Every source is read along \textbf{one} track: NHC's official forecast, JTWC's warning
+track in its basins, and a consensus or model tracker for an invest. A gap between two
+lines is therefore a difference in the forecast environment, not in where each model put
+the storm. Each model's newest cycle at or before the track's start time is used. The
+auto-build makes the chart for every live system (Section~\ref{sec:tropauto}).
+
+For the map view of the same question, the \menu{Charts} page carries
+\menu{200-850 mb Deep-Layer Shear} under a \menu{Tropical} group on the \menu{Forecast}
+card, for every global model, and on the \menu{Analysis} card at the analysis hour
+(Section~\ref{sec:products}). It is offered on every region but CONUS, where the Blend
+leads with the HRRR and the HRRR stops at $500$\,mb.
+
+\subsection{Shear with the storm taken out}
+\label{sec:devortex}
+
+Raw $200$--$850$\,hPa shear around a mature hurricane is mostly the hurricane: the cyclone
+at $850$ under its own outflow anticyclone at $200$ makes a difference vector that turns
+round the eye. On Polo at $135$\,kt (24~September, 12Z) GFS read $46$\,kt from
+$345\degree$ at the center, where SHIPS had $8$\,kt from $110\degree$. The map was drawing
+the storm, not the shear on it.
+
+FrostByte's shear maps now take each live system's own circulation out before they draw.
+The storm is first re-centered on the model's $850$\,mb vorticity maximum near the given
+position, because a model's vortex is rarely exactly on the fix. Inside $500$\,km of that
+center the field becomes its mean over the $180$--$420$\,nmi ring---the environmental
+shear, where the symmetric vortex cancels---and it blends back to the raw field by
+$650$\,km. Nothing farther out changes. Treated this way, Polo read $7.7$\,kt easterly.
+
+\begin{optbox}[Where the storm is taken out]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Storm globe}      & The \emph{Shear} layer's deep-layer and mid-level fields, around every system on the globe.\\
+\textbf{Charts}           & \menu{200-850 mb Deep-Layer Shear}, with each storm placed on its official forecast track at the frame's valid time. The colorbar label ends \emph{storm circulations removed (500 km)}.\\
+\textbf{Wind Shear}       & The Atlantic, East Pacific and West Pacific basin maps. The byline carries \emph{Storm circulations removed (500 km)}.\\
+\textbf{Shear close-up}   & The storm-centered shear map that comes with every Storm Tracker spaghetti run, with the same byline.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A chart without that note is the raw field: no live system fell on it, or the storm list
+could not be read, and the map is drawn as it always was rather than not at all.
+
+\section{Microwave passes for a storm}
+\label{sec:tcmicrowave}
+
+Microwave is how you see the core through the cirrus, and the Satellite page's storm
+floater now has two sources of it that split the work rather than repeat it. The page
+itself---the pass gallery, the age dots, the product menus---is described in
+Section~\ref{sec:satmicrowave}; this is what to expect from it for a storm.
+
+\begin{optbox}[Two microwave birds]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{FrostByte Microwave} & FrostByte's own passes, drawn from the satellites' brightness temperatures in the house look. ATMS on NOAA-20, NOAA-21 and Suomi-NPP needs no account; the conical imagers (GMI, AMSR3, WSF-M's MWI, SSMIS) and MHS need a free NASA PPS registration (Chapter~\ref{ch:settings}), and they are where the $89$ and $37$\,GHz PCTs and color composites come from. ASCAT winds are on the same menu.\\
+\menu{Passive Microwave (NRL TC)} & NRL's finished pictures, minus whatever FrostByte already draws for the storm. What it keeps is what FrostByte does not make.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A storm gets its passes from the auto-build's \textbf{Microwave passes} row
+(Section~\ref{sec:tropauto}), hourly for every live system. It predicts each satellite's
+passes from its orbit and keeps one only if the storm's core was inside the swath at the
+moment of the pass---measured against where the storm was then, not where it was in the
+middle of the search window, so a pass that only clipped the storm's old position is
+dropped. The passes it keeps are drawn into the cache the gallery reads, so the FrostByte
+Microwave bird opens on pictures that already exist. It draws ahead the products that bird
+opens on---$89$, $165$ and $37$\,GHz, the $89$\,GHz PCT, the $37$\,GHz color composite and
+ASCAT---and anything else draws when you pick it. A pass that has not reached NOAA's bucket
+yet (Suomi-NPP runs about $50$ minutes late) is not written off; the next hour picks it up.
+A storm no ATMS pass has seen yet is reported as exactly that on the \uikey{Auto} status,
+not as a failed build.
+
+Without a PPS registration, expect ATMS only: three birds that between them cross a storm
+every few hours, but no PCTs and no color composites. With one, the imagers fill in those
+products and NRL's gallery stops carrying its own copies of them. ASCAT is sharpest with the
+EUMETSAT key: $12.5$\,km from the EUMETSAT Data Store, against about $37$\,km from NOAA
+CoastWatch without it, and the chart's header says which one you are looking at.
+
 \section{Tropical Models}
 \label{sec:tropmodels}
 
@@ -262,6 +372,18 @@ the hour grid, the timer bar and the keys all work as they do there.
 \menu{Imagery and section} & Simulated infrared; a west--east cross section through the storm.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+The red star is the model's own storm, keyed \emph{Model storm center (min SLP)}. Every
+product fetches the model's MSLP for it, the upper-air ones included, so the star and the
+map center sit on the model's surface low rather than on the current official fix. A frame
+drawn from an older download with no MSLP in it falls back to the lowest $850$, $700$ or
+$500$\,mb height and says which in its key. The star is kept small so it does not hide the
+$850$ and $700$\,mb centers beside it, which is where the vortex tilt shows. A fill with no
+ceiling---the $10$\,m and $850$\,mb winds, reflectivity, vorticity, precipitable water,
+$\theta_e$, CAPE---ends its colorbar in a point filled with the color used past the top of
+the scale (wind beyond the Category~5 threshold is magenta), so an off-scale value never
+passes for the last bin.
 
 \noindent
 A rota of its own renders the storm on the page in the background: the product on screen
@@ -311,6 +433,19 @@ The \menu{Aircraft Recon} card decodes Hurricane Hunter data. Choose a basin and
 pick a product, and use \uikey{Planned} or \uikey{Check Active} to find the latest
 missions. It plots high-density observations (HDOB) as maps and time series, and decodes
 dropsondes into skew-$T$ profiles.
+
+\textbf{Close-in Recent Obs} is the aircraft's last thirty minutes up close. The track map
+keeps one barb in ten so a whole pattern fits; the close-in draws one a minute and tags
+each with the extrapolated surface pressure from the same ob (the D-value above
+$550$\,hPa), so the fall, the bottom and the rise of a center crossing read straight off
+the chart. The lowest pressure in the window is boxed in red, the peak flight-level wind
+is called out in its own color, and the aircraft's present position, track and ground
+speed sit at the head of the line with the range and bearing to the newest vortex fix in
+the stats box. A strip chart under the map runs the same half hour as wind and pressure
+against time. The auto-build refreshes it with the map and series every twenty minutes
+while an aircraft is on station; once the aircraft has left station the window ends at its
+last on-station ob, so an archived flight shows the final pass rather than the descent
+into base. \texttt{--closeup-minutes} on the command line widens or narrows the window.
 
 \shot[0.9]{recon.png}{Decoded dropsonde soundings from a reconnaissance mission---the
 vertical temperature, moisture, and wind structure through the storm.}{fig:recon}
@@ -372,7 +507,7 @@ line to frame every observation including the ferry.
 
 \section{Basin outlook}
 
-The \menu{Trop Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
+The \menu{Tropical Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
 probabilities and areas of interest for the chosen basin (Atlantic, East Pacific, or West
 Pacific).
 
@@ -393,6 +528,7 @@ so an alert is only drawn when it is the one the current bulletin points to, it 
 same disturbance, and its time has not run out.
 
 \section{TC discussion}
+\label{sec:tcdisc}
 
 The \menu{TC Discussion} row writes the reasoning \emph{behind} the cone: model spread by
 forecast hour, which guidance sits left or right of the official track, what the intensity
@@ -424,11 +560,20 @@ track-only aid, and the two products must not quote different suites for the sam
 Both satellite reads default on and cost an image fetch and a vision call each. Turn
 \uikey{Microwave} off for a weak or disorganized system---with no eyewall to find it spends
 the call to learn nothing---but \uikey{Infrared} is worth keeping on regardless, since
-pattern and trend still read fine on a storm with no core. Both require an API key: vision
-is Claude-only, and no local model can read an image. The microwave read counts the
-sounder passes as well as the conical imagers, so a recent NOAA-20/21 ATMS $89$\,GHz swath
-is used rather than passed over in favor of a composite half a day older---at that
-footprint it can say whether a secondary ring is there, not measure the moat.
+pattern and trend still read fine on a storm with no core. Since $0.5.7$ a satellite read can
+be done \textbf{locally}: with a vision-capable local model installed (Gemma~4 or
+Qwen3-VL---see Chapter~\ref{ch:settings}) \menu{--engine local} reads the imagery itself
+instead of quietly ignoring the setting and calling Claude. Without one, vision still needs
+an API key. Claude remains the more reliable reader of the two.
+
+The microwave read counts the sounder passes as well as the conical imagers, so a recent
+NOAA-20/21 ATMS $89$\,GHz swath is used rather than passed over in favor of a composite half
+a day older---at that footprint it can say whether a secondary ring is there, not measure
+the moat. It will not, however, \emph{pair} a sounder against an imager and call the
+difference a change in the storm: an ATMS $89$V beside a GMI color-$89$ once read as an eye
+that had vanished, when what changed was the footprint. A clean, fresh pass is also no
+longer dropped in favour of an older pairing. And when a read fails, the card says the AI
+call failed---it no longer blames the satellite for it.
 
 \subsection{The words are yours to change}
 

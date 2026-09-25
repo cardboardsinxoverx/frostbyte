@@ -4,32 +4,48 @@
 Where maps show one moment over a wide area, these charts show one \emph{place} over time.
 
 \begin{findbox}
-\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Meteograms} and
-\menu{Windrose} sub-tabs.
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Aviation}
+sub-tab \; $\rightarrow$ \; the \menu{Station Time Series} section. All four live
+there because all four answer the same question---one station, along the clock---and
+because the map beside them is the one that knows where the stations are.
 \end{findbox}
 
 \section{Meteograms}
 
-A meteogram is a time series of the weather at a point. The \menu{Meteograms} sub-tab has
-three:
+A meteogram is a time series of the weather at a point. The \menu{Station Time Series}
+section has three:
 
 \begin{optbox}[Meteogram types]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{Meteogram}    & Observed conditions at a station over the recent past---temperature, dewpoint, wind, pressure, sky, and precipitation.\\
-\menu{Fcst Meteo}   & The model-forecast meteogram at a point, stepping through the run.\\
-\menu{Ens Plume}    & The GEFS ensemble plume: every member's forecast for the point, with the spread envelope, the mean, and the climatological normal band.\\
+\menu{Forecast Meteogram} & The model-forecast meteogram at a point, stepping through the run.\\
+\menu{Ensemble Plume} & The ensemble plume: every member's forecast for the point, with the spread envelope, the mean, and the climatological normal band. The row's \menu{Ensemble} picker chooses whose members: \menu{GEFS} (31 members, $0.5\degree$), \menu{ECMWF ENS} (the IFS's 50 members, $0.25\degree$) or \menu{AIFS ENS} (ECMWF's machine-learned ensemble, control plus 50).\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
 Enter an ICAO or click a spot on the map-picker, and \uikey{Run}.
 
+\subsection*{The ECMWF plumes}
+
+The two ECMWF plumes draw the GEFS plume's panels in its look, over the same climatology
+band: every member's temperature, wind, run-total precipitation and MSLP, with the
+10--90\% and 25--75\% envelopes and the mean over the spaghetti, and on \menu{AIFS ENS}
+the control dashed. There is no dewpoint or CAPE panel, and the reason is cost. ECMWF's
+open data has no piece smaller than a member's whole global field, so a plume downloads
+every member's field at every step it draws---about 3\,GB for 0--240 hours at 12-hourly.
+That is why a lone number in \menu{Hours} steps 12-hourly on these two rather than
+6-hourly as on the GEFS; a range with a step (\texttt{0-360/12}) works as it does there.
+Each member is boiled down to its values at the point and dropped before the next is
+read, and those values are kept for two days, so a second plume at the same point, or a
+longer one, fetches only the steps it has not already seen.
+
 \shot[0.72]{meteogram.png}{A meteogram---each stacked panel is one variable through time
 for a single station.}{fig:meteogram}
 
 \shot[0.6]{meteogram_marine.png}{The marine cousin: a GFS-Wave point forecast (from the
 Tropical sub-tab's \menu{Waves / Swell} card)---combined seas, swell and wind-sea split,
-periods, and swell direction through time. The \menu{Ens Plume} meteogram instead draws
+periods, and swell direction through time. The \menu{Ensemble Plume} instead draws
 all 31 GEFS members so you can read the forecast uncertainty directly.}{fig:plume}
 
 \section{The impacts band}
@@ -71,7 +87,7 @@ never shows it.
 
 \section{Wind rose}
 
-The \menu{Windrose} sub-tab summarizes wind climatology at a station: a polar histogram
+The \menu{Wind Rose} block summarizes wind climatology at a station: a polar histogram
 showing how often the wind blows from each direction, and how strong it is, with the calm
 percentage in the center.
 

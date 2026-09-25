@@ -16,8 +16,26 @@ import types
 import pytest
 
 import conftest
+import fb_sources
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The test modules named below live in the source folders now, not beside this
+# file. Resolving by name rather than hardcoding a folder keeps the lists
+# readable AND keeps a missing file loud: _find returns None and the case
+# fails, instead of the skip-on-missing that would let the suite shrink in
+# silence -- which is the exact failure this module exists to catch.
+_SEARCH = [HERE] + [os.path.join(HERE, f) for f in fb_sources.FOLDERS] \
+          + [os.path.join(HERE, "state_maps")]
+
+
+def _find(name):
+    """Absolute path of a test file, wherever in the tree it sits."""
+    for d in _SEARCH:
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
 
 # Real pytest modules that must keep being collected. test_tc_ace.py holds only
 # unittest.TestCase classes with names that do not start with Test.
@@ -35,23 +53,21 @@ IGNORED = ["test_surge.py", "test_tc_impacts.py", "test_cape.py",
 # under their __main__ guard.
 CHECK_SCRIPTS = IGNORED + ["test_composites.py", "test_li.py",
                            "test_kinematics.py", "test_shortwave_axes.py",
-                           os.path.join("state maps", "test_city_cards.py")]
+                           os.path.join("state_maps", "test_city_cards.py")]
 
 
 @pytest.mark.parametrize("name", COLLECTED)
 def test_real_test_modules_are_collected(name):
-    path = os.path.join(HERE, name)
-    if not os.path.exists(path):
-        pytest.skip(f"{name} is not in this checkout")
+    path = _find(name)
+    assert path, f"{name} is not anywhere in the tree"
     assert conftest._collectable(path), \
         f"{name} would be skipped — the suite is silently shrinking"
 
 
 @pytest.mark.parametrize("name", IGNORED)
 def test_check_scripts_are_not_collected(name):
-    path = os.path.join(HERE, name)
-    if not os.path.exists(path):
-        pytest.skip(f"{name} is not in this checkout")
+    path = _find(name)
+    assert path, f"{name} is not anywhere in the tree"
     assert not conftest._collectable(path), \
         f"{name} exits at import — collecting it aborts the whole session"
 
@@ -137,15 +153,14 @@ def test_a_plain_class_not_named_test_is_still_not_a_test(tmp_path):
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("name", CHECK_SCRIPTS)
 def test_check_scripts_run_as_items(name):
-    path = os.path.join(HERE, name)
-    if not os.path.exists(path):
-        pytest.skip(f"{name} is not in this checkout")
+    path = _find(os.path.basename(name))
+    assert path, f"{name} is not anywhere in the tree"
     assert conftest._is_check_script(path), \
         f"{name} exits with a status but would not run as a check-script item"
 
 
 def test_a_main_guard_exit_makes_a_check_script(tmp_path):
-    """test_shortwave_axes.py and state maps/test_city_cards.py report only
+    """test_shortwave_axes.py and state_maps/test_city_cards.py report only
     under their __main__ guard; that is still a pass/fail exit status."""
     path = tmp_path / "test_sample.py"
     path.write_text("import sys\n"
@@ -167,7 +182,7 @@ def test_a_script_that_can_only_pass_is_left_out(tmp_path):
                     "    test()\n", encoding="utf-8")
     assert not conftest._collectable(str(path))
     assert not conftest._is_check_script(str(path))
-    crtm = os.path.join(HERE, "test_crtm_fix.py")
+    crtm = os.path.join(HERE, "tools", "test_crtm_fix.py")
     if os.path.exists(crtm):
         assert not conftest._is_check_script(crtm)
 
@@ -298,18 +313,19 @@ def _recording_check_modules():
     tally. Discovered, so the next module written in that style is held to the
     same rule the day it lands."""
     found = []
-    for name in sorted(os.listdir(HERE)):
-        path = os.path.join(HERE, name)
-        if not (name.startswith("test_") and name.endswith(".py")):
-            continue
-        if not conftest._collectable(path):
-            continue
-        tree = ast.parse(open(path, encoding="utf-8").read())
-        for node in tree.body:
-            if (isinstance(node, ast.FunctionDef) and node.name == "check"
-                    and "_RESULTS" in ast.unparse(node)):
-                found.append(name[:-3])
-    return found
+    for d in _SEARCH:
+        for name in sorted(os.listdir(d)):
+            path = os.path.join(d, name)
+            if not (name.startswith("test_") and name.endswith(".py")):
+                continue
+            if not conftest._collectable(path):
+                continue
+            tree = ast.parse(open(path, encoding="utf-8").read())
+            for node in tree.body:
+                if (isinstance(node, ast.FunctionDef) and node.name == "check"
+                        and "_RESULTS" in ast.unparse(node)):
+                    found.append(name[:-3])
+    return sorted(set(found))
 
 
 RECORDING = _recording_check_modules()

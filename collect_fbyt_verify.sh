@@ -48,7 +48,7 @@ fi
 # Only the lock holder rotates: before the flock, an overlapping cron fire
 # copy-truncated the log under the run still writing it, then found the lock
 # held and left, losing that run's lines between the copy and the truncate.
-"$PY" "$PROJ/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
+"$PY" "$PROJ/core/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
 
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
 echo "==== $STAMP  collect args=[${ARGS[*]:-auto}] ====" >> "$LOG"
@@ -69,7 +69,7 @@ else
     echo "  resource cap unavailable (no user systemd bus) — running uncapped" >> "$LOG"
 fi
 
-"${CAP[@]}" "$PY" fbyt_verify.py collect "${ARGS[@]}" >> "$LOG" 2>&1
+"${CAP[@]}" "$PY" tropical/fbyt_verify.py collect "${ARGS[@]}" >> "$LOG" 2>&1
 RC=$?
 if [ "$RC" -eq 0 ]; then
     echo "  collect OK" >> "$LOG"
@@ -85,5 +85,5 @@ fi
 # against. refresh walks the BANK instead, so finished storms keep their truth current.
 # One b-deck GET per banked storm, no model run, so it is cheap enough to ride along
 # on every cycle. Runs regardless of whether collect found anything.
-"$PY" fbyt_verify.py refresh >> "$LOG" 2>&1 || echo "  refresh: failed (non-fatal)" >> "$LOG"
+"$PY" tropical/fbyt_verify.py refresh >> "$LOG" 2>&1 || echo "  refresh: failed (non-fatal)" >> "$LOG"
 exit 0

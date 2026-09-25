@@ -28,7 +28,15 @@ import re
 
 import pytest
 
+import fb_sources
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The scripts are spread across the source folders now, and each one names the
+# engine it reads as a MODULE (_fb_sources.source("weather_maps")) rather than
+# as a bare filename that only resolved from the right directory.
+_SEARCH = [HERE] + [os.path.join(HERE, f) for f in fb_sources.FOLDERS] \
+          + [os.path.join(HERE, "state_maps")]
 
 # The scripts that lift code out of another file by regex, and the file each
 # one reads. Discovered rather than hardcoded so a sixth script is covered the
@@ -38,21 +46,28 @@ EXTRACT_RE = re.compile(r"re\.search\(\s*rf?['\"]\^")
 
 def _extract_scripts():
     found = []
-    for name in sorted(os.listdir(HERE)):
-        if not (name.startswith("test_") and name.endswith(".py")):
-            continue
-        if name == os.path.basename(__file__):
-            continue
-        path = os.path.join(HERE, name)
-        try:
-            text = open(path, encoding="utf-8", errors="replace").read()
-        except OSError:
-            continue
-        if not EXTRACT_RE.search(text):
-            continue
-        m = re.search(r"open\(\s*['\"]([^'\"]+\.py)['\"]", text)
-        if m:
-            found.append((name, m.group(1)))
+    for d in _SEARCH:
+        for name in sorted(os.listdir(d)):
+            if not (name.startswith("test_") and name.endswith(".py")):
+                continue
+            if name == os.path.basename(__file__):
+                continue
+            path = os.path.join(d, name)
+            try:
+                text = open(path, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            if not EXTRACT_RE.search(text):
+                continue
+            # The source must be what the script OPENS, exactly as the old
+            # spelling `open('weather_maps.py')` was. A module named anywhere
+            # else in the file -- test_globe_print.py resolves weather_maps to
+            # find a path, then greps a JavaScript bundle -- is not this.
+            m = re.search(
+                r"open\(\s*(?:[A-Za-z_][A-Za-z0-9_.]*\.)?source\(\s*"
+                r"['\"]([A-Za-z0-9_]+)['\"]\s*\)", text)
+            if m:
+                found.append((path, m.group(1)))
     return found
 
 
@@ -94,11 +109,11 @@ def test_there_are_extract_scripts_to_check():
 def test_extract_script_names_still_exist(script, source):
     """Every name the script reaches for is still findable in the engine, in
     one of the two shapes the scripts search for: a def, or a module constant."""
-    src_path = os.path.join(HERE, source)
+    src_path = fb_sources.source(source)
     assert os.path.exists(src_path), f"{script} reads {source}, which is missing"
     src = open(src_path, encoding="utf-8", errors="replace").read()
 
-    wanted = _names_reached_for(os.path.join(HERE, script))
+    wanted = _names_reached_for(script)
     assert wanted, f"{script}: found no extracted names -- the parse missed them"
 
     missing = []
@@ -121,8 +136,8 @@ def test_extract_script_names_still_exist(script, source):
 def test_extract_script_literal_searches_still_match(script, source):
     """The searches written out as literals rather than looped over -- the
     `^_RD, _CP_D, _EPS_W = ` line every thermo script starts with."""
-    src = open(os.path.join(HERE, source), encoding="utf-8", errors="replace").read()
-    text = open(os.path.join(HERE, script), encoding="utf-8", errors="replace").read()
+    src = open(fb_sources.source(source), encoding="utf-8", errors="replace").read()
+    text = open(script, encoding="utf-8", errors="replace").read()
 
     literals = re.findall(r"re\.search\(\s*r['\"](\^[^'\"]+)['\"]", text)
     unmatched = [pat for pat in literals
