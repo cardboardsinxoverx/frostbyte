@@ -32,7 +32,9 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
+import hashlib
 import html
+import json
 import math
 import os
 import threading
@@ -167,9 +169,10 @@ class SpriteCache:
 
     def __init__(self):
         self._d = {}
-        # The map layer as drawn for a view, and the towns placed for it:
-        # both are the same for every frame of a loop (same window, same
-        # ground), so a playing loop draws neither again.
+        # The ground layer as drawn for a view (the map's lines and the
+        # warnings under everything else, _paint_ground), and the towns
+        # placed for it: both are the same for every frame of a loop under
+        # the same warnings, so a playing loop draws neither again.
         self.layers = {}
         self.towns = {}
 
@@ -367,6 +370,22 @@ class Overlay:
             items.append((TOWN_Z, "towns", None))
         items.sort(key=lambda e: e[0])            # stable: draw order holds
         self.items = items
+        # Everything under the towns -- range rings and their labels, the
+        # warning and statement polygons -- goes into the ground layer with
+        # the map (_paint_ground), keyed by what it IS, so every frame of a
+        # loop under the same warnings shares one picture. A coastal storm's
+        # zone warnings at KDIX were ~3000 polygons and ~22000 strokes: a
+        # quarter second a paint, with two panes looping at 8 fps.
+        n = 0
+        while n < len(items) and items[n][0] < TOWN_Z:
+            n += 1
+        self.vec_n = n
+        self.vec_sig = None
+        if n:
+            body = json.dumps([obj[1] if isinstance(obj, tuple) else obj
+                               for _z, _k, obj in items[:n]],
+                              separators=(",", ":"))
+            self.vec_sig = hashlib.sha1(body.encode()).hexdigest()
         self.pins = list(spec.get("pins") or ())
         # Where the ground is (radar_nexrad._frame_geo): what the pane's
         # live GLM flashes are placed by. None on a frame drawn before it.
@@ -468,18 +487,23 @@ class Basemap:
     def for_frame(cls, frame, name):
         if not name:
             return None
+        # The name is a hash of the content (write_basemap), so one name is
+        # one map wherever its file sits. Each product's folder keeps its own
+        # copy, and asking which copy was read made two panes of one site
+        # build a new Basemap every frame -- a new id, so the ground layer
+        # (keyed by it) missed and the whole map was stroked again.
+        with cls._lock:
+            hit = cls._cache.get(name)
+        if hit is not None:
+            return hit
         body = nexrad_overlay.read_basemap(frame, name)
         if body is None:
             return None
-        with cls._lock:
-            hit = cls._cache.get(name)
-            if hit is not None and hit[0] is body:
-                return hit[1]
         bm = cls(body)
         with cls._lock:
             if len(cls._cache) > 16:
                 cls._cache.clear()
-            cls._cache[name] = (body, bm)
+            cls._cache[name] = bm
         return bm
 
 
@@ -548,20 +572,41 @@ MAP_LW_GROW = 0.35
 MAP_LW_MAX = 1.6
 
 
-def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
+def _stroke_map(q, bm, tr, w, h, zoom=1.0):
     """The window's line work -- counties, state lines, coasts, roads --
-    stroked at its own width (MAP_LW_GROW), drawn once per view into an
-    image the loop reuses."""
+    stroked at its own width (MAP_LW_GROW)."""
     grow = min(MAP_LW_MAX, max(1.0, float(zoom)) ** MAP_LW_GROW)
+    s, ox, oy = tr.m11(), tr.dx(), tr.dy()
+    view = QRectF((-ox - 6.0) / s, (-oy - 6.0) / s, (w + 12.0) / s,
+                  (h + 12.0) / s)
+    q.setBrush(Qt.BrushStyle.NoBrush)
+    for _z, color, lw, dash, cells in bm.layers:
+        q.setPen(_pen(color, lw * grow,
+                      [d * grow for d in dash] if dash else None,
+                      cap=Qt.PenCapStyle.FlatCap
+                      if dash else Qt.PenCapStyle.RoundCap))
+        for r, path in cells:
+            if r.intersects(view):
+                q.drawPath(tr.map(path))
+
+
+def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
+    """The map's line work and the overlay's items under the towns
+    (ov.vec_n of them), drawn once per view into an image the loop reuses:
+    every frame over the same window under the same warnings is the same
+    picture. Returns how many items it drew."""
+    bm, n = ov.basemap, ov.vec_n
+    if bm is None and not n:
+        return 0
     dpr = p.device().devicePixelRatioF() or 1.0
     s, ox, oy = tr.m11(), tr.dx(), tr.dy()
-    key = (id(bm), int(round(w)), int(round(h)), round(s, 7), round(ox, 2),
-           round(oy, 2), round(dpr, 3))
+    key = ((id(bm), ov.vec_sig), int(round(w)), int(round(h)), round(s, 7),
+           round(ox, 2), round(oy, 2), round(dpr, 3))
     img = cache.layers.get(key)
     if img is None and moving:
-        # Mid-glide or mid-drag: the last layer drawn for this map and pane,
-        # moved to where the map is now. A frame or two of slightly soft
-        # lines while the view travels; stroked sharp when it stops.
+        # Mid-glide or mid-drag: the last layer drawn for this ground and
+        # pane, moved to where the map is now. A frame or two of slightly
+        # soft lines while the view travels; drawn sharp when it stops.
         last = next((k for k in reversed(list(cache.layers))
                      if k[0] == key[0] and k[1:3] == key[1:3]
                      and k[6] == key[6]), None)
@@ -573,7 +618,7 @@ def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
                                       oy - k * loy), True)
             p.drawImage(QRectF(0.0, 0.0, w, h), cache.layers[last])
             p.restore()
-            return
+            return n
     if img is None:
         img = QImage(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))),
                      QImage.Format.Format_ARGB32_Premultiplied)
@@ -581,22 +626,15 @@ def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
         img.fill(Qt.GlobalColor.transparent)
         q = QPainter(img)
         q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        view = QRectF((-ox - 6.0) / s, (-oy - 6.0) / s, (w + 12.0) / s,
-                      (h + 12.0) / s)
-        q.setBrush(Qt.BrushStyle.NoBrush)
-        for _z, color, lw, dash, cells in bm.layers:
-            q.setPen(_pen(color, lw * grow,
-                          [d * grow for d in dash] if dash else None,
-                          cap=Qt.PenCapStyle.FlatCap
-                          if dash else Qt.PenCapStyle.RoundCap))
-            for r, path in cells:
-                if r.intersects(view):
-                    q.drawPath(tr.map(path))
+        if bm is not None:
+            _stroke_map(q, bm, tr, w, h, zoom)
+        _paint_items(q, ov, tr, w, h, cache, zoom, stop=n)
         q.end()
         if len(cache.layers) >= 6:
             cache.layers.pop(next(iter(cache.layers)))
         cache.layers[key] = img
     p.drawImage(QRectF(0.0, 0.0, w, h), img)
+    return n
 
 
 def _town_style(ov, pop):
@@ -738,10 +776,12 @@ def _paint_towns(p, ov, tr, w, h, zoom, sprites, moving=False):
                y)
 
 
-def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False):
-    """The overlay's ground-tied pieces, through `tr` (frame px -> pane)."""
+def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False, start=0,
+                 stop=None):
+    """The overlay's ground-tied pieces, through `tr` (frame px -> pane):
+    items[start:stop] (the ones before `start` are in the ground layer)."""
     view = QRectF(-60.0, -60.0, w + 120.0, h + 120.0)
-    for _z, kind, obj in ov.items:
+    for _z, kind, obj in ov.items[start:stop]:
         if kind == "towns":
             _paint_towns(p, ov, tr, w, h, zoom, sprites, moving)
             continue
@@ -1007,9 +1047,8 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    if ov.basemap is not None:
-        _paint_map(p, ov.basemap, tr, w, h, sprites, zoom, moving)
-    _paint_items(p, ov, tr, w, h, sprites, zoom, moving)
+    done = _paint_ground(p, ov, tr, w, h, sprites, zoom, moving)
+    _paint_items(p, ov, tr, w, h, sprites, zoom, moving, start=done)
     if places:
         import fb_placefile_paint
         fb_placefile_paint.paint(p, places, tr, w, h)
