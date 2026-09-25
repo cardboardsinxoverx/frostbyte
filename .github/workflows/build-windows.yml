@@ -71,6 +71,11 @@ jobs:
           # Every product script's third-party imports must resolve (user-site
           # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
           python -s packaging/check_env_imports.py
+          # ...and the maps must land where the ground is. The env is solved
+          # fresh here, and PROJ 9.8 slipped into the 0.5.5-0.5.8 .exe that
+          # way: radar map lines ~21 km north, polar discs not drawing, every
+          # import fine. See packaging/check_env_geo.py.
+          python -s packaging/check_env_geo.py
 
       - name: Pack the environment
         run: conda-pack -p "$MAMBA_ROOT_PREFIX/envs/fb" -o fb-env.tar --format tar --ignore-missing-files --n-threads -1

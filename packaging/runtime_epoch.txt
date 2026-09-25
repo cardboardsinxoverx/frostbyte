@@ -24,4 +24,4 @@
 # stamped copy of pythonw.exe that only the installer lays down, and
 # launch.bat now asks for it. It arrives as an installer. The same unshipped
 # row also carries pyhdf (ASCAT's keyless winds) and the proj<9.8 pin.
-3  1c46a0b52f882070
+3  15390401398316b8
