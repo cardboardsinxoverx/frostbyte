@@ -54,6 +54,22 @@ if __name__ == "__main__" and fb_watchdog is not None:
     except Exception as _wd_err:
         print(f"[FrostByte] diagnostics unavailable: {_wd_err}", file=_sys.stderr)
 
+# Every helper this app starts carries its pid in the environment, however
+# detached it gets (fb_warm and llama-server leave the process tree on
+# purpose), so the exit path can end them all -- and this launch can end the
+# ones a crashed or killed app never stopped. Before anything is spawned.
+if __name__ == "__main__":
+    try:
+        import fb_owned as _fb_owned
+        _fb_owned.claim()
+        import threading as _thr
+        _thr.Thread(target=_fb_owned.sweep_orphans, name="fb-orphans",
+                    daemon=True).start()
+    except Exception as _own_err:
+        _fb_owned = None
+        print(f"[FrostByte] helper ownership unavailable: {_own_err}",
+              file=_sys.stderr)
+
 # Big allocations on their own mappings, so a freed frame raster goes back to
 # the OS instead of pinning the launcher's resident size at the session's
 # busiest moment (glibc only; see fb_memwatch.pin_mmap_threshold). Before the
@@ -46365,6 +46381,14 @@ if __name__ == "__main__":
         _fbl.stop_lanes()             # a lane parented outside the window
     except Exception as _sl_err:                              # noqa: BLE001
         print(f"lane stop skipped: {_sl_err}", file=sys.stderr)
+    # The helpers no lane tree reaches: the warm render parent, llama-server,
+    # anything reparented to init. See fb_owned. Before the queued restart,
+    # which would otherwise be spawned carrying this app's pid.
+    try:
+        if _fb_owned is not None:
+            _fb_owned.reap()
+    except Exception as _ro_err:                              # noqa: BLE001
+        print(f"helper reap skipped: {_ro_err}", file=sys.stderr)
     # The pages before the profile they are built on, while this module's
     # globals still hold both -- see _release_web_profile.
     try:

@@ -582,6 +582,13 @@ def serve(engine_path):
                 last = time.time()
             if draining and not jobs:
                 return 0
+            # Started under a FrostByte app that has since exited: nobody is
+            # left to send charts, and nothing else will end this process
+            # (it is in its own session, reparented to init). Go now rather
+            # than idle out. Charts in flight belonged to that app's lanes.
+            if _app_gone():
+                _log("the app that started this is gone; going")
+                return 0
             if not jobs:
                 idle = time.time() - last
                 if idle > IDLE_EXIT_S or (
@@ -601,6 +608,14 @@ def serve(engine_path):
             fh.close()
         except OSError:
             pass
+
+
+def _app_gone():
+    try:
+        import fb_owned
+        return fb_owned.owner_gone()
+    except Exception:                                         # noqa: BLE001
+        return False
 
 
 def _unpublish(path):
