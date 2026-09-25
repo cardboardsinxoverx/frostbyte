@@ -947,6 +947,7 @@ def fetch_composite_ir(extent, timeout=420):
     # pair order is the inverse of the Atlantic sectors' (where bird1 is GOES-East),
     # so this stamp is West's time, not East's.
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"
@@ -1068,6 +1069,7 @@ def fetch_goes_west_ir(extent, timeout=300):
     # Single GOES-West full-disk Ch14 slice -> resample to the lon/lat target grid.
     # skip=3 matches the composite's full-disk decimation for a >6 (emissive) band.
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"

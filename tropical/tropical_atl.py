@@ -936,6 +936,7 @@ def fetch_composite_ir(extent, timeout=420):
     # wts = bird1 = the WEST-of-seam bird = GOES-East for the Atlantic sectors;
     # stamp the map with that (it images ~70% of the basin).
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"

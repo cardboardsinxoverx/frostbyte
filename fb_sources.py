@@ -34,7 +34,8 @@ holds the rest of the tree to one file per name.
 import os
 import sys
 
-__all__ = ["ROOT", "FOLDERS", "install", "source", "name_process"]
+__all__ = ["ROOT", "FOLDERS", "install", "source", "name_process",
+           "C_PRELUDE"]
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -54,6 +55,14 @@ FOLDERS = (
     "rota",       # what the app builds on its own, in the background
     "tools",      # developer and build-time scripts
 )
+
+# The head of every `python -c` snippet that imports our modules. A -c child
+# is not an entry point: it has no portable-paths block, and its sys.path is
+# the interpreter's plus the cwd, so `import sat` fails there even with
+# cwd=ROOT (sat lives in engine/). This puts ROOT on the path and imports this
+# file, which runs install() -- the same two steps an entry point takes.
+# Written against ROOT itself, so it holds whatever cwd the child gets.
+C_PRELUDE = "import sys; sys.path.insert(0, %r); import fb_sources; " % ROOT
 
 # Folders that exist but stay OFF sys.path. state_maps/ shadows on purpose.
 NOT_ON_PATH = ("state_maps",)

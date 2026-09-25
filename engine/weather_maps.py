@@ -10331,6 +10331,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
     proj_dir = _fb_sources.ROOT
     out_path = None
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2]; sec = sys.argv[3];"
@@ -10452,6 +10453,7 @@ def fetch_goes_wv_single(extent, bird):
     proj_dir = _fb_sources.ROOT
     out_path = None
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"
