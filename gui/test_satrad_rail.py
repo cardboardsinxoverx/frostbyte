@@ -41,6 +41,12 @@ import sat                                                       # noqa: E402
 # the interpreter down with it (exit 139 after 31 passes, twice on CI), and
 # one landing mid-test could overwrite the _storm_data a test set itself.
 sat.live_storm_sectors = lambda *a, **k: []
+# The same goes for the Mesoscale Floater locator: sector_map's
+# _start_meso_fetch walks S3 for the live meso boxes on a daemon thread, and
+# one still inside HDF5 at exit segfaulted in H5FD_fileobj_close after all 31
+# passed (the b-deck stub above did not cover it; 2026-09-25).
+sat.live_meso_sectors = lambda *a, **k: {f"meso{m}": {"available": False}
+                                         for m in (1, 2)}
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 

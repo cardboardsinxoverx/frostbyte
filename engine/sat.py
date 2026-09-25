@@ -3949,8 +3949,12 @@ def live_meso_sectors(satellite_name, offset=0):
             out[key] = {"available": False}
             continue
         fs = s3fs.S3FileSystem(anon=True)
-        with fs.open(url, "rb", cache_type=GOES_S3_CACHE_TYPE) as f:
-            ds = xr.open_dataset(f, engine="h5netcdf")
+        # The dataset closes INSIDE the file's with-block: left open, its
+        # h5py handle outlived the S3 file object it reads through, and
+        # whichever teardown reached it last -- GC, or HDF5's own atexit
+        # after the interpreter was gone -- closed it through a dead Python.
+        with fs.open(url, "rb", cache_type=GOES_S3_CACHE_TYPE) as f, \
+                xr.open_dataset(f, engine="h5netcdf") as ds:
             gip = ds["goes_imager_projection"]
             H = float(gip.perspective_point_height)
             lon0 = float(gip.longitude_of_projection_origin)
