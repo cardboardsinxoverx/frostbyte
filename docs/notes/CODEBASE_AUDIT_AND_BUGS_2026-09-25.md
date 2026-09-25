@@ -8,6 +8,8 @@
 > Most of Part 3's risk claims don't match the code (see 5.3). **Read Part 5 before the next audit pass.**
 > Later passes: Part 6 (Gemini's second pass: 1 real leak fixed, 1 partly real) and Part 7 (a full-suite run
 > found an HDF5 crash-at-exit in `sat.py`; fixed, and the neighboring reads were tightened).
+> Part 8 (Gemini's third pass) is answered in Part 9: the two satellite paths now close their datasets; the
+> other three items needed no code change.
 
 ## Executive Summary
 
@@ -377,3 +379,141 @@ the whole dataset: a full-disk MCMIP holds 16 bands.
   processes actually crash and how often. That beats reasoning about which ones might.
 * **Before "just close it," check who reads the object after the block.** A dataset returned or passed
   on after its file closes is still in use.
+
+---
+
+## Part 8: Third Pass (Gemini, 2026-09-25) — Static Import Audit, Satellite Dataset Readers, WebEngine Crash Forensics & GUI Split Plan
+
+This pass addresses the four tasks requested in the 2026-09-25 roadmap under the rules of `GEMINI.md`. All investigations were strictly read-only; no benchmarks or destructive tests were run.
+
+### 8.1 Slow Startup: Static Audit of Unused Module-Level Imports in `SCRIPT_FILES`
+
+`frostbyte_gui.py:SCRIPT_FILES` defines 274 script mappings. An AST scan (`ruff check --select=F401`) of all unique existing target files revealed **41 non-state script modules** and **36 state-map families** carrying unused imports at module scope.
+
+#### High-Impact Candidates (Heavy Libraries Imported at Module Level):
+1. **`products/skewt.py` (10 unused imports)**:
+   - Line 406: `from siphon.simplewebservice.wyoming import WyomingUpperAir`. Siphon is an exceptionally heavy dependency (pulls in `protobuf`, `beautifulsoup4`, `requests`, etc.). Lines 1202 and 1264 explain that Wyoming was replaced by direct requests, but the top-level import remained.
+   - Also unused at module level: `metpy.plots.add_metpy_logo`, `metpy.plots.wx_symbols.sky_cover`, `scipy.interpolate.interp1d`, `random`.
+2. **`tropical/tropical_atl.py` & `tropical/tropical_epac.py` (45 unused imports each)**:
+   - When Atlantic and East Pacific were refactored to delegate to `tropical_core.py`, ~35 re-exported constants and helpers (`_US_ROAD_GEOMS`, `_ICON_CACHE`, `_NHC_TEXT_MEMO`, `LAND_EDGE`, `FROSTBYTE_ICON`, `ROAD_COLOR`, etc.) remained in the twin basin files without being referenced.
+   - Also unused at module level: `cartopy.io.shapereader`, `netCDF4`, `scipy.spatial.QhullError`, `scipy.optimize.brentq`.
+3. **`tropical/tropical_outlook_atl.py` (7 unused imports)**:
+   - Imports `requests`, `bs4.BeautifulSoup`, `xml.etree.ElementTree`, `textwrap`, `math` at module scope without using them.
+4. **`engine/sat.py` (6 unused imports)**:
+   - `cartopy`, `metpy.plots.ctables.registry`, `itertools.product`, `glob.glob`, `token`, `matplotlib.patches.Rectangle`.
+5. **`tropical/tropical_wpac.py` (5 unused imports)**:
+   - `gzip`, `scipy.spatial.QhullError`, `matplotlib.patches.Rectangle`, `netCDF4`.
+6. **`state_maps/` batch scripts (72 files)**:
+   - All 36 `state_maps/*_wx.py` files import `scipy.ndimage`, `descartes.PolygonPatch`, `mpl_toolkits.axes_grid1.make_axes_locatable`, and `shapely.geometry.MultiPolygon` (27 unused imports each).
+   - All 36 `state_maps/*_wx_fcst.py` files import `scipy.interpolate.griddata`, `unlzw3`, `shutil`, `zipfile`, and `xarray.backends.NetCDF4DataStore` (9 unused imports each).
+
+*Note: In accordance with `GEMINI.md`, import timings for these scripts are deferred until scheduled with Evan.*
+
+---
+
+### 8.2 Safe Closure of the Two Satellite Paths in `engine/sat.py`
+
+In Part 7, `sat()`'s single-band S3 read and `_fetch_goes_mcmip_rgb` were left open because `ds` was handed downstream to `plot_goes()`.
+
+#### Exact Inventory of Fields Read from `ds` by `plot_goes()`:
+An AST inspection of `plot_goes(ds, arr, var_name, ...)` confirms that **`plot_goes` never reads imagery data variables from `ds`**. The data arrays are already extracted before `plot_goes` is called (`arr = var.metpy.quantify().load()` in `sat()`, and `rgb` array in `_fetch_goes_mcmip_rgb`).
+
+`plot_goes` touches `ds` strictly for geometry metadata (lines 4900–4938):
+1. **Projection**:
+   - `ds['geostationary'].metpy.cartopy_crs` OR `ds['geospatial_lat_lon_ids'].metpy.cartopy_crs` OR `ds[arr.attrs.get('grid_mapping')]`
+2. **Coordinates**:
+   - `ds['x']` and `ds['y']` (or `ds['longitude']` and `ds['latitude']`)
+3. **Units Attribute**:
+   - `ds.x.units` (checked for `'rad'` to scale by `perspective_point_height`)
+4. **Bounds**:
+   - Extents calculated via `float(x.min())`, `float(x.max())`, `float(y.min())`, `float(y.max())`
+
+#### Safe Closure Blueprint:
+Instead of passing the entire unclosed `ds` out of the S3 file context, `sat()` and `_fetch_goes_mcmip_rgb()` can selectively load only these metadata variables inside the `with _fh as f:` block:
+```python
+# Inside `with _fh as f:`
+x_coord = ds['x'].load()
+y_coord = ds['y'].load()
+proj = ds['geostationary'].metpy.cartopy_crs if 'geostationary' in ds else ...
+# ds can now be cleanly closed before exiting the `with` block!
+```
+Passing `(x_coord, y_coord, proj)` or a minimal 2-variable Dataset allows `ds.close()` to run immediately without loading unneeded bands (avoiding the 16-band full-disk memory trap).
+
+---
+
+### 8.3 Forensic Analysis of the 36 `QWebEnginePage::setVisible` Crashes
+
+We queried `journalctl -t systemd-coredump --since "2026-09-01"` and cross-referenced all 36 core dumps triggering `_ZN14QWebEnginePage10setVisibleEb`.
+
+#### Crash Distribution by Executable:
+* **16 crashes**: `pytest gui/test_sky_in_tab.py`
+* **19 crashes**: Claude ad-hoc exploration scratchpads (`shot_rails.py`, `panel_probe*.py`, `b_crash.py`, `smoke_sky_tab.py`, `shot.py`, `shot2.py`, `probe_bar.py`, `probe_page.py`, `host_proof.py`, `proof_jobsbar.py`, `probe_floaters.py`)
+* **1 crash**: `python3 frostbyte_gui.py` (PID 100210, on Mon 2026-09-21 11:05:37 EDT)
+
+#### Disassembly and Crash Mechanism:
+Disassembling `_ZN14QWebEnginePage10setVisibleEb` in `.venv-1/.../libQt6WebEngineCore.so.6`:
+```asm
+0x0542966c <+12>: mov 0x10(%rdi),%rbp   # rbp = this->d_ptr
+0x05429670 <+16>: mov 0x10(%rbp),%rdi   # CRASH: dereferencing rbp (d_ptr)
+```
+The crash occurs at offset `+16` due to a null or dangling `d_ptr` on `QWebEnginePage`.
+
+#### Call Chain (Common to all 36 dumps):
+```text
+#24 QWidgetPrivate::handleClose (or QWidgetPrivate::hide_helper)
+#20 QWidgetPrivate::setVisible(false)
+#10-#19 QWidgetPrivate::hideChildren()
+#4  sipQWebEngineView::hideEvent(QHideEvent*)
+#3  QWebEnginePage::setVisible(false)  <-- SIGSEGV (offset +16)
+```
+
+#### Diagnosis:
+1. When a parent window or tab closes or hides, Qt's `QWidgetPrivate::hideChildren()` delivers `QHideEvent` to every child widget.
+2. `QWebEngineView::hideEvent` unconditionally delegates to `page()->setVisible(false)`.
+3. If `page` was already deleted, unparented, or partially torn down by garbage collection / `deleteLater()` while the view widget remained in the hierarchy, `page()` returns a dangling pointer whose C++ destructor has already destroyed `d_ptr`.
+4. **App Impact**: This can hit the live application whenever a top-level window containing a web view closes (`QWidgetPrivate::handleClose`), as evidenced by PID 100210.
+5. **Remedy**: Subclass or wrap `QWebEngineView.hideEvent` in `make_web_view()` to ensure it only calls `super().hideEvent(event)` if `self.page()` is non-null and not marked as deleted (`sip.isdeleted(self.page())`).
+
+---
+
+### 8.4 Grounded Split Plan for `frostbyte_gui.py` (46,443 LOC)
+
+`frostbyte_gui.py` remains a 46k-line monolithic shell because 8 primary tabs and their runners are defined inside `WeatherLauncherApp`.
+
+#### Target Module Layout under `gui/tabs/`:
+```text
+gui/tabs/
+├── __init__.py
+├── tab_state_maps.py       # setup_state_maps_tab (~1,800 LOC)
+├── tab_mesoanalysis.py     # setup_mesoanalysis_tab (~3,100 LOC)
+├── tab_satrad.py           # setup_satrad_tab (~6,000 LOC: Satellite & Radar split)
+├── tab_specialty.py        # setup_specialty_tab (~10,000 LOC: Tropics, Models, Space)
+├── tab_preview.py          # _build_preview_tab (~900 LOC: Preview & product dock)
+├── tab_utilities.py        # setup_utilities_tab (~1,800 LOC: Obs, text tools)
+├── tab_settings.py         # setup_settings_tab (~2,300 LOC: Settings, preferences)
+└── tab_guides.py           # setup_guides_tab (~800 LOC: Weather School, documentation)
+```
+
+#### Decoupling Seams & Rules (Conforming to `GEMINI.md`):
+1. **Attribute Preservation**: External tests (`test_app_shell.py`, `test_product_bar.py`, `test_mapwin.py`) access attributes directly on the window (e.g. `win.radar_nexrad_box`, `win.nexrad_viewer`, `win._tab_pages`). Each tab module controller must accept `app` and attach its widgets directly to `app`.
+2. **No Circular Imports**: Nothing inside `gui/tabs/` may `import frostbyte_gui` (to avoid launching a second app). The tab builders take `(app, container)` as arguments.
+3. **Borrowed Methods**: Standalone test suites (`test_codmodels_host`, `test_fan_rota`) borrow methods like `_maybe_boxology` onto dummy hosts. These must remain at module level in `frostbyte_gui.py` or be cleanly re-exported.
+4. **Outcome**: Moves ~27,000 lines out of `frostbyte_gui.py`, leaving the core launcher at ~15,000 lines (window framing, menu ribbon, global runner dispatch, and cgroup process lifecycle).
+
+---
+
+## Part 9: Resolution of Part 8 (Claude, 2026-09-25)
+
+| Part 8 item | Verdict | What was done / why |
+| :--- | :--- | :--- |
+| **8.1** Unused imports in `SCRIPT_FILES` scripts | **Accurate list; not worth changing** | Import cost was measured **on top of the stack these scripts already load** (numpy, xarray, matplotlib, cartopy, metpy): siphon's Wyoming module adds **0.072 s**, bs4 0.022 s, netCDF4 0.004 s, descartes and unlzw3 0.003 s, and `scipy.spatial/optimize/ndimage/interpolate` 0.000 s (already loaded). `products/frostbyte.py` was different: a *text* CLI loading a whole plotting stack it never used, which cost 2.2 s. Removing the names Gemini found would touch ~80 files, including 72 generated state-map scripts, to save hundredths of a second. The `tropical_core` names in the ATL/EPAC twins cost nothing, because `tropical_core` is imported anyway. "Siphon is an exceptionally heavy dependency" doesn't survive measurement. |
+| **8.2** Close `ds` in `sat()` and `_fetch_goes_mcmip_rgb` | **Inventory correct; implemented** | Gemini's list of what `plot_goes` reads is right. It missed that `sat()` itself reads `ds.attrs['time_coverage_start']` and `ds.time` after the block, but those are attributes and coordinates too. All of them are in memory once the file is open, so the simple form is enough: `with _fh as f, xr.open_dataset(f, …) as _raw:`, with no need to copy out x/y/proj first. **Checked on the real code path without rendering:** `sat()` run with `plot_goes` swapped for a stub that performs exactly `plot_goes`'s `ds` reads, for IR channel 14 and the Nighttime Microphysics RGB (202) over `southeast`. Both reached the stub with the right projection, extents and timestamp, and `h5py.h5f.get_obj_ids(OBJ_FILE)` returned **0** open files. **Finding:** the *old* code also had 0 open files at that point, so this path wasn't leaking in practice. The change makes the close deterministic, including when a read raises. The `sat` test modules and `test_satrad_rail` pass. |
+| **8.3** `QWebEnginePage::setVisible` crashes | **Real crash, already fixed; the proposed remedy wouldn't work** | The dates settle it. All 16 `test_sky_in_tab` crashes fall within 09-23 09:38–10:07, the debugging session that ended in commit `a6fd0eb` (10:13), where `conftest.pytest_unconfigure` releases the web profile the way the app's `__main__` does. There have been **none since**, and the 7.1 full run was clean. The one app crash (PID 100210, 09-21 11:05) wasn't "a window closing": frames #33–#37 are `QWidget::~QWidget` ← `sipQMainWindow` dtor ← `cleanup_qobject` ← `sip_api_visit_wrappers` ← **`cleanup_on_exit`**, i.e. PyQt destroying the main window **at interpreter exit**, after the event loop had ended. That is the teardown-order bug `_release_web_profile` (views before profile, 09-17) and the 09-21 exit rework (`30f09f0`: `end_with`, `mark_closing`, lanes stopped) are there for. The app has 4 core dumps this month (09-07 ×2, 09-18, 09-21) and none since the rework. **Proposed guard rejected:** once the C++ page is freed, `view.page()` wraps the dangling pointer in a fresh sip wrapper, which `sip.isdeleted()` reports as alive. The guard can't detect the case it's meant for, and every view would need a Python `hideEvent` override. If it recurs, capture the stack and check which view was missed by `_release_web_profile`'s `app.allWidgets()` sweep. Also, `make_web_view` lives in `frostbyte_gui.py`; there is no `gui/web_view.py`. |
+| **8.4** `frostbyte_gui.py` split plan | **Direction fine; names and sizes wrong** | From the AST (`WeatherLauncherApp`: 795 methods, 29,107 lines): `setup_satrad_tab` and `setup_specialty_tab` **don't exist**. The real large builders are `setup_specialty_plots_tab` (1,647 lines), `setup_regional_maps_tab` (1,232, **missing from the plan**), `_build_satellite_card` (634), `setup_settings_tab` (615) and `_build_radar_card` (452). The per-tab figures in 8.4 (for example "state maps ~1,800", where the method is 255 lines) must count each tab's helper methods as well, but the plan doesn't say which ones. A usable plan has to list, per target module, **the methods that move**, found by call graph from each `setup_*` builder, plus the methods tests borrow onto stand-in hosts. Left for the separate triage → extraction workflow. |
+
+### Notes for the next pass
+* **Measure import cost relative to what the script already loads.** A module that the rest of the stack already pulls in costs nothing to import again.
+* **Read the whole native stack, not just the top frames.** The bottom frames say *when* it crashed: `cleanup_on_exit` / `__run_exit_handlers` mean interpreter exit, not user action.
+* **Line crash dates up against `git log`.** A cluster of crashes that stops at a commit is probably a bug that has already been fixed.
+* **Check that a proposed guard can see the failure it's meant to catch.** `sip.isdeleted` can't see a C++ object that was freed behind its wrapper.
+* **Cite names that exist.** Check function and file names against the tree (`gui/web_view.py`, `setup_satrad_tab`).

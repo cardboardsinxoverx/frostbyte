@@ -7,7 +7,7 @@ meteorology to him. Write in US English.
 **Your role here is audit and triage.** Find problems, verify them, and write them up. Don't edit code
 unless Evan asks for it in the current session. Claude implements the fixes and then answers each finding
 in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDIT_AND_BUGS_2026-09-25.md`
-(Parts 5–7 are the responses to earlier passes).
+(Parts 5, 6, 7 and 9 are the responses to earlier passes).
 
 ## Layout facts (verify before contradicting)
 - `frostbyte_gui.py` (the launcher) and `fb_sources.py` live at the root. Source lives in the **twelve**
@@ -37,6 +37,10 @@ in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDI
 6. **Cache bounds.** Say which order an eviction follows. FIFO on a hot memo evicts the hottest entry; use LRU.
 7. **Measure.** Report RSS, time and counts together with the exact command that produced them.
    Otherwise label the number an estimate.
+8. **Measure an import against what the script already loads.** An import the script's stack already
+   pulls in costs about 0 s. Only a light script importing a heavy stack is worth fixing.
+9. **Cite names that exist.** Check every function, method and file name against the tree before writing
+   it down.
 
 ## Before you call a file dead
 Check (a) its mtime (anything written today is live), (b) `crontab -l`, (c) `packaging/` (installer
@@ -51,6 +55,11 @@ builds consume `fb-env.tar.gz`), (d) `SCRIPT_FILES`, and (e) a repo-wide grep. T
   closed. Look for `xr.open_dataset(<file object>, engine="h5netcdf")` or `h5py.File(<file object>)`
   outside a `with`, especially on daemon threads.
 - **Rank risks by what actually crashed:** `journalctl -t systemd-coredump --since <date>`.
+- **Read the whole stack.** The bottom frames say *when* it crashed: `cleanup_on_exit` or
+  `__run_exit_handlers` means interpreter exit, not something the user did.
+- **Line crash dates up against `git log`.** Crashes that stop at a commit are probably already fixed.
+- **Check that a proposed guard can see the failure.** `sip.isdeleted()` can't see a C++ object freed
+  behind its wrapper.
 
 ## Running anything
 - **Tests:** `scripts/run_tests_per_module.sh -j 1`. It runs one module per process, because a test that

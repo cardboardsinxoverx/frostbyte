@@ -6218,9 +6218,11 @@ def _fetch_goes_mcmip_rgb(satellite_name, scan_area, region, product_code,
     _fh = _goes_open_local_first(url, fs=fs, what="GOES MCMIP")
 
     progress(0.30, f"Downloading {scan_area} multi-band data...")
-    with _fh as f:
-        ds = xr.open_dataset(f, engine='h5netcdf')
-        ds = ds.drop_vars(['x_image', 'y_image'], errors='ignore')
+    # The dataset closes with the file. What leaves this block is the bands
+    # (materialized below) and a `ds` that plot_goes only asks for attributes
+    # and index coordinates -- both in memory once opened, neither a read.
+    with _fh as f, xr.open_dataset(f, engine='h5netcdf') as _raw:
+        ds = _raw.drop_vars(['x_image', 'y_image'], errors='ignore')
         ds = ds.metpy.parse_cf()
 
         if storm_box is not None:
@@ -8616,8 +8618,11 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                 # Miss -> stream it and mirror it for next time; a
                 # missing/partial cache entry simply isn't returned by lookup().
                 _fh = _goes_open_local_first(latest_file_url, what="GOES")
-                with _fh as f:
-                    ds = xr.open_dataset(f, engine='h5netcdf')
+                # Closes with the file: after this block the renderer reads
+                # `ds` for attributes and index coordinates only (plot_goes's
+                # projection, x/y, units; the timestamp below), all in memory.
+                with _fh as f, xr.open_dataset(f, engine='h5netcdf') as _raw:
+                    ds = _raw
                     
                     # Drop conflicting image center scalars before parsing
                     ds = ds.drop_vars(['x_image', 'y_image'], errors='ignore')
