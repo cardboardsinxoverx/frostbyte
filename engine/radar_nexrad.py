@@ -1413,7 +1413,8 @@ def _map_layers(ov, ax, frame, fas):
     dual or quad view find it too. The artists are hidden either way,
     exactly as feature() hides them."""
     key = _map_layers_key(ov, ax, fas)
-    layers = _MAP_MEMO.get(key)
+    # pop + re-insert below keeps the dict in least-recently-used order.
+    layers = _MAP_MEMO.pop(key, None)
     memo = os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(frame))), f"_maplayers_{key}.json")
     if layers is None:
@@ -1435,6 +1436,12 @@ def _map_layers(ov, ax, frame, fas):
             os.replace(tmp, memo)
             _prune_map_memos(os.path.dirname(memo))
     _MAP_MEMO[key] = layers
+    # The disk memos were pruned to _MAP_MEMO_KEEP; the in-memory copy was
+    # not, so a long session browsing sites, panes and zooms held every
+    # window's projected line work it had ever drawn. Same ceiling here,
+    # least recently used out first.
+    while len(_MAP_MEMO) > _MAP_MEMO_KEEP:
+        _MAP_MEMO.pop(next(iter(_MAP_MEMO)))
     return layers
 
 

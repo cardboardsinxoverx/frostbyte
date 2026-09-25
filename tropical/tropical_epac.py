@@ -5507,9 +5507,14 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
                         raise RuntimeError("wave GRIB download failed after retries")
                     import cfgrib
                     with tempfile.NamedTemporaryFile(delete=False, suffix='.grib2') as tmp: tmp.write(content); tmp_path = tmp.name
+                    ds = None
                     try:
                         print(f"[DEBUG] Decoding GRIB2 file...")
-                        ds = xr.open_dataset(tmp_path, engine='cfgrib')
+                        # indexpath='': cfgrib otherwise writes <tmp>.grib2.<hash>.idx
+                        # beside the temp file, and the finally below never knew
+                        # to remove it.
+                        ds = xr.open_dataset(tmp_path, engine='cfgrib',
+                                             backend_kwargs={'indexpath': ''})
                         # combined sig. wave height: 'swh' in the global 0.25 grid,
                         # 'htsgw' in the old regional grids -- accept either.
                         _wv_name = next((v for v in ('swh', 'htsgw') if v in ds), None)
@@ -5533,6 +5538,9 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
                         hsig_epac = hsig_epac.sel(longitude=slice(-180, -75), latitude=slice(0, 45))
                         print(f"[DEBUG] Successfully extracted significant wave height data.")
                     finally:
+                        # The field is already in memory (the ft conversion computed
+                        # it), so closing and unlinking here costs the plot nothing.
+                        if ds is not None: ds.close()
                         if os.path.exists(tmp_path): os.remove(tmp_path)
                 except Exception as e:
                     print(f"[DEBUG] Failed to process wave data: {e}")
