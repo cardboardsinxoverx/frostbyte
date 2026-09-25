@@ -4156,8 +4156,11 @@ def load_glm_flashes(glm_urls, end_dt, window_seconds=GLM_WINDOW_SEC):
     lons, lats, times = [], [], []
     for url in glm_urls:
         try:
-            with fs.open(url[5:], 'rb') as f:
-                g = xr.open_dataset(f, engine='h5netcdf')
+            # Closed by the with, error path included: a granule that raised
+            # mid-read used to skip g.close() and leave its h5py handle for
+            # HDF5's atexit, which closes it through a finalized interpreter.
+            with fs.open(url[5:], 'rb') as f, \
+                    xr.open_dataset(f, engine='h5netcdf') as g:
                 lo = np.asarray(g['flash_lon'].values, dtype=float)
                 la = np.asarray(g['flash_lat'].values, dtype=float)
                 tt = np.asarray(g['flash_time_offset_of_first_event'].values)
@@ -4167,7 +4170,6 @@ def load_glm_flashes(glm_urls, end_dt, window_seconds=GLM_WINDOW_SEC):
                         lo, la, tt = lo[good], la[good], tt[good]
                     except Exception:
                         pass
-                g.close()
             lons.append(lo); lats.append(la); times.append(tt)
         except Exception as e:
             logging.warning(f"Failed to open GLM granule {url}: {e}")
@@ -4497,18 +4499,20 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
             # whole tile); bytes -> live S3 read, exactly as before.
             ds = xr.open_dataset(b if isinstance(b, str) else io.BytesIO(b),
                                  engine='h5netcdf')
-            cmi = ds['Sectorized_CMI']
-            # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
-            _xf = ds['x'].values.astype('float64') * 1e-6 * H
-            _yf = ds['y'].values.astype('float64') * 1e-6 * H
-            # Learn the FULL (unstrided) extent so the map is stride-independent.
-            _isatss_tile_map_note(u, _xf.min(), _xf.max(), _yf.min(), _yf.max())
-            xr_ = _xf[::s]
-            yr_ = _yf[::s]
-            data = cmi.values[::s, ::s].astype('float32')
-            tiles.append((xr_, yr_, data))
-            xs_all.append(xr_); ys_all.append(yr_)
-            ds.close()
+            try:                     # closed even when a tile fails mid-read
+                cmi = ds['Sectorized_CMI']
+                # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
+                _xf = ds['x'].values.astype('float64') * 1e-6 * H
+                _yf = ds['y'].values.astype('float64') * 1e-6 * H
+                # Learn the FULL (unstrided) extent so the map is stride-independent.
+                _isatss_tile_map_note(u, _xf.min(), _xf.max(), _yf.min(), _yf.max())
+                xr_ = _xf[::s]
+                yr_ = _yf[::s]
+                data = cmi.values[::s, ::s].astype('float32')
+                tiles.append((xr_, yr_, data))
+                xs_all.append(xr_); ys_all.append(yr_)
+            finally:
+                ds.close()
             del b
     _isatss_tile_map_flush()
 
@@ -6379,9 +6383,10 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
     # too, and a miss mirrors the object for the next run. (The glob above still
     # runs to pick the newest url; only the multi-MB download is skipped.)
     _fh = _goes_open_local_first(url, fs=fs, what=f"Composite G{sat_id} {scan_area}")
-    with _fh as f:
-        ds = xr.open_dataset(f, engine='h5netcdf')
-        ds = ds.drop_vars(['x_image', 'y_image'], errors='ignore').metpy.parse_cf()
+    # Everything returned below is materialized inside this block (the arrays,
+    # the projection, the time string), so the dataset closes with the file.
+    with _fh as f, xr.open_dataset(f, engine='h5netcdf') as _raw:
+        ds = _raw.drop_vars(['x_image', 'y_image'], errors='ignore').metpy.parse_cf()
         # Full disk: crop to the sector box FIRST so only that slice of the disk
         # is read/decoded (a whole-disk read would be gigabytes for the 0.5 km VIS).
         if scan_area == 'FullDisk' and extent is not None:
