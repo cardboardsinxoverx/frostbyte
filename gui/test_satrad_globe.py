@@ -1848,6 +1848,8 @@ def _blank_page(panel):
     panel._blob, panel._stamp, panel._have = "", None, ()
     panel._product_have, panel._stride_have = "", 1
     panel._frames_have, panel._focus = 1, None
+    panel._base_want = panel._base_have = 0
+    panel._base_due, panel._base_warms = False, 0
 
 
 @pytest.fixture(scope="module")
@@ -2497,3 +2499,182 @@ def test_the_view_toggle_swaps_and_rehomes_the_one_globe(gui):
     finally:
         gui._satrad_view = "globe"
         gui.satrad_subtabs.setCurrentIndex(0)
+
+
+# ---------------------------------------------------------------------------
+# The full globe loads before anything sharpens
+# ---------------------------------------------------------------------------
+def test_an_outage_tile_is_neither_shipped_nor_fresh_once_the_bird_is_back(
+        sm, anchored, tmp_path):
+    """2026-09-25: EUMETView was down for an hour. The world sheet and the
+    warm's base tiles built in that hour carried the SLIDER birds alone;
+    when the Meteosats came back the next world sheet had them, and the
+    warm -- judging by age -- kept calling the outage tiles fresh and
+    kept shipping them over a world that knew better. A tile wins over
+    the world sheet wherever it has pixels, so GOES-19's limb ended in a
+    hard line against the Meteosat rendering, and the view sharpened on
+    top of that. Evan: "please fix it for good."
+
+    A cached tile is judged against the world it is about to sit on: a
+    bird the world has whose disk reaches the tile's box must be in the
+    tile, or it is neither shipped nor fresh, and the warm rebuilds it."""
+    tag = GO._imagery_resolve(GO.SAT_DEFAULT_PRODUCT)[3]
+    z = GO.WORLD_BASE_LEVEL
+    tx, ty = 2, 1                 # -60..0 x -30..30: both fake birds see it
+    box = GO._focus_tile_box(z, tx, ty)
+    ppd = GO._focus_level_ppd(z)
+    # ten minutes old against the anchored noon: fresh by age
+    GO._frame_cache_write(
+        str(tmp_path), "tile_%s_%d_%d_%d_202609061150" % (tag, z, tx, ty),
+        box, ppd,
+        {"valid": "x", "sheets": [{"img": "AA", "valid": "x",
+                                   "source": "CIRA SLIDER · goes-19",
+                                   "extent": [round(v, 4) for v in box]}]})
+    both = ["goes-19", "meteosat-0deg"]
+    # unjudged, it reads as it always did; judged against a two-bird
+    # world it does not stand, however young
+    assert GO._tile_newest(str(tmp_path), tag, z, tx, ty, box, ppd) \
+        is not None
+    assert GO._tile_newest(str(tmp_path), tag, z, tx, ty, box, ppd,
+                           birds=both) is None
+    assert GO._tile_is_fresh(str(tmp_path), tag, z, tx, ty) is True
+    assert GO._tile_is_fresh(str(tmp_path), tag, z, tx, ty, box=box,
+                             birds=both) is False
+    # ...a one-bird world is exactly what it was built for
+    assert GO._tile_newest(str(tmp_path), tag, z, tx, ty, box, ppd,
+                           birds=["goes-19"]) is not None
+    # the bundle neither ships it nor counts it: the base is short
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                       frame_cache=str(tmp_path))
+    ext = [round(v, 4) for v in box]
+    assert not any(sh["extent"] == ext for sh in out["sheets"]), \
+        "the outage tile was shipped over a world that has the bird"
+    assert out["base"]["want"] > 0
+    assert out["base"]["have"] < out["base"]["want"], out["base"]
+    # ...and the warm rebuilds it from both birds, after which it stands
+    GO.prewarm(levels=z, cache_dir=str(tmp_path))
+    sh = GO._tile_newest(str(tmp_path), tag, z, tx, ty, box, ppd,
+                         birds=both)
+    assert sh is not None, "the warm left the outage tile in place"
+    assert "meteosat-0deg" in sh["source"]
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                       frame_cache=str(tmp_path))
+    assert out["base"]["have"] == out["base"]["want"], out["base"]
+
+
+def test_a_tile_built_through_an_outage_is_not_cached_as_the_sky(sm, anchored,
+                                                                 tmp_path):
+    """The other half: while a bird the world has is not answering for a
+    box, the tile is dropped rather than cached -- coverage alone let a
+    GOES-19-only tile through wherever the missing Meteosat's ground was
+    mostly under GOES-19's own disk."""
+    _w, got, _st, fits, cov = GO._world_pass(
+        list(GO.WORLD_EXTENT), 2.0,
+        lambda b, p, t, fits=None: GO._imagery_mosaic(b, p, max_tiles=t,
+                                                      fits=fits),
+        GO._imagery_source, True, str(tmp_path), 12, tag="img")
+    assert sorted(got) == ["goes-19", "meteosat-0deg"]
+    z = GO.WORLD_BASE_LEVEL
+    box = GO._focus_tile_box(z, 2, 1)
+    real = GO._imagery_mosaic
+
+    def _one_bird(extent, ppd, **kw):
+        kw["birds"] = ["goes-19"]                 # the Meteosat is down
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _one_bird):
+        sh = GO._build_focus_tile(
+            "tile_img_%d_2_1_202609061200" % z, box, GO._focus_level_ppd(z),
+            lambda b, p, t: GO._imagery_mosaic(b, p, max_tiles=t),
+            fits, cov, list(GO.WORLD_EXTENT), str(tmp_path),
+            GO._imagery_source, True, 12, birds=got)
+    assert sh is None, "a one-bird tile was cached under a two-bird world"
+    assert not list(tmp_path.glob("tile_img_%d_2_1_*" % z))
+    # both answering: built, and the record says from whom
+    sh = GO._build_focus_tile(
+        "tile_img_%d_2_1_202609061200" % z, box, GO._focus_level_ppd(z),
+        lambda b, p, t: GO._imagery_mosaic(b, p, max_tiles=t),
+        fits, cov, list(GO.WORLD_EXTENT), str(tmp_path),
+        GO._imagery_source, True, 12, birds=got)
+    assert sh is not None
+    rec = json.load(open(tmp_path / ("tile_img_%d_2_1_202609061200.json" % z)))
+    assert sorted(rec["frame"]["birds"]) == ["goes-19", "meteosat-0deg"]
+    assert 0.0 < rec["frame"]["cover"] <= 1.0
+
+
+def test_no_sharpening_until_the_full_globe_has_loaded(panel, started,
+                                                       tmp_path, monkeypatch):
+    """"DO NOT SHARPEN IMAGES UNTIL THE FULL GLOBE HAS LOADED." The panel
+    reads the builder's base census (sat.base) and, while it is short:
+    a fresh bundle earns no fetch at all but the warm that builds the
+    base; a stale one is refetched UN-AIMED; the status says the globe is
+    still loading rather than Live. The warm closing the base level owes
+    one refetch (base_warmed), and only a complete base lets a box out."""
+    p = tmp_path / "satrad_overlay.json"
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    monkeypatch.setattr(panel, "_run_js", lambda js, cb=None:
+                        (cb(None) if cb else None) or True)
+    monkeypatch.setattr(panel, "wake", lambda: None)
+    panel._ready = True
+    box = [-100.0, -90.0, 30.0, 40.0]
+    _whole_image(panel)
+    panel._base_want, panel._base_have = 18, 16
+    try:
+        assert not panel._whole_image_up(), "a short base counted as whole"
+        # fresh bundle, short base: no fetch; the warm builds the base
+        panel._start_fetch(("sat",), str(p), box, False)
+        assert not _view_fetches(started), "a fetch went out over a short base"
+        assert panel._prewarm is not None, "nothing is building the base"
+        assert "base tiles" in panel.status.text()
+        # a stale bundle: the fetch goes out, but with no box
+        panel._start_fetch(("sat",), str(p), box, True)
+        fetches = _view_fetches(started)
+        assert fetches, "the stale bundle was never refetched"
+        assert "--focus" not in fetches[-1], "the view sharpened over a short base"
+        panel._proc = None
+        # the warm closing the base level owes a refetch -- if it built
+        # anything
+        panel.base_warmed(3)
+        assert panel._base_due
+        panel._base_due = False
+        panel.base_warmed(0)
+        assert not panel._base_due, "a warm that built nothing owed a refetch"
+        # ...but a base that three sweeps could not complete stops holding
+        # the view hostage (BASE_WARM_GIVEUP)
+        assert not panel._base_complete()
+        panel.base_warmed(0)
+        assert panel._base_complete(), "the hold never released"
+        assert panel._base_due
+        panel._base_warms, panel._base_due = 0, False
+        assert not panel._base_complete()
+        # the base complete: the same view now earns its sharpening pass
+        panel._base_have = 18
+        assert panel._whole_image_up()
+        panel._start_fetch(("sat",), str(p), box, True)
+        assert "--focus" in _view_fetches(started)[-1]
+        # ...and the census rides the bundle in
+        panel._note_base({"sat": {"base": {"want": 18, "have": 11}}})
+        assert (panel._base_want, panel._base_have) == (18, 11)
+        assert not panel._base_complete()
+        panel._note_base({"sat": {}})          # an older builder: nothing owed
+        assert panel._base_complete()
+    finally:
+        panel._stop_prewarm()
+        panel._ready = False
+        panel._proc = None
+        _blank_page(panel)
+
+
+def test_a_tile_needs_only_the_birds_the_merge_would_draw(sm):
+    """The feather decides which birds a tile is missing, not the disk
+    extent. The fake Meteosat's disk reaches 79W; a tile at 120W-60W is
+    GOES-19's alone under the merge (the Meteosat sits 60+ degrees from
+    nadir there, far behind), so a tile without it is whole -- while a
+    tile at 60W-0 needs both."""
+    z = GO.WORLD_BASE_LEVEL
+    both = ["goes-19", "meteosat-0deg"]
+    assert GO._birds_needed(GO._focus_tile_box(z, 1, 1), both) == ["goes-19"]
+    assert sorted(GO._birds_needed(GO._focus_tile_box(z, 2, 1), both)) == both
+    assert GO._birds_needed(GO._focus_tile_box(z, 5, 1), both) == []
+    assert GO._birds_needed(GO._focus_tile_box(z, 2, 1), []) == []

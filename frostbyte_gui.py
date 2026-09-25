@@ -9386,6 +9386,10 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._sharp_have = None      # frames carrying a fine half for _focus
         self._built_have = None      # (which loop, have, sharp) last reported
         self._sharpen_due = False    # a chained sharpening pass is owed
+        self._base_have = 0          # world-base tiles standing (sat.base)
+        self._base_want = 0          # ...and how many the world wants
+        self._base_due = False       # the warm just finished the base: refetch
+        self._base_warms = 0         # base-level closings while still short
         self._sector_blob = None     # the box set the page was last handed
         self._more_sig = None        # ...and which tail it was streamed
         self._product_have = ""      # which imagery that bundle wears
@@ -9626,6 +9630,17 @@ class SatRadGlobePanel(QWidget, PopsOut):
 
     def _pop_title(self):
         return "The Satellite & Radar globe"
+
+    def closeEvent(self, ev):
+        """Closing the enlarged window puts the globe back, as the storm,
+        Space and bathymetry panels do. Without this the window's ✕ only
+        HID the panel: it stayed popped out, its ⧉ Put back went with it,
+        and the tab was left showing the placeholder with no way home."""
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
+        super().closeEvent(ev)
 
     # -- keeping one -------------------------------------------------------
     def _keep_clicked(self):
@@ -10094,7 +10109,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 and self._loop_cap != self._loop_key()) \
             or (self.stride_wanted() != getattr(self, "_stride_have", 1)) \
             or (self.product_wanted() != self._product_have) \
-            or (self._sharpen_due and self.frames_wanted() > 1)
+            or (self._sharpen_due and self.frames_wanted() > 1) \
+            or self._base_due
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
             lambda box, w=want, p=path, st=stale:
@@ -10178,6 +10194,52 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 return True
         return False
 
+    def _note_base(self, data):
+        """Read the builder's world-base census off a bundle (sat.base:
+        {want, have}). A bundle from a builder without the field counts
+        as complete -- there is nothing to hold for."""
+        base = ((data or {}).get("sat") or {}).get("base") \
+            if isinstance(data, dict) else None
+        try:
+            self._base_want = max(0, int((base or {}).get("want") or 0))
+            self._base_have = max(0, int((base or {}).get("have") or 0))
+        except (TypeError, ValueError, AttributeError):
+            self._base_want = self._base_have = 0
+        if self._base_have >= self._base_want:
+            self._base_warms = 0
+
+    # How many times the warm may close the base level with the base still
+    # short before the hold on sharpening is released anyway. A bird that
+    # answers the world sheet but never a tile over its ground (a WMS that
+    # times out at tile resolution, say) would otherwise hold the view at
+    # world resolution for as long as the tab stayed open; three sweeps is
+    # long past any transient.
+    BASE_WARM_GIVEUP = 3
+
+    def _base_complete(self):
+        """Has the FULL GLOBE loaded -- every world-base tile the world's
+        birds need, on disk and standing against that world? Evan:
+        "DO NOT SHARPEN IMAGES UNTIL THE FULL GLOBE HAS LOADED." Until
+        this says yes, no fetch carries a box, and the warm builds the
+        base instead (see _start_fetch). Released only by the base
+        completing or by BASE_WARM_GIVEUP sweeps failing to complete it."""
+        if self._base_have >= self._base_want:
+            return True
+        return self._base_warms >= self.BASE_WARM_GIVEUP
+
+    def base_warmed(self, built=1):
+        """The warm (the panel's own, or the splash's) just closed the
+        world-base level. If it built anything and the page's base is
+        still short, the next tick refetches the un-aimed picture so the
+        new tiles reach the page -- and only then may the view sharpen."""
+        if self._base_have >= self._base_want:
+            return
+        self._base_warms += 1
+        if not built and self._base_warms < self.BASE_WARM_GIVEUP:
+            return
+        self._base_due = True
+        self.wake()
+
     def _whole_image_up(self):
         """Is the ENTIRE picture on the page already?
 
@@ -10192,6 +10254,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
         _start_fetch."""
         if self._stamp is None or not self._blob:
             return False
+        if not self._base_complete():
+            return False            # the full globe has not loaded
         if set(self.wanted()) - set(self._have):
             return False
         if self.product_wanted() != self._product_have:
@@ -10215,8 +10279,20 @@ class SatRadGlobePanel(QWidget, PopsOut):
             # moves somewhere that has never been built.
             self._maybe_prewarm()
             return                               # fresh, and still aimed
+        if box and not stale and not self._base_complete():
+            # THE PICTURE IS FRESH BUT ITS BASE IS NOT ALL THERE. Fetching
+            # again would only re-read the same short lattice; what is
+            # owed is the WARM, which rebuilds the missing (or outage-
+            # struck) base tiles, and base_warmed brings them to the page
+            # when it closes the level. No box goes out until then.
+            self._maybe_prewarm()
+            self.status.setText(
+                "🌍 Loading the full globe — %d of %d base tiles, "
+                "sharpening waits…" % (self._base_have, self._base_want))
+            return
         self._stop_prewarm()
         self._sharpen_due = False
+        self._base_due = False
         # THE ZOOM IS THE LAST THING THE LOADING ANSWERS TO.
         #
         # A picture the page does not have yet is fetched WHOLE — the
@@ -10338,6 +10414,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         except (OSError, ValueError, AttributeError):
             return
         self._blob = blob.replace("</", "<\\/")
+        self._note_base(data)
         self._have = tuple(keys)
         self._frames_have = frames
         self._product_have = prod
@@ -10434,6 +10511,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
             __import__("fb_globe_overlays").__file__)
         proc = QProcess(self)
         proc.finished.connect(self._prewarm_done)
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc: self._prewarm_said(p))
         self._prewarm = proc
         argv = [script, os.path.join(self._page_dir(), "_prewarm.json"),
                 "--sat-mode", "imagery",
@@ -10449,6 +10528,29 @@ class SatRadGlobePanel(QWidget, PopsOut):
         _start_lane(proc, sys.executable, argv)
         logging.info("satrad globe: warming the globe to level %d",
                      self.PREWARM_LEVEL)
+
+    def _prewarm_said(self, proc):
+        """The warm's own narration (see fb_globe_overlays.main): the line
+        that matters here is WARM_LEVEL closing the world-base level."""
+        try:
+            text = bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            return
+        try:
+            import fb_globe_overlays as GO
+            base_level = GO.WORLD_BASE_LEVEL
+        except Exception:                                    # noqa: BLE001
+            base_level = 1
+        for line in text.splitlines():
+            bits = line.split()
+            if len(bits) >= 3 and bits[0] == "WARM_LEVEL":
+                try:
+                    z, built = int(bits[1]), int(bits[2])
+                except ValueError:
+                    continue
+                if z >= base_level:
+                    self.base_warmed(built)
 
     def _prewarm_done(self, code=0, _st=None):
         proc, self._prewarm = self._prewarm, None
@@ -10573,6 +10675,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             merged.update(stage)
         self._blob = json.dumps(
             merged, separators=(",", ":")).replace("</", "<\\/")
+        self._note_base(merged)
         return bool(self._push_bundle())
 
     def _fetch_done(self, want, code, box=None, frames=1, product="",
@@ -10629,6 +10732,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             data = None
         if not isinstance(data, dict):
             data = {}
+        self._note_base(data)
         loop = (data.get("sat") or {}).get("loop")
         if not isinstance(loop, dict):
             loop = None
@@ -10744,10 +10848,19 @@ class SatRadGlobePanel(QWidget, PopsOut):
             # SETTLE_POLLS exists to prevent. Zeroed rather than left
             # alone so the second of quiet is counted from HERE.
             self._settle, self._settle_box = 0, None
-        logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
+        logging.info("satrad globe: %s ready (%.1f MB%s%s)", ",".join(want),
                      len(blob) / 1e6,
                      f", {self._frames_have}/{want_n} frames"
-                     if want_n > 1 else "")
+                     if want_n > 1 else "",
+                     f", base {self._base_have}/{self._base_want}"
+                     if self._base_want else "")
+        if not self._base_complete() and not note:
+            # NOT DONE. The world sheet is up but the full globe is not:
+            # say so rather than "Live", and let the tick's idle path
+            # start the warm that builds the rest (see _start_fetch).
+            note = ("🌍 Loading the full globe — %d of %d base tiles, "
+                    "sharpening waits…" % (self._base_have,
+                                           self._base_want))
         self.status.setText(note or ("🌍 Live · " + ", ".join(want)
                                      + (" · looping" if want_n > 1
                                         and self.sw_loop.isChecked()
@@ -39380,6 +39493,16 @@ class WeatherLauncherApp(QMainWindow):
             elif bits[0] == "WARM_LEVEL" and len(bits) >= 2:
                 if int(bits[1]) >= GO.WORLD_BASE_LEVEL:
                     self._satrad_base_ready = True
+                    # ...and the panel, if it is up, refetches so the
+                    # base tiles just built reach the page before any
+                    # sharpening (SatRadGlobePanel.base_warmed).
+                    pane = getattr(self, "satrad_globe", None)
+                    if pane is not None:
+                        try:
+                            pane.base_warmed(int(bits[2])
+                                             if len(bits) >= 3 else 1)
+                        except Exception:                    # noqa: BLE001
+                            pass
             elif bits[0] == "WARM_DONE":
                 self._satrad_base_ready = True
         # Straight onto the splash while it is the thing being waited for.
