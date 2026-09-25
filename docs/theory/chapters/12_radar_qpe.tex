@@ -1,9 +1,14 @@
-\chapter{Radar Reflectivity and Moisture Correction}
+\chapter{Radar Analysis and Moisture Correction}
 \label{ch:radar}
 
-The radar and moisture products display server-computed geophysical fields with the
-correct radiometric and unit conventions, and apply one genuine analysis step: a
-satellite clear-sky nudge to the model precipitable-water blend.
+The MRMS and moisture products display server-computed geophysical fields with the
+correct radiometric and unit conventions, plus one analysis step of their own: a
+satellite clear-sky nudge to the model precipitable-water blend. The NEXRAD
+Level~II products are different. They start from the radar's base data, every
+tilt gate by gate, and FrostByte computes the derived fields itself: dealiased and
+storm-relative velocity, specific differential phase, the column products (echo
+tops, VIL, VIL density, MESH, POSH), vertical cross-sections, and a gridded
+three-dimensional volume (\S\ref{sec:beamgeom}--\S\ref{sec:vol3d}).
 
 \section{Reflectivity and quantitative precipitation}
 
@@ -18,7 +23,7 @@ Marshall--Palmer power law $Z=aR^{b}$; the MRMS multi-sensor QPE that FrostByte
 ingests has this relationship (and gauge/dual-pol corrections) already applied
 upstream, so the products consume the finished fields: composite reflectivity is
 displayed as-is in dBZ (masked below $5$), and accumulated QPE is converted from
-millimetres to inches,
+millimeters to inches,
 \begin{equation}
   \text{QPE}_{\text{in}}=\text{QPE}_{\text{mm}}\times0.0393701 = \text{QPE}_{\text{mm}}/25.4.
   \label{eq:qpe}
@@ -63,10 +68,279 @@ Nudge gain / clamp & $0.8$ / $\pm6\ \si{\milli\meter}$; radius $0.6\degree$; $\s
 \end{tabular}
 \end{constbox}
 
+\section{Level II beam geometry}
+\label{sec:beamgeom}
+
+Every Level~II product has to place a gate in the vertical. Under standard
+refraction the beam travels in a straight line over an earth of effective radius
+$a_e=\tfrac43a$, $a=6371\,\si{\kilo\meter}$ \citep{doviak1993}. A gate at slant range
+$r$ on a tilt of elevation $e$ lies at
+\begin{equation}
+  h(r,e)=\sqrt{r^{2}+a_e^{2}+2ra_e\sin e}\;-\;a_e
+  \label{eq:beamheight}
+\end{equation}
+above the antenna. The column products, cross-sections and the 3D grid need the
+reverse mapping. A point at ground range $s$ from the radar (arc angle
+$\theta=s/a_e$) and height $z$ is seen from an antenna at height $h_0$ at
+\begin{equation}
+  e=\operatorname{atan2}\!\bigl[(a_e+z)\cos\theta-(a_e+h_0),\ (a_e+z)\sin\theta\bigr],
+  \label{eq:beamelev}
+\end{equation}
+with slant range equal to the length of that same vector. The analysis module
+measures $z$ from the antenna ($h_0=0$); the 3D grid measures it from sea level, with
+the feedhorn at $h_0$. For a single tilt, the beam reaches ground range $s$ at
+$r=a_e\sin\theta/\cos(e+\theta)$ and at height
+$a_e\cos e/\cos(e+\theta)-a_e$ above the antenna.
+
+\section{Specific differential phase}
+
+KDP is not a Level~II moment. FrostByte derives it from the differential phase
+$\Phi_{DP}$ as half its range slope, fitted by least squares over a sliding window
+of $w$ gates along each radial:
+\begin{equation}
+  K_{DP}=\frac12\,\frac{n\sum r\Phi_{DP}-\sum r\sum\Phi_{DP}}{n\sum r^{2}-\bigl(\sum r\bigr)^{2}}
+  \ \ \si{\degree\per\kilo\meter},
+  \label{eq:kdp}
+\end{equation}
+where the window is $5\,\si{\kilo\meter}$ of gates, rounded up to an odd count of at least three.
+Only gates with $\rho_{hv}\ge0.90$ and $Z\ge20$\,dBZ enter the sums, because
+outside that range $\Phi_{DP}$ is mostly noise and backscatter phase. The estimate
+is kept where at least $0.6\,w$ of the window is valid, and it is clipped to
+$[-2,10]\,\si{\degree\per\kilo\meter}$. This is the textbook estimator and not the
+RPG's: it does no unfolding of $\Phi_{DP}$ past $360\degree$ and uses no adaptive
+window. As a result, heavy-rain cores come out smoother than NEXRAD's own KDP
+product and the fringes come out noisier.
+
+\section{Velocity dealiasing}
+\label{sec:dealias}
+
+A pulse-pair radial velocity is known only modulo $2V_N$, where $V_N$ is the
+Nyquist velocity of the cut. Two operators appear throughout this section. The
+first wraps a value into the Nyquist interval, and the second moves a gate by whole
+folds until it lies nearest a reference:
+\begin{equation}
+  \mathcal{W}(x)=x-2V_N\operatorname{round}\!\Bigl(\frac{x}{2V_N}\Bigr),\qquad
+  \mathcal{U}(v;v_{\mathrm{ref}})=v+2V_N\operatorname{round}\!\Bigl(\frac{v_{\mathrm{ref}}-v}{2V_N}\Bigr).
+  \label{eq:wrap}
+\end{equation}
+
+\paragraph{Reference wind: a VAD fit to the azimuthal derivative.} On one range
+ring ($3\,\si{\kilo\meter}$ wide) a uniform wind $(u,v)$ gives
+$v_r(\phi)=C+A\sin\phi+B\cos\phi$, with $A=u\cos e$ and $B=v\cos e$. The constant $C$
+holds the divergence and the share of fall speed. Folding corrupts $v_r$ but not
+its azimuthal derivative, because an environmental wind changes by only a fraction
+of a meter per second between adjacent radials. The wrapped step between radials
+therefore gives an alias-free derivative:
+\begin{equation}
+  d_i=\frac{\mathcal{W}(v_{i+1}-v_i)}{\Delta\phi_i}\approx A\cos\phi_{i+\frac12}-B\sin\phi_{i+\frac12}.
+  \label{eq:vadderiv}
+\end{equation}
+A least-squares fit per ring gives $A$ and $B$. Steps of
+$\lvert\mathcal{W}(\Delta v)\rvert\ge\max(2.5,\,0.08V_N)\,\si{\meter\per\second}$ are a
+storm's own shear or noise, so they are excluded. The ring is then fit a second
+time without the steps that miss the first fit by more than
+$2\,\si{\meter\per\second}$. Folding cannot move a circular mean, so the constant
+comes from the residual:
+\begin{equation}
+  C=\frac{V_N}{\pi}\arg\sum_j\exp\!\Bigl[\frac{\mathrm{i}\pi}{V_N}\bigl(v_j-A\sin\phi_j-B\cos\phi_j\bigr)\Bigr].
+  \label{eq:vadconst}
+\end{equation}
+A ring is kept only if it passes five checks:
+\begin{itemize}
+  \item at least $150$ derivative samples;
+  \item a normal-equation determinant of at least $0.15\,n^2$ (about a $120\degree$ arc);
+  \item a residual coherence $\lvert\langle e^{\mathrm{i}\pi\,\mathrm{res}/V_N}\rangle\rvert\ge0.6$;
+  \item $\lvert C\rvert\le6\,\si{\meter\per\second}$ (a larger constant is a storm's mean, not the environment's);
+  \item $A$ and $B$ within $6\,\si{\meter\per\second}$ of the 7-ring running median.
+\end{itemize}
+Rings with no fit are filled linearly between fitted neighbors. The filled values
+are trusted only between fitted rings no more than $30\,\si{\kilo\meter}$ apart.
+Beyond that, the reference comes from the volume's own VAD profile. Every velocity
+cut already in the cache, up to the present tilt, contributes its ring winds
+$(A,B)/\cos e$ at the beam height of Eq.~\eqref{eq:beamheight}. The profile takes
+their median in $250\,\si{\meter}$ bins to $20\,\si{\kilo\meter}$, drops any level
+more than $8\,\si{\meter\per\second}$ off its 9-level running median, and projects
+back as $v_{\mathrm{ref}}=(u\sin\phi+v\cos\phi)\cos e$.
+
+\paragraph{Phase unwrapping.} Velocity is treated as phase, $\psi=\pi v/V_N$, and
+unwrapped in two dimensions with a quality-guided unwrapper. The phase wraps around
+in azimuth but not in range. The result is reduced to whole folds of the raw data,
+$v'=v+2V_N\operatorname{round}[(v_{\mathrm{uw}}-v)/2V_N]$, so no rounding enters the
+picture. Each connected echo area, joined across the $0/360\degree$ seam, is then
+moved by the median fold offset $k=\operatorname{round}\,\operatorname{median}[(v_{\mathrm{ref}}-v')/2V_N]$.
+Specks under $8$ gates take $\mathcal{U}(v;v_{\mathrm{ref}})$ directly.
+
+\paragraph{Region pass.} A region is a connected set of gates whose neighbors (in
+azimuth, wrapping, and in range) differ by less than $0.4V_N$. Regions of at least
+$8$ gates are placed largest first. After that, placement spreads outward along the
+longest shared boundary. Each region takes the integer shift that best agrees with
+its already-placed neighbors, under a light pull toward the reference:
+
+\begin{modelbox}[Model — region fold placement (\texttt{\_unfold\_regions})]
+\begin{equation}
+  k_r=\operatorname*{arg\,min}_{k\in\{-3,\dots,3\}}\
+  0.02\,N_r\bigl\lvert\overline{(v-v_{\mathrm{ref}})}_r+2V_Nk\bigr\rvert
+  +\sum_{o\ \text{placed}}L_{ro}\bigl\lvert\overline{\Delta v}_{or}+2V_N(k_o-k)\bigr\rvert,
+  \label{eq:regionfold}
+\end{equation}
+\end{modelbox}
+
+\noindent
+where $N_r$ is the size of the region, $L_{ro}$ the number of gate pairs on its
+boundary with neighbor $o$, and $\overline{\Delta v}_{or}$ the mean of $v_o-v_r$
+across that boundary. The pass repeats up to three times, stopping early once no
+region moves. The two lobes of a mesocyclone couplet are joined around their far
+side. The shear line between them is therefore inside one region, and nothing is
+moved across it. What neither pass can recover is a gate-to-gate shear larger than
+$V_N$ with no smooth path around it. Those gates keep the reference's answer.
+
+\section{Storm-relative velocity}
+
+Storm-relative velocity subtracts the radial component of a storm motion
+$\vv{c}=(c_u,c_v)$ from the dealiased field, using each radial's own elevation:
+\begin{equation}
+  v_{\mathrm{SR}}=v_D-\bigl(c_u\sin\phi+c_v\cos\phi\bigr)\cos e .
+  \label{eq:srv}
+\end{equation}
+By default $\vv{c}$ is the \citet{bunkers2000} right mover (Eq.~\eqref{eq:bunkers}, as
+MetPy's \texttt{bunkers\_storm\_motion} computes it). It comes from one model column
+at the radar, from the RAP or else the GFS, cached per site and hour. A direction
+and speed typed on the rail replaces it,
+$\vv{c}=-S(\sin\theta_{\mathrm{from}},\cos\theta_{\mathrm{from}})$.
+
+\section{Column products}
+\label{sec:l2column}
+
+Each distinct elevation that carries reflectivity (the surveillance half of a split
+cut, the first of the SAILS repeats) is sampled onto one polar grid. The grid uses
+$0.5\,\si{\kilo\meter}$ ground-range bins out to $300\,\si{\kilo\meter}$ and $1\degree$
+azimuth bins. Super-resolution rows are max-pooled into each bin so that a core is
+never thinned away. Every sample sits at its beam height from
+Eq.~\eqref{eq:beamheight} plus the antenna altitude. An in-range gate with no echo
+counts as $-40$\,dBZ, and an out-of-range gate as no data.
+
+\paragraph{Echo top.} Let $k^\ast$ be the highest tilt with $Z\ge18$\,dBZ. Following
+the RPG's enhanced echo tops, the top is interpolated linearly in dBZ toward the
+tilt above:
+\begin{equation}
+  \text{ET}=h_{k^\ast}+\operatorname{clip}\!\Bigl(\frac{Z_{k^\ast}-18}{Z_{k^\ast}-Z^{+}},0,1\Bigr)
+  \bigl(h_{k^\ast+1}-h_{k^\ast}\bigr),\qquad Z^{+}=\max(Z_{k^\ast+1},\,0\ \mathrm{dBZ}).
+  \label{eq:et}
+\end{equation}
+The interpolation applies when a valid tilt above exists. Otherwise ET is the beam
+center of $k^\ast$, and it is shown in kft MSL.
+
+\paragraph{VIL and VIL density.} With linear reflectivity $z=10^{\min(Z,56)/10}$
+($z=0$ below $0$\,dBZ), the \citet{greene1972} integral over the tilts is
+\begin{equation}
+  \text{VIL}=\sum_k3.44\times10^{-6}\Bigl[\tfrac12(z_k+z_{k+1})\Bigr]^{4/7}(h_{k+1}-h_k)\ \ \si{\kilo\gram\per\meter\squared},
+  \qquad
+  \text{VILD}=\frac{1000\,\text{VIL}}{\max(\text{ET}-h_{\mathrm{radar}},\,1000\ \si{\meter})}\ \ \si{\gram\per\meter\cubed}.
+  \label{eq:vil}
+\end{equation}
+Values below $1\,\si{\kilo\gram\per\meter\squared}$ are not painted. VILD is the
+\citet{amburn1997} hail indicator, taken over the echo depth above the radar.
+
+\paragraph{MESH and POSH.} The \citet{witt1998} severe hail index weights hail
+kinetic-energy flux by temperature between the model column's $0\,\degC$ height
+$H_0$ and $-20\,\degC$ height $H_{-20}$. These are the lowest crossings going up,
+in MSL, taken from the same column that supplies the Bunkers motion:
+
+\begin{modelbox}[Model — Witt SHI, MESH and POSH (\texttt{shi}, \texttt{mesh\_mm}, \texttt{posh\_pct})]
+\begin{align}
+  \dot E&=5\times10^{-6}\,10^{0.084Z}\,W(Z),\quad W(Z)=\operatorname{clip}\!\Bigl(\frac{Z-40}{10},0,1\Bigr),\quad
+  W_T(H)=\operatorname{clip}\!\Bigl(\frac{H-H_0}{H_{-20}-H_0},0,1\Bigr),\notag\\
+  \text{SHI}&=0.1\int_{H_0}^{H_T}W_T(H)\,\dot E\,\mathrm{d}H\ \ \si{\joule\per\meter\per\second},\qquad
+  \text{MESH}=2.54\,\text{SHI}^{1/2}\ \si{\milli\meter},\notag\\
+  \text{POSH}&=29\ln\!\Bigl(\frac{\text{SHI}}{\text{WT}}\Bigr)+50\ \%,\qquad
+  \text{WT}=\max\bigl(20,\ 57.5\,H_0'-121\bigr),
+  \label{eq:mesh}
+\end{align}
+\end{modelbox}
+
+\noindent
+Here $H_0'$ is the $0\,\degC$ height above the radar in kilometers. The integral is
+a trapezoid sum over each tilt layer whose upper beam lies above $H_0$. MESH is
+drawn in inches wherever it reaches $2.54\,\si{\milli\meter}$ ($\text{SHI}\ge1$).
+POSH is rounded to the nearest $10\%$ and clipped to $0$--$100\%$. Without a model
+column, MESH and POSH are not drawn, and the pane says why.
+
+\paragraph{Cross-sections.} A slice samples $400$ points along the drawn line at
+$100\,\si{\meter}$ levels to $18\,\si{\kilo\meter}$. Eq.~\eqref{eq:beamelev} gives
+the elevation angle at which each (point, height) is seen. Between two bracketing
+tilts no more than $4\degree$ apart, both valid, the value is interpolated linearly
+in elevation angle. Elsewhere each tilt fills only what lies within half its beam
+($0.475\degree$) of its center, so the gaps stay visible. DV and SRV slices
+dealias every tilt against the volume profile first.
+
+\section{The three-dimensional volume}
+\label{sec:vol3d}
+
+The volume viewer grids the newest complete volume of one moment into a
+\texttt{uint8} cube:
+\begin{itemize}
+  \item $n_z=\lceil(20\,\si{\kilo\meter}-z_0)/0.25\,\si{\kilo\meter}\rceil$ levels,
+    where $z_0$ is the ground at the radar, floored to $250\,\si{\meter}$;
+  \item $n\times n$ columns over $\pm R$, where $R\in\{60,100,150,230\}\,\si{\kilo\meter}$
+    (default $150$);
+  \item $n=\lfloor\sqrt{N_{\max}/n_z}\rfloor$, made even, with $N_{\max}=4\times10^{6}$
+    voxels, and no finer than $0.25\,\si{\kilo\meter}$.
+\end{itemize}
+The vertical keeps its $250\,\si{\meter}$ spacing and the horizontal gives way.
+Each tilt is quantized to codes $q=\operatorname{round}[(x-x_{\mathrm{lo}})\,254/(x_{\mathrm{hi}}-x_{\mathrm{lo}})]+1$,
+with $q=0$ meaning no data. That makes the GPU's trilinear filter on codes a filter
+on values. Gates are pooled to about the grid spacing, in blocks of
+$f=\max\bigl(1,\lfloor\Delta x/(1.5\,\Delta r)\rfloor\bigr)$. Reflectivity keeps
+the block maximum. The other moments keep the gate farthest from mid-scale, so a
+couplet's peaks survive. Eq.~\eqref{eq:beamelev} turns each voxel center into
+$(r,e)$. The voxel is then read from the two tilts that bracket its elevation,
+$e_k\le e<e_{k+1}$, with $f_e=(e-e_k)/(e_{k+1}-e_k)$:
+
+\begin{modelbox}[Model — two-tilt blend (\texttt{grid\_tilts})]
+\begin{equation}
+  q=\begin{cases}
+    q_k+f_e\,(q_{k+1}-q_k), & \text{REF (a no-echo gate is }q=0\text{); }q<1\to\text{no data},\\[2pt]
+    q_k+f_e\,(q_{k+1}-q_k), & \text{other moments, both gates valid},\\[2pt]
+    \text{the valid gate}, & \text{other moments, one valid and it is the nearer } (f_e\lessgtr\tfrac12),\\[2pt]
+    \text{no data}, & e<e_1-0.5\degree\ \text{or}\ e>e_N+0.5\degree .
+  \end{cases}
+  \label{eq:vol3d}
+\end{equation}
+\end{modelbox}
+
+\noindent
+Reflectivity therefore tapers toward a no-echo tilt, and an isosurface closes at
+the storm's edge rather than at a tilt. A velocity cannot be averaged with
+nothing, because half a velocity is not a velocity. Past half a beam outside the
+tilt stack there is no data, so the cone of silence over the radar stays empty.
+
+\begin{constbox}[Constants — Level II analysis]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Effective earth & $a_e=\tfrac43\times6371\ \si{\kilo\meter}$ \\
+KDP & $5\ \si{\kilo\meter}$ window; $\rho_{hv}\ge0.90$, $Z\ge20$ dBZ; $\ge60\%$ valid; clip $[-2,10]$ \\
+VAD ring & $3\ \si{\kilo\meter}$; $\ge150$ samples; det $\ge0.15n^2$; coherence $\ge0.6$; $\lvert C\rvert\le6$ \\
+VAD step / trim / jump & $\max(2.5,0.08V_N)$ / $2$ / $6\ \si{\meter\per\second}$; gap $\le30\ \si{\kilo\meter}$ \\
+Volume profile & $250\ \si{\meter}$ bins to $20\ \si{\kilo\meter}$; reject $>8\ \si{\meter\per\second}$ off 9-level median \\
+Regions & $\lvert\Delta v\rvert<0.4V_N$; $\ge8$ gates; pull $0.02$; $k\in[-3,3]$; $\le3$ rounds \\
+Column grid & $0.5\ \si{\kilo\meter}\times1\degree$ to $300\ \si{\kilo\meter}$; empty gate $-40$ dBZ \\
+Echo top / VIL & $18$ dBZ (quiet tilt $0$ dBZ) / cap $56$ dBZ, floor $1\ \si{\kilo\gram\per\meter\squared}$ \\
+Cross-section & $400$ pts, $100\ \si{\meter}$ to $18\ \si{\kilo\meter}$; bridge $\le4\degree$; half beam $0.475\degree$ \\
+3D cube & $\le4\times10^6$ voxels; $\Delta z=250\ \si{\meter}$ to $20\ \si{\kilo\meter}$; half beam $0.5\degree$ \\
+3D scales & REF $-30$--$97$ dBZ; VEL $\pm127$ kt; SW $0$--$40$ kt; ZDR $-4$--$8$ dB; RHO $0.2$--$1.05$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
 \begin{prodbox}
 \textbf{Products.} The self-rendered MRMS reflectivity and QPE maps
 (\texttt{radar\_mrms.py}) with WWA overlay and winter recoloring, and the
-GOES-corrected PWAT analysis (\texttt{weather\_maps.py} \texttt{pwat}).
+GOES-corrected PWAT analysis (\texttt{weather\_maps.py} \texttt{pwat}). The Level~II
+pane's derived codes: KDP, DV and SRV at any tilt, and the whole-volume
+\texttt{L2ET}, \texttt{L2VIL}, \texttt{L2VILD}, \texttt{L2MESH} and \texttt{L2POSH},
+which carry no tilt (\texttt{radar\_nexrad.py}). Also the pane's cross-section
+tool and the rail's 3D Volume window (\texttt{gui\_web/radar\_volume.html}).
 \end{prodbox}
 
 \begin{implnote}
@@ -76,4 +350,17 @@ in \texttt{apply\_goes\_tpw\_correction} (\texttt{weather\_maps.py} 4131--4167) 
 skipped for archive hours (the retrieval is a current-only truth layer). Passive
 microwave products (\texttt{sat\_tcweb.py}) ingest pre-rendered NRL imagery; the only
 computed quantity there is a two-line-element overpass predictor.
+
+Level~II volumes come from the Unidata NEXRAD buckets on AWS. MetPy decodes one cut
+of one moment at a time, and KDP comes from \texttt{kdp\_from\_phi}
+(\texttt{nexrad\_l2.py}). Dealiasing, SRV, the column products and cross-sections
+live in \texttt{nexrad\_l2\_analysis.py} (\texttt{ring\_winds}, \texttt{vad\_profile},
+\texttt{unwrap}, \texttt{\_unfold\_regions}, \texttt{storm\_relative},
+\texttt{column\_products}, \texttt{cross\_section}). The phase unwrap is
+scikit-image's \texttt{unwrap\_phase} with the azimuth axis wrapping. Each cut's VAD
+rings are cached beside the volume, and so are the column products, keyed by the
+$0/{-20}\,\degC$ heights. The model column at the radar
+(\texttt{fb\_point\_sounding}) is cached per site and hour, and a miss is cached too,
+so an archived volume does not wait on a timeout every frame. The 3D gridding is
+\texttt{nexrad\_vol3d.py}, and the browser page ray-marches the cube.
 \end{implnote}

@@ -2,8 +2,9 @@
 \label{ch:probabilistics}
 
 Ensemble products turn a set of member forecasts into a distribution and a
-probability. FrostByte drives these from the 31-member GEFS, plus ingested river-gauge
-data for hydrology.
+probability. FrostByte computes these itself from the 31-member GEFS and from ECMWF's
+two open-data ensembles, which post members only. For the HREF and SREF it reads
+NCEP's finished ensemble products. Hydrology uses ingested river-gauge data.
 
 \section{Plume statistics}
 
@@ -62,6 +63,107 @@ are environment thresholds, the resulting probabilities exceed SPC's within-25-m
 event probabilities, which are overlaid as distinct outlines. At least 12 members must
 be present.
 
+\section{Streaming ensemble statistics}
+\label{sec:welford}
+
+ECMWF's open data posts the IFS ENS (50 perturbed members) and the AIFS ENS
+(control plus 50) as individual members, with no mean or spread. One member's
+field is a single $0.4$--$0.9$\,MB GRIB message, and fifty of them never need to be
+in memory together. The engine fetches members in batches of six. It turns each one
+into the chart's own quantity $x_m$ and folds that into running \texttt{float32}
+accumulators before discarding it. Mean and spread use the one-pass update of
+\citet{welford1962}, which stays stable where
+$\langle x^2\rangle-\langle x\rangle^2$ does not (MSLP in pascals is exactly that
+case):
+
+\begin{modelbox}[Model — streaming mean, spread and exceedance (\texttt{Accum.add})]
+\begin{equation}
+  \delta=x_m-\bar x_{m-1},\quad
+  \bar x_m=\bar x_{m-1}+\frac{\delta}{m},\quad
+  M_{2,m}=M_{2,m-1}+\delta\,(x_m-\bar x_m),\qquad
+  s=\sqrt{\frac{M_{2,M}}{M-1}},
+  \label{eq:welford}
+\end{equation}
+\begin{equation}
+  C_k\leftarrow C_k+\mathbb{1}\bigl(x_m\ \mathrm{op}_k\ \tau_k\bigr),\qquad
+  P_k=\frac{100\,C_k}{M}\ \%,
+  \label{eq:exceed}
+\end{equation}
+\end{modelbox}
+
+\noindent
+Here $s$ is the sample standard deviation (divisor $M-1$), and each count $C_k$ is a
+\texttt{uint8} per grid point, which limits a stream to $255$ members. At least two
+members are required. The per-member quantity is derived before it is reduced,
+because the statistic of a derived field is not the derived field of the
+statistics:
+\begin{itemize}
+  \item the 24-h QPF is each member's own difference,
+    $\max[\mathrm{tp}(F)-\mathrm{tp}(F-24),0]$;
+  \item the 10-m wind is each member's own speed $\lvert\vv{V}_m\rvert$, so the mean
+    is a mean of speeds and does not calm where members disagree on direction.
+\end{itemize}
+Every chart made from one quantity asks for that quantity's full threshold set, so
+the QPF mean-and-spread chart and its three probability charts share one pass over
+the members. Only the reduction is kept on disk: $\bar x$ and $s$ rounded to $12$
+mantissa bits (a relative precision of about $1.2\times10^{-4}$), plus the exact
+counts. Before contouring, probability fields get a light Gaussian smooth
+($\sigma=0.8$ grid cells), because a count out of fifty is a staircase at
+$0.25\degree$.
+
+\begin{constbox}[ECMWF ensemble probability thresholds]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Thresholds & As tested \\
+\midrule
+24-h QPF & $\ge0.5,\ 1,\ 2$ in & $\ge12.7,\ 25.4,\ 50.8$ mm \\
+2-m temperature & $\le32\,\degree$F, $\ge90\,\degree$F & $\le273.15$, $\ge305.372$ K \\
+10-m wind & $\ge25,\ 34$ kt & $\ge25,\ 34\times0.514444\ \si{\meter\per\second}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\section{NCEP's ensemble products: HREF and SREF}
+
+For the HREF (v3.1, ten convection-allowing members, including time-lagged
+copies) and the SREF (v7.1, 26 members at $16\,\si{\kilo\meter}$), FrostByte reads
+none of the members. Each chart is a single GRIB record from NCEP's own
+ensemble-product files. The statistics below are NCEP's, described here so the charts
+can be read correctly. They are not FrostByte computations.
+
+\paragraph{Probability-matched mean.} An ensemble mean has the right placement
+but a smeared amplitude. The PMM of \citet{ebert2001} keeps the spatial pattern
+of the mean $\bar x$ and gives it the amplitude distribution of all members pooled
+together. Each grid point takes the pooled value at the rank its mean holds:
+\begin{equation}
+  \text{PMM}(\vv{s})=F_{\text{pool}}^{-1}\bigl(F_{\bar x}\bigl[\bar x(\vv{s})\bigr]\bigr).
+  \label{eq:pmm}
+\end{equation}
+The HREF posts PMM reflectivity, updraft helicity and QPF. It also posts a
+\emph{localized} PMM (LPMM, QPF only), which applies the same rank matching over
+local patches instead of the whole domain, so a heavy event in one region does not
+set the amplitudes everywhere else.
+
+\paragraph{Point versus neighborhood probability.} A point probability is the
+share of members exceeding the threshold at the grid point,
+$P=\frac1M\sum_m\mathbb{1}[x_m(\vv{s})\ge\tau]$. For storm-scale and QPF fields the
+HREF's records are neighborhood probabilities. A member counts as a hit if it
+exceeds the threshold anywhere within $40\,\si{\kilo\meter}$ of the point, and the
+field is then smoothed:
+\begin{equation}
+  P_{\text{nbhd}}(\vv{s})=\mathcal{S}\!\left[\frac1M\sum_m\mathbb{1}\Bigl(\max_{\lVert\vv{s}'-\vv{s}\rVert\le40\,\text{km}}x_m(\vv{s}')\ge\tau\Bigr)\right].
+  \label{eq:nbhd}
+\end{equation}
+This answers ``near here'' rather than ``at this point'', and at $3\,\si{\kilo\meter}$
+it is the only honest reading of a displaced convective forecast. The HREF's
+environment fields (CAPE, SRH, shear, dewpoint, PWAT, visibility, ceiling and
+similar) are point probabilities, and so is every SREF probability. At
+$16\,\si{\kilo\meter}$ those read as what the ensemble expects at a place rather than
+of a storm. The SREF charts also show the weighted mean, the spread file's standard
+deviation and the wettest member (the \texttt{max} file). The thresholds are those
+posted in the files; FrostByte chooses among them and invents none.
+
 \section{Hydrology}
 
 The flood products display NOAA National Water Prediction Service gauge data. The
@@ -76,7 +178,11 @@ NWM/RFC-forecast traces.
 \begin{prodbox}
 \textbf{Products.} The GEFS plume meteograms (\texttt{gefs\_plume\_meteogram.py}), the
 14-day severe outlook and GEFS severe probabilities
-(\texttt{severe\_outlook.py}, \texttt{gefs\_severe.py}), and the flood-status,
+(\texttt{severe\_outlook.py}, \texttt{gefs\_severe.py}), the ECMWF ENS and AIFS ENS
+mean-and-spread and probability charts and the ECMWF point plume
+(\texttt{forecast\_maps.py} models \texttt{ecens}/\texttt{aifsens},
+\texttt{ecmwf\_ens\_plume.py}), the HREF and SREF chart groups
+(\texttt{forecast\_maps.py}), and the flood-status,
 flood-outlook, streamflow, and point-hydrograph products (\texttt{hydro\_maps.py}).
 \end{prodbox}
 
@@ -85,5 +191,11 @@ flood-outlook, streamflow, and point-hydrograph products (\texttt{hydro\_maps.py
 grid-point (\texttt{gefs\_plume\_meteogram.py}) or CONUS crop (\texttt{gefs\_severe.py});
 the daily convective window is $12$Z--$12$Z, and the precipitation test counts the step
 or the following step (CAPE peaks precede rain). Hydrology thresholds come straight from
-\texttt{api.water.noaa.gov} gauge metadata.
+\texttt{api.water.noaa.gov} gauge metadata. The ECMWF member stream is
+\texttt{feeds/fb\_ecmwf\_ens.py} (\texttt{Accum}, \texttt{reduce}). Members arrive as
+byte ranges through \texttt{fb\_ecmwf\_open.fetch} with \texttt{keep=False}, so no
+member is ever written to disk. Each reduction is cached under its run, step,
+quantity and thresholds. The HREF and SREF records are single \texttt{.idx} byte
+ranges paced through \texttt{fb\_nomads}. The SREF posts one file per statistic for
+the whole run, so the record is also picked by the \texttt{.idx} time column.
 \end{implnote}

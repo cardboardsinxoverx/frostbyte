@@ -93,6 +93,50 @@ where $v'=\bigl(v/v_{95}\bigr)^{0.55}$ is normalized to the $95$th-percentile wh
 point and $\vv{C}_{\text{IR}}$ is the house infrared color map; the IR tint feathers
 in below $-20\,\degC$.
 
+\section{Water-vapor enhancement and brightness counts}
+\label{sec:wvbands}
+
+The three ABI/AHI water-vapor bands peak at different heights: band 8
+($6.2\,\si{\micro\meter}$, upper), band 9 ($6.9$, mid) and band 10 ($7.3$, lower).
+Clear sky therefore reads about $9\,\degC$ colder at $6.2\,\si{\micro\meter}$, and
+about $9\,\degC$ warmer at $7.3\,\si{\micro\meter}$, than at $6.9\,\si{\micro\meter}$.
+On a single table the lower band would lose its dry slots. All three bands use one
+color ramp: red, yellow, blue and white through the clear air, then green, cyan and
+light blue up the cloud tops. The clear-air nodes move with the band, and the
+cloud-top nodes are shared. The ramp is linear between the nodes over
+$[T_{\min},T_{\max}]$:
+
+\begin{constbox}[Water-vapor enhancement nodes, \degC\ (\texttt{look/fb\_wv.py})]
+\centering\small
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Band & red & yellow & blue & white & green & cyan & lt.\ blue \\
+\midrule
+8 (6.2\,µm)  & $-10$ & $-24.5$ & $-39$ & $-56$ & \multirow{3}{*}{$-75$} & \multirow{3}{*}{$-100$} & \multirow{3}{*}{$-109$} \\
+9 (6.9\,µm)  & $0$   & $-15.5$ & $-30$ & $-47$ & & & \\
+10 (7.3\,µm) & $3$   & $-6.5$  & $-21$ & $-40$ & & & \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\noindent
+The same table drives the Satellite page and the \texttt{500wv}/\texttt{500wvup}/%
+\texttt{500wvlo} charts. On the flat map and the Sat \& Radar globe, the
+pre-colored CIRA SLIDER tiles for the thermal bands (8, 9, 10, 12, 13, 14) are
+palette PNGs. The palette index is the McIDAS brightness count $C$. FrostByte reads
+the count back to temperature on the GVAR curve,
+\begin{equation}
+  T_b=\begin{cases}330-C/2, & C\le176,\\ 418-C, & C>176,\end{cases}\ \ \si{\kelvin},
+  \label{eq:gvarcounts}
+\end{equation}
+(half a kelvin per count down to $242\,\si{\kelvin}$, then one kelvin per count).
+Each of the 256 counts is then colored through the colormap and normalization that
+the legend is drawn from. Against NOAA's CMIP for the same GOES-18 scan, the median
+bias is $0.13\,\si{\kelvin}$ on band 9 and $0.23\,\si{\kelvin}$ on band 12, which is
+count quantization. Birds redrawn this way share one temperature scale, so no
+brightness leveling is applied between them. A tile that arrives without a palette
+keeps CIRA's own colors.
+
 \begin{prodbox}
 \textbf{Products.} The RGB composite codes (Day Cloud Phase, Air Mass, Dust, Night
 Microphysics, Day Convection, Fire, Sandwich) across GOES ABI, Himawari AHI, and
@@ -105,5 +149,8 @@ is not computed here.
 \textbf{Implementation.} \texttt{sat.py} recipe tables at 3988--4112; stretch and
 compose at 4115--4154. The SEVIRI Planck path guards already-kelvin arrays
 ($\max\ge200$) and drops non-positive radiances. Reflective composites blend
-per-bird before applying the recipe.
+per-bird before applying the recipe. The count-to-color lookup is
+\texttt{\_thermal\_lut} (\texttt{gui/sector\_map.py}), built on
+\texttt{\_ir\_bt\_from\_counts}. The water-vapor palette is \texttt{fb\_wv.palette},
+and \texttt{weather\_maps.WV\_BAND} selects the band for every fetcher.
 \end{implnote}

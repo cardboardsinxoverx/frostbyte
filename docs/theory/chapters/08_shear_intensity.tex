@@ -28,14 +28,59 @@ magnitude:
 \centering\small
 \begin{tabular}{@{}ll@{}}
 \toprule
-$S\ge27.5\ \si{\kt}$ & very unfavourable \\
-$20.0$--$27.5$ & unfavourable \\
+$S\ge27.5\ \si{\kt}$ & very unfavorable \\
+$20.0$--$27.5$ & unfavorable \\
 $12.5$--$20.0$ & neutral \\
 $7.5$--$12.5$ & favorable \\
 $<7.5$ & very favorable \\
 \bottomrule
 \end{tabular}
 \end{constbox}
+
+\section{Removing the storm's own vortex}
+\label{sec:devortex}
+
+Applied gridpoint by gridpoint near a hurricane, Eq.~\eqref{eq:deepshear} measures
+the hurricane. The $850\,\si{\hecto\pascal}$ cyclone and the
+$200\,\si{\hecto\pascal}$ outflow anticyclone turn in opposite senses, so their
+difference is a large vector that rotates around the eye. On Polo (135\,kt,
+24~September~2026 12Z) the raw GFS field read $46\,\si{\kt}$ from $345\degree$ at the
+center, while SHIPS gave $8\,\si{\kt}$ from $110\degree$. The environmental shear
+that SHIPS, CIMSS and the shear trend quote is an area mean over a ring, where the
+symmetric vortex cancels. The shear maps use that value inside a disk around each
+live system and blend back to the raw field outside it.
+
+\paragraph{Recentering.} A model's vortex is rarely on the official fix, and at a
+forecast hour it can lie well off the official track. Each storm is therefore first
+moved to the maximum of the hemisphere-signed $850\,\si{\hecto\pascal}$ relative
+vorticity, $\mathcal{H}\zeta_{850}$ with $\mathcal{H}=\operatorname{sign}\varphi$. The winds are first smoothed with a Gaussian of
+$\sigma=0.75\degree$ so that the vortex has a single maximum. The search radius is
+$R_s=250\,\si{\kilo\meter}$, widened by $1.5\,\si{\kilo\meter}$ per hour of lead
+when the position comes from the official forecast track at the chart's valid time.
+If no positive maximum lies within $R_s$, the given position is kept.
+
+\begin{modelbox}[Model — vortex removal (\texttt{fb\_tc\_vortex.remove})]
+\begin{align}
+  \overline{\vv{S}}_{\mathrm{env}}&=\frac{\sum_{i\in\mathcal{A}}\cos\varphi_i\,\vv{S}_i}{\sum_{i\in\mathcal{A}}\cos\varphi_i},
+  \qquad \mathcal{A}=\{333\le r_i<778\ \si{\kilo\meter}\}\ (180\text{--}420\ \si{\nmi}),
+  \label{eq:envshear}\\
+  \lambda(r)&=\operatorname{clip}\!\Bigl(\frac{R_{\mathrm{out}}-r}{R_{\mathrm{out}}-R_{\mathrm{in}}},0,1\Bigr),\quad
+  w=\tfrac12\bigl(1-\cos\pi\lambda\bigr),\quad
+  \vv{S}'=(1-w)\,\vv{S}+w\,\overline{\vv{S}}_{\mathrm{env}},
+  \label{eq:devortex}
+\end{align}
+\end{modelbox}
+
+\noindent
+where $R_{\mathrm{in}}=500\,\si{\kilo\meter}$ and $R_{\mathrm{out}}=650\,\si{\kilo\meter}$.
+Inside $R_{\mathrm{in}}$ the field becomes the ring mean. The cosine taper takes it
+back to the raw field by $R_{\mathrm{out}}$, and beyond that nothing changes. The
+ring mean is always taken from the \emph{raw} field, so the result does not depend
+on the order in which neighboring storms are treated, and it needs at least $8$ ring
+points.
+Distances are equirectangular about the center, which is accurate enough inside
+$1000\,\si{\kilo\meter}$. After removal Polo read $7.7\,\si{\kt}$ from the east. The
+same treatment applies to the $500$--$850$ mid-level shear vector.
 
 \section{The Dvorak intensity scale}
 
@@ -103,7 +148,14 @@ reconnaissance maps and dropsonde skew-Ts (\texttt{tc\_recon.py}).
 \begin{implnote}
 \textbf{Implementation.} The shear grid (\texttt{fetch\_gfs\_shear},
 \texttt{tropical\_shear\_atl.py}) is shared by the close-up, which fetches the full
-basin box and crops afterward. The consensus estimators are scraped from
+basin box and crops afterward. Vortex removal (\S\ref{sec:devortex},
+\texttt{tropical/fb\_tc\_vortex.py}) runs on the storm globe's Shear and Mid shear
+layers, on the Charts \texttt{dlshear} maps (storms placed on their official
+forecast track at the frame's valid time, with tracks cached hourly), and, through
+\texttt{\_devortex} in \texttt{fetch\_gfs\_shear}, on the basin maps and the
+close-up. There it runs on every return and is never cached. The byline or
+colorbar says when it was applied. With no live systems, or with their feeds down,
+the raw field is drawn. The consensus estimators are scraped from
 \texttt{tropic.ssec.wisc.edu}; the recon decoders follow the NHOP FCM-P12 and WMO
 TEMP DROP specifications and were validated against live NOAA flights.
 \end{implnote}

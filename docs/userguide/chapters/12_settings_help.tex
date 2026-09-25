@@ -63,9 +63,30 @@ render, no waiting.
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{Cache}  & Size and file count on demand, a per-folder breakdown, and \uikey{Prune now}, which sweeps stale downloads without waiting for the next reboot. It lists what it is about to remove and asks first; nothing written in the last hour is ever touched.\\
 \menu{Output} & The same measurement for the output tree, and \uikey{Older than\ldots}, which removes whole dated product folders past an age you choose---after showing you the exact list and the total. These are products you chose to keep, so it asks plainly.\\
-\menu{Watches} & The threshold watchers: add a location watch with a rule, list them, and run a check now. \menu{A-deck guidance} answers whether this cycle's model guidance has actually landed for a storm.\\
+\menu{Watches} & The threshold watchers: add a location watch with a rule, list them, and run a check now, which also asks the NWS for alerts at every watched point (below). \menu{A-deck guidance} answers whether this cycle's model guidance has actually landed for a storm.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+\textbf{NWS alerts at a watched point.} A saved location watch (Chapter~\ref{ch:interactive})
+also listens to the National Weather Service. While FrostByte is open it asks
+\texttt{api.weather.gov} for the active alerts at every watched point about every ninety
+seconds, in the background so the window never waits on it, and makes no request at all
+while no watch is saved. A new alert raises a desktop notification naming the event and
+every watch it covers. Each alert notifies \textbf{once}: an update that references one you
+were already told about, for the same event---an extension, a reworded warning---stays
+quiet. A Warning rated Extreme or Severe goes out as a critical notification, which on
+Linux stays on screen until you dismiss it.
+
+\uikey{NWS alerts\ldots}, in the \menu{Location watches} manager (\uikey{Manage
+existing\ldots} on the \menu{Add location watch} dialog that \emph{Watch this location}
+opens), decides which alerts count: by kind---Warnings, Watches, Advisories, Statements,
+Emergencies---by NWS severity, or by event name typed in, any one match being enough. The default is every Warning plus the Tornado,
+Severe Thunderstorm and Flash Flood watches; \uikey{Defaults} puts that back, and the switch
+at the top turns the alerts off. With \uikey{Enable hourly alerts} on in the same manager,
+the hourly scheduled check---cron on Linux, Task Scheduler on Windows---runs the same alert
+check, so a closed app still hears. The app and the scheduled check share one record of
+what has been announced, so an alert is never announced twice.
 
 \section{Reading guides: the Guides tab}
 
@@ -138,17 +159,20 @@ inside it.
 \textbf{Find it:} \menu{Settings} tab.
 \end{findbox}
 
-The \menu{Settings} tab is one column of panels. The first two hold credentials, and they
-are the only setup FrostByte ever asks for---everything else in the app works without an
-account. The rest decide where your maps are filed, whether a render waits for you to keep
-it, how much FrostByte fetches ahead of time, what your machine renders on a schedule, and
-which AI engine writes the prose. Switches take effect the moment you flip them; the
-panels with a text field carry their own \uikey{Save}. There is no global \uikey{Apply}.
+The \menu{Settings} tab is three sub-tabs of panels, grouped by what you came to do.
+\menu{General} decides where your maps are filed, whether a render waits for you to keep
+it, and how much FrostByte fetches ahead of time. \menu{Keys \& AI} holds the credentials
+and decides which AI engine writes the prose. \menu{System} holds what your machine renders
+on a schedule, the version, updates and diagnostics. The credentials are the only setup
+FrostByte ever asks for---everything else in the app works without an account, and each
+key only adds to what is there. Switches take effect the moment you flip them; the panels
+with a text field carry their own \uikey{Save}. There is no global \uikey{Apply}.
 
-\begin{optbox}[Credentials]
+\begin{optbox}[Credentials, on Keys \& AI]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{EUMETSAT Data Store} & A free Consumer Key and Secret that unlock the Meteosat SEVIRI raw-imagery products. Paste both and \uikey{Save}.\\
 \textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 5, Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
+\textbf{EUMETSAT Data Store} & A free Consumer Key and Secret that unlock the Meteosat SEVIRI raw-imagery products. The same key sharpens FrostByte Microwave's ASCAT winds to $12.5$\,km; without it they come keyless from NOAA CoastWatch at about $37$\,km (Section~\ref{sec:tcmicrowave}). Paste both and \uikey{Save}.\\
+\textbf{NASA PPS registration} & The e-mail address you registered with NASA's Precipitation Processing System, which is the whole login. Without it, \menu{FrostByte Microwave} draws ATMS passes only, from NOAA's open data. With it, FrostByte also fetches the conical imagers---GMI, AMSR3, WSF-M's MWI, SSMIS, and MHS---and their $89$ and $37$\,GHz PCTs and color composites, and NRL's gallery stops repeating those products. Register free at \texttt{registration.pps.eosdis.nasa.gov} and tick \emph{Near-Realtime Products}; without that box the near-real-time server refuses the login. The line under the field says which of the two states you are in.\\
 \end{tabularx}
 \end{optbox}
 
@@ -283,11 +307,37 @@ The last panel names the version you are running and holds three housekeeping to
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
 \textbf{Restart} & \uikey{Restart FrostByte} (or \uikey{Ctrl+Shift+R}) closes the app and opens it again on whatever build is on disk at that moment. It is the step after installing an update: FrostByte reads its code once, when it starts, so a new \texttt{.deb} or \texttt{.exe} installed over the top---or a fresh build of a development tree---changes nothing in the window you are looking at until it is restarted. Your settings, presets and rendered maps are kept, and so is the session: the pickers, the popped-out maps and the recent products all come back the way you left them. Jobs still running are stopped, and it says how many before it does anything.\\
-\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, and the logs of the jobs open in the app---into one zip file. API keys are replaced with a note that a key was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
+\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, the logs of the jobs open in the app, and the local model server's last two logs---into one zip file. API keys and the PPS e-mail are replaced with a note that one was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
 \end{tabularx}
 \end{optbox}
 
+\begin{findbox}
+\textbf{Finding FrostByte in a process list.} On Linux the app shows in System Monitor or
+\texttt{top} as \texttt{frostbyte}, each background lane as \texttt{fb:$\langle$script$\rangle$},
+and each warm-render child under the name of its engine. On Windows, Task Manager lists the
+app and every lane as \texttt{FrostByte.exe} rather than as a row of anonymous
+\emph{Python} processes. The installer lays that file down, so the name appears once an
+installer carrying it has been run. The local model runs as its own
+\texttt{llama-server} process, and most of its memory never shows in its row: with the
+$30$\,B model loaded, System Monitor put the server at about $3$\,GB, and stopping it freed
+about $19$\,GB (Section~\ref{sec:localai}).
+\end{findbox}
+
+\begin{tipbox}
+\textbf{``Waiting on NOAA'' is not a hang.} NOAA's NOMADS server allows about two requests
+a second from one address and sends anything faster to a holding page. So every FrostByte
+process on the machine---the app, each background lane, a scheduled batch, a command-line
+run---books its NOMADS downloads from one shared schedule, and a throttle any of them meets
+pauses them all. When a job is held up by someone else's share of that budget, its card's
+status reads \emph{Waiting on NOAA's download limit $\cdot$ about $N$\,s} and goes back to
+what it said once the wait is over (unless the job has moved on to a newer status). The
+job's log gives the reason in plain words: other FrostByte jobs downloading from NOAA too,
+or NOAA having asked FrostByte to slow down. A job working through its own queue says
+nothing, since that is ordinary pacing. Either way it carries on by itself.
+\end{tipbox}
+
 \subsection{The local AI model}
+\label{sec:localai}
 
 An API key is not the only way to get AI-written prose. FrostByte can download a language
 model that runs entirely on your own machine---no key, no account, no per-word cost, and
@@ -335,6 +385,24 @@ image more reliably than any of these do. If you have a key, leaving \menu{AI en
 is the better pairing. The local reader exists so that a machine with no key and no
 account can still produce a complete discussion.
 \end{tipbox}
+
+\noindent
+\textbf{The model server sleeps when it is idle.} A local model runs in a server process
+of its own, \texttt{llama-server}. After five minutes with no request it unloads the model
+and drops to about $170$\,MB, which frees the RAM and the graphics card; the next request
+wakes it, and a wake of the $30$\,B model measured just under a minute. Set
+\texttt{FROSTBYTE\_LLM\_SLEEP} to a number of seconds to change the idle time, or to
+\texttt{0} to keep the model loaded. The sleep needs a \texttt{llama-server} build that
+offers it; an older one simply stays loaded.
+
+A start gets ten minutes before FrostByte gives up on it. On a quiet machine the $30$\,B
+loads in about a minute, but on one busy with the app's first builds after launch it has
+taken more than five, and a background lane waiting a few minutes costs less than losing
+the product it was writing. The server's own output goes to \texttt{llm/llama-server.log} in FrostByte's cache
+folder, with the previous start kept as \texttt{llama-server.log.1}. FrostByte heads each
+one with the start time, the command, and the machine's memory, swap and load, and closes
+it with one line saying how the wait ended---ready, died, or given up on.
+\uikey{Export diagnostics\ldots} includes both.
 
 \noindent
 Settings are saved to a small \texttt{settings.json} in your user config directory
