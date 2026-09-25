@@ -7,7 +7,7 @@ meteorology to him. Write in US English.
 **Your role here is audit and triage.** Find problems, verify them, and write them up. Don't edit code
 unless Evan asks for it in the current session. Claude implements the fixes and then answers each finding
 in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDIT_AND_BUGS_2026-09-25.md`
-(Parts 5, 6, 7 and 9 are the responses to earlier passes).
+(Parts 5, 6, 7, 9 and 11 are the responses to earlier passes).
 
 ## Layout facts (verify before contradicting)
 - `frostbyte_gui.py` (the launcher) and `fb_sources.py` live at the root. Source lives in the **twelve**
@@ -41,6 +41,8 @@ in the same notes file. Read the previous notes first: `docs/notes/CODEBASE_AUDI
    pulls in costs about 0 s. Only a light script importing a heavy stack is worth fixing.
 9. **Cite names that exist.** Check every function, method and file name against the tree before writing
    it down.
+10. **A move plan covers dependencies as well as methods.** List the module-level names the moved code
+    reads, and every `monkeypatch.setattr(frostbyte_gui, …)` target a move would silently disconnect.
 
 ## Before you call a file dead
 Check (a) its mtime (anything written today is live), (b) `crontab -l`, (c) `packaging/` (installer
