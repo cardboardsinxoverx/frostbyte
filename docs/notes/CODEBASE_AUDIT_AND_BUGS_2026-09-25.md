@@ -12,6 +12,8 @@
 > other three items needed no code change.
 > Part 10 (Gemini's split plan) is answered in Part 11: the inventory checks out exactly, but it needs a
 > Phase 0 before any tab can move.
+> Part 12 (Gemini's Phase 0 plan) is answered in Part 13: the grouping is sound, but the step order would run
+> the suite with test patches disconnected, and Phase 0 is ~10,400 lines, not a re-export.
 
 ## Executive Summary
 
@@ -1636,3 +1638,426 @@ Include that list in the plan: each patched name, its owner, and the test files 
 The *what moves where* is done and verified. Before anyone extracts anything, the plan needs a **Phase 0**
 (11.2) and a **patched-globals map** (11.3). Both are read-only analyses, and a good next pass for Gemini
 (write them as Part 12).
+
+
+---
+
+## Part 12: Phase 0 Plan & Patched-Globals Map (Gemini, 2026-09-25)
+
+This pass delivers the two prerequisite specifications identified in Part 11 before any tab extraction (Phases 1–4) can begin:
+1. **The Phase 0 Dependency Plan**: An exhaustive AST inventory of every one of the **156 names** defined in `frostbyte_gui.py` that the Part 10 moved methods read, grouped into cohesive target modules under `gui/` (and `core/` for paths/scripts), with `frostbyte_gui.py` re-exporting them.
+2. **The Patched-Globals Map**: An exact census of every name monkeypatched on `frostbyte_gui` across all git-tracked tests, the module that must own it, the call-time attribute-access rule required for moved code, and the test files to update.
+
+---
+
+### 12.1 Phase 0 Plan: The 156 Shared Dependencies
+
+#### 12.1.1 Inventory Summary & Architectural Seams
+
+An AST walk of all **649 methods** extracted in Part 10 reveals that **218 methods** read at least one name defined at the top level of `frostbyte_gui.py`. In total, exactly **156 distinct `frostbyte_gui`-defined names** are read:
+- **70 module-level functions** (e.g. `_btn` [130 uses], `_entry` [97], `_combo` [91], `_hrow` [75], `_caption` [59], `C` [52], `_bold` [49], `_switch` [33], `_section_header` [26], `_grouped_picker` [13], `_set_valid` [9], `_show_only_when` [9], `_menu_btn` [8], `_nexrad_l2` [8], `us_sector_key` [7]).
+- **66 constants and module-level variables** (e.g. `PAD_M` [113 uses], `SCRIPT_FILES` [83], `PREVIEW_ROOT` [26], `PAD_S` [12], `FAN_FAIL_COOLDOWN_S` [4], `FAN_MAX_FRAMES` [4], `SUBH_STEP_MIN` [4], `SUBH_LAST_H` [4], `CITY7_ENGINES` [3], `PAD_L` [3], `GLOBE_FAIL_COOLDOWN_S` [3], `GLOBE_REFRESH_S` [3], `FAN_BUILD_DEADLINE_S` [3], `NEXRAD_L2_TILTS` [3], `GUIDES_DIR` [3]).
+- **20 classes** (e.g. `_LazyCompleter` [9 uses], `PointWindow` [3], `RangeSlider` [3], `SatRadGlobePanel` [3], `HtmlWindow` [2], `ProductRenderWorker` [1], `NexradSiteViewer` [1], `StormGlobeWindow` [1], `AirSigmetWindow` [1], `DamageGlobePanel` [1], `SpaceViewPanel` [1], `BathyMapPane` [1], `ServedPageWindow` [1], `WebPageBridge` [1], `GuideDialog` [1], `ManageBatchesDialog` [1], `StormTextWindow` [1], `PreviewLabel` [1], `_UiPolish` [1], `WeatherLauncherApp` [1]).
+
+#### 12.1.2 Re-Export & Import Rules (Conforming to `GEMINI.md`)
+1. **Re-Export Contract on `frostbyte_gui.py`**:
+   `frostbyte_gui.py` imports every moved helper, class, and constant from its new home under `gui/` or `core/` (e.g. `from gui.fb_widgets import _btn, _combo, PAD_M, C`). Any script or test that accesses `frostbyte_gui._btn` continues to work seamlessly without breakage.
+2. **Strict Tab Import Isolation**:
+   No tab module under `gui/tabs/*.py` may ever `import frostbyte_gui` (avoiding launching a second app shell or triggering circular imports). Tab modules import strictly from the specialized helper modules under `gui/` or `core/`.
+
+---
+
+#### 12.1.3 Complete Inventory Grouped by Target Module
+
+#### Group 1: `gui/fb_widgets.py` (Core UI Controls & Layout Builders — 27 names)
+Holds widget constructors, common input builders, styling constants, and interactive slider/completion widgets:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `C` | function | L721 | 52 (13) | `shared_tab_helpers`, `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_utilities` |
+| `PAD_XS` | constant | L743 | 2 (1) | `tab_mesoanalysis` |
+| `PAD_S` | constant | L744 | 12 (3) | `shared_tab_helpers`, `tab_specialty`, `tab_state_maps` |
+| `PAD_M` | constant | L745 | 113 (12) | `shared_tab_helpers`, `tab_guides`, `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+| `PAD_L` | constant | L746 | 3 (2) | `tab_settings`, `tab_state_maps` |
+| `_UiPolish` | class | L1015 | 1 (1) | `tab_settings` |
+| `_btn_grid` | function | L1107 | 4 (1) | `tab_state_maps` |
+| `_card_group` | function | L1126 | 5 (1) | `tab_state_maps` |
+| `RangeSlider` | class | L5411 | 3 (2) | `tab_regional_maps`, `tab_specialty` |
+| `PreviewLabel` | class | L5557 | 1 (1) | `tab_preview` |
+| `_hrow` | function | L11466 | 75 (6) | `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty` |
+| `_bold` | function | L11506 | 49 (6) | `tab_regional_maps`, `tab_satrad`, `tab_specialty`, `tab_utilities` |
+| `_section_header` | function | L11545 | 26 (8) | `tab_guides`, `tab_regional_maps`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+| `_set_valid` | function | L11575 | 9 (3) | `tab_specialty` |
+| `_friendly_date` | function | L11590 | 3 (2) | `tab_specialty` |
+| `_LazyCompleter` | class | L11632 | 9 (1) | `tab_specialty` |
+| `_engine_choice` | function | L11798 | 3 (3) | `tab_specialty`, `tab_state_maps` |
+| `_combo` | function | L11824 | 91 (7) | `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+| `_code_combo` | function | L11839 | 5 (2) | `tab_satrad`, `tab_specialty` |
+| `_combo_code` | function | L11856 | 6 (6) | `tab_satrad`, `tab_specialty` |
+| `_show_only_when` | function | L11862 | 9 (1) | `tab_specialty` |
+| `_caption` | function | L11899 | 59 (1) | `tab_specialty` |
+| `_grouped_picker` | function | L11914 | 13 (1) | `tab_regional_maps` |
+| `_entry` | function | L11968 | 97 (5) | `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_utilities` |
+| `_btn` | function | L11981 | 130 (17) | `tab_guides`, `tab_mesoanalysis`, `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+| `_menu_btn` | function | L12005 | 8 (1) | `tab_state_maps` |
+| `_switch` | function | L12029 | 33 (8) | `shared_tab_helpers`, `tab_regional_maps`, `tab_satrad`, `tab_settings`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+
+---
+
+#### Group 2: `gui/fb_subwindows.py` (Secondary Windows, Panels & View Bridges — 16 names)
+Holds standalone popouts, interactive inspection panes, WebEngine bridges, and product workers:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `ProductRenderWorker` | class | L5031 | 1 (1) | `tab_mesoanalysis` |
+| `GuideDialog` | class | L5749 | 1 (1) | `tab_guides` |
+| `make_web_view` | function | L6427 | 2 (2) | `tab_mesoanalysis`, `tab_satrad` |
+| `HtmlWindow` | class | L6927 | 2 (2) | `shared_tab_helpers`, `tab_mesoanalysis` |
+| `StormTextWindow` | class | L7093 | 1 (1) | `shared_tab_helpers` |
+| `PointWindow` | class | L7195 | 3 (3) | `shared_tab_helpers`, `tab_mesoanalysis` |
+| `AirSigmetWindow` | class | L7489 | 1 (1) | `tab_specialty` |
+| `StormGlobeWindow` | class | L7607 | 1 (1) | `tab_specialty` |
+| `DamageGlobePanel` | class | L8328 | 1 (1) | `tab_specialty` |
+| `SpaceViewPanel` | class | L8452 | 1 (1) | `tab_specialty` |
+| `SatRadGlobePanel` | class | L9301 | 3 (2) | `shared_tab_helpers`, `tab_satrad` |
+| `ServedPageWindow` | class | L11271 | 1 (1) | `tab_specialty` |
+| `WebPageBridge` | class | L11340 | 1 (1) | `tab_specialty` |
+| `BathyMapPane` | class | L11358 | 1 (1) | `tab_specialty` |
+| `ManageBatchesDialog` | class | L14245 | 1 (1) | `tab_settings` |
+| `NexradSiteViewer` | class | L15782 | 1 (1) | `tab_satrad` |
+
+---
+
+#### Group 3: `gui/fb_model_fan.py` (Regional Maps & Model Fan Rota — 52 names)
+Holds NWP model fan timing constants, sector mappings, animation encoding helpers, and rota process tracking:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `USER_PRODUCT_MARK` | constant | L243 | 1 (1) | `tab_regional_maps` |
+| `user_fcst_items` | function | L246 | 1 (1) | `tab_regional_maps` |
+| `user_fcst_args` | function | L257 | 2 (2) | `tab_regional_maps` |
+| `BOXOLOGY_CMDS` | constant | L2819 | 1 (1) | `tab_regional_maps` |
+| `_fan_is_aimed` | function | L2964 | 1 (1) | `tab_regional_maps` |
+| `_ana_click_in_flight` | function | L2978 | 1 (1) | `tab_regional_maps` |
+| `_fan_click_in_flight` | function | L2984 | 1 (1) | `tab_regional_maps` |
+| `_fan_clock_tick` | function | L3072 | 1 (1) | `tab_regional_maps` |
+| `_fan_release_parked` | function | L3117 | 1 (1) | `tab_regional_maps` |
+| `_fan_park` | function | L3154 | 2 (2) | `tab_regional_maps` |
+| `_fan_expire_parked` | function | L3245 | 1 (1) | `tab_regional_maps` |
+| `_fan_unpark` | function | L3263 | 4 (2) | `tab_regional_maps` |
+| `_fan_leading_run` | function | L3343 | 2 (1) | `tab_regional_maps` |
+| `_fan_note_recent` | function | L3459 | 2 (2) | `tab_regional_maps` |
+| `_fan_card_model` | function | L3487 | 2 (2) | `tab_regional_maps` |
+| `_fan_idle` | function | L3539 | 4 (1) | `tab_regional_maps` |
+| `_charts_click_in_flight` | function | L3574 | 2 (2) | `tab_mesoanalysis`, `tab_specialty` |
+| `_charts_side` | function | L3583 | 1 (1) | `tab_regional_maps` |
+| `_ana_last_line` | function | L3590 | 1 (1) | `tab_regional_maps` |
+| `_ana_clock_tick` | function | L3601 | 1 (1) | `tab_regional_maps` |
+| `FAN_REFRESH_S` | constant | L3675 | 1 (1) | `tab_regional_maps` |
+| `FAN_DEFAULT_REFRESH_S` | constant | L3676 | 1 (1) | `tab_regional_maps` |
+| `_fan_cadence` | function | L3683 | 1 (1) | `tab_regional_maps` |
+| `FAN_BUILD_DEADLINE_S` | constant | L3711 | 3 (2) | `tab_regional_maps` |
+| `FAN_FAIL_COOLDOWN_S` | constant | L3715 | 4 (1) | `tab_regional_maps` |
+| `FAN_BEHIND_WAIT_S` | constant | L3721 | 2 (1) | `tab_regional_maps` |
+| `FAN_CHUNK` | constant | L3727 | 1 (1) | `tab_regional_maps` |
+| `FAN_CHUNK_LATER` | constant | L3741 | 2 (1) | `tab_regional_maps` |
+| `SUBH_FAN_CMDS` | constant | L3748 | 2 (2) | `tab_regional_maps` |
+| `SUBH_STEP_MIN` | constant | L3749 | 4 (1) | `tab_regional_maps` |
+| `SUBH_LAST_H` | constant | L3750 | 4 (1) | `tab_regional_maps` |
+| `WINDOW_FLOOR` | constant | L3799 | 2 (2) | `tab_regional_maps` |
+| `HREF_PRODUCTS` | constant | L4210 | 1 (1) | `tab_regional_maps` |
+| `FCST_FIRST_HOUR` | constant | L4251 | 1 (1) | `tab_regional_maps` |
+| `FAN_CADENCE` | constant | L4252 | 1 (1) | `tab_regional_maps` |
+| `SREF_PRODUCTS` | constant | L4267 | 1 (1) | `tab_regional_maps` |
+| `model_product_gap` | function | L4336 | 2 (2) | `tab_regional_maps` |
+| `US_OCONUS_SECTORS` | constant | L4448 | 2 (2) | `tab_regional_maps` |
+| `US_OCONUS_MODELS` | constant | L4460 | 2 (1) | `tab_regional_maps` |
+| `US_OCONUS_CAM` | constant | L4466 | 2 (2) | `tab_regional_maps` |
+| `WORLD_FCST_MODELS` | constant | L4477 | 1 (1) | `tab_regional_maps` |
+| `WORLD_FCST_SECTORS` | constant | L4478 | 1 (1) | `tab_regional_maps` |
+| `WORLD_FCST_AU` | constant | L4482 | 1 (1) | `tab_regional_maps` |
+| `us_sector_key` | function | L4486 | 7 (7) | `tab_regional_maps` |
+| `FAN_MAX_FRAMES` | constant | L4493 | 4 (3) | `tab_regional_maps` |
+| `LOOP_FPS_MAX` | constant | L4500 | 2 (2) | `tab_regional_maps`, `tab_specialty` |
+| `LOOP_FPS_MIN` | constant | L4500 | 2 (2) | `tab_regional_maps`, `tab_specialty` |
+| `FAN_SETTLE_S` | constant | L4505 | 2 (2) | `tab_regional_maps` |
+| `ANA_BUILD_DEADLINE_S` | constant | L4509 | 2 (1) | `tab_regional_maps` |
+| `fan_key` | function | L12078 | 1 (1) | `tab_regional_maps` |
+| `anim_frame_labels` | function | L12123 | 1 (1) | `tab_regional_maps` |
+| `encode_loop_mp4` | function | L12683 | 1 (1) | `tab_regional_maps` |
+
+---
+
+#### Group 4: `gui/fb_nexrad_l2.py` (NEXRAD Level 2 & Radar Helpers — 14 names)
+Holds radar tilts, moment configurations, analysis types, and viewer generation functions:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `_nexrad_view` | function | L15443 | 1 (1) | `tab_satrad` |
+| `_nexrad_floor_of` | function | L15469 | 1 (1) | `tab_satrad` |
+| `_nexrad_save_view` | function | L15477 | 1 (1) | `tab_satrad` |
+| `NEXRAD_L2_MOMENTS` | constant | L15698 | 1 (1) | `tab_satrad` |
+| `NEXRAD_L2_TILTS` | constant | L15701 | 3 (3) | `tab_satrad` |
+| `NEXRAD_L2_ANALYSIS` | constant | L15706 | 1 (1) | `tab_satrad` |
+| `_NEXRAD_L2_FAMILY` | constant | L15710 | 1 (1) | `tab_satrad` |
+| `_nexrad_l2_code` | function | L15716 | 2 (2) | `tab_satrad` |
+| `_nexrad_l2` | function | L15724 | 8 (8) | `tab_satrad` |
+| `_nexrad_motion_spec` | function | L15737 | 2 (2) | `tab_satrad` |
+| `_nexrad_xsect_moment` | function | L15753 | 1 (1) | `tab_satrad` |
+| `_nexrad_motion_key` | function | L15763 | 1 (1) | `tab_satrad` |
+| `_nexrad_render_jobs` | function | L15770 | 1 (1) | `tab_satrad` |
+| `_SAT_BIRD_TIPS` | constant | L17109 | 1 (1) | `tab_satrad` |
+
+---
+
+#### Group 5: `gui/fb_specialty_data.py` (Specialty, Aviation, Marine & Tropical Data — 19 names)
+Holds domain freshness constants, basin mappings, and station/airport menu lookups:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `_BASIN_SLUGS` | constant | L2825 | 1 (1) | `tab_specialty` |
+| `_SSTA_MODES` | constant | L2826 | 2 (2) | `tab_specialty` |
+| `PLUME_MODELS` | constant | L4310 | 1 (1) | `tab_specialty` |
+| `plume_command` | function | L4313 | 1 (1) | `tab_specialty` |
+| `SPECIALTY_STORMS_FRESH_S` | constant | L4537 | 1 (1) | `tab_specialty` |
+| `AIRSIG_FRESH_S` | constant | L4543 | 1 (1) | `tab_specialty` |
+| `METAR_FRESH_S` | constant | L4549 | 1 (1) | `tab_specialty` |
+| `METAR_MAX_IDS` | constant | L4554 | 1 (1) | `tab_specialty` |
+| `METAR_NEW_IDS_SLACK` | constant | L4558 | 1 (1) | `tab_specialty` |
+| `PREVIEW_RUN_STAMP` | constant | L4575 | 1 (1) | `tab_specialty` |
+| `STORM_PRODUCT_STALE_S` | constant | L4586 | 1 (1) | `tab_specialty` |
+| `_read_remarks` | function | L7450 | 2 (2) | `tab_mesoanalysis`, `tab_specialty` |
+| `_damage_region_labels` | function | L8317 | 1 (1) | `tab_specialty` |
+| `_damage_region_key` | function | L8321 | 1 (1) | `tab_specialty` |
+| `_airport_items` | function | L11729 | 5 (1) | `tab_specialty` |
+| `_route_airport_items` | function | L11736 | 2 (1) | `tab_specialty` |
+| `_world_airport_items` | function | L11749 | 1 (1) | `tab_specialty` |
+| `_sounding_items` | function | L11761 | 1 (1) | `tab_specialty` |
+| `CITY7_ENGINES` | constant | L11788 | 3 (3) | `tab_specialty`, `tab_state_maps` |
+
+---
+
+#### Group 6: `gui/fb_globe_browse.py` (Globe Browsing & Seeds — 10 names)
+Holds 3D globe refresh intervals, watchdog deadlines, and seed-handling helpers:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `_reload_reskinned_panes` | function | L3617 | 1 (1) | `tab_mesoanalysis` |
+| `GLOBE_REFRESH_S` | constant | L3652 | 3 (2) | `tab_mesoanalysis` |
+| `GLOBE_BUILD_DEADLINE_S` | constant | L3661 | 2 (1) | `tab_mesoanalysis` |
+| `GLOBE_FAIL_COOLDOWN_S` | constant | L4516 | 3 (2) | `tab_mesoanalysis` |
+| `GLOBE_FAIL_COOLDOWN_MAX_S` | constant | L4517 | 1 (1) | `tab_mesoanalysis` |
+| `GLOBE_OVERLAY_REFRESH_S` | constant | L4525 | 2 (2) | `tab_mesoanalysis` |
+| `_meso_global_script` | function | L4988 | 1 (1) | `tab_mesoanalysis` |
+| `_lane_error` | function | L4994 | 1 (1) | `tab_mesoanalysis` |
+| `seed_globe` | function | L5647 | 1 (1) | `tab_mesoanalysis` |
+| `is_seed_globe` | function | L5656 | 1 (1) | `tab_mesoanalysis` |
+
+---
+
+#### Group 7: `gui/fb_guides_data.py` (User Guides & Reference Manuals — 6 names)
+Holds guide directory paths, PDF locations, and page enumerations:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `GUIDES_DIR` | constant | L5619 | 3 (2) | `tab_guides` |
+| `SKEWT_GUIDE_PDF` | constant | L5678 | 1 (1) | `tab_guides` |
+| `_guide_pages` | function | L5681 | 1 (1) | `tab_guides` |
+| `_guide_pdf` | function | L5686 | 1 (1) | `tab_guides` |
+| `RGB_GUIDES` | constant | L5704 | 1 (1) | `tab_guides` |
+| `BAND_GUIDES` | constant | L5729 | 1 (1) | `tab_guides` |
+
+---
+
+#### Group 8: `gui/fb_utilities_data.py` (Utilities Lookups — 3 names)
+Holds PIL message headers and timezone selections:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `_NWS_PILS` | constant | L2885 | 1 (1) | `tab_utilities` |
+| `_MARINE_PILS` | constant | L2906 | 1 (1) | `tab_utilities` |
+| `_TIMEZONE_CHOICES` | constant | L2920 | 1 (1) | `tab_utilities` |
+
+---
+
+#### Group 9: `core/fb_paths.py` (Centralized Path Authority — 3 names)
+Consolidates workstation file paths alongside `OUTPUT_DIR` and `CACHE_DIR`:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `PREVIEW_ROOT` | constant | L2961 | 26 (21) | `tab_mesoanalysis`, `tab_regional_maps`, `tab_satrad`, `tab_settings` |
+| `PREVIEW_KEEP_DAYS` | constant | L3647 | 2 (2) | `tab_settings` |
+| `SEED_GLOBE_DIR` | constant | L5643 | 1 (1) | `tab_mesoanalysis` |
+
+---
+
+#### Group 10: `core/fb_scripts.py` (Script Registry & Synonym Lookups — 2 names)
+Holds the central 274-script dispatch mapping:
+
+| Name | Kind | Definition | Reads (Methods) | Consuming Tab Modules |
+| :--- | :--- | :--- | ---: | :--- |
+| `PLAIN_ENGLISH` | constant | L1922 | 1 (1) | `tab_mesoanalysis` |
+| `SCRIPT_FILES` | constant | L2477 | 83 (76) | `tab_mesoanalysis`, `tab_regional_maps`, `tab_satrad`, `tab_specialty`, `tab_state_maps`, `tab_utilities` |
+
+---
+
+#### Group 11: Specialized Plumbing & App Shell Names (4 names)
+Dedicated helpers bound to infrastructure or self-references:
+
+| Name | Kind | Definition | Reads (Methods) | Target Module | Rationale |
+| :--- | :--- | :--- | ---: | :--- | :--- |
+| `_journal` | function | L291 | 3 (3) | `gui/fb_journal.py` | Safe wrapper around `fb_errlog.record` |
+| `SAVED_LOOKS` | constant | L2839 | 1 (1) | `gui/tabs/shared_tab_helpers.py` | Consumed strictly by `_make_saved_look_combo` |
+| `WeatherLauncherApp` | class | L17121 | 1 (1) | `frostbyte_gui.py` | Shell class referenced by `tab_regional_maps` |
+| `_queue_restart` | function | L46243 | 2 (1) | `gui/tabs/tab_settings.py` | Application relaunch trigger for settings |
+
+---
+
+### 12.2 Patched-Globals Map & Safe Monkeypatch Architecture
+
+#### 12.2.1 The Silent Disconnect Hazard
+When a test executes `monkeypatch.setattr(frostbyte_gui, "NAME", mock_val)`, Python mutates the dictionary of `sys.modules["frostbyte_gui"]`.
+If extracted code in `gui/tabs/tab_x.py` executed:
+```python
+from gui.fb_paths import PREVIEW_ROOT  # BUG: Binds local name at import time!
+```
+The moved method would evaluate its own module-local `PREVIEW_ROOT` reference, completely ignoring the test's monkeypatch. A test redirecting `PREVIEW_ROOT` to `tmp_path` would silently write real scratch files into Evan's personal cache directory.
+
+**The Architectural Rule for Moved Code**:
+1. Every monkeypatched global has **exactly one owning module**.
+2. Moved code must **always read the name as an attribute of the owning module at call time** (e.g. `fb_paths.PREVIEW_ROOT`, `fb_limits.may_start_lane(who=...)`), never via a direct `from ... import` binding.
+3. Tests monkeypatching these globals are re-pointed directly to the owning module (or monkeypatch both during transition).
+
+---
+
+#### 12.2.2 Exact Census of Module-Level Globals Patched on `frostbyte_gui`
+
+An exhaustive AST audit of all 242 git-tracked test files identified **27 test files** that monkeypatch attributes on `frostbyte_gui`. Here is the complete census of every monkeypatched global, its owning module, the call-time read pattern, and the test files to update:
+
+| Global Name | Patches (Files) | Owning Module | Call-Time Read Pattern in Moved Code | Test Files to Update (Line Numbers) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`PREVIEW_ROOT`** | 36 (18) | `core/fb_paths.py` | `fb_paths.PREVIEW_ROOT` | `core/test_lane_limits.py` (L418)<br>`engine/test_fan_idle_fill.py` (L229, L252)<br>`engine/test_fan_rota.py` (L157)<br>`gui/test_app_shell.py` (L253)<br>`gui/test_codmodels_host.py` (L209, L397, L679, L938, L980)<br>`gui/test_globe_in_tab.py` (L391, L413)<br>`gui/test_globe_timebrowse.py` (L402, L440, L654)<br>`gui/test_interactive_button.py` (L224)<br>`gui/test_mapwin.py` (L1950, L2214, L2233)<br>`gui/test_mapwin_shipped.py` (L422)<br>`gui/test_meso_products_layout.py` (L739, L797, L1183)<br>`gui/test_product_bar.py` (L393, L907, L1103)<br>`gui/test_run_companions.py` (L49)<br>`gui/test_sky_in_tab.py` (L486, L1322)<br>`rota/test_ana_rota.py` (L185)<br>`tropical/test_tropmodels_host.py` (L80)<br>`web/test_skewt_web.py` (L230)<br>`web/test_storm_globe_gui.py` (L288, L308, L820, L1199) |
+| **`_may_start_lane`** | 16 (9) | `core/fb_limits.py` | `fb_limits.may_start_lane(who=...)` | `core/test_lane_limits.py` (L423)<br>`engine/test_fan_idle_fill.py` (L86)<br>`engine/test_fan_rota.py` (L660, L687, L714)<br>`gui/test_codmodels_host.py` (L402)<br>`gui/test_fan_pause.py` (L98)<br>`gui/test_fan_switch.py` (L90)<br>`gui/test_meso_products_layout.py` (L740, L803, L1979)<br>`rota/test_ana_rota.py` (L186, L264)<br>`tropical/test_tropmodels_host.py` (L232, L246, L258) |
+| **`_start_lane`** | 10 (7) | `core/fb_limits.py` | `fb_limits.start_lane(...)` | `core/test_lane_limits.py` (L420)<br>`engine/test_fan_rota.py` (L182, L783, L878, L958)<br>`engine/test_nexrad_panes.py` (L180)<br>`gui/test_codmodels_host.py` (L399)<br>`gui/test_mapwin_shipped.py` (L398)<br>`gui/test_meso_products_layout.py` (L1146)<br>`web/test_satrad_loop_panel.py` (L941) |
+| **`SEED_GLOBE_DIR`** | 8 (4) | `core/fb_paths.py` | `fb_paths.SEED_GLOBE_DIR` | `gui/test_globe_in_tab.py` (L390, L412, L429)<br>`gui/test_globe_timebrowse.py` (L442)<br>`gui/test_mapwin.py` (L1949, L2004, L2239)<br>`gui/test_mapwin_shipped.py` (L424) |
+| **`_fan_tree`** | 3 (2) | `gui/fb_model_fan.py` | `fb_model_fan._fan_tree(pid)` | `engine/test_fan_idle_fill.py` (L171)<br>`gui/test_fan_pause.py` (L101, L221) |
+| **`_journal`** | 3 (1) | `gui/fb_journal.py` | `fb_journal._journal(where, ...)` | `rota/test_ana_rota.py` (L552, L569, L591) |
+| **`fb_errlog`** | 2 (1) | `frostbyte_gui.py` | `frostbyte_gui.fb_errlog` | `core/test_app_exit.py` (L270, L305) |
+| **`_meso_global_script`** | 1 (1) | `gui/fb_globe_browse.py` | `fb_globe_browse._meso_global_script()` | `gui/test_mapwin.py` (L2099) |
+| **`signal`** | 1 (1) | `frostbyte_gui.py` | `signal` (used in shell exit) | `gui/test_job_cancel.py` (L88) |
+
+---
+
+#### 12.2.3 Disambiguation of Test Alias Collisions (Part 11 Clarification)
+
+Part 11 noted monkeypatch counts for `_nhc_cone (9)`, `_fetch_jtwc_tcfa (7)`, `_zone_cache (5)`, and the SPC/WPC fetchers. Our exact AST verification demonstrates that **none of these names exist in `frostbyte_gui.py`**. They are test-fixture alias collisions where tests imported domain modules under short letters (`G` and `W`):
+
+1. **`_nhc_cone` (9 patches) & `_fetch_jtwc_tcfa` (7 patches)**:
+   - **File**: `web/test_storm_globe.py` (lines 110, 299, 317, 336, 353, 1308, 1330, 1374, 1463, 1567, 1644, 1713, 4641, 4655, 4669, 4710)
+   - **True Target**: Line 43 of `web/test_storm_globe.py` executes `import fb_storm_globe as G`. The test patches `G._nhc_cone` and `G._fetch_jtwc_tcfa` on `fb_storm_globe`, **not** on `frostbyte_gui`.
+2. **`_zone_cache` (5 patches)**:
+   - **Files**: `feeds/test_wwa_zone_cache.py` (L134), `state_maps/test_state_map_family.py` (L490), `web/test_globe_overlays.py` (L570, L580, L585).
+   - **True Target**: The tests execute `import wwa_overlay as W` and patch `W._zone_cache`.
+3. **SPC / WPC Fetchers (16 patches)**:
+   - **File**: `web/test_globe_overlays.py` (lines 700–703, 754–757, 775–778, 800–803).
+   - **True Target**: Patches `fetch_spc_watches`, `fetch_spc_mcds`, `fetch_wpc_mpds`, and `fetch_spc_outlook` on `wwa_overlay as W`.
+
+*Verdict*: These domain modules already own their respective functions. They are unaffected by the GUI split and require no test modifications.
+
+---
+
+#### 12.2.4 Classes and Submodules Patched via `frostbyte_gui`
+
+| Target Expression | Patches (Files) | True Owning Component | Action Required |
+| :--- | :--- | :--- | :--- |
+| **`frostbyte_gui.fb_paths.OUTPUT_DIR`** | 21 (8) | `core/fb_paths.py` | Update tests to `monkeypatch.setattr(fb_paths, "OUTPUT_DIR", ...)` directly. Moved code must read `fb_paths.OUTPUT_DIR` at call time. |
+| **`G.WeatherLauncherApp._meso_menu_show`** | 9 (1) | `gui/tabs/tab_mesoanalysis.py` | `WeatherLauncherApp._meso_menu_show` is re-exported on `WeatherLauncherApp`. Patches on the class succeed. |
+| **`frostbyte_gui.StormGlobeWindow.*`** | 9 (1) | `gui/fb_subwindows.py` | Re-exported on `frostbyte_gui`. Patches on `StormGlobeWindow` (`show`, `raise_`, `rebuild`) succeed. |
+| **`frostbyte_gui.QFileDialog.getExistingDirectory`** | 3 (2) | `PyQt6.QtWidgets.QFileDialog` | Re-pointed or monkeypatched via `PyQt6.QtWidgets.QFileDialog`. |
+| **`frostbyte_gui.fb_relaunch.spawn`** | 3 (1) | `core/fb_relaunch.py` | Re-pointed to `fb_relaunch.spawn`. |
+| **`G.ScriptRunner.start`** | 2 (2) | `frostbyte_gui.ScriptRunner` | `ScriptRunner` remains in `frostbyte_gui.py` (Part 10.4 runner). |
+| **`G.os.kill`** | 2 (2) | `os.kill` | Patched via standard `os.kill`. |
+| **`G.threading.Thread`** | 2 (1) | `threading.Thread` | Stand-in host test; re-pointed to `threading.Thread`. |
+| **`G.QMessageBox.*`** | 3 (3) | `PyQt6.QtWidgets.QMessageBox` | Re-pointed to `PyQt6.QtWidgets.QMessageBox`. |
+| **`G.QTimer`** | 2 (1) | `PyQt6.QtCore.QTimer` | `test_trop_auto.py` (L651, L1036): update test to `monkeypatch.setattr(PyQt6.QtCore, "QTimer", ...)` (matching its existing `QProcess` patch). |
+| **`frostbyte_gui.shutil.copy2`** | 2 (1) | `shutil.copy2` | Re-pointed to `shutil.copy2`. |
+| **`G.WeatherLauncherApp._run_ai`** | 2 (1) | `frostbyte_gui.WeatherLauncherApp` | Retained in shell (Part 10.4). |
+| **`G.CommandPalette.exec`** | 1 (1) | `frostbyte_gui.CommandPalette` | Retained in shell (Part 10.4). |
+
+---
+
+### 12.3 Phase 0 Execution Sequence
+
+1. **Step 0.1: Create Helper Modules under `gui/` and `core/`**:
+   Extract the 156 names into their target modules (`gui/fb_widgets.py`, `gui/fb_subwindows.py`, `gui/fb_model_fan.py`, `gui/fb_nexrad_l2.py`, `gui/fb_specialty_data.py`, `gui/fb_globe_browse.py`, `gui/fb_guides_data.py`, `gui/fb_utilities_data.py`, `gui/fb_journal.py`, and `core/fb_paths.py`).
+2. **Step 0.2: Re-Export on `frostbyte_gui.py`**:
+   Import all 156 names at `frostbyte_gui.py` module level (`from gui.fb_widgets import _btn, _combo, PAD_M, C; ...`).
+3. **Step 0.3: Baseline Test Suite Run**:
+   Run the full test suite (`scripts/run_tests_per_module.sh -j 1`) to verify 100% zero-regression before touching any tab methods.
+4. **Step 0.4: Safe Monkeypatch Migration**:
+   Update the 18 test files monkeypatching `PREVIEW_ROOT` and the 9 test files monkeypatching `_may_start_lane` to patch the authoritative module attributes (`fb_paths.PREVIEW_ROOT`, `fb_limits.may_start_lane`).
+5. **Proceed to Phase 1**:
+   Begin modular tab extractions starting with the leaf tabs (`tab_preview.py`, `tab_guides.py`, `tab_state_maps.py`, `tab_utilities.py`).
+
+---
+
+## Part 13: Review of Part 12 (Claude, 2026-09-25)
+
+### 13.1 Where Part 12 corrects Part 11
+**12.2.3 is right, and Part 11's 11.3 list was wrong.** Claude's census matched `G.`/`W.` without resolving
+which module each alias names. `_nhc_cone`, `_fetch_jtwc_tcfa`, `_zone_cache` and the SPC/WPC fetchers are
+patched on `fb_storm_globe` and `wwa_overlay`, not `frostbyte_gui`. Re-counted with aliases resolved per
+scope, **26 test files** patch `frostbyte_gui` (not 27): `PREVIEW_ROOT` 36 patches in 18 files,
+`_may_start_lane` in about 10, `_start_lane` in 7, `SEED_GLOBE_DIR` in 4, plus the smaller ones
+12.2.2/12.2.4 list. The hazard 11.3 describes stands; its example names did not.
+
+### 13.2 Phase 0 is a ~10,400-line move, not a re-export
+The 153 names the moved methods read directly (156 in Part 12, which also counts `WeatherLauncherApp` and a
+few others) have dependencies of their own. The transitive closure is **226 module-level names and ~10,400
+lines**, mostly the big window classes (`SatRadGlobePanel`, `SpaceViewPanel`, `StormGlobeWindow`,
+`NexradSiteViewer`, `HtmlWindow`, …). None of them refers back to `WeatherLauncherApp`, so there's no import
+cycle, which is good. But "Step 0.1: extract the 156 names" has to move all 226, and 12.1's module grouping
+must cover the extra 70.
+
+### 13.3 The step order runs the suite with patches disconnected
+Step 0.3 (full suite) comes **after** the move (0.1/0.2) and **before** re-pointing the patches (0.4). At
+least **24** Phase 0 names read a global that tests patch on `frostbyte_gui`, including:
+* **`PREVIEW_ROOT`:** `SatRadGlobePanel`, `SpaceViewPanel`, `StormGlobeWindow`, `_fan_recent_path`
+* **`_start_lane` / `_may_start_lane`:** `SatRadGlobePanel`, `SpaceViewPanel`, `StormGlobeWindow`, `_fan_idle`
+* **`SEED_GLOBE_DIR`:** `seed_globe`, `is_seed_globe`
+* **`QTimer` / `QMessageBox` / `QFileDialog`:** `HtmlWindow`, `NexradSiteViewer`, `ZoomPanImage`, `_LazyCompleter`, `_UiPolish`, `ManageBatchesDialog`
+
+Once those move, a test that patches `frostbyte_gui.PREVIEW_ROOT` to its tmp dir no longer reaches them,
+and the Step 0.3 run can write into the real preview folder. It's the exact hazard 12.2 warns about,
+triggered by the plan's own ordering. **Each move and the re-pointing of the tests it disconnects must happen
+in the same step**, with the suite run after both.
+
+### 13.4 Fixes that wouldn't take effect
+* **Re-pointing a patch to `PyQt6.QtCore.QTimer` doesn't reach code that did
+  `from PyQt6.QtCore import QTimer`.** That binding was made at import time. The same goes for `QMessageBox`
+  and `QFileDialog`. Either the test patches the name **in the module that uses it** (`fb_subwindows.QTimer`),
+  or the moved code reads `QtCore.QTimer` at call time. (`G.os.kill`, `G.shutil.copy2` and
+  `G.threading.Thread` are different: they patch the shared module object, so they keep working.)
+* **`_start_lane` / `_may_start_lane` aren't plain `fb_limits` functions.** `frostbyte_gui` imports them
+  with **fallback stubs** for when `fb_limits` fails to import. Calling `fb_limits` directly from moved code
+  drops the fallback, and patching `fb_limits.may_start_lane` changes it for every caller, not only the GUI's.
+  Their owner should be one GUI-side module that keeps the try/except and the stubs. Tests patch that module.
+
+### 13.5 Smaller corrections
+* **`__file__`:** six closure members build paths from it: `DOCS_DIR`, `GUIDES_DIR`, `SEED_GLOBE_DIR`,
+  `SatRadGlobePanel`, `StormGlobeWindow`, `_meso_global_script`. Today `__file__` is the repo root's
+  `frostbyte_gui.py`. Moved into `core/` or `gui/`, the same expression silently points one folder down.
+  Re-base them on `fb_sources.ROOT` (or `fb_paths.BASE_DIR`, which honors `FROSTBYTE_HOME`).
+* **Imports are flat.** Step 0.2's `from gui.fb_widgets import …` would fail. Source folders go on
+  `sys.path` by name (`fb_sources.FOLDERS`), so it's `from fb_widgets import …` (GEMINI.md, "Layout facts").
+* **"Zero-regression" is a result, not a property of a plan.** Say what the suite must show, and in what
+  order.
+
+### 13.6 Verdict
+The grouping in 12.1 and the patched-globals census in 12.2 (with 13.1's recount) are usable. Before
+execution, the plan needs:
+1. module groups covering the full 226-name closure;
+2. an order where each move ships with its test re-pointing;
+3. the Qt-name, lane-gate and `__file__` fixes from 13.4 and 13.5.
+
+These are all edits to Part 12, not new analysis.
