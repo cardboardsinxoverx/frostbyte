@@ -290,6 +290,74 @@ def list_archive_files(prod, year, timeout=30, index_ttl_s=120):
     return files
 
 
+# The archive above is NOT real time. On 2026-09-26 it sat at NOAA3's HDOB 33
+# (00:53Z) for over half an hour while the aircraft kept transmitting 34, 35
+# and 36 -- so Generate redrew the same close-in again and again, on a mission
+# still in progress. Iowa State's AFOS mirror had each message within ~2 min,
+# under the same PIL the archive files its directories by (AHOPN1, REPNT2,
+# ...), in byte-identical text. So a live scan reads the archive for the body
+# of the window and the mirror for the tail it has not caught up on. Mirror
+# copies are kept IN MEMORY only: the disk cache stays the archive's own
+# immutable files, and the archive's copy wins once it posts.
+LIVE_TAIL_URL = ("https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py"
+                 "?pil={pil}&limit={n}&fmt=text")
+LIVE_TAIL_N = 40              # ~6 h of one aircraft's HDOBs; ~2 h with three up
+LIVE_TAIL_REACH_H = 12        # only a window ending this close to now asks
+_LIVE_TEXT = {}               # synthesized archive fname -> mirror text
+_LIVE_DONE = set()            # prods already asked this process
+_WMO_HDR = re.compile(r"^([A-Z]{4}\d{2})\s+([A-Z]{4})\s+(\d{2})(\d{2})(\d{2})\b",
+                      re.M)
+
+
+def _wmo_stamp(dd, hh, mi, now):
+    """A WMO heading's DDHHMM as a datetime: the latest such day-of-month at or
+    before `now` (+1 h of clock slack), so a message sent on the 30th still
+    reads as last month on the 1st."""
+    dd, hh, mi = int(dd), int(hh), int(mi)
+    y, m = now.year, now.month
+    for _ in range(3):
+        try:
+            t = datetime(y, m, dd, hh, mi, tzinfo=UTC)
+            if t <= now + timedelta(hours=1):
+                return t
+        except ValueError:
+            pass
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return None
+
+
+def fetch_live_tail(prod, timeout=12):
+    """{archive-style fname: text} for the newest `prod` messages on the IEM
+    mirror. Asked once per process; a miss just means archive-only."""
+    if prod in _LIVE_DONE:
+        return {k: v for k, v in _LIVE_TEXT.items() if k.startswith(prod + "-")}
+    _LIVE_DONE.add(prod)
+    try:
+        r = requests.get(LIVE_TAIL_URL.format(pil=prod, n=LIVE_TAIL_N),
+                         headers=UA, timeout=timeout)
+        r.raise_for_status()
+        raw = r.text
+    except Exception as e:
+        _dbg(f"{prod} live tail unavailable ({e}); archive only")
+        return {}
+    now = datetime.now(UTC)
+    got = {}
+    for chunk in raw.split("\x01"):
+        body = chunk.replace("\x03", "").strip("\r\n")
+        m = _WMO_HDR.search(body)
+        if not m or not body.strip():
+            continue
+        t = _wmo_stamp(m.group(3), m.group(4), m.group(5), now)
+        if t is None:
+            continue
+        fname = f"{prod}-{m.group(2)}.{t:%Y%m%d%H%M}.txt"
+        # Newest first from IEM: a correction re-sent under the same stamp
+        # arrives before the original, and it is the one to keep.
+        got.setdefault(fname, "\n" + body + "\n")
+    _LIVE_TEXT.update(got)
+    return got
+
+
 def _file_stamp(fname):
     """Transmission datetime encoded in an archive filename, or None."""
     m = re.search(r"\.(\d{12})\.txt$", fname)
@@ -310,6 +378,8 @@ def fetch_archive_text(prod, year, fname, timeout=20):
             return fh.read()
     except Exception:
         pass
+    if fname in _LIVE_TEXT:          # the archive has not posted it yet
+        return _LIVE_TEXT[fname]
     url = ARCHIVE.format(year=year, prod=prod) + fname
     try:
         r = requests.get(url, headers=UA, timeout=timeout)
@@ -339,6 +409,13 @@ def _window_files(prod, year, t0, t1):
             st = _file_stamp(f)
             if st and t0 <= st <= t1:
                 out.append((yr, f))
+    now = datetime.now(UTC)
+    if t1 >= now - timedelta(hours=LIVE_TAIL_REACH_H):
+        have = {f for _yr, f in out}
+        for f in fetch_live_tail(prod):
+            st = _file_stamp(f)
+            if st and t0 <= st <= t1 and f not in have:
+                out.append((st.year, f))
     out.sort(key=lambda p: p[1].rsplit(".", 2)[-2])
     return out
 
@@ -1951,7 +2028,7 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
 
     fig.text(ax_x0 + ax_w, 0.16 / fig_height,
              "Data: NOAA / USAF 53rd WRS aircraft reconnaissance — "
-             "High-Density Obs (HDOB) & Vortex Data Messages via NHC",
+             "High-Density Obs (HDOB) & Vortex Data Messages via NHC / IEM",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
     # The broadcast plate's only credit (it is drawn byline=None). The
     # minimal look's header row already says "Chart by Evan J. Lane ·
@@ -2587,7 +2664,7 @@ def plot_recon_closeup(mi, out_dir=OUTPUT_DIR, minutes=CLOSEUP_MINUTES):
     _draw_wind_colorbar(fig, left_in, 0.50, 5.6, 0.18,
                         "Wind speed (kt) — FL barbs & SFMR surface dots")
     fig.text(ax_x0 + ax_w, 0.16 / fig_height,
-             "Data: NOAA / USAF 53rd WRS aircraft recon — HDOB & VDM via NHC",
+             "Data: NOAA / USAF 53rd WRS aircraft recon — HDOB & VDM via NHC / IEM",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
     if not fb_banner.lite():
         fig.text(ax_x0 + ax_w, 0.03 / fig_height, "created by: Evan J. Lane",
@@ -2884,7 +2961,7 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     fig.text(0.925, 0.928, _mission_subtitle(mi), ha="right", va="top", fontsize=9,
              color=GLASS_ACCENT, fontweight="bold", path_effects=LINE_OUTLINE)
     fig.text(0.925, 0.012,
-             "Data: NOAA / USAF 53rd WRS High-Density Obs (HDOB) via NHC",
+             "Data: NOAA / USAF 53rd WRS High-Density Obs (HDOB) via NHC / IEM",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
 
     if draw_dynamic_background:
@@ -3300,7 +3377,7 @@ def plot_drop_skewt(mi, d, seq, total, out_dir=OUTPUT_DIR):
         _dbg(f"drop OB{d['ob']:02d}: hodograph skipped ({e})")
 
     fig.text(0.977, 0.012,
-             "Data: NOAA / USAF recon dropsonde (TEMP DROP) via NHC",
+             "Data: NOAA / USAF recon dropsonde (TEMP DROP) via NHC / IEM",
              fontsize=7.5, color=BYLINE_GRAY, ha="right", va="bottom", zorder=9)
 
     storm_disp = mi.storm.title() if mi.storm else "Unknown"
@@ -3480,7 +3557,7 @@ def plot_recon_dropsheet(mi, out_dir=OUTPUT_DIR, max_cells=40):
              ha="left", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
     # The old byline tail only where the header row does not already carry
     # the credit (the minimal look's "Chart by Evan J. Lane · FROSTBYTE").
-    fig.text(x1m, 0.014, "Data: NOAA / USAF recon dropsondes (TEMP DROP) via NHC"
+    fig.text(x1m, 0.014, "Data: NOAA / USAF recon dropsondes (TEMP DROP) via NHC / IEM"
                          + ("" if fb_banner.lite()
                             else "  ·  created by: Evan J. Lane"),
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
