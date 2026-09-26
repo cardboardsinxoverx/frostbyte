@@ -13295,6 +13295,7 @@ class ProductWindow(QWidget):
             self._sync_dock_buttons()
             return
         self._release_host()
+        self._enlarged = False
         self._hidden = []
         for i in range(lay.count()):
             w = lay.itemAt(i).widget()
@@ -13337,6 +13338,7 @@ class ProductWindow(QWidget):
         if self.docked:
             self._last_host = self._host
             self._release_host()
+            self._enlarged = True       # closing the window comes home too
             self.setParent(self.owner, Qt.WindowType.Window
                            | Qt.WindowType.WindowMinimizeButtonHint
                            | Qt.WindowType.WindowMaximizeButtonHint
@@ -14012,6 +14014,22 @@ class ProductWindow(QWidget):
             ev.ignore()
             self._back_to_host()
             return
+        # An ENLARGED deck -- one ⧉ Enlarge took out of a tab -- goes back
+        # into that tab, the same as ⧉ Put back. A plain hide took the deck
+        # off screen and left the Preview tab saying "Products will appear
+        # here" over products it still held (Evan, 2026-09-26: "same issue
+        # with the preview screen"). A deck that was a window because there
+        # was no slot to dock in just hides, as it always has.
+        if getattr(self, "_enlarged", False) \
+                and getattr(self, "_last_host", None) is not None:
+            try:
+                self._toggle_dock()
+            except RuntimeError:        # the tab it came from is gone
+                self._enlarged = False
+            else:
+                if self.docked:
+                    ev.ignore()
+                    return
         self.owner._forget_popup(self)
         super().closeEvent(ev)
 
