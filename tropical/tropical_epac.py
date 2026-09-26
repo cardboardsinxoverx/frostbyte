@@ -2046,6 +2046,14 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
     # global-ensemble members still track the system, which produced a sparse, unmarked
     # cone lobe. Every retained hour here is also a key in the cone-radii marker table.
     std_hours = np.array([0, 12, 24, 36, 48, 60, 72, 96, 120], dtype=float)
+    # Every member is re-clocked to the fix time and shifted onto the fix (align_member_to_fix),
+    # so tau 0 IS the fix and a 00Z run averages with a 06Z one at the same VALID time. The
+    # anchor is the caller's init, else the freshest member cycle -- the one the interpolated
+    # aids were relocated to the fix at.
+    from tropical_core import align_member_to_fix, _atcf_cycle_dt, synoptic_floor
+    _inits = [d for d in (_atcf_cycle_dt(t.get('init')) for t in member_tracks.values())
+              if d is not None]
+    anchor_dt = _atcf_cycle_dt(init_dt) or (max(_inits) if _inits else None)
 
     def _interp_masked(hours, fh_full, y_full):
         mm = np.isfinite(fh_full) & np.isfinite(y_full)
@@ -2092,6 +2100,10 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
         # ~800 hPa for a 30-40 kt system. Mask anything outside physical TC bounds to NaN.
         vm = np.where((vm > 0.0) & (vm < 250.0), vm, np.nan)
         mp = np.where((mp >= 870.0) & (mp <= 1030.0), mp, np.nan)
+        _al = align_member_to_fix(fh, la, lo, tr.get('init'), anchor_dt, lat, lon)
+        if _al is None:
+            continue
+        fh, la, lo = _al
         if int((np.isfinite(fh) & np.isfinite(la) & np.isfinite(lo)).sum()) < 2:
             continue
         lat_stack.append(_interp_masked(std_hours, fh, la))
@@ -2150,13 +2162,11 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
     _wind_mslp = pmin_from_vmax_ah(mean_vmax)
     mean_mslp = np.where(np.isfinite(mean_mslp), mean_mslp, _wind_mslp)
     mean_mslp = np.where(np.isfinite(mean_mslp), mean_mslp, fallback_mslp)
-    # Time-stamp the consensus at a real synoptic hour (00Z/12Z), NOT wall-clock "now", so
-    # the forecast points land on 00Z/12Z like JTWC's 12-hourly track (e.g. 01/12Z, 02/00Z,
-    # ...). The global-ensemble members that feed the consensus are themselves initialized at
-    # these synoptic cycles, so this is also the physically correct valid time.
-    if init_dt is None:
-        _now = datetime.now(timezone.utc)
-        init_dt = _now.replace(hour=(12 if _now.hour >= 12 else 0), minute=0, second=0, microsecond=0)
+    # Stamp the consensus with the anchor its fhr now count from (the fix time), so tau 0 reads
+    # as the fix's own hour and the points land 12-hourly after it, as on an advisory issued
+    # from that synoptic time. (It used to snap wall-clock to 00Z/12Z, which labeled the 06Z
+    # fix '26/00Z'.) Wall-clock only when no member carries an init.
+    init_dt = anchor_dt or synoptic_floor(datetime.now(timezone.utc))
     return {'lat': mean_lat, 'lon': mean_lon, 'fhr': fhr, 'vmax': mean_vmax,
             'mslp': mean_mslp, 'init': init_dt}
 
@@ -5319,7 +5329,8 @@ async def spaghetti_EPAC(storm_id: str):
                     try:
                         _rsrc = df if radii_rows is None else \
                                 radii_rows[radii_rows['model'].isin(df['model'].unique())]
-                        _cr = build_consensus_radii(_rsrc, np.asarray(consensus_forecast['fhr'], dtype=float))
+                        _cr = build_consensus_radii(_rsrc, np.asarray(consensus_forecast['fhr'], dtype=float),
+                                                   anchor_dt=consensus_forecast.get('init'))
                         if _cr:
                             consensus_forecast['radii'] = _cr
                             print(f"[DEBUG] Multi-model wind-radii consensus attached: "

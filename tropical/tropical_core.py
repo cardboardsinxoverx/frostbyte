@@ -3013,7 +3013,7 @@ def _forecast_has_track(fc):
 RADII_DONOR_TECH_IDS = ('HFSA', 'HFAI', 'HFSB', 'HFBI', 'HWRF', 'HWFI',
                         'HMON', 'HMNI', 'CTCX', 'CTCI', 'COTC', 'COTI')
 
-def build_consensus_radii(df_a, std_hours):
+def build_consensus_radii(df_a, std_hours, anchor_dt=None):
     """Multi-model quadrant wind-radii consensus (nm; NE, SE, SW, NW) at the cone's std taus.
 
     Averages the real rad1..rad4 the vortex-resolving hurricane models publish in the a-deck
@@ -3026,6 +3026,10 @@ def build_consensus_radii(df_a, std_hours):
 
     Only each donor's freshest cycle is used, and a quadrant a model reports as 0 (no wind that
     far in that direction) is treated as missing rather than averaged in as a hard zero."""
+    # With anchor_dt (the consensus cone's init = the fix time) each row's tau is re-counted
+    # from it, so a donor from an older cycle lands on the same VALID time as the cone
+    # point it is drawn at (see align_member_to_fix).
+    _anchor = _atcf_cycle_dt(anchor_dt)
     need = ('model', 'fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date')
     if df_a is None or len(df_a) == 0 or any(c not in getattr(df_a, 'columns', []) for c in need):
         return {}
@@ -3042,6 +3046,10 @@ def build_consensus_radii(df_a, std_hours):
         thr, tau = r['rad'], r['fhr']
         if thr not in (34.0, 50.0, 64.0) or not np.isfinite(tau):
             continue
+        if _anchor is not None:
+            _cyc = _atcf_cycle_dt(r['date'])
+            if _cyc is not None:
+                tau = float(tau) + (_cyc - _anchor).total_seconds() / 3600.0
         tau = int(round(float(tau)))
         if tau not in std:
             continue
@@ -3153,6 +3161,58 @@ def _unwrap_lons_to_ref(lons, ref):
     sequence is internally continuous."""
     a = np.asarray(lons, dtype=float)
     return ref + ((a - ref + 180.0) % 360.0) - 180.0
+
+def _atcf_cycle_dt(x):
+    """An a-deck cycle (YYYYMMDDHH int/str) or a datetime -> tz-aware UTC datetime, else None."""
+    if x is None:
+        return None
+    if isinstance(x, datetime):
+        return x if x.tzinfo else x.replace(tzinfo=timezone.utc)
+    try:
+        return datetime.strptime(str(int(float(x))), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+# A consensus member whose position at the fix time sits farther than this (deg, great-circle-
+# ish) from the fix is following some other vortex; it is left out rather than dragged onto it.
+CONSENSUS_MAX_FIX_OFFSET_DEG = 5.0
+
+def align_member_to_fix(fh, la, lo, member_init, anchor_dt, fix_lat, fix_lon):
+    """Put one consensus member on the fix's clock and the fix's position.
+
+    Every aid's fhr counts from its OWN init, and the members of a consensus come from mixed
+    cycles (00Z globals beside 06Z interpolated aids), so averaging them at the same fhr
+    averages positions 6 h apart. EP902026 (2026-09-26): the 06Z fix sat at 11.3N 97.6W and the
+    point labeled 12 h later came out at 10.8N -- south of the fix, a backward step -- because
+    most members were 00Z runs whose vortex they had analyzed near 10N.
+
+    Two corrections, the way NHC's interpolator builds its early ('I') aids:
+      * time -- fhr is re-counted from anchor_dt (the fix time): fhr + (member_init - anchor);
+      * position -- the member's position AT the fix time is shifted onto the fix, and the
+        same offset is applied to every point (NHC applies a track offset undecayed).
+    A member that doesn't reach the fix time keeps its raw positions (nothing to measure the
+    offset against); one more than CONSENSUS_MAX_FIX_OFFSET_DEG off returns None.
+    Returns (fh, la, lo) as float arrays, or None to drop the member."""
+    fh = np.asarray(fh, dtype=float)
+    la = np.asarray(la, dtype=float)
+    lo = np.asarray(lo, dtype=float)
+    _mi, _an = _atcf_cycle_dt(member_init), _atcf_cycle_dt(anchor_dt)
+    if _mi is not None and _an is not None:
+        fh = fh + (_mi - _an).total_seconds() / 3600.0
+    if not (np.isfinite(fix_lat) and np.isfinite(fix_lon)):
+        return fh, la, lo
+    ok = np.isfinite(fh) & np.isfinite(la) & np.isfinite(lo)
+    if int(ok.sum()) < 2:
+        return fh, la, lo
+    o = np.argsort(fh[ok])
+    _fh, _la, _lo = fh[ok][o], la[ok][o], lo[ok][o]
+    if not (_fh[0] <= 0.0 <= _fh[-1]):
+        return fh, la, lo
+    dlat = float(fix_lat) - float(np.interp(0.0, _fh, _la))
+    dlon = float(fix_lon) - float(np.interp(0.0, _fh, _lo))
+    if np.hypot(dlat, dlon * np.cos(np.deg2rad(float(fix_lat)))) > CONSENSUS_MAX_FIX_OFFSET_DEG:
+        return None
+    return fh, la + dlat, lo + dlon
 
 def _style_colorbar_frame(cbar, lw=2.0):
     """Rim a colorbar in the FrostByte cyan accent -- same treatment as the map frame,
