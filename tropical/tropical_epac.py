@@ -4887,6 +4887,7 @@ async def spaghetti_EPAC(storm_id: str):
                                     else (storm_type, storm_name))
             
             deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, intensity_tracks = {}, {}, {}, {}, {}, {}, {}, {}, {}
+            radii_rows = None   # every wind-threshold row of the kept aids (see below)
             
             if not df.empty and 'date' in df.columns:
                 print("[DEBUG] Filtering ATCF data for models...")
@@ -5115,6 +5116,11 @@ async def spaghetti_EPAC(storm_id: str):
                         except Exception:
                             pass
 
+                    # The track frame keeps ONE row per (model, fhr) -- the last threshold row --
+                    # so a tau carrying 34/50/64-kt rows keeps only its 64. The wind-radii
+                    # consensus reads the frame from BEFORE this collapse, or its 34-kt ring
+                    # survives only while the donor is too weak to have a 50-kt row.
+                    radii_rows = df
                     df = df.sort_values(['model', 'fhr']).drop_duplicates(subset=['model', 'fhr'], keep='last')
                     # Guidance horizon: keep everything out to 240 h (10 days). NOTE there was
                     # never a 168-h code cap -- tracks always drew to whatever the deck held --
@@ -5311,7 +5317,9 @@ async def spaghetti_EPAC(storm_id: str):
                     # consensus. Taus/thresholds no donor covers fall through to the
                     # climatological estimator at draw time (estimate_wind_radii_climo).
                     try:
-                        _cr = build_consensus_radii(df, np.asarray(consensus_forecast['fhr'], dtype=float))
+                        _rsrc = df if radii_rows is None else \
+                                radii_rows[radii_rows['model'].isin(df['model'].unique())]
+                        _cr = build_consensus_radii(_rsrc, np.asarray(consensus_forecast['fhr'], dtype=float))
                         if _cr:
                             consensus_forecast['radii'] = _cr
                             print(f"[DEBUG] Multi-model wind-radii consensus attached: "
