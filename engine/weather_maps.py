@@ -609,6 +609,12 @@ def _apply_analysis_time(query):
 # the shared pipeline, out of the adapter's reach.
 POST_SAVE_HOOK = None    # -> _crop_sides after its definition below
 
+# Optional callback(fig, ax) the thickness chart runs on its finished figure,
+# just before it saves: a caller's own layer drawn on the house chart rather
+# than on a copy of it (tools/fb_case.py's case-study schematic). None, the
+# default, draws nothing; a failure in it costs its layer, never the chart.
+PRE_SAVE_HOOK = None
+
 # Georeference sidecar: the main map axes' pixel box + PlateCarree extent, so
 # the GUI can turn a click on a saved map into a lat/lon and GIS-export it.
 # `_stash_geo` captures it from the header while the figure is still OPEN (most
@@ -24196,6 +24202,13 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 '· 1 bolus = 6 dam')
         draw_key_band(fig, ax, _thk_key, _key_title, fontsize=9, rows=_key_rows)
 
+        if callable(PRE_SAVE_HOOK):
+            try:
+                PRE_SAVE_HOOK(fig, ax)
+            except Exception as _e:
+                fb_softfail.note("thickness pre-save layer", _e)
+                logging.warning(f"Thickness: PRE_SAVE_HOOK failed ({_e}).")
+
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
         out_path = os.path.join(OUTPUT_DIR, filename)
@@ -25556,7 +25569,8 @@ _ENGINE_HOOKS = (
     'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS', 'DRAW_BOXOLOGY',
     'DRAW_ORIGIN',
     'DRAW_TEMP_STAMPS',
-    'POST_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000', '_ICON_BLEND',
+    'POST_SAVE_HOOK', 'PRE_SAVE_HOOK', 'FORECAST_HOUR', 'FORECAST_F000',
+    '_ICON_BLEND',
     '_ICON_VALID_DT', 'RUN_STAMP_HOOK', 'CREDIT_HOOK',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS', '_MESO_OBS',
     'UA_EXTRA_TIERS', 'SFC_EXTRA_TIERS',
