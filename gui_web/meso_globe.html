@@ -4566,6 +4566,46 @@
     return isDark(hex) ? "rgba(255,255,255," + a + ")"
                        : "rgba(0,0,0," + a + ")";
   }
+  /* POST-TROPICAL is a separate key, not a rung: a remnant low is still
+     sized by its wind (a 30 kt remnant is a TD-wind point), so the ladder
+     keeps its colour and only the FILL changes -- white, the colour moved
+     to the rim. Same rule as tropical_core.forecast_marker_style on the
+     charts and NHC's hollow D/S on its own cone map. fb_storm_globe sets
+     st.pt from the advisory class (NHC's PTC) and fcst[j].pt from the
+     deck's storm type at each hour. */
+  var PT_FACE = "#ffffff", PT_KEY_RIM = "#5a6b7d", PT_LABEL = "Post-trop";
+  var ST_LABEL = "Subtropical";
+  /* the half-filled (subtropical) disc: white, the left half in `col`,
+     a dark case and a `col` rim. Left = the charts' fillstyle 'left'. */
+  function halfDisc(x, y, r, col, lw) {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832);
+    ctx.fillStyle = PT_FACE; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, r, Math.PI / 2, Math.PI * 1.5);
+    ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832);
+    ctx.lineWidth = lw + 2; ctx.strokeStyle = "rgba(0,0,0,.8)"; ctx.stroke();
+    ctx.lineWidth = lw; ctx.strokeStyle = col; ctx.stroke();
+  }
+  function hasSubtrop() {
+    for (var i = 0; SG && i < SG.length; i++) {
+      if (SG[i].invest && !LY.invest) continue;
+      if (SG[i].st && !SG[i].pt) return true;
+      if (LY.fcst)
+        for (var j = 0; j < (SG[i].fcst || []).length; j++)
+          if (SG[i].fcst[j].st && !SG[i].fcst[j].pt) return true;
+    }
+    return false;
+  }
+  function hasPostTrop() {
+    for (var i = 0; SG && i < SG.length; i++) {
+      if (SG[i].invest && !LY.invest) continue;
+      if (SG[i].pt) return true;
+      if (LY.fcst)
+        for (var j = 0; j < (SG[i].fcst || []).length; j++)
+          if (SG[i].fcst[j].pt) return true;
+    }
+    return false;
+  }
   function catOf(kt) {
     if (kt === null || kt === undefined || !(kt === kt)) return ["#9db3c9", "?"];
     for (var i = 0; i < CAT.length; i++)
@@ -5148,13 +5188,30 @@
      clockwise north of the equator, clockwise south of it. A hemisphere
      flip is not decoration; it is the first thing that looks wrong to
      anyone who has stood a watch in the other one. */
-  function cycloneGlyph(x, y, r, fill, spiral, south) {
+  function cycloneGlyph(x, y, r, fill, spiral, south, hollow, half) {
     var ink = caseFor(fill, 0.92);
     ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832);
-    ctx.fillStyle = fill; ctx.fill();
-    ctx.lineWidth = Math.max(1.2, r * 0.28);
-    ctx.strokeStyle = caseFor(fill, 0.9);
-    ctx.stroke();
+    if (half) {
+      /* subtropical: half-filled -- the left half in the category colour,
+         the right half white, the colour on the rim (the charts' fillstyle
+         'left'), over the same thin dark case as the hollow one */
+      halfDisc(x, y, r, fill, Math.max(1.2, r * 0.28));
+    } else if (hollow) {
+      /* post-tropical: NHC's hollow look, as the cone charts draw it --
+         white face, the category colour moved to the rim and the spiral,
+         over a thin dark case so a cyan or green rim holds on light relief */
+      ctx.fillStyle = PT_FACE; ctx.fill();
+      ctx.lineWidth = Math.max(1.2, r * 0.28) + 2;
+      ctx.strokeStyle = "rgba(0,0,0,.8)"; ctx.stroke();
+      ctx.lineWidth = Math.max(1.2, r * 0.28);
+      ctx.strokeStyle = fill; ctx.stroke();
+      ink = fill;
+    } else {
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.lineWidth = Math.max(1.2, r * 0.28);
+      ctx.strokeStyle = caseFor(fill, 0.9);
+      ctx.stroke();
+    }
     if (!spiral) return;
     var sgn = south ? -1 : 1;
     ctx.lineWidth = Math.max(1.4, r * 0.34);
@@ -6481,10 +6538,25 @@
           var fq = PT(fp[j][0], fp[j][1]);
           if (!fq[2]) continue;
           var fc = catOf(st.fcst[j].vmax)[0];
-          ctx.beginPath(); ctx.arc(fq[0], fq[1], 3.4, 0, 6.2832);
-          ctx.fillStyle = fc;
-          ctx.lineWidth = 1.2; ctx.strokeStyle = caseFor(fc, 0.9);
-          ctx.fill(); ctx.stroke();
+          /* hollow dots run a touch bigger, or the white centre is a pinhole */
+          ctx.beginPath();
+          var fhalf = !st.fcst[j].pt && st.fcst[j].st;
+          ctx.arc(fq[0], fq[1], (st.fcst[j].pt || fhalf) ? 4.2 : 3.4, 0, 6.2832);
+          if (fhalf) {
+            /* a subtropical hour (SD / SS): half-filled */
+            halfDisc(fq[0], fq[1], 4.2, fc, 1.8);
+          } else if (st.fcst[j].pt) {
+            /* a post-tropical hour (EX / PT / LO in the office's own
+               deck): hollow, the category colour on the rim */
+            ctx.fillStyle = PT_FACE; ctx.fill();
+            ctx.lineWidth = 3.4; ctx.strokeStyle = "rgba(0,0,0,.8)";
+            ctx.stroke();
+            ctx.lineWidth = 1.8; ctx.strokeStyle = fc; ctx.stroke();
+          } else {
+            ctx.fillStyle = fc;
+            ctx.lineWidth = 1.2; ctx.strokeStyle = caseFor(fc, 0.9);
+            ctx.fill(); ctx.stroke();
+          }
           if (vspan < 60 && st.fcst[j].tau && LY.fcstlbl !== "off") {
             var ft = st.fcst[j].tau + "h";
             /* the intensity forecast for that hour, on the same label.
@@ -6557,7 +6629,8 @@
         ctx.lineWidth = 1.4; ctx.strokeStyle = "#FFB020"; ctx.stroke();
         ctx.setLineDash([]);
       } else {
-        cycloneGlyph(p[0], p[1], r, cc[0], st.vmax >= 64, st.lat < 0);
+        cycloneGlyph(p[0], p[1], r, cc[0], st.vmax >= 64, st.lat < 0, !!st.pt,
+                     !st.pt && !!st.st);
       }
       if (LY.names) {
         var txt = (st.name && st.name !== "INVEST" ? st.name : st.id);
@@ -12187,6 +12260,17 @@
                 (isDark(CAT[ci][1])
                  ? ';outline:1px solid rgba(230,240,250,.65)' : '') +
                 '"></span>' + CAT[ci][2] + "</span>");
+      if (hasPostTrop())
+        sw.push('<span style="white-space:nowrap"><span class="sw" ' +
+                'style="height:9px;background:' + PT_FACE +
+                ';box-shadow:inset 0 0 0 2px ' + PT_KEY_RIM + '"></span>' +
+                PT_LABEL + "</span>");
+      if (hasSubtrop())
+        sw.push('<span style="white-space:nowrap"><span class="sw" ' +
+                'style="height:9px;background:linear-gradient(90deg,' +
+                PT_KEY_RIM + ' 50%,' + PT_FACE + ' 50%)' +
+                ';box-shadow:inset 0 0 0 2px ' + PT_KEY_RIM + '"></span>' +
+                ST_LABEL + "</span>");
       keysEl.style.right = "auto";
       keysEl.style.left = "12px";
       // Under the title PLATE, whatever height it settled on -- fixed at
@@ -12418,6 +12502,8 @@
       var keys = [], cased = false, kx, ky;
       if (SG) {
         for (i = 0; i < CAT.length; i++) { keys.push([CAT[i][2], CAT[i][1]]); }
+        if (hasPostTrop()) keys.push([PT_LABEL, PT_FACE, PT_KEY_RIM]);
+        if (hasSubtrop()) keys.push([ST_LABEL, PT_FACE, PT_KEY_RIM, "half"]);
         swW = 14 * s; swH = 9 * s; cased = true;
       } else if (hasJetAxes()) {
         /* only a page that traced jet axes -- setKeys' own gate. The
@@ -12442,7 +12528,17 @@
       for (i = 0; i < keys.length; i++) {
         x.fillStyle = keys[i][1];
         x.fillRect(cx, sy, swW, swH);
-        if (cased && isDark(keys[i][1])) {
+        if (keys[i][3] === "half") {
+          /* the subtropical chip: its left half in the rim colour */
+          x.fillStyle = keys[i][2];
+          x.fillRect(cx, sy, swW / 2, swH);
+        }
+        if (keys[i][2]) {
+          /* the hollow post-tropical chip: white with its rim, as on screen */
+          x.strokeStyle = keys[i][2];
+          x.lineWidth = 2 * s;
+          x.strokeRect(cx + s, sy + s, swW - 2 * s, swH - 2 * s);
+        } else if (cased && isDark(keys[i][1])) {
           /* Cat 5 is black on a dark ocean: the DOM swatch takes a light
              outline to survive that, and so must the capture */
           x.strokeStyle = "rgba(230,240,250,.65)";
@@ -12487,6 +12583,8 @@
       if (SG) {
         for (var ci = 0; ci < CAT.length; ci++)
           keys.push([CAT[ci][2], CAT[ci][1]]);
+        if (hasPostTrop()) keys.push([PT_LABEL, PT_FACE, PT_KEY_RIM]);
+        if (hasSubtrop()) keys.push([ST_LABEL, PT_FACE, PT_KEY_RIM, "half"]);
         kind = "swatch";
       } else {
         /* no axes on the map, no jet key on the plate (setKeys' gate) */

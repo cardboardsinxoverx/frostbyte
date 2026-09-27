@@ -1438,6 +1438,11 @@ _TCP_TZ_TO_UTC = {
     'AST': 4, 'ADT': 3, 'EST': 5, 'EDT': 4, 'CST': 6, 'CDT': 5,
     'MST': 7, 'MDT': 6, 'PST': 8, 'PDT': 7, 'HST': 10, 'HDT': 9,
     'GMT': 0, 'UTC': 0, 'ZULU': 0, 'Z': 0,
+    # Eastern Atlantic: NHC stamps a storm near the Cabo Verde Islands in their zone
+    # (Gonzalo AL072026 adv 8, '800 PM CVT'). Unknown here, the advisory time came back
+    # None and took the cycle reconcile + the fix's valid time down with it: the chart
+    # drew the stale 12Z OFCL behind a 21Z fix, hooking the line backward.
+    'CVT': 1, 'AZOT': 1, 'AZOST': 0,
 }
 
 # --- HELPER FUNCTIONS ---
@@ -1829,6 +1834,75 @@ def get_category_text_color(vmax_kt):
     number against its bright fill."""
     return 'white' if vmax_kt >= 137 else 'black'
 
+# ATCF storm-type codes (a-deck column 11) for a system that is no longer a tropical
+# cyclone at that tau: extratropical, post-tropical, remnant low, wave, disturbance,
+# inland, dissipating. NHC's cone graphic draws these points hollow -- white with a
+# dark letter -- and so does FrostByte: white fill, the category's own color moved to the
+# edge and letter (a cyan-rimmed D, a green-rimmed S, a gold-rimmed 1...).
+POST_TROPICAL_TYPES = frozenset({'EX', 'ET', 'PT', 'LO', 'WV', 'DB', 'IN', 'DS', 'MD'})
+POST_TROPICAL_FACE = 'white'
+POST_TROPICAL_INK = '#00BFFF'   # the legend key's rim (the TD cyan); points use their own
+
+# Subtropical depression / storm: a hybrid, so a hybrid stamp -- left half the
+# category color, right half white (between the solid tropical and hollow post-tropical).
+SUBTROPICAL_TYPES = frozenset({'SD', 'SS'})
+
+def _fhrs_of(types_by_fhr, codes):
+    out = set()
+    for fh, ty in (types_by_fhr or {}).items():
+        if str(ty or '').strip().upper() in codes:
+            try:
+                out.add(int(round(float(fh))))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+def post_tropical_fhrs(types_by_fhr):
+    """{fhr: ATCF type} -> the set of integer taus that are post-tropical."""
+    return _fhrs_of(types_by_fhr, POST_TROPICAL_TYPES)
+
+def subtropical_fhrs(types_by_fhr):
+    """{fhr: ATCF type} -> the set of integer taus that are subtropical."""
+    return _fhrs_of(types_by_fhr, SUBTROPICAL_TYPES)
+
+# JTWC writes the status under a warning's position/wind lines, one line to itself:
+# 'EXTRATROPICAL' once transition is complete, 'DISSIPATED AS A SIGNIFICANT TROPICAL
+# CYCLONE OVER WATER' at the end. 'BECOMING EXTRATROPICAL' is still a tropical
+# cyclone mid-transition and stays solid -- hence the start-of-line anchor.
+_JTWC_TYPE_RE = re.compile(r'^\s*(EXTRATROPICAL|DISSIPATED\s+AS\s+A\s+SIGNIFICANT)\b', re.I)
+
+def jtwc_block_type(line):
+    """'EX' / 'DS' for a JTWC warning status line, else ''."""
+    m = _JTWC_TYPE_RE.match(line or '')
+    if not m:
+        return ''
+    return 'EX' if m.group(1).upper().startswith('EXTRA') else 'DS'
+
+def forecast_marker_style(vmax_kt, post_tropical=False, subtropical=False):
+    """(face, edge, letter color, alt face) for a track-point marker.
+    Post-tropical swaps to NHC's hollow look (white, category rim and letter);
+    subtropical is half-filled -- `alt` is the right half's face (white), else None;
+    everything else keeps its category fill with a black rim."""
+    face, _mk = get_category_color(vmax_kt)
+    if post_tropical:
+        return POST_TROPICAL_FACE, face, face, None
+    if subtropical:
+        return face, face, get_category_text_color(vmax_kt), POST_TROPICAL_FACE
+    return face, 'black', get_category_text_color(vmax_kt), None
+
+def plot_stamp(ax, lon, lat, marker, face, edge, alt, s, lw, zorder, transform):
+    """Draw one track stamp. A half-filled (subtropical) one needs plot()'s fillstyle,
+    which scatter() lacks; markersize is a diameter where scatter's s is an area, so
+    sqrt(s) keeps the two the same size."""
+    if alt is None:
+        ax.scatter(lon, lat, color=face, marker=marker, s=s, edgecolors=edge,
+                   linewidths=lw, transform=transform, zorder=zorder, clip_on=True)
+    else:
+        ax.plot([lon], [lat], linestyle='None', marker=marker, markersize=math.sqrt(s),
+                fillstyle='left', markerfacecolor=face, markerfacecoloralt=alt,
+                markeredgecolor=edge, markeredgewidth=lw, transform=transform,
+                zorder=zorder, clip_on=True)
+
 def estimate_wind_radii(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, motion_speed_kt):
     """Per-quadrant radius (nm) of the V_th-kt wind: NE, SE, SW, NW. Solves a Holland-style
     symmetric radius, then applies the storm-motion asymmetry PER QUADRANT by subtracting the
@@ -2089,7 +2163,8 @@ def parse_nhc_tcm_text(text):
     ctr_re  = re.compile(r'CENTER\s+(?:WAS\s+)?LOCATED\s+NEAR\s+(\d+(?:\.\d+)?)\s*([NS])\s+'
                          r'(\d+(?:\.\d+)?)\s*([EW])\s+AT\s+(\d{2})/(\d{4})Z')
     fc_re   = re.compile(r'(?:FORECAST|OUTLOOK)\s+VALID\s+(\d{2})/(\d{4})Z\s+'
-                         r'(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])')
+                         r'(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])'
+                         r'(?:\.*\s*POST-TROP(?:/(EXTRATROP|REMNT LOW))?)?')
     wind0_re = re.compile(r'MAX\s+SUSTAINED\s+WINDS\s+(\d+)\s*KT')
     windf_re = re.compile(r'MAX\s+WIND\s+(\d+)\s*KT')
     rad_re  = re.compile(r'^\s*(34|50|64)\s*KT\.*\s*(\d+)NE\s+(\d+)SE\s+(\d+)SW\s+(\d+)NW')
@@ -2131,7 +2206,7 @@ def parse_nhc_tcm_text(text):
         return None
 
     ref = diss or datetime.now(timezone.utc)
-    pts, radii, seas12 = {}, {}, None
+    pts, radii, seas12, types = {}, {}, None, {}
     init_dt, cur, mslp0 = None, None, None
     for line in up.splitlines():
         mc = ctr_re.search(line)
@@ -2158,6 +2233,8 @@ def parse_nhc_tcm_text(text):
             la = float(mf.group(3)) * (1 if mf.group(4) == 'N' else -1)
             lo = float(mf.group(5)) * (1 if mf.group(6) == 'E' else -1)
             pts[int(fh)] = [la, lo, None]
+            if mf.group(0).rstrip().endswith(('POST-TROP', 'EXTRATROP', 'REMNT LOW')):
+                types[int(fh)] = {'EXTRATROP': 'EX', 'REMNT LOW': 'LO'}.get(mf.group(7), 'PT')
             cur = int(fh)
             continue
         if cur is not None:
@@ -2182,6 +2259,12 @@ def parse_nhc_tcm_text(text):
     valid = sorted((f, v) for f, v in pts.items() if v[0] is not None and v[1] is not None)
     if len(valid) < 2:
         return None
+    # A SUBTROPICAL advisory tags only a change of state (POST-TROP...), so every
+    # untagged tau of one is still subtropical -- the a-deck's SD/SS, spelled out.
+    if cls and cls.startswith('SUBTROPICAL'):
+        for f, v in valid:
+            if f not in types:
+                types[f] = 'SS' if (v[2] is not None and v[2] >= 34) else 'SD'
     fhr  = np.array([f for f, _ in valid], dtype=float)
     lat  = np.array([v[0] for _, v in valid], dtype=float)
     lon  = np.array([v[1] for _, v in valid], dtype=float)
@@ -2198,7 +2281,9 @@ def parse_nhc_tcm_text(text):
     return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax, 'mslp': mslp,
             'init': (init_dt or ref), 'disseminated': diss, 'radii': radii_out,
             'seas12': seas12, 'wave_ft': None, 'adv_nr': adv_nr,
-            'name': (name.title() if name else None), 'cls': cls, 'source': 'tcm'}
+            'name': (name.title() if name else None), 'cls': cls, 'source': 'tcm',
+            'types': types, 'post_trop': post_tropical_fhrs(types),
+            'subtrop': subtropical_fhrs(types)}
 
 def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
     """Synthesize a-deck OFCL rows (list of ATCF lines) for the current advisory's
@@ -2257,7 +2342,8 @@ def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
     vmax0 = parsed['vmax'][0] if np.isfinite(parsed['vmax'][0]) else 0.0
     mslp0 = parsed['mslp'][0] if np.isfinite(parsed['mslp'][0]) else 0.0
     radii = parsed.get('radii') or {}
-    pts = []   # (tau, lat, lon, vmax_kt, mslp_mb, radii_map_or_None)
+    pts = []   # (tau, lat, lon, vmax_kt, mslp_mb, radii_map_or_None, atcf_type)
+    types = parsed.get('types') or {}
     # Synoptic tau-0 fix from the history line (only when it lands exactly on the cycle).
     if init_off_h > 0:
         mh = re.search(r'AT\s+(\d{2})/(\d{4})Z\s+CENTER\s+WAS\s+LOCATED\s+NEAR\s+'
@@ -2268,23 +2354,23 @@ def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
             if h_dt == tcm_cycle:
                 h_la = float(mh.group(3)) * (1 if mh.group(4) == 'N' else -1)
                 h_lo = float(mh.group(5)) * (1 if mh.group(6) == 'E' else -1)
-                pts.append((0, h_la, h_lo, vmax0, mslp0, radii.get(0)))
+                pts.append((0, h_la, h_lo, vmax0, mslp0, radii.get(0), 'XX'))
     for i, fh in enumerate(parsed['fhr']):
         fh = int(round(fh))
         vm = parsed['vmax'][i]
         pts.append((fh + init_off_h, float(parsed['lat'][i]), float(parsed['lon'][i]),
                     (vm if np.isfinite(vm) else 0.0),
-                    (mslp0 if fh == 0 else 0.0), radii.get(fh)))
+                    (mslp0 if fh == 0 else 0.0), radii.get(fh), types.get(fh, 'XX')))
 
     basin2, num = m.group(1).upper(), m.group(2)
     dtg = f"{tcm_cycle:%Y%m%d%H}"
     lines = []
-    for tau, la, lo, vm, mp, rd in pts:
+    for tau, la, lo, vm, mp, rd, ty in pts:
         lat_s = f"{abs(la) * 10:.0f}{'N' if la >= 0 else 'S'}"
         lon_e = lo % 360.0
         lon_s = f"{lon_e * 10:.0f}E" if lon_e <= 180 else f"{(360 - lon_e) * 10:.0f}W"
         base = (f"{basin2}, {num}, {dtg}, 03, OFCL, {tau:3d}, "
-                f"{lat_s}, {lon_s}, {int(round(vm)):3d}, {int(round(mp)):4d}, XX")
+                f"{lat_s}, {lon_s}, {int(round(vm)):3d}, {int(round(mp)):4d}, {ty}")
         emitted = 0
         for thr in (34, 50, 64):
             qq = (rd or {}).get(thr)

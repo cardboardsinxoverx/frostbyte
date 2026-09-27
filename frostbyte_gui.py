@@ -20681,11 +20681,24 @@ class WeatherLauncherApp(QMainWindow):
                          color="white", fontsize=10.5, fontweight="bold",
                          ha="center", va="center")
                 n = len(keys)
-                for i, (lab, col) in enumerate(keys):
+                for i, key in enumerate(keys):
+                    lab, col = key[0], key[1]
+                    # a third entry is a RIM: the storm page's hollow
+                    # post-tropical chip (white, ringed) rides along as one
+                    rim = key[2] if len(key) > 2 else None
+                    # ...and a fourth, "half", is the subtropical chip:
+                    # its left half in the rim color
+                    half = len(key) > 3 and key[3] == "half"
                     cx = (i + 1.0) / (n + 1.0)
                     if swatch:
                         kax.add_patch(Rectangle((cx - 0.05, 0.14), 0.038,
-                                                0.26, color=col))
+                                                0.26, facecolor=col,
+                                                edgecolor=rim or col,
+                                                linewidth=1.6 if rim else 0))
+                        if half:
+                            kax.add_patch(Rectangle((cx - 0.05, 0.14), 0.019,
+                                                    0.26, facecolor=rim,
+                                                    linewidth=0))
                     else:
                         kax.add_line(Line2D([cx - 0.05, cx - 0.012],
                                             [0.27, 0.27], color=col, lw=3))

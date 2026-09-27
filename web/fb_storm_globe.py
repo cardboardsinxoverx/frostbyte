@@ -290,6 +290,19 @@ def _unwrap(pts):
 # feed uses for live invests, not a death certificate.
 NOT_WARNED_CLS = ("DB", "LO", "EX", "DS")
 
+# A system or forecast point that is no longer a tropical cyclone: the ATCF storm
+# types tropical_core.POST_TROPICAL_TYPES names (mirrored, not imported -- that module
+# drags cartopy in), plus NHC's CurrentStorms class for a post-tropical advisory
+# ("PTC": Gonzalo AL072026's final advisory came through as PTC 35 kt). The globe
+# draws them the way the cone charts and NHC's own map do: hollow -- white, with
+# the category color on the rim.
+POST_TROP_TYPES = frozenset({"EX", "ET", "PT", "LO", "WV", "DB", "IN", "DS", "MD"})
+POST_TROP_CLS = frozenset({"PTC", "PT", "EX", "LO", "DS"})
+# Subtropical: ATCF SD/SS, NHC's STD/STS. Drawn half-filled -- a hybrid, between
+# the solid tropical stamp and the hollow post-tropical one.
+SUBTROP_TYPES = frozenset({"SD", "SS"})
+SUBTROP_CLS = frozenset({"STD", "STS", "SD", "SS"})
+
 
 def is_advised(system):
     """Is any agency still warning on this system?
@@ -402,6 +415,9 @@ def active_systems(timeout=25, advised_only=True):
                        type(e).__name__, e)
     for s in out:
         s["advised"] = is_advised(s)
+        # post-tropical NOW (the advisory's class) -> the glyph draws hollow
+        s["pt"] = (not s.get("invest")) and (s.get("cls") or "").upper() in POST_TROP_CLS
+        s["st"] = (not s.get("invest")) and (s.get("cls") or "").upper() in SUBTROP_CLS
     if not advised_only:
         return out
     kept = [s for s in out if s["advised"]]
@@ -1774,7 +1790,9 @@ def storm_layers(sys_):
             return out
         sys_["fcst"] = [{"tau": p["tau_h"], "lon": _f(p["lon"]),
                          "lat": _f(p["lat"]), "vmax": _f(p["vmax_kt"], 0),
-                         "radii": _fr_at(p["tau_h"])}
+                         "radii": _fr_at(p["tau_h"]),
+                         "pt": (p.get("type") or "") in POST_TROP_TYPES,
+                         "st": (p.get("type") or "") in SUBTROP_TYPES}
                         for p in fcst]
         if fcst:
             # The cone rides the forecast it belongs to: with no current

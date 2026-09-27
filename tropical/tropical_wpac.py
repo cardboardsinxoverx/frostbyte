@@ -73,6 +73,10 @@ import fb_softfail            # records a layer this file draws but loses
 # fetch_ocean_currents is the shared one: every basin writes and reads the same
 # cache/rtofs_today.nc, so one writer has to be the careful one for all of them.
 from tropical_core import cone_office_credit, fetch_ocean_currents, invest_label, invest_parts
+# The hollow post-tropical markers: one rule for all three basins' cone charts.
+from tropical_core import (forecast_marker_style, jtwc_block_type, plot_stamp,
+                           post_tropical_fhrs, subtropical_fhrs,
+                           POST_TROPICAL_FACE, POST_TROPICAL_INK)
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -1732,6 +1736,7 @@ def parse_jtwc_warning_text(text):
     quad_re    = re.compile(r'(\d{1,3})\s*NM\s+(NORTHEAST|SOUTHEAST|SOUTHWEST|NORTHWEST)', re.I)
     _QI = {'NORTHEAST': 0, 'SOUTHEAST': 1, 'SOUTHWEST': 2, 'NORTHWEST': 3}   # ATCF quad order
     pts, radii, cur, cur_thr, init_dtg = {}, {}, None, None, None
+    types = {}     # tau -> ATCF type for the blocks JTWC calls EXTRATROPICAL / DISSIPATED
     for line in text.splitlines():
         if warn_re.search(line):
             cur, cur_thr = 0, None
@@ -1748,6 +1753,10 @@ def parse_jtwc_warning_text(text):
                 init_dtg = ml.group(1)                 # hour-0 analysis DTG = synoptic init
             pts.setdefault(cur, [None, None, None, None])
             pts[cur][0], pts[cur][1] = la, lo
+            continue
+        _ty = jtwc_block_type(line)
+        if _ty and cur is not None:
+            types[cur] = _ty
             continue
         mw = wind_re.search(line)
         if mw and cur is not None:
@@ -1793,6 +1802,7 @@ def parse_jtwc_warning_text(text):
     return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax, 'gust': gust,
             'mslp': np.full(len(fhr), np.nan), 'init': _init, 'disseminated': _diss,
             'radii': radii_out, 'wave_ft': (int(_wv.group(1)) if _wv else None),
+            'types': types, 'post_trop': post_tropical_fhrs(types),
             'warn_nr': (int(_wn.group(1)) if (_wn := re.search(r'WARNING\s+NR\s+(\d+)', text, re.I)) else None)}
 
 
@@ -3057,7 +3067,10 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
             official_forecast = {
                 'lat': ofcl['lat'].values, 'lon': ofcl['lon'].values, 
                 'fhr': ofcl['fhr'].values, 'vmax': ofcl['vmax'].values, 
-                'mslp': ofcl['mslp'].values, 'init': init_dt
+                'mslp': ofcl['mslp'].values, 'init': init_dt,
+                # the office's own storm type per tau (TY, EX, LO...) -> the hollow markers
+                'post_trop': post_tropical_fhrs(dict(zip(ofcl['fhr'], ofcl['type']))),
+                'subtrop': subtropical_fhrs(dict(zip(ofcl['fhr'], ofcl['type'])))
             }
             print(f"[DEBUG] Successfully extracted Official JTWC Forecast Cone from A-Deck.")
         else:
@@ -4379,6 +4392,19 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # may be called -- and what colour the line is drawn in.
     _invest = invest_label(storm_id, storm_name)
 
+    _drew_post_trop = False   # any hollow (post-tropical) point -> its legend key
+    # The advisory itself names the system post-tropical ("POST-TROPICAL CYCLONE ...",
+    # "REMNANTS OF ...") -> the current fix goes hollow too.
+    _fix_post_trop = str((official_forecast or {}).get('cls') or '').upper() in (
+        'POST-TROPICAL CYCLONE', 'REMNANTS OF')
+    # JTWC has no such header; its warning says EXTRATROPICAL under the warning position.
+    _fix_post_trop = _fix_post_trop or 0 in set((official_forecast or {}).get('post_trop') or ())
+    _drew_post_trop = _fix_post_trop
+    # ...and a SUBTROPICAL advisory (or a subtropical hour 0) makes it half-filled.
+    _fix_subtrop = (not _fix_post_trop) and (
+        str((official_forecast or {}).get('cls') or '').upper().startswith('SUBTROPICAL')
+        or 0 in set((official_forecast or {}).get('subtrop') or ()))
+    _drew_subtrop = _fix_subtrop
     if show_cone_and_forecast:
         cone_is_consensus = False
         # A track sitting in the OFFICIAL slot for a system no office advises
@@ -4740,6 +4766,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 return None
 
             _last_fc_i = len(fc_fhrs) - 1
+            _pt_fhrs = set(cone_fc.get('post_trop') or ()) if isinstance(cone_fc, dict) else set()
+            _st_fhrs = set(cone_fc.get('subtrop') or ()) if isinstance(cone_fc, dict) else set()
             _mk = 0   # counts only the points that actually get a marker+callout
             cone_label_reqs = []   # callouts, placed after the loop with collision avoidance
             for i, (f_lat, f_lon, f_vmax, f_fhr) in enumerate(zip(fc_lats, fc_lons, fc_vmaxs, fc_fhrs)):
@@ -4764,10 +4792,18 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     plot_wind_field(ax, f_lon, f_lat, q50, 'orange', alpha=0.50, transform=ccrs.PlateCarree(), zorder=4.85)
                     plot_wind_field(ax, f_lon, f_lat, q64, 'red',    alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
                     
-                    color, marker = get_category_color(f_vmax)
+                    # Post-tropical taus (EX/PT/LO) wear the hollow look NHC's own cone
+                    # map gives them: white face, the category color on the rim and letter.
+                    # ...and subtropical taus (SD/SS) go half-filled.
+                    _ptc = int(round(f_fhr)) in _pt_fhrs
+                    _stc = (not _ptc) and int(round(f_fhr)) in _st_fhrs
+                    _drew_post_trop = _drew_post_trop or _ptc
+                    _drew_subtrop = _drew_subtrop or _stc
+                    _, marker = get_category_color(f_vmax)
+                    color, _edge, _ink, _alt = forecast_marker_style(f_vmax, _ptc, _stc)
                     cat_label = get_category_label(f_vmax)
-                    ax.scatter(f_lon, f_lat, color=color, marker=marker, s=140, edgecolors='black', linewidths=1, transform=ccrs.PlateCarree(), zorder=6.0, clip_on=True)
-                    ax.text(f_lon, f_lat, cat_label, color=get_category_text_color(f_vmax), fontsize=7, fontweight='bold', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=6.1, clip_on=True)
+                    plot_stamp(ax, f_lon, f_lat, marker, color, _edge, _alt, s=140, lw=1, zorder=6.0, transform=ccrs.PlateCarree())
+                    ax.text(f_lon, f_lat, cat_label, color=_ink, fontsize=7, fontweight='bold', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=6.1, clip_on=True)
                     
                     # Per-point callout, stacked as a column in the requested order:
                     #   DD/HHZ
@@ -4799,7 +4835,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     label_str = "\n".join(_lines)
                     # Same data flattened to one fixed-width line for the bottom-legend
                     # point list (rendered monospace there so the columns line up).
-                    cone_legend_points.append((color, marker,
+                    cone_legend_points.append((color, marker, _edge, _alt,
                         f"{_l1}  {abs(f_lat):4.1f}\u00b0{'N' if f_lat >= 0 else 'S'} "
                         f"{abs(f_lon):5.1f}\u00b0{'E' if f_lon >= 0 else 'W'}{_leg_winds}"))
                     # Collect the callout; it's placed after the loop by the collision-aware
@@ -4844,8 +4880,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _init_lbl = "\n".join(_ilines)
                 # Current fix leads the bottom-legend point list, exactly like the first
                 # line of JTWC's warning-graphic point table.
-                _ic, _im = get_category_color(initial_vmax)
-                cone_legend_points.insert(0, (_ic, _im,
+                _, _im = get_category_color(initial_vmax)
+                _ic, _ie, _, _ia = forecast_marker_style(initial_vmax, _fix_post_trop, _fix_subtrop)
+                if _ic == '#000000':
+                    _ie = 'white'   # black Cat-5 swatch needs a light edge on the dark panel
+                cone_legend_points.insert(0, (_ic, _im, _ie, _ia,
                     f"{_il1}  {abs(lat):4.1f}\u00b0{'N' if lat >= 0 else 'S'} "
                     f"{abs(lon):5.1f}\u00b0{'E' if lon >= 0 else 'W'}{_ileg_winds}"))
                 cone_label_reqs.append({'xy': (lon, lat), 'text': _init_lbl, 'color': 'white',
@@ -4900,10 +4939,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     flush_wind_fields(ax)
 
     if not np.isnan(lat) and not np.isnan(lon):
-        color, marker = get_category_color(initial_vmax)
+        _, marker = get_category_color(initial_vmax)
+        color, _edge, _ink, _alt = forecast_marker_style(initial_vmax, _fix_post_trop, _fix_subtrop)
         cat_label = get_category_label(initial_vmax)
-        ax.scatter(lon, lat, color=color, marker=marker, s=200, edgecolors='black', linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10.0, clip_on=True)
-        ax.text(lon, lat, cat_label, color=get_category_text_color(initial_vmax), fontsize=9, fontweight='heavy', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=10.1, clip_on=True)
+        plot_stamp(ax, lon, lat, marker, color, _edge, _alt, s=200, lw=1.5, zorder=10.0, transform=ccrs.PlateCarree())
+        ax.text(lon, lat, cat_label, color=_ink, fontsize=9, fontweight='heavy', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=10.1, clip_on=True)
 
     colors = plt.cm.tab20(np.linspace(0, 1, len(tracks)))
     det_name_requests = []  # (model, color, end_lon, end_lat) placed last with collision avoidance
@@ -5306,11 +5346,12 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         if cone_legend_points:
             custom_handles.append(Patch(facecolor='none', edgecolor='none'))
             custom_labels.append('Forecast points (time / position / winds / mslp):')
-            for _pc, _pm, _pl in cone_legend_points:
-                # Black-filled Cat-5 points need a light edge to read on the dark legend panel.
-                _pe_edge = 'white' if str(_pc).lower() in ('#000000', '#000', 'black', 'k') else 'black'
+            for _pc, _pm, _pe_edge, _palt, _pl in cone_legend_points:
+                # Edge rides with the point: white on black Cat-5, category color on a hollow one.
                 custom_handles.append(Line2D([0], [0], marker=_pm, color='w',
                                              markerfacecolor=_pc, markeredgecolor=_pe_edge,
+                                             fillstyle=('left' if _palt else 'full'),
+                                             markerfacecoloralt=(_palt or _pc),
                                              markersize=8, linestyle='None'))
                 custom_labels.append(_pl)
                 _cone_point_lbls.add(_pl)
@@ -5348,6 +5389,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _edge = 'white' if str(color).lower() in ('#000000', '#000', 'black', 'k') else 'black'
         custom_handles.append(Line2D([0], [0], marker=marker, color='w', markerfacecolor=color, markeredgecolor=_edge, markersize=8, linestyle='None'))
         custom_labels.append(label)
+    if _drew_post_trop:
+        custom_handles.append(Line2D([0], [0], marker='^', color='w', markerfacecolor=POST_TROPICAL_FACE,
+                                     markeredgecolor=POST_TROPICAL_INK, markeredgewidth=1.2,
+                                     markersize=8, linestyle='None'))
+        custom_labels.append('Post-Tropical (hollow)')
+    if _drew_subtrop:
+        custom_handles.append(Line2D([0], [0], marker='o', color='w', markerfacecolor=POST_TROPICAL_INK,
+                                     markerfacecoloralt=POST_TROPICAL_FACE, fillstyle='left',
+                                     markeredgecolor=POST_TROPICAL_INK, markeredgewidth=1.2,
+                                     markersize=8, linestyle='None'))
+        custom_labels.append('Subtropical (half)')
 
     if custom_handles:
         # Every map product drops its legend OUT of the map into the reserved bottom strip
