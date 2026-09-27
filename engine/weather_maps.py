@@ -4388,7 +4388,8 @@ STJ_WARM_SEASON_MONTHS = {True: (6, 7, 8), False: (12, 1, 2)}   # NH / SH
 # between (DT57's three steps become two). On the 2 PVU surface that is a
 # cell at or below the polar layer's middle and one at or above the
 # subtropical layer's middle, both within SUP_THETA_DT_RADIUS_DEG of the
-# core and no more than SUP_THETA_DT_WALL_DEG apart: ONE wall. Calibrated
+# core (JET_DT_FOLD_REACH_DEG on its cyclonic side -- see THE FOLD below)
+# and no more than SUP_THETA_DT_WALL_DEG apart: ONE wall. Calibrated
 # against the paper's own test run on the 27 Sep 02Z GFS: the 185-kt South
 # Pacific core at 34S 139W (superposed there, 16 columns at 1 deg) stands on
 # a 0.75-deg wall; the 145-kt North Pacific core at 47N 180 (not superposed)
@@ -4402,6 +4403,27 @@ SUP_THETA_DT_WALL_DEG = 1.25
 # The field is smoothed this much before it is read: 2 PVU theta is two
 # derivatives deep, and a fold's lower sheet speckles it at 0.25 deg.
 THETA_DT_SMOOTH_DEG = 0.5
+# THE FOLD. A jet max stands under its tropopause break, but on the 2 PVU
+# field the break can sit well off to its cold side: the surface folds down
+# under the jet's cyclonic flank, and the drop from the high step to the low
+# one shows up on the far side of the fold's warm lip. 26 Sep 2024 18Z
+# (Helene, tools/fb_case.py): the 134-kt core at 44.6N 74.6W, wrapped round
+# the cold low over Quebec, read 363 K at its own cell -- the tropical step --
+# and 375-379 K for another 1.25 deg across the flow, then 318 K by 1.75: one
+# wall, polar air on the far side of it. The point read called the core
+# subtropical, the anticyclonic-only gate kept it from being the STJ, and it
+# ended up in neither class: the chart drew no jet at all, where the thermal
+# proxy had traced the Quebec PFJ. The core wrapped round the Ohio Valley
+# cutoff that evening did the same (351 K at the core, the low's 317 K 2 deg
+# west of it). So a CORE's tropopause is read over its neighborhood, not at
+# its cell: the SUP_THETA_DT_RADIUS_DEG disc, slid across the flow toward
+# the cyclonic side until it reaches this far out. After smoothing, the
+# polar step stood 1.1-2.25 deg across the flow from the four Helene cores
+# it had dropped. The 27 Sep 2026 ridge-crest STJ's nearest polar air was
+# 3+ deg off (330 K at 3 deg), and the middle step a warm cyclonic max sits
+# on (the 330 K Virginia cutoff that morning) is not the polar step, so it
+# stays out of both classes.
+JET_DT_FOLD_REACH_DEG = 2.5
 # The tropopause is always the GFS's (fetch_dynamic_tropopause_theta). A
 # frame drawn from ANOTHER model borrows it this far past that model's
 # cycle and no further -- the globe's ECMWF pick, forecast_maps' other
@@ -5422,13 +5444,20 @@ def prepare_theta_dt(theta_dt, grid_x, grid_y):
 
 
 def tropopause_wall_deg(theta_dt, grid_x, grid_y, iy, ix,
-                        radius_deg=SUP_THETA_DT_RADIUS_DEG):
+                        radius_deg=SUP_THETA_DT_RADIUS_DEG, flow=None,
+                        reach_deg=JET_DT_FOLD_REACH_DEG):
     """(wall, lo, hi) around cell (iy, ix) of a 2 PVU theta field: the least
     distance, deg, between a polar-step cell (<= SUP_THETA_DT_POLAR_MAX_K)
     and a tropical-step cell (>= SUP_THETA_DT_TROP_MIN_K), both within
     `radius_deg` of the cell -- inf when either step is missing there --
     and the theta range inside that radius. A world grid is read as a ring,
-    so a core on the dateline keeps both halves of its neighborhood."""
+    so a core on the dateline keeps both halves of its neighborhood.
+
+    `flow` (the wind's u, v at the cell, any one unit) makes it a CORE's
+    neighborhood (JET_DT_FOLD_REACH_DEG): the disc slid across the flow
+    toward the cyclonic side -- left of the wind in the NH, right in the
+    SH -- until its far edge stands `reach_deg` out. It only ever adds
+    cells, so a wall the plain disc finds, this finds too."""
     gx = np.asarray(grid_x, dtype=float)
     gy = np.asarray(grid_y, dtype=float)
     th_all = np.asarray(theta_dt, dtype=float)
@@ -5437,8 +5466,17 @@ def tropopause_wall_deg(theta_dt, grid_x, grid_y, iy, ix,
     dlat = abs(float(np.nanmean(np.diff(gy[:, 0]))))
     dlon = abs(float(np.nanmean(np.diff(gx[0, :]))))
     coslat = max(np.cos(np.deg2rad(lat_c)), 0.1)
-    hy = max(int(np.ceil(radius_deg / max(dlat, 1e-6))), 1)
-    hx = max(int(np.ceil(radius_deg / max(dlon * coslat, 1e-6))), 1)
+    slide, n_x, n_y = 0.0, 0.0, 0.0
+    if flow is not None:
+        f_u, f_v = float(flow[0]), float(flow[1])
+        speed = float(np.hypot(f_u, f_v))
+        if np.isfinite(speed) and speed > 0.0:
+            slide = max(float(reach_deg) - radius_deg, 0.0)
+            hemi = 1.0 if lat_c >= 0.0 else -1.0
+            n_x, n_y = -hemi * f_v / speed, hemi * f_u / speed
+    box = radius_deg + slide
+    hy = max(int(np.ceil(box / max(dlat, 1e-6))), 1)
+    hx = max(int(np.ceil(box / max(dlon * coslat, 1e-6))), 1)
     rows = np.arange(max(iy - hy, 0), min(iy + hy + 1, ny))
     period = int(round(360.0 / dlon)) if dlon else 0
     if 0 < period <= nx:
@@ -5448,8 +5486,12 @@ def tropopause_wall_deg(theta_dt, grid_x, grid_y, iy, ix,
     th = th_all[np.ix_(rows, cols)]
     la = gy[np.ix_(rows, cols)]
     lo = gx[np.ix_(rows, cols)]
-    dist = np.hypot((((lo - lon_c) + 180.0) % 360.0 - 180.0) * coslat,
-                    la - lat_c)
+    d_x = (((lo - lon_c) + 180.0) % 360.0 - 180.0) * coslat
+    d_y = la - lat_c
+    # Distance to the segment the disc's center slides along (none: the
+    # cell itself).
+    s = np.clip(d_x * n_x + d_y * n_y, 0.0, slide)
+    dist = np.hypot(d_x - s * n_x, d_y - s * n_y)
     inside = (dist <= radius_deg) & np.isfinite(th)
     if not inside.any():
         return float('inf'), float('nan'), float('nan')
@@ -5593,7 +5635,8 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     trough base over an STJ ridge crest, two cores a few degrees apart --
     stays two cores of two classes (see JET_SUP_COLOR). With `theta_dt`
     (prepare_theta_dt's field) an accepted STJ/PFJ core is superposed when
-    the 2 PVU theta within SUP_THETA_DT_RADIUS_DEG of it holds the polar
+    the 2 PVU theta in its neighborhood -- SUP_THETA_DT_RADIUS_DEG round it,
+    JET_DT_FOLD_REACH_DEG out on its cyclonic side -- holds the polar
     step (<= SUP_THETA_DT_POLAR_MAX_K) and the tropical step
     (>= SUP_THETA_DT_TROP_MIN_K) no more than SUP_THETA_DT_WALL_DEG apart
     (tropopause_wall_deg): one wall, no middle tropopause between.
@@ -5603,8 +5646,10 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         subtropical tropopause breaks being collocated;
       - anomalous strength: core >= sup_core (both fronts' thermal winds
         are adding through the column).
-    `theta_dt` also moves the PFJ-seed gate below onto the tropopause;
-    `month` is the season stj_lat_cap reads (None: frame_valid_time())."""
+    `theta_dt` also moves the PFJ-seed gate below onto the tropopause, and
+    frees a core with the polar step in that neighborhood from both seeding
+    gates (THE FOLD, at JET_DT_FOLD_REACH_DEG); `month` is the season
+    stj_lat_cap reads (None: frame_valid_time())."""
     params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
     if extent is None:
         extent = EXTENT
@@ -5623,6 +5668,19 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         dl = (a_lon - b_lon + 180.0) % 360.0 - 180.0
         return float(np.hypot(dl * np.cos(np.deg2rad(0.5 * (a_lat + b_lat))),
                               a_lat - b_lat))
+
+    _cold_memo = {}
+
+    def _cold_side(y, x):
+        """The coldest 2 PVU theta in the core's neighborhood, fold and all
+        (JET_DT_FOLD_REACH_DEG); NaN without a field."""
+        if theta_dt is None:
+            return np.nan
+        if (y, x) not in _cold_memo:
+            _cold_memo[(y, x)] = tropopause_wall_deg(
+                theta_dt, grid_x, grid_y, y, x,
+                flow=(u_smooth[y, x], v_smooth[y, x]))[1]
+        return _cold_memo[(y, x)]
 
     peak = jet_max_peaks(grid_x, wind_kts)
     floor = mask_thr_eff if mask_thr_eff is not None else core_thr_eff
@@ -5694,14 +5752,28 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         # classifier's own test: 2 PVU theta on the subtropical break,
         # inside the season's cap. A PFJ cell there is PFJ only because the
         # anticyclonic-only gate demoted it -- a warm cyclonic max, dropped
-        # rather than reclassed (Evan's call, 2026-09-21).
+        # rather than reclassed (Evan's call, 2026-09-21). Unless the polar
+        # step stands beside it across the flow (JET_DT_FOLD_REACH_DEG): then
+        # the warm read is the lip of a fold, the core is on the polar
+        # break, and it is the PFJ it was classed.
         _why = None
         _th = float(theta_dt[y, x]) if theta_dt is not None else np.nan
         if _cls_v == JET_PFJ and np.isfinite(_th):
             if (_th >= STJ_THETA_DT_MIN_K
                     and abs(lat_v) <= float(_stj_cap[y, x])):
-                _why = (f"2 PVU theta {_th:.0f} K >= "
-                        f"{STJ_THETA_DT_MIN_K:.1f} K at {abs(lat_v):.0f} deg")
+                _cold = _cold_side(y, x)
+                if _cold <= SUP_THETA_DT_POLAR_MAX_K:
+                    print(f"  ↥ PFJ core on the polar break: 2 PVU theta "
+                          f"{_th:.0f} K at its cell, {_cold:.0f} K within "
+                          f"{JET_DT_FOLD_REACH_DEG:g} deg on its cyclonic "
+                          f"side (a fold): {wind_kts[y, x]:.0f} kt at "
+                          f"({lat_v:.1f}, {lon_v:.1f})")
+                else:
+                    _why = (f"2 PVU theta {_th:.0f} K >= "
+                            f"{STJ_THETA_DT_MIN_K:.1f} K at "
+                            f"{abs(lat_v):.0f} deg, no polar step within "
+                            f"{JET_DT_FOLD_REACH_DEG:g} deg on its cyclonic "
+                            f"side ({_cold:.0f} K)")
         elif _cls_v == JET_PFJ and t500_c is not None:
             _t = float(np.asarray(t500_c)[y, x])
             if (np.isfinite(_t) and _t > PFJ_SEED_T500_MAX_C
@@ -5735,6 +5807,14 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     # PAIR -- no single cell can be tested for it. Hemisphere-safe (|lat|), and
     # longitude differences are wrapped so a band straddling the dateline is
     # one band rather than 350 deg of separation.
+    #
+    # The rule is there for a demoted STJ cell wearing the PFJ label. A core
+    # the tropopause puts on the POLAR break -- the polar step beside it,
+    # fold and all -- is not one, wherever the STJ runs: a cutoff carries
+    # polar air and its own jet well south of the westerlies. 26 Sep 2024
+    # 18Z: the 111-kt max round the Ohio Valley cutoff (37.9N 85.8W, the
+    # low's 317 K 2 deg west of it) was vetoed by a 53-kt "STJ" in the ridge
+    # at 48.7N 100.5W.
     _stj = [c for c in raw if c['cls'] == JET_STJ]
     if _stj:
         _kept = []
@@ -5754,6 +5834,14 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                         abs(s_['lat']) > abs(c['lat']):
                     _bad = s_
                     break
+            if _bad is not None and \
+                    _cold_side(c['y'], c['x']) <= SUP_THETA_DT_POLAR_MAX_K:
+                print(f"  ↥ PFJ core kept equatorward of the STJ at "
+                      f"({_bad['lat']:.1f}, {_bad['lon']:.1f}): the polar "
+                      f"step stands beside it "
+                      f"({_cold_side(c['y'], c['x']):.0f} K): "
+                      f"{c['kt']:.0f} kt at ({c['lat']:.1f}, {c['lon']:.1f})")
+                _bad = None
             if _bad is None:
                 _kept.append(c)
             else:
@@ -5833,9 +5921,13 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                 # jet is the PFJ over the STJ; poleward of the cap a
                 # "tropical step" is the 2 PVU search running off into the
                 # stratosphere over terrain (416 K beside the 133-kt core at
-                # 68S 66W, the Antarctic Peninsula, 27 Sep 2026).
-                _wall, _lo, _hi = tropopause_wall_deg(theta_dt, grid_x, grid_y,
-                                                      cm['y'], cm['x'])
+                # 68S 66W, the Antarctic Peninsula, 27 Sep 2026). The wall
+                # is looked for over the core's neighborhood, fold and all
+                # (JET_DT_FOLD_REACH_DEG).
+                _wall, _lo, _hi = tropopause_wall_deg(
+                    theta_dt, grid_x, grid_y, cm['y'], cm['x'],
+                    flow=(u_smooth[cm['y'], cm['x']],
+                          v_smooth[cm['y'], cm['x']]))
                 superposed = (_wall <= SUP_THETA_DT_WALL_DEG and
                               abs(cm['lat']) <= float(_stj_cap[cm['y'], cm['x']]))
                 if thermal_fusion and not superposed:
@@ -5845,7 +5937,9 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                     print(f"  ~ Superposition candidate at ({cm['lat']:.1f}, "
                           f"{cm['lon']:.1f}) NOT confirmed by the tropopause "
                           f"(2 PVU theta {_lo:.0f}..{_hi:.0f} K within "
-                          f"{SUP_THETA_DT_RADIUS_DEG:g} deg: {_miss})")
+                          f"{SUP_THETA_DT_RADIUS_DEG:g} deg, "
+                          f"{JET_DT_FOLD_REACH_DEG:g} on its cyclonic side: "
+                          f"{_miss})")
             elif thermal_fusion:
                 superposed = cm['kt'] >= sup_bar
                 if not superposed:

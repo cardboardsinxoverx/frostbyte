@@ -24,6 +24,16 @@ THE RULES THESE PIN.
    energy -- stay two jets of two classes.
 4. The fetch is the GFS's, cached per hour and box, and fails SOFT: None, and
    the proxy carries on.
+5. THE FOLD. A core's tropopause is read over its neighborhood, reaching
+   JET_DT_FOLD_REACH_DEG across the flow on its cyclonic side, not at its
+   own cell. 26 Sep 2024 18Z (Helene, tools/fb_case.py): the 134-kt core
+   wrapped round the cold low over Quebec read 363 K at its cell, the warm
+   lip of a fold whose polar side (318 K) stood 1.75 deg across the flow. It
+   was dropped as "subtropical air", and the chart drew no jet at all. A
+   core with the polar step beside it is on the polar break: a PFJ, seeded,
+   superposed if the wall is one wall, and never vetoed for sitting
+   equatorward of an STJ. A warm cyclonic max with only the MIDDLE step
+   beside it is still dropped.
 """
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -35,6 +45,8 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
+import contextlib
+import io
 from datetime import datetime, timezone
 
 import matplotlib
@@ -45,6 +57,7 @@ import numpy as np                                            # noqa: E402
 import pytest                                                 # noqa: E402
 
 import weather_maps as wm                                     # noqa: E402
+from test_jet_tc_firewall import _blob, _vortex, _zonal_jet   # noqa: E402
 
 LEVEL = 30000
 
@@ -344,6 +357,136 @@ def test_another_models_long_lead_does_not_borrow_the_gfs_tropopause(
     monkeypatch.setattr(fm, "FHR", 240)
     assert fm._fan_dynamic_tropopause(None, None) == "field"
     assert seen == [vt, vt]
+
+
+# ---- rule 5: the fold -----------------------------------------------------
+
+def test_the_fold_is_read_on_the_cyclonic_side_and_no_further():
+    """Polar air 2 deg poleward of a cell: past the plain disc, inside a
+    westerly core's neighborhood. An easterly's cyclonic side is the other
+    way, the SH mirrors both, and 3.25 deg out is past the reach."""
+    gx, gy = _mesh(-60.0, -30.0, 35.0, 60.0)
+    i, j = _cell(gx, gy, -45.0, 45.0)
+    polar = np.where(gy >= 47.0, 315.0, 360.0)
+    assert wm.tropopause_wall_deg(polar, gx, gy, i, j)[1] == 360.0
+    wall, lo, _ = wm.tropopause_wall_deg(polar, gx, gy, i, j, flow=(50.0, 0.0))
+    assert lo == 315.0 and wall <= wm.SUP_THETA_DT_WALL_DEG
+    assert wm.tropopause_wall_deg(polar, gx, gy, i, j,
+                                  flow=(-50.0, 0.0))[1] == 360.0
+    far = np.where(gy >= 48.25, 315.0, 360.0)
+    assert wm.tropopause_wall_deg(far, gx, gy, i, j,
+                                  flow=(50.0, 0.0))[1] == 360.0
+
+    gx, gy = _mesh(-60.0, -30.0, -60.0, -35.0)
+    i, j = _cell(gx, gy, -45.0, -45.0)
+    polar = np.where(gy <= -47.0, 315.0, 360.0)
+    assert wm.tropopause_wall_deg(polar, gx, gy, i, j,
+                                  flow=(50.0, 0.0))[1] == 315.0
+    assert wm.tropopause_wall_deg(polar, gx, gy, i, j,
+                                  flow=(-50.0, 0.0))[1] == 360.0
+
+
+QUEBEC_LOW = (-74.25, 48.25)
+HELENE = datetime(2024, 9, 26, 18, tzinfo=timezone.utc)
+
+
+def _quebec(dome_k):
+    """The 26 Sep 2024 case in miniature: a cold closed low over Quebec, a
+    jet on its south flank curving round it (R ~1400 km, cyclonic -- so
+    never the STJ), and the tropopause: `dome_k` over the low out to 2 deg,
+    a 376-K warm lip, 363 K everywhere else. The jet max lands at 45N, so
+    smoothed as the classifier reads it the polar step stands 1.95 deg
+    north of the core (the real one: 2.0-2.25) and the plain 1.5-deg disc
+    bottoms out at 337 K (329). A straight STJ streak at 32N 55W keeps the
+    frame from ever being all rejects: the weak-regime fallback would hand
+    a lone core back and hide the bug."""
+    gx, gy = _mesh(-100.0, -45.0, 26.0, 62.0)
+    clon, clat = QUEBEC_LOW
+    uj, zj = _zonal_jet(gy, 44.6, 110.0, 3.0)
+    uj = uj * (1.0 + 0.12 * np.exp(-(((gx - clon) / 10.0) ** 2)))
+    us, zs = _zonal_jet(gy, 32.0, 85.0, 2.0, z0=0.0)
+    us = us * np.exp(-(((gx + 55.0) / 6.0) ** 2))
+    ul, vl, dz = _vortex(gx, gy, clon, clat, 50.0, 2.5, 250.0, 2.5)
+    t500 = (273.15 - 14.0 - 0.6 * (gy - 44.0)
+            + _blob(gx, gy, clon, clat, -8.0, 3.0))
+    r = np.hypot((gx - clon) * np.cos(np.deg2rad(clat)), gy - clat)
+    theta = np.where(r <= 2.0, dome_k, np.where(r <= 2.75, 376.0, 363.0))
+    return gx, gy, zj + zs + dz, uj + us + ul, vl, t500, theta
+
+
+def _analyse(monkeypatch, gx, gy, hgt, u, v, t500, theta):
+    # detect_closed_low_zone and select_jet_cores frame on EXTENT
+    monkeypatch.setattr(wm, "EXTENT", [float(gx.min()), float(gx.max()),
+                                       float(gy.min()), float(gy.max())])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        jca = wm.jet_core_analysis(gx, gy, hgt, u, v, t500, LEVEL,
+                                   theta_dt=theta, valid_dt=HELENE)
+    return jca, buf.getvalue()
+
+
+def _core_at_max(jca, gx, gy):
+    wk = jca["wind_kts"]
+    i, j = np.unravel_index(int(np.argmax(wk)), wk.shape)
+    near = [c for c in jca["cores"]
+            if np.hypot(c["lon"] - gx[i, j], c["lat"] - gy[i, j]) <= 1.0]
+    return near[0] if near else None
+
+
+def test_a_polar_jet_on_the_fold_beside_a_cold_low_is_seeded(monkeypatch):
+    gx, gy, hgt, u, v, t500, theta = _quebec(315.0)
+    jca, log = _analyse(monkeypatch, gx, gy, hgt, u, v, t500, theta)
+    lows = jca["closed_lows"]
+    assert len(lows) == 1 and not lows[0]["firewalled"], lows
+    wk = jca["wind_kts"]
+    i, j = np.unravel_index(int(np.argmax(wk)), wk.shape)
+    # the fixture IS the case: cyclonic, and warm at its own cell
+    assert jca["cls_grid"][i, j] == wm.JET_PFJ
+    assert jca["theta_dt"][i, j] >= wm.STJ_THETA_DT_MIN_K
+    core = _core_at_max(jca, gx, gy)
+    assert core is not None, "the jet max beside the low seeded no core"
+    assert core["cls"] == wm.JET_PFJ and core["seed"]
+    # 363 -> 315 K with no middle step between: one wall
+    assert core["superposed"]
+    assert "on the polar break" in log
+    assert "PFJ seed in subtropical air" not in log
+    # ...and the thermal proxy, which traced this jet before, still does
+    jca0, _ = _analyse(monkeypatch, gx, gy, hgt, u, v, t500, None)
+    assert _core_at_max(jca0, gx, gy)["cls"] == wm.JET_PFJ
+
+
+def test_a_warm_cyclonic_max_beside_only_the_middle_step_is_still_dropped(
+        monkeypatch):
+    """The same low with a 330-K tropopause (the Virginia cutoff, 27 Sep
+    2026 00Z): the break beside the core is the subtropical one, so this is
+    a demoted STJ max -- dropped, not reclassed (Evan, 2026-09-21)."""
+    gx, gy, hgt, u, v, t500, theta = _quebec(330.0)
+    jca, log = _analyse(monkeypatch, gx, gy, hgt, u, v, t500, theta)
+    assert _core_at_max(jca, gx, gy) is None
+    assert "PFJ seed in subtropical air" in log and "no polar step" in log
+    assert [wm.JET_CLASS_NAMES[c["cls"]] for c in jca["cores"]] == ["STJ"]
+
+
+def test_a_cutoffs_polar_jet_is_not_vetoed_by_an_stj_poleward_of_it():
+    """26 Sep 2024: the 111-kt max round the Ohio Valley cutoff (37.9N
+    85.8W) against a 53-kt ridge "STJ" at 48.7N 100.5W, 14.7 deg of
+    longitude away. The ordering rule is for a demoted STJ cell wearing the
+    PFJ label; with the cutoff's polar dome beside the core it stands down,
+    and without it the rule holds as before."""
+    gx, gy = _mesh(-110.0, -70.0, 25.0, 56.0)
+    r_core = np.hypot((gx + 88.0) * np.cos(np.deg2rad(38.0)), gy - 38.0)
+    r_dome = np.hypot((gx + 88.0) * np.cos(np.deg2rad(41.5)), gy - 41.5)
+    cyc = np.where(r_core <= 4.0, 1.0 / 1000e3, 0.0)
+    middle = np.where(r_core <= 3.0, 330.0, 350.0)
+    cutoff = np.where(r_dome <= 1.5, 315.0, middle)
+    t500 = np.full(gx.shape, -12.0)
+    maxes = [(-100.0, 48.5, 70.0), (-88.0, 38.0, 110.0)]
+    kept = _cores(gx, gy, maxes, cutoff, t500, cyc=cyc)
+    vetoed = _cores(gx, gy, maxes, middle, t500, cyc=cyc)
+    assert sorted((wm.JET_CLASS_NAMES[c['cls']], round(c['lat']))
+                  for c in kept) == [('PFJ', 38), ('STJ', 48)]
+    assert [(wm.JET_CLASS_NAMES[c['cls']], round(c['lat']))
+            for c in vetoed] == [('STJ', 48)]
 
 
 # ---- the stroke: no one-degree round trips ------------------------------

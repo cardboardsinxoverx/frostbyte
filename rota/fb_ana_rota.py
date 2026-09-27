@@ -112,11 +112,18 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          tropopause wall, and an axis no longer flips class
 #                          for under 2.5 deg -- the ridge-crest STJ at 46N
 #                          was PFJ, and a Labrador core was magenta
+#              2026-09-27b a core's tropopause is read across the flow, out
+#                          to 2.5 deg on its cyclonic side (THE FOLD): a
+#                          PFJ core on the warm lip of a fold beside a cold
+#                          low is seeded, not dropped as subtropical air,
+#                          and no STJ poleward of it vetoes it -- Helene's
+#                          26 Sep 2024 300 mb chart drew no jet at all
 #   wind500, wind700, wind850, wind925
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
 #   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
 #              2026-09-21b same relative jet max
 #              2026-09-27  same dynamic-tropopause classes and superposition
+#              2026-09-27b same fold-aware core read
 #   scp, scplm, sigtor, sigtorf
 #              2026-09-24  the shear each composite weighs rides as barbs
 #                          over its fill (EBWD; sfc-6 km for fixed STP)
@@ -146,8 +153,8 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-27b",
                "forecast_maps.py:mslp": "2026-09-27b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
-               "wind300": "2026-09-27", "wind200": "2026-09-27",
-               "jet300": "2026-09-27",
+               "wind300": "2026-09-27b", "wind200": "2026-09-27b",
+               "jet300": "2026-09-27b",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21",
                "scp": "2026-09-24", "scplm": "2026-09-24",
