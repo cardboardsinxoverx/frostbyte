@@ -1349,11 +1349,14 @@ def _tcpod_flight_kind(f):
 CURRENT_STORMS_URL = "https://www.nhc.noaa.gov/CurrentStorms.json"
 
 # NHC classification code -> spelled-out cyclone type (for "Tropical Storm Bertha").
+# NHC's CurrentStorms.json reference defines PTC as post-tropical (or remnants) and
+# PC as a POTENTIAL tropical cyclone -- not the other way around. Gonzalo AL072026's
+# final advisory (Post-Tropical Cyclone Gonzalo, adv 8) came through as "PTC".
 _CLASSIFICATION_LONG = {
     "TD": "Tropical Depression", "TS": "Tropical Storm", "HU": "Hurricane",
     "MH": "Major Hurricane", "STD": "Subtropical Depression",
-    "STS": "Subtropical Storm", "PTC": "Potential Tropical Cyclone",
-    "PC": "Post-Tropical Cyclone", "PT": "Post-Tropical Cyclone",
+    "STS": "Subtropical Storm", "PTC": "Post-Tropical Cyclone",
+    "PC": "Potential Tropical Cyclone", "PT": "Post-Tropical Cyclone",
     "RM": "Remnants of",
 }
 
