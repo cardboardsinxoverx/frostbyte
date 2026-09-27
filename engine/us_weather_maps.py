@@ -1407,7 +1407,7 @@ def run_mslp():
                                   mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
 
     if g_u is not None and g_v is not None:
-        skip = 13
+        skip = wm.surface_barb_skip(grid_x, US_EXTENT)   # twice the thickness chart's count
         wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                                g_u[::skip, ::skip], g_v[::skip, ::skip],
                                transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
@@ -1435,8 +1435,8 @@ def run_mslp():
         except Exception as _me:
             logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars; no US fronts) ---
-    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())

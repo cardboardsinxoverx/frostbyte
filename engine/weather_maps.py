@@ -185,6 +185,46 @@ def sector_barb_skip(base):
     if span <= 40: scale *= 2.0              # sector grids run 0.05 deg, twice as dense
     return max(5, int(round(base * scale)))
 
+# THE HOUSE BARB COUNT is the thickness chart's. Evan, 2026-09-27, at the
+# United States Overview surface analysis, whose fixed stride of 13 on a
+# 0.1 deg mesh put ninety barbs across a 118 deg box and buried the isobars:
+# "make it the same amount of wind barbs as the thickness chart, should be
+# standard". The thickness chart runs sector_barb_skip(24) on the blend grid,
+# which is a barb every 2.4 deg across CONUS's 58.5 -- about 24 across the map
+# at any width. The surface charts fetch onto grids of their own, so the rule
+# is kept here as a COUNT and turned into a stride against the grid in hand.
+BARBS_ACROSS = 58.5 / 2.4
+
+# ...and the SURFACE chart carries twice it. The same afternoon, at the
+# thickness count on the Overview: "maybe like... double the wind barbs on
+# the surface map". Twice the barbs on the map is sqrt(2) as many across
+# and down; the thickness chart keeps its own.
+SURFACE_BARB_TIMES = 2.0
+
+
+def standard_barb_skip(grid_x, extent=None, times=1.0):
+    """Stride over the regular lon mesh `grid_x` (1-D or 2-D) that puts the
+    thickness chart's barb count across `extent` (default EXTENT), or `times`
+    that many barbs on the map. The grid's own step is read, so a 0.05 deg
+    sector blend and a 0.1 deg adapter mesh both land on the same spacing in
+    degrees."""
+    ext = EXTENT if extent is None else extent
+    span = abs(float(ext[1]) - float(ext[0]))
+    x = np.asarray(grid_x, dtype=float)
+    row = x[0] if x.ndim == 2 else x.ravel()
+    diffs = np.abs(np.diff(row))
+    diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
+    if not span or not diffs.size:
+        return sector_barb_skip(24)
+    across = BARBS_ACROSS * float(np.sqrt(max(times, 1e-6)))
+    return max(1, int(round(span / across / float(np.median(diffs)))))
+
+
+def surface_barb_skip(grid_x, extent=None):
+    """The surface MSLP charts' stride: SURFACE_BARB_TIMES the thickness
+    chart's barbs, on every engine that draws one."""
+    return standard_barb_skip(grid_x, extent, times=SURFACE_BARB_TIMES)
+
 def blend_grid_res():
     """0.25 deg on global/hemispheric frames, 0.1 deg on CONUS-scale domains,
     0.05 deg on mesoscale sectors.
@@ -15109,7 +15149,7 @@ def generate_mslp_temp_map():
                                mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
         
     if g_u is not None and g_v is not None:
-        skip = sector_barb_skip(13)
+        skip = surface_barb_skip(grid_x)   # twice the thickness chart's count
         u_kts, v_kts = g_u[::skip, ::skip], g_v[::skip, ::skip]
         barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                             u_kts, v_kts, transform=ccrs.PlateCarree(),

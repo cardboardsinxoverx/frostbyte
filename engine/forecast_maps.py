@@ -3721,12 +3721,12 @@ def run_mslp():
         wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=extent)
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
-    # One barb every 1.3 degrees is what the CONUS box wants, and it is what
-    # every frame got. On the whole-country overview -- twice CONUS wide --
-    # that is ninety barbs across and the map fills solid. A wider frame
-    # takes the same barb COUNT instead; a narrower one (any SPC sector)
-    # keeps the spacing it has always had, so no existing chart moves.
-    skip = max(13, int(round(grid_x.shape[1] / 45.0)))
+    # The surface analysis's barb count on every frame, whatever its width:
+    # twice the thickness chart's (wm.surface_barb_skip), about 34 across. A
+    # fixed 1.3 deg spacing put ninety barbs across the whole-country
+    # overview, and 45 across on every frame buried the isobars (Evan,
+    # 2026-09-27).
+    skip = wm.surface_barb_skip(grid_x, extent)
     wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                            g_u[::skip, ::skip], g_v[::skip, ::skip],
                            transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')

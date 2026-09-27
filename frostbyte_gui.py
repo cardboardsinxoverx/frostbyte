@@ -20277,9 +20277,13 @@ class WeatherLauncherApp(QMainWindow):
         except RuntimeError:
             pass
         # The engine's own account of what it wrote, last one standing (a
-        # chart with a companion file names the chart last).
+        # chart with a companion file names the chart last). Either case:
+        # every regional surface analysis logs "... surface analysis saved:
+        # <path>", and a save of one rendered the chart into the tree and
+        # then said it had not (Evan, 2026-09-27, US Overview MSLP).
         saved = [m.group(1) for ln in lines
-                 for m in [re.search(r"Saved:\s*(\S.*?\.png)\s*$", ln)] if m]
+                 for m in [re.search(r"saved:\s*(\S.*?\.png)\s*$", ln,
+                                     re.IGNORECASE)] if m]
         path = next((p for p in reversed(saved) if os.path.isfile(p)), None)
         why = ""
         if path is None:

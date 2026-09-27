@@ -125,16 +125,25 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          are folded in after the METARs, in every engine
 #                          that calls ingest_surface_obs; with station
 #                          models on, they plot in the METARs' gaps
+#   mslp, forecast_maps.py:mslp
+#              2026-09-27  the surface chart's barbs are the thickness chart's
+#                          count (weather_maps.standard_barb_skip) in every
+#                          engine: the US Overview had ninety across and no
+#                          isobar could be seen. anomaly_maps answers to
+#                          "mslp" too and did not change, so it keeps its mark
+#              2026-09-27b the surface chart doubles that: twice the
+#                          thickness chart's barbs (surface_barb_skip)
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
 # it -- twelve of them answer to "mslp" -- and bumping it for a change to one
 # retires the other eleven's frames, which are already right, at up to an
 # hour and a half of rendering a fan.
-CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-24m",
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-27b",
+               "anomaly_maps.py:mslp": "2026-09-24m",
                "tempgrad": "2026-09-24m", "surfrh": "2026-09-24m",
                "surfdew": "2026-09-24m", "apptemp": "2026-09-24m",
-               "forecast_maps.py:mslp": "2026-09-19b",
+               "forecast_maps.py:mslp": "2026-09-27b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
                "wind300": "2026-09-27", "wind200": "2026-09-27",

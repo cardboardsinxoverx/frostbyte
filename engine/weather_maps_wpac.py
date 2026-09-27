@@ -1074,7 +1074,7 @@ def run_mslp():
                                   mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
 
     if g_u is not None and g_v is not None:
-        skip = 13
+        skip = wm.surface_barb_skip(grid_x, WPAC_EXTENT)   # twice the thickness chart's count
         wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                                g_u[::skip, ::skip], g_v[::skip, ::skip],
                                transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')

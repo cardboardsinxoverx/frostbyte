@@ -946,6 +946,31 @@ def test_the_still_of_a_fan_is_the_fans_own_command_for_one_hour():
     assert W._still_of_fan({}, 48) is None
 
 
+def test_the_save_lane_reads_a_regional_surface_charts_saved_line(
+        card, tmp_path, monkeypatch):
+    """Every regional surface analysis logs "... surface analysis saved:
+    <path>" in lower case, behind the logger's own prefix. The lane read only
+    "Saved:", so a Save of the US Overview surface chart rendered the chart
+    into the tree and then told the page nothing had been saved (Evan,
+    2026-09-27)."""
+    for n in ("_save_full", "_save_read", "_save_done"):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    monkeypatch.setattr(G, "_start_lane", lambda *a, **k: None)
+    card._saved_look_pref = "minimal"
+    got = []
+    cmd = ["py", "/x/us_weather_maps.py", "mslp", "--sector", "us"]
+    assert card._save_full(cmd, lambda p, why: got.append((p, why))) is True
+    out = tmp_path / "us_us_mslp_temp_20260927_1150.png"
+    out.write_bytes(b"\x89PNG")
+    card._save_out = [
+        "2026-09-27 07:50:19,113 INFO ✅ United States Overview surface "
+        f"analysis saved: {out}",
+        "• Pressure centers from the field: 8 H, 11 L (each inside a closed "
+        "isobar)"]
+    card._save_done(card._save_proc, 0, lambda p, why: got.append((p, why)))
+    assert got == [(str(out), "")] and card._save_proc is None
+
+
 def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
                                                                 monkeypatch):
     """No FB_PANE and no scratch: this is the one run on the page that is FOR
