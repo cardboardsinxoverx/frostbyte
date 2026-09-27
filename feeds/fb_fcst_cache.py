@@ -66,11 +66,42 @@ MAX_AGE_HOURS = 48.0      # a cycle older than this is not worth the disk
 # ceiling the least recently USED entries go first (lookup() touches what it
 # serves) until the tree is back under PRUNE_TO of it.
 # FROSTBYTE_FCST_CACHE_GB overrides; 0 or less means no ceiling.
+#
+# 16 GB WHERE THE DISK HAS ROOM, since 2026-09-27. Idle time now keeps the
+# last few products warm on the Blend, the GFS and the ECMWF (frostbyte_gui's
+# keep-warm list) on top of the fans looked at lately, and at 8 GB the
+# installed app's tree already sat at 7.3 GB: the LRU was cutting the very
+# fields the next rebuild wanted. The default is a tenth of the free space on
+# the cache's disk, held between the old 8 GB and 16 GB, so a small disk is
+# never asked for more than it was before.
+CEILING_FLOOR_GB = 8.0
+CEILING_TOP_GB = 16.0
+
+
+def _default_ceiling_gb(root=None):
+    """The ceiling when FROSTBYTE_FCST_CACHE_GB is not set: a tenth of the
+    free space under `root` (the cache's own disk), clamped to
+    CEILING_FLOOR_GB..CEILING_TOP_GB. The floor when the disk cannot be
+    read."""
+    import shutil
+    path = root or CACHE_ROOT or _CACHE_DIR
+    while path and not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    try:
+        free_gb = shutil.disk_usage(path or os.sep).free / 1e9
+    except (OSError, ValueError):
+        return CEILING_FLOOR_GB
+    return max(CEILING_FLOOR_GB, min(CEILING_TOP_GB, free_gb / 10.0))
+
+
 try:
-    MAX_BYTES = int(float(os.environ.get("FROSTBYTE_FCST_CACHE_GB", "8"))
-                    * 1e9)
+    _gb = os.environ.get("FROSTBYTE_FCST_CACHE_GB")
+    MAX_BYTES = int(float(_gb if _gb else _default_ceiling_gb()) * 1e9)
 except ValueError:
-    MAX_BYTES = int(8e9)
+    MAX_BYTES = int(CEILING_FLOOR_GB * 1e9)
 PRUNE_TO = 0.8
 # ...and SHORT LIVES for the analysis engines' entries (fb_ncss_cache), whose
 # top folders all start "ana-". A forecast cycle is replayed for two days; an

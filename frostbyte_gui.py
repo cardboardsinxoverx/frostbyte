@@ -3065,6 +3065,8 @@ def _fan_activity(owner):
         lab = (rec.get("spec") or {}).get("label") or "the previous model"
         model = _fan_model_of(rec.get("spec") or {})
         who = f"{model} · {lab}" if model else lab
+        if rec.get("why"):
+            return f"Paused {who} while {rec['why']} loads."
         return f"Paused {who}. It resumes when this page is idle."
     return ""
 
@@ -3151,13 +3153,18 @@ def _fan_release_parked(owner):
         del later[:]
 
 
-def _fan_park(owner):
+def _fan_park(owner, why=""):
     """SIGSTOP the piece in flight and take it off the lane.
 
     The frames it already filed stay filed. The process keeps the window it
     was cutting, frozen, and does not hold a lane slot (fb_limits.note_paused).
     False when there is nothing to pause or the process has no pid yet — the
-    caller kills that one, which is the old path."""
+    caller kills that one, which is the old path.
+
+    `why` names what the piece stepped aside for when that is not a model
+    switch -- a loop the reader is watching load (_fan_yield_tick) -- so the
+    page can say so, and so that pause is resumed the moment the loop lands
+    rather than on the rota's next minute."""
     proc = getattr(owner, "_fan_proc", None)
     spec = getattr(owner, "_fan_spec", None)
     if proc is None or not spec or not spec.get("key"):
@@ -3195,6 +3202,7 @@ def _fan_park(owner):
         "live": dict(getattr(owner, "_fan_live", None) or {}),
         "paused_at": time.time(),
         "run_s": run_s,
+        "why": why or "",
     }
     owner._fan_proc = None
     owner._fan_spec = None
@@ -3465,13 +3473,25 @@ def _fan_note_recent(owner, spec, model=""):
     hours = [int(h) for h in (spec.get("hours") or [])]
     if rec and rec[0].get("key") == spec["key"] and rec[0].get("hours") == hours:
         return
-    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
-                                      "label")}
-    entry.update(command=[str(a) for a in spec["command"]], hours=hours,
-                 model=model or _fan_model_of(spec), seen=time.time())
+    entry = _fan_entry(spec, model)
     rec[:] = ([entry] + [s for s in rec if s.get("key") != spec["key"]]
               )[:FAN_RECENT_MAX]
-    path = _fan_recent_path()
+    _fan_write_list(_fan_recent_path(), rec, "recent list")
+
+
+def _fan_entry(spec, model=""):
+    """What a list on disk keeps of a recipe: enough to build it again."""
+    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
+                                      "label")}
+    entry.update(command=[str(a) for a in spec["command"]],
+                 hours=[int(h) for h in (spec.get("hours") or [])],
+                 model=model or _fan_model_of(spec), seen=time.time())
+    return entry
+
+
+def _fan_write_list(path, rec, what):
+    """Write one of the rota's lists beside the fan index, atomically. `path`
+    None is a test that has not moved the preview root: nothing is written."""
     if not path:
         return
     try:
@@ -3481,7 +3501,131 @@ def _fan_note_recent(owner, spec, model=""):
             json.dump(rec, f)
         os.replace(tmp, path)
     except OSError as e:                                      # noqa: BLE001
-        logging.debug("fan rota: the recent list was not written (%s)", e)
+        logging.debug("fan rota: the %s was not written (%s)", what, e)
+
+
+# THE KEEP-WARM LIST. Evan, 2026-09-27, asked whether idle time should load
+# every model. Not every one: the link is ~40-45 Mbit/s, the forecast cache
+# has a ceiling, and the hourly models are stale an hour after they are
+# built, so a queue of all of them never empties and every loop and click
+# waits behind it. What idle time keeps instead is the last few PRODUCTS
+# looked at, each on the three models they get compared on -- the Blend, the
+# GFS and the ECMWF -- so flipping models on a product he reads finds it
+# built. Read off the card while the product was on it (_fan_warm_twins lends
+# the model picker, as the Blend twin does), never a catalog of its own, and
+# on disk beside the recent list so a relaunch keeps it. A fan here is
+# rebuilt on its model's own cadence (_fan_keep_s): once a cycle for these.
+FAN_WARM_MODELS = ("GFS", "ECMWF")      # ...after the Blend, always first
+FAN_WARM_PRODUCTS = 3
+
+
+def _fan_warm_models(owner):
+    """The models the keep-warm list holds each product on, the Blend first
+    (by the card's own label, as _fan_is_blend reads it)."""
+    return ((getattr(owner, "_FCST_BLEND_LABEL", "FrostByte Blend"),)
+            + FAN_WARM_MODELS)
+
+
+def _fan_warm_path():
+    """PREVIEW_ROOT/_fan_warm.json, or None under a test that has not moved
+    the preview root (see _fan_recent_path)."""
+    if (os.environ.get("PYTEST_CURRENT_TEST")
+            and PREVIEW_ROOT == _FAN_RECENT_HOME):
+        return None
+    return os.path.join(PREVIEW_ROOT, "_fan_warm.json")
+
+
+def _fan_warm(owner):
+    """The keep-warm list, newest product first: [{product, hours, seen,
+    fans: [spec, ...]}, ...], read from disk once per process. Each fan's key
+    is derived again from its command and a fan whose engine has gone is
+    dropped, as the recent list does (_fan_recent)."""
+    rec = getattr(owner, "_fan_warm_list", None)
+    if rec is not None:
+        return rec
+    rec = []
+    path = _fan_warm_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for e in data if isinstance(data, list) else []:
+                fans = []
+                for s in e.get("fans") or []:
+                    cmd = [str(a) for a in (s.get("command") or [])]
+                    if (len(cmd) >= 2 and s.get("hours")
+                            and os.path.exists(cmd[1])):
+                        fans.append({**s, "command": cmd,
+                                     "key": fan_key(cmd)})
+                if fans and e.get("product"):
+                    rec.append({**e, "fans": fans})
+        except (OSError, ValueError, TypeError, AttributeError):
+            rec = []
+    try:
+        owner._fan_warm_list = rec
+    except AttributeError:
+        pass
+    return rec
+
+
+def _fan_card_product(owner):
+    """[product, region, sector] as the card names them: what "the same
+    product" means to the keep-warm list, whichever model draws it (the
+    recipes themselves differ by model: a world region's ECMWF is a
+    different engine from its GFS). None where there is no card."""
+    try:
+        prod = [str(owner.fcst_map_type.currentText()),
+                str(owner.fcst_region.currentText())]
+    except (AttributeError, RuntimeError):
+        return None
+    try:
+        sector = owner.fcst_sector.currentText()
+    except (AttributeError, RuntimeError):
+        sector = ""
+    return prod + [str(sector or "")]
+
+
+def _fan_note_warm(owner, spec, model=""):
+    """Put the product on screen at the head of the keep-warm list, with its
+    fan on each of _fan_warm_models: the card's own recipe for the model it
+    is on, a twin read off the card for the others (_fan_warm_twins).
+
+    A no-op while the head is already this product over these hours (the
+    rota ticks once a minute forever), and for a pinned run, which is one
+    cycle of one model and not a product kept current. A product none of
+    the three can draw is still noted, so the twins are not asked again
+    every minute, but it never costs a kept product its place."""
+    if not spec or not spec.get("key") or not spec.get("command"):
+        return
+    if "--run" in [str(a) for a in spec["command"]]:
+        return
+    product = _fan_card_product(owner)
+    if not product:
+        return
+    rec = _fan_warm(owner)
+    hours = [int(h) for h in (spec.get("hours") or [])]
+    if (rec and rec[0].get("product") == product
+            and rec[0].get("hours") == hours):
+        return
+    model = model or _fan_card_model(owner)
+    twins = {}
+    twins_of = getattr(owner, "_fan_warm_twins", None)
+    if callable(twins_of):
+        try:
+            twins = twins_of() or {}
+        except Exception:                                     # noqa: BLE001
+            logging.debug("fan rota: no keep-warm twins", exc_info=True)
+    fans = []
+    for m in _fan_warm_models(owner):
+        s = spec if m == model else twins.get(m)
+        if s and s.get("key") and s.get("command"):
+            fans.append(_fan_entry(s, m))
+    others = [e for e in rec
+              if e.get("product") != product and e.get("fans")]
+    rec[:] = ([{"product": product, "hours": hours, "seen": time.time(),
+                "fans": fans}]
+              + others[:FAN_WARM_PRODUCTS - (1 if fans else 0)])
+    _fan_write_list(_fan_warm_path(), rec, "keep-warm list")
 
 
 def _fan_card_model(owner):
@@ -3512,8 +3656,13 @@ def _fan_idle_queue(owner):
     2026-09-21). Within the Blend and then within everything else: a fan
     the reader left part-built (_fan_later), then the Blend of the product
     on screen (_fan_blend_twin, when the card is on another model), then the
-    fans looked at lately (_fan_recent), newest first. The fan on screen is
-    not here; it is the rota's own (_fan_tick)."""
+    keep-warm list (_fan_warm: the last few products on the Blend, GFS and
+    ECMWF), then the fans looked at lately (_fan_recent), newest first. The
+    fan on screen is not here; it is the rota's own (_fan_tick).
+
+    NO HOURLY MODEL (_fan_is_hourly). A fan of one is stale an hour after it
+    is built, so in idle time it is a queue that never empties, downloading
+    for good; it is built while it is on screen (Evan, 2026-09-27)."""
     on_key = (getattr(owner, "_fan_seen", None) or (None, None))[0]
     later = list(getattr(owner, "_fan_later", None) or [])
     twin = None
@@ -3523,12 +3672,14 @@ def _fan_idle_queue(owner):
             twin = twin_of()
         except Exception:                                     # noqa: BLE001
             logging.debug("fan rota: no Blend twin", exc_info=True)
-    pool = later + ([twin] if twin else []) + list(_fan_recent(owner))
+    warm = [s for e in _fan_warm(owner) for s in (e.get("fans") or [])]
+    pool = (later + ([twin] if twin else []) + warm
+            + list(_fan_recent(owner)))
     out, seen = [], {on_key}
     for blend in (True, False):
         for spec in pool:
             key = (spec or {}).get("key")
-            if (not key or key in seen
+            if (not key or key in seen or _fan_is_hourly(spec)
                     or _fan_is_blend(owner, spec) is not blend):
                 continue
             seen.add(key)
@@ -3536,10 +3687,21 @@ def _fan_idle_queue(owner):
     return out
 
 
+def _fan_is_hourly(spec):
+    """Does `spec`'s own model post a run every hour (_fan_cadence)? Idle
+    time leaves those to the screen (_fan_idle_queue)."""
+    return _fan_cadence((spec or {}).get("key")) < FAN_DEFAULT_REFRESH_S
+
+
 def _fan_idle(owner):
     """The model on screen needs nothing. Resume a paused piece, then take
     the next piece of the first fan down _fan_idle_queue that is missing
-    hours, so idle time keeps downloading -- the Blend's first."""
+    hours, so idle time keeps downloading -- the Blend's first.
+
+    Not while the reader is watching a satellite or radar loop load
+    (_imagery_in_flight): idle time is what is left over, and on one link a
+    background fan and a loop both crawl. A piece already running steps
+    aside for the loop too (_fan_yield_tick)."""
     if not getattr(owner, "fan_prebuild_enabled", False):
         return False
     if getattr(owner, "_fan_proc", None) is not None:
@@ -3547,6 +3709,8 @@ def _fan_idle(owner):
     if getattr(owner, "_runners", None):
         return False
     if _ana_click_in_flight(owner):
+        return False
+    if _imagery_in_flight(owner):
         return False
     if _fan_unpark(owner):
         return True
@@ -3578,6 +3742,110 @@ def _charts_click_in_flight(owner):
     minutes behind a forecast fan, an RTOFS pull and satellite prefetch.
     Nothing in flight elsewhere is killed for it -- only new starts wait."""
     return _ana_click_in_flight(owner) or _fan_click_in_flight(owner)
+
+
+def _widget_seen(w):
+    """Is `w` on screen (its own window, or its tab current)? False for a
+    missing or deleted widget."""
+    try:
+        return bool(w is not None and w.isVisible())
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def _map_fetching(panel):
+    """Is a sector map's imagery build still running, or held a few hundred
+    ms by its debounce? The build's thread lives until the whole loop has
+    landed (its frames drape as they arrive), and a superseded one is not
+    counted (sector_map._start_imagery)."""
+    if getattr(panel, "_img_pending", None) is not None:
+        return True
+    flight = getattr(panel, "_img_flight", None)
+    try:
+        return bool(flight is not None and flight[1].is_alive()
+                    and flight[0] == getattr(panel, "_img_token", None))
+    except (AttributeError, IndexError, TypeError):
+        return False
+
+
+def _imagery_in_flight(owner):
+    """The satellite or radar loop the reader can SEE still loading, in a
+    few words for the model page ("the satellite loop"), or "" when none is.
+
+    Evan, 2026-09-27, on idle time loading models in the background: "when a
+    task, or sat/radar loop, etc isn't being loaded". A clicked chart and a
+    running task already held the background lanes; a loop did not, because
+    the sector maps fetch on threads inside the app and a lane budget counts
+    only lanes, so a 48-frame sandwich shared the link with a Blend fan's
+    ICON pulls and both crawled. Only what is on screen counts: a loop
+    warming on a page nobody is looking at is background work too."""
+    sat = getattr(owner, "sat_map_panel", None)
+    if _widget_seen(sat) and _map_fetching(sat):
+        return "the satellite loop"
+    rad = getattr(owner, "radar_map_panel", None)
+    if _widget_seen(rad) and _map_fetching(rad):
+        return "the radar loop"
+    globe = getattr(owner, "satrad_globe", None)
+    if _widget_seen(globe) and (
+            getattr(globe, "_proc", None) is not None
+            or getattr(globe, "_page_proc", None) is not None):
+        return "the globe loop"
+    viewer = getattr(owner, "nexrad_viewer", None)
+    if _widget_seen(viewer):
+        if getattr(owner, "_nexrad_proc", None) is not None:
+            return "the NEXRAD loop"
+        try:
+            for i in range(1, int(viewer.pane_count())):
+                if viewer.pane(i).proc is not None:
+                    return "the NEXRAD loop"
+        except (AttributeError, IndexError, RuntimeError, TypeError,
+                ValueError):
+            pass
+    return ""
+
+
+def _charts_page_visible(owner):
+    """Is the Charts page on screen?"""
+    return _widget_seen(getattr(owner, "model_browser", None))
+
+
+# How often a running fan piece checks for a loop it should step aside for.
+# Cheap -- a few attribute reads -- and short, because a loop's first frames
+# are the ones being waited for.
+FAN_YIELD_POLL_MS = 2000
+
+
+def _fan_yield_tick(owner):
+    """Pause the fan piece in flight while a loop the reader is watching
+    loads (_imagery_in_flight), and look again the moment it has landed.
+
+    Paused, not killed: SIGSTOP holds the piece where it was (_fan_park),
+    and what it had downloaded is on disk either way. A fan the reader aimed
+    at keeps going while the Charts page is on screen -- that one is being
+    watched too. When the loop lands the rota is ticked at once rather than
+    on its next minute, which resumes the paused piece or starts the next
+    one by the rota's own rules (_fan_tick, _fan_idle)."""
+    why = _imagery_in_flight(owner)
+    was = getattr(owner, "_fan_yield_why", "")
+    try:
+        owner._fan_yield_why = why
+    except AttributeError:
+        pass
+    if why:
+        spec = getattr(owner, "_fan_spec", None) or {}
+        if (getattr(owner, "_fan_proc", None) is not None
+                and not (_fan_is_aimed(owner, spec.get("key"))
+                         and _charts_page_visible(owner))):
+            _fan_park(owner, why=why)
+        return
+    if was:
+        # The loop has landed; a pause the rota does not resume now (the
+        # page is on Analysis, a task is running) is an ordinary pause.
+        for rec in (getattr(owner, "_fan_parked", None) or {}).values():
+            rec["why"] = ""
+        tick = getattr(owner, "_fan_tick", None)
+        if callable(tick):
+            tick()
 
 
 def _charts_side(owner):
@@ -22546,6 +22814,8 @@ class WeatherLauncherApp(QMainWindow):
           a lane in hand  — one fan at a time, ever
           the user's own  — a run in flight owns the engine; the background
                             never races the person who pressed a button
+          a loop loading  — the satellite or radar loop on screen has the
+                            link first (_imagery_in_flight)
           the budget      — fb_limits' cross-lane count, which every rota asks
           a settled recipe— pickers move in bursts; build what is still there
                             FAN_SETTLE_S later, not what flickered past
@@ -22635,6 +22905,7 @@ class WeatherLauncherApp(QMainWindow):
         if seen_at and now - seen_at < FAN_SETTLE_S:
             return
         _fan_note_recent(self, spec, _fan_card_model(self))
+        _fan_note_warm(self, spec, _fan_card_model(self))
         if spec["frames"] > FAN_MAX_FRAMES:
             pledged.discard(key)
             _fan_idle(self)              # this one will not build; others may
@@ -22650,6 +22921,9 @@ class WeatherLauncherApp(QMainWindow):
             # the lane; _fan_idle does nothing when pre-build is off.
             _fan_idle(self)
             return
+        if _imagery_in_flight(self) and not (asked
+                                             and _charts_page_visible(self)):
+            return                       # a loop the reader is watching load
         if _fan_unpark(self, key):
             return                       # this model was paused mid-piece
         if not asked and not _may_start_lane(who="fan"):
@@ -23514,6 +23788,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         if not asked and _fan_click_in_flight(self):
             return                       # a forecast someone clicked goes first
+        if not asked and _imagery_in_flight(self):
+            return                       # ...and a loop the reader is watching
         self._ana_forced = None
         self._ana_build_asked = bool(asked)
         self._ana_build(spec)
@@ -23750,6 +24026,8 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one build at a time
         if _charts_click_in_flight(self):
             return            # a chart someone clicked has the link first
+        if _imagery_in_flight(self):
+            return            # ...and so does a loop the reader is watching
         try:
             import fb_meso_global as g
         except Exception:                            # noqa: BLE001
@@ -24566,6 +24844,8 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one build at a time
         if _charts_click_in_flight(self):
             return            # a chart someone clicked has the link first
+        if _imagery_in_flight(self):
+            return            # ...and so does a loop the reader is watching
         try:
             jobs = self._trop_auto_plan()
         except Exception as e:                       # noqa: BLE001
@@ -28341,6 +28621,12 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_timer.timeout.connect(self._fan_tick)
         self._fan_timer.start(60_000)
         QTimer.singleShot(120_000, self._fan_tick)
+        # ...and a fan piece steps aside while a loop on screen loads (see
+        # _fan_yield_tick), which a minute is far too slow to notice.
+        self._fan_yield_timer = QTimer(self)
+        self._fan_yield_timer.timeout.connect(
+            lambda: _fan_yield_tick(self))
+        self._fan_yield_timer.start(FAN_YIELD_POLL_MS)
         # The analysis rota rides the same minute (see _ana_tick) but opens
         # AT LAUNCH, not minutes after it: "load as the app starts" was the
         # ask, and its catalog is a long walk that wants the head start. Two
@@ -34014,13 +34300,22 @@ class WeatherLauncherApp(QMainWindow):
         step is the Blend's own, which is what Step does then
         (_follow_fcst_step) -- so the recipe and its key are the ones the page
         will ask for then."""
-        blend = self._FCST_BLEND_LABEL
+        return self._fan_model_twin(self._FCST_BLEND_LABEL)
+
+    def _fan_model_twin(self, model):
+        """The product on screen as `model` draws it, as a recipe -- read off
+        the card the way _fan_blend_twin describes, with the model picker
+        lent to `model` and put back. None when `model` is on the card
+        already, is not offered here, would be drawn as the GFS instead
+        (_fcst_model_for), cannot draw this product (_fcst_anim_spec says
+        why), or while a run is pinned."""
         cb = getattr(self, "fcst_model", None)
         try:
-            if cb is None or cb.currentText() == blend or cb.findText(blend) < 0:
+            if cb is None or cb.currentText() == model or cb.findText(model) < 0:
                 return None
             region = self.fcst_region.currentText()
-            if not self._fcst_blend_region(region):
+            if (model == self._FCST_BLEND_LABEL
+                    and not self._fcst_blend_region(region)):
                 return None
             if self._fcst_script_cmd(region)[1] in SUBH_FAN_CMDS:
                 return None
@@ -34033,14 +34328,14 @@ class WeatherLauncherApp(QMainWindow):
         blocked = cb.blockSignals(True)
         spec = None
         try:
-            cb.setCurrentIndex(cb.findText(blend))
+            cb.setCurrentIndex(cb.findText(model))
             lo, hi = self.fcst_rng.get()
             b = min(int(hi), int(self._fcst_effective_max()))
             # a region that cannot honor the pick draws the GFS under it
-            # (_fcst_model_for); that is not the Blend's fan
-            # ...and at the Blend's cadence, which picking it puts on Step
+            # (_fcst_model_for); that is not this model's fan
+            # ...and at the model's cadence, which picking it puts on Step
             # (_follow_fcst_step)
-            if b > int(lo) and self._fcst_model_for(region) == blend:
+            if b > int(lo) and self._fcst_model_for(region) == model:
                 spec, _why = self._fcst_anim_spec(
                     b=b, step=self._fcst_native_step(region))
         except (AttributeError, RuntimeError, TypeError, ValueError):
@@ -34049,8 +34344,18 @@ class WeatherLauncherApp(QMainWindow):
             cb.setCurrentIndex(was)
             cb.blockSignals(blocked)
         if spec:
-            spec["model"] = blend
+            spec["model"] = model
         return spec
+
+    def _fan_warm_twins(self):
+        """{model: recipe} for the product on screen on each keep-warm model
+        the card is not on (_fan_note_warm, _fan_warm_models)."""
+        out = {}
+        for model in _fan_warm_models(self):
+            spec = self._fan_model_twin(model)
+            if spec:
+                out[model] = spec
+        return out
 
     def _fan_generate(self, spec):
         """Put the fan `spec` describes in front of the reader: the one the

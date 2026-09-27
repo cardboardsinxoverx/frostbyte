@@ -811,6 +811,12 @@ def fan(win, monkeypatch, tmp_path):
     # own (test_fan_idle_fill.py, and the Blend twin further down).
     monkeypatch.setattr(win, "_fan_blend_twin", lambda: None, raising=False)
     monkeypatch.setattr(win, "_fan_recent_list", [], raising=False)
+    # ...and the keep-warm list, the product on screen on the GFS and the
+    # ECMWF too (_fan_note_warm).
+    monkeypatch.setattr(win, "_fan_warm_twins", lambda: {}, raising=False)
+    monkeypatch.setattr(win, "_fan_warm_list", [], raising=False)
+    # A loop on the Satellite or Radar page holds idle time; none here.
+    monkeypatch.setattr(GG, "_imagery_in_flight", lambda _o: "")
     win._fan_later = []
     win._fan_parked = {}
     win.fan_prebuild_enabled = True
@@ -973,6 +979,46 @@ def test_idle_time_builds_the_blend_of_the_product_on_screen(fan, tmp_path,
             "the Blend was built under a key the page never asks for"
     finally:
         win.fcst_model.setCurrentText(was)
+
+
+def test_the_product_on_screen_is_kept_warm_on_the_gfs_and_ecmwf(
+        fan, tmp_path, monkeypatch):
+    """The keep-warm list (Evan, 2026-09-27: not every model in idle time,
+    the products he reads on the models he compares them on). Each twin is
+    read off the card, and has to be the recipe the page asks for the
+    moment that model is picked -- a fan under any other key is one nothing
+    ever shows. The card is left where it was."""
+    win, built = fan
+    monkeypatch.delattr(win, "_fan_warm_twins")          # the real one
+    blend = win._FCST_BLEND_LABEL
+    win.fcst_model.setCurrentText("GFS")
+    _build_fan(win, tmp_path, len(win._fcst_anim_spec()[0]["hours"]),
+               name="anim_whole_gfs")
+    _settle(win)
+    win._fan_tick()
+    assert win.fcst_model.currentText() == "GFS", "the card's model moved"
+    fans = win._fan_warm_list[0]["fans"]
+    assert [f["model"] for f in fans] == [blend, "GFS", "ECMWF"]
+    assert built and built[0]["model"] == blend, \
+        "idle time still builds the Blend first"
+    card = {f["model"]: f for f in fans}.pop("GFS")
+    assert card["key"] == win._fcst_anim_spec()[0]["key"], \
+        "the card's own model is kept as the card's own recipe"
+    # A pick moves Step to the model's own cadence (_follow_fcst_step), so
+    # coming back to the GFS is not the card this test set up; the twins go
+    # last, and only they are held to the hours their pick lands on.
+    for f in fans:
+        if f is card:
+            continue
+        win.fcst_model.setCurrentText(f["model"])
+        try:
+            spec = win._fcst_anim_spec()[0]
+            assert f["key"] == spec["key"], \
+                f"{f['model']} was kept under a key the page never asks for"
+            assert f["hours"] == spec["hours"], \
+                f"{f['model']}'s hours are not the ones its pick lands on"
+        finally:
+            win.fcst_model.setCurrentText("GFS")
 
 
 def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,

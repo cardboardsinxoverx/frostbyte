@@ -273,6 +273,251 @@ def test_the_list_is_capped():
     assert o._fan_recent_list[0]["key"] == f"k{G.FAN_RECENT_MAX + 2}"
 
 
+# -- the keep-warm list: a few products on the Blend, GFS and ECMWF -------------
+# Evan, 2026-09-27, asking whether idle time should load every model. Not
+# every one; the products he read lately, on the three he compares them on.
+class Picker:
+    def __init__(self, text):
+        self.text = text
+
+    def currentText(self):
+        return self.text
+
+
+def _card(o, product="500 mb Heights", region="CONUS", model="GFS"):
+    o.fcst_map_type = Picker(product)
+    o.fcst_region = Picker(region)
+    o.fcst_model = Picker(model)
+
+
+def test_a_product_is_kept_warm_on_the_three_models_blend_first(monkeypatch):
+    _budget(monkeypatch)
+    o = Owner()
+    _card(o)
+    o._fan_warm_twins = lambda: {BLEND: _spec("blend-500", BLEND),
+                                 "ECMWF": _spec("ec-500", "ECMWF")}
+    G._fan_note_warm(o, _spec("gfs-500", "GFS"), "GFS")
+    assert [f["model"] for f in o._fan_warm_list[0]["fans"]] == \
+        [BLEND, "GFS", "ECMWF"], "the card's own recipe stands for its model"
+    # the reader moves on to another product; this one stays warm
+    o._fan_seen = ("gfs-thickness", 0.0)
+    o._fan_recent_list = [_spec("icon-850", "ICON")]
+    assert [s["key"] for s in G._fan_idle_queue(o)] == \
+        ["blend-500", "gfs-500", "ec-500", "icon-850"], \
+        "the Blend first, then the kept products, then the recent list"
+
+
+def test_the_keep_warm_list_reads_the_card_once_per_product():
+    o = Owner()
+    asked = []
+    o._fan_warm_twins = lambda: asked.append(1) or {
+        "ECMWF": _spec("ec", "ECMWF")}
+    for i in range(G.FAN_WARM_PRODUCTS + 2):
+        _card(o, product=f"p{i}")
+        for _minute in range(2):
+            G._fan_note_warm(o, _spec(f"gfs-p{i}", "GFS"), "GFS")
+    assert len(asked) == G.FAN_WARM_PRODUCTS + 2, \
+        "the rota ticks once a minute; the twins are read once a product"
+    assert [e["product"][0] for e in o._fan_warm_list] == ["p4", "p3", "p2"]
+
+    # a product none of the three draws is noted, and costs nobody a place
+    _card(o, product="Smoke", model="HRRR")
+    o._fan_warm_twins = lambda: {}
+    G._fan_note_warm(o, _spec("hrrr-smoke", "HRRR"), "HRRR")
+    assert [e["product"][0] for e in o._fan_warm_list] == \
+        ["Smoke", "p4", "p3", "p2"]
+
+    # a pinned run is one cycle of one model, not a product kept current
+    _card(o, product="p9")
+    pinned = _spec("gfs-p9", "GFS")
+    pinned["command"] += ["--run", "2026092712"]
+    G._fan_note_warm(o, pinned, "GFS")
+    assert o._fan_warm_list[0]["product"][0] == "Smoke"
+
+
+def test_the_keep_warm_list_survives_a_relaunch(tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    script = tmp_path / "forecast_maps.py"
+    script.write_text("")
+    o = Owner()
+    _card(o)
+    ec = _spec("stale-key", "ECMWF", script=str(script))
+    o._fan_warm_twins = lambda: {"ECMWF": ec}
+    G._fan_note_warm(o, _spec("gfs", "GFS", script=str(script)), "GFS")
+    got = G._fan_warm(Owner())
+    assert [f["model"] for f in got[0]["fans"]] == ["GFS", "ECMWF"]
+    assert got[0]["fans"][1]["key"] == G.fan_key(ec["command"]), \
+        "the key is derived again, so a bumped chart epoch is followed"
+
+
+def test_a_test_pick_never_reaches_the_running_apps_keep_warm_list():
+    assert G.PREVIEW_ROOT == G._FAN_RECENT_HOME
+    assert G._fan_warm_path() is None
+
+
+def test_idle_time_leaves_the_hourly_models_to_the_screen(monkeypatch):
+    """An hourly model's fan is stale an hour after it is built: in idle
+    time that is a queue that never empties."""
+    o = Owner()
+    hrrr = _spec("forecast_maps.py refc --model hrrr", "HRRR")
+    gfs = _spec("forecast_maps.py refc --model gfs", "GFS")
+    o._fan_later = [hrrr]
+    o._fan_recent_list = [_spec("forecast_maps.py mslp --model nam3k",
+                                "NAM 3km"), gfs]
+    assert [s["key"] for s in G._fan_idle_queue(o)] == [gfs["key"]]
+
+
+# -- a loop on screen has the link first -------------------------------------
+class _Thread:
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def is_alive(self):
+        return self.alive
+
+
+class _Shown:
+    def __init__(self, shown=True):
+        self.shown = shown
+
+    def isVisible(self):
+        return self.shown
+
+
+class _Map(_Shown):
+    """A sector map panel, with its imagery build running or not."""
+    def __init__(self, shown=True, fetching=True):
+        super().__init__(shown)
+        self._img_pending = None
+        self._img_token = 3
+        self._img_flight = (3, _Thread(fetching))
+
+
+def test_idle_time_waits_while_a_loop_on_screen_loads(monkeypatch):
+    _budget(monkeypatch)
+    o = Owner()
+    o._fan_later = [_spec("blend-left", BLEND)]
+    o.sat_map_panel = _Map()
+    assert G._imagery_in_flight(o) == "the satellite loop"
+    assert not G._fan_idle(o) and o.built == []
+    o.sat_map_panel._img_flight[1].alive = False
+    assert G._fan_idle(o)
+    assert [s["key"] for s in o.built] == ["blend-left"]
+
+
+def test_only_a_loop_on_screen_holds_idle_time():
+    o = Owner()
+    o.sat_map_panel = _Map(shown=False)
+    o.radar_map_panel = _Map()
+    o.radar_map_panel._img_token = 4          # superseded, and stopping
+    assert G._imagery_in_flight(o) == ""
+    o.radar_map_panel._img_pending = ("worker", "Loading…")
+    assert G._imagery_in_flight(o) == "the radar loop", \
+        "a fetch held by the debounce is a fetch"
+
+
+def test_the_globe_and_nexrad_loops_hold_it_too():
+    o = Owner()
+    globe = _Shown()
+    globe._proc, globe._page_proc = object(), None
+    o.satrad_globe = globe
+    assert G._imagery_in_flight(o) == "the globe loop"
+    globe._proc = None
+
+    class Pane:
+        proc = None
+    panes = [Pane()]
+    viewer = _Shown()
+    viewer.pane_count = lambda: 2
+    viewer.pane = lambda i: panes[i - 1]
+    o.nexrad_viewer = viewer
+    o._nexrad_proc = None
+    assert G._imagery_in_flight(o) == ""
+    panes[0].proc = object()
+    assert G._imagery_in_flight(o) == "the NEXRAD loop", "a linked pane"
+    panes[0].proc = None
+    o._nexrad_proc = object()
+    assert G._imagery_in_flight(o) == "the NEXRAD loop"
+    viewer.shown = False
+    assert G._imagery_in_flight(o) == ""
+
+
+def test_a_background_piece_steps_aside_and_the_rota_looks_again(
+        monkeypatch):
+    parked, ticks = [], []
+    monkeypatch.setattr(G, "_fan_park",
+                        lambda o, why="": parked.append(why) or True)
+    o = Owner()
+    o._fan_proc = Proc(7)
+    o._fan_spec = _spec("blend-idle", BLEND)      # not the fan on screen
+    o._fan_tick = lambda: ticks.append(1)
+    o.sat_map_panel = _Map()
+    G._fan_yield_tick(o)
+    assert parked == ["the satellite loop"] and ticks == []
+    o._fan_proc = None                             # _fan_park took it off
+    o._fan_parked = {"blend-idle": {"spec": o._fan_spec,
+                                    "why": "the satellite loop"}}
+    o.sat_map_panel._img_flight[1].alive = False
+    G._fan_yield_tick(o)
+    assert ticks == [1], "the rota looks again the moment the loop lands"
+    assert o._fan_parked["blend-idle"]["why"] == "", \
+        "a pause the rota does not take up now no longer blames the loop"
+    G._fan_yield_tick(o)
+    assert ticks == [1], "...once, not every two seconds"
+
+
+def test_a_fan_the_reader_aimed_keeps_going_on_its_own_page(monkeypatch):
+    parked = []
+    monkeypatch.setattr(G, "_fan_park",
+                        lambda o, why="": parked.append(why) or True)
+    o = Owner()
+    o._fan_proc = Proc(7)
+    o._fan_spec = _spec("on-screen", "GFS")       # aimed: see Owner._fan_seen
+    o.sat_map_panel = _Map()                        # popped out, loading
+    o.model_browser = _Shown()
+    G._fan_yield_tick(o)
+    assert parked == []
+    o.model_browser.shown = False
+    G._fan_yield_tick(o)
+    assert parked == ["the satellite loop"], "off its page it is background"
+
+
+def test_a_pause_for_a_loop_says_so(monkeypatch):
+    import fb_limits
+    monkeypatch.setattr(G.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(G, "_fan_tree", lambda pid: [pid])
+    o = Owner()
+    proc = Proc(42)
+    o._fan_proc = proc
+    o._fan_spec = _spec("k", BLEND)
+    try:
+        assert G._fan_park(o, why="the radar loop")
+        assert o._fan_parked["k"]["why"] == "the radar loop"
+        assert "while the radar loop loads" in G._fan_activity(o)
+    finally:
+        fb_limits.note_paused(proc, False)
+
+
+# -- the forecast cache ceiling ---------------------------------------------------
+def test_the_cache_ceiling_follows_the_disk(monkeypatch, tmp_path):
+    import shutil
+    import fb_fcst_cache as fc
+
+    def free(gb):
+        monkeypatch.setattr(shutil, "disk_usage",
+                            lambda _p: shutil._ntuple_diskusage(
+                                0, 0, int(gb * 1e9)))
+    free(1600)
+    assert fc._default_ceiling_gb(str(tmp_path)) == fc.CEILING_TOP_GB
+    free(120)
+    assert fc._default_ceiling_gb(str(tmp_path)) == 12.0
+    free(20)
+    assert fc._default_ceiling_gb(str(tmp_path)) == fc.CEILING_FLOOR_GB, \
+        "a small disk is never asked for more than the old 8 GB"
+    assert fc._default_ceiling_gb(str(tmp_path / "not" / "made")) == \
+        fc.CEILING_FLOOR_GB, "a cache not made yet is read off its parent"
+
+
 # -- the line under the grid ---------------------------------------------------
 def test_the_line_under_the_grid_counts_hours_not_staged_saves():
     o = Owner()
