@@ -4227,7 +4227,11 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 # white, and the globe's AJ went white to match: its cyan sank into the cyan
 # end of the isotach fill.
 JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#FFD166', JET_STJ: '#FF7B7B'}
-JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
+# STJ/PFJ superposition: the STACKED kind of shared energy, one core over a
+# single-step tropopause. The side-by-side kind -- a PFJ trough base over an
+# STJ ridge crest with the energy between them (Evan, 2026-09-27) -- is two
+# axes of two classes, and draws as exactly that; it is not magenta.
+JET_SUP_COLOR = '#FF00FF'
 
 # Jet max hatching, and the label of the ring that bounds it. Doctrine calls
 # for purple or green and the two services taught different ones; green is the
@@ -4298,6 +4302,72 @@ AJ_T500_MAX_C = -34.0
 # 200-hPa chart, Jul 2026: 108-kt Black Sea max vs a 118-kt eff. STJ bar).
 STJ_LAT_MAX_DEG = 40.0
 AJ_LAT_MIN_DEG = 50.0
+
+# --- THE TROPOPAUSE DECIDES, wherever the frame carries one ---------------
+# Everything above is a PROXY for one question: which tropopause break is
+# this jet under? Defant & Taba's three steps -- polar (~300 hPa), middle
+# (~250), tropical (~100) -- with the PFJ on the polar break and the STJ on
+# the tropical one. The 2 PVU surface (the dynamic tropopause) answers it
+# directly: Christenson, Martin & Handlos (2017, J. Climate 30) house the
+# polar jet in the 315-330 K layer and the subtropical jet in 340-355 K.
+#
+# 2026-09-27, Evan on the 02Z world 300 mb page: "its the PERFECT example of
+# shared energy, when the bottom of a trough on the PFJ meets the top of a
+# ridge on the STJ ... both jet axes here are drawing and listing them as
+# the PFJ". The southern axis (46N 61W -> 40N 26W, 100-115 kt) passed every
+# thermal gate -- T500 -9..-15 C, z300 9380-9555 m, anticyclonic -- and was
+# refused STJ by the 40-deg cap alone. Its 2 PVU theta ran 340-356 K; the
+# PFJ axis 5 deg north of it, 320-332 K. A section at 40W showed all three
+# steps: polar 270 hPa / 318 K, middle 250 hPa / 325 K, tropical 160 hPa /
+# 355 K, with the southern jet's 149-kt core at 200 hPa on the tropical break.
+# Scored against the tropopause over every jet-grade cell on that world
+# frame, the proxy missed about 30% of the subtropical jet (the 166-181 kt
+# South Pacific STJ at 28-34S was PFJ: T500 -16.5..-23 C), and on 15 Jan 2026
+# the 140-149 kt Pacific STJ at 32-34N (385-389 K, T500 -19..-21 C) was too.
+#
+# So where the frame has the field (fetch_dynamic_tropopause_theta), a cell
+# is subtropical when its 2 PVU theta reaches STJ_THETA_DT_MIN_K, and the
+# T500 / height / 40-deg gates stand down; where it has none, they decide
+# exactly as before. 337.5 K is halfway between the two tropopause plateaus:
+# the polar cap's median 2 PVU theta ran 297-313 K and the 10-20 deg band's
+# 366-379 K on 15 Jan, 15 Apr, 15 Jul (SH) and 27 Sep 2026 -- midpoints
+# 336.9-340.8 K, inside the 330-340 K gap between the paper's two layers.
+STJ_THETA_DT_MIN_K = 337.5
+# A SUMMER hemisphere is the exception. Its whole extratropical tropopause
+# warms -- the NH polar cap sat at 324 K on 15 Jul -- and the 105-116 kt jet
+# on the US-Canada border (48-55N) ran 346-361 K: one jet, the PFJ in its
+# summer position, not a subtropical jet 15 deg poleward of where one lives.
+# So in the warm-season months the 40-deg cap still rides with the
+# tropopause test; the rest of the year it relaxes to STJ_LAT_MAX_COLD_DEG,
+# a sanity cap no measured STJ came near (the 27 Sep one peaked at 47N).
+STJ_LAT_MAX_COLD_DEG = 60.0
+STJ_WARM_SEASON_MONTHS = {True: (6, 7, 8), False: (12, 1, 2)}   # NH / SH
+# SUPERPOSITION on the same map. The paper calls a column superposed when
+# BOTH layers' steep 1-3 PVU gradients stand in it: the tropopause drops
+# from the tropical step to the polar step in one wall, with no middle step
+# between (DT57's three steps become two). On the 2 PVU surface that is a
+# cell at or below the polar layer's middle and one at or above the
+# subtropical layer's middle, both within SUP_THETA_DT_RADIUS_DEG of the
+# core and no more than SUP_THETA_DT_WALL_DEG apart: ONE wall. Calibrated
+# against the paper's own test run on the 27 Sep 02Z GFS: the 185-kt South
+# Pacific core at 34S 139W (superposed there, 16 columns at 1 deg) stands on
+# a 0.75-deg wall; the 145-kt North Pacific core at 47N 180 (not superposed)
+# on 1.8 deg; the Atlantic breaks south of Newfoundland (not) 2.3-2.5 deg
+# apart. The 131-kt Labrador core the thermal proxy painted magenta has no
+# tropical step within 3 deg at all (304..342 K).
+SUP_THETA_DT_POLAR_MAX_K = 322.5
+SUP_THETA_DT_TROP_MIN_K = 347.5
+SUP_THETA_DT_RADIUS_DEG = 1.5
+SUP_THETA_DT_WALL_DEG = 1.25
+# The field is smoothed this much before it is read: 2 PVU theta is two
+# derivatives deep, and a fold's lower sheet speckles it at 0.25 deg.
+THETA_DT_SMOOTH_DEG = 0.5
+# The tropopause is always the GFS's (fetch_dynamic_tropopause_theta). A
+# frame drawn from ANOTHER model borrows it this far past that model's
+# cycle and no further -- the globe's ECMWF pick, forecast_maps' other
+# models: two models agree on where the breaks are for a couple of days,
+# not for a week. Past it, that frame's classes run on the thermal proxy.
+DT_BORROW_MAX_LEAD_H = 48
 # Curvature demotion radii. STJ flows ONLY anticyclonically (2750 km kept:
 # at STJ speeds the curvature Rossby number V/fR hits ~0.3 there — the
 # regime where flow departs the anticyclonic Hadley-rim balance). AJ flows
@@ -4720,6 +4790,45 @@ JET_AXIS_MIN_LEN_DEG = 2.5    # a free-standing stub shorter than this is
 JET_AXIS_MAX_CROSS_DEG = 60.0    # an "axis" running this far off the wind
                                  # is following something that is not a jet
 JET_AXIS_MAX_KINK_DEG = 40.0     # per step; no real crest turns this hard
+# A class run shorter than this, between two runs of ONE other class, takes
+# theirs (_absorb_short_class_runs). A jet does not change species for a
+# degree and change back: the 27 Sep 2026 Atlantic STJ read yellow for 1-2
+# deg at 44-45N 35-39W, where it bent cyclonically (R ~1800 km) through the
+# anticyclonic-only gate, and the old chart's 26W leg flipped STJ / PFJ
+# four times in 2 deg. A change that STAYS changed is still drawn wherever
+# the air changes -- only the round trip is smoothed away.
+JET_AXIS_CLASS_MIN_RUN_DEG = 2.5
+
+
+def _absorb_short_class_runs(segs, vals, min_deg=JET_AXIS_CLASS_MIN_RUN_DEG):
+    """`vals` (one class sentinel per lon/lat segment of one traced line)
+    with every interior run shorter than `min_deg` -- measured along the
+    line, longitude scaled by cos(lat) -- recolored to its neighbors' class
+    when the runs on both sides of it share one, shortest run first (so a
+    flicker resolves toward the long runs around it). The first and last
+    runs are never touched: a line may honestly start or end in other air."""
+    vals = np.array(vals, dtype=float, copy=True)
+    n = len(vals)
+    if n < 3:
+        return vals
+    seg = [np.asarray(s, dtype=float) for s in segs]
+    length = np.array([float(np.hypot((s[1, 0] - s[0, 0])
+                                      * np.cos(np.deg2rad(0.5 * (s[0, 1] + s[1, 1]))),
+                                      s[1, 1] - s[0, 1])) for s in seg])
+    while True:
+        bounds = [0] + [k for k in range(1, n) if vals[k] != vals[k - 1]] + [n]
+        runs = list(zip(bounds[:-1], bounds[1:]))
+        best = None
+        for r in range(1, len(runs) - 1):
+            a, b = runs[r]
+            left, right = vals[runs[r - 1][0]], vals[runs[r + 1][0]]
+            run_deg = float(length[a:b].sum())
+            if (left == right and np.isfinite(left) and run_deg < min_deg
+                    and (best is None or run_deg < best[0])):
+                best = (run_deg, a, b, left)
+        if best is None:
+            return vals
+        vals[best[1]:best[2]] = best[3]
 
 
 def trace_jet_ridges(grid_x, grid_y, wind_kts, u, v, keep, cores):
@@ -5197,7 +5306,9 @@ def draw_jet_axis_line(ax, pts, grid_x, grid_y, color_field, lw_field,
                        cmap, norm, zorder=4.5):
     """Stroke one traced axis, coloured and weighted PER SEGMENT from the
     cell each segment sits in -- the class of the air the line is IN (see
-    trace_jet_axes), and a width that swells with the wind. Returns
+    trace_jet_axes; a round trip into another class shorter than
+    JET_AXIS_CLASS_MIN_RUN_DEG is smoothed away), and a width that swells
+    with the wind. Returns
     (segs, vals): the two-point lon/lat segments as drawn and the class
     sentinel under each, aligned 1:1."""
     from matplotlib.collections import LineCollection
@@ -5216,7 +5327,8 @@ def draw_jet_axis_line(ax, pts, grid_x, grid_y, color_field, lw_field,
         jj = np.mod(jj, int(round(360.0 / abs(dlon))))
     jj = np.clip(jj, 0, nx - 1)
     ii = np.clip(np.rint((mid[:, 1] - lat0) / dlat).astype(int), 0, ny - 1)
-    vals = np.asarray(color_field, dtype=float)[ii, jj]
+    vals = _absorb_short_class_runs(
+        segs, np.asarray(color_field, dtype=float)[ii, jj])
     lws = np.asarray(lw_field, dtype=float)[ii, jj]
     proj = getattr(ax, 'projection', None)
     if proj is not None:
@@ -5237,12 +5349,95 @@ def draw_jet_axis_line(ax, pts, grid_x, grid_y, color_field, lw_field,
     return segs, vals
 
 
-def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None):
+def frame_valid_time():
+    """The valid time of the frame being drawn, on the engine's own clock:
+    the rule the ICON tier already keeps (an adapter's forecast valid time,
+    else the browse hour, else now)."""
+    return _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+
+
+def stj_lat_cap(lat, month):
+    """Per-cell |lat| ceiling for the STJ class under the tropopause test:
+    STJ_LAT_MAX_DEG in that hemisphere's warm-season months, the sanity cap
+    STJ_LAT_MAX_COLD_DEG the rest of the year (see STJ_THETA_DT_MIN_K)."""
+    lat = np.asarray(lat, dtype=float)
+    nh_warm = int(month) in STJ_WARM_SEASON_MONTHS[True]
+    sh_warm = int(month) in STJ_WARM_SEASON_MONTHS[False]
+    warm = np.where(lat >= 0.0, nh_warm, sh_warm)
+    return np.where(warm, STJ_LAT_MAX_DEG, STJ_LAT_MAX_COLD_DEG)
+
+
+def prepare_theta_dt(theta_dt, grid_x, grid_y):
+    """The 2 PVU theta a jet classifier reads: on the frame's grid, smoothed
+    THETA_DT_SMOOTH_DEG with NaNs kept out of the average. None when there
+    is no usable field -- the caller's classifier then runs on its proxy."""
+    if theta_dt is None:
+        return None
+    th = np.asarray(theta_dt, dtype='float64')
+    if th.shape != np.shape(grid_y) or not np.isfinite(th).any():
+        return None
+    d_deg = 0.5 * (abs(float(np.nanmean(np.diff(np.asarray(grid_y)[:, 0])))) +
+                   abs(float(np.nanmean(np.diff(np.asarray(grid_x)[0, :])))))
+    return _nan_gaussian(th, THETA_DT_SMOOTH_DEG / max(d_deg, 1e-6))
+
+
+def tropopause_wall_deg(theta_dt, grid_x, grid_y, iy, ix,
+                        radius_deg=SUP_THETA_DT_RADIUS_DEG):
+    """(wall, lo, hi) around cell (iy, ix) of a 2 PVU theta field: the least
+    distance, deg, between a polar-step cell (<= SUP_THETA_DT_POLAR_MAX_K)
+    and a tropical-step cell (>= SUP_THETA_DT_TROP_MIN_K), both within
+    `radius_deg` of the cell -- inf when either step is missing there --
+    and the theta range inside that radius. A world grid is read as a ring,
+    so a core on the dateline keeps both halves of its neighborhood."""
+    gx = np.asarray(grid_x, dtype=float)
+    gy = np.asarray(grid_y, dtype=float)
+    th_all = np.asarray(theta_dt, dtype=float)
+    ny, nx = th_all.shape
+    lat_c, lon_c = float(gy[iy, ix]), float(gx[iy, ix])
+    dlat = abs(float(np.nanmean(np.diff(gy[:, 0]))))
+    dlon = abs(float(np.nanmean(np.diff(gx[0, :]))))
+    coslat = max(np.cos(np.deg2rad(lat_c)), 0.1)
+    hy = max(int(np.ceil(radius_deg / max(dlat, 1e-6))), 1)
+    hx = max(int(np.ceil(radius_deg / max(dlon * coslat, 1e-6))), 1)
+    rows = np.arange(max(iy - hy, 0), min(iy + hy + 1, ny))
+    period = int(round(360.0 / dlon)) if dlon else 0
+    if 0 < period <= nx:
+        cols = np.arange(ix - hx, ix + hx + 1) % period
+    else:
+        cols = np.arange(max(ix - hx, 0), min(ix + hx + 1, nx))
+    th = th_all[np.ix_(rows, cols)]
+    la = gy[np.ix_(rows, cols)]
+    lo = gx[np.ix_(rows, cols)]
+    dist = np.hypot((((lo - lon_c) + 180.0) % 360.0 - 180.0) * coslat,
+                    la - lat_c)
+    inside = (dist <= radius_deg) & np.isfinite(th)
+    if not inside.any():
+        return float('inf'), float('nan'), float('nan')
+    t_lo, t_hi = float(th[inside].min()), float(th[inside].max())
+    pol = inside & (th <= SUP_THETA_DT_POLAR_MAX_K)
+    tro = inside & (th >= SUP_THETA_DT_TROP_MIN_K)
+    if not pol.any() or not tro.any():
+        return float('inf'), t_lo, t_hi
+    d_lon = ((lo[pol][:, None] - lo[tro][None, :] + 180.0) % 360.0) - 180.0
+    wall = np.hypot(d_lon * coslat, la[pol][:, None] - la[tro][None, :])
+    return float(wall.min()), t_lo, t_hi
+
+
+def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None,
+                         theta_dt=None, month=None):
     """Three-way jet class grid (JET_AJ / JET_PFJ / JET_STJ) from 500-hPa
     temperature + latitude + chart-level height + sign-normalised streamline
     curvature (POSITIVE = cyclonic in both hemispheres — pass the field from
     compute_cyclonic_curvature, never raw kappa, or the gates invert in the
     SH). PFJ is the residual class: anything failing an STJ or AJ gate.
+
+    theta_dt (optional): the 2 PVU potential temperature, K, as
+    prepare_theta_dt hands it back. Wherever it is finite IT decides the
+    STJ -- theta >= STJ_THETA_DT_MIN_K inside stj_lat_cap(lat, month) --
+    and the T500 / height / 40-deg proxy stands down; where it is NaN or
+    absent the proxy decides exactly as it always has. The anticyclonic-
+    only curvature gate holds either way. `month` (1-12) picks the season
+    for the cap; None reads it off frame_valid_time().
 
     wind_kts (optional): enables the AJ strength demotion. The arctic jet is
     a shallow low-tropopause jet that physically cannot present 100+ kt at
@@ -5253,10 +5448,19 @@ def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None):
     params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
     alat = np.abs(np.asarray(lat, dtype=float))
     cls = np.full(np.shape(t500_c), JET_PFJ, dtype=np.uint8)
+    curv_ok = cyc_curv <= 1.0 / STJ_CYC_DEMOTE_RADIUS_M
     stj = ((t500_c > STJ_T500_MAX_C) &
            (alat <= STJ_LAT_MAX_DEG) &
            (hgt >= params['stj_hgt_floor']) &
-           (cyc_curv <= 1.0 / STJ_CYC_DEMOTE_RADIUS_M))
+           curv_ok)
+    if theta_dt is not None:
+        th = np.asarray(theta_dt, dtype=float)
+        if month is None:
+            month = frame_valid_time().month
+        with np.errstate(invalid='ignore'):
+            stj_dt = ((th >= STJ_THETA_DT_MIN_K) &
+                      (alat <= stj_lat_cap(lat, month)) & curv_ok)
+        stj = np.where(np.isfinite(th), stj_dt, stj)
     aj = ((t500_c <= AJ_T500_MAX_C) &
           (alat >= AJ_LAT_MIN_DEG) &
           (cyc_curv >= -1.0 / AJ_ANT_DEMOTE_RADIUS_M))
@@ -5315,7 +5519,8 @@ def gradient_wind_speed_factor(hgt, grid_x, grid_y, cyc_curv, wind_kts):
 
 def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                      core_thr_eff, vortex_cell, tc_centres, t500_c, level,
-                     extent=None, gw_factor=None, mask_thr_eff=None):
+                     extent=None, gw_factor=None, mask_thr_eff=None,
+                     theta_dt=None, month=None):
     """Find, gate, and CLASS-AWARE-merge jet wind maxima. Returns a list of
     dicts {lon, lat, kt, cls, superposed}, one per axis seed.
 
@@ -5341,21 +5546,37 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
       - inside a merged cluster, members > 8 deg from every accepted seed
         also seed (single-linkage chains can bridge distinct jets).
 
-    Superposition ("shared energy") is a property of a SINGLE core, not of
-    a core pair: when the STJ and PFJ truly phase they merge into ONE wind
-    max (and the 2.5-deg local-max neighborhood shadows any secondary peak
-    anyway). An accepted STJ/PFJ core is flagged superposed=True when both:
+    Superposition is a property of a SINGLE core, not of a core pair: when
+    the STJ and PFJ truly stack they merge into ONE wind max (and the
+    2.5-deg local-max neighborhood shadows any secondary peak anyway). It
+    is the STACKED kind of shared energy; the side-by-side kind -- a PFJ
+    trough base over an STJ ridge crest, two cores a few degrees apart --
+    stays two cores of two classes (see JET_SUP_COLOR). With `theta_dt`
+    (prepare_theta_dt's field) an accepted STJ/PFJ core is superposed when
+    the 2 PVU theta within SUP_THETA_DT_RADIUS_DEG of it holds the polar
+    step (<= SUP_THETA_DT_POLAR_MAX_K) and the tropical step
+    (>= SUP_THETA_DT_TROP_MIN_K) no more than SUP_THETA_DT_WALL_DEG apart
+    (tropopause_wall_deg): one wall, no middle tropopause between.
+    Without it, the proxy decides, on both of:
       - thermal fusion: T500 within 3 deg of the core spans BOTH airmasses
         (> STJ_T500_MAX_C and <= -26 C) — the proxy for the polar and
         subtropical tropopause breaks being collocated;
       - anomalous strength: core >= sup_core (both fronts' thermal winds
-        are adding through the column)."""
+        are adding through the column).
+    `theta_dt` also moves the PFJ-seed gate below onto the tropopause;
+    `month` is the season stj_lat_cap reads (None: frame_valid_time())."""
     params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
     if extent is None:
         extent = EXTENT
     lat1, lon1 = grid_y[:, 0], grid_x[0, :]
-    d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
-                   abs(float(np.nanmean(np.diff(lon1)))))
+    _dlat = abs(float(np.nanmean(np.diff(lat1))))
+    _dlon = abs(float(np.nanmean(np.diff(lon1))))
+    d_deg = 0.5 * (_dlat + _dlon)
+    _stj_cap = None
+    if theta_dt is not None:
+        theta_dt = np.asarray(theta_dt, dtype=float)
+        _stj_cap = stj_lat_cap(grid_y, frame_valid_time().month
+                               if month is None else month)
 
     def _dist(a_lon, a_lat, b_lon, b_lat):
         # Wrapped: a max at 179.8E and one at 179.8W are 0.4 deg apart.
@@ -5428,18 +5649,32 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         # agrees: T500 on the polar side of the subtropical boundary. A cell
         # that fails this is not reassigned -- it simply seeds nothing, which
         # is the honest outcome for flow the classifier cannot place.
-        if _cls_v == JET_PFJ and t500_c is not None:
+        #
+        # Where the frame has the tropopause, "subtropical air" is the
+        # classifier's own test: 2 PVU theta on the subtropical break,
+        # inside the season's cap. A PFJ cell there is PFJ only because the
+        # anticyclonic-only gate demoted it -- a warm cyclonic max, dropped
+        # rather than reclassed (Evan's call, 2026-09-21).
+        _why = None
+        _th = float(theta_dt[y, x]) if theta_dt is not None else np.nan
+        if _cls_v == JET_PFJ and np.isfinite(_th):
+            if (_th >= STJ_THETA_DT_MIN_K
+                    and abs(lat_v) <= float(_stj_cap[y, x])):
+                _why = (f"2 PVU theta {_th:.0f} K >= "
+                        f"{STJ_THETA_DT_MIN_K:.1f} K at {abs(lat_v):.0f} deg")
+        elif _cls_v == JET_PFJ and t500_c is not None:
             _t = float(np.asarray(t500_c)[y, x])
             if (np.isfinite(_t) and _t > PFJ_SEED_T500_MAX_C
                     and abs(lat_v) <= PFJ_SEED_LAT_MIN_DEG):
-                print(f"  ✋ Core REJECTED [PFJ seed in subtropical air: "
-                      f"T500 {_t:.0f}C > {PFJ_SEED_T500_MAX_C:.0f}C at "
-                      f"{abs(lat_v):.0f} deg]: "
-                      f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
-                _pfj_thermal_rejects.append(
-                    {'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
-                     'cls': _cls_v, 'y': y, 'x': x})
-                continue
+                _why = (f"T500 {_t:.0f}C > {PFJ_SEED_T500_MAX_C:.0f}C at "
+                        f"{abs(lat_v):.0f} deg")
+        if _why:
+            print(f"  ✋ Core REJECTED [PFJ seed in subtropical air: {_why}]: "
+                  f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
+            _pfj_thermal_rejects.append(
+                {'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
+                 'cls': _cls_v, 'y': y, 'x': x})
+            continue
         raw.append({'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
                     'cls': _cls_v, 'y': y, 'x': x})
 
@@ -5534,6 +5769,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         for m in accepted:
             cm = raw[m]
             superposed = False
+            thermal_fusion, sup_bar = False, None
             if cm['cls'] in (JET_STJ, JET_PFJ) and t500_c is not None:
                 box = max(int(round(3.0 / max(d_deg, 1e-6))), 3)
                 y0, y1 = max(cm['y'] - box, 0), cm['y'] + box + 1
@@ -5548,15 +5784,39 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                 # superposition events prefer.
                 sup_bar = params['sup_core'] * (
                     float(gw_factor[cm['y'], cm['x']]) if gw_factor is not None else 1.0)
-                superposed = thermal_fusion and cm['kt'] >= sup_bar
+            _thc = (float(theta_dt[cm['y'], cm['x']])
+                    if theta_dt is not None else np.nan)
+            if cm['cls'] in (JET_STJ, JET_PFJ) and np.isfinite(_thc):
+                # The tropopause decides (SUP_THETA_DT_*): the polar step
+                # and the tropical step as ONE wall beside the core -- and
+                # only where an STJ can be at all (stj_lat_cap). A stacked
+                # jet is the PFJ over the STJ; poleward of the cap a
+                # "tropical step" is the 2 PVU search running off into the
+                # stratosphere over terrain (416 K beside the 133-kt core at
+                # 68S 66W, the Antarctic Peninsula, 27 Sep 2026).
+                _wall, _lo, _hi = tropopause_wall_deg(theta_dt, grid_x, grid_y,
+                                                      cm['y'], cm['x'])
+                superposed = (_wall <= SUP_THETA_DT_WALL_DEG and
+                              abs(cm['lat']) <= float(_stj_cap[cm['y'], cm['x']]))
                 if thermal_fusion and not superposed:
+                    _miss = ('no tropical step' if _hi < SUP_THETA_DT_TROP_MIN_K
+                             else 'no polar step' if _lo > SUP_THETA_DT_POLAR_MAX_K
+                             else f'the two steps stand {_wall:.1f} deg apart')
+                    print(f"  ~ Superposition candidate at ({cm['lat']:.1f}, "
+                          f"{cm['lon']:.1f}) NOT confirmed by the tropopause "
+                          f"(2 PVU theta {_lo:.0f}..{_hi:.0f} K within "
+                          f"{SUP_THETA_DT_RADIUS_DEG:g} deg: {_miss})")
+            elif thermal_fusion:
+                superposed = cm['kt'] >= sup_bar
+                if not superposed:
                     print(f"  ~ Superposition candidate at ({cm['lat']:.1f}, "
                           f"{cm['lon']:.1f}) NOT confirmed "
                           f"({cm['kt']:.0f} kt vs "
                           f"{sup_bar:.0f} kt eff. bar)")
             if superposed:
                 print(f"  ⚡ SUPERPOSED STJ/PFJ jet confirmed: {cm['kt']:.0f} kt "
-                      f"at ({cm['lat']:.1f}, {cm['lon']:.1f}) — shared-energy segment")
+                      f"at ({cm['lat']:.1f}, {cm['lon']:.1f}) — one core over "
+                      f"a single-step tropopause (stacked shared energy)")
             cores.append({'lon': cm['lon'], 'lat': cm['lat'], 'kt': cm['kt'],
                           'cls': cm['cls'], 'superposed': superposed,
                           'seed': True})
@@ -5611,7 +5871,8 @@ def upper_air_height_levels(level):
     return None
 
 
-def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
+def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level,
+                      theta_dt=None, valid_dt=None):
     """The jet block's COMPUTE half: everything generate_upper_air_map knows
     about the jets before it draws a single artist.
 
@@ -5627,6 +5888,13 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     (select_jet_cores' output). With no 500-hPa temperature there is no
     classification: `cls_grid` is None, `cores` is empty, and the chart's
     legacy single-ladder branch takes over exactly as before.
+
+    `theta_dt`: the 2 PVU potential temperature (K) on this grid --
+    fetch_dynamic_tropopause_theta's field -- or None. With it the classes,
+    the PFJ-seed gate and the superposition test read the tropopause (see
+    STJ_THETA_DT_MIN_K); without it, the thermal proxy, as before. It rides
+    back smoothed as out["theta_dt"]. `valid_dt` dates the frame for the
+    season's STJ latitude cap (None: frame_valid_time()).
 
     The prints are load-bearing narration: they are the engine log a person
     reads to answer "why is this chart empty", and both callers must narrate
@@ -5668,10 +5936,13 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     gw_factor = gradient_wind_speed_factor(hgt, grid_x, grid_y,
                                            cyc_curv, wind_kts)
     t500_c = cls_grid = None
+    th_dt = prepare_theta_dt(theta_dt, grid_x, grid_y)
+    month = (valid_dt or frame_valid_time()).month
     if temp_500 is not None:
         t500_c = temp_500 - 273.15
         cls_grid = classify_jet_airmass(t500_c, cyc_curv, grid_y, hgt, level,
-                                        wind_kts=wind_kts)
+                                        wind_kts=wind_kts, theta_dt=th_dt,
+                                        month=month)
     # The streak field: wind with the vortex ring and PREDOMINANTLY easterly
     # maxima masked out (mirrors the axis tracer's no-backwards-jets gate; a
     # summer Tropical Easterly Jet max would otherwise draw streaks with no
@@ -5694,7 +5965,7 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
            # the grid spacing rides along: the chart clamps axis seeds a
            # cell inside the frame with it, and a recompute would be the
            # second body this seam exists to forbid
-           "d_deg": _d_deg, "streak_base": streak_base,
+           "d_deg": _d_deg, "streak_base": streak_base, "theta_dt": th_dt,
            "sel": None, "mask_thr": None, "core_thr": None,
            "mask_eff": None, "core_eff": None,
            "u_smooth": None, "v_smooth": None, "cores": []}
@@ -5704,6 +5975,14 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     print("\n" + "=" * 50)
     print(" ✈️  SWEATY DEBUGGING: JET AXIS ALGORITHM")
     print("=" * 50)
+    if th_dt is not None:
+        _cov = 100.0 * float(np.isfinite(th_dt).mean())
+        print(f"• Jet classes: the dynamic tropopause (2 PVU theta >= "
+              f"{STJ_THETA_DT_MIN_K:.1f} K is subtropical) over {_cov:.0f}% "
+              f"of the frame; the thermal proxy covers the rest")
+    else:
+        print("• Jet classes: thermal proxy (T500 / height / latitude) — "
+              "this frame has no 2 PVU field")
 
     u_smooth = gaussian_filter(u * _MS_TO_KT, sigma=1.0)
     v_smooth = gaussian_filter(v * _MS_TO_KT, sigma=1.0)
@@ -5752,7 +6031,8 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
                              cls_grid, core_eff, vortex_cell,
                              tc_centres, t500_c, level,
-                             gw_factor=gw_factor, mask_thr_eff=mask_eff)
+                             gw_factor=gw_factor, mask_thr_eff=mask_eff,
+                             theta_dt=th_dt, month=month)
     out.update(sel=_sel, mask_thr=mask_thr, core_thr=core_thr,
                mask_eff=mask_eff, core_eff=core_eff,
                u_smooth=u_smooth, v_smooth=v_smooth, cores=cores)
@@ -20211,6 +20491,140 @@ def compute_dynamic_tropopause(p_lev, T_in, U_in, V_in, lat2d, lon2d,
             'pv2_u': at(U), 'pv2_v': at(V)}
 
 
+# The GFS 0.25 deg collection's own 2 PVU surface, for the jet classifier
+# (STJ_THETA_DT_MIN_K). One Best-series read per (hour, box) for the life of
+# the process: the 300 and 200 mb charts of an hour share it, and so do a
+# globe build's two jet levels.
+_THETA_DT_CACHE = {}
+_THETA_DT_VARS = ('Pressure_potential_vorticity_surface',
+                  'Temperature_potential_vorticity_surface')
+
+
+def _theta_dt_from_reply(data):
+    """{'lat', 'lon', 'theta'} off an NCSS reply carrying _THETA_DT_VARS: the
+    +2 PVU surface's theta in the NH and the -2 PVU surface's in the SH (PV
+    changes sign with f, so each hemisphere's tropopause is its own level),
+    on ascending 1-D axes with longitudes folded to -180..180. None when the
+    reply is not what was asked for."""
+    lat, lon = _latlon_arrays(data, requested=_THETA_DT_VARS)
+    if lat.ndim != 1 or lon.ndim != 1:
+        return None
+    p = np.squeeze(np.ma.filled(np.ma.asarray(
+        data.variables[_THETA_DT_VARS[0]][:], dtype='float64'), np.nan))
+    t = np.squeeze(np.ma.filled(np.ma.asarray(
+        data.variables[_THETA_DT_VARS[1]][:], dtype='float64'), np.nan))
+    zname = next((n for n in data.variables
+                  if str(n).startswith('potential_vorticity_surface')
+                  and not str(n).endswith('_bounds')), None)
+    if zname is None or p.ndim != 3 or p.shape != t.shape or p.shape[0] != 2:
+        return None
+    pv = np.ravel(np.ma.filled(np.ma.asarray(data.variables[zname][:],
+                                             dtype='float64'), np.nan))
+    k_nh, k_sh = int(np.nanargmax(pv)), int(np.nanargmin(pv))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        th = t * (100000.0 / p) ** 0.2854
+    theta = np.where(lat[:, None] >= 0.0, th[k_nh], th[k_sh])
+    lon = ((lon + 180.0) % 360.0) - 180.0
+    lon, keep = np.unique(lon, return_index=True)
+    order = np.argsort(lat)
+    return {'lat': lat[order], 'lon': lon, 'theta': theta[order][:, keep]}
+
+
+def _theta_dt_to_grid(src, grid_x, grid_y):
+    """Bilinear from _theta_dt_from_reply's regular grid onto the frame's,
+    wrapped across the dateline when the source spans the world."""
+    from scipy.interpolate import RegularGridInterpolator
+    lat, lon, th = src['lat'], src['lon'], src['theta']
+    if lon[-1] - lon[0] >= 355.0:
+        lon = np.concatenate([[lon[-1] - 360.0], lon, [lon[0] + 360.0]])
+        th = np.concatenate([th[:, -1:], th, th[:, :1]], axis=1)
+    rgi = RegularGridInterpolator((lat, lon), th, bounds_error=False,
+                                  fill_value=np.nan)
+    gx = ((np.asarray(grid_x, dtype='float64') + 180.0) % 360.0) - 180.0
+    gy = np.asarray(grid_y, dtype='float64')
+    return rgi(np.stack([gy.ravel(), gx.ravel()], axis=-1)).reshape(gy.shape)
+
+
+def _theta_dt_ncss(target, south, north, west, east):
+    """The one network read behind fetch_dynamic_tropopause_theta: the GFS
+    Best series' +/-2 PVU pair at `target` over the box, strided to 0.5
+    deg, parsed by _theta_dt_from_reply. Its own name so a test can shut
+    the door on it -- the hook above it is restored by reset_engine."""
+    cat = TDSCatalog(GFS_CATALOG.replace('latest.xml', 'catalog.xml'))
+    best = next((n for n in cat.datasets if str(n).startswith('Best')), None)
+    if best is None:
+        raise RuntimeError("the GFS collection lists no Best series")
+    ds = cat.datasets[best].subset()
+    q = ds.query()
+    q.lonlat_box(north=north, south=south, east=east, west=west)
+    q.accept('netcdf4')
+    q.add_lonlat(True)
+    q.variables(*_THETA_DT_VARS)
+    q.time(target.replace(tzinfo=None))
+    q.strides(spatial=2)
+    return _theta_dt_from_reply(ds.get_data(q))
+
+
+def fetch_dynamic_tropopause_theta(grid_x, grid_y, valid_dt=None):
+    """Potential temperature (K) of the 2 PVU surface -- the dynamic
+    tropopause -- on (grid_x, grid_y), or None.
+
+    From the GFS 0.25 deg collection's own +/-2 PVU fields, whatever model
+    drew the chart: it is the jet classifier's truth (STJ_THETA_DT_MIN_K),
+    a large-scale structure models at an observed hour agree on, and two
+    fields off a collection every other chart already reads.
+
+    The hour is `valid_dt`, else frame_valid_time(), off the collection's
+    Best series, which serves any hour of UCAR's ~2-day archive and every
+    hour of the newest run at its shortest lead. That axis is 3-hourly, and
+    NCSS answers an hour between rungs with the nearest -- at most 1.5 h
+    off, which a class boundary this broad stands. Strided to 0.5 deg: the
+    classifier smooths it to THETA_DT_SMOOTH_DEG anyway, and a world frame
+    comes in a quarter of the bytes. The model chip is left alone -- this
+    is a diagnostic read, not a tier of the drawn field.
+
+    None on any failure, logged: the classifier then runs on its thermal
+    proxy exactly as it did before this existed."""
+    try:
+        gx = np.asarray(grid_x, dtype='float64')
+        gy = np.asarray(grid_y, dtype='float64')
+        target = valid_dt or frame_valid_time()
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        target = target.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0)
+        lon_f = ((gx + 180.0) % 360.0) - 180.0
+        south = max(-90.0, float(np.floor(np.nanmin(gy))) - 1.0)
+        north = min(90.0, float(np.ceil(np.nanmax(gy))) + 1.0)
+        west = max(-180.0, float(np.floor(np.nanmin(lon_f))) - 1.0)
+        east = min(180.0, float(np.ceil(np.nanmax(lon_f))) + 1.0)
+        if east - west > 300.0:          # the world, or a box across the seam
+            west, east = -180.0, 180.0
+        key = (target, south, north, west, east)
+        if key not in _THETA_DT_CACHE:
+            _THETA_DT_CACHE[key] = _theta_dt_ncss(target, south, north,
+                                                  west, east)
+        src = _THETA_DT_CACHE[key]
+        if src is None:
+            raise RuntimeError("the reply carried no +/-2 PVU pair")
+        th = _theta_dt_to_grid(src, gx, gy)
+        logging.info(f"2 PVU tropopause: GFS Best series at {target:%d %b %HZ} "
+                     f"({100.0 * float(np.isfinite(th).mean()):.0f}% of the "
+                     f"frame) -- the jet classes read it")
+        return th
+    except Exception as e:                                   # noqa: BLE001
+        logging.warning(f"2 PVU tropopause unavailable ({e}); the jet classes "
+                        f"fall back to the thermal proxy")
+        return None
+
+
+# The chart's door to it -- an engine hook (_ENGINE_HOOKS), so a caller that
+# must not borrow the GFS tropopause (forecast_maps, for another model's
+# long-lead frames) swaps it for one that says no, and reset_engine puts
+# this back.
+fetch_dynamic_tropopause = fetch_dynamic_tropopause_theta
+
+
 def get_pvpres_cmap():
     """2 PVU pressure: the ramp runs DEEP toward high pressure, because a
     tropopause at 500 mb is the stratospheric intrusion this chart is opened
@@ -22087,7 +22501,7 @@ def wind_fill_cmap(level, cmap, levels, alpha=0.85):
     return out
 
 
-def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None, wv_rh=None):
+def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None, wv_rh=None, theta_dt=None):
     try:
         _faded = False
         if variable == 'wind_speed' and not wv_background:
@@ -22461,8 +22875,22 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # DRAWS what that seam handed back. Its narration (the sweaty
             # block) now prints before the streaks are drawn rather than
             # after; nothing in between printed, so the log reads the same.
+            #
+            # The jet classes read the dynamic tropopause wherever the frame
+            # can have one (see STJ_THETA_DT_MIN_K). Fetched HERE, beside
+            # the one call that reads it, so every runner -- this module's,
+            # each regional adapter's, forecast_maps' -- gets it without
+            # passing it: the hook decides what a caller may borrow, and a caller
+            # that already holds the field hands it in as theta_dt.
+            _vt = ANALYSIS_DT or (run_date if isinstance(run_date, datetime)
+                                  else None)
+            if (theta_dt is None and temp_500 is not None
+                    and callable(fetch_dynamic_tropopause)):
+                theta_dt = fetch_dynamic_tropopause(grid_x, grid_y,
+                                                    valid_dt=_vt)
             _jca = jet_core_analysis(grid_x, grid_y, hgt, u, v,
-                                     temp_500, level)
+                                     temp_500, level, theta_dt=theta_dt,
+                                     valid_dt=_vt)
             jp = _jca["jp"]
             wind_kts = _jca["wind_kts"]
             tc_zone_300 = _jca["tc_zone"]
@@ -24987,7 +25415,8 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
 _ENGINE_HOOKS = (
     'fetch_upper_air_model', 'fetch_precip_rate', 'fetch_goes_ch9',
     'fetch_composite_wv', 'fetch_goes_wv_single', 'fetch_cape_layers',
-    'fetch_profile_stack', 'compute_vorticity', 'draw_shortwave_axes',
+    'fetch_profile_stack', 'fetch_dynamic_tropopause', 'compute_vorticity',
+    'draw_shortwave_axes',
     'draw_major_cities', 'draw_interstates_from_shapefile',
     'COAST_COLOR', 'BORDER_COLOR', 'STATE_COLOR', 'GEO_HALO',
     'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS', 'DRAW_BOXOLOGY',

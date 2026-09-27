@@ -49,6 +49,16 @@ def _no_dem_fetch(monkeypatch):
     monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_tropopause_fetch(monkeypatch):
+    """The jet tiles' classes read the dynamic tropopause (wm.fetch_dynamic_
+    tropopause_theta), a UCAR read the moment a test builds a 300 or 200 mb
+    tile. Shut at the network read itself: the hook above it is an engine
+    hook, and build_tile's reset_engine puts a stubbed hook back."""
+    monkeypatch.setattr(wm, "_theta_dt_ncss", lambda *a, **k: None)
+    monkeypatch.setattr(wm, "_THETA_DT_CACHE", {})
+
+
 def _world(nx=41, ny=21, u_ms=15.0):
     """A synthetic blend result over the global box, in the m/s the real
     blend returns (the chart converts to knots later — see

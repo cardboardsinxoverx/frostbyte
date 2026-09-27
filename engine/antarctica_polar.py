@@ -1018,9 +1018,19 @@ def render_jet300(lat_max, lon0, valid_dt):
                                             kappa_sigma=3.0 * _sig)
         vortex_cell = wm.jet_vortex_cell(tc_zone, cyc, wind_kts)
         gw = wm.gradient_wind_speed_factor(hgt, lon, lat, cyc, wind_kts)
+        # The classes read the dynamic tropopause wherever the GFS has it
+        # (wm.STJ_THETA_DT_MIN_K; the -2 PVU surface down here), at the
+        # disc's own hour; the thermal proxy decides wherever it does not.
+        theta_dt, dt_month = None, None
         if t500_c is not None:
+            _vdt = _fetch_dt(valid_dt)
+            dt_month = (_vdt or wm.frame_valid_time()).month
+            theta_dt = wm.prepare_theta_dt(
+                wm.fetch_dynamic_tropopause_theta(lon, lat, valid_dt=_vdt),
+                lon, lat)
             cls = wm.classify_jet_airmass(t500_c, cyc, lat, hgt, 30000,
-                                          wind_kts=wind_kts)
+                                          wind_kts=wind_kts, theta_dt=theta_dt,
+                                          month=dt_month)
         if cls is not None:
             u_kt_sm = gaussian_filter(u * 1.94384, sigma=1.0)
             v_kt_sm = gaussian_filter(v * 1.94384, sigma=1.0)
@@ -1071,7 +1081,8 @@ def render_jet300(lat_max, lon0, valid_dt):
             ext = [-180.0, 180.0, -90.0, float(lat_max)]
             cores = wm.select_jet_cores(lon, lat, wind_kts, u_kt_sm, v_kt_sm, cls,
                                         core_eff, vortex_cell, tc_centres, t500_c,
-                                        30000, extent=ext, gw_factor=gw)
+                                        30000, extent=ext, gw_factor=gw,
+                                        theta_dt=theta_dt, month=dt_month)
             for c in cores:
                 if c.get('superposed'):
                     _dl = (lon - c['lon']) * np.cos(np.deg2rad(lat))

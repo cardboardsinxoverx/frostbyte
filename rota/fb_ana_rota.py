@@ -106,10 +106,17 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          lose their stars, bare 60-75 kt maxima gain them);
 #                          no dateline double stars; the PFJ/STJ ordering
 #                          veto stays in its own hemisphere
+#              2026-09-27  the classes read the dynamic tropopause (GFS 2 PVU
+#                          theta >= 337.5 K is the STJ; the 40-deg cap only in
+#                          a hemisphere's summer), superposition is one
+#                          tropopause wall, and an axis no longer flips class
+#                          for under 2.5 deg -- the ridge-crest STJ at 46N
+#                          was PFJ, and a Labrador core was magenta
 #   wind500, wind700, wind850, wind925
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
 #   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
 #              2026-09-21b same relative jet max
+#              2026-09-27  same dynamic-tropopause classes and superposition
 #   scp, scplm, sigtor, sigtorf
 #              2026-09-24  the shear each composite weighs rides as barbs
 #                          over its fill (EBWD; sfc-6 km for fixed STP)
@@ -130,8 +137,8 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-24m",
                "forecast_maps.py:mslp": "2026-09-19b",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
-               "wind300": "2026-09-21c", "wind200": "2026-09-21c",
-               "jet300": "2026-09-21b",
+               "wind300": "2026-09-27", "wind200": "2026-09-27",
+               "jet300": "2026-09-27",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21",
                "scp": "2026-09-24", "scplm": "2026-09-24",

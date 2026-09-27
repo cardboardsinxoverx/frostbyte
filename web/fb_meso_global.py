@@ -1477,8 +1477,18 @@ def build_tile(level_pa):
                 logging.warning("global field: 500-hPa temperature blend "
                                 "failed; cores unclassified, so unmarked")
             if temp_500 is not None:
+                # The classes read the dynamic tropopause -- the engine's
+                # own 2 PVU fetch, at the hour _apply_time aimed it at (see
+                # wm.STJ_THETA_DT_MIN_K) -- or fall back to the thermal
+                # proxy when it cannot be had. An ECMWF pick borrows the
+                # GFS's only while two models still agree on the breaks.
+                theta_dt = None
+                if not (_TIME_MODEL == "ecmwf"
+                        and _TIME_LEAD_H > wm.DT_BORROW_MAX_LEAD_H):
+                    theta_dt = wm.fetch_dynamic_tropopause(grid_x, grid_y)
                 jca = wm.jet_core_analysis(grid_x, grid_y, hgt, u, v,
-                                           temp_500, level_pa)
+                                           temp_500, level_pa,
+                                           theta_dt=theta_dt)
                 cores = [{"lon": c["lon"], "lat": c["lat"], "kt": c["kt"],
                           "cls": wm.JET_CLASS_NAMES.get(c["cls"], ""),
                           "superposed": bool(c.get("superposed", False)),

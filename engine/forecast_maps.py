@@ -10968,10 +10968,26 @@ def _blend_upper_tier(level, _extent, dom=None):
             return None
 
 
+def _fan_dynamic_tropopause(grid_x, grid_y, valid_dt=None):
+    """The jet classes' 2 PVU theta for a fan frame (wm.fetch_dynamic_
+    tropopause): the GFS's own at the frame's valid time -- every hour of a
+    GFS fan, and another model's frame only to wm.DT_BORROW_MAX_LEAD_H,
+    past which that model's classes run on the thermal proxy."""
+    if MODEL != 'gfs' and FHR > wm.DT_BORROW_MAX_LEAD_H:
+        logging.info(f"2 PVU tropopause: {_md()['label']} F{FHR:03d} is past "
+                     f"the {wm.DT_BORROW_MAX_LEAD_H} h the GFS's may stand "
+                     f"in for another model -- jet classes on the thermal "
+                     f"proxy")
+        return None
+    return wm.fetch_dynamic_tropopause_theta(grid_x, grid_y,
+                                             valid_dt=VALID_DT or valid_dt)
+
+
 def _apply_model_patches():
     """Aim the wm engine's data source at the active forecast model.
     Everything else (CONUS extent, cities, interstates, styling) stays at
     weather_maps.py defaults."""
+    wm.fetch_dynamic_tropopause = _fan_dynamic_tropopause
     wm.fetch_upper_air_model = {
         'thredds': fetch_thredds_upper,
         'nomads_filter': fetch_nomads_upper,
