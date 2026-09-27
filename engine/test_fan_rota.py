@@ -1270,6 +1270,78 @@ def test_the_window_floors_are_the_engines_own(card):
 
 
 # ---------------------------------------------------------------------------
+# 2026-09-27 — "why did it fail to make": an ECMWF AIFS Total Precip fan
+# stopped at F066 for good, behind the F000 no run total has
+# ---------------------------------------------------------------------------
+def test_the_run_totals_are_the_engines_own(card):
+    import forecast_maps as F
+    assert G.NO_F000 == F._NO_F000
+    assert G.NO_F000 <= set(F.COMMANDS)
+
+
+def test_a_run_total_starts_one_step_in(card):
+    """A run total at F000 is nothing accumulated: the engine declines it.
+    The fan asked for it anyway, lost it, asked again alone -- and a lone
+    hour comes padded with a built neighbour into a one-frame piece, which
+    the engine called a failed animation. The fan cooled down and asked for
+    F000 again, for ever. It now starts one step in, whatever the step."""
+    if card.fcst_map_type.findText("Total Precip Accumulation") < 0:
+        card.fcst_map_type.addItem("Total Precip Accumulation")
+    card.fcst_map_type.setCurrentText("Total Precip Accumulation")
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 24)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [6, 12, 18, 24]
+    assert spec["command"][spec["command"].index("--fhr") + 1] == "6-24/6"
+    card.fcst_step.setCurrentText("3")
+    assert card._fcst_anim_spec()[0]["hours"][:2] == [3, 6]
+    # ...and the rota's own piece, asked from F000 by an index filed before
+    # this, is moved in the same way.
+    piece, _why = card._fcst_anim_spec(a=0, b=6)
+    assert piece["hours"][0] == 3
+
+
+def test_a_lone_hour_lost_twice_is_filed_though_its_piece_failed(card,
+                                                                 tmp_path):
+    """The second half of the same stall, for any product and engine. A lost
+    hour is asked for once more; alone, it is padded with a built neighbour
+    (--animate needs a range). Lost again, the piece has ONE frame and the
+    engines call that a failed animation -- and the failure path filed
+    nothing, so the second loss that sends an hour to the skips was never
+    counted and the next piece was the same one. What a failed piece DID
+    place (announced as ANIM_FRAME) is filed now, and the fan moves on."""
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 24)               # vorticity: F000 is a chart
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [0, 6, 12, 18, 24]
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_lone", 4)
+    landed = {h: str(d / f"frame_{i:03d}.png")
+              for i, h in enumerate([6, 12, 18, 24])}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 6, 12, 18, 24]           # F000 tried and lost
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"])["skip"] == set()
+    piece = card._fan_next_piece(spec)
+    assert piece["hours"] == [0, 6], "the lone hour, padded"
+    assert piece["key"] == spec["key"]
+    # Lost again: one frame, exit 1, no manifest.
+    d2 = _frames(tmp_path, "anim_fcst_gfs_vort500_lone2", 1)
+    proc = _lane_ending(card, piece,
+                        ["Animation produced fewer than 2 frames; "
+                         "nothing to play."],
+                        {6: str(d2 / "frame_000.png")})
+    card._fan_tried = [0, 6]
+    card._fan_done(piece, 1, proc)
+    assert card._fan_fail.get(spec["key"]), "still a failure, still cooled"
+    assert card._fan_lookup(spec["key"])["skip"] == {0}, \
+        "the second loss was not counted"
+    assert card._fan_next_piece(spec) is None, \
+        "the fan went back for the hour it had lost twice"
+
+
+# ---------------------------------------------------------------------------
 # 2026-09-20 — "i'll keep poking around for failures": every by-design gap
 # between a model and a product, said rather than rendered into nothing
 # ---------------------------------------------------------------------------

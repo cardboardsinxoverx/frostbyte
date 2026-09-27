@@ -4071,6 +4071,13 @@ WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
                 "spreadqpf": 24, "probqpf05": 24, "probqpf1": 24,
                 "probqpf2": 24}
 
+# ...and the RUN TOTALS (F000 -> F), which have no frame at F000 itself but
+# no fixed floor either: the first frame is one step in. Mirrors
+# forecast_maps._NO_F000, pinned by test_fan_rota. A Total Precip fan that
+# asked for F000 stopped at the end of its first piece (Evan, 2026-09-27).
+NO_F000 = frozenset({"ptotal", "cprecip", "sntot", "snktot", "fzra",
+                     "snowchg", "ensqpf"})
+
 # --- and what a model simply has no road to --------------------------------
 # forecast_maps._unsupported_products() is where this is decided, off the
 # model's own traits in its MODELS entry: a profile stack or a feed that
@@ -23379,6 +23386,20 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_tick(asked=aimed_away)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
+            # WHAT IT DID PLACE IS STILL FILED. The engine announces each
+            # frame as it lands (ANIM_FRAME), so a piece that failed after
+            # some of them left real charts -- and filing them is also what
+            # counts a lost hour's second loss. Without it a lone hour lost
+            # twice (padded with a built neighbour into a one-frame piece,
+            # which the engines call a failed animation) was never filed as
+            # declined, and the fan asked for it again after every cooldown
+            # and never got past it (a Total Precip fan's F000, 2026-09-27).
+            if announced:
+                self._fan_register(spec["key"],
+                                   os.path.dirname(next(iter(announced.values()))),
+                                   spec["fps"], command=spec["command"],
+                                   hours=made, asked=spec.get("hours"),
+                                   run=run, frames=announced, tried=tried)
             # A ↻ Build pledge ends at a failure: it would otherwise walk the
             # cooldown ladder past the budget for good, with the switch off.
             (getattr(self, "_fan_pledged", None) or set()).discard(spec["key"])
@@ -34231,6 +34252,10 @@ class WeatherLauncherApp(QMainWindow):
                     f"run — which starts with nothing behind it at F000. "
                     f"Drag the window out past F{floor:03d}.")
             a = max(a, floor)
+        # A run total starts one step in (NO_F000): at F000 nothing has
+        # accumulated, and asking for it cost the whole fan (see there).
+        if not by_min and subcommand in NO_F000 and a <= 0:
+            a = step
         # ...and the hours it is POSTED at: a model with no F000 file starts
         # at its first hour (FCST_FIRST_HOUR), and a window NCEP posts only
         # every third or sixth hour steps on that cadence (FAN_CADENCE) --

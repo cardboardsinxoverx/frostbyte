@@ -6827,6 +6827,14 @@ _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
                  'probqpf1': (24, '24-h QPF probability'),
                  'probqpf2': (24, '24-h QPF probability')}
 
+# Run totals, F000 -> F: no frame at F000 itself, whatever the model's step
+# (so not a floor: the first frame is one step in, F001 on the HRRR, F006 on
+# the AIFS). Each run function says so and returns; main() also leaves F000
+# off any multi-hour ask, so ANIM_HOURS tells the fan rota the hour was
+# DECLINED rather than lost. Mirrored by frostbyte_gui.NO_F000.
+_NO_F000 = frozenset({'ptotal', 'cprecip', 'sntot', 'snktot', 'fzra',
+                      'snowchg', 'ensqpf'})
+
 
 # Products computed off the full isobaric T/RH profile stack — gated by
 # _profile_ok (gfs/nam off THREDDS, hrrr off NCEP's wrfprs pressure files;
@@ -11795,6 +11803,19 @@ def main(argv=None):
         _explain_no_hours(args.command)
         sys.exit(1)
 
+    # A RUN TOTAL'S F000 IS NO FRAME. Asked for among other hours, it comes
+    # off the ladder here instead of being "tried" and coming back empty: the
+    # rota read that as a LOST hour, asked for it again alone (padded with
+    # F006, since --animate needs a range), got one frame, and the piece
+    # failed -- so the second loss that files an hour as declined was never
+    # counted, and a Total Precip fan stopped at F066 for good (Evan,
+    # 2026-09-27). Asked for alone, the run function says why.
+    if (args.command in _NO_F000 and not by_minute and len(hours) > 1
+            and hours[0] <= 0):
+        hours = [h for h in hours if h > 0]
+        logging.info("F000 left off: a run total has nothing accumulated "
+                     "at hour 0.")
+
     # Profile-stack products: say it ONCE up front, not once per frame.
     if args.command in _PROFILE_CMDS:
         if args.command in ('shear6', 'shear8'):
@@ -11932,7 +11953,9 @@ def main(argv=None):
         if args.command == 'all':
             logging.error("--animate needs a single product, not 'all'.")
             sys.exit(2)
-        if len(hours) < 2:
+        # ...a person's, that is. The rota's lane files hour by hour, and a
+        # run total's lone retry is one hour once its F000 is off the ladder.
+        if len(hours) < 2 and not os.environ.get("FB_FRAMES_LIVE"):
             logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
             sys.exit(2)
         frames_dir = wm.new_frames_dir(
@@ -12068,6 +12091,13 @@ def main(argv=None):
         _finish_next_piece_prefetch()
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
+            _finish_animation(frames_dir, frames, fps)
+        elif frames and live:
+            # A FAN PIECE OF ONE FRAME IS STILL A PIECE. The rota files hour
+            # by hour and plays nothing; a lone hour it asks for again comes
+            # padded with a built neighbour, and when the lone hour is lost
+            # a second time this is all that is left. Exit 1 here booked the
+            # whole fan a cooldown instead of filing that second loss.
             _finish_animation(frames_dir, frames, fps)
         else:
             logging.error("Animation produced fewer than 2 frames; nothing to play.")
