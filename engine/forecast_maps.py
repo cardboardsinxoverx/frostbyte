@@ -4087,6 +4087,81 @@ FRONT_EDGE_DEG = 0.7      # keep fronts this far off the display-extent frame
 FRONT_MAX_COUNT = 5       # busiest maps keep only the N with the strongest
                           # wind shift, weighted mildly by length
 
+# --- THE SCORED MODE: the jet and the tropopause help choose ------------
+# Evan, 2026-09-27, of the fronts no desk draws: "could you use this stuff to
+# draw the non desk sfc fronts better" -- the stuff being the jet classes off
+# the dynamic tropopause (weather_maps.STJ_THETA_DT_MIN_K). Doctrine ties the
+# surface front to the polar-front jet (the PFJ rides ~300 nm poleward of a
+# cold front, ~600 nm of a warm one) and says the STJ has no surface front
+# under it at all.
+#
+# MEASURED FIRST, and the obvious rules lost. Scored against 15 synoptic
+# hours of the coded bulletin (23-27 Sep 2026, 648 analyzed fronts in the
+# desk's own domain, 180W-Greenwich north of 10N): "a PFJ on the cold side"
+# is WORSE than useless -- the false candidates sit right UNDER the fastest
+# cores (the jet's own baroclinic zone reaching 850 mb), and the analysts'
+# cold fronts lie a median 2.4 deg equatorward of the nearest polar-jet axis,
+# not five, because a young wave's jet crosses its frontal system. Hard
+# gates on jet distance or tropopause theta traded a few points of precision
+# for as many of reach. What DOES work is using the jet to RANK: a front
+# stands nearer a polar-front jet axis than the junk does (median 4.9 vs 8.2
+# deg) -- the subtropical boundaries, the heat troughs, the lines under the
+# STJ with no polar jet for 25 deg. "Polar-front jet" meaning the traced PFJ
+# and superposed axes that stand under a POLAR tropopause (2 PVU theta below
+# STJ_THETA_DT_MIN_K), so a cyclonic tropical segment the curvature gate
+# files as PFJ never counts.
+#
+# THE SCORE is a logistic in the detector's own quantities plus that
+# distance, fitted on 9 of the 15 hours and tested on the other 6:
+#   vort      +0.1222 per 1e-5/s of cyclonic 850 shift (the old gate's own)
+#   tgrad     +0.0578 per K/100km of 850 gradient
+#   ln_anchor -0.0284 per ln(1 + km) from the nearer end to a closed low --
+#             nearly nothing once the jet is in: the jet already says what
+#             the anchor was reaching for, and the rule that dropped every
+#             line with no low within 1250 km was costing real fronts
+#   stationary -1.0512: a stationary line needs much more to be drawn
+#   jet_deg   -0.0796 per degree from the nearest polar-front jet axis
+# A 2 PVU theta term was fitted too and DROPPED: it took a positive sign
+# once jet distance was in (the univariate trend runs the other way, and it
+# reverses again within 3 deg of the jet), and a weight whose sign has no
+# physical reading does not go in a forecaster's tool for four fronts in 112.
+#
+# WHAT IT BUYS, measured END TO END through fb_sfc_analysis.detect_fronts
+# (its heat-low rule and seam handling included) on all 15 hours -- the
+# pool-level numbers flattered it, because that heat-low rule already lifts
+# the old gates a long way:
+#                             drawn  true  false  precision  reach
+#   old gates, 5 per box       180   120    60     66.7%     30.7%
+#   old gates, 6 per box       213   134    79     62.9%     33.2%
+#   old gates, 7 per box       245   150    95     61.2%     35.2%
+#   scored, 6 per box          240   160    80     66.7%     33.6%
+# At the old precision, a third more of the analysts' fronts drawn; at the
+# count of false lines the old gates make given the same room, about 25 more
+# real ones. A moderate gain, not a new detector. On the 6 hours held out of
+# the FIT it held (58.3% / 32.6% -> 63.2% / 34.4%); the 6-per-box operating
+# point itself was picked looking at all 15, so those 6 are not blind to it.
+# A "belongs to a
+# cyclone or the polar jet" gate was tried beside it and moved nothing: the
+# score already sinks a line far from both.
+#
+# So when the caller hands over the polar jet's axes (`upper=` in
+# _locate_fronts), the candidate pool opens (FRONT_SCORED_*: the gates the
+# score replaces are relaxed) and the best FRONT_SCORED_MAX_COUNT pieces
+# whose score reaches FRONT_SCORE_KEEP are drawn. Without it -- every
+# sector chart, every forecast frame -- nothing below runs and the detector
+# is exactly what it was.
+FRONT_SCORED_TGRAD = 0.5       # K/100km: the pool's zone and keep floor
+FRONT_SCORED_MIN_KM = 300.0    # km: the pool's minimum along-front length
+FRONT_JET_DIST_CAP_DEG = 30.0  # "no polar jet anywhere near" saturates here
+FRONT_SCORE_COEF = {'bias': 0.0083, 'vort': 0.1222, 'tgrad': 0.0578,
+                    'ln_anchor': -0.0284, 'stationary': -1.0512,
+                    'jet_deg': -0.0796}
+FRONT_SCORE_KEEP = 0.30        # the floor; the per-box count does the choosing
+FRONT_SCORED_MAX_COUNT = 6
+# Calibration hook: a list here receives every scored piece -- its features,
+# score, kind and vertices -- before the bar is applied.
+_FRONT_SCORE_SINK = None
+
 
 def _theta_e(t_k, rh, p_hpa):
     """Bolton (1980) equivalent potential temperature. NaN-hardened: regional
@@ -4133,8 +4208,45 @@ def _anchored(piece, lows, within_km=None):
     return False
 
 
+def _anchor_km(piece, lows):
+    """km from the nearer END of a piece to the nearest closed low (9999 with
+    no low at all) -- the anchor rule's own distance, kept as a number for
+    the scored mode instead of being cut at FRONT_LOW_ANCHOR_KM."""
+    best = 9999.0
+    for px, py in ((piece[0][0], piece[0][1]), (piece[-1][0], piece[-1][1])):
+        for lx, ly in lows:
+            best = min(best, float(np.hypot(
+                ((lx - px + 180.0) % 360.0 - 180.0) * 111.0
+                * np.cos(np.radians((ly + py) / 2.0)), (ly - py) * 111.0)))
+    return best
+
+
+def _jet_dist_deg(xs, ys, axes):
+    """Median distance, deg (longitude scaled by cos lat), from a front's
+    drawn vertices to the nearest point of a polar-jet axis; capped at
+    FRONT_JET_DIST_CAP_DEG, which is also the answer with no axis at all."""
+    if axes is None or len(axes) == 0:
+        return FRONT_JET_DIST_CAP_DEG
+    ax = np.asarray(axes, dtype='float64')
+    xs = np.asarray(xs, dtype='float64')
+    ys = np.asarray(ys, dtype='float64')
+    dl = ((xs[:, None] - ax[None, :, 0] + 180.0) % 360.0) - 180.0
+    d = np.hypot(dl * np.cos(np.radians(ys))[:, None],
+                 ys[:, None] - ax[None, :, 1]).min(axis=1)
+    return float(min(np.median(d), FRONT_JET_DIST_CAP_DEG))
+
+
+def _front_score(f):
+    """Probability that a scored-mode piece is a front an analyst draws,
+    from its FRONT_SCORE_COEF features (see the block above the FRONT_*
+    constants)."""
+    c = FRONT_SCORE_COEF
+    z = c['bias'] + sum(c[k] * f[k] for k in c if k != 'bias')
+    return float(1.0 / (1.0 + np.exp(-z)))
+
+
 def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
-                   cover=None, extent=None):
+                   cover=None, extent=None, upper=None):
     """Fronts in an 850 hPa field, as a list of (kind, xs, ys) with kind in
     cold / warm / stationary / occluded and the vertices ORIENTED so that the
     front symbols fall on the side they belong on.
@@ -4194,12 +4306,18 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
     engine's 850 blend extrapolates in streaks beyond a regional model's
     footprint (the parallel 'phantom fronts' seen off the NAM nest's SE
     corner), so detection is confined to genuinely covered cells.
+
+    ``upper`` switches on the SCORED MODE (see the block above
+    FRONT_SCORED_TGRAD): {'axes': (N, 2) lon/lat points of the polar-front
+    jet's axes, the ones under a polar tropopause}. The pool opens and
+    FRONT_SCORE_COEF chooses; without it nothing changes.
     """
     import contourpy
     from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 
     grid_x = np.asarray(grid_x, dtype='float64')
     grid_y = np.asarray(grid_y, dtype='float64')
+    scored = upper is not None and FRONT_SCORE_COEF is not None
     # A mesh that runs north-to-south (the GFS's own order) is flipped here
     # once rather than trusted to every gradient sign and index below.
     if grid_y.shape[0] > 1 and grid_y[1, 0] < grid_y[0, 0]:
@@ -4210,6 +4328,12 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         u850, v850, t850, rh850 = (flip(u850), flip(v850), flip(t850),
                                    flip(rh850))
         mslp, cover = flip(mslp), flip(cover)
+    # The scored mode's opened pool (FRONT_SCORED_*): the floors the score
+    # replaces come down, and the wind shift and the anchor stop being gates
+    # and become two of the numbers it weighs.
+    zone_floor = FRONT_SCORED_TGRAD if scored else FRONT_TGRAD_ZONE
+    keep_floor = FRONT_SCORED_TGRAD if scored else FRONT_TGRAD_KEEP
+    min_km = FRONT_SCORED_MIN_KM if scored else FRONT_MIN_KM
 
     # The 850 blend mesh is NOT always the 0.1 deg display mesh the MSLP /
     # cover fields ride (sector zooms use a finer blend grid), so derive the
@@ -4280,7 +4404,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         vort = ((dvdx / (dx_km * 1000.0) - dudy / (dy_km * 1000.0)) * 1e5
                 * np.where(grid_y < 0.0, -1.0, 1.0))
 
-        zone = ((tmag100 >= FRONT_TGRAD_ZONE) & (tmag100 <= FRONT_TGRAD_JUNK)
+        zone = ((tmag100 >= zone_floor) & (tmag100 <= FRONT_TGRAD_JUNK)
                 & smooth_enough & (np.abs(grid_y) >= FRONT_LAT_MIN))
         if cover is not None:
             if cover.shape == zone.shape:
@@ -4431,7 +4555,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             continue
         d = steps_km(seg)
         path_km = float(d.sum())
-        if path_km < FRONT_MIN_KM:
+        if path_km < min_km:
             continue
         # Straightness rejector: a long, dead-straight "front" is the
         # signature of an interpolation streak or grid artifact (chord/path
@@ -4443,10 +4567,11 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         if path_km > 700.0 and chord_km / max(path_km, 1e-6) > FRONT_MAX_STRAIGHT:
             continue
         mean_g = float(np.nanmean(sample(tmag100, seg)))
-        if not np.isfinite(mean_g) or mean_g < FRONT_TGRAD_KEEP:
+        if not np.isfinite(mean_g) or mean_g < keep_floor:
             continue
         mean_vort = float(np.nanmean(sample(vort, seg)))
-        if not np.isfinite(mean_vort) or mean_vort < FRONT_VORT_MIN:
+        if not np.isfinite(mean_vort) or (not scored
+                                          and mean_vort < FRONT_VORT_MIN):
             continue                      # no wind shift: not a front
         a_all = sample(adv, seg)
         if not np.isfinite(a_all).any():
@@ -4481,7 +4606,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             # A stationary zone has to be a decisively strong one, or every
             # weak boundary turns into red/blue spaghetti.
             pg = float(np.nanmean(sample(tmag100, piece)))
-            if kind == 'stationary' and pg < FRONT_TGRAD_KEEP + FRONT_STAT_EXTRA:
+            if kind == 'stationary' and pg < keep_floor + FRONT_STAT_EXTRA:
                 continue
             # Both signs still present after the split, wrapped close to a
             # closed low -> the occlusion. In KILOMETRES: this compared a
@@ -4502,7 +4627,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             # and the ranking had no term that could tell the difference.
             # See anchor_applies above for the frames this is allowed to run
             # on, and _find_mslp_lows for what counts as a low.
-            if anchor_applies and not _anchored(piece, lows):
+            if not scored and anchor_applies and not _anchored(piece, lows):
                 continue
             xs = gaussian_filter1d(piece[:, 0], 5)[::3]
             ys = gaussian_filter1d(piece[:, 1], 5)[::3]
@@ -4510,10 +4635,25 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                 continue
             xs, ys = oriented(kind, xs, ys)
             pv = float(np.nanmean(sample(vort, piece)))
-            fronts.append((pv * np.sqrt(pk), kind, xs, ys))
+            if not scored:
+                fronts.append((pv * np.sqrt(pk), kind, xs, ys))
+                continue
+            # The score: the detector's own quantities, and how far the piece
+            # stands from the polar-front jet.
+            feat = {'vort': pv, 'tgrad': pg,
+                    'ln_anchor': float(np.log1p(_anchor_km(piece, lows))),
+                    'stationary': float(kind == 'stationary'),
+                    'jet_deg': _jet_dist_deg(xs, ys, upper.get('axes'))}
+            p = _front_score(feat)
+            if _FRONT_SCORE_SINK is not None:
+                _FRONT_SCORE_SINK.append({'kind': kind, 'xs': xs, 'ys': ys,
+                                          'feat': feat, 'p': p})
+            if p >= FRONT_SCORE_KEEP:
+                fronts.append((p, kind, xs, ys))
 
     fronts.sort(key=lambda f: -f[0])
-    return [(k, xs, ys) for _, k, xs, ys in fronts[:FRONT_MAX_COUNT]]
+    cap = FRONT_SCORED_MAX_COUNT if scored else FRONT_MAX_COUNT
+    return [(k, xs, ys) for _, k, xs, ys in fronts[:cap]]
 
 
 def _draw_synth_fronts(ax, fronts):

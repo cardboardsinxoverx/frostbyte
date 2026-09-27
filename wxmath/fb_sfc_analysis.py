@@ -1044,6 +1044,13 @@ def _gfs_fields(timeout=60, now=None):
             "var_PRES": "on",
             f"lev_{ITCZ_LEVEL_HPA}_mb": "on", "lev_mean_sea_level": "on",
             "lev_surface": "on",
+            # ...and the UPPER AIR the front detector's scored mode reads
+            # (forecast_maps FRONT_SCORE_COEF): the 300 mb jet, the 500 mb
+            # temperature its classes need, and the +/-2 PVU surfaces --
+            # the dynamic tropopause. About 10 MB more on the same request.
+            "var_HGT": "on", "lev_300_mb": "on", "lev_500_mb": "on",
+            "lev_PV=2e-06_(Km^2/kg/s)_surface": "on",
+            "lev_PV=-2e-06_(Km^2/kg/s)_surface": "on",
         }
         try:
             r = requests.get(GFS_FILTER, params=params, timeout=timeout,
@@ -1067,7 +1074,8 @@ def _gfs_fields(timeout=60, now=None):
             # mean-sea-level field in one dataset.
             iso = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
                 "indexpath": "",
-                "filter_by_keys": {"typeOfLevel": "isobaricInhPa"}})
+                "filter_by_keys": {"typeOfLevel": "isobaricInhPa",
+                                   "level": ITCZ_LEVEL_HPA}})
             msl = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
                 "indexpath": "",
                 "filter_by_keys": {"typeOfLevel": "meanSea"}})
@@ -1088,6 +1096,7 @@ def _gfs_fields(timeout=60, now=None):
             iso.close()
             msl.close()
             sfc.close()
+            out.update(_upper_fields(tmp, xr, f64))
             return out
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: GFS %s would not decode (%s)",
@@ -1102,6 +1111,111 @@ def _gfs_fields(timeout=60, now=None):
     log.warning("surface analysis: no posted GFS 850 hPa analysis in the "
                 "last %d cycles", GFS_CYCLES_BACK)
     return None
+
+
+def _upper_fields(path, xr, f64):
+    """The scored front detector's upper air off the same GRIB: u/v/z at
+    300 mb, T at 500, and the 2 PVU potential temperature (the +2 PVU
+    surface in the NH, the -2 in the SH). {} on anything missing -- the
+    detector then runs exactly as it did before it had any of this.
+
+    cfgrib decodes the PV level's sign bit as a huge positive number
+    (-2e-6 arrives as 2147485648 against +2e-6's 2000), so the negative
+    surface is whichever value is the larger or actually negative."""
+    import numpy as np
+    out = {}
+    try:
+        def lev(p, *names):
+            ds = xr.open_dataset(path, engine="cfgrib", backend_kwargs={
+                "indexpath": "", "filter_by_keys": {
+                    "typeOfLevel": "isobaricInhPa", "level": p}})
+            try:
+                return [f64(ds[n].values) for n in names]
+            finally:
+                ds.close()
+        out["u300"], out["v300"], out["gh300"] = lev(300, "u", "v", "gh")
+        (out["t500"],) = lev(500, "t")
+        pv = xr.open_dataset(path, engine="cfgrib", backend_kwargs={
+            "indexpath": "", "filter_by_keys": {
+                "typeOfLevel": "potentialVorticity"}})
+        try:
+            code = np.asarray(pv["potentialVorticity"].values, dtype="float64")
+            k_sh = int(np.argmax(np.where(code < 0, np.inf, code)))
+            k_nh = 1 - k_sh
+            with np.errstate(invalid="ignore", divide="ignore"):
+                th = f64(pv["t"].values) * (1e5 / f64(pv["pres"].values)) ** 0.2854
+            lat = f64(pv.latitude.values)
+            out["theta_dt"] = np.where(lat[:, None] >= 0.0, th[k_nh], th[k_sh])
+        finally:
+            pv.close()
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: no upper air for the front score "
+                    "(%s); the detector runs on its own gates", e)
+        return {}
+    return out
+
+
+def _polar_jet_axes(got):
+    """The polar-front jet's axes on this analysis, as (N, 2) lon/lat points
+    (0-360), for the front detector's scored mode -- or None.
+
+    The engine's own jet analysis (weather_maps.jet_core_analysis and the
+    crest tracer) on the world grid, classes off the dynamic tropopause,
+    keeping the PFJ and superposed runs whose ground stands under a POLAR
+    tropopause: the curvature gate files a cyclonic tropical segment as PFJ
+    too, and that is no polar front's jet. The engine's extent is borrowed
+    for the call and put back."""
+    import numpy as np
+    need = ("u300", "v300", "gh300", "t500", "theta_dt")
+    if any(got.get(k) is None for k in need):
+        return None
+    try:
+        import io
+        import contextlib
+        import cartopy.crs as ccrs
+        from matplotlib.figure import Figure
+        import weather_maps as wm
+        lon1, lat1 = np.asarray(got["lon"]), np.asarray(got["lat"])
+        order = np.argsort(((lon1 + 180.0) % 360.0) - 180.0)
+        flip = lat1[0] > lat1[-1]
+
+        def world(a):
+            a = np.asarray(a, dtype="float64")
+            return (a[::-1] if flip else a)[:, order]
+        gx, gy = np.meshgrid((((lon1 + 180.0) % 360.0) - 180.0)[order],
+                             lat1[::-1] if flip else lat1)
+        th = world(got["theta_dt"])
+        saved = list(wm.EXTENT)
+        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                jca = wm.jet_core_analysis(
+                    gx, gy, world(got["gh300"]), world(got["u300"]),
+                    world(got["v300"]), world(got["t500"]), 30000,
+                    theta_dt=th, valid_dt=got.get("valid"))
+                ax = Figure().add_subplot(1, 1, 1,
+                                          projection=ccrs.PlateCarree())
+                traced = wm.trace_jet_axes(ax, gx, gy, jca, list(wm.EXTENT))
+        finally:
+            wm.EXTENT[:] = saved
+        ths = jca.get("theta_dt")
+        pts = []
+        for t in traced:
+            for run in t["runs"]:
+                if run["cls"] not in ("PFJ", "SUP"):
+                    continue
+                for x, y in run["pts"]:
+                    i = int(np.clip(np.argmin(np.abs(gy[:, 0] - y)), 0,
+                                    gy.shape[0] - 1))
+                    j = int(np.argmin(np.abs(gx[0, :] - x)))
+                    if ths is None or not np.isfinite(ths[i, j]) \
+                            or ths[i, j] < wm.STJ_THETA_DT_MIN_K:
+                        pts.append((x % 360.0, y))
+        return np.asarray(pts, dtype="float64") if pts else None
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: jet axes unavailable for the front "
+                    "score (%s)", e)
+        return None
 
 
 def _gfs_850(timeout=60, now=None):
@@ -1734,6 +1848,12 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     sfcp = got.get("sfcp")
     aloft = None if sfcp is None else (
         np.asarray(sfcp, dtype="float64") > float(ITCZ_LEVEL_HPA))
+    # The scored mode (forecast_maps FRONT_SCORE_COEF): the polar-front jet's
+    # axes, once for the whole planet. A mesh without the upper air -- the
+    # tests', an older cached fetch -- leaves them None and the detector on
+    # its own gates.
+    axes = _polar_jet_axes(got)
+    upper = {"axes": axes} if axes is not None else None
     owned = []
     for basin, box in boxes:
         # THE SEAM. The boxes tile the globe, and _locate_fronts masks
@@ -1759,7 +1879,8 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
         cover = cut[7] if len(cut) > 7 else None
         try:
             fronts = FM._locate_fronts(lon2d, lat2d, u, v, t, rh, mslp=p,
-                                       cover=cover, extent=list(wide))
+                                       cover=cover, extent=list(wide),
+                                       upper=upper)
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: front detector failed over %s "
                         "(%s)", basin, e)
