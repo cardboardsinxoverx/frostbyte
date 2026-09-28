@@ -286,6 +286,12 @@ try:
     import fb_errlog
 except Exception:
     fb_errlog = None
+# ...and what in it keeps coming back (the status bar's "⚠ N problems
+# repeating" link; see _health_tick).
+try:
+    import fb_health
+except Exception:
+    fb_health = None
 
 
 def _journal(where, message, detail="", level="ERROR"):
@@ -1905,6 +1911,7 @@ def build_stylesheet():
     QLabel#StatusDot {{ color: {C('success')}; font-size: 11px; }}
     QLabel#StatusHint {{ color: {C('text_faint')}; font-size: 11px; }}
     QLabel#StatusUpdate {{ font-size: 11px; font-weight: 600; }}
+    QLabel#StatusHealth {{ font-size: 11px; font-weight: 600; }}
     """
 
 
@@ -17890,6 +17897,23 @@ class WeatherLauncherApp(QMainWindow):
                                       QSizePolicy.Policy.Preferred)
         sbar.addWidget(self._pe_helper, 1)
         sbar.addWidget(_rule(vertical=True))
+        # What keeps going wrong, when something does: the error journal's
+        # repeating problems (fb_health), as a link that is only here while
+        # there are any. A rota that fails on a loop has no job card, and the
+        # journal only leaves the app in Export Diagnostics -- 938 analysis
+        # lanes died that way in a week before anyone saw one (2026-09-28).
+        self._health_link = QLabel("")
+        self._health_link.setObjectName("StatusHealth")
+        self._health_link.setTextFormat(Qt.TextFormat.RichText)
+        self._health_link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._health_link.linkActivated.connect(
+            lambda _href: self._on_health_link())
+        self._health_link.setVisible(False)
+        sbar.addWidget(self._health_link)
+        self._health_rule = _rule(vertical=True)
+        self._health_rule.setVisible(False)
+        sbar.addWidget(self._health_rule)
         # A new version, when there is one: a link that is only here while it
         # has something to say ("⬆ FrostByte 0.5.6 is available" -> "Updating…
         # 42%" -> "↻ Restart to finish updating"). A link rather than a button
@@ -28676,6 +28700,10 @@ class WeatherLauncherApp(QMainWindow):
         # module keeps its own ~90 s schedule and does nothing (no request)
         # while no watch is saved. See _watch_alerts_tick.
         self._fan_timer.timeout.connect(self._watch_alerts_tick)
+        # ...and the journal's repeating problems (the status bar link). The
+        # first look waits out the boot so the link is not the splash's news.
+        self._fan_timer.timeout.connect(self._health_tick)
+        QTimer.singleShot(60_000, self._health_tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
@@ -35013,6 +35041,12 @@ class WeatherLauncherApp(QMainWindow):
         # switched off in Settings › General.
         self.frost_clicks = bool(data.get("frost_clicks", True))
         _UiPolish.enabled = self.frost_clicks
+        # When the repeating problems were last marked as seen (epoch s): the
+        # status bar's link counts only what came after it.
+        try:
+            self.health_ack_t = float(data.get("health_ack_t", 0) or 0)
+        except (TypeError, ValueError):
+            self.health_ack_t = 0.0
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         # Which local model to serve when more than one is installed — a
@@ -37635,6 +37669,124 @@ class WeatherLauncherApp(QMainWindow):
             self._restart_app()
         elif st == "installer" and upd.get("found"):
             self._offer_installer(upd["found"], upd.get("reason", ""))
+
+    # --- the journal's repeating problems (the status bar link) -------------
+    # The 24-hour window slides even when nothing new is filed, so the
+    # journal is read again this often whether or not it changed.
+    HEALTH_REREAD_S = 600
+
+    def _health_families(self, now=None):
+        """fb_health.repeating() over the whole journal, counting only what
+        came after the last "Mark as seen"."""
+        if fb_health is None or fb_errlog is None:
+            return []
+        try:
+            rows = fb_errlog.entries()
+        except Exception:                                 # noqa: BLE001
+            return []
+        ack = float(getattr(self, "health_ack_t", 0.0) or 0.0)
+        since = datetime.fromtimestamp(ack) if ack > 0 else None
+        return fb_health.repeating(rows, now=now, since=since)
+
+    def _health_tick(self):
+        """Heartbeat step: show, update or hide the status bar's repeating-
+        problems link. Reads the journal when it changed, or every
+        HEALTH_REREAD_S regardless."""
+        if fb_health is None or fb_errlog is None:
+            return
+        try:
+            mtime = os.path.getmtime(fb_errlog.path())
+        except OSError:
+            mtime = 0.0
+        now = time.time()
+        seen_mtime, read_at = getattr(self, "_health_read", (None, 0.0))
+        if mtime == seen_mtime and now - read_at < self.HEALTH_REREAD_S:
+            return
+        self._health_read = (mtime, now)
+        self._set_health_link(self._health_families())
+
+    def _set_health_link(self, fams):
+        """Show `fams` as the status bar link, or hide it (none)."""
+        lbl = getattr(self, "_health_link", None)
+        if lbl is None:
+            return
+        rule = getattr(self, "_health_rule", None)
+        text = fb_health.link_text(fams) if fb_health is not None else ""
+        if not text:
+            lbl.setVisible(False)
+            if rule is not None:
+                rule.setVisible(False)
+            return
+        import html as _html
+        lbl.setText(f'<a href="health" style="color:{C("warning")}; '
+                    f'text-decoration:none;">'
+                    f'{_html.escape(text, quote=False)}</a>')
+        top = fams[0]
+        lbl.setToolTip(
+            f"The same failure keeps coming back. Click to see what.\n"
+            f"Most often: {fb_health.describe(top)['headline']} — "
+            f"{top['where']}: {top['pattern']}")
+        lbl.setVisible(True)
+        if rule is not None:
+            rule.setVisible(True)
+
+    def _health_dialog(self, fams):
+        """The repeating problems, most frequent first, with the newest line
+        of each and the way out: copy them, export the full diagnostics, or
+        mark them seen. Built here, shown by _on_health_link."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Repeating problems")
+        dlg.resize(900, 520)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(PAD_S)
+        where = fb_errlog.path() if fb_errlog is not None else "the journal"
+        intro = QLabel(
+            f"Each of these failed {fb_health.MIN_COUNT} or more times in the "
+            f"last 24 hours. They come from the error journal ({where}), "
+            f"grouped so the same failure over many charts or storms is one "
+            f"row; the newest line of each is shown.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        body = QPlainTextEdit(fb_health.as_text(fams))
+        body.setReadOnly(True)
+        body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        body.setFont(QFont("monospace", 9))
+        lay.addWidget(body, 1)
+        row = QHBoxLayout()
+        row.setSpacing(PAD_S)
+        row.addWidget(_btn("Copy", lambda: QApplication.clipboard().setText(
+            body.toPlainText()), width=80, kind="outline"))
+        if fb_diag is not None:
+            row.addWidget(_btn("Export Diagnostics…", self._export_diagnostics,
+                               kind="outline"))
+        row.addStretch(1)
+
+        def _seen():
+            self._health_mark_seen()
+            dlg.accept()
+        seen = _btn("Mark as seen", _seen, kind="outline")
+        seen.setToolTip("Hide the link until one of these, or something new, "
+                        "repeats again")
+        row.addWidget(seen)
+        row.addWidget(_btn("Close", dlg.reject, width=80))
+        lay.addLayout(row)
+        return dlg
+
+    def _on_health_link(self):
+        fams = self._health_families()
+        self._set_health_link(fams)
+        if fams:
+            self._health_dialog(fams).exec()
+
+    def _health_mark_seen(self):
+        """Count only what comes after now, and remember that across a
+        relaunch."""
+        self.health_ack_t = time.time()
+        try:
+            self._update_config(health_ack_t=self.health_ack_t)
+        except Exception as e:                            # noqa: BLE001
+            logging.warning("repeating problems: could not save 'seen' (%s)", e)
+        self._set_health_link([])
 
     def _offer_app_update(self):
         upd = getattr(self, "_upd", None) or {}
