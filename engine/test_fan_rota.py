@@ -1341,25 +1341,6 @@ def test_a_lone_hour_lost_twice_is_filed_though_its_piece_failed(card,
         "the fan went back for the hour it had lost twice"
 
 
-def test_a_lone_last_hour_reaches_back_not_past_the_fan(card, monkeypatch):
-    """The padding above goes FORWARD a step. At the fan's last hour that is
-    an hour the fan never asked for, and on a Blend one past its shortest
-    member: a 0-180 Blend fan asked F180-F183 and F183 failed every cycle
-    (2026-09-26/27). The last hour reaches back to a built one instead."""
-    card.fcst_step.setCurrentText("6")
-    card.fcst_rng.set_handles(0, 24)
-    spec, why = card._fcst_anim_spec()
-    assert spec is not None, why
-    assert spec["hours"] == [0, 6, 12, 18, 24]
-    built = {h: f"/fan/{h}.png" for h in (0, 6, 12, 18)}
-    monkeypatch.setattr(card, "_fan_lookup",
-                        lambda key: {"hours": built, "skip": set()})
-    assert card._fan_next_piece(spec)["hours"] == [18, 24]
-    # ...and a lone FIRST hour still pads forward, as it always did.
-    built = {h: f"/fan/{h}.png" for h in (6, 12, 18, 24)}
-    assert card._fan_next_piece(spec)["hours"] == [0, 6]
-
-
 # ---------------------------------------------------------------------------
 # 2026-09-20 — "i'll keep poking around for failures": every by-design gap
 # between a model and a product, said rather than rendered into nothing

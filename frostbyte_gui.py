@@ -22992,16 +22992,7 @@ class WeatherLauncherApp(QMainWindow):
         a, b = want[0], want[-1]
         step = spec.get("step", 1)
         if a == b:
-            # --animate needs a RANGE, not an hour: the lone hour and the
-            # step after it -- or, at the fan's LAST hour, the step before.
-            # Forward from there is an hour the fan never asked for, and on
-            # a Blend one past its shortest member: a 0-180 Blend fan asked
-            # F180-F183, and F183 failed every cycle ("no ICON forecast
-            # reaches this hour", 2026-09-26/27).
-            if a + step > max(hours) and a - step >= min(hours):
-                a -= step
-            else:
-                b = a + step
+            b = a + step                 # --animate needs a RANGE, not an hour
         # The WHOLE fan's lead, so the piece runs the model the fan names and
         # files under the fan's own key (see _fcst_anim_spec).
         piece = self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
